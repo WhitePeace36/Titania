@@ -750,7 +750,7 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
         tt::ScopedLock ql(b->dev->q_mu);
         if (b->counted) {
             b->counted = false;
-            if (b->dev->active_submits) b->dev->active_submits--;
+            if (b->dev->active_submits) __atomic_store_n(&b->dev->active_submits, b->dev->active_submits - 1, __ATOMIC_RELEASE);
         }
         if (b->dev->active_submits == 0 && !b->dev->has_cmds && !b->dev->mask_retire.empty())
             b->retire.swap(b->dev->mask_retire);
@@ -787,7 +787,7 @@ static void submit_batch_retire_at_end(void *p)
         tt::PlainLock ql(b->dev->q_mu);
         if (b->counted) {
             b->counted = false;
-            if (b->dev->active_submits) b->dev->active_submits--;
+            if (b->dev->active_submits) __atomic_store_n(&b->dev->active_submits, b->dev->active_submits - 1, __ATOMIC_RELEASE);
         }
     }
     SubmitBatch *h = __atomic_load_n(&g_d2d_retired_batches, __ATOMIC_RELAXED);
@@ -886,11 +886,11 @@ void d2d_drop_submit_queue(SubmitBatch *head)
             tt::ScopedLock ql(self->q_mu);
             b = self->submit_head;
             if (b) {
-                self->submit_head = b->next;
+                __atomic_store_n(&self->submit_head, b->next, __ATOMIC_RELEASE);
                 if (!self->submit_head) self->submit_tail = nullptr;
                 b->next = nullptr;
             }
-            self->active_submits = 0;
+            __atomic_store_n(&self->active_submits, 0u, __ATOMIC_RELEASE);
             self->has_cmds = false;
         }
         if (!b) break;
@@ -950,6 +950,25 @@ void d2d_drop_submit_queue(SubmitBatch *head)
     delete self;
     d2d_drain_retired_batches();
 }
+[[gnu::noinline, gnu::cold]] static WINAPI void device_submit_ms(Device *self) { self->submit(); }
+void WINAPI Device::FlushDeviceContexts(ID2D1Bitmap *)
+{
+    bool need_submit = false;
+    {
+        FLock l(factory);
+        fx_work = 0;
+        fx_bytes = 0;
+        bound = nullptr;
+        need_submit = !cmds.empty() ||
+                      __atomic_load_n(&submit_head, __ATOMIC_ACQUIRE) != nullptr ||
+                      __atomic_load_n(&active_submits, __ATOMIC_ACQUIRE) != 0;
+    }
+    if (__builtin_expect(need_submit, 0)) {
+        device_submit_ms(this);
+        return;
+    }
+    d2d_drain_retired_batches();
+}
 void Device::submit()
 {
     bool need_drain = false;
@@ -971,9 +990,9 @@ void Device::submit()
                 bound = nullptr;
                 tt::ScopedLock ql(q_mu);
                 if (submit_tail) submit_tail->next = b;
-                else submit_head = b;
+                else __atomic_store_n(&submit_head, b, __ATOMIC_RELEASE);
                 submit_tail = b;
-                active_submits++;
+                __atomic_store_n(&active_submits, active_submits + 1, __ATOMIC_RELEASE);
                 has_cmds = false;
                 need_drain = true;
             }
@@ -1001,7 +1020,7 @@ void Device::submit()
                     tt::ScopedLock ql(q_mu);
                     b = submit_head;
                     if (b) {
-                        submit_head = b->next;
+                        __atomic_store_n(&submit_head, b->next, __ATOMIC_RELEASE);
                         if (!submit_head) submit_tail = nullptr;
                         b->next = nullptr;
                         b->dev = this;

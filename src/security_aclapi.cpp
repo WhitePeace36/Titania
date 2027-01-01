@@ -73,7 +73,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorDacl(SD_ *sd, BOOL *present, void **d
     /* absent: the pointer stays as it was, the defaulted flag is cleared (Win11 26100) */
     return sd_put_acl_part(present, (ctrl & 0x4u) != 0, dacl, parts[3], defaulted, (ctrl & 0x8u) != 0);
 }
-static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **sacl, BOOL *defaulted)
+static WINAPI TT_NOSP BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **sacl, BOOL *defaulted)
 {
     if (!sd || !present || !sacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};

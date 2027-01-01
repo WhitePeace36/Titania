@@ -1057,12 +1057,30 @@ struct ChunkTrack {
         return res;
     }
 };
-ChunkTrack &chunk_track()
-{
-    alignas(ChunkTrack) static unsigned char storage[sizeof(ChunkTrack)];
-    static ChunkTrack *p = new (storage) ChunkTrack;
-    return *p;
-}
+template <class T>
+struct HttpLazy {
+    static T *ptr;
+    static pthread_once_t once;
+    static void init()
+    {
+        alignas(T) static unsigned char storage[sizeof(T)];
+        __atomic_store_n(&ptr, new (storage) T, __ATOMIC_RELEASE);
+    }
+    [[gnu::noinline, gnu::cold]] static T *slow()
+    {
+        pthread_once(&once, init);
+        return __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+    }
+    static inline T &get()
+    {
+        T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        return __builtin_expect(p != nullptr, 1) ? *p : *slow();
+    }
+};
+template <class T> T *HttpLazy<T>::ptr = nullptr;
+template <class T> pthread_once_t HttpLazy<T>::once = PTHREAD_ONCE_INIT;
+
+ChunkTrack &chunk_track() { return HttpLazy<ChunkTrack>::get(); }
 struct RespTmoMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const tt_http_req *, long> map;
@@ -1093,12 +1111,7 @@ struct RespTmoMap {
         pthread_mutex_unlock(&mu);
     }
 };
-RespTmoMap &resp_tmo()
-{
-    alignas(RespTmoMap) static unsigned char storage[sizeof(RespTmoMap)];
-    static RespTmoMap *p = new (storage) RespTmoMap;
-    return *p;
-}
+RespTmoMap &resp_tmo() { return HttpLazy<RespTmoMap>::get(); }
 struct HttpProtoMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     struct Entry { DWORD enabled = 0; DWORD used = 0; };
@@ -1146,12 +1159,7 @@ struct HttpProtoMap {
         pthread_mutex_unlock(&mu);
     }
 };
-HttpProtoMap &http_proto()
-{
-    alignas(HttpProtoMap) static unsigned char storage[sizeof(HttpProtoMap)];
-    static HttpProtoMap *p = new (storage) HttpProtoMap;
-    return *p;
-}
+HttpProtoMap &http_proto() { return HttpLazy<HttpProtoMap>::get(); }
 void record_http_proto(CURL *h, const tt_http_req *r)
 {
     long hv = 0;
@@ -1528,15 +1536,21 @@ void HostSlots::drain_retired_waiters()
     repush.end();
 }
 static void http_drain_retired_waiters() { HostSlots::drain_retired_waiters(); }
-HostSlots &host_slots()
+static pthread_once_t g_host_slots_once = PTHREAD_ONCE_INIT;
+static void host_slots_init()
 {
     alignas(HostSlots) static unsigned char storage[sizeof(HostSlots)];
-    static HostSlots *p = [] {
-        HostSlots *h = new (storage) HostSlots;
-        __atomic_store_n(&g_host_slots, h, __ATOMIC_RELEASE);
-        return h;
-    }();
-    return *p;
+    __atomic_store_n(&g_host_slots, new (storage) HostSlots, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static HostSlots *host_slots_slow()
+{
+    pthread_once(&g_host_slots_once, host_slots_init);
+    return __atomic_load_n(&g_host_slots, __ATOMIC_ACQUIRE);
+}
+HostSlots &host_slots()
+{
+    HostSlots *p = __atomic_load_n(&g_host_slots, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *host_slots_slow();
 }
 curl_socket_t on_opensocket(void *u, curlsocktype, struct curl_sockaddr *addr)
 {
@@ -2313,12 +2327,7 @@ struct EasyPool {
         for (CURL *h : drop) cu.easy_cleanup(h);
     }
 };
-EasyPool &easy_pool()
-{
-    alignas(EasyPool) static unsigned char storage[sizeof(EasyPool)];
-    static EasyPool *p = new (storage) EasyPool;
-    return *p;
-}
+EasyPool &easy_pool() { return HttpLazy<EasyPool>::get(); }
 
 /* Must run on a Windows thread (tt_http_start): refreshes libcurl's OpenSSL root/disallowed snapshot
  * whenever crypt32's TLS trust generation advances. Returns the effective TLS trust generation. */
@@ -3077,12 +3086,7 @@ struct XferPool {
     std::unique_ptr<std::deque<tt_http_req *>> q;
     int idle = 0, claimed = 0, total = 0;
 };
-XferPool &xfer_pool()
-{
-    alignas(XferPool) static unsigned char storage[sizeof(XferPool)];
-    static XferPool *p = new (storage) XferPool;
-    return *p;
-}
+XferPool &xfer_pool() { return HttpLazy<XferPool>::get(); }
 
 void *xfer_worker(void *)
 {
@@ -4374,12 +4378,7 @@ struct CbPool {
     bool need_respawn = false;
     int idle = 0, claimed = 0, total = 0;
 };
-CbPool &cb_pool()
-{
-    alignas(CbPool) static unsigned char storage[sizeof(CbPool)];
-    static CbPool *p = new (storage) CbPool;
-    return *p;
-}
+CbPool &cb_pool() { return HttpLazy<CbPool>::get(); }
 static WINAPI DWORD cb_worker_main(void *);
 static bool schedule_worker(tt_http_worker *w);
 static void cb_drain_retired_host(void);

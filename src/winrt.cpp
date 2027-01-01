@@ -780,7 +780,19 @@ struct RestrictedError final : IErrorInfo_ {
     IRestrictedErrorInfo_ *app = nullptr;     /* SetRestrictedErrorInfo: the program's object */
     RestrictedTearOff tear;
     RestrictedError() { tear.outer = this; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_app_ms(RestrictedError *self, void **out)
+    {
+        tt::SelfPin<RestrictedError> self_pin(self);
+        IRestrictedErrorInfo_ *a = self->app;
+        HRESULT hr = E_NOINTERFACE;
+        if (tt_probe_com_iface(a, 3, true)) {
+            { tt::AppCall call; a->AddRef(); }
+            if (tt_com_qi_publish(out, static_cast<void *>(a))) hr = S_OK;
+            else { tt_com_safe_release(a); hr = E_POINTER; }
+        }
+        return hr;
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -789,17 +801,7 @@ struct RestrictedError final : IErrorInfo_ {
             return tt_com_qi_publish_ref(out, static_cast<IErrorInfo_ *>(this), static_cast<IErrorInfo_ *>(this));
         }
         if (g == IID_IRestrictedErrorInfo_) {
-            if (app) {
-                tt::SelfPin<RestrictedError> self_pin(this);
-                IRestrictedErrorInfo_ *a = app;
-                HRESULT hr = E_NOINTERFACE;
-                if (tt_probe_com_iface(a, 3, true)) {
-                    { tt::AppCall call; a->AddRef(); }
-                    if (tt_com_qi_publish(out, static_cast<void *>(a))) hr = S_OK;
-                    else { tt_com_safe_release(a); hr = E_POINTER; }
-                }
-                return hr;
-            }
+            if (app) return qi_app_ms(this, out);
             AddRef();
             return tt_com_qi_publish_ref(out, static_cast<IRestrictedErrorInfo_ *>(&tear), static_cast<IErrorInfo_ *>(this));
         }

@@ -1580,6 +1580,7 @@ public:
     {
         if (idx >= input_count_) return E_INVALIDARG;
         FLock l(dev_->factory);
+        if (idx >= input_descs_.size()) return E_INVALIDARG;
         input_descs_[idx] = desc;
         return S_OK;
     }
@@ -1614,6 +1615,33 @@ static bool probe_qi_iface(T *p, size_t min_slots)
     if (tt_probe_com_iface(p, min_slots, true)) return true;
     if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; p->Release(); }
     return false;
+}
+
+[[gnu::noinline]] static HRESULT set_shader_cb_impl(Device *dev, std::vector<BYTE> &dst, const BYTE *buf, UINT32 sz)
+{
+    if (!sz) {
+        FLock l(dev->factory);
+        dst.clear();
+        return S_OK;
+    }
+    if (sz <= 256u) {
+        BYTE fast[256];
+        if (!tt_probe_peek_copy(fast, buf, sz)) return E_INVALIDARG;
+        FLock l(dev->factory);
+        if (sz > dst.capacity() && !tt::try_vec_grow(dst, sz)) return E_OUTOFMEMORY;
+        dst.resize(sz);
+        memcpy(dst.data(), fast, sz);
+        return S_OK;
+    }
+    std::vector<BYTE> tmp;
+    if (!tt::try_vec_grow(tmp, sz)) return E_OUTOFMEMORY;
+    tmp.resize(sz);
+    if (!tt_probe_peek_copy(tmp.data(), buf, sz)) return E_INVALIDARG;
+    {
+        FLock l(dev->factory);
+        dst.swap(tmp);
+    }
+    return S_OK;
 }
 
 class DrawInfoImpl final : public RenderInfoBase<DrawInfoImpl, ID2D1DrawInfo> {
@@ -1653,11 +1681,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo, &IID_ID2D1DrawInfo }); }
     HRESULT WINAPI SetPixelShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
     {
-        if ((sz && (!buf || !tt_mem_readable(buf, sz))) || sz > 65536u) return E_INVALIDARG;
-        std::vector<BYTE> tmp(buf, buf + sz);
-        FLock l(dev_->factory);
-        ps_cb_ = std::move(tmp);
-        return S_OK;
+        if (sz > 65536u || (sz && !buf)) return E_INVALIDARG;
+        return set_shader_cb_impl(dev_, ps_cb_, buf, sz);
     }
     HRESULT WINAPI SetResourceTexture(UINT32 idx, ID2D1ResourceTexture *tex) override
     {
@@ -1680,11 +1705,8 @@ public:
     }
     HRESULT WINAPI SetVertexShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
     {
-        if ((sz && (!buf || !tt_mem_readable(buf, sz))) || sz > 65536u) return E_INVALIDARG;
-        std::vector<BYTE> tmp(buf, buf + sz);
-        FLock l(dev_->factory);
-        vs_cb_ = std::move(tmp);
-        return S_OK;
+        if (sz > 65536u || (sz && !buf)) return E_INVALIDARG;
+        return set_shader_cb_impl(dev_, vs_cb_, buf, sz);
     }
     HRESULT WINAPI TT_NOSP SetPixelShader(const GUID &id, UINT32 opts) override
     {
@@ -1775,11 +1797,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1RenderInfo, &IID_ID2D1ComputeInfo }); }
     HRESULT WINAPI SetComputeShaderConstantBuffer(const BYTE *buf, UINT32 sz) override
     {
-        if ((sz && (!buf || !tt_mem_readable(buf, sz))) || sz > 65536u) return E_INVALIDARG;
-        std::vector<BYTE> tmp(buf, buf + sz);
-        FLock l(dev_->factory);
-        cs_cb_ = std::move(tmp);
-        return S_OK;
+        if (sz > 65536u || (sz && !buf)) return E_INVALIDARG;
+        return set_shader_cb_impl(dev_, cs_cb_, buf, sz);
     }
     HRESULT WINAPI TT_NOSP SetComputeShader(const GUID &id) override
     {

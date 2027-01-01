@@ -161,7 +161,7 @@ class DXCoreAdapterImpl;
 class DXCoreAdapterListImpl;
 class DXCoreAdapterFactoryImpl;
 
-static HRESULT dxcore_factory_qi(const GUID &iid, void **out);
+[[gnu::noinline]] static WINAPI HRESULT dxcore_factory_qi(const GUID *piid, void **out);
 static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_adapter(DXCoreAdapterImpl *a);
 static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_list(DXCoreAdapterListImpl *l);
 
@@ -340,33 +340,34 @@ public:
     {
         return (state == DXCoreState_IsDriverUpdateInProgress || state == DXCoreState_AdapterMemoryBudget) ? TRUE : FALSE;
     }
-    HRESULT WINAPI QueryState(uint32_t state, size_t inputStateDetailsSize, const void *inputStateDetails,
-                              size_t outputBufferSize, void *outputBuffer) override
+    [[gnu::noinline]] static WINAPI uint64_t vram_used_ms(const tt_display_adapter *ad)
+    {
+        return tt_display_adapter_vram_used(*ad);
+    }
+    HRESULT WINAPI TT_NOSP QueryState(uint32_t state, size_t inputStateDetailsSize, const void *inputStateDetails,
+                                      size_t outputBufferSize, void *outputBuffer) override
     {
         if (!outputBuffer) return E_POINTER;
         if (state == DXCoreState_IsDriverUpdateInProgress) {
             if (inputStateDetailsSize != 0 || inputStateDetails != nullptr) return E_INVALIDARG;
             if (outputBufferSize < sizeof(uint8_t)) return E_INVALIDARG;
-            if (!tt_mem_writable(outputBuffer, sizeof(uint8_t))) return E_POINTER;
             uint8_t v = 0;
-            memcpy(outputBuffer, &v, 1);
+            if (!tt_probe_poke_copy(outputBuffer, &v, 1)) return E_POINTER;
             return S_OK;
         }
         if (state == DXCoreState_AdapterMemoryBudget) {
             if (!inputStateDetails) return E_POINTER;
             if (inputStateDetailsSize < sizeof(DXCoreAdapterMemoryBudgetNodeSegmentGroup)) return E_INVALIDARG;
             if (outputBufferSize < sizeof(DXCoreAdapterMemoryBudget)) return E_INVALIDARG;
-            if (!tt_mem_readable(inputStateDetails, sizeof(DXCoreAdapterMemoryBudgetNodeSegmentGroup)) ||
-                !tt_mem_writable(outputBuffer, sizeof(DXCoreAdapterMemoryBudget)))
-                return E_POINTER;
             DXCoreAdapterMemoryBudgetNodeSegmentGroup req;
-            memcpy(&req, inputStateDetails, sizeof req);
+            if (!tt_probe_peek_copy(&req, inputStateDetails, sizeof req)) return E_POINTER;
             if (req.nodeIndex != 0 || req.segmentGroup > 1) return E_INVALIDARG;
 
             DXCoreAdapterMemoryBudget out = {};
             if (req.segmentGroup == 0) {
                 out.budget = ad_.vram_total;
-                out.currentUsage = std::min<uint64_t>(tt_display_adapter_vram_used(ad_), out.budget);
+                uint64_t used = vram_used_ms(&ad_);
+                out.currentUsage = used < out.budget ? used : out.budget;
             } else {
                 out.budget = ad_.shared_mem;
                 out.currentUsage = 0;
@@ -376,7 +377,7 @@ public:
                 tt::ScopedLock l(lock_);
                 out.currentReservation = reservation_[req.segmentGroup];
             }
-            memcpy(outputBuffer, &out, sizeof out);
+            if (!tt_probe_poke_copy(outputBuffer, &out, sizeof out)) return E_POINTER;
             return S_OK;
         }
         return DXGI_ERROR_INVALID_CALL;
@@ -410,14 +411,11 @@ public:
         if (state == DXCoreState_IsDriverUpdateInProgress) return DXGI_ERROR_UNSUPPORTED;
         return DXGI_ERROR_INVALID_CALL;
     }
-    HRESULT WINAPI GetFactory(const GUID *riid, void **ppvFactory) override
+    HRESULT WINAPI TT_NOSP GetFactory(const GUID *riid, void **ppvFactory) override
     {
-        if (!ppvFactory || !tt_mem_writable(ppvFactory, sizeof(void *))) return E_POINTER;
-        *ppvFactory = nullptr;
-        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
-        GUID g;
-        memcpy(&g, riid, sizeof g);
-        return dxcore_factory_qi(g, ppvFactory);
+        GUID g{};
+        if (!tt_com_qi_begin(riid, ppvFactory, &g)) return E_POINTER;
+        return dxcore_factory_qi(&g, ppvFactory);
     }
 };
 
@@ -486,14 +484,11 @@ public:
         return (uint32_t)adapters_.size();
     }
     BOOL WINAPI IsStale() override { return FALSE; }
-    HRESULT WINAPI GetFactory(const GUID *riid, void **ppvFactory) override
+    HRESULT WINAPI TT_NOSP GetFactory(const GUID *riid, void **ppvFactory) override
     {
-        if (!ppvFactory || !tt_mem_writable(ppvFactory, sizeof(void *))) return E_POINTER;
-        *ppvFactory = nullptr;
-        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
-        GUID g;
-        memcpy(&g, riid, sizeof g);
-        return dxcore_factory_qi(g, ppvFactory);
+        GUID g{};
+        if (!tt_com_qi_begin(riid, ppvFactory, &g)) return E_POINTER;
+        return dxcore_factory_qi(&g, ppvFactory);
     }
     HRESULT WINAPI Sort(uint32_t numPreferences, const uint32_t *preferences) override
     {
@@ -662,14 +657,12 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
-        GUID g; memcpy(&g, p, sizeof g);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (g == IID_IUnknown || g == IID_IDXCoreAdapterFactory) {
             AddRef();
-            *out = static_cast<dxcore_ifaces::IDXCoreAdapterFactory *>(this);
+            void *res = static_cast<dxcore_ifaces::IDXCoreAdapterFactory *>(this);
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -908,17 +901,25 @@ public:
 
 static pthread_once_t g_dxcore_once = PTHREAD_ONCE_INIT;
 static DXCoreAdapterFactoryImpl *g_dxcore_factory = nullptr;
-static void dxcore_init_factory() { g_dxcore_factory = new (std::nothrow) DXCoreAdapterFactoryImpl(); }
-static DXCoreAdapterFactoryImpl *dxcore_factory()
+static void dxcore_init_factory()
+{
+    __atomic_store_n(&g_dxcore_factory, new (std::nothrow) DXCoreAdapterFactoryImpl(), __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static WINAPI DXCoreAdapterFactoryImpl *dxcore_factory_slow()
 {
     pthread_once(&g_dxcore_once, dxcore_init_factory);
-    return g_dxcore_factory;
+    return __atomic_load_n(&g_dxcore_factory, __ATOMIC_ACQUIRE);
+}
+static inline DXCoreAdapterFactoryImpl *dxcore_factory()
+{
+    DXCoreAdapterFactoryImpl *f = __atomic_load_n(&g_dxcore_factory, __ATOMIC_ACQUIRE);
+    return __builtin_expect(f != nullptr, 1) ? f : dxcore_factory_slow();
 }
 
-static HRESULT dxcore_factory_qi(const GUID &iid, void **out)
+[[gnu::noinline]] static WINAPI HRESULT dxcore_factory_qi(const GUID *piid, void **out)
 {
     auto *f = dxcore_factory();
-    return f ? f->QueryInterface(iid, out) : E_OUTOFMEMORY;
+    return f ? f->QueryInterface(*piid, out) : E_OUTOFMEMORY;
 }
 
 static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_adapter(DXCoreAdapterImpl *a)

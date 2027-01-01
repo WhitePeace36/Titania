@@ -24,6 +24,10 @@
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/fd_io.h"
@@ -2521,7 +2525,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
 
     HRESULT WINAPI QueryCurrentDefault(const WCHAR *pszQuery, int atQueryType, int alQueryLevel, WCHAR **ppszAssociation) override
     {
@@ -2957,26 +2961,28 @@ struct AgileRef final : IAgileReference_ {
         tt_mutex_unlock_plain(&self->mu);
     }
 
+    [[gnu::noinline, gnu::cold]] static WINAPI void destroy_ms(AgileRef *self)
+    {
+        AgileReleaseCtxArg arg = { self->stream, self->obj };
+        IContextCallback_s *ctx = self->origin_ctx;
+        bool agile = self->is_agile;
+        self->stream = nullptr;
+        self->obj = nullptr;
+        self->origin_ctx = nullptr;
+        delete self;
+        tt::CallRefs refs;
+        if (ctx) refs.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<IContextCallback_s *>(p)); });
+        if ((arg.stream || arg.obj) && ctx && !agile) {
+            HRESULT chr = ctx->ContextCallback(agile_release_ctx_cb, &arg, &IID_IContextCallback_s, 5, nullptr);
+            if (chr < 0 && (arg.stream || arg.obj)) agile_release_ctx_cb(&arg);
+        } else if (arg.stream || arg.obj) {
+            agile_release_ctx_cb(&arg);
+        }
+    }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            AgileReleaseCtxArg arg = { stream, obj };
-            IContextCallback_s *ctx = origin_ctx;
-            bool agile = is_agile;
-            stream = nullptr;
-            obj = nullptr;
-            origin_ctx = nullptr;
-            delete this;
-            tt::CallRefs refs;
-            if (ctx) refs.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<IContextCallback_s *>(p)); });
-            if ((arg.stream || arg.obj) && ctx && !agile) {
-                HRESULT chr = ctx->ContextCallback(agile_release_ctx_cb, &arg, &IID_IContextCallback_s, 5, nullptr);
-                if (chr < 0 && (arg.stream || arg.obj)) agile_release_ctx_cb(&arg);
-            } else if (arg.stream || arg.obj) {
-                agile_release_ctx_cb(&arg);
-            }
-        }
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI Resolve(const GUID &iid, void **out) override
@@ -5803,41 +5809,31 @@ public:
     LONG objid() const { return objid_; }
     ULONG &enum_idx() { return enum_idx_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
-        GUID g = {};
-        memcpy(&g, piid, sizeof(GUID));
-        if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc) {
-            AddRef();
-            *out = static_cast<IAccessible_acc *>(this);
-            return S_OK;
-        }
-        if (g == IID_IOleWindow_acc) {
-            AddRef();
-            *out = static_cast<IOleWindow_acc *>(&ole_win_);
-            return S_OK;
-        }
-        if (g == IID_IEnumVARIANT_acc) {
-            AddRef();
-            *out = static_cast<IEnumVARIANT_acc *>(&enum_var_);
-            return S_OK;
-        }
-        if (g == IID_IServiceProvider_acc) {
-            AddRef();
-            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG_;
+        void *res = nullptr;
+        if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc)
+            res = static_cast<IAccessible_acc *>(this);
+        else if (g == IID_IOleWindow_acc)
+            res = static_cast<IOleWindow_acc *>(&ole_win_);
+        else if (g == IID_IEnumVARIANT_acc)
+            res = static_cast<IEnumVARIANT_acc *>(&enum_var_);
+        else if (g == IID_IServiceProvider_acc)
+            res = static_cast<IServiceProvider_acc *>(&svc_prov_);
+        else
+            return E_NOINTERFACE;
+        AddRef();
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
 
@@ -6370,27 +6366,28 @@ public:
     static WINAPI [[gnu::noinline, gnu::cold]] void destroy_ms(AccDAWrapper *self) { destroy(self); }
     IAccessible_acc *inner() const { return inner_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_inner_ms(AccDAWrapper *self, const GUID *pg, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
-        GUID g = {};
-        memcpy(&g, piid, sizeof(GUID));
-        if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc) {
-            AddRef();
-            *out = static_cast<IAccessible_acc *>(this);
-            return S_OK;
-        }
-        if (g == IID_IServiceProvider_acc) {
-            AddRef();
-            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
-            return S_OK;
-        }
-        if (!inner_ || !tt_probe_com_slots(inner_, { 0 }, false)) return E_NOINTERFACE;
+        if (!self->inner_ || !tt_probe_com_slots(self->inner_, { 0 }, false)) return E_NOINTERFACE;
         tt::AppCall app;
-        return inner_->QueryInterface(g, out);
+        return self->inner_->QueryInterface(*pg, out);
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG_;
+        void *res = nullptr;
+        if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc)
+            res = static_cast<IAccessible_acc *>(this);
+        else if (g == IID_IServiceProvider_acc)
+            res = static_cast<IServiceProvider_acc *>(&svc_prov_);
+        if (res) {
+            AddRef();
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        return qi_inner_ms(this, &g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -8007,7 +8004,7 @@ struct EmptyShellEnum final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *fetched)
     {
         if (celt > 1 && !fetched) return E_INVALIDARG;
@@ -8087,7 +8084,7 @@ struct UndoUnitsEnum final : IEnumOleUndoUnits_se_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG cElt, IOleUndoUnit_se_ **rgElt, ULONG *pcEltFetched) override
     {
         if (pcEltFetched) {
@@ -8857,7 +8854,7 @@ struct FilterConditionObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI GetConditionName(WCHAR **ppsz)
     {
         if (!ppsz || !tt_mem_writable(ppsz, sizeof(WCHAR *))) return E_POINTER;
@@ -8904,7 +8901,7 @@ struct ShellDropTargetObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI DragEnter(void *, DWORD, POINT, DWORD *pe) { if (pe && tt_mem_writable(pe, sizeof(DWORD))) *pe = 0; return S_OK; }
     virtual HRESULT WINAPI DragOver(DWORD, POINT, DWORD *pe) { if (pe && tt_mem_writable(pe, sizeof(DWORD))) *pe = 0; return S_OK; }
     virtual HRESULT WINAPI DragLeave() { return S_OK; }
@@ -8926,7 +8923,7 @@ struct RunnableTaskObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI Run() { __atomic_store_n(&state, 4 /* IRTIR_TASK_FINISHED */, __ATOMIC_RELEASE); return S_OK; }
     virtual HRESULT WINAPI Kill(BOOL) { __atomic_store_n(&state, 4, __ATOMIC_RELEASE); return S_OK; }
     virtual HRESULT WINAPI Suspend() { __atomic_store_n(&state, 2 /* IRTIR_TASK_SUSPENDED */, __ATOMIC_RELEASE); return S_OK; }
@@ -8948,7 +8945,7 @@ struct ShellFolderViewCBObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI MessageSFVCB(UINT, WPARAM, LPARAM) { return S_FALSE; }
 };
 
@@ -8968,7 +8965,7 @@ struct CommandProviderObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI GetCommands(tt::IUnknown *, const GUID &riid, void **ppv)
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
@@ -9004,7 +9001,7 @@ struct UICommandObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI GetTitle(void *, WCHAR **ppsz) { if (!ppsz || !tt_mem_writable(ppsz, sizeof(WCHAR *))) return E_POINTER; *ppsz = nullptr; return S_FALSE; }
     virtual HRESULT WINAPI GetIcon(void *, WCHAR **ppsz) { if (!ppsz || !tt_mem_writable(ppsz, sizeof(WCHAR *))) return E_POINTER; *ppsz = nullptr; return S_FALSE; }
     virtual HRESULT WINAPI GetToolTip(void *, WCHAR **ppsz) { if (!ppsz || !tt_mem_writable(ppsz, sizeof(WCHAR *))) return E_POINTER; *ppsz = nullptr; return S_FALSE; }
@@ -9030,7 +9027,7 @@ struct ShellServiceObj final : tt::IUnknown {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     virtual HRESULT WINAPI Confirm(const void *, DWORD *pResp, BOOL *pApplyAll)
     {
         if (pResp && tt_mem_writable(pResp, sizeof(DWORD))) *pResp = 0;

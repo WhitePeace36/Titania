@@ -2602,8 +2602,8 @@ static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *p, ULONG lv
     if (LONG r = rpc_read_w(p, &ps)) return r;
     return set_auth_info(h, std::move(ps), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
 }
-static WINAPI LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
-static WINAPI LONG tt_RpcMgmtSetComTimeout(void *h, unsigned) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI __attribute__((no_stack_protector)) LONG tt_RpcBindingSetOption(void *h, ULONG, ULONG_PTR) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
+static WINAPI __attribute__((no_stack_protector)) LONG tt_RpcMgmtSetComTimeout(void *h, unsigned) { return binding_acquire(h) ? 0 : RPC_S_INVALID_BINDING; }
 static WINAPI LONG tt_RpcEpResolveBinding(void *h, const RPC_INTERFACE_ *itf)
 {
     BindingRef b = binding_acquire(h);

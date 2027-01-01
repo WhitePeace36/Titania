@@ -682,7 +682,24 @@ struct IcmSrgb8Lut {
         }
     }
 };
-BYTE linear_to_srgb8(double c)
+static const IcmSrgb8Lut *g_icm_srgb8_lut = nullptr;
+static pthread_once_t g_icm_srgb8_lut_once = PTHREAD_ONCE_INIT;
+static void icm_srgb8_lut_init()
+{
+    alignas(IcmSrgb8Lut) static unsigned char storage[sizeof(IcmSrgb8Lut)];
+    __atomic_store_n(&g_icm_srgb8_lut, new (storage) IcmSrgb8Lut, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static const IcmSrgb8Lut *icm_srgb8_lut_slow()
+{
+    pthread_once(&g_icm_srgb8_lut_once, icm_srgb8_lut_init);
+    return __atomic_load_n(&g_icm_srgb8_lut, __ATOMIC_ACQUIRE);
+}
+static inline const IcmSrgb8Lut &icm_srgb8_lut()
+{
+    const IcmSrgb8Lut *p = __atomic_load_n(&g_icm_srgb8_lut, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *icm_srgb8_lut_slow();
+}
+static inline BYTE linear_to_srgb8_with_lut(double c, const IcmSrgb8Lut &lut)
 {
     if (!(c > 0.0)) return 0;
     if (c >= 1.0) return 255;
@@ -690,7 +707,6 @@ BYTE linear_to_srgb8(double c)
         int v = (int)lround((12.92 * c) * 255.0);
         return (BYTE)(v < 0 ? 0 : v > 255 ? 255 : v);
     }
-    static const IcmSrgb8Lut lut;
     BYTE v = lut.approx[(unsigned)(c * 4095.0)];
     if (c >= lut.thresh[v + 1]) v++;
     else if (c < lut.thresh[v]) v--;
@@ -834,6 +850,7 @@ static WINAPI BOOL tt_ColorCorrectPalette(HDC hdc, HGDIOBJ hPal, DWORD deFirst, 
     double bright = (double)color_adj[9] / 100.0;
     double contrast = 1.0 + (double)color_adj[8] / 100.0;
     GammaLut256 glut(gam);
+    const IcmSrgb8Lut *srgb_lut = calibrated ? &icm_srgb8_lut() : nullptr;
     for (size_t i = deFirst; i < end; i++) {
         uint32_t e = pal->entries[i];
         BYTE r = (BYTE)(e & 0xFFu);
@@ -849,9 +866,9 @@ static WINAPI BOOL tt_ColorCorrectPalette(HDC hdc, HGDIOBJ hPal, DWORD deFirst, 
             double Z = mat[2][0] * lr + mat[2][1] * lg + mat[2][2] * lb;
             double sr, sg, sb;
             xyz_to_linear_srgb(X, Y, Z, &sr, &sg, &sb);
-            r = linear_to_srgb8(sr);
-            gr = linear_to_srgb8(sg);
-            b = linear_to_srgb8(sb);
+            r = linear_to_srgb8_with_lut(sr, *srgb_lut);
+            gr = linear_to_srgb8_with_lut(sg, *srgb_lut);
+            b = linear_to_srgb8_with_lut(sb, *srgb_lut);
         }
         if (adj_non_identity) {
             auto adj_ch = [&](BYTE c) -> BYTE {
@@ -1003,7 +1020,7 @@ static WINAPI BOOL tt_FreeImageColorMatcher(HANDLE hcm)
  * STATUS_GRAPHICS_{OPM,COPP,UAB}_NOT_SUPPORTED (never faking HDCP).
  * ============================================================================ */
 
-static WINAPI NTSTATUS tt_GetSuggestedOPMProtectedOutputArraySize(const UNICODE_STRING *pstrDeviceName,
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_GetSuggestedOPMProtectedOutputArraySize(const UNICODE_STRING *pstrDeviceName,
                                                                   DWORD *pdwSuggestedOPMProtectedOutputArraySize)
 {
     if (!pdwSuggestedOPMProtectedOutputArraySize) return ST_INVALID_PARAMETER_;
@@ -1019,7 +1036,7 @@ static WINAPI NTSTATUS tt_GetSuggestedOPMProtectedOutputArraySize(const UNICODE_
     return ST_SUCCESS_;
 }
 
-static WINAPI NTSTATUS tt_CreateOPMProtectedOutputs(const UNICODE_STRING *pstrDeviceName, DWORD vos,
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_CreateOPMProtectedOutputs(const UNICODE_STRING *pstrDeviceName, DWORD vos,
                                                     DWORD dwOPMProtectedOutputArraySize,
                                                     DWORD *pdwNumOPMProtectedOutputsInArray,
                                                     HANDLE *pohOPMProtectedOutputArray)
@@ -1047,7 +1064,7 @@ static WINAPI NTSTATUS tt_CreateOPMProtectedOutputs(const UNICODE_STRING *pstrDe
 }
 
 /* Windows 10 gdi32.dll: _CreateOPMProtectedOutput@8 (2 args) */
-static WINAPI NTSTATUS tt_CreateOPMProtectedOutput(const UNICODE_STRING *pstrDeviceName,
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_CreateOPMProtectedOutput(const UNICODE_STRING *pstrDeviceName,
                                                    HANDLE *phProtectedOutput)
 {
     if (!phProtectedOutput) return ST_INVALID_PARAMETER_;
@@ -1076,7 +1093,7 @@ static WINAPI NTSTATUS tt_DestroyOPMProtectedOutput(HANDLE opoOPMProtectedOutput
     return cst == ST_SUCCESS_ ? ST_SUCCESS_ : ST_GRAPHICS_OPM_INVALID_HANDLE_;
 }
 
-static WINAPI NTSTATUS tt_GetCertificateSize(const UNICODE_STRING *pstrDeviceName, DWORD ctPVPCertificateType,
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_GetCertificateSize(const UNICODE_STRING *pstrDeviceName, DWORD ctPVPCertificateType,
                                              ULONG *pulCertificateLength)
 {
     if (!pulCertificateLength) return ST_INVALID_PARAMETER_;
@@ -1094,7 +1111,7 @@ static WINAPI NTSTATUS tt_GetCertificateSize(const UNICODE_STRING *pstrDeviceNam
                                       : ST_GRAPHICS_OPM_NOT_SUPPORTED_;
 }
 
-static WINAPI NTSTATUS tt_GetCertificate(const UNICODE_STRING *pstrDeviceName, DWORD ctPVPCertificateType,
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_GetCertificate(const UNICODE_STRING *pstrDeviceName, DWORD ctPVPCertificateType,
                                          BYTE *pbCertificate, ULONG ulCertificateLength)
 {
     if (ctPVPCertificateType > 2u) return ST_INVALID_PARAMETER_;
@@ -1207,7 +1224,7 @@ static WINAPI NTSTATUS tt_GetCOPPCompatibleOPMInformation(HANDLE opoOPMProtected
  * 3. Physical Monitors (5 exports)
  * ============================================================================ */
 
-static WINAPI NTSTATUS tt_GetNumberOfPhysicalMonitors(const UNICODE_STRING *pstrDeviceName,
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_GetNumberOfPhysicalMonitors(const UNICODE_STRING *pstrDeviceName,
                                                       DWORD *pdwNumberOfPhysicalMonitors)
 {
     if (!pdwNumberOfPhysicalMonitors) return ST_INVALID_PARAMETER_;

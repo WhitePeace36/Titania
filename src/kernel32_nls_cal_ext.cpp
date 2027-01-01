@@ -1464,7 +1464,7 @@ static WINAPI BOOL tt_AdjustCalendarDate(CALDATETIME_K2 *lpCalDateTime, int calU
     return TRUE;
 }
 
-static WINAPI UINT tt_GetCalendarDaysInMonth(DWORD calId, UINT month, UINT year, UINT era)
+static WINAPI TT_NOSP UINT tt_GetCalendarDaysInMonth(DWORD calId, UINT month, UINT year, UINT era)
 {
     UINT d = cal_days_in_month(calId, month, year, era);
     if (d == 0) tt_set_last_error(ERR_INVALID_PARAMETER_K2);
@@ -1478,7 +1478,7 @@ static WINAPI TT_NOSP UINT tt_GetCalendarMonthsInYear(DWORD calId, UINT year, UI
     return m;
 }
 
-static WINAPI BOOL tt_GetCalendarSupportedDateRange(DWORD calId, CALDATETIME_K2 *lpCalMinDateTime,
+static WINAPI TT_NOSP BOOL tt_GetCalendarSupportedDateRange(DWORD calId, CALDATETIME_K2 *lpCalMinDateTime,
                                                     CALDATETIME_K2 *lpCalMaxDateTime)
 {
     if (!is_supported_calid(calId) || !lpCalMinDateTime || !lpCalMaxDateTime) {
@@ -1618,7 +1618,7 @@ static WINAPI TT_NOSP BOOL tt_IsCalendarLeapMonth(DWORD calId, UINT year, UINT m
     return FALSE;
 }
 
-static WINAPI BOOL tt_IsCalendarLeapDay(DWORD calId, UINT year, UINT month, UINT day, UINT era)
+static WINAPI TT_NOSP BOOL tt_IsCalendarLeapDay(DWORD calId, UINT year, UINT month, UINT day, UINT era)
 {
     UINT dim = cal_days_in_month(calId, month, year, era);
     if (dim == 0 || day < 1 || day > dim) {

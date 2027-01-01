@@ -7195,7 +7195,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadType(IPropertyBag_ps *bag, const WCHA
     if (!pvar || !tt_mem_writable(pvar, sizeof(*pvar))) return E_INVALIDARG;
     return pb_read_var(bag, name, vt, pvar);
 }
-static WINAPI HRESULT tt_PSPropertyBag_Delete(IPropertyBag_ps *bag, const WCHAR *name)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_Delete(IPropertyBag_ps *bag, const WCHAR *name)
 {
     PROPVARIANT empty{};
     empty.vt = VT_EMPTY;
@@ -7210,7 +7210,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadBOOL(IPropertyBag_ps *bag, const WCHA
     if (hr >= 0) { *val = v.boolVal ? TRUE : FALSE; pb_var_clear(&v); }
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteBOOL(IPropertyBag_ps *bag, const WCHAR *name, BOOL val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteBOOL(IPropertyBag_ps *bag, const WCHAR *name, BOOL val)
 {
     PROPVARIANT v{}; v.vt = VT_BOOL; v.boolVal = val ? -1 : 0;
     return pb_write_var(bag, name, &v);
@@ -7224,7 +7224,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadDWORD(IPropertyBag_ps *bag, const WCH
     if (hr >= 0) { *val = v.ulVal; pb_var_clear(&v); }
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteDWORD(IPropertyBag_ps *bag, const WCHAR *name, DWORD val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteDWORD(IPropertyBag_ps *bag, const WCHAR *name, DWORD val)
 {
     PROPVARIANT v{}; v.vt = VT_UI4; v.ulVal = val;
     return pb_write_var(bag, name, &v);
@@ -7238,7 +7238,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadInt(IPropertyBag_ps *bag, const WCHAR
     if (hr >= 0) { *val = (int)v.lVal; pb_var_clear(&v); }
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteInt(IPropertyBag_ps *bag, const WCHAR *name, int val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteInt(IPropertyBag_ps *bag, const WCHAR *name, int val)
 {
     PROPVARIANT v{}; v.vt = VT_I4; v.lVal = (LONG)val;
     return pb_write_var(bag, name, &v);
@@ -7252,7 +7252,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadLONG(IPropertyBag_ps *bag, const WCHA
     if (hr >= 0) { *val = v.lVal; pb_var_clear(&v); }
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteLONG(IPropertyBag_ps *bag, const WCHAR *name, LONG val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteLONG(IPropertyBag_ps *bag, const WCHAR *name, LONG val)
 {
     PROPVARIANT v{}; v.vt = VT_I4; v.lVal = val;
     return pb_write_var(bag, name, &v);
@@ -7266,7 +7266,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadSHORT(IPropertyBag_ps *bag, const WCH
     if (hr >= 0) { *val = v.boolVal; pb_var_clear(&v); }
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteSHORT(IPropertyBag_ps *bag, const WCHAR *name, SHORT val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteSHORT(IPropertyBag_ps *bag, const WCHAR *name, SHORT val)
 {
     PROPVARIANT v{}; v.vt = VT_I2; v.boolVal = val;
     return pb_write_var(bag, name, &v);
@@ -7280,7 +7280,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadULONGLONG(IPropertyBag_ps *bag, const
     if (hr >= 0) { *val = v.uhVal; pb_var_clear(&v); }
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteULONGLONG(IPropertyBag_ps *bag, const WCHAR *name, ULONGLONG val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteULONGLONG(IPropertyBag_ps *bag, const WCHAR *name, ULONGLONG val)
 {
     PROPVARIANT v{}; v.vt = VT_UI8; v.uhVal = val;
     return pb_write_var(bag, name, &v);
@@ -7294,7 +7294,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadBSTR(IPropertyBag_ps *bag, const WCHA
     if (hr >= 0) *val = v.pwszVal;
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteBSTR(IPropertyBag_ps *bag, const WCHAR *name, WCHAR *val)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteBSTR(IPropertyBag_ps *bag, const WCHAR *name, WCHAR *val)
 {
     PROPVARIANT v{}; v.vt = VT_BSTR; v.pwszVal = val;
     return pb_write_var(bag, name, &v);
@@ -7514,7 +7514,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadUnknown(IPropertyBag_ps *bag, const W
     tt::com_release_safe(static_cast<tt::IUnknown *>(v.punkVal));
     return hr;
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteUnknown(IPropertyBag_ps *bag, const WCHAR *name, tt::IUnknown *punk)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteUnknown(IPropertyBag_ps *bag, const WCHAR *name, tt::IUnknown *punk)
 {
     PROPVARIANT v{}; v.vt = VT_UNKNOWN; v.punkVal = punk;
     return pb_write_var(bag, name, &v);
@@ -7524,7 +7524,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStream(IPropertyBag_ps *bag, const WC
     static constexpr GUID kIStream = { 0x0000000c, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     return tt_PSPropertyBag_ReadUnknown(bag, name, &kIStream, ppstm);
 }
-static WINAPI HRESULT tt_PSPropertyBag_WriteStream(IPropertyBag_ps *bag, const WCHAR *name, tt::IUnknown *pstm)
+static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WriteStream(IPropertyBag_ps *bag, const WCHAR *name, tt::IUnknown *pstm)
 {
     return tt_PSPropertyBag_WriteUnknown(bag, name, pstm);
 }

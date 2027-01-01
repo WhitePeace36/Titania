@@ -1499,7 +1499,7 @@ static WINAPI TT_NOSP void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, 
     return nullptr;
 }
 
-static WINAPI NTSTATUS_S tt_RtlGetAcesBufferSize(const ACL_ *acl, ULONG *size)
+static WINAPI __attribute__((no_stack_protector)) NTSTATUS_S tt_RtlGetAcesBufferSize(const ACL_ *acl, ULONG *size)
 {
     NTSTATUS pst = 0;
     if (!acl || !size) return ST_INVALID_PARAMETER;

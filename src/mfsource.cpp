@@ -3064,13 +3064,16 @@ public:
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*piid, out, { &IID_IMFRateControl });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IMFRateControl) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IMFRateControl_ *>(this), static_cast<IMFRateControl_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI SetRate(BOOL thin, float rate) override
     {
@@ -3131,13 +3134,16 @@ public:
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*piid, out, { &IID_IMFRateSupport });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IMFRateSupport) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IMFRateSupport_ *>(this), static_cast<IMFRateSupport_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetSlowestRate(int dir, BOOL thin, float *rate) override
     {
@@ -3190,13 +3196,16 @@ public:
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        return qi(*piid, out, { &IID_IMFGetService });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IMFGetService) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IMFGetService_ *>(this), static_cast<IMFGetService_ *>(this));
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override
     {
@@ -3228,29 +3237,38 @@ public:
     }
 };
 
-HRESULT WINAPI MediaSource::QueryInterface(const GUID &iid, void **out)
+[[gnu::noinline, gnu::cold]] static WINAPI HRESULT media_source_qi_slow_ms(MediaSource *self, const GUID *piid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     if (*piid == IID_IMFGetService) {
-        Services *sv = new (std::nothrow) Services(this);
+        MediaSource::Services *sv = new (std::nothrow) MediaSource::Services(self);
         if (!sv) return E_OUTOFMEMORY;
-        *out = static_cast<IMFGetService_ *>(sv);
+        void *p = static_cast<IMFGetService_ *>(sv);
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { sv->Release(); return E_POINTER; }
         return S_OK;
     }
-    if (*piid == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
-        *piid == tt_mf_ifaces::IID_IMFMetadataProvider) {
-        tt_mf_ifaces::SourceExtState *ext = nullptr;
-        {
-            SafeHostLock l(&lock_);
-            if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
-            ext = ext_;
-        }
-        return tt_mf_ifaces::qi_source_ext(ext, *piid, out);
+    tt_mf_ifaces::SourceExtState *ext = nullptr;
+    {
+        SafeHostLock l(&self->lock_);
+        if (!self->ext_) self->ext_ = tt_mf_ifaces::new_source_ext_state(self, self);
+        ext = self->ext_;
     }
-    return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &tt_mf_ifaces::IID_IMFMediaSourceEx, &IID_TtMediaSource });
+    return tt_mf_ifaces::qi_source_ext(ext, *piid, out);
+}
+
+HRESULT WINAPI TT_NOSP MediaSource::QueryInterface(const GUID &iid, void **out)
+{
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+    if (g == IID_IUnknown || g == IID_IMFMediaEventGenerator || g == IID_IMFMediaSource ||
+        g == tt_mf_ifaces::IID_IMFMediaSourceEx || g == IID_TtMediaSource) {
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IMFMediaSource_ *>(this), static_cast<IMFMediaSource_ *>(this));
+    }
+    if (g == IID_IMFGetService || g == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
+        g == tt_mf_ifaces::IID_IMFMetadataProvider)
+        return media_source_qi_slow_ms(this, &g, out);
+    return E_NOINTERFACE;
 }
 
 HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)

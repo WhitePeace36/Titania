@@ -130,10 +130,23 @@ Gdi load_gdi()
 #undef L
     return G;
 }
-const Gdi &gdi()
+static Gdi g_gdi_storage;
+static const Gdi *g_gdi_ptr = nullptr;
+static pthread_once_t g_gdi_once = PTHREAD_ONCE_INIT;
+static void gdi_init_once()
 {
-    static const Gdi G = load_gdi();
-    return G;
+    g_gdi_storage = load_gdi();
+    __atomic_store_n(&g_gdi_ptr, &g_gdi_storage, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static const Gdi *gdi_slow()
+{
+    pthread_once(&g_gdi_once, gdi_init_once);
+    return __atomic_load_n(&g_gdi_ptr, __ATOMIC_ACQUIRE);
+}
+static inline const Gdi &gdi()
+{
+    const Gdi *p = __atomic_load_n(&g_gdi_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *gdi_slow();
 }
 
 /* GDI+ drawing exports used during EMF+ playback */
@@ -199,10 +212,23 @@ GpApi load_gp()
 #undef P
     return A;
 }
-const GpApi &gpa()
+static GpApi g_gpa_storage;
+static const GpApi *g_gpa_ptr = nullptr;
+static pthread_once_t g_gpa_once = PTHREAD_ONCE_INIT;
+static void gpa_init_once()
 {
-    static const GpApi A = load_gp();
-    return A;
+    g_gpa_storage = load_gp();
+    __atomic_store_n(&g_gpa_ptr, &g_gpa_storage, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static const GpApi *gpa_slow()
+{
+    pthread_once(&g_gpa_once, gpa_init_once);
+    return __atomic_load_n(&g_gpa_ptr, __ATOMIC_ACQUIRE);
+}
+static inline const GpApi &gpa()
+{
+    const GpApi *p = __atomic_load_n(&g_gpa_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? *p : *gpa_slow();
 }
 
 /* little-endian byte buffer writer/reader (unaligned-safe) */
@@ -2464,70 +2490,70 @@ static WINAPI GpStatus tt_GdipEnumerateMetafileSrcRectDestPoints(GpGraphics *g, 
 {
     return enumerate(g, img, dst, count, src, unit, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileSrcRectDestPointsI(GpGraphics *g, GpImage *img, const GpPoint *dst, INT count, const GpRect *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileSrcRectDestPointsI(GpGraphics *g, GpImage *img, const GpPoint *dst, INT count, const GpRect *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst || count != 3 || !src) return InvalidParameter;
     GpPointF p[3] = { pf(dst[0]), pf(dst[1]), pf(dst[2]) };
     GpRectF s = rectf(src);
     return enumerate(g, img, p, 3, &s, unit, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileSrcRectDestRect(GpGraphics *g, GpImage *img, const GpRectF *dst, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileSrcRectDestRect(GpGraphics *g, GpImage *img, const GpRectF *dst, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst) return InvalidParameter;
     GpPointF p[3]; rect_pts(*dst, p);
     return enumerate(g, img, p, 3, src, unit, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileSrcRectDestRectI(GpGraphics *g, GpImage *img, const GpRect *dst, const GpRect *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileSrcRectDestRectI(GpGraphics *g, GpImage *img, const GpRect *dst, const GpRect *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst || !src) return InvalidParameter;
     GpRectF d = rectf(dst), s = rectf(src);
     GpPointF p[3]; rect_pts(d, p);
     return enumerate(g, img, p, 3, &s, unit, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileSrcRectDestPoint(GpGraphics *g, GpImage *img, const GpPointF *dst, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileSrcRectDestPoint(GpGraphics *g, GpImage *img, const GpPointF *dst, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst || !src) return InvalidParameter;
     GpRectF d{ dst->X, dst->Y, src->Width, src->Height };
     GpPointF p[3]; rect_pts(d, p);
     return enumerate(g, img, p, 3, src, unit, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileSrcRectDestPointI(GpGraphics *g, GpImage *img, const GpPoint *dst, const GpRect *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileSrcRectDestPointI(GpGraphics *g, GpImage *img, const GpPoint *dst, const GpRect *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst || !src) return InvalidParameter;
     GpPointF d = pf(*dst);
     GpRectF s = rectf(src);
     return tt_GdipEnumerateMetafileSrcRectDestPoint(g, img, &d, &s, unit, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileDestPoints(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileDestPoints(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     GpRectF s = whole(img);
     return enumerate(g, img, dst, count, &s, UnitPixel, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileDestPointsI(GpGraphics *g, GpImage *img, const GpPoint *dst, INT count, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileDestPointsI(GpGraphics *g, GpImage *img, const GpPoint *dst, INT count, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst || count != 3) return InvalidParameter;
     GpPointF p[3] = { pf(dst[0]), pf(dst[1]), pf(dst[2]) };
     return tt_GdipEnumerateMetafileDestPoints(g, img, p, 3, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileDestRect(GpGraphics *g, GpImage *img, const GpRectF *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileDestRect(GpGraphics *g, GpImage *img, const GpRectF *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst) return InvalidParameter;
     GpPointF p[3]; rect_pts(*dst, p);
     return tt_GdipEnumerateMetafileDestPoints(g, img, p, 3, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileDestRectI(GpGraphics *g, GpImage *img, const GpRect *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileDestRectI(GpGraphics *g, GpImage *img, const GpRect *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst) return InvalidParameter;
     GpRectF d = rectf(dst);
     return tt_GdipEnumerateMetafileDestRect(g, img, &d, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileDestPoint(GpGraphics *g, GpImage *img, const GpPointF *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileDestPoint(GpGraphics *g, GpImage *img, const GpPointF *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst || !img) return InvalidParameter;
     GpPointF p[3]; at_point(g, img, *dst, p);
     return tt_GdipEnumerateMetafileDestPoints(g, img, p, 3, cb, user, ia);
 }
-static WINAPI GpStatus tt_GdipEnumerateMetafileDestPointI(GpGraphics *g, GpImage *img, const GpPoint *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
+static WINAPI __attribute__((no_stack_protector)) GpStatus tt_GdipEnumerateMetafileDestPointI(GpGraphics *g, GpImage *img, const GpPoint *dst, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     if (!dst) return InvalidParameter;
     GpPointF d = pf(*dst);

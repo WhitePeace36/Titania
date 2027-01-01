@@ -718,67 +718,98 @@ struct FamilyEntry { ws name; std::vector<int> fonts; };
 struct CollectionData {
     std::vector<FontEntry> fonts;
     std::vector<FamilyEntry> families;
-    struct U16Hash {
-        using is_transparent = void;
-        size_t operator()(std::u16string_view s) const noexcept { return std::hash<std::u16string_view>{}(s); }
-        size_t operator()(const ws &s) const noexcept { return std::hash<std::u16string_view>{}(s); }
-    };
-    struct U16Eq {
-        using is_transparent = void;
-        bool operator()(std::u16string_view a, std::u16string_view b) const noexcept { return a == b; }
-    };
-    std::unordered_map<ws, int, U16Hash, U16Eq> family_map;
+    static inline size_t hash_u16_ci(std::u16string_view s) noexcept
+    {
+        size_t h = (sizeof(size_t) == 8) ? (size_t)14695981039346656037ULL : (size_t)2166136261u;
+        constexpr size_t prime = (sizeof(size_t) == 8) ? (size_t)1099511628211ULL : (size_t)16777619u;
+        for (char16_t c : s) {
+            if (c >= u'A' && c <= u'Z') c = (char16_t)(c + (u'a' - u'A'));
+            h ^= (size_t)c;
+            h *= prime;
+        }
+        return h;
+    }
+    static inline bool eq_u16_ci(std::u16string_view a, std::u16string_view b) noexcept
+    {
+        if (a.size() != b.size()) return false;
+        const char16_t *pa = a.data(), *pb = b.data();
+        for (size_t i = 0, n = a.size(); i < n; i++) {
+            char16_t ca = pa[i], cb = pb[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + (u'a' - u'A'));
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + (u'a' - u'A'));
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+    struct FamilySlot { ws key; size_t hash = 0; int idx = -1; };
+    std::vector<FamilySlot> family_slots;
+    size_t family_used = 0;
     std::unordered_map<FaceKey, int, FaceKeyHash> file_map;
+    void family_insert(ws lf, int fi)
+    {
+        if (family_slots.empty() || (family_used + 1) * 2 > family_slots.size()) {
+            size_t ncap = family_slots.empty() ? 64u : family_slots.size() * 2u;
+            std::vector<FamilySlot> ns;
+            if (!tt::try_vec_grow(ns, ncap)) return;
+            ns.resize(ncap);
+            size_t mask = ncap - 1u;
+            for (auto &s : family_slots) {
+                if (s.idx < 0) continue;
+                size_t pos = s.hash & mask;
+                while (ns[pos].idx >= 0) pos = (pos + 1u) & mask;
+                ns[pos] = std::move(s);
+            }
+            family_slots.swap(ns);
+        }
+        size_t h = hash_u16_ci(lf);
+        size_t mask = family_slots.size() - 1u;
+        size_t pos = h & mask;
+        while (family_slots[pos].idx >= 0) {
+            if (family_slots[pos].hash == h && eq_u16_ci(family_slots[pos].key, lf)) return;
+            pos = (pos + 1u) & mask;
+        }
+        family_slots[pos].key = std::move(lf);
+        family_slots[pos].hash = h;
+        family_slots[pos].idx = fi;
+        family_used++;
+    }
     void group(void)
     {
-        family_map.clear();
+        family_slots.clear();
+        family_used = 0;
         file_map.clear();
         file_map.reserve(fonts.size() * 2 + 8);
         for (size_t i = 0; i < fonts.size(); i++) {
             ws lf = lower_ascii_ws(fonts[i].family);
-            auto it = family_map.find(lf);
-            int fi;
-            if (it == family_map.end()) {
+            int fi = find_family_lower(lf);
+            if (fi < 0) {
                 fi = (int)families.size();
                 families.push_back({ fonts[i].family, {} });
-                family_map.emplace(std::move(lf), fi);
-            } else {
-                fi = it->second;
+                family_insert(std::move(lf), fi);
             }
             families[(size_t)fi].fonts.push_back((int)i);
             fonts[i].family_idx = fi;
             if (!fonts[i].path.empty()) file_map.emplace(FaceKey{ fonts[i].path, fonts[i].index }, (int)i);
         }
     }
-    [[gnu::noinline, gnu::cold]] int find_family_heap(std::u16string_view n) const
+    int find_family_lower(std::u16string_view n) const noexcept
     {
-        ws low;
-        if (!tt::try_str_reserve(low, n.size())) return -1;
-        low.resize(n.size());
-        for (size_t i = 0; i < n.size(); i++) {
-            char16_t c = n[i];
-            low[i] = (c >= u'A' && c <= u'Z') ? (char16_t)(c + (u'a' - u'A')) : c;
+        const size_t cap = family_slots.size();
+        if (__builtin_expect(!cap, 0)) return -1;
+        const FamilySlot *slots = family_slots.data();
+        const size_t h = hash_u16_ci(n);
+        const size_t mask = cap - 1u;
+        size_t pos = h & mask;
+        for (;;) {
+            const FamilySlot &s = slots[pos];
+            if (s.idx < 0) return -1;
+            if (s.hash == h && eq_u16_ci(s.key, n)) return s.idx;
+            pos = (pos + 1u) & mask;
         }
-        auto it = family_map.find(std::u16string_view(low));
-        return it == family_map.end() ? -1 : it->second;
     }
-    int find_family_lower(std::u16string_view n) const
+    [[gnu::noinline, gnu::cold]] static WINAPI int find_family_ea_ms(const CollectionData *self, const char16_t *p, size_t len)
     {
-        char16_t buf[64];
-        size_t len = n.size();
-        if (__builtin_expect(len <= sizeof(buf) / sizeof(buf[0]), 1)) {
-            for (size_t i = 0; i < len; i++) {
-                char16_t c = n[i];
-                buf[i] = (c >= u'A' && c <= u'Z') ? (char16_t)(c + (u'a' - u'A')) : c;
-            }
-            auto it = family_map.find(std::u16string_view(buf, len));
-            return it == family_map.end() ? -1 : it->second;
-        }
-        return find_family_heap(n);
-    }
-    [[gnu::noinline, gnu::cold]] int find_family_ea(std::u16string_view n) const
-    {
-        const char *en = tt_ea_english(n);
+        const char *en = tt_ea_english(std::u16string_view(p, len));
         if (!en) return -1;
         char16_t ebuf[64];
         size_t elen = strlen(en);
@@ -787,19 +818,16 @@ struct CollectionData {
             for (size_t i = 0; i < elen; i++) {
                 unsigned char c = (unsigned char)en[i];
                 if (c >= 0x80u) { ascii = false; break; }
-                ebuf[i] = (c >= 'A' && c <= 'Z') ? (char16_t)(c + ('a' - 'A')) : (char16_t)c;
+                ebuf[i] = (char16_t)c;
             }
-            if (ascii) {
-                auto it = family_map.find(std::u16string_view(ebuf, elen));
-                return it == family_map.end() ? -1 : it->second;
-            }
+            if (ascii) return self->find_family_lower(std::u16string_view(ebuf, elen));
         }
-        return find_family_lower(W(en));
+        return self->find_family_lower(W(en));
     }
     int find_family(std::u16string_view n) const
     {
         int fi = find_family_lower(n);
-        if (__builtin_expect(fi < 0, 0)) fi = find_family_ea(n);
+        if (__builtin_expect(fi < 0, 0)) fi = find_family_ea_ms(this, n.data(), n.size());
         return fi;
     }
 };
@@ -982,7 +1010,7 @@ void build_system(void)
         add_alias_faces(reg_bold_only);
         if (alias.fonts.empty() && reg_bold_only) add_alias_faces(false);
         if (alias.fonts.empty()) continue;
-        c->family_map.emplace(lower_ascii_ws(alias.name), fam_idx);
+        c->family_insert(lower_ascii_ws(alias.name), fam_idx);
         c->families.push_back(alias);
     }
     system_data = c;
@@ -3822,7 +3850,7 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
         }
         return hr;
     }
-    HRESULT WINAPI FindFamilyName(const WCHAR *name, UINT32 *index, BOOL *exists) override
+    HRESULT WINAPI TT_NOSP FindFamilyName(const WCHAR *name, UINT32 *index, BOOL *exists) override
     {
         if (!name || !index || !exists) return E_INVALIDARG;
         int i = data->find_family(WV(name));

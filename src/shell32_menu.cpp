@@ -204,7 +204,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
 
     struct ExtInit final : IShellExtInit_ {
         ContextMenu *o;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI Initialize(const void *pidlFolder, IDataObject_s32 *data, HANDLE) override
@@ -252,7 +252,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
     } ext_init_;
     struct Site final : IObjectWithSite_ {
         ContextMenu *o;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI SetSite(tt::IUnknown *site) override
@@ -300,7 +300,7 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
     } object_site_;
     struct CbTearOff final : IContextMenuCB_ {
         ContextMenu *o;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI CallBack(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l) override
@@ -340,14 +340,15 @@ public:
         }
         delete self;
     }
+    [[gnu::noinline, gnu::cold]] static WINAPI void destroy_ms(ContextMenu *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};

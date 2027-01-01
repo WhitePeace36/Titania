@@ -2180,7 +2180,7 @@ static WINAPI DWORD tt_NsiRegisterChangeNotificationEx(NSI_REG_NOTIF_EX *params)
     return NSI_ERR_SUCCESS;
 }
 
-static WINAPI DWORD tt_NsiRegisterChangeNotification(
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_NsiRegisterChangeNotification(
     const NPI_MODULEID_ *module, DWORD table, void *callback, void *context,
     BOOLEAN initial_notification, HANDLE *handle)
 {
@@ -2409,7 +2409,7 @@ static WINAPI DWORD tt_NsiRpcSetAllParameters(HANDLE h, DWORD store, DWORD act, 
 { return winnsi_handle_ok(h) ? tt_NsiSetAllParameters(store, act, m, t, k, ks, rw, rws) : 6; }
 static WINAPI DWORD tt_NsiRpcRegisterChangeNotificationEx(HANDLE h, NSI_REG_NOTIF_EX *p)
 { return winnsi_handle_ok(h) ? tt_NsiRegisterChangeNotificationEx(p) : 6; }
-static WINAPI DWORD tt_NsiRpcRegisterChangeNotification(HANDLE h, const NPI_MODULEID_ *m, DWORD t,
+static WINAPI __attribute__((no_stack_protector)) DWORD tt_NsiRpcRegisterChangeNotification(HANDLE h, const NPI_MODULEID_ *m, DWORD t,
     void *cb, void *ctx, BOOLEAN init, HANDLE *out)
 { return winnsi_handle_ok(h) ? tt_NsiRegisterChangeNotification(m, t, cb, ctx, init, out) : 6; }
 static WINAPI DWORD tt_NsiRpcDeregisterChangeNotificationEx(HANDLE h, NSI_DEREG_NOTIF_EX *p)

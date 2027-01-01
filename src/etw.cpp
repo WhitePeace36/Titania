@@ -821,9 +821,8 @@ uint32_t active_user_sessions;   /* atomic count of active non-system sessions *
 bool system_sessions_seeded;
 constexpr ULONG64 SYSTEM_SESSION_HANDLE = ((ULONG64)1u << 16) | 1u;
 
-static void ensure_system_sessions_locked()
+[[gnu::noinline, gnu::cold]] static WINAPI void ensure_system_sessions_slow_ms()
 {
-    if (system_sessions_seeded) return;
     system_sessions_seeded = true;
     TraceSession &s = sessions[0];
     s.active = true;
@@ -851,6 +850,12 @@ static void ensure_system_sessions_locked()
     s.start_time = (ULONG64)now_filetime();
     s.enables.clear();
     s.events.clear();
+}
+
+static inline void ensure_system_sessions_locked()
+{
+    if (__builtin_expect(!system_sessions_seeded, 0))
+        ensure_system_sessions_slow_ms();
 }
 
 struct TraceConsumer {
@@ -1064,7 +1069,7 @@ static TraceSession *find_session_by_name_locked(const std::string &name)
     return nullptr;
 }
 
-static TraceConsumer *find_consumer_by_handle_locked(ULONG64 h)
+static WINAPI TraceConsumer *find_consumer_by_handle_locked(ULONG64 h)
 {
     if (!h || h == INVALID_PROCESSTRACE || h == ~0ull) return nullptr;
     uint32_t idx = (uint32_t)(h & 0xFFFFFFFFu);
@@ -1888,7 +1893,7 @@ static ULONG control_trace_impl(ULONG64 h, std::string name_u8, bool has_name, v
     return rc;
 }
 
-static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG control, UCHAR level,
+static WINAPI ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG control, UCHAR level,
                                ULONG classic_flags, ULONGLONG match_any, ULONGLONG match_all,
                                const etw_enable_trace_params *params)
 {
@@ -2549,7 +2554,7 @@ static WINAPI __attribute__((no_stack_protector)) ULONG tt_TraceEvent(ULONG64 lo
         return ERROR_INVALID_HANDLE;
     return trace_event_slow_ms(logger);
 }
-static WINAPI ULONG64 tt_GetTraceLoggerHandle(void *buf)
+static WINAPI __attribute__((no_stack_protector)) ULONG64 tt_GetTraceLoggerHandle(void *buf)
 {
     if (!buf) { tt_set_last_error(ERROR_INVALID_HANDLE); return (ULONG64)-1; }
     etw_wnode_header w;
@@ -2705,7 +2710,7 @@ static WINAPI ULONG tt_EnableTrace(ULONG enable, ULONG flags, ULONG level, const
     if (enable > 1 || !g || !session) return ERROR_INVALID_PARAMETER;
     return enable_trace_impl(session, g, enable ? ETW_CTRL_ENABLE : ETW_CTRL_DISABLE, (UCHAR)level, flags, flags, 0, nullptr);
 }
-static WINAPI ULONG tt_EnableTraceEx(const GUID *g, const GUID *src, ULONG64 session, ULONG enable, UCHAR level,
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_EnableTraceEx(const GUID *g, const GUID *src, ULONG64 session, ULONG enable, UCHAR level,
                                      ULONG64 any, ULONG64 all, ULONG prop, etw_event_filter_descriptor *filter)
 {
     if (enable > 2 || !g || !session) return ERROR_INVALID_PARAMETER;
@@ -3504,7 +3509,7 @@ static WINAPI ULONG tt_CloseTrace(ULONG64 h)
     return ERROR_SUCCESS;
 }
 
-static WINAPI ULONG tt_QueryTraceProcessingHandle(ULONG64 h, ULONG cls, void *in, ULONG in_len, void *out, ULONG out_len, ULONG *ret)
+static WINAPI __attribute__((no_stack_protector)) ULONG tt_QueryTraceProcessingHandle(ULONG64 h, ULONG cls, void *in, ULONG in_len, void *out, ULONG out_len, ULONG *ret)
 {
     (void)in; (void)in_len;
     if (ret && !tt_poke(ret, (ULONG)0)) return ERROR_NOACCESS;

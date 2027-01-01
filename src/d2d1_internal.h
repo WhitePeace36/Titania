@@ -1223,7 +1223,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     HRESULT WINAPI CreateDeviceContext6(UINT32 o, ID2D1DeviceContext6 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     HRESULT WINAPI CreateDeviceContext7(UINT32 o, ID2D1DeviceContext7 **out) override { return CreateDeviceContext1(o, (ID2D1DeviceContext1 **)out); }
     /* the contexts of a device share one batch: submitting it flushes all that draw into the bitmap */
-    void WINAPI FlushDeviceContexts(ID2D1Bitmap *) override { submit(); }
+    void WINAPI FlushDeviceContexts(ID2D1Bitmap *) override;
     HRESULT WINAPI GetDxgiDevice(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

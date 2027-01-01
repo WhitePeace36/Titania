@@ -4195,25 +4195,46 @@ static WINAPI GpStatus tt_GdipCreateStringFormat(INT flags, WORD lang, GpStringF
     return gp_publish_obj(out, f, GP_KIND_STRFMT);
 }
 /* registered once so the drawing and measuring calls that validate a format accept them (Delete skips them) */
-static GpStringFormat *generic_default_fmt()
+static GpStringFormat *g_generic_default_fmt = nullptr;
+static pthread_once_t g_generic_default_once = PTHREAD_ONCE_INIT;
+static void generic_default_fmt_init()
 {
-    static GpStringFormat f;
-    static bool reg = (gp_obj_reg(&f, GP_KIND_STRFMT), true);
-    (void)reg;
-    return &f;
+    alignas(GpStringFormat) static unsigned char storage[sizeof(GpStringFormat)];
+    GpStringFormat *f = new (storage) GpStringFormat;
+    gp_obj_reg(f, GP_KIND_STRFMT);
+    __atomic_store_n(&g_generic_default_fmt, f, __ATOMIC_RELEASE);
 }
-static GpStringFormat *generic_typographic_fmt()
+[[gnu::noinline, gnu::cold]] static GpStringFormat *generic_default_fmt_slow()
 {
-    static GpStringFormat f = []() {
-        GpStringFormat s;
-        s.flags = 0x4000 | 0x2000 | 0x4;   /* NoClip | LineLimit | NoFitBlackBox */
-        s.trimming = 0;
-        s.typographic = true;
-        return s;
-    }();
-    static bool reg = (gp_obj_reg(&f, GP_KIND_STRFMT), true);
-    (void)reg;
-    return &f;
+    pthread_once(&g_generic_default_once, generic_default_fmt_init);
+    return __atomic_load_n(&g_generic_default_fmt, __ATOMIC_ACQUIRE);
+}
+static inline GpStringFormat *generic_default_fmt()
+{
+    GpStringFormat *f = __atomic_load_n(&g_generic_default_fmt, __ATOMIC_ACQUIRE);
+    return __builtin_expect(f != nullptr, 1) ? f : generic_default_fmt_slow();
+}
+static GpStringFormat *g_generic_typographic_fmt = nullptr;
+static pthread_once_t g_generic_typographic_once = PTHREAD_ONCE_INIT;
+static void generic_typographic_fmt_init()
+{
+    alignas(GpStringFormat) static unsigned char storage[sizeof(GpStringFormat)];
+    GpStringFormat *f = new (storage) GpStringFormat;
+    f->flags = 0x4000 | 0x2000 | 0x4;   /* NoClip | LineLimit | NoFitBlackBox */
+    f->trimming = 0;
+    f->typographic = true;
+    gp_obj_reg(f, GP_KIND_STRFMT);
+    __atomic_store_n(&g_generic_typographic_fmt, f, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static GpStringFormat *generic_typographic_fmt_slow()
+{
+    pthread_once(&g_generic_typographic_once, generic_typographic_fmt_init);
+    return __atomic_load_n(&g_generic_typographic_fmt, __ATOMIC_ACQUIRE);
+}
+static inline GpStringFormat *generic_typographic_fmt()
+{
+    GpStringFormat *f = __atomic_load_n(&g_generic_typographic_fmt, __ATOMIC_ACQUIRE);
+    return __builtin_expect(f != nullptr, 1) ? f : generic_typographic_fmt_slow();
 }
 static WINAPI GpStatus tt_GdipStringFormatGetGenericDefault(GpStringFormat **out)
 {
@@ -4232,7 +4253,10 @@ static WINAPI GpStatus tt_GdipStringFormatGetGenericTypographic(GpStringFormat *
 static WINAPI GpStatus tt_GdipCloneStringFormat(const GpStringFormat *f, GpStringFormat **out)
 {
     if (!gp_zero_out(out)) return InvalidParameter;
-    if (!f || (f != generic_default_fmt() && f != generic_typographic_fmt() && !gp_obj_valid(f, GP_KIND_STRFMT))) return InvalidParameter;
+    if (!f || (f != __atomic_load_n(&g_generic_default_fmt, __ATOMIC_ACQUIRE) &&
+               f != __atomic_load_n(&g_generic_typographic_fmt, __ATOMIC_ACQUIRE) &&
+               !gp_obj_valid(f, GP_KIND_STRFMT)))
+        return InvalidParameter;
     GpStringFormat *c = new (std::nothrow) GpStringFormat(*f);
     if (!c) return OutOfMemory;
     return gp_publish_obj(out, c, GP_KIND_STRFMT);
@@ -4240,7 +4264,9 @@ static WINAPI GpStatus tt_GdipCloneStringFormat(const GpStringFormat *f, GpStrin
 static WINAPI GpStatus tt_GdipDeleteStringFormat(GpStringFormat *f)
 {
     if (!f) return InvalidParameter;
-    if (f == generic_default_fmt() || f == generic_typographic_fmt()) return Ok;
+    if (f == __atomic_load_n(&g_generic_default_fmt, __ATOMIC_ACQUIRE) ||
+        f == __atomic_load_n(&g_generic_typographic_fmt, __ATOMIC_ACQUIRE))
+        return Ok;
     if (!gp_obj_unreg(f, GP_KIND_STRFMT)) return InvalidParameter;
     delete f;
     return Ok;

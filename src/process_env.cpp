@@ -167,11 +167,22 @@ struct CiDirCache {
 
     CiDirShard &shard_for(const CiDirKey &k) { return shards[CiDirKeyHash{}(k) & (SHARDS - 1)]; }
 };
-CiDirCache &ci_cache()
+static CiDirCache *g_ci_cache_ptr = nullptr;
+static pthread_once_t g_ci_cache_once = PTHREAD_ONCE_INIT;
+static void ci_cache_init_once()
 {
     alignas(CiDirCache) static unsigned char storage[sizeof(CiDirCache)];
-    static CiDirCache *c = new (storage) CiDirCache;   /* intentional leak: safe during process teardown */
-    return *c;
+    __atomic_store_n(&g_ci_cache_ptr, new (storage) CiDirCache, __ATOMIC_RELEASE);   /* intentional leak: safe during process teardown */
+}
+[[gnu::noinline, gnu::cold]] static CiDirCache *ci_cache_slow()
+{
+    pthread_once(&g_ci_cache_once, ci_cache_init_once);
+    return __atomic_load_n(&g_ci_cache_ptr, __ATOMIC_ACQUIRE);
+}
+static inline CiDirCache &ci_cache()
+{
+    CiDirCache *c = __atomic_load_n(&g_ci_cache_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(c != nullptr, 1) ? *c : *ci_cache_slow();
 }
 static bool is_valid_8dot3_char(unsigned char c)
 {
@@ -4415,10 +4426,24 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
     }
     (void)tt_poke_copy(si, &local, sizeof local);
 }
-static WINAPI __attribute__((noinline)) const STARTUPINFOA *startup_info_a_cached(void)
+static STARTUPINFOA g_startup_info_a_storage;
+static const STARTUPINFOA *g_startup_info_a_ptr = nullptr;
+static pthread_once_t g_startup_info_a_once = PTHREAD_ONCE_INIT;
+static void startup_info_a_init_once(void)
 {
-    static const STARTUPINFOA cached = [] { STARTUPINFOA c; memset(&c, 0, sizeof c); fill_startup_info(&c, false); return c; }();
-    return &cached;
+    memset(&g_startup_info_a_storage, 0, sizeof g_startup_info_a_storage);
+    fill_startup_info(&g_startup_info_a_storage, false);
+    __atomic_store_n(&g_startup_info_a_ptr, &g_startup_info_a_storage, __ATOMIC_RELEASE);
+}
+static WINAPI __attribute__((noinline, cold)) const STARTUPINFOA *startup_info_a_cached_slow(void)
+{
+    pthread_once(&g_startup_info_a_once, startup_info_a_init_once);
+    return __atomic_load_n(&g_startup_info_a_ptr, __ATOMIC_ACQUIRE);
+}
+static inline const STARTUPINFOA *startup_info_a_cached(void)
+{
+    const STARTUPINFOA *p = __atomic_load_n(&g_startup_info_a_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(p != nullptr, 1) ? p : startup_info_a_cached_slow();
 }
 /* the ANSI copy is made once (Windows): later changes to the process parameters show in GetStartupInfoW only */
 static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)

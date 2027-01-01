@@ -99,6 +99,7 @@ struct WinUsbAsync {
     tt_object *dev_obj = nullptr;
     int fd = -1;
     int wake_fd = -1;
+    uint32_t wake_kicked = 0;
     pthread_t reaper{};
     bool reaper_running = false, stop = false;
     std::vector<WinUsbOp *> ops;
@@ -159,7 +160,7 @@ uint64_t winusb_mono_ns()
 
 void wake_reaper(WinUsbAsync *a)
 {
-    if (a->wake_fd >= 0) {
+    if (a->wake_fd >= 0 && __atomic_exchange_n(&a->wake_kicked, 1u, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t one = 1;
         ssize_t r;
         do { r = write(a->wake_fd, &one, sizeof one); } while (r < 0 && errno == EINTR);
@@ -247,6 +248,7 @@ void *winusb_reaper(void *arg)
     tt_own_thread own_;
     pthread_mutex_lock(&a->mu);
     while (!a->stop || !a->ops.empty()) {
+        __atomic_store_n(&a->wake_kicked, 0u, __ATOMIC_SEQ_CST);
         int poll_ms = -1;
         if (!a->ops.empty()) {
             uint64_t now = winusb_mono_ns();

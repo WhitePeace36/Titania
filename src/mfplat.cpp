@@ -250,7 +250,7 @@ public:
     const void *WINAPI GetFormat() override;
     HRESULT WINAPI GetVideoRepresentation(GUID, void **out, LONG) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_REPRESENTATION; }
     HRESULT WINAPI GetMajorType(GUID *major) override { if (!major) return E_POINTER; return GetGUID(MF_MT_MAJOR_TYPE, major); }
-    HRESULT WINAPI IsCompressedFormat(BOOL *compressed) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) IsCompressedFormat(BOOL *compressed) override
     {
         if (!compressed) return E_POINTER;
         UINT v = 0;

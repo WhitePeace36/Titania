@@ -2855,7 +2855,7 @@ static HRESULT read_pe_machine(const WCHAR *pwszFile, USHORT *pMachine)
     return S_OK;
 }
 
-static WINAPI HRESULT tt_CoGetModuleType(const WCHAR *pwszFile, int *pModuleType)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_CoGetModuleType(const WCHAR *pwszFile, int *pModuleType)
 {
     NTSTATUS st = 0;
     if (!pModuleType || !tt_probe_write_range(pModuleType, sizeof(int), &st))
@@ -2875,7 +2875,7 @@ static WINAPI HRESULT tt_CoGetModuleType(const WCHAR *pwszFile, int *pModuleType
     return HR_ERROR_BAD_EXE_FORMAT_;
 }
 
-static WINAPI HRESULT tt_CoGetProcessIdentifier(GUID *pguidProcessId)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_CoGetProcessIdentifier(GUID *pguidProcessId)
 {
     NTSTATUS st = 0;
     if (!pguidProcessId || !tt_probe_write_range(pguidProcessId, sizeof(GUID), &st))
@@ -3472,7 +3472,7 @@ static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD d
     return fn ? fn(rclsid, dwClsContext, nullptr, riid, ppv) : E_FAIL;
 }
 
-static WINAPI HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *pArch)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *pArch)
 {
     NTSTATUS st = 0;
     if (!pArch || !tt_probe_write_range(pArch, sizeof(USHORT), &st)) return E_INVALIDARG;

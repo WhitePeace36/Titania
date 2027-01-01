@@ -373,8 +373,10 @@ static bool push_item_ref(std::vector<ItemRef *> &dst, const wic_item &it)
     return true;
 }
 
-[[gnu::noinline]] static bool wic_meta_read_guid(const GUID *p, GUID *out) { return tt_probe_read_guid(p, out); }
-[[gnu::noinline]] static bool wic_meta_poke_ptr(void **out, void *val) { return tt_poke(out, val); }
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+[[gnu::noinline]] static WINAPI bool wic_meta_poke_ptr(void **out, void *val) { return tt_probe_poke_copy(out, &val, sizeof(val)); }
 
 class MetaReader;
 class EnumItems;
@@ -384,7 +386,7 @@ public:
     struct PersistSub final : IWICPersistStream_ {
         MetaReader *outer;
         explicit PersistSub(MetaReader *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetClassID(GUID *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_INVALIDARG; *c = outer->clsid; return S_OK; }
@@ -414,7 +416,7 @@ public:
     struct StreamProvSub final : IWICStreamProvider_ {
         MetaReader *outer;
         explicit StreamProvSub(MetaReader *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetStream(IStream_ **s) override
@@ -1228,12 +1230,10 @@ public:
         (void)clear; /* Win11 26100 metadata writers keep IsDirty() == S_OK across SaveEx */
         return hr;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = nullptr;
         GUID g{};
-        if (!wic_meta_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
         void *res = nullptr;
         if (g == IID_WicIPersist || g == IID_WicIPersistStream || g == IID_IWICPersistStream)
             res = static_cast<IWICPersistStream_ *>(&persist);
@@ -2552,12 +2552,10 @@ public:
         if (!r) destroy_cold(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-        *o = nullptr;
         GUID g{};
-        if (!wic_meta_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), o, &g)) return E_POINTER;
         if (g == IID_IWICMetadataBlockReader) {
             AddRef();
             if (!wic_meta_poke_ptr(o, this)) { Release(); return E_POINTER; }

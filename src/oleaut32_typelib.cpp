@@ -576,7 +576,7 @@ struct DispFunc { TypeInfoImpl *owner; size_t idx; };
 class TypeCompImpl final : public ITypeComp {
 public:
     tt::IUnknown *owner; TypeLibImpl *lib; TypeInfoImpl *ti;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -641,7 +641,7 @@ public:
     }
     TypeInfoImpl *iface();   /* the interface view of a dual dispatch view */
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override;
@@ -776,7 +776,7 @@ public:
         }
         return true;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -1028,20 +1028,22 @@ TypeInfoImpl::~TypeInfoImpl()
     tt::ScopedLock lk(g_live_typeinfos_lock);
     g_live_typeinfos.erase(this);
 }
-HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     GUID giid{};
     if (!tt_probe_read_guid(piid, &giid)) return E_POINTER;
     if (giid == IID_IUnknown || giid == IID_ITypeInfo || giid == IID_ITypeInfo2) {
         AddRef();
-        if (!tt_poke(out, static_cast<void *>(this))) { Release(); return E_POINTER; }
+        void *p = this;
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
         return S_OK;
     }
     if (giid == IID_ITypeComp) {
         AddRef();
-        if (!tt_poke(out, static_cast<void *>(&comp))) { Release(); return E_POINTER; }
+        void *p = &comp;
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
         return S_OK;
     }
     return E_NOINTERFACE;
@@ -4515,7 +4517,7 @@ static void psoa_free_val(VARTYPE vt, void *ptr)
 
 /* ---- PSOAProxyBuffer ---- */
 /* ---- MS-OAUT NDR helpers for IDispatch (CLSID_PSDispatch / CLSID_PSOAInterface slots 3..6) ---- */
-static __attribute__((noinline)) void psoa_disp_rpc_raise(DWORD code)
+static WINAPI __attribute__((noinline, cold)) void psoa_disp_rpc_raise(DWORD code)
 {
     auto p = API_FN("rpcrt4", "RpcRaiseException", void (WINAPI *)(LONG));
     if (p) p((LONG)code);
@@ -5151,7 +5153,7 @@ public:
 
 extern "C" {
 #if TT_64
-WINAPI uint64_t tt_psoa_proxy_call(uint32_t slot, uint8_t *args, uint64_t *fregs)
+WINAPI TT_NOSP uint64_t tt_psoa_proxy_call(uint32_t slot, uint8_t *args, uint64_t *fregs)
 {
     uint32_t pop = 0;
     return PSOAProxyBuffer::thunk_call(slot, args, fregs, &pop);
@@ -5581,7 +5583,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (old) old->release();
     }
-    HRESULT invoke_inner(void *msg_raw, tt::IUnknown *chan_raw, DWORD *rpc_exc)
+    HRESULT WINAPI invoke_inner(void *msg_raw, tt::IUnknown *chan_raw, DWORD *rpc_exc)
     {
         if (!msg_raw || !chan_raw || !tt_mem_writable(msg_raw, sizeof(RPCOLEMESSAGE_oa))) return E_INVALIDARG;
         if (!tt_probe_com_slots(chan_raw, { 0, 1, 2 }, false)) return E_INVALIDARG;
@@ -5684,7 +5686,7 @@ public:
         w.u64((uint64_t)(int64_t)(intptr_t)ia.ret);
         return send_reply(msg, ch, w);
     }
-    HRESULT WINAPI Invoke(void *msg_raw, tt::IUnknown *chan_raw) override
+    HRESULT WINAPI TT_NOSP Invoke(void *msg_raw, tt::IUnknown *chan_raw) override
     {
         DWORD rpc_exc = 0;
         HRESULT hr = invoke_inner(msg_raw, chan_raw, &rpc_exc);

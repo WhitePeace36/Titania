@@ -1610,13 +1610,17 @@ public:
         marshal_release_on_apt(stub_, stub_apt_);
     }
     void mark_disconnected() { __atomic_store_n(&disconnected_, true, __ATOMIC_RELEASE); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        if (*p == IID_IUnknown || *p == IID_IRpcChannelBuffer_m) { *out = this; AddRef(); return S_OK; }
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IRpcChannelBuffer_m) {
+            AddRef();
+            void *p = this;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3753,22 +3757,24 @@ public:
             o->Release();
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_outer_ms(FtmTearOff *self, const GUID *piid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_poke(out, (void *)nullptr)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
+        if (!tt::com_outer_slot_ok(self->outer_, 0)) return E_FAIL;
+        tt::SelfPin<FtmTearOff> pin(self);
+        tt::AppCall app;
+        return self->outer_->QueryInterface(*piid, out);
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
         GUID local_iid{};
-        if (!piid || !tt_peek_copy(&local_iid, piid, sizeof(GUID))) return E_POINTER;
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &local_iid)) return E_POINTER;
         if (local_iid == IID_IMarshal_ || local_iid == IID_IMarshal2_m) {
             AddRef();
-            if (!tt_poke(out, static_cast<void *>(static_cast<IMarshal_ *>(this)))) { Release(); return E_POINTER; }
+            void *p = static_cast<IMarshal_ *>(this);
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
-        if (!tt::com_outer_slot_ok(outer_, 0)) return E_FAIL;
-        tt::SelfPin<FtmTearOff> pin(this);
-        tt::AppCall app;
-        return outer_->QueryInterface(local_iid, out);
+        return qi_outer_ms(this, &local_iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
@@ -3949,7 +3955,7 @@ WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out
 WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This);
 WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This);
 WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid);
-WINAPI HRESULT proxy_ole_window_get_window(Ole32ProxyIface *This, HWND *phwnd);
+WINAPI TT_NOSP HRESULT proxy_ole_window_get_window(Ole32ProxyIface *This, HWND *phwnd);
 WINAPI HRESULT proxy_ole_window_csh(Ole32ProxyIface *This, BOOL fEnterMode);
 static void *const persist_proxy_vtbl[4] = {
     (void *)proxy_iface_qi, (void *)proxy_iface_addref, (void *)proxy_iface_release,
@@ -4255,24 +4261,31 @@ public:
         tt::ScopedLock l(mu_);
         return channel_ != nullptr;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_agg_ms(Ole32ProxyBuffer *self, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IRpcProxyBuffer_m) { *out = this; AddRef(); return S_OK; }
-        if (*piid == iid_) {
-            if (is_agg()) {
-                if (!tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
-                tt::SelfPin<Ole32ProxyBuffer> self_pin(this);
-                outer_addref();
-                bool ok = tt_poke(out, static_cast<void *>(&iface));
-                if (!ok) outer_release();
-                return ok ? S_OK : E_POINTER;
-            }
+        if (!tt::com_outer_slot_ok(self->outer_, 1)) return E_FAIL;
+        tt::SelfPin<Ole32ProxyBuffer> self_pin(self);
+        self->outer_addref();
+        void *p = static_cast<void *>(&self->iface);
+        bool ok = tt_probe_poke_copy(out, &p, sizeof(p));
+        if (!ok) self->outer_release();
+        return ok ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IRpcProxyBuffer_m) {
             AddRef();
-            if (!tt_poke(out, static_cast<void *>(&iface))) { Release(); return E_POINTER; }
+            void *p = this;
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
+            return S_OK;
+        }
+        if (g == iid_) {
+            if (is_agg()) return qi_agg_ms(this, out);
+            AddRef();
+            void *p = static_cast<void *>(&iface);
+            if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -4362,7 +4375,7 @@ WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
 {
     return proxy_call_out_buf(This, clsid, sizeof(GUID));
 }
-WINAPI HRESULT proxy_ole_window_get_window(Ole32ProxyIface *This, HWND *phwnd)
+WINAPI TT_NOSP HRESULT proxy_ole_window_get_window(Ole32ProxyIface *This, HWND *phwnd)
 {
     if (!phwnd || !tt_poke(phwnd, (HWND)nullptr)) return E_POINTER;
     int32_t w = 0;
@@ -4408,15 +4421,17 @@ class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
     LONG refs_ = 1;
     ClassFactoryTearOff cf_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IPSFactoryBuffer_m) { *out = this; AddRef(); return S_OK; }
-        if (*piid == IID_IClassFactory_m) { *out = static_cast<IClassFactory_m *>(&cf_); AddRef(); return S_OK; }
-        return E_NOINTERFACE;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *p = nullptr;
+        if (g == IID_IUnknown || g == IID_IPSFactoryBuffer_m) p = this;
+        else if (g == IID_IClassFactory_m) p = static_cast<IClassFactory_m *>(&cf_);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }

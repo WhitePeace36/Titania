@@ -767,6 +767,8 @@ struct FxStr {
     const char *data() const noexcept { return p ? p : d3d10_empty_str(); }
     size_t size() const noexcept { return n; }
     bool empty() const noexcept { return n == 0; }
+    operator std::string_view() const noexcept { return std::string_view(data(), n); }
+    bool operator==(std::string_view o) const noexcept { return n == o.size() && (!n || memcmp(p, o.data(), n) == 0); }
     bool operator==(const std::string &o) const noexcept { return n == o.size() && (!n || memcmp(p, o.data(), n) == 0); }
     bool operator!=(const std::string &o) const noexcept { return !(*this == o); }
     bool operator==(const FxStr &o) const noexcept { return n == o.n && (!n || memcmp(p, o.p, n) == 0); }
@@ -883,6 +885,40 @@ static INT fx_const_int(UINT ty, UINT v)
     return (INT)v;
 }
 
+struct FxGuestKey {
+    char sbo[128];
+    std::string heap;
+    std::string_view sv;
+    bool read(const char *s)
+    {
+        if (!s) return false;
+        size_t n = 0;
+        if (!tt_safe_strnlen(s, 1, sizeof(sbo), &n)) return false;
+        if (__builtin_expect(n < sizeof(sbo), 1)) {
+            if (!tt_probe_peek_copy(sbo, s, n + 1)) return false;
+            sbo[n] = '\0';
+            size_t actual = 0;
+            while (actual < n && sbo[actual]) actual++;
+            sv = std::string_view(sbo, actual);
+            return true;
+        }
+        if (!tt_read_guest_astr(s, heap, SIZE_MAX)) return false;
+        sv = heap;
+        return true;
+    }
+};
+static inline bool fx_ascii_ieq(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
 struct EffectTypeImpl final : ID3D10EffectType_ {
     bool valid = false;
     bool has_data = false;
@@ -916,16 +952,16 @@ struct EffectTypeImpl final : ID3D10EffectType_ {
     }
     ID3D10EffectType_ *WINAPI GetMemberTypeByName(const char *n) override
     {
-        std::string key;
-        if (!valid || !n || !tt_read_guest_astr(n, key, SIZE_MAX)) return invalid_type();
-        for (auto &m : members) if (m.name == key && m.type) return m.type;
+        FxGuestKey key;
+        if (!valid || !key.read(n)) return invalid_type();
+        for (auto &m : members) if (m.name == key.sv && m.type) return m.type;
         return invalid_type();
     }
     ID3D10EffectType_ *WINAPI GetMemberTypeBySemantic(const char *s) override
     {
-        std::string key;
-        if (!valid || !s || !tt_read_guest_astr(s, key, SIZE_MAX)) return invalid_type();
-        for (auto &m : members) if (!m.semantic.empty() && strcasecmp(m.semantic.c_str(), key.c_str()) == 0 && m.type) return m.type;
+        FxGuestKey key;
+        if (!valid || !key.read(s)) return invalid_type();
+        for (auto &m : members) if (!m.semantic.empty() && fx_ascii_ieq(m.semantic, key.sv) && m.type) return m.type;
         return invalid_type();
     }
     const char *WINAPI GetMemberName(UINT i) override { return (valid && i < members.size()) ? members[i].name.c_str() : nullptr; }
@@ -1053,22 +1089,22 @@ struct ShaderView final : VarMixin<ID3D10EffectShaderVariable_> {
 struct BlendView final : VarMixin<ID3D10EffectBlendVariable_> {
     BlendView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
     HRESULT WINAPI GetBlendState(UINT index, void **s) override;
-    HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
+    HRESULT WINAPI TT_NOSP GetBackingStore(UINT index, void *d) override;
 };
 struct DsView final : VarMixin<ID3D10EffectDepthStencilVariable_> {
     DsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
     HRESULT WINAPI GetDepthStencilState(UINT index, void **s) override;
-    HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
+    HRESULT WINAPI TT_NOSP GetBackingStore(UINT index, void *d) override;
 };
 struct RsView final : VarMixin<ID3D10EffectRasterizerVariable_> {
     RsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
     HRESULT WINAPI GetRasterizerState(UINT index, void **s) override;
-    HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
+    HRESULT WINAPI TT_NOSP GetBackingStore(UINT index, void *d) override;
 };
 struct SamplerView final : VarMixin<ID3D10EffectSamplerVariable_> {
     SamplerView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
     HRESULT WINAPI GetSampler(UINT index, void **s) override;
-    HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
+    HRESULT WINAPI TT_NOSP GetBackingStore(UINT index, void *d) override;
 };
 
 struct FxBuf {
@@ -1403,17 +1439,17 @@ struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
     ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
     {
-        std::string key;
-        if (!valid || !n || !tt_read_guest_astr(n, key, SIZE_MAX)) return invalid_var();
-        for (auto *a : annotations) if (a->name == key) return a;
+        FxGuestKey key;
+        if (!valid || !key.read(n)) return invalid_var();
+        for (auto *a : annotations) if (a->name == key.sv) return a;
         return invalid_var();
     }
     ID3D10EffectPass_ *WINAPI GetPassByIndex(UINT i) override { return (valid && i < passes.size()) ? passes[i] : invalid_pass(); }
     ID3D10EffectPass_ *WINAPI GetPassByName(const char *n) override
     {
-        std::string key;
-        if (!valid || !n || !tt_read_guest_astr(n, key, SIZE_MAX) || key.empty()) return invalid_pass();
-        for (auto *p : passes) if (!p->name.empty() && p->name == key) return p;
+        FxGuestKey key;
+        if (!valid || !key.read(n) || key.sv.empty()) return invalid_pass();
+        for (auto *p : passes) if (!p->name.empty() && p->name == key.sv) return p;
         return invalid_pass();
     }
     HRESULT WINAPI ComputeStateBlockMask(void *m) override
@@ -1642,32 +1678,32 @@ struct EffectImpl final : ID3D10Effect_ {
     ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByIndex(UINT i) override { return i < cbuffers.size() ? &cbuffers[i]->cb_v : &invalid_var()->cb_v; }
     ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByName(const char *n) override
     {
-        std::string key;
-        if (!n || !tt_read_guest_astr(n, key, SIZE_MAX)) return &invalid_var()->cb_v;
-        for (auto *c : cbuffers) if (c->name == key) return &c->cb_v;
+        FxGuestKey key;
+        if (!key.read(n)) return &invalid_var()->cb_v;
+        for (auto *c : cbuffers) if (c->name == key.sv) return &c->cb_v;
         return &invalid_var()->cb_v;
     }
     ID3D10EffectVariable_ *WINAPI GetVariableByIndex(UINT i) override { return i < globals.size() ? globals[i] : invalid_var(); }
     ID3D10EffectVariable_ *WINAPI GetVariableByName(const char *n) override
     {
-        std::string key;
-        if (!n || !tt_read_guest_astr(n, key, SIZE_MAX)) return invalid_var();
-        for (auto *g : globals) if (g->name == key) return g;
+        FxGuestKey key;
+        if (!key.read(n)) return invalid_var();
+        for (auto *g : globals) if (g->name == key.sv) return g;
         return invalid_var();
     }
     ID3D10EffectVariable_ *WINAPI GetVariableBySemantic(const char *s) override
     {
-        std::string key;
-        if (!s || !tt_read_guest_astr(s, key, SIZE_MAX)) return invalid_var();
-        for (auto *g : globals) if (!g->semantic.empty() && strcasecmp(g->semantic.c_str(), key.c_str()) == 0) return g;
+        FxGuestKey key;
+        if (!key.read(s)) return invalid_var();
+        for (auto *g : globals) if (!g->semantic.empty() && fx_ascii_ieq(g->semantic, key.sv)) return g;
         return invalid_var();
     }
     ID3D10EffectTechnique_ *WINAPI GetTechniqueByIndex(UINT i) override { return i < all_techs.size() ? all_techs[i] : invalid_technique(); }
     ID3D10EffectTechnique_ *WINAPI GetTechniqueByName(const char *n) override
     {
-        std::string key;
-        if (!n || !tt_read_guest_astr(n, key, SIZE_MAX) || key.empty()) return invalid_technique();
-        for (auto *t : all_techs) if (!t->name.empty() && t->name == key) return t;
+        FxGuestKey key;
+        if (!key.read(n) || key.sv.empty()) return invalid_technique();
+        for (auto *t : all_techs) if (!t->name.empty() && t->name == key.sv) return t;
         return invalid_technique();
     }
     HRESULT WINAPI Optimize() override;
@@ -2646,7 +2682,7 @@ static UINT eval_idx_expr(const EffectImpl *fx, const EffectVarImpl *v, const Fx
     return (UINT)idx;
 }
 
-static void apply_blend_dyn(const EffectImpl *fx, size_t pos, D3D10_BLEND_DESC1_ &bd)
+static WINAPI void apply_blend_dyn(const EffectImpl *fx, size_t pos, D3D10_BLEND_DESC1_ &bd)
 {
     if (pos >= fx->blend_dyn.size() || fx->blend_dyn[pos].empty()) return;
     for (const auto &da : fx->blend_dyn[pos]) {
@@ -2683,7 +2719,7 @@ static void apply_blend_dyn(const EffectImpl *fx, size_t pos, D3D10_BLEND_DESC1_
         }
     }
 }
-static void apply_ds_dyn(const EffectImpl *fx, size_t pos, D3D10_DEPTH_STENCIL_DESC_ &ds)
+static WINAPI void apply_ds_dyn(const EffectImpl *fx, size_t pos, D3D10_DEPTH_STENCIL_DESC_ &ds)
 {
     if (pos >= fx->ds_dyn.size() || fx->ds_dyn[pos].empty()) return;
     for (const auto &da : fx->ds_dyn[pos]) {
@@ -2710,7 +2746,7 @@ static void apply_ds_dyn(const EffectImpl *fx, size_t pos, D3D10_DEPTH_STENCIL_D
         }
     }
 }
-static void apply_rs_dyn(const EffectImpl *fx, size_t pos, D3D10_RASTERIZER_DESC_ &rs)
+static WINAPI void apply_rs_dyn(const EffectImpl *fx, size_t pos, D3D10_RASTERIZER_DESC_ &rs)
 {
     if (pos >= fx->rs_dyn.size() || fx->rs_dyn[pos].empty()) return;
     for (const auto &da : fx->rs_dyn[pos]) {
@@ -2734,7 +2770,7 @@ static void apply_rs_dyn(const EffectImpl *fx, size_t pos, D3D10_RASTERIZER_DESC
         }
     }
 }
-static void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAMPLER_DESC_ &ss)
+static WINAPI void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAMPLER_DESC_ &ss)
 {
     if (pos >= fx->sampler_dyn.size() || fx->sampler_dyn[pos].empty()) return;
     for (const auto &da : fx->sampler_dyn[pos]) {
@@ -2759,10 +2795,10 @@ static void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAMPLER_DE
     }
 }
 
-HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
+HRESULT WINAPI TT_NOSP BlendView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(D3D10_BLEND_DESC_))) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= v->owner->blend_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
@@ -2780,7 +2816,7 @@ HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
     dst.SrcBlendAlpha = src.RenderTarget[0].SrcBlendAlpha;
     dst.DestBlendAlpha = src.RenderTarget[0].DestBlendAlpha;
     dst.BlendOpAlpha = src.RenderTarget[0].BlendOpAlpha;
-    return tt_poke_copy(out, &dst, sizeof(dst)) ? S_OK : E_INVALIDARG;
+    return tt_probe_poke_copy(out, &dst, sizeof(dst)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
 {
@@ -2903,46 +2939,46 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, std::vector<Desc> &d
     }
     return S_OK;
 }
-HRESULT WINAPI DsView::GetBackingStore(UINT idx, void *out)
+HRESULT WINAPI TT_NOSP DsView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(D3D10_DEPTH_STENCIL_DESC_))) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= v->owner->ds_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
     D3D10_DEPTH_STENCIL_DESC_ ds = v->owner->ds_descs[pos];
     apply_ds_dyn(v->owner, pos, ds);
-    return tt_poke_copy(out, &ds, sizeof(ds)) ? S_OK : E_INVALIDARG;
+    return tt_probe_poke_copy(out, &ds, sizeof(ds)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI DsView::GetDepthStencilState(UINT idx, void **out)
 {
     return ok ? get_simple_state(v, idx, v->owner->ds_descs, v->owner->ds_dyn, apply_ds_dyn, v->owner->d3d_ds_states, 84, out) : E_FAIL;
 }
-HRESULT WINAPI RsView::GetBackingStore(UINT idx, void *out)
+HRESULT WINAPI TT_NOSP RsView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(D3D10_RASTERIZER_DESC_))) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= v->owner->rs_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
     D3D10_RASTERIZER_DESC_ rs = v->owner->rs_descs[pos];
     apply_rs_dyn(v->owner, pos, rs);
-    return tt_poke_copy(out, &rs, sizeof(rs)) ? S_OK : E_INVALIDARG;
+    return tt_probe_poke_copy(out, &rs, sizeof(rs)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI RsView::GetRasterizerState(UINT idx, void **out)
 {
     return ok ? get_simple_state(v, idx, v->owner->rs_descs, v->owner->rs_dyn, apply_rs_dyn, v->owner->d3d_rs_states, 85, out) : E_FAIL;
 }
-HRESULT WINAPI SamplerView::GetBackingStore(UINT idx, void *out)
+HRESULT WINAPI TT_NOSP SamplerView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !user_writable(out, sizeof(D3D10_SAMPLER_DESC_))) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
     uint64_t pos64 = (uint64_t)v->state_base + idx;
     if (pos64 >= v->owner->sampler_descs.size()) return E_INVALIDARG;
     size_t pos = (size_t)pos64;
     D3D10_SAMPLER_DESC_ ss = v->owner->sampler_descs[pos];
     apply_sampler_dyn(v->owner, pos, ss);
-    return tt_poke_copy(out, &ss, sizeof(ss)) ? S_OK : E_INVALIDARG;
+    return tt_probe_poke_copy(out, &ss, sizeof(ss)) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI SamplerView::GetSampler(UINT idx, void **out)
 {

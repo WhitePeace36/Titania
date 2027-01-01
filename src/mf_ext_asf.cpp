@@ -994,7 +994,7 @@ public:
         *out = sc;
         return S_OK;
     }
-    HRESULT WINAPI SetStream(IMFASFStreamConfig_ *cfg) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) SetStream(IMFASFStreamConfig_ *cfg) override
     {
         StreamConfig *c = nullptr;
         HRESULT hr = copy_stream_config(cfg, &c);
@@ -4490,7 +4490,7 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
     if (!tt_poke_copy(out, &res, sizeof(res))) { p->Release(); return E_POINTER; }
     return S_OK;
 }
-static WINAPI HRESULT tt_MFCreatePresentationDescriptorFromASFProfile(IMFASFProfile_ *profile, IMFPresentationDescriptor_ **out)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_MFCreatePresentationDescriptorFromASFProfile(IMFASFProfile_ *profile, IMFPresentationDescriptor_ **out)
 {
     if (!profile || !out) return E_INVALIDARG;
     if (!probe_out_ptr((void **)out)) return E_POINTER;

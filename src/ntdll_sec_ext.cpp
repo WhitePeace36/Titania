@@ -805,7 +805,7 @@ static WINAPI NTSTATUS tt_RtlDeleteAce(ACL_ *acl, DWORD idx)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetAce(ACL_ *acl, DWORD idx, void **ace)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetAce(ACL_ *acl, DWORD idx, void **ace)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ace) return ST_INVALID_PARAMETER;

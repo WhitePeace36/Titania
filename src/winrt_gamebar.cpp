@@ -39,7 +39,7 @@ class GameBarFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
     struct StaticsTearOff final : IGameBarStatics {
         GameBarFactory *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override { return outer->GetIids(count, iids); }
@@ -200,7 +200,7 @@ public:
         return (ULONG)(r > 1 ? r - 1 : 1);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID id;

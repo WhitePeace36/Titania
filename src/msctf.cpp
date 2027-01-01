@@ -872,7 +872,10 @@ static inline bool ctf_poke(T *dst, const T &val)
 }
 
 /* Safe sink container: QI and Release and callbacks ALWAYS happen outside the lock. */
-static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+static inline WINAPI HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
 {
     if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
     if (!tt_probe_read_guid(p, gid)) return E_INVALIDARG;
@@ -1252,7 +1255,7 @@ class SourceTearOff final : public ITfSource_ {
     SinkTable *table_;
 public:
     SourceTearOff(Owner *o, SinkTable *t) : owner_(o), table_(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
     HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
@@ -1627,7 +1630,7 @@ public:
         notify_changed();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -1856,7 +1859,7 @@ class CompartmentMgrTearOff final : public ITfCompartmentMgr_ {
     CompartmentMgrImpl *mgr_;
 public:
     CompartmentMgrTearOff(Owner *o, CompartmentMgrImpl *m) : owner_(o), mgr_(m) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner_->AddRef(); }
     ULONG WINAPI Release() override { return owner_->Release(); }
     HRESULT WINAPI GetCompartment(const GUID &rguid, ITfCompartment_ **ppcomp) override { return mgr_->GetCompartment(rguid, ppcomp); }
@@ -1941,7 +1944,7 @@ public:
     LONG acp_start() const { return start_; }
     LONG acp_end() const { return end_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -2072,7 +2075,7 @@ class AcpSinkImpl final : public tt::Com<AcpSinkImpl, ITextStoreACPSink_> {
         AcpSinkImpl *o_;
     public:
         explicit ServicesTearOff(AcpSinkImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI Serialize(ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream) override;
@@ -2094,7 +2097,7 @@ public:
 
     ContextImpl *lock_ctx();
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -2199,7 +2202,7 @@ class ContextImpl final : public ITfContext_ {
         ContextImpl *o_;
     public:
         explicit ContextCompositionTearOff(ContextImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
 
@@ -2217,7 +2220,7 @@ class ContextImpl final : public ITfContext_ {
         ContextImpl *o_;
     public:
         explicit ContextOwnerServicesTearOff(ContextImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
 
@@ -2243,7 +2246,7 @@ class ContextImpl final : public ITfContext_ {
         ContextImpl *o_;
     public:
         explicit InsertAtSelectionTearOff(ContextImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
 
@@ -2753,7 +2756,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -3213,7 +3216,7 @@ public:
         return found;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -3517,7 +3520,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         SinkTable *table_;
     public:
         ThreadMgrSourceTearOff(ThreadMgrImpl *o, SinkTable *t) : owner_(o), table_(t) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI AdviseSink(const GUID &riid, IUnknown *punk, DWORD *pdwCookie) override
@@ -3543,7 +3546,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ThreadMgrImpl *o_;
     public:
         explicit SourceSingleTearOff(ThreadMgrImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI AdviseSingleSink(TfClientId tid, const GUID &riid, IUnknown *punk) override
@@ -3643,7 +3646,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         }
     public:
         explicit KeystrokeMgrTearOff(ThreadMgrImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI AdviseKeyEventSink(TfClientId tid, ITfKeyEventSink_ *pSink, BOOL fForeground) override
@@ -3873,7 +3876,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ThreadMgrImpl *o_;
     public:
         explicit MessagePumpTearOff(ThreadMgrImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI PeekMessageA(MSG_ *pMsg, HWND hwnd, UINT minM, UINT maxM, UINT removeM, BOOL *pfResult) override
@@ -3910,7 +3913,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ThreadMgrImpl *o_;
     public:
         explicit ClientIdTearOff(ThreadMgrImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetClientId(const GUID &rclsid, TfClientId *ptid) override;
@@ -3920,7 +3923,7 @@ class ThreadMgrImpl final : public ITfThreadMgrEx_ {
         ThreadMgrImpl *o_;
     public:
         explicit UIElementMgrTearOff(ThreadMgrImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI BeginUIElement(ITfUIElement_ *element, BOOL *show, DWORD *id) override
@@ -4329,7 +4332,7 @@ public:
         });
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -4938,7 +4941,7 @@ class CompositionImpl final : public ITfComposition_ {
         CompositionImpl *o_;
     public:
         explicit ViewTearOff(CompositionImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetOwnerClsid(GUID *pclsid) override
@@ -5119,7 +5122,7 @@ public:
         if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -5428,7 +5431,7 @@ public:
         if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -8313,7 +8316,7 @@ class InputProcessorProfilesImpl final : public tt::Com<InputProcessorProfilesIm
         InputProcessorProfilesImpl *o_;
     public:
         explicit ProfileMgrTearOff(InputProcessorProfilesImpl *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
 
@@ -8538,7 +8541,7 @@ public:
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
@@ -9325,7 +9328,7 @@ public:
         return false;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);

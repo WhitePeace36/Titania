@@ -3377,10 +3377,18 @@ static void susp_alloc(tt_thread *t)
     }
 }
 #ifdef __x86_64__
+static int g_xsave_fits_state = 0; /* 0=uninit, 1=false, 2=true */
+[[gnu::noinline, gnu::cold]] static bool xsave_fits_slow(void)
+{
+    bool ok = xsave_fits();
+    __atomic_store_n(&g_xsave_fits_state, ok ? 2 : 1, __ATOMIC_RELEASE);
+    return ok;
+}
 /* before a special APC is queued (sync.cpp), outside of its no-suspend region: suspend_lock may be held by who stops the caller */
 bool tt_special_apc_ready(tt_thread *t)
 {
-    static const bool can = xsave_fits();
+    int st = __atomic_load_n(&g_xsave_fits_state, __ATOMIC_ACQUIRE);
+    bool can = __builtin_expect(st != 0, 1) ? (st == 2) : xsave_fits_slow();
     if (can && (!__atomic_load_n(&t->susp_shown, __ATOMIC_ACQUIRE) || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE))) { tt::ScopedLock l(suspend_lock); susp_alloc(t); }
     return can;   /* (a processor without XSAVE: at the end of its next wait) */
 }

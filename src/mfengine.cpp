@@ -3130,18 +3130,28 @@ class ClassFactory final : public tt::Com<ClassFactory, IMFMediaEngineClassFacto
     tt_mf_ifaces::EngineExtState *ext_state_ = nullptr;
 public:
     ~ClassFactory() { tt_mf_ifaces::delete_engine_ext_state(ext_state_); pthread_mutex_destroy(&ext_lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_ext_ms(ClassFactory *self, const GUID *piid, void **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (*piid == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2) { AddRef(); *out = &cf2_; return S_OK; }
-        if (*piid == tt_mf_ifaces::IID_IMFMediaEngineExtension || *piid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements) {
-            tt::ScopedLock l(ext_lock_);
-            if (!ext_state_) ext_state_ = tt_mf_ifaces::new_engine_ext_state(this);
-            return tt_mf_ifaces::qi_engine_ext(ext_state_, *piid, out);
+        tt::ScopedLock l(self->ext_lock_);
+        if (!self->ext_state_) self->ext_state_ = tt_mf_ifaces::new_engine_ext_state(self);
+        return tt_mf_ifaces::qi_engine_ext(self->ext_state_, *piid, out);
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IMFMediaEngineClassFactory || g == IID_IMFMediaEngineClassFactoryEx) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<IMFMediaEngineClassFactoryEx_ *>(this), static_cast<IMFMediaEngineClassFactoryEx_ *>(this));
         }
-        return qi(*piid, out, { &IID_IMFMediaEngineClassFactory, &IID_IMFMediaEngineClassFactoryEx });
+        if (g == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, &cf2_, static_cast<IMFMediaEngineClassFactoryEx_ *>(this));
+        }
+        if (g == tt_mf_ifaces::IID_IMFMediaEngineExtension || g == tt_mf_ifaces::IID_IMFMediaEngineSrcElements)
+            return qi_ext_ms(this, &g, out);
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
     {

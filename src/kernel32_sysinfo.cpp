@@ -591,14 +591,40 @@ void tt_affinity_snapshot(void)   /* main(), single-threaded, once the process a
     if (topo *nt = topo_build()) __atomic_store_n(&topo_cur, nt, __ATOMIC_RELEASE);   /* a topology from before (environment setup) is left alone */
 }
 const cpu_set_t *tt_startup_affinity(void) { return __atomic_load_n(&startup_aff_ok, __ATOMIC_ACQUIRE) ? &startup_aff : nullptr; }
-static const topo &get_topo(void)
+template <class T>
+struct EmptySingleton {
+    static const T *ptr;
+    static pthread_once_t once;
+    static void init()
+    {
+        alignas(T) static unsigned char storage[sizeof(T)];
+        __atomic_store_n(&ptr, new (storage) T(), __ATOMIC_RELEASE);
+    }
+    [[gnu::noinline, gnu::cold]] static const T &get()
+    {
+        const T *p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        if (!p) {
+            pthread_once(&once, init);
+            p = __atomic_load_n(&ptr, __ATOMIC_ACQUIRE);
+        }
+        return *p;
+    }
+};
+template <class T> const T *EmptySingleton<T>::ptr = nullptr;
+template <class T> pthread_once_t EmptySingleton<T>::once = PTHREAD_ONCE_INIT;
+
+[[gnu::noinline, gnu::cold]] static const topo &get_topo_slow(void)
 {
-    if (topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return *t;
     topo *nt = topo_build();
-    if (!nt) { static const topo empty_topo; return empty_topo; }
+    if (!nt) return EmptySingleton<topo>::get();
     topo *expected = NULL;
     if (!__atomic_compare_exchange_n(&topo_cur, &expected, nt, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nt; return *expected; }
     return *nt;
+}
+static inline const topo &get_topo(void)
+{
+    if (topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return *t;
+    return get_topo_slow();
 }
 static int topo_count(void) { int n = get_topo().n; return n > 0 ? n : 1; }
 static WINAPI __attribute__((noinline, cold)) int topo_count_slow_ms(void) { return topo_count(); }
@@ -607,36 +633,44 @@ extern "C" WINAPI int tt_ncpus_ms(void)
     if (const topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) return t->n > 0 ? t->n : 1;
     return topo_count_slow_ms();
 }
-static const std::vector<uint64_t> &get_nodes(void)
+[[gnu::noinline, gnu::cold]] static const std::vector<uint64_t> &get_nodes_slow(topo &t)
 {
-    const topo &ct = get_topo();
-    if (!ct.n) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
-    topo &t = const_cast<topo &>(ct);
-    if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
     tt::KeepErrno ke;
     std::vector<uint64_t> *nv = new (std::nothrow) std::vector<uint64_t>(tt_topo_nodes(tt_fp::host_path(""), t.ids));
-    if (!nv) { static const std::vector<uint64_t> empty_nodes; return empty_nodes; }
+    if (!nv) return EmptySingleton<std::vector<uint64_t>>::get();
     std::vector<uint64_t> *expected = NULL;
     if (!__atomic_compare_exchange_n(&t.nodes, &expected, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nv; return *expected; }
     return *nv;
+}
+static const std::vector<uint64_t> &get_nodes(void)
+{
+    const topo &ct = get_topo();
+    if (!ct.n) return EmptySingleton<std::vector<uint64_t>>::get();
+    topo &t = const_cast<topo &>(ct);
+    if (auto *v = __atomic_load_n(&t.nodes, __ATOMIC_ACQUIRE)) return *v;
+    return get_nodes_slow(t);
 }
 /* The cores, caches, packages and NUMA nodes of the topology's CPUs, from sysfs (some 1000 files on a 16-thread CPU): built
  * on the first call that reports them (GetLogicalProcessorInformation(Ex)), not at process start. Bug: every process
  * read them twice in main(), about 3000 system calls on its original thread before the program ran (each one a stop
  * when that thread is traced, as the 32-bit EOS Easy Anti-Cheat bootstrapper traces BattleBit Remastered's game) */
-static const tt_cpu_topo &get_topo_full(void)
+[[gnu::noinline, gnu::cold]] static const tt_cpu_topo &get_topo_full_slow(topo &t)
 {
-    const topo &ct = get_topo();
-    if (!ct.n) { static const tt_cpu_topo empty_full; return empty_full; }
-    topo &t = const_cast<topo &>(ct);
-    if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
     tt::KeepErrno ke;
     tt_cpu_topo *nf = tt_cpu_topo_read(tt_fp::host_path(""), t.ids);
-    if (!nf) { static const tt_cpu_topo empty_full; return empty_full; }
+    if (!nf) return EmptySingleton<tt_cpu_topo>::get();
     nf->nodes = get_nodes();
     tt_cpu_topo *expected = NULL;
     if (!__atomic_compare_exchange_n(&t.full, &expected, nf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nf; return *expected; }
     return *nf;
+}
+static const tt_cpu_topo &get_topo_full(void)
+{
+    const topo &ct = get_topo();
+    if (!ct.n) return EmptySingleton<tt_cpu_topo>::get();
+    topo &t = const_cast<topo &>(ct);
+    if (tt_cpu_topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
+    return get_topo_full_slow(t);
 }
 /* a NUMA node the *Numa allocation and mapping calls take: one GetLogicalProcessorInformation(Ex) reports (sysfs), or
  * NUMA_NO_PREFERRED_NODE */
