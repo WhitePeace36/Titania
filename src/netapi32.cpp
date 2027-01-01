@@ -5448,13 +5448,14 @@ static void format_nb_name(const std::string &src, UCHAR dst[NCBNAMSZ_])
 static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
 {
     if (!pncb || !tt_mem_writable(pncb, sizeof(NCB_))) return NRC_BADDR_;
-    NCB_ ncb;
-    memcpy(&ncb, pncb, sizeof ncb);
+    NCB_ ncb{};
+    if (!tt_peek_copy(&ncb, pncb, sizeof ncb)) return NRC_BADDR_;
 
     bool async = (ncb.ncb_command & NCB_ASYNCH_) != 0;
     if (async && ncb.ncb_event && ncb.ncb_post) {
-        pncb->ncb_retcode = NRC_ILLCMD_;
-        pncb->ncb_cmd_cplt = NRC_ILLCMD_;
+        UCHAR ill = NRC_ILLCMD_;
+        (void)tt_poke_copy(&pncb->ncb_retcode, &ill, sizeof ill);
+        (void)tt_poke_copy(&pncb->ncb_cmd_cplt, &ill, sizeof ill);
         return NRC_ILLCMD_;
     }
     UCHAR cmd = ncb.ncb_command & ~NCB_ASYNCH_;
@@ -5470,11 +5471,21 @@ static WINAPI UCHAR tt_Netbios(NCB_ *pncb)
             rc = NRC_BADDR_;
             immediate_reject = true;
         } else {
-            auto *le = (LANA_ENUM_ *)ncb.ncb_buffer;
-            memset(ncb.ncb_buffer, 0, ncb.ncb_length);
-            le->length = (UCHAR)adapters.size();
-            for (size_t i = 0; i < adapters.size(); i++) le->lana[i] = (UCHAR)i;
-            rc = NRC_GOODRET_;
+            std::vector<BYTE> out;
+            if (!tt::try_vec_grow(out, ncb.ncb_length)) {
+                rc = NRC_NORES_;
+            } else {
+                out.assign(ncb.ncb_length, 0);
+                auto *le = (LANA_ENUM_ *)out.data();
+                le->length = (UCHAR)adapters.size();
+                for (size_t i = 0; i < adapters.size(); i++) le->lana[i] = (UCHAR)i;
+                if (!tt_poke_copy(ncb.ncb_buffer, out.data(), out.size())) {
+                    rc = NRC_BADDR_;
+                    immediate_reject = true;
+                } else {
+                    rc = NRC_GOODRET_;
+                }
+            }
         }
     } else if (ncb.ncb_lana_num >= adapters.size()) {
         rc = NRC_BRIDGE_;

@@ -2841,7 +2841,7 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
         if (VariableValue) {
             std::u16string vw;
             bool hv = false;
-            if (!read_opt(VariableValue, vw, hv)) return ST_ACCESS_VIOLATION_K2;
+            if (!read_opt(VariableValue, vw, hv)) return opt_oom ? ST_NO_MEMORY_K2 : ST_ACCESS_VIOLATION_K2;
             GuestBuf gval = make_guest_w(vw);
             if (!gval.ptr) return ST_UNSUCCESSFUL_K2;
             BOOL ok = wp(has_app ? (LPCWSTR)ga.ptr : nullptr,

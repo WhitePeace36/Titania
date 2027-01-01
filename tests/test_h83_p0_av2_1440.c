@@ -471,8 +471,26 @@ static void test_netbios(void *na_page, void *ro_page)
     CHECK(pNb != NULL, "Netbios missing");
     if (!pNb) { FreeLibrary(h); return; }
 
-    /* Reset LANA 0 first */
+    /* Unmapped pncb -> NRC_BADDR (0x07), no crash */
+    CHECK(pNb((NCB_ *)na_page) == 0x07, "Netbios(na pncb)");
+
+    /* NCBENUM valid & read-only/unmapped buffer */
+    unsigned char lbuf[64];
+    memset(lbuf, 0xCC, sizeof lbuf);
     NCB_ ncb;
+    memset(&ncb, 0, sizeof ncb);
+    ncb.ncb_command = 0x37 /* NCBENUM */;
+    ncb.ncb_buffer = lbuf;
+    ncb.ncb_length = sizeof lbuf;
+    CHECK(pNb(&ncb) == 0 && lbuf[0] >= 1, "NCBENUM valid rc=%u len=%u", (unsigned)ncb.ncb_retcode, (unsigned)lbuf[0]);
+
+    memset(&ncb, 0, sizeof ncb);
+    ncb.ncb_command = 0x37;
+    ncb.ncb_buffer = (PUCHAR)ro_page;
+    ncb.ncb_length = 64;
+    CHECK(pNb(&ncb) == 0x07, "NCBENUM(ro) rc=0x%x", (unsigned)ncb.ncb_retcode);
+
+    /* Reset LANA 0 first */
     memset(&ncb, 0, sizeof ncb);
     ncb.ncb_command = 0x32 /* NCBRESET */;
     ncb.ncb_lana_num = 0;
