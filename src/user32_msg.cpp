@@ -299,8 +299,9 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    auto terminate = (BOOL (WINAPI *)(HANDLE, UINT))tt_builtin_lookup("kernel32", "TerminateProcess");
-    auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *s_terminate = nullptr, *s_close = nullptr;
+    auto terminate = (BOOL (WINAPI *)(HANDLE, UINT))tt_cached_builtin(&s_terminate, "kernel32", "TerminateProcess");
+    auto close = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
     /* TKS-4: keep main's answer (integrity check + tt_spawn_open without cross-process DACL refusal until recorded) */
     extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max, DWORD explicit_rights);
     extern HANDLE tt_spawn_open(DWORD pid);
@@ -484,8 +485,9 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
     if (m == 0x03E4 /* WM_DDE_ACK */) {
         typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
         typedef BOOL (WINAPI *free_t)(UINT, LPARAM);
-        auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
-        auto free_lp = (free_t)tt_builtin_lookup("user32", "FreeDDElParam");
+        static void *s_unpack = nullptr, *s_free = nullptr;
+        auto unpack = (unpack_t)tt_cached_builtin(&s_unpack, "user32", "UnpackDDElParam");
+        auto free_lp = (free_t)tt_cached_builtin(&s_free, "user32", "FreeDDElParam");
         UINT_PTR lo = 0, hi = 0;
         if (unpack && unpack(m, lp, &lo, &hi)) {
             uint64_t pair[2] = { (uint64_t)lo, (uint64_t)hi };
@@ -496,8 +498,9 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messag
     } else if (m == 0x03E2 /* WM_DDE_ADVISE */ || m == 0x03E5 /* WM_DDE_DATA */ || m == 0x03E7 /* WM_DDE_POKE */) {
         typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
         typedef BOOL (WINAPI *free_t)(UINT, LPARAM);
-        auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
-        auto free_lp = (free_t)tt_builtin_lookup("user32", "FreeDDElParam");
+        static void *s_unpack = nullptr, *s_free = nullptr;
+        auto unpack = (unpack_t)tt_cached_builtin(&s_unpack, "user32", "UnpackDDElParam");
+        auto free_lp = (free_t)tt_cached_builtin(&s_free, "user32", "FreeDDElParam");
         UINT_PTR lo = 0, hi = 0;
         if (unpack && unpack(m, lp, &lo, &hi)) {
             SIZE_T sz = lo ? tt_GlobalSize((HANDLE)lo) : 0;

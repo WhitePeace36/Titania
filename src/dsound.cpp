@@ -382,7 +382,7 @@ void normalize_format(std::vector<BYTE> &v)
     }
 }
 
-HRESULT get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written)
+HRESULT WINAPI get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written)
 {
     if (written && !tt_mem_writable(written, sizeof(*written))) return DSERR_INVALIDPARAM;
     DWORD need = (DWORD)f.size();

@@ -28,6 +28,9 @@
 #include <string>
 #include <vector>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 extern "C" void tt_com_safe_release(void *);
 bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 
@@ -763,8 +766,8 @@ struct RestrictedError;
 struct RestrictedTearOff final : IRestrictedErrorInfo_ {
     RestrictedError *outer;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
+    ULONG WINAPI TT_NOSP AddRef() override;
+    ULONG WINAPI TT_NOSP Release() override;
     HRESULT WINAPI GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid) override;
     HRESULT WINAPI GetReference(BSTR_ *ref) override;
 };
@@ -801,15 +804,17 @@ struct RestrictedError final : IErrorInfo_ {
         }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(RestrictedError *self)
+    {
+        if (self->language) tt_com_safe_release(self->language);
+        if (self->app) tt_com_safe_release(self->app);
+        delete self;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            if (language) tt_com_safe_release(language);
-            if (app) tt_com_safe_release(app);
-            delete this;
-        }
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI GetGUID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return E_INVALIDARG; memset(g, 0, sizeof *g); return S_OK; }
@@ -848,8 +853,8 @@ struct RestrictedError final : IErrorInfo_ {
     HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG; *c = 0; return S_OK; }
 };
 HRESULT WINAPI RestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
-ULONG WINAPI RestrictedTearOff::AddRef() { return outer->AddRef(); }
-ULONG WINAPI RestrictedTearOff::Release() { return outer->Release(); }
+ULONG WINAPI TT_NOSP RestrictedTearOff::AddRef() { return outer->AddRef(); }
+ULONG WINAPI TT_NOSP RestrictedTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI RestrictedTearOff::GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid)
 {
     if (!d || !e || !r || !sid ||

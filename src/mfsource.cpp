@@ -12,6 +12,9 @@
  * end with MEEndOfStream, followed by MEEndOfPresentation once every active stream has ended.
  */
 #include "mf_ffmpeg.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "http.h"
@@ -1243,7 +1246,7 @@ public:
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_mf }); }
-    HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
+    HRESULT WINAPI TT_NOSP Read(void *buf, ULONG n, ULONG *got) override
     {
         if (!buf || (n && !tt_mem_writable(buf, n)) || (got && !tt_mem_writable(got, sizeof *got))) return STG_E_INVALIDPOINTER_;
         ULONG done = 0;
@@ -1253,7 +1256,7 @@ public:
         if (got && !tt_probe_poke_copy(got, &done, sizeof(done))) return STG_E_INVALIDPOINTER_;
         return S_OK;
     }
-    HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) override
+    HRESULT WINAPI TT_NOSP Write(const void *buf, ULONG n, ULONG *written) override
     {
         if (!buf || (n && !tt_mem_readable(buf, n)) || (written && !tt_mem_writable(written, sizeof *written)))
             return STG_E_INVALIDPOINTER_;

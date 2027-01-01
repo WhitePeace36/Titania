@@ -454,7 +454,8 @@ typedef LONG (WINAPI *delv_t)(HKEY, const WCHAR *);
 typedef LONG (WINAPI *delk_t)(HKEY, const WCHAR *);
 typedef LONG (WINAPI *enumv_t)(HKEY, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *enumk_t)(HKEY, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-template <class F> F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
+#define HTTP_API(dll, name, ...) ({ static void *tt_cb_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
+#define ADV_API(type, name) HTTP_API("advapi32", name, type)
 
 const char16_t ACL_KEY[] = u"SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\UrlAclInfo";
 const char16_t SSL_KEY[] = u"SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\SslBindingInfo";
@@ -537,20 +538,20 @@ bool valid_acl_prefix(const WCHAR *u)
 LONG acl_key(bool create, DWORD access, HKEY *out)
 {
     *out = nullptr;
-    return create ? adv<create_t>("RegCreateKeyExW")(HKLM, (const WCHAR *)ACL_KEY, 0, nullptr, 0, access, nullptr, out, nullptr)
-                  : adv<open_t>("RegOpenKeyExW")(HKLM, (const WCHAR *)ACL_KEY, 0, access, out);
+    return create ? ADV_API(create_t, "RegCreateKeyExW")(HKLM, (const WCHAR *)ACL_KEY, 0, nullptr, 0, access, nullptr, out, nullptr)
+                  : ADV_API(open_t, "RegOpenKeyExW")(HKLM, (const WCHAR *)ACL_KEY, 0, access, out);
 }
 
 bool acl_get(HKEY k, const WCHAR *url, std::vector<WCHAR> &sddl)
 {
     for (int tries = 0; tries < 4; tries++) {
         DWORD type = 0, n = 0;
-        if (adv<getv_t>("RegQueryValueExW")(k, url, nullptr, &type, nullptr, &n) || type != 1 /* REG_SZ */) return false;
+        if (ADV_API(getv_t, "RegQueryValueExW")(k, url, nullptr, &type, nullptr, &n) || type != 1 /* REG_SZ */) return false;
         size_t chars = (size_t)(n / 2) + 2;
         if (chars > (size_t)UINT32_MAX / 2) return false;
         sddl.assign(chars, 0);
         DWORD cb = (DWORD)((chars - 1) * 2);
-        LONG e = adv<getv_t>("RegQueryValueExW")(k, url, nullptr, &type, (BYTE *)sddl.data(), &cb);
+        LONG e = ADV_API(getv_t, "RegQueryValueExW")(k, url, nullptr, &type, (BYTE *)sddl.data(), &cb);
         if (e == ERR_MORE_DATA) continue;
         if (e || type != 1) return false;
         sddl[cb / 2] = 0;
@@ -1913,12 +1914,12 @@ bool ssl_reg_read_u16(HKEY k, const char16_t *vname, std::u16string &out)
 {
     out.clear();
     DWORD type = 0, n = 0;
-    if (adv<getv_t>("RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, nullptr, &n) || type != 1 /* REG_SZ */)
+    if (ADV_API(getv_t, "RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, nullptr, &n) || type != 1 /* REG_SZ */)
         return false;
     if (n < 2) return true;
     std::vector<WCHAR> tmp((n / 2) + 2, 0);
     DWORD cb = (DWORD)((tmp.size() - 1) * 2);
-    if (adv<getv_t>("RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, (BYTE *)tmp.data(), &cb) || type != 1)
+    if (ADV_API(getv_t, "RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, (BYTE *)tmp.data(), &cb) || type != 1)
         return false;
     size_t len = 0;
     while (len < cb / 2 && tmp[len] != 0) ++len;
@@ -1929,7 +1930,7 @@ bool ssl_reg_read_u16(HKEY k, const char16_t *vname, std::u16string &out)
 bool ssl_reg_read_dw(HKEY k, const char16_t *vname, DWORD &out)
 {
     DWORD type = 0, val = 0, cb = sizeof val;
-    if (adv<getv_t>("RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, (BYTE *)&val, &cb) ||
+    if (ADV_API(getv_t, "RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, (BYTE *)&val, &cb) ||
         type != 4 /* REG_DWORD */ || cb != sizeof val)
         return false;
     out = val;
@@ -1940,13 +1941,13 @@ bool ssl_reg_read_bin(HKEY k, const char16_t *vname, std::vector<uint8_t> &out)
 {
     out.clear();
     DWORD type = 0, n = 0;
-    if (adv<getv_t>("RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, nullptr, &n) || type != 3 /* REG_BINARY */)
+    if (ADV_API(getv_t, "RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, nullptr, &n) || type != 3 /* REG_BINARY */)
         return false;
     if (!n) return true;
     if (!tt::try_vec_grow(out, n)) return false;
     out.resize(n);
     DWORD cb = n;
-    if (adv<getv_t>("RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, out.data(), &cb) || type != 3) {
+    if (ADV_API(getv_t, "RegQueryValueExW")(k, (const WCHAR *)vname, nullptr, &type, out.data(), &cb) || type != 3) {
         out.clear();
         return false;
     }
@@ -1959,7 +1960,7 @@ bool ssl_reg_load_subkey(HKEY parent, const std::u16string &sub, SslCertBinding 
     BindEndpoint ep{};
     if (!ssl_reg_name_to_ep(sub, ep)) return false;
     HKEY sk = nullptr;
-    if (adv<open_t>("RegOpenKeyExW")(parent, (const WCHAR *)sub.c_str(), 0, KEY_READ_, &sk) != 0)
+    if (ADV_API(open_t, "RegOpenKeyExW")(parent, (const WCHAR *)sub.c_str(), 0, KEY_READ_, &sk) != 0)
         return false;
     SslCertBinding b;
     b.ep = ep;
@@ -1976,7 +1977,7 @@ bool ssl_reg_load_subkey(HKEY parent, const std::u16string &sub, SslCertBinding 
         ssl_reg_read_u16(sk, u"DefaultSslCtlStoreName", b.ctl_store);
         ssl_reg_read_dw(sk, u"DefaultFlags", b.default_flags);
     }
-    adv<close_t>("RegCloseKey")(sk);
+    ADV_API(close_t, "RegCloseKey")(sk);
     if (!ok) return false;
     out = std::move(b);
     return true;
@@ -1987,8 +1988,8 @@ ULONG ssl_reg_write_binding(const SslCertBinding &b, bool update)
     std::u16string sub = ssl_ep_reg_name(b.ep);
     HKEY parent = nullptr;
     LONG err = update
-        ? adv<open_t>("RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_ | KEY_SET_VALUE_, &parent)
-        : adv<create_t>("RegCreateKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, nullptr, 0,
+        ? ADV_API(open_t, "RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_ | KEY_SET_VALUE_, &parent)
+        : ADV_API(create_t, "RegCreateKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, nullptr, 0,
                                            KEY_READ_ | KEY_SET_VALUE_ | 0x0004u /* KEY_CREATE_SUB_KEY */ | 0x00010000u /* DELETE */,
                                            nullptr, &parent, nullptr);
     if (err) return (update && (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND)) ? ERR_FILE_NOT_FOUND : (ULONG)err;
@@ -1996,33 +1997,33 @@ ULONG ssl_reg_write_binding(const SslCertBinding &b, bool update)
     HKEY sk = nullptr;
     DWORD disp = 0;
     if (update) {
-        err = adv<open_t>("RegOpenKeyExW")(parent, (const WCHAR *)sub.c_str(), 0, KEY_READ_ | KEY_SET_VALUE_, &sk);
+        err = ADV_API(open_t, "RegOpenKeyExW")(parent, (const WCHAR *)sub.c_str(), 0, KEY_READ_ | KEY_SET_VALUE_, &sk);
         if (err) {
-            adv<close_t>("RegCloseKey")(parent);
+            ADV_API(close_t, "RegCloseKey")(parent);
             return (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)err;
         }
     } else {
-        err = adv<create_t>("RegCreateKeyExW")(parent, (const WCHAR *)sub.c_str(), 0, nullptr, 0, KEY_READ_ | KEY_SET_VALUE_, nullptr, &sk, &disp);
-        if (err) { adv<close_t>("RegCloseKey")(parent); return (ULONG)err; }
+        err = ADV_API(create_t, "RegCreateKeyExW")(parent, (const WCHAR *)sub.c_str(), 0, nullptr, 0, KEY_READ_ | KEY_SET_VALUE_, nullptr, &sk, &disp);
+        if (err) { ADV_API(close_t, "RegCloseKey")(parent); return (ULONG)err; }
         if (disp == 2 /* REG_OPENED_EXISTING_KEY */) {
-            adv<close_t>("RegCloseKey")(sk);
-            adv<close_t>("RegCloseKey")(parent);
+            ADV_API(close_t, "RegCloseKey")(sk);
+            ADV_API(close_t, "RegCloseKey")(parent);
             return ERR_ALREADY_EXISTS;
         }
     }
 
     auto set_bin = [&](const char16_t *n, const void *p, size_t len) -> LONG {
-        return adv<setv_t>("RegSetValueExW")(sk, (const WCHAR *)n, 0, 3 /* REG_BINARY */, (const BYTE *)p, (DWORD)len);
+        return ADV_API(setv_t, "RegSetValueExW")(sk, (const WCHAR *)n, 0, 3 /* REG_BINARY */, (const BYTE *)p, (DWORD)len);
     };
     auto set_dw = [&](const char16_t *n, DWORD v) -> LONG {
-        return adv<setv_t>("RegSetValueExW")(sk, (const WCHAR *)n, 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof v);
+        return ADV_API(setv_t, "RegSetValueExW")(sk, (const WCHAR *)n, 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof v);
     };
     auto set_str = [&](const char16_t *n, const std::u16string &s) -> LONG {
         if (s.empty()) {
-            adv<delv_t>("RegDeleteValueW")(sk, (const WCHAR *)n);
+            ADV_API(delv_t, "RegDeleteValueW")(sk, (const WCHAR *)n);
             return 0;
         }
-        return adv<setv_t>("RegSetValueExW")(sk, (const WCHAR *)n, 0, 1 /* REG_SZ */,
+        return ADV_API(setv_t, "RegSetValueExW")(sk, (const WCHAR *)n, 0, 1 /* REG_SZ */,
                                              (const BYTE *)s.c_str(), (DWORD)((s.size() + 1) * 2));
     };
 
@@ -2036,30 +2037,30 @@ ULONG ssl_reg_write_binding(const SslCertBinding &b, bool update)
     if (!se) se = set_str(u"DefaultSslCtlStoreName", b.ctl_store);
     if (!se) se = set_dw(u"DefaultFlags", b.default_flags);
 
-    adv<close_t>("RegCloseKey")(sk);
-    if (se && !update) adv<delk_t>("RegDeleteKeyW")(parent, (const WCHAR *)sub.c_str());
-    adv<close_t>("RegCloseKey")(parent);
+    ADV_API(close_t, "RegCloseKey")(sk);
+    if (se && !update) ADV_API(delk_t, "RegDeleteKeyW")(parent, (const WCHAR *)sub.c_str());
+    ADV_API(close_t, "RegCloseKey")(parent);
     return se ? (ULONG)se : NO_ERROR;
 }
 
 ULONG ssl_reg_delete_binding(const BindEndpoint &ep)
 {
     HKEY parent = nullptr;
-    LONG err = adv<open_t>("RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, 0x00010000u /* DELETE */ | KEY_SET_VALUE_, &parent);
+    LONG err = ADV_API(open_t, "RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, 0x00010000u /* DELETE */ | KEY_SET_VALUE_, &parent);
     if (err) return (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)err;
     std::u16string sub = ssl_ep_reg_name(ep);
-    LONG de = adv<delk_t>("RegDeleteKeyW")(parent, (const WCHAR *)sub.c_str());
-    adv<close_t>("RegCloseKey")(parent);
+    LONG de = ADV_API(delk_t, "RegDeleteKeyW")(parent, (const WCHAR *)sub.c_str());
+    ADV_API(close_t, "RegCloseKey")(parent);
     return de == 0 ? NO_ERROR : ((de == ERR_FILE_NOT_FOUND || de == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)de);
 }
 
 ULONG ssl_reg_query_exact(const BindEndpoint &ep, SslCertBinding &out)
 {
     HKEY parent = nullptr;
-    LONG err = adv<open_t>("RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_, &parent);
+    LONG err = ADV_API(open_t, "RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_, &parent);
     if (err) return ERR_FILE_NOT_FOUND;
     bool ok = ssl_reg_load_subkey(parent, ssl_ep_reg_name(ep), out);
-    adv<close_t>("RegCloseKey")(parent);
+    ADV_API(close_t, "RegCloseKey")(parent);
     return ok ? NO_ERROR : ERR_FILE_NOT_FOUND;
 }
 
@@ -2067,7 +2068,7 @@ void ssl_reg_list_all(std::vector<SslCertBinding> &out)
 {
     out.clear();
     HKEY parent = nullptr;
-    if (adv<open_t>("RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_, &parent) != 0)
+    if (ADV_API(open_t, "RegOpenKeyExW")(HKLM, (const WCHAR *)SSL_KEY, 0, KEY_READ_, &parent) != 0)
         return;
     std::vector<std::u16string> names;
     if (tt_reg_list_keys(parent, names) == 0) {
@@ -2078,7 +2079,7 @@ void ssl_reg_list_all(std::vector<SslCertBinding> &out)
                 out.push_back(std::move(b));
         }
     }
-    adv<close_t>("RegCloseKey")(parent);
+    ADV_API(close_t, "RegCloseKey")(parent);
 }
 
 /* Load X509 + EVP_PKEY + intermediates from Windows cert store by SHA-1 hash and construct OpenSSL TLS server SSL_CTX.
@@ -2094,13 +2095,13 @@ SSL_CTX *build_ssl_ctx_from_store(const std::vector<uint8_t> &hash, const std::u
     typedef BOOL (WINAPI *crc_t)(ULONG_PTR, DWORD);
     typedef LONG (WINAPI *nfo_t)(ULONG_PTR);
 
-    auto pOpenStore = (open_store_t)tt_builtin_lookup("crypt32", "CertOpenStore");
-    auto pFindCert = (find_cert_t)tt_builtin_lookup("crypt32", "CertFindCertificateInStore");
-    auto pFreeCert = (free_cert_t)tt_builtin_lookup("crypt32", "CertFreeCertificateContext");
-    auto pCloseStore = (close_store_t)tt_builtin_lookup("crypt32", "CertCloseStore");
-    auto pAcpk = (acpk_t)tt_builtin_lookup("crypt32", "CryptAcquireCertificatePrivateKey");
-    auto pCrc = (crc_t)tt_builtin_lookup("advapi32", "CryptReleaseContext");
-    auto pNfo = (nfo_t)tt_builtin_lookup("ncrypt", "NCryptFreeObject");
+    auto pOpenStore = HTTP_API("crypt32", "CertOpenStore", open_store_t);
+    auto pFindCert = HTTP_API("crypt32", "CertFindCertificateInStore", find_cert_t);
+    auto pFreeCert = HTTP_API("crypt32", "CertFreeCertificateContext", free_cert_t);
+    auto pCloseStore = HTTP_API("crypt32", "CertCloseStore", close_store_t);
+    auto pAcpk = HTTP_API("crypt32", "CryptAcquireCertificatePrivateKey", acpk_t);
+    auto pCrc = HTTP_API("advapi32", "CryptReleaseContext", crc_t);
+    auto pNfo = HTTP_API("ncrypt", "NCryptFreeObject", nfo_t);
     if (!pOpenStore || !pFindCert || !pFreeCert || !pCloseStore || !pAcpk) return nullptr;
 
     std::u16string sname = store_name.empty() ? std::u16string(u"MY") : store_name;
@@ -4941,10 +4942,10 @@ static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG 
     if (!update && exists) r = ERR_ALREADY_EXISTS;
     else if (update && !exists) r = ERR_FILE_NOT_FOUND;
     else {
-        LONG se = adv<setv_t>("RegSetValueExW")(k, url_p, 0, 1, (const BYTE *)sddl_p, (DWORD)(slen * 2));
+        LONG se = ADV_API(setv_t, "RegSetValueExW")(k, url_p, 0, 1, (const BYTE *)sddl_p, (DWORD)(slen * 2));
         if (se) r = (ULONG)se;
     }
-    adv<close_t>("RegCloseKey")(k);
+    ADV_API(close_t, "RegCloseKey")(k);
     return r;
 }
 
@@ -5010,8 +5011,8 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
     HKEY k = nullptr;
     LONG err = acl_key(false, KEY_SET_VALUE_, &k);
     if (err) return (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)err;
-    LONG e = adv<delv_t>("RegDeleteValueW")(k, url_p);
-    adv<close_t>("RegCloseKey")(k);
+    LONG e = ADV_API(delv_t, "RegDeleteValueW")(k, url_p);
+    ADV_API(close_t, "RegCloseKey")(k);
     return e == 0 ? NO_ERROR : (ULONG)e;
 }
 
@@ -5096,7 +5097,7 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
         if (err) return (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND) ? ERR_FILE_NOT_FOUND : (ULONG)err;
         std::vector<WCHAR> sddl;
         bool found = acl_get(k, url_p, sddl);
-        adv<close_t>("RegCloseKey")(k);
+        ADV_API(close_t, "RegCloseKey")(k);
         return found ? pack_acl(url_p, sddl.data(), out, outlen, ret) : ERR_FILE_NOT_FOUND;
     }
     if (q.query != 1) return ERR_INVALID_PARAMETER;   /* HttpServiceConfigQueryNext */
@@ -5107,7 +5108,7 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
     LONG e = 0;
     for (;;) {
         DWORD nl = (DWORD)name.size(), type = 0, dl = 0;
-        e = adv<enumv_t>("RegEnumValueW")(k, q.token, name.data(), &nl, nullptr, &type, nullptr, &dl);
+        e = ADV_API(enumv_t, "RegEnumValueW")(k, q.token, name.data(), &nl, nullptr, &type, nullptr, &dl);
         if (e == ERR_MORE_DATA) {
             size_t next_sz = 0;
             if (!tt::checked_mul(name.size(), (size_t)2, &next_sz) || next_sz > (size_t)std::numeric_limits<DWORD>::max() ||
@@ -5122,7 +5123,7 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
     std::vector<WCHAR> sddl;
     if (e) r = (e == ERR_OUTOFMEMORY) ? ERR_OUTOFMEMORY : ERR_NO_MORE_ITEMS;
     else r = acl_get(k, name.data(), sddl) ? pack_acl(name.data(), sddl.data(), out, outlen, ret) : ERR_NO_MORE_ITEMS;
-    adv<close_t>("RegCloseKey")(k);
+    ADV_API(close_t, "RegCloseKey")(k);
     return r;
 }
 
@@ -7221,9 +7222,9 @@ static WINAPI ULONG tt_HttpPrepareUrl(void *reserved, ULONG flags, const WCHAR *
         return ERR_INVALID_PARAMETER;
     if (!tt::checked_add(len, (size_t)1, &elems) || !tt::checked_mul(elems, sizeof(WCHAR), &bytes))
         return ERR_OUTOFMEMORY;
-    auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
-    auto heap_alloc = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_builtin_lookup("kernel32", "HeapAlloc");
-    auto heap_free = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_builtin_lookup("kernel32", "HeapFree");
+    auto get_heap = HTTP_API("kernel32", "GetProcessHeap", HANDLE (WINAPI *)(void));
+    auto heap_alloc = HTTP_API("kernel32", "HeapAlloc", void *(WINAPI *)(HANDLE, DWORD, SIZE_T));
+    auto heap_free = HTTP_API("kernel32", "HeapFree", BOOL (WINAPI *)(HANDLE, DWORD, void *));
     if (!get_heap || !heap_alloc) return ERR_OUTOFMEMORY;
     HANDLE heap = get_heap();
     WCHAR *copy = (WCHAR *)heap_alloc(heap, 0, bytes);

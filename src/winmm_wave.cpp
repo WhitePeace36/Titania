@@ -88,7 +88,7 @@ constexpr const GUID &IID_IAudioCaptureClient_ = tt_wasapi::IID_IAudioCaptureCli
 constexpr const PROPERTYKEY &PKEY_Device_FriendlyName_ = tt_wasapi::PKEY_Device_FriendlyName;
 constexpr int eRender_ = tt_wasapi::eRender, eCapture_ = tt_wasapi::eCapture;
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define WAVE_API(dll, name, ...) ({ static void *tt_cb_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 BOOL k32_set_event(HANDLE h) { static void *s = nullptr; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s, "kernel32", "SetEvent"))(h); }
 BOOL k32_close_handle(HANDLE h) { static void *s = nullptr; return ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s, "kernel32", "CloseHandle"))(h); }
 DWORD k32_wait_single(HANDLE h, DWORD ms) { static void *s = nullptr; return ((DWORD (WINAPI *)(HANDLE, DWORD))tt_cached_builtin(&s, "kernel32", "WaitForSingleObject"))(h, ms); }
@@ -758,7 +758,7 @@ DWORD WINAPI worker(void *arg)
         pthread_cond_broadcast(&wo->cv);
     }, /*at_end=*/true);
     tt_mmcss_scope mmcss("Audio");
-    HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+    HRESULT co_hr = WAVE_API("ole32", "CoInitializeEx", HRESULT (WINAPI *)(void *, DWORD))(nullptr, 0 /* COINIT_MULTITHREADED */);
     w->keep.spec.dur = 1000000;   /* 100 ms */
     w->keep.spec.event = w->event;
     HRESULT hr = open_stream(w->dev, w->wfx, w->keep.spec, &w->client, (void **)&w->render);
@@ -780,7 +780,7 @@ DWORD WINAPI worker(void *arg)
         pthread_cond_broadcast(&w->cv);
     }
     if (hr != S_OK) {
-        if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+        if (co_hr == S_OK || co_hr == S_FALSE) WAVE_API("ole32", "CoUninitialize", void (WINAPI *)())();
         return 1;
     }
     std::vector<WAVEHDR_ *> done;
@@ -823,7 +823,7 @@ DWORD WINAPI worker(void *arg)
         delete w;
         fire_cb(cb, WOM_CLOSE, 0);
     }
-    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+    if (co_hr == S_OK || co_hr == S_FALSE) WAVE_API("ole32", "CoUninitialize", void (WINAPI *)())();
     return 0;
 }
 
@@ -949,7 +949,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(sfmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
-    if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
+    if (type == CALLBACK_WINDOW && cb && !WAVE_API("user32", "IsWindow", BOOL (WINAPI *)(HANDLE))((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     wave_out *w = new (std::nothrow) wave_out();
     if (!w) return MMSYSERR_NOMEM;
@@ -972,7 +972,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
         wasapi_format(&pcm, &w->wfx);
     } else wasapi_format(sfmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
-    w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+    w->event = WAVE_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, FALSE, FALSE, nullptr);
     DWORD err = 0;
     w->thread = w->event ? tt_thread_create_native((void *)worker, w, &err) : nullptr;
     if (!w->thread) {
@@ -1538,7 +1538,7 @@ DWORD WINAPI in_worker(void *arg)
         pthread_cond_broadcast(&wi->cv);
     }, /*at_end=*/true);
     tt_mmcss_scope mmcss("Capture");
-    HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+    HRESULT co_hr = WAVE_API("ole32", "CoInitializeEx", HRESULT (WINAPI *)(void *, DWORD))(nullptr, 0 /* COINIT_MULTITHREADED */);
     w->keep.spec.flow = eCapture_;
     w->keep.spec.dur = 2000000;   /* 200 ms */
     w->keep.spec.event = w->event;
@@ -1559,7 +1559,7 @@ DWORD WINAPI in_worker(void *arg)
         pthread_cond_broadcast(&w->cv);
     }
     if (hr != S_OK) {
-        if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+        if (co_hr == S_OK || co_hr == S_FALSE) WAVE_API("ole32", "CoUninitialize", void (WINAPI *)())();
         return 1;
     }
     std::vector<WAVEHDR_ *> done;
@@ -1601,7 +1601,7 @@ DWORD WINAPI in_worker(void *arg)
         delete w;
         fire_cb(cb, WIM_CLOSE, 0);
     }
-    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+    if (co_hr == S_OK || co_hr == S_FALSE) WAVE_API("ole32", "CoUninitialize", void (WINAPI *)())();
     return 0;
 }
 MMRESULT in_check_hdr(wave_in *w, WAVEHDR_ *h, UINT size)
@@ -1672,7 +1672,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     /* recording into ADPCM through the mapper is not available (A-law/u-law are) */
     if (sfmt->wFormatTag == tt_acm::TAG_IMA || sfmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
-    if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
+    if (type == CALLBACK_WINDOW && cb && !WAVE_API("user32", "IsWindow", BOOL (WINAPI *)(HANDLE))((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
     wave_in *w = new (std::nothrow) wave_in();
     if (!w) return MMSYSERR_NOMEM;
@@ -1685,7 +1685,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
         wasapi_format(&pcm, &w->wfx);
     } else wasapi_format(sfmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
-    w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+    w->event = WAVE_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, FALSE, FALSE, nullptr);
     DWORD err = 0;
     w->thread = w->event ? tt_thread_create_native((void *)in_worker, w, &err) : nullptr;
     if (!w->thread) {
@@ -2092,7 +2092,7 @@ void player_finish_cleanup(player *p, bool from_play, tt::UnwindUndo *exit_undo 
             tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
         wave_out_close_impl(wo);
     }
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto close_h = WAVE_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (done) close_h(done);
     if (stop) close_h(stop);
     if (wo) {
@@ -2329,13 +2329,13 @@ bool decode_compressed_wave(player *p)
 bool read_file(const WCHAR *name, tt::TryBuf &out)
 {
     out = tt::TryBuf{};
-    auto create = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto create = WAVE_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     HANDLE h = create(name, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) {   /* not in the current directory: the search path, like Windows */
         /* a name without an extension gets ".wav" (Windows; Wine's wave.c; bug: not found); one that
          * ends with a dot has an (empty) extension and does not */
         const WCHAR wav[] = { '.', 'w', 'a', 'v', 0 };
-        auto search = api<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW");
+        auto search = WAVE_API("kernel32", "SearchPathW", DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **));
         DWORD cap = search(nullptr, name, wav, 0, nullptr, nullptr);
         std::vector<WCHAR> path;
         for (int tries = 0; tries < 4 && cap > 0; tries++) {
@@ -2354,7 +2354,7 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
     }
     int64_t fsz = 0;
     /* RIFF/WAVE wire format uses 32-bit chunk sizes (< 4 GiB). */
-    bool ok = api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx")(h, &fsz) &&
+    bool ok = WAVE_API("kernel32", "GetFileSizeEx", BOOL (WINAPI *)(HANDLE, int64_t *))(h, &fsz) &&
               fsz >= 0 && (uint64_t)fsz <= 0xFFFFFFFFull;
     if (ok && fsz > 0) {
         constexpr DWORD kChunk = 65536;
@@ -2375,7 +2375,7 @@ bool read_file(const WCHAR *name, tt::TryBuf &out)
             free(chunk);
         }
     }
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+    WAVE_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
     if (!ok) out = tt::TryBuf{};
     return ok;
 }
@@ -2398,7 +2398,7 @@ bool read_alias(const WCHAR *alias, tt::TryBuf &out)
     for (size_t i = 0; i < post_len; i++) key[k++] = (WCHAR)post[i];
     key[k] = 0;
 
-    auto reg_get = api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+    auto reg_get = WAVE_API("advapi32", "RegGetValueW", LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     const HANDLE hkcu = (HANDLE)(LONG_PTR)(LONG)0x80000001; /* HKEY_CURRENT_USER */
     constexpr DWORD kRegFlags = 0x2 | 0x4 | 0x10000000; /* RRF_RT_REG_SZ | EXPAND_SZ | NOEXPAND */
     DWORD cb = 0;
@@ -2419,7 +2419,7 @@ bool read_alias(const WCHAR *alias, tt::TryBuf &out)
     }
     if (!got_val) return false;
 
-    auto expand = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW");
+    auto expand = WAVE_API("kernel32", "ExpandEnvironmentStringsW", DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD));
     DWORD need = expand(val.data(), nullptr, 0);
     std::vector<WCHAR> exp;
     for (int tries = 0; tries < 4 && need > 0; tries++) {
@@ -2452,11 +2452,11 @@ bool load_sound(const WCHAR *name, HMODULE mod, DWORD flags, tt::TryBuf &out)
     out = tt::TryBuf{};
     if ((flags & SND_RESOURCE) == SND_RESOURCE) {
         const WCHAR wave[] = { 'W', 'A', 'V', 'E', 0 };
-        HANDLE r = api<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW")(mod, name, wave);
+        HANDLE r = WAVE_API("kernel32", "FindResourceW", HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *))(mod, name, wave);
         if (!r) return false;
-        HANDLE g = api<HANDLE (WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource")(mod, r);
-        const BYTE *d = g ? api<const BYTE *(WINAPI *)(HANDLE)>("kernel32", "LockResource")(g) : nullptr;
-        DWORD n = api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource")(mod, r);
+        HANDLE g = WAVE_API("kernel32", "LoadResource", HANDLE (WINAPI *)(HMODULE, HANDLE))(mod, r);
+        const BYTE *d = g ? WAVE_API("kernel32", "LockResource", const BYTE *(WINAPI *)(HANDLE))(g) : nullptr;
+        DWORD n = WAVE_API("kernel32", "SizeofResource", DWORD (WINAPI *)(HMODULE, HANDLE))(mod, r);
         if (!d || !n) return false;
         return copy_guest_range(d, n, out);
     }
@@ -2571,8 +2571,8 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
         player_finish_cleanup(p, true, &exit_undo);
         return FALSE;
     }
-    auto create_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
-    auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
+    auto create_event = WAVE_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *));
+    auto wait_multi = WAVE_API("kernel32", "WaitForMultipleObjects", DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD));
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
     { tt::ScopedLock l(ps_lock); p->done_ev = done; }
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
@@ -2635,13 +2635,13 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
 #endif
             )) { delete p; return FALSE; }
         p->loop = (flags & SND_LOOP) && (flags & SND_ASYNC);
-        p->stop = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+        p->stop = WAVE_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, TRUE, FALSE, nullptr);
     }
     player *orphan = nullptr;
     tt::UnwindUndo spawn_undo(nullptr, ps_spawn_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(ps_lock);
-        if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); drain_ps_orphans(); if (p) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(p->stop); delete p; } return FALSE; }
+        if ((flags & SND_NOSTOP) && ps_current) { l.unlock(); drain_ps_orphans(); if (p) { WAVE_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(p->stop); delete p; } return FALSE; }
         while (ps_current) {   /* stop what plays and wait for it to go */
             /* if its thread was ended abruptly without running exit_undo (e.g. ExitProcess), reclaim its waveOut handle */
             if (tt_process_only_exiter() || (ps_current->tid != 0 && tt_thread_tid_stopped(ps_current->tid, false))) {
@@ -2650,7 +2650,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
                 ps_current = nullptr;
                 break;
             }
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ps_current->stop);
+            WAVE_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(ps_current->stop);
             tt_cond_wait_look(&ps_cv, &ps_lock);
         }
         ps_current = p;
@@ -2683,7 +2683,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         play(p, &spawn_undo);
         return TRUE;
     }
-    DWORD tid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetThreadId")(t);
+    DWORD tid = WAVE_API("kernel32", "GetThreadId", DWORD (WINAPI *)(HANDLE))(t);
     bool del = false, wake = false;
     {   /* ExitProcess may end it before it gets to run */
         tt::ScopedLock l(ps_lock);
@@ -2697,7 +2697,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
         spawn_undo.end();
     }
     if (wake) pthread_cond_broadcast(&ps_cv);
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    WAVE_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(t);
     if (del) delete p;
     return TRUE;
 }
@@ -3005,7 +3005,7 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
     if (flags & ~(CALLBACK_TYPEMASK | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     if (type == CALLBACK_FUNCTION) return MMSYSERR_INVALFLAG;   /* mixers have no callback function (Windows 2000 on) */
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_EVENT) return MMSYSERR_INVALFLAG;
-    if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
+    if (type == CALLBACK_WINDOW && cb && !WAVE_API("user32", "IsWindow", BOOL (WINAPI *)(HANDLE))((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     UINT m;
     /* the object types of mixerGetID; a plain number is a mixer device ID here, never a handle */
     if (!(flags & (MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK))) {

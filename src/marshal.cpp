@@ -1741,7 +1741,7 @@ public:
         if (!clsid || !tt_poke_copy(clsid, &CLSID_StdMarshal_, sizeof(CLSID_StdMarshal_))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *, DWORD, DWORD *size) override
+    HRESULT WINAPI TT_NOSP GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *, DWORD, DWORD *size) override
     {
         if (!size) return E_POINTER;
         /* Windows 11 reports a fixed 216-byte in-process OBJREF bound (matching CoGetMarshalSizeMax). */
@@ -2460,7 +2460,7 @@ struct InprocProxyManager {
                 return E_POINTER;
             return S_OK;
         }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+        HRESULT WINAPI TT_NOSP GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
         {
             StdMarshal sm(nullptr, m->src_apt);
             return sm.GetMarshalSizeMax(iid, pv, ctx, pvctx, flags, size);
@@ -3409,7 +3409,7 @@ HRESULT ftm_get_unmarshal_class(const GUID &iid, void *pv, DWORD ctx, void *pvct
     *clsid = ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX ? CLSID_InProcFreeMarshaler_ : CLSID_FtmStdMarshal_;
     return S_OK;
 }
-HRESULT ftm_get_marshal_size_max(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size)
+HRESULT WINAPI TT_NOSP ftm_get_marshal_size_max(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size)
 {
     if (!size || !tt_mem_writable(size, sizeof(DWORD))) return E_POINTER;
     if (ctx == MSHCTX_INPROC || ctx == MSHCTX_CROSSCTX) { *size = sizeof(FtmData); return S_OK; }
@@ -3631,7 +3631,7 @@ struct FtmMarshal final : IMarshal_ {
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
     { return ftm_get_unmarshal_class(iid, pv, ctx, pvctx, flags, clsid); }
-    HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+    HRESULT WINAPI TT_NOSP GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
     { return ftm_get_marshal_size_max(iid, pv, ctx, pvctx, flags, size); }
     HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
     { return ftm_marshal_interface(st, iid, pv, ctx, pvctx, flags); }
@@ -3779,7 +3779,7 @@ public:
     }
     HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
     { return ftm_get_unmarshal_class(iid, pv ? pv : (void *)outer_, ctx, pvctx, flags, clsid); }
-    HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+    HRESULT WINAPI TT_NOSP GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
     { return ftm_get_marshal_size_max(iid, pv ? pv : (void *)outer_, ctx, pvctx, flags, size); }
     HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
     { return ftm_marshal_interface(st, iid, pv ? pv : (void *)outer_, ctx, pvctx, flags); }

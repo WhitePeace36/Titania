@@ -412,7 +412,7 @@ class HrtfParams final : public tt::Com<HrtfParams, IXAPOHrtfParameters> {
 public:
     explicit HrtfParams(HrtfApo *d) : d_(d) { d_->AddRef(); }
     ~HrtfParams() { d_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;

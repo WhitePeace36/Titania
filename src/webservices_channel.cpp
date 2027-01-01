@@ -171,8 +171,13 @@ struct MessageUseToken {
     MessageUseToken *next_retired = nullptr;
 };
 static MessageUseToken *g_retired_msg_uses = nullptr;
-static void ws_drain_retired_msg_uses();
-TT_RETIRE_DRAIN_HOOK(g_ws_msg_use_drain_hook, ws_drain_retired_msg_uses)
+static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_msg_uses_slow(void);
+static inline void ws_drain_retired_msg_uses(void) {
+    if (__builtin_expect(__atomic_load_n(&g_retired_msg_uses, __ATOMIC_ACQUIRE) != nullptr, 0))
+        ws_drain_retired_msg_uses_slow();
+}
+static void ws_drain_retired_msg_uses_hook(void) { ws_drain_retired_msg_uses(); }
+TT_RETIRE_DRAIN_HOOK(g_ws_msg_use_drain_hook, ws_drain_retired_msg_uses_hook)
 
 static void ws_repush_retired_msg_uses(void *p) {
     auto *rem = static_cast<MessageUseToken *>(p);
@@ -191,7 +196,7 @@ static void ws_retire_msg_use(MessageUseToken *tok) {
     while (!__atomic_compare_exchange_n(&g_retired_msg_uses, &head, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_ws_msg_use_drain_hook);
 }
-static void ws_drain_retired_msg_uses() {
+static WINAPI __attribute__((noinline, cold)) void ws_drain_retired_msg_uses_slow(void) {
     if (__builtin_expect(!__atomic_load_n(&g_retired_msg_uses, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_ws_msg_use_drain_hook);

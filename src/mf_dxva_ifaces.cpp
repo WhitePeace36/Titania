@@ -28,6 +28,9 @@
  * always vtable-probed and NEVER invoked while holding any mutex.
  */
 #include "mf_dxva_ifaces.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/try_shared.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
@@ -305,6 +308,7 @@ class AggCom : public I {
 public:
     explicit AggCom(tt::IUnknown *owner = nullptr) : owner_(owner) {}
     [[gnu::noinline, gnu::cold]] static void destroy(void *p) { delete static_cast<Derived *>(p); }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(void *p) { Derived::destroy(p); }
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override
     {
         return owner_ ? owner_->AddRef() : (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
@@ -313,12 +317,12 @@ public:
     {
         if (owner_) return owner_->Release();
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) Derived::destroy(static_cast<Derived *>(this));
+        if (__builtin_expect(!r, 0)) destroy_ms(static_cast<Derived *>(this));
         return (ULONG)r;
     }
 protected:
     tt::IUnknown *agg_owner() const { return owner_; }
-    HRESULT agg_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    HRESULT WINAPI TT_NOSP agg_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
         GUID gid{};
@@ -829,7 +833,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     ~TopoServiceLookup() = default;
@@ -1110,7 +1114,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     ~RemoteAsyncCallback() = default;
@@ -2085,7 +2089,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -2566,7 +2570,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     MediaKeySession(std::u16string ks, std::u16string sid, tt::ComBox<IMFMediaKeySessionNotify_> notify)

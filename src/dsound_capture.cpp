@@ -211,7 +211,7 @@ public:
         if (read) *read = p;
         return DS_OK_;
     }
-    HRESULT WINAPI GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override
+    HRESULT WINAPI TT_NOSP GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override
     {
         return get_format(wfx, f, size, written);
     }
@@ -343,7 +343,7 @@ public:
         ds_drain_retired_mta_cookies();
         return r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -525,8 +525,8 @@ public:
 
 void duplex_iface_up(FullDuplex *f) { f->iface_up(); }
 void duplex_iface_down(FullDuplex *f) { f->iface_down(); }
-tt::IUnknown *duplex_unknown(FullDuplex *f) { return &f->unk_; }
-HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out)
+tt::IUnknown *WINAPI duplex_unknown(FullDuplex *f) { return &f->unk_; }
+HRESULT WINAPI TT_NOSP duplex_qi(FullDuplex *f, const GUID &iid, void **out)
 {
     GUID g{};
     if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_INVALIDARG;

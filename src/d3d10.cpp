@@ -396,11 +396,11 @@ static WINAPI TT_NOSP HRESULT mask_combine(const D3D10_STATE_BLOCK_MASK_ *x, con
     return S_OK;
 }
 
-static WINAPI HRESULT tt_D3D10StateBlockMaskDifference(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskDifference(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
 { return mask_combine(x, y, r, MASK_XOR); }
-static WINAPI HRESULT tt_D3D10StateBlockMaskIntersect(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskIntersect(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
 { return mask_combine(x, y, r, MASK_AND); }
-static WINAPI HRESULT tt_D3D10StateBlockMaskUnion(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskUnion(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
 { return mask_combine(x, y, r, MASK_OR); }
 static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskDisableAll(D3D10_STATE_BLOCK_MASK_ *m)
 {
@@ -415,9 +415,9 @@ static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskEnableAll(D3D10_STATE_BLOCK_
     memset(&ones, 0xff, sizeof(ones));   /* whole bytes, unused bits included, as on Windows */
     return tt_poke_copy(m, &ones, sizeof(ones)) ? S_OK : E_INVALIDARG;
 }
-static WINAPI HRESULT tt_D3D10StateBlockMaskDisableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskDisableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
 { return mask_capture(m, type, start, count, false); }
-static WINAPI HRESULT tt_D3D10StateBlockMaskEnableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
+static WINAPI TT_NOSP HRESULT tt_D3D10StateBlockMaskEnableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
 { return mask_capture(m, type, start, count, true); }
 /* returns the slot's bit itself (slot 3 of a byte gives 8), not a normalised TRUE */
 static WINAPI TT_NOSP BOOL tt_D3D10StateBlockMaskGetSetting(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT idx)

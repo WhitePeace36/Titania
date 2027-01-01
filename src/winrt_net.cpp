@@ -359,7 +359,7 @@ enum : int32_t {
 template <class I, class O> struct Part : I {
     O *o_;
     explicit Part(O *o) : o_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return o_->AddRef(); }
     ULONG WINAPI Release() override { return o_->Release(); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
@@ -443,7 +443,7 @@ public:
 
 /* ------------------------------------------------------------------ Safe QI & lock-free COM holder */
 
-static HRESULT probe_qi_iid(const GUID *p, void **out, GUID *gid)
+static HRESULT WINAPI TT_NOSP probe_qi_iid(const GUID *p, void **out, GUID *gid)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     void *z = nullptr;

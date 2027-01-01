@@ -25,6 +25,10 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace tt_dwrite_fontset {
 typedef std::u16string ws;
 
@@ -185,11 +189,12 @@ struct FontDownloadQueue final : tt::Com<FontDownloadQueue, IDWriteFontDownloadQ
         }
         delete q;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(FontDownloadQueue *q) { destroy(q); }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontDownloadQueue }); }
@@ -317,11 +322,12 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
         }
         delete r;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(FontFaceReference *r) { destroy(r); }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
 
@@ -982,18 +988,20 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
         }
         return false;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&fs_refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(FontSet *self)
+    {
+        font_set_live().remove(self);
+        tt::IUnknown *ow = self->owner; self->owner = nullptr;
+        auto df = self->detach_fn; void *dc = self->detach_ctx; self->detach_fn = nullptr; self->detach_ctx = nullptr;
+        if (df) df(dc, static_cast<IDWriteFontSet2 *>(self));
+        delete self;
+        if (ow) ow->Release();
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&fs_refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&fs_refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            font_set_live().remove(this);
-            tt::IUnknown *ow = owner; owner = nullptr;
-            auto df = detach_fn; void *dc = detach_ctx; detach_fn = nullptr; detach_ctx = nullptr;
-            if (df) df(dc, static_cast<IDWriteFontSet2 *>(this));
-            delete this;
-            if (ow) ow->Release();
-        }
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     ~FontSet()

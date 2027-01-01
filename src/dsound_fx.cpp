@@ -1310,7 +1310,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetLatency(REFERENCE_TIME *lat) override
+    HRESULT WINAPI TT_NOSP GetLatency(REFERENCE_TIME *lat) override
     {
         REFERENCE_TIME z = 0;
         if (!tt_probe_write_obj(lat) || !tt_probe_poke_copy(lat, &z, sizeof(z))) return E_POINTER;
@@ -1362,7 +1362,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
     ULONG WINAPI Release() override { return st->owner->Release(); }
-    HRESULT WINAPI GetParamCount(DWORD *n) override
+    HRESULT WINAPI TT_NOSP GetParamCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
         DWORD count = st->nparams;
@@ -1402,7 +1402,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetNumTimeFormats(DWORD *n) override
+    HRESULT WINAPI TT_NOSP GetNumTimeFormats(DWORD *n) override
     {
         DWORD one = 1;
         if (!n || !tt_poke_copy(n, &one, sizeof one)) return E_POINTER;
@@ -1415,7 +1415,7 @@ public:
         if (!tt_poke_copy(fmt, &GUID_TIME_REFERENCE_, sizeof(GUID))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentTimeFormat(GUID *fmt, DWORD *unit) override
+    HRESULT WINAPI TT_NOSP GetCurrentTimeFormat(GUID *fmt, DWORD *unit) override
     {
         if (!fmt || !unit) return E_POINTER;
         DWORD z = 0;

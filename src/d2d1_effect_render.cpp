@@ -884,22 +884,24 @@ void to_texels(const EffectResult &o, const Box &r, float out[4])
             if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
             return E_NOINTERFACE;
         }
-        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override
+        [[gnu::noinline, gnu::cold]] static void WINAPI destroy_slow(CpuStagingCache *self)
+        {
+            void *rel[kSlots] = {};
+            for (UINT32 i = 0; i < kSlots; i++) {
+                rel[i] = self->slots[i].stg;
+                self->slots[i].stg = nullptr;
+            }
+            delete self;
+            if (!tt_unwind_ending) {
+                for (UINT32 i = 0; i < kSlots; i++)
+                    if (rel[i]) d3d::release(rel[i]);
+            }
+        }
+        ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI TT_NOSP Release() override
         {
             LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-            if (r == 0) {
-                void *rel[kSlots] = {};
-                for (UINT32 i = 0; i < kSlots; i++) {
-                    rel[i] = slots[i].stg;
-                    slots[i].stg = nullptr;
-                }
-                delete this;
-                if (!tt_unwind_ending) {
-                    for (UINT32 i = 0; i < kSlots; i++)
-                        if (rel[i]) d3d::release(rel[i]);
-                }
-            }
+            if (__builtin_expect(!r, 0)) destroy_slow(this);
             return (ULONG)r;
         }
     };

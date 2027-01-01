@@ -325,7 +325,7 @@ const K32 &k32();
 std::vector<BYTE> copy_format(const WAVEFORMATEX *w);
 HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allow_extra);
 void normalize_format(std::vector<BYTE> &v);
-HRESULT get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written);
+HRESULT WINAPI get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written);
 bool endpoint_guid(IMMDevice_ *dev, GUID *g, WCHAR **name);
 IMMDeviceEnumerator_ *enumerator();
 int default_role(int flow, const GUID *want);
@@ -667,7 +667,7 @@ protected:
     LONG ref_ = 0;
 public:
     explicit TearOff(Owner *o) : o_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) o_->iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
@@ -882,8 +882,8 @@ public:
 class FullDuplex;
 void duplex_iface_up(FullDuplex *f);
 void duplex_iface_down(FullDuplex *f);
-tt::IUnknown *duplex_unknown(FullDuplex *f);
-HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out);
+tt::IUnknown *WINAPI duplex_unknown(FullDuplex *f);
+HRESULT WINAPI TT_NOSP duplex_qi(FullDuplex *f, const GUID &iid, void **out);
 
 struct DsMtaCookieNode {
     void *cookie;
@@ -971,7 +971,7 @@ public:
             drop_mta(cookie);
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;

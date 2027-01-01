@@ -12,6 +12,9 @@
  * BSTRs and dictionary names. Everything read is bounds-checked; sizes come from what the stream holds.
  */
 #include "ole32_storage.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -2058,19 +2061,19 @@ class PropSetStg final : public IPropertySetStorage_ {
 public:
     IStorage *stg;
     explicit PropSetStg(IStorage *s) : stg(s) {}
-    ULONG WINAPI AddRef() override
+    ULONG WINAPI TT_NOSP AddRef() override
     {
         if (!stg || !tt_probe_com_slots(stg, {1}, false)) return 0;
         tt::CallOut app;
         return stg->AddRef();
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         if (!stg || !tt_probe_com_slots(stg, {2}, false)) return 0;
         tt::CallOut app;
         return stg->Release();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);

@@ -1001,14 +1001,8 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         }
         return false;
     }
-    ULONG WINAPI AddRef() override
+    [[gnu::noinline, gnu::cold]] ULONG WINAPI release_slow()
     {
-        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
-        return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-    }
-    ULONG WINAPI Release() override
-    {
-        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
         LONG r;
         Elem *dead = nullptr;
         {
@@ -1044,6 +1038,21 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
             delete cur;
         }
         return (ULONG)r;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override
+    {
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_addref(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
+        return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    }
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1SvgElement *>(this)));
+        LONG c = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (c > 1) {
+            if (__atomic_compare_exchange_n(&refs, &c, c - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(c - 1);
+        }
+        return release_slow();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1410,9 +1419,7 @@ struct Doc final : ID2D1SvgDocument {
         }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    /* under the lock, so an element never hands out a document that is going away */
-    ULONG WINAPI Release() override
+    [[gnu::noinline, gnu::cold]] ULONG WINAPI release_slow()
     {
         LONG r;
         Elem *old = nullptr;
@@ -1423,6 +1430,17 @@ struct Doc final : ID2D1SvgDocument {
         }
         if (!r) { unpublish(); if (old) old->Release(); life_unref(life); delete this; }
         return (ULONG)r;
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    /* under the lock, so an element never hands out a document that is going away */
+    ULONG WINAPI TT_NOSP Release() override
+    {
+        LONG c = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (c > 1) {
+            if (__atomic_compare_exchange_n(&refs, &c, c - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(c - 1);
+        }
+        return release_slow();
     }
     void WINAPI GetFactory(ID2D1Factory **f) override
     {

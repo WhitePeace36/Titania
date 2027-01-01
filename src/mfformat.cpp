@@ -524,7 +524,7 @@ bool planar_420(DWORD code)
 }
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width, LONG *stride)
+static WINAPI TT_NOSP HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width, LONG *stride)
 {
     if (!stride || !tt_mem_writable(stride, sizeof *stride)) return E_POINTER;
     const VideoFormat *f = find_code(code);
@@ -635,7 +635,7 @@ const KnownRate known_rates[] = {
 };
 }
 
-static WINAPI HRESULT tt_MFFrameRateToAverageTimePerFrame(UINT num, UINT den, ULONGLONG *avg)
+static WINAPI TT_NOSP HRESULT tt_MFFrameRateToAverageTimePerFrame(UINT num, UINT den, ULONGLONG *avg)
 {
     if (!avg || !tt_mem_writable(avg, sizeof *avg)) return E_POINTER;
     ULONGLONG res = num ? (ULONGLONG)den * 10000000 / num : 0;
@@ -643,7 +643,7 @@ static WINAPI HRESULT tt_MFFrameRateToAverageTimePerFrame(UINT num, UINT den, UL
     return tt_poke_copy(avg, &res, sizeof res) ? S_OK : E_POINTER;
 }
 
-static WINAPI HRESULT tt_MFAverageTimePerFrameToFrameRate(ULONGLONG avg, UINT *num, UINT *den)
+static WINAPI TT_NOSP HRESULT tt_MFAverageTimePerFrameToFrameRate(ULONGLONG avg, UINT *num, UINT *den)
 {
     if (!num || !den || !tt_mem_writable(num, sizeof *num) || !tt_mem_writable(den, sizeof *den)) return E_POINTER;
     UINT out_n = 0, out_d = 0;
@@ -1001,7 +1001,7 @@ static WINAPI HRESULT tt_MFInitVideoFormat_RGB(MFVIDEOFORMAT_ *f, DWORD w, DWORD
 }
 
 /* DXVA2_ExtendedFormat bit fields */
-static WINAPI HRESULT tt_MFConvertColorInfoToDXVA(DWORD *dxva, const MFVIDEOFORMAT_ *f)
+static WINAPI TT_NOSP HRESULT tt_MFConvertColorInfoToDXVA(DWORD *dxva, const MFVIDEOFORMAT_ *f)
 {
     MFVideoInfo_ i{};
     if (!dxva || !f || !tt_probe_peek_copy(&i, &f->info, sizeof i)) return E_POINTER;
@@ -1011,7 +1011,7 @@ static WINAPI HRESULT tt_MFConvertColorInfoToDXVA(DWORD *dxva, const MFVIDEOFORM
     return tt_probe_poke_copy(dxva, &val, sizeof val) ? S_OK : E_POINTER;
 }
 
-static WINAPI HRESULT tt_MFConvertColorInfoFromDXVA(MFVIDEOFORMAT_ *f, DWORD dxva)
+static WINAPI TT_NOSP HRESULT tt_MFConvertColorInfoFromDXVA(MFVIDEOFORMAT_ *f, DWORD dxva)
 {
     MFVideoInfo_ i{};
     if (!f || !tt_probe_peek_copy(&i, &f->info, sizeof i)) return E_POINTER;
@@ -1900,7 +1900,7 @@ static uint16_t f32_to_fp16_bits(uint32_t f)
     return sign;
 }
 
-static WINAPI HRESULT tt_MFConvertFromFP16Array(float *dest, const WORD *src, DWORD count)
+static WINAPI TT_NOSP HRESULT tt_MFConvertFromFP16Array(float *dest, const WORD *src, DWORD count)
 {
     if (!dest || !src) return E_POINTER;
     if (!count) return S_OK;
@@ -1917,7 +1917,7 @@ static WINAPI HRESULT tt_MFConvertFromFP16Array(float *dest, const WORD *src, DW
     return S_OK;
 }
 
-static WINAPI HRESULT tt_MFConvertToFP16Array(WORD *dest, const float *src, DWORD count)
+static WINAPI TT_NOSP HRESULT tt_MFConvertToFP16Array(WORD *dest, const float *src, DWORD count)
 {
     if (!dest || !src) return E_POINTER;
     if (!count) return S_OK;

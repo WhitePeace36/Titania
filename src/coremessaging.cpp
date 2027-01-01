@@ -189,7 +189,7 @@ constexpr UINT WM_DQ_DESTROY_ = 0x0400 + 0x54;    /* WM_USER + 0x54 */
 constexpr UINT WM_TIMER_ = 0x0113;
 constexpr UINT WM_NCDESTROY_ = 0x0082;
 
-template <class F> F cm_api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+#define CM_API(dll, name, ...) ({ static void *tt_cb_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
 DWORD cm_current_tid()
 {
@@ -970,7 +970,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
             if (is_dedicated && !quit_posted) {
                 quit_posted = true;
                 if (!tid_to_remove || cm_current_tid() == tid_to_remove) cm_post_quit(0);
-                else cm_api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")(tid_to_remove, 0x0012u /* WM_QUIT */, 0, 0);
+                else CM_API("user32", "PostThreadMessageW", BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM))(tid_to_remove, 0x0012u /* WM_QUIT */, 0, 0);
             }
             q->consume_shutdown_msg_ref();
             q->consume_defer_finish_msg_ref();
@@ -1060,7 +1060,7 @@ private:
         }
         if (is_dedicated) {
             if (!tid || cm_current_tid() == tid) cm_post_quit(0);
-            else cm_api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")(tid, 0x0012u /* WM_QUIT */, 0, 0);
+            else CM_API("user32", "PostThreadMessageW", BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM))(tid, 0x0012u /* WM_QUIT */, 0, 0);
         }
         consume_shutdown_msg_ref();
         consume_defer_finish_msg_ref();
@@ -2264,9 +2264,9 @@ HWND create_dq_message_window()
     ensure_coremessaging_dll();
     wc.proc = (void *)dq_wndproc;
     wc.name = cls;
-    cm_api<WORD (WINAPI *)(const WNDCLASSW_cm *)>("user32", "RegisterClassW")(&wc);
+    CM_API("user32", "RegisterClassW", WORD (WINAPI *)(const WNDCLASSW_cm *))(&wc);
     typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *);
-    return cm_api<cw_t>("user32", "CreateWindowExW")(
+    return CM_API("user32", "CreateWindowExW", cw_t)(
         0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
 }
 
@@ -2279,7 +2279,7 @@ struct DedicatedStartCtx {
     void release()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) TT_COM_COLD({
-            if (ready_ev) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(ready_ev);
+            if (ready_ev) CM_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(ready_ev);
             delete this;
         });
     }
@@ -2306,7 +2306,7 @@ DWORD WINAPI dq_worker_main(void *arg)
     bool com_inited = false;
     if (apt == DQTAT_STA_ || apt == DQTAT_ASTA_) {
         typedef HRESULT (WINAPI *coinit_t)(void *, DWORD);
-        if (auto pCoInit = cm_api<coinit_t>("ole32", "CoInitializeEx")) {
+        if (auto pCoInit = CM_API("ole32", "CoInitializeEx", coinit_t)) {
             if (pCoInit(nullptr, 2 /* COINIT_APARTMENTTHREADED */) >= 0) com_inited = true;
         }
     }
@@ -2314,9 +2314,9 @@ DWORD WINAPI dq_worker_main(void *arg)
     HWND hwnd = create_dq_message_window();
     if (!hwnd) {
         __atomic_store_n(&ctx->hr, E_FAIL, __ATOMIC_RELEASE);
-        cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+        CM_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(ev);
         ctx->release();
-        if (com_inited) cm_api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        if (com_inited) CM_API("ole32", "CoUninitialize", void (WINAPI *)(void))();
         q->Release();
         return 1;
     }
@@ -2324,23 +2324,23 @@ DWORD WINAPI dq_worker_main(void *arg)
     if (!q->attach_thread(cm_current_tid(), hwnd)) {
         cm_destroy_window(hwnd);
         __atomic_store_n(&ctx->hr, E_OUTOFMEMORY, __ATOMIC_RELEASE);
-        cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+        CM_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(ev);
         ctx->release();
-        if (com_inited) cm_api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        if (com_inited) CM_API("ole32", "CoUninitialize", void (WINAPI *)(void))();
         q->Release();
         return 1;
     }
     __atomic_store_n(&ctx->hr, S_OK, __ATOMIC_RELEASE);
-    cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(ev);
+    CM_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(ev);
     ctx->release();
 
     /* Pump Win32 messages until ShutdownQueueAsync posts WM_QUIT */
     typedef BOOL (WINAPI *gm_t)(MSG_cm *, HWND, UINT, UINT);
     typedef BOOL (WINAPI *tm_t)(const MSG_cm *);
     typedef LRESULT (WINAPI *dm_t)(const MSG_cm *);
-    auto pGetMsg = cm_api<gm_t>("user32", "GetMessageW");
-    auto pTransMsg = cm_api<tm_t>("user32", "TranslateMessage");
-    auto pDispMsg = cm_api<dm_t>("user32", "DispatchMessageW");
+    auto pGetMsg = CM_API("user32", "GetMessageW", gm_t);
+    auto pTransMsg = CM_API("user32", "TranslateMessage", tm_t);
+    auto pDispMsg = CM_API("user32", "DispatchMessageW", dm_t);
 
     tt::GuestScratch<MSG_cm> msg;
     if (msg) {
@@ -2352,7 +2352,7 @@ DWORD WINAPI dq_worker_main(void *arg)
     }
 
     q->perform_shutdown_on_thread();
-    if (com_inited) cm_api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+    if (com_inited) CM_API("ole32", "CoUninitialize", void (WINAPI *)(void))();
     q->Release();
     return 0;
 }
@@ -2368,7 +2368,7 @@ class DispatcherQueueControllerImpl final : public IDispatcherQueueController_CM
 
     ~DispatcherQueueControllerImpl()
     {
-        if (worker_thread_) cm_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(worker_thread_);
+        if (worker_thread_) CM_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(worker_thread_);
         if (queue_) queue_->Release();
     }
 
@@ -2496,7 +2496,7 @@ public:
                 q->request_shutdown(nullptr);
                 if (wt) {
                     if (!tt_process_only_exiter() && tt_fiber_id() != q->owner_fid()) {
-                        cm_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(wt, 5000);
+                        CM_API("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD))(wt, 5000);
                     }
                     {
                         tt::NoStop ns;
@@ -2613,14 +2613,14 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
     typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    HANDLE ev = cm_api<ce_t>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+    HANDLE ev = CM_API("kernel32", "CreateEventW", ce_t)(nullptr, TRUE, FALSE, nullptr);
     if (!ev) return E_OUTOFMEMORY;
 
     DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(true);
-    if (!q) { cm_api<ch_t>("kernel32", "CloseHandle")(ev); return E_OUTOFMEMORY; }
+    if (!q) { CM_API("kernel32", "CloseHandle", ch_t)(ev); return E_OUTOFMEMORY; }
     DedicatedStartCtx *ctx = new (std::nothrow) DedicatedStartCtx{ q, options.apartmentType, ev, E_FAIL, 2 };
     if (!ctx) {
-        cm_api<ch_t>("kernel32", "CloseHandle")(ev);
+        CM_API("kernel32", "CloseHandle", ch_t)(ev);
         q->Release();
         return E_OUTOFMEMORY;
     }
@@ -2638,13 +2638,13 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
 
     HANDLE waits[2] = { ev, th };
     if (!tt_process_only_exiter())
-        cm_api<wfmo_t>("kernel32", "WaitForMultipleObjects")(2, waits, FALSE, 0xFFFFFFFFu /* INFINITE */);
+        CM_API("kernel32", "WaitForMultipleObjects", wfmo_t)(2, waits, FALSE, 0xFFFFFFFFu /* INFINITE */);
     HRESULT start_hr = __atomic_load_n(&ctx->hr, __ATOMIC_ACQUIRE);
     ctx->release();
     if (start_hr < 0) {
         if (!tt_process_only_exiter())
-            cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
-        cm_api<ch_t>("kernel32", "CloseHandle")(th);
+            CM_API("kernel32", "WaitForSingleObject", wfso_t)(th, 5000);
+        CM_API("kernel32", "CloseHandle", ch_t)(th);
         q->Release();
         return start_hr;
     }
@@ -2653,15 +2653,15 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     if (!ctrl) {
         q->request_shutdown(nullptr);
         if (!tt_process_only_exiter())
-            cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
-        cm_api<ch_t>("kernel32", "CloseHandle")(th);
+            CM_API("kernel32", "WaitForSingleObject", wfso_t)(th, 5000);
+        CM_API("kernel32", "CloseHandle", ch_t)(th);
         q->Release();
         return E_OUTOFMEMORY;
     }
     if (!tt_poke(out, static_cast<IDispatcherQueueController_CM *>(ctrl))) {
         q->request_shutdown(nullptr);
         if (!tt_process_only_exiter())
-            cm_api<wfso_t>("kernel32", "WaitForSingleObject")(th, 5000);
+            CM_API("kernel32", "WaitForSingleObject", wfso_t)(th, 5000);
         ctrl->Release();
         q->Release();
         return E_POINTER;
@@ -3440,7 +3440,7 @@ static WINAPI HRESULT tt_CoreUICreateAnonymousStream(void **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     typedef HRESULT (WINAPI *cs_t)(HANDLE, BOOL, void **);
-    auto fn = cm_api<cs_t>("ole32", "CreateStreamOnHGlobal");
+    auto fn = CM_API("ole32", "CreateStreamOnHGlobal", cs_t);
     if (!fn) return E_FAIL;
     return fn(nullptr, TRUE, out);
 }
@@ -3610,7 +3610,7 @@ static void *g_cm_svc_status;
 
 static void cm_svc_report(DWORD state)
 {
-    auto set_stat = cm_api<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus");
+    auto set_stat = CM_API("advapi32", "SetServiceStatus", BOOL (WINAPI *)(void *, const DWORD *));
     void *h = __atomic_load_n(&g_cm_svc_status, __ATOMIC_ACQUIRE);
     /* SERVICE_STATUS: WIN32_SHARE_PROCESS, state, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN while running */
     DWORD st[7] = { 0x20, state, state == 4 ? 5u : 0u, 0, 0, 0, 0 };
@@ -3630,8 +3630,7 @@ static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv)
         if (!argv || !tt_peek_ptr(argv, &arg0p) || !arg0p || !tt_peek_len((const WCHAR *)arg0p, &n) || !n) return;
         name = (const WCHAR *)arg0p;
     }
-    auto reg_ctrl = cm_api<void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *)>(
-        "advapi32", "RegisterServiceCtrlHandlerExW");
+    auto reg_ctrl = CM_API("advapi32", "RegisterServiceCtrlHandlerExW", void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *));
     void *h = reg_ctrl ? reg_ctrl(name, cm_svc_ctrl, nullptr) : nullptr;
     if (!h) return;   /* not started by the SCM: nothing to run */
     __atomic_store_n(&g_cm_svc_status, h, __ATOMIC_RELEASE);
@@ -3688,7 +3687,7 @@ static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, 
         size_t clen = 0;
         while (cls[clen]) clen++;
         if (len == clen && !memcmp(buf, cls, clen * sizeof(WCHAR))) {
-            auto ro_af = (HRESULT (WINAPI *)(HSTRING, const GUID *, void **))tt_builtin_lookup("combase", "RoGetActivationFactory");
+            auto ro_af = CM_API("combase", "RoGetActivationFactory", HRESULT (WINAPI *)(HSTRING, const GUID *, void **));
             if (!ro_af) return CLASS_E_CLASSNOTAVAILABLE_CM_;
             HRESULT hr = ro_af(activatableClassId, &IID_IActivationFactory, (void **)factory);
             return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE_CM_ : hr;
@@ -3819,7 +3818,7 @@ static WINAPI NTSTATUS bi_session_call(DWORD session_id)
 {
     NTSTATUS st = bi_system_only();
     if (st) return st;
-    auto console = cm_api<DWORD (WINAPI *)(void)>("kernel32", "WTSGetActiveConsoleSessionId");
+    auto console = CM_API("kernel32", "WTSGetActiveConsoleSessionId", DWORD (WINAPI *)(void));
     return session_id == 0 || (console && session_id == console()) ? 0 : (NTSTATUS)0xC00A0015 /* STATUS_CTX_WINSTATION_NOT_FOUND */;
 }
 static NTSTATUS bi_work_item(const GUID *id) { return bi_guid_ok(id) ? BI_NOT_FOUND : BI_INVALID_PARAMETER; }
@@ -4367,7 +4366,7 @@ static WINAPI NTSTATUS tt_PsmRegisterApplicationNotification2(void *a1, void *a2
 static WINAPI NTSTATUS tt_PsmRegisterDynamicProcess(HANDLE proc, void *info)
 {
     if (!info) return BI_INVALID_PARAMETER;
-    auto get_pid = cm_api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId");
+    auto get_pid = CM_API("kernel32", "GetProcessId", DWORD (WINAPI *)(HANDLE));
     if (!get_pid || !get_pid(proc)) return BI_INVALID_HANDLE;
     return BI_NOT_FOUND;
 }

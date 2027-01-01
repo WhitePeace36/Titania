@@ -13,6 +13,9 @@
  * answers end-of-segment markers once everything before them was rendered.
  */
 #include "mf_ext.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #define TT_BUILTIN_CACHED(dll, name) __extension__ ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "com.h"
 #include "util/audio_keep.h"
@@ -3080,7 +3083,7 @@ public:
         if (!sv) return MF_E_SHUTDOWN;
         return sv.get()->SetMasterVolume(v, nullptr);
     }
-    HRESULT WINAPI GetMasterVolume(float *v) override
+    HRESULT WINAPI TT_NOSP GetMasterVolume(float *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
         tt::ComBox<tt_wasapi::ISimpleAudioVolume> sv = get_vol();
@@ -3096,7 +3099,7 @@ public:
         if (!sv) return MF_E_SHUTDOWN;
         return sv.get()->SetMute(m ? TRUE : FALSE, nullptr);
     }
-    HRESULT WINAPI GetMute(BOOL *m) override
+    HRESULT WINAPI TT_NOSP GetMute(BOOL *m) override
     {
         if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER;
         tt::ComBox<tt_wasapi::ISimpleAudioVolume> sv = get_vol();
@@ -3195,7 +3198,7 @@ public:
         r->chan_[i] = v;
         return S_OK;
     }
-    HRESULT WINAPI GetChannelVolume(UINT i, float *v) override
+    HRESULT WINAPI TT_NOSP GetChannelVolume(UINT i, float *v) override
     {
         if (!v) return E_POINTER;
         float val;
@@ -3458,7 +3461,7 @@ public:
     DisplayControl(Sink *s, VideoRenderer *v) : sink(s), r(v) { s->AddRef(); }
     ~DisplayControl() { sink->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFVideoDisplayControl }); }
-    HRESULT WINAPI GetNativeVideoSize(SIZE *video, SIZE *ar) override
+    HRESULT WINAPI TT_NOSP GetNativeVideoSize(SIZE *video, SIZE *ar) override
     {
         if (!video && !ar) return E_POINTER;
         UINT w = 0, h = 0, pn = 1, pd = 1;
@@ -3473,7 +3476,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetIdealVideoSize(SIZE *min, SIZE *max) override
+    HRESULT WINAPI TT_NOSP GetIdealVideoSize(SIZE *min, SIZE *max) override
     {
         if (!min && !max) return E_POINTER;
         UINT w = 0, h = 0;

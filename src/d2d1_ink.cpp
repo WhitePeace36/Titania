@@ -529,6 +529,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
         }
         delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(ImageSource *self) { destroy(self); }
     bool try_addref()
     {
         LONG r = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
@@ -547,7 +548,7 @@ struct ImageSource final : Com<ImageSource, ID2D1ImageSourceFromWic> {
     {
         if (__builtin_expect(t_qi_top.get() != nullptr, 0)) qi_note_release(static_cast<void *>(static_cast<ID2D1ImageSourceFromWic *>(this)));
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
     /* Decodes off FLock (dropping FLock if caller already holds it) so guest WIC callbacks never deadlock FLock. */

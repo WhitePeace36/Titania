@@ -38,6 +38,7 @@
 #include <map>
 #include <unordered_set>
 #include <algorithm>
+#include <new>
 #include <cpuid.h>
 #include <strings.h>
 #include <linux/fs.h>
@@ -53,14 +54,31 @@ extern uint32_t tt_drive_lists;   /* file_path.cpp */
 namespace tt_file { bool drive_present(int i); }   /* file_path.cpp */
 namespace tt_fp {
 
-static const std::string &fp_root()
+/* Lock-free once-cache via atomic CAS publish: avoids holding C++ ABI __cxa_guard_acquire across /proc, /sys,
+ * registry or disk I/O, and deletes any racing duplicate on CAS failure. */
+template <class T, class Fn>
+static T cache_once(T *&slot, Fn &&fn)
+{
+    if (T *p = __atomic_load_n(&slot, __ATOMIC_ACQUIRE)) return *p;
+    T val = fn();
+    T *n = new (std::nothrow) T(val);
+    if (!n) return val;
+    T *expected = nullptr;
+    if (!__atomic_compare_exchange_n(&slot, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        delete n;
+        return *expected;
+    }
+    return *n;
+}
+
+static std::string fp_root()
 {
     /* honoured only with the test hooks on (TITANIA_TEST_HOOKS=1): a shipped run reads the real host */
-    static const std::string r = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_FP_ROOT");
         return std::string(h && *h && strcmp(h, "0") && e ? e : "");
-    }();
-    return r;
+    });
 }
 std::string host_path(const char *abs) { return fp_root() + abs; }
 
@@ -89,12 +107,12 @@ std::string hex(uint64_t v, int digits)
 
 std::string machine_id()
 {
-    static const std::string id = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         std::string s = read_line("/etc/machine-id");
         if (s.empty()) s = read_line("/var/lib/dbus/machine-id");
         return s.empty() ? std::string("titania") : s;
-    }();
-    return id;
+    });
 }
 /* (the formula WMI used since its start: keep it, every serial below depends on it) */
 uint64_t machine_hash(const char *salt) { return fnv(machine_id(), fnv(salt)); }
@@ -287,12 +305,12 @@ static std::string real(const std::string &p)
 std::string system_disk()
 {
     tt::KeepErrno ke;
-    static const std::string disk = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         std::string src, type;
         if (!mount_of(real(std::string(tt_prefix ? tt_prefix : "") + "/drive_c"), &src, &type, true)) return std::string();
         return disk_of_block(block_of_source(src));
-    }();
-    return disk;
+    });
 }
 bool disk_removable(const std::string &n)
 {
@@ -477,13 +495,13 @@ std::string cpu_identifier()
 static std::string reg_sz(const char16_t *key, const char16_t *value);
 std::string cpu_brand()
 {
-    static const std::string b = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         unsigned r[12] = {};
         if (__get_cpuid_max(0x80000000, nullptr) < 0x80000004) return std::string();
         for (unsigned i = 0; i < 3; i++) __get_cpuid(0x80000002 + i, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2], &r[i * 4 + 3]);
         return trim(std::string((const char *)r, strnlen((const char *)r, 48)));
-    }();
-    return b;
+    });
 }
 /* The CPU's nominal clock as the host shows it now (registry ~MHz, WMI MaxClockSpeed/CurrentClockSpeed, SMBIOS type 4
  * use the persisted cpu_mhz), stable across starts and the boost setting (bug: ~MHz was /proc/cpuinfo's current clock,
@@ -493,7 +511,8 @@ std::string cpu_brand()
 unsigned cpu_mhz_host()
 {
     tt::KeepErrno ke;
-    static const unsigned mhz = [] {
+    static unsigned *slot = nullptr;
+    return cache_once(slot, [] {
         long long v = atoll(read_line("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency").c_str());
         if (v > 0) return (unsigned)(v / 1000);
         v = atoll(read_line("/sys/devices/system/cpu/cpu0/acpi_cppc/nominal_freq").c_str());
@@ -518,8 +537,7 @@ unsigned cpu_mhz_host()
             if (m > 0) return (unsigned)((m + 5) / 10) * 10;
         }
         return 3000u;
-    }();
-    return mhz;
+    });
 }
 /* The reported nominal clock: cpu_mhz_host() at the prefix's first start on this CPU, persisted with the CPU's brand
  * string in Titania's private registry data (registry.cpp seed_identity, PRIVATE_KEY\Cpu; HARDWARE ~MHz reads the same value), so a cTDP or
@@ -527,13 +545,13 @@ unsigned cpu_mhz_host()
  * source used, never moves it (review 136 X5); another CPU (a new brand string) is measured again. */
 unsigned cpu_mhz()
 {
-    static const unsigned mhz = [] {
+    static unsigned *slot = nullptr;
+    return cache_once(slot, [] {
         std::string brand; uint32_t d = 0;
         if (tt_reg_private_get(u"Cpu", u"Brand", nullptr, &brand) && brand == cpu_brand() && tt_reg_private_get(u"Cpu", u"MHz", &d, nullptr) && d)
             return (unsigned)d;
         return cpu_mhz_host();
-    }();
-    return mhz;
+    });
 }
 /* stable per interface name (iphlpapi's formula since its start) */
 void adapter_guid(const std::string &name, void *out)
@@ -556,13 +574,13 @@ std::string guid_string(const void *g16)
 uint32_t sid_part(int i)
 {
     struct parts { uint32_t v[3]; };
-    static const parts p = [] {
+    static parts *slot = nullptr;
+    return cache_once(slot, [] {
         parts r;
         uint64_t h = TT_FNV1A_64_LEGACY_OFFSET; /* persisted machine SID formula; keep legacy offset */
         for (int k = 0; k < 3; k++) { h = fnv(machine_id(), h); h = (h ^ (uint64_t)k) * TT_FNV1A_64_PRIME; r.v[k] = (uint32_t)(h >> 16) | 0x10000000u; }
         return r;
-    }();
-    return p.v[i];
+    }).v[i];
 }
 void user_sid_bytes(uint8_t out[28])
 {
@@ -573,12 +591,12 @@ void user_sid_bytes(uint8_t out[28])
 }
 std::string user_sid_string()
 {
-    static const std::string s = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         char b[64];
         snprintf(b, sizeof b, "S-1-5-21-%u-%u-%u-1000", sid_part(0), sid_part(1), sid_part(2));
         return std::string(b);
-    }();
-    return s;
+    });
 }
 /* (WMI's Win32_OperatingSystem SerialNumber formula since its start) */
 std::string product_id()
@@ -631,11 +649,11 @@ std::string host_dns_name()
 }
 std::string dns_host_name()
 {
-    static const std::string name = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         std::string s = reg_sz(u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", u"Hostname");
         return s.empty() ? host_dns_name() : s;
-    }();
-    return name;
+    });
 }
 /* the adapter's burned-in address (ETHTOOL_GPERMADDR, no privilege needed); false: none (virtual) or unknown */
 bool permanent_mac(const std::string &ifname, unsigned char out[8], unsigned *len)
@@ -659,16 +677,18 @@ bool permanent_mac(const std::string &ifname, unsigned char out[8], unsigned *le
 }
 std::string computer_name()
 {
-    static const std::string name = [] {
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
         std::string s = reg_sz(u"System\\CurrentControlSet\\Control\\ComputerName\\ComputerName", u"ComputerName");
         return s.empty() ? host_computer_name() : s;
-    }();
-    return name;
+    });
 }
 std::string dns_domain()
 {
-    static const std::string d = reg_sz(u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", u"Domain");
-    return d;
+    static std::string *slot = nullptr;
+    return cache_once(slot, [] {
+        return reg_sz(u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", u"Domain");
+    });
 }
 std::string machine_guid() { return reg_sz(u"Software\\Microsoft\\Cryptography", u"MachineGuid"); }
 
@@ -736,18 +756,26 @@ static bool fsid_stable(unsigned long type)
 static bool vol_get(const std::u16string &name, uint32_t *v) { return tt_reg_private_get(u"Volumes", name.c_str(), v, nullptr); }
 /* stores v unless another process stored one first; returns what is stored */
 static uint32_t vol_put(const std::u16string &name, uint32_t v) { return tt_reg_private_dword_once(u"Volumes", name.c_str(), v); }
-static dev_t c_dev() { static const dev_t d = [] { struct stat st; std::string p = std::string(tt_prefix ? tt_prefix : "") + "/drive_c"; return stat(p.c_str(), &st) ? (dev_t)-1 : st.st_dev; }(); return d; }
+static dev_t c_dev()
+{
+    static dev_t *slot = nullptr;
+    return cache_once(slot, [] {
+        struct stat st;
+        std::string p = std::string(tt_prefix ? tt_prefix : "") + "/drive_c";
+        return stat(p.c_str(), &st) ? (dev_t)-1 : st.st_dev;
+    });
+}
 static uint32_t c_serial()
 {
-    static const uint32_t s = [] {
+    static uint32_t *slot = nullptr;
+    return cache_once(slot, [] {
         uint32_t v;
         if (vol_get(u"C:", &v)) return v;
         std::string g = machine_guid();
         for (auto &c : g) c = (char)tolower((unsigned char)c);
         v = fold(fnv(g.empty() ? std::string(tt_prefix ? tt_prefix : "") : g, fnv("volume-c")));
         return g.empty() ? v : vol_put(u"C:", v);
-    }();
-    return s;
+    });
 }
 /* the drive letter whose root is on `dev` (the first; '?' for none) */
 static char drive_of(dev_t dev)
@@ -840,11 +868,12 @@ static std::string block_identity(dev_t dev)
  * device, to pin the persisted key's choice on a fake /sys (tests/fingerprint.sh) */
 static bool test_voldev(dev_t *dev)
 {
-    static const long long d = [] {
+    static long long *slot = nullptr;
+    long long d = cache_once(slot, [] {
         const char *e = getenv("TITANIA_FP_VOLDEV");
         unsigned ma, mi;
         return !fp_root().empty() && e && sscanf(e, "%u:%u", &ma, &mi) == 2 ? (long long)makedev(ma, mi) : -1ll;
-    }();
+    });
     if (d < 0) return false;
     *dev = (dev_t)d;
     return true;
