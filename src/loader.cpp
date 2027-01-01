@@ -6525,26 +6525,52 @@ __asm__(
     "tt_eos_invoke_mapview:\n"
     "    .cfi_startproc\n"
     "    pushq %rbp\n"
+    "    .cfi_def_cfa_offset 16\n"
+    "    .cfi_offset %rbp, -16\n"
     "    pushq %rbx\n"
+    "    .cfi_def_cfa_offset 24\n"
+    "    .cfi_offset %rbx, -24\n"
     "    pushq %r12\n"
+    "    .cfi_def_cfa_offset 32\n"
+    "    .cfi_offset %r12, -32\n"
     "    pushq %r13\n"
+    "    .cfi_def_cfa_offset 40\n"
+    "    .cfi_offset %r13, -40\n"
     "    pushq %r14\n"
+    "    .cfi_def_cfa_offset 48\n"
+    "    .cfi_offset %r14, -48\n"
     "    pushq %r15\n"
+    "    .cfi_def_cfa_offset 56\n"
+    "    .cfi_offset %r15, -56\n"
     "    movq %rsp, %r12\n"
+    "    .cfi_def_cfa_register %r12\n"
     "    movq %rdx, %rax\n"
     "    movq %r8,  %rdx\n"
     "    movq %rdi, %rsp\n"
     "    movq %rsi, %rbp\n"
+    "    xorl %ebx, %ebx\n"
+    "    xorl %edi, %edi\n"
+    "    xorl %esi, %esi\n"
+    "    xorl %r13d, %r13d\n"
+    "    xorl %r14d, %r14d\n"
+    "    xorl %r15d, %r15d\n"
     "    callq *%rax\n"
     "    movq %gs:0x30, %rcx\n"
     "    movb $0, 0x340(%rcx)\n"
     "    movq %r12, %rsp\n"
+    "    .cfi_def_cfa_register %rsp\n"
     "    popq %r15\n"
+    "    .cfi_def_cfa_offset 48\n"
     "    popq %r14\n"
+    "    .cfi_def_cfa_offset 40\n"
     "    popq %r13\n"
+    "    .cfi_def_cfa_offset 32\n"
     "    popq %r12\n"
+    "    .cfi_def_cfa_offset 24\n"
     "    popq %rbx\n"
+    "    .cfi_def_cfa_offset 16\n"
     "    popq %rbp\n"
+    "    .cfi_def_cfa_offset 8\n"
     "    ret\n"
     "    .cfi_endproc\n"
     ".size tt_eos_invoke_mapview, . - tt_eos_invoke_mapview\n"
@@ -6668,37 +6694,43 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
                 req.secs[i].is_data = secs[i].is_data ? 1 : 0;
             }
             std::vector<tt_eos_saved_page> spages;
+            bool spages_ok = saved_text.empty();
             if (!saved_text.empty() && tt::try_vec_grow(spages, saved_text.size())) {
                 for (const auto &sp : saved_text) spages.push_back({ sp.rva, sp.bytes });
                 req.saved_pages = spages.data();
                 req.n_saved_pages = spages.size();
+                spages_ok = true;
             }
-            if (g_eos_mapview_diag) {
-                req.pre_mmap_diag = g_eos_mapview_diag;
-                req.diag_teb = teb;
-                g_eos_mapview_diag = nullptr;
-            }
-            uint8_t *win_buf = (uint8_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
-            uint8_t saved_win[0x200];
-            memcpy(saved_win, win_buf, sizeof saved_win);
-            memset(win_buf, 0, sizeof saved_win);
-            void *view_base = base;
-            SIZE_T view_size = L.size;
-            uint64_t mv_args[10] = {
-                (uint64_t)(uintptr_t)TT_EOS_MAP_MAGIC_HANDLE,
-                ~0ull,
-                (uint64_t)(uintptr_t)&view_base,
-                0ull, 0ull, 0ull,
-                (uint64_t)(uintptr_t)&view_size,
-                1ull, 0ull, 0x40ull
-            };
-            set_req(&req);
-            (void)tt_eos_invoke_mapview(win_buf + 0x180, win_buf + 0x1B0, mv_tramp, mv_stub, mv_args);
-            set_req(nullptr);
-            memcpy(win_buf, saved_win, sizeof saved_win);
-            if (req.executed) {
-                if (!req.ok && err_out) *err_out = req.err_out ? req.err_out : EIO;
-                return req.ok != 0;
+            if (spages_ok) {
+                if (g_eos_mapview_diag) {
+                    req.pre_mmap_diag = g_eos_mapview_diag;
+                    req.diag_teb = teb;
+                    g_eos_mapview_diag = nullptr;
+                }
+                uint8_t *win_buf = (uint8_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
+                uint8_t saved_win[0x200];
+                memcpy(saved_win, win_buf, sizeof saved_win);
+                memset(win_buf, 0, sizeof saved_win);
+                void **win_view_base = (void **)(win_buf + 0x1E0);
+                SIZE_T *win_view_size = (SIZE_T *)(win_buf + 0x1E8);
+                *win_view_base = base;
+                *win_view_size = L.size;
+                uint64_t mv_args[10] = {
+                    (uint64_t)(uintptr_t)TT_EOS_MAP_MAGIC_HANDLE,
+                    ~0ull,
+                    (uint64_t)(uintptr_t)win_view_base,
+                    0ull, 0ull, 0ull,
+                    (uint64_t)(uintptr_t)win_view_size,
+                    1ull, 0ull, 0x40ull
+                };
+                set_req(&req);
+                (void)tt_eos_invoke_mapview(win_buf + 0x180, win_buf + 0x1B0, mv_tramp, mv_stub, mv_args);
+                set_req(nullptr);
+                memcpy(win_buf, saved_win, sizeof saved_win);
+                if (req.executed) {
+                    if (!req.ok && err_out) *err_out = req.err_out ? req.err_out : EIO;
+                    return req.ok != 0;
+                }
             }
         }
         if (g_eos_mapview_diag) {

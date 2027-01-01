@@ -10268,7 +10268,9 @@ try:
     open(hc, "w").write(r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <elf.h>
 #include <fcntl.h>
+#include <link.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -10278,6 +10280,7 @@ try:
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+static void *(*real_dlopen)(const char *, int);
 static int (*real_prctl)(int, ...);
 static long (*real_syscall)(long, ...);
 static int (*real_sigaction)(int, const struct sigaction *, struct sigaction *);
@@ -10324,9 +10327,58 @@ static int addr_in_ntdll_rx(void *addr) {
     return 0;
 }
 static void ensure_syms(void) {
+    if (!real_dlopen) real_dlopen = dlsym(RTLD_NEXT, "dlopen");
     if (!real_prctl) real_prctl = dlsym(RTLD_NEXT, "prctl");
     if (!real_syscall) real_syscall = dlsym(RTLD_NEXT, "syscall");
     if (!real_sigaction) real_sigaction = dlsym(RTLD_NEXT, "sigaction");
+}
+int prctl(int op, ...);
+long syscall(long nr, ...);
+int sigaction(int sig, const struct sigaction *act, struct sigaction *old);
+static int patch_ntdll_gotplt(struct dl_phdr_info *info, size_t sz, void *data) {
+    (void)sz; (void)data;
+    if (!info->dlpi_name) return 0;
+    size_t nl = strlen(info->dlpi_name);
+    if (nl < 9 || strcmp(info->dlpi_name + nl - 9, "/ntdll.so") != 0) return 0;
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+        const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_DYNAMIC) continue;
+        const Elf64_Dyn *dyn = (const Elf64_Dyn *)(info->dlpi_addr + ph->p_vaddr);
+        const char *strtab = NULL;
+        const Elf64_Sym *symtab = NULL;
+        const Elf64_Rela *jmprel = NULL;
+        size_t pltrelsz = 0;
+        for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
+            uintptr_t p = (uintptr_t)d->d_un.d_ptr;
+            uintptr_t fp = (p && p < (uintptr_t)info->dlpi_addr) ? (uintptr_t)info->dlpi_addr + p : p;
+            if (d->d_tag == DT_STRTAB) strtab = (const char *)fp;
+            else if (d->d_tag == DT_SYMTAB) symtab = (const Elf64_Sym *)fp;
+            else if (d->d_tag == DT_JMPREL) jmprel = (const Elf64_Rela *)fp;
+            else if (d->d_tag == DT_PLTRELSZ) pltrelsz = (size_t)d->d_un.d_val;
+        }
+        if (jmprel && pltrelsz && symtab && strtab) {
+            size_t n = pltrelsz / sizeof(Elf64_Rela);
+            for (size_t k = 0; k < n; k++) {
+                if (ELF64_R_TYPE(jmprel[k].r_info) != R_X86_64_JUMP_SLOT) continue;
+                void **slot = (void **)(info->dlpi_addr + jmprel[k].r_offset);
+                const char *nm = strtab + symtab[ELF64_R_SYM(jmprel[k].r_info)].st_name;
+                if (!strcmp(nm, "prctl")) { if (!real_prctl) real_prctl = *slot; *slot = (void *)prctl; }
+                else if (!strcmp(nm, "syscall")) { if (!real_syscall) real_syscall = *slot; *slot = (void *)syscall; }
+                else if (!strcmp(nm, "sigaction")) { if (!real_sigaction) real_sigaction = *slot; *slot = (void *)sigaction; }
+            }
+        }
+    }
+    return 1;
+}
+void *dlopen(const char *path, int flags) {
+    ensure_syms();
+    void *h = real_dlopen ? real_dlopen(path, flags) : NULL;
+    if (h && path) {
+        size_t pl = strlen(path);
+        if (pl >= 9 && !strcmp(path + pl - 9, "/ntdll.so"))
+            dl_iterate_phdr(patch_ntdll_gotplt, NULL);
+    }
+    return h;
 }
 __attribute__((constructor)) static void init(void) { ensure_syms(); }
 static void bogus_sigsys(int sig, siginfo_t *si, void *ucv) { (void)sig; (void)si; (void)ucv; }

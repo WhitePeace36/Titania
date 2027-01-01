@@ -1309,7 +1309,9 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                             uintptr_t r3 = (cur_sp + 8u <= sbase) ? *(const uintptr_t *)cur_sp : 1u;
                                             int no_host_ptr = 1;
                                             for (uintptr_t spq = (uintptr_t)rsp; spq + 8u <= sbase && spq < (uintptr_t)rsp + 0x200u; spq += 8u) {
-                                                if (v19_addr_in_host_exe(*(const void *const *)spq)) no_host_ptr = 0;
+                                                uint64_t qv = *(const uint64_t *)spq;
+                                                if (qv >= 0x700000000000ULL || v19_addr_in_host_exe((const void *)(uintptr_t)qv))
+                                                    no_host_ptr = 0;
                                             }
                                             if (r3 == 0u && no_host_ptr) win_unwind_ok = 1;
                                         }
