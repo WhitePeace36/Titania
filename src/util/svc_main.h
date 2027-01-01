@@ -19,11 +19,11 @@ static inline void tt_svchost_service_main(const char16_t *def_name, DWORD argc,
 {
     const WCHAR *svc_name = reinterpret_cast<const WCHAR *>(def_name);
     if (argc > 0) {
-        if (!argv || !tt_mem_readable(argv, sizeof(WCHAR *))) return;
+        if (!argv) return;
         const WCHAR *a0 = nullptr;
-        memcpy(&a0, argv, sizeof a0);
+        if (!tt_peek_copy(&a0, argv, sizeof a0)) return;
         size_t n = 0;
-        if (!a0 || !tt_safe_cwcsnlen(a0, 256, &n) || n == 0) return;
+        if (!a0 || !tt_safe_cwcsnlen(a0, 256, &n) || n == 0 || n >= 256) return;
         svc_name = a0;
     }
     using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);

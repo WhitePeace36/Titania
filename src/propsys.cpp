@@ -5905,12 +5905,15 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
     if (utype == 0 /* STRRET_WSTR */) {
         const WCHAR *ws = sr->pOleStr;
         if (!ws) return E_INVALIDARG_;
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(ws, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
-        WCHAR *copy = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
+        std::u16string wsnap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(ws, wsnap, false, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+        size_t wchars = 0, wbytes = 0;
+        if (!tt::checked_add(wsnap.size(), (size_t)1u, &wchars) ||
+            !tt::checked_mul(wchars, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY_;
+        WCHAR *copy = (WCHAR *)co_alloc(wbytes);
         if (!copy) return E_OUTOFMEMORY_;
-        if (len) memcpy(copy, ws, len * sizeof(WCHAR));
-        copy[len] = 0;
+        memcpy(copy, wsnap.c_str(), wbytes);
         empty.vt = VT_LPWSTR;
         empty.pwszVal = copy;
         write_pv(ppropvar, empty);
@@ -5961,14 +5964,19 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
         if (iElem >= v.ca.cElems || !v.ca.pElems) return E_INVALIDARG_;
         if (base == VT_LPWSTR) {
             WCHAR *const *arr = (WCHAR *const *)v.ca.pElems;
-            if (!tt_mem_readable(arr + iElem, sizeof(WCHAR *))) return E_INVALIDARG_;
-            const WCHAR *s = arr[iElem];
-            size_t len = 0;
-            if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &len)) return E_INVALIDARG_;
-            WCHAR *copy = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
+            const WCHAR *s = nullptr;
+            if (!tt_peek_copy(&s, arr + iElem, sizeof(WCHAR *))) return E_INVALIDARG_;
+            std::u16string wsnap;
+            if (s) {
+                bool oom = false;
+                if (!tt_peek_guest_wstr(s, wsnap, false, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+            }
+            size_t wchars = 0, wbytes = 0;
+            if (!tt::checked_add(wsnap.size(), (size_t)1u, &wchars) ||
+                !tt::checked_mul(wchars, sizeof(WCHAR), &wbytes)) return E_OUTOFMEMORY_;
+            WCHAR *copy = (WCHAR *)co_alloc(wbytes);
             if (!copy) return E_OUTOFMEMORY_;
-            if (len) memcpy(copy, s, len * sizeof(WCHAR));
-            copy[len] = 0;
+            memcpy(copy, wsnap.c_str(), wbytes);
             empty.vt = VT_LPWSTR; empty.pwszVal = copy;
             write_pv(out, empty);
             return S_OK;

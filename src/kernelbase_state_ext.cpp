@@ -1870,8 +1870,18 @@ static WINAPI BOOL tt_EnumerateStateAtomValues(HANDLE atom, void *buf, UINT32 *b
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
         }
+        if (!tt::try_vec_grow(items, slot->staged.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         for (const auto &kv : slot->staged) {
-            items.emplace_back(1u, kv.second.type, kv.second.data ? (UINT32)kv.second.data->size() : 0u, kv.second.orig_name);
+            std::u16string orig;
+            if (!tt::try_str_reserve(orig, kv.second.orig_name.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            orig = kv.second.orig_name;
+            items.emplace_back(1u, kv.second.type, kv.second.data ? (UINT32)kv.second.data->size() : 0u, std::move(orig));
         }
     }
     DWORD err = 0;
@@ -3288,6 +3298,9 @@ static void signal_gp_events(bool machine)
     {
         tt::ScopedLock lk(g_gp_mu);
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
+            if (!tt::try_vec_grow(to_signal, to_signal.size() + 1u) ||
+                !tt::try_vec_grow(to_release, to_release.size() + 2u))
+                break;
             tt_object *live = tt_handle_get(it->ev, TT_OBJ_EVENT);
             if (live != it->obj) {
                 if (live) to_release.push_back(live);

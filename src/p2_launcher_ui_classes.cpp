@@ -5869,10 +5869,14 @@ public:
     HRESULT WINAPI HrInit() override { pthread_mutex_lock(&mu_); inited_ = true; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI AddTab(HWND hwnd) override
     {
+        HRESULT hr = S_OK;
         pthread_mutex_lock(&mu_);
-        if (hwnd && std::find(tabs_.begin(), tabs_.end(), hwnd) == tabs_.end()) tabs_.push_back(hwnd);
+        if (hwnd && std::find(tabs_.begin(), tabs_.end(), hwnd) == tabs_.end()) {
+            if (tt::try_vec_grow(tabs_, tabs_.size() + 1u)) tabs_.push_back(hwnd);
+            else hr = E_OUTOFMEMORY;
+        }
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI DeleteTab(HWND hwnd) override
     {
@@ -6729,10 +6733,11 @@ private:
     {
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
-        snap.reserve(nodes_.size());
-        for (auto &n : nodes_) {
-            if (n.box) n.box->pin();
-            snap.push_back(n.box);
+        if (tt::try_vec_grow(snap, nodes_.size())) {
+            for (auto &n : nodes_) {
+                if (n.box) n.box->pin();
+                snap.push_back(n.box);
+            }
         }
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
@@ -6749,6 +6754,7 @@ private:
         auto visit = [&](auto &&self, int parent) -> void {
             for (size_t i = 0; i < nodes_.size(); i++) {
                 if (nodes_[i].parent == parent) {
+                    if (!tt::try_vec_grow(out, out.size() + 1u)) return;
                     out.push_back((int)i);
                     if (nodes_[i].expanded) self(self, (int)i);
                 }
@@ -8183,18 +8189,33 @@ public:
         std::u16string k, v;
         if (!tt_read_guest_wstr(name, k)) return E_INVALIDARG;
         if (val && !tt_read_guest_wstr(val, v)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); props_[k] = v; pthread_mutex_unlock(&mu_);
-        return S_OK;
+        HRESULT hr = S_OK;
+        pthread_mutex_lock(&mu_);
+        auto it = props_.find(k);
+        if (it != props_.end()) {
+            it->second = std::move(v);
+        } else if (tt::try_alloc_probe(sizeof(std::pair<const std::u16string, std::u16string>) + 64u)) {
+            props_.emplace(std::move(k), std::move(v));
+        } else {
+            hr = E_OUTOFMEMORY;
+        }
+        pthread_mutex_unlock(&mu_);
+        return hr;
     }
     HRESULT WINAPI GetProperty(VARIANT_BOOL, BSTR name, BSTR *out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         std::u16string k, v;
         if (!tt_read_guest_wstr(name, k)) return E_INVALIDARG;
+        HRESULT hr = S_OK;
         pthread_mutex_lock(&mu_);
         auto it = props_.find(k);
-        if (it != props_.end()) v = it->second;
+        if (it != props_.end()) {
+            if (tt::try_str_reserve(v, it->second.size())) v = it->second;
+            else hr = E_OUTOFMEMORY;
+        }
         pthread_mutex_unlock(&mu_);
+        if (hr < 0) return hr;
         return p2l_poke_bstr(out, tt_alloc_bstr(v));
     }
     HRESULT WINAPI put_EventHandled(VARIANT_BOOL) override { return S_OK; }

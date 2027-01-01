@@ -1419,13 +1419,10 @@ static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
     for (size_t i = 0; i < n; i++) {
         const dump_item &it = items[i];
         char line[512];
-        size_t flen = 0;
-        if (it.rec.filename && tt_safe_strnlen(it.rec.filename, 1, 260, &flen) && flen > 0) {
-            char fname[261];
-            memcpy(fname, it.rec.filename, flen);
-            fname[flen] = 0;
-            snprintf(line, sizeof(line), "%s(%d) : {%ld} block at %p, %zu bytes long.\n",
-                     fname, it.rec.line_number, (long)it.rec.request_num, it.ptr, it.rec.size);
+        std::string fname;
+        if (it.rec.filename && tt_peek_guest_astr(it.rec.filename, fname, false) && !fname.empty()) {
+            snprintf(line, sizeof(line), "%.260s(%d) : {%ld} block at %p, %zu bytes long.\n",
+                     fname.c_str(), it.rec.line_number, (long)it.rec.request_num, it.ptr, it.rec.size);
         } else {
             snprintf(line, sizeof(line), "{%ld} block at %p, %zu bytes long.\n",
                      (long)it.rec.request_num, it.ptr, it.rec.size);

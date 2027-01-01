@@ -988,12 +988,11 @@ static HWND WINAPI tt_capCreateCaptureWindowW(LPCWSTR lpszWindowName, DWORD dwSt
     std::u16string title;
     const WCHAR *title_ptr = nullptr;
     if (lpszWindowName) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(lpszWindowName, 4096, &len)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        bool oom = false;
+        if (!tt_peek_guest_wstr(lpszWindowName, title, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        title.assign((const char16_t *)lpszWindowName, len);
         title_ptr = (const WCHAR *)title.c_str();
     }
 

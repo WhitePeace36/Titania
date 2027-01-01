@@ -7045,10 +7045,9 @@ static WINAPI NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
 
             std::shared_ptr<kmt_resource_obj> res_obj;
             if (ca_err == KMT_STATUS_SUCCESS && create_res) {
-                bool probe_ok = h_global ? kmt_try_hash_insert2(st->global_resources, st->resources)
-                                         : tt::try_hash_insert_probe(st->resources);
-                if (!probe_ok) ca_err = KMT_STATUS_NO_MEMORY;
-                else if (!(res_obj = tt::try_make_shared<kmt_resource_obj>())) ca_err = KMT_STATUS_NO_MEMORY;
+                if (!(res_obj = tt::try_make_shared<kmt_resource_obj>())) ca_err = KMT_STATUS_NO_MEMORY;
+                else if (!(h_global ? kmt_try_hash_insert2(st->global_resources, st->resources)
+                                    : tt::try_hash_insert_probe(st->resources))) ca_err = KMT_STATUS_NO_MEMORY;
                 else if (!(h_res = alloc_handle_locked(st))) ca_err = KMT_STATUS_NO_MEMORY;
                 else {
                     res_obj->shared = create_shared;

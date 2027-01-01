@@ -8,6 +8,7 @@
 #include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -671,12 +672,9 @@ void tt_user_on_keymap_changed(HANDLE old_active, HANDLE new_active, const HANDL
 static WINAPI BOOL tt_TitaniaTestSetKeymap(LPCSTR layout)
 {
     if (!test_hooks_on() || !layout) return FALSE;
-    size_t len = 0;
-    if (!tt_safe_strnlen(layout, 1, 64, &len) || len == 0 || len >= 64) return FALSE;
-    char buf[64];
-    memcpy(buf, layout, len);
-    buf[len] = 0;
-    return tt_kbd_test_set_keymap(buf) ? TRUE : FALSE;
+    std::string buf;
+    if (!tt_peek_guest_astr(layout, buf, false) || buf.empty() || buf.size() >= 64) return FALSE;
+    return tt_kbd_test_set_keymap(buf.c_str()) ? TRUE : FALSE;
 }
 static int kbd_list_raw_all(HANDLE *sbo, size_t sbo_cap, std::vector<HANDLE> &ov, HANDLE **out_ptr)
 {
@@ -852,12 +850,16 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
 }
 static WINAPI TT_NOSP HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 {
-    size_t len = 0;
-    if (!n || !tt_safe_strnlen(n, 1, 16, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-    if (len >= 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     WCHAR w[16];
-    for (size_t i = 0; i < len; i++) w[i] = (BYTE)n[i];
-    w[len] = 0;
+    size_t len = 0;
+    for (; len < 16; len++) {
+        unsigned char ch = 0;
+        if (!tt_peek_copy(&ch, n + len, 1)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+        w[len] = (WCHAR)ch;
+        if (ch == 0) break;
+    }
+    if (len >= 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     return tt_LoadKeyboardLayoutW(w, f);
 }
 static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
@@ -2762,9 +2764,11 @@ static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int c
 static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f)
 {
     if ((uintptr_t)n < 0x10000) return tt_LoadImageW(i, (LPCWSTR)n, t, cx, cy, f);   /* MAKEINTRESOURCE ids pass through */
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(n, 32768, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-    WCHAR *w = tt_acp2w(n, (int)len);
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(n, s, false, &oom)) { tt_set_last_error(oom ? 14 /* ERROR_OUTOFMEMORY */ : ERROR_NOACCESS); return NULL; }
+    if (s.size() > (size_t)INT_MAX) { tt_set_last_error(14 /* ERROR_OUTOFMEMORY */); return NULL; }
+    WCHAR *w = tt_acp2w(s.data(), (int)s.size());
     if (!w) { tt_set_last_error(14 /* ERROR_OUTOFMEMORY */); return NULL; }
     HANDLE r = tt_LoadImageW(i, w, t, cx, cy, f);
     free(w);
@@ -2774,9 +2778,11 @@ static WINAPI HANDLE tt_LoadBitmapW(HINSTANCE i, LPCWSTR n) { return load_bitmap
 static WINAPI HANDLE tt_LoadBitmapA(HINSTANCE i, LPCSTR n)
 {
     if ((uintptr_t)n < 0x10000) return load_bitmap(i, (LPCWSTR)n, 0, 0, 0);
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(n, 32768, &len)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-    WCHAR *w = tt_acp2w(n, (int)len);
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(n, s, false, &oom)) { tt_set_last_error(oom ? 14 /* ERROR_OUTOFMEMORY */ : ERROR_NOACCESS); return NULL; }
+    if (s.size() > (size_t)INT_MAX) { tt_set_last_error(14 /* ERROR_OUTOFMEMORY */); return NULL; }
+    WCHAR *w = tt_acp2w(s.data(), (int)s.size());
     if (!w) { tt_set_last_error(14 /* ERROR_OUTOFMEMORY */); return NULL; }
     HANDLE r = load_bitmap(i, w, 0, 0, 0);
     free(w);

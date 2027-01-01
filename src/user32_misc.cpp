@@ -4617,7 +4617,7 @@ size_t attached_queue_tids_sbo(DWORD tid, DWORD *sbo, size_t cap, std::vector<DW
     if (!tid) return 0;
     if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) {
         if (cap > 0) { sbo[0] = tid; return 1; }
-        if (overflow && tt::try_vec_grow(*overflow, 1)) { overflow->push_back(tid); return 1; }
+        if (overflow && tt::try_vec_grow(*overflow, overflow->size() + 1u)) { overflow->push_back(tid); return 1; }
         return 0;
     }
     pthread_mutex_lock(&attach_lock);

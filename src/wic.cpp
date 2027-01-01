@@ -503,7 +503,8 @@ public:
     HRESULT WINAPI InitializeFromFilename(const WCHAR *name, DWORD access) override
     {
         std::u16string wname;
-        if (!name || !tt_read_guest_wstr(name, wname, 32768)) return E_INVALIDARG;
+        bool oom = false;
+        if (!name || !tt_peek_guest_wstr(name, wname, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         const WCHAR *safe_name = (const WCHAR *)wname.c_str();
         if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
         if (access & 0x40000000 /* GENERIC_WRITE */) {
@@ -517,6 +518,7 @@ public:
             return S_OK;
         }
         char *u8 = tt_w2u(safe_name, -1);
+        if (!u8) return E_OUTOFMEMORY;
         char *path = tt_win_to_unix(u8);
         free(u8);
         if (!path) return WIC_HR_WIN32(3);

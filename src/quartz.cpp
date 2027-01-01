@@ -994,16 +994,14 @@ public:
     {
         AsyncGate::drain_retired();
         ChangeToken::drain_retired();
-        std::vector<FilterBox *> drop;
+        std::vector<FilterBox *> drop, drop_worker;
         {
             tt::ScopedLock al(async_lock_);
             drop.swap(abandoned_boxes_);
-            if (async_dead_ && !worker_boxes_.empty()) {
-                drop.insert(drop.end(), worker_boxes_.begin(), worker_boxes_.end());
-                worker_boxes_.clear();
-            }
+            if (async_dead_) drop_worker.swap(worker_boxes_);
         }
         for (auto *b : drop) b->unpin();
+        for (auto *b : drop_worker) b->unpin();
     }
     ULONG WINAPI Release() override
     {
@@ -3006,14 +3004,20 @@ public:
         HRESULT ret = S_OK;
         std::vector<FilterBox *> fs = snapshot_ordered_boxes();
         bool on_worker = false;
+        bool oom = false;
         size_t base = 0;
         {
             tt::ScopedLock al(async_lock_);
             on_worker = async_tid_set_ && async_tid_ == tt_fiber_id();
             if (on_worker) {
                 base = worker_boxes_.size();
-                worker_boxes_.insert(worker_boxes_.end(), fs.begin(), fs.end());
+                if (!tt::try_vec_grow(worker_boxes_, base + fs.size())) oom = true;
+                else worker_boxes_.insert(worker_boxes_.end(), fs.begin(), fs.end());
             }
+        }
+        if (oom) {
+            for (auto *b : fs) b->unpin();
+            return E_OUTOFMEMORY;
         }
         tt::CallRefs app_refs;
         if (!on_worker) {
@@ -3071,8 +3075,12 @@ public:
         async_dead_ = true;
         if (ref) __atomic_store_n(&worker_ref_abandoned_, true, __ATOMIC_RELEASE);
         if (!plain || (!tt_unwind_ending && !tt_nosuspend)) {
-            abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
-            worker_boxes_.clear();
+            if (abandoned_boxes_.empty()) {
+                abandoned_boxes_.swap(worker_boxes_);
+            } else if (tt::try_vec_grow(abandoned_boxes_, abandoned_boxes_.size() + worker_boxes_.size())) {
+                abandoned_boxes_.insert(abandoned_boxes_.end(), worker_boxes_.begin(), worker_boxes_.end());
+                worker_boxes_.clear();
+            }
         }
         if (async_tid_set_) {
             for (size_t i = changers_.size(); i--;)

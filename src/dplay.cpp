@@ -2779,7 +2779,7 @@ static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
     if (ansi) {
         if (dn.lpszShortNameA) {
             std::string a;
-            if (tt_read_guest_astr(dn.lpszShortNameA, a, 256)) {
+            if (tt_peek_guest_astr(dn.lpszShortNameA, a, false)) {
                 dst.short_name = a;
                 for (unsigned char c : a) dst.short_name_w.push_back((WCHAR)c);
                 if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
@@ -2787,7 +2787,7 @@ static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
         }
         if (dn.lpszLongNameA) {
             std::string a;
-            if (tt_read_guest_astr(dn.lpszLongNameA, a, 256)) {
+            if (tt_peek_guest_astr(dn.lpszLongNameA, a, false)) {
                 dst.long_name = a;
                 for (unsigned char c : a) dst.long_name_w.push_back((WCHAR)c);
                 if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
@@ -2796,7 +2796,7 @@ static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
     } else {
         if (dn.lpszShortName) {
             std::u16string w;
-            if (tt_read_guest_wstr(dn.lpszShortName, w, 256)) {
+            if (tt_peek_guest_wstr(dn.lpszShortName, w, false)) {
                 for (char16_t c : w) {
                     dst.short_name_w.push_back((WCHAR)c);
                     dst.short_name.push_back(c < 0x80 ? (char)c : '?');
@@ -2806,7 +2806,7 @@ static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
         }
         if (dn.lpszLongName) {
             std::u16string w;
-            if (tt_read_guest_wstr(dn.lpszLongName, w, 256)) {
+            if (tt_peek_guest_wstr(dn.lpszLongName, w, false)) {
                 for (char16_t c : w) {
                     dst.long_name_w.push_back((WCHAR)c);
                     dst.long_name.push_back(c < 0x80 ? (char)c : '?');
@@ -3499,13 +3499,13 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     std::vector<uint16_t> pw_u16;
     if (ansi && req_sd.lpszPasswordA) {
         std::string a;
-        if (tt_read_guest_astr(req_sd.lpszPasswordA, a, 256) && !a.empty()) {
+        if (tt_peek_guest_astr(req_sd.lpszPasswordA, a, false) && !a.empty()) {
             for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
             pw_u16.push_back(0);
         }
     } else if (!ansi && req_sd.lpszPassword) {
         std::u16string w;
-        if (tt_read_guest_wstr(req_sd.lpszPassword, w, 256) && !w.empty()) {
+        if (tt_peek_guest_wstr(req_sd.lpszPassword, w, false) && !w.empty()) {
             for (char16_t c : w) pw_u16.push_back((uint16_t)c);
             pw_u16.push_back(0);
         }
@@ -4894,11 +4894,11 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
         std::vector<uint16_t> pw_u16;
         if (ansi && req.lpszPasswordA) {
             std::string a;
-            if (tt_read_guest_astr(req.lpszPasswordA, a, 256))
+            if (tt_peek_guest_astr(req.lpszPasswordA, a, false))
                 for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
         } else if (!ansi && req.lpszPassword) {
             std::u16string w;
-            if (tt_read_guest_wstr(req.lpszPassword, w, 256))
+            if (tt_peek_guest_wstr(req.lpszPassword, w, false))
                 for (char16_t c : w) pw_u16.push_back((uint16_t)c);
         }
         pw_u16.push_back(0);

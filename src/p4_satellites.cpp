@@ -2380,7 +2380,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
             }
         }
         if (params.empty()) return S_OK;
-        if (!pprgParam) { if (pcParams) *pcParams = (ULONG)params.size(); return S_OK; } /* count-only: no allocation */
+        ULONG cnt = (ULONG)params.size();
+        if (!pprgParam) {
+            if (pcParams && !tt_poke_copy(pcParams, &cnt, sizeof(cnt))) return E_INVALIDARG;
+            return S_OK;
+        } /* count-only: no allocation */
         size_t arr_sz = sizeof(MIMEPARAMINFO_) * params.size();
         MIMEPARAMINFO_ *arr = (MIMEPARAMINFO_ *)tt_CoTaskMemAlloc(arr_sz);
         if (!arr) return E_OUTOFMEMORY;
@@ -2397,8 +2401,17 @@ struct MimeBodyImpl final : IMimeBody_sat {
                 return E_OUTOFMEMORY;
             }
         }
-        if (pcParams) *pcParams = (ULONG)params.size();
-        if (pprgParam) *pprgParam = arr;
+        if ((pcParams && !tt_poke_copy(pcParams, &cnt, sizeof(cnt))) ||
+            !tt_poke_copy(pprgParam, &arr, sizeof(arr))) {
+            ULONG zero = 0;
+            if (pcParams) (void)tt_poke_copy(pcParams, &zero, sizeof(zero));
+            for (size_t j = 0; j < params.size(); j++) {
+                if (arr[j].pszName) tt_CoTaskMemFree(arr[j].pszName);
+                if (arr[j].pszData) tt_CoTaskMemFree(arr[j].pszData);
+            }
+            tt_CoTaskMemFree(arr);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI IsContentType(LPCSTR pszPriType, LPCSTR pszSubType) override {
@@ -4457,12 +4470,21 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             }
         }
         if (att.empty()) return S_OK;
-        if (!pp) { if (pc) *pc = (ULONG)att.size(); return S_OK; } /* count-only: no allocation */
+        ULONG cnt = (ULONG)att.size();
+        if (!pp) {
+            if (pc && !tt_poke_copy(pc, &cnt, sizeof(cnt))) return E_INVALIDARG;
+            return S_OK;
+        } /* count-only: no allocation */
         HANDLE *arr = (HANDLE *)tt_CoTaskMemAlloc(sizeof(HANDLE) * att.size());
         if (!arr) return E_OUTOFMEMORY;
         memcpy(arr, att.data(), sizeof(HANDLE) * att.size());
-        if (pc) *pc = (ULONG)att.size();
-        if (pp) *pp = arr;
+        if ((pc && !tt_poke_copy(pc, &cnt, sizeof(cnt))) ||
+            !tt_poke_copy(pp, &arr, sizeof(arr))) {
+            ULONG zero = 0;
+            if (pc) (void)tt_poke_copy(pc, &zero, sizeof(zero));
+            tt_CoTaskMemFree(arr);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetAddressTable(void **pp) override {

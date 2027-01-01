@@ -3307,6 +3307,7 @@ void PresentationClock::poll_proc(void *arg)
         for (auto it = c->timers_.begin(); it != c->timers_.end(); ) {
             ClockTimerKey *k = *it;
             if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                if (!tt::try_vec_grow(to_release, to_release.size() + 1u)) break;
                 it = c->timers_.erase(it);
                 to_release.push_back(k);
             } else {
@@ -3359,11 +3360,15 @@ void PresentationClock::poll_proc(void *arg)
             for (auto it = c->timers_.begin(); it != c->timers_.end(); ) {
                 ClockTimerKey *k = *it;
                 if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                    if (!tt::try_vec_grow(to_release, to_release.size() + 1u)) break;
                     it = c->timers_.erase(it);
                     to_release.push_back(k);
                     continue;
                 }
                 if (!k->relative && ((rate > 0.0f && k->target <= fwd_lim) || (rate < 0.0f && k->target >= rev_lim))) {
+                    if (!tt::try_vec_grow(due, due.size() + 1u) ||
+                        !tt::try_vec_grow(to_release, to_release.size() + 1u))
+                        break;
                     if (!__atomic_exchange_n(&k->fired, true, __ATOMIC_ACQ_REL))
                         due.push_back(k);
                     else

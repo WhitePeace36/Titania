@@ -3510,7 +3510,10 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
                 if (wstr_ieq(h.ext.data(), h.ext.size(), ext, elen)) ok = true;
                 else if (elen > 1 && h.ext[0] != '.' && wstr_ieq(h.ext.data(), h.ext.size(), ext + 1, elen - 1)) ok = true;
             }
-            if (ok) matches.push_back(h.activate);
+            if (ok) {
+                if (!tt::try_vec_grow(matches, matches.size() + 1u)) return E_OUTOFMEMORY;
+                matches.push_back(h.activate);
+            }
         }
     }
     auto *acts_p = hold_comrefs(refs, matches);
@@ -3586,8 +3589,10 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
         tt::ScopedLock l(local_handlers_lock);
         for (size_t i = local_scheme_handlers.size(); i-- > 0;) {
             const auto &h = local_scheme_handlers[i];
-            if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, slen))
+            if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, slen)) {
+                if (!tt::try_vec_grow(matches, matches.size() + 1u)) return E_OUTOFMEMORY;
                 matches.push_back(h.activate);
+            }
         }
     }
     auto *acts_p = hold_comrefs(refs, matches);
@@ -4355,7 +4360,10 @@ void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), 
         if (schemes) {
             for (const auto &h : local_scheme_handlers) {
                 if (h.scheme.empty()) continue;
-                std::vector<WCHAR> s = h.scheme;
+                std::vector<WCHAR> s;
+                if (!tt::try_vec_grow(s, h.scheme.size() + 2u) ||
+                    !tt::try_vec_grow(items, items.size() + 1u)) break;
+                s.assign(h.scheme.begin(), h.scheme.end());
                 s.push_back(':');
                 s.push_back(0);
                 items.push_back(std::move(s));
@@ -4366,7 +4374,10 @@ void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), 
                 bool has_slash = false;
                 for (WCHAR c : h.mime) if (c == '/') { has_slash = true; break; }
                 if (!has_slash) continue;
-                std::vector<WCHAR> m = h.mime;
+                std::vector<WCHAR> m;
+                if (!tt::try_vec_grow(m, h.mime.size() + 1u) ||
+                    !tt::try_vec_grow(items, items.size() + 1u)) break;
+                m.assign(h.mime.begin(), h.mime.end());
                 m.push_back(0);
                 items.push_back(std::move(m));
             }

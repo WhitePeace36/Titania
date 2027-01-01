@@ -3731,37 +3731,59 @@ static WINAPI BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     case 0x14: { /* SPI_SETDESKWALLPAPER */
         std::string wp;
         if (p && p != (void *)(intptr_t)-1) {
+            bool oom = false;
             if (ansi) {
-                const char *s = (const char *)p;
-                size_t slen = 0;
-                if (!tt_safe_cstrnlen(s, 32768, &slen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-                WCHAR *wbuf = tt_acp2w(s, (int)slen);
-                if (wbuf) {
-                    char *u = tt_w2u(wbuf, -1);
-                    free(wbuf);
-                    if (u) { wp = u; free(u); }
+                std::string raw;
+                if (!tt_peek_guest_astr((const char *)p, raw, false, &oom)) {
+                    tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_);
+                    return FALSE;
                 }
+                if (raw.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                WCHAR *wbuf = tt_acp2w(raw.data(), (int)raw.size());
+                if (!wbuf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                char *u = tt_w2u(wbuf, -1);
+                free(wbuf);
+                if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(wp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                wp.assign(u, ulen);
+                free(u);
             } else {
-                const WCHAR *ws = (const WCHAR *)p;
-                size_t wlen = 0;
-                if (!tt_safe_cwcsnlen(ws, 32768, &wlen)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-                char *u = tt_w2u(ws, (int)wlen);
-                if (u) { wp = u; free(u); }
+                std::u16string ws;
+                if (!tt_peek_guest_wstr((const WCHAR *)p, ws, false, &oom)) {
+                    tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_);
+                    return FALSE;
+                }
+                if (ws.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                char *u = tt_w2u((const WCHAR *)ws.data(), (int)ws.size());
+                if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                size_t ulen = strlen(u);
+                if (!tt::try_str_reserve(wp, ulen)) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                wp.assign(u, ulen);
+                free(u);
             }
         }
+        std::string wp_reg;
+        if (f & 1) {
+            if (!tt::try_str_reserve(wp_reg, wp.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            wp_reg = wp;
+        }
         pthread_mutex_lock(&access_lock);
-        spi_wallpaper = wp;
+        spi_wallpaper = std::move(wp);
         pthread_mutex_unlock(&access_lock);
-        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"Wallpaper", wp.c_str());
+        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"Wallpaper", wp_reg.c_str());
         maybe_broadcast();
         return TRUE;
     }
     case 0x73: { /* SPI_GETDESKWALLPAPER */
         if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::string wp;
+        bool oom = false;
         pthread_mutex_lock(&access_lock);
-        wp = spi_wallpaper;
+        if (tt::try_str_reserve(wp, spi_wallpaper.size())) wp = spi_wallpaper;
+        else oom = true;
         pthread_mutex_unlock(&access_lock);
+        if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         if (b > 0) {
             WCHAR *wbuf = tt_u2w(wp.c_str(), -1);
             if (ansi) {

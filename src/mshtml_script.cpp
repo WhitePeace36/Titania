@@ -489,7 +489,8 @@ public:
         }
         if (!pstrName) return E_INVALIDARG;
         std::u16string nm;
-        if (!tt_read_guest_wstr(pstrName, nm, 256)) return E_INVALIDARG;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pstrName, nm, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         auto *h = lock_host();
         if (!h) return kTypeEElementNotFound;
 

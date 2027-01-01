@@ -11735,15 +11735,23 @@ static WINAPI DWORD tt_MprAdminUserOpen(HANDLE hUserSrv, const WCHAR *user, HAND
     *phUser = nullptr;
     std::u16string u;
     if (!user || !read_wstr_u16(user, u, 256) || u.empty()) return ERROR_INVALID_PARAMETER;
+    std::u16string u_key;
+    if (!tt::try_str_reserve(u_key, u.size())) return ERROR_NOT_ENOUGH_MEMORY;
+    u_key = u;
     HANDLE uh = nullptr;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         if (hUserSrv && !st.servers.count(hUserSrv)) return ERROR_INVALID_HANDLE;
-        if (!tt::try_hash_insert_probe(st.open_users) || !tt::try_hash_insert_probe(st.users))
+        bool need_user = (st.users.find(u_key) == st.users.end());
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(st.open_users, &n1) ||
+            (need_user && !tt::hash_insert_probe_bytes(st.users, &n2)) ||
+            !tt::checked_add(n1, n2, &total) ||
+            !tt::try_alloc_probe(total))
             return ERROR_NOT_ENOUGH_MEMORY;
         uh = (HANDLE)(st.next_h++);
-        st.open_users[uh] = u;
-        st.users.emplace(u, MprUserRec{});
+        st.open_users.emplace(uh, std::move(u));
+        if (need_user) st.users.emplace(std::move(u_key), MprUserRec{});
     }
     if (!tt_probe_poke_copy(phUser, &uh, sizeof uh)) {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);

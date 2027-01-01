@@ -755,7 +755,8 @@ public:
     [[gnu::noinline]] HRESULT WINAPI set_name(const WCHAR *name)
     {
         std::u16string s;
-        if (name && !tt_read_guest_wstr(name, s, 4096)) return E_INVALIDARG;
+        bool oom = false;
+        if (name && !tt_peek_guest_wstr(name, s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         tt::ScopedLock lk(lock_);
         name_ = std::move(s);
         return S_OK;

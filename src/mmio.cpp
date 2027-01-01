@@ -1329,9 +1329,9 @@ static WINAPI BOOL tt_PlaySoundA(LPCSTR name, HMODULE mod, DWORD flags)
     if (!playsound_w()) return FALSE;
     bool memory = (flags & 0x4) && (flags & 0x40004) != 0x40004;
     if (!name || memory || (uintptr_t)name < 0x10000) return playsound_w()((LPCWSTR)name, mod, flags);
-    size_t slen = 0;
-    if (!tt_safe_cstrnlen(name, 32768, &slen)) return FALSE;
-    WCHAR *w = tt_acp2w(name, (int)slen);
+    std::string s;
+    if (!tt_peek_guest_astr(name, s, false) || s.size() > (size_t)INT_MAX) return FALSE;
+    WCHAR *w = tt_acp2w(s.data(), (int)s.size());
     if (!w) return FALSE;
     BOOL r = playsound_w()(w, mod, flags);
     free(w);

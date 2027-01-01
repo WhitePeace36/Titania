@@ -504,16 +504,21 @@ void copy_missing_props(cprops *to, cprops *from)
     to->sync_archived();
 }
 
-void prop_set_move(std::vector<prop> &list, DWORD id, std::vector<BYTE> &&v)
+bool prop_set_move(std::vector<prop> &list, DWORD id, std::vector<BYTE> &&v)
 {
-    for (auto &x : list) if (x.id == id) { x.v = std::move(v); return; }
+    for (auto &x : list) if (x.id == id) { x.v = std::move(v); return true; }
+    if (!tt::try_vec_grow(list, list.size() + 1u)) return false;
     list.push_back({ id, std::move(v) });
+    return true;
 }
-void prop_set(std::vector<prop> &list, DWORD id, const BYTE *d, size_t n)
+bool prop_set(std::vector<prop> &list, DWORD id, const BYTE *d, size_t n)
 {
     std::vector<BYTE> v;
-    if (n) v.assign(d, d + n);
-    prop_set_move(list, id, std::move(v));
+    if (n) {
+        if (!tt::try_vec_grow(v, n)) return false;
+        v.assign(d, d + n);
+    }
+    return prop_set_move(list, id, std::move(v));
 }
 /* the savers: 0 or the error, and then what was stored before is still stored */
 [[nodiscard]] DWORD reg_write(store *s, cdata *d, std::vector<prop> &list);
@@ -690,6 +695,7 @@ void cert_idx_erase_locked(store *s, context *c)
 }
 void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
 {
+    (void)tt::try_vec_grow(to_free, to_free.size() + s->items.size());
     for (context *c : s->items) {
         if (c->indexed) {
             c->indexed = false;
@@ -704,7 +710,9 @@ void cert_idx_detach_all_locked(store *s, std::vector<context *> &to_free)
         }
         c->subj_indexed = false;
         c->in_store = false;
-        if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
+        if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE) &&
+            (to_free.size() < to_free.capacity() || tt::try_vec_grow(to_free, to_free.size() + 1u)))
+            to_free.push_back(c);
     }
     s->items.clear();
     s->cert_idx.clear();
@@ -883,18 +891,24 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
             bool replace_all = (disp == ADD_REPLACE || disp == ADD_REPLACE_INHERIT);
             tt::ScopedLock l(s->lock);
             stale = !existing->in_store;
-            if (!stale) olds.push_back(ctx_addref(existing));
-            if (!stale && replace_all && d->type == CT_CERT) {
-                auto it = s->cert_idx.find(pk);
-                if (it != s->cert_idx.end()) for (context *x : it->second) if (x != existing) olds.push_back(ctx_addref(x));
-            } else if (!stale && replace_all) {
-                for (context *x : s->items) if (x != existing && matches_for_add(x, &probe)) olds.push_back(ctx_addref(x));
+            auto push_old = [&](context *x) -> bool {
+                if (!tt::try_vec_grow(olds, olds.size() + 1u)) { err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+                olds.push_back(ctx_addref(x));
+                return true;
+            };
+            if (!stale && push_old(existing)) {
+                if (replace_all && d->type == CT_CERT) {
+                    auto it = s->cert_idx.find(pk);
+                    if (it != s->cert_idx.end()) for (context *x : it->second) if (x != existing && !push_old(x)) break;
+                } else if (replace_all) {
+                    for (context *x : s->items) if (x != existing && matches_for_add(x, &probe) && !push_old(x)) break;
+                }
             }
         } else if (disp != ADD_ALWAYS && !loading) {   /* two threads that add the same: the second finds it now */
             store *o = nullptr;
             if (context *now = find_existing_in_store(s0, &probe, &o, writable_only)) { stale = true; ctx_release(now); store_release(o); }
         }
-        if (!stale && !loading) {
+        if (!stale && !err && !loading) {
             std::vector<prop> list = props_of(c->p);
             err = reg_replace(s, d, list, olds);
             /* Windows caches CERT_HASH_PROP_ID on contexts persisted to a registry store */
@@ -902,17 +916,21 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
         }
         if (!stale && !err) {
             tt::ScopedLock l(s->lock);
-            for (context *x : olds) {
-                auto it = std::lower_bound(s->items.begin(), s->items.end(), x->seq,
-                                           [](const context *y, uint64_t v) { return y->seq < v; });
-                if (it != s->items.end() && *it == x) s->items.erase(it);
-                cert_idx_erase_locked(s, x);
-                x->in_store = false;
+            if (olds.empty() && !tt::try_vec_grow(s->items, s->items.size() + 1u)) {
+                err = ERROR_NOT_ENOUGH_MEMORY;
+            } else {
+                for (context *x : olds) {
+                    auto it = std::lower_bound(s->items.begin(), s->items.end(), x->seq,
+                                               [](const context *y, uint64_t v) { return y->seq < v; });
+                    if (it != s->items.end() && *it == x) s->items.erase(it);
+                    cert_idx_erase_locked(s, x);
+                    x->in_store = false;
+                }
+                c->in_store = true; c->seq = s->next_seq++;
+                s->items.push_back(c);
+                cert_idx_insert_locked(s, c);
+                ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c */
             }
-            c->in_store = true; c->seq = s->next_seq++;
-            s->items.push_back(c);
-            cert_idx_insert_locked(s, c);
-            ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c */
         }
         if (!stale && !err && !loading) store_changed(s);
     }
@@ -2929,9 +2947,14 @@ bool find_prop(cprops *p, DWORD id, std::vector<BYTE> &out)
 }
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n)
 {
+    std::vector<BYTE> v;
+    if (n) {
+        if (!tt::try_vec_grow(v, n)) return;
+        v.assign(d, d + n);
+    }
     tt::ScopedLock l(p->lock);
-    prop_set(p->list, id, d, n);
-    if (id == 19) p->archived.store(true, std::memory_order_release);
+    if (prop_set_move(p->list, id, std::move(v)) && id == 19)
+        p->archived.store(true, std::memory_order_release);
 }
 /* computed properties, cached as stored ones the way Windows does */
 const char *cng_sig_alg_of_oid(const char *oid)

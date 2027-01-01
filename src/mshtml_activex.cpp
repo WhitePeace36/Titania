@@ -491,7 +491,8 @@ public:
     {
         if (!pszPropName || !pVar || !tt_mem_writable(pVar, sizeof(VARIANT))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(pszPropName, nm, 512)) return E_INVALIDARG;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pszPropName, nm, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         const ActiveXParam *found = nullptr;
         for (const auto &pr : params_) {
             if (eq_ci(pr.name, nm)) { found = &pr; break; }
@@ -1485,7 +1486,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
                             { tt::AppCall app; src_ti->GetNames(fd->memid, &fnm, 1, &got); }
                             if (got >= 1 && fnm) {
                                 std::u16string nm;
-                                if (tt_read_guest_wstr(fnm, nm, 256)) {
+                                if (tt_peek_guest_wstr(fnm, nm, false)) {
                                     for (char16_t &c2 : nm) if (c2 >= u'A' && c2 <= u'Z') c2 = (char16_t)(c2 + 32);
                                     local_map[nm] = fd->memid;
                                 }

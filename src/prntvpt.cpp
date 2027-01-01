@@ -721,8 +721,9 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
 static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD *max_version)
 {
     std::u16string wprinter;
-    if (!printer || !tt_read_guest_wstr(printer, wprinter, 4096) ||
-        !max_version || !tt_mem_writable(max_version, sizeof(DWORD))) return E_INVALIDARG;
+    bool oom = false;
+    if (!printer || !tt_peek_guest_wstr(printer, wprinter, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!max_version || !tt_mem_writable(max_version, sizeof(DWORD))) return E_INVALIDARG;
     tt_printer_desc d;
     if (wprinter.empty() || !tt_printer_find((const WCHAR *)wprinter.c_str(), &d)) {
         tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */);
@@ -735,8 +736,9 @@ static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD
 static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version, bool probe_used, bool exact_version)
 {
     std::u16string wprinter;
-    if (!printer || !tt_read_guest_wstr(printer, wprinter, 4096) ||
-        !provider || !tt_mem_writable(provider, sizeof(void *)) ||
+    bool oom = false;
+    if (!printer || !tt_peek_guest_wstr(printer, wprinter, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (!provider || !tt_mem_writable(provider, sizeof(void *)) ||
         !used_version || (probe_used && !tt_mem_writable(used_version, sizeof(DWORD)))) return E_INVALIDARG;
     *provider = nullptr;
     *used_version = 0;

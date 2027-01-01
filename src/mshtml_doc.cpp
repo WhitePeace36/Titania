@@ -1491,7 +1491,7 @@ public:
             UnwindHostPinDc pin(e_->host_);
             if (loc) {
                 std::u16string u;
-                if (tt_read_guest_wstr(loc, u, 65536) && !u.empty()) e_->host_->host_set_url(u);
+                if (tt_peek_guest_wstr(loc, u, false) && !u.empty()) e_->host_->host_set_url(u);
             }
             IOleDocumentSite_dc *doc_site = nullptr;
             if (e_->host_->host_get_client_site(IID_IOleDocumentSite_dc, reinterpret_cast<void **>(&doc_site)) >= 0 && doc_site) {

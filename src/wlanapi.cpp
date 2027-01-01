@@ -2893,11 +2893,14 @@ static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInt
             return ERR_NOT_ENOUGH_MEMORY_;
         names.reserve(dwItems);
         for (DWORD i = 0; i < dwItems; i++) {
-            const WCHAR *p = strProfileNames[i];
-            if (!p) return ERR_INVALID_PARAMETER_;
-            size_t len = 0;
-            if (!tt_safe_wcsnlen(p, WLAN_MAX_NAME_LEN, &len)) return ERR_INVALID_PARAMETER_;
-            names.emplace_back((const char16_t *)p, len);
+            const WCHAR *p = nullptr;
+            if (!tt_peek_copy(&p, strProfileNames + i, sizeof(p)) || !p) return ERR_INVALID_PARAMETER_;
+            std::u16string nm;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(p, nm, false, &oom))
+                return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
+            if (nm.size() > WLAN_MAX_NAME_LEN) nm.resize(WLAN_MAX_NAME_LEN);
+            names.push_back(std::move(nm));
         }
     }
     DWORD herr = check_handle(hClientHandle);

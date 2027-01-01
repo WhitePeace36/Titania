@@ -14,6 +14,7 @@
  * ([MS-NLMP]) with explicit credentials against real servers; Kerberos is not implemented.
  */
 #include "titania.h"
+#include <limits.h>
 #define TT_NOSP __attribute__((no_stack_protector))
 #define SCH_CACHED_BUILTIN(dll, name) ({ static void *tt_cached_slot_ = nullptr; tt_cached_builtin(&tt_cached_slot_, "" dll, "" name); })
 #include "util/ascii.h"
@@ -5866,12 +5867,16 @@ static WINAPI BOOL tt_SslEmptyCacheW(const WCHAR *target, DWORD flags)
 {
     (void)flags;
     if (!target) { sess_cache_clear(""); tt_set_last_error(0); return TRUE; }
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(target, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    WCHAR wbuf[513];
-    if (n && !tt_peek_copy(wbuf, target, n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    wbuf[n] = 0;
-    sess_cache_clear(u8(wbuf));
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(target, ws, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (ws.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::U8 u((const WCHAR *)ws.data(), (int)ws.size());
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    sess_cache_clear(u.c_str());
     tt_set_last_error(0);
     return TRUE;
 }
@@ -5879,11 +5884,13 @@ static WINAPI BOOL tt_SslEmptyCacheA(const char *target, DWORD flags)
 {
     (void)flags;
     if (!target) { sess_cache_clear(""); tt_set_last_error(0); return TRUE; }
-    size_t n = 0;
-    if (!tt_safe_strnlen(target, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    char abuf[512];
-    if (n && !tt_peek_copy(abuf, target, n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    sess_cache_clear(std::string(abuf, n));
+    std::string as;
+    bool oom = false;
+    if (!tt_peek_guest_astr(target, as, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
+    sess_cache_clear(as);
     tt_set_last_error(0);
     return TRUE;
 }

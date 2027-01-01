@@ -4591,13 +4591,15 @@ static WINAPI BOOL tt_ws_SHTestTokenMembership(HANDLE hToken, ULONG ulRID)
 
 static WINAPI HRESULT tt_ws_GetFindDataForPath(const WCHAR *pszPath, void *pfd)
 {
-    size_t len = 0;
-    if (!pszPath || !tt_safe_wcsnlen(pszPath, 32768, &len) || len == 0 || len == 32768) return E_INVALIDARG;
+    std::u16string path_copy;
+    bool oom = false;
+    if (!pszPath || !tt_peek_guest_wstr(pszPath, path_copy, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (path_copy.empty()) return E_INVALIDARG;
     if (!pfd || !tt_mem_writable(pfd, 592 /* sizeof(WIN32_FIND_DATAW) */)) return E_POINTER;
     auto ff = (HANDLE (WINAPI *)(const WCHAR *, void *))WS_BUILTIN("kernel32", "FindFirstFileW");
     auto fc = (BOOL (WINAPI *)(HANDLE))WS_BUILTIN("kernel32", "FindClose");
     if (!ff || !fc) return E_FAIL;
-    std::u16string path_copy((const char16_t *)pszPath, len);
     HANDLE h = ff((const WCHAR *)path_copy.c_str(), pfd);
     if (h == (HANDLE)(intptr_t)-1) {
         DWORD err = tt_get_last_error();

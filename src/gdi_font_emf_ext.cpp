@@ -510,14 +510,12 @@ void prune_stale_dc_maps()
     bool scanned_form = false, scanned_gls = false;
     {
         tt::ScopedLock l(g_font_emf_lock);
-        if (g_form_pages.size() > g_form_prune_at) {
+        if (g_form_pages.size() > g_form_prune_at && tt::try_vec_grow(form_snap, g_form_pages.size())) {
             scanned_form = true;
-            form_snap.reserve(g_form_pages.size());
             for (const auto &kv : g_form_pages) form_snap.push_back({ kv.first, kv.second.obj });
         }
-        if (g_gls_state.size() > g_gls_prune_at) {
+        if (g_gls_state.size() > g_gls_prune_at && tt::try_vec_grow(gls_snap, g_gls_state.size())) {
             scanned_gls = true;
-            gls_snap.reserve(g_gls_state.size());
             for (const auto &kv : g_gls_state) gls_snap.push_back({ kv.first, kv.second.obj });
         }
     }
@@ -527,11 +525,13 @@ void prune_stale_dc_maps()
     {
         gdi_guard g;
         for (const auto &p : form_snap) {
-            if (static_cast<const gdi_obj *>(gdi_get_dc(p.first)) != p.second)
+            if (static_cast<const gdi_obj *>(gdi_get_dc(p.first)) != p.second &&
+                tt::try_vec_grow(dead_form, dead_form.size() + 1u))
                 dead_form.push_back(p);
         }
         for (const auto &p : gls_snap) {
-            if (static_cast<const gdi_obj *>(gdi_get_dc(p.first)) != p.second)
+            if (static_cast<const gdi_obj *>(gdi_get_dc(p.first)) != p.second &&
+                tt::try_vec_grow(dead_gls, dead_gls.size() + 1u))
                 dead_gls.push_back(p);
         }
     }

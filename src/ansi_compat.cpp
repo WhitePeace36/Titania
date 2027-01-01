@@ -527,8 +527,13 @@ static WINAPI BOOL tt_DrawStateA(HDC dc, HBRUSH br, drawstate_cb fn, LPARAM l, W
 static WINAPI DWORD tt_GetShortPathNameA(LPCSTR s, LPSTR d, DWORD n)
 {
     std::string src;
-    if (!s || !tt_read_guest_astr(s, src, 32768)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    bool oom = false;
+    if (!s || !tt_peek_guest_astr(s, src, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
     tt::A16 w(src.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     auto pW = API_FN("kernel32", "GetShortPathNameW", DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD));
     DWORD need = pW(w.c_str(), nullptr, 0);
     if (!need) return 0;
@@ -579,9 +584,10 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
     }
     std::string pstr;
     if (!(flags & SHGFI_PIDL_) && path) {
-        if (!tt_read_guest_astr(path, pstr, 32768)) return 0;
+        if (!tt_peek_guest_astr(path, pstr, false)) return 0;
     }
     tt::A16 p((flags & SHGFI_PIDL_) || !path ? "" : pstr.c_str());
+    if (!(flags & SHGFI_PIDL_) && path && !p.c_str()) return 0;
     LPCWSTR wp = (flags & SHGFI_PIDL_) ? (LPCWSTR)path : path ? p.c_str() : nullptr;
     DWORD_PTR r = API_FN("shell32", "SHGetFileInfoW", DWORD_PTR (WINAPI *)(LPCWSTR, DWORD, SHFILEINFOW_ *, UINT, UINT))(wp, attrs, info ? &w : nullptr, info ? sizeof w : 0, flags);
     if (r && info && n >= sizeof *info) {

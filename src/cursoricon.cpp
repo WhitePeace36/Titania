@@ -1480,23 +1480,35 @@ static WINAPI HCURSOR tt_LoadCursorW(HINSTANCE i, LPCWSTR n) { return (HCURSOR)t
 static WINAPI HICON tt_LoadIconA(HINSTANCE i, LPCSTR n)
 {
     if ((uintptr_t)n < 0x10000) return tt_LoadIconW(i, (LPCWSTR)n);
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(n, 32768, &len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
-    tt::A16 w(n, (int)len); return tt_LoadIconW(i, w.c_str());
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(n, s, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return nullptr; }
+    if (s.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::A16 w(s.data(), (int)s.size());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return tt_LoadIconW(i, w.c_str());
 }
 static WINAPI HCURSOR tt_LoadCursorA(HINSTANCE i, LPCSTR n)
 {
     if ((uintptr_t)n < 0x10000) return tt_LoadCursorW(i, (LPCWSTR)n);
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(n, 32768, &len)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
-    tt::A16 w(n, (int)len); return tt_LoadCursorW(i, w.c_str());
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(n, s, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return nullptr; }
+    if (s.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::A16 w(s.data(), (int)s.size());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return tt_LoadCursorW(i, w.c_str());
 }
 static WINAPI HCURSOR tt_LoadCursorFromFileW(LPCWSTR f) { return (HCURSOR)tt_cursoricon_load(nullptr, f, 2, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE); }
 static WINAPI HCURSOR tt_LoadCursorFromFileA(LPCSTR f)
 {
-    size_t flen = 0;
-    if (!f || !tt_safe_cstrnlen(f, 32768, &flen)) { tt_set_last_error(f ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER_); return nullptr; }
-    tt::A16 w(f, (int)flen);
+    if (!f) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(f, s, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return nullptr; }
+    if (s.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::A16 w(s.data(), (int)s.size());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return tt_LoadCursorFromFileW(w.c_str());
 }
 

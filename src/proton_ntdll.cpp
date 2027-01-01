@@ -26,6 +26,7 @@
 #include "util/win_id.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <string.h>
@@ -615,12 +616,16 @@ static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
 static CDECL WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
 {
     if (!unix_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    size_t ulen = 0;
-    if (!tt_safe_cstrnlen(unix_name, 32768, &ulen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
-    if (!ulen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::string p(unix_name, ulen);
+    std::string p;
+    bool oom = false;
+    if (!tt_peek_guest_astr(unix_name, p, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return nullptr;
+    }
+    if (p.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string dos = tt_host_to_dos_path(p);
     if (dos.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
+    if (dos.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     int n = tt_utf8_to_utf16(dos.c_str(), -1, nullptr, 0);
     WCHAR *r = n > 0 ? (WCHAR *)tt_heap_alloc((size_t)n * 2, false) : nullptr;
     if (r) tt_utf8_to_utf16(dos.c_str(), -1, r, n);

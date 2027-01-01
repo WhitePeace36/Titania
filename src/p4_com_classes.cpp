@@ -2940,7 +2940,16 @@ public:
         if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
         *retval = nullptr;
         std::vector<std::u16string> snap;
-        { tt::ScopedLock l(lock_); snap = items_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
+            for (const auto &it : items_) {
+                std::u16string s;
+                if (!tt::try_str_reserve(s, it.size())) return E_OUTOFMEMORY;
+                s = it;
+                snap.push_back(std::move(s));
+            }
+        }
         std::vector<VarBox> vars;
         vars.reserve(snap.size());
         for (const auto &s : snap) {
@@ -5738,6 +5747,10 @@ public:
         std::vector<std::pair<ComBox<ADOFieldObj>, size_t>> reindex;
         pthread_mutex_lock(&mu_);
         if (idx >= 0 && (size_t)idx < items_.size()) {
+            if (!tt::try_vec_grow(reindex, items_.size() - (size_t)idx - 1u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             drop = std::move(items_[(size_t)idx]);
             items_.erase(items_.begin() + idx);
             for (size_t i = (size_t)idx; i < items_.size(); i++) {
@@ -5770,6 +5783,10 @@ public:
         ComBox<ADOFieldObj> box = adopt_com(f);
         if (!box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         f->set_owner(rs_, items_.size() + 1, items_.size());
         items_.push_back(std::move(box));
         pthread_mutex_unlock(&mu_);
@@ -13810,9 +13827,19 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             set->rgPropertyInfos = infos;
             set->cPropertyInfos = kDbInitCount;
             set->guidPropertySet = DBPROPSET_DBINIT_;
-            *pc = 1;
-            *prg = set;
-            if (desc) *desc = desc_buf;
+            ULONG one = 1;
+            if (!tt_poke_copy(pc, &one, sizeof(one)) ||
+                !tt_poke_copy(prg, &set, sizeof(set)) ||
+                (desc && !tt_poke_copy(desc, &desc_buf, sizeof(desc_buf)))) {
+                ULONG zero = 0;
+                void *nullp = nullptr;
+                (void)tt_poke_copy(pc, &zero, sizeof(zero));
+                (void)tt_poke_copy(prg, &nullp, sizeof(nullp));
+                tt_CoTaskMemFree(set);
+                tt_CoTaskMemFree(infos);
+                if (desc_buf) tt_CoTaskMemFree(desc_buf);
+                return E_POINTER;
+            }
             return S_OK;
         }
         HRESULT WINAPI SetProperties(ULONG cPropSets, void *rgPropSets) override

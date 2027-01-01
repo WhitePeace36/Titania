@@ -3229,17 +3229,11 @@ std::string dev_key_subpath(int ni, DWORD keytype)
 void install_inf_reg_section(HANDLE inf, const WCHAR *sect, HANDLE key)
 {
     if (!inf || inf == INVALID_HANDLE_VALUE || !sect || !key || key == INVALID_HANDLE_VALUE) return;
-    size_t slen = 0;
-    if (!tt_safe_cwcsnlen(sect, (size_t)INT_MAX, &slen) || slen == 0) return;
-    size_t wchars = 0, wbytes = 0;
-    if (!tt::checked_add(slen, (size_t)1u, &wchars) || !tt::checked_mul(wchars, sizeof(WCHAR), &wbytes)) return;
-    std::unique_ptr<WCHAR, decltype(&free)> wsec((WCHAR *)malloc(wbytes), free);
-    if (!wsec) return;
-    memcpy(wsec.get(), sect, slen * sizeof(WCHAR));
-    wsec.get()[slen] = 0;
+    std::u16string wsec;
+    if (!tt_peek_guest_wstr(sect, wsec, false) || wsec.empty()) return;
     typedef BOOL (WINAPI *ifis_t)(HWND, HANDLE, const WCHAR *, UINT, HANDLE, const WCHAR *, UINT, void *, void *, HANDLE, void *);
     if (auto fn = (ifis_t)DEVENUM_CACHED_BUILTIN("setupapi", "SetupInstallFromInfSectionW"))
-        fn(NULL, inf, wsec.get(), 4 /* SPINST_REGISTRY */, key, NULL, 0, NULL, NULL, NULL, NULL);
+        fn(NULL, inf, (const WCHAR *)wsec.c_str(), 4 /* SPINST_REGISTRY */, key, NULL, 0, NULL, NULL, NULL, NULL);
 }
 HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enum, HANDLE existing, DWORD flags, const std::string &machine)
 {
@@ -4640,10 +4634,15 @@ static WINAPI HANDLE tt_SetupDiCreateDevRegKeyW(HANDLE h, SP_DEVINFO_DATA *dev, 
 }
 static WINAPI HANDLE tt_SetupDiCreateDevRegKeyA(HANDLE h, SP_DEVINFO_DATA *dev, DWORD scope, DWORD profile, DWORD keytype, HANDLE inf, const char *sect)
 {
-    size_t slen = 0;
-    if (sect && !tt_safe_cstrnlen(sect, (size_t)INT_MAX, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    WCHAR *ws = sect ? tt_acp2w(sect, (int)slen) : NULL;
-    if (sect && !ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    WCHAR *ws = NULL;
+    if (sect) {
+        std::string ss;
+        bool oom = false;
+        if (!tt_peek_guest_astr(sect, ss, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+        if (ss.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        ws = tt_acp2w(ss.data(), (int)ss.size());
+        if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    }
     HANDLE k = tt_SetupDiCreateDevRegKeyW(h, dev, scope, profile, keytype, inf, ws);
     free(ws);
     return k;
@@ -4695,10 +4694,15 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyW(HANDLE h, SP_DEVICE_
 static WINAPI HANDLE tt_SetupDiCreateDeviceInterfaceRegKeyA(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, DWORD res, DWORD access, HANDLE inf, const char *sect)
 {
     if (res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    size_t slen = 0;
-    if (sect && !tt_safe_cstrnlen(sect, (size_t)INT_MAX, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    WCHAR *ws = sect ? tt_acp2w(sect, (int)slen) : NULL;
-    if (sect && !ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    WCHAR *ws = NULL;
+    if (sect) {
+        std::string ss;
+        bool oom = false;
+        if (!tt_peek_guest_astr(sect, ss, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+        if (ss.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        ws = tt_acp2w(ss.data(), (int)ss.size());
+        if (!ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    }
     HANDLE k = tt_SetupDiCreateDeviceInterfaceRegKeyW(h, ifd, res, access, inf, ws);
     free(ws);
     return k;
@@ -4950,19 +4954,20 @@ static bool read_inf_class_info(const WCHAR *inf_path, HANDLE *out_hinf, GUID &o
 }
 static BOOL get_inf_class_common(const WCHAR *inf_name, GUID *cls_guid, void *cls_name, DWORD cls_size, DWORD *req, bool wide)
 {
-    size_t ilen = 0;
-    if (!inf_name || !tt_safe_cwcsnlen(inf_name, (size_t)INT_MAX, &ilen) ||
+    std::u16string inf_s;
+    bool oom = false;
+    if (!inf_name || !tt_peek_guest_wstr(inf_name, inf_s, false, &oom) ||
         (cls_guid && !tt_mem_writable(cls_guid, sizeof(GUID))) ||
         (req && !tt_mem_writable(req, sizeof(DWORD))) ||
         (cls_name && cls_size && !tt_mem_writable(cls_name, std::min<size_t>(cls_size, 65536) * (wide ? sizeof(WCHAR) : 1)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!*inf_name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (inf_s.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     GUID g{};
     std::string name;
     bool has_guid = false;
-    if (!read_inf_class_info(inf_name, nullptr, g, name, has_guid)) return FALSE;
+    if (!read_inf_class_info((const WCHAR *)inf_s.c_str(), nullptr, g, name, has_guid)) return FALSE;
     if (!cls_guid || (!cls_name && cls_size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     store_guid(cls_guid, g);
     DWORD need = wide ? put_w(name, NULL, 0) : put_a(name, NULL, 0);
@@ -4976,13 +4981,15 @@ static WINAPI BOOL tt_SetupDiGetINFClassW(const WCHAR *inf, GUID *g, WCHAR *n, D
 { return get_inf_class_common(inf, g, n, s, r, true); }
 static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWORD s, DWORD *r)
 {
-    size_t ilen = 0;
-    if (!inf || !tt_safe_cstrnlen(inf, (size_t)INT_MAX, &ilen) || (g && !tt_mem_writable(g, sizeof(GUID)))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::string is;
+    bool oom = false;
+    if (!inf || !tt_peek_guest_astr(inf, is, false, &oom) || (g && !tt_mem_writable(g, sizeof(GUID)))) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!*inf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    WCHAR *wi = tt_acp2w(inf, -1);
+    if (is.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (is.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    WCHAR *wi = tt_acp2w(is.data(), (int)is.size());
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = get_inf_class_common(wi, g, n, s, r, false);
     free(wi);
@@ -5061,10 +5068,12 @@ static WINAPI BOOL tt_SetupDiInstallClassA(HWND hwnd, const char *inf, DWORD fla
 {
     if (flags & ~DI_INSTALLCLASS_FLAGS) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     if (!inf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t ilen = 0;
-    if (!tt_safe_cstrnlen(inf, (size_t)INT_MAX, &ilen)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    if (ilen == 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    WCHAR *wi = tt_acp2w(inf, (int)ilen);
+    std::string is;
+    bool oom = false;
+    if (!tt_peek_guest_astr(inf, is, false, &oom)) { tt_set_last_error(oom ? (DWORD)ERROR_NOT_ENOUGH_MEMORY : (DWORD)ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (is.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (is.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    WCHAR *wi = tt_acp2w(is.data(), (int)is.size());
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_SetupDiInstallClassW(hwnd, wi, flags, queue);
     free(wi);
@@ -6642,9 +6651,11 @@ static WINAPI BOOL tt_SetupDiInstallClassExA(HWND hwnd, const char *inf, DWORD f
         return FALSE;
     }
     if (!inf) return tt_SetupDiInstallClassExW(hwnd, NULL, flags, queue, iface_cls, NULL, NULL);
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(inf, (size_t)INT_MAX, &len)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    WCHAR *wi = tt_acp2w(inf, (int)len);
+    std::string is;
+    bool oom = false;
+    if (!tt_peek_guest_astr(inf, is, false, &oom)) { tt_set_last_error(oom ? (DWORD)ERROR_NOT_ENOUGH_MEMORY : (DWORD)ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (is.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    WCHAR *wi = tt_acp2w(is.data(), (int)is.size());
     if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL ok = tt_SetupDiInstallClassExW(hwnd, wi, flags, queue, iface_cls, NULL, NULL);
     free(wi);
@@ -8033,10 +8044,15 @@ static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExW(const GUID *cls, const WCHAR *n
 }
 static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExA(const GUID *cls, const char *name, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
-    size_t nlen = 0;
-    if (name && !tt_safe_cstrnlen(name, (size_t)INT_MAX, &nlen)) return CR_INVALID_POINTER;
-    WCHAR *w = name ? tt_acp2w(name, (int)nlen) : NULL;
-    if (name && !w) return CR_OUT_OF_MEMORY;
+    WCHAR *w = NULL;
+    if (name) {
+        std::string ns;
+        bool oom = false;
+        if (!tt_peek_guest_astr(name, ns, false, &oom)) return oom ? CR_OUT_OF_MEMORY : CR_INVALID_POINTER;
+        if (ns.size() > (size_t)INT_MAX) return CR_OUT_OF_MEMORY;
+        w = tt_acp2w(ns.data(), (int)ns.size());
+        if (!w) return CR_OUT_OF_MEMORY;
+    }
     CONFIGRET r = tt_CM_Open_Class_Key_ExW(cls, w, access, disp, key, flags, machine);
     free(w);
     return r;
@@ -8113,9 +8129,11 @@ static WINAPI CONFIGRET tt_CM_Open_Device_Interface_KeyW(const WCHAR *path, DWOR
 static WINAPI CONFIGRET tt_CM_Open_Device_Interface_Key_ExA(const char *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
     if (!path) { if (key && tt_mem_writable(key, sizeof *key)) *key = NULL; return CR_INVALID_POINTER; }
-    size_t plen = 0;
-    if (!tt_safe_cstrnlen(path, (size_t)INT_MAX, &plen)) return CR_INVALID_POINTER;
-    WCHAR *w = tt_acp2w(path, (int)plen);
+    std::string ps;
+    bool oom = false;
+    if (!tt_peek_guest_astr(path, ps, false, &oom)) return oom ? CR_OUT_OF_MEMORY : CR_INVALID_POINTER;
+    if (ps.size() > (size_t)INT_MAX) return CR_OUT_OF_MEMORY;
+    WCHAR *w = tt_acp2w(ps.data(), (int)ps.size());
     if (!w) return CR_OUT_OF_MEMORY;
     CONFIGRET r = tt_CM_Open_Device_Interface_Key_ExW(w, access, disp, key, flags, machine);
     free(w);

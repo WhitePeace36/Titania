@@ -6257,9 +6257,12 @@ static HRESULT WINAPI tt_AVIStreamOpenFromFileW(IAVIStream_ **ppavi, const WCHAR
     if (!avi_com_initialized()) return (HRESULT)0x800401f0u; /* CO_E_NOTINITIALIZED */
     if (!tt_mem_writable(ppavi, sizeof(*ppavi))) return AVIERR_BADPARAM_;
     *ppavi = nullptr;
-    if (!szFile || !tt_safe_cwcsnlen(szFile, 32768, nullptr)) return AVIERR_BADPARAM_;
+    std::u16string wfile;
+    bool woom = false;
+    if (!szFile || !tt_peek_guest_wstr(szFile, wfile, false, &woom))
+        return woom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
     IAVIFile_ *file = nullptr;
-    HRESULT hr = tt_AVIFileOpenW(&file, szFile, mode, pclsidHandler);
+    HRESULT hr = tt_AVIFileOpenW(&file, (const WCHAR *)wfile.c_str(), mode, pclsidHandler);
     if (hr != AVIERR_OK_) return hr;
     hr = file->GetStream(ppavi, fccType, lParam);
     file->Release();
@@ -6274,9 +6277,13 @@ static HRESULT WINAPI tt_AVIStreamOpenFromFileA(IAVIStream_ **ppavi, const char 
     }
     if (!ppavi) return AVIERR_BADPARAM_;
     if (!avi_com_initialized()) return (HRESULT)0x800401f0u; /* CO_E_NOTINITIALIZED */
-    if (!tt_mem_writable(ppavi, sizeof(*ppavi)) || !tt_safe_cstrnlen(szFile, 32768, nullptr)) return AVIERR_BADPARAM_;
+    if (!tt_mem_writable(ppavi, sizeof(*ppavi))) return AVIERR_BADPARAM_;
+    std::string sfile;
+    bool oom = false;
+    if (!tt_peek_guest_astr(szFile, sfile, false, &oom)) return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
     *ppavi = nullptr;
-    WCHAR *w = tt_acp2w(szFile, -1);
+    if (sfile.size() > (size_t)INT_MAX) return AVIERR_MEMORY_;
+    WCHAR *w = tt_acp2w(sfile.data(), (int)sfile.size());
     if (!w) return AVIERR_MEMORY_;
     tt::UnwindUndo w_undo(w, free);
     HRESULT hr = tt_AVIStreamOpenFromFileW(ppavi, w, fccType, lParam, mode, pclsidHandler);
@@ -6617,9 +6624,12 @@ static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVIS
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return REGDB_E_CLASSNOTREG_;
     }
-    size_t flen = 0;
-    if (!tt_safe_cstrnlen(szFile, 32768, &flen) || flen == 0) return AVIERR_BADPARAM_;
-    WCHAR *w = tt_acp2w(szFile, -1);
+    std::string sfile;
+    bool oom = false;
+    if (!tt_peek_guest_astr(szFile, sfile, false, &oom)) return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
+    if (sfile.empty()) return AVIERR_BADPARAM_;
+    if (sfile.size() > (size_t)INT_MAX) return AVIERR_MEMORY_;
+    WCHAR *w = tt_acp2w(sfile.data(), (int)sfile.size());
     if (!w) return AVIERR_MEMORY_;
     tt::UnwindUndo w_undo(w, free);
     HRESULT hr = tt_AVISaveVW(w, pclsidHandler, lpfnCallback, nStreams, ppavi, plpOptions);

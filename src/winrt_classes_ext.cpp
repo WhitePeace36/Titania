@@ -25478,8 +25478,9 @@ static WINAPI HRESULT tt_appx_AppxAddPackageToAllUserStoreForPbr(const WCHAR *pa
 static WINAPI HRESULT tt_appx_AppxDeletePackageFiles(const WCHAR *packageFullName, const WCHAR *packagePath)
 {
     std::u16string full, path;
+    bool oom = false;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
-    if (!tt_read_guest_wstr(packagePath, path, 4096, true)) return E_INVALIDARG;
+    if (!tt_peek_guest_wstr(packagePath, path, true, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     if (tt_winrt_ext::g_appx_state) tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full));
     return S_OK;
@@ -25761,7 +25762,9 @@ static WINAPI HRESULT tt_appx_GetBundleApplicablePackages(const WCHAR *bundlePat
     uint32_t zc = 0;
     if (!tt_poke_copy(count, &zc, sizeof zc)) return E_POINTER;
     std::u16string path;
-    if (!tt_read_guest_wstr(bundlePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(bundlePath, path, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (path.empty()) return E_INVALIDARG;
     auto attrs = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     bool exists = (attrs && attrs((const WCHAR *)path.c_str()) != 0xFFFFFFFFu);
     if (!exists) {
@@ -25941,8 +25944,9 @@ static WINAPI HRESULT tt_appx_UpdateAgentCreateDownload(const WCHAR *packageFull
 {
     if (!tt_probe_out_ptr((void **)downloadHandle)) return E_POINTER;
     std::u16string full, uri;
+    bool oom = false;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
-    if (!tt_read_guest_wstr(sourceUri, uri, 4096, true)) return E_INVALIDARG;
+    if (!tt_peek_guest_wstr(sourceUri, uri, true, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     uintptr_t h = 0;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
@@ -26138,8 +26142,11 @@ static WINAPI HRESULT tt_appx_RequestContentGroupsForFullTrust(const WCHAR *pack
 static WINAPI HRESULT tt_appx_CreateCanonicalPriFile(const WCHAR *packageRoot, const WCHAR *outputPriPath)
 {
     std::u16string root, out_path;
-    if (!tt_read_guest_wstr(packageRoot, root, 4096, false) || root.empty()) return E_INVALIDARG;
-    if (!tt_read_guest_wstr(outputPriPath, out_path, 4096, false) || out_path.empty()) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(packageRoot, root, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (root.empty()) return E_INVALIDARG;
+    if (!tt_peek_guest_wstr(outputPriPath, out_path, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (out_path.empty()) return E_INVALIDARG;
     auto attrs   = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     if (!attrs) return tt_winrt_ext::E_UNEXPECTED_;
     DWORD ra = attrs((const WCHAR *)root.c_str());
@@ -26211,7 +26218,8 @@ static WINAPI HRESULT tt_appx_AppxCleanupSystemAppsMigratedToFOD(void)
 static WINAPI HRESULT tt_appx_AppxCleanupWCIReparsePoints(const WCHAR *rootPath)
 {
     std::u16string root;
-    if (!tt_read_guest_wstr(rootPath, root, 4096, true)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(rootPath, root, true, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     return tt_winrt_ext::bump_appx_counter(false);
 }
 

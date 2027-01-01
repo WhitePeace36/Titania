@@ -4552,18 +4552,20 @@ public:
     {
         if (!type || !key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER_;
         *key = nullptr;
-        size_t tl = 0;
-        if (!tt_safe_wcsnlen(type, 255, &tl)) return E_POINTER_;
+        std::u16string wtype;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(type, wtype, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER_;
         if (access & ~(DWORD)0x20019 /* KEY_READ */) return DIERR_NOTACQUIRED;
-        WCHAR path[512];
-        copy_name(path, media_props_key, 512);
-        size_t n = 0;
-        while (path[n]) n++;
-        copy_name(path + n, "Joystick\\OEM\\", 512 - n);
-        while (path[n]) n++;
-        memcpy(path + n, type, tl * sizeof(WCHAR));
-        path[n + tl] = 0;
-        LONG r = DI_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t)((HKEY)(ULONG_PTR)0x80000002, path, 0, access, key);
+        static constexpr char kOemSub[] = "Joystick\\OEM\\";
+        size_t pfx_len = strlen(media_props_key) + (sizeof(kOemSub) - 1u);
+        size_t total = 0;
+        std::u16string path;
+        if (!tt::checked_add(pfx_len, wtype.size(), &total) || !tt::try_str_reserve(path, total))
+            return E_OUTOFMEMORY;
+        for (const char *q = media_props_key; *q; q++) path.push_back((char16_t)(unsigned char)*q);
+        for (const char *q = kOemSub; *q; q++) path.push_back((char16_t)(unsigned char)*q);
+        path.append(wtype);
+        LONG r = DI_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t)((HKEY)(ULONG_PTR)0x80000002, (const WCHAR *)path.c_str(), 0, access, key);
         return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
     }
     HRESULT WINAPI TT_NOSP OpenAppStatusKey(HKEY *key) override

@@ -658,7 +658,11 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
     {
         auto &st = bth_state();
         tt::ScopedLock lk(st.mu);
-        if (!tt::try_hash_insert_probe(st.find_handles) || !tt::try_hash_insert_probe(st.radio_finds)) {
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(st.find_handles, &n1) ||
+            !tt::hash_insert_probe_bytes(st.radio_finds, &n2) ||
+            !tt::checked_add(n1, n2, &total) ||
+            !tt::try_alloc_probe(total)) {
             lk.unlock();
             if (hRadio) tt_handle_close_if(hRadio, radio_hold.get());
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -801,7 +805,11 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
     {
         auto &st = bth_state();
         tt::ScopedLock lk(st.mu);
-        if (!tt::try_hash_insert_probe(st.find_handles) || !tt::try_hash_insert_probe(st.device_finds)) {
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(st.find_handles, &n1) ||
+            !tt::hash_insert_probe_bytes(st.device_finds, &n2) ||
+            !tt::checked_add(n1, n2, &total) ||
+            !tt::try_alloc_probe(total)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }

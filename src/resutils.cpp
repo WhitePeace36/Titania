@@ -470,16 +470,17 @@ static bool probe_opt_dword(DWORD *p)
 static DWORD count_prop_table(const RESUTIL_PROPERTY_ITEM_ *tbl, size_t *out_count)
 {
     if (!tbl) return ERROR_INVALID_PARAMETER;
-    for (size_t i = 0; i < 4096; i++) {
-        if (!tt_mem_readable(tbl + i, sizeof(RESUTIL_PROPERTY_ITEM_))) return ERROR_INVALID_PARAMETER;
-        if (!tbl[i].Name) {
+    for (size_t i = 0; ; i++) {
+        if (i > SIZE_MAX / sizeof(RESUTIL_PROPERTY_ITEM_)) return ERROR_INVALID_PARAMETER;
+        RESUTIL_PROPERTY_ITEM_ item{};
+        if (!tt_peek_copy(&item, tbl + i, sizeof(item))) return ERROR_INVALID_PARAMETER;
+        if (!item.Name) {
             *out_count = i;
             return ERROR_SUCCESS;
         }
         size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(tbl[i].Name, SIZE_MAX / sizeof(WCHAR), &nlen)) return ERROR_INVALID_PARAMETER;
+        if (!tt_safe_cwcsnlen(item.Name, SIZE_MAX / sizeof(WCHAR), &nlen)) return ERROR_INVALID_PARAMETER;
     }
-    return ERROR_INVALID_DATA;
 }
 
 pthread_mutex_t g_worker_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1105,22 +1106,21 @@ static WINAPI DWORD tt_ResUtilPropertyListFromParameterBlock(const RESUTIL_PROPE
                 return ERROR_NOT_ENOUGH_MEMORY;
         } else if (it.Format == CLUSPROP_FORMAT_SZ_ || it.Format == CLUSPROP_FORMAT_EXPAND_SZ_ ||
                    it.Format == CLUSPROP_FORMAT_EXPANDED_SZ_) {
-            if (!param_ptr_ok(pInParams, it.Offset, sizeof(WCHAR *)) ||
-                !tt_mem_readable(pInParams + it.Offset, sizeof(WCHAR *))) return ERROR_INVALID_PARAMETER;
             const WCHAR *s = nullptr;
-            memcpy(&s, pInParams + it.Offset, sizeof(WCHAR *));
-            size_t slen = 0;
-            if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &slen)) return ERROR_INVALID_PARAMETER;
+            if (!param_ptr_ok(pInParams, it.Offset, sizeof(WCHAR *)) ||
+                !tt_peek_copy(&s, pInParams + it.Offset, sizeof(WCHAR *))) return ERROR_INVALID_PARAMETER;
             std::u16string tmp;
+            if (s) {
+                bool oom = false;
+                if (!tt_peek_guest_wstr(s, tmp, false, &oom))
+                    return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+            }
             size_t tchars = 0, tbytes = 0;
-            if (!tt::checked_add(slen, (size_t)1u, &tchars) ||
+            if (!tt::checked_add(tmp.size(), (size_t)1u, &tchars) ||
                 !tt::checked_mul(tchars, sizeof(WCHAR), &tbytes) ||
-                tbytes > UINT32_MAX ||
-                !tt::try_str_reset_resize(tmp, tchars))
+                tbytes > UINT32_MAX)
                 return ERROR_NOT_ENOUGH_MEMORY;
-            if (s && slen) memcpy(tmp.data(), s, slen * sizeof(WCHAR));
-            tmp[slen] = 0;
-            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, tmp.data(), (DWORD)tbytes))
+            if (!append_clusprop_entry(out, it.Name, nlen, it.Format, tmp.c_str(), (DWORD)tbytes))
                 return ERROR_NOT_ENOUGH_MEMORY;
         } else if (it.Format == CLUSPROP_FORMAT_ULARGE_INTEGER_ || it.Format == CLUSPROP_FORMAT_LARGE_INTEGER_) {
             if (!param_ptr_ok(pInParams, it.Offset, sizeof(ULONGLONG)) ||

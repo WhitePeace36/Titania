@@ -8,6 +8,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include <limits.h>
 #include <wctype.h>
 #include <string>
 #include <unordered_map>
@@ -173,8 +174,12 @@ static WINAPI HANDLE tt_LoadAcceleratorsA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadAcceleratorsW(inst, (LPCWSTR)name);
     std::string a;
-    if (!tt_read_guest_astr(name, a, 32768)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    tt::A16 w(a.c_str()); return tt_LoadAcceleratorsW(inst, w.c_str());
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, a, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return nullptr; }
+    if (a.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    tt::A16 w(a.data(), (int)a.size());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return tt_LoadAcceleratorsW(inst, w.c_str());
 }
 static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {

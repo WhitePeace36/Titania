@@ -621,8 +621,17 @@ static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHOR
     }
 
     ULONG perm = sfnt_embed_type(out_buf, out_len);
-    *pulPrivStatus = perm;
-    *pulStatus = 0;
+    ULONG zero_st = 0;
+    if (!tt_poke_copy(pulPrivStatus, &perm, sizeof(perm))) {
+        if (out_is_malloc) free(out_buf);
+        else tt_heap_free(out_buf);
+        return T2_E_PERMISSIONSINVALID;
+    }
+    if (!tt_poke_copy(pulStatus, &zero_st, sizeof(zero_st))) {
+        if (out_is_malloc) free(out_buf);
+        else tt_heap_free(out_buf);
+        return T2_E_INVALIDPARAM;
+    }
     if (perm == EMBED_NOEMBEDDING_) {
         if (out_is_malloc) free(out_buf);
         else tt_heap_free(out_buf);

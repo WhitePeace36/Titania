@@ -659,7 +659,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         {
             (void)dwMode;
             std::u16string path;
-            if (!pszFileName || !tt_read_guest_wstr(pszFileName, path, 32768) || path.empty()) return E_INVALIDARG;
+            bool oom = false;
+            if (!pszFileName || !tt_peek_guest_wstr(pszFileName, path, false, &oom))
+                return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (path.empty()) return E_INVALIDARG;
             {
                 pthread_mutex_lock(&owner->lock_);
                 bool already_bound = !owner->cur_file_.empty();

@@ -3399,7 +3399,7 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
                     subj = "(handle)";
                 } else {
                     std::u16string fp;
-                    subj = tt_read_guest_wstr(fis.pcwszFilePath, fp, 32768) ? wstr8((const WCHAR *)fp.c_str()) : "(unreadable)";
+                    subj = tt_peek_guest_wstr(fis.pcwszFilePath, fp, false) ? wstr8((const WCHAR *)fp.c_str()) : "(unreadable)";
                 }
             } else subj = "union choice " + std::to_string(ds.dwUnionChoice) + (ds.dwUnionChoice == 2 ? " (catalog)" : "");
         }

@@ -2139,7 +2139,8 @@ public:
             !tt_mem_readable(names, nbytes) || !tt_mem_writable(ids, ibytes))
             return E_POINTER;
         std::u16string nm;
-        if (!names[0] || !tt_read_guest_wstr(names[0], nm, 256)) { ids[0] = -1; return kDispEUnknown; }
+        bool oom = false;
+        if (!names[0] || !tt_peek_guest_wstr(names[0], nm, false, &oom)) { ids[0] = -1; return oom ? E_OUTOFMEMORY : kDispEUnknown; }
         if (eq_ci_u16(nm, u"nodeName"))  { ids[0] = 1000; return S_OK; }
         if (eq_ci_u16(nm, u"nodeValue")) { ids[0] = 1001; return S_OK; }
         if (eq_ci_u16(nm, u"specified")) { ids[0] = 1002; return S_OK; }

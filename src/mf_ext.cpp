@@ -1515,12 +1515,15 @@ static WINAPI HRESULT tt_MFGetSockaddrFromNumericName(const WCHAR *name, void *a
 {
     if (!name || !addr || !cb) return E_POINTER;
     if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(name, 80, &len) || !len || len >= 80) return E_INVALIDARG;
+    std::u16string wname;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, wname, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    const size_t len = wname.size();
+    if (!len || len >= 80) return E_INVALIDARG;
     char raw_s[80];
     for (size_t i = 0; i < len; i++) {
-        if (name[i] > 0x7F) return E_INVALIDARG;
-        raw_s[i] = (char)name[i];
+        if (wname[i] > 0x7F) return E_INVALIDARG;
+        raw_s[i] = (char)wname[i];
     }
     raw_s[len] = 0;
     char host[80] = {};

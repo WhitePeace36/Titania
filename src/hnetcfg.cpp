@@ -1524,9 +1524,11 @@ struct FwState {
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < PROFILE_DWORDS; j++)
                 if (lf.have[i][j]) profile_apply_dword(profiles[i], j, lf.val[i][j]);
-        for (auto &rd : lf.rules) {
-            rd.id = next_id++;
-            main_rules.push_back(std::move(rd));
+        if (tt::try_vec_grow(main_rules, main_rules.size() + lf.rules.size())) {
+            for (auto &rd : lf.rules) {
+                rd.id = next_id++;
+                main_rules.push_back(std::move(rd));
+            }
         }
         loaded.store(true, std::memory_order_release);
     }
@@ -2157,19 +2159,28 @@ public:
             bool replaced = false;
             for (auto &existing : vec) {
                 if (ieq_u16(existing.name.val, rd.name.val)) {
+                    if (!tt::try_str_reserve(rd.reg_id, existing.reg_id.size()) ||
+                        !tt::try_str_reserve(reg_id, existing.reg_id.size()))
+                        return E_OUTOFMEMORY;
                     rd.id = existing.id;
                     rd.reg_id = existing.reg_id;
+                    reg_id = existing.reg_id;
                     displaced = std::move(existing);
                     existing = std::move(rd);
-                    reg_id = existing.reg_id;
                     replaced = true;
                     break;
                 }
             }
             if (!replaced) {
+                if (!tt::try_vec_grow(vec, vec.size() + 1u)) return E_OUTOFMEMORY;
+                std::u16string rid;
+                if (!is_restriction_) {
+                    rid = st.make_reg_id_locked();
+                    if (!tt::try_str_reserve(reg_id, rid.size())) return E_OUTOFMEMORY;
+                    reg_id = rid;
+                }
                 rd.id = st.next_id++;
-                if (!is_restriction_) rd.reg_id = st.make_reg_id_locked();
-                reg_id = rd.reg_id;
+                rd.reg_id = std::move(rid);
                 vec.push_back(std::move(rd));
             }
         }
@@ -2188,6 +2199,7 @@ public:
             auto &vec = vec_locked(st);
             for (auto it = vec.begin(); it != vec.end(); ) {
                 if (ieq_u16(it->name.val, target)) {
+                    if (!tt::try_vec_grow(removed, removed.size() + 1u)) return E_OUTOFMEMORY;
                     removed.push_back(std::move(*it));
                     it = vec.erase(it);
                 } else {
@@ -2438,10 +2450,15 @@ public:
                 for (const auto &r : st.main_rules) if (r.action == NET_FW_ACTION_BLOCK && !r.enabled && in_group(r)) return HR_NOT_SUPPORTED;
             for (auto &r : st.main_rules) {
                 if (in_group(r)) {
-                    r.enabled = (enable != VARIANT_FALSE);
-                    changed.push_back(r.reg_id);
+                    if (!tt::try_vec_grow(changed, changed.size() + 1u)) return E_OUTOFMEMORY;
+                    std::u16string rid;
+                    if (!tt::try_str_reserve(rid, r.reg_id.size())) return E_OUTOFMEMORY;
+                    rid = r.reg_id;
+                    changed.push_back(std::move(rid));
                 }
             }
+            for (auto &r : st.main_rules)
+                if (in_group(r)) r.enabled = (enable != VARIANT_FALSE);
         }
         if (changed.empty()) return HR_FILE_NOT_FOUND;
         st.persist_rules(changed);
@@ -2637,6 +2654,7 @@ public:
         for (auto &e : v) {
             if (e.port == d.port && e.protocol == d.protocol) { e = std::move(d); return S_OK; }
         }
+        if (!tt::try_vec_grow(v, v.size() + 1u)) return E_OUTOFMEMORY;
         v.push_back(std::move(d));
         return S_OK;
     }
@@ -2807,6 +2825,7 @@ public:
         for (auto &e : v) {
             if (ieq_u16(e.image_file.val, d.image_file.val)) { e = std::move(d); return S_OK; }
         }
+        if (!tt::try_vec_grow(v, v.size() + 1u)) return E_OUTOFMEMORY;
         v.push_back(std::move(d));
         return S_OK;
     }
@@ -3690,12 +3709,19 @@ public:
         auto *m = new (std::nothrow) StaticPortMapping(d, igd_);
         if (!m) return E_OUTOFMEMORY;
         if (!igd_.valid) {
-            tt::ScopedLock g(lock_);
-            bool replaced = false;
-            for (auto &e : entries_) {
-                if (e.ext_port == d.ext_port && e.protocol.val == d.protocol.val) { e = d; replaced = true; break; }
+            bool oom = false;
+            {
+                tt::ScopedLock g(lock_);
+                bool replaced = false;
+                for (auto &e : entries_) {
+                    if (e.ext_port == d.ext_port && e.protocol.val == d.protocol.val) { e = std::move(d); replaced = true; break; }
+                }
+                if (!replaced) {
+                    if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) oom = true;
+                    else entries_.push_back(std::move(d));
+                }
             }
-            if (!replaced) entries_.push_back(d);
+            if (oom) { m->Release(); return E_OUTOFMEMORY; }
         }
         return hnet_poke_new(mapping, m);
     }

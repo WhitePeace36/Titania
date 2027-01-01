@@ -660,7 +660,10 @@ static WINAPI CONFIGRET tt_CM_Intersect_Range_List(RANGE_LIST rlhOld1, RANGE_LIS
     while (i < a->ranges.size() && j < b->ranges.size()) {
         DWORDLONG lo = std::max(a->ranges[i].start, b->ranges[j].start);
         DWORDLONG hi = std::min(a->ranges[i].end, b->ranges[j].end);
-        if (lo <= hi) out.push_back({ lo, hi });
+        if (lo <= hi) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) return CR_OUT_OF_MEMORY;
+            out.push_back({ lo, hi });
+        }
         if (a->ranges[i].end < b->ranges[j].end) i++;
         else j++;
     }
@@ -681,11 +684,17 @@ static WINAPI CONFIGRET tt_CM_Invert_Range_List(RANGE_LIST rlhOld, RANGE_LIST rl
     bool exhausted = false;
     for (const Interval &iv : src->ranges) {
         if (iv.start > ullMaxValue) break;
-        if (cur < iv.start) out.push_back({ cur, iv.start - 1 });
+        if (cur < iv.start) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) return CR_OUT_OF_MEMORY;
+            out.push_back({ cur, iv.start - 1 });
+        }
         if (iv.end >= ullMaxValue) { exhausted = true; break; }
         cur = iv.end + 1;
     }
-    if (!exhausted && cur <= ullMaxValue) out.push_back({ cur, ullMaxValue });
+    if (!exhausted && cur <= ullMaxValue) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return CR_OUT_OF_MEMORY;
+        out.push_back({ cur, ullMaxValue });
+    }
     dst->ranges.swap(out);
     return CR_SUCCESS;
 }
@@ -702,7 +711,10 @@ static WINAPI CONFIGRET tt_CM_Merge_Range_List(RANGE_LIST rlhOld1, RANGE_LIST rl
     if ((ulFlags & CM_ADD_RANGE_DONOTADDIFCONFLICT) && lists_overlap(a->ranges, b->ranges))
         return CR_FAILURE;
     std::vector<Interval> out;
-    out.reserve(a->ranges.size() + b->ranges.size());
+    size_t total = 0;
+    if (!tt::checked_add(a->ranges.size(), b->ranges.size(), &total) ||
+        !tt::try_vec_grow(out, total))
+        return CR_OUT_OF_MEMORY;
     out.insert(out.end(), a->ranges.begin(), a->ranges.end());
     out.insert(out.end(), b->ranges.begin(), b->ranges.end());
     canonicalize_intervals(out);
@@ -1332,8 +1344,10 @@ CONFIGRET find_conflicting_devnodes(DEVINST self_dn, RESOURCEID id, const BYTE *
             }
             if (matched) break;
         }
-        if (matched && std::find(hits.begin(), hits.end(), other_dn) == hits.end())
+        if (matched && std::find(hits.begin(), hits.end(), other_dn) == hits.end()) {
+            if (!tt::try_vec_grow(hits, hits.size() + 1u)) return CR_OUT_OF_MEMORY;
             hits.push_back(other_dn);
+        }
     }
     return CR_SUCCESS;
 }
@@ -4765,7 +4779,10 @@ void tt_cfgmgr_collect_custom_devnode_prop_keys(const char *inst_id_utf8,
         auto it = g_custom_obj_props.find({ 3u /* DevObjectTypeDevice */, id_low });
         if (it == g_custom_obj_props.end()) return;
         for (const auto &cp : it->second) {
-            if (cp.store == 0 && cp.locale.empty()) keys.push_back(cp.key);
+            if (cp.store == 0 && cp.locale.empty()) {
+                if (!tt::try_vec_grow(keys, keys.size() + 1u)) break;
+                keys.push_back(cp.key);
+            }
         }
     }
     for (const auto &k : keys) cb(ctx, &k.fmtid, k.pid);

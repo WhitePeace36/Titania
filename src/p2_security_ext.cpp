@@ -4661,16 +4661,16 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
 {
     (void)client_req; (void)client_buf_base;
     if (ret_buf) {
-        if (!tt_mem_writable(ret_buf, sizeof(*ret_buf))) return STATUS_INVALID_PARAM_;
-        *ret_buf = nullptr;
+        void *nullp = nullptr;
+        if (!tt_poke_copy(ret_buf, &nullp, sizeof(nullp))) return STATUS_INVALID_PARAM_;
     }
     if (ret_len) {
-        if (!tt_mem_writable(ret_len, sizeof(*ret_len))) return STATUS_INVALID_PARAM_;
-        *ret_len = 0;
+        ULONG zero = 0;
+        if (!tt_poke_copy(ret_len, &zero, sizeof(zero))) return STATUS_INVALID_PARAM_;
     }
     if (proto_status) {
-        if (!tt_mem_writable(proto_status, sizeof(*proto_status))) return STATUS_INVALID_PARAM_;
-        *proto_status = STATUS_SUCCESS_;
+        NTSTATUS ok_st = STATUS_SUCCESS_;
+        if (!tt_poke_copy(proto_status, &ok_st, sizeof(ok_st))) return STATUS_INVALID_PARAM_;
     }
     if (submit_len > 0 && (!submit_buf || !tt_mem_readable(submit_buf, submit_len)))
         return STATUS_INVALID_PARAM_;
@@ -4678,7 +4678,7 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
         return STATUS_INVALID_PARAM_;
 
     ULONG msg_type = 0;
-    memcpy(&msg_type, submit_buf, sizeof(msg_type));
+    if (!tt_peek_copy(&msg_type, submit_buf, sizeof(msg_type))) return STATUS_INVALID_PARAM_;
 
     if (msg_type == 0u /* MsV1_0Lm20ChallengeRequest */) {
         struct MsvChalResp_ {
@@ -4693,8 +4693,20 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
             tt_heap_free(resp);
             return (NTSTATUS)0xC0000017u;
         }
-        if (ret_buf) *ret_buf = resp; else tt_heap_free(resp);
-        if (ret_len) *ret_len = sizeof(*resp);
+        ULONG rlen = sizeof(*resp);
+        if (ret_buf) {
+            if ((ret_len && !tt_poke_copy(ret_len, &rlen, sizeof(rlen))) ||
+                !tt_poke_copy(ret_buf, &resp, sizeof(resp))) {
+                ULONG zero = 0;
+                if (ret_len) (void)tt_poke_copy(ret_len, &zero, sizeof(zero));
+                tt_heap_free(resp);
+                return STATUS_INVALID_PARAM_;
+            }
+        } else {
+            tt_heap_free(resp);
+            if (ret_len && !tt_poke_copy(ret_len, &rlen, sizeof(rlen)))
+                return STATUS_INVALID_PARAM_;
+        }
         return STATUS_SUCCESS_;
     }
 
@@ -4709,14 +4721,15 @@ static WINAPI NTSTATUS tt_LsaApCallPackage(void *client_req, void *submit_buf, v
         };
         if (submit_len < sizeof(MsvPassthroughReq_)) return STATUS_INVALID_PARAM_;
         MsvPassthroughReq_ req{};
-        memcpy(&req, submit_buf, sizeof(req));
+        if (!tt_peek_copy(&req, submit_buf, sizeof(req))) return STATUS_INVALID_PARAM_;
         if ((req.DomainName.Length > req.DomainName.MaximumLength) ||
             (req.DomainName.Length > 0 && (!req.DomainName.Buffer || !tt_mem_readable(req.DomainName.Buffer, req.DomainName.Length))) ||
             (req.PackageName.Length > req.PackageName.MaximumLength) ||
             (req.PackageName.Length > 0 && (!req.PackageName.Buffer || !tt_mem_readable(req.PackageName.Buffer, req.PackageName.Length))) ||
             (req.DataLength > 0 && (!req.LogonData || !tt_mem_readable(req.LogonData, req.DataLength))))
             return STATUS_INVALID_PARAM_;
-        if (proto_status) *proto_status = (NTSTATUS)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */
+        NTSTATUS nls = (NTSTATUS)0xC000005Eu; /* STATUS_NO_LOGON_SERVERS */
+        if (proto_status && !tt_poke_copy(proto_status, &nls, sizeof(nls))) return STATUS_INVALID_PARAM_;
         return STATUS_SUCCESS_;
     }
 
