@@ -3,7 +3,8 @@
  * a list does not change as long as it is the current one. tt_wl_monitor() and tt_wl_monitor_count() (user.h) read from it. */
 #include "user.h"
 
-uint32_t tt_wl_monitor_gen(void);   /* another number with every new list */
+WINAPI uint32_t tt_wl_monitor_gen(void);   /* another number with every new list */
+extern "C" WINAPI tt_monitor *tt_wl_monitor_ms(int i);
 void tt_wl_monitor_emulate(int i, int w, int h, int bpp);   /* ChangeDisplaySettings: monitor i has this mode now, 0: its own */
 
 /* what f() works out from several looks at the monitors, all of them at one list: a change in between runs f again */

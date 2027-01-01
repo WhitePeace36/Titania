@@ -95,7 +95,7 @@ static bool mon_list_reserve(mon_list &l, int need)
     l.cap = new_cap;
     return true;
 }
-uint32_t tt_wl_monitor_gen(void)
+WINAPI __attribute__((no_stack_protector)) uint32_t tt_wl_monitor_gen(void)
 {
     __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* after what the caller read */
     return __atomic_load_n(&mon_gen, __ATOMIC_ACQUIRE);

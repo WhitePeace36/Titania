@@ -28622,6 +28622,9 @@ src/user32.cpp                         ^test_h70_p1_perf1_1440\b
 src/user32_misc.cpp                    ^test_h70_p1_perf1_1440\b
 src/user32_internal.h                  ^test_h70_p1_perf1_1440\b
 src/ddraw.cpp                          ^test_h70_p1_perf1_1440\b
+src/vblank.cpp                         ^test_h70_p1_perf1_1440\b
+src/monitor_list.h                     ^test_h70_p1_perf1_1440\b
+src/wayland.cpp                        ^test_h70_p1_perf1_1440\b
 src/dwrite_layout.cpp                  ^test_h70_p1_perf1_1440\b
 src/dwrite.cpp                         ^test_h70_p1_perf1_1440\b
 src/d2d1.cpp                           ^test_h70_p1_perf1_1440\b

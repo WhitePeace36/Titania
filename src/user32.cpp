@@ -1620,27 +1620,19 @@ static WINAPI WORD tt_SetClassWord(HWND h, int idx, WORD v) { if (idx < 0) { tt_
 
 /* ------------------------------------------------------------------ monitors */
 
-int tt_user32::monitor_w(tt_monitor *m) { int w = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED); return w ? w : (proc_dpi_aware() ? m->native_w : m->logical_w); }
-int tt_user32::monitor_h(tt_monitor *m) { int h = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED); return h ? h : (proc_dpi_aware() ? m->native_h : m->logical_h); }
+WINAPI TT_NOSP int tt_user32::monitor_w(tt_monitor *m) { int w = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED); return w ? w : (proc_dpi_aware() ? m->native_w : m->logical_w); }
+WINAPI TT_NOSP int tt_user32::monitor_h(tt_monitor *m) { int h = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED); return h ? h : (proc_dpi_aware() ? m->native_h : m->logical_h); }
 void tt_user_monitor_size(int mon, int *w, int *h) { tt_monitor *m = tt_wl_monitor(mon); *w = monitor_w(m); *h = monitor_h(m); }
 void tt_user_monitor_native_size(int mon, int *w, int *h) { tt_monitor *m = tt_wl_monitor(mon); *w = proc_dpi_aware() ? m->native_w : m->logical_w; *h = proc_dpi_aware() ? m->native_h : m->logical_h; }
-/* Physical pixel layout of monitor i relative to primary (0,0), propagating across touching Wayland
- * logical edges so mixed-DPI monitors meet cleanly without overlaps or dead gaps. */
-RECT tt_user32::monitor_phys_rect(int idx)
+static inline __attribute__((always_inline)) void mon_phys_dim(tt_monitor *m, int *ow, int *oh)
 {
-    int n = tt_wl_monitor_count();
-    if (n <= 0) n = 1;
-    if (idx < 0 || idx >= n) idx = 0;
-    auto phys_dim = [](tt_monitor *m, int *ow, int *oh) {
-        int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED);
-        int eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
-        *ow = ew ? ew : (m->native_w > 0 ? m->native_w : m->logical_w);
-        *oh = eh ? eh : (m->native_h > 0 ? m->native_h : m->logical_h);
-    };
-    if (n == 1) {
-        int w, h; phys_dim(tt_wl_monitor(0), &w, &h);
-        return (RECT){ 0, 0, w, h };
-    }
+    int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED);
+    int eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+    *ow = ew ? ew : (m->native_w > 0 ? m->native_w : m->logical_w);
+    *oh = eh ? eh : (m->native_h > 0 ? m->native_h : m->logical_h);
+}
+static WINAPI __attribute__((noinline, cold)) RECT monitor_phys_rect_multi_ms(int idx, int n)
+{
     struct mon_node { tt_monitor *m; int w, h, px, py, q; bool placed; };
     mon_node stack_nodes[16] = {};
     std::vector<mon_node> heap_nodes;
@@ -1656,7 +1648,7 @@ RECT tt_user32::monitor_phys_rect(int idx)
     }
     for (int k = 0; k < cap; k++) {
         nd[k].m = tt_wl_monitor(k);
-        phys_dim(nd[k].m, &nd[k].w, &nd[k].h);
+        mon_phys_dim(nd[k].m, &nd[k].w, &nd[k].h);
     }
     nd[0].px = 0; nd[0].py = 0; nd[0].placed = true;
     int qh = 0, qt = 0;
@@ -1701,19 +1693,33 @@ RECT tt_user32::monitor_phys_rect(int idx)
     tt_monitor *m = tt_wl_monitor(idx), *p = tt_wl_monitor(0);
     double s = p->scale > 0.0 ? p->scale : 1.0;
     int x = (int)lround((m->x - p->x) * s), y = (int)lround((m->y - p->y) * s);
-    int w, h; phys_dim(m, &w, &h);
+    int w, h; mon_phys_dim(m, &w, &h);
     return (RECT){ x, y, x + w, y + h };
 }
-static RECT monitor_rect_in_list(int i)
+/* Physical pixel layout of monitor i relative to primary (0,0), propagating across touching Wayland
+ * logical edges so mixed-DPI monitors meet cleanly without overlaps or dead gaps. */
+WINAPI TT_NOSP RECT tt_user32::monitor_phys_rect(int idx)
+{
+    int n = tt_wl_monitor_count();
+    if (n <= 0) n = 1;
+    if (idx < 0 || idx >= n) idx = 0;
+    if (__builtin_expect(n == 1, 1)) {
+        int w, h; mon_phys_dim(tt_wl_monitor_ms(0), &w, &h);
+        return (RECT){ 0, 0, w, h };
+    }
+    return monitor_phys_rect_multi_ms(idx, n);
+}
+static inline __attribute__((always_inline)) RECT monitor_rect_in_list(int i)
 {
     uint32_t ctx = current_dpi_ctx_pub();
     UINT awareness = ctx & 0xfu;
+    int aware = proc_dpi_aware();
     /* a thread or a manifest that says per-monitor in a process whose windows are in logical units: those units too (bug:
      * a screen of 2560x1440 at 96 DPI on a 1280x720 desktop, so a full screen window twice its size) */
-    if (awareness == 2u && proc_dpi_aware()) return monitor_phys_rect(i);
+    if (awareness == 2u && aware) return monitor_phys_rect(i);
     UINT mdpi = monitor_dpi_pub(i);
     UINT cdpi = awareness == 2u ? mdpi : awareness == 1u ? ((ctx >> 8) & 0x1ffu ? (ctx >> 8) & 0x1ffu : system_dpi_pub()) : 96u;
-    if (proc_dpi_aware()) {
+    if (aware) {
         RECT pr = monitor_phys_rect(i);
         if (mdpi && cdpi && mdpi != cdpi) {
             int w = MulDiv_(pr.right - pr.left, (int)cdpi, (int)mdpi);
@@ -1723,7 +1729,7 @@ static RECT monitor_rect_in_list(int i)
         }
         return pr;
     }
-    tt_monitor *m = tt_wl_monitor(i), *p = tt_wl_monitor(0);
+    tt_monitor *m = tt_wl_monitor_ms(i), *p = tt_wl_monitor_ms(0);
     /* Windows guarantees the primary monitor's origin is (0,0): translate the desktop */
     int x = m->x - p->x, y = m->y - p->y;
     int mw = monitor_w(m), mh = monitor_h(m);
@@ -1733,21 +1739,30 @@ static RECT monitor_rect_in_list(int i)
     }
     return (RECT){ x, y, x + mw, y + mh };
 }
-WINAPI RECT tt_user32::monitor_rect(int i) { return tt_one_monitor_list([i] { return monitor_rect_in_list(i); }); }
-static RECT virtual_desktop_rect_in_list(void)
+WINAPI TT_NOSP RECT tt_user32::monitor_rect(int i)
 {
-    int n = tt_wl_monitor_count();
-    RECT v = monitor_rect(0);
-    for (int k = 1; k < n; k++) {
-        RECT r = monitor_rect(k);
-        if (r.left < v.left) v.left = r.left;
-        if (r.top < v.top) v.top = r.top;
-        if (r.right > v.right) v.right = r.right;
-        if (r.bottom > v.bottom) v.bottom = r.bottom;
+    for (;;) {
+        uint32_t gen = tt_wl_monitor_gen();
+        RECT r = monitor_rect_in_list(i);
+        if (__builtin_expect(tt_wl_monitor_gen() == gen, 1)) return r;
     }
-    return v;
 }
-WINAPI RECT tt_user32::virtual_desktop_rect(void) { return tt_one_monitor_list(virtual_desktop_rect_in_list); }
+WINAPI TT_NOSP RECT tt_user32::virtual_desktop_rect(void)
+{
+    for (;;) {
+        uint32_t gen = tt_wl_monitor_gen();
+        int n = tt_wl_monitor_count();
+        RECT v = monitor_rect_in_list(0);
+        for (int k = 1; k < n; k++) {
+            RECT r = monitor_rect_in_list(k);
+            if (r.left < v.left) v.left = r.left;
+            if (r.top < v.top) v.top = r.top;
+            if (r.right > v.right) v.right = r.right;
+            if (r.bottom > v.bottom) v.bottom = r.bottom;
+        }
+        if (__builtin_expect(tt_wl_monitor_gen() == gen, 1)) return v;
+    }
+}
 /* src/amd_gpu.cpp: a monitor's desktop rectangle as GetMonitorInfo reports it to this process */
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
 /* an HMONITOR is its monitor's stable id (tt_monitor.id): a handle a program kept (DXGI outputs) still names the same

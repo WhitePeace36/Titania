@@ -1555,6 +1555,7 @@ std::vector<Mode> mode_list()
  * object sees it; user32 reports it, colour depth included, to this process only) */
 struct { bool set; DWORD w, h, bpp, rate; } g_mode;
 ULONG g_disp_uniq = 0;
+struct { ULONG uniq; DWORD w, h, bpp; } g_desk_mode_cache;
 int g_applying_mode = 0;
 extern std::vector<DirectDraw *> g_ddraws;
 void lose_all_surfaces();
@@ -1562,6 +1563,7 @@ void lose_all_surfaces();
 static WINAPI __attribute__((noinline, cold, noipa)) bool sync_display_mode_changed_ms(ULONG u)
 {
     g_disp_uniq = u;
+    g_desk_mode_cache.uniq = 0;
     g_mode.set = false;
     lose_all_surfaces();
     return true;
@@ -1576,22 +1578,38 @@ static WINAPI TT_NOSP __attribute__((noinline, noipa)) bool sync_display_mode_lo
     if (__builtin_expect(u == g_disp_uniq, 1)) return false;
     return sync_display_mode_changed_ms(u);
 }
-/* the mode the application sees now */
-WINAPI __attribute__((noinline, noipa)) void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
+static WINAPI __attribute__((noinline, cold, noipa)) void current_mode_query_ms(DWORD *w, DWORD *h, DWORD *bpp)
 {
-    w32_load();
-    sync_display_mode_locked();
-    if (g_mode.set) { *w = g_mode.w; *h = g_mode.h; *bpp = g_mode.bpp; return; }
     tt::GuestScratch<DEVMODEW_> dm;
     if (dm && w32.EnumDisplaySettingsW) {
         dm->dmSize = sizeof(DEVMODEW_);
         if (w32.EnumDisplaySettingsW(nullptr, (DWORD)-1 /* ENUM_CURRENT_SETTINGS */, dm.get()) && dm->dmPelsWidth && dm->dmPelsHeight) {
-            *w = dm->dmPelsWidth; *h = dm->dmPelsHeight; *bpp = dm->dmBitsPerPel ? dm->dmBitsPerPel : 32;
+            DWORD qw = dm->dmPelsWidth, qh = dm->dmPelsHeight, qb = dm->dmBitsPerPel ? dm->dmBitsPerPel : 32;
+            *w = qw; *h = qh; *bpp = qb;
+            if (g_applying_mode == 0 && g_disp_uniq) {
+                g_desk_mode_cache.uniq = g_disp_uniq;
+                g_desk_mode_cache.w = qw;
+                g_desk_mode_cache.h = qh;
+                g_desk_mode_cache.bpp = qb;
+            }
             return;
         }
     }
     *w = (DWORD)w32.GetSystemMetrics(0 /* SM_CXSCREEN */); *h = (DWORD)w32.GetSystemMetrics(1 /* SM_CYSCREEN */);
     *bpp = 32;
+}
+/* the mode the application sees now */
+WINAPI TT_NOSP __attribute__((noinline, noipa)) void current_mode(DirectDraw *, DWORD *w, DWORD *h, DWORD *bpp)
+{
+    w32_load();
+    sync_display_mode_locked();
+    if (g_mode.set) { *w = g_mode.w; *h = g_mode.h; *bpp = g_mode.bpp; return; }
+    if (__builtin_expect(g_applying_mode == 0 && g_disp_uniq && g_desk_mode_cache.uniq == g_disp_uniq &&
+                         g_desk_mode_cache.w && g_desk_mode_cache.h, 1)) {
+        *w = g_desk_mode_cache.w; *h = g_desk_mode_cache.h; *bpp = g_desk_mode_cache.bpp;
+        return;
+    }
+    current_mode_query_ms(w, h, bpp);
 }
 static void apply_mode_undo_cb(void *p)
 {
@@ -1612,6 +1630,7 @@ bool apply_mode(DWORD w, DWORD h, DWORD bpp)   /* user32's emulation (0 width: t
     {
         Guard g;
         g_applying_mode++;
+        g_desk_mode_cache.uniq = 0;
         mode_undo.held((void *)1);
     }
     bool ok = w32.ChangeDisplaySettingsExW(nullptr, w ? dm.get() : nullptr, nullptr, w ? 4 /* CDS_FULLSCREEN */ : 0, nullptr) == 0;

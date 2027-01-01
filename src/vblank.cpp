@@ -505,7 +505,34 @@ static void vblank_vtiming(int mon, uint32_t vactive_override, uint32_t *vactive
         __atomic_store_n(&vtiming_cache[mon], key | vt << 16, __ATOMIC_RELAXED);
 }
 
-WINAPI void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
+static void vblank_warm_snap(int mon)
+{
+    if (mon < 0 || mon >= 16 || mon >= tt_wl_monitor_count()) return;
+    uint32_t g = __atomic_load_n(&vblank_snap_gen, __ATOMIC_ACQUIRE);
+    tt_monitor *m = tt_wl_monitor(mon);
+    void *out = __atomic_load_n(&m->output, __ATOMIC_ACQUIRE);
+    int mhz = sane_mhz(m->refresh_mhz);
+    uint32_t va = 0, vt = 0;
+    vblank_vtiming(mon, 0, &va, &vt);
+    slot *sl = slot_for(out, mhz);
+    if (sl && vt > va) {
+        pthread_mutex_lock(&write_lock);
+        ScanlineSnap &sn = scanline_snap[mon];
+        uint32_t sq = __atomic_load_n(&sn.seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&sn.seq, sq + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        sn.gen = g;
+        sn.output = out;
+        sn.mode_mhz = mhz;
+        sn.vactive = va;
+        sn.vtotal = vt;
+        sn.sl = sl;
+        __atomic_store_n(&sn.seq, sq + 2u, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&write_lock);
+    }
+}
+
+static WINAPI __attribute__((noinline, cold)) void vblank_scanline_slow(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
 {
     uint32_t vactive, vtotal;
     vblank_vtiming(mon, vactive_override, &vactive, &vtotal);
@@ -538,41 +565,10 @@ WINAPI void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *lin
         *line = (uint32_t)pos - post_vsync;
         *in_vb = (*line >= vactive);
     }
+    vblank_warm_snap(mon);
 }
 
-static WINAPI __attribute__((noinline, cold)) bool vblank_scanline_cold(int mon, uint32_t *line, bool *in_vb)
-{
-    if (mon < 0 || mon >= tt_wl_monitor_count()) return false;
-    tt_vblank_scanline(mon, 0, line, in_vb);
-    if (mon < 16) {
-        uint32_t g = __atomic_load_n(&vblank_snap_gen, __ATOMIC_ACQUIRE);
-        tt_monitor *m = tt_wl_monitor(mon);
-        void *out = __atomic_load_n(&m->output, __ATOMIC_ACQUIRE);
-        int mhz = sane_mhz(m->refresh_mhz);
-        uint32_t va = 0, vt = 0;
-        vblank_vtiming(mon, 0, &va, &vt);
-        slot *sl = slot_for(out, mhz);
-        if (sl && vt > va) {
-            pthread_mutex_lock(&write_lock);
-            ScanlineSnap &sn = scanline_snap[mon];
-            uint32_t sq = __atomic_load_n(&sn.seq, __ATOMIC_RELAXED);
-            __atomic_store_n(&sn.seq, sq + 1u, __ATOMIC_RELAXED);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            sn.gen = g;
-            sn.output = out;
-            sn.mode_mhz = mhz;
-            sn.vactive = va;
-            sn.vtotal = vt;
-            sn.sl = sl;
-            __atomic_store_n(&sn.seq, sq + 2u, __ATOMIC_RELEASE);
-            pthread_mutex_unlock(&write_lock);
-        }
-    }
-    return true;
-}
-
-/* 0-spill WINAPI scanline fast path for D3DKMTGetScanLine (H11G-7): seqlock snapshot + invariant-TSC monotonic clock. */
-WINAPI __attribute__((no_stack_protector)) bool tt_vblank_scanline_ms(int mon, uint32_t *line, bool *in_vb)
+static inline __attribute__((always_inline)) bool vblank_scanline_fast(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
 {
     if (__builtin_expect((unsigned)mon < 16u, 1)) {
         uint32_t gen = __atomic_load_n(&vblank_snap_gen, __ATOMIC_ACQUIRE);
@@ -595,11 +591,27 @@ WINAPI __attribute__((no_stack_protector)) bool tt_vblank_scanline_ms(int mon, u
                     __atomic_thread_fence(__ATOMIC_ACQUIRE);
                     if (__builtin_expect(__atomic_load_n(&sl->seq, __ATOMIC_RELAXED) == a1 &&
                                          sout == out && smhz == mhz && period_ns > 0 && vtotal > vactive, 1)) {
+                        if (vactive_override != 0 && vactive_override != vactive) {
+                            uint32_t h = vactive_override > UINT32_MAX - 13u ? UINT32_MAX - 13u : vactive_override;
+                            uint64_t frame_ns = 1000000000000ULL / (uint64_t)mhz;
+                            uint64_t active_ns = frame_ns > 460000ULL ? frame_ns - 460000ULL : 0;
+                            uint64_t vt = active_ns > frame_ns / 4
+                                ? (uint64_t)h + ((uint64_t)h * 460000ULL + active_ns - 1ULL) / active_ns
+                                : (uint64_t)h * 4ULL / 3ULL;
+                            if (vt < (uint64_t)h + 13ULL) vt = (uint64_t)h + 13ULL;
+                            if (vt > UINT32_MAX) vt = UINT32_MAX;
+                            vactive = h;
+                            vtotal = (uint32_t)vt;
+                            if (__builtin_expect(vtotal <= vactive, 0)) return false;
+                        }
                         int64_t now = (int64_t)tt_awake_fast_100ns() * 100;
                         int64_t diff = now - anchor_ns;
                         int64_t rem = diff % period_ns;
                         if (rem < 0) rem += period_ns;
-                        uint64_t pos = (uint64_t)rem * vtotal / (uint64_t)period_ns;
+                        uint64_t prod = 0;
+                        if (__builtin_expect(!tt::checked_mul((uint64_t)rem, (uint64_t)vtotal, &prod), 0))
+                            return false;
+                        uint64_t pos = prod / (uint64_t)period_ns;
                         if (pos >= vtotal) pos = vtotal - 1u;
                         uint32_t blank = vtotal - vactive;
                         uint32_t post_vsync = vtotal / 60u;
@@ -618,5 +630,27 @@ WINAPI __attribute__((no_stack_protector)) bool tt_vblank_scanline_ms(int mon, u
             }
         }
     }
+    return false;
+}
+
+WINAPI __attribute__((no_stack_protector)) void tt_vblank_scanline(int mon, uint32_t vactive_override, uint32_t *line, bool *in_vb)
+{
+    if (__builtin_expect(vblank_scanline_fast(mon, vactive_override, line, in_vb), 1))
+        return;
+    vblank_scanline_slow(mon, vactive_override, line, in_vb);
+}
+
+static WINAPI __attribute__((noinline, cold)) bool vblank_scanline_cold(int mon, uint32_t *line, bool *in_vb)
+{
+    if (mon < 0 || mon >= tt_wl_monitor_count()) return false;
+    vblank_scanline_slow(mon, 0, line, in_vb);
+    return true;
+}
+
+/* 0-spill WINAPI scanline fast path for D3DKMTGetScanLine (H11G-7): seqlock snapshot + invariant-TSC monotonic clock. */
+WINAPI __attribute__((no_stack_protector)) bool tt_vblank_scanline_ms(int mon, uint32_t *line, bool *in_vb)
+{
+    if (__builtin_expect(vblank_scanline_fast(mon, 0, line, in_vb), 1))
+        return true;
     return vblank_scanline_cold(mon, line, in_vb);
 }

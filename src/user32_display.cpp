@@ -1891,7 +1891,7 @@ static inline uint32_t process_dpi_ctx(void)
     uint32_t c = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_ACQUIRE);
     return c ? c : DPI_CTX_UNAWARE;
 }
-int tt_user32::proc_dpi_aware(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? (int)(process_dpi_ctx() & 0xf) : 0; }
+WINAPI TT_NOSP int tt_user32::proc_dpi_aware(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? (int)(process_dpi_ctx() & 0xf) : 0; }
 uint32_t tt_user32::current_dpi_ctx(void) { return thread_dpi_ctx ? thread_dpi_ctx : process_dpi_ctx(); }
 /* the program's own choice: from here on geometry and DPI values follow it (system aware contexts
  * carry the output's DPI) */
@@ -1915,21 +1915,26 @@ extern "C" BOOL tt_user32_set_process_dpi_ctx_nt(uint32_t c) { return set_proces
 static inline uint32_t dpi_ctx_value_for_process(HANDLE h) { return (intptr_t)h == -2 ? ctx_system_at(real_system_dpi_ms()) : dpi_ctx_value(h); }
 /* the DPI a context sees: 96 unaware, the system DPI system aware, 0 per monitor (no fixed DPI) */
 static UINT ctx_dpi(uint32_t c) { return (c >> 8) & 0x1ff; }
-static UINT monitor_dpi(int i)
+static WINAPI __attribute__((noinline, cold)) UINT monitor_dpi_step_ms(int idx, int step)
+{
+    int max_step = dc_max_dpi_step(idx);
+    if (step > max_step) step = max_step;
+    return step > 0 ? dc_dpi_scales[step] * 96u / 100u : 0u;
+}
+static inline UINT monitor_dpi(int i)
 {
     int idx = i < 0 ? 0 : i;
     int step = get_dc_dpi_step((UINT)idx);
-    if (step > 0) {
-        int max_step = dc_max_dpi_step(idx);
-        if (step > max_step) step = max_step;
-        if (step > 0) return dc_dpi_scales[step] * 96u / 100u;
+    if (__builtin_expect(step > 0, 0)) {
+        UINT sd = monitor_dpi_step_ms(idx, step);
+        if (sd) return sd;
     }
     if (!__atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE)) return 96;   /* logical units: see above */
-    return dpi_from_monitor(tt_wl_monitor(idx));
+    return dpi_from_monitor(tt_wl_monitor_ms(idx));
 }
-uint32_t tt_user32::current_dpi_ctx_pub(void) { return current_dpi_ctx(); }
-UINT tt_user32::monitor_dpi_pub(int i) { return monitor_dpi(i); }
-UINT tt_user32::system_dpi_pub(void) { return system_dpi(); }
+WINAPI TT_NOSP uint32_t tt_user32::current_dpi_ctx_pub(void) { return current_dpi_ctx(); }
+WINAPI TT_NOSP UINT tt_user32::monitor_dpi_pub(int i) { return monitor_dpi(i); }
+WINAPI TT_NOSP UINT tt_user32::system_dpi_pub(void) { return system_dpi(); }
 
 /* Notify a per-monitor-aware top-level window (and PMv2 children) via WM_DPICHANGED when its
  * effective DPI changes across monitors or Wayland fractional-scale updates. */
@@ -2521,7 +2526,7 @@ static WINAPI LONG tt_GetDpiForMonitor(HMONITOR h, int t, UINT *x, UINT *y)
     return (LONG)(0x80070000u | (e & 0xffff));   /* HRESULT_FROM_WIN32 */
 }
 /* MulDiv: rounded half away from zero, -1 for a zero divisor */
-int tt_user32::MulDiv_(int a, int b, int c)
+WINAPI TT_NOSP int tt_user32::MulDiv_(int a, int b, int c)
 {
     if (!c) return -1;
 #ifndef __x86_64__
