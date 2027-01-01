@@ -2973,7 +2973,7 @@ NTSTATUS_S tt_sec::nt_filter_token_impl(HANDLE existing, ULONG flags, const void
 /* RtlAddProcessTrustLabelAce: validates type (SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE = 0x14),
  * access mask (SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK = 0x00FFFFFF), SID, ACL revision/integrity
  * and remaining capacity, then appends a SYSTEM_PROCESS_TRUST_LABEL_ACE. */
-static WINAPI TT_NOSP NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWORD flags, void *sid, DWORD type, DWORD mask)
+static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWORD flags, void *sid, DWORD type, DWORD mask)
 {
     if (type != 0x14u /* SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE */) return (NTSTATUS_S)0xC000000D;
     if (mask & ~0x00FFFFFFu /* SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK */) return (NTSTATUS_S)0xC000000D;

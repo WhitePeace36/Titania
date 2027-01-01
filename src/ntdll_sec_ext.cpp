@@ -627,7 +627,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlEqualLuid(const LUID_ *a, const LUID_ *b)
     return (va.lo == vb.lo && va.hi == vb.hi) ? TRUE : FALSE;
 }
 
-static WINAPI TT_NOSP void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR_ *src, LUID_ATTR_ *dst)
+static WINAPI void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR_ *src, LUID_ATTR_ *dst)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!count || !src || !dst) return;

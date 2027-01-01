@@ -721,7 +721,7 @@ ULONG_PTR sid_hash_val(const std::vector<BYTE> &s)
 } // namespace
 
 /* CDECL varargs (NTAPIV on Windows i386!) */
-static CDECL TT_NOSP NTSTATUS_S tt_RtlInitializeSidEx(void *sid, const BYTE *auth, BYTE sub_count, ...)
+static CDECL NTSTATUS_S tt_RtlInitializeSidEx(void *sid, const BYTE *auth, BYTE sub_count, ...)
 {
     NTSTATUS pst = 0;
     if (!sid || !auth || sub_count > 15) return ST_INVALID_PARAMETER;
