@@ -216,7 +216,13 @@ struct byteset {
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strspn(const char *s, const char *a) { byteset b(a, false); size_t i = 0; while (b.has((unsigned char)s[i])) i++; return i; }
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strcspn(const char *s, const char *a) { byteset b(a, true); size_t i = 0; while (!b.has((unsigned char)s[i])) i++; return i; }
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strpbrk(const char *s, const char *a) { size_t i = tt_strcspn(s, a); return s[i] ? (char *)s + i : nullptr; }
-static CDECL char *tt_strtok(char *s, const char *d) { static __thread char *save; return strtok_r(s, d, &save); }
+static CDECL char *tt_strtok(char *s, const char *d)
+{
+    static __thread char *save;
+    if (!d) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (!s && !save) return NULL;
+    return strtok_r(s, d, &save);
+}
 /* strtok_s and wcstok_s: what Microsoft documents as invalid (bug: read through NULL); ucrtbase.dll calls the program's handler,
  * msvcrt.dll has none (Win11 26100, sweep324 p3.strtok_s) */
 #define TOK_INVALID(s, d, ctx) __builtin_expect(!(ctx) || !(d) || (!(s) && !*(ctx)), 0)

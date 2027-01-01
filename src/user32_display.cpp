@@ -1138,6 +1138,7 @@ static BOOL enum_display_devices_w_inner(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW
         tt_display_mon m;
         tt_display_monitor(mon, &m);
         char *dn = tt_w2u(tt_wl_monitor(mon)->device, -1);
+        if (!dn) return FALSE;
         snprintf(b, sizeof b, "%s\\Monitor0", dn);
         free(dn);
         put_w(dd->DeviceName, 32, b);
@@ -1179,8 +1180,11 @@ static WINAPI BOOL tt_EnumDisplayDevicesW(LPCWSTR dev, DWORD idx, DISPLAY_DEVICE
     if (write_sz > sizeof(DWORD) && !tt_mem_writable(dd, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DISPLAY_DEVICEW tmp = {}; tmp.cb = cb;
     if (!enum_display_devices_w_inner(dev && first ? dev : NULL, idx, &tmp, full, flags)) return FALSE;
-    if (write_sz > sizeof(DWORD))
-        memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
+    if (write_sz > sizeof(DWORD) &&
+        !tt_poke_copy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD f)
@@ -1864,12 +1868,14 @@ static uint32_t manifest_dpi_ctx(void)
     } else if (qs(0, NULL, (LPCWSTR)u"http://schemas.microsoft.com/SMI/2005/WindowsSettings", (LPCWSTR)u"dpiAware", buf, 255, &n)) {
         buf[255] = 0;
         char *u = tt_w2u(buf, -1);
-        char *t = u; while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
-        char *e = t + strlen(t); while (e > t && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
-        if (!strcasecmp(t, "true")) r = ctx_system();
-        else if (!strcasecmp(t, "true/pm") || !strcasecmp(t, "per monitor")) r = DPI_CTX_PMV1;
-        else r = DPI_CTX_UNAWARE;   /* "false" or anything else: explicitly unaware */
-        free(u);
+        if (u) {
+            char *t = u; while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+            char *e = t + strlen(t); while (e > t && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+            if (!strcasecmp(t, "true")) r = ctx_system();
+            else if (!strcasecmp(t, "true/pm") || !strcasecmp(t, "per monitor")) r = DPI_CTX_PMV1;
+            else r = DPI_CTX_UNAWARE;   /* "false" or anything else: explicitly unaware */
+            free(u);
+        }
     }
     tt_set_last_error(err);
     return r;

@@ -585,32 +585,47 @@ static WINAPI ULONG xstate_feature_offset(const XSTATE_CONFIGURATION_ *cfg, ULON
     return cfg->Features[feature_id].Offset - 512u;
 }
 
+static XSTATE_CONFIGURATION_ g_default_xstate_cfg;
+static uint8_t g_default_xstate_ready;
+static pthread_once_t g_default_xstate_once = PTHREAD_ONCE_INIT;
+
+static void init_default_xstate_config_once(void)
+{
+    uint8_t fl = tt_xstate_flags();
+    XSTATE_CONFIGURATION_ c = {};
+    c.EnabledFeatures = 0x3ull | ((fl & TT_XS_AVX) ? g_xs_host.mask : 0ull);
+    c.EnabledVolatileFeatures = c.EnabledFeatures;
+    c.Features[0] = { 0, 160 };
+    c.Features[1] = { 160, 256 };
+    c.Features[2] = { 576, 256 };
+    c.AllFeatures[0] = 160; c.AllFeatures[1] = 256; c.AllFeatures[2] = 256;
+    if (fl & TT_XS_AVX512) {
+        for (unsigned i : { 5u, 6u, 7u }) {
+            if (!(g_xs_host.mask & (1ull << i))) continue;
+            c.Features[i] = { g_xs_host.off[i], g_xs_host.sz[i] };
+            c.AllFeatures[i] = g_xs_host.sz[i];
+        }
+        c.AlignedFeatures = g_xs_host.aligned;
+    }
+    unsigned a = 0, b = 0, cx = 0, d = 0;
+    if (__get_cpuid_count(0xd, 1, &a, &b, &cx, &d)) c.ControlFlags = (a & 1) | (a & 2);   /* OptimizedSave (XSAVEOPT), CompactionEnabled (XSAVEC) */
+    c.Size = 512u + ((fl & TT_XS_AVX) ? ((fl & TT_XS_COMPACT) ? g_xs_host.cmp_xs : g_xs_host.std_xs) : (64u + 256u));
+    c.AllFeatureSize = c.Size;
+    g_default_xstate_cfg = c;
+    __atomic_store_n(&g_default_xstate_ready, 1, __ATOMIC_RELEASE);
+}
+
+static WINAPI __attribute__((noinline, cold)) const XSTATE_CONFIGURATION_ *default_xstate_config_slow(void)
+{
+    pthread_once(&g_default_xstate_once, init_default_xstate_config_once);
+    return &g_default_xstate_cfg;
+}
+
 static WINAPI __attribute__((noinline)) const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
-    static XSTATE_CONFIGURATION_ cfg = []() {
-        uint8_t fl = tt_xstate_flags();
-        XSTATE_CONFIGURATION_ c = {};
-        c.EnabledFeatures = 0x3ull | ((fl & TT_XS_AVX) ? g_xs_host.mask : 0ull);
-        c.EnabledVolatileFeatures = c.EnabledFeatures;
-        c.Features[0] = { 0, 160 };
-        c.Features[1] = { 160, 256 };
-        c.Features[2] = { 576, 256 };
-        c.AllFeatures[0] = 160; c.AllFeatures[1] = 256; c.AllFeatures[2] = 256;
-        if (fl & TT_XS_AVX512) {
-            for (unsigned i : { 5u, 6u, 7u }) {
-                if (!(g_xs_host.mask & (1ull << i))) continue;
-                c.Features[i] = { g_xs_host.off[i], g_xs_host.sz[i] };
-                c.AllFeatures[i] = g_xs_host.sz[i];
-            }
-            c.AlignedFeatures = g_xs_host.aligned;
-        }
-        unsigned a = 0, b = 0, cx = 0, d = 0;
-        if (__get_cpuid_count(0xd, 1, &a, &b, &cx, &d)) c.ControlFlags = (a & 1) | (a & 2);   /* OptimizedSave (XSAVEOPT), CompactionEnabled (XSAVEC) */
-        c.Size = 512u + ((fl & TT_XS_AVX) ? ((fl & TT_XS_COMPACT) ? g_xs_host.cmp_xs : g_xs_host.std_xs) : (64u + 256u));
-        c.AllFeatureSize = c.Size;
-        return c;
-    }();
-    return &cfg;
+    if (__builtin_expect(__atomic_load_n(&g_default_xstate_ready, __ATOMIC_ACQUIRE) != 0, 1))
+        return &g_default_xstate_cfg;
+    return default_xstate_config_slow();
 }
 
 static WINAPI ULONG xstate_total_size(const XSTATE_CONFIGURATION_ *cfg, ULONG64 mask)
@@ -678,7 +693,7 @@ static bool probe_guest_wstr(const WCHAR *s, std::u16string &out, NTSTATUS *pst)
     return false;
 }
 
-static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out)
+static NTSTATUS build_reg_path_snap(ULONG rel, const std::u16string *path_snap, std::u16string &out)
 {
     const char16_t *base = nullptr;
     switch (rel & 0xFFu) {
@@ -691,14 +706,11 @@ static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out
     default: return ST_INVALID_PARAMETER;
     }
     out = base;
-    if (path) {
-        std::u16string p;
-        NTSTATUS pst = ST_SUCCESS;
-        if (!probe_guest_wstr(path, p, &pst)) return pst;
+    if (path_snap) {
         size_t base_len = out.size(), total = 0;
-        if (!tt::checked_add(base_len, p.size(), &total)) return ST_INVALID_PARAMETER;
+        if (!tt::checked_add(base_len, path_snap->size(), &total)) return ST_INVALID_PARAMETER;
         if (!tt::try_str_reserve(out, total)) return ST_NO_MEMORY;
-        out.append(p);
+        out.append(*path_snap);
         if ((rel & 0xFFu) == RTL_REG_USER && !out.empty() && out[0] == u'\\')
             out.erase(0, 1);
     }
@@ -713,10 +725,10 @@ static inline UNICODE_STRING make_ustr(USHORT len, USHORT maxlen, WCHAR *buf)
     return u;
 }
 
-static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, bool create, DWORD access)
+static NTSTATUS open_reg_rel_snap(ULONG rel, const std::u16string *path_snap, HANDLE *out_handle, bool create, DWORD access)
 {
     std::u16string full;
-    NTSTATUS st = build_reg_path(rel, path, full);
+    NTSTATUS st = build_reg_path_snap(rel, path_snap, full);
     if (st) return st;
     UNICODE_STRING us = {};
     us.Length = us.MaximumLength = (USHORT)(full.size() * 2);
@@ -730,6 +742,16 @@ static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, b
     if (create)
         return tt_nt_create_key_internal(out_handle, access, &oa, 0, nullptr, 0, nullptr, false, false);
     return tt_nt_open_key_ex_internal(out_handle, access, &oa, 0, false);
+}
+
+static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, bool create, DWORD access)
+{
+    std::u16string p;
+    if (path) {
+        NTSTATUS pst = ST_SUCCESS;
+        if (!probe_guest_wstr(path, p, &pst)) return pst;
+    }
+    return open_reg_rel_snap(rel, path ? &p : nullptr, out_handle, create, access);
 }
 
 /* ================================================================== Misc state */
@@ -1285,12 +1307,14 @@ static NTSTATUS validate_reg_handle(HANDLE h)
 static WINAPI NTSTATUS tt_RtlCheckRegistryKey(ULONG rel, WCHAR *path)
 {
     if (rel & RTL_REG_HANDLE) return validate_reg_handle((HANDLE)path);
-    size_t plen = 0;
-    if (path && (!tt_safe_wcsnlen(path, 32768, &plen) || plen >= 32768)) return ST_ACCESS_VIOLATION;
-    if (!(rel & 0xFFu) && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
-    if ((rel & 0xFFu) <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
+    std::u16string p;
+    NTSTATUS pst = ST_SUCCESS;
+    if (path && !probe_guest_wstr(path, p, &pst)) return pst;
+    if (p.size() > 32767u) return ST_INVALID_PARAMETER;
+    if (!(rel & 0xFFu) && p.empty()) return ST_OBJECT_PATH_SYNTAX_BAD;
+    if ((rel & 0xFFu) <= RTL_REG_USER && p.empty()) return ST_SUCCESS;
     HANDLE hk = nullptr;
-    NTSTATUS st = open_reg_rel(rel, path, &hk, false, 0x20019u /* KEY_READ */);
+    NTSTATUS st = open_reg_rel_snap(rel, path ? &p : nullptr, &hk, false, 0x20019u /* KEY_READ */);
     if (st == ST_SUCCESS) {
         LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
         if (cl && hk) cl(hk);
@@ -1303,12 +1327,14 @@ static WINAPI NTSTATUS tt_RtlCreateRegistryKey(ULONG rel, WCHAR *path)
 {
     if (rel & RTL_REG_HANDLE) return validate_reg_handle((HANDLE)path);
     ULONG base_rel = rel & ~RTL_REG_OPTIONAL;
-    size_t plen = 0;
-    if (path && (!tt_safe_wcsnlen(path, 32768, &plen) || plen >= 32768)) return ST_ACCESS_VIOLATION;
-    if (!base_rel && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
-    if (base_rel <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
+    std::u16string p;
+    NTSTATUS pst = ST_SUCCESS;
+    if (path && !probe_guest_wstr(path, p, &pst)) return pst;
+    if (p.size() > 32767u) return ST_INVALID_PARAMETER;
+    if (!base_rel && p.empty()) return ST_OBJECT_PATH_SYNTAX_BAD;
+    if (base_rel <= RTL_REG_USER && p.empty()) return ST_SUCCESS;
     HANDLE hk = nullptr;
-    NTSTATUS st = open_reg_rel(base_rel, path, &hk, true, 0xF003Fu /* KEY_ALL_ACCESS */);
+    NTSTATUS st = open_reg_rel_snap(base_rel, path ? &p : nullptr, &hk, true, 0xF003Fu /* KEY_ALL_ACCESS */);
     if (st == ST_SUCCESS && hk) {
         LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
         if (cl) cl(hk);
@@ -1452,6 +1478,9 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     auto report_val = [&](const BYTE *full_info, const RTL_QUERY_REGISTRY_TABLE_ &q) -> NTSTATUS {
         ULONG type = 0, dlen = 0;
         const BYTE *data = nullptr;
+        const BYTE *snap_data = nullptr;
+        std::u16string def_w;
+        std::vector<WCHAR> def_msz;
         BYTE *msz_raw = nullptr;
         struct MszGuard { BYTE **p; ~MszGuard() { if (*p) tt_heap_free(*p); } } msz_guard{ &msz_raw };
         tt::UnwindUndo msz_undo(nullptr, tt_heap_free);
@@ -1484,23 +1513,35 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (!data) return ST_DATA_OVERRUN;
             if (!dlen) {
                 if (type == 1 || type == 2 || type == 6) {
-                    size_t n = 0;
-                    if (!tt_safe_wcsnlen((const WCHAR *)data, 32767, &n) || n >= 32767) return ST_ACCESS_VIOLATION;
-                    dlen = (ULONG)((n + 1) * 2);
+                    NTSTATUS pst = ST_SUCCESS;
+                    if (!probe_guest_wstr((const WCHAR *)data, def_w, &pst)) return pst;
+                    size_t bytes = 0;
+                    if (!tt::checked_mul(def_w.size() + 1u, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
+                        return ST_BUFFER_OVERFLOW;
+                    dlen = (ULONG)bytes;
+                    snap_data = reinterpret_cast<const BYTE *>(def_w.c_str());
                 } else if (type == 7) {
                     const WCHAR *w = (const WCHAR *)data;
-                    size_t total = 0;
-                    constexpr size_t MAX_MSZ_BYTES = 65534;
                     for (;;) {
-                        size_t rem_chars = (MAX_MSZ_BYTES - total) / sizeof(WCHAR);
-                        if (rem_chars == 0) return ST_INVALID_PARAMETER;
-                        size_t n = 0;
-                        if (!tt_safe_wcsnlen(w, rem_chars, &n) || n >= rem_chars) return ST_ACCESS_VIOLATION;
-                        total += (n + 1) * sizeof(WCHAR);
-                        if (!n) break;
-                        w += n + 1;
+                        std::u16string seg;
+                        NTSTATUS pst = ST_SUCCESS;
+                        if (!probe_guest_wstr(w, seg, &pst)) return pst;
+                        size_t add_w = seg.size() + 1u, new_w = 0, new_b = 0;
+                        if (!tt::checked_add(def_msz.size(), add_w, &new_w) ||
+                            !tt::checked_mul(new_w, sizeof(WCHAR), &new_b) || new_b > UINT32_MAX)
+                            return ST_BUFFER_OVERFLOW;
+                        if (!tt::try_vec_grow(def_msz, new_w)) return ST_NO_MEMORY;
+                        size_t old_w = def_msz.size();
+                        def_msz.resize(new_w);
+                        if (!seg.empty()) memcpy(&def_msz[old_w], seg.data(), seg.size() * sizeof(WCHAR));
+                        def_msz[old_w + seg.size()] = 0;
+                        if (seg.empty()) break;
+                        size_t adv_b = add_w * sizeof(WCHAR);
+                        if ((uintptr_t)w > UINTPTR_MAX - adv_b) return ST_ACCESS_VIOLATION;
+                        w += add_w;
                     }
-                    dlen = (ULONG)total;
+                    dlen = (ULONG)(def_msz.size() * sizeof(WCHAR));
+                    snap_data = reinterpret_cast<const BYTE *>(def_msz.data());
                 }
             } else if (!tt_probe_read_range(data, dlen, &st)) {
                 return st;
@@ -1519,7 +1560,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 if (type == 2 && !(q.Flags & RTL_QREG_NOEXPAND) && exp) {
                     WCHAR *exp_w = nullptr;
                     ULONG need = 0;
-                    NTSTATUS est = expand_reg_str(data, dlen, &exp_w, &need);
+                    NTSTATUS est = expand_reg_str(snap_data ? snap_data : data, dlen, &exp_w, &need);
                     if (est != ST_SUCCESS) return est;
                     if (!du.Buffer) {
                         du.Buffer = exp_w;
@@ -1540,8 +1581,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 }
                 if (dlen > 65534u) return ST_BUFFER_OVERFLOW;
                 std::vector<BYTE> src_tmp;
-                const BYTE *src_ptr = data;
-                if (!full_info && dlen) {
+                const BYTE *src_ptr = snap_data ? snap_data : data;
+                if (!full_info && !snap_data && dlen) {
                     if (!tt::try_vec_grow(src_tmp, dlen)) return ST_NO_MEMORY;
                     src_tmp.resize(dlen);
                     if (!tt_peek_copy(src_tmp.data(), data, dlen)) return ST_ACCESS_VIOLATION;
@@ -1633,7 +1674,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (type == 2 && exp) {
                 WCHAR *raw = nullptr;
                 ULONG need = 0;
-                NTSTATUS est = expand_reg_str(data, dlen, &raw, &need);
+                NTSTATUS est = expand_reg_str(snap_data ? snap_data : data, dlen, &raw, &need);
                 if (est != ST_SUCCESS) return est;
                 struct RawGuard { WCHAR *p; ~RawGuard() { if (p) tt_heap_free(p); } } rg{ raw };
                 tt::UnwindUndo tmp_undo(raw, tt_heap_free);

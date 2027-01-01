@@ -1923,40 +1923,35 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
     }
     char sbuf[520], *u8 = NULL;
     if (!(flags & 4) && name) {
-        size_t unit = wide ? sizeof(WCHAR) : 1, slen = 0;
-        if (!tt_safe_strnlen(name, unit, 32768, &slen)) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
-            return FALSE;
-        }
+        bool oom = false;
         if (wide) {
-            tt::guest_array<WCHAR, 260> wsnap(slen + 1);
-            if (!wsnap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            if (!tt_peek_copy(wsnap.p, name, slen * sizeof(WCHAR))) {
-                tt_set_last_error(998 /* ERROR_NOACCESS */);
+            std::u16string wsnap;
+            if (!tt_peek_guest_wstr((const WCHAR *)name, wsnap, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
                 return FALSE;
             }
-            wsnap.p[slen] = 0;
-            int n = tt_utf16_to_utf8(wsnap.p, (int)slen, sbuf, (int)sizeof sbuf - 1);
+            if (wsnap.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            const WCHAR *wp = reinterpret_cast<const WCHAR *>(wsnap.c_str());
+            int n = tt_utf16_to_utf8(wp, (int)wsnap.size(), sbuf, (int)sizeof sbuf - 1);
             if (n >= 0) { sbuf[n] = 0; u8 = sbuf; }
-            else u8 = tt_w2u(wsnap.p, (int)slen);
+            else u8 = tt_w2u(wp, (int)wsnap.size());
         } else {
-            tt::guest_array<char, 520> asnap(slen + 1);
-            if (!asnap.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            if (!tt_peek_copy(asnap.p, name, slen)) {
-                tt_set_last_error(998 /* ERROR_NOACCESS */);
+            std::string asnap;
+            if (!tt_peek_guest_astr((const char *)name, asnap, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
                 return FALSE;
             }
-            asnap.p[slen] = 0;
-            if (slen < sizeof sbuf) {
+            if (asnap.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (asnap.size() < sizeof sbuf) {
                 bool ascii = true;
-                for (size_t i = 0; i < slen; i++) {
-                    unsigned char ch = (unsigned char)asnap.p[i];
+                for (size_t i = 0; i < asnap.size(); i++) {
+                    unsigned char ch = (unsigned char)asnap[i];
                     if (ch >= 0x80) { ascii = false; break; }
                     sbuf[i] = (char)ch;
                 }
-                if (ascii) { sbuf[slen] = 0; u8 = sbuf; }
+                if (ascii) { sbuf[asnap.size()] = 0; u8 = sbuf; }
             }
-            if (!u8) u8 = tt_a2u(asnap.p, (int)slen, tt_acp);
+            if (!u8) u8 = tt_a2u(asnap.c_str(), (int)asnap.size(), tt_acp);
         }
         if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }

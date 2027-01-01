@@ -8558,10 +8558,12 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
     const char *env = getenv("TITANIA_WINE_DLLS");
     if (env && *env) {
-        char *copy = strdup(env), *save = NULL;
-        for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
-            if (file_exists_ci(d, fname, out, outsz)) { free(copy); TT_TRACE("using Wine's %s\n", out); return true; }
-        free(copy);
+        if (char *copy = strdup(env)) {
+            char *save = NULL;
+            for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
+                if (file_exists_ci(d, fname, out, outsz)) { free(copy); TT_TRACE("using Wine's %s\n", out); return true; }
+            free(copy);
+        }
         return false;
     }
     for (const std::string &d : tt_proton_wine_dirs())   /* Titania's own lsteamclient, then an installed Proton's Wine */
@@ -8952,15 +8954,17 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
     };
     const char *exp_path = explicit_search_path.get();
     if (!system && exp_path && *exp_path) {
-        char *copy = strdup(exp_path), *save = NULL;
-        for (char *d = strtok_r(copy, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
-            if (!*d) continue;
-            char *u = !strcmp(d, ".") ? strdup(".") : tt_win_to_unix(d);
-            bool hit = u && real_hit(file_exists_ci(u, fname, out, outsz));
-            free(u);
-            if (hit) { free(copy); return true; }
+        if (char *copy = strdup(exp_path)) {
+            char *save = NULL;
+            for (char *d = strtok_r(copy, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
+                if (!*d) continue;
+                char *u = !strcmp(d, ".") ? strdup(".") : tt_win_to_unix(d);
+                bool hit = u && real_hit(file_exists_ci(u, fname, out, outsz));
+                free(u);
+                if (hit) { free(copy); return true; }
+            }
+            free(copy);
         }
-        free(copy);
         return false;
     }
     DWORD lf = load_flags & 0x1f00;
@@ -8984,10 +8988,12 @@ static bool search_order(const char *name, char *out, size_t outsz, bool system,
     if (set_dir && set_dll_dir && *set_dll_dir && real_hit(file_exists_ci(set_dll_dir, fname, out, outsz))) return true;
     if (!sys_dirs) return false;
     if (tt_dll_path) {
-        char *copy = strdup(tt_dll_path), *save = NULL;
-        for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
-            if (real_hit(file_exists_ci(d, fname, out, outsz))) { free(copy); return true; }
-        free(copy);
+        if (char *copy = strdup(tt_dll_path)) {
+            char *save = NULL;
+            for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
+                if (real_hit(file_exists_ci(d, fname, out, outsz))) { free(copy); return true; }
+            free(copy);
+        }
     }
     switch (tt_proton_search(fname, out, outsz)) {   /* DXVK, VKD3D-Proton, dxvk-nvapi, d7vk of an installed Proton */
     case 1: return true;

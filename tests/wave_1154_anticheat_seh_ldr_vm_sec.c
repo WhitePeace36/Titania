@@ -455,6 +455,12 @@ static void test_ldr_hardening(void)
         PEB *peb = NtCurrentTeb()->ProcessEnvironmentBlock;
         PEB_LDR_DATA *ldr = peb ? peb->Ldr : NULL;
         if (ldr) {
+            g_ldr_enum_cnt = 0;
+            NTSTATUS st0 = pEnum(NULL, ldr_count_cb, NULL);
+            ULONG orig_cnt = g_ldr_enum_cnt;
+            CHECK(st0 == 0 && orig_cnt >= 3, "LdrEnumerateLoadedModules baseline: st=%#lx cnt=%lu",
+                  (unsigned long)st0, (unsigned long)orig_cnt);
+
             LIST_ENTRY *head = &ldr->InMemoryOrderModuleList - 1; /* InLoadOrderModuleList */
             LIST_ENTRY *tail = head->Blink;
             BYTE fake_ent[256];
@@ -473,8 +479,9 @@ static void test_ldr_hardening(void)
             NTSTATUS st2 = pQpmi(NULL, 0, &need2);
             tail->Flink = saved_flink;
 
-            CHECK(st1 == 0 && g_ldr_enum_cnt == 4096, "LdrEnumerateLoadedModules cycle cap: st=%#lx cnt=%lu",
-                  (unsigned long)st1, (unsigned long)g_ldr_enum_cnt);
+            CHECK(st1 == 0 && g_ldr_enum_cnt > orig_cnt && g_ldr_enum_cnt <= orig_cnt * 2 + 2,
+                  "LdrEnumerateLoadedModules cycle termination: st=%#lx cnt=%lu orig=%lu",
+                  (unsigned long)st1, (unsigned long)g_ldr_enum_cnt, (unsigned long)orig_cnt);
             CHECK(st2 == ST_LEN_MISMATCH && need2 > 0, "LdrQueryProcessModuleInformation cycle+bad-name: st=%#lx need=%lu",
                   (unsigned long)st2, (unsigned long)need2);
         }

@@ -1307,11 +1307,13 @@ public:
     HRESULT WINAPI ParseDisplayName(HWND, void *pbc, WCHAR *text, ULONG *eaten, void **ppidl, ULONG *attrs) override
     {
         if (!tt_probe_out_ptr(ppidl)) return E_INVALIDARG;
-        size_t len = 0;
-        if (!text || !tt_safe_wcsnlen(text, 32760, &len)) return E_INVALIDARG;
+        if (!text) return E_INVALIDARG;
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(text, tmp, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         wstr name;
-        if (!tt::try_str_reset_resize(name, len)) return E_OUTOFMEMORY;
-        if (len && !tt_probe_peek_copy(&name[0], text, len * sizeof(WCHAR))) return E_INVALIDARG;
+        if (!tt::try_str_reset_resize(name, tmp.size())) return E_OUTOFMEMORY;
+        if (!tmp.empty()) memcpy(&name[0], tmp.data(), tmp.size() * sizeof(WCHAR));
         Pidl rel;
         HRESULT hr;
         if (loc().kind == Ns::Desktop) hr = parse_absolute(name, pbc, rel);

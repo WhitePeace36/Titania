@@ -1949,23 +1949,31 @@ static BOOL read_cells(HANDLE h, void *out, bool chars, bool ansi, DWORD n, COOR
 {
     if (done) (void)tt_poke(done, (DWORD)0);
     if (n && !out) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }   /* (sweep125 43-62) */
-    WORD *host = nullptr;
-    DWORD got = 0;
+    size_t avail = 0;
     {
         tt::ScopedLock l(lock);
         Buffer *b = get(h);
         if (!b) return FALSE;
-        size_t avail = (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h) ? (size_t)b->w * b->h - ((size_t)c.Y * b->w + c.X) : 0;
-        size_t count = (size_t)n < avail ? (size_t)n : avail;
-        if (count) {
-            host = (WORD *)malloc(count * sizeof(WORD));
-            if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-            got = each_cell(b, c, (DWORD)count, [&](Cell &cell, DWORD k) { host[k] = chars ? (WORD)cell.ch : cell.attr; });
-        }
+        if (c.X >= 0 && c.Y >= 0 && c.X < b->w && c.Y < b->h)
+            avail = (size_t)b->w * b->h - ((size_t)c.Y * b->w + c.X);
+    }
+    size_t count = (size_t)n < avail ? (size_t)n : avail;
+    if (!count) return tt_console_report(done, 0, TRUE);
+    size_t alloc_bytes = 0;
+    if (!tt::checked_mul(count, sizeof(WORD), &alloc_bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t out_bytes = ansi ? count : alloc_bytes;
+    if (!tt_mem_writable(out, out_bytes)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    WORD *host = (WORD *)malloc(alloc_bytes);
+    if (!host) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD got = 0;
+    {
+        tt::ScopedLock l(lock);
+        Buffer *b = get(h);
+        if (!b) { free(host); return FALSE; }
+        got = each_cell(b, c, (DWORD)count, [&](Cell &cell, DWORD k) { host[k] = chars ? (WORD)cell.ch : cell.attr; });
     }
     if (got) {
         size_t bytes = ansi ? (size_t)got : (size_t)got * sizeof(WORD);
-        if (!tt_mem_writable(out, bytes)) { free(host); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         if (ansi) {
             /* host holds got WORDs (2*got bytes); convert in-place to got ANSI bytes, then fault-safe poke. */
             char *abuf = (char *)host;

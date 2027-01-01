@@ -10,6 +10,7 @@
 #include "util/clock_sync.h"
 #include "util/dos_wild.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/eos_mprotect.h"
 #include "util/peek_len.h"
 #include "util/sd_probe.h"
@@ -1122,23 +1123,25 @@ NTSTATUS tt_rtl_upcase_ustr_to_counted_oem_internal(void *dst_oem, const void *s
 static WINAPI BOOLEAN tt_RtlIsValidLocaleName(const WCHAR *name, ULONG flags)
 {
     if (!name) return FALSE;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(name, 256, &len)) return FALSE;
+    std::u16string snap;
+    if (tt_peek_cstr_u16(name, snap, 256, false) != TT_PROBE_STR_OK) return FALSE;
+    const WCHAR *wname = reinterpret_cast<const WCHAR *>(snap.c_str());
+    size_t len = snap.size();
     static const WCHAR sysdef[] = { '!', 'x', '-', 's', 'y', 's', '-', 'd', 'e', 'f', 'a', 'u', 'l', 't', '-', 'l', 'o', 'c', 'a', 'l', 'e', 0 };
     if (len == 21) {
         bool eq = true;
         for (size_t i = 0; i < 21; i++) {
-            WCHAR a = name[i], b = sysdef[i];
+            WCHAR a = wname[i], b = sysdef[i];
             if (a >= 'A' && a <= 'Z') a += 32;
             if (a != b) { eq = false; break; }
         }
         if (eq) return FALSE;
     }
-    const tt_nls_locale *loc = tt_nls_from_name(name);
+    const tt_nls_locale *loc = tt_nls_from_name(wname);
     if (!loc && len < 100) {
         WCHAR norm[100]; bool had_us = false;
         for (size_t i = 0; i < len; i++) {
-            WCHAR c = name[i];
+            WCHAR c = wname[i];
             if (c == '_') { c = '-'; had_us = true; }
             norm[i] = c;
         }
@@ -1176,14 +1179,15 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
         d.Buffer = buf;
         d.MaximumLength = (USHORT)need;
         d.Length = (USHORT)bytes;
-        memcpy(str, &d, sizeof(d));
+        if (!tt_poke_copy(str, &d, sizeof(d))) { tt_heap_free(buf); return ST_ACCESS_VIOLATION; }
         return ST_SUCCESS;
     }
     if (d.MaximumLength < need) return ST_BUFFER_TOO_SMALL;
     if (!d.Buffer) return ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(d.Buffer, need, &st)) return st;
-    memcpy(d.Buffer, name, need);
-    str->Length = (USHORT)bytes;
+    if (!tt_poke_copy(d.Buffer, name, need)) return ST_ACCESS_VIOLATION;
+    USHORT blen = (USHORT)bytes;
+    if (!tt_poke_copy(&str->Length, &blen, sizeof(blen))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -1192,27 +1196,32 @@ static WINAPI NTSTATUS tt_RtlLocaleNameToLcid(const WCHAR *name, DWORD *lcid, UL
     NTSTATUS st = ST_SUCCESS;
     if (!lcid) return ST_INVALID_PARAMETER_2;
     if (!name) return ST_INVALID_PARAMETER_1;   /* Win11: RtlLocaleNameToLcid rejects LOCALE_NAME_USER_DEFAULT (NULL) */
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(name, 256, &len)) return ST_ACCESS_VIOLATION;
+    std::u16string snap;
+    tt_probe_str_status pst = tt_peek_cstr_u16(name, snap, 256, false);
+    if (pst == TT_PROBE_STR_TOO_LONG) return ST_INVALID_PARAMETER_1;
+    if (pst == TT_PROBE_STR_OOM) return ST_NO_MEMORY;
+    if (pst != TT_PROBE_STR_OK) return ST_ACCESS_VIOLATION;
+    const WCHAR *wname = reinterpret_cast<const WCHAR *>(snap.c_str());
+    size_t len = snap.size();
     /* Reject LOCALE_NAME_SYSTEM_DEFAULT ("!x-sys-default-locale") */
-    if (len == 21 && name[0] == '!' && (name[1] == 'x' || name[1] == 'X')) {
+    if (len == 21 && wname[0] == '!' && (wname[1] == 'x' || wname[1] == 'X')) {
         static const char sysdef[] = "!x-sys-default-locale";
         bool match = true;
         for (size_t i = 0; i < 21; i++) {
-            WCHAR c = name[i];
+            WCHAR c = wname[i];
             if (c >= 'A' && c <= 'Z') c += 32;
             if (c != (WCHAR)sysdef[i]) { match = false; break; }
         }
         if (match) return ST_INVALID_PARAMETER_1;
     }
-    const tt_nls_locale *loc = tt_nls_from_name(name);
+    const tt_nls_locale *loc = tt_nls_from_name(wname);
     if (!loc && len > 0 && len < 128) {
         /* Win11 accepts '_'/'-' interchangeably (e.g. "DE_de-PHONEB" -> "de-DE_phoneb"). */
         WCHAR norm[128];
         bool changed = false;
         int last_sep = -1;
         for (size_t i = 0; i < len; i++) {
-            WCHAR c = name[i];
+            WCHAR c = wname[i];
             if (c == '_') { c = '-'; changed = true; }
             if (c == '-') last_sep = (int)i;
             norm[i] = c;

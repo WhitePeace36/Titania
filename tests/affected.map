@@ -29764,3 +29764,12 @@ src/process_suspend.cpp                ^test_h76_p1_perf_1440\b
 src/winusb.cpp                         ^test_h76_p1_perf_1440\b
 src/d3d10.cpp                          ^test_h76_p1_perf_1440\b
 tests/test_h76_p1_perf_1440.c          ^test_h76_p1_perf_1440\b
+src/msvcrt_str.cpp                     ^test_h77_p0_av_1440\b
+src/loader.cpp                         ^test_h77_p0_av_1440\b
+src/ntdll_rtl_ext.cpp                  ^test_h77_p0_av_1440\b
+src/ntdll_nls_ext.cpp                  ^test_h77_p0_av_1440\b
+src/loader_api.cpp                     ^test_h77_p0_av_1440\b
+src/shell32_folder.cpp                 ^test_h77_p0_av_1440\b
+src/console_output.cpp                 ^test_h77_p0_av_1440\b
+src/user32_display.cpp                 ^test_h77_p0_av_1440\b
+tests/test_h77_p0_av_1440.c            ^test_h77_p0_av_1440\b
