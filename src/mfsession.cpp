@@ -183,7 +183,7 @@ template <class T> std::vector<T *> *hold_comrefs(tt::CallRefs &refs, std::vecto
     auto *out = new (std::nothrow) std::vector<T *>();
     if (out) {
         refs.hold(out, [](void *p) { delete static_cast<std::vector<T *> *>(p); });
-        out->reserve(v.size());
+        if (!tt::try_vec_grow(*out, v.size())) out = nullptr;
     }
     for (auto &r : v) {
         T *p = hold_comref(refs, std::move(r));
@@ -1020,21 +1020,27 @@ public:
     }
     HRESULT collect(DWORD type, IMFCollection_ **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        IMFCollection_ *null_col = nullptr;
+        if (!out || !tt_poke_copy(out, &null_col, sizeof(null_col))) return E_POINTER;
         IMFCollection_ *col = nullptr;
         HRESULT hr = tt_mf_create_collection(&col);
         if (hr < 0 || !col) return hr < 0 ? hr : E_OUTOFMEMORY;
         std::vector<Node *> snap;
+        bool oom = false;
         {
             tt::CallLock l(&lock_);
-            for (auto *n : nodes_) if (n->type_ == type) { n->grab_ref(); snap.push_back(n); }
+            if (!tt::try_vec_grow(snap, nodes_.size())) {
+                oom = true;
+            } else {
+                for (auto *n : nodes_) if (n->type_ == type) { n->grab_ref(); snap.push_back(n); }
+            }
         }
+        if (oom) { col->Release(); return E_OUTOFMEMORY; }
         for (auto *n : snap) {
             col->AddElement(static_cast<IMFTopologyNode_ *>(n));
             n->Release();
         }
-        *out = col;
+        if (!tt_poke_copy(out, &col, sizeof(col))) { col->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetSourceNodeCollection(IMFCollection_ **out) override { return collect(MF_TOPOLOGY_SOURCESTREAM_NODE, out); }
@@ -1438,7 +1444,7 @@ public:
     static std::vector<size_t> sink_order(const std::vector<IMFMediaType_ *> &sinks, bool video, const GUID *prefer_sub)
     {
         std::vector<size_t> ord;
-        if (sinks.empty()) return ord;
+        if (sinks.empty() || !tt::try_vec_grow(ord, sinks.size())) return ord;
         if (video && sinks.size() > 1) {
             for (size_t k = sinks.size(); k-- > 0;) ord.push_back(k);
             return ord;
@@ -1787,6 +1793,7 @@ public:
                     { tt::AppCall app; phr = prev_t->GetOutputAvailableType(prev_out, i, &mt); }
                     if (phr < 0 || !mt) break;
                     refs.hold(mt, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    if (!tt::try_vec_grow(prev_outs, prev_outs.size() + 1u)) break;
                     prev_outs.push_back(mt);
                 }
                 for (IMFMediaType_ *mt : prev_outs) {
@@ -1820,6 +1827,11 @@ public:
             Node *nxt = nullptr;
             DWORD nxt_in = 0;
             if (!req->get_output_ref(0, &nxt, &nxt_in)) return MF_E_TOPO_UNSUPPORTED;
+            if (!tt::try_vec_grow(opt_chain, opt_chain.size() + 1u) ||
+                !tt::try_vec_grow(opt_saved_out, opt_saved_out.size() + 1u)) {
+                nxt->Release();
+                return E_OUTOFMEMORY;
+            }
             opt_chain.push_back(req);
             opt_saved_out.push_back({ nxt, nxt_in });
             req_in = nxt_in;
@@ -1842,6 +1854,10 @@ public:
         down = req;
         in = req_in;
 
+        if (!tt::try_vec_grow(ctx.visiting, ctx.visiting.size() + 1u)) {
+            restore_optional_chain();
+            return E_OUTOFMEMORY;
+        }
         ctx.visiting.push_back(down);
         struct VisitGuard {
             std::vector<Node *> &v;
@@ -2013,6 +2029,7 @@ public:
                     { tt::AppCall app; ahr = t->GetInputAvailableType(in, i, &avail); }
                     if (ahr < 0 || !avail) break;
                     trefs.hold(avail, [](void *p) { tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    if (!tt::try_vec_grow(mft_ins, mft_ins.size() + 1u)) { restore_optional_chain(); return E_OUTOFMEMORY; }
                     mft_ins.push_back(avail);
                 }
                 Node *last_ins = up;
@@ -2109,6 +2126,10 @@ public:
             auto &tee_outs = *tee_outs_lv.v;
             down->snapshot_outputs(tee_outs);
             std::vector<DWORD> order;
+            if (!tt::try_vec_grow(order, tee_outs.size())) {
+                restore_optional_chain();
+                return E_OUTOFMEMORY;
+            }
             UINT32 primary = 0;
             bool has_primary = down->GetUINT32(kPrimaryOutput, &primary) >= 0;
             if (has_primary && primary < tee_outs.size() && tee_outs[primary].node)
@@ -2202,6 +2223,7 @@ public:
         if (dxva_mode == 1) return; /* MFTOPOLOGY_DXVA_NONE: no D3D manager, no copier */
 
         std::vector<Node *> sinks;
+        if (!tt::try_vec_grow(sinks, t->nodes_.size())) return;
         for (Node *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_OUTPUT_NODE) sinks.push_back(n);
 
         for (Node *sink_node : sinks) {
@@ -2263,6 +2285,10 @@ public:
             /* Walk upstream from sink_node through contiguous D3D-aware transforms */
             std::vector<IMFTransform_ *> chain;
             std::vector<Node *> seen;
+            if (!tt::try_vec_grow(seen, t->nodes_.size() + 1u) || !tt::try_vec_grow(chain, t->nodes_.size())) {
+                drefs.undo(dm);
+                continue;
+            }
             seen.push_back(sink_node);
             sink_node->grab_ref();
             AutoRel<Node> cur_ref{ sink_node };
@@ -2366,7 +2392,7 @@ public:
         ctx.xvp_on = t->GetUINT32(MF_TOPOLOGY_ENABLE_XVP_FOR_PLAYBACK_, &enable_xvp) >= 0 && enable_xvp != 0;
 
         tt::BoxVec<Node *> sources_bv;
-        if (!sources_bv.v) return E_OUTOFMEMORY;
+        if (!sources_bv.v || !tt::try_vec_grow(*sources_bv.v, t->nodes_.size())) return E_OUTOFMEMORY;
         auto &sources = *sources_bv.v;
         for (auto *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) sources.push_back(n);
         HRESULT hr = sources.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
@@ -2407,14 +2433,17 @@ public:
                     { tt::AppCall app; ghr = h->GetMediaTypeByIndex(i, &mt); }
                     if (ghr < 0 || !mt) break;
                     lrefs.hold(mt, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    if (!tt::try_vec_grow(cand_types, cand_types.size() + 1u)) { hr = E_OUTOFMEMORY; break; }
                     cand_types.push_back(mt);
                 }
+                if (hr < 0) break;
             } else {
                 IMFMediaType_ *mt = nullptr;
                 HRESULT ghr;
                 { tt::AppCall app; ghr = h->GetCurrentMediaType(&mt); }
                 if (ghr >= 0 && mt) {
                     lrefs.hold(mt, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
+                    if (!tt::try_vec_grow(cand_types, cand_types.size() + 1u)) { hr = E_OUTOFMEMORY; break; }
                     cand_types.push_back(mt);
                 } else {
                     mt = nullptr;
@@ -2422,6 +2451,7 @@ public:
                     if (ghr >= 0 && mt) {
                         lrefs.hold(mt, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<IMFMediaType_ *>(p)); });
                         { tt::AppCall app; h->SetCurrentMediaType(mt); }
+                        if (!tt::try_vec_grow(cand_types, cand_types.size() + 1u)) { hr = E_OUTOFMEMORY; break; }
                         cand_types.push_back(mt);
                     }
                 }
@@ -2442,6 +2472,7 @@ public:
             auto try_connect_all = [&](IMFMediaType_ *mt, bool direct_only) -> HRESULT {
                 HRESULT r = S_OK;
                 ctx.visiting.clear();
+                if (!tt::try_vec_grow(ctx.visiting, 1u)) return E_OUTOFMEMORY;
                 ctx.visiting.push_back(n);
                 for (DWORD o = 0; o < outs.size() && r >= 0; o++)
                     if (outs[o].node) r = connect(ctx, n, o, mt, outs[o].node, outs[o].index, direct_only);
@@ -2731,7 +2762,7 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
         {
             tt::ScopedLock l(lock_);
             src = source_;
-            sinks = sinks_;
+            if (tt::try_vec_grow(sinks, sinks_.size())) sinks = sinks_;
         }
         IMFPresentationTimeSource_ *src_p = hold_comref(refs, std::move(src));
         std::vector<IMFClockStateSink_ *> *sinks_p = hold_comrefs(refs, sinks);
@@ -2751,7 +2782,7 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
                 tt::ComBox<IMFClockStateSink_> r;
                 if (tt::ComBox<IMFClockStateSink_>::retain(s, r)) {
                     IMFClockStateSink_ *p = hold_comref(*ok_refs, std::move(r));
-                    if (p) ok_out->push_back(p);
+                    if (p && tt::try_vec_grow(*ok_out, ok_out->size() + 1u)) ok_out->push_back(p);
                 }
             }
         };
@@ -4040,6 +4071,7 @@ public:
     HRESULT listen(IMFMediaEventGenerator_ *g, int kind)
     {
         for (auto *l : listeners_) if (l->gen == g && l->kind == kind) return S_OK;
+        if (!tt::try_vec_grow(listeners_, listeners_.size() + 1u)) return E_OUTOFMEMORY;
         if (kind == 0 || kind == 1 || kind == 2) {
             std::vector<EventListener *> drop;
             IMFMediaEvent_ *drop_ev[64];
@@ -4194,6 +4226,7 @@ public:
     {
         if (!s) return;
         for (const auto &k : all_sinks_) if (k.get() == s) return;
+        if (!tt::try_vec_grow(all_sinks_, all_sinks_.size() + 1u)) return;
         tt::ComBox<IMFMediaSink_> r;
         if (tt::ComBox<IMFMediaSink_>::retain(s, r)) all_sinks_.push_back(std::move(r));
     }
@@ -4201,6 +4234,7 @@ public:
     {
         if (!a) return;
         for (const auto &k : all_acts_) if (k.get() == a) return;
+        if (!tt::try_vec_grow(all_acts_, all_acts_.size() + 1u)) return;
         tt::ComBox<IMFActivate_> r;
         if (tt::ComBox<IMFActivate_>::retain(a, r)) all_acts_.push_back(std::move(r));
     }
@@ -4215,6 +4249,7 @@ public:
             return;
         }
         for (const auto &k : all_transforms_) if (k.get() == sh) { { tt::AppCall app; sh->Release(); } return; }
+        if (!tt::try_vec_grow(all_transforms_, all_transforms_.size() + 1u)) { { tt::AppCall app; sh->Release(); } return; }
         tt::ComBox<IMFShutdown_> r;
         if (tt::ComBox<IMFShutdown_>::adopt(sh, r)) all_transforms_.push_back(std::move(r));
     }
@@ -4317,6 +4352,11 @@ public:
             if (std::find(visiting.begin(), visiting.end(), cur) != visiting.end()) break;
 
             if (cur->type_ == MF_TOPOLOGY_TEE_NODE) {
+                if (!tt::try_vec_grow(visiting, visiting.size() + 1u) ||
+                    !tt::try_vec_grow(branches_, branches_.size() + 1u)) {
+                    cleanup_branch();
+                    return -1;
+                }
                 visiting.push_back(cur);
                 b.is_tee = true;
                 for (auto *tr : b.transforms) { tt::AppCall app; tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0); }
@@ -4332,7 +4372,7 @@ public:
                         if (!nxt) continue;
                         int ci = build_chain(nxt, tee_outs[o].index, (int)tee_idx,
                                              nullptr, nullptr, 0, 0, visiting);
-                        if (ci >= 0) children.push_back((size_t)ci);
+                        if (ci >= 0 && tt::try_vec_grow(children, children.size() + 1u)) children.push_back((size_t)ci);
                     }
                 }
                 visiting.pop_back();
@@ -4386,14 +4426,26 @@ public:
                     static constexpr GUID kMarkIn = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
                     UINT32 mi = 0;
                     if (cur->GetUINT32(kMarkIn, &mi) >= 0 && mi) b.has_markin = true;
-                    b.transforms.push_back(tr);
-                    b.drained.push_back(false);
-                    b.mft_waiting_input.push_back(false);
-                    b.async_mft.push_back(is_async);
-                    b.mft_need_input.push_back(0);
-                    b.mft_have_output.push_back(0);
-                    b.mft_drain_done.push_back(false);
-                    b.mft_evgen.push_back(std::move(eg));
+                    size_t next_t = b.transforms.size() + 1u;
+                    if (tt::try_vec_grow(b.transforms, next_t) &&
+                        tt::try_vec_grow(b.drained, next_t) &&
+                        tt::try_vec_grow(b.mft_waiting_input, next_t) &&
+                        tt::try_vec_grow(b.async_mft, next_t) &&
+                        tt::try_vec_grow(b.mft_need_input, next_t) &&
+                        tt::try_vec_grow(b.mft_have_output, next_t) &&
+                        tt::try_vec_grow(b.mft_drain_done, next_t) &&
+                        tt::try_vec_grow(b.mft_evgen, next_t)) {
+                        b.transforms.push_back(tr);
+                        b.drained.push_back(false);
+                        b.mft_waiting_input.push_back(false);
+                        b.async_mft.push_back(is_async);
+                        b.mft_need_input.push_back(0);
+                        b.mft_have_output.push_back(0);
+                        b.mft_drain_done.push_back(false);
+                        b.mft_evgen.push_back(std::move(eg));
+                    } else {
+                        tt::com_release_safe(tr);
+                    }
                 } else if (qhr >= 0 && tt_probe_com_iface(tr, 3, true)) { tt::AppCall app; tr->Release(); }
             } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
                 IMFActivate_ *act = nullptr;
@@ -6128,7 +6180,7 @@ public:
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             has_topo = (topo_ != nullptr);
-            if (has_topo) srcs = sources_;
+            if (has_topo && tt::try_vec_grow(srcs, sources_.size())) srcs = sources_;
         }
         auto *srcs_p = hold_comrefs(refs, srcs);
         DWORD res = 1 /* START */ | 0x40 /* DOES_NOT_USE_NETWORK */;
@@ -7119,7 +7171,10 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
     std::vector<IMMDevice_mf *> devs;
     if (has_role) {
         IMMDevice_mf *d = nullptr;
-        if (devenum->GetDefaultAudioEndpoint(1 /* eCapture */, (int)role, &d) >= 0 && d) devs.push_back(d);
+        if (devenum->GetDefaultAudioEndpoint(1 /* eCapture */, (int)role, &d) >= 0 && d) {
+            if (tt::try_vec_grow(devs, devs.size() + 1u)) devs.push_back(d);
+            else d->Release();
+        }
     } else {
         IMMDeviceCollection_mf *col = nullptr;
         if (devenum->EnumAudioEndpoints(1 /* eCapture */, 1 /* DEVICE_STATE_ACTIVE */, &col) >= 0 && col) {
@@ -7127,7 +7182,10 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
             col->GetCount(&n);
             for (UINT i = 0; i < n; i++) {
                 IMMDevice_mf *d = nullptr;
-                if (col->Item(i, &d) >= 0 && d) devs.push_back(d);
+                if (col->Item(i, &d) >= 0 && d) {
+                    if (tt::try_vec_grow(devs, devs.size() + 1u)) devs.push_back(d);
+                    else { d->Release(); break; }
+                }
             }
             col->Release();
         }
@@ -8062,8 +8120,12 @@ bool mf_u16_ieq(const std::u16string &a, const std::u16string &b)
 void mf_add_unique_wstr(std::vector<std::u16string> &vec, const WCHAR *s)
 {
     if (!s || !*s) return;
-    std::u16string str((const char16_t *)s, tt_wcslen(s));
+    size_t n = tt_wcslen(s);
+    std::u16string str;
+    if (!tt::try_str_reserve(str, n)) return;
+    str.assign((const char16_t *)s, n);
     for (const auto &e : vec) if (mf_u16_ieq(e, str)) return;
+    if (!tt::try_vec_grow(vec, vec.size() + 1u)) return;
     vec.push_back(std::move(str));
 }
 void mf_collect_local_cb(const WCHAR *s, void *ctx)
@@ -8218,7 +8280,14 @@ static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *dst)
         u"video/webm", u"video/x-matroska", u"video/x-ms-asf", u"video/x-ms-wmv", u"video/x-msvideo",
     };
     std::vector<std::u16string> list;
-    for (const char16_t *m : builtins) list.emplace_back(m);
+    if (!tt::try_vec_grow(list, sizeof(builtins) / sizeof(builtins[0]))) return E_OUTOFMEMORY;
+    for (const char16_t *m : builtins) {
+        std::u16string s;
+        size_t n = std::char_traits<char16_t>::length(m);
+        if (!tt::try_str_reserve(s, n)) return E_OUTOFMEMORY;
+        s.assign(m, n);
+        list.push_back(std::move(s));
+    }
     tt_mf_copy_local_handlers(false, mf_collect_local_cb, &list);
     mf_collect_registry_keys("Software\\Microsoft\\Windows Media Foundation\\ByteStreamHandlers", true, list);
     std::sort(list.begin(), list.end());
@@ -8234,7 +8303,14 @@ static WINAPI HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *dst)
         u"file:", u"http:", u"https:", u"mms:", u"rtmp:", u"rtsp:",
     };
     std::vector<std::u16string> list;
-    for (const char16_t *s : builtins) list.emplace_back(s);
+    if (!tt::try_vec_grow(list, sizeof(builtins) / sizeof(builtins[0]))) return E_OUTOFMEMORY;
+    for (const char16_t *s : builtins) {
+        std::u16string str;
+        size_t n = std::char_traits<char16_t>::length(s);
+        if (!tt::try_str_reserve(str, n)) return E_OUTOFMEMORY;
+        str.assign(s, n);
+        list.push_back(std::move(str));
+    }
     tt_mf_copy_local_handlers(true, mf_collect_local_cb, &list);
     mf_collect_registry_keys("Software\\Microsoft\\Windows Media Foundation\\SchemeHandlers", false, list);
     std::sort(list.begin(), list.end());

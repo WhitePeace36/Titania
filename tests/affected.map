@@ -29943,3 +29943,17 @@ src/gdi_draw.cpp                       ^test_h78_p1_perf1_1440\b
 src/user32_rawpads.cpp                 ^test_h78_p1_perf1_1440\b
 src/d3d10.cpp                          ^test_h78_p1_perf1_1440\b
 tests/test_h78_p1_perf1_1440.c         ^test_h78_p1_perf1_1440\b
+src/mf_ext_asf.cpp                     ^test_h78_p1_wsi1_1440\b
+src/mfformat.cpp                       ^test_h78_p1_wsi1_1440\b
+src/mfplat.cpp                         ^test_h78_p1_wsi1_1440\b
+src/mfsession.cpp                      ^test_h78_p1_wsi1_1440\b
+src/mf_ext.cpp                         ^test_h78_p1_wsi1_1440\b
+src/audio.cpp                          ^test_h78_p1_wsi1_1440\b
+src/xaudio2_hrtf.cpp                   ^test_h78_p1_wsi1_1440\b
+src/xaudio2_fx.cpp                     ^test_h78_p1_wsi1_1440\b
+src/dinput.cpp                         ^test_h78_p1_wsi1_1440\b
+src/d3drm.cpp                          ^test_h78_p1_wsi1_1440\b
+src/dshow_render.cpp                   ^test_h78_p1_wsi1_1440\b
+src/display.cpp                        ^test_h78_p1_wsi1_1440\b
+src/dshow_classes.cpp                  ^test_h78_p1_wsi1_1440\b
+tests/test_h78_p1_wsi1_1440.c          ^test_h78_p1_wsi1_1440\b

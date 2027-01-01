@@ -1342,12 +1342,16 @@ void tt_display_adapters(std::vector<tt_display_adapter> &out)
     uint32_t topo = tt_user_monitor_topology();
     AdapterSnap *cur = __atomic_load_n(&g_adapter_snap, __ATOMIC_ACQUIRE);
     if (cur && cur->topo == topo) {
+        if (!tt::try_vec_grow(out, cur->adapters.size())) { out.clear(); return; }
         out = cur->adapters;
         for (auto &a : out) if (a.pci && a.sysfs_dev[0]) a.vram_used = tt_display_adapter_vram_used(a);
         return;
     }
     const AdapterSnap *s = get_adapter_snap(topo, &out);
-    if (s) out = s->adapters;
+    if (s) {
+        if (!tt::try_vec_grow(out, s->adapters.size())) { out.clear(); return; }
+        out = s->adapters;
+    }
 }
 
 int tt_display_adapter_by_luid(DWORD luid_low, LONG luid_high, tt_display_adapter *out, bool with_vram)
@@ -1368,6 +1372,40 @@ int tt_display_adapter_by_luid(DWORD luid_low, LONG luid_high, tt_display_adapte
     }
     return -1;
 }
+static void fill_fallback_adapter(tt_display_adapter *a, uint64_t shared, int mons)
+{
+    memset(a, 0, sizeof *a);
+    a->cls = 0x030000;
+    a->ven = TT_DISPLAY_FALLBACK_VEN; /* Microsoft Basic Render Driver */
+    a->dev = TT_DISPLAY_FALLBACK_DEV;
+    a->hash = TT_DISPLAY_FALLBACK_HASH;
+    a->vram_total = 2ULL << 30;
+    a->shared_mem = shared;
+    tt_display_gpu_name(false, false, 0, 0, 0, 0, 0, 0, a->vendor, sizeof a->vendor, a->name, sizeof a->name);
+    a->luid_low = TT_DISPLAY_FALLBACK_HASH;
+    a->luid_high = 0;
+    a->num_sources = (UINT)mons;
+}
+
+static bool try_str_assign_c(std::string &dst, const char *s, size_t n)
+{
+    if (!tt::try_str_reserve(dst, n)) return false;
+    dst.assign(s, n);
+    return true;
+}
+
+static bool try_str_join3(std::string &dst, const char *a, size_t an, const char *b, size_t bn, const char *c, size_t cn)
+{
+    size_t t1 = 0, total = 0;
+    if (__builtin_add_overflow(an, bn, &t1) || __builtin_add_overflow(t1, cn, &total) ||
+        !tt::try_str_reserve(dst, total))
+        return false;
+    dst.assign(a, an);
+    dst.append(b, bn);
+    dst.append(c, cn);
+    return true;
+}
+
 static void scan_adapters(std::vector<tt_display_adapter> &out)
 {
     out.clear();
@@ -1383,49 +1421,74 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
     if (*m0.connector) {
         const char *dash = strchr(m0.connector, '-');
         if (dash) {
-            std::string card(m0.connector, (size_t)(dash - m0.connector));
-            if (is_drm_card_name(card.c_str())) cards.push_back(std::move(card));
+            std::string card;
+            if (try_str_assign_c(card, m0.connector, (size_t)(dash - m0.connector)) &&
+                is_drm_card_name(card.c_str()) && tt::try_vec_grow(cards, cards.size() + 1u))
+                cards.push_back(std::move(card));
         }
     }
     if (DIR *d = opendir(drm_root())) {
         struct dirent *e;
         std::vector<std::string> all;
-        while ((e = readdir(d)))
-            if (is_drm_card_name(e->d_name)) all.push_back(e->d_name);
+        while ((e = readdir(d))) {
+            if (!is_drm_card_name(e->d_name)) continue;
+            std::string name;
+            if (!try_str_assign_c(name, e->d_name, strlen(e->d_name)) ||
+                !tt::try_vec_grow(all, all.size() + 1u))
+                break;
+            all.push_back(std::move(name));
+        }
         closedir(d);
         std::sort(all.begin(), all.end(), [](const std::string &x, const std::string &y) { return atoi(x.c_str() + 4) < atoi(y.c_str() + 4); });
-        for (const auto &c : all)
-            if (std::find(cards.begin(), cards.end(), c) == cards.end()) cards.push_back(c);
+        for (auto &c : all) {
+            if (std::find(cards.begin(), cards.end(), c) != cards.end()) continue;
+            if (!tt::try_vec_grow(cards, cards.size() + 1u)) break;
+            cards.push_back(std::move(c));
+        }
     }
     std::vector<std::string> seen_real;
-    std::vector<bool> has_render;
+    std::vector<uint8_t> has_render;
+    const char *root = drm_root();
+    size_t root_len = strlen(root);
     for (const auto &c : cards) {
-        std::string dev = std::string(drm_root()) + "/" + c + "/device";
-        long ven = read_hex(dev + "/vendor", -1);
+        std::string dev;
+        if (!try_str_join3(dev, root, root_len, "/", 1, c.c_str(), c.size())) continue;
+        size_t dev_total = 0;
+        if (__builtin_add_overflow(dev.size(), (size_t)7u, &dev_total) || !tt::try_str_reserve(dev, dev_total)) continue;
+        dev.append("/device", 7);
+        auto dev_sub = [&](const char *suf, std::string &p) -> bool {
+            return try_str_join3(p, dev.c_str(), dev.size(), suf, strlen(suf), "", 0);
+        };
+        std::string sub;
+        long ven = dev_sub("/vendor", sub) ? read_hex(sub, -1) : -1;
         if (ven < 0) continue;
-        long cls = read_hex(dev + "/class", 0x030000);
+        long cls = dev_sub("/class", sub) ? read_hex(sub, 0x030000) : 0x030000;
         if (((uint32_t)cls >> 16) != 0x03) continue;
         if (!tt_drm_card_reachable(c, dev, ven)) continue;
         char *rp = realpath(dev.c_str(), nullptr);
-        std::string key = rp ? rp : dev;
+        std::string key;
+        bool key_ok = rp ? try_str_assign_c(key, rp, strlen(rp)) : try_str_assign_c(key, dev.c_str(), dev.size());
+        if (!key_ok) { free(rp); continue; }
         if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) { free(rp); continue; }
-        seen_real.push_back(key);
+        uint64_t key_hash = tt_display_sysfs_hash(key.c_str());
+        if (!tt::try_vec_grow(seen_real, seen_real.size() + 1u)) { free(rp); break; }
+        seen_real.push_back(std::move(key));
 
         tt_display_adapter a;
         memset(&a, 0, sizeof a);
         a.pci = true;
         a.ven = (uint16_t)ven;
-        a.dev = (uint16_t)read_hex(dev + "/device", 0);
-        a.sven = (uint16_t)read_hex(dev + "/subsystem_vendor", 0);
-        a.sdev = (uint16_t)read_hex(dev + "/subsystem_device", 0);
-        a.rev = (uint8_t)read_hex(dev + "/revision", 0);
+        a.dev = (uint16_t)(dev_sub("/device", sub) ? read_hex(sub, 0) : 0);
+        a.sven = (uint16_t)(dev_sub("/subsystem_vendor", sub) ? read_hex(sub, 0) : 0);
+        a.sdev = (uint16_t)(dev_sub("/subsystem_device", sub) ? read_hex(sub, 0) : 0);
+        a.rev = (uint8_t)(dev_sub("/revision", sub) ? read_hex(sub, 0) : 0);
         a.cls = (uint32_t)cls;
-        a.hash = tt_display_sysfs_hash(key.c_str());
+        a.hash = key_hash;
         snprintf(a.sysfs_dev, sizeof a.sysfs_dev, "%s", dev.c_str());
         bool have_bdf = tt_parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
         free(rp);
 
-        uint64_t vram_sysfs = read_u64(dev + "/mem_info_vram_total", 0);
+        uint64_t vram_sysfs = dev_sub("/mem_info_vram_total", sub) ? read_u64(sub, 0) : 0;
         if (a.ven == 0x8086 && a.pci_bus == 0 && a.pci_dev == 2) {
             a.integrated = true;
         } else if (a.ven == 0x1002) {
@@ -1442,26 +1505,28 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         } else {
             a.vram_total = 128ULL << 20;
         }
-        uint64_t used = read_u64(dev + "/mem_info_vram_used", 0);
+        uint64_t used = dev_sub("/mem_info_vram_used", sub) ? read_u64(sub, 0) : 0;
         a.vram_used = used <= a.vram_total ? used : a.vram_total;
         a.shared_mem = shared;
 
         tt_display_gpu_name(true, have_bdf, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func,
                             a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
+        if (!tt::try_vec_grow(out, out.size() + 1u) || !tt::try_vec_grow(has_render, has_render.size() + 1u)) break;
         out.push_back(a);
-        has_render.push_back(drm_root_override() ? true : drm_card_has_render(dev, ven));
+        has_render.push_back((uint8_t)(drm_root_override() ? 1 : drm_card_has_render(dev, ven)));
     }
     if (out.size() > 1) {
         if (!drm_root_override()) {
             /* Rank render-capable GPUs ahead of KMS-only framebuffers (e.g. QEMU stdvga alongside a real GPU)
              * so EnumDisplayDevices, D3DKMT, WMI, and DXGI pick the same primary adapter. */
-            std::vector<size_t> ord(out.size());
-            for (size_t i = 0; i < ord.size(); i++) ord[i] = i;
-            std::stable_sort(ord.begin(), ord.end(), [&](size_t i, size_t j) { return has_render[i] && !has_render[j]; });
+            std::vector<size_t> ord;
             std::vector<tt_display_adapter> sorted;
-            sorted.reserve(out.size());
-            for (size_t i : ord) sorted.push_back(out[i]);
-            out.swap(sorted);
+            if (tt::try_vec_grow(ord, out.size()) && tt::try_vec_grow(sorted, out.size())) {
+                for (size_t i = 0; i < out.size(); i++) ord.push_back(i);
+                std::stable_sort(ord.begin(), ord.end(), [&](size_t i, size_t j) { return has_render[i] && !has_render[j]; });
+                for (size_t i : ord) sorted.push_back(out[i]);
+                out.swap(sorted);
+            }
         }
         tt_gpu_pref pref = tt_gpu_preference_get();
         if (pref.mode != TT_GPU_PREF_NONE) {
@@ -1481,19 +1546,9 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         out[i].luid_high = 0;
         out[i].num_sources = (i == 0) ? (UINT)mons : 0;
     }
-    if (out.empty()) {
+    if (out.empty() && tt::try_vec_grow(out, 1u)) {
         tt_display_adapter a;
-        memset(&a, 0, sizeof a);
-        a.cls = 0x030000;
-        a.ven = TT_DISPLAY_FALLBACK_VEN; /* Microsoft Basic Render Driver */
-        a.dev = TT_DISPLAY_FALLBACK_DEV;
-        a.hash = TT_DISPLAY_FALLBACK_HASH;
-        a.vram_total = 2ULL << 30;
-        a.shared_mem = shared;
-        tt_display_gpu_name(false, false, 0, 0, 0, 0, 0, 0, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
-        a.luid_low = TT_DISPLAY_FALLBACK_HASH;
-        a.luid_high = 0;
-        a.num_sources = (UINT)mons;
+        fill_fallback_adapter(&a, shared, mons);
         out.push_back(a);
     }
 }
@@ -1502,7 +1557,12 @@ void tt_display_adapter_info(tt_display_adapter *a)
 {
     std::vector<tt_display_adapter> list;
     tt_display_adapters(list);
-    *a = list[0];
+    if (!list.empty()) { *a = list[0]; return; }
+    uint64_t phys = tt_phys_total();
+    uint64_t shared = phys ? phys / 2 : (2ULL << 30);
+    int mons = tt_wl_monitor_count();
+    if (mons < 1) mons = 1;
+    fill_fallback_adapter(a, shared, mons);
 }
 /* the first adapter's LUID for calls that come every frame (dcomp's statistics): no lock, no copy of the adapters, no sysfs
  * (H9P-8); looked up again when the monitors change */

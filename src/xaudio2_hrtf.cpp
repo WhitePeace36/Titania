@@ -147,15 +147,14 @@ private:
 
     static bool mono_float(const WAVEFORMATEX *f, WORD ch, UINT32 *out_rate = nullptr, UINT32 *raw_rate = nullptr)
     {
-        if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return false;
         WAVEFORMATEX w = {};
-        memcpy(&w, f, sizeof(w));
+        if (!f || !tt_peek_copy(&w, f, sizeof(w))) return false;
         if (raw_rate) *raw_rate = w.nSamplesPerSec;
         if (w.wBitsPerSample != 32 || w.nChannels != ch || w.nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || w.nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return false;
         if (w.wFormatTag == 3) { if (out_rate) *out_rate = w.nSamplesPerSec; return true; }
-        if (w.wFormatTag != 0xFFFE || w.cbSize < 22 || !tt_mem_readable(f, sizeof(WAVEFORMATEXTENSIBLE))) return false;
+        if (w.wFormatTag != 0xFFFE || w.cbSize < 22) return false;
         WAVEFORMATEXTENSIBLE ext = {};
-        memcpy(&ext, f, sizeof(ext));
+        if (!tt_peek_copy(&ext, f, sizeof(ext))) return false;
         if (ext.SubFormat != KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) return false;
         if (out_rate) *out_rate = w.nSamplesPerSec;
         return true;
@@ -252,14 +251,12 @@ public:
      * rate when it gives one) */
     static HRESULT check_fmt(const WAVEFORMATEX *other, const WAVEFORMATEX *f, WORD ch, WAVEFORMATEX **supported)
     {
-        if (supported && !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
-        if (supported) *supported = nullptr;
-        if (!f || !tt_mem_readable(f, sizeof(WAVEFORMATEX))) return E_POINTER;
+        WAVEFORMATEX *null_wf = nullptr;
+        if (supported && !tt_poke_copy(supported, &null_wf, sizeof(null_wf))) return E_POINTER;
+        WAVEFORMATEX wf_chk = {};
+        if (!f || !tt_peek_copy(&wf_chk, f, sizeof(wf_chk))) return E_POINTER;
         WAVEFORMATEX wo = {};
-        if (other) {
-            if (!tt_mem_readable(other, sizeof(WAVEFORMATEX))) return E_POINTER;
-            memcpy(&wo, other, sizeof(wo));
-        }
+        if (other && !tt_peek_copy(&wo, other, sizeof(wo))) return E_POINTER;
         UINT32 f_rate = 0, raw_f_rate = 0;
         if (mono_float(f, ch, &f_rate, &raw_f_rate) && (!other || wo.nSamplesPerSec == f_rate)) return S_OK;
         if (supported) {
@@ -285,10 +282,10 @@ public:
     HRESULT WINAPI Initialize(const void *, UINT32) override { return S_OK; }
     HRESULT WINAPI LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override
     {
-        if (nin != 1 || nout != 1 || !in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_readable(out, sizeof(*out))) return E_INVALIDARG;
         XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS in_s = {}, out_s = {};
-        memcpy(&in_s, in, sizeof(in_s));
-        memcpy(&out_s, out, sizeof(out_s));
+        if (nin != 1 || nout != 1 || !in || !out ||
+            !tt_peek_copy(&in_s, in, sizeof(in_s)) || !tt_peek_copy(&out_s, out, sizeof(out_s)))
+            return E_INVALIDARG;
         UINT32 in_rate = 0, out_rate = 0;
         if (!mono_float(in_s.pFormat, 1, &in_rate) || !mono_float(out_s.pFormat, 2, &out_rate) || in_rate != out_rate)
             return XAPO_E_FORMAT_UNSUPPORTED;
@@ -335,7 +332,7 @@ public:
             }
         }
     }
-    WINAPI TT_NOSP __attribute__((noinline)) void render_frames(const float *s, float *o, UINT32 n)
+    WINAPI __attribute__((noinline)) void render_frames(const float *s, float *o, UINT32 n)
     {
         const Ear *t = target_;
         if (!primed_) { for (int e = 0; e < 2; e++) { ear_[e].delay = t[e].delay; ear_[e].gain = t[e].gain; } primed_ = true; }
@@ -491,17 +488,12 @@ HRESULT WINAPI TT_NOSP HrtfApo::QueryInterface(const GUID &iid, void **out)
 static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     HrtfDistanceDecay dd = { 0, HRTF_MAX_GAIN_LIMIT, HRTF_MIN_GAIN_LIMIT, 1.0f, 3.402823466e+38f };
     HrtfApoInit init_s = {};
-    if (init) {
-        if (!tt_mem_readable(init, sizeof(init_s))) return E_POINTER;
-        memcpy(&init_s, init, sizeof(init_s));
-    }
+    if (init && !tt_peek_copy(&init_s, init, sizeof(init_s))) return E_POINTER;
     if (init_s.distanceDecay) {
-        if (!tt_mem_readable(init_s.distanceDecay, sizeof(dd))) return E_POINTER;
-        memcpy(&dd, init_s.distanceDecay, sizeof(dd));
+        if (!tt_peek_copy(&dd, init_s.distanceDecay, sizeof(dd))) return E_POINTER;
         if ((dd.type != 0 && dd.type != 1) || !(dd.maxGain <= HRTF_MAX_GAIN_LIMIT && dd.maxGain >= HRTF_MIN_GAIN_LIMIT) ||
             !(dd.minGain >= HRTF_MIN_GAIN_LIMIT && dd.minGain <= dd.maxGain) || !(dd.unityGainDistance >= HRTF_MIN_UNITY_GAIN_DISTANCE) ||
             !(dd.cutoffDistance > dd.unityGainDistance))
@@ -510,19 +502,16 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
     union { HrtfDirectivity base; HrtfDirectivityCardioid card; HrtfDirectivityCone cone; } dir_s = {};
     const HrtfDirectivity *dir = nullptr;
     if (init_s.directivity) {
-        if (!tt_mem_readable(init_s.directivity, sizeof(HrtfDirectivity))) return E_POINTER;
-        memcpy(&dir_s.base, init_s.directivity, sizeof(HrtfDirectivity));
+        if (!tt_peek_copy(&dir_s.base, init_s.directivity, sizeof(HrtfDirectivity))) return E_POINTER;
         if (dir_s.base.type < HrtfOmniDirectional || dir_s.base.type > HrtfCone || !(dir_s.base.scaling >= 0 && dir_s.base.scaling <= 1))
             return E_INVALIDARG;
         if (dir_s.base.type == HrtfCardioid) {
-            if (!tt_mem_readable(init_s.directivity, sizeof(HrtfDirectivityCardioid))) return E_POINTER;
-            memcpy(&dir_s.card, init_s.directivity, sizeof(HrtfDirectivityCardioid));
+            if (!tt_peek_copy(&dir_s.card, init_s.directivity, sizeof(HrtfDirectivityCardioid))) return E_POINTER;
             if (dir_s.card.directivity.type != HrtfCardioid || !(dir_s.card.directivity.scaling >= 0 && dir_s.card.directivity.scaling <= 1) ||
                 !(dir_s.card.order > 0 && dir_s.card.order <= 32))
                 return E_INVALIDARG;
         } else if (dir_s.base.type == HrtfCone) {
-            if (!tt_mem_readable(init_s.directivity, sizeof(HrtfDirectivityCone))) return E_POINTER;
-            memcpy(&dir_s.cone, init_s.directivity, sizeof(HrtfDirectivityCone));
+            if (!tt_peek_copy(&dir_s.cone, init_s.directivity, sizeof(HrtfDirectivityCone))) return E_POINTER;
             if (dir_s.cone.directivity.type != HrtfCone || !(dir_s.cone.directivity.scaling >= 0 && dir_s.cone.directivity.scaling <= 1) ||
                 !(dir_s.cone.innerAngle >= 0 && dir_s.cone.innerAngle <= dir_s.cone.outerAngle && dir_s.cone.outerAngle <= 6.2831853f))
                 return E_INVALIDARG;
@@ -538,8 +527,7 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
 static HRESULT WINAPI tt_CreateHrtfApoWithDatasetType(const HrtfApoInit *init, UINT32 datasetType, IXAPO **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     if (datasetType > 2) return E_INVALIDARG;
     return tt_CreateHrtfApo(init, out);
 }

@@ -2554,12 +2554,12 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         uint32_t vt = 0;
         BYTE *data = nullptr;
         size_t size = 0;
-        tt::ComPtr<tt::IUnknown> unk;
+        tt::IUnknown *unk = nullptr;
         SerItem() = default;
         SerItem(SerItem &&o) noexcept
-            : key(o.key), vt(o.vt), data(o.data), size(o.size), unk(std::move(o.unk))
-        { o.data = nullptr; o.size = 0; }
-        ~SerItem() { free(data); }
+            : key(o.key), vt(o.vt), data(o.data), size(o.size), unk(o.unk)
+        { o.data = nullptr; o.size = 0; o.unk = nullptr; }
+        ~SerItem() { free(data); if (unk) tt::com_release_safe(unk); }
         bool set_copy(const void *p, size_t n)
         {
             free(data); data = nullptr; size = 0;
@@ -2573,10 +2573,21 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     };
     struct SerState {
         std::vector<SerItem> items;
-        std::vector<tt::ComPtr<tt::IUnknown>> deferred_release;
+        std::vector<tt::IUnknown *> deferred_release;
+        tt::IUnknown *oom_unk = nullptr;
         bool marshaled_live = false;
+        void drain_deferred()
+        {
+            if (oom_unk) { tt::IUnknown *u = oom_unk; oom_unk = nullptr; tt::com_release_safe(u); }
+            while (!deferred_release.empty()) {
+                tt::IUnknown *u = deferred_release.back();
+                deferred_release.pop_back();
+                if (u) tt::com_release_safe(u);
+            }
+        }
         ~SerState()
         {
+            drain_deferred();
             if (marshaled_live)
                 for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.size >= 4)
                     release_marshaled_unk(it.data, it.size);
@@ -2671,8 +2682,16 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
                 tt::IUnknown *u = (tt::IUnknown *)pv.punkVal;
                 pv.vt = VT_EMPTY;
                 pv.punkVal = nullptr;
-                if (options & MF_ATTR_SER_UNKNOWN_BYREF) it.unk = tt::ComPtr<tt::IUnknown>(u);
-                else { st->deferred_release.emplace_back(u); keep = false; }
+                if (options & MF_ATTR_SER_UNKNOWN_BYREF) {
+                    it.unk = u;
+                } else if (!tt::try_vec_grow(st->deferred_release, st->deferred_release.size() + 1u)) {
+                    st->oom_unk = u;
+                    hr = E_OUTOFMEMORY;
+                    keep = false;
+                } else {
+                    st->deferred_release.push_back(u);
+                    keep = false;
+                }
             } else {
                 keep = false;
             }
@@ -2682,10 +2701,17 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             break;
         }
         if (clear_pv) tt_PropVariantClear(&pv);
-        if (keep) st->items.push_back(std::move(it));
+        if (keep) {
+            if (!tt::try_vec_grow(st->items, st->items.size() + 1u)) {
+                if (it.unk) { st->oom_unk = it.unk; it.unk = nullptr; }
+                hr = E_OUTOFMEMORY;
+                break;
+            }
+            st->items.push_back(std::move(it));
+        }
     }
     refs.undo(attr);
-    st->deferred_release.clear();
+    st->drain_deferred();
     if (hr < 0) return hr;
 
     /* Marshal VT_UNKNOWN via standard COM marshaling (never raw pointer bytes). */
@@ -2697,7 +2723,7 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         IStream_ *ms = tt_create_memory_stream();
         if (!ms) { hr = E_OUTOFMEMORY; break; }
         refs.hold(ms);
-        hr = co_marshal(ms, IID_IUnknown, it.unk.get(), 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        hr = co_marshal(ms, IID_IUnknown, it.unk, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         if (hr >= 0) {
             uint64_t end = 0;
             hr = tt_istream_seek(ms, 0, 2 /* STREAM_SEEK_END */, &end);

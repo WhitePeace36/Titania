@@ -5321,11 +5321,12 @@ public:
         HRESULT WINAPI SetZbufferMode(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->zbuf_mode_ = m; return D3DRM_OK_; }
         HRESULT WINAPI Transform(D3DVECTOR_ *d, D3DVECTOR_ *s) override
         {
-            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
+            D3DVECTOR_ sv{};
+            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
             D3DRMMATRIX4D_ cur;
             { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
-            D3DVECTOR_ sv = *s;
-            *d = vec_transform(cur, sv);
+            D3DVECTOR_ dv = vec_transform(cur, sv);
+            if (!tt_poke_copy(d, &dv, sizeof dv)) return E_INVALIDARG;
             return D3DRM_OK_;
         }
         HRESULT WINAPI AddMoveCallback2(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx, DWORD flags) override
@@ -5345,7 +5346,7 @@ public:
                 if (!f->box_set_) return D3DRMERR_BOXNOTSET_;
                 b = f->box_;
             }
-            *box = b;
+            if (!tt_poke_copy(box, &b, sizeof b)) return E_INVALIDARG;
             return D3DRM_OK_;
         }
         BOOL WINAPI GetBoxEnable() override { tt::ScopedLock l(f->st_.mu); return f->box_enable_; }
@@ -5354,7 +5355,7 @@ public:
             if ((dir && !tt_mem_writable(dir, sizeof *dir)) || (up && !tt_mem_writable(up, sizeof *up))) return E_INVALIDARG;
             D3DVECTOR_ ld{}, lu{};
             { tt::ScopedLock l(f->st_.mu); ld = f->axis_dir_; lu = f->axis_up_; }
-            if (dir) *dir = ld; if (up) *up = lu;
+            if ((dir && !tt_poke_copy(dir, &ld, sizeof ld)) || (up && !tt_poke_copy(up, &lu, sizeof lu))) return E_INVALIDARG;
             return D3DRM_OK_;
         }
         HRESULT WINAPI GetMaterial(tt::IUnknown **out) override

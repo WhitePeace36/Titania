@@ -3408,19 +3408,22 @@ public:
     HRESULT WINAPI GetCurrentProxy(WCHAR *buf, DWORD *cch) override
     {
         if (!cch) return E_POINTER;
-        if (!tt_mem_writable(cch, sizeof *cch)) return E_INVALIDARG;
-        DWORD cap = *cch;
+        DWORD cap = 0;
+        if (!tt_mem_writable(cch, sizeof *cch) || !tt_probe_peek_copy(&cap, cch, sizeof cap)) return E_INVALIDARG;
         std::u16string p;
         {
             tt::ScopedLock l(lock_);
             if (list_.empty()) return MF_E_INVALIDREQUEST;   /* FindFirstProxy first */
+            if (!tt::try_str_reserve(p, list_[current_].size())) return E_OUTOFMEMORY;
             p = list_[current_];
         }
         DWORD need = (DWORD)p.size() + 1;
-        if (!buf || cap < need) { *cch = need; return E_NOT_SUFFICIENT_BUFFER; }
-        if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) return E_INVALIDARG;
-        memcpy(buf, p.c_str(), (size_t)need * sizeof(WCHAR));
-        *cch = need;
+        if (!buf || cap < need) {
+            if (!tt_probe_poke_copy(cch, &need, sizeof need)) return E_INVALIDARG;
+            return E_NOT_SUFFICIENT_BUFFER;
+        }
+        if (!tt_probe_poke_copy(buf, p.c_str(), (size_t)need * sizeof(WCHAR))) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(cch, &need, sizeof need)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI Clone(IMFNetProxyLocator_ **out) override
@@ -4615,7 +4618,7 @@ public:
         *size = (UINT32)sizeof id_;
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP Setup(UINT32 stage, UINT32 cbIn, const BYTE *pbIn, UINT32 *pcbOut, BYTE **ppbOut) override
+    HRESULT WINAPI Setup(UINT32 stage, UINT32 cbIn, const BYTE *pbIn, UINT32 *pcbOut, BYTE **ppbOut) override
     {
         if (cbIn && (!pbIn || !tt_mem_readable(pbIn, cbIn))) return E_INVALIDARG;
         UINT32 zsz = 0;

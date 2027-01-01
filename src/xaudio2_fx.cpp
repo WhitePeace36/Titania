@@ -568,7 +568,7 @@ public:
             copy_floats(o, so, (size_t)m * och);
         }
     }
-    bool WINAPI TT_NOSP render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
+    bool WINAPI render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
     {
         if (!locked_ || !comb_[0][0].p) return false;
         static const float er_w[4] = { 0.45f, 0.30f, 0.18f, 0.12f };
@@ -1407,7 +1407,7 @@ static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
 }
 /* CreateFX of xaudio2_8/2_9: only the 4 XAPOFX CLSIDs (FXEQ, FXEcho, FXMasteringLimiter, FXReverb).
  * Win11 26100 xaudio2_9!CreateFX returns E_OUTOFMEMORY for any unrecognized CLSID (including AudioVolumeMeter/AudioReverb). */
-static CDECL TT_NOSP HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
+static CDECL HRESULT tt_CreateFX(const GUID *clsid, tt::IUnknown **out, const void *init, UINT32 size)
 {
     if (__builtin_expect(!out, 0)) return E_POINTER;
     if (__builtin_expect(!probe_w(out, sizeof(*out)) || !wr_ptr(out, nullptr), 0)) return E_POINTER;

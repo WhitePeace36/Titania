@@ -4987,7 +4987,7 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
         !tt_mem_writable(dib, sizeof(*dib)) || !tt_mem_writable(size, sizeof(*size)) ||
         (time && !tt_mem_writable(time, sizeof(*time))))
         return E_POINTER;
-    *dib = nullptr; *size = 0;
+    if (!tt_poke_zero(dib, sizeof(*dib)) || !tt_poke_zero(size, sizeof(*size))) return E_POINTER;
     DWORD bi_size = 0;
     if (!tt_peek_copy(&bi_size, &bih->biSize, sizeof bi_size)) return E_POINTER;
     if (bi_size != sizeof *bih) return E_INVALIDARG;
@@ -5050,8 +5050,8 @@ HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
 HRESULT EvrDisplay::GetRenderingPrefs(DWORD *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-    *f = tt::locked_copy(r->frame_lock_, r->evr_prefs_);
-    return S_OK;
+    DWORD v = tt::locked_copy(r->frame_lock_, r->evr_prefs_);
+    return tt_poke_copy(f, &v, sizeof v) ? S_OK : E_POINTER;
 }
 HRESULT EvrDisplay::SetFullscreen(BOOL f)
 {
@@ -5062,8 +5062,8 @@ HRESULT EvrDisplay::SetFullscreen(BOOL f)
 HRESULT EvrDisplay::GetFullscreen(BOOL *f)
 {
     if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
-    *f = tt::locked_copy(r->frame_lock_, r->evr_fullscreen_);
-    return S_OK;
+    BOOL v = tt::locked_copy(r->frame_lock_, r->evr_fullscreen_);
+    return tt_poke_copy(f, &v, sizeof v) ? S_OK : E_POINTER;
 }
 HRESULT EvrVideoRenderer::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
 ULONG EvrVideoRenderer::AddRef() { return r->AddRef(); }

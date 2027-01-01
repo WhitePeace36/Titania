@@ -2648,7 +2648,11 @@ public:
             s.attrs = new (std::nothrow) EvrComBox<IMFAttributes_>(a);
             if (!s.attrs) a->Release();
         }
-        inputs_.push_back(s);
+        if (tt::try_vec_grow(inputs_, 1)) {
+            inputs_.push_back(s);
+        } else if (s.attrs) {
+            s.attrs->unpin();
+        }
     }
     ~EvrVideoMixer() = default;
     __attribute__((always_inline)) InputStream *find_stream_locked(DWORD id)
@@ -2799,8 +2803,9 @@ public:
         if (!ids) return E_POINTER;
         if (!n || n > EVR_MAX_INPUT_STREAMS) return E_INVALIDARG;
         DWORD req[EVR_MAX_INPUT_STREAMS];
-        for (DWORD i = 0; i < n; i++) req[i] = ids[i];
-        std::vector<IMFAttributes_ *> drop;
+        if (!tt_peek_copy(req, ids, (size_t)n * sizeof(DWORD))) return E_POINTER;
+        IMFAttributes_ *drop[EVR_MAX_INPUT_STREAMS];
+        DWORD drop_n = 0;
         {
             MfGuard l(lock_);
             if (inputs_.size() > EVR_MAX_INPUT_STREAMS - n) return E_INVALIDARG;
@@ -2808,6 +2813,7 @@ public:
                 if (find_stream_locked(req[i])) return E_INVALIDARG;
                 for (DWORD j = 0; j < i; j++) if (req[j] == req[i]) return E_INVALIDARG;
             }
+            if (!tt::try_vec_grow(inputs_, inputs_.size() + n)) return E_OUTOFMEMORY;
             for (DWORD i = 0; i < n; i++) {
                 InputStream s;
                 s.id = req[i];
@@ -2816,12 +2822,12 @@ public:
                 tt_mf_create_attributes(&a);
                 if (a) {
                     s.attrs = new (std::nothrow) EvrComBox<IMFAttributes_>(a);
-                    if (!s.attrs) drop.push_back(a);
+                    if (!s.attrs) drop[drop_n++] = a;
                 }
                 inputs_.push_back(s);
             }
         }
-        for (IMFAttributes_ *a : drop) a->Release();
+        for (DWORD i = 0; i < drop_n; i++) drop[i]->Release();
         return S_OK;
     }
     HRESULT WINAPI GetInputAvailableType(DWORD, DWORD, IMFMediaType_ **type) override
@@ -5320,7 +5326,10 @@ static WINAPI HRESULT tt_MFCreateVideoMixer(tt::IUnknown *owner, const GUID *rii
     if (!riid || !riid_device || !tt_probe_read_guid(riid_device, &gdev) || !tt_probe_read_guid(riid, &giid)) return E_POINTER;
     if (!valid_evr_device_id(gdev)) return E_INVALIDARG;
     if (owner && !(giid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) EvrVideoMixer, owner, giid, out);
+    auto *m = new (std::nothrow) EvrVideoMixer;
+    if (!m) return E_OUTOFMEMORY;
+    if (m->inputs_.empty()) { m->inner_release(); return E_OUTOFMEMORY; }
+    return tt::finish_agg(m, owner, giid, out);
 }
 
 static WINAPI HRESULT tt_MFCreateVideoPresenter(tt::IUnknown *owner, const GUID *riid_device, const GUID *riid, void **out)

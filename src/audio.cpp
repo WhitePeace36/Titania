@@ -4689,8 +4689,6 @@ inline float db_of(vol_t v)
     if (v >= tt_audio_be::VOL_NORM) return VOL_MAX_DB;
     return db_of_slow_ms(v);
 }
-[[gnu::noinline]] vol_t WINAPI from_scalar_ms(float s) { return (vol_t)lrintf(s * tt_audio_be::VOL_NORM); }
-[[gnu::noinline]] vol_t WINAPI from_db_ms(float db) { return db <= VOL_MIN_DB ? 0 : (vol_t)lrint(tt_audio_be::VOL_NORM * pow(10.0, db / 60.0)); }
 [[gnu::noinline]] UINT WINAPI step_of_slow_ms(vol_t raw) { return (UINT)lrintf(scalar_of(raw) * (VOL_STEPS - 1)); }
 inline UINT step_of(vol_t raw)
 {
@@ -4698,8 +4696,8 @@ inline UINT step_of(vol_t raw)
     if (raw >= tt_audio_be::VOL_NORM) return VOL_STEPS - 1;
     return step_of_slow_ms(raw);
 }
-inline vol_t from_scalar(float s) { return from_scalar_ms(s); }
-inline vol_t from_db(float db) { return from_db_ms(db); }
+inline vol_t from_scalar(float s) { return (vol_t)lrintf(s * tt_audio_be::VOL_NORM); }
+inline vol_t from_db(float db) { return db <= VOL_MIN_DB ? 0 : (vol_t)lrint(tt_audio_be::VOL_NORM * pow(10.0, db / 60.0)); }
 vol_t vol_max(const Volume &v) { vol_t m = 0; for (unsigned c = 0; c < v.channels; c++) if (v.v[c] > m) m = v.v[c]; return m; }
 void vol_set_all(Volume &v, vol_t x) { for (unsigned c = 0; c < v.channels; c++) v.v[c] = x; }
 void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
@@ -4953,8 +4951,9 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         post_volume_event(d_, ctx ? *ctx : GUID_NULL_);
         return S_OK;
     }
-    [[gnu::noinline]] HRESULT WINAPI set_master(vol_t v, const GUID *ctx)
+    [[gnu::noinline]] HRESULT WINAPI set_master(float val, bool is_db, const GUID *ctx)
     {
+        vol_t v = is_db ? from_db(val) : from_scalar(val);
         return change(false, ctx, [&]() -> HRESULT {
             vol_t old = vol_max(d_->vol);
             if (old == v) return S_OK;   /* no change: no notification either, like Windows */
@@ -4962,8 +4961,9 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             return CHANGED;
         });
     }
-    [[gnu::noinline]] HRESULT WINAPI set_channel(UINT ch, vol_t v, const GUID *ctx)
+    [[gnu::noinline]] HRESULT WINAPI set_channel(UINT ch, float val, bool is_db, const GUID *ctx)
     {
+        vol_t v = is_db ? from_db(val) : from_scalar(val);
         return change(false, ctx, [&]() -> HRESULT {
             if (ch >= d_->vol.channels) return E_INVALIDARG;
             if (d_->vol.v[ch] == v) return S_OK;
@@ -5037,12 +5037,12 @@ public:
     HRESULT WINAPI SetMasterVolumeLevel(float db, const GUID *ctx) override
     {
         if (!(db >= VOL_MIN_DB && db <= VOL_MAX_DB)) return E_INVALIDARG;
-        return set_master(from_db(db), ctx);
+        return set_master(db, true, ctx);
     }
     HRESULT WINAPI SetMasterVolumeLevelScalar(float v, const GUID *ctx) override
     {
         if (!vol_ok(v)) return E_INVALIDARG;
-        return set_master(from_scalar(v), ctx);
+        return set_master(v, false, ctx);
     }
     HRESULT WINAPI GetMasterVolumeLevel(float *db) override
     {
@@ -5065,12 +5065,12 @@ public:
     HRESULT WINAPI SetChannelVolumeLevel(UINT ch, float db, const GUID *ctx) override
     {
         if (!(db >= VOL_MIN_DB && db <= VOL_MAX_DB)) return E_INVALIDARG;
-        return set_channel(ch, from_db(db), ctx);
+        return set_channel(ch, db, true, ctx);
     }
     HRESULT WINAPI SetChannelVolumeLevelScalar(UINT ch, float v, const GUID *ctx) override
     {
         if (!vol_ok(v)) return E_INVALIDARG;
-        return set_channel(ch, from_scalar(v), ctx);
+        return set_channel(ch, v, false, ctx);
     }
     HRESULT WINAPI GetChannelVolumeLevel(UINT ch, float *db) override
     {
@@ -6077,14 +6077,12 @@ public:
     }
     HRESULT WINAPI TT_NOSP IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
     {
-        if (!wf || !tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return E_POINTER;
         WAVEFORMATEX h = {};
-        memcpy(&h, wf, sizeof(h));
+        if (!wf || !tt_peek_copy(&h, wf, sizeof(h))) return E_POINTER;
         if (h.wFormatTag == 0xFFFE) {
             if (h.cbSize < 22) return E_INVALIDARG;
-            if (!tt_mem_readable(wf, sizeof(WAVEFORMATEXTENSIBLE))) return E_POINTER;
             WAVEFORMATEXTENSIBLE x = {};
-            memcpy(&x, wf, sizeof(x));
+            if (!tt_peek_copy(&x, wf, sizeof(x))) return E_POINTER;
             if (!(x.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         } else if (h.wFormatTag != 3 /* WAVE_FORMAT_IEEE_FLOAT */) {
             return AUDCLNT_E_UNSUPPORTED_FORMAT;
@@ -6098,41 +6096,40 @@ public:
         if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
         HRESULT hr = IsAudioObjectFormatSupported(wf);
         if (hr != S_OK) return hr;
-        *count = SPATIAL_RATE / 100;
+        UINT32 max_frames = SPATIAL_RATE / 100;
+        if (!tt_poke_copy(count, &max_frames, sizeof(max_frames))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) override
     {
         const GUID *piid = tt_refiid_ptr(stream_uuid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (info && !tt_mem_readable(info, sizeof(PROPVARIANT))) return E_POINTER;
         GUID g = {};
-        memcpy(&g, piid, sizeof(g));
+        if (!piid || !tt_peek_copy(&g, piid, sizeof(g))) return E_POINTER;
+        if (info) {
+            PROPVARIANT tmp = {};
+            if (!tt_peek_copy(&tmp, info, sizeof(tmp))) return E_POINTER;
+        }
         if (g == IID_ISpatialAudioObjectRenderStream || g == IID_ISpatialAudioObjectRenderStreamBase)
             return S_OK;
         return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE;
     }
     HRESULT WINAPI ActivateSpatialAudioStream(const PROPVARIANT *params, const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        void *null_p = nullptr;
+        if (!out || !tt_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(riid);
-        if (!params || !piid || !tt_mem_readable(piid, sizeof(GUID)) || !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
         GUID target_iid = {};
-        memcpy(&target_iid, piid, sizeof(target_iid));
+        PROPVARIANT pv = {};
+        if (!params || !piid || !tt_peek_copy(&target_iid, piid, sizeof(target_iid)) || !tt_peek_copy(&pv, params, sizeof(pv)))
+            return E_POINTER;
         if (!(target_iid == IID_ISpatialAudioObjectRenderStream || target_iid == IID_ISpatialAudioObjectRenderStreamBase || target_iid == IID_IUnknown))
             return E_NOINTERFACE;
-        PROPVARIANT pv = {};
-        memcpy(&pv, params, sizeof(pv));
-        asm volatile("" : "+m"(pv));
         constexpr ULONG sz1 = (ULONG)sizeof(SpatialAudioObjectRenderStreamActivationParams);
         if (pv.vt != VT_BLOB || !pv.blob.pBlobData ||
             (pv.blob.cbSize != sz1 && pv.blob.cbSize != sz1 + 4 && pv.blob.cbSize != sz1 + 8))
             return E_INVALIDARG;
-        if (!tt_mem_readable(pv.blob.pBlobData, sz1)) return E_POINTER;
         SpatialAudioObjectRenderStreamActivationParams ap = {};
-        memcpy(&ap, pv.blob.pBlobData, sz1);
-        asm volatile("" : "+m"(ap));
+        if (!tt_peek_copy(&ap, pv.blob.pBlobData, sz1)) return E_POINTER;
         if (!ap.EventHandle) return E_INVALIDARG;
         tt_object *ev_chk = tt_handle_get(ap.EventHandle, TT_OBJ_EVENT);
         if (!ev_chk) return E_INVALIDARG;

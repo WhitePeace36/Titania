@@ -2439,9 +2439,8 @@ public:
     }
     HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *o, DWORD obj, DWORD how) override
     {
-        if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER_;
         DWORD sz = 0;
-        memcpy(&sz, &o->dwSize, sizeof sz);
+        if (!o || !tt_peek_copy(&sz, &o->dwSize, sizeof sz)) return E_POINTER_;
         if (sz != sizeof(*o) && sz != objinst_dx3<C>()) return DIERR_INVALIDPARAM;
         if (!tt_mem_writable(o, sz)) return E_POINTER_;
         if (how == DIPH_DEVICE || how > DIPH_BYUSAGE) return DIERR_INVALIDPARAM;
@@ -2451,14 +2450,15 @@ public:
         dobj copy; if (i >= 0) copy = v_->objs[(size_t)i];
         pthread_mutex_unlock(&v_->lock);
         if (i < 0) return DIERR_NOTFOUND;
-        fill_obj(o, copy, sz);
+        DIDEVICEOBJECTINSTANCE_T<C> tmp{};
+        fill_obj(&tmp, copy, sz);
+        if (!tt_poke_copy(o, &tmp, sz)) return E_POINTER_;
         return DI_OK;
     }
     HRESULT WINAPI GetDeviceInfo(DIDEVICEINSTANCE_T<C> *d) override
     {
-        if (!d || !tt_mem_readable(d, sizeof(DWORD))) return E_POINTER_;
         DWORD sz = 0;
-        memcpy(&sz, &d->dwSize, sizeof sz);
+        if (!d || !tt_peek_copy(&sz, &d->dwSize, sizeof sz)) return E_POINTER_;
         if (sz != sizeof(*d) && sz != devinst_dx3<C>()) return DIERR_INVALIDPARAM;
         if (!tt_mem_writable(d, sz)) return E_POINTER_;
         std::string inst_snap;
@@ -2467,7 +2467,9 @@ public:
         if (ok) inst_snap = v_->d.inst_name;
         pthread_mutex_unlock(&v_->lock);
         if (!ok) return DIERR_OUTOFMEMORY;
-        fill_instance(d, sz, v_->d, v_->version, inst_snap.c_str());
+        DIDEVICEINSTANCE_T<C> tmp{};
+        fill_instance(&tmp, sz, v_->d, v_->version, inst_snap.c_str());
+        if (!tt_poke_copy(d, &tmp, sz)) return E_POINTER_;
         return DI_OK;
     }
     HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
@@ -2479,9 +2481,8 @@ public:
     {
         if (!inst) return DIERR_INVALIDPARAM;
         if (!ver) return DIERR_NOTINITIALIZED;
-        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
-        GUID gid;
-        memcpy(&gid, g, sizeof(GUID));
+        GUID gid{};
+        if (!g || !tt_peek_copy(&gid, g, sizeof(GUID))) return E_POINTER_;
         if (gid == v_->d.instance || gid == v_->d.product) return DI_OK;
         if (v_->d.kind == MOUSE && (gid == GUID_SysMouse || gid == GUID_SysMouseEm || gid == GUID_SysMouseEm2)) return DI_OK;
         if (v_->d.kind == KBD && (gid == GUID_SysKeyboard || gid == GUID_SysKeyboardEm || gid == GUID_SysKeyboardEm2)) return DI_OK;
@@ -3957,13 +3958,12 @@ public:
     }
     WINAPI HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
-        *out = nullptr;
-        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
+        IDirectInputDevice8T<C> *null_dev = nullptr;
+        if (!out || !tt_poke_copy(out, &null_dev, sizeof(null_dev))) return E_POINTER_;
+        GUID gid{};
+        if (!g || !tt_peek_copy(&gid, g, sizeof(GUID))) return E_POINTER_;
         if (outer) return DIERR_NOAGGREGATION;
         if (!s_->version) return DIERR_NOTINITIALIZED;
-        GUID gid;
-        memcpy(&gid, g, sizeof(GUID));
         ensure_joy_listener();
         std::vector<dev_desc> all;
         if (!all_devices(all)) return DIERR_OUTOFMEMORY;
@@ -3976,7 +3976,8 @@ public:
         if (!t) { v->release(); return DIERR_OUTOFMEMORY; }
         v->unk = t;
         if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
-        *out = t;
+        IDirectInputDevice8T<C> *res = t;
+        if (!tt_poke_copy(out, &res, sizeof(res))) { t->Release(); return E_POINTER_; }
         return DI_OK;
     }
     WINAPI HRESULT enum_devices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags, bool di8)
@@ -4012,10 +4013,9 @@ public:
     }
     WINAPI HRESULT device_status(const GUID *g)
     {
-        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_POINTER_;
+        GUID gid{};
+        if (!g || !tt_peek_copy(&gid, g, sizeof(GUID))) return E_POINTER_;
         if (!s_->version) return DIERR_NOTINITIALIZED;
-        GUID gid;
-        memcpy(&gid, g, sizeof(GUID));
         std::vector<dev_desc> all;
         if (!all_devices(all)) return DIERR_OUTOFMEMORY;
         if (lookup_desc(all, gid, nullptr) > 0) return DI_OK;
@@ -4186,11 +4186,9 @@ public:
     HRESULT WINAPI FindDevice(const GUID *cls, const C *name, GUID *out) override { return this->find_device(cls, name, out); }
     HRESULT WINAPI CreateDeviceEx(const GUID *g, const GUID *iid, void **out, tt::IUnknown *outer) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
-        *out = nullptr;
-        if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_POINTER_;
-        GUID riid;
-        memcpy(&riid, iid, sizeof(GUID));
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER_;
+        GUID riid{};
+        if (!iid || !tt_peek_copy(&riid, iid, sizeof(GUID))) return E_POINTER_;
         IDirectInputDevice8T<C> *dev = nullptr;
         HRESULT hr = this->create_device(g, &dev, outer, false);
         if (hr) return hr;
@@ -4649,9 +4647,8 @@ public:
     HRESULT WINAPI DeleteType(const WCHAR *) override { return DIERR_NOTACQUIRED; }
     HRESULT WINAPI GetConfig(UINT id, DIJOYCONFIG_ *info, DWORD flags) override
     {
-        if (!info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER_;
         DWORD sz = 0;
-        memcpy(&sz, &info->dwSize, sizeof sz);
+        if (!info || !tt_peek_copy(&sz, &info->dwSize, sizeof sz)) return E_POINTER_;
         DWORD ok = DIJC_GUIDINSTANCE | DIJC_REGHWCONFIGTYPE | DIJC_GAIN | DIJC_CALLOUT;
         if (sz == sizeof(DIJOYCONFIG_)) ok |= DIJC_WDMGAMEPORT;
         else if (sz != JOYCONFIG_DX5) return DIERR_INVALIDPARAM;
@@ -4660,37 +4657,42 @@ public:
         uint32_t jid = tt_joy_winmm_id(id);
         tt_joy_info j;
         if (!jid || !tt_joy_info_of(jid, &j)) return DIERR_NOMOREITEMS;
-        if (flags & DIJC_GUIDINSTANCE) info->guidInstance = joy_instance_guid(j);
+        DIJOYCONFIG_ tmp{};
+        if (!tt_peek_copy(&tmp, info, sz)) return E_POINTER_;
+        if (flags & DIJC_GUIDINSTANCE) tmp.guidInstance = joy_instance_guid(j);
         if (flags & DIJC_REGHWCONFIGTYPE) {
-            memset(&info->hwc, 0, sizeof info->hwc);
-            joy_hw_settings(j, &info->hwc.hws_flags, &info->hwc.hws_buttons);
-            info->hwc.usage = JOY_US_PRESENT;
-            info->hwc.type = JOY_HW_CUSTOM;
-            joy_type_name(j, info->wszType);
+            memset(&tmp.hwc, 0, sizeof tmp.hwc);
+            joy_hw_settings(j, &tmp.hwc.hws_flags, &tmp.hwc.hws_buttons);
+            tmp.hwc.usage = JOY_US_PRESENT;
+            tmp.hwc.type = JOY_HW_CUSTOM;
+            joy_type_name(j, tmp.wszType);
         }
-        if (flags & DIJC_GAIN) info->dwGain = 10000;
-        if (flags & DIJC_CALLOUT) info->wszCallout[0] = 0;
-        if (flags & DIJC_WDMGAMEPORT) info->guidGameport = GUID{};
+        if (flags & DIJC_GAIN) tmp.dwGain = 10000;
+        if (flags & DIJC_CALLOUT) tmp.wszCallout[0] = 0;
+        if (flags & DIJC_WDMGAMEPORT) tmp.guidGameport = GUID{};
+        if (!tt_poke_copy(info, &tmp, sz)) return E_POINTER_;
         return DI_OK;
     }
     HRESULT WINAPI SetConfig(UINT, const DIJOYCONFIG_ *, DWORD) override { return DIERR_NOTACQUIRED; }
     HRESULT WINAPI DeleteConfig(UINT) override { return DIERR_NOTACQUIRED; }
     HRESULT WINAPI GetUserValues(DIJOYUSERVALUES_ *uv, DWORD flags) override
     {
-        if (!uv || !tt_mem_readable(uv, sizeof(DWORD))) return E_POINTER_;
         DWORD sz = 0;
-        memcpy(&sz, &uv->dwSize, sizeof sz);
+        if (!uv || !tt_peek_copy(&sz, &uv->dwSize, sizeof sz)) return E_POINTER_;
         if (sz != sizeof *uv || (flags & ~(DIJU_USERVALUES | DIJU_GLOBALDRIVER | DIJU_GAMEPORTEMULATOR))) return DIERR_INVALIDPARAM;
         if (!tt_mem_writable(uv, sizeof *uv)) return E_POINTER_;
+        DIJOYUSERVALUES_ tmp{};
+        if (!tt_peek_copy(&tmp, uv, sizeof tmp)) return E_POINTER_;
         if (flags & DIJU_USERVALUES) {   /* Windows' defaults: full 16-bit range, centred, no dead zone */
-            uv->timeout = 0;
-            uv->range.jmin = JOYPOS_{};
-            uv->range.jmax = JOYPOS_{ 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
-            uv->range.jcenter = JOYPOS_{ 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF };
-            uv->dead = JOYPOS_{};
+            tmp.timeout = 0;
+            tmp.range.jmin = JOYPOS_{};
+            tmp.range.jmax = JOYPOS_{ 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF };
+            tmp.range.jcenter = JOYPOS_{ 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF };
+            tmp.dead = JOYPOS_{};
         }
-        if (flags & DIJU_GLOBALDRIVER) uv->wszGlobalDriver[0] = 0;
-        if (flags & DIJU_GAMEPORTEMULATOR) uv->wszGameportEmulator[0] = 0;
+        if (flags & DIJU_GLOBALDRIVER) tmp.wszGlobalDriver[0] = 0;
+        if (flags & DIJU_GAMEPORTEMULATOR) tmp.wszGameportEmulator[0] = 0;
+        if (!tt_poke_copy(uv, &tmp, sizeof tmp)) return E_POINTER_;
         return DI_OK;
     }
     HRESULT WINAPI SetUserValues(const DIJOYUSERVALUES_ *, DWORD) override { return DIERR_NOTACQUIRED; }
@@ -4698,8 +4700,8 @@ public:
     HRESULT WINAPI AddNewHardware(HWND, const GUID *cls) override { return cls ? DIERR_CANCELLED : E_POINTER_; }
     HRESULT WINAPI OpenTypeKey(const WCHAR *type, DWORD access, HKEY *key) override
     {
-        if (!type || !key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER_;
-        *key = nullptr;
+        HKEY null_k = nullptr;
+        if (!type || !key || !tt_poke_copy(key, &null_k, sizeof(null_k))) return E_POINTER_;
         std::u16string wtype;
         bool oom = false;
         if (!tt_peek_guest_wstr(type, wtype, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER_;
@@ -4716,10 +4718,10 @@ public:
         LONG r = DI_API("advapi32", "RegOpenKeyExW", RegOpenKeyExW_t)((HKEY)(ULONG_PTR)0x80000002, (const WCHAR *)path.c_str(), 0, access, key);
         return r ? (HRESULT)(0x80070000u | (DWORD)r) : DI_OK;
     }
-    HRESULT WINAPI TT_NOSP OpenAppStatusKey(HKEY *key) override
+    HRESULT WINAPI OpenAppStatusKey(HKEY *key) override
     {
-        if (!key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER_;
-        *key = nullptr;
+        HKEY null_k = nullptr;
+        if (!key || !tt_poke_copy(key, &null_k, sizeof(null_k))) return E_POINTER_;
         WCHAR path[256];
         copy_name(path, media_props_key, 256);
         size_t n = 0;

@@ -730,8 +730,7 @@ public:
         if (!t) return E_POINTER;
         GUID g;
         { AsfGuard l(lock_); g = type_; }
-        *t = g;
-        return S_OK;
+        return tt_poke_copy(t, &g, sizeof g) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP SetType(const GUID &t) override { GUID g = t; AsfGuard l(lock_); type_ = g; return S_OK; }
     HRESULT WINAPI TT_NOSP GetRecordCount(DWORD *n) override
@@ -739,23 +738,27 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt;
         { AsfGuard l(lock_); cnt = (DWORD)records_.size(); }
-        *n = cnt;
-        return S_OK;
+        return tt_poke(n, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetStreamsForRecord(DWORD rec, WORD *nums, DWORD *n) override
     {
         if (!n) return E_POINTER;
+        DWORD cap = 0;
+        if (!tt_peek_copy(&cap, n, sizeof cap)) return E_POINTER;
         std::vector<WORD> r;
         {
             AsfGuard l(lock_);
             if (rec >= records_.size()) return MF_E_INVALIDINDEX;
+            if (!tt::try_vec_grow(r, records_[rec].size())) return E_OUTOFMEMORY;
             r = records_[rec];
         }
         DWORD need = (DWORD)r.size();
-        if (!nums || *n < need) { *n = need; return nums ? MF_E_BUFFERTOOSMALL : S_OK; }
-        if (need && !tt_mem_writable(nums, need * sizeof(WORD))) return E_INVALIDARG;
-        if (need) memcpy(nums, r.data(), need * sizeof(WORD));
-        *n = need;
+        if (!nums || cap < need) {
+            if (!tt_poke(n, need)) return E_POINTER;
+            return nums ? MF_E_BUFFERTOOSMALL : S_OK;
+        }
+        if (need && !tt_poke_copy(nums, r.data(), need * sizeof(WORD))) return E_INVALIDARG;
+        if (!tt_poke(n, need)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI AddStreamForRecord(DWORD rec, WORD num) override
@@ -764,6 +767,7 @@ public:
         AsfGuard l(lock_);
         if (rec >= records_.size()) return MF_E_INVALIDINDEX;
         for (WORD w : records_[rec]) if (w == num) return S_OK;
+        if (!tt::try_vec_grow(records_[rec], records_[rec].size() + 1u)) return E_OUTOFMEMORY;
         records_[rec].push_back(num);
         return S_OK;
     }
@@ -784,21 +788,37 @@ public:
     }
     HRESULT WINAPI AddRecord(DWORD *rec) override
     {
-        if (!rec) return E_POINTER;
+        if (!rec || !tt_mem_writable(rec, sizeof(*rec))) return E_POINTER;
         DWORD idx;
         {
             AsfGuard l(lock_);
+            if (!tt::try_vec_grow(records_, records_.size() + 1u)) return E_OUTOFMEMORY;
             records_.emplace_back();
             idx = (DWORD)records_.size() - 1;
         }
-        *rec = idx;
+        if (!tt_poke(rec, idx)) return E_POINTER;
         return S_OK;
     }
     WINAPI __attribute__((noinline)) MutualExclusion *clone_me()
     {
         MutualExclusion *c = new (std::nothrow) MutualExclusion;
         if (!c) return nullptr;
-        { AsfGuard l(lock_); c->type_ = type_; c->records_ = records_; }
+        bool ok = true;
+        {
+            AsfGuard l(lock_);
+            c->type_ = type_;
+            if (!tt::try_vec_grow(c->records_, records_.size())) {
+                ok = false;
+            } else {
+                for (const auto &r : records_) {
+                    std::vector<WORD> cr;
+                    if (!tt::try_vec_grow(cr, r.size())) { ok = false; break; }
+                    cr = r;
+                    c->records_.push_back(std::move(cr));
+                }
+            }
+        }
+        if (!ok) { c->Release(); return nullptr; }
         return c;
     }
     HRESULT WINAPI TT_NOSP Clone(IMFASFMutualExclusion_ **out) override
@@ -826,8 +846,7 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt;
         { AsfGuard l(lock_); cnt = (DWORD)streams_.size(); }
-        *n = cnt;
-        return S_OK;
+        return tt_poke(n, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetStream(DWORD i, WORD *num, WORD *flags) override
     {
@@ -839,14 +858,15 @@ public:
             sn = streams_[i].first;
             fl = streams_[i].second;
         }
-        *num = sn;
-        if (flags) *flags = fl;
+        if (!tt_poke_copy(num, &sn, sizeof sn)) return E_POINTER;
+        if (flags && !tt_poke_copy(flags, &fl, sizeof fl)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI AddStream(WORD num, WORD flags) override
     {
         if (!num || num > MAX_STREAM_NUMBER) return MF_E_INVALIDSTREAMNUMBER;
         AsfGuard l(lock_);
+        if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
         streams_.emplace_back(num, flags);
         return S_OK;
     }
@@ -862,7 +882,13 @@ public:
     {
         StreamPrioritization *c = new (std::nothrow) StreamPrioritization;
         if (!c) return nullptr;
-        { AsfGuard l(lock_); c->streams_ = streams_; }
+        bool ok = true;
+        {
+            AsfGuard l(lock_);
+            if (!tt::try_vec_grow(c->streams_, streams_.size())) ok = false;
+            else c->streams_ = streams_;
+        }
+        if (!ok) { c->Release(); return nullptr; }
         return c;
     }
     HRESULT WINAPI TT_NOSP Clone(IMFASFStreamPrioritization_ **out) override
@@ -1063,8 +1089,7 @@ public:
         if (!n) return E_POINTER;
         DWORD cnt;
         { tt::CallLock l(&lock_); cnt = (DWORD)mutexes_.size(); }
-        *n = cnt;
-        return S_OK;
+        return tt_poke(n, cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMutualExclusion(DWORD i, IMFASFMutualExclusion_ **out) override
     {
@@ -1076,7 +1101,8 @@ public:
             me = mutexes_[i];
             me->grab_ref();
         }
-        *out = me;
+        IMFASFMutualExclusion_ *out_p = me;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { me->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI AddMutualExclusion(IMFASFMutualExclusion_ *m) override
@@ -1110,7 +1136,8 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         MutualExclusion *m = new (std::nothrow) MutualExclusion;
         if (!m) return E_OUTOFMEMORY;
-        *out = m;
+        IMFASFMutualExclusion_ *out_p = m;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetStreamPrioritization(IMFASFStreamPrioritization_ **out) override
@@ -1122,8 +1149,10 @@ public:
             p = prio_;
             if (p) p->grab_ref();
         }
-        *out = p;
-        return p ? S_OK : MF_E_NOT_FOUND;
+        if (!p) return MF_E_NOT_FOUND;
+        IMFASFStreamPrioritization_ *out_p = p;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { p->Release(); return E_POINTER; }
+        return S_OK;
     }
     HRESULT WINAPI AddStreamPrioritization(IMFASFStreamPrioritization_ *p) override
     {
@@ -1147,7 +1176,8 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         StreamPrioritization *sp = new (std::nothrow) StreamPrioritization;
         if (!sp) return E_OUTOFMEMORY;
-        *out = sp;
+        IMFASFStreamPrioritization_ *out_p = sp;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { sp->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP Clone(IMFASFProfile_ **out) override
@@ -1155,7 +1185,8 @@ public:
         if (!probe_out_ptr((void **)out)) return E_POINTER;
         Profile *p = clone();
         if (!p) return E_OUTOFMEMORY;
-        *out = p;
+        IMFASFProfile_ *out_p = p;
+        if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) { p->Release(); return E_POINTER; }
         return S_OK;
     }
     WINAPI __attribute__((noinline)) Profile *clone()
@@ -1165,17 +1196,31 @@ public:
         std::vector<StreamConfig *> snap_streams;
         std::vector<MutualExclusion *> snap_mutexes;
         StreamPrioritization *snap_prio = nullptr;
+        bool ok = true;
         {
             tt::CallLock l(&lock_);
-            p->items_ = items_;
-            snap_streams = streams_;
-            for (StreamConfig *s : snap_streams) s->grab_ref();
-            snap_mutexes = mutexes_;
-            for (MutualExclusion *m : snap_mutexes) m->grab_ref();
-            snap_prio = prio_;
-            if (snap_prio) snap_prio->grab_ref();
+            if (!tt::try_vec_grow(p->items_, items_.size()) ||
+                !tt::try_vec_grow(snap_streams, streams_.size()) ||
+                !tt::try_vec_grow(snap_mutexes, mutexes_.size()) ||
+                !tt::try_vec_grow(p->streams_, streams_.size()) ||
+                !tt::try_vec_grow(p->mutexes_, mutexes_.size())) {
+                ok = false;
+            } else {
+                for (const auto &it : items_) {
+                    tt_mfattr::Value cv;
+                    if (!tt_mfattr::copy_value(it.second, &cv)) { ok = false; break; }
+                    p->items_.emplace_back(it.first, std::move(cv));
+                }
+            }
+            if (ok) {
+                snap_streams = streams_;
+                for (StreamConfig *s : snap_streams) s->grab_ref();
+                snap_mutexes = mutexes_;
+                for (MutualExclusion *m : snap_mutexes) m->grab_ref();
+                snap_prio = prio_;
+                if (snap_prio) snap_prio->grab_ref();
+            }
         }
-        bool ok = true;
         for (StreamConfig *s : snap_streams) {
             if (ok) {
                 StreamConfig *c = s->clone();
@@ -1203,11 +1248,14 @@ public:
         return p;
     }
     /* the streams, each AddRef'd */
-    std::vector<StreamConfig *> streams()
+    bool streams(std::vector<StreamConfig *> &out)
     {
+        out.clear();
         tt::CallLock l(&lock_);
-        for (StreamConfig *s : streams_) s->grab_ref();
-        return streams_;
+        if (!tt::try_vec_grow(out, streams_.size())) return false;
+        out = streams_;
+        for (StreamConfig *s : out) s->grab_ref();
+        return true;
     }
 };
 void release_all(std::vector<StreamConfig *> &v) { for (StreamConfig *s : v) s->Release(); v.clear(); }
@@ -1532,8 +1580,10 @@ public:
     {
         Profile *p = profile();
         if (!p) return MF_E_NOT_INITIALIZED;
-        std::vector<StreamConfig *> streams = p->streams();
+        std::vector<StreamConfig *> streams;
+        bool ok_s = p->streams(streams);
         p->Release();
+        if (!ok_s) return E_OUTOFMEMORY;
         DWORD psize = packet_size();
         Out o;
         size_t header = o.begin_object(ASF_Header_Object);
@@ -1651,7 +1701,8 @@ public:
             else if (guid_eq(g, ASF_Header_Extension_Object)) hr = parse_header_extension(body, prof);
         }
         if (hr >= 0) {   /* an extended stream properties object without its stream: no stream */
-            std::vector<StreamConfig *> ss = prof->streams();
+            std::vector<StreamConfig *> ss;
+            if (!prof->streams(ss)) hr = E_OUTOFMEMORY;
             for (StreamConfig *s : ss) {
                 WORD num; IMFMediaType_ *t = nullptr;
                 s->snapshot(&num, &t, nullptr);
@@ -1956,7 +2007,8 @@ HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresen
 {
     IMFPresentationDescriptor_ *null_pd = nullptr;
     if (!tt_poke_copy(out, &null_pd, sizeof(null_pd))) return E_POINTER;
-    std::vector<StreamConfig *> streams = prof->streams();
+    std::vector<StreamConfig *> streams;
+    if (!prof->streams(streams)) return E_OUTOFMEMORY;
     std::vector<IMFStreamDescriptor_ *> sds;
     if (!tt::try_vec_grow(sds, streams.size())) { release_all(streams); return E_OUTOFMEMORY; }
     HRESULT hr = S_OK;
@@ -2265,8 +2317,10 @@ public:
     {
         Profile *p = ci->profile();
         if (!p) return MF_E_NOT_INITIALIZED;
-        std::vector<StreamConfig *> ss = p->streams();
+        std::vector<StreamConfig *> ss;
+        bool ok_s = p->streams(ss);
         p->Release();
+        if (!ok_s) return E_OUTOFMEMORY;
         psize = ci->packet_size();
         preroll_ms = ci->props().preroll;
         streams.clear();
@@ -2448,8 +2502,10 @@ public:
         DWORD psize = c->packet_size();
         c->Release();
         if (!p) return MF_E_NOT_INITIALIZED;
-        std::vector<StreamConfig *> ss = p->streams();
+        std::vector<StreamConfig *> ss;
+        bool ok_s = p->streams(ss);
         p->Release();
+        if (!ok_s) return E_OUTOFMEMORY;
         std::vector<WORD> nums, sel;
         if (!tt::try_vec_grow(nums, ss.size()) || !tt::try_vec_grow(sel, ss.size())) {
             release_all(ss);
@@ -2794,8 +2850,10 @@ public:
         QWORD hsize = c->header_size();
         c->Release();
         if (!p) return MF_E_NOT_INITIALIZED;
-        std::vector<StreamConfig *> ss = p->streams();
+        std::vector<StreamConfig *> ss;
+        bool ok_s = p->streams(ss);
         p->Release();
+        if (!ok_s) return E_OUTOFMEMORY;
         std::vector<WORD> nums, video;
         if (!tt::try_vec_grow(nums, ss.size()) || !tt::try_vec_grow(video, ss.size())) {
             release_all(ss);
@@ -3122,7 +3180,8 @@ class StreamSelector final : public tt::Com<StreamSelector, IMFASFStreamSelector
 public:
     HRESULT init(Profile *p)
     {
-        std::vector<StreamConfig *> ss = p->streams();
+        std::vector<StreamConfig *> ss;
+        if (!p->streams(ss)) return E_OUTOFMEMORY;
         if (!tt::try_vec_grow(streams_, ss.size()) ||
             !tt::try_vec_grow(bitrates_, ss.size()) ||
             !tt::try_vec_grow(overrides_, ss.size())) {
@@ -3693,8 +3752,10 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
         if (started_) return S_OK;
         Profile *p = ci_->profile();
         if (!p) return MF_E_NOT_INITIALIZED;
-        std::vector<StreamConfig *> ss = p->streams();
+        std::vector<StreamConfig *> ss;
+        bool ok_s = p->streams(ss);
         p->Release();
+        if (!ok_s) return E_OUTOFMEMORY;
         HRESULT hr = ss.empty() ? MF_E_NOT_INITIALIZED : mux_.init(ci_);
         std::vector<uint8_t> header;
         if (hr >= 0) hr = ci_->build_header(&header);
