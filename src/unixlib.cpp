@@ -691,6 +691,7 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
             else
                 frame_is_left = sp_in_wine ? false : left(call_sp, sp);
             if (!frame_is_left) break;
+            *(uint32_t *)(outer + 0xb4u) &= ~0x10000u;
             cur = outer;
         }
         if (cur != orig_cur) {
@@ -702,14 +703,18 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
             return;
         }
     }
+    uintptr_t glo = *(const uintptr_t *)(teb + TEB_DeallocationStack);
+    if (!glo) glo = *(const uintptr_t *)(teb + TEB_StackLimit);
+    glo = tt_low_in_room(glo);
+    uintptr_t ghi = *(const uintptr_t *)(teb + TEB_StackBase);
+    bool has_g = (glo && ghi > glo);
     if (restored_sel >= 0 && same_owner) {
         bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0);
-        if (!in_ucall && restored_sel == 0) {
-            uintptr_t glo = tt_low_in_room(*(const uintptr_t *)(teb + TEB_DeallocationStack));
-            uintptr_t ghi = *(const uintptr_t *)(teb + TEB_StackBase);
-            if (glo && ghi > glo && (sp < glo || sp > ghi)) in_ucall = true;
-        }
+        if (!in_ucall && restored_sel == 0 && has_g && (sp < glo || sp > ghi)) in_ucall = true;
         *(uint8_t *)(teb + 0x340) = !in_ucall ? 1u : (uint8_t)restored_sel;
+    } else if (restored_sel < 0 && *(const uint8_t *)(teb + 0x340) == 0u) {
+        bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0);
+        if (!in_ucall && has_g && sp >= glo && sp <= ghi) *(uint8_t *)(teb + 0x340) = 1u;
     }
 }
 static inline void ucall_push(uintptr_t sp, int depth, uintptr_t prev_teb378 = 0, uintptr_t prev_base = 0, uintptr_t lowered_teb378 = 0, uintptr_t owner_teb = 0, int8_t prev_sel = -1)

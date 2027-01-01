@@ -28712,6 +28712,7 @@ src/kernel32_ext.cpp                   ^test_h70_p0_av_probe_1440\b
 src/security.cpp                       ^test_h70_p0_av_probe_1440\b
 src/util/audio_keep.h                  ^test_h70_p0_av_probe_1440\b
 tests/test_h70_p0_av_probe_1440.c      ^test_h70_p0_av_probe_1440\b
+src/ntdll_so.c                         ^test_h70_dlk_fiber_1440\b
 src/fiber.cpp                          ^test_h70_dlk_fiber_1440\b
 src/process.cpp                        ^test_h70_dlk_fiber_1440\b
 src/unixlib.cpp                        ^test_h70_dlk_fiber_1440\b

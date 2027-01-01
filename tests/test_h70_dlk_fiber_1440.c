@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fail = 0;
 #define CHECK(cond, fmt, ...) do { \
@@ -407,6 +408,323 @@ static void test_dlk11_cross_thread_ucall_sud(HMODULE nt)
     }
     if (g_u11_done_ev) CloseHandle(g_u11_done_ev);
 }
+
+/* --- Review #1: Non-LIFO 2-fiber __tt_nt_svc_common interleaving --- */
+static void *g_nl_f1 = NULL, *g_nl_f2 = NULL, *g_nl_f3 = NULL;
+static HANDLE g_nl_ev = NULL;
+static uintptr_t g_nl_wf0 = 0;
+static volatile int g_nl_f1_ok = 0, g_nl_f2_ok = 0, g_nl_f3_ok = 0;
+
+static void WINAPI nl_f3_proc(void *arg)
+{
+    (void)arg;
+    uint8_t *teb = cur_teb();
+    uintptr_t t378 = *(const uintptr_t *)(teb + 0x378);
+    LARGE_INTEGER now = {0};
+    LONG qst = g_NtQuerySystemTime(&now);
+    LONG cst = g_NtClose((HANDLE)(uintptr_t)0xDEAD);
+    if (t378 < g_nl_wf0 && *(const uintptr_t *)(teb + 0x378) == t378 &&
+        qst == 0 && now.QuadPart > 0 && cst == (LONG)0xC0000008L)
+        g_nl_f3_ok = 1;
+    SwitchToFiber(g_nl_f1);
+}
+
+static void CALLBACK nl_f2_apc(ULONG_PTR param)
+{
+    (void)param;
+    /* Both F1 (at R) and F2 (at R-0x300) are now inside __tt_nt_svc_common; switch back to F1 non-LIFO! */
+    SwitchToFiber(g_nl_f1);
+    /* Resumed from F1 while F1 is STILL inside its __tt_nt_svc_common at R */
+    LARGE_INTEGER now = {0};
+    if (g_NtQuerySystemTime(&now) == 0 && now.QuadPart > 0)
+        g_nl_f2_ok = 1;
+}
+
+static void WINAPI nl_f2_proc(void *arg)
+{
+    (void)arg;
+    QueueUserAPC(nl_f2_apc, GetCurrentThread(), 0);
+    LARGE_INTEGER to;
+    to.QuadPart = -5000000LL;
+    LONG st = g_NtWaitForSingleObject(g_nl_ev, TRUE, &to);
+    if (st != 0x000000C0L) g_nl_f2_ok = 0;
+    /* F2 has left its __tt_nt_svc_common, while F1 is STILL parked at R -> switching to F3 must NOT reset TEB+0x378 to R! */
+    SwitchToFiber(g_nl_f3);
+}
+
+static void CALLBACK nl_f1_apc(ULONG_PTR param)
+{
+    (void)param;
+    /* 1. F1 -> F2 (F2 enters __tt_nt_svc_common at R-0x300 and switches back to F1) */
+    SwitchToFiber(g_nl_f2);
+    /* 2. F1 (still inside APC1 at R) -> F2 (F2 finishes, switches to F3, F3 runs syscalls, switches back to F1) */
+    SwitchToFiber(g_nl_f2);
+    uint8_t *teb = cur_teb();
+    uintptr_t t378 = *(const uintptr_t *)(teb + 0x378);
+    LARGE_INTEGER now = {0};
+    if (t378 < g_nl_wf0 && g_NtQuerySystemTime(&now) == 0 && now.QuadPart > 0)
+        g_nl_f1_ok = 1;
+}
+
+static void test_dlk01_nonlifo_2fiber_svc(void)
+{
+    uint8_t *teb = cur_teb();
+    g_nl_wf0 = *(const uintptr_t *)(teb + 0x378);
+    g_nl_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_nl_f1 = ConvertThreadToFiber(NULL);
+    g_nl_f2 = CreateFiber(0, nl_f2_proc, NULL);
+    g_nl_f3 = CreateFiber(0, nl_f3_proc, NULL);
+    g_nl_f1_ok = g_nl_f2_ok = g_nl_f3_ok = 0;
+    CHECK(g_nl_ev && g_nl_f1 && g_nl_f2 && g_nl_f3, "H70-DLK-01-nl setup");
+    if (g_nl_ev && g_nl_f1 && g_nl_f2 && g_nl_f3) {
+        QueueUserAPC(nl_f1_apc, GetCurrentThread(), 0);
+        LARGE_INTEGER to;
+        to.QuadPart = -5000000LL;
+        LONG st = g_NtWaitForSingleObject(g_nl_ev, TRUE, &to);
+        CHECK(st == 0x000000C0L && g_nl_f1_ok == 1 && g_nl_f2_ok == 1 && g_nl_f3_ok == 1,
+              "H70-DLK-01-nl st=%#lx f1=%d f2=%d f3=%d", (unsigned long)st, g_nl_f1_ok, g_nl_f2_ok, g_nl_f3_ok);
+        /* Trigger one final reclaim check via DeleteFiber */
+        DeleteFiber(g_nl_f3);
+        DeleteFiber(g_nl_f2);
+        ConvertFiberToThread();
+        CHECK(*(const uintptr_t *)(teb + 0x378) == g_nl_wf0 && *(const uint8_t *)(teb + 0x340) == 1u,
+              "H70-DLK-01-nl post TEB+0x378=%p/%p sel=%u",
+              (void *)*(const uintptr_t *)(teb + 0x378), (void *)g_nl_wf0, (unsigned)*(const uint8_t *)(teb + 0x340));
+    }
+    if (g_nl_ev) CloseHandle(g_nl_ev);
+}
+
+/* --- Review #2: Nested on_sys unixcall inside __tt_nt_svc_common across owner thread exit --- */
+static void *g_ns_fa = NULL, *g_ns_fb = NULL, *g_ns_f1 = NULL;
+static HANDLE g_ns_ev = NULL;
+static udisp_t g_ns_udisp = NULL;
+static volatile int g_ns_inner_ok = 0, g_ns_outer_ok = 0;
+
+__attribute__((sysv_abi, noinline))
+static LONG ns_inner_ucall(void *arg)
+{
+    (void)arg;
+    /* Parked while on_sys == true INSIDE an outer __tt_nt_svc_common frame on SYSSTACK_A! */
+    SwitchToFiber(g_ns_fa);
+    return 0x70220001;
+}
+
+static void CALLBACK ns_outer_apc(ULONG_PTR param)
+{
+    (void)param;
+    sysv_ucall_t tbl[1] = { ns_inner_ucall };
+    LONG ust = g_ns_udisp((uint64_t)(uintptr_t)tbl, 0u, NULL);
+    if (ust == 0x70220001) g_ns_inner_ok = 1;
+    /* Now off SYSSTACK_A, STILL inside outer __tt_nt_svc_common! Bounce to F_b (triggers fiber_release_held_slow)
+     * and let F_b churn threads — SYSSTACK_A MUST remain pinned until this APC returns! */
+    SwitchToFiber(g_ns_fb);
+}
+
+static void WINAPI ns_f1_proc(void *arg)
+{
+    (void)arg;
+    QueueUserAPC(ns_outer_apc, GetCurrentThread(), 0);
+    LARGE_INTEGER to;
+    to.QuadPart = -5000000LL;
+    LONG st = g_NtWaitForSingleObject(g_ns_ev, TRUE, &to);
+    if (st == 0x000000C0L) g_ns_outer_ok = 1;
+    SwitchToFiber(g_ns_fb);
+}
+
+static DWORD WINAPI ns_owner_a_proc(LPVOID arg)
+{
+    (void)arg;
+    g_ns_fa = ConvertThreadToFiber(NULL);
+    g_ns_f1 = CreateFiber(0, ns_f1_proc, NULL);
+    if (!g_ns_fa || !g_ns_f1) return 1;
+    SwitchToFiber(g_ns_f1);
+    ConvertFiberToThread();
+    return 0;
+}
+
+static DWORD WINAPI ns_resumer_b_proc(LPVOID arg)
+{
+    (void)arg;
+    g_ns_fb = ConvertThreadToFiber(NULL);
+    if (!g_ns_fb) return 1;
+    /* First resume: inner unixcall returns -> APC bounces back to g_ns_fb while outer __tt_nt_svc_common is still live */
+    SwitchToFiber(g_ns_f1);
+    for (int i = 0; i < 10; i++) {
+        HANDLE hc = CreateThread(NULL, 0, xm_churn_proc, NULL, 0, NULL);
+        if (hc) { WaitForSingleObject(hc, 5000); CloseHandle(hc); }
+    }
+    /* Second resume: outer __tt_nt_svc_common returns through pinned SYSSTACK_A! */
+    SwitchToFiber(g_ns_f1);
+    DeleteFiber(g_ns_f1);
+    g_ns_f1 = NULL;
+    ConvertFiberToThread();
+    return 0;
+}
+
+static void test_dlk01_nested_onsys_in_svc(HMODULE nt)
+{
+    udisp_t *p_ud = (udisp_t *)(void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+    if (!p_ud || !*p_ud) return;
+    g_ns_udisp = *p_ud;
+    g_ns_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_ns_inner_ok = g_ns_outer_ok = 0;
+    HANDLE hA = CreateThread(NULL, 0, ns_owner_a_proc, NULL, 0, NULL);
+    CHECK(g_ns_ev && hA, "H70-DLK-01-ns CreateThread A");
+    if (g_ns_ev && hA) {
+        WaitForSingleObject(hA, 5000);
+        CloseHandle(hA);
+        for (int i = 0; i < 10; i++) {
+            HANDLE hc = CreateThread(NULL, 0, xm_churn_proc, NULL, 0, NULL);
+            if (hc) { WaitForSingleObject(hc, 5000); CloseHandle(hc); }
+        }
+        HANDLE hB = CreateThread(NULL, 0, ns_resumer_b_proc, NULL, 0, NULL);
+        if (hB) { WaitForSingleObject(hB, 5000); CloseHandle(hB); }
+        CHECK(g_ns_inner_ok == 1 && g_ns_outer_ok == 1,
+              "H70-DLK-01-ns inner=%d outer=%d", g_ns_inner_ok, g_ns_outer_ok);
+    }
+    if (g_ns_ev) CloseHandle(g_ns_ev);
+}
+
+/* --- Review #3: Same-frame SwitchToFiber after migrated __tt_nt_svc_common returns reclaims owner immediately --- */
+static void *g_sf_fa = NULL, *g_sf_fb = NULL, *g_sf_f1 = NULL, *g_sf_fa2 = NULL;
+static HANDLE g_sf_ev = NULL, g_sf_b_done = NULL;
+static volatile int g_sf_ret_ok = 0;
+
+static void CALLBACK sf_apc(ULONG_PTR param)
+{
+    (void)param;
+    SwitchToFiber(g_sf_fa);
+}
+
+static void WINAPI sf_f1_proc(void *arg)
+{
+    (void)arg;
+    QueueUserAPC(sf_apc, GetCurrentThread(), 0);
+    LARGE_INTEGER to;
+    to.QuadPart = -5000000LL;
+    /* Direct call in sf_f1_proc (no inner helper!) -> after return, SwitchToFiber runs in the EXACT same frame! */
+    LONG st = g_NtWaitForSingleObject(g_sf_ev, TRUE, &to);
+    if (st == 0x000000C0L) g_sf_ret_ok = 1;
+    SwitchToFiber(g_sf_fb);
+}
+
+static void WINAPI sf_fa2_proc(void *arg)
+{
+    (void)arg;
+    SwitchToFiber(g_sf_fa);
+}
+
+static DWORD WINAPI sf_worker_b(LPVOID arg)
+{
+    (void)arg;
+    g_sf_fb = ConvertThreadToFiber(NULL);
+    if (g_sf_fb) {
+        SwitchToFiber(g_sf_f1); /* F1 returns from __tt_nt_svc_common and switches back in the SAME frame; F1 stays alive! */
+        ConvertFiberToThread();
+    }
+    SetEvent(g_sf_b_done);
+    return 0;
+}
+
+static void test_dlk01_same_frame_reclaim(void)
+{
+    uint8_t *teb = cur_teb();
+    uintptr_t wf0 = *(const uintptr_t *)(teb + 0x378);
+    g_sf_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_sf_b_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    g_sf_ret_ok = 0;
+    g_sf_fa = ConvertThreadToFiber(NULL);
+    g_sf_f1 = CreateFiber(0, sf_f1_proc, NULL);
+    g_sf_fa2 = CreateFiber(0, sf_fa2_proc, NULL);
+    CHECK(g_sf_ev && g_sf_b_done && g_sf_fa && g_sf_f1 && g_sf_fa2, "H70-DLK-01-sf setup");
+    if (g_sf_ev && g_sf_b_done && g_sf_fa && g_sf_f1 && g_sf_fa2) {
+        SwitchToFiber(g_sf_f1); /* parks on main thread's SYSSTACK */
+        HANDLE hB = CreateThread(NULL, 0, sf_worker_b, NULL, 0, NULL);
+        if (hB) { WaitForSingleObject(hB, 5000); CloseHandle(hB); }
+        /* While F1 is STILL ALIVE (not deleted!), bounce main thread via F_a2 to drain cross_parks & reclaim TEB+0x378! */
+        SwitchToFiber(g_sf_fa2);
+        uintptr_t wf_alive = *(const uintptr_t *)(teb + 0x378);
+        CHECK(g_sf_ret_ok == 1 && wf_alive == wf0,
+              "H70-DLK-01-sf same-frame reclaim failed while F1 alive: ret=%d wf=%p/%p",
+              g_sf_ret_ok, (void *)wf_alive, (void *)wf0);
+        DeleteFiber(g_sf_f1);
+        DeleteFiber(g_sf_fa2);
+        ConvertFiberToThread();
+    }
+    if (g_sf_ev) CloseHandle(g_sf_ev);
+    if (g_sf_b_done) CloseHandle(g_sf_b_done);
+}
+
+/* --- Review #4: Direct longjmp/RtlUnwindEx (no VEH) out of migrated __wine_unix_call_dispatcher restores TEB+0x340=1 --- */
+static void *g_lj_fa = NULL, *g_lj_fb = NULL, *g_lj_fm = NULL;
+static udisp_t g_lj_udisp = NULL;
+static jmp_buf g_lj_jb;
+static volatile int g_lj_pre_sel0 = 0, g_lj_post_sel1 = 0, g_lj_ntclose_ok = 0;
+
+__attribute__((sysv_abi, noinline))
+static LONG lj_mig_ucall(void *arg)
+{
+    (void)arg;
+    SwitchToFiber(g_lj_fa); /* parks on Thread A's SYSSTACK with TEB+0x340 == 0 */
+    uint8_t *teb_b = cur_teb();
+    if (teb_b && *(const uint8_t *)(teb_b + 0x340) == 0u)
+        g_lj_pre_sel0 = 1;
+    longjmp(g_lj_jb, 1); /* unwinds directly to F1's guest stack without VEH! */
+    return 0;
+}
+
+static void WINAPI lj_fm_proc(void *arg)
+{
+    (void)arg;
+    if (setjmp(g_lj_jb) == 0) {
+        sysv_ucall_t tbl[1] = { lj_mig_ucall };
+        (void)g_lj_udisp((uint64_t)(uintptr_t)tbl, 0u, NULL);
+    } else {
+        uint8_t *teb_b = cur_teb();
+        if (teb_b && *(const uint8_t *)(teb_b + 0x340) == 1u)
+            g_lj_post_sel1 = 1;
+        if (g_NtClose && g_NtClose((HANDLE)(uintptr_t)0xDEAD) == (LONG)0xC0000008L)
+            g_lj_ntclose_ok = 1;
+    }
+    SwitchToFiber(g_lj_fb);
+}
+
+static DWORD WINAPI lj_worker_b(LPVOID arg)
+{
+    (void)arg;
+    g_lj_fb = ConvertThreadToFiber(NULL);
+    if (g_lj_fb) {
+        SwitchToFiber(g_lj_fm);
+        ConvertFiberToThread();
+    }
+    return 0;
+}
+
+static void test_dlk11_longjmp_migrated_ucall(HMODULE nt)
+{
+    udisp_t *p_ud = (udisp_t *)(void *)GetProcAddress(nt, "__wine_unix_call_dispatcher");
+    if (!p_ud || !*p_ud) return;
+    g_lj_udisp = *p_ud;
+    uint8_t *teb = cur_teb();
+    uintptr_t wf0 = *(const uintptr_t *)(teb + 0x378);
+    g_lj_pre_sel0 = g_lj_post_sel1 = g_lj_ntclose_ok = 0;
+    g_lj_fa = ConvertThreadToFiber(NULL);
+    g_lj_fm = CreateFiber(0, lj_fm_proc, NULL);
+    CHECK(g_lj_fa && g_lj_fm, "H70-DLK-11-lj setup");
+    if (g_lj_fa && g_lj_fm) {
+        SwitchToFiber(g_lj_fm);
+        HANDLE hB = CreateThread(NULL, 0, lj_worker_b, NULL, 0, NULL);
+        if (hB) { WaitForSingleObject(hB, 5000); CloseHandle(hB); }
+        DeleteFiber(g_lj_fm);
+        ConvertFiberToThread();
+        CHECK(g_lj_pre_sel0 == 1 && g_lj_post_sel1 == 1 && g_lj_ntclose_ok == 1,
+              "H70-DLK-11-lj pre_sel0=%d post_sel1=%d ntclose=%d",
+              g_lj_pre_sel0, g_lj_post_sel1, g_lj_ntclose_ok);
+        CHECK(*(const uintptr_t *)(teb + 0x378) == wf0 && *(const uint8_t *)(teb + 0x340) == 1u,
+              "H70-DLK-11-lj owner TEB+0x378=%p/%p sel=%u",
+              (void *)*(const uintptr_t *)(teb + 0x378), (void *)wf0, (unsigned)*(const uint8_t *)(teb + 0x340));
+    }
+}
 #endif
 
 /* =========================================================================
@@ -782,7 +1100,11 @@ int main(void)
         if (g_NtWaitForSingleObject && g_NtQuerySystemTime && g_NtClose) {
             test_dlk01_same_thread();
             test_dlk01_cross_thread_owner_exit();
+            test_dlk01_nonlifo_2fiber_svc();
+            test_dlk01_nested_onsys_in_svc(nt);
+            test_dlk01_same_frame_reclaim();
             test_dlk11_cross_thread_ucall_sud(nt);
+            test_dlk11_longjmp_migrated_ucall(nt);
         }
     }
 #endif

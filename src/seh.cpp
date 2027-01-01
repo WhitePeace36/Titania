@@ -2070,7 +2070,7 @@ static void unwind_calls_left(uintptr_t sp)
 {
     if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
     if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
-    if (__builtin_expect(tt_unix_call_n != 0 || (tt_wine_frame_root && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_root), 0)) tt_unix_call_unwind(sp, frame_left);
+    if (__builtin_expect(tt_unix_call_n != 0 || (tt_wine_frame_root && tt_thread_has_teb() && (*(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_root || *(const uint8_t *)(tt_teb() + 0x340) == 0u)), 0)) tt_unix_call_unwind(sp, frame_left);
     tt_thread *t = tt_current();
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);   /* Winsock calls */
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -2132,7 +2132,7 @@ static __attribute__((noinline, cold)) void tt_seh_frames_left_slow(uintptr_t sp
     if (__builtin_expect(__asan_unpoison_memory_region != nullptr, 0)) asan_unpoison_left_stack(sp);
     if (__builtin_expect(tt_ntb_host_rec != nullptr, 0)) tt_ntb_frames_left(sp);
     if (__builtin_expect(tt_unwind_locks.n != 0 || tt_undos.top != tt_undos.e, 0)) unwind_locks_drop(sp);
-    if (__builtin_expect(tt_unix_call_n != 0 || (tt_wine_frame_root && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_root), 0)) tt_unix_call_unwind(sp, frame_left);
+    if (__builtin_expect(tt_unix_call_n != 0 || (tt_wine_frame_root && tt_thread_has_teb() && (*(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_root || *(const uint8_t *)(tt_teb() + 0x340) == 0u)), 0)) tt_unix_call_unwind(sp, frame_left);
     if (__builtin_expect(tt_crt_o.frame != 0, 0)) tt_crt_o_unwind(sp, frame_left);
     if (__builtin_expect(tt_heap_noser != 0, 0) && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     uintptr_t f = top_filter_frame;
@@ -2160,7 +2160,7 @@ static inline void seh_frames_left_fast(uintptr_t sp)
         (uintptr_t)tt_unwind_locks.n |
         ((uintptr_t)tt_undos.top ^ (uintptr_t)tt_undos.e) |
         (uintptr_t)tt_unix_call_n |
-        (tt_wine_frame_root && tt_thread_has_teb() ? (*(const uintptr_t *)(tt_teb() + 0x378) ^ tt_wine_frame_root) : 0u) |
+        (tt_wine_frame_root && tt_thread_has_teb() ? ((*(const uintptr_t *)(tt_teb() + 0x378) ^ tt_wine_frame_root) | (uintptr_t)(*(const uint8_t *)(tt_teb() + 0x340) ^ 1u)) : 0u) |
         tt_crt_o.frame |
         tt_heap_noser |
         top_filter_frame |
