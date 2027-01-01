@@ -687,13 +687,20 @@ static bool sc_finalize_hash_locked(ScHashObj &h)
                   EVP_MAC_final(mctx, buf, &out_len, sizeof(buf)) == 1;
         EVP_MAC_CTX_free(mctx);
         if (!ok) { ERR_clear_error(); return false; }
+        if (!tt::try_vec_grow(h.digest, out_len)) {
+            explicit_bzero(buf, out_len);
+            return false;
+        }
         h.digest.assign(buf, buf + out_len);
         explicit_bzero(buf, out_len);
         h.finalized = true;
         return true;
     }
     if (h.algid == SC_CALG_SSL3_SHAMD5) {
-        if (h.digest.size() != 36u) h.digest.assign(36u, 0);
+        if (h.digest.size() != 36u) {
+            if (!tt::try_vec_grow(h.digest, 36u)) return false;
+            h.digest.assign(36u, 0);
+        }
         h.finalized = true;
         return true;
     }
@@ -706,6 +713,7 @@ static bool sc_finalize_hash_locked(ScHashObj &h)
               EVP_DigestFinal_ex(tmp, buf, &out_len) == 1;
     EVP_MD_CTX_free(tmp);
     if (!ok) return false;
+    if (!tt::try_vec_grow(h.digest, out_len)) return false;
     h.digest.assign(buf, buf + out_len);
     h.finalized = true;
     return true;
@@ -1332,13 +1340,25 @@ static WINAPI BOOL tt_sc_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dw
         { tt::ScopedLock lk(g_sc_lock); v = k->permissions; }
         return sc_copy_param_out(&v, sizeof(DWORD), pbData, pdwDataLen);
     case SC_KP_IV:
-        { tt::ScopedLock lk(g_sc_lock); vec = k->iv; }
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            if (!tt::try_vec_grow(vec, k->iv.size())) return sc_fail(ERROR_OUTOFMEMORY_);
+            vec = k->iv;
+        }
         return sc_copy_param_out(vec.data(), (DWORD)vec.size(), pbData, pdwDataLen);
     case SC_KP_SALT:
-        { tt::ScopedLock lk(g_sc_lock); vec = k->salt; }
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            if (!tt::try_vec_grow(vec, k->salt.size())) return sc_fail(ERROR_OUTOFMEMORY_);
+            vec = k->salt;
+        }
         return sc_copy_param_out(vec.data(), (DWORD)vec.size(), pbData, pdwDataLen);
     case SC_KP_CERTIFICATE:
-        { tt::ScopedLock lk(g_sc_lock); vec = k->cert; }
+        {
+            tt::ScopedLock lk(g_sc_lock);
+            if (!tt::try_vec_grow(vec, k->cert.size())) return sc_fail(ERROR_OUTOFMEMORY_);
+            vec = k->cert;
+        }
         if (vec.empty()) return sc_fail(SC_NTE_NOT_FOUND_);
         return sc_copy_param_out(vec.data(), (DWORD)vec.size(), pbData, pdwDataLen);
     default:
@@ -1668,7 +1688,9 @@ static BOOL sc_hash_data_locked(ScHashObj &h, const BYTE *data, DWORD len)
         return TRUE;
     }
     if (h.algid == SC_CALG_SSL3_SHAMD5) {
-        h.digest.assign(data, data + std::min<DWORD>(len, 36u));
+        DWORD n = std::min<DWORD>(len, 36u);
+        if (!tt::try_vec_grow(h.digest, n)) return sc_fail(ERROR_OUTOFMEMORY_);
+        h.digest.assign(data, data + n);
         return TRUE;
     }
     if (!h.ctx || EVP_DigestUpdate(h.ctx, data, len) != 1)
@@ -1780,7 +1802,9 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     {
         tt::ScopedLock lk(g_sc_lock);
         mode_local = k->mode;
-        iv_local = (mode_local != 2u && k->cbc_active && k->cbc_iv.size() == bl) ? k->cbc_iv : k->iv;
+        const auto &src_iv = (mode_local != 2u && k->cbc_active && k->cbc_iv.size() == bl) ? k->cbc_iv : k->iv;
+        if (!tt::try_vec_grow(iv_local, src_iv.size())) return sc_fail(ERROR_OUTOFMEMORY_);
+        iv_local = src_iv;
     }
     if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
@@ -1826,6 +1850,7 @@ static WINAPI BOOL tt_sc_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
             k->cbc_iv.clear();
             k->cbc_active = false;
         } else if (mode_local != 2u && total >= bl) {
+            if (!tt::try_vec_grow(k->cbc_iv, bl)) return sc_fail(ERROR_OUTOFMEMORY_);
             k->cbc_iv.assign(out.p + total - bl, out.p + total);
             k->cbc_active = true;
         }
@@ -1907,7 +1932,9 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
     {
         tt::ScopedLock lk(g_sc_lock);
         mode_local = k->mode;
-        iv_local = (mode_local != 2u && k->cbc_active && k->cbc_iv.size() == bl) ? k->cbc_iv : k->iv;
+        const auto &src_iv = (mode_local != 2u && k->cbc_active && k->cbc_iv.size() == bl) ? k->cbc_iv : k->iv;
+        if (!tt::try_vec_grow(iv_local, src_iv.size())) return sc_fail(ERROR_OUTOFMEMORY_);
+        iv_local = src_iv;
     }
     if (iv_local.size() < bl) iv_local.resize(bl, 0);
 
@@ -1948,6 +1975,7 @@ static WINAPI BOOL tt_sc_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hH
             k->cbc_iv.clear();
             k->cbc_active = false;
         } else if (mode_local != 2u && in_len >= bl) {
+            if (!tt::try_vec_grow(k->cbc_iv, bl)) return sc_fail(ERROR_OUTOFMEMORY_);
             k->cbc_iv.assign(enc.p + in_len - bl, enc.p + in_len);
             k->cbc_active = true;
         }
@@ -2354,36 +2382,66 @@ static uint32_t g_netcfg_ras_bindings = 1u;
 static std::map<DWORD, std::string> g_lana_map;
 static uint32_t g_netcfg_repair_count = 0;
 
-static void netcfg_ensure_defaults_locked()
+static bool try_copy_netcfg_comp(const NetCfgCompData &src, NetCfgCompData &dst) noexcept
 {
-    if (g_netcfg_comps_init) return;
+    if (!tt::try_str_reserve(dst.id, src.id.size()) ||
+        !tt::try_str_reserve(dst.display_name, src.display_name.size()) ||
+        !tt::try_str_reserve(dst.help_text, src.help_text.size()) ||
+        !tt::try_str_reserve(dst.bind_name, src.bind_name.size()))
+        return false;
+    dst.id = src.id;
+    dst.display_name = src.display_name;
+    dst.help_text = src.help_text;
+    dst.bind_name = src.bind_name;
+    dst.class_guid = src.class_guid;
+    dst.instance_guid = src.instance_guid;
+    dst.characteristics = src.characteristics;
+    return true;
+}
+
+static bool netcfg_ensure_defaults_locked()
+{
+    if (g_netcfg_comps_init) return true;
+    auto init_comp = [](NetCfgCompData &d, const char16_t *id, const char16_t *dn,
+                        const char16_t *ht, const char16_t *bn, const GUID &cg, const GUID &ig) -> bool {
+        size_t l1 = std::char_traits<char16_t>::length(id);
+        size_t l2 = std::char_traits<char16_t>::length(dn);
+        size_t l3 = std::char_traits<char16_t>::length(ht);
+        size_t l4 = std::char_traits<char16_t>::length(bn);
+        if (!tt::try_str_reserve(d.id, l1) || !tt::try_str_reserve(d.display_name, l2) ||
+            !tt::try_str_reserve(d.help_text, l3) || !tt::try_str_reserve(d.bind_name, l4))
+            return false;
+        d.id.assign(id, l1);
+        d.display_name.assign(dn, l2);
+        d.help_text.assign(ht, l3);
+        d.bind_name.assign(bn, l4);
+        d.class_guid = cg;
+        d.instance_guid = ig;
+        return true;
+    };
+    NetCfgCompData tcpip{}, tcpip6{}, client{};
+    if (!init_comp(tcpip, u"ms_tcpip", u"Internet Protocol Version 4 (TCP/IPv4)",
+                   u"Transmission Control Protocol/Internet Protocol.", u"Tcpip",
+                   GUID_DEVCLASS_NETTRANS_,
+                   { 0x10000001, 0x0001, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 } }) ||
+        !init_comp(tcpip6, u"ms_tcpip6", u"Internet Protocol Version 6 (TCP/IPv6)",
+                   u"Internet Protocol Version 6.", u"Tcpip6",
+                   GUID_DEVCLASS_NETTRANS_,
+                   { 0x10000002, 0x0001, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 } }) ||
+        !init_comp(client, u"ms_msclient", u"Client for Microsoft Networks",
+                   u"Allows your computer to access resources on a Microsoft network.", u"LanmanWorkstation",
+                   GUID_DEVCLASS_NETCLIENT_,
+                   { 0x10000003, 0x0001, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03 } }))
+        return false;
+    size_t want = 0;
+    if (__builtin_add_overflow(g_netcfg_comps.size(), (size_t)3u, &want) ||
+        !tt::try_vec_grow(g_netcfg_comps, want))
+        return false;
+    g_netcfg_comps.push_back(std::move(tcpip));
+    g_netcfg_comps.push_back(std::move(tcpip6));
+    g_netcfg_comps.push_back(std::move(client));
     g_netcfg_comps_init = true;
-    NetCfgCompData tcpip{};
-    tcpip.id = u"ms_tcpip";
-    tcpip.display_name = u"Internet Protocol Version 4 (TCP/IPv4)";
-    tcpip.help_text = u"Transmission Control Protocol/Internet Protocol.";
-    tcpip.bind_name = u"Tcpip";
-    tcpip.class_guid = GUID_DEVCLASS_NETTRANS_;
-    tcpip.instance_guid = { 0x10000001, 0x0001, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01 } };
-    g_netcfg_comps.push_back(tcpip);
-
-    NetCfgCompData tcpip6{};
-    tcpip6.id = u"ms_tcpip6";
-    tcpip6.display_name = u"Internet Protocol Version 6 (TCP/IPv6)";
-    tcpip6.help_text = u"Internet Protocol Version 6.";
-    tcpip6.bind_name = u"Tcpip6";
-    tcpip6.class_guid = GUID_DEVCLASS_NETTRANS_;
-    tcpip6.instance_guid = { 0x10000002, 0x0001, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02 } };
-    g_netcfg_comps.push_back(tcpip6);
-
-    NetCfgCompData client{};
-    client.id = u"ms_msclient";
-    client.display_name = u"Client for Microsoft Networks";
-    client.help_text = u"Allows your computer to access resources on a Microsoft network.";
-    client.bind_name = u"LanmanWorkstation";
-    client.class_guid = GUID_DEVCLASS_NETCLIENT_;
-    client.instance_guid = { 0x10000003, 0x0001, 0x4000, { 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03 } };
-    g_netcfg_comps.push_back(client);
+    return true;
 }
 
 class NetCfgComponentImpl final : public tt::Com<NetCfgComponentImpl, INetCfgComponent_> {
@@ -2401,7 +2459,11 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(WCHAR *))) return E_POINTER;
         *pp = nullptr;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = data_.display_name; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_str_reserve(s, data_.display_name.size())) return E_OUTOFMEMORY;
+            s = data_.display_name;
+        }
         WCHAR *r = alloc_co_u16(s);
         if (!r) return E_OUTOFMEMORY;
         *pp = r;
@@ -2420,7 +2482,11 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(WCHAR *))) return E_POINTER;
         *pp = nullptr;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = data_.help_text; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_str_reserve(s, data_.help_text.size())) return E_OUTOFMEMORY;
+            s = data_.help_text;
+        }
         WCHAR *r = alloc_co_u16(s);
         if (!r) return E_OUTOFMEMORY;
         *pp = r;
@@ -2431,7 +2497,11 @@ public:
         if (!pp || !tt_mem_writable(pp, sizeof(WCHAR *))) return E_POINTER;
         *pp = nullptr;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = data_.id; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_str_reserve(s, data_.id.size())) return E_OUTOFMEMORY;
+            s = data_.id;
+        }
         WCHAR *r = alloc_co_u16(s);
         if (!r) return E_OUTOFMEMORY;
         *pp = r;
@@ -2522,8 +2592,15 @@ public:
         std::vector<NetCfgCompData> slice;
         {
             tt::ScopedLock lk(mu_);
-            while (slice.size() < celt && pos_ < items_.size())
-                slice.push_back(items_[pos_++]);
+            size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
+            size_t take = std::min<size_t>(celt, avail);
+            if (take > 0 && !tt::try_vec_grow(slice, take)) return E_OUTOFMEMORY;
+            for (size_t i = 0; i < take; i++) {
+                NetCfgCompData c{};
+                if (!try_copy_netcfg_comp(items_[pos_ + i], c)) return E_OUTOFMEMORY;
+                slice.push_back(std::move(c));
+            }
+            pos_ += take;
         }
         for (size_t i = 0; i < slice.size(); i++) {
             auto *obj = new (std::nothrow) NetCfgComponentImpl(slice[i]);
@@ -2558,7 +2635,16 @@ public:
         *ppenum = nullptr;
         std::vector<NetCfgCompData> copy;
         size_t p = 0;
-        { tt::ScopedLock lk(mu_); copy = items_; p = pos_; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+            for (const auto &it : items_) {
+                NetCfgCompData c{};
+                if (!try_copy_netcfg_comp(it, c)) return E_OUTOFMEMORY;
+                copy.push_back(std::move(c));
+            }
+            p = pos_;
+        }
         auto *cl = new (std::nothrow) EnumNetCfgComponentImpl(std::move(copy), p);
         if (!cl) return E_OUTOFMEMORY;
         *ppenum = cl;
@@ -2582,17 +2668,19 @@ class NetCfgImpl final : public tt::Com<NetCfgImpl, INetCfg_> {
             }
             std::u16string d;
             if (desc && !read_guest_wstr(desc, &d, 512u)) return E_INVALIDARG;
+            if (d.empty()) d = u"TitaniaNetCfgClient";
             bool already = false;
             std::u16string holder_copy;
             {
                 tt::ScopedLock lk(owner_->mu_);
                 if (owner_->initialized_) return NETCFG_E_ALREADY_INIT_;
                 if (owner_->write_locked_) {
+                    if (!tt::try_str_reserve(holder_copy, owner_->lock_desc_.size())) return E_OUTOFMEMORY;
                     already = true;
                     holder_copy = owner_->lock_desc_;
                 } else {
                     owner_->write_locked_ = true;
-                    owner_->lock_desc_ = d.empty() ? u"TitaniaNetCfgClient" : d;
+                    owner_->lock_desc_ = std::move(d);
                 }
             }
             if (already) {
@@ -2624,7 +2712,10 @@ class NetCfgImpl final : public tt::Com<NetCfgImpl, INetCfg_> {
             {
                 tt::ScopedLock lk(owner_->mu_);
                 locked = owner_->write_locked_;
-                d = owner_->lock_desc_;
+                if (locked && ppHolder) {
+                    if (!tt::try_str_reserve(d, owner_->lock_desc_.size())) return E_OUTOFMEMORY;
+                    d = owner_->lock_desc_;
+                }
             }
             if (locked && ppHolder) {
                 WCHAR *h = alloc_co_u16(d);
@@ -2706,9 +2797,15 @@ public:
         std::vector<NetCfgCompData> items;
         {
             tt::ScopedLock lk(g_netcfg_lock);
-            netcfg_ensure_defaults_locked();
+            if (!netcfg_ensure_defaults_locked()) return E_OUTOFMEMORY;
             for (const auto &c : g_netcfg_comps) {
-                if (!has_filter || c.class_guid == filter) items.push_back(c);
+                if (!has_filter || c.class_guid == filter) {
+                    NetCfgCompData copy{};
+                    if (!try_copy_netcfg_comp(c, copy) ||
+                        !tt::try_vec_grow(items, items.size() + 1u))
+                        return E_OUTOFMEMORY;
+                    items.push_back(std::move(copy));
+                }
             }
         }
         auto *en = new (std::nothrow) EnumNetCfgComponentImpl(std::move(items));
@@ -2730,9 +2827,13 @@ public:
         bool ok = false;
         {
             tt::ScopedLock lk(g_netcfg_lock);
-            netcfg_ensure_defaults_locked();
+            if (!netcfg_ensure_defaults_locked()) return E_OUTOFMEMORY;
             for (const auto &c : g_netcfg_comps) {
-                if (ieq_u16(c.id, inf_id)) { found = c; ok = true; break; }
+                if (ieq_u16(c.id, inf_id)) {
+                    if (!try_copy_netcfg_comp(c, found)) return E_OUTOFMEMORY;
+                    ok = true;
+                    break;
+                }
             }
         }
         if (!ok) return S_FALSE;
@@ -2794,26 +2895,32 @@ static WINAPI HRESULT tt_HrDiAddComponentToINetCfg(INetCfg_ *pnc, INetCfgCompone
     }
 
     NetCfgCompData entry{};
+    NetCfgCompData cand{};
+    cand.id = inf_id;
+    cand.display_name = inf_id;
+    cand.help_text = inf_file.empty() ? inf_id : inf_file;
+    cand.bind_name = inf_id;
+    cand.class_guid = cls;
+    fill_random_bytes((BYTE *)&cand.instance_guid, sizeof(GUID));
     bool inserted = false;
     {
         tt::ScopedLock lk(g_netcfg_lock);
-        netcfg_ensure_defaults_locked();
+        if (!netcfg_ensure_defaults_locked()) return E_OUTOFMEMORY;
         bool found = false;
         for (const auto &c : g_netcfg_comps) {
-            if (ieq_u16(c.id, inf_id)) { entry = c; found = true; break; }
+            if (ieq_u16(c.id, inf_id)) {
+                if (!try_copy_netcfg_comp(c, entry)) return E_OUTOFMEMORY;
+                found = true;
+                break;
+            }
         }
         if (!found) {
-            entry.id = inf_id;
-            entry.display_name = inf_id;
-            entry.help_text = inf_file.empty() ? inf_id : inf_file;
-            entry.bind_name = inf_id;
-            entry.class_guid = cls;
-            fill_random_bytes((BYTE *)&entry.instance_guid, sizeof(GUID));
+            if (!try_copy_netcfg_comp(cand, entry)) return E_OUTOFMEMORY;
             size_t want = 0;
             if (!tt::checked_add(g_netcfg_comps.size(), (size_t)1u, &want) ||
                 !tt::try_vec_grow(g_netcfg_comps, want))
                 return E_OUTOFMEMORY;
-            g_netcfg_comps.push_back(entry);
+            g_netcfg_comps.push_back(std::move(cand));
             inserted = true;
         }
     }
@@ -2844,9 +2951,23 @@ static WINAPI HRESULT tt_LanaCfgFromCommandArgs(const WCHAR *pszCmdArgs)
 {
     std::u16string args;
     if (pszCmdArgs && !read_guest_wstr(pszCmdArgs, &args, 4096u)) return E_INVALIDARG;
+    std::string def_val = "Tcpip";
+    std::string arg_val = args.empty() ? std::string() : tt_u16_to_ascii(args);
     tt::ScopedLock lk(g_netcfg_lock);
-    if (g_lana_map.empty()) g_lana_map[0] = "Tcpip";
-    if (!args.empty()) g_lana_map[(DWORD)g_lana_map.size()] = tt_u16_to_ascii(args);
+    bool add_def = g_lana_map.empty();
+    DWORD next_key = add_def ? 1u : (DWORD)g_lana_map.size();
+    bool add_arg = !arg_val.empty();
+    size_t new_nodes = (add_def ? 1u : 0u) +
+                       (add_arg && (add_def || g_lana_map.find(next_key) == g_lana_map.end()) ? 1u : 0u);
+    if (new_nodes > 0 &&
+        !tt::try_alloc_probe(new_nodes * (sizeof(decltype(g_lana_map)::value_type) + sizeof(void *) * 4u + 64u)))
+        return E_OUTOFMEMORY;
+    if (add_def) g_lana_map.emplace((DWORD)0u, std::move(def_val));
+    if (add_arg) {
+        auto it = g_lana_map.find(next_key);
+        if (it != g_lana_map.end()) it->second = std::move(arg_val);
+        else g_lana_map.emplace(next_key, std::move(arg_val));
+    }
     return S_OK;
 }
 
@@ -2865,8 +2986,7 @@ static WINAPI HRESULT tt_NetCfgDiagFromCommandArgs(const WCHAR *pszCmdArgs)
     std::u16string args;
     if (pszCmdArgs && !read_guest_wstr(pszCmdArgs, &args, 4096u)) return E_INVALIDARG;
     tt::ScopedLock lk(g_netcfg_lock);
-    netcfg_ensure_defaults_locked();
-    return S_OK;
+    return netcfg_ensure_defaults_locked() ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_NetCfgDiagRepairRegistryBindings(const WCHAR *pszLogFile)
@@ -2874,7 +2994,7 @@ static WINAPI HRESULT tt_NetCfgDiagRepairRegistryBindings(const WCHAR *pszLogFil
     std::u16string path;
     if (pszLogFile && !read_guest_wstr(pszLogFile, &path, 1024u)) return E_INVALIDARG;
     tt::ScopedLock lk(g_netcfg_lock);
-    netcfg_ensure_defaults_locked();
+    if (!netcfg_ensure_defaults_locked()) return E_OUTOFMEMORY;
     g_netcfg_repair_count++;
     return S_OK;
 }
@@ -2941,8 +3061,16 @@ static WINAPI HRESULT tt_UpdateLanaConfigUsingAnswerfile(const WCHAR *pszAnswerF
     std::u16string file, sec;
     if (!read_guest_wstr(pszAnswerFile, &file, 1024u) || file.empty()) return E_INVALIDARG;
     if (pszSection && !read_guest_wstr(pszSection, &sec, 512u)) return E_INVALIDARG;
+    std::string val = tt_u16_to_ascii(file);
     tt::ScopedLock lk(g_netcfg_lock);
-    g_lana_map[0] = tt_u16_to_ascii(file);
+    auto it = g_lana_map.find(0u);
+    if (it != g_lana_map.end()) {
+        it->second = std::move(val);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_lana_map)::value_type) + sizeof(void *) * 4u + 64u))
+            return E_OUTOFMEMORY;
+        g_lana_map.emplace((DWORD)0u, std::move(val));
+    }
     return S_OK;
 }
 
@@ -3049,6 +3177,8 @@ static WINAPI DWORD tt_WSManPluginStartup(DWORD flags, const WCHAR *applicationI
     void *raw = ctx.get();
     {
         tt::ScopedLock lk(g_ps_lock);
+        if (!g_ps_plugins.count(raw) && !tt::try_hash_insert_probe(g_ps_plugins))
+            return ERROR_OUTOFMEMORY_;
         g_ps_plugins[raw] = std::move(ctx);
     }
     if (!tt_probe_poke_copy(pluginContext, &raw, sizeof(raw))) {
@@ -3092,16 +3222,21 @@ static WINAPI void tt_WSManPluginShell(void *pluginContext, void *requestDetails
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
+    auto sh = std::unique_ptr<PsShellCtx>(new (std::nothrow) PsShellCtx());
+    if (!sh) { tt_set_last_error(ERROR_OUTOFMEMORY_); return; }
     tt::ScopedLock lk(g_ps_lock);
     auto pit = g_ps_plugins.find(pluginContext);
     if (pit == g_ps_plugins.end()) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
-    auto sh = std::unique_ptr<PsShellCtx>(new (std::nothrow) PsShellCtx());
-    if (!sh) { tt_set_last_error(ERROR_OUTOFMEMORY_); return; }
+    if (!g_ps_shells.count(sh.get()) && !tt::try_hash_insert_probe(g_ps_shells)) {
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return;
+    }
     sh->plugin = pit->second.get();
-    g_ps_shells[sh.get()] = std::move(sh);
+    void *sh_raw = sh.get();
+    g_ps_shells[sh_raw] = std::move(sh);
     tt_set_last_error(0);
 }
 
@@ -3131,17 +3266,22 @@ static WINAPI void tt_WSManPluginCommand(void *requestDetails, DWORD flags, void
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
+    auto cc = std::unique_ptr<PsCmdCtx>(new (std::nothrow) PsCmdCtx());
+    if (!cc) { tt_set_last_error(ERROR_OUTOFMEMORY_); return; }
     tt::ScopedLock lk(g_ps_lock);
     auto sit = g_ps_shells.find(shellContext);
     if (sit == g_ps_shells.end()) {
         tt_set_last_error(ERROR_INVALID_PARAM_);
         return;
     }
-    auto cc = std::unique_ptr<PsCmdCtx>(new (std::nothrow) PsCmdCtx());
-    if (!cc) { tt_set_last_error(ERROR_OUTOFMEMORY_); return; }
+    if (!g_ps_cmds.count(cc.get()) && !tt::try_hash_insert_probe(g_ps_cmds)) {
+        tt_set_last_error(ERROR_OUTOFMEMORY_);
+        return;
+    }
     cc->shell = sit->second.get();
     cc->cmd_line = std::move(cmd);
-    g_ps_cmds[cc.get()] = std::move(cc);
+    void *cc_raw = cc.get();
+    g_ps_cmds[cc_raw] = std::move(cc);
     tt_set_last_error(0);
 }
 
@@ -4198,8 +4338,15 @@ static WINAPI HRESULT tt_ApplyParentalControlsW(const WCHAR *pcszUserSid, DWORD 
 {
     std::u16string sid;
     if (pcszUserSid && !read_guest_wstr(pcszUserSid, &sid, 256u)) return E_INVALIDARG;
+    std::string key = tt_u16_to_ascii(sid);
     tt::ScopedLock lk(g_wpc_lock);
-    g_wpc_user_restrictions[tt_u16_to_ascii(sid)] = dwFlags;
+    auto it = g_wpc_user_restrictions.find(key);
+    if (it != g_wpc_user_restrictions.end()) {
+        it->second = dwFlags;
+    } else {
+        if (!tt::try_hash_insert_probe(g_wpc_user_restrictions)) return E_OUTOFMEMORY;
+        g_wpc_user_restrictions.emplace(std::move(key), dwFlags);
+    }
     return S_OK;
 }
 

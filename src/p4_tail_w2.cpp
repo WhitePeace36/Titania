@@ -1809,6 +1809,8 @@ static WINAPI HRESULT tt_RegisterPageWithPage(
             return S_OK;
         }
     }
+    if (!tt::try_vec_grow(g_connect_pages, g_connect_pages.size() + 1))
+        return E_OUTOFMEMORY;
     g_connect_pages.push_back({ parent, child, std::move(mod), std::move(friendly), dwBehaviorFlags, dwUserFlags });
     return S_OK;
 }

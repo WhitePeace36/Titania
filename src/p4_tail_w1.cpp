@@ -1058,11 +1058,31 @@ static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAt
         pee->eeL_wi.Blink = &wi->wi_Links;
     }
     DWORD ev_id = 0;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_rt_mu);
-        ev_id = g_next_wt_id++;
-        g_wt_events[pee] = { own_ev ? hEv : nullptr };
-        if (wi) g_wt_bindings[wi] = { pee, wi_owned_ctx, false };
+        size_t need = 0, need_bi = 0;
+        if (!tt::hash_insert_probe_bytes(g_wt_events, &need) ||
+            (wi && (!tt::hash_insert_probe_bytes(g_wt_bindings, &need_bi) ||
+                    __builtin_add_overflow(need, need_bi, &need))) ||
+            !tt::try_alloc_probe(need)) {
+            oom = true;
+        } else {
+            ev_id = g_next_wt_id++;
+            g_wt_events.emplace(pee, WtEventMeta_{ own_ev ? hEv : nullptr });
+            if (wi) g_wt_bindings.emplace(wi, WtBindingMeta_{ pee, wi_owned_ctx, false });
+        }
+    }
+    if (oom) {
+        if (wi_owned_ctx) tt_LocalFree(wi_owned_ctx);
+        if (wi) tt_LocalFree(wi);
+        tt_LocalFree(pee);
+        if (own_ev) {
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            if (auto ch = P4_API("kernel32", "CloseHandle", ch_t)) ch(hEv);
+        }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     pee->ee_EventId = ev_id;
     return pee;
@@ -1108,30 +1128,35 @@ static WINAPI WT_WORK_ITEM_ *tt_CreateWaitEventBinding(WT_EVENT_ENTRY_ *pee, RT_
     rt_init_list_head(&wi->wi_ServerLinks);
     rt_init_list_head(&wi->wi_Links);
     bool attached = false;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_rt_mu);
         if (g_wt_events.count(pee)) {
-            RT_LIST_ENTRY_ head{};
-            if (tt_peek_copy(&head, &pee->eeL_wi, sizeof(head)) && head.Blink) {
-                RT_LIST_ENTRY_ *bl = head.Blink;
-                RT_LIST_ENTRY_ bl_val{};
-                if (tt_peek_copy(&bl_val, bl, sizeof(bl_val))) {
-                    RT_LIST_ENTRY_ node = { &pee->eeL_wi, bl };
-                    RT_LIST_ENTRY_ *new_node = &wi->wi_Links;
-                    if (tt_poke_copy(&wi->wi_Links, &node, sizeof(node))) {
-                        tt_poke_copy(&bl->Flink, &new_node, sizeof(new_node));
-                        tt_poke_copy(&pee->eeL_wi.Blink, &new_node, sizeof(new_node));
+            if (!tt::try_hash_insert_probe(g_wt_bindings)) {
+                oom = true;
+            } else {
+                RT_LIST_ENTRY_ head{};
+                if (tt_peek_copy(&head, &pee->eeL_wi, sizeof(head)) && head.Blink) {
+                    RT_LIST_ENTRY_ *bl = head.Blink;
+                    RT_LIST_ENTRY_ bl_val{};
+                    if (tt_peek_copy(&bl_val, bl, sizeof(bl_val))) {
+                        RT_LIST_ENTRY_ node = { &pee->eeL_wi, bl };
+                        RT_LIST_ENTRY_ *new_node = &wi->wi_Links;
+                        if (tt_poke_copy(&wi->wi_Links, &node, sizeof(node))) {
+                            tt_poke_copy(&bl->Flink, &new_node, sizeof(new_node));
+                            tt_poke_copy(&pee->eeL_wi.Blink, &new_node, sizeof(new_node));
+                        }
                     }
                 }
+                g_wt_bindings[wi] = { pee, owned_ctx, false };
+                attached = true;
             }
-            g_wt_bindings[wi] = { pee, owned_ctx, false };
-            attached = true;
         }
     }
     if (!attached) {
         if (owned_ctx) tt_LocalFree(owned_ctx);
         tt_LocalFree(wi);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     return wi;
@@ -1170,10 +1195,21 @@ static WINAPI WT_TIMER_ENTRY_ *tt_CreateWaitTimer(RT_WORKERFUNCTION_ pFunction, 
     rt_init_list_head(&pte->te_ServerLinks);
     rt_init_list_head(&pte->te_Links);
     DWORD tm_id = 0;
+    bool oom = false;
     {
         tt::ScopedLock lk(g_rt_mu);
-        tm_id = g_next_wt_id++;
-        g_wt_timers[pte] = { owned_ctx, false };
+        if (!tt::try_hash_insert_probe(g_wt_timers)) {
+            oom = true;
+        } else {
+            tm_id = g_next_wt_id++;
+            g_wt_timers[pte] = { owned_ctx, false };
+        }
+    }
+    if (oom) {
+        if (owned_ctx) tt_LocalFree(owned_ctx);
+        tt_LocalFree(pte);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     pte->te_TimerId = tm_id;
     return pte;
@@ -1256,7 +1292,17 @@ static WINAPI DWORD tt_RegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEventsToAdd, R
         }
     }
     tt::ScopedLock lk(g_rt_mu);
-    for (auto *ee : evs) if (g_wt_events.count(ee)) g_wt_reg_events.insert(ee);
+    size_t added = 0;
+    for (size_t i = 0; i < evs.size(); ++i) {
+        auto *ee = evs[i];
+        if (!g_wt_events.count(ee) || g_wt_reg_events.count(ee)) continue;
+        if (!tt::try_hash_insert_probe(g_wt_reg_events)) {
+            for (size_t j = 0; j < added; ++j) g_wt_reg_events.erase(evs[j]);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        g_wt_reg_events.insert(ee);
+        evs[added++] = ee;
+    }
     for (auto *te : tms) {
         auto it = g_wt_timers.find(te);
         if (it != g_wt_timers.end()) it->second.registered = true;
@@ -1329,26 +1375,34 @@ static WINAPI void tt_WTFreeEvent(WT_EVENT_ENTRY_ *peeEvent)
 {
     if (!peeEvent) return;
     HANDLE owned_ev = nullptr;
-    std::vector<std::pair<WT_WORK_ITEM_ *, void *>> to_free;
-    {
-        tt::ScopedLock lk(g_rt_mu);
-        g_wt_reg_events.erase(peeEvent);
-        auto eit = g_wt_events.find(peeEvent);
-        if (eit == g_wt_events.end()) return;
-        owned_ev = eit->second.owned_event;
-        g_wt_events.erase(eit);
-        for (auto it = g_wt_bindings.begin(); it != g_wt_bindings.end(); ) {
-            if (it->second.owner == peeEvent) {
-                to_free.push_back({ it->first, it->second.owned_ctx });
-                it = g_wt_bindings.erase(it);
-            } else {
-                ++it;
+    bool first = true;
+    for (;;) {
+        std::pair<WT_WORK_ITEM_ *, void *> batch[32];
+        size_t n = 0;
+        {
+            tt::ScopedLock lk(g_rt_mu);
+            if (first) {
+                g_wt_reg_events.erase(peeEvent);
+                auto eit = g_wt_events.find(peeEvent);
+                if (eit == g_wt_events.end()) return;
+                owned_ev = eit->second.owned_event;
+                g_wt_events.erase(eit);
+                first = false;
+            }
+            for (auto it = g_wt_bindings.begin(); it != g_wt_bindings.end() && n < 32; ) {
+                if (it->second.owner == peeEvent) {
+                    batch[n++] = { it->first, it->second.owned_ctx };
+                    it = g_wt_bindings.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
-    }
-    for (auto &kv : to_free) {
-        if (kv.second) tt_LocalFree(kv.second);
-        tt_LocalFree(kv.first);
+        for (size_t i = 0; i < n; ++i) {
+            if (batch[i].second) tt_LocalFree(batch[i].second);
+            tt_LocalFree(batch[i].first);
+        }
+        if (n < 32) break;
     }
     if (owned_ev) {
         typedef BOOL (WINAPI *ch_t)(HANDLE);

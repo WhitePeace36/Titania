@@ -2028,6 +2028,18 @@ public:
         return S_OK;
     }
 
+    static bool u16_ascii_ieq(const std::u16string &a, const std::u16string &b) noexcept
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            char16_t ca = a[i], cb = b[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
     HRESULT WINAPI SetRequestHeader(BSTR header, BSTR value) override
     {
         if (!header) return E_INVALIDARG;
@@ -2037,13 +2049,13 @@ public:
         tt::ScopedLock lk(mu_);
         if (state_ == ST_INIT) return WINHTTP_E_CANNOT_CALL_BEFORE_OPEN_;
         if (state_ != ST_OPENED) return WINHTTP_E_CANNOT_CALL_AFTER_SEND_;
-        std::string kl = ascii_lower(tt_u16_to_utf8(k));
         for (auto &kv : req_headers_) {
-            if (ascii_lower(tt_u16_to_utf8(kv.first)) == kl) {
+            if (u16_ascii_ieq(kv.first, k)) {
                 kv.second = std::move(v);
                 return S_OK;
             }
         }
+        if (!tt::try_vec_grow(req_headers_, req_headers_.size() + 1u)) return E_OUTOFMEMORY;
         req_headers_.emplace_back(std::move(k), std::move(v));
         return S_OK;
     }
@@ -2059,17 +2071,28 @@ public:
         *value = nullptr;
         std::u16string k;
         if (!safe_read_wstr(header, &k) || k.empty()) return E_INVALIDARG;
-        std::string kl = ascii_lower(tt_u16_to_utf8(k));
         std::u16string joined;
         bool found = false;
         {
             tt::ScopedLock lk(mu_);
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
+            size_t need = 0;
             for (const auto &kv : resp_headers_) {
-                if (ascii_lower(tt_u16_to_utf8(kv.first)) == kl) {
-                    if (found) joined += u", ";
-                    joined += kv.second;
+                if (u16_ascii_ieq(kv.first, k)) {
+                    if (found && __builtin_add_overflow(need, (size_t)2u, &need)) return E_OUTOFMEMORY;
+                    if (__builtin_add_overflow(need, kv.second.size(), &need)) return E_OUTOFMEMORY;
                     found = true;
+                }
+            }
+            if (found) {
+                if (!tt::try_str_reserve(joined, need)) return E_OUTOFMEMORY;
+                bool first = true;
+                for (const auto &kv : resp_headers_) {
+                    if (u16_ascii_ieq(kv.first, k)) {
+                        if (!first) joined.append(u", ");
+                        joined.append(kv.second);
+                        first = false;
+                    }
                 }
             }
         }
@@ -2086,6 +2109,7 @@ public:
         {
             tt::ScopedLock lk(mu_);
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
+            if (!tt::try_str_reserve(out, raw_headers_.size())) return E_OUTOFMEMORY;
             out = raw_headers_;
         }
         return p123_poke_bstr(headers, alloc_bstr_u16(out));
@@ -2794,6 +2818,7 @@ public:
         {
             tt::ScopedLock lk(st.mu);
             if (!st.initialized) return DPNERR_UNINITIALIZED_;
+            if (!tt::try_vec_grow(*to_destroy, st.proc_threads.size() + 1u)) return E_OUTOFMEMORY;
             auto it0 = st.proc_threads.find(0u);
             DWORD p0 = (it0 != st.proc_threads.end()) ? it0->second : st.default_threads;
             if (p0 > 0) to_destroy->push_back({ 0u, p0 });
@@ -2855,6 +2880,7 @@ public:
             tt::ScopedLock lk(st.mu);
             if (!st.initialized) return DPNERR_UNINITIALIZED_;
             if (dwProcessorNum == kAllProcs) {
+                if (!tt::try_vec_grow(*deltas, st.proc_threads.size() + 1u)) return E_OUTOFMEMORY;
                 auto it0 = st.proc_threads.find(0u);
                 DWORD p0 = (it0 != st.proc_threads.end()) ? it0->second : st.default_threads;
                 deltas->push_back({ 0u, p0, dwNumThreads });
@@ -2864,9 +2890,16 @@ public:
                 st.default_threads = dwNumThreads;
                 st.proc_threads.clear();
             } else {
+                if (!tt::try_vec_grow(*deltas, deltas->size() + 1u)) return E_OUTOFMEMORY;
                 auto it = st.proc_threads.find(dwProcessorNum);
                 DWORD old_n = (it != st.proc_threads.end()) ? it->second : st.default_threads;
-                st.proc_threads[dwProcessorNum] = dwNumThreads;
+                if (it != st.proc_threads.end()) {
+                    it->second = dwNumThreads;
+                } else {
+                    if (!tt::try_alloc_probe(sizeof(decltype(st.proc_threads)::value_type) + sizeof(void *) * 4u + 64u))
+                        return E_OUTOFMEMORY;
+                    st.proc_threads.emplace(dwProcessorNum, dwNumThreads);
+                }
                 deltas->push_back({ dwProcessorNum, old_n, dwNumThreads });
             }
             uctx = st.user_ctx;
@@ -3117,19 +3150,52 @@ struct XmlNode : std::enable_shared_from_this<XmlNode> {
     std::vector<std::shared_ptr<XmlNode>> snapshot_children()
     {
         tt::ScopedLock lk(mu);
-        return children;
+        std::vector<std::shared_ptr<XmlNode>> out;
+        if (!tt::try_vec_grow(out, children.size())) return {};
+        out = children;
+        return out;
+    }
+    static bool u16_ascii_ieq(const std::u16string &a, const std::u16string &b) noexcept
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            char16_t ca = a[i], cb = b[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
     }
     std::vector<std::pair<std::u16string, std::u16string>> snapshot_attrs()
     {
-        tt::ScopedLock lk(mu);
         std::vector<std::pair<std::u16string, std::u16string>> out;
-        for (const auto &k : attr_order) {
-            auto it = attrs.find(k);
-            if (it != attrs.end()) out.push_back({ ascii_upper_u16(it->first), it->second });
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(out, attr_order.size())) return {};
+            for (const auto &k : attr_order) {
+                auto it = attrs.find(k);
+                if (it != attrs.end()) {
+                    std::u16string ks, vs;
+                    if (!tt::try_str_reserve(ks, it->first.size()) ||
+                        !tt::try_str_reserve(vs, it->second.size()))
+                        return {};
+                    ks = it->first;
+                    vs = it->second;
+                    out.emplace_back(std::move(ks), std::move(vs));
+                }
+            }
         }
+        for (auto &kv : out) kv.first = ascii_upper_u16(kv.first);
         return out;
     }
-    std::u16string tag_copy() { tt::ScopedLock lk(mu); return tag; }
+    std::u16string tag_copy()
+    {
+        std::u16string out;
+        tt::ScopedLock lk(mu);
+        if (!tt::try_str_reserve(out, tag.size())) return {};
+        out = tag;
+        return out;
+    }
     bool has_ancestor(const XmlNode *candidate)
     {
         std::shared_ptr<XmlNode> cur = shared_from_this();
@@ -3150,19 +3216,45 @@ struct XmlNode : std::enable_shared_from_this<XmlNode> {
         }
         return false;
     }
-    void set_text_direct(const std::u16string &t) { tt::ScopedLock lk(mu); text = t; }
+    void set_text_direct(const std::u16string &t)
+    {
+        std::u16string copy;
+        if (!tt::try_str_reserve(copy, t.size())) return;
+        copy = t;
+        tt::ScopedLock lk(mu);
+        text = std::move(copy);
+    }
     void set_attr_direct(const std::u16string &k, const std::u16string &v)
     {
+        std::u16string kc1, kc2, vc;
+        if (!tt::try_str_reserve(kc1, k.size()) ||
+            !tt::try_str_reserve(kc2, k.size()) ||
+            !tt::try_str_reserve(vc, v.size()))
+            return;
+        kc1 = k;
+        kc2 = k;
+        vc = v;
         tt::ScopedLock lk(mu);
-        if (attrs.find(k) == attrs.end()) attr_order.push_back(k);
-        attrs[k] = v;
+        auto it = attrs.find(kc1);
+        if (it != attrs.end()) {
+            it->second = std::move(vc);
+            return;
+        }
+        if (!tt::try_vec_grow(attr_order, attr_order.size() + 1u)) return;
+        if (!tt::try_alloc_probe(sizeof(decltype(attrs)::value_type) + sizeof(void *) * 4u + 64u)) return;
+        attr_order.push_back(std::move(kc1));
+        attrs.emplace(std::move(kc2), std::move(vc));
     }
     void append_child_node(const std::shared_ptr<XmlNode> &c)
     {
         if (!c) return;
-        { tt::ScopedLock clk(c->mu); c->parent = shared_from_this(); }
-        tt::ScopedLock lk(mu);
-        children.push_back(c);
+        {
+            tt::ScopedLock lk(mu);
+            if (!tt::try_vec_grow(children, children.size() + 1u)) return;
+            children.push_back(c);
+        }
+        tt::ScopedLock clk(c->mu);
+        c->parent = shared_from_this();
     }
     void remove_child_node(const std::shared_ptr<XmlNode> &c)
     {
@@ -3197,6 +3289,9 @@ static void collect_xml_text(const std::shared_ptr<XmlNode> &root, std::u16strin
         std::vector<std::shared_ptr<XmlNode>> kids;
         {
             tt::ScopedLock lk(n->mu);
+            if (!tt::try_str_reserve(own, n->text.size()) ||
+                !tt::try_vec_grow(kids, n->children.size()))
+                return;
             own = n->text;
             kids = n->children;
         }
@@ -3236,11 +3331,24 @@ static void serialize_xml_node(const std::shared_ptr<XmlNode> &root, std::string
         {
             tt::ScopedLock lk(f.node->mu);
             ty = f.node->type;
+            if (!tt::try_str_reserve(tag, f.node->tag.size()) ||
+                !tt::try_str_reserve(txt, f.node->text.size()) ||
+                !tt::try_vec_grow(attrs, f.node->attr_order.size()) ||
+                !tt::try_vec_grow(kids, f.node->children.size()))
+                return;
             tag = f.node->tag;
             txt = f.node->text;
             for (const auto &k : f.node->attr_order) {
                 auto it = f.node->attrs.find(k);
-                if (it != f.node->attrs.end()) attrs.push_back({ it->first, it->second });
+                if (it != f.node->attrs.end()) {
+                    std::u16string ak, av;
+                    if (!tt::try_str_reserve(ak, it->first.size()) ||
+                        !tt::try_str_reserve(av, it->second.size()))
+                        return;
+                    ak = it->first;
+                    av = it->second;
+                    attrs.emplace_back(std::move(ak), std::move(av));
+                }
             }
             kids = f.node->children;
         }
@@ -3648,13 +3756,18 @@ public:
         if (!safe_read_wstr(strPropertyName, &*k) || k->empty()) return E_INVALIDARG;
         std::u16string v;
         if (variant_to_bstr(PropertyValue, &v) < 0) return E_INVALIDARG;
+        std::u16string k_order;
+        if (!tt::try_str_reserve(k_order, k->size())) return E_OUTOFMEMORY;
+        k_order = *k;
         tt::ScopedLock lk(node_->mu);
-        std::u16string ku = ascii_upper_u16(*k);
         for (auto &kv : node_->attrs) {
-            if (ascii_upper_u16(kv.first) == ku) { kv.second = std::move(v); return S_OK; }
+            if (XmlNode::u16_ascii_ieq(kv.first, *k)) { kv.second = std::move(v); return S_OK; }
         }
-        node_->attr_order.push_back(*k);
-        node_->attrs[*k] = std::move(v);
+        if (!tt::try_vec_grow(node_->attr_order, node_->attr_order.size() + 1u)) return E_OUTOFMEMORY;
+        if (!tt::try_alloc_probe(sizeof(decltype(node_->attrs)::value_type) + sizeof(void *) * 4u + 64u))
+            return E_OUTOFMEMORY;
+        node_->attr_order.push_back(std::move(k_order));
+        node_->attrs.emplace(std::move(*k), std::move(v));
         return S_OK;
     }
     HRESULT WINAPI getAttribute(BSTR strPropertyName, VARIANT *PropertyValue) override
@@ -3665,16 +3778,23 @@ public:
         if (!strPropertyName) return E_INVALIDARG;
         std::u16string k;
         if (!safe_read_wstr(strPropertyName, &k)) return E_INVALIDARG;
-        std::u16string ku = ascii_upper_u16(k);
         std::u16string val;
         bool found = false;
         {
             tt::ScopedLock lk(node_->mu);
             auto it = node_->attrs.find(k);
-            if (it != node_->attrs.end()) { val = it->second; found = true; }
-            else {
+            if (it != node_->attrs.end()) {
+                if (!tt::try_str_reserve(val, it->second.size())) return E_OUTOFMEMORY;
+                val = it->second;
+                found = true;
+            } else {
                 for (const auto &kv : node_->attrs) {
-                    if (ascii_upper_u16(kv.first) == ku) { val = kv.second; found = true; break; }
+                    if (XmlNode::u16_ascii_ieq(kv.first, k)) {
+                        if (!tt::try_str_reserve(val, kv.second.size())) return E_OUTOFMEMORY;
+                        val = kv.second;
+                        found = true;
+                        break;
+                    }
                 }
             }
         }
@@ -3688,13 +3808,12 @@ public:
         if (!strPropertyName) return E_INVALIDARG;
         std::u16string k;
         if (!safe_read_wstr(strPropertyName, &k)) return E_INVALIDARG;
-        std::u16string ku = ascii_upper_u16(k);
         tt::ScopedLock lk(node_->mu);
         for (auto it = node_->attrs.begin(); it != node_->attrs.end(); ++it) {
-            if (it->first == k || ascii_upper_u16(it->first) == ku) {
-                std::u16string key = it->first;
-                node_->attrs.erase(it);
-                node_->attr_order.erase(std::remove(node_->attr_order.begin(), node_->attr_order.end(), key), node_->attr_order.end());
+            if (it->first == k || XmlNode::u16_ascii_ieq(it->first, k)) {
+                auto nh = node_->attrs.extract(it);
+                node_->attr_order.erase(std::remove(node_->attr_order.begin(), node_->attr_order.end(), nh.key()),
+                                        node_->attr_order.end());
                 return S_OK;
             }
         }
@@ -3749,10 +3868,18 @@ public:
         { tt::ScopedLock clk(cn->mu); old_p = cn->parent.lock(); }
         if (old_p && old_p != node_) old_p->remove_child_node(cn);
         { tt::ScopedLock clk(cn->mu); cn->parent = node_; }
-        tt::ScopedLock lk(node_->mu);
-        if (std::find(node_->children.begin(), node_->children.end(), cn) == node_->children.end()) {
-            if (lIndex < 0 || (size_t)lIndex >= node_->children.size()) node_->children.push_back(cn);
-            else node_->children.insert(node_->children.begin() + lIndex, cn);
+        {
+            tt::ScopedLock lk(node_->mu);
+            if (std::find(node_->children.begin(), node_->children.end(), cn) == node_->children.end()) {
+                if (!tt::try_vec_grow(node_->children, node_->children.size() + 1u)) {
+                    lk.unlock();
+                    tt::ScopedLock clk(cn->mu);
+                    if (cn->parent.lock() == node_) cn->parent.reset();
+                    return E_OUTOFMEMORY;
+                }
+                if (lIndex < 0 || (size_t)lIndex >= node_->children.size()) node_->children.push_back(cn);
+                else node_->children.insert(node_->children.begin() + lIndex, cn);
+            }
         }
         return S_OK;
     }
@@ -6778,49 +6905,59 @@ public:
         if (!path) return E_INVALIDARG;
         std::u16string s;
         if (!safe_read_wstr(path, &s)) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
         switch (type) {
-        case ADS_SETTYPE_PROVIDER_:
-            provider_ = s;
+        case ADS_SETTYPE_PROVIDER_: {
+            tt::ScopedLock lk(mu_);
+            provider_ = std::move(s);
             return S_OK;
-        case ADS_SETTYPE_SERVER_:
-            server_ = s;
+        }
+        case ADS_SETTYPE_SERVER_: {
+            tt::ScopedLock lk(mu_);
+            server_ = std::move(s);
             return S_OK;
-        case ADS_SETTYPE_DN_:
+        }
+        case ADS_SETTYPE_DN_: {
+            std::deque<std::u16string> new_elems;
             if (s.find(u'/') != std::u16string::npos && s.find(u',') == std::u16string::npos)
-                split_windows_dn(s, &elems_);
+                split_windows_dn(s, &new_elems);
             else
-                split_x500_dn(s, &elems_);
+                split_x500_dn(s, &new_elems);
+            tt::ScopedLock lk(mu_);
+            elems_.swap(new_elems);
             return S_OK;
+        }
         case ADS_SETTYPE_FULL_: {
             size_t sep = s.find(u"://");
             if (sep == std::u16string::npos || sep == 0) return E_ADS_BAD_PATHNAME_;
-            provider_ = s.substr(0, sep);
+            std::u16string new_prov = s.substr(0, sep);
             std::u16string rest = s.substr(sep + 3);
-            server_.clear();
-            elems_.clear();
-            if (rest.empty()) return S_OK;
-            size_t slash = rest.find(u'/');
-            if (slash == std::u16string::npos) {
-                /* Either DN without server (contains '=' or ',') or bare server */
-                if (rest.find(u'=') != std::u16string::npos) split_x500_dn(rest, &elems_);
-                else server_ = rest;
-            } else {
-                std::u16string first = rest.substr(0, slash);
-                std::u16string tail = rest.substr(slash + 1);
-                if (first.find(u'=') != std::u16string::npos) {
-                    /* Windows-style DN without server */
-                    split_windows_dn(rest, &elems_);
+            std::u16string new_srv;
+            std::deque<std::u16string> new_elems;
+            if (!rest.empty()) {
+                size_t slash = rest.find(u'/');
+                if (slash == std::u16string::npos) {
+                    if (rest.find(u'=') != std::u16string::npos) split_x500_dn(rest, &new_elems);
+                    else new_srv = std::move(rest);
                 } else {
-                    server_ = first;
-                    if (!tail.empty()) {
-                        if (tail.find(u'/') != std::u16string::npos && tail.find(u',') == std::u16string::npos)
-                            split_windows_dn(tail, &elems_);
-                        else
-                            split_x500_dn(tail, &elems_);
+                    std::u16string first = rest.substr(0, slash);
+                    std::u16string tail = rest.substr(slash + 1);
+                    if (first.find(u'=') != std::u16string::npos) {
+                        split_windows_dn(rest, &new_elems);
+                    } else {
+                        new_srv = std::move(first);
+                        if (!tail.empty()) {
+                            if (tail.find(u'/') != std::u16string::npos && tail.find(u',') == std::u16string::npos)
+                                split_windows_dn(tail, &new_elems);
+                            else
+                                split_x500_dn(tail, &new_elems);
+                        }
                     }
                 }
             }
+            tt::ScopedLock lk(mu_);
+            provider_ = std::move(new_prov);
+            server_ = std::move(new_srv);
+            elems_.swap(new_elems);
             return S_OK;
         }
         default:
@@ -6840,51 +6977,107 @@ public:
     {
         if (!path || !tt_mem_writable(path, sizeof(BSTR))) return E_POINTER;
         *path = nullptr;
-        std::u16string out;
+        switch (type) {
+        case ADS_FORMAT_PROVIDER_:
+        case ADS_FORMAT_SERVER_:
+        case ADS_FORMAT_LEAF_:
+        case ADS_FORMAT_X500_DN_:
+        case ADS_FORMAT_X500_PARENT_:
+        case ADS_FORMAT_X500_NO_SERVER_:
+        case ADS_FORMAT_X500_:
+        case ADS_FORMAT_WINDOWS_DN_:
+        case ADS_FORMAT_WINDOWS_PARENT_:
+        case ADS_FORMAT_WINDOWS_NO_SERVER_:
+        case ADS_FORMAT_WINDOWS_:
+            break;
+        default:
+            return E_INVALIDARG;
+        }
+        std::u16string prov_snap, srv_snap;
+        std::vector<std::u16string> elems_snap;
+        LONG disp = ADS_DISPLAY_FULL_;
         {
             tt::ScopedLock lk(mu_);
-            std::u16string prov = provider_.empty() ? u"LDAP" : provider_;
-            switch (type) {
-            case ADS_FORMAT_PROVIDER_:
-                out = provider_;
-                break;
-            case ADS_FORMAT_SERVER_:
-                out = server_;
-                break;
-            case ADS_FORMAT_LEAF_:
-                out = elems_.empty() ? u"" : format_elem(elems_[0]);
-                break;
-            case ADS_FORMAT_X500_DN_:
-                out = join_x500(0);
-                break;
-            case ADS_FORMAT_X500_PARENT_:
-                out = join_x500(1);
-                break;
-            case ADS_FORMAT_X500_NO_SERVER_:
-                out = prov + u"://" + join_x500(0);
-                break;
-            case ADS_FORMAT_X500_:
-                out = prov + u"://";
-                if (!server_.empty()) { out += server_; if (!elems_.empty()) out.push_back(u'/'); }
-                out += join_x500(0);
-                break;
-            case ADS_FORMAT_WINDOWS_DN_:
-                out = join_windows(0);
-                break;
-            case ADS_FORMAT_WINDOWS_PARENT_:
-                out = join_windows(1);
-                break;
-            case ADS_FORMAT_WINDOWS_NO_SERVER_:
-                out = prov + u"://" + join_windows(0);
-                break;
-            case ADS_FORMAT_WINDOWS_:
-                out = prov + u"://";
-                if (!server_.empty()) { out += server_; if (!elems_.empty()) out.push_back(u'/'); }
-                out += join_windows(0);
-                break;
-            default:
-                return E_INVALIDARG;
+            disp = display_type_;
+            if (!tt::try_str_reserve(prov_snap, provider_.size()) ||
+                !tt::try_str_reserve(srv_snap, server_.size()) ||
+                !tt::try_vec_grow(elems_snap, elems_.size()))
+                return E_OUTOFMEMORY;
+            prov_snap = provider_;
+            srv_snap = server_;
+            for (const auto &el : elems_) {
+                std::u16string c;
+                if (!tt::try_str_reserve(c, el.size())) return E_OUTOFMEMORY;
+                c = el;
+                elems_snap.push_back(std::move(c));
             }
+        }
+        auto fmt_el = [&](const std::u16string &e) -> std::u16string {
+            if (disp == ADS_DISPLAY_VALUE_ONLY_) {
+                size_t eq = e.find(u'=');
+                if (eq != std::u16string::npos) return e.substr(eq + 1);
+            }
+            return e;
+        };
+        auto j_x500 = [&](size_t start_idx) -> std::u16string {
+            std::u16string r;
+            for (size_t i = start_idx; i < elems_snap.size(); i++) {
+                if (!r.empty()) r.push_back(u',');
+                r += fmt_el(elems_snap[i]);
+            }
+            return r;
+        };
+        auto j_win = [&](size_t skip_leaves) -> std::u16string {
+            std::u16string r;
+            if (elems_snap.size() <= skip_leaves) return r;
+            for (size_t i = elems_snap.size(); i-- > skip_leaves; ) {
+                if (!r.empty()) r.push_back(u'/');
+                r += fmt_el(elems_snap[i]);
+            }
+            return r;
+        };
+        std::u16string prov = prov_snap.empty() ? u"LDAP" : prov_snap;
+        std::u16string out;
+        switch (type) {
+        case ADS_FORMAT_PROVIDER_:
+            out = std::move(prov_snap);
+            break;
+        case ADS_FORMAT_SERVER_:
+            out = std::move(srv_snap);
+            break;
+        case ADS_FORMAT_LEAF_:
+            out = elems_snap.empty() ? u"" : fmt_el(elems_snap[0]);
+            break;
+        case ADS_FORMAT_X500_DN_:
+            out = j_x500(0);
+            break;
+        case ADS_FORMAT_X500_PARENT_:
+            out = j_x500(1);
+            break;
+        case ADS_FORMAT_X500_NO_SERVER_:
+            out = prov + u"://" + j_x500(0);
+            break;
+        case ADS_FORMAT_X500_:
+            out = prov + u"://";
+            if (!srv_snap.empty()) { out += srv_snap; if (!elems_snap.empty()) out.push_back(u'/'); }
+            out += j_x500(0);
+            break;
+        case ADS_FORMAT_WINDOWS_DN_:
+            out = j_win(0);
+            break;
+        case ADS_FORMAT_WINDOWS_PARENT_:
+            out = j_win(1);
+            break;
+        case ADS_FORMAT_WINDOWS_NO_SERVER_:
+            out = prov + u"://" + j_win(0);
+            break;
+        case ADS_FORMAT_WINDOWS_:
+            out = prov + u"://";
+            if (!srv_snap.empty()) { out += srv_snap; if (!elems_snap.empty()) out.push_back(u'/'); }
+            out += j_win(0);
+            break;
+        default:
+            return E_INVALIDARG;
         }
         return p123_poke_bstr(path, alloc_bstr_u16(out));
     }
@@ -6902,11 +7095,20 @@ public:
     {
         if (!element || !tt_mem_writable(element, sizeof(BSTR))) return E_POINTER;
         *element = nullptr;
-        std::u16string out;
+        std::u16string raw;
+        LONG disp = ADS_DISPLAY_FULL_;
         {
             tt::ScopedLock lk(mu_);
             if (index < 0 || (size_t)index >= elems_.size()) return HRESULT_INVALID_INDEX_;
-            out = format_elem(elems_[(size_t)index]);
+            const auto &el = elems_[(size_t)index];
+            if (!tt::try_str_reserve(raw, el.size())) return E_OUTOFMEMORY;
+            raw = el;
+            disp = display_type_;
+        }
+        std::u16string out = raw;
+        if (disp == ADS_DISPLAY_VALUE_ONLY_) {
+            size_t eq = raw.find(u'=');
+            if (eq != std::u16string::npos) out = raw.substr(eq + 1);
         }
         return p123_poke_bstr(element, alloc_bstr_u16(out));
     }
@@ -6917,6 +7119,7 @@ public:
         std::u16string s;
         if (!safe_read_wstr(element, &s) || s.empty()) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
+        if (!tt::try_deque_push_ok(elems_)) return E_OUTOFMEMORY;
         elems_.push_front(std::move(s));
         return S_OK;
     }
@@ -6935,13 +7138,31 @@ public:
         *path = nullptr;
         auto *cp = new (std::nothrow) PathnameObj();
         if (!cp) return E_OUTOFMEMORY;
+        std::vector<std::u16string> elems_snap;
+        bool oom = false;
         {
             tt::ScopedLock lk(mu_);
-            cp->provider_ = provider_;
-            cp->server_ = server_;
-            cp->elems_ = elems_;
-            cp->display_type_ = display_type_;
-            cp->escaped_mode_ = escaped_mode_;
+            if (!tt::try_str_reserve(cp->provider_, provider_.size()) ||
+                !tt::try_str_reserve(cp->server_, server_.size()) ||
+                !tt::try_vec_grow(elems_snap, elems_.size())) {
+                oom = true;
+            } else {
+                cp->provider_ = provider_;
+                cp->server_ = server_;
+                cp->display_type_ = display_type_;
+                cp->escaped_mode_ = escaped_mode_;
+                for (const auto &el : elems_) {
+                    std::u16string c;
+                    if (!tt::try_str_reserve(c, el.size())) { oom = true; break; }
+                    c = el;
+                    elems_snap.push_back(std::move(c));
+                }
+            }
+        }
+        if (oom) { cp->Release(); return E_OUTOFMEMORY; }
+        for (auto &el : elems_snap) {
+            if (!tt::try_deque_push_ok(cp->elems_)) { cp->Release(); return E_OUTOFMEMORY; }
+            cp->elems_.push_back(std::move(el));
         }
         *path = cp;
         return S_OK;
@@ -7388,12 +7609,23 @@ class ADsNamespaceObj final : public IADsOpenDSObject_ {
         nb_undo.end();
         if (hr < 0) { nb->drop(); return hr; }
         AdsVarBox *old = nullptr;
+        std::string k_copy;
+        if (!tt::try_str_reserve(k_copy, key.size())) { nb->drop(); return E_OUTOFMEMORY; }
+        k_copy = key;
+        bool oom = false;
         {
             tt::ScopedLock lk(mu_);
-            auto it = props_.find(key);
-            if (it != props_.end()) { old = it->second; it->second = nb; }
-            else props_[key] = nb;
+            auto it = props_.find(k_copy);
+            if (it != props_.end()) {
+                old = it->second;
+                it->second = nb;
+            } else if (!tt::try_alloc_probe(sizeof(decltype(props_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                oom = true;
+            } else {
+                props_.emplace(std::move(k_copy), nb);
+            }
         }
+        if (oom) { nb->drop(); return E_OUTOFMEMORY; }
         if (old) old->drop();
         return S_OK;
     }
@@ -9087,6 +9319,7 @@ public:
             if (closed_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
             drv = driver_;
             if (!drv) return E_FAIL;
+            if (!tt::try_vec_grow(*cands, res_pool_.size())) return E_OUTOFMEMORY;
             drv->grab();
             cands->assign(res_pool_.rbegin(), res_pool_.rend());
         }
@@ -9105,20 +9338,25 @@ public:
             }
         }
         if (best_rating > 0) {
-            bool was_closed = false, hit = false;
+            bool was_closed = false, hit = false, oom = false;
             {
                 tt::ScopedLock lk(mu_);
                 if (closed_) was_closed = true;
                 else {
                     auto it = std::find(res_pool_.begin(), res_pool_.end(), best_res);
                     if (it != res_pool_.end()) {
-                        res_pool_.erase(it);
-                        active_.push_back(best_res);
-                        hit = true;
+                        if (!tt::try_vec_grow(active_, active_.size() + 1u)) {
+                            oom = true;
+                        } else {
+                            res_pool_.erase(it);
+                            active_.push_back(best_res);
+                            hit = true;
+                        }
                     }
                 }
             }
             if (was_closed) return (HRESULT)0x8000FFFFu;
+            if (oom) return E_OUTOFMEMORY;
             if (hit) {
                 if (!p123_poke(resid, best_res)) {
                     bool destroy_now = false;
@@ -9127,7 +9365,7 @@ public:
                         auto it = std::find(active_.begin(), active_.end(), best_res);
                         if (it != active_.end()) {
                             active_.erase(it);
-                            if (closed_) destroy_now = true;
+                            if (closed_ || !tt::try_vec_grow(res_pool_, res_pool_.size() + 1u)) destroy_now = true;
                             else res_pool_.push_back(best_res);
                         }
                     }
@@ -9142,15 +9380,16 @@ public:
         HRESULT hr = E_FAIL;
         { tt::AppCall app; hr = drv->ptr_->CreateResource(typeid_, &created, &destroy_sec); }
         if (hr >= 0) {
-            bool destroy_now = false;
+            bool destroy_now = false, oom = false;
             {
                 tt::ScopedLock lk(mu_);
                 if (closed_) destroy_now = true;
+                else if (!tt::try_vec_grow(active_, active_.size() + 1u)) { destroy_now = true; oom = true; }
                 else active_.push_back(created);
             }
             if (destroy_now) {
                 { tt::AppCall app; drv->ptr_->DestroyResource(created); }
-                hr = (HRESULT)0x8000FFFFu;
+                hr = oom ? E_OUTOFMEMORY : (HRESULT)0x8000FFFFu;
             } else if (!p123_poke(resid, created)) {
                 bool removed = false;
                 {
@@ -9188,7 +9427,7 @@ public:
             bool destroy_now = false;
             {
                 tt::ScopedLock lk(mu_);
-                if (closed_) destroy_now = true;
+                if (closed_ || !tt::try_vec_grow(res_pool_, res_pool_.size() + 1u)) destroy_now = true;
                 else res_pool_.push_back(resid);
             }
             if (destroy_now) { tt::AppCall app; drv->ptr_->DestroyResource(resid); }
@@ -9200,6 +9439,7 @@ public:
     HRESULT WINAPI TrackResource(DWORD_PTR resid) override
     {
         tt::ScopedLock lk(mu_);
+        if (!tt::try_vec_grow(tracked_, tracked_.size() + 1u)) return E_OUTOFMEMORY;
         tracked_.push_back(resid);
         return S_OK;
     }
@@ -9208,6 +9448,7 @@ public:
         std::u16string s;
         if (!safe_read_wstr(resid, &s)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
+        if (!tt::try_vec_grow(tracked_s_, tracked_s_.size() + 1u)) return E_OUTOFMEMORY;
         tracked_s_.push_back(std::move(s));
         return S_OK;
     }
@@ -10043,8 +10284,13 @@ public:
             } else {
                 auto *sp = new (std::nothrow) SharedPropertyObj();
                 if (!sp) return E_OUTOFMEMORY;
+                if (!tt::try_alloc_probe(sizeof(decltype(by_pos_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                    lk.unlock();
+                    sp->Release();
+                    return E_OUTOFMEMORY;
+                }
                 sp->addref_internal();
-                by_pos_[index] = sp;
+                by_pos_.emplace(index, sp);
                 out = sp;
             }
         }
@@ -10092,8 +10338,13 @@ public:
             } else {
                 auto *sp = new (std::nothrow) SharedPropertyObj();
                 if (!sp) return E_OUTOFMEMORY;
+                if (!tt::try_alloc_probe(sizeof(decltype(by_name_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                    lk.unlock();
+                    sp->Release();
+                    return E_OUTOFMEMORY;
+                }
                 sp->addref_internal();
-                by_name_[s] = sp;
+                by_name_.emplace(std::move(s), sp);
                 out = sp;
             }
         }

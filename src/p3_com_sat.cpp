@@ -693,26 +693,34 @@ static WINAPI LONG tt_OleRenameClientDoc(LONG_PTR lhDoc, const char *pszNewName)
 
 static WINAPI LONG tt_OleRevokeClientDoc(LONG_PTR lhDoc)
 {
-    std::vector<OleCliObj *> to_delete;
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        auto it = g_olecli_docs.find(lhDoc);
-        if (it == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
-        g_olecli_docs.erase(it);
-        for (auto oit = g_olecli_objs.begin(); oit != g_olecli_objs.end();) {
-            if ((*oit)->lh_doc == lhDoc) {
-                to_delete.push_back(*oit);
-                oit = g_olecli_objs.erase(oit);
-            } else {
-                ++oit;
+    bool first = true;
+    for (;;) {
+        OleCliObj *batch[32];
+        size_t n = 0;
+        {
+            tt::ScopedLock l(g_olecli_lock);
+            if (first) {
+                auto it = g_olecli_docs.find(lhDoc);
+                if (it == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+                g_olecli_docs.erase(it);
+                for (auto lit = g_olecli_srv_locks.begin(); lit != g_olecli_srv_locks.end();) {
+                    if (!lit->second || lit->second->lh_doc == lhDoc) lit = g_olecli_srv_locks.erase(lit);
+                    else ++lit;
+                }
+                first = false;
+            }
+            for (auto oit = g_olecli_objs.begin(); oit != g_olecli_objs.end() && n < 32;) {
+                if ((*oit)->lh_doc == lhDoc) {
+                    batch[n++] = *oit;
+                    oit = g_olecli_objs.erase(oit);
+                } else {
+                    ++oit;
+                }
             }
         }
-        for (auto lit = g_olecli_srv_locks.begin(); lit != g_olecli_srv_locks.end();) {
-            if (!lit->second || lit->second->lh_doc == lhDoc) lit = g_olecli_srv_locks.erase(lit);
-            else ++lit;
-        }
+        for (size_t i = 0; i < n; ++i) delete batch[i];
+        if (n < 32) break;
     }
-    for (OleCliObj *o : to_delete) delete o;
     return OLE_OK;
 }
 
@@ -1156,7 +1164,15 @@ static WINAPI LONG tt_OleSetData(void *pObj, UINT cfFormat, HANDLE hData)
     tt::ScopedLock l(g_olecli_lock);
     auto it = g_olecli_objs.find((OleCliObj *)pObj);
     if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    (*it)->formats[cfFormat] = hData;
+    auto &fmts = (*it)->formats;
+    auto fit = fmts.find(cfFormat);
+    if (fit != fmts.end()) {
+        fit->second = hData;
+    } else {
+        if (!tt::try_alloc_probe(sizeof(std::remove_reference_t<decltype(fmts)>::value_type) + sizeof(void *) * 4u + 64u))
+            return OLE_ERROR_MEMORY;
+        fmts.emplace(cfFormat, hData);
+    }
     return OLE_OK;
 }
 
@@ -3688,30 +3704,39 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         }
         std::vector<uint32_t> batch;
         bool valid = false;
+        bool oom = false;
         uintptr_t new_id = 0;
         {
             tt::ScopedLock l(enum_lock_);
             CorEnum *e = nullptr;
             if (new_enum) {
-                if (!next_enum_id_) next_enum_id_ = 1;
-                new_id = next_enum_id_++;
-                new_enum->id = new_id;
-                enums_.push_back(new_enum);
                 e = new_enum;
             } else {
                 uintptr_t hid = (uintptr_t)h;
                 for (CorEnum *p : enums_) { if (p->id == hid) { e = p; break; } }
             }
             if (e) {
-                valid = true;
                 size_t avail = (e->pos < e->tokens.size()) ? (e->tokens.size() - e->pos) : 0;
                 size_t n = std::min((size_t)cMax, avail);
-                if (n > 0) {
-                    batch.assign(e->tokens.begin() + (ptrdiff_t)e->pos, e->tokens.begin() + (ptrdiff_t)(e->pos + n));
-                    e->pos += n;
+                if ((new_enum && !tt::try_vec_grow(enums_, enums_.size() + 1)) ||
+                    (n > 0 && !tt::try_vec_grow(batch, n))) {
+                    oom = true;
+                } else {
+                    valid = true;
+                    if (new_enum) {
+                        if (!next_enum_id_) next_enum_id_ = 1;
+                        new_id = next_enum_id_++;
+                        new_enum->id = new_id;
+                        enums_.push_back(new_enum);
+                    }
+                    if (n > 0) {
+                        batch.assign(e->tokens.begin() + (ptrdiff_t)e->pos, e->tokens.begin() + (ptrdiff_t)(e->pos + n));
+                        e->pos += n;
+                    }
                 }
             }
         }
+        if (oom) { delete new_enum; return E_OUTOFMEMORY; }
         if (!valid) return E_INVALIDARG;
         if (new_enum) *phEnum = (void *)new_id;
         if (!batch.empty()) memcpy(out, batch.data(), batch.size() * sizeof(uint32_t));
@@ -5179,6 +5204,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         HRESULT hr = tt_VariantCopy(&ns->val, value);
         if (hr < 0) { ns_undo.end(); ns->release(); return hr; }
         RoOptSlot *old = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock l(lock);
             bool found = false;
@@ -5190,9 +5216,13 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
                     break;
                 }
             }
-            if (!found) options.push_back({ opt_id, ns });
-            ns_undo.end();
+            if (!found) {
+                if (!tt::try_vec_grow(options, options.size() + 1)) oom = true;
+                else options.push_back({ opt_id, ns });
+            }
+            if (!oom) ns_undo.end();
         }
+        if (oom) { ns_undo.end(); ns->release(); return E_OUTOFMEMORY; }
         if (old) old->release();
         return S_OK;
     }

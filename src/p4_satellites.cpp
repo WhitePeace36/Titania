@@ -1662,7 +1662,16 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         size_t start = 0;
         tt::ScopedLock lk2(mu_);
         start = idx_;
-        while (batch.size() < cFetch && idx_ < items_.size()) batch.push_back(items_[idx_++]);
+        size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
+        size_t take = std::min<size_t>(cFetch, avail);
+        if (take > 0 && !tt::try_vec_grow(batch, take)) { lk2.unlock(); return E_OUTOFMEMORY; }
+        for (size_t i = 0; i < take; i++) {
+            std::string nm;
+            if (!tt::try_str_reserve(nm, items_[idx_ + i].first.size())) { lk2.unlock(); return E_OUTOFMEMORY; }
+            nm = items_[idx_ + i].first;
+            batch.emplace_back(std::move(nm), items_[idx_ + i].second);
+        }
+        idx_ += take;
         lk2.unlock();
         for (size_t i = 0; i < batch.size(); i++) {
             ENUMPROPERTY_ ep{};
@@ -1686,10 +1695,19 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
     HRESULT WINAPI Clone(IMimeEnumProperties_sat **ppEnum) override {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
-        tt::ScopedLock lk2(mu_);
-        auto items = items_;
-        size_t cur = idx_;
-        lk2.unlock();
+        std::vector<std::pair<std::string, DWORD>> items;
+        size_t cur = 0;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(items, items_.size())) return E_OUTOFMEMORY;
+            for (const auto &it : items_) {
+                std::string nm;
+                if (!tt::try_str_reserve(nm, it.first.size())) return E_OUTOFMEMORY;
+                nm = it.first;
+                items.emplace_back(std::move(nm), it.second);
+            }
+            cur = idx_;
+        }
         auto *c = new (std::nothrow) MimeEnumPropertiesImpl(std::move(items));
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = cur;
@@ -1825,11 +1843,23 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         return out;
     }
-    void parse_headers_locked(const std::string &hdrs) {
-        headers_.clear();
-        pri_type_.clear();
-        sub_type_.clear();
-        cte_str_.clear();
+    struct ParsedHeaders {
+        std::vector<std::pair<std::string, std::string>> headers;
+        std::string pri_type, sub_type, cte_str;
+        HANDLE charset = nullptr;
+        bool has_charset = false;
+        DWORD encoding = 0;
+        bool has_encoding = false;
+    };
+    static void parse_headers_offlock(const std::string &hdrs, ParsedHeaders *out) {
+        out->headers.clear();
+        out->pri_type.clear();
+        out->sub_type.clear();
+        out->cte_str.clear();
+        out->charset = nullptr;
+        out->has_charset = false;
+        out->encoding = 0;
+        out->has_encoding = false;
         size_t p = 0;
         while (p < hdrs.size()) {
             size_t eol = hdrs.find('\n', p);
@@ -1838,42 +1868,57 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             p = eol + 1;
             if (line.empty()) break;
-            if ((line[0] == ' ' || line[0] == '\t') && !headers_.empty()) {
-                headers_.back().second.push_back(' ');
-                headers_.back().second += trim_ws(line);
+            if ((line[0] == ' ' || line[0] == '\t') && !out->headers.empty()) {
+                out->headers.back().second.push_back(' ');
+                out->headers.back().second += trim_ws(line);
                 continue;
             }
             size_t col = line.find(':');
             if (col == std::string::npos) continue;
             std::string name = trim_ws(line.substr(0, col));
             std::string val = trim_ws(line.substr(col + 1));
-            headers_.emplace_back(name, val);
+            out->headers.emplace_back(std::move(name), std::move(val));
         }
-        for (const auto &kv : headers_) {
+        for (const auto &kv : out->headers) {
             if (!strcasecmp(kv.first.c_str(), "Content-Type")) {
                 size_t semi = kv.second.find(';');
                 std::string ct = trim_ws(kv.second.substr(0, semi));
                 size_t sl = ct.find('/');
                 if (sl != std::string::npos) {
-                    pri_type_ = trim_ws(ct.substr(0, sl));
-                    sub_type_ = trim_ws(ct.substr(sl + 1));
+                    out->pri_type = trim_ws(ct.substr(0, sl));
+                    out->sub_type = trim_ws(ct.substr(sl + 1));
                 }
                 for (const auto &pr : parse_params(kv.second)) {
                     if (!strcasecmp(pr.first.c_str(), "charset")) {
-                        if (const CharsetEntry *ce = find_charset_by_name(pr.second.c_str()))
-                            charset_ = (HANDLE)(uintptr_t)ce->handle;
+                        if (const CharsetEntry *ce = find_charset_by_name(pr.second.c_str())) {
+                            out->charset = (HANDLE)(uintptr_t)ce->handle;
+                            out->has_charset = true;
+                        }
                     }
                 }
             } else if (!strcasecmp(kv.first.c_str(), "Content-Transfer-Encoding")) {
-                cte_str_ = trim_ws(kv.second);
-                if (!strcasecmp(cte_str_.c_str(), "base64")) encoding_ = 1;
-                else if (!strcasecmp(cte_str_.c_str(), "quoted-printable")) encoding_ = 3;
-                else if (!strcasecmp(cte_str_.c_str(), "7bit")) encoding_ = 4;
-                else if (!strcasecmp(cte_str_.c_str(), "8bit")) encoding_ = 5;
-                else if (!strcasecmp(cte_str_.c_str(), "binary")) encoding_ = 0;
+                out->cte_str = trim_ws(kv.second);
+                if (!strcasecmp(out->cte_str.c_str(), "base64")) { out->encoding = 1; out->has_encoding = true; }
+                else if (!strcasecmp(out->cte_str.c_str(), "quoted-printable")) { out->encoding = 3; out->has_encoding = true; }
+                else if (!strcasecmp(out->cte_str.c_str(), "7bit")) { out->encoding = 4; out->has_encoding = true; }
+                else if (!strcasecmp(out->cte_str.c_str(), "8bit")) { out->encoding = 5; out->has_encoding = true; }
+                else if (!strcasecmp(out->cte_str.c_str(), "binary")) { out->encoding = 0; out->has_encoding = true; }
             }
         }
-        if (pri_type_.empty()) { pri_type_ = "text"; sub_type_ = "plain"; }
+        if (out->pri_type.empty()) { out->pri_type = "text"; out->sub_type = "plain"; }
+    }
+    void apply_parsed_headers_locked(ParsedHeaders &&ph) noexcept {
+        headers_ = std::move(ph.headers);
+        pri_type_ = std::move(ph.pri_type);
+        sub_type_ = std::move(ph.sub_type);
+        cte_str_ = std::move(ph.cte_str);
+        if (ph.has_charset) charset_ = ph.charset;
+        if (ph.has_encoding) encoding_ = ph.encoding;
+    }
+    void parse_headers_locked(const std::string &hdrs) {
+        ParsedHeaders ph;
+        parse_headers_offlock(hdrs, &ph);
+        apply_parsed_headers_locked(std::move(ph));
     }
     std::string find_boundary_locked() const {
         for (const auto &kv : headers_) {
@@ -1924,8 +1969,10 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if ((n >= 4 && hdrs->compare(n - 4, 4, "\r\n\r\n") == 0) ||
                 (n >= 2 && hdrs->compare(n - 2, 2, "\n\n") == 0)) break;
         }
+        ParsedHeaders ph;
+        parse_headers_offlock(*hdrs, &ph);
         tt::ScopedLock lk2(mu_);
-        parse_headers_locked(*hdrs);
+        apply_parsed_headers_locked(std::move(ph));
         dirty_ = false;
         lk2.unlock();
         return S_OK;
@@ -2076,9 +2123,12 @@ struct MimeBodyImpl final : IMimeBody_sat {
         tt::ScopedLock lk2(mu_);
         bool updated = false;
         for (auto &kv : headers_) {
-            if (!strcasecmp(kv.first.c_str(), name.c_str())) { kv.second = val; updated = true; break; }
+            if (!strcasecmp(kv.first.c_str(), name.c_str())) { kv.second = std::move(val); updated = true; break; }
         }
-        if (!updated) headers_.emplace_back(name, val);
+        if (!updated) {
+            if (!tt::try_vec_grow(headers_, headers_.size() + 1u)) { lk2.unlock(); return E_OUTOFMEMORY; }
+            headers_.emplace_back(std::move(name), std::move(val));
+        }
         dirty_ = true;
         lk2.unlock();
         return S_OK;
@@ -2140,34 +2190,64 @@ struct MimeBodyImpl final : IMimeBody_sat {
                     req.emplace_back(std::move(name), pid);
                 }
             }
-            tt::ScopedLock lk2(mu_);
+            std::string pri_snap, sub_snap, cte_snap;
+            {
+                tt::ScopedLock lk2(mu_);
+                if (!tt::try_str_reserve(pri_snap, pri_type_.size()) ||
+                    !tt::try_str_reserve(sub_snap, sub_type_.size()) ||
+                    !tt::try_str_reserve(cte_snap, cte_str_.size()))
+                    return E_OUTOFMEMORY;
+                pri_snap = pri_type_;
+                sub_snap = sub_type_;
+                cte_snap = cte_str_;
+                if (cNames == 0) {
+                    if (!tt::try_vec_grow(*to_copy, headers_.size())) return E_OUTOFMEMORY;
+                    for (const auto &kv : headers_) {
+                        std::string k, v;
+                        if (!tt::try_str_reserve(k, kv.first.size()) ||
+                            !tt::try_str_reserve(v, kv.second.size()))
+                            return E_OUTOFMEMORY;
+                        k = kv.first; v = kv.second;
+                        to_copy->emplace_back(std::move(k), std::move(v));
+                    }
+                } else {
+                    if (!tt::try_vec_grow(*to_copy, req.size())) return E_OUTOFMEMORY;
+                    for (const auto &r : req) {
+                        for (const auto &kv : headers_) {
+                            if (!strcasecmp(kv.first.c_str(), r.first.c_str())) {
+                                std::string k, v;
+                                if (!tt::try_str_reserve(k, kv.first.size()) ||
+                                    !tt::try_str_reserve(v, kv.second.size()))
+                                    return E_OUTOFMEMORY;
+                                k = kv.first; v = kv.second;
+                                to_copy->emplace_back(std::move(k), std::move(v));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            auto has_hdr = [&](const char *n) {
+                for (const auto &kv : *to_copy) if (!strcasecmp(kv.first.c_str(), n)) return true;
+                return false;
+            };
             if (cNames == 0) {
-                *to_copy = headers_;
-                auto has_hdr = [&](const char *n) {
-                    for (const auto &kv : *to_copy) if (!strcasecmp(kv.first.c_str(), n)) return true;
-                    return false;
-                };
-                if (!has_hdr("Content-Type") && !pri_type_.empty() && !sub_type_.empty())
-                    to_copy->emplace_back("Content-Type", pri_type_ + "/" + sub_type_);
-                if (!has_hdr("Content-Transfer-Encoding") && !cte_str_.empty())
-                    to_copy->emplace_back("Content-Transfer-Encoding", cte_str_);
+                if (!has_hdr("Content-Type") && !pri_snap.empty() && !sub_snap.empty())
+                    to_copy->emplace_back("Content-Type", pri_snap + "/" + sub_snap);
+                if (!has_hdr("Content-Transfer-Encoding") && !cte_snap.empty())
+                    to_copy->emplace_back("Content-Transfer-Encoding", cte_snap);
             } else {
                 for (const auto &r : req) {
                     bool found = false;
-                    for (const auto &kv : headers_) {
-                        if (!strcasecmp(kv.first.c_str(), r.first.c_str())) {
-                            to_copy->push_back(kv);
-                            found = true;
-                            break;
-                        }
+                    for (const auto &kv : *to_copy) {
+                        if (!strcasecmp(kv.first.c_str(), r.first.c_str())) { found = true; break; }
                     }
-                    if (!found && r.second == 18 && !pri_type_.empty() && !sub_type_.empty())
-                        to_copy->emplace_back("Content-Type", pri_type_ + "/" + sub_type_);
-                    else if (!found && r.second == 19 && !cte_str_.empty())
-                        to_copy->emplace_back("Content-Transfer-Encoding", cte_str_);
+                    if (!found && r.second == 18 && !pri_snap.empty() && !sub_snap.empty())
+                        to_copy->emplace_back("Content-Type", pri_snap + "/" + sub_snap);
+                    else if (!found && r.second == 19 && !cte_snap.empty())
+                        to_copy->emplace_back("Content-Transfer-Encoding", cte_snap);
                 }
             }
-            lk2.unlock();
         }
         auto *gpv = static_cast<MIME_PROPVARIANT_ *>(tt_heap_alloc(sizeof(MIME_PROPVARIANT_), true));
         if (!gpv) return E_OUTOFMEMORY;
@@ -2278,7 +2358,12 @@ struct MimeBodyImpl final : IMimeBody_sat {
         bool found = false;
         tt::ScopedLock lk2(mu_);
         for (const auto &kv : headers_) {
-            if (!strcasecmp(kv.first.c_str(), name.c_str())) { hdr_val = kv.second; found = true; break; }
+            if (!strcasecmp(kv.first.c_str(), name.c_str())) {
+                if (!tt::try_str_reserve(hdr_val, kv.second.size())) { lk2.unlock(); return E_OUTOFMEMORY; }
+                hdr_val = kv.second;
+                found = true;
+                break;
+            }
         }
         lk2.unlock();
         if (!found) return MIME_E_NOT_FOUND_;
@@ -2328,9 +2413,15 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!tt_safe_strnlen(pszSubType, 1, 256, &len)) return E_INVALIDARG;
             req_sub.assign(pszSubType, len);
         }
-        tt::ScopedLock lk2(mu_);
-        std::string pri = pri_type_, sub = sub_type_;
-        lk2.unlock();
+        std::string pri, sub;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_str_reserve(pri, pri_type_.size()) ||
+                !tt::try_str_reserve(sub, sub_type_.size()))
+                return E_OUTOFMEMORY;
+            pri = pri_type_;
+            sub = sub_type_;
+        }
         if (pszPriType && strcasecmp(pri.c_str(), req_pri.c_str()) != 0) return S_FALSE;
         if (pszSubType && strcasecmp(sub.c_str(), req_sub.c_str()) != 0) return S_FALSE;
         return (!pri.empty() || !sub.empty()) ? S_OK : S_FALSE;
@@ -2341,22 +2432,59 @@ struct MimeBodyImpl final : IMimeBody_sat {
         *pp = nullptr;
         auto *c = new (std::nothrow) MimeBodyImpl();
         if (!c) return E_OUTOFMEMORY;
-        tt::ScopedLock lk2(mu_);
-        c->data_ = data_;
-        c->headers_ = headers_;
-        c->src_stream_ = src_stream_;
-        c->pri_type_ = pri_type_;
-        c->sub_type_ = sub_type_;
-        c->cte_str_ = cte_str_;
-        c->encoding_ = encoding_;
-        c->charset_ = charset_;
-        c->offsets_ = offsets_;
-        c->has_offsets_ = has_offsets_;
-        c->dirty_ = dirty_;
-        c->has_data_ = has_data_;
-        c->is_attachment_ = is_attachment_;
-        c->options_ = options_;
-        lk2.unlock();
+        bool oom = false;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(c->data_, data_.size()) ||
+                !tt::try_vec_grow(c->headers_, headers_.size()) ||
+                !tt::try_str_reserve(c->pri_type_, pri_type_.size()) ||
+                !tt::try_str_reserve(c->sub_type_, sub_type_.size()) ||
+                !tt::try_str_reserve(c->cte_str_, cte_str_.size())) {
+                oom = true;
+            } else {
+                c->data_ = data_;
+                c->pri_type_ = pri_type_;
+                c->sub_type_ = sub_type_;
+                c->cte_str_ = cte_str_;
+                for (const auto &kv : headers_) {
+                    std::string k, v;
+                    if (!tt::try_str_reserve(k, kv.first.size()) ||
+                        !tt::try_str_reserve(v, kv.second.size())) {
+                        oom = true;
+                        break;
+                    }
+                    k = kv.first; v = kv.second;
+                    c->headers_.emplace_back(std::move(k), std::move(v));
+                }
+                if (!oom) {
+                    for (const auto &okv : options_) {
+                        MimeOptionVal ov{};
+                        if (!tt::try_str_reserve(ov.str, okv.second.str.size()) ||
+                            !tt::try_str_reserve(ov.wstr, okv.second.wstr.size())) {
+                            oom = true;
+                            break;
+                        }
+                        ov.pv = okv.second.pv;
+                        ov.str = okv.second.str;
+                        ov.wstr = okv.second.wstr;
+                        ov.has_str = okv.second.has_str;
+                        if (!tt::try_hash_insert_probe(c->options_)) { oom = true; break; }
+                        c->options_.emplace(okv.first, std::move(ov));
+                    }
+                }
+                if (!oom) {
+                    c->src_stream_ = src_stream_;
+                    c->encoding_ = encoding_;
+                    c->charset_ = charset_;
+                    c->offsets_ = offsets_;
+                    c->has_offsets_ = has_offsets_;
+                    c->dirty_ = dirty_;
+                    c->has_data_ = has_data_;
+                    c->is_attachment_ = is_attachment_;
+                }
+            }
+        }
+        if (oom) { c->Release(); return E_OUTOFMEMORY; }
         *pp = static_cast<IMimePropertySet_sat *>(c);
         return S_OK;
     }
@@ -2370,9 +2498,16 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
         std::vector<std::pair<std::string, DWORD>> snap;
-        tt::ScopedLock lk2(mu_);
-        for (const auto &kv : headers_) snap.emplace_back(kv.first, mime_name_to_pid(kv.first.c_str()));
-        lk2.unlock();
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(snap, headers_.size())) return E_OUTOFMEMORY;
+            for (const auto &kv : headers_) {
+                std::string k;
+                if (!tt::try_str_reserve(k, kv.first.size())) return E_OUTOFMEMORY;
+                k = kv.first;
+                snap.emplace_back(std::move(k), mime_name_to_pid(kv.first.c_str()));
+            }
+        }
         auto *en = new (std::nothrow) MimeEnumPropertiesImpl(std::move(snap));
         if (!en) return E_OUTOFMEMORY;
         *pp = static_cast<IMimeEnumProperties_sat *>(en);
@@ -2851,15 +2986,35 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) tt_com_delete_ms(this); return r; }
+    static bool try_copy_addr(const MimeAddressEntry &src, MimeAddressEntry &dst) noexcept {
+        if (!tt::try_str_reserve(dst.friendly, src.friendly.size()) ||
+            !tt::try_str_reserve(dst.email, src.email.size()))
+            return false;
+        dst.handle = src.handle;
+        dst.addrtype = src.addrtype;
+        dst.encoding = src.encoding;
+        dst.friendly = src.friendly;
+        dst.email = src.email;
+        return true;
+    }
     HRESULT WINAPI Next(ULONG cFetch, ADDRESSPROPS_SAT *prgAdr, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (pcFetched) *pcFetched = 0;
         if (cFetch > 0 && (!prgAdr || !tt_probe_write_array(prgAdr, cFetch, sizeof(ADDRESSPROPS_SAT))))
             return E_INVALIDARG;
         std::vector<MimeAddressEntry> batch;
-        tt::ScopedLock lk2(mu_);
-        while (batch.size() < cFetch && idx_ < items_.size()) batch.push_back(items_[idx_++]);
-        lk2.unlock();
+        {
+            tt::ScopedLock lk2(mu_);
+            size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
+            size_t take = std::min<size_t>(cFetch, avail);
+            if (take > 0 && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
+            for (size_t i = 0; i < take; i++) {
+                MimeAddressEntry c{};
+                if (!try_copy_addr(items_[idx_ + i], c)) return E_OUTOFMEMORY;
+                batch.push_back(std::move(c));
+            }
+            idx_ += take;
+        }
         std::vector<ADDRESSPROPS_SAT> built(batch.size());
         for (size_t i = 0; i < batch.size(); i++) {
             HRESULT hr = mime_fill_addr_props(batch[i], want_props_, &built[i]);
@@ -2884,9 +3039,20 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
     HRESULT WINAPI Clone(IMimeEnumAddressTypes_sat **ppEnum) override {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
-        tt::ScopedLock lk2(mu_);
-        auto copy = items_; size_t cur = idx_; DWORD wp = want_props_;
-        lk2.unlock();
+        std::vector<MimeAddressEntry> copy;
+        size_t cur = 0;
+        DWORD wp = 0;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
+            for (const auto &it : items_) {
+                MimeAddressEntry c{};
+                if (!try_copy_addr(it, c)) return E_OUTOFMEMORY;
+                copy.push_back(std::move(c));
+            }
+            cur = idx_;
+            wp = want_props_;
+        }
         auto *c = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(copy), wp);
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = cur;
@@ -2943,6 +3109,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (email) { size_t l = 0; if (!tt_safe_strnlen(email, 1, 1024, &l)) return E_INVALIDARG; se.assign(email, l); }
         if (sf.empty() && se.empty()) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_);
+        if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) { lk2.unlock(); return E_OUTOFMEMORY; }
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, addrtype, encoding, std::move(sf), std::move(se) });
         lk2.unlock();
@@ -2966,6 +3133,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         DWORD at = (in.dwProps & 0x04u) ? in.dwAdrType : 1u;
         DWORD enc = (in.dwProps & 0x800u) ? in.ietFriendly : 4u;
         tt::ScopedLock lk2(mu_);
+        if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) { lk2.unlock(); return E_OUTOFMEMORY; }
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, at, enc, std::move(sf), std::move(se) });
         lk2.unlock();
@@ -3010,7 +3178,13 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         MimeAddressEntry found;
         bool ok = false;
         tt::ScopedLock lk2(mu_);
-        for (const auto &e : entries_) if (e.handle == h) { found = e; ok = true; break; }
+        for (const auto &e : entries_) {
+            if (e.handle == h) {
+                if (!MimeEnumAddressTypesImpl::try_copy_addr(e, found)) { lk2.unlock(); return E_OUTOFMEMORY; }
+                ok = true;
+                break;
+            }
+        }
         lk2.unlock();
         if (!ok) return MIME_E_NOT_FOUND_;
         ADDRESSPROPS_SAT out{};
@@ -3027,7 +3201,13 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         MimeAddressEntry found;
         bool ok = false;
         tt::ScopedLock lk2(mu_);
-        for (const auto &e : entries_) if (e.addrtype & 3u) { found = e; ok = true; break; }
+        for (const auto &e : entries_) {
+            if (e.addrtype & 3u) {
+                if (!MimeEnumAddressTypesImpl::try_copy_addr(e, found)) { lk2.unlock(); return E_OUTOFMEMORY; }
+                ok = true;
+                break;
+            }
+        }
         lk2.unlock();
         if (!ok) return MIME_E_NOT_FOUND_;
         ADDRESSPROPS_SAT out{};
@@ -3050,9 +3230,18 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         list->cAdrs = 0;
         list->prgAdr = nullptr;
         std::vector<MimeAddressEntry> matched;
-        tt::ScopedLock lk2(mu_);
-        for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) matched.push_back(e);
-        lk2.unlock();
+        {
+            tt::ScopedLock lk2(mu_);
+            for (const auto &e : entries_) {
+                if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) {
+                    MimeAddressEntry c{};
+                    if (!MimeEnumAddressTypesImpl::try_copy_addr(e, c) ||
+                        !tt::try_vec_grow(matched, matched.size() + 1u))
+                        return E_OUTOFMEMORY;
+                    matched.push_back(std::move(c));
+                }
+            }
+        }
         if (matched.empty()) return S_OK;
         size_t bytes = 0;
         if (!tt::checked_mul(matched.size(), sizeof(ADDRESSPROPS_SAT), &bytes)) return E_OUTOFMEMORY;
@@ -3075,9 +3264,18 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!types || !tt_mem_writable(types, sizeof(void *))) return E_INVALIDARG;
         *types = nullptr;
         std::vector<MimeAddressEntry> matched;
-        tt::ScopedLock lk2(mu_);
-        for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) matched.push_back(e);
-        lk2.unlock();
+        {
+            tt::ScopedLock lk2(mu_);
+            for (const auto &e : entries_) {
+                if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) {
+                    MimeAddressEntry c{};
+                    if (!MimeEnumAddressTypesImpl::try_copy_addr(e, c) ||
+                        !tt::try_vec_grow(matched, matched.size() + 1u))
+                        return E_OUTOFMEMORY;
+                    matched.push_back(std::move(c));
+                }
+            }
+        }
         auto *en = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(matched), props);
         if (!en) return E_OUTOFMEMORY;
         *types = static_cast<IMimeEnumAddressTypes_sat *>(en);
@@ -3104,14 +3302,32 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!format || !tt_mem_writable(format, sizeof(LPSTR))) return E_INVALIDARG;
         *format = nullptr;
         std::string out;
-        tt::ScopedLock lk2(mu_);
-        for (const auto &e : entries_) {
-            if (addrtype != 0xFFFFFFFFu && !(e.addrtype & addrtype)) continue;
-            if (!out.empty()) out += ", ";
-            if (!e.friendly.empty() && !e.email.empty()) out += "\"" + e.friendly + "\" <" + e.email + ">";
-            else out += !e.email.empty() ? e.email : e.friendly;
+        {
+            tt::ScopedLock lk2(mu_);
+            size_t need = 0;
+            bool any = false;
+            for (const auto &e : entries_) {
+                if (addrtype != 0xFFFFFFFFu && !(e.addrtype & addrtype)) continue;
+                size_t add = (!e.friendly.empty() && !e.email.empty())
+                    ? (e.friendly.size() + e.email.size() + 5u)
+                    : (!e.email.empty() ? e.email.size() : e.friendly.size());
+                if ((any && __builtin_add_overflow(need, (size_t)2u, &need)) ||
+                    __builtin_add_overflow(need, add, &need))
+                    return E_OUTOFMEMORY;
+                any = true;
+            }
+            if (need > 0 && !tt::try_str_reserve(out, need)) return E_OUTOFMEMORY;
+            for (const auto &e : entries_) {
+                if (addrtype != 0xFFFFFFFFu && !(e.addrtype & addrtype)) continue;
+                if (!out.empty()) out.append(", ");
+                if (!e.friendly.empty() && !e.email.empty()) {
+                    out.push_back('"'); out.append(e.friendly); out.append("\" <");
+                    out.append(e.email); out.push_back('>');
+                } else {
+                    out.append(!e.email.empty() ? e.email : e.friendly);
+                }
+            }
         }
-        lk2.unlock();
         if (out.empty()) return MIME_E_NO_DATA_;
         char *dup = mime_dup_str(out);
         if (!dup) return E_OUTOFMEMORY;
@@ -3807,10 +4023,21 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         size_t hdr_len = 0;
         {
             std::string hdrs;
-            tt::ScopedLock lk3(bp->mu_);
-            for (const auto &kv : bp->headers_) { hdrs += kv.first + ": " + kv.second + "\r\n"; }
-            hdrs += "\r\n";
-            lk3.unlock();
+            {
+                tt::ScopedLock lk3(bp->mu_);
+                size_t need = 2u;
+                for (const auto &kv : bp->headers_) {
+                    if (__builtin_add_overflow(need, kv.first.size(), &need) ||
+                        __builtin_add_overflow(need, kv.second.size(), &need) ||
+                        __builtin_add_overflow(need, (size_t)4u, &need))
+                        return E_OUTOFMEMORY;
+                }
+                if (!tt::try_str_reserve(hdrs, need)) return E_OUTOFMEMORY;
+                for (const auto &kv : bp->headers_) {
+                    hdrs.append(kv.first); hdrs.append(": "); hdrs.append(kv.second); hdrs.append("\r\n");
+                }
+                hdrs.append("\r\n");
+            }
             hdr_len = hdrs.size();
             ghdrs = tt_heap_alloc(hdr_len, false);
             if (!ghdrs) return E_OUTOFMEMORY;
@@ -3963,9 +4190,13 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         MIME_FINDBODY_ fb{};
         memcpy(&fb, pFind, sizeof(fb));
         std::vector<BodyHold> snap;
-        tt::ScopedLock lk2(mu_);
-        for (size_t i = fb.dwReserved; i < bodies_.size(); i++) snap.push_back(bodies_[i]);
-        lk2.unlock();
+        {
+            tt::ScopedLock lk2(mu_);
+            if (fb.dwReserved < bodies_.size()) {
+                if (!tt::try_vec_grow(snap, bodies_.size() - fb.dwReserved)) return E_OUTOFMEMORY;
+                for (size_t i = fb.dwReserved; i < bodies_.size(); i++) snap.push_back(bodies_[i]);
+            }
+        }
         HRESULT hr = MIME_E_NOT_FOUND_;
         for (size_t j = 0; j < snap.size(); j++) {
             if (snap[j]->IsContentType(fb.pszPriType, fb.pszSubType) == S_OK) {
@@ -3996,9 +4227,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         b = find_body_locked(hBody);
         lk2.unlock();
         if (!b) return MIME_E_NOT_FOUND_;
+        std::string pri = "multipart";
         tt::ScopedLock lk3(b->mu_);
-        b->pri_type_ = "multipart";
-        b->sub_type_ = sub;
+        b->pri_type_ = std::move(pri);
+        b->sub_type_ = std::move(sub);
         b->dirty_ = true;
         HANDLE rh = b->handle_;
         lk3.unlock();
@@ -4169,8 +4401,15 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             BodyHold b;
             tt::ScopedLock lk2(mu_); b = find_body_locked(bh); lk2.unlock();
             if (b) {
+                std::string hn = "Content-Disposition";
+                std::string hv = "attachment; filename=\"" + fpath + "\"";
                 tt::ScopedLock lk3(b->mu_);
-                b->headers_.emplace_back("Content-Disposition", "attachment; filename=\"" + fpath + "\"");
+                if (!tt::try_vec_grow(b->headers_, b->headers_.size() + 1u)) {
+                    lk3.unlock();
+                    DeleteBody(bh, 0);
+                    return E_OUTOFMEMORY;
+                }
+                b->headers_.emplace_back(std::move(hn), std::move(hv));
                 lk3.unlock();
             }
         }
@@ -4198,11 +4437,20 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         }
         char cid[64];
         snprintf(cid, sizeof(cid), "cid:part-%llu@titania.local", (unsigned long long)(uintptr_t)bh);
-        tt::ScopedLock lk3(b->mu_);
-        b->headers_.emplace_back("Content-Location", url);
-        b->headers_.emplace_back("Content-ID", std::string("<") + (cid + 4) + ">");
-        b->is_attachment_ = true;
-        lk3.unlock();
+        std::string cl_name = "Content-Location";
+        std::string cid_name = "Content-ID";
+        std::string cid_val = std::string("<") + (cid + 4) + ">";
+        {
+            tt::ScopedLock lk3(b->mu_);
+            if (!tt::try_vec_grow(b->headers_, b->headers_.size() + 2u)) {
+                lk3.unlock();
+                DeleteBody(bh, 0);
+                return E_OUTOFMEMORY;
+            }
+            b->headers_.emplace_back(std::move(cl_name), std::move(url));
+            b->headers_.emplace_back(std::move(cid_name), std::move(cid_val));
+            b->is_attachment_ = true;
+        }
         if (pc) {
             char *dup = mime_dup_str(cid);
             if (!dup) { DeleteBody(bh, 0); return E_OUTOFMEMORY; }
@@ -4217,9 +4465,13 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (pc) *pc = 0;
         if (pp) *pp = nullptr;
         std::vector<HANDLE> att;
-        tt::ScopedLock lk2(mu_);
-        for (size_t i = 1; i < bodies_.size(); i++) att.push_back(bodies_[i]->handle_);
-        lk2.unlock();
+        {
+            tt::ScopedLock lk2(mu_);
+            if (bodies_.size() > 1u) {
+                if (!tt::try_vec_grow(att, bodies_.size() - 1u)) return E_OUTOFMEMORY;
+                for (size_t i = 1; i < bodies_.size(); i++) att.push_back(bodies_[i]->handle_);
+            }
+        }
         if (att.empty()) return S_OK;
         if (!pp) { if (pc) *pc = (ULONG)att.size(); return S_OK; } /* count-only: no allocation */
         HANDLE *arr = (HANDLE *)tt_CoTaskMemAlloc(sizeof(HANDLE) * att.size());
@@ -4235,13 +4487,28 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         auto *tbl = new (std::nothrow) MimeAddressTableImpl();
         if (!tbl) return E_OUTOFMEMORY;
         std::vector<std::pair<std::string, std::string>> hdrs;
-        tt::ScopedLock lk2(mu_);
-        if (!bodies_.empty() && bodies_[0]) {
-            tt::ScopedLock lk3(bodies_[0]->mu_);
-            hdrs = bodies_[0]->headers_;
-            lk3.unlock();
+        bool oom = false;
+        {
+            tt::ScopedLock lk2(mu_);
+            if (!bodies_.empty() && bodies_[0]) {
+                tt::ScopedLock lk3(bodies_[0]->mu_);
+                if (!tt::try_vec_grow(hdrs, bodies_[0]->headers_.size())) {
+                    oom = true;
+                } else {
+                    for (const auto &kv : bodies_[0]->headers_) {
+                        std::string k, v;
+                        if (!tt::try_str_reserve(k, kv.first.size()) ||
+                            !tt::try_str_reserve(v, kv.second.size())) {
+                            oom = true;
+                            break;
+                        }
+                        k = kv.first; v = kv.second;
+                        hdrs.emplace_back(std::move(k), std::move(v));
+                    }
+                }
+            }
         }
-        lk2.unlock();
+        if (oom) { tbl->Release(); return E_OUTOFMEMORY; }
         for (const auto &kv : hdrs) {
             DWORD at = 0;
             if (!strcasecmp(kv.first.c_str(), "From")) at = 0x01;
@@ -5277,7 +5544,16 @@ struct PStoreImpl final : IPStore_sat {
         if (!val.resize(cb)) return E_OUTOFMEMORY;
         if (cb && !tt_probe_peek_copy(val.data(), pb, cb)) return E_INVALIDARG;
         tt::ScopedLock lk2(g_pstore_mu);
-        g_pstore_items[k] = std::move(val);
+        auto it = g_pstore_items.find(k);
+        if (it != g_pstore_items.end()) {
+            it->second = std::move(val);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_pstore_items)::value_type) + sizeof(void *) * 4u + 64u)) {
+                lk2.unlock();
+                return E_OUTOFMEMORY;
+            }
+            g_pstore_items.emplace(std::move(k), std::move(val));
+        }
         lk2.unlock();
         return S_OK;
     }
@@ -6101,8 +6377,12 @@ static WINAPI BOOL tt_Ctl3dWinIniChange(void) { return TRUE; }
 
 static WINAPI BOOL tt_Ctl3dRegister(HINSTANCE hInst)
 {
+    uintptr_t k = (uintptr_t)hInst;
     tt::ScopedLock lk2(g_ctl3d_mu);
-    g_ctl3d_instances.insert((uintptr_t)hInst);
+    if (!g_ctl3d_instances.count(k)) {
+        if (!tt::try_hash_insert_probe(g_ctl3d_instances)) { lk2.unlock(); return FALSE; }
+        g_ctl3d_instances.insert(k);
+    }
     lk2.unlock();
     return TRUE;
 }
@@ -6121,9 +6401,20 @@ static WINAPI BOOL tt_Ctl3dUnregister(HINSTANCE hInst)
 static WINAPI BOOL tt_Ctl3dAutoSubclassEx(HINSTANCE hInst, DWORD dwFlags)
 {
     (void)dwFlags;
+    uintptr_t k = (uintptr_t)hInst;
     tt::ScopedLock lk2(g_ctl3d_mu);
-    g_ctl3d_instances.insert((uintptr_t)hInst);
-    g_ctl3d_autosub.insert((uintptr_t)hInst);
+    bool add_inst = !g_ctl3d_instances.count(k);
+    bool add_auto = !g_ctl3d_autosub.count(k);
+    size_t need = 0, need2 = 0;
+    if ((add_inst && !tt::hash_insert_probe_bytes(g_ctl3d_instances, &need)) ||
+        (add_auto && (!tt::hash_insert_probe_bytes(g_ctl3d_autosub, &need2) ||
+                      __builtin_add_overflow(need, need2, &need))) ||
+        (need > 0 && !tt::try_alloc_probe(need))) {
+        lk2.unlock();
+        return FALSE;
+    }
+    if (add_inst) g_ctl3d_instances.insert(k);
+    if (add_auto) g_ctl3d_autosub.insert(k);
     g_ctl3d_auto_global = true;
     lk2.unlock();
     return TRUE;
@@ -6152,8 +6443,12 @@ static WINAPI BOOL tt_Ctl3dSubclassDlgEx(HWND hwndDlg, DWORD grbit)
 {
     (void)grbit;
     if (!hwndDlg) return FALSE;
+    uintptr_t k = (uintptr_t)hwndDlg;
     tt::ScopedLock lk2(g_ctl3d_mu);
-    g_ctl3d_controls.insert((uintptr_t)hwndDlg);
+    if (!g_ctl3d_controls.count(k)) {
+        if (!tt::try_hash_insert_probe(g_ctl3d_controls)) { lk2.unlock(); return FALSE; }
+        g_ctl3d_controls.insert(k);
+    }
     lk2.unlock();
     return TRUE;
 }
@@ -6164,8 +6459,12 @@ static WINAPI BOOL tt_Ctl3dSubclassCtlEx(HWND hwnd, int ct)
 {
     (void)ct;
     if (!hwnd) return FALSE;
+    uintptr_t k = (uintptr_t)hwnd;
     tt::ScopedLock lk2(g_ctl3d_mu);
-    g_ctl3d_controls.insert((uintptr_t)hwnd);
+    if (!g_ctl3d_controls.count(k)) {
+        if (!tt::try_hash_insert_probe(g_ctl3d_controls)) { lk2.unlock(); return FALSE; }
+        g_ctl3d_controls.insert(k);
+    }
     lk2.unlock();
     return TRUE;
 }
@@ -6210,9 +6509,16 @@ static WINAPI WORD tt_Ctl3dSetStyle(HANDLE hinst, LPSTR lpszName, WORD grbit)
         if (!tt_safe_cstrnlen(lpszName, 256, &n)) return 0;
     }
     tt::ScopedLock lk(g_ctl3d_mu);
-    WORD prev = g_ctl3d_styles.count((uintptr_t)hinst) ? g_ctl3d_styles[(uintptr_t)hinst] : 0;
-    g_ctl3d_styles[(uintptr_t)hinst] = grbit;
-    return prev ? prev : grbit;
+    uintptr_t k = (uintptr_t)hinst;
+    auto it = g_ctl3d_styles.find(k);
+    if (it != g_ctl3d_styles.end()) {
+        WORD prev = it->second;
+        it->second = grbit;
+        return prev ? prev : grbit;
+    }
+    if (!tt::try_hash_insert_probe(g_ctl3d_styles)) return 0;
+    g_ctl3d_styles.emplace(k, grbit);
+    return grbit;
 }
 
 /* ==================================================================
@@ -6809,7 +7115,16 @@ static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     data.resize(dwSize);
     memcpy(data.data(), lpCC, dwSize);
     tt::ScopedLock lk2(g_misc_mu);
-    g_serial_cfg[key] = std::move(data);
+    auto it = g_serial_cfg.find(key);
+    if (it != g_serial_cfg.end()) {
+        it->second = std::move(data);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_serial_cfg)::value_type) + sizeof(void *) * 4u + 64u)) {
+            lk2.unlock();
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        g_serial_cfg.emplace(std::move(key), std::move(data));
+    }
     lk2.unlock();
     return ERROR_SUCCESS;
 }
@@ -7375,6 +7690,10 @@ static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
     std::vector<ULONG> types = { 18u, 17u, 23u };
     {
         tt::ScopedLock l(g_krb_ctx_lock);
+        size_t need = 0;
+        if (__builtin_add_overflow(types.size(), g_krb_reg_csys.size(), &need) ||
+            !tt::try_vec_grow(types, need))
+            return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
         for (const auto &kv : g_krb_reg_csys) {
             if (kv.first != 18u && kv.first != 17u && kv.first != 23u)
                 types.push_back(kv.first);
@@ -7404,6 +7723,10 @@ static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
     std::vector<ULONG> types = { 16u, 15u, 7u, 1u };
     {
         tt::ScopedLock l(g_krb_ctx_lock);
+        size_t need = 0;
+        if (__builtin_add_overflow(types.size(), g_krb_reg_csum.size(), &need) ||
+            !tt::try_vec_grow(types, need))
+            return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
         for (const auto &kv : g_krb_reg_csum) {
             if (kv.first != 16u && kv.first != 15u && kv.first != 7u && kv.first != 1u)
                 types.push_back(kv.first);
@@ -7517,9 +7840,16 @@ static WINAPI NTSTATUS tt_CDGenerateRandomBits(BYTE *pbBuffer, ULONG cbBuffer)
  * ================================================================== */
 static WINAPI BOOL tt_WINNLS32EnableIME(HWND hWnd, BOOL fEnable)
 {
+    uintptr_t k = (uintptr_t)hWnd;
     tt::ScopedLock lk2(g_misc_mu);
-    BOOL prev = g_ime_state.count((uintptr_t)hWnd) ? g_ime_state[(uintptr_t)hWnd] : FALSE;
-    g_ime_state[(uintptr_t)hWnd] = fEnable ? TRUE : FALSE;
+    auto it = g_ime_state.find(k);
+    BOOL prev = FALSE;
+    if (it != g_ime_state.end()) {
+        prev = it->second;
+        it->second = fEnable ? TRUE : FALSE;
+    } else if (tt::try_hash_insert_probe(g_ime_state)) {
+        g_ime_state.emplace(k, fEnable ? TRUE : FALSE);
+    }
     g_ime_state_count.store(g_ime_state.size() + g_ime_conv_modes.size(), std::memory_order_release);
     lk2.unlock();
     return prev;
@@ -7632,9 +7962,16 @@ static WINAPI LRESULT tt_IME32SendIMEMessageEx(HWND hWnd, LPARAM lParam)
         ret = 0x000A0000;
         break;
     case 0x0010u: /* IME_SETCONVERSIONMODE */ {
+        uintptr_t k = (uintptr_t)hWnd;
         tt::ScopedLock lk(g_misc_mu);
-        DWORD prev = g_ime_conv_modes.count((uintptr_t)hWnd) ? g_ime_conv_modes[(uintptr_t)hWnd] : 0u;
-        g_ime_conv_modes[(uintptr_t)hWnd] = (DWORD)st.wParam;
+        auto it = g_ime_conv_modes.find(k);
+        DWORD prev = 0u;
+        if (it != g_ime_conv_modes.end()) {
+            prev = it->second;
+            it->second = (DWORD)st.wParam;
+        } else if (tt::try_hash_insert_probe(g_ime_conv_modes)) {
+            g_ime_conv_modes.emplace(k, (DWORD)st.wParam);
+        }
         g_ime_state_count.store(g_ime_state.size() + g_ime_conv_modes.size(), std::memory_order_release);
         ret = (LRESULT)prev;
         break;
@@ -7675,8 +8012,13 @@ static WINAPI DWORD tt_TraceRegisterExW(LPCWSTR lpszCallerName, DWORD dwFlags)
     std::string nm = w2a(lpszCallerName);
     if (nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
     tt::ScopedLock lk2(g_misc_mu);
+    if (!tt::try_hash_insert_probe(g_trace_clients)) {
+        lk2.unlock();
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0xFFFFFFFFu;
+    }
     DWORD id = g_next_trace_id++;
-    g_trace_clients[id] = { nm, dwFlags };
+    g_trace_clients.emplace(id, TraceClient_{ std::move(nm), dwFlags });
     lk2.unlock();
     return id;
 }

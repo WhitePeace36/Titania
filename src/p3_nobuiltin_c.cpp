@@ -1936,15 +1936,19 @@ static WINAPI JsErrorCode tt_JsCollectGarbage(JsRuntimeHandle runtime)
     tt::UnwindUndo cbs_undo(obj_cbs, [](void *p) { delete static_cast<ObjCbList *>(p); });
     JsBeforeCollectCallback bc = nullptr;
     void *bc_state = nullptr;
+    bool oom = false;
     {
         tt::ScopedLock lk(rt->mu);
         bc = rt->before_collect_cb;
         bc_state = rt->before_collect_state;
         for (JsValueObj *v : rt->values) {
-            if (v->before_collect_cb && v->ext_ref.load(std::memory_order_relaxed) == 0)
+            if (v->before_collect_cb && v->ext_ref.load(std::memory_order_relaxed) == 0) {
+                if (!tt::try_vec_grow(*obj_cbs, obj_cbs->size() + 1u)) { oom = true; break; }
                 obj_cbs->push_back({v->before_collect_cb, {(JsRef)v, v->before_collect_state}});
+            }
         }
     }
+    if (oom) { cbs_undo.end(); delete obj_cbs; return JsErrorOutOfMemory; }
     if (bc && tt_code_callable((const void *)bc)) { tt::AppCall ac; bc(bc_state); }
     for (auto &item : *obj_cbs) {
         if (!tt_code_callable((const void *)item.first)) continue;
@@ -4447,7 +4451,7 @@ static void *mph_alloc_common(HANDLE hHeap, size_t size)
     bool dead = false;
     {
         tt::ScopedLock lk(h->mu);
-        if (h->destroyed) {
+        if (h->destroyed || (!h->allocs.count(p) && !tt::try_hash_insert_probe(h->allocs))) {
             dead = true;
         } else {
             h->allocs[p] = size;
@@ -4669,9 +4673,16 @@ static void *rnh_alloc_impl(void *heap, size_t size, void (WINAPI *finalizer)(vo
     if (finalizer && !tt_code_callable((const void *)finalizer)) return nullptr;
     void *p = tt_heap_alloc(size ? size : 1u, true);
     if (!p) return nullptr;
-    RecyclerNativeState &s = rnh_state();
-    tt::ScopedLock lk(s.mu);
-    s.allocs[p] = { p, size, 1u, true, finalizer };
+    bool ins_ok = false;
+    {
+        RecyclerNativeState &s = rnh_state();
+        tt::ScopedLock lk(s.mu);
+        if (s.allocs.count(p) || tt::try_hash_insert_probe(s.allocs)) {
+            s.allocs[p] = { p, size, 1u, true, finalizer };
+            ins_ok = true;
+        }
+    }
+    if (!ins_ok) { tt_heap_free(p); return nullptr; }
     return p;
 }
 
@@ -4724,21 +4735,29 @@ static WINAPI BOOL tt_RecyclerNativeHeapCollectGarbageInThread(void *heap)
     (void)heap;
     auto *cs = new (std::nothrow) RnhCollectState();
     if (!cs) return FALSE;
+    bool oom = false;
     {
         RecyclerNativeState &s = rnh_state();
         tt::ScopedLock lk(s.mu);
-        for (auto it = s.allocs.begin(); it != s.allocs.end(); ) {
-            if (it->second.root_ref == 0) {
-                cs->to_free.push_back({it->first, it->second.finalizer});
-                for (RecyclerWeakRefObj *w : s.weaks) {
-                    if (w->target == it->first) { w->target = nullptr; w->cleaned_up = true; }
+        size_t cnt = 0;
+        for (const auto &kv : s.allocs) if (kv.second.root_ref == 0) cnt++;
+        if (cnt > 0 && !tt::try_vec_grow(cs->to_free, cnt)) {
+            oom = true;
+        } else {
+            for (auto it = s.allocs.begin(); it != s.allocs.end(); ) {
+                if (it->second.root_ref == 0) {
+                    cs->to_free.push_back({it->first, it->second.finalizer});
+                    for (RecyclerWeakRefObj *w : s.weaks) {
+                        if (w->target == it->first) { w->target = nullptr; w->cleaned_up = true; }
+                    }
+                    it = s.allocs.erase(it);
+                } else {
+                    ++it;
                 }
-                it = s.allocs.erase(it);
-            } else {
-                ++it;
             }
         }
     }
+    if (oom) { delete cs; return FALSE; }
     tt::UnwindUndo undo(cs, rnh_collect_cleanup);
     for (auto &item : cs->to_free) {
         if (item.second && tt_code_callable((const void *)item.second)) { tt::AppCall ac; item.second(item.first); }
@@ -4758,15 +4777,22 @@ static WINAPI void *tt_RecyclerNativeHeapCreateWeakReference(void *heap, void *o
     RecyclerNativeState &s = rnh_state();
     auto *w = new (std::nothrow) RecyclerWeakRefObj();
     if (!w) return nullptr;
-    tt::ScopedLock lk(s.mu);
-    if (s.allocs.find(obj) == s.allocs.end()) {
-        w->target = nullptr;
-        w->cleaned_up = true;
-    } else {
-        w->target = obj;
-        w->cleaned_up = false;
+    bool ins_ok = false;
+    {
+        tt::ScopedLock lk(s.mu);
+        if (tt::try_hash_insert_probe(s.weaks)) {
+            if (s.allocs.find(obj) == s.allocs.end()) {
+                w->target = nullptr;
+                w->cleaned_up = true;
+            } else {
+                w->target = obj;
+                w->cleaned_up = false;
+            }
+            s.weaks.insert(w);
+            ins_ok = true;
+        }
     }
-    s.weaks.insert(w);
+    if (!ins_ok) { delete w; return nullptr; }
     return (void *)w;
 }
 
@@ -5035,27 +5061,76 @@ static bool npp_valid_blob_locked(NppToolsState &s, HBLOB h, NppBlobObj **out)
     return true;
 }
 
-static void npp_set_str_locked(NppBlobObj *b, const std::string &own, const std::string &cat,
-                               const std::string &tag, const std::string &val)
+static bool npp_try_lower(std::string_view in, std::string &out) noexcept
 {
-    std::string ol = ascii_lower(own), cl = ascii_lower(cat), tl = ascii_lower(tag);
-    auto &e = b->data[ol][cl][tl];
-    e.owner = own;
-    e.category = cat;
-    e.tag = tag;
-    e.values.clear();
-    e.values.push_back(val);
+    out.clear();
+    if (!tt::try_str_reserve(out, in.size())) return false;
+    for (char c : in)
+        out.push_back((c >= 'A' && c <= 'Z') ? (char)(c + 32) : c);
+    return true;
 }
 
-static bool npp_get_str_locked(NppBlobObj *b, const std::string &own, const std::string &cat,
-                               const std::string &tag, std::string *out)
+static bool npp_set_str_locked(NppBlobObj *b, std::string_view own, std::string_view cat,
+                               std::string_view tag, std::string_view val)
 {
-    auto io = b->data.find(ascii_lower(own));
+    std::string ol, cl, tl, own_c, cat_c, tag_c, val_c;
+    std::vector<std::string> vals_c;
+    if (!npp_try_lower(own, ol) || !npp_try_lower(cat, cl) || !npp_try_lower(tag, tl) ||
+        !tt::try_str_reserve(own_c, own.size()) || !tt::try_str_reserve(cat_c, cat.size()) ||
+        !tt::try_str_reserve(tag_c, tag.size()) || !tt::try_str_reserve(val_c, val.size()) ||
+        !tt::try_vec_grow(vals_c, 1u))
+        return false;
+    own_c.assign(own.data(), own.size());
+    cat_c.assign(cat.data(), cat.size());
+    tag_c.assign(tag.data(), tag.size());
+    val_c.assign(val.data(), val.size());
+    vals_c.push_back(std::move(val_c));
+
+    auto io = b->data.find(ol);
+    size_t probe_bytes = 0;
+    using OwnerMap = decltype(b->data);
+    using CatMap = OwnerMap::mapped_type;
+    using TagMap = CatMap::mapped_type;
+    constexpr size_t kOwnNode = sizeof(OwnerMap::value_type) + sizeof(void *) * 4u + 64u;
+    constexpr size_t kCatNode = sizeof(CatMap::value_type) + sizeof(void *) * 4u + 64u;
+    constexpr size_t kTagNode = sizeof(TagMap::value_type) + sizeof(void *) * 4u + 64u;
+    if (io == b->data.end()) {
+        probe_bytes = kOwnNode + kCatNode + kTagNode;
+    } else {
+        auto ic = io->second.find(cl);
+        if (ic == io->second.end()) {
+            probe_bytes = kCatNode + kTagNode;
+        } else if (ic->second.find(tl) == ic->second.end()) {
+            probe_bytes = kTagNode;
+        }
+    }
+    if (probe_bytes > 0 && !tt::try_alloc_probe(probe_bytes)) return false;
+
+    if (io == b->data.end()) io = b->data.emplace(std::move(ol), CatMap{}).first;
+    auto ic = io->second.find(cl);
+    if (ic == io->second.end()) ic = io->second.emplace(std::move(cl), TagMap{}).first;
+    auto it = ic->second.find(tl);
+    if (it == ic->second.end()) it = ic->second.emplace(std::move(tl), NppBlobObj::Entry{}).first;
+    auto &e = it->second;
+    e.owner = std::move(own_c);
+    e.category = std::move(cat_c);
+    e.tag = std::move(tag_c);
+    e.values = std::move(vals_c);
+    return true;
+}
+
+static bool npp_get_str_locked(NppBlobObj *b, std::string_view own, std::string_view cat,
+                               std::string_view tag, std::string *out)
+{
+    std::string ol, cl, tl;
+    if (!npp_try_lower(own, ol) || !npp_try_lower(cat, cl) || !npp_try_lower(tag, tl)) return false;
+    auto io = b->data.find(ol);
     if (io == b->data.end()) return false;
-    auto ic = io->second.find(ascii_lower(cat));
+    auto ic = io->second.find(cl);
     if (ic == io->second.end()) return false;
-    auto it = ic->second.find(ascii_lower(tag));
+    auto it = ic->second.find(tl);
     if (it == ic->second.end() || it->second.values.empty()) return false;
+    if (!tt::try_str_reserve(*out, it->second.values[0].size())) return false;
     *out = it->second.values[0];
     return true;
 }
@@ -5220,24 +5295,28 @@ static WINAPI DWORD tt_RemoveFromBlob(HBLOB hBlob, const char *pOwnerName, const
     if (pCategoryName && !read_guest_astr(pCategoryName, &cat)) return NMERR_INVALID_PARAMETER_;
     if (pTagName && !read_guest_astr(pTagName, &tag)) return NMERR_INVALID_PARAMETER_;
 
+    std::string own_l = ascii_lower(own);
+    std::string cat_l = pCategoryName ? ascii_lower(cat) : std::string{};
+    std::string tag_l = pTagName ? ascii_lower(tag) : std::string{};
+
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
-    auto io = b->data.find(ascii_lower(own));
+    auto io = b->data.find(own_l);
     if (io == b->data.end()) return NMERR_BLOB_OWNER_NOT_FOUND_;
     if (!pCategoryName) {
         b->data.erase(io);
         return NMERR_SUCCESS_;
     }
-    auto ic = io->second.find(ascii_lower(cat));
+    auto ic = io->second.find(cat_l);
     if (ic == io->second.end()) return NMERR_BLOB_CATEGORY_NOT_FOUND_;
     if (!pTagName) {
         io->second.erase(ic);
         if (io->second.empty()) b->data.erase(io);
         return NMERR_SUCCESS_;
     }
-    auto it = ic->second.find(ascii_lower(tag));
+    auto it = ic->second.find(tag_l);
     if (it == ic->second.end()) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
     ic->second.erase(it);
     if (ic->second.empty()) io->second.erase(ic);
@@ -5258,7 +5337,7 @@ static WINAPI DWORD tt_SetStringInBlob(HBLOB hBlob, const char *pOwnerName, cons
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
-    npp_set_str_locked(b, own, cat, tag, val);
+    if (!npp_set_str_locked(b, own, cat, tag, val)) return NMERR_OUT_OF_MEMORY_;
     return NMERR_SUCCESS_;
 }
 
@@ -5329,19 +5408,27 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     std::string own, cat, tag;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
         return NMERR_INVALID_PARAMETER_;
+    std::string own_l = ascii_lower(own), cat_l = ascii_lower(cat), tag_l = ascii_lower(tag);
     std::vector<std::string> vals;
     {
         NppToolsState &s = npp_state();
         tt::ScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
-        auto io = b->data.find(ascii_lower(own));
+        auto io = b->data.find(own_l);
         if (io == b->data.end()) return NMERR_BLOB_OWNER_NOT_FOUND_;
-        auto ic = io->second.find(ascii_lower(cat));
+        auto ic = io->second.find(cat_l);
         if (ic == io->second.end()) return NMERR_BLOB_CATEGORY_NOT_FOUND_;
-        auto it = ic->second.find(ascii_lower(tag));
+        auto it = ic->second.find(tag_l);
         if (it == ic->second.end() || it->second.values.empty()) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
-        vals = it->second.values;
+        const auto &src = it->second.values;
+        if (!tt::try_vec_grow(vals, src.size())) return NMERR_OUT_OF_MEMORY_;
+        for (const auto &sv : src) {
+            std::string cp;
+            if (!tt::try_str_reserve(cp, sv.size())) return NMERR_OUT_OF_MEMORY_;
+            cp = sv;
+            vals.push_back(std::move(cp));
+        }
     }
     size_t arr_bytes = 0;
     if (!tt::checked_mul(vals.size(), sizeof(const char *), &arr_bytes)) return NMERR_OUT_OF_MEMORY_;
@@ -5445,7 +5532,7 @@ static WINAPI DWORD tt_SetDwordInBlob(HBLOB hBlob, const char *pOwnerName, const
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
-    npp_set_str_locked(b, own, cat, tag, buf);
+    if (!npp_set_str_locked(b, own, cat, tag, buf)) return NMERR_OUT_OF_MEMORY_;
     return NMERR_SUCCESS_;
 }
 
@@ -5485,7 +5572,7 @@ static WINAPI DWORD tt_SetMacAddressInBlob(HBLOB hBlob, const char *pOwnerName, 
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
-    npp_set_str_locked(b, own, cat, tag, buf);
+    if (!npp_set_str_locked(b, own, cat, tag, buf)) return NMERR_OUT_OF_MEMORY_;
     return NMERR_SUCCESS_;
 }
 
@@ -5531,7 +5618,7 @@ static WINAPI DWORD tt_SetClassIDInBlob(HBLOB hBlob, const char *pOwnerName, con
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
-    npp_set_str_locked(b, own, cat, tag, buf);
+    if (!npp_set_str_locked(b, own, cat, tag, buf)) return NMERR_OUT_OF_MEMORY_;
     return NMERR_SUCCESS_;
 }
 
@@ -5572,11 +5659,11 @@ static WINAPI DWORD tt_SetNetworkInfoInBlob(HBLOB hBlob, const NppNetworkInfo *p
     b->netinfo = ni;
     char buf[32];
     snprintf(buf, sizeof(buf), "%u", (unsigned)ni.MacType);
-    npp_set_str_locked(b, "NPP", "NetworkInfo", "MacType", buf);
+    if (!npp_set_str_locked(b, "NPP", "NetworkInfo", "MacType", buf)) return NMERR_OUT_OF_MEMORY_;
     snprintf(buf, sizeof(buf), "%u", (unsigned)ni.LinkSpeed);
-    npp_set_str_locked(b, "NPP", "NetworkInfo", "LinkSpeed", buf);
+    if (!npp_set_str_locked(b, "NPP", "NetworkInfo", "LinkSpeed", buf)) return NMERR_OUT_OF_MEMORY_;
     snprintf(buf, sizeof(buf), "%u", (unsigned)ni.Flags);
-    npp_set_str_locked(b, "NPP", "NetworkInfo", "Flags", buf);
+    if (!npp_set_str_locked(b, "NPP", "NetworkInfo", "Flags", buf)) return NMERR_OUT_OF_MEMORY_;
     return NMERR_SUCCESS_;
 }
 
@@ -5822,14 +5909,22 @@ static WINAPI DWORD tt_GetNPPTriggerFromBlob(HBLOB hBlob, NppTrigger *pTrigger, 
 
 static constexpr uint32_t kNppWireMagic = 0x4250504Eu; /* 'NPPB' */
 
-static void wire_put_u32(std::vector<uint8_t> &v, uint32_t x)
+static bool wire_put_bytes(std::vector<uint8_t> &v, const void *p, size_t n) noexcept
 {
-    uint8_t b[4]; memcpy(b, &x, 4); v.insert(v.end(), b, b + 4);
+    if (!n) return true;
+    size_t need = 0;
+    if (__builtin_add_overflow(v.size(), n, &need) || !tt::try_vec_grow(v, need)) return false;
+    const uint8_t *bp = static_cast<const uint8_t *>(p);
+    v.insert(v.end(), bp, bp + n);
+    return true;
 }
-static void wire_put_str(std::vector<uint8_t> &v, const std::string &s)
+static bool wire_put_u32(std::vector<uint8_t> &v, uint32_t x) noexcept
 {
-    wire_put_u32(v, (uint32_t)s.size());
-    if (!s.empty()) v.insert(v.end(), s.begin(), s.end());
+    uint8_t b[4]; memcpy(b, &x, 4); return wire_put_bytes(v, b, 4);
+}
+static bool wire_put_str(std::vector<uint8_t> &v, const std::string &s) noexcept
+{
+    return wire_put_u32(v, (uint32_t)s.size()) && wire_put_bytes(v, s.data(), s.size());
 }
 static bool wire_get_u32(const uint8_t *buf, size_t len, size_t &off, uint32_t *out)
 {
@@ -5860,55 +5955,51 @@ static bool npp_serialize_blob_locked(const NppBlobObj *b, std::vector<uint8_t> 
     for (const auto &okv : b->data)
         for (const auto &ckv : okv.second)
             entry_count += (uint32_t)ckv.second.size();
-    wire_put_u32(body, entry_count);
+    if (!wire_put_u32(body, entry_count)) return false;
     for (const auto &okv : b->data) {
         for (const auto &ckv : okv.second) {
             for (const auto &tkv : ckv.second) {
-                wire_put_str(body, tkv.second.owner);
-                wire_put_str(body, tkv.second.category);
-                wire_put_str(body, tkv.second.tag);
-                wire_put_u32(body, (uint32_t)tkv.second.values.size());
-                for (const auto &val : tkv.second.values) wire_put_str(body, val);
+                if (!wire_put_str(body, tkv.second.owner) ||
+                    !wire_put_str(body, tkv.second.category) ||
+                    !wire_put_str(body, tkv.second.tag) ||
+                    !wire_put_u32(body, (uint32_t)tkv.second.values.size()))
+                    return false;
+                for (const auto &val : tkv.second.values)
+                    if (!wire_put_str(body, val)) return false;
             }
         }
     }
     uint32_t flags = (b->has_netinfo ? 1u : 0u) | (b->has_addr_filter ? 2u : 0u) |
                      (b->has_etype_sap ? 4u : 0u) | (b->has_pattern_filter ? 8u : 0u) |
                      (b->has_trigger ? 16u : 0u);
-    wire_put_u32(body, flags);
-    if (b->has_netinfo) {
-        const uint8_t *p = (const uint8_t *)&b->netinfo;
-        body.insert(body.end(), p, p + sizeof(b->netinfo));
-    }
-    if (b->has_addr_filter) {
-        const uint8_t *p = (const uint8_t *)&b->addr_filter;
-        body.insert(body.end(), p, p + sizeof(b->addr_filter));
-    }
+    if (!wire_put_u32(body, flags)) return false;
+    if (b->has_netinfo && !wire_put_bytes(body, &b->netinfo, sizeof(b->netinfo))) return false;
+    if (b->has_addr_filter && !wire_put_bytes(body, &b->addr_filter, sizeof(b->addr_filter))) return false;
     if (b->has_etype_sap) {
-        wire_put_u32(body, b->etype_sap_flags);
-        wire_put_u32(body, (uint32_t)b->sap_table.size());
-        body.insert(body.end(), b->sap_table.begin(), b->sap_table.end());
-        wire_put_u32(body, (uint32_t)b->etype_table.size());
-        if (!b->etype_table.empty()) {
-            const uint8_t *p = (const uint8_t *)b->etype_table.data();
-            body.insert(body.end(), p, p + b->etype_table.size() * sizeof(uint16_t));
-        }
+        size_t et_bytes = 0;
+        if (!wire_put_u32(body, b->etype_sap_flags) ||
+            !wire_put_u32(body, (uint32_t)b->sap_table.size()) ||
+            !wire_put_bytes(body, b->sap_table.data(), b->sap_table.size()) ||
+            !wire_put_u32(body, (uint32_t)b->etype_table.size()) ||
+            __builtin_mul_overflow(b->etype_table.size(), sizeof(uint16_t), &et_bytes) ||
+            !wire_put_bytes(body, b->etype_table.data(), et_bytes))
+            return false;
     }
     if (b->has_pattern_filter) {
-        wire_put_u32(body, (uint32_t)b->pattern_expr.size());
-        body.insert(body.end(), b->pattern_expr.begin(), b->pattern_expr.end());
+        if (!wire_put_u32(body, (uint32_t)b->pattern_expr.size()) ||
+            !wire_put_bytes(body, b->pattern_expr.data(), b->pattern_expr.size()))
+            return false;
     }
-    if (b->has_trigger) {
-        const uint8_t *p = (const uint8_t *)&b->trigger;
-        body.insert(body.end(), p, p + sizeof(b->trigger));
-    }
+    if (b->has_trigger && !wire_put_bytes(body, &b->trigger, sizeof(b->trigger))) return false;
     if (body.size() > UINT32_MAX - 16u) return false;
     out->clear();
-    wire_put_u32(*out, kNppWireMagic);
-    wire_put_u32(*out, 1u);
-    wire_put_u32(*out, (uint32_t)body.size());
-    wire_put_u32(*out, body.empty() ? 0u : tt_crc32(body.data(), body.size()));
-    out->insert(out->end(), body.begin(), body.end());
+    if (!tt::try_vec_grow(*out, body.size() + 16u) ||
+        !wire_put_u32(*out, kNppWireMagic) ||
+        !wire_put_u32(*out, 1u) ||
+        !wire_put_u32(*out, (uint32_t)body.size()) ||
+        !wire_put_u32(*out, body.empty() ? 0u : tt_crc32(body.data(), body.size())) ||
+        !wire_put_bytes(*out, body.data(), body.size()))
+        return false;
     return true;
 }
 
@@ -6110,15 +6201,51 @@ static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName
         tt::ScopedLock lk(s.mu);
         NppBlobObj *b = nullptr;
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
+        size_t need = 0;
         for (const auto &okv : b->data) {
             bool wrote_owner = false;
             for (const auto &ckv : okv.second) {
                 bool wrote_cat = false;
                 for (const auto &tkv : ckv.second) {
-                    if (!wrote_owner) { text += "[" + tkv.second.owner + "]\n"; wrote_owner = true; }
-                    if (!wrote_cat) { text += "  [" + tkv.second.category + "]\n"; wrote_cat = true; }
-                    for (const auto &v : tkv.second.values)
-                        text += "    " + tkv.second.tag + " = " + v + "\n";
+                    if (!wrote_owner) {
+                        if (__builtin_add_overflow(need, tkv.second.owner.size(), &need) ||
+                            __builtin_add_overflow(need, (size_t)3u, &need))
+                            return NMERR_OUT_OF_MEMORY_;
+                        wrote_owner = true;
+                    }
+                    if (!wrote_cat) {
+                        if (__builtin_add_overflow(need, tkv.second.category.size(), &need) ||
+                            __builtin_add_overflow(need, (size_t)5u, &need))
+                            return NMERR_OUT_OF_MEMORY_;
+                        wrote_cat = true;
+                    }
+                    for (const auto &v : tkv.second.values) {
+                        if (__builtin_add_overflow(need, tkv.second.tag.size(), &need) ||
+                            __builtin_add_overflow(need, v.size(), &need) ||
+                            __builtin_add_overflow(need, (size_t)8u, &need))
+                            return NMERR_OUT_OF_MEMORY_;
+                    }
+                }
+            }
+        }
+        if (need > 0 && !tt::try_str_reserve(text, need)) return NMERR_OUT_OF_MEMORY_;
+        for (const auto &okv : b->data) {
+            bool wrote_owner = false;
+            for (const auto &ckv : okv.second) {
+                bool wrote_cat = false;
+                for (const auto &tkv : ckv.second) {
+                    if (!wrote_owner) {
+                        text.push_back('['); text.append(tkv.second.owner); text.append("]\n");
+                        wrote_owner = true;
+                    }
+                    if (!wrote_cat) {
+                        text.append("  ["); text.append(tkv.second.category); text.append("]\n");
+                        wrote_cat = true;
+                    }
+                    for (const auto &v : tkv.second.values) {
+                        text.append("    "); text.append(tkv.second.tag); text.append(" = ");
+                        text.append(v); text.push_back('\n');
+                    }
                 }
             }
         }
@@ -6197,13 +6324,13 @@ static WINAPI DWORD tt_FindUnknownBlobCategories(HBLOB hBlob, const char *pOwner
     std::string own, known_cat;
     if (!read_guest_astr(pOwnerName, &own)) return NMERR_INVALID_PARAMETER_;
     if (pKnownCategory && !read_guest_astr(pKnownCategory, &known_cat)) return NMERR_INVALID_PARAMETER_;
-    std::string known_l = ascii_lower(known_cat);
+    std::string own_l = ascii_lower(own), known_l = ascii_lower(known_cat);
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr, *eb = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (hErrorBlob) npp_valid_blob_locked(s, hErrorBlob, &eb);
-    auto io = b->data.find(ascii_lower(own));
+    auto io = b->data.find(own_l);
     if (io == b->data.end()) return NMERR_SUCCESS_;
     bool found_unknown = false;
     for (const auto &ckv : io->second) {
@@ -6211,7 +6338,8 @@ static WINAPI DWORD tt_FindUnknownBlobCategories(HBLOB hBlob, const char *pOwner
         if (known_l.empty() && (ckv.first == "networkinfo" || ckv.first == "config" ||
                                 ckv.first == "locations" || ckv.first == "trigger")) continue;
         found_unknown = true;
-        if (eb) npp_set_str_locked(eb, own, ckv.first, "UnknownCategory", "TRUE");
+        if (eb && !npp_set_str_locked(eb, own, ckv.first, "UnknownCategory", "TRUE"))
+            return NMERR_OUT_OF_MEMORY_;
     }
     return found_unknown ? NMERR_UNKNOWN_CATEGORY_ : NMERR_SUCCESS_;
 }
@@ -6222,15 +6350,15 @@ static WINAPI DWORD tt_FindUnknownBlobTags(HBLOB hBlob, const char *pOwnerName, 
     std::string own, cat, known_tag;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat)) return NMERR_INVALID_PARAMETER_;
     if (pKnownTag && !read_guest_astr(pKnownTag, &known_tag)) return NMERR_INVALID_PARAMETER_;
-    std::string known_l = ascii_lower(known_tag);
+    std::string own_l = ascii_lower(own), cat_l = ascii_lower(cat), known_l = ascii_lower(known_tag);
     NppToolsState &s = npp_state();
     tt::ScopedLock lk(s.mu);
     NppBlobObj *b = nullptr, *eb = nullptr;
     if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
     if (hErrorBlob) npp_valid_blob_locked(s, hErrorBlob, &eb);
-    auto io = b->data.find(ascii_lower(own));
+    auto io = b->data.find(own_l);
     if (io == b->data.end()) return NMERR_SUCCESS_;
-    auto ic = io->second.find(ascii_lower(cat));
+    auto ic = io->second.find(cat_l);
     if (ic == io->second.end()) return NMERR_SUCCESS_;
     bool found_unknown = false;
     for (const auto &tkv : ic->second) {
@@ -6238,9 +6366,22 @@ static WINAPI DWORD tt_FindUnknownBlobTags(HBLOB hBlob, const char *pOwnerName, 
         if (known_l.empty() && (tkv.first == "mactype" || tkv.first == "linkspeed" ||
                                 tkv.first == "flags" || tkv.first == "name" || tkv.first == "remote")) continue;
         found_unknown = true;
-        if (eb) npp_set_str_locked(eb, own, cat, tkv.second.tag, "UnknownTag");
+        if (eb && !npp_set_str_locked(eb, own, cat, tkv.second.tag, "UnknownTag"))
+            return NMERR_OUT_OF_MEMORY_;
     }
     return found_unknown ? NMERR_UNKNOWN_TAG_ : NMERR_SUCCESS_;
+}
+
+static bool ascii_ieq(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
 }
 
 static bool npp_blob_matches_filter_locked(const NppBlobObj *candidate, const NppBlobObj *filter)
@@ -6256,7 +6397,7 @@ static bool npp_blob_matches_filter_locked(const NppBlobObj *candidate, const Np
                 auto it = ic->second.find(tkv.first);
                 if (it == ic->second.end() || it->second.values.empty()) return false;
                 if (!tkv.second.values.empty() && !tkv.second.values[0].empty()) {
-                    if (ascii_lower(it->second.values[0]) != ascii_lower(tkv.second.values[0]))
+                    if (!ascii_ieq(it->second.values[0], tkv.second.values[0]))
                         return false;
                 }
             }
@@ -6284,8 +6425,7 @@ static WINAPI BOOL tt_IsRemoteNPP(HBLOB hBlob)
     if (b->has_netinfo && (b->netinfo.Flags & NETWORKINFO_FLAGS_REMOTE_NAL_)) return TRUE;
     std::string val;
     if (npp_get_str_locked(b, "NPP", "Config", "Remote", &val)) {
-        std::string lv = ascii_lower(val);
-        if (lv == "true" || lv == "1") return TRUE;
+        if (ascii_ieq(val, "true") || val == "1") return TRUE;
     }
     if (npp_get_str_locked(b, "NPP", "Locations", "MachineName", &val) && !val.empty()) return TRUE;
     return FALSE;
@@ -6307,11 +6447,14 @@ static NppBlobObj *npp_make_default_adapter_blob()
     memcpy(b->netinfo.NodeName, "TITANIA-NIC0", 13);
     b->netinfo.PModeSupported = TRUE;
     memcpy(b->netinfo.Comment, "Titania Virtual Ethernet", 25);
-    npp_set_str_locked(b, "NPP", "NetworkInfo", "MacType", "1");
-    npp_set_str_locked(b, "NPP", "NetworkInfo", "LinkSpeed", "1000000000");
-    npp_set_str_locked(b, "NPP", "Config", "Name", "Titania Virtual Ethernet");
-    npp_set_str_locked(b, "NPP", "Config", "InterfaceName", "eth0");
-    npp_set_str_locked(b, "NPP", "Config", "Remote", "FALSE");
+    if (!npp_set_str_locked(b, "NPP", "NetworkInfo", "MacType", "1") ||
+        !npp_set_str_locked(b, "NPP", "NetworkInfo", "LinkSpeed", "1000000000") ||
+        !npp_set_str_locked(b, "NPP", "Config", "Name", "Titania Virtual Ethernet") ||
+        !npp_set_str_locked(b, "NPP", "Config", "InterfaceName", "eth0") ||
+        !npp_set_str_locked(b, "NPP", "Config", "Remote", "FALSE")) {
+        delete b;
+        return nullptr;
+    }
     return b;
 }
 

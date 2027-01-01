@@ -633,24 +633,33 @@ static HRESULT lexer_get_next_token(CLexerObj_ *self, std::u16string &tok, DWORD
 
     DWORD d = is_delim(p[st.pos]);
     if (d) {
+        if (!tt::try_str_reserve(tok, 1)) {
+            pthread_mutex_unlock(&g_lexer_mu);
+            return E_OUTOFMEMORY_;
+        }
         tok.push_back(p[st.pos++]);
         pthread_mutex_unlock(&g_lexer_mu);
         *pdwToken = d;
         return S_OK_;
     }
 
-    while (st.pos < p.size()) {
-        char16_t c = p[st.pos];
-        if (c == '\\' && st.pos + 1 < p.size()) {
-            tok.push_back(c);
-            tok.push_back(p[st.pos + 1]);
-            st.pos += 2;
+    size_t start = st.pos;
+    size_t scan = start;
+    while (scan < p.size()) {
+        char16_t c = p[scan];
+        if (c == '\\' && scan + 1 < p.size()) {
+            scan += 2;
             continue;
         }
         if (is_delim(c)) break;
-        tok.push_back(c);
-        st.pos++;
+        scan++;
     }
+    if (!tt::try_str_reserve(tok, scan - start)) {
+        pthread_mutex_unlock(&g_lexer_mu);
+        return E_OUTOFMEMORY_;
+    }
+    tok.assign(p.data() + start, scan - start);
+    st.pos = scan;
     pthread_mutex_unlock(&g_lexer_mu);
 
     while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
@@ -2350,6 +2359,39 @@ static std::shared_ptr<AdsLdpSession> find_session(void *h)
     return sp;
 }
 
+static bool u16_ieq_sv(std::u16string_view a, std::u16string_view b) noexcept
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool u16_imatch_star(std::u16string_view hay, std::u16string_view pat) noexcept
+{
+    size_t nlen = 0;
+    for (char16_t c : pat) if (c != u'*') nlen++;
+    if (nlen == 0) return true;
+    if (nlen > hay.size()) return false;
+    for (size_t start = 0; start + nlen <= hay.size(); ++start) {
+        size_t hi = start;
+        bool ok = true;
+        for (char16_t pc : pat) {
+            if (pc == u'*') continue;
+            char16_t hc = hay[hi++];
+            if (pc >= u'A' && pc <= u'Z') pc = (char16_t)(pc + 32);
+            if (hc >= u'A' && hc <= u'Z') hc = (char16_t)(hc + 32);
+            if (hc != pc) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
 static bool entry_matches_filter(const DirEntry &e, std::u16string_view raw_filter, int rec_depth = 0)
 {
     if (rec_depth >= 64) return false;
@@ -2377,8 +2419,8 @@ static bool entry_matches_filter(const DirEntry &e, std::u16string_view raw_filt
     if (f.empty()) return true;
     if (f[0] == u'&' || f[0] == u'|' || f[0] == u'!') {
         char16_t op = f[0];
-        std::vector<std::u16string_view> subs;
         size_t i = 1;
+        bool any_sub = false;
         while (i < f.size()) {
             if (f[i] == u'(') {
                 int depth = 1;
@@ -2388,33 +2430,33 @@ static bool entry_matches_filter(const DirEntry &e, std::u16string_view raw_filt
                     else if (f[i] == u')') depth--;
                     i++;
                 }
-                subs.push_back(f.substr(start, i - start));
+                any_sub = true;
+                bool m = entry_matches_filter(e, f.substr(start, i - start), rec_depth + 1);
+                if (op == u'!') return !m;
+                if (op == u'&' && !m) return false;
+                if (op == u'|' && m) return true;
             } else {
                 i++;
             }
         }
-        if (op == u'!') return subs.empty() ? true : !entry_matches_filter(e, subs[0], rec_depth + 1);
-        if (op == u'&') {
-            for (const auto &sub : subs) if (!entry_matches_filter(e, sub, rec_depth + 1)) return false;
-            return true;
-        }
-        for (const auto &sub : subs) if (entry_matches_filter(e, sub, rec_depth + 1)) return true;
-        return false;
+        if (op == u'!') return !any_sub;
+        return op == u'&';
     }
     size_t eq = f.find(u'=');
     if (eq == std::u16string_view::npos) return true;
-    std::u16string attr = u16_lower(std::u16string(f.substr(0, eq)));
-    std::u16string val = u16_lower(std::u16string(f.substr(eq + 1)));
-    auto it = e.attrs.find(attr);
-    if (it == e.attrs.end()) return false;
-    if (val == u"*") return !it->second.second.empty();
-    for (const auto &v : it->second.second) {
-        std::u16string vl = u16_lower(v);
-        if (val.find(u'*') != std::u16string::npos) {
-            std::u16string needle = val;
-            needle.erase(std::remove(needle.begin(), needle.end(), u'*'), needle.end());
-            if (needle.empty() || vl.find(needle) != std::u16string::npos) return true;
-        } else if (vl == val) {
+    std::u16string_view attr = f.substr(0, eq);
+    std::u16string_view val = f.substr(eq + 1);
+    const std::vector<std::u16string> *vals = nullptr;
+    for (const auto &akv : e.attrs) {
+        if (u16_ieq_sv(akv.first, attr)) { vals = &akv.second.second; break; }
+    }
+    if (!vals) return false;
+    if (val == u"*") return !vals->empty();
+    bool has_star = val.find(u'*') != std::u16string_view::npos;
+    for (const auto &v : *vals) {
+        if (has_star) {
+            if (u16_imatch_star(v, val)) return true;
+        } else if (u16_ieq_sv(v, val)) {
             return true;
         }
     }
@@ -2434,14 +2476,55 @@ static bool dn_in_scope(const std::u16string &base_lo, const std::u16string &can
     if (cand_lo[cand_lo.size() - base_lo.size() - 1] != ',') return false;
     if (scope == 2) return true;
     /* ONELEVEL: prefix before ",<base>" has no unescaped commas */
-    std::u16string prefix = cand_lo.substr(0, cand_lo.size() - base_lo.size() - 1);
-    return prefix.find(u',') == std::u16string::npos;
+    size_t pos = cand_lo.size() - base_lo.size() - 1;
+    size_t comma = cand_lo.find(u',');
+    return comma == std::u16string::npos || comma >= pos;
 }
 
-static std::vector<DirEntry> run_session_search(AdsLdpSession &sess, const std::u16string &base,
-                                                ULONG scope, const std::u16string &filter,
-                                                WCHAR **attrs_req, ULONG attrs_only)
+static bool try_copy_u16_vec(const std::vector<std::u16string> &src, std::vector<std::u16string> &dst) noexcept
 {
+    dst.clear();
+    if (!tt::try_vec_grow(dst, src.size())) return false;
+    for (const auto &s : src) {
+        std::u16string c;
+        if (!tt::try_str_reserve(c, s.size())) return false;
+        c = s;
+        dst.push_back(std::move(c));
+    }
+    return true;
+}
+
+static bool try_copy_dir_entry(const DirEntry &src, const std::set<std::u16string> *want_attrs,
+                               bool attrs_only, DirEntry &dst) noexcept
+{
+    dst.dn.clear();
+    dst.attrs.clear();
+    if (!tt::try_str_reserve(dst.dn, src.dn.size())) return false;
+    dst.dn = src.dn;
+    for (const auto &akv : src.attrs) {
+        if (want_attrs && !want_attrs->empty() && want_attrs->find(akv.first) == want_attrs->end()) continue;
+        std::u16string k, cname;
+        std::vector<std::u16string> vals;
+        if (!tt::try_str_reserve(k, akv.first.size()) ||
+            !tt::try_str_reserve(cname, akv.second.first.size()))
+            return false;
+        k = akv.first;
+        cname = akv.second.first;
+        if (!attrs_only && !try_copy_u16_vec(akv.second.second, vals))
+            return false;
+        if (!tt::try_alloc_probe(sizeof(decltype(dst.attrs)::value_type) + sizeof(void *) * 4u + 64u))
+            return false;
+        dst.attrs.emplace(std::move(k), std::make_pair(std::move(cname), std::move(vals)));
+    }
+    return true;
+}
+
+static bool run_session_search(AdsLdpSession &sess, const std::u16string &base,
+                               ULONG scope, const std::u16string &filter,
+                               WCHAR **attrs_req, ULONG attrs_only,
+                               std::vector<DirEntry> &out)
+{
+    out.clear();
     std::u16string base_lo = u16_lower(base);
     std::set<std::u16string> want_attrs;
     if (attrs_req && tt_mem_readable(attrs_req, sizeof(WCHAR *))) {
@@ -2451,24 +2534,22 @@ static std::vector<DirEntry> run_session_search(AdsLdpSession &sess, const std::
                 want_attrs.insert(u16_lower(a));
         }
     }
-    std::vector<DirEntry> out;
+    bool ok = true;
     pthread_mutex_lock(&sess.mu);
     for (const auto &kv : sess.entries) {
         if (!dn_in_scope(base_lo, kv.first, scope)) continue;
         if (!entry_matches_filter(kv.second, filter)) continue;
         DirEntry copy;
-        copy.dn = kv.second.dn;
-        for (const auto &akv : kv.second.attrs) {
-            if (!want_attrs.empty() && want_attrs.find(akv.first) == want_attrs.end()) continue;
-            if (attrs_only)
-                copy.attrs[akv.first] = { akv.second.first, {} };
-            else
-                copy.attrs[akv.first] = akv.second;
+        if (!try_copy_dir_entry(kv.second, &want_attrs, attrs_only != 0, copy) ||
+            !tt::try_vec_grow(out, out.size() + 1u)) {
+            ok = false;
+            break;
         }
         out.push_back(std::move(copy));
     }
     pthread_mutex_unlock(&sess.mu);
-    return out;
+    if (!ok) out.clear();
+    return ok;
 }
 
 static std::atomic<ULONG> g_next_msg_id{1};
@@ -2633,16 +2714,61 @@ static std::vector<LdapModSnap> snapshot_ldap_mods(LDAPMODW_ **mods)
     return out;
 }
 
-static void apply_ldap_mods_snap(DirEntry &entry, const std::vector<LdapModSnap> &snaps, bool is_add)
+static bool apply_ldap_mods_snap(DirEntry &entry, const std::vector<LdapModSnap> &snaps, bool is_add)
 {
     for (const auto &s : snaps) {
         if (is_add || s.op == 2 /* LDAP_MOD_REPLACE */) {
-            if (s.vals.empty()) entry.attrs.erase(s.alo);
-            else entry.attrs[s.alo] = { s.aname, s.vals };
+            if (s.vals.empty()) {
+                entry.attrs.erase(s.alo);
+            } else {
+                std::u16string cname;
+                std::vector<std::u16string> vals;
+                if (!tt::try_str_reserve(cname, s.aname.size()) || !try_copy_u16_vec(s.vals, vals))
+                    return false;
+                cname = s.aname;
+                auto it = entry.attrs.find(s.alo);
+                if (it != entry.attrs.end()) {
+                    it->second = { std::move(cname), std::move(vals) };
+                } else {
+                    std::u16string k;
+                    if (!tt::try_str_reserve(k, s.alo.size())) return false;
+                    k = s.alo;
+                    if (!tt::try_alloc_probe(sizeof(decltype(entry.attrs)::value_type) + sizeof(void *) * 4u + 64u))
+                        return false;
+                    entry.attrs.emplace(std::move(k), std::make_pair(std::move(cname), std::move(vals)));
+                }
+            }
         } else if (s.op == 0 /* LDAP_MOD_ADD */) {
-            auto &slot = entry.attrs[s.alo];
-            if (slot.first.empty()) slot.first = s.aname;
-            slot.second.insert(slot.second.end(), s.vals.begin(), s.vals.end());
+            auto it = entry.attrs.find(s.alo);
+            if (it == entry.attrs.end()) {
+                std::u16string k, cname;
+                std::vector<std::u16string> vals;
+                if (!tt::try_str_reserve(k, s.alo.size()) ||
+                    !tt::try_str_reserve(cname, s.aname.size()) ||
+                    !try_copy_u16_vec(s.vals, vals))
+                    return false;
+                k = s.alo;
+                cname = s.aname;
+                if (!tt::try_alloc_probe(sizeof(decltype(entry.attrs)::value_type) + sizeof(void *) * 4u + 64u))
+                    return false;
+                entry.attrs.emplace(std::move(k), std::make_pair(std::move(cname), std::move(vals)));
+            } else {
+                auto &slot = it->second;
+                if (slot.first.empty()) {
+                    if (!tt::try_str_reserve(slot.first, s.aname.size())) return false;
+                    slot.first = s.aname;
+                }
+                size_t need = 0;
+                if (__builtin_add_overflow(slot.second.size(), s.vals.size(), &need) ||
+                    !tt::try_vec_grow(slot.second, need))
+                    return false;
+                for (const auto &v : s.vals) {
+                    std::u16string vc;
+                    if (!tt::try_str_reserve(vc, v.size())) return false;
+                    vc = v;
+                    slot.second.push_back(std::move(vc));
+                }
+            }
         } else if (s.op == 1 /* LDAP_MOD_DELETE */) {
             if (s.vals.empty()) {
                 entry.attrs.erase(s.alo);
@@ -2659,6 +2785,7 @@ static void apply_ldap_mods_snap(DirEntry &entry, const std::vector<LdapModSnap>
             }
         }
     }
+    return true;
 }
 
 static WINAPI HRESULT tt_LdapAddExtS(void *hLdap, const WCHAR *dn, LDAPMODW_ **attrs,
@@ -2671,18 +2798,22 @@ static WINAPI HRESULT tt_LdapAddExtS(void *hLdap, const WCHAR *dn, LDAPMODW_ **a
     if (!dn || !read_wstr(dn, d, 16384) || d.empty()) return E_ADS_BAD_PATHNAME_;
     std::u16string dlo = u16_lower(d);
     auto snaps = snapshot_ldap_mods(attrs);
+    DirEntry e;
+    e.dn = d;
+    e.attrs[u"distinguishedname"] = { u"distinguishedName", { d } };
+    if (!apply_ldap_mods_snap(e, snaps, true)) return E_OUTOFMEMORY_;
+    if (!e.attrs.count(u"objectclass"))
+        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
     pthread_mutex_lock(&sp->mu);
     if (sp->entries.count(dlo)) {
         pthread_mutex_unlock(&sp->mu);
         return E_ADS_OBJECT_EXISTS_;
     }
-    DirEntry e;
-    e.dn = d;
-    e.attrs[u"distinguishedname"] = { u"distinguishedName", { d } };
-    apply_ldap_mods_snap(e, snaps, true);
-    if (!e.attrs.count(u"objectclass"))
-        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
-    sp->entries[dlo] = std::move(e);
+    if (!tt::try_alloc_probe(sizeof(decltype(sp->entries)::value_type) + sizeof(void *) * 4u + 64u)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sp->entries.emplace(std::move(dlo), std::move(e));
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -2708,9 +2839,9 @@ static WINAPI HRESULT tt_LdapModifyExtS(void *hLdap, const WCHAR *dn, LDAPMODW_ 
         pthread_mutex_unlock(&sp->mu);
         return E_ADS_NO_SUCH_OBJECT_;
     }
-    apply_ldap_mods_snap(it->second, snaps, false);
+    bool ok = apply_ldap_mods_snap(it->second, snaps, false);
     pthread_mutex_unlock(&sp->mu);
-    return S_OK_;
+    return ok ? S_OK_ : E_OUTOFMEMORY_;
 }
 
 static WINAPI HRESULT tt_LdapModifyS(void *hLdap, const WCHAR *dn, LDAPMODW_ **mods)
@@ -2755,6 +2886,18 @@ static WINAPI HRESULT tt_LdapRenameExtS(void *hLdap, const WCHAR *dn, const WCHA
     }
     std::u16string new_dn = np.empty() ? rdn : (rdn + u"," + np);
     std::u16string old_lo = u16_lower(d), new_lo = u16_lower(new_dn);
+    std::u16string dn_key = u"distinguishedname", dn_cname = u"distinguishedName";
+    std::vector<std::u16string> dn_vals{ new_dn };
+    bool has_rdn = false;
+    std::u16string rk_lo, rk_cname;
+    std::vector<std::u16string> rk_vals;
+    size_t eq = rdn.find(u'=');
+    if (eq != std::u16string::npos) {
+        has_rdn = true;
+        rk_cname = rdn.substr(0, eq);
+        rk_lo = u16_lower(rk_cname);
+        rk_vals.push_back(rdn.substr(eq + 1));
+    }
 
     pthread_mutex_lock(&sp->mu);
     auto it = sp->entries.find(old_lo);
@@ -2766,16 +2909,33 @@ static WINAPI HRESULT tt_LdapRenameExtS(void *hLdap, const WCHAR *dn, const WCHA
         pthread_mutex_unlock(&sp->mu);
         return E_ADS_OBJECT_EXISTS_;
     }
-    DirEntry moved = std::move(it->second);
-    sp->entries.erase(it);
-    moved.dn = new_dn;
-    moved.attrs[u"distinguishedname"] = { u"distinguishedName", { new_dn } };
-    size_t eq = rdn.find(u'=');
-    if (eq != std::u16string::npos) {
-        std::u16string rk = rdn.substr(0, eq), rv = rdn.substr(eq + 1);
-        moved.attrs[u16_lower(rk)] = { rk, { rv } };
+    size_t need_nodes = 0;
+    auto dn_it = it->second.attrs.find(dn_key);
+    if (dn_it == it->second.attrs.end()) need_nodes++;
+    bool add_rk = has_rdn && rk_lo != dn_key && it->second.attrs.find(rk_lo) == it->second.attrs.end();
+    if (add_rk) need_nodes++;
+    if (need_nodes > 0 &&
+        !tt::try_alloc_probe(need_nodes * (sizeof(decltype(it->second.attrs)::value_type) + sizeof(void *) * 4u + 64u))) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
     }
-    sp->entries[new_lo] = std::move(moved);
+    it->second.dn = std::move(new_dn);
+    if (dn_it != it->second.attrs.end())
+        dn_it->second = { std::move(dn_cname), std::move(dn_vals) };
+    else
+        it->second.attrs.emplace(std::move(dn_key), std::make_pair(std::move(dn_cname), std::move(dn_vals)));
+    if (has_rdn) {
+        auto rit = it->second.attrs.find(rk_lo);
+        if (rit != it->second.attrs.end())
+            rit->second = { std::move(rk_cname), std::move(rk_vals) };
+        else
+            it->second.attrs.emplace(std::move(rk_lo), std::make_pair(std::move(rk_cname), std::move(rk_vals)));
+    }
+    if (old_lo != new_lo) {
+        auto nh = sp->entries.extract(it);
+        nh.key() = std::move(new_lo);
+        sp->entries.insert(std::move(nh));
+    }
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -2795,13 +2955,14 @@ static WINAPI HRESULT tt_LdapCompareExt(void *hLdap, const WCHAR *dn, const WCHA
     std::u16string d, a, v;
     if (!dn || !read_wstr(dn, d, 16384) || !attr || !read_wstr(attr, a, 256)) return E_INVALIDARG_;
     if (val) read_wstr(val, v, 4096);
+    std::u16string d_lo = u16_lower(d), a_lo = u16_lower(a);
     pthread_mutex_lock(&sp->mu);
-    auto it = sp->entries.find(u16_lower(d));
+    auto it = sp->entries.find(d_lo);
     if (it == sp->entries.end()) {
         pthread_mutex_unlock(&sp->mu);
         return (HRESULT)(0x80072000u + LDAP_NO_SUCH_OBJECT_);
     }
-    auto ait = it->second.attrs.find(u16_lower(a));
+    auto ait = it->second.attrs.find(a_lo);
     bool matched = false;
     if (ait != it->second.attrs.end()) {
         for (const auto &cur : ait->second.second)
@@ -2825,7 +2986,8 @@ static WINAPI HRESULT tt_LdapSearchExtS(void *hLdap, const WCHAR *base, ULONG sc
     if (filter) read_wstr(filter, f, 16384);
     std::unique_ptr<AdsLdapMsg> m(new (std::nothrow) AdsLdapMsg());
     if (!m) return E_OUTOFMEMORY_;
-    m->results = run_session_search(*sp, b, scope, f, attrs, attrsonly);
+    if (!run_session_search(*sp, b, scope, f, attrs, attrsonly, m->results))
+        return E_OUTOFMEMORY_;
     if (sizelimit && m->results.size() > sizelimit) m->results.resize(sizelimit);
     AdsLdapMsg *stored = store_msg(std::move(m));
     if (!stored) return E_OUTOFMEMORY_;
@@ -3036,7 +3198,8 @@ static WINAPI HRESULT tt_LdapSearchInitPage(void *hLdap, const WCHAR *base, ULON
     std::unique_ptr<AdsPageSearch> ps(new (std::nothrow) AdsPageSearch());
     if (!ps) return E_OUTOFMEMORY_;
     ps->ld = sp;
-    ps->all_results = run_session_search(*sp, b, scope, f, attrs, attrsonly);
+    if (!run_session_search(*sp, b, scope, f, attrs, attrsonly, ps->all_results))
+        return E_OUTOFMEMORY_;
     if (sizelimit && ps->all_results.size() > sizelimit) ps->all_results.resize(sizelimit);
     void *key = ps.get();
     pthread_mutex_lock(&g_ldap_mu);
@@ -3319,12 +3482,16 @@ static WINAPI HRESULT tt_LdapGetValues(void *hLdap, void *pEntry, const WCHAR *p
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
     std::u16string aname;
     if (!pszAttr || !read_wstr_unbounded(pszAttr, aname)) return E_INVALIDARG_;
+    std::u16string aname_lo = u16_lower(aname);
     std::vector<std::u16string> vals;
     pthread_mutex_lock(&g_ldap_mu);
     const DirEntry *e = lookup_entry_locked(pEntry);
     if (e) {
-        auto it = e->attrs.find(u16_lower(aname));
-        if (it != e->attrs.end()) vals = it->second.second;
+        auto it = e->attrs.find(aname_lo);
+        if (it != e->attrs.end() && !try_copy_u16_vec(it->second.second, vals)) {
+            pthread_mutex_unlock(&g_ldap_mu);
+            return E_OUTOFMEMORY_;
+        }
     }
     pthread_mutex_unlock(&g_ldap_mu);
     if (vals.empty()) return S_OK_;
@@ -3366,12 +3533,16 @@ static WINAPI HRESULT tt_LdapGetValuesLen(void *hLdap, void *pEntry, const WCHAR
     if (pnCount && tt_mem_writable(pnCount, sizeof(int))) *pnCount = 0;
     std::u16string aname;
     if (!pszAttr || !read_wstr_unbounded(pszAttr, aname)) return E_INVALIDARG_;
+    std::u16string aname_lo = u16_lower(aname);
     std::vector<std::u16string> vals;
     pthread_mutex_lock(&g_ldap_mu);
     const DirEntry *e = lookup_entry_locked(pEntry);
     if (e) {
-        auto it = e->attrs.find(u16_lower(aname));
-        if (it != e->attrs.end()) vals = it->second.second;
+        auto it = e->attrs.find(aname_lo);
+        if (it != e->attrs.end() && !try_copy_u16_vec(it->second.second, vals)) {
+            pthread_mutex_unlock(&g_ldap_mu);
+            return E_OUTOFMEMORY_;
+        }
     }
     pthread_mutex_unlock(&g_ldap_mu);
     if (vals.empty()) return S_OK_;
@@ -3444,12 +3615,16 @@ static WINAPI HRESULT tt_LdapReadAttributeFast(void *hLdap, const WCHAR *dn, con
     std::u16string d, a;
     if (dn && !read_wstr_unbounded(dn, d)) return E_INVALIDARG_;
     if (!attr || !read_wstr_unbounded(attr, a)) return E_INVALIDARG_;
+    std::u16string d_lo = u16_lower(d), a_lo = u16_lower(a);
     std::vector<std::u16string> vals;
     pthread_mutex_lock(&sp->mu);
-    auto it = sp->entries.find(u16_lower(d));
+    auto it = sp->entries.find(d_lo);
     if (it != sp->entries.end()) {
-        auto ait = it->second.attrs.find(u16_lower(a));
-        if (ait != it->second.attrs.end()) vals = ait->second.second;
+        auto ait = it->second.attrs.find(a_lo);
+        if (ait != it->second.attrs.end() && !try_copy_u16_vec(ait->second.second, vals)) {
+            pthread_mutex_unlock(&sp->mu);
+            return E_OUTOFMEMORY_;
+        }
     }
     pthread_mutex_unlock(&sp->mu);
     if (vals.empty()) return E_ADS_PROPERTY_NOT_FOUND_;
@@ -4009,14 +4184,19 @@ static WINAPI HRESULT tt_ADsCreateAttributeDefinition(const WCHAR *pszAttrName, 
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
     if (!sp) return E_OUTOFMEMORY_;
+    SchemaCacheObj::PropRec entry{ std::move(name), u"1.2.840.113556.1.4.9999", LDAPTYPE_CASEIGNORESTRING_, false };
     pthread_mutex_lock(&sp->mu);
     for (const auto &p : sp->props) {
-        if (u16_ieq(p.name, name)) {
+        if (u16_ieq(p.name, entry.name)) {
             pthread_mutex_unlock(&sp->mu);
             return E_ADS_OBJECT_EXISTS_;
         }
     }
-    sp->props.push_back({ name, u"1.2.840.113556.1.4.9999", LDAPTYPE_CASEIGNORESTRING_, false });
+    if (!tt::try_vec_grow(sp->props, sp->props.size() + 1u)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sp->props.push_back(std::move(entry));
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -4028,14 +4208,19 @@ static WINAPI HRESULT tt_ADsWriteAttributeDefinition(const WCHAR *pszAttrName, c
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
     if (!sp) return E_OUTOFMEMORY_;
+    SchemaCacheObj::PropRec entry{ std::move(name), u"1.2.840.113556.1.4.9999", LDAPTYPE_CASEIGNORESTRING_, false };
     pthread_mutex_lock(&sp->mu);
     for (auto &p : sp->props) {
-        if (u16_ieq(p.name, name)) {
+        if (u16_ieq(p.name, entry.name)) {
             pthread_mutex_unlock(&sp->mu);
             return S_OK_;
         }
     }
-    sp->props.push_back({ name, u"1.2.840.113556.1.4.9999", LDAPTYPE_CASEIGNORESTRING_, false });
+    if (!tt::try_vec_grow(sp->props, sp->props.size() + 1u)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sp->props.push_back(std::move(entry));
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -4066,14 +4251,19 @@ static WINAPI HRESULT tt_ADsCreateClassDefinition(const WCHAR *pszClassName, con
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
     if (!sp) return E_OUTOFMEMORY_;
+    SchemaCacheObj::ClassRec entry{ std::move(name), u"1.2.840.113556.1.5.9999", u"top", false };
     pthread_mutex_lock(&sp->mu);
     for (const auto &c : sp->classes) {
-        if (u16_ieq(c.name, name)) {
+        if (u16_ieq(c.name, entry.name)) {
             pthread_mutex_unlock(&sp->mu);
             return E_ADS_OBJECT_EXISTS_;
         }
     }
-    sp->classes.push_back({ name, u"1.2.840.113556.1.5.9999", u"top", false });
+    if (!tt::try_vec_grow(sp->classes, sp->classes.size() + 1u)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sp->classes.push_back(std::move(entry));
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -4085,14 +4275,19 @@ static WINAPI HRESULT tt_ADsWriteClassDefinition(const WCHAR *pszClassName, cons
         return E_INVALIDARG_;
     auto sp = get_or_create_schema(u"localhost");
     if (!sp) return E_OUTOFMEMORY_;
+    SchemaCacheObj::ClassRec entry{ std::move(name), u"1.2.840.113556.1.5.9999", u"top", false };
     pthread_mutex_lock(&sp->mu);
     for (auto &c : sp->classes) {
-        if (u16_ieq(c.name, name)) {
+        if (u16_ieq(c.name, entry.name)) {
             pthread_mutex_unlock(&sp->mu);
             return S_OK_;
         }
     }
-    sp->classes.push_back({ name, u"1.2.840.113556.1.5.9999", u"top", false });
+    if (!tt::try_vec_grow(sp->classes, sp->classes.size() + 1u)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sp->classes.push_back(std::move(entry));
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -4134,8 +4329,19 @@ static WINAPI HRESULT tt_ADsEnumAttributes(const WCHAR *szServer, const WCHAR *s
     if (!sp) return E_OUTOFMEMORY_;
     std::vector<std::u16string> snap;
     pthread_mutex_lock(&sp->mu);
-    snap.reserve(sp->props.size());
-    for (const auto &p : sp->props) snap.push_back(p.name);
+    if (!tt::try_vec_grow(snap, sp->props.size())) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    for (const auto &p : sp->props) {
+        std::u16string s;
+        if (!tt::try_str_reserve(s, p.name.size())) {
+            pthread_mutex_unlock(&sp->mu);
+            return E_OUTOFMEMORY_;
+        }
+        s = p.name;
+        snap.push_back(std::move(s));
+    }
     pthread_mutex_unlock(&sp->mu);
     DWORD cnt = (DWORD)snap.size();
     auto **names = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(cnt + 1) * sizeof(WCHAR *)));
@@ -4160,8 +4366,19 @@ static WINAPI HRESULT tt_ADsEnumClasses(WCHAR **pClassNames, DWORD dwNumClasses,
     if (!sp) return E_OUTOFMEMORY_;
     std::vector<std::u16string> snap;
     pthread_mutex_lock(&sp->mu);
-    snap.reserve(sp->classes.size());
-    for (const auto &c : sp->classes) snap.push_back(c.name);
+    if (!tt::try_vec_grow(snap, sp->classes.size())) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    for (const auto &c : sp->classes) {
+        std::u16string s;
+        if (!tt::try_str_reserve(s, c.name.size())) {
+            pthread_mutex_unlock(&sp->mu);
+            return E_OUTOFMEMORY_;
+        }
+        s = c.name;
+        snap.push_back(std::move(s));
+    }
     pthread_mutex_unlock(&sp->mu);
     DWORD cnt = (DWORD)snap.size();
     auto **names = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(cnt + 1) * sizeof(WCHAR *)));
@@ -4272,7 +4489,7 @@ static std::vector<AdsAttrSnap> snapshot_ads_attr_info(const ADS_ATTR_INFO_ *att
     return out;
 }
 
-static void apply_ads_attr_snap(DirEntry &e, const std::vector<AdsAttrSnap> &snaps, DWORD *modified_out)
+static bool apply_ads_attr_snap(DirEntry &e, const std::vector<AdsAttrSnap> &snaps, DWORD *modified_out)
 {
     DWORD mod_cnt = 0;
     for (const auto &s : snaps) {
@@ -4282,9 +4499,34 @@ static void apply_ads_attr_snap(DirEntry &e, const std::vector<AdsAttrSnap> &sna
             mod_cnt++;
             break;
         case ADS_ATTR_APPEND_: {
-            auto &slot = e.attrs[s.lo];
-            if (slot.first.empty()) slot.first = s.name;
-            slot.second.insert(slot.second.end(), s.vals.begin(), s.vals.end());
+            auto it = e.attrs.find(s.lo);
+            if (it == e.attrs.end()) {
+                std::u16string k, cname;
+                std::vector<std::u16string> vals;
+                if (!tt::try_str_reserve(k, s.lo.size()) ||
+                    !tt::try_str_reserve(cname, s.name.size()) ||
+                    !try_copy_u16_vec(s.vals, vals))
+                    return false;
+                k = s.lo;
+                cname = s.name;
+                if (!tt::try_alloc_probe(sizeof(decltype(e.attrs)::value_type) + sizeof(void *) * 4u + 64u))
+                    return false;
+                e.attrs.emplace(std::move(k), std::make_pair(std::move(cname), std::move(vals)));
+            } else {
+                std::u16string cname;
+                if (it->second.first.empty()) {
+                    if (!tt::try_str_reserve(cname, s.name.size())) return false;
+                    cname = s.name;
+                }
+                std::vector<std::u16string> add;
+                if (!try_copy_u16_vec(s.vals, add)) return false;
+                size_t need = 0;
+                if (__builtin_add_overflow(it->second.second.size(), add.size(), &need) ||
+                    !tt::try_vec_grow(it->second.second, need))
+                    return false;
+                if (it->second.first.empty()) it->second.first = std::move(cname);
+                for (auto &v : add) it->second.second.push_back(std::move(v));
+            }
             mod_cnt++;
             break;
         }
@@ -4302,13 +4544,31 @@ static void apply_ads_attr_snap(DirEntry &e, const std::vector<AdsAttrSnap> &sna
             break;
         }
         case ADS_ATTR_UPDATE_:
-        default:
-            e.attrs[s.lo] = { s.name, s.vals };
+        default: {
+            std::u16string cname;
+            std::vector<std::u16string> vals;
+            if (!tt::try_str_reserve(cname, s.name.size()) || !try_copy_u16_vec(s.vals, vals))
+                return false;
+            cname = s.name;
+            auto it = e.attrs.find(s.lo);
+            if (it != e.attrs.end()) {
+                it->second.first = std::move(cname);
+                it->second.second = std::move(vals);
+            } else {
+                std::u16string k;
+                if (!tt::try_str_reserve(k, s.lo.size())) return false;
+                k = s.lo;
+                if (!tt::try_alloc_probe(sizeof(decltype(e.attrs)::value_type) + sizeof(void *) * 4u + 64u))
+                    return false;
+                e.attrs.emplace(std::move(k), std::make_pair(std::move(cname), std::move(vals)));
+            }
             mod_cnt++;
             break;
         }
+        }
     }
     if (modified_out) *modified_out = mod_cnt;
+    return true;
 }
 
 static void fill_ads_values_from_strings(const std::u16string &attr_name,
@@ -4408,31 +4668,42 @@ static WINAPI HRESULT tt_ADSICreateDSObject(void *hDSObject, const WCHAR *pszRDN
 {
     std::u16string rdn;
     if (!pszRDNName || !read_wstr(pszRDNName, rdn, 1024) || rdn.empty()) return E_INVALIDARG_;
+    std::u16string base;
     pthread_mutex_lock(&g_adsi_mu);
     auto *o = find_adsi_obj_locked(hDSObject);
     auto sess = o ? o->sess : nullptr;
-    std::u16string base = o ? o->dn : std::u16string{};
+    if (o) {
+        if (!tt::try_str_reserve(base, o->dn.size())) {
+            pthread_mutex_unlock(&g_adsi_mu);
+            return E_OUTOFMEMORY_;
+        }
+        base = o->dn;
+    }
     pthread_mutex_unlock(&g_adsi_mu);
     if (!sess) return E_INVALIDARG_;
 
     std::u16string full_dn = base.empty() ? rdn : (rdn + u"," + base);
     std::u16string lo = u16_lower(full_dn);
     auto snaps = snapshot_ads_attr_info(pAttributeEntries, dwNumAttributes);
-    pthread_mutex_lock(&sess->mu);
-    if (sess->entries.count(lo)) {
-        pthread_mutex_unlock(&sess->mu);
-        return E_ADS_OBJECT_EXISTS_;
-    }
     DirEntry e;
     e.dn = full_dn;
     e.attrs[u"distinguishedname"] = { u"distinguishedName", { full_dn } };
     size_t eq = rdn.find(u'=');
     if (eq != std::u16string::npos)
         e.attrs[u16_lower(rdn.substr(0, eq))] = { rdn.substr(0, eq), { rdn.substr(eq + 1) } };
-    apply_ads_attr_snap(e, snaps, nullptr);
+    if (!apply_ads_attr_snap(e, snaps, nullptr)) return E_OUTOFMEMORY_;
     if (!e.attrs.count(u"objectclass"))
         e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
-    sess->entries[lo] = std::move(e);
+    pthread_mutex_lock(&sess->mu);
+    if (sess->entries.count(lo)) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_ADS_OBJECT_EXISTS_;
+    }
+    if (!tt::try_alloc_probe(sizeof(decltype(sess->entries)::value_type) + sizeof(void *) * 4u + 64u)) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sess->entries.emplace(std::move(lo), std::move(e));
     pthread_mutex_unlock(&sess->mu);
     return S_OK_;
 }
@@ -4441,15 +4712,23 @@ static WINAPI HRESULT tt_ADSIDeleteDSObject(void *hDSObject, const WCHAR *pszRDN
 {
     std::u16string rdn;
     if (!pszRDNName || !read_wstr(pszRDNName, rdn, 1024) || rdn.empty()) return E_INVALIDARG_;
+    std::u16string base;
     pthread_mutex_lock(&g_adsi_mu);
     auto *o = find_adsi_obj_locked(hDSObject);
     auto sess = o ? o->sess : nullptr;
-    std::u16string base = o ? o->dn : std::u16string{};
+    if (o) {
+        if (!tt::try_str_reserve(base, o->dn.size())) {
+            pthread_mutex_unlock(&g_adsi_mu);
+            return E_OUTOFMEMORY_;
+        }
+        base = o->dn;
+    }
     pthread_mutex_unlock(&g_adsi_mu);
     if (!sess) return E_INVALIDARG_;
     std::u16string full_dn = base.empty() ? rdn : (rdn + u"," + base);
+    std::u16string full_lo = u16_lower(full_dn);
     pthread_mutex_lock(&sess->mu);
-    size_t erased = sess->entries.erase(u16_lower(full_dn));
+    size_t erased = sess->entries.erase(full_lo);
     pthread_mutex_unlock(&sess->mu);
     return erased ? S_OK_ : E_ADS_NO_SUCH_OBJECT_;
 }
@@ -4460,26 +4739,47 @@ static WINAPI HRESULT tt_ADSIModifyRdn(void *hDSObject, const WCHAR *pszOldRdn, 
     if (!pszOldRdn || !read_wstr(pszOldRdn, old_r, 1024) ||
         !pszNewRdn || !read_wstr(pszNewRdn, new_r, 1024))
         return E_INVALIDARG_;
+    std::u16string base;
     pthread_mutex_lock(&g_adsi_mu);
     auto *o = find_adsi_obj_locked(hDSObject);
     auto sess = o ? o->sess : nullptr;
-    std::u16string base = o ? o->dn : std::u16string{};
+    if (o) {
+        if (!tt::try_str_reserve(base, o->dn.size())) {
+            pthread_mutex_unlock(&g_adsi_mu);
+            return E_OUTOFMEMORY_;
+        }
+        base = o->dn;
+    }
     pthread_mutex_unlock(&g_adsi_mu);
     if (!sess) return E_INVALIDARG_;
     std::u16string old_dn = base.empty() ? old_r : (old_r + u"," + base);
     std::u16string new_dn = base.empty() ? new_r : (new_r + u"," + base);
     std::u16string old_lo = u16_lower(old_dn), new_lo = u16_lower(new_dn);
+    std::u16string dn_key = u"distinguishedname", dn_cname = u"distinguishedName";
+    std::vector<std::u16string> dn_vals{ new_dn };
     pthread_mutex_lock(&sess->mu);
     auto it = sess->entries.find(old_lo);
     if (it == sess->entries.end()) {
         pthread_mutex_unlock(&sess->mu);
         return E_ADS_NO_SUCH_OBJECT_;
     }
-    DirEntry moved = std::move(it->second);
-    sess->entries.erase(it);
-    moved.dn = new_dn;
-    moved.attrs[u"distinguishedname"] = { u"distinguishedName", { new_dn } };
-    sess->entries[new_lo] = std::move(moved);
+    auto dn_it = it->second.attrs.find(dn_key);
+    if (dn_it == it->second.attrs.end() &&
+        !tt::try_alloc_probe(sizeof(decltype(it->second.attrs)::value_type) + sizeof(void *) * 4u + 64u)) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_OUTOFMEMORY_;
+    }
+    it->second.dn = std::move(new_dn);
+    if (dn_it != it->second.attrs.end())
+        dn_it->second = { std::move(dn_cname), std::move(dn_vals) };
+    else
+        it->second.attrs.emplace(std::move(dn_key), std::make_pair(std::move(dn_cname), std::move(dn_vals)));
+    if (old_lo != new_lo) {
+        sess->entries.erase(new_lo);
+        auto nh = sess->entries.extract(it);
+        nh.key() = std::move(new_lo);
+        sess->entries.insert(std::move(nh));
+    }
     pthread_mutex_unlock(&sess->mu);
     return S_OK_;
 }
@@ -4496,10 +4796,17 @@ static WINAPI HRESULT tt_ADSIGetObjectAttributes(void *hDSObject, WCHAR **pAttri
     *ppAttributeEntries = nullptr;
     *pdwNumAttributesReturned = 0;
 
+    std::u16string dn;
     pthread_mutex_lock(&g_adsi_mu);
     auto *o = find_adsi_obj_locked(hDSObject);
     auto sess = o ? o->sess : nullptr;
-    std::u16string dn = o ? o->dn : std::u16string{};
+    if (o) {
+        if (!tt::try_str_reserve(dn, o->dn.size())) {
+            pthread_mutex_unlock(&g_adsi_mu);
+            return E_OUTOFMEMORY_;
+        }
+        dn = o->dn;
+    }
     pthread_mutex_unlock(&g_adsi_mu);
     if (!sess) return E_INVALIDARG_;
 
@@ -4518,13 +4825,23 @@ static WINAPI HRESULT tt_ADSIGetObjectAttributes(void *hDSObject, WCHAR **pAttri
         }
     }
 
+    std::u16string dn_lo = u16_lower(dn);
     std::vector<std::pair<std::u16string, std::vector<std::u16string>>> found;
     pthread_mutex_lock(&sess->mu);
-    auto it = sess->entries.find(u16_lower(dn));
+    auto it = sess->entries.find(dn_lo);
     if (it != sess->entries.end()) {
         for (const auto &akv : it->second.attrs) {
             if (!want.empty() && want.find(akv.first) == want.end()) continue;
-            found.push_back(akv.second);
+            std::u16string cname;
+            std::vector<std::u16string> vals;
+            if (!tt::try_str_reserve(cname, akv.second.first.size()) ||
+                !try_copy_u16_vec(akv.second.second, vals) ||
+                !tt::try_vec_grow(found, found.size() + 1u)) {
+                pthread_mutex_unlock(&sess->mu);
+                return E_OUTOFMEMORY_;
+            }
+            cname = akv.second.first;
+            found.emplace_back(std::move(cname), std::move(vals));
         }
     }
     pthread_mutex_unlock(&sess->mu);
@@ -4551,19 +4868,30 @@ static WINAPI HRESULT tt_ADSISetObjectAttributes(void *hDSObject, const ADS_ATTR
     pthread_mutex_lock(&g_adsi_mu);
     auto *o = find_adsi_obj_locked(hDSObject);
     auto sess = o ? o->sess : nullptr;
-    std::u16string dn = o ? o->dn : std::u16string{};
+    std::u16string dn;
+    if (o) {
+        if (!tt::try_str_reserve(dn, o->dn.size())) {
+            pthread_mutex_unlock(&g_adsi_mu);
+            return E_OUTOFMEMORY_;
+        }
+        dn = o->dn;
+    }
     pthread_mutex_unlock(&g_adsi_mu);
     if (!sess) return E_INVALIDARG_;
 
     DWORD mod = 0;
     auto snaps = snapshot_ads_attr_info(pAttributeEntries, dwNumAttributes);
+    std::u16string dn_lo = u16_lower(dn);
     pthread_mutex_lock(&sess->mu);
-    auto it = sess->entries.find(u16_lower(dn));
+    auto it = sess->entries.find(dn_lo);
     if (it == sess->entries.end()) {
         pthread_mutex_unlock(&sess->mu);
         return E_ADS_NO_SUCH_OBJECT_;
     }
-    apply_ads_attr_snap(it->second, snaps, &mod);
+    if (!apply_ads_attr_snap(it->second, snaps, &mod)) {
+        pthread_mutex_unlock(&sess->mu);
+        return E_OUTOFMEMORY_;
+    }
     pthread_mutex_unlock(&sess->mu);
     if (pdwNumAttributesModified && tt_mem_writable(pdwNumAttributesModified, sizeof(DWORD)))
         *pdwNumAttributesModified = mod;
@@ -4664,9 +4992,10 @@ static WINAPI HRESULT tt_ADSIExecuteSearch(void *hDSObject, const WCHAR *pszSear
     if (!sh) return E_OUTOFMEMORY_;
     sh->ld = sess;
     sh->prefs = prefs;
-    sh->rows = run_session_search(*sess, base, prefs.dwSearchScope, filt,
-                                  attr_ptrs.empty() ? nullptr : attr_ptrs.data(),
-                                  prefs.fAttrTypesOnly ? 1u : 0u);
+    if (!run_session_search(*sess, base, prefs.dwSearchScope, filt,
+                            attr_ptrs.empty() ? nullptr : attr_ptrs.data(),
+                            prefs.fAttrTypesOnly ? 1u : 0u, sh->rows))
+        return E_OUTOFMEMORY_;
     if (prefs.dwSizeLimit && sh->rows.size() > prefs.dwSizeLimit) sh->rows.resize(prefs.dwSizeLimit);
     void *key = sh.get();
     pthread_mutex_lock(&g_ldap_mu);
@@ -4833,6 +5162,7 @@ static WINAPI HRESULT tt_ADsGetColumn(void *hSearchHandle, const WCHAR *szColumn
     std::u16string cname;
     if (!szColumnName || !read_wstr(szColumnName, cname, 256)) return E_INVALIDARG_;
 
+    std::u16string cname_lo = u16_lower(cname);
     std::u16string canonical;
     std::vector<std::u16string> vals;
     bool found = false;
@@ -4841,10 +5171,14 @@ static WINAPI HRESULT tt_ADsGetColumn(void *hSearchHandle, const WCHAR *szColumn
     if (it != g_searches.end() && it->second->cur_row >= 0 &&
         (size_t)it->second->cur_row < it->second->rows.size()) {
         const auto &row = it->second->rows[(size_t)it->second->cur_row];
-        auto ait = row.attrs.find(u16_lower(cname));
+        auto ait = row.attrs.find(cname_lo);
         if (ait != row.attrs.end()) {
+            if (!tt::try_str_reserve(canonical, ait->second.first.size()) ||
+                !try_copy_u16_vec(ait->second.second, vals)) {
+                pthread_mutex_unlock(&g_ldap_mu);
+                return E_OUTOFMEMORY_;
+            }
             canonical = ait->second.first;
-            vals = ait->second.second;
             found = true;
         }
     }
@@ -4884,7 +5218,13 @@ static WINAPI HRESULT tt_ADsHelperGetCurrentRowMessage(void *hSearchHandle, void
     void *ld = sp.get();
     std::unique_ptr<AdsLdapMsg> m(new (std::nothrow) AdsLdapMsg());
     if (!m) { pthread_mutex_unlock(&g_ldap_mu); return E_OUTOFMEMORY_; }
-    m->results.push_back(it->second->rows[(size_t)it->second->cur_row]);
+    DirEntry row_copy;
+    if (!try_copy_dir_entry(it->second->rows[(size_t)it->second->cur_row], nullptr, false, row_copy) ||
+        !tt::try_vec_grow(m->results, 1u)) {
+        pthread_mutex_unlock(&g_ldap_mu);
+        return E_OUTOFMEMORY_;
+    }
+    m->results.push_back(std::move(row_copy));
     pthread_mutex_unlock(&g_ldap_mu);
     AdsLdapMsg *stored = nullptr;
     bool want_msg = ppMessage && tt_mem_writable(ppMessage, sizeof(*ppMessage));
@@ -4960,18 +5300,22 @@ static WINAPI HRESULT tt_ADsCreateDSObjectExt(void *hLdap, const WCHAR *szPath, 
     if (!szDn || !read_wstr(szDn, d, 16384) || d.empty()) return E_ADS_BAD_PATHNAME_;
     std::u16string lo = u16_lower(d);
     auto snaps = snapshot_ads_attr_info(pAttrs, dwNumAttrs);
+    DirEntry e;
+    e.dn = d;
+    e.attrs[u"distinguishedname"] = { u"distinguishedName", { d } };
+    if (!apply_ads_attr_snap(e, snaps, nullptr)) return E_OUTOFMEMORY_;
+    if (!e.attrs.count(u"objectclass"))
+        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
     pthread_mutex_lock(&sp->mu);
     if (sp->entries.count(lo)) {
         pthread_mutex_unlock(&sp->mu);
         return E_ADS_OBJECT_EXISTS_;
     }
-    DirEntry e;
-    e.dn = d;
-    e.attrs[u"distinguishedname"] = { u"distinguishedName", { d } };
-    apply_ads_attr_snap(e, snaps, nullptr);
-    if (!e.attrs.count(u"objectclass"))
-        e.attrs[u"objectclass"] = { u"objectClass", { u"top" } };
-    sp->entries[lo] = std::move(e);
+    if (!tt::try_alloc_probe(sizeof(decltype(sp->entries)::value_type) + sizeof(void *) * 4u + 64u)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
+    sp->entries.emplace(std::move(lo), std::move(e));
     pthread_mutex_unlock(&sp->mu);
     return S_OK_;
 }
@@ -5019,13 +5363,23 @@ static WINAPI HRESULT tt_ADsGetObjectAttributes(void *hLdap, const WCHAR *szServ
             want.insert(u16_lower(a));
         }
     }
+    std::u16string d_lo = u16_lower(d);
     std::vector<std::pair<std::u16string, std::vector<std::u16string>>> found;
     pthread_mutex_lock(&sp->mu);
-    auto it = sp->entries.find(u16_lower(d));
+    auto it = sp->entries.find(d_lo);
     if (it != sp->entries.end()) {
         for (const auto &akv : it->second.attrs) {
             if (!want.empty() && want.find(akv.first) == want.end()) continue;
-            found.push_back(akv.second);
+            std::u16string cname;
+            std::vector<std::u16string> vals;
+            if (!tt::try_str_reserve(cname, akv.second.first.size()) ||
+                !try_copy_u16_vec(akv.second.second, vals) ||
+                !tt::try_vec_grow(found, found.size() + 1u)) {
+                pthread_mutex_unlock(&sp->mu);
+                return E_OUTOFMEMORY_;
+            }
+            cname = akv.second.first;
+            found.emplace_back(std::move(cname), std::move(vals));
         }
     }
     pthread_mutex_unlock(&sp->mu);
@@ -5055,13 +5409,17 @@ static WINAPI HRESULT tt_ADsSetObjectAttributes(void *hLdap, const WCHAR *szServ
     if (!sp || !szDn || !read_wstr(szDn, d, 16384)) return E_INVALIDARG_;
     DWORD mod = 0;
     auto snaps = snapshot_ads_attr_info(pAttrs, dwNumAttrs);
+    std::u16string d_lo = u16_lower(d);
     pthread_mutex_lock(&sp->mu);
-    auto it = sp->entries.find(u16_lower(d));
+    auto it = sp->entries.find(d_lo);
     if (it == sp->entries.end()) {
         pthread_mutex_unlock(&sp->mu);
         return E_ADS_NO_SUCH_OBJECT_;
     }
-    apply_ads_attr_snap(it->second, snaps, &mod);
+    if (!apply_ads_attr_snap(it->second, snaps, &mod)) {
+        pthread_mutex_unlock(&sp->mu);
+        return E_OUTOFMEMORY_;
+    }
     pthread_mutex_unlock(&sp->mu);
     if (pdwNumMod && tt_mem_writable(pdwNumMod, sizeof(DWORD))) *pdwNumMod = mod;
     return S_OK_;
@@ -5117,8 +5475,9 @@ static WINAPI HRESULT tt_ADsExecuteSearch(void *hLdap, const WCHAR *szPath, cons
     if (!sh) return E_OUTOFMEMORY_;
     sh->ld = sp;
     tt_LdapInitializeSearchPreferences(&sh->prefs, TRUE);
-    sh->rows = run_session_search(*sp, base, 2 /* SUBTREE */, filt,
-                                  attr_ptrs.empty() ? nullptr : attr_ptrs.data(), 0);
+    if (!run_session_search(*sp, base, 2 /* SUBTREE */, filt,
+                            attr_ptrs.empty() ? nullptr : attr_ptrs.data(), 0, sh->rows))
+        return E_OUTOFMEMORY_;
     void *key = sh.get();
     pthread_mutex_lock(&g_ldap_mu);
     if (!tt::try_hash_insert_probe(g_searches)) {

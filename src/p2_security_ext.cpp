@@ -951,8 +951,12 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         {
             auto &st = authz_state();
             tt::ScopedLock lk(st.mu);
+            if (!tt::try_hash_insert_probe(st.results)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             hr = (HANDLE)(st.next_id++);
-            st.results[hr] = granted;
+            st.results.emplace(hr, granted);
         }
         if (!tt_poke_copy(access_check_result, &hr, sizeof(hr))) {
             auto &st = authz_state();
@@ -1365,8 +1369,19 @@ static WINAPI BOOL tt_AuthzEnumerateSecurityEventSources(DWORD flags, AUTHZ_SOUR
     {
         auto &st = authz_state();
         tt::ScopedLock lk(st.mu);
-        names.reserve(st.event_sources.size());
-        for (const auto &kv : st.event_sources) names.push_back(kv.second);
+        if (!tt::try_vec_grow(names, st.event_sources.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        for (const auto &kv : st.event_sources) {
+            std::u16string s;
+            if (!tt::try_str_reserve(s, kv.second.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            s = kv.second;
+            names.push_back(std::move(s));
+        }
     }
     DWORD cap = *length;
     size_t need = names.size() * sizeof(AUTHZ_SOURCE_SCHEMA_REGISTRATION_);
@@ -3919,8 +3934,13 @@ static WINAPI DWORD tt_DavRegisterAuthCallback(void *cb, ULONG version)
     }
     auto &st = dav_state();
     tt::ScopedLock lk(st.mu);
-    DWORD h = st.next_handle++;
-    if (h == 0) h = st.next_handle++;
+    DWORD h = st.next_handle;
+    if (h == 0) h = 1u;
+    if (!st.callbacks.count(h) && !tt::try_hash_insert_probe(st.callbacks)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    st.next_handle = h + 1u;
     st.callbacks[h] = cb;
     return h;
 }

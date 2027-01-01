@@ -442,7 +442,24 @@ public:
         }
         std::vector<std::u16string> batch;
         pthread_mutex_lock(&mu_);
-        while (batch.size() < celt && pos_ < items_.size()) batch.push_back(items_[pos_++]);
+        size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
+        size_t take = std::min<size_t>(celt, avail);
+        if (take > 0 && !tt::try_vec_grow(batch, take)) {
+            pthread_mutex_unlock(&mu_);
+            if (pCeltFetched) *pCeltFetched = 0;
+            return E_OUTOFMEMORY_;
+        }
+        for (size_t i = 0; i < take; i++) {
+            std::u16string s;
+            if (!tt::try_str_reserve(s, items_[pos_ + i].size())) {
+                pthread_mutex_unlock(&mu_);
+                if (pCeltFetched) *pCeltFetched = 0;
+                return E_OUTOFMEMORY_;
+            }
+            s = items_[pos_ + i];
+            batch.push_back(std::move(s));
+        }
+        pos_ += take;
         pthread_mutex_unlock(&mu_);
         for (size_t i = 0; i < batch.size(); i++) {
             tt_VariantInit(&rgVar[i]);
@@ -475,9 +492,25 @@ public:
     HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER_;
+        std::vector<std::u16string> items;
+        size_t pos = 0;
         pthread_mutex_lock(&mu_);
-        auto items = items_;
-        size_t pos = pos_;
+        if (!tt::try_vec_grow(items, items_.size())) {
+            pthread_mutex_unlock(&mu_);
+            *ppEnum = nullptr;
+            return E_OUTOFMEMORY_;
+        }
+        for (const auto &it : items_) {
+            std::u16string s;
+            if (!tt::try_str_reserve(s, it.size())) {
+                pthread_mutex_unlock(&mu_);
+                *ppEnum = nullptr;
+                return E_OUTOFMEMORY_;
+            }
+            s = it;
+            items.push_back(std::move(s));
+        }
+        pos = pos_;
         pthread_mutex_unlock(&mu_);
         auto *e = new (std::nothrow) StringVariantEnum(std::move(items), pos);
         if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY_; }
@@ -537,7 +570,14 @@ public:
         }
         std::vector<IDispatch *> raw;
         pthread_mutex_lock(&mu_);
-        while (raw.size() < celt && pos_ < items_.size()) raw.push_back(items_[pos_++].get());
+        size_t avail = pos_ < items_.size() ? (items_.size() - pos_) : 0;
+        size_t take = std::min<size_t>(celt, avail);
+        if (take > 0 && !tt::try_vec_grow(raw, take)) {
+            pthread_mutex_unlock(&mu_);
+            if (pCeltFetched) *pCeltFetched = 0;
+            return E_OUTOFMEMORY_;
+        }
+        for (size_t i = 0; i < take; i++) raw.push_back(items_[pos_++].get());
         pthread_mutex_unlock(&mu_);
         for (size_t i = 0; i < raw.size(); i++) {
             tt_VariantInit(&rgVar[i]);
@@ -569,7 +609,11 @@ public:
         size_t pos = 0;
         pthread_mutex_lock(&mu_);
         pos = pos_;
-        raw.reserve(items_.size());
+        if (!tt::try_vec_grow(raw, items_.size())) {
+            pthread_mutex_unlock(&mu_);
+            *ppEnum = nullptr;
+            return E_OUTOFMEMORY_;
+        }
         for (auto &it : items_) raw.push_back(it.get());
         pthread_mutex_unlock(&mu_);
         std::vector<ComRef<IDispatch>> copy;
@@ -1118,7 +1162,16 @@ public:
         std::u16string v;
         if (!safe_read_wstr(val, &v, true)) return E_INVALIDARG_;
         pthread_mutex_lock(&mu_);
-        props_[mkp] = std::move(v);
+        auto it = props_.find(mkp);
+        if (it != props_.end()) {
+            it->second = std::move(v);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(props_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY_;
+            }
+            props_.emplace(mkp, std::move(v));
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -1144,8 +1197,13 @@ public:
         if (giid == IID_IUnknown_ || giid == IID_IBinding_) {
             AddRef(); *out = static_cast<IBinding_um *>(this); return S_OK;
         }
+        std::u16string u;
         pthread_mutex_lock(&mu_);
-        std::u16string u = url_;
+        if (!tt::try_str_reserve(u, url_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY_;
+        }
+        u = url_;
         pthread_mutex_unlock(&mu_);
         return tt_p2_web_binding_qi(this, reinterpret_cast<const WCHAR *>(u.c_str()), 200, nullptr, nullptr, giid, out);
     }
@@ -1368,10 +1426,19 @@ public:
             lpsdi->dwAdvertisedVersionMS = 0;
             lpsdi->dwAdvertisedVersionLS = 0;
         }
+        std::u16string cdf_cb;
+        if (!cdf.empty()) {
+            if (!tt::try_str_reserve(cdf_cb, cdf.size())) return E_OUTOFMEMORY_;
+            cdf_cb = cdf;
+        }
         pthread_mutex_lock(&mu_);
-        cdf_url_ = cdf;
+        if (!cdf.empty() && !tt::try_vec_grow(codebases_, 1)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY_;
+        }
+        cdf_url_ = std::move(cdf);
         codebases_.clear();
-        if (!cdf.empty()) codebases_.push_back({ cdf, 0 });
+        if (!cdf_cb.empty()) codebases_.push_back({ std::move(cdf_cb), 0 });
         cb_idx_ = 0;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -1386,8 +1453,8 @@ public:
         std::u16string url;
         DWORD max_sz = 0;
         pthread_mutex_lock(&mu_);
-        cb_idx_ = 0;
-        if (codebases_.empty()) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+        if (codebases_.empty()) { cb_idx_ = 0; pthread_mutex_unlock(&mu_); return S_FALSE; }
+        if (!tt::try_str_reserve(url, codebases_[0].url.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY_; }
         url = codebases_[0].url;
         max_sz = codebases_[0].max_size;
         cb_idx_ = 1;
@@ -1409,6 +1476,7 @@ public:
         DWORD max_sz = 0;
         pthread_mutex_lock(&mu_);
         if (cb_idx_ >= codebases_.size()) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+        if (!tt::try_str_reserve(url, codebases_[cb_idx_].url.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY_; }
         url = codebases_[cb_idx_].url;
         max_sz = codebases_[cb_idx_].max_size;
         cb_idx_++;
@@ -2641,7 +2709,16 @@ public:
             return r->putFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
         }
         pthread_mutex_lock(&mu_);
-        feats_[n] = (fValue != VARIANT_FALSE);
+        auto it = feats_.find(n);
+        if (it != feats_.end()) {
+            it->second = (fValue != VARIANT_FALSE);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(feats_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY_;
+            }
+            feats_.emplace(std::move(n), fValue != VARIANT_FALSE);
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -5495,7 +5572,10 @@ public:
         refs.hold(raw, [](void *p) { delete static_cast<std::vector<IUnknown *> *>(p); });
         refs.hold(raw_disp, [](void *p) { delete static_cast<std::vector<IDispatch *> *>(p); });
         pthread_mutex_lock(&mu_);
-        raw->reserve(items_.size());
+        if (!tt::try_vec_grow(*raw, items_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY_;
+        }
         for (auto &it : items_) raw->push_back(it.get());
         pthread_mutex_unlock(&mu_);
         for (auto *u : *raw) {

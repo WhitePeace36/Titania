@@ -2395,6 +2395,12 @@ static WINAPI HRESULT tt_DRMGetRevocationPoint(DRMPUBHANDLE_ hIssuanceLicense,
             return E_DRM_INVALID_HANDLE_;
         const auto &il = *it->second.issuance;
         if (!il.has_revocation) return E_DRM_INFO_NOT_IN_LICENSE_;
+        if (!tt::try_str_reserve(id, il.rev_id.size()) ||
+            !tt::try_str_reserve(idt, il.rev_id_type.size()) ||
+            !tt::try_str_reserve(url, il.rev_url.size()) ||
+            !tt::try_str_reserve(name, il.rev_name.size()) ||
+            !tt::try_str_reserve(pk, il.rev_pubkey.size()))
+            return E_OUTOFMEMORY;
         id = il.rev_id; idt = il.rev_id_type; url = il.rev_url;
         freq = il.rev_freq; name = il.rev_name; pk = il.rev_pubkey;
     }

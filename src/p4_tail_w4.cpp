@@ -657,6 +657,7 @@ public:
             if (cur == this) return E_INVALIDARG;
         }
         if (parent_ == np) return S_OK;
+        if (!tt::try_vec_grow(np->children_, np->children_.size() + 1u)) return E_OUTOFMEMORY;
         if (parent_) {
             auto &ov = parent_->children_;
             ov.erase(std::remove(ov.begin(), ov.end(), this), ov.end());
@@ -671,31 +672,34 @@ public:
     }
     HRESULT WINAPI UnlinkItemTree(LONG) override
     {
-        std::vector<WiaDrvItemImpl *> to_release;
-        {
-            tt::ScopedLock lk(g_wia_mu);
-            bool had_parent = false;
-            if (parent_) {
-                auto &pv = parent_->children_;
-                pv.erase(std::remove(pv.begin(), pv.end(), this), pv.end());
-                parent_ = nullptr;
-                had_parent = true;
-            }
-            std::vector<WiaDrvItemImpl *> stack;
-            stack.push_back(this);
-            while (!stack.empty()) {
-                WiaDrvItemImpl *cur = stack.back();
-                stack.pop_back();
-                for (auto *k : cur->children_) {
-                    k->parent_ = nullptr;
-                    to_release.push_back(k);
-                    stack.push_back(k);
+        bool release_self = false;
+        bool first = true;
+        for (;;) {
+            WiaDrvItemImpl *batch[32];
+            size_t n = 0;
+            {
+                tt::ScopedLock lk(g_wia_mu);
+                if (first) {
+                    if (parent_) {
+                        auto &pv = parent_->children_;
+                        pv.erase(std::remove(pv.begin(), pv.end(), this), pv.end());
+                        parent_ = nullptr;
+                        release_self = true;
+                    }
+                    first = false;
                 }
-                cur->children_.clear();
+                while (n < 32 && !children_.empty()) {
+                    WiaDrvItemImpl *cur = this;
+                    while (!cur->children_.empty()) cur = cur->children_.back();
+                    cur->parent_->children_.pop_back();
+                    cur->parent_ = nullptr;
+                    batch[n++] = cur;
+                }
             }
-            if (had_parent) to_release.push_back(this);
+            for (size_t i = 0; i < n; ++i) batch[i]->Release();
+            if (n < 32) break;
         }
-        for (auto *k : to_release) k->Release();
+        if (release_self) Release();
         return S_OK;
     }
     HRESULT WINAPI RemoveItemFromFolder(LONG) override
@@ -713,24 +717,39 @@ public:
         if (release_self) Release();
         return S_OK;
     }
+    static bool u16_ascii_ieq(const std::u16string &a, const std::u16string &b) noexcept
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            char16_t ca = a[i], cb = b[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
     HRESULT WINAPI FindItemByName(LONG, BSTR bstrFullItemName, IWiaDrvItem_w4 **ppItem) override
     {
         if (!tt_probe_out_ptr((void **)ppItem)) return E_POINTER;
         std::u16string target;
         if (!w4_read_wstr(bstrFullItemName, target, 4096)) return E_INVALIDARG;
-        std::string tu = tt_u16_to_utf8(target);
         WiaDrvItemImpl *hit = nullptr;
         {
             tt::ScopedLock lk(g_wia_mu);
             std::vector<WiaDrvItemImpl *> stack;
+            if (!tt::try_vec_grow(stack, 1u)) return E_OUTOFMEMORY;
             stack.push_back(this);
             while (!stack.empty()) {
                 WiaDrvItemImpl *cur = stack.back();
                 stack.pop_back();
-                if (tt_ascii_strcasecmp(tt_u16_to_utf8(cur->full_name_).c_str(), tu.c_str()) == 0) {
+                if (u16_ascii_ieq(cur->full_name_, target)) {
                     if (cur->try_addref()) hit = cur;
                     break;
                 }
+                size_t want = 0;
+                if (__builtin_add_overflow(stack.size(), cur->children_.size(), &want) ||
+                    !tt::try_vec_grow(stack, want))
+                    return E_OUTOFMEMORY;
                 for (auto it = cur->children_.rbegin(); it != cur->children_.rend(); ++it)
                     stack.push_back(*it);
             }
@@ -744,12 +763,11 @@ public:
         if (!tt_probe_out_ptr((void **)ppItem)) return E_POINTER;
         std::u16string target;
         if (!w4_read_wstr(bstrItemName, target, 4096)) return E_INVALIDARG;
-        std::string tu = tt_u16_to_utf8(target);
         WiaDrvItemImpl *hit = nullptr;
         {
             tt::ScopedLock lk(g_wia_mu);
             for (auto *k : children_) {
-                if (tt_ascii_strcasecmp(tt_u16_to_utf8(k->name_).c_str(), tu.c_str()) == 0) {
+                if (u16_ascii_ieq(k->name_, target)) {
                     if (k->try_addref()) hit = k;
                     break;
                 }
@@ -1942,6 +1960,7 @@ static WINAPI HRESULT tt_wiasGetChildrenContexts(BYTE *pParentContext, ULONG *pu
         tt::ScopedLock lk(g_wia_mu);
         WiaItemCtx_ *parent = wia_lookup_locked(pParentContext);
         if (!parent) return E_INVALIDARG;
+        if (!tt::try_vec_grow(kids, parent->children.size())) return E_OUTOFMEMORY;
         for (auto *k : parent->children) kids.push_back(reinterpret_cast<BYTE *>(k));
     }
     if (kids.empty()) return S_OK;
@@ -2525,7 +2544,15 @@ static WINAPI HRESULT tt_wiasSetItemPropNames(BYTE *pWiasContext, LONG cItemProp
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    for (const auto &kv : pairs) ctx->name_to_id[kv.first] = kv.second;
+    for (auto &kv : pairs) {
+        auto it = ctx->name_to_id.find(kv.first);
+        if (it != ctx->name_to_id.end()) {
+            it->second = kv.second;
+        } else {
+            if (!tt::try_hash_insert_probe(ctx->name_to_id)) return E_OUTOFMEMORY;
+            ctx->name_to_id.emplace(std::move(kv.first), kv.second);
+        }
+    }
     return S_OK;
 }
 
@@ -2841,7 +2868,12 @@ static WINAPI HRESULT tt_wiasWritePropBin(BYTE *pWiasContext, ULONG propid, LONG
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    auto pit = ctx->props.find(propid);
+    if (pit == ctx->props.end()) {
+        if (!tt::try_hash_insert_probe(ctx->props)) return E_OUTOFMEMORY;
+        pit = ctx->props.emplace(propid, WiaPropVal_{}).first;
+    }
+    WiaPropVal_ &p = pit->second;
     if (p.vt != 0) { p.has_old = true; p.old_bval = std::move(p.bval); }
     p.vt = (WORD)(0x1000u | 17u);
     p.bval = std::move(copy);
@@ -2853,7 +2885,12 @@ static WINAPI HRESULT tt_wiasWritePropFloat(BYTE *pWiasContext, ULONG propid, FL
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    auto pit = ctx->props.find(propid);
+    if (pit == ctx->props.end()) {
+        if (!tt::try_hash_insert_probe(ctx->props)) return E_OUTOFMEMORY;
+        pit = ctx->props.emplace(propid, WiaPropVal_{}).first;
+    }
+    WiaPropVal_ &p = pit->second;
     if (p.vt != 0) { p.has_old = true; p.old_fval = p.fval; }
     p.vt = 4;
     p.fval = fVal;
@@ -2865,7 +2902,12 @@ static WINAPI HRESULT tt_wiasWritePropGuid(BYTE *pWiasContext, ULONG propid, GUI
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    auto pit = ctx->props.find(propid);
+    if (pit == ctx->props.end()) {
+        if (!tt::try_hash_insert_probe(ctx->props)) return E_OUTOFMEMORY;
+        pit = ctx->props.emplace(propid, WiaPropVal_{}).first;
+    }
+    WiaPropVal_ &p = pit->second;
     if (p.vt != 0) { p.has_old = true; p.old_gval = p.gval; }
     p.vt = 72;
     p.gval = guidVal;
@@ -2877,7 +2919,12 @@ static WINAPI HRESULT tt_wiasWritePropLong(BYTE *pWiasContext, ULONG propid, LON
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    auto pit = ctx->props.find(propid);
+    if (pit == ctx->props.end()) {
+        if (!tt::try_hash_insert_probe(ctx->props)) return E_OUTOFMEMORY;
+        pit = ctx->props.emplace(propid, WiaPropVal_{}).first;
+    }
+    WiaPropVal_ &p = pit->second;
     if (p.vt != 0) { p.has_old = true; p.old_lval = p.lval; }
     p.vt = 3;
     p.lval = lVal;
@@ -2891,8 +2938,13 @@ static WINAPI HRESULT tt_wiasWritePropStr(BYTE *pWiasContext, ULONG propid, BSTR
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
-    if (p.vt != 0) { p.has_old = true; p.old_sval = p.sval; }
+    auto pit = ctx->props.find(propid);
+    if (pit == ctx->props.end()) {
+        if (!tt::try_hash_insert_probe(ctx->props)) return E_OUTOFMEMORY;
+        pit = ctx->props.emplace(propid, WiaPropVal_{}).first;
+    }
+    WiaPropVal_ &p = pit->second;
+    if (p.vt != 0) { p.has_old = true; p.old_sval = std::move(p.sval); }
     p.vt = 8;
     p.sval = std::move(s);
     return S_OK;
@@ -3056,27 +3108,28 @@ static int atm_add_font_impl(const std::string &pfm, const std::string &pfb,
     std::string menu = atm_basename_no_ext(!pfm.empty() ? pfm : pfb);
     if (menu.empty()) return ATM_BADPARM_;
     std::string ps = atm_make_ps_name(menu);
+    AtmFontEntry_ ne;
+    ne.menu_name = std::move(menu);
+    ne.ps_name = std::move(ps);
+    ne.pfm_path = pfm;
+    ne.pfb_path = pfb;
+    ne.mm_path = mm;
+    ne.style = style;
+    ne.flags = flags;
+    ne.is_mm = is_mm;
     tt::ScopedLock lk(g_atm_mu);
     for (auto &e : g_atm_fonts) {
-        if (tt_ascii_strcasecmp(e.menu_name.c_str(), menu.c_str()) == 0 && e.style == style) {
-            e.pfm_path = pfm;
-            e.pfb_path = pfb;
-            e.mm_path = mm;
+        if (tt_ascii_strcasecmp(e.menu_name.c_str(), ne.menu_name.c_str()) == 0 && e.style == style) {
+            e.pfm_path = std::move(ne.pfm_path);
+            e.pfb_path = std::move(ne.pfb_path);
+            e.mm_path = std::move(ne.mm_path);
             e.flags = flags;
             e.is_mm = is_mm;
             return ATM_NOERR_;
         }
     }
-    AtmFontEntry_ e;
-    e.menu_name = std::move(menu);
-    e.ps_name = std::move(ps);
-    e.pfm_path = pfm;
-    e.pfb_path = pfb;
-    e.mm_path = mm;
-    e.style = style;
-    e.flags = flags;
-    e.is_mm = is_mm;
-    g_atm_fonts.push_back(std::move(e));
+    if (!tt::try_vec_grow(g_atm_fonts, g_atm_fonts.size() + 1u)) return ATM_BADPARM_;
+    g_atm_fonts.push_back(std::move(ne));
     return ATM_NOERR_;
 }
 
@@ -3210,8 +3263,15 @@ static WINAPI int tt_ATMInstallSubstFontA(LPCSTR lpMenuName, int nStyle, LPCSTR 
     if (!w4_read_astr(lpMenuName, menu, 512) || menu.empty() ||
         !w4_read_astr(lpSubstMenuName, sub, 512) || sub.empty())
         return ATM_BADPARM_;
+    std::string k = w4_acp_to_u8(menu), v = w4_acp_to_u8(sub);
     tt::ScopedLock lk(g_atm_mu);
-    g_atm_substs[w4_acp_to_u8(menu)] = w4_acp_to_u8(sub);
+    auto it = g_atm_substs.find(k);
+    if (it != g_atm_substs.end()) {
+        it->second = std::move(v);
+    } else {
+        if (!tt::try_hash_insert_probe(g_atm_substs)) return ATM_BADPARM_;
+        g_atm_substs.emplace(std::move(k), std::move(v));
+    }
     return ATM_NOERR_;
 }
 
@@ -3222,8 +3282,15 @@ static WINAPI int tt_ATMInstallSubstFontW(LPCWSTR lpMenuName, int nStyle, LPCWST
     if (!w4_read_wstr(lpMenuName, wm, 512) || wm.empty() ||
         !w4_read_wstr(lpSubstMenuName, ws, 512) || ws.empty())
         return ATM_BADPARM_;
+    std::string k = tt_u16_to_utf8(wm), v = tt_u16_to_utf8(ws);
     tt::ScopedLock lk(g_atm_mu);
-    g_atm_substs[tt_u16_to_utf8(wm)] = tt_u16_to_utf8(ws);
+    auto it = g_atm_substs.find(k);
+    if (it != g_atm_substs.end()) {
+        it->second = std::move(v);
+    } else {
+        if (!tt::try_hash_insert_probe(g_atm_substs)) return ATM_BADPARM_;
+        g_atm_substs.emplace(std::move(k), std::move(v));
+    }
     return ATM_NOERR_;
 }
 
@@ -3232,8 +3299,9 @@ static WINAPI int tt_ATMRemoveSubstFontA(LPCSTR lpMenuName, int nStyle)
     (void)nStyle;
     std::string menu;
     if (!w4_read_astr(lpMenuName, menu, 512) || menu.empty()) return ATM_BADPARM_;
+    std::string k = w4_acp_to_u8(menu);
     tt::ScopedLock lk(g_atm_mu);
-    return g_atm_substs.erase(w4_acp_to_u8(menu)) ? ATM_NOERR_ : ATM_INVALIDFONT_;
+    return g_atm_substs.erase(k) ? ATM_NOERR_ : ATM_INVALIDFONT_;
 }
 
 static WINAPI int tt_ATMRemoveSubstFontW(LPCWSTR lpMenuName, int nStyle)
@@ -3241,8 +3309,9 @@ static WINAPI int tt_ATMRemoveSubstFontW(LPCWSTR lpMenuName, int nStyle)
     (void)nStyle;
     std::u16string wm;
     if (!w4_read_wstr(lpMenuName, wm, 512) || wm.empty()) return ATM_BADPARM_;
+    std::string k = tt_u16_to_utf8(wm);
     tt::ScopedLock lk(g_atm_mu);
-    return g_atm_substs.erase(tt_u16_to_utf8(wm)) ? ATM_NOERR_ : ATM_INVALIDFONT_;
+    return g_atm_substs.erase(k) ? ATM_NOERR_ : ATM_INVALIDFONT_;
 }
 
 static WINAPI BOOL tt_ATMBeginFontChange(void)
@@ -3330,8 +3399,28 @@ static WINAPI int atm_enum_fonts_impl(void *lpEnumFunc, LPARAM lParam, bool wide
     refs.hold(snap, [](void *p) { delete static_cast<std::vector<AtmFontEntry_> *>(p); });
     {
         tt::ScopedLock lk(g_atm_mu);
+        size_t cnt = 0;
+        for (const auto &e : g_atm_fonts) if (!mm_only || e.is_mm) cnt++;
+        if (cnt > 0 && !tt::try_vec_grow(*snap, cnt)) return ATM_BADPARM_;
         for (const auto &e : g_atm_fonts) {
-            if (!mm_only || e.is_mm) snap->push_back(e);
+            if (!mm_only || e.is_mm) {
+                AtmFontEntry_ c{};
+                if (!tt::try_str_reserve(c.menu_name, e.menu_name.size()) ||
+                    !tt::try_str_reserve(c.ps_name, e.ps_name.size()) ||
+                    !tt::try_str_reserve(c.pfm_path, e.pfm_path.size()) ||
+                    !tt::try_str_reserve(c.pfb_path, e.pfb_path.size()) ||
+                    !tt::try_str_reserve(c.mm_path, e.mm_path.size()))
+                    return ATM_BADPARM_;
+                c.menu_name = e.menu_name;
+                c.ps_name = e.ps_name;
+                c.pfm_path = e.pfm_path;
+                c.pfb_path = e.pfb_path;
+                c.mm_path = e.mm_path;
+                c.style = e.style;
+                c.flags = e.flags;
+                c.is_mm = e.is_mm;
+                snap->push_back(std::move(c));
+            }
         }
     }
     int count = 0;
@@ -4430,6 +4519,7 @@ public:
                 if (tt_ascii_strcasecmp(e.first.c_str(), k.c_str()) == 0) return (HRESULT)0x800C000Eu;
             }
         }
+        if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) return E_OUTOFMEMORY;
         entries_.emplace_back(std::move(k), pv);
         return S_OK;
     }
@@ -4441,6 +4531,7 @@ public:
         for (auto &e : entries_) {
             if (tt_ascii_strcasecmp(e.first.c_str(), k.c_str()) == 0) { e.second = pv; return S_OK; }
         }
+        if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) return E_OUTOFMEMORY;
         entries_.emplace_back(std::move(k), pv);
         return S_OK;
     }
@@ -4474,7 +4565,10 @@ public:
         std::vector<void *> out;
         {
             tt::ScopedLock lk(mu_);
-            while (out.size() < cFetch && cursor_ < entries_.size()) out.push_back(entries_[cursor_++].second);
+            size_t avail = cursor_ < entries_.size() ? (entries_.size() - cursor_) : 0;
+            size_t take = std::min<size_t>(cFetch, avail);
+            if (take > 0 && !tt::try_vec_grow(out, take)) return E_OUTOFMEMORY;
+            for (size_t i = 0; i < take; i++) out.push_back(entries_[cursor_++].second);
         }
         for (size_t i = 0; i < out.size(); i++) prgpv[i] = out[i];
         if (pcFetched) *pcFetched = (ULONG)out.size();
@@ -4813,7 +4907,28 @@ public:
         if (!tt_probe_out_ptr((void **)ppTable)) return E_POINTER;
         auto *c = new (std::nothrow) MimeHeaderTableImpl();
         if (!c) return E_OUTOFMEMORY;
-        { tt::ScopedLock lk(mu_); c->rows_ = rows_; c->next_id_ = next_id_; }
+        bool oom = false;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(c->rows_, rows_.size())) {
+                oom = true;
+            } else {
+                for (const auto &r : rows_) {
+                    Row_ rc{};
+                    if (!tt::try_str_reserve(rc.name, r.name.size()) ||
+                        !tt::try_str_reserve(rc.data, r.data.size())) {
+                        oom = true;
+                        break;
+                    }
+                    rc.id = r.id;
+                    rc.name = r.name;
+                    rc.data = r.data;
+                    c->rows_.push_back(std::move(rc));
+                }
+                if (!oom) c->next_id_ = next_id_;
+            }
+        }
+        if (oom) { c->Release(); return E_OUTOFMEMORY; }
         *ppTable = c;
         return S_OK;
     }
@@ -6279,10 +6394,15 @@ static WINAPI HRESULT tt_MimeOleSMimeCapAddSMimeCap(const BYTE *pbSymCaps, DWORD
     if (!pvSmimeCap || !pbSymCaps || cbSymCaps == 0 || !tt_mem_readable(pbSymCaps, cbSymCaps))
         return E_INVALIDARG;
     const KnownOidInfo_ *k = smime_match_oid(pbSymCaps, cbSymCaps);
+    SMimeAlgEntry_ ent{};
+    if (k) ent = { { k->der, k->der + k->len }, k->name, k->bits, k->is_hash };
     tt::ScopedLock lk(g_ic_mu);
     auto *ctx = static_cast<SMimeCapCtx_ *>(pvSmimeCap);
     if (!g_smime_caps.count(ctx)) return E_INVALIDARG;
-    if (k) ctx->algs.push_back({ { k->der, k->der + k->len }, k->name, k->bits, k->is_hash });
+    if (k) {
+        if (!tt::try_vec_grow(ctx->algs, ctx->algs.size() + 1u)) return E_OUTOFMEMORY;
+        ctx->algs.push_back(std::move(ent));
+    }
     return S_OK;
 }
 
@@ -6293,10 +6413,15 @@ static WINAPI HRESULT tt_MimeOleSMimeCapAddCert(const BYTE *pbSymCaps, DWORD cbS
     if (!pvSmimeCap) return E_INVALIDARG;
     if (cbSymCaps > 0 && (!pbSymCaps || !tt_mem_readable(pbSymCaps, cbSymCaps))) return E_INVALIDARG;
     const KnownOidInfo_ *k = (pbSymCaps && cbSymCaps > 0) ? smime_match_oid(pbSymCaps, cbSymCaps) : nullptr;
+    SMimeAlgEntry_ ent{};
+    if (k) ent = { { k->der, k->der + k->len }, k->name, k->bits, k->is_hash };
     tt::ScopedLock lk(g_ic_mu);
     auto *ctx = static_cast<SMimeCapCtx_ *>(pvSmimeCap);
     if (!g_smime_caps.count(ctx)) return E_INVALIDARG;
-    if (k) ctx->algs.push_back({ { k->der, k->der + k->len }, k->name, k->bits, k->is_hash });
+    if (k) {
+        if (!tt::try_vec_grow(ctx->algs, ctx->algs.size() + 1u)) return E_OUTOFMEMORY;
+        ctx->algs.push_back(std::move(ent));
+    }
     return S_OK;
 }
 
@@ -6304,25 +6429,33 @@ static HRESULT smime_get_best_alg(void *pvSmimeCap, bool want_hash, BYTE *pbAlg,
 {
     if (!pvSmimeCap || !tt_probe_write_obj(pcbAlg)) return E_INVALIDARG;
     if (pdwBits && !tt_probe_write_obj(pdwBits)) return E_INVALIDARG;
-    SMimeAlgEntry_ best{};
+    std::vector<BYTE> best_oid;
+    DWORD best_bits = 0;
     bool found = false;
     {
         tt::ScopedLock lk(g_ic_mu);
         auto *ctx = static_cast<SMimeCapCtx_ *>(pvSmimeCap);
         if (!g_smime_caps.count(ctx)) return E_INVALIDARG;
+        const SMimeAlgEntry_ *best_p = nullptr;
         for (const auto &a : ctx->algs) {
-            if (a.is_hash == want_hash && (!found || a.bits > best.bits)) { best = a; found = true; }
+            if (a.is_hash == want_hash && (!best_p || a.bits > best_p->bits)) best_p = &a;
+        }
+        if (best_p) {
+            if (!tt::try_vec_grow(best_oid, best_p->oid_der.size())) return E_OUTOFMEMORY;
+            best_oid = best_p->oid_der;
+            best_bits = best_p->bits;
+            found = true;
         }
     }
     if (!found) return MIME_E_NOT_FOUND_W4;
-    DWORD need = (DWORD)best.oid_der.size();
-    if (pdwBits) *pdwBits = best.bits;
+    DWORD need = (DWORD)best_oid.size();
+    if (pdwBits) *pdwBits = best_bits;
     if (!pbAlg) { *pcbAlg = need; return S_OK; }
     DWORD cap = *pcbAlg;
     *pcbAlg = need;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
     if (!tt_mem_writable(pbAlg, need)) return E_INVALIDARG;
-    memcpy(pbAlg, best.oid_der.data(), need);
+    memcpy(pbAlg, best_oid.data(), need);
     return S_OK;
 }
 
@@ -6358,6 +6491,11 @@ static WINAPI HRESULT tt_MimeOleSMimeCapsFull(void *pvSmimeCap, BOOL fFull, BOOL
         tt::ScopedLock lk(g_ic_mu);
         auto *ctx = static_cast<SMimeCapCtx_ *>(pvSmimeCap);
         if (!g_smime_caps.count(ctx)) return E_INVALIDARG;
+        size_t total = 0;
+        for (const auto &a : ctx->algs) {
+            if (__builtin_add_overflow(total, a.oid_der.size(), &total)) return E_OUTOFMEMORY;
+        }
+        if (total > 0 && !tt::try_vec_grow(blob, total)) return E_OUTOFMEMORY;
         for (const auto &a : ctx->algs) blob.insert(blob.end(), a.oid_der.begin(), a.oid_der.end());
     }
     DWORD need = (DWORD)blob.size();
@@ -6758,7 +6896,11 @@ static WINAPI HRESULT tt_HrGetDisplayNameWithSizeForFile(LPCWSTR pszPathName, LP
 static bool hr_get_last_open_dir_u16(std::u16string &dir)
 {
     dir.clear();
-    { tt::ScopedLock lk(g_ic_mu); dir = g_last_open_dir; }
+    {
+        tt::ScopedLock lk(g_ic_mu);
+        if (!tt::try_str_reserve(dir, g_last_open_dir.size())) return false;
+        dir = g_last_open_dir;
+    }
     if (!dir.empty()) return true;
     typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
     auto gcd = W4_API("kernel32", "GetCurrentDirectoryW", gcd_t);
