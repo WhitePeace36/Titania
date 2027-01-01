@@ -1550,7 +1550,7 @@ extern "C" void tt_extconn_release(tt::IUnknown *identity, const GUID &)
     if (identity) invoke_extconn(identity, nullptr, false, true);
 }
 static bool valid_com_iface_ptr(const void *p);
-HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases)
+WINAPI HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases)
 {
     if (!obj || !valid_com_iface_ptr(obj)) return E_INVALIDARG;
     long apt = tt_com_apartment();

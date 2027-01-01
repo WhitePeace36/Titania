@@ -362,7 +362,7 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
     return DS_OK_;
 }
 
-HRESULT WINAPI DSound::GetCaps(DSCAPS *c)
+HRESULT WINAPI TT_NOSP DSound::GetCaps(DSCAPS *c)
 {
     ds_drain_retired_mta_cookies();
     if (!dev) return DSERR_UNINITIALIZED;

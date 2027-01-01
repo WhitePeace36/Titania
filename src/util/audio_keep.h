@@ -235,7 +235,7 @@ public:
         return true;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &, void **out) override
+    HRESULT WINAPI __attribute__((noinline, no_stack_protector)) QueryInterface(const GUID &, void **out) override
     {
         void *nul = nullptr;
         if (!out || !tt_poke_copy(out, &nul, sizeof(nul))) return E_POINTER;
@@ -248,7 +248,7 @@ public:
         if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI GetBufferSize(UINT32 *frames) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetBufferSize(UINT32 *frames) override
     {
         UINT32 sz = size_;
         return (frames && tt_poke_copy(frames, &sz, sizeof(sz))) ? S_OK : E_POINTER;

@@ -801,25 +801,25 @@ struct ComThreadHolds {
     int32_t main_sta;
 };
 static __thread ComThreadHolds com_holds;
-static int32_t g_com_retired_mta_drops = 0;
+int32_t tt_com_retired_mta_drops = 0;
 static void com_drain_retired_mta(void);
 void tt_com_mta_usage(int d);
 void tt_com_revoke_apartment(long apt);
 bool tt_com_has_any_apartment(void);
 /* Drained strictly at unlocked COM/WinRT entry points & thread exit (never global TT_RETIRE_DRAIN_HOOK:
  * decrementing mta_users 1->0 invokes tt_com_revoke_apartment(0) -> guest COM Release + FreeLibrary/DllMain). */
-static WINAPI __attribute__((noinline, cold)) void com_drain_retired_mta_slow(void)
+WINAPI __attribute__((noinline, cold)) void tt_com_mta_drain_retired_slow(void)
 {
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
     int32_t rem = 0;
     tt::UnwindUndo rearm(nullptr, [](void *p) {
         int32_t left = (int32_t)(intptr_t)p;
-        if (left > 0) __atomic_add_fetch(&g_com_retired_mta_drops, left, __ATOMIC_RELEASE);
+        if (left > 0) __atomic_add_fetch(&tt_com_retired_mta_drops, left, __ATOMIC_RELEASE);
     }, /*at_end=*/true);
     {
         tt::NoStop ns;
-        rem = __atomic_exchange_n(&g_com_retired_mta_drops, 0, __ATOMIC_ACQ_REL);
+        rem = __atomic_exchange_n(&tt_com_retired_mta_drops, 0, __ATOMIC_ACQ_REL);
         if (rem > 0) rearm.held((void *)(intptr_t)rem);
     }
     while (rem > 0) {
@@ -839,12 +839,12 @@ static WINAPI __attribute__((noinline, cold)) void com_drain_retired_mta_slow(vo
 }
 static void com_drain_retired_mta(void)
 {
-    if (__builtin_expect(__atomic_load_n(&g_com_retired_mta_drops, __ATOMIC_ACQUIRE) <= 0, 1)) return;
-    com_drain_retired_mta_slow();
+    if (__builtin_expect(__atomic_load_n(&tt_com_retired_mta_drops, __ATOMIC_ACQUIRE) <= 0, 1)) return;
+    tt_com_mta_drain_retired_slow();
 }
 void tt_com_mta_retire_drop(bool drain_now)
 {
-    __atomic_add_fetch(&g_com_retired_mta_drops, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&tt_com_retired_mta_drops, 1, __ATOMIC_RELEASE);
     if (drain_now) com_drain_retired_mta();
 }
 void tt_com_mta_drain_retired(void)
@@ -861,7 +861,7 @@ static void com_thread_at_end(ComThreadHolds *h)
     if (msta) __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
     if (apt > 0) __atomic_sub_fetch(&g_com_apt_count, apt, __ATOMIC_ACQ_REL);
     if (mta > 0) {
-        __atomic_add_fetch(&g_com_retired_mta_drops, mta, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&tt_com_retired_mta_drops, mta, __ATOMIC_RELEASE);
     } else if (apt > 0 && !tt_com_has_any_apartment()) {
         __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
     }

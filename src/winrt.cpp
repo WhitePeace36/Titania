@@ -4,6 +4,7 @@
  * fail with REGDB_E_CLASSNOTREG, as on a Windows without them.
  */
 #include "winrt.h"
+#include "com_mta_retire.h"
 #include "orpc.h"
 #include "sxs_com.h"
 #include "util/box_vec.h"
@@ -59,14 +60,9 @@ HRESULT WINAPI tt_hstring_create(const char16_t *s, HSTRING *out)
     while (s[n]) n++;
     return ((HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *))TT_CACHED_FN("combase", "WindowsCreateString"))((const WCHAR *)s, (uint32_t)n, out);
 }
-const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRING h, uint32_t *len)
+static const WCHAR *WINAPI __attribute__((noinline, noipa, no_stack_protector)) hstring_buffer_nonnull(HSTRING h, uint32_t *len)
 {
     static const WCHAR empty_w[1] = { 0 };
-    if (len && !tt_mem_writable(len, sizeof *len)) return nullptr;
-    if (!h) {
-        if (len) *len = 0;
-        return empty_w;
-    }
     tt_hstr_hdr_ hdr;
     if (!tt_mem_readable(h, sizeof hdr) || !tt_probe_peek_copy(&hdr, h, sizeof hdr)) {
         if (len) *len = 0;
@@ -88,6 +84,16 @@ const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRIN
     }
     if (len) *len = hdr.len;
     return hdr.buf;
+}
+const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRING h, uint32_t *len)
+{
+    static const WCHAR empty_w[1] = { 0 };
+    if (len && !tt_mem_writable(len, sizeof *len)) return nullptr;
+    if (!h) {
+        if (len) *len = 0;
+        return empty_w;
+    }
+    return hstring_buffer_nonnull(h, len);
 }
 void WINAPI tt_hstring_delete(HSTRING h) { if (h) ((HRESULT (WINAPI *)(HSTRING))TT_CACHED_FN("combase", "WindowsDeleteString"))(h); }
 
@@ -494,7 +500,7 @@ static bool winrt_registry_dll_path(const WCHAR *cls_buf, uint32_t cls_len, std:
     return !out_path.empty();
 }
 
-static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **out, const void *caller)
+static WINAPI HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **out, const void *caller)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
@@ -610,20 +616,17 @@ static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **ou
     return hr;
 }
 
-extern void tt_com_mta_drain_retired(void);
-extern void tt_winrt_classes_ext_drain_retired(void);
-
-static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
 {
-    tt_com_mta_drain_retired();
-    tt_winrt_classes_ext_drain_retired();
+    tt_com_mta_drain_retired_inline();
+    tt_winrt_classes_ext_drain_retired_inline();
     return ro_get_activation_factory(cls, iid, out, __builtin_return_address(0));
 }
 
 static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
 {
-    tt_com_mta_drain_retired();
-    tt_winrt_classes_ext_drain_retired();
+    tt_com_mta_drain_retired_inline();
+    tt_winrt_classes_ext_drain_retired_inline();
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     const void *caller = __builtin_return_address(0);
@@ -996,13 +999,14 @@ static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, HSTRING msg, tt::
 }
 
 /* WindowsStringHasEmbeddedNull: a NUL before the end of the string */
-static WINAPI HRESULT tt_WindowsStringHasEmbeddedNull(HSTRING h, BOOL *out)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_WindowsStringHasEmbeddedNull(HSTRING h, BOOL *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     *out = FALSE;
+    if (!h) return S_OK;
     uint32_t len = 0;
-    const WCHAR *s = tt_hstring_buffer(h, &len);
-    if (h && !s) return E_INVALIDARG;
+    const WCHAR *s = hstring_buffer_nonnull(h, &len);
+    if (!s) return E_INVALIDARG;
     for (uint32_t i = 0; i < len; i++) if (!s[i]) { *out = TRUE; break; }
     return S_OK;
 }

@@ -2767,9 +2767,9 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
 
 /* ================================================================== propsys: PropVariantTo* */
 
-static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big)
+static WINAPI TT_NOSP HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big);
+static WINAPI __attribute__((noinline, cold)) HRESULT pv_to_i64_slow(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big)
 {
-    *unsigned_big = false;
     if (p->vt & VT_VECTOR) {
         /* Windows converts a one-element vector like its element; any other count is a type mismatch */
         static const unsigned char sz[] = { 0, 0, 2, 4, 4, 8, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 1, 2, 4, 8, 8, 4, 4 };
@@ -2784,16 +2784,6 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
         return pv_to_i64(&e, out, unsigned_big);
     }
     switch (p->vt) {
-    case VT_EMPTY: *out = 0; return S_OK;
-    case VT_I1: *out = (signed char)p->ulVal; return S_OK;
-    case VT_UI1: *out = (unsigned char)p->ulVal; return S_OK;
-    case VT_I2: *out = (short)p->ulVal; return S_OK;
-    case VT_UI2: *out = (unsigned short)p->ulVal; return S_OK;
-    case VT_I4: case VT_INT: *out = p->lVal; return S_OK;
-    case VT_UI4: case VT_UINT: *out = p->ulVal; return S_OK;
-    case VT_I8: *out = p->hVal; return S_OK;
-    case VT_UI8: *out = (LONGLONG)p->uhVal; *unsigned_big = p->uhVal > 0x7FFFFFFFFFFFFFFFull; return S_OK;
-    case VT_BOOL: *out = p->boolVal; return S_OK;
     case VT_R4: case VT_R8: {
         double d = p->vt == VT_R4 ? p->fltVal : p->dblVal;
         if (isnan(d) || d >= 9.2233720368547758e18 || d < -9.2233720368547758e18) return (HRESULT)0x80070216;   /* HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) */
@@ -2846,7 +2836,24 @@ static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big
     }
     return (HRESULT)0x80028ca0; /* TYPE_E_TYPEMISMATCH */
 }
-static WINAPI HRESULT tt_PropVariantToInt64(const PROPVARIANT *p, LONGLONG *out)
+static WINAPI TT_NOSP HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big)
+{
+    *unsigned_big = false;
+    switch (p->vt) {
+    case VT_EMPTY: *out = 0; return S_OK;
+    case VT_I1: *out = (signed char)p->ulVal; return S_OK;
+    case VT_UI1: *out = (unsigned char)p->ulVal; return S_OK;
+    case VT_I2: *out = (short)p->ulVal; return S_OK;
+    case VT_UI2: *out = (unsigned short)p->ulVal; return S_OK;
+    case VT_I4: case VT_INT: *out = p->lVal; return S_OK;
+    case VT_UI4: case VT_UINT: *out = p->ulVal; return S_OK;
+    case VT_I8: *out = p->hVal; return S_OK;
+    case VT_UI8: *out = (LONGLONG)p->uhVal; *unsigned_big = p->uhVal > 0x7FFFFFFFFFFFFFFFull; return S_OK;
+    case VT_BOOL: *out = p->boolVal; return S_OK;
+    }
+    return pv_to_i64_slow(p, out, unsigned_big);
+}
+static WINAPI TT_NOSP HRESULT tt_PropVariantToInt64(const PROPVARIANT *p, LONGLONG *out)
 {
     if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
@@ -2857,7 +2864,7 @@ static WINAPI HRESULT tt_PropVariantToInt64(const PROPVARIANT *p, LONGLONG *out)
     *out = v;
     return S_OK;
 }
-static WINAPI HRESULT tt_PropVariantToUInt64(const PROPVARIANT *p, ULONGLONG *out)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToUInt64(const PROPVARIANT *p, ULONGLONG *out)
 {
     if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
@@ -2869,7 +2876,7 @@ static WINAPI HRESULT tt_PropVariantToUInt64(const PROPVARIANT *p, ULONGLONG *ou
     *out = (ULONGLONG)v;
     return S_OK;
 }
-static WINAPI HRESULT tt_PropVariantToInt32(const PROPVARIANT *p, LONG *out)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToInt32(const PROPVARIANT *p, LONG *out)
 {
     if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
@@ -2880,7 +2887,7 @@ static WINAPI HRESULT tt_PropVariantToInt32(const PROPVARIANT *p, LONG *out)
     *out = (LONG)v;
     return S_OK;
 }
-static WINAPI HRESULT tt_PropVariantToUInt32(const PROPVARIANT *p, ULONG *out)
+static WINAPI TT_NOSP HRESULT tt_PropVariantToUInt32(const PROPVARIANT *p, ULONG *out)
 {
     if (!p || !out || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = 0;
@@ -3008,7 +3015,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI GetCount(DWORD *cProps) override
+    HRESULT WINAPI TT_NOSP GetCount(DWORD *cProps) override
     {
         if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_INVALIDARG;
         DWORD cnt;
@@ -3016,7 +3023,7 @@ public:
         if (!tt_probe_poke_copy(cProps, &cnt, sizeof(cnt))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
+    HRESULT WINAPI TT_NOSP GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
         if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_INVALIDARG;
         PROPERTYKEY k{};
@@ -3362,7 +3369,7 @@ class D3D12SyncCommands final : public IMFD3D12SynchronizationObjectCommands_ {
     D3D12SyncObject *o_;
 public:
     explicit D3D12SyncCommands(D3D12SyncObject *o) : o_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI EnqueueResourceReady(void *producer_queue) override;
@@ -3411,7 +3418,7 @@ public:
     {
         pthread_mutex_destroy(&lock_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
         GUID g{};
@@ -3450,7 +3457,7 @@ public:
     }
 };
 
-HRESULT WINAPI D3D12SyncCommands::QueryInterface(const GUID &iid, void **out) { return o_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP D3D12SyncCommands::QueryInterface(const GUID &iid, void **out) { return o_->QueryInterface(iid, out); }
 ULONG WINAPI D3D12SyncCommands::AddRef() { return o_->AddRef(); }
 ULONG WINAPI D3D12SyncCommands::Release() { return o_->Release(); }
 HRESULT WINAPI D3D12SyncCommands::EnqueueResourceReady(void *producer_queue)

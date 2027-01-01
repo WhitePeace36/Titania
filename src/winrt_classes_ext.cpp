@@ -20,6 +20,8 @@
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
+#include "com_mta_retire.h"
+uint32_t tt_winrt_classes_ext_retired_pending = 0;
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/file_url.h"
@@ -8617,6 +8619,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             Core *h = __atomic_load_n(&retired_cores, __ATOMIC_RELAXED);
             do { tail->next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_cores, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            __atomic_store_n(&tt_winrt_classes_ext_retired_pending, 1u, __ATOMIC_RELEASE);
         }
         static void destroy(void *p)
         {
@@ -8821,6 +8824,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             StartToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
             do { tail->next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_head, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            __atomic_store_n(&tt_winrt_classes_ext_retired_pending, 1u, __ATOMIC_RELEASE);
             tt_retire_drain_mark(&start_drain_hook_);
         }
         static void drain_retired()
@@ -8856,6 +8860,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             StartToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
             do { tok->next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            __atomic_store_n(&tt_winrt_classes_ext_retired_pending, 1u, __ATOMIC_RELEASE);
         }
     };
     /* Unlocked WinRT entry drain (Core::drain_retired_cores runs guest delegate Release; never run in global hook). */
@@ -9076,6 +9081,11 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             core_->weak = static_cast<WeakRefControl *>(wr);
     }
 public:
+    static bool has_retired_public()
+    {
+        return __atomic_load_n(&StartToken::retired_head, __ATOMIC_ACQUIRE) != nullptr ||
+               __atomic_load_n(&Core::retired_cores, __ATOMIC_ACQUIRE) != nullptr;
+    }
     static void drain_retired_public() { drain_retired_all(); }
     static DeviceWatcherImpl *make(int32_t kind, std::u16string filter, bool ws_only, std::vector<DevReqProp> extra)
     {
@@ -11048,6 +11058,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         Direct3D11CaptureFramePoolImpl *h = __atomic_load_n(&retired_pools_, __ATOMIC_RELAXED);
         do { tail->next_retired_ = h; }
         while (!__atomic_compare_exchange_n(&retired_pools_, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_store_n(&tt_winrt_classes_ext_retired_pending, 1u, __ATOMIC_RELEASE);
     }
     static void drain_retired_pools()
     {
@@ -11350,6 +11361,10 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         delete self;
     }
 public:
+    static bool has_retired_pools_public()
+    {
+        return __atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE) != nullptr;
+    }
     static void drain_retired_pools_public() { drain_retired_pools(); }
     /* Takes pre-retained ownership of dev (no guest AddRef inside new ctor). */
     Direct3D11CaptureFramePoolImpl(tt::IInspectable *dev, int32_t fmt, int32_t bufs, WgcSizeInt32_ sz)
@@ -26518,10 +26533,19 @@ static WINAPI HRESULT tt_CreateControlInputEx(tt::IUnknown *pCoreWindow, const G
     return hr;
 }
 
-void tt_winrt_classes_ext_drain_retired(void)
+WINAPI __attribute__((noinline, cold)) void tt_winrt_classes_ext_drain_retired_slow(void)
 {
+    __atomic_exchange_n(&tt_winrt_classes_ext_retired_pending, 0u, __ATOMIC_ACQ_REL);
     tt_winrt_ext::DeviceWatcherImpl::drain_retired_public();
     tt_winrt_ext::Direct3D11CaptureFramePoolImpl::drain_retired_pools_public();
+    if (tt_winrt_ext::DeviceWatcherImpl::has_retired_public() ||
+        tt_winrt_ext::Direct3D11CaptureFramePoolImpl::has_retired_pools_public())
+        __atomic_store_n(&tt_winrt_classes_ext_retired_pending, 1u, __ATOMIC_RELEASE);
+}
+
+void tt_winrt_classes_ext_drain_retired(void)
+{
+    tt_winrt_classes_ext_drain_retired_inline();
 }
 
 TT_EXPORTS("windows.ui", windows_ui,

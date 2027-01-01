@@ -2145,12 +2145,12 @@ public:
     public:
         AudioClient *c_;
         explicit ClockAdjust(AudioClient *c) : c_(c) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return c_->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return c_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return c_->AddRef(); }
         ULONG WINAPI Release() override { return c_->Release(); }
         HRESULT WINAPI SetSampleRate(float rate) override { return c_->set_sample_rate(rate); }
     } adjust_{ this };
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -2175,7 +2175,7 @@ public:
         }
         return tt_poke(frames, sz) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *lat) override
+    HRESULT WINAPI TT_NOSP GetStreamLatency(REFERENCE_TIME *lat) override
     {
         if (!lat) return E_POINTER;
         REFERENCE_TIME v = 0;
@@ -2260,7 +2260,7 @@ public:
         if (!tt_poke(out, &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
+    HRESULT WINAPI TT_NOSP GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
     {
         if (!def && !min) return E_POINTER;
         if ((def && !tt_mem_writable(def, sizeof(*def))) || (min && !tt_mem_writable(min, sizeof(*min)))) return E_POINTER;
@@ -2360,7 +2360,7 @@ public:
         options_ = options;   /* read by Initialize */
         return S_OK;
     }
-    HRESULT WINAPI GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
+    HRESULT WINAPI TT_NOSP GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
     {
         if (!min || !max || !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
         REFERENCE_TIME lo = MIN_PERIOD, hi = 20000000;

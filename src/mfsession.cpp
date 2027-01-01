@@ -2550,7 +2550,7 @@ public:
         if (*piid == IID_IMFClockStateSink) { *out = &sink_; AddRef(); return S_OK; }
         return qi(*piid, out, { &IID_IMFClock, &IID_IMFPresentationTimeSource });
     }
-    HRESULT WINAPI GetClockCharacteristics(DWORD *caps) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetClockCharacteristics(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
         *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | (device_ ? 0 : 8 /* IS_SYSTEM_CLOCK */);
@@ -2573,7 +2573,7 @@ public:
     }
     HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
     HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; if (!state) return E_POINTER; *state = state_; return S_OK; }
-    HRESULT WINAPI GetProperties(MFCLOCK_PROPERTIES_ *p) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetProperties(MFCLOCK_PROPERTIES_ *p) override
     {
         if (!p) return E_POINTER;
         memset(p, 0, sizeof *p);
@@ -2820,7 +2820,7 @@ public:
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    HRESULT WINAPI GetClockCharacteristics(DWORD *caps) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetClockCharacteristics(DWORD *caps) override
     {
         tt::CallRefs refs;
         tt::ComBox<IMFPresentationTimeSource_> src;
@@ -2843,7 +2843,7 @@ public:
     }
     HRESULT WINAPI GetContinuityKey(DWORD *key) override { if (!key) return E_POINTER; *key = 0; return S_OK; }
     HRESULT WINAPI GetState(DWORD reserved, DWORD *state) override { (void)reserved; if (!state) return E_POINTER; *state = state_; return S_OK; }
-    HRESULT WINAPI GetProperties(MFCLOCK_PROPERTIES_ *p) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetProperties(MFCLOCK_PROPERTIES_ *p) override
     {
         if (!p) return E_POINTER;
         tt::CallRefs refs;
@@ -2881,7 +2881,7 @@ public:
         reschedule_timers();
         return S_OK;
     }
-    HRESULT WINAPI GetTimeSource(IMFPresentationTimeSource_ **src) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetTimeSource(IMFPresentationTimeSource_ **src) override
     {
         if (!src || !tt_mem_writable(src, sizeof(*src))) return E_INVALIDARG;
         tt::ComBox<IMFPresentationTimeSource_> snap;
@@ -3622,7 +3622,7 @@ public:
         if (thin) return MF_E_THINNING_UNSUPPORTED;
         return c->set_rate(rate);
     }
-    HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetRate(BOOL *thin, float *rate) override
     {
         if (!rate) return E_INVALIDARG;
         if (thin) *thin = FALSE;
@@ -6244,7 +6244,7 @@ public:
         Session::Command c = {}; c.op = Session::C_RATE; c.rate = rate; c.thin = thin;
         return s->submit_cmd(c);
     }
-    HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetRate(BOOL *thin, float *rate) override
     {
         if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
         if (thin && !tt_mem_writable(thin, sizeof(*thin))) return E_POINTER;
@@ -7386,7 +7386,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
@@ -7398,7 +7398,7 @@ public:
         if (!tt_poke_copy(info, &out, sizeof(out))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
@@ -7626,7 +7626,7 @@ public:
         tt::com_release_safe(old);
         return S_OK;
     }
-    HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) ProcessInput(DWORD id, IMFSample_ *sample, DWORD) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!sample) return E_POINTER;

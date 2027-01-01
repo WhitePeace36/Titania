@@ -3624,7 +3624,8 @@ struct DCFront : RTFront<ID2D1DeviceContext7> {
     HRESULT WINAPI GetEffectInvalidRectangles(tt::IUnknown *o, D2D1_RECT_F *out, UINT32 n) override;
     HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *o, const D2D1_RECT_F *rect, const void *in, D2D1_RECT_F *out, UINT32 n) override;
     void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override;
-    void not_ours();
+    WINAPI void not_ours();
+    WINAPI bool check_svg_style_slow(tt::IUnknown *svg_style);
     HRESULT WINAPI CreateInk(const void *start, tt::IUnknown **out) override;
     HRESULT WINAPI CreateInkStyle(const void *props, tt::IUnknown **out) override;
     HRESULT WINAPI CreateGradientMesh(const void *patches, UINT32 n, tt::IUnknown **out) override;
@@ -4467,7 +4468,13 @@ void WINAPI DCFront::FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2
 
 /* ---- ID2D1DeviceContext2..6 ---- */
 /* so whatever is drawn of them is not one of ours */
-void DCFront::not_ours() { RTL; r->set_error(E_INVALIDARG); }
+WINAPI __attribute__((noinline, cold)) void DCFront::not_ours() { RTL; r->set_error(E_INVALIDARG); }
+WINAPI __attribute__((noinline, cold)) bool DCFront::check_svg_style_slow(tt::IUnknown *svg_style)
+{
+    HRESULT hr = svg_glyph_style_check(svg_style, r->factory);
+    if (FAILED(hr)) { RTL; r->set_error(hr); return false; }
+    return true;
+}
 HRESULT WINAPI DCFront::CreateInk(const void *start, tt::IUnknown **out) { return ink_create(r->factory, (const D2D1_INK_POINT *)start, out); }
 HRESULT WINAPI DCFront::CreateInkStyle(const void *props, tt::IUnknown **out)
 { return ink_style_create(r->factory, (const D2D1_INK_STYLE_PROPERTIES *)props, out); }
@@ -4759,16 +4766,14 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
 }
 HRESULT WINAPI DCFront::CreateSvgGlyphStyle(tt::IUnknown **out) { return svg_glyph_style_create(r->factory, out); }
 /* the SVG glyph style and palette only change SVG and colour glyphs, which are drawn as outlines here */
-void WINAPI DCFront::DrawText2(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, tt::IUnknown *svg_style, UINT32, UINT32 options, UINT32 measuring)
+void WINAPI TT_NOSP DCFront::DrawText2(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, tt::IUnknown *svg_style, UINT32, UINT32 options, UINT32 measuring)
 {
-    HRESULT hr = svg_glyph_style_check(svg_style, r->factory);
-    if (FAILED(hr)) { RTL; r->set_error(hr); return; }
+    if (__builtin_expect(svg_style != nullptr, 0) && !check_svg_style_slow(svg_style)) return;
     this->DrawText(s, n, fmt, rect, b, options, measuring);
 }
-void WINAPI DCFront::DrawTextLayout2(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, tt::IUnknown *svg_style, UINT32, UINT32 options)
+void WINAPI TT_NOSP DCFront::DrawTextLayout2(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, tt::IUnknown *svg_style, UINT32, UINT32 options)
 {
-    HRESULT hr = svg_glyph_style_check(svg_style, r->factory);
-    if (FAILED(hr)) { RTL; r->set_error(hr); return; }
+    if (__builtin_expect(svg_style != nullptr, 0) && !check_svg_style_slow(svg_style)) return;
     this->DrawTextLayout(origin, layout, b, options);
 }
 HRESULT DCFront::query_glyph_image_data(IDWriteFontFace *face, UINT16 glyph, UINT32 ppem, UINT32 format,
@@ -5120,9 +5125,9 @@ void WINAPI DCFront::BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2
 }
 /* ---- ID2D1DeviceContext7 ---- */
 UINT32 WINAPI DCFront::GetPaintFeatureLevel() { return DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_; }
-void WINAPI DCFront::DrawPaintGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *brush, UINT32, UINT32 measuring)
+void WINAPI TT_NOSP DCFront::DrawPaintGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *brush, UINT32, UINT32 measuring)
 {
-    if (!run) { not_ours(); return; }
+    if (__builtin_expect(!run, 0)) { not_ours(); return; }
     if (brush) this->DrawGlyphRun(origin, run, brush, measuring);
 }
 void WINAPI DCFront::DrawGlyphRunWithColorSupport(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc,
@@ -5161,7 +5166,7 @@ struct DCTearOff final : DCFront {
         }
         return false;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -5379,7 +5384,7 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
         }
         return false;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;

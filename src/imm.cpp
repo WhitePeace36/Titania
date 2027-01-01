@@ -47,7 +47,16 @@
 
 extern HWND tt_user_focus_window(void);
 extern bool tt_caret_info(HWND *h, RECT *r, bool *visible);
-template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+template <size_t N> struct ImmApiLit {
+    char s[N];
+    constexpr ImmApiLit(const char (&p)[N]) { for (size_t i = 0; i < N; i++) s[i] = p[i]; }
+};
+template <ImmApiLit Dll, ImmApiLit Name> static inline void *api_slot_raw()
+{
+    static void *slot = nullptr;
+    return tt_cached_builtin(&slot, Dll.s, Name.s);
+}
+template <class F, ImmApiLit Dll, ImmApiLit Name> static inline F api() { return (F)api_slot_raw<Dll, Name>(); }
 
 namespace {
 
@@ -464,7 +473,7 @@ imc *ctx_of_raw(void *h, tt::UnwindUndo *u = nullptr)
     return nullptr;
 }
 imc_ref ctx_of(void *h) { return imc_ref(ctx_of_raw(h)); }
-DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId")(); }
+DWORD current_tid() { return (DWORD)*(volatile ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 DWORD hwnd_tid(HWND h)
 {
     tt_window *w = h ? tt_window_get(h) : nullptr;
@@ -516,8 +525,8 @@ struct imc_unwind_guard {
     imc_unwind_guard(const imc_unwind_guard &) = delete;
     imc_unwind_guard &operator=(const imc_unwind_guard &) = delete;
 };
-LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, m, w, l); }
-void send_notify(HWND h, UINT m, WPARAM w, LPARAM l) { api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendNotifyMessageW")(h, m, w, l); }
+LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageW">()(h, m, w, l); }
+void send_notify(HWND h, UINT m, WPARAM w, LPARAM l) { api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendNotifyMessageW">()(h, m, w, l); }
 HWND focus_window() { return tt_user_focus_window(); }
 /* the window a context is used by now: its ic.hWnd, else focus window if associated */
 HWND owner_of(imc *c)
@@ -547,7 +556,7 @@ bool try_to_acp(const WCHAR *src, size_t wlen, tt::TryBuf *out)
     *out = tt::TryBuf();
     if (!src || !wlen) return true;
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
+    w2m_t w2m = api<w2m_t, "kernel32", "WideCharToMultiByte">();
     if (!w2m) return false;
     size_t off = 0;
     while (off < wlen) {
@@ -576,7 +585,7 @@ bool try_from_acp(const char *src, size_t len, tt::TryBuf *out)
     if (!src || !len) return true;
     if (len > (size_t)INT_MAX) return false;
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    m2w_t m2w = api<m2w_t>("kernel32", "MultiByteToWideChar");
+    m2w_t m2w = api<m2w_t, "kernel32", "MultiByteToWideChar">();
     if (!m2w) return false;
     int n = m2w(0, 0, src, (int)len, nullptr, 0);
     if (n <= 0) return n == 0;
@@ -592,7 +601,7 @@ bool try_from_acp(const char *src, size_t len, tt::TryBuf *out)
 std::string to_acp(const std::u16string &s)
 {
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
-    w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
+    w2m_t w2m = api<w2m_t, "kernel32", "WideCharToMultiByte">();
     int n = w2m(0 /* CP_ACP */, 0, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
     std::string out((size_t)(n > 0 ? n : 0), '\0');
     if (n > 0) w2m(0, 0, (const WCHAR *)s.data(), (int)s.size(), &out[0], n, nullptr, nullptr);
@@ -602,7 +611,7 @@ std::u16string from_acp(const char *s, int len)
 {
     if (!s || len <= 0) return {};
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
-    m2w_t m2w = api<m2w_t>("kernel32", "MultiByteToWideChar");
+    m2w_t m2w = api<m2w_t, "kernel32", "MultiByteToWideChar">();
     int n = m2w(0, 0, s, len, nullptr, 0);
     std::u16string out((size_t)(n > 0 ? n : 0), u'\0');
     if (n > 0) m2w(0, 0, s, len, (WCHAR *)&out[0], n);
@@ -719,10 +728,10 @@ void report_cursor(HWND h)
                 if (cr.right > cr.left) width = cr.right - cr.left;
                 if (cr.bottom > cr.top) height = cr.bottom - cr.top;
             } else {
-                api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(ps.get());
+                api<BOOL (WINAPI *)(POINT *), "user32", "GetCaretPos">()(ps.get());
             }
         }
-        api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, ps.get());
+        api<BOOL (WINAPI *)(HWND, POINT *), "user32", "ClientToScreen">()(h, ps.get());
         sx = ps->x; sy = ps->y;
     }
     if (HWND eroot = tt_user_embed_root(h)) {
@@ -732,7 +741,7 @@ void report_cursor(HWND h)
             return;
         }
     }
-    tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */));
+    tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT), "user32", "GetAncestor">()(h, 2 /* GA_ROOT */));
     if (!top) return;
     RECT sr; tt_window_surface_rect(top, &sr);
     tt_wl_text_input_cursor(top->wl, sx - sr.left, sy - sr.top, width > 0 ? width : 1, height > 0 ? height : 1);
@@ -770,7 +779,7 @@ void sync_text_input(HWND h)
     tt_window *w = h ? tt_window_get(h) : nullptr;
     HWND eroot = w ? tt_user_embed_root(h) : nullptr;
     pid_t ehost = eroot ? tt_xembed_host(eroot) : 0;
-    HWND top_hwnd = (w && !ehost) ? api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */) : nullptr;
+    HWND top_hwnd = (w && !ehost) ? api<HWND (WINAPI *)(HWND, UINT), "user32", "GetAncestor">()(h, 2 /* GA_ROOT */) : nullptr;
     tt_window *top = top_hwnd ? tt_window_get(top_hwnd) : nullptr;
     bool enable = false;
     if (w && (top || ehost)) {
@@ -1110,7 +1119,7 @@ static WINAPI LRESULT ime_default_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
         }
     }
-    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW");
+    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "DefWindowProcW">();
     return defw ? defw(hwnd, msg, wp, lp) : 0;
 }
 /* LIFO: imm32 is checked first when loaded, falling back to user32 before imm32.dll loads */
@@ -1158,8 +1167,8 @@ static HWND create_default_ime_wnd_for_current_thread(void)
     wc.proc = (void *)ime_default_wndproc;
     wc.wnd = (int)(2 * sizeof(LONG_PTR));
     wc.name = (const WCHAR *)u"IME";
-    api<rc_t>("user32", "RegisterClassW")(&wc);
-    HWND ime = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+    api<rc_t, "user32", "RegisterClassW">()(&wc);
+    HWND ime = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *), "user32", "CreateWindowExW">()(
         0, (const WCHAR *)u"IME", (const WCHAR *)u"Default IME",
         0x8C000000u /* WS_POPUP | WS_DISABLED | WS_CLIPSIBLINGS */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     {
@@ -1170,7 +1179,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
     tt_set_last_error(saved_err);
     if (ime) {
         /* Keep the hidden default IME window at the bottom of Z-order so EnumWindows sees app windows first (Unity). */
-        if (auto swp = api<BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT)>("user32", "SetWindowPos"))
+        if (auto swp = api<BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), "user32", "SetWindowPos">())
             swp(ime, (HWND)1 /* HWND_BOTTOM */, 0, 0, 0, 0, 0x0013u /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE */ | 0x0008u /* SWP_NOREDRAW */);
         void *def_h = nullptr;
         void *cur_hkl = tt_user_thread_hkl();
@@ -1198,7 +1207,7 @@ static HWND create_default_ime_wnd_for_current_thread(void)
             }
         }
         if (oom) {
-            if (auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")) dw(ime);
+            if (auto dw = api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">()) dw(ime);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return nullptr;
         }
@@ -1222,7 +1231,7 @@ static void destroy_thread_ime_wnd(DWORD tid)
         }
     }
     DWORD saved_err = tt_get_last_error();
-    auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
+    auto dw = api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">();
     if (dw) {
         if (ui && tt_window_get(ui)) dw(ui);
         if (def && tt_window_get(def)) dw(def);
@@ -1339,9 +1348,9 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 LRESULT tt_imm_def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool unicode)
 {
     if (msg == WM_IME_COMPOSITION && (lp & GCS_RESULTSTR) && !tt_imm_is_ime_window(h) && unicode) {
-        void *himc = api<void *(WINAPI *)(HWND)>("imm32", "ImmGetContext")(h);
+        void *himc = api<void *(WINAPI *)(HWND), "imm32", "ImmGetContext">()(h);
         if (himc) {
-            auto gcs = api<LONG (WINAPI *)(void *, DWORD, void *, DWORD)>("imm32", "ImmGetCompositionStringW");
+            auto gcs = api<LONG (WINAPI *)(void *, DWORD, void *, DWORD), "imm32", "ImmGetCompositionStringW">();
             LONG n = gcs(himc, GCS_RESULTSTR, nullptr, 0);
             if (n > 0) {
                 size_t cnt = (size_t)(n / 2);
@@ -1371,15 +1380,15 @@ LRESULT tt_imm_def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, bool unic
         }
         if (def && def != h) {
             if (unicode) return send(def, msg, wp, lp);
-            return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA")(def, msg, wp, lp);
+            return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageA">()(def, msg, wp, lp);
         }
         return 0;
     }
     case WM_IME_KEYDOWN:
-        api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(h, 0x0100 /* WM_KEYDOWN */, wp, lp);
+        api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageW">()(h, 0x0100 /* WM_KEYDOWN */, wp, lp);
         return 0;
     case WM_IME_KEYUP:
-        api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")(h, 0x0101 /* WM_KEYUP */, wp, lp);
+        api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageW">()(h, 0x0101 /* WM_KEYUP */, wp, lp);
         return 0;
     default:
         return 0;
@@ -1400,7 +1409,7 @@ WINAPI void tt_imm_caret_changed(void)
 /* test hook (TITANIA_TEST_HOOKS=1): 1 if IMM currently requests text-input-v3 for h's toplevel (or any if !h) */
 int tt_imm_test_text_input_wanted(HWND h)
 {
-    HWND top = h ? api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */) : nullptr;
+    HWND top = h ? api<HWND (WINAPI *)(HWND, UINT), "user32", "GetAncestor">()(h, 2 /* GA_ROOT */) : nullptr;
     tt::ScopedLock l(imm_lock);
     return ti_wanted_top && (!top || ti_wanted_top == top) ? 1 : 0;
 }
@@ -1524,7 +1533,7 @@ UINT tt_imm_associate_context_ex(HWND h, void *himc, DWORD flags, bool notify)
         if (!tt::try_vec_grow(targets, 1)) return 2;
         targets.push_back(h);
         if (flags & IACE_CHILDREN) {   /* every descendant too */
-            typedef HWND (WINAPI *gw_t)(HWND, UINT); gw_t gw = api<gw_t>("user32", "GetWindow");
+            typedef HWND (WINAPI *gw_t)(HWND, UINT); gw_t gw = api<gw_t, "user32", "GetWindow">();
             std::unordered_set<HWND> seen;
             if (imm_hash_insert_oom_ok(seen)) seen.insert(h);
             for (size_t k = 0; k < targets.size(); k++) {
@@ -1638,10 +1647,10 @@ static bool valid_own_tid(DWORD tid)
 {
     if (tid == 0 || tid == (DWORD)-1 || tid == current_tid()) return true;
     DWORD saved = tt_get_last_error();
-    auto ot = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenThread");
-    auto gpit = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessIdOfThread");
-    auto gpid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId");
-    auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto ot = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD), "kernel32", "OpenThread">();
+    auto gpit = api<DWORD (WINAPI *)(HANDLE), "kernel32", "GetProcessIdOfThread">();
+    auto gpid = api<DWORD (WINAPI *)(void), "kernel32", "GetCurrentProcessId">();
+    auto ch = api<BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle">();
     bool ok = false;
     if (ot && gpit && gpid && ch) {
         HANDLE ht = ot(0x1000 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tid);
@@ -2060,7 +2069,7 @@ static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD 
     __atomic_add_fetch(&ime_state_gen, 1, __ATOMIC_RELEASE);
     composition_changed(h, c.get(), had_result);
     if (h) {   /* the input method starts over too */
-        tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2));
+        tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT), "user32", "GetAncestor">()(h, 2));
         if (top) tt_wl_text_input_enable(top->wl, false);
         sync_text_input(h);
     }
@@ -2420,8 +2429,8 @@ struct ime_mod_guard {
         }
         if (stale_uis.v->empty()) return;
         DWORD cur_tid = current_tid();
-        auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
-        auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW");
+        auto dw = api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">();
+        auto pm = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageW">();
         for (auto &[wtid, ui] : *stale_uis.v) {
             if (!tt_window_get(ui)) continue;
             if (wtid == cur_tid) { if (dw) dw(ui); }
@@ -2447,8 +2456,8 @@ struct ime_mod_guard {
             delete fl_node;
             return;
         }
-        auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
-        auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
+        auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *), "kernel32", "GetProcAddress">();
+        auto fl = api<BOOL (WINAPI *)(HINSTANCE), "kernel32", "FreeLibrary">();
         if (gpa) {
             auto destroy = (BOOL (WINAPI *)(UINT))gpa(m, "ImeDestroy");
             if (destroy && tt_code_callable((const void *)destroy)) { tt::AppCall ac; destroy(0); }
@@ -2471,9 +2480,9 @@ struct ime_mod_guard {
     {
         drain_deferred_imm();
         kl = (DWORD)(uintptr_t)hkl;
-        auto llw = api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "LoadLibraryW");
-        auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
-        auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
+        auto llw = api<HINSTANCE (WINAPI *)(LPCWSTR), "kernel32", "LoadLibraryW">();
+        auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *), "kernel32", "GetProcAddress">();
+        auto fl = api<BOOL (WINAPI *)(HINSTANCE), "kernel32", "FreeLibrary">();
         HINSTANCE m = nullptr;
         {
             tt::BoxVec<WCHAR> path_buf;
@@ -2570,7 +2579,7 @@ struct ime_mod_guard {
     void *proc(const char *name) const
     {
         if (!mod) return nullptr;
-        auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
+        auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *), "kernel32", "GetProcAddress">();
         void *fn = gpa ? gpa(mod, name) : nullptr;
         return tt_code_callable(fn) ? fn : nullptr;
     }
@@ -2648,7 +2657,7 @@ static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
     drain_retired_imm_host();
-    auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
+    auto fl = api<BOOL (WINAPI *)(HINSTANCE), "kernel32", "FreeLibrary">();
     for (;;) {
         DeferredFreeLib *n = nullptr;
         {
@@ -2754,7 +2763,7 @@ void sync_ui_himc(DWORD tid)
             if (it != ime_windows.end()) { ui = it->second.ui_wnd; himc = it->second.ui_himc; }
         }
         if (!ui || (ui == last_ui && himc == last) || !tt_window_get(ui)) return;
-        auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetWindowLongPtrW");
+        auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), "user32", "SetWindowLongPtrW">();
         if (!swl) return;
         swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)himc);
         last_ui = ui; last = himc;
@@ -2786,7 +2795,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
     }
     DWORD saved_err = tt_get_last_error();
     if (old_ui && tt_window_get(old_ui)) {
-        auto dw = api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow");
+        auto dw = api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">();
         if (dw) dw(old_ui);
     }
     if (has_loaded && def && tt_window_get(def)) {
@@ -2812,7 +2821,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                     if (pushed) create_undo.held((void *)(uintptr_t)tid);
                 }
                 if (pushed) {
-                    HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+                    HWND ui = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *), "user32", "CreateWindowExW">()(
                         0, ui_cls.v->data(), (const WCHAR *)u"",
                         0x88000000u /* WS_POPUP | WS_DISABLED */, 0, 0, 0, 0, def, nullptr, mod, nullptr);
                     {
@@ -2821,7 +2830,7 @@ void sync_ime_ui_window(DWORD tid, void *hkl)
                         create_undo.end();
                     }
                     if (ui) {
-                        auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetWindowLongPtrW");
+                        auto swl = api<LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), "user32", "SetWindowLongPtrW">();
                         if (swl) swl(ui, 0 /* IMMGWL_IMC */, (LONG_PTR)cur_himc);
                         tt::ScopedLock l(imm_lock);
                         auto wit = ime_windows.find(tid);
@@ -3974,7 +3983,7 @@ static DWORD get_ime_menu_items_impl(void *himc, DWORD dwFlags, DWORD dwType, vo
         ime_mod_guard g;
         if (g.acquire(hkl) && g.mod) {
             typedef DWORD (WINAPI *gmi_t)(void *, DWORD, DWORD, void *, void *, DWORD);
-            auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
+            auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *), "kernel32", "GetProcAddress">();
             auto fn = gpa ? (gmi_t)gpa(g.mod, "ImeGetImeMenuItems") : nullptr;
             if (fn && tt_code_callable((const void *)fn)) {
                 tt::AppCall ac;
@@ -4047,9 +4056,9 @@ static WORD read_ime_lang_id(LPCWSTR path)
 {
     DWORD saved = tt_get_last_error();
     WORD lang = 0x0409u;
-    auto gvis = api<DWORD (WINAPI *)(LPCWSTR, DWORD *)>("version", "GetFileVersionInfoSizeW");
-    auto gvi  = api<BOOL (WINAPI *)(LPCWSTR, DWORD, DWORD, void *)>("version", "GetFileVersionInfoW");
-    auto vqv  = api<BOOL (WINAPI *)(const void *, LPCWSTR, void **, UINT *)>("version", "VerQueryValueW");
+    auto gvis = api<DWORD (WINAPI *)(LPCWSTR, DWORD *), "version", "GetFileVersionInfoSizeW">();
+    auto gvi  = api<BOOL (WINAPI *)(LPCWSTR, DWORD, DWORD, void *), "version", "GetFileVersionInfoW">();
+    auto vqv  = api<BOOL (WINAPI *)(const void *, LPCWSTR, void **, UINT *), "version", "VerQueryValueW">();
     if (gvis && gvi && vqv) {
         DWORD dummy = 0;
         DWORD sz = gvis(path, &dummy);
@@ -4079,7 +4088,7 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
     }
     size_t slash = path.find_last_of(u"\\/");
     if (slash != std::u16string::npos) {
-        auto gfa = api<DWORD (WINAPI *)(LPCWSTR)>("kernel32", "GetFileAttributesW");
+        auto gfa = api<DWORD (WINAPI *)(LPCWSTR), "kernel32", "GetFileAttributesW">();
         if (gfa && gfa((LPCWSTR)path.c_str()) == 0xFFFFFFFFu) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
             return nullptr;
@@ -4099,10 +4108,10 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
 
     WORD lang = read_ime_lang_id((LPCWSTR)path.c_str());
     DWORD saved_err = tt_get_last_error();
-    auto rck = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
-    auto rok = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
-    auto rsv = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
-    auto rcl = api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    auto rck = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *), "advapi32", "RegCreateKeyExW">();
+    auto rok = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *), "advapi32", "RegOpenKeyExW">();
+    auto rsv = api<LONG (WINAPI *)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD), "advapi32", "RegSetValueExW">();
+    auto rcl = api<LONG (WINAPI *)(HANDLE), "advapi32", "RegCloseKey">();
     HANDLE hklm = (HANDLE)(uintptr_t)0x80000002u;
 
     DWORD kl = 0;
@@ -4192,7 +4201,7 @@ static WINAPI BOOL tt_ImmIsUIMessageA(HWND hWndIME, UINT msg, WPARAM wParam, LPA
 {
     if (!is_ime_ui_msg(msg)) return FALSE;
     if (hWndIME && tt_window_get(hWndIME))
-        api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA")(hWndIME, msg, wParam, lParam);
+        api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageA">()(hWndIME, msg, wParam, lParam);
     return TRUE;
 }
 
@@ -4237,7 +4246,7 @@ static WINAPI LRESULT tt_ImmRequestMessageA(void *himc, WPARAM wParam, LPARAM lP
     if (!valid_imr_request(wParam, lParam)) return 0;
     HWND h = ic_hwnd_of(c.get());
     c.reset();
-    return h ? api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA")(h, WM_IME_REQUEST, wParam, lParam) : 0;
+    return h ? api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageA">()(h, WM_IME_REQUEST, wParam, lParam) : 0;
 }
 
 static WINAPI BOOL tt_ImmSimulateHotKey(HWND hWnd, DWORD dwHotKeyID)
@@ -4613,7 +4622,7 @@ static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC)
 static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
 {
     if (!hIMCC) return 0;
-    auto gflags = api<UINT (WINAPI *)(HANDLE)>("kernel32", "GlobalFlags");
+    auto gflags = api<UINT (WINAPI *)(HANDLE), "kernel32", "GlobalFlags">();
     if (!gflags) return 0;
     UINT f = gflags(hIMCC);
     return (f == 0x8000u /* GMEM_INVALID_HANDLE */) ? 0 : (DWORD)(f & 0xFFu /* GMEM_LOCKCOUNT */);
@@ -4781,19 +4790,19 @@ static WINAPI DWORD tt_ImmGetIMCLockCount(void *himc)
 static WINAPI HWND tt_ImmCreateSoftKeyboard(UINT uType, HWND hOwner, int x, int y)
 {
     if ((uType != 1u && uType != 2u) || !hOwner || !tt_window_get(hOwner)) return nullptr;
-    return api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+    return api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *), "user32", "CreateWindowExW">()(
         0, (const WCHAR *)u"STATIC", (const WCHAR *)u"", 0x80000000 /* WS_POPUP */, x, y, 200, 80, hOwner, nullptr, nullptr, nullptr);
 }
 static WINAPI BOOL tt_ImmDestroySoftKeyboard(HWND hSoftKbdWnd)
 {
     if (!tt_window_get(hSoftKbdWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    return api<BOOL (WINAPI *)(HWND)>("user32", "DestroyWindow")(hSoftKbdWnd);
+    return api<BOOL (WINAPI *)(HWND), "user32", "DestroyWindow">()(hSoftKbdWnd);
 }
 static WINAPI BOOL tt_ImmShowSoftKeyboard(HWND hSoftKbdWnd, int nCmdShow)
 {
     if (!hSoftKbdWnd) return FALSE;
     if (!tt_window_get(hSoftKbdWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    return api<BOOL (WINAPI *)(HWND, int)>("user32", "ShowWindow")(hSoftKbdWnd, nCmdShow);
+    return api<BOOL (WINAPI *)(HWND, int), "user32", "ShowWindow">()(hSoftKbdWnd, nCmdShow);
 }
 
 struct TRANSMSG_ { UINT message; WPARAM wParam; LPARAM lParam; };
@@ -4833,7 +4842,7 @@ static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
     if (!msgs) return TRUE;
     tt::UnwindUndo msgs_undo(msgs, free);
     bool ime_u = active_ime_is_unicode();
-    auto send_a = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageA");
+    auto send_a = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageA">();
     for (DWORD i = 0; i < count; i++) {
         const TRANSMSG_ &m = msgs[i];
         if (ime_u || !send_a) send(hwnd, m.message, m.wParam, m.lParam);
@@ -4907,7 +4916,7 @@ static WINAPI BOOL tt_ImmProcessKey(HWND hWnd, void *hKL, UINT vKey, LPARAM lKey
         if (!ks) return FALSE;
         memset(ks->kstate, 0, sizeof(ks->kstate));
         tt::UnwindUndo ks_undo(ks.heap ? (void *)ks.get() : nullptr, [](void *p) { if (p) tt_heap_free(p); });
-        if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(ks->kstate);
+        if (auto gks = api<BOOL (WINAPI *)(BYTE *), "user32", "GetKeyboardState">()) gks(ks->kstate);
         { tt::AppCall ac; r = fn(c.get(), vKey, lKeyData, ks->kstate); }
         ks_undo.end();
     }
@@ -5005,11 +5014,11 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
     auto *sc = (ImmTransScratch *)tt_heap_alloc(sizeof(ImmTransScratch), true);
     if (!sc) return FALSE;
     tt::UnwindUndo sc_undo(sc, tt_heap_free);
-    if (auto gks = api<BOOL (WINAPI *)(BYTE *)>("user32", "GetKeyboardState")) gks(sc->kstate);
+    if (auto gks = api<BOOL (WINAPI *)(BYTE *), "user32", "GetKeyboardState">()) gks(sc->kstate);
     UINT vkey = orig_vk;
     UINT vsc = (UINT)((lParam >> 16) & 0xFFFFu);
     if ((g.info.fdwProperty & IME_PROP_KBD_CHAR_FIRST_) && !(vsc & 0x8000u)) {
-        auto tu = api<int (WINAPI *)(UINT, UINT, const BYTE *, LPWSTR, int, UINT, void *)>("user32", "ToUnicodeEx");
+        auto tu = api<int (WINAPI *)(UINT, UINT, const BYTE *, LPWSTR, int, UINT, void *), "user32", "ToUnicodeEx">();
         if (tu) {
             int r = tu(orig_vk, vsc & 0xFFu, sc->kstate, sc->ch, 4, 0, hkl);
             if (r <= 0) r = tu(orig_vk, vsc & 0xFFu, sc->kstate, sc->ch, 4, 0, (void *)(uintptr_t)0x04090409u);
@@ -5021,8 +5030,8 @@ static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LP
     { tt::AppCall ac; count = fn(vkey, vsc, sc->kstate, &sc->list, 0, c.get()); }
     if (count == 0 || count == ~0u || count > 256u) { sc_undo.end(); tt_heap_free(sc); return FALSE; }
     bool ime_u = (g.info.fdwProperty & IME_PROP_UNICODE_) != 0;
-    auto post_w = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageW");
-    auto post_a = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "PostMessageA");
+    auto post_w = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageW">();
+    auto post_a = api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "PostMessageA">();
     for (UINT i = 0; i < count; i++) {
         if (ime_u || !post_a) post_w(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
         else post_a(hWnd, sc->list.TransMsg[i].message, sc->list.TransMsg[i].wParam, sc->list.TransMsg[i].lParam);
@@ -5281,7 +5290,7 @@ static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode
 {
     (void)unicode;
     if (hWnd) {
-        auto is_win = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+        auto is_win = api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
         if (is_win && !is_win(hWnd)) return 0;
     }
     if (!lParam) return 0;
@@ -5314,7 +5323,7 @@ static WINAPI LRESULT tt_ImmSendMessageToActiveDefImeWndW(UINT msg, WPARAM wp, L
     HWND focus = tt_user_focus_window();
     HWND def_ime = tt_ImmGetDefaultIMEWnd(focus);
     if (!def_ime) return 0;
-    auto smw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW");
+    auto smw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "SendMessageW">();
     return smw ? smw(def_ime, msg, wp, lp) : 0;
 }
 static void copy_u16_trunc(WCHAR *dst, size_t cap, const std::u16string &src)
@@ -5370,7 +5379,7 @@ static bool is_known_kbd_layout(void *hkl)
     if (!hkl) return false;
     uintptr_t kl = (uintptr_t)hkl & 0xFFFFFFFFu;
     if (((uintptr_t)tt_user_thread_hkl() & 0xFFFFFFFFu) == kl) return true;
-    auto gkll = api<int (WINAPI *)(int, HANDLE *)>("user32", "GetKeyboardLayoutList");
+    auto gkll = api<int (WINAPI *)(int, HANDLE *), "user32", "GetKeyboardLayoutList">();
     if (!gkll) return false;
     int n = gkll(0, nullptr);
     if (n <= 0) return false;
@@ -5513,7 +5522,7 @@ static WINAPI void tt_ImmUnlockImeDpi(void *pImeDpi)
 static WINAPI BOOL tt_ImmPenAuxInput(HWND hWnd, void *pData)
 {
     if (hWnd) {
-        auto is_win = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+        auto is_win = api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
         if (is_win && !is_win(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     }
     if (!pData || !tt_mem_readable(pData, sizeof(DWORD))) {
@@ -5537,10 +5546,10 @@ static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc)
     typedef void *(WINAPI *mvof_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
     typedef BOOL (WINAPI *uvof_t)(const void *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    auto pCfm = api<cfm_t>("kernel32", "CreateFileMappingW");
-    auto pMap = api<mvof_t>("kernel32", "MapViewOfFile");
-    auto pUnmap = api<uvof_t>("kernel32", "UnmapViewOfFile");
-    auto pClose = api<ch_t>("kernel32", "CloseHandle");
+    auto pCfm = api<cfm_t, "kernel32", "CreateFileMappingW">();
+    auto pMap = api<mvof_t, "kernel32", "MapViewOfFile">();
+    auto pUnmap = api<uvof_t, "kernel32", "UnmapViewOfFile">();
+    auto pClose = api<ch_t, "kernel32", "CloseHandle">();
     if (!pCfm || !pMap || !pUnmap || !pClose) return 0;
     HANDLE hm = pCfm(INVALID_HANDLE_VALUE, nullptr, 0x04 /* PAGE_READWRITE */, 0, (DWORD)total, (LPCWSTR)u"ImmMenuInfo");
     if (!hm) return 0;
@@ -5609,7 +5618,7 @@ static WINAPI LRESULT tt_ImmSystemHandler(void *himc, WPARAM wParam, LPARAM lPar
 
 static WINAPI LRESULT tt___wine_ime_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, BOOL unicode)
 {
-    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", unicode ? "DefWindowProcW" : "DefWindowProcA");
+    auto defw = unicode ? api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "DefWindowProcW">() : api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "DefWindowProcA">();
     return defw ? defw(hwnd, msg, wp, lp) : 0;
 }
 
@@ -5618,7 +5627,7 @@ static WINAPI BOOL tt_CtfImmAppCompatEnableIMEonProtectedCode(void) { return TRU
 static WINAPI void tt_CtfImmCoUninitialize(void) {}
 static WINAPI LRESULT tt_CtfImmDispatchDefImeMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW");
+    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), "user32", "DefWindowProcW">();
     return defw ? defw(hwnd, msg, wp, lp) : 0;
 }
 static WINAPI void tt_CtfImmEnterCoInitCountSkipMode(void) { g_ctf_coinit_skip++; }
@@ -5710,7 +5719,7 @@ static WINAPI BOOL tt_CtfImmIsComStartedInThread(void)
 }
 static WINAPI BOOL tt_ImmCallImeConsoleIME(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT *puVKey)
 {
-    auto is_win = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+    auto is_win = api<BOOL (WINAPI *)(HWND), "user32", "IsWindow">();
     if (!hWnd || (is_win && !is_win(hWnd))) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;

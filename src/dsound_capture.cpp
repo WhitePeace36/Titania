@@ -172,7 +172,7 @@ public:
         keep.drop(c, s, 1);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_INVALIDARG;
@@ -326,14 +326,20 @@ public:
     FullDuplex *owner = nullptr;   /* as DSound */
     explicit DSoundCapture(FullDuplex *fd = nullptr) : owner(fd) { if (fd) ref_ = ifaces_ = 0; }
     ~DSoundCapture() { if (mm) mm->Release(); }
-    void iface_up() { if (owner) duplex_iface_up(owner); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
-    void iface_down() { if (owner) duplex_iface_down(owner); else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
-    ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
-    ULONG WINAPI Release() override
+    WINAPI __attribute__((noinline, cold)) void iface_up_slow() { duplex_iface_up(owner); }
+    WINAPI __attribute__((noinline, cold)) void iface_down_slow()
+    {
+        if (owner) duplex_iface_down(owner);
+        else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this;
+    }
+    void iface_up() { if (owner) iface_up_slow(); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
+    void iface_down() { iface_down_slow(); }
+    ULONG WINAPI TT_NOSP AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 1, 0)) iface_up(); return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override
     {
         bool zero = false;
         ULONG r = dec_ref_cas(ref_, &zero);
-        if (zero) iface_down();
+        if (__builtin_expect(zero, 0)) iface_down_slow();
         ds_drain_retired_mta_cookies();
         return r;
     }
@@ -443,17 +449,21 @@ public:
     DSoundCapture *dsc = nullptr;
     ~FullDuplex() { delete ds; delete dsc; }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
-    void iface_down() { if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) { delete this; ds_drain_retired_mta_cookies(); } }
-    ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
-    ULONG WINAPI Release() override
+    WINAPI __attribute__((noinline, cold)) void iface_down_slow()
+    {
+        if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) { delete this; ds_drain_retired_mta_cookies(); }
+    }
+    void iface_down() { iface_down_slow(); }
+    ULONG WINAPI TT_NOSP AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 1, 0)) iface_up(); return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override
     {
         bool zero = false;
         ULONG r = dec_ref_cas(ref_, &zero);
-        if (zero) iface_down();
+        if (__builtin_expect(zero, 0)) iface_down_slow();
         ds_drain_retired_mta_cookies();
         return r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_INVALIDARG;

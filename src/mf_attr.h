@@ -105,6 +105,44 @@ static inline __attribute__((always_inline)) Value *find_item(std::vector<std::p
     for (auto &i : *items) if (guid_eq(i.first, k)) return &i.second;
     return nullptr;
 }
+static WINAPI __attribute__((noinline, cold, noipa)) HRESULT set_scalar_slow_ms(
+    tt::CallMutex *lock, std::vector<std::pair<GUID, Value>> *items, const GUID *key, DWORD vt, const void *src, size_t n)
+{
+    Value v;
+    v.vt = vt;
+    if (n == 4) { UINT x; memcpy(&x, src, 4); v.u32 = x; }
+    else if (n == 8) { ULONGLONG x; memcpy(&x, src, 8); v.u64 = x; }
+    else { GUID x; memcpy(&x, src, 16); v.g = x; }
+    Value dropped;
+    {
+        tt::CallLock l(lock);
+        if (Value *e = find_item(items, *key)) {
+            dropped = std::move(*e);
+            *e = std::move(v);
+        } else {
+            if (!tt::try_vec_grow(*items, items->size() + 1)) return E_OUTOFMEMORY;
+            items->push_back({ *key, std::move(v) });
+        }
+    }
+    return S_OK;
+}
+static WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT set_scalar_ms(
+    tt::CallMutex *lock, std::vector<std::pair<GUID, Value>> *items, const GUID *pk, DWORD vt, const void *src, size_t n)
+{
+    GUID key;
+    if (!pk || !tt_probe_read_guid_ms(pk, &key)) return E_POINTER;
+    {
+        tt::CallLock l(lock);
+        Value *v = find_item(items, key);
+        if (__builtin_expect(v && v->vt == vt, 1)) {
+            if (n == 4) { UINT x; memcpy(&x, src, 4); v->u32 = x; }
+            else if (n == 8) { ULONGLONG x; memcpy(&x, src, 8); v->u64 = x; }
+            else { GUID x; memcpy(&x, src, 16); v->g = x; }
+            return S_OK;
+        }
+    }
+    return set_scalar_slow_ms(lock, items, &key, vt, src, n);
+}
 static WINAPI __attribute__((no_stack_protector, noinline, noipa)) HRESULT get_len_ms(
     tt::CallMutex *lock, std::vector<std::pair<GUID, Value>> *items, const GUID *pk, DWORD vt, UINT *out, bool is_str)
 {
@@ -711,14 +749,14 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI SetUINT32(const GUID &k, UINT value) override { Value v; v.vt = T_UINT32; v.u32 = value; return set(k, std::move(v)); }
-    HRESULT WINAPI SetUINT64(const GUID &k, ULONGLONG value) override { Value v; v.vt = T_UINT64; v.u64 = value; return set(k, std::move(v)); }
-    HRESULT WINAPI SetDouble(const GUID &k, double value) override { Value v; v.vt = T_DOUBLE; v.d = value; return set(k, std::move(v)); }
-    HRESULT WINAPI SetGUID(const GUID &k, const GUID &value) override
+    HRESULT WINAPI __attribute__((no_stack_protector)) SetUINT32(const GUID &k, UINT value) override { return set_scalar_ms(&lock_, &items_, tt_refiid_ptr(k), T_UINT32, &value, sizeof(value)); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) SetUINT64(const GUID &k, ULONGLONG value) override { return set_scalar_ms(&lock_, &items_, tt_refiid_ptr(k), T_UINT64, &value, sizeof(value)); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) SetDouble(const GUID &k, double value) override { return set_scalar_ms(&lock_, &items_, tt_refiid_ptr(k), T_DOUBLE, &value, sizeof(value)); }
+    HRESULT WINAPI __attribute__((no_stack_protector)) SetGUID(const GUID &k, const GUID &value) override
     {
         GUID vg;
         if (!copy_key(value, &vg)) return E_POINTER;
-        Value v; v.vt = T_GUID; v.g = vg; return set(k, std::move(v));
+        return set_scalar_ms(&lock_, &items_, tt_refiid_ptr(k), T_GUID, &vg, sizeof(vg));
     }
     HRESULT WINAPI SetString(const GUID &k, const WCHAR *value) override
     {
