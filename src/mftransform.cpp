@@ -3391,95 +3391,110 @@ public:
         { tt::AppCall app; sample->AddRef(); }
         refs.hold(sample, guest_rel_unk);
         IMFMediaBuffer_ *b = nullptr;
+        bool need_buf = false, is_wma = false;
+        UINT32 wma_ba = 0;
+        {
+            UnwindLock l(lock_);
+            if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            if ((!is_h264dec() && output_ready()) || draining_) return MF_E_NOTACCEPTING;
+            if (compressed() && !is_mp3dec()) {
+                if (!dec_) return E_NOTIMPL;
+                need_buf = true;
+                is_wma = is_wmadec();
+                if (is_wma) {
+                    GUID k_ba = MF_MT_AUDIO_BLOCK_ALIGNMENT;
+                    asm volatile("" : "+m"(k_ba));
+                    in_->GetUINT32(k_ba, &wma_ba);
+                }
+            }
+        }
+        /* Extract guest sample metadata and buffer payload strictly OFF lock_ to avoid ABBA deadlocks. */
+        UINT32 disc = 0;
+        GUID k_disc = MFSampleExtension_Discontinuity;
+        bool got_disc = false;
+        { tt::AppCall app; if (sample->GetUINT32(k_disc, &disc) >= 0 && disc) got_disc = true; }
+        DWORD buf_len = 0;
+        bool skip_wma = false;
+        LONGLONG sample_pts = AV_NOPTS_VALUE, sample_dur = 0;
+        bool have_dur = false, is_key = false;
+        AVPacket *staged_pkt = nullptr;
+        if (need_buf) {
+            HRESULT chr;
+            { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
+            if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
+                if (chr >= 0 && b) tt::com_release_safe(b);
+                return E_INVALIDARG;
+            }
+            refs.hold(b, guest_rel_unk);
+            if (is_wma) {
+                { tt::AppCall app; b->GetCurrentLength(&buf_len); }
+                skip_wma = wma_ba > 0 && (buf_len == 0 || (buf_len % wma_ba) != 0);
+            } else {
+                BYTE *p = nullptr;
+                HRESULT lhr;
+                { tt::AppCall app; lhr = b->Lock(&p, nullptr, &buf_len); }
+                if (lhr < 0) return E_FAIL;
+                refs.hold(b, guest_unlock_buf);
+                LONGLONG ts = 0, dur = 0;
+                UINT32 key = 0;
+                GUID k_cp = MFSampleExtension_CleanPoint;
+                {
+                    tt::AppCall app;
+                    if (sample->GetSampleTime(&ts) >= 0) sample_pts = ts;
+                    if (sample->GetSampleDuration(&dur) >= 0) { sample_dur = dur; have_dur = true; }
+                    if (buf_len > 0 && sample->GetUINT32(k_cp, &key) >= 0 && key) is_key = true;
+                }
+                if (buf_len > 0) {
+                    if (!tt_av_load()) return E_OUTOFMEMORY;
+                    staged_pkt = av.av_packet_alloc();
+                    if (!staged_pkt) return E_OUTOFMEMORY;
+                    refs.hold(staged_pkt, [](void *x) { auto *pk = static_cast<AVPacket *>(x); av.av_packet_free(&pk); });
+                    if (av.av_new_packet(staged_pkt, (int)buf_len) < 0) return E_OUTOFMEMORY;
+                    if (!p || !tt_peek_copy(staged_pkt->data, p, buf_len)) return E_POINTER;
+                    staged_pkt->pts = sample_pts;
+                    if (have_dur) staged_pkt->duration = sample_dur;
+                    if (is_key) staged_pkt->flags |= AV_PKT_FLAG_KEY;
+                }
+                refs.undo(b);
+            }
+            refs.undo(b);
+        }
         HRESULT hr = S_OK;
         {
             UnwindLock l(lock_);
             if (!in_ || !out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             else if ((!is_h264dec() && output_ready()) || draining_) hr = MF_E_NOTACCEPTING;
             else {
-                UINT32 disc = 0;
-                GUID k_disc = MFSampleExtension_Discontinuity;
-                { tt::AppCall app; if (sample->GetUINT32(k_disc, &disc) >= 0 && disc) discontinuity_ = true; }
+                if (got_disc) discontinuity_ = true;
                 if (!compressed() || is_mp3dec()) {
                     refs.give(raw_ = sample);
                     mp3_pos_ = 0;
                 } else if (is_wmadec()) {
                     if (!dec_) hr = E_NOTIMPL;
-                    else {
-                        HRESULT chr;
-                        { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                        if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
-                            if (chr >= 0 && b) tt::com_release_safe(b);
-                            hr = E_INVALIDARG;
-                        } else {
-                            refs.hold(b, guest_rel_unk);
-                            DWORD len = 0;
-                            { tt::AppCall app; b->GetCurrentLength(&len); }
-                            UINT32 wma_ba = 0;
-                            GUID k_ba = MF_MT_AUDIO_BLOCK_ALIGNMENT;
-                            asm volatile("" : "+m"(k_ba));
-                            bool skip_wma = in_->GetUINT32(k_ba, &wma_ba) >= 0 &&
-                                            wma_ba > 0 && (len == 0 || (len % wma_ba) != 0);
-                            if (!skip_wma) refs.give(raw_ = sample);
-                        }
-                    }
+                    else if (!skip_wma) refs.give(raw_ = sample);
                 } else if (!dec_) {
                     hr = E_NOTIMPL;
-                } else {
-                    HRESULT chr;
-                    { tt::AppCall app; chr = sample->ConvertToContiguousBuffer(&b); }
-                    if (chr < 0 || !b || !tt_probe_com_iface(b, 8, true)) {
-                        if (chr >= 0 && b) tt::com_release_safe(b);
-                        hr = E_INVALIDARG;
-                    } else {
-                        refs.hold(b, guest_rel_unk);
-                        BYTE *p = nullptr; DWORD len = 0;
-                        HRESULT lhr;
-                        { tt::AppCall app; lhr = b->Lock(&p, nullptr, &len); }
-                        if (lhr < 0) {
-                            hr = E_FAIL;
-                        } else {
-                            refs.hold(b, guest_unlock_buf);
-                            if (len == 0) {
-                                /* Never send a 0-byte packet to avcodec_send_packet (FFmpeg treats it as EOF).
-                                 * For WMV, a 0-byte packet is a skip frame that repeats the last decoded frame. */
-                                if (is_wmvdec() && wmv_last_frame_ && wmv_last_frame_->data[0]) {
-                                    AVFrame *f = ensure_frame();
-                                    if (f) {
-                                        av.av_frame_unref(f);
-                                        if (av.av_frame_ref(f, wmv_last_frame_) >= 0) {
-                                            LONGLONG ts = 0, dur = 0;
-                                            tt::AppCall app;
-                                            f->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
-                                            f->best_effort_timestamp = f->pts;
-                                            f->duration = sample->GetSampleDuration(&dur) >= 0 ? dur : 0;
-                                            has_pending_ = true;
-                                        }
-                                    }
-                                }
-                            } else {
-                                AVPacket *pkt = ensure_pkt();
-                                if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
-                                else {
-                                    {
-                                        tt::AppCall app;
-                                        memcpy(pkt->data, p, len);
-                                        LONGLONG ts, dur;
-                                        pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
-                                        if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
-                                        UINT32 key = 0;
-                                        GUID k_cp = MFSampleExtension_CleanPoint;
-                                        if (sample->GetUINT32(k_cp, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
-                                    }
-                                    int r = av.avcodec_send_packet(dec_, pkt);
-                                    if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
-                                    else if (r < 0 && r != AVERROR_INVALIDDATA) hr = E_FAIL;   /* corrupt data is dropped, like Windows */
-                                }
-                                if (pkt) av.av_packet_unref(pkt);
+                } else if (buf_len == 0) {
+                    /* Never send a 0-byte packet to avcodec_send_packet (FFmpeg treats it as EOF).
+                     * For WMV, a 0-byte packet is a skip frame that repeats the last decoded frame. */
+                    if (is_wmvdec() && wmv_last_frame_ && wmv_last_frame_->data[0]) {
+                        AVFrame *f = ensure_frame();
+                        if (f) {
+                            av.av_frame_unref(f);
+                            if (av.av_frame_ref(f, wmv_last_frame_) >= 0) {
+                                f->pts = sample_pts;
+                                f->best_effort_timestamp = f->pts;
+                                f->duration = have_dur ? sample_dur : 0;
+                                has_pending_ = true;
                             }
-                            refs.undo(b);
                         }
                     }
+                } else if (!staged_pkt) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    int r = av.avcodec_send_packet(dec_, staged_pkt);
+                    if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
+                    else if (r < 0 && r != AVERROR_INVALIDDATA) hr = E_FAIL;   /* corrupt data is dropped, like Windows */
                 }
             }
         }
@@ -4193,26 +4208,26 @@ public:
         if (t_->is_mp3dec()) {
             if (type_idx >= 1) return (HRESULT)0x80040206;
             if (!pmt) return S_OK;
-            if (!tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
-            pmt->majortype = MFMediaType_Audio;
-            pmt->subtype = MFAudioFormat_MP3;
-            pmt->formattype = {};
-            pmt->pUnk = nullptr;
-            pmt->cbFormat = 0;
-            pmt->pbFormat = nullptr;
-            return S_OK;
+            DMO_MEDIA_TYPE_ mt{};
+            if (!tt_mem_writable(pmt, sizeof(*pmt)) || !tt_peek_copy(&mt, pmt, sizeof(mt))) return E_POINTER;
+            mt.majortype = MFMediaType_Audio;
+            mt.subtype = MFAudioFormat_MP3;
+            mt.formattype = {};
+            mt.pUnk = nullptr;
+            mt.cbFormat = 0;
+            mt.pbFormat = nullptr;
+            return tt_poke_copy(pmt, &mt, sizeof(mt)) ? S_OK : E_POINTER;
         }
         if (t_->is_wmvdec()) {
             DWORD n = 0;
             while (wmv_avail_in[n]) n++;
             if (type_idx >= n) return (HRESULT)0x80040206;
             if (!pmt) return S_OK;
-            if (!tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
-            memset(pmt, 0, sizeof(*pmt));
-            pmt->majortype = MFMediaType_Video;
-            pmt->subtype = *wmv_avail_in[type_idx];
-            pmt->bTemporalCompression = TRUE;
-            return S_OK;
+            DMO_MEDIA_TYPE_ mt{};
+            mt.majortype = MFMediaType_Video;
+            mt.subtype = *wmv_avail_in[type_idx];
+            mt.bTemporalCompression = TRUE;
+            return tt_poke_copy(pmt, &mt, sizeof(mt)) ? S_OK : E_POINTER;
         }
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = t_->GetInputAvailableType(0, type_idx, &mt);
@@ -4744,7 +4759,7 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = buf->GetBufferAndLength(&p, &len); }
         if (hr < 0) return hr;
-        if (len && (!p || !tt_mem_readable(p, len))) return E_INVALIDARG;
+        if (len && !p) return E_INVALIDARG;
         IMFSample_ *smp = nullptr;
         IMFMediaBuffer_ *mb = nullptr;
         hr = tt_mf_create_sample(&smp);
@@ -4752,7 +4767,11 @@ public:
         hr = tt_mf_create_memory_buffer(len ? len : 1, &mb);
         if (hr < 0 || !mb) { smp->Release(); return E_OUTOFMEMORY; }
         BYTE *dst = nullptr;
-        if (len && mb->Lock(&dst, nullptr, nullptr) >= 0) { memcpy(dst, p, len); mb->Unlock(); }
+        if (len && mb->Lock(&dst, nullptr, nullptr) >= 0) {
+            bool ok = tt_peek_copy(dst, p, len);
+            mb->Unlock();
+            if (!ok) { mb->Release(); smp->Release(); return E_INVALIDARG; }
+        }
         mb->SetCurrentLength(len);
         smp->AddBuffer(mb);
         mb->Release();
@@ -5412,12 +5431,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID iid_g;
-        memcpy(&iid_g, piid, sizeof iid_g);
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID iid_g{};
+        if (!tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);

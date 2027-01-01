@@ -1010,14 +1010,10 @@ public:
             void *rp = nullptr;
             hr = tt_d3d::call<HRESULT>(st->readback, D12R_Map, (UINT)0, (const D3D12_RANGE_ *)nullptr, &rp);
             if (hr < 0 || !rp) return hr < 0 ? hr : E_FAIL;
-            if (!tt_mem_readable(rp, (size_t)st->total_bytes)) {
-                D3D12_RANGE_ empty_w = { 0, 0 };
-                tt_d3d::call<void>(st->readback, D12R_Unmap, (UINT)0, &empty_w);
-                return E_FAIL;
-            }
-            memcpy(st->cpu_buf, rp, (size_t)st->total_bytes);
+            bool rd_ok = tt_peek_copy(st->cpu_buf, rp, (size_t)st->total_bytes);
             D3D12_RANGE_ empty_w = { 0, 0 };
             tt_d3d::call<void>(st->readback, D12R_Unmap, (UINT)0, &empty_w);
+            if (!rd_ok) return E_FAIL;
         }
         map_.pData = st->cpu_buf;
         map_.RowPitch = st->fp.Footprint.RowPitch;
@@ -1043,8 +1039,7 @@ public:
         void *up = nullptr;
         HRESULT hr = tt_d3d::call<HRESULT>(st->upload, D12R_Map, (UINT)0, &empty_r, &up);
         if (hr < 0 || !up) return;
-        if (tt_mem_writable(up, (size_t)st->total_bytes))
-            memcpy(up, st->cpu_buf, (size_t)st->total_bytes);
+        (void)tt_poke_copy(up, st->cpu_buf, (size_t)st->total_bytes);
         tt_d3d::call<void>(st->upload, D12R_Unmap, (UINT)0, (const D3D12_RANGE_ *)nullptr);
         d3d12_exec_copy(st, true);
     }
@@ -1579,11 +1574,13 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
                     (uint64_t)((uintptr_t)d - (uintptr_t)ds) > dl ||
                     (uint64_t)dl - (uint64_t)((uintptr_t)d - (uintptr_t)ds) < b->row_bytes_) {
                     hr = E_INVALIDARG;
-                } else if (!tt_mem_writable(d - (size_t)back, (size_t)(back + b->row_bytes_))) {
-                    hr = E_POINTER;
                 } else {
-                    for (UINT i = 0; i < b->rows_; i++)
-                        memcpy(d - (size_t)adp * i, s + (size_t)(UINT)sp * i, b->row_bytes_);
+                    for (UINT i = 0; i < b->rows_; i++) {
+                        if (!tt_poke_copy(d - (size_t)adp * i, s + (size_t)(UINT)sp * i, b->row_bytes_)) {
+                            hr = E_POINTER;
+                            break;
+                        }
+                    }
                 }
             }
         } else {

@@ -1914,17 +1914,22 @@ public:
         if (self && !has_filter(visited, self)) { visited.push_back(self); pushed_self = true; }
         /* filters in the graph (LIFO: most recently added first), pinned via FilterBox on caller's outer CallRefs */
         tt::BoxVec<FilterBox *> existing;
-        if (existing.v && tt::try_vec_grow(*existing.v, filters_.size())) {
-            for (size_t idx = filters_.size(); idx-- > 0; ) {
-                if (filters_[idx].box && !has_filter(visited, filters_[idx].f)) {
-                    filters_[idx].box->pin();
-                    refs.hold(filters_[idx].box, unpin_filter_box_undo);
-                    existing.v->push_back(filters_[idx].box);
+        if (existing.v) {
+            {
+                tt::CallLock l(&lock_);
+                if (tt::try_vec_grow(*existing.v, filters_.size())) {
+                    for (size_t idx = filters_.size(); idx-- > 0; ) {
+                        if (filters_[idx].box && !has_filter(visited, filters_[idx].f)) {
+                            filters_[idx].box->pin();
+                            refs.hold(filters_[idx].box, unpin_filter_box_undo);
+                            existing.v->push_back(filters_[idx].box);
+                        }
+                    }
                 }
             }
             for (auto *eb : *existing.v) {
                 IBaseFilter_ *f = eb->f;
-                if (!find(f)) continue;
+                if (!has_filter_locked(f)) continue;
                 if (connect_to_filter(out, f, nullptr) < 0) continue;
                 if (!has_free_out(f)) { r->ok++; if (pushed_self) visited.pop_back(); return; }
                 RenderResult subr;
@@ -1973,7 +1978,7 @@ public:
                                 for (auto *o : *outs.v) {
                                     for (auto *eb : *existing.v) {
                                         IBaseFilter_ *ef = eb->f;
-                                        if (!find(ef)) continue;
+                                        if (!has_filter_locked(ef)) continue;
                                         if (connect_to_filter(o, ef, nullptr) >= 0) { hit_existing = true; r->ok++; break; }
                                     }
                                 }
@@ -2228,8 +2233,10 @@ public:
         refs.hold(this);
         tt::BoxVec<IBaseFilter_ *> visited;
         tt::BoxVec<GUID> visited_clsids;
-        UnwindLock l(lock_);
-        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        {
+            tt::CallLock l(&lock_);
+            if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        }
         PIN_DIRECTION d;
         HRESULT qhr;
         { tt::AppCall app; qhr = out->QueryDirection(&d); }
@@ -2250,18 +2257,21 @@ public:
         AddRef();
         frefs.hold(this);
         tt::BoxVec<FilterBox *> snap;
-        UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
-        if (!snap.v || !tt::try_vec_grow(*snap.v, filters_.size())) return E_OUTOFMEMORY;
-        for (auto &e : filters_) {
-            if (e.box && e.f != self) {
-                e.box->pin();
-                frefs.hold(e.box, unpin_filter_box_undo);
-                snap.v->push_back(e.box);
+        {
+            tt::CallLock l(&lock_);
+            if (!snap.v || !tt::try_vec_grow(*snap.v, filters_.size())) return E_OUTOFMEMORY;
+            for (auto &e : filters_) {
+                if (e.box && e.f != self) {
+                    e.box->pin();
+                    frefs.hold(e.box, unpin_filter_box_undo);
+                    snap.v->push_back(e.box);
+                }
             }
         }
-        for (auto *b : *snap.v)
-            if (find(b->f) && connect_to_filter(pin, b->f, nullptr) >= 0) return S_OK;
+        for (auto *b : *snap.v) {
+            if (has_filter_locked(b->f) && connect_to_filter(pin, b->f, nullptr) >= 0) return S_OK;
+        }
         return VFW_E_CANNOT_RENDER;
     }
     static bool parse_guid_ascii(const char *s, GUID *out)
@@ -2513,17 +2523,17 @@ public:
         IBaseFilter_ *src = nullptr;
         HRESULT hr;
         {
-            tt::UnwindLock l(lock_);   /* calls the program's filters */
+            tt::CallLock l(&lock_);
             if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-            hr = AddSourceFilter(file, file, &src);
-            if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
-            refs.hold(src, release_com_safe_undo);
-            RenderResult r;
-            if (!visited.v || !visited_clsids.v) { disconnect_all(src); RemoveFilter(src); return E_OUTOFMEMORY; }
-            render_outputs(src, &r, *visited.v, *visited_clsids.v, refs);
-            hr = result_of(r);
-            if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
         }
+        hr = AddSourceFilter(file, file, &src);
+        if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
+        refs.hold(src, release_com_safe_undo);
+        RenderResult r;
+        if (!visited.v || !visited_clsids.v) { disconnect_all(src); RemoveFilter(src); return E_OUTOFMEMORY; }
+        render_outputs(src, &r, *visited.v, *visited_clsids.v, refs);
+        hr = result_of(r);
+        if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
         return hr;
     }
     HRESULT WINAPI SetLogFile(DWORD_PTR) override { return S_OK; }

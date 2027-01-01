@@ -2845,7 +2845,7 @@ public:
         if (s->io_active_ > 0) s->io_active_--;
     }
     /* called under io_lock_ with lock_ NOT held */
-    void seek_io(LONGLONG t)
+    void seek_io(LONGLONG t, tt::UnwindUndo &undo)
     {
         if (wav_mode_) {
             tt::UnwindLock l(lock_);
@@ -2861,7 +2861,6 @@ public:
         }
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fc = nullptr;
-        tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
         {
             tt::UnwindLock l(lock_);
             if (!fmt_ || state_ == SHUTDOWN) return;
@@ -2871,7 +2870,6 @@ public:
             undo.held(this);
         }
         { tt::AppCall app; av.av_seek_frame(fc, -1, t / 10, AVSEEK_FLAG_BACKWARD); }
-        undo.back();
         {
             tt::UnwindLock l(lock_);
             {
@@ -2883,6 +2881,8 @@ public:
             for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
             demux_eof_ = false; ended_ = false;
         }
+#else
+        (void)undo;
 #endif
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
@@ -2890,16 +2890,15 @@ public:
         static const GUID null = {};
         if (!pd) return E_INVALIDARG;
         if (format) {
-            if (!tt_mem_readable(format, sizeof(*format))) return E_POINTER;
-            if (!guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
+            GUID fmt_snap{};
+            if (!tt_peek_copy(&fmt_snap, format, sizeof(fmt_snap))) return E_POINTER;
+            if (!guid_eq(fmt_snap, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
         }
         bool has_pos = false;
         LONGLONG start = 0;
         if (pos) {
-            if (!tt_mem_readable(pos, sizeof(*pos))) return E_POINTER;
             PROPVARIANT pos_snap = {};
-            memcpy(&pos_snap, pos, sizeof(pos_snap));
-            asm volatile("" : "+m"(pos_snap));
+            if (!tt_peek_copy(&pos_snap, pos, sizeof(pos_snap))) return E_POINTER;
             if (pos_snap.vt != VT_EMPTY && pos_snap.vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
             if (pos_snap.vt == VT_I8) { has_pos = true; start = pos_snap.hVal; }
         }
@@ -2913,6 +2912,27 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMFMediaSource_ *>(this));
+        tt::BoxVec<std::pair<DWORD, BOOL>> pd_streams;
+        if (!pd_streams.v) return E_OUTOFMEMORY;
+        /* Snapshot guest IMFPresentationDescriptor streams OFF io_lock_/lock_ to prevent ABBA deadlock. */
+        {
+            DWORD n = 0;
+            { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
+            for (DWORD i = 0; i < n; i++) {
+                BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
+                HRESULT ghr;
+                { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
+                if (ghr < 0 || !sd) continue;
+                if (!tt_probe_com_iface(sd, 34, true)) { tt::com_release_safe(sd); continue; }
+                refs.hold(sd);
+                DWORD id = 0;
+                { tt::AppCall app; sd->GetStreamIdentifier(&id); }
+                refs.undo(sd);
+                if (tt::try_vec_grow(*pd_streams.v, pd_streams.v->size() + 1u))
+                    pd_streams.v->push_back({ id, sel });
+            }
+        }
+        tt::UnwindUndo io_undo((void *)nullptr, io_leave, /*at_end=*/true);
         {
             UnwindLock iol(io_lock_);
             bool need_seek = false;
@@ -2926,7 +2946,7 @@ public:
                 need_seek = has_pos || (state_ == STOPPED && rewind_);
                 sgen = stop_gen_;
             }
-            if (need_seek) seek_io(start < 0 ? 0 : start);
+            if (need_seek) seek_io(start < 0 ? 0 : start, io_undo);
             {
                 UnwindLock l(lock_);
                 if (state_ == SHUTDOWN) {
@@ -2935,20 +2955,10 @@ public:
                     State was = state_;
                     bool seeked = has_pos && was != STOPPED;
                     if (stop_gen_ == sgen) rewind_ = false;
-                    DWORD n = 0;
-                    { tt::AppCall app; pd->GetStreamDescriptorCount(&n); }
                     for (auto *s : streams_) s->was_active = s->active, s->active = false;
-                    for (DWORD i = 0; i < n; i++) {
-                        BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
-                        HRESULT ghr;
-                        { tt::AppCall app; ghr = pd->GetStreamDescriptorByIndex(i, &sel, &sd); }
-                        if (ghr < 0 || !sd) continue;
-                        if (!tt_probe_com_iface(sd, 34, true)) { tt::com_release_safe(sd); continue; }
-                        refs.hold(sd);
-                        DWORD id = 0;
-                        { tt::AppCall app; sd->GetStreamIdentifier(&id); }
-                        SourceStream *s = by_id(id);
-                        if (s && sel) s->active = true;
+                    for (const auto &ps : *pd_streams.v) {
+                        SourceStream *s = by_id(ps.first);
+                        if (s && ps.second) s->active = true;
                     }
                     for (size_t si = 0; si < streams_.size(); ++si) {
                         SourceStream *s = streams_[si];

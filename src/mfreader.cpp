@@ -200,13 +200,9 @@ public:
     }
     HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID svc_g, iid_g;
-        memcpy(&svc_g, psvc, sizeof svc_g);
-        memcpy(&iid_g, piid, sizeof iid_g);
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID svc_g{}, iid_g{};
+        if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
         if (tt_guid_eq(svc_g, MF_RATE_CONTROL_SERVICE)) return reader_rate_service(r_, iid_g, out);
         return MF_E_UNSUPPORTED_SERVICE;
     }
@@ -1246,14 +1242,11 @@ public:
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {
         static const GUID null = {};
-        const GUID *pfmt = tt_refiid_ptr(format);
-        if (!pfmt || !tt_mem_readable(pfmt, sizeof(GUID))) return E_POINTER;
-        if (!tt_guid_eq(*pfmt, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
-        const PROPVARIANT *ppos = &pos;
-        if (!tt_mem_readable(ppos, sizeof(PROPVARIANT))) return E_POINTER;
+        GUID fmt_g{};
+        if (!tt_probe_guid_ref(format, &fmt_g)) return E_POINTER;
+        if (!tt_guid_eq(fmt_g, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
         PROPVARIANT pos_snap = {};
-        memcpy(&pos_snap, ppos, sizeof(pos_snap));
-        asm volatile("" : "+m"(pos_snap));
+        if (!tt_peek_copy(&pos_snap, &pos, sizeof(pos_snap))) return E_POINTER;
         if (pos_snap.vt != VT_I8) return MF_E_INVALIDTYPE;
         tt::SelfPin<SourceReader> self_pin(this);
         UnwindLock iol(io_lock_);   /* seeks in the program's byte stream without holding state lock_ */
@@ -1483,13 +1476,9 @@ public:
 
     HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID svc_g, iid_g;
-        memcpy(&svc_g, psvc, sizeof svc_g);
-        memcpy(&iid_g, piid, sizeof iid_g);
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID svc_g{}, iid_g{};
+        if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
         static const GUID GUID_NULL_r = {};
         if (index == MEDIASOURCE) {
             if (tt_guid_eq(svc_g, GUID_NULL_r)) {
@@ -1689,12 +1678,8 @@ public:
     }
     HRESULT WINAPI GetTransformForStream(DWORD stream_index, DWORD transform_index, GUID *category, IMFTransform_ **transform) override
     {
-        if (!transform || !tt_mem_writable(transform, sizeof(*transform))) return E_POINTER;
-        *transform = nullptr;
-        if (category) {
-            if (!tt_mem_writable(category, sizeof(*category))) return E_POINTER;
-            memset(category, 0, sizeof(*category));
-        }
+        if (!transform || !tt_poke(transform, (IMFTransform_ *)nullptr)) return E_POINTER;
+        if (category && !tt_poke_zero(category, sizeof(*category))) return E_POINTER;
         tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
         bool is_video = false, is_dec = false;
         {
@@ -2057,11 +2042,8 @@ public:
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &, const PROPVARIANT &pos) override
     {
-        const PROPVARIANT *ppos = &pos;
-        if (!tt_mem_readable(ppos, sizeof(PROPVARIANT))) return E_POINTER;
         PROPVARIANT pos_snap = {};
-        memcpy(&pos_snap, ppos, sizeof(pos_snap));
-        asm volatile("" : "+m"(pos_snap));
+        if (!tt_peek_copy(&pos_snap, &pos, sizeof(pos_snap))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (pos_snap.vt == VT_I8 && pos_snap.hVal >= 0) {
             uint64_t secs = (uint64_t)pos_snap.hVal / 10000000ull;
@@ -2332,13 +2314,9 @@ public:
     };
     HRESULT WINAPI GetServiceForStream(DWORD idx, const GUID &service, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID svc_g, iid_g;
-        memcpy(&svc_g, psvc, sizeof svc_g);
-        memcpy(&iid_g, piid, sizeof iid_g);
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID svc_g{}, iid_g{};
+        if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
         static const GUID null_guid = {};
         if (idx == MEDIASOURCE) {
             if (tt_guid_eq(svc_g, null_guid)) {
@@ -3616,11 +3594,8 @@ public:
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {
         (void)format;
-        const PROPVARIANT *ppos = &pos;
-        if (!tt_mem_readable(ppos, sizeof(PROPVARIANT))) return E_POINTER;
         PROPVARIANT pos_snap = {};
-        memcpy(&pos_snap, ppos, sizeof(pos_snap));
-        asm volatile("" : "+m"(pos_snap));
+        if (!tt_peek_copy(&pos_snap, &pos, sizeof(pos_snap))) return E_POINTER;
         tt::SelfPin<GenericSourceReader> self_pin(this);
         {
             tt::ScopedLock l(lock_);
@@ -4336,13 +4311,9 @@ public:
     }
     HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID svc_g, iid_g;
-        memcpy(&svc_g, psvc, sizeof svc_g);
-        memcpy(&iid_g, piid, sizeof iid_g);
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+        GUID svc_g{}, iid_g{};
+        if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
         if (index == MEDIASOURCE) {
             tt::SelfPin<GenericSourceReader> self_pin(this);
             if (!tt_probe_com_slots(source_, { 0 }, false)) return E_INVALIDARG;
@@ -4403,10 +4374,8 @@ public:
     HRESULT WINAPI GetPresentationAttribute(DWORD index, const GUID &attr, PROPVARIANT *value) override
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        const GUID *pattr = tt_refiid_ptr(attr);
-        if (!pattr || !tt_mem_readable(pattr, sizeof(GUID))) return E_INVALIDARG;
-        GUID attr_g;
-        memcpy(&attr_g, pattr, sizeof attr_g);
+        GUID attr_g{};
+        if (!tt_probe_guid_ref(attr, &attr_g)) return E_INVALIDARG;
         /* pd_ and stream sd are immutable after init() */
         IMFAttributes_ *src_attr = nullptr;
         if (index == MEDIASOURCE) {

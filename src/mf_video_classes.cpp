@@ -33,6 +33,10 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <stdlib.h>
 
 #define TT_CACHED_BUILTIN(dll, name) \
@@ -610,16 +614,10 @@ public:
     HRESULT WINAPI CreateInstanceFromObject(const GUID &clsid, tt::IUnknown *unk,
                                             IMFAttributes_ *attrs, const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *pclsid = tt_refiid_ptr(clsid);
-        const GUID *priid = tt_refiid_ptr(riid);
-        if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID)) ||
-            !priid || !tt_mem_readable(priid, sizeof(GUID)))
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        GUID clsid_g{}, iid_g{};
+        if (!tt_probe_guid_ref(clsid, &clsid_g) || !tt_probe_guid_ref(riid, &iid_g))
             return E_INVALIDARG;
-        GUID clsid_g, iid_g;
-        memcpy(&clsid_g, pclsid, sizeof(clsid_g));
-        memcpy(&iid_g, priid, sizeof(iid_g));
         if (!unk || !probe_obj(unk)) return E_POINTER;
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
@@ -1094,23 +1092,23 @@ public:
 
     HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }
 
-    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
+    HRESULT WINAPI TT_NOSP GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override
     {
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-        memset(info, 0, sizeof(*info));
-        info->dwFlags = 0x1u | 0x2u; /* MFT_INPUT_STREAM_WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER */
-        return S_OK;
+        MFT_INPUT_STREAM_INFO_ out{};
+        out.dwFlags = 0x1u | 0x2u; /* MFT_INPUT_STREAM_WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER */
+        return tt_poke_copy(info, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
 
-    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
+    HRESULT WINAPI TT_NOSP GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override
     {
         if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-        memset(info, 0, sizeof(*info));
-        info->dwFlags = 0x1u | 0x2u | 0x100u; /* WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | PROVIDES_SAMPLES */
-        info->cbSize = 65536;
-        return S_OK;
+        MFT_OUTPUT_STREAM_INFO_ out{};
+        out.dwFlags = 0x1u | 0x2u | 0x100u; /* WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | PROVIDES_SAMPLES */
+        out.cbSize = 65536;
+        return tt_poke_copy(info, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override

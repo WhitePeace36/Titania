@@ -3320,12 +3320,14 @@ HRESULT create_factory(const GUID &iid, void **out)
 TT_COM_CLASS(MFMediaEngineClassFactory, CLSID_MFMediaEngineClassFactory, create_factory)
 
 /* mfmediaengine.dll is loaded for its class factory: DllGetClassObject reaches the registry above */
-static WINAPI HRESULT tt_mfme_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_mfme_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !(*clsid == CLSID_MFMediaEngineClassFactory)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_dll_get_class_object(clsid, iid, out);
+    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    if (!clsid) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    GUID g{};
+    if (!tt_probe_read_guid(clsid, &g)) return E_POINTER;
+    if (!(g == CLSID_MFMediaEngineClassFactory)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_dll_get_class_object(&g, iid, out);
 }
 static WINAPI HRESULT tt_mfme_DllCanUnloadNow(void) { return S_FALSE; }
 TT_EXPORTS("mfmediaengine", mfmediaengine, { "DllGetClassObject", (void *)tt_mfme_DllGetClassObject },

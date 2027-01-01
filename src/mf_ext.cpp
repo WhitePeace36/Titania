@@ -290,7 +290,7 @@ HRESULT pv_write(PvOut &o, const PROPVARIANT &p, int depth)
         if (total && !tt_mem_readable(elems, total)) return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
             void *s = nullptr;
-            memcpy(&s, elems + (size_t)i * sizeof(void *), sizeof s);
+            if (!tt_peek_copy(&s, elems + (size_t)i * sizeof(void *), sizeof s)) return E_INVALIDARG;
             HRESULT hr = pv_put_string(o, base, s);
             if (hr < 0) return hr;
         }
@@ -302,8 +302,8 @@ HRESULT pv_write(PvOut &o, const PROPVARIANT &p, int depth)
         if (!tt::checked_mul((size_t)n, sizeof(PROPVARIANT), &total)) return E_INVALIDARG;
         if (total && !tt_mem_readable(elems, total)) return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
-            PROPVARIANT elem;
-            memcpy(&elem, elems + (size_t)i * sizeof(PROPVARIANT), sizeof elem);
+            PROPVARIANT elem{};
+            if (!tt_peek_copy(&elem, elems + (size_t)i * sizeof(PROPVARIANT), sizeof elem)) return E_INVALIDARG;
             HRESULT hr = pv_write(o, elem, depth + 1);
             if (hr < 0) return hr;
         }
@@ -491,9 +491,8 @@ template <class Src> HRESULT pv_read(Src &s, PROPVARIANT *out, int depth)
 static WINAPI HRESULT tt_PropVariantToStream(const PROPVARIANT *pv, IStream_ *stm)
 {
     if (!pv || !stm) return E_POINTER;
-    if (!tt_mem_readable(pv, sizeof *pv) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
-    PROPVARIANT snap;
-    memcpy(&snap, pv, sizeof snap);
+    PROPVARIANT snap{};
+    if (!tt_peek_copy(&snap, pv, sizeof snap) || !tt_probe_com_iface(stm, 5, true)) return E_INVALIDARG;
     tt::TryBuf bytes;
     PvOut o{ bytes };
     HRESULT hr = pv_write(o, snap, 0);
@@ -504,10 +503,10 @@ static WINAPI HRESULT tt_PropVariantFromStream(IStream_ *stm, PROPVARIANT *pv)
     if (!pv || !stm) return E_POINTER;
     if (!tt_mem_writable(pv, sizeof *pv) || !tt_probe_com_iface(stm, 4, true)) return E_INVALIDARG;
     StmSrc src{ stm };
-    PROPVARIANT v;
+    PROPVARIANT v{};
     HRESULT hr = pv_read(src, &v, 0);
-    if (hr < 0) { memset(pv, 0, sizeof *pv); return hr; }
-    memcpy(pv, &v, sizeof v);
+    if (hr < 0) { (void)tt_poke_zero(pv, sizeof *pv); return hr; }
+    if (!tt_poke_copy(pv, &v, sizeof v)) { prop_clear(&v); return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -516,11 +515,10 @@ static WINAPI TT_NOSP HRESULT tt_CopyPropVariant(PROPVARIANT *dst, const PROPVAR
 {
     (void)flags;
     if (!dst || !src) return E_POINTER;
-    if (!tt_mem_readable(src, sizeof *src) || !tt_mem_writable(dst, sizeof *dst)) return E_INVALIDARG;
-    PROPVARIANT snap, out = {};
-    memcpy(&snap, src, sizeof snap);
+    PROPVARIANT snap{}, out = {};
+    if (!tt_peek_copy(&snap, src, sizeof snap) || !tt_mem_writable(dst, sizeof *dst)) return E_INVALIDARG;
     HRESULT hr = prop_copy(&out, &snap);
-    if (hr >= 0) memcpy(dst, &out, sizeof out);
+    if (hr >= 0 && !tt_poke_copy(dst, &out, sizeof out)) { prop_clear(&out); return E_INVALIDARG; }
     return hr;
 }
 /* CreatePropVariant@16(vt, cb, data, &out): initializes a PROPVARIANT from raw (vt, cb, data)
@@ -531,20 +529,18 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
     if (!tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     PROPVARIANT v = {};
     v.vt = vt;
-    if (vt == VT_EMPTY || vt == VT_NULL) { memcpy(out, &v, sizeof v); return S_OK; }
+    if (vt == VT_EMPTY || vt == VT_NULL) return tt_poke_copy(out, &v, sizeof v) ? S_OK : E_INVALIDARG;
     if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
     if (size_t n = pv_fixed_size(vt)) {
-        if (cb < n) return E_INVALIDARG;
-        memcpy(&v.ulVal, data, n);
-        memcpy(out, &v, sizeof v);
-        return S_OK;
+        if (cb < n || !tt_peek_copy(&v.ulVal, data, n)) return E_INVALIDARG;
+        return tt_poke_copy(out, &v, sizeof v) ? S_OK : E_INVALIDARG;
     }
     if (vt == VT_CLSID) {
         if (cb < sizeof(GUID)) return E_INVALIDARG;
         v.puuid = (GUID *)co_alloc(sizeof(GUID));
         if (!v.puuid) return E_OUTOFMEMORY;
-        memcpy(v.puuid, data, sizeof(GUID));
-        memcpy(out, &v, sizeof v);
+        if (!tt_peek_copy(v.puuid, data, sizeof(GUID))) { tt_CoTaskMemFree(v.puuid); return E_INVALIDARG; }
+        if (!tt_poke_copy(out, &v, sizeof v)) { tt_CoTaskMemFree(v.puuid); return E_INVALIDARG; }
         return S_OK;
     }
     if (vt == VT_LPWSTR || vt == VT_LPSTR) {
@@ -554,18 +550,18 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
         uint8_t *p = (uint8_t *)tt_CoTaskMemAlloc(alloc);
         if (!p) return E_OUTOFMEMORY;
         memset(p, 0, alloc);
-        if (cb) memcpy(p, data, cb);
+        if (cb && !tt_peek_copy(p, data, cb)) { tt_CoTaskMemFree(p); return E_INVALIDARG; }
         v.pwszVal = (WCHAR *)p;
-        memcpy(out, &v, sizeof v);
+        if (!tt_poke_copy(out, &v, sizeof v)) { tt_CoTaskMemFree(p); return E_INVALIDARG; }
         return S_OK;
     }
     if (vt == VT_BLOB || vt == (VT_VECTOR | VT_UI1)) {
         BYTE *p = (BYTE *)co_alloc(cb ? cb : 1);
         if (!p) return E_OUTOFMEMORY;
-        if (cb) memcpy(p, data, cb);
+        if (cb && !tt_peek_copy(p, data, cb)) { tt_CoTaskMemFree(p); return E_INVALIDARG; }
         v.blob.cbSize = cb;
         v.blob.pBlobData = p;
-        memcpy(out, &v, sizeof v);
+        if (!tt_poke_copy(out, &v, sizeof v)) { tt_CoTaskMemFree(p); return E_INVALIDARG; }
         return S_OK;
     }
     return DISP_E_BADVARTYPE_;
@@ -573,12 +569,10 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
 static WINAPI TT_NOSP HRESULT tt_DestroyPropVariant(PROPVARIANT *pv)
 {
     if (!pv) return E_POINTER;
-    if (!tt_mem_writable(pv, sizeof *pv)) return E_INVALIDARG;
-    PROPVARIANT snap;
-    memcpy(&snap, pv, sizeof snap);
+    PROPVARIANT snap{};
+    if (!tt_mem_writable(pv, sizeof *pv) || !tt_peek_copy(&snap, pv, sizeof snap)) return E_INVALIDARG;
     prop_clear(&snap);
-    memcpy(pv, &snap, sizeof snap);
-    return S_OK;
+    return tt_poke_copy(pv, &snap, sizeof snap) ? S_OK : E_INVALIDARG;
 }
 
 /* ================================================================== media types, events, presentation descriptors */
@@ -930,14 +924,13 @@ static WINAPI TT_NOSP DWORD tt_FormatTagFromWfx(const WAVEFORMATEX_mfx *wfx)
 {
     if (!wfx || !tt_mem_readable(wfx, 16)) return 0;   /* PCMWAVEFORMAT is 16 bytes */
     WORD tag = 0;
-    memcpy(&tag, wfx, 2);
+    if (!tt_peek_copy(&tag, wfx, 2)) return 0;
     if (tag != WAVE_FORMAT_EXTENSIBLE_) return tag;
-    if (!tt_mem_readable(wfx, sizeof *wfx)) return tag;
-    WAVEFORMATEX_mfx w;
-    memcpy(&w, wfx, sizeof w);
-    if (w.cbSize < 22 || !tt_mem_readable(wfx, sizeof(WAVEFORMATEXTENSIBLE_mfx))) return tag;
-    WAVEFORMATEXTENSIBLE_mfx x;
-    memcpy(&x, wfx, sizeof x);
+    WAVEFORMATEX_mfx w{};
+    if (!tt_peek_copy(&w, wfx, sizeof w)) return tag;
+    if (w.cbSize < 22) return tag;
+    WAVEFORMATEXTENSIBLE_mfx x{};
+    if (!tt_peek_copy(&x, wfx, sizeof x)) return tag;
     return is_base_subtype(x.SubFormat) && x.SubFormat.d1 <= 0xFFFF ? x.SubFormat.d1 : tag;
 }
 /* ValidateWaveFormat@4(wfx): undocumented; S_OK for a self-consistent format (a 16-byte PCMWAVEFORMAT for
@@ -945,21 +938,18 @@ static WINAPI TT_NOSP DWORD tt_FormatTagFromWfx(const WAVEFORMATEX_mfx *wfx)
 static WINAPI TT_NOSP HRESULT tt_ValidateWaveFormat(const WAVEFORMATEX_mfx *wfx)
 {
     if (!wfx) return E_POINTER;
-    if (!tt_mem_readable(wfx, 16)) return E_INVALIDARG;
     WAVEFORMATEX_mfx w = {};
-    memcpy(&w, wfx, 16);
+    if (!tt_peek_copy(&w, wfx, 16)) return E_INVALIDARG;
     if (w.wFormatTag != WAVE_FORMAT_PCM_) {
-        if (!tt_mem_readable(wfx, sizeof w)) return E_INVALIDARG;
-        memcpy(&w, wfx, sizeof w);
+        if (!tt_peek_copy(&w, wfx, sizeof w)) return E_INVALIDARG;
         if (w.cbSize && !tt_mem_readable((const uint8_t *)wfx + sizeof w, w.cbSize)) return E_INVALIDARG;
     }
     if (!w.nChannels || !w.nSamplesPerSec || !w.nBlockAlign) return MF_E_INVALIDMEDIATYPE;
     if (w.wFormatTag == WAVE_FORMAT_PCM_ || w.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_)
         return pcm_consistent(w, w.wBitsPerSample, w.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_) ? S_OK : MF_E_INVALIDMEDIATYPE;
     if (w.wFormatTag == WAVE_FORMAT_EXTENSIBLE_) {
-        if (w.cbSize < 22 || !tt_mem_readable(wfx, sizeof(WAVEFORMATEXTENSIBLE_mfx))) return E_INVALIDARG;
-        WAVEFORMATEXTENSIBLE_mfx x;
-        memcpy(&x, wfx, sizeof x);
+        WAVEFORMATEXTENSIBLE_mfx x{};
+        if (w.cbSize < 22 || !tt_peek_copy(&x, wfx, sizeof x)) return E_INVALIDARG;
         if (x.wValidBitsPerSample > w.wBitsPerSample) return MF_E_INVALIDMEDIATYPE;
         if (is_base_subtype(x.SubFormat) && (x.SubFormat.d1 == WAVE_FORMAT_PCM_ || x.SubFormat.d1 == WAVE_FORMAT_IEEE_FLOAT_))
             return pcm_consistent(w, w.wBitsPerSample, x.SubFormat.d1 == WAVE_FORMAT_IEEE_FLOAT_) ? S_OK : MF_E_INVALIDMEDIATYPE;
@@ -971,24 +961,22 @@ static WINAPI TT_NOSP HRESULT tt_ValidateWaveFormat(const WAVEFORMATEX_mfx *wfx)
  * (DirectShow's RGB subtypes mapped too), 0 (D3DFMT_UNKNOWN) otherwise */
 static WINAPI TT_NOSP DWORD tt_GetD3DFormatFromMFSubtype(const GUID *subtype)
 {
-    if (!subtype || !tt_mem_readable(subtype, sizeof *subtype)) return 0;
-    GUID g;
-    memcpy(&g, subtype, sizeof g);
+    GUID g{};
+    if (!subtype || !tt_peek_copy(&g, subtype, sizeof g)) return 0;
     if (is_base_subtype(g)) return g.d1;
     for (const AmRgb &e : am_rgb) if (guid_eq(e.am, g)) return e.d3d;
     return 0;
 }
 /* GetAMSubtypeFromD3DFormat(format, &subtype): undocumented; the DirectShow subtype of a D3DFORMAT
  * (MEDIASUBTYPE_RGB32 & co. for the RGB formats, the FOURCC pattern for FOURCC formats) */
-static WINAPI HRESULT tt_GetAMSubtypeFromD3DFormat(DWORD format, GUID *subtype)
+static WINAPI TT_NOSP HRESULT tt_GetAMSubtypeFromD3DFormat(DWORD format, GUID *subtype)
 {
     if (!subtype) return E_POINTER;
     if (!tt_mem_writable(subtype, sizeof *subtype)) return E_INVALIDARG;
-    for (const AmRgb &e : am_rgb) if (e.d3d == format) { memcpy(subtype, &e.am, sizeof(GUID)); return S_OK; }
-    if (format <= 0xFF) { memset(subtype, 0, sizeof *subtype); return MF_E_INVALIDMEDIATYPE; }   /* a non-RGB D3DFMT number */
+    for (const AmRgb &e : am_rgb) if (e.d3d == format) return tt_poke_copy(subtype, &e.am, sizeof(GUID)) ? S_OK : E_INVALIDARG;
+    if (format <= 0xFF) { (void)tt_poke_zero(subtype, sizeof *subtype); return MF_E_INVALIDMEDIATYPE; }   /* a non-RGB D3DFMT number */
     GUID g = base_subtype(format);
-    memcpy(subtype, &g, sizeof g);
-    return S_OK;
+    return tt_poke_copy(subtype, &g, sizeof g) ? S_OK : E_INVALIDARG;
 }
 
 /* MFGetMFTMerit (documented): Titania verifies no trusted-merit certificates, so the merit is what the
@@ -1061,8 +1049,7 @@ static WINAPI HRESULT tt_MFCreateGuid(GUID *out)
     if (!fill_random(&g, sizeof g)) return E_FAIL;
     g.d3 = (WORD)((g.d3 & 0x0FFF) | 0x4000);
     g.d4[0] = (BYTE)((g.d4[0] & 0x3F) | 0x80);
-    memcpy(out, &g, sizeof g);
-    return S_OK;
+    return tt_poke_copy(out, &g, sizeof g) ? S_OK : E_INVALIDARG;
 }
 /* MFGetRandomNumber(buf, cb): undocumented; cryptographic random bytes (getrandom) */
 static WINAPI HRESULT tt_MFGetRandomNumber(BYTE *buf, DWORD cb)
@@ -1455,11 +1442,9 @@ size_t sockaddr_size(USHORT family)
 /* reads a caller's sockaddr (family first) into `out` (a SOCKADDR_IN6_mfx-sized buffer); false if invalid */
 bool read_sockaddr(const void *sa, size_t avail, uint8_t (&out)[sizeof(SOCKADDR_IN6_mfx)], USHORT *family)
 {
-    if (!sa || avail < 2 || !tt_mem_readable(sa, 2)) return false;
-    memcpy(family, sa, 2);
+    if (!sa || avail < 2 || !tt_peek_copy(family, sa, 2)) return false;
     size_t n = sockaddr_size(*family);
-    if (!n || avail < n || !tt_mem_readable(sa, n)) return false;
-    memcpy(out, sa, n);
+    if (!n || avail < n || !tt_peek_copy(out, sa, n)) return false;
     return true;
 }
 }   /* namespace */
@@ -1484,11 +1469,9 @@ static WINAPI TT_NOSP HRESULT tt_MFSetSockaddrAny(USHORT family, void *addr)
     if (!addr) return E_POINTER;
     size_t n = sockaddr_size(family);
     if (!n) return E_INVALIDARG;
-    if (!tt_mem_writable(addr, n)) return E_INVALIDARG;
     uint8_t buf[sizeof(SOCKADDR_IN6_mfx)] = {};
     memcpy(buf, &family, 2);
-    memcpy(addr, buf, n);
-    return S_OK;
+    return tt_poke_copy(addr, buf, n) ? S_OK : E_INVALIDARG;
 }
 /* MFGetNumericNameFromSockaddr@20(addr, cb_addr, name, &cch, flags): undocumented; the numeric host
  * ("192.0.2.1", "2001:db8::1"); cch in: the buffer's size, out: the characters with the NUL
@@ -1583,10 +1566,9 @@ static WINAPI HRESULT tt_MFGetSockaddrFromNumericName(const WCHAR *name, void *a
         v6.family = AF_INET6_W; v6.port = be_port;
         memcpy(buf, &v6, sizeof v6); size = sizeof v6;
     } else return E_INVALIDARG;
-    if (*cb < size) { *cb = (DWORD)size; return E_NOT_SUFFICIENT_BUFFER; }
-    if (!tt_mem_writable(addr, size)) return E_INVALIDARG;
-    memcpy(addr, buf, size);
-    *cb = (DWORD)size;
+    if (*cb < size) { (void)tt_poke(cb, (DWORD)size); return E_NOT_SUFFICIENT_BUFFER; }
+    if (!tt_poke_copy(addr, buf, size)) return E_INVALIDARG;
+    if (!tt_poke(cb, (DWORD)size)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -1945,10 +1927,8 @@ const void *scalar_element(const PROPVARIANT &p, USHORT base)
 static WINAPI HRESULT tt_AppendPropVariant(PROPVARIANT *dst, const PROPVARIANT *src)
 {
     if (!dst || !src) return E_POINTER;
-    if (!tt_mem_writable(dst, sizeof *dst) || !tt_mem_readable(src, sizeof *src)) return E_INVALIDARG;
-    PROPVARIANT d, s;
-    memcpy(&d, dst, sizeof d);
-    memcpy(&s, src, sizeof s);
+    PROPVARIANT d{}, s{};
+    if (!tt_mem_writable(dst, sizeof *dst) || !tt_peek_copy(&d, dst, sizeof d) || !tt_peek_copy(&s, src, sizeof s)) return E_INVALIDARG;
     if (d.vt == VT_EMPTY) { memset(&d, 0, sizeof d); d.vt = VT_VECTOR | VT_VARIANT; }
     if (!(d.vt & VT_VECTOR) || (d.vt & ~(VT_VECTOR | VT_TYPEMASK))) return DISP_E_TYPEMISMATCH_;
     USHORT base = d.vt & VT_TYPEMASK;
@@ -1984,11 +1964,20 @@ static WINAPI HRESULT tt_AppendPropVariant(PROPVARIANT *dst, const PROPVARIANT *
             return hr;
         }
     }
-    if (old_bytes) memcpy(elems, d.blob.pBlobData, old_bytes);   /* the old elements move */
-    co_free(d.blob.pBlobData);
+    if (old_bytes && !tt_peek_copy(elems, d.blob.pBlobData, old_bytes)) {
+        for (ULONG k = 0; k < m; k++) free_element(base, elems + old_bytes + (size_t)k * es);
+        co_free(elems);
+        return E_INVALIDARG;
+    }
+    void *old_ptr = d.blob.pBlobData;
     d.blob.pBlobData = elems;
     d.blob.cbSize = n + m;
-    memcpy(dst, &d, sizeof d);
+    if (!tt_poke_copy(dst, &d, sizeof d)) {
+        for (ULONG k = 0; k < m; k++) free_element(base, elems + old_bytes + (size_t)k * es);
+        co_free(elems);
+        return E_INVALIDARG;
+    }
+    co_free(old_ptr);
     return S_OK;
 }
 /* ExtractPropVariant@12(src, index, dest): undocumented; element `index` of a vector as a scalar PROPVARIANT
@@ -1996,13 +1985,12 @@ static WINAPI HRESULT tt_AppendPropVariant(PROPVARIANT *dst, const PROPVARIANT *
 static WINAPI HRESULT tt_ExtractPropVariant(const PROPVARIANT *src, ULONG index, PROPVARIANT *dst)
 {
     if (!src || !dst) return E_POINTER;
-    if (!tt_mem_readable(src, sizeof *src) || !tt_mem_writable(dst, sizeof *dst)) return E_INVALIDARG;
-    PROPVARIANT s, out = {};
-    memcpy(&s, src, sizeof s);
+    PROPVARIANT s{}, out = {};
+    if (!tt_peek_copy(&s, src, sizeof s) || !tt_mem_writable(dst, sizeof *dst)) return E_INVALIDARG;
     if (!(s.vt & VT_VECTOR)) {
         if (index) return E_INVALIDARG;
         HRESULT hr = prop_copy(&out, &s);
-        if (hr >= 0) memcpy(dst, &out, sizeof out);
+        if (hr >= 0 && !tt_poke_copy(dst, &out, sizeof out)) { prop_clear(&out); return E_INVALIDARG; }
         return hr;
     }
     USHORT base = s.vt & VT_TYPEMASK;
@@ -2015,36 +2003,35 @@ static WINAPI HRESULT tt_ExtractPropVariant(const PROPVARIANT *src, ULONG index,
     if (!tt_mem_readable(e, es)) return E_INVALIDARG;
     HRESULT hr = S_OK;
     if (base == VT_VARIANT) {
-        PROPVARIANT elem;
-        memcpy(&elem, e, sizeof elem);
+        PROPVARIANT elem{};
+        if (!tt_peek_copy(&elem, e, sizeof elem)) return E_INVALIDARG;
         hr = prop_copy(&out, &elem);
     } else if (base == VT_CLSID) {
         out.vt = VT_CLSID;
         out.puuid = (GUID *)co_alloc(sizeof(GUID));
         if (!out.puuid) return E_OUTOFMEMORY;
-        memcpy(out.puuid, e, sizeof(GUID));
+        if (!tt_peek_copy(out.puuid, e, sizeof(GUID))) { tt_CoTaskMemFree(out.puuid); return E_INVALIDARG; }
     } else {
         out.vt = base;
         void *slot = (base == VT_LPWSTR || base == VT_LPSTR) ? (void *)&out.pwszVal : (void *)&out.ulVal;
         hr = copy_element(base, slot, e);
     }
-    if (hr >= 0) memcpy(dst, &out, sizeof out);
+    if (hr >= 0 && !tt_poke_copy(dst, &out, sizeof out)) { prop_clear(&out); return E_INVALIDARG; }
     return hr;
 }
 /* ConvertPropVariant@8(var, vt): undocumented; converts `*var` in-place to `vt` via PropVariantChangeType */
 static WINAPI HRESULT tt_ConvertPropVariant(PROPVARIANT *var, USHORT vt)
 {
     if (!var) return E_POINTER;
-    if (!tt_mem_writable(var, sizeof *var)) return E_INVALIDARG;
+    PROPVARIANT snap{}, out = {};
+    if (!tt_mem_writable(var, sizeof *var) || !tt_peek_copy(&snap, var, sizeof snap)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *pvct_t)(PROPVARIANT *, const PROPVARIANT *, int, USHORT);
     const pvct_t change = (pvct_t)tt_mfx_fn("propsys", "PropVariantChangeType");
     if (!change) return E_FAIL;
-    PROPVARIANT snap, out = {};
-    memcpy(&snap, var, sizeof snap);
     HRESULT hr = change(&out, &snap, 0, vt);
     if (hr < 0) return hr;
+    if (!tt_poke_copy(var, &out, sizeof out)) { prop_clear(&out); return E_INVALIDARG; }
     prop_clear(&snap);
-    memcpy(var, &out, sizeof out);
     return S_OK;
 }
 
@@ -2412,8 +2399,7 @@ public:
     HRESULT set_profile(IMFTranscodeProfile_ *p) { if (!p || !tt_probe_com_iface(p, 9, true)) return E_INVALIDARG; return swap_ref(profile_, p); }
     HRESULT sink_info(MF_TRANSCODE_SINK_INFO_ *info)
     {
-        if (!info || !tt_mem_writable(info, sizeof *info)) return E_POINTER;
-        memset(info, 0, sizeof *info);
+        if (!info || !tt_poke_zero(info, sizeof *info)) return E_POINTER;
         tt::CallRefs out_refs;
         auto hold_out = [&](void *q) { if (q) out_refs.hold(q, [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); }); };
         IMFMediaType_ *vid = nullptr, *aud = nullptr;
@@ -4853,25 +4839,24 @@ static WINAPI HRESULT tt_MFIsContentProtectionDeviceSupported(const GUID *sys_id
 
 static WINAPI HRESULT tt_MFGetContentProtectionSystemCLSID(const GUID *sys_id, GUID *clsid)
 {
-    if (!clsid || !tt_mem_writable(clsid, sizeof *clsid)) return E_POINTER;
-    memset(clsid, 0, sizeof *clsid);
+    if (!clsid || !tt_poke_zero(clsid, sizeof *clsid)) return E_POINTER;
     if (!sys_id || !tt_mem_readable(sys_id, sizeof *sys_id)) return E_POINTER;
     return (HRESULT)0x80040154u; /* REGDB_E_CLASSNOTREG */
 }
 
-static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *pv)
+static WINAPI TT_NOSP HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *pv)
 {
-    if (!pv || !tt_mem_writable(pv, sizeof *pv)) return E_POINTER;
-    if (pv->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
-    memset(pv, 0, sizeof *pv);
-    return S_OK;
+    PROPVARIANT snap{};
+    if (!pv || !tt_mem_writable(pv, sizeof *pv) || !tt_peek_copy(&snap, pv, sizeof snap)) return E_POINTER;
+    if (snap.vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
+    return tt_poke_zero(pv, sizeof *pv) ? S_OK : E_POINTER;
 }
-static WINAPI HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *pv)
+static WINAPI TT_NOSP HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *pv)
 {
-    if (!pv || !tt_mem_writable(pv, sizeof *pv)) return E_POINTER;
-    if (pv->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
-    memset(pv, 0, sizeof *pv);
-    return S_OK;
+    PROPVARIANT snap{};
+    if (!pv || !tt_mem_writable(pv, sizeof *pv) || !tt_peek_copy(&snap, pv, sizeof snap)) return E_POINTER;
+    if (snap.vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
+    return tt_poke_zero(pv, sizeof *pv) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MFEnumLocalMFTRegistrations(void **out)
@@ -5182,13 +5167,9 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
         }
         HRESULT WINAPI GetUnknown(const GUID &guid, const GUID &riid, void **ppv) override
         {
-            if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
-            *ppv = nullptr;
-            const GUID *pg = tt_refiid_ptr(guid), *pr = tt_refiid_ptr(riid);
-            if (!pg || !pr || !tt_mem_readable(pg, sizeof *pg) || !tt_mem_readable(pr, sizeof *pr)) return E_INVALIDARG;
-            GUID g, r;
-            memcpy(&g, pg, sizeof g);
-            memcpy(&r, pr, sizeof r);
+            if (!ppv || !tt_poke_zero(ppv, sizeof *ppv)) return E_POINTER;
+            GUID g{}, r{};
+            if (!tt_probe_guid_ref(guid, &g) || !tt_probe_guid_ref(riid, &r)) return E_INVALIDARG;
             GuestObjRef<tt::IUnknown> *found = nullptr;
             {
                 tt::ScopedLock l(o->lock_);
@@ -5203,10 +5184,8 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
         }
         HRESULT WINAPI SetUnknown(const GUID &guid, tt::IUnknown *u) override
         {
-            const GUID *pg = tt_refiid_ptr(guid);
-            if (!pg || !tt_mem_readable(pg, sizeof *pg)) return E_INVALIDARG;
-            GUID g;
-            memcpy(&g, pg, sizeof g);
+            GUID g{};
+            if (!tt_probe_guid_ref(guid, &g)) return E_INVALIDARG;
             tt::CallRefs refs;
             o->AddRef();
             refs.hold(static_cast<IMFMediaBuffer_ *>(o));

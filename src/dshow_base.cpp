@@ -182,7 +182,7 @@ void weak_pin_leave(WeakStripe *st, tt::UnwindUndo &u)
     tt_pin_drop(st);
     --st->count;
     if (st->waiters) pthread_cond_broadcast(&st->cv);
-    u.end();
+    u.held(nullptr);
 }
 [[gnu::noinline]] void weak_drain(const void *key)
 {
@@ -312,25 +312,6 @@ void ds_worker_drain_retired(void)
     }
     repush.end();
 }
-void ds_worker_start_undo(void *p)
-{
-    auto *w = static_cast<DsWorker *>(p);
-    if (!w) return;
-    bool free_now = false, retired = false;
-    tt_mutex_lock_plain(&g_ds_workers_mu);
-    if (--w->refs == 0) {
-        if (tt_unwind_ending || tt_nosuspend != 0) {
-            w->next_retired = g_ds_workers_retired;
-            __atomic_store_n(&g_ds_workers_retired, w, __ATOMIC_RELEASE);
-            retired = true;
-        } else {
-            free_now = true;
-        }
-    }
-    tt_mutex_unlock_plain(&g_ds_workers_mu);
-    if (retired) tt_retire_drain_mark(&g_ds_workers_drain_hook);
-    else if (free_now) delete w;
-}
 void ds_worker_end(void *p)
 {
     auto *w = static_cast<DsWorker *>(p);
@@ -387,17 +368,16 @@ static DWORD WINAPI thread_thunk(void *p)
     ds_worker_drain_retired();
     return 0;
 }
-/* often called under a lock: internal native thread skips DLL_THREAD_ATTACH/DETACH and avoids guest hooks */
+/* often called under a lock: internal native thread skips DLL_THREAD_ATTACH/DETACH and avoids guest hooks;
+ * NoStop prevents TerminateThread mid-link without constructing UnwindUndo under caller locks */
 HANDLE thread_start(void (*fn)(void *), void *ctx)
 {
-    ds_worker_drain_retired();
+    tt::NoStop ns;
     DsWorker *w = new (std::nothrow) DsWorker{ fn, ctx, nullptr, 0, false, false, 2, nullptr, nullptr };
     if (!w) return nullptr;
-    tt::UnwindUndo start_undo(w, ds_worker_start_undo, /*at_end=*/true);
     DWORD err;
     HANDLE h = tt_thread_create_native((void *)thread_thunk, w, &err);
     if (!h) {
-        { tt::NoStop ns; start_undo.end(); }
         delete w;
         return nullptr;
     }
@@ -406,14 +386,12 @@ HANDLE thread_start(void (*fn)(void *), void *ctx)
     bool free_now = false;
     {
         tt::ScopedLock l(g_ds_workers_mu);
-        tt::NoStop ns;
         if (!w->done && !w->linked && th) {
             w->thread = th;
             w->linked = true;
             w->next = g_ds_workers;
             g_ds_workers = w;
         }
-        start_undo.end();
         free_now = (--w->refs == 0);
     }
     if (free_now) delete w;
@@ -2001,10 +1979,26 @@ static void pin_and_call_alloc(IMemAllocator_ *a, bool commit, tt::CallRefs &ref
     if (commit) a->Commit();
     else a->Decommit();
 }
+static __thread tt::UnwindUndo *g_ds_stop_undo = nullptr;
+static void renderer_stop_unwound(void *r)
+{
+    if (!r) return;
+    Renderer *rr = (Renderer *)r;
+    tt::PlainAnyLock l(rr->lock_);
+    if (rr->stopping_ > 0) rr->stopping_--;
+    rr->cond_broadcast_plain();
+}
+struct StopUndoScope {
+    tt::UnwindUndo *prev_;
+    __attribute__((always_inline)) explicit StopUndoScope(tt::UnwindUndo *u) : prev_(g_ds_stop_undo) { g_ds_stop_undo = u; }
+    __attribute__((always_inline)) ~StopUndoScope() { g_ds_stop_undo = prev_; }
+};
 HRESULT BaseFilter::Stop()
 {
     FilterPin self_pin(this);
     tt::CallRefs refs;
+    tt::UnwindUndo stop_u(nullptr, renderer_stop_unwound, /*at_end=*/true);
+    StopUndoScope sus(&stop_u);
     tt::UnwindLock l(lock_);
     if (state_ == State_Stopped) return S_OK;
     /* inactive pins: blocked GetBuffer calls fail, streaming threads end */
@@ -2019,7 +2013,8 @@ HRESULT BaseFilter::Stop()
 static HRESULT base_filter_pause_locked(BaseFilter *self, tt::CallRefs &refs)
 {
     if (self->state_ == State_Paused) return self->intermediate() == S_OK ? S_OK : S_FALSE;
-    bool from_stop = self->state_ == State_Stopped;
+    const FILTER_STATE was = self->state_;
+    bool from_stop = was == State_Stopped;
     if (from_stop)
         for (BasePin *p : self->pins_) {
             if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, true, refs);
@@ -2032,6 +2027,7 @@ static HRESULT base_filter_pause_locked(BaseFilter *self, tt::CallRefs &refs)
             }
         return hr;
     }
+    if (self->state_ != was) return hr;   /* on_pause dropped lock_ and another transition won */
     self->state_ = State_Paused;
     self->cond_broadcast();
     return hr;
@@ -2054,6 +2050,7 @@ HRESULT BaseFilter::Run(REFERENCE_TIME start)
     if (state_ == State_Running) return S_OK;
     hr = on_run();
     if (hr < 0) return hr;
+    if (state_ != State_Paused) return hr;   /* on_run dropped lock_ (clock) and a Stop won */
     state_ = State_Running;
     cond_broadcast();
     return hr;
@@ -2424,38 +2421,44 @@ static bool renderer_stream_now(Renderer *r, REFERENCE_TIME *out)
     DShowRef clk = slot_pin(&r->clock_);
     if (!clk || !clk.get()) return false;
     DShowBox *raw = clk.detach();
+    REFERENCE_TIME start = r->start_;
     REFERENCE_TIME t = 0;
     HRESULT ghr = E_FAIL;
     {
-        tt::CallRefs refs;
-        refs.hold(raw, [](void *p) { static_cast<DShowBox *>(p)->unpin(); });
-        auto *iclk = static_cast<IReferenceClock_ *>(raw->ptr);
-        if (tt_probe_com_slots(iclk, { 3 })) {
-            tt::AppCall app;
-            ghr = iclk->GetTime(&t);
+        BaseFilter::RecursiveUnwindUnlock u;
+        u.unlock(&r->lock_);
+        {
+            tt::CallRefs refs;
+            refs.hold(raw, [](void *p) { static_cast<DShowBox *>(p)->unpin(); });
+            auto *iclk = static_cast<IReferenceClock_ *>(raw->ptr);
+            if (tt_probe_com_slots(iclk, { 3 })) {
+                tt::AppCall app;
+                ghr = iclk->GetTime(&t);
+            }
         }
+        u.relock();
     }
     if (ghr < 0) return false;
-    *out = t - r->start_;
+    *out = t - start;
     return true;
 }
 HRESULT Renderer::on_stop()
 {
     /* no further sample while the waits below are without the lock (bug: the next one got in; the audio renderer of a
      * paused graph then waited for room in its buffer, and Stop for that render, for good) */
-    tt::UnwindUndo stop_u(nullptr, [](void *r) {
-        if (!r) return;
-        Renderer *rr = (Renderer *)r;
-        tt::PlainAnyLock l(rr->lock_);
-        if (rr->stopping_ > 0) rr->stopping_--;
-        rr->cond_broadcast_plain();
-    }, /*at_end=*/true);
-    { tt::NoStop ns; stopping_++; stop_u.held(this); }
+    tt::UnwindUndo *stop_u = g_ds_stop_undo;
+    { tt::NoStop ns; stopping_++; if (stop_u) stop_u->held(this); }
     if (decommit_on_stop() && in_) {
-        if (auto *alloc = static_cast<IMemAllocator_ *>(slot_addref(&in_->alloc_))) {
-            tt::CallRefs refs;
-            refs.hold(alloc, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
-            if (tt_probe_com_slots(alloc, { 6 })) { tt::AppCall app; alloc->Decommit(); }
+        if (DShowBox *abox = slot_pin(&in_->alloc_).detach()) {
+            BaseFilter::RecursiveUnwindUnlock u;
+            u.unlock(&lock_);
+            {
+                tt::CallRefs refs;
+                refs.hold(abox, unpin_dshow_box);
+                auto *alloc = static_cast<IMemAllocator_ *>(abox->ptr);
+                if (alloc && tt_probe_com_slots(alloc, { 6 })) { tt::AppCall app; alloc->Decommit(); }
+            }
+            u.relock();
         }
     }
     ready_ = false; eos_ = false; complete_sent_ = false;
@@ -2466,17 +2469,24 @@ HRESULT Renderer::on_stop()
     if (th) join_unlocking_recursive(&lock_, th);
     ready_ = false; last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     stopped();
-    { tt::NoStop ns; stopping_--; stop_u.end(); }   /* lock_ is held until state_ is State_Stopped */
+    { tt::NoStop ns; stopping_--; if (stop_u) stop_u->end(); }   /* lock_ is held until state_ is State_Stopped */
     return S_OK;
 }
 HRESULT Renderer::on_pause()
 {
     if (state_ == State_Stopped) {
         if (decommit_on_stop() && in_ && in_->peer_) {
-            if (auto *alloc = static_cast<IMemAllocator_ *>(slot_addref(&in_->alloc_))) {
-                tt::CallRefs refs;
-                refs.hold(alloc, [](void *p) { tt::com_release_safe((IMemAllocator_ *)p); });
-                if (tt_probe_com_slots(alloc, { 5 })) { tt::AppCall app; alloc->Commit(); }
+            if (DShowBox *abox = slot_pin(&in_->alloc_).detach()) {
+                BaseFilter::RecursiveUnwindUnlock u;
+                u.unlock(&lock_);
+                {
+                    tt::CallRefs refs;
+                    refs.hold(abox, unpin_dshow_box);
+                    auto *alloc = static_cast<IMemAllocator_ *>(abox->ptr);
+                    if (alloc && tt_probe_com_slots(alloc, { 5 })) { tt::AppCall app; alloc->Commit(); }
+                }
+                u.relock();
+                if (state_ != State_Stopped) return S_OK;   /* another transition won while lock_ was dropped */
             }
         }
         ready_ = !in_ || !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false;
@@ -2560,7 +2570,9 @@ bool Renderer::wait_until(REFERENCE_TIME t)
         if (state_ != State_Running || flushing_ || tt_process_only_exiter() || tt_process_is_terminating()) return false;
         if (!clock_) return true;   /* no clock: as fast as possible */
         REFERENCE_TIME now = 0;
-        if (!renderer_stream_now(this, &now) || now >= t) return true;
+        bool ok = renderer_stream_now(this, &now);
+        if (state_ != State_Running || flushing_ || tt_process_only_exiter() || tt_process_is_terminating()) return false;
+        if (!ok || now >= t) return true;
         REFERENCE_TIME ms = (t - now) / 10000 + 1;
         cond_wait_ms((DWORD)(ms > 10 ? 10 : ms));
     }
@@ -2656,7 +2668,9 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
                 if (wait_until(st - lead())) break;
             }
             REFERENCE_TIME now = 0;
-            if (drop_late() && clock_ && en > st && renderer_stream_now(this, &now) && now > en + 500000) { last_end_ = en; return S_OK; }   /* 50 ms past its end */
+            bool got_now = drop_late() && clock_ && en > st && renderer_stream_now(this, &now);
+            if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
+            if (got_now && now > en + 500000) { last_end_ = en; return S_OK; }   /* 50 ms past its end */
         }
         {
             tt::NoStop ns;

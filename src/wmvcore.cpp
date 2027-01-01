@@ -1218,8 +1218,8 @@ public:
         return old_mf;
     }
 
-    /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs */
-    HRESULT open(const char *path, IStream_ *stm, bool decode)
+    /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs (caller hoists open_refs off lock) */
+    HRESULT open(const char *path, IStream_ *stm, bool decode, tt::CallRefs &open_refs)
     {
         asf_rates = {};
         if (path && *path) {
@@ -1234,7 +1234,6 @@ public:
                 if (r > 0) tt_asf_parse_header_rates(buf.data(), (size_t)r, &asf_rates);
             }
         }
-        tt::CallRefs open_refs;
         StreamBytes *sb = nullptr;
         if (stm) {
             { tt::AppCall app; stm->AddRef(); }
@@ -1248,8 +1247,9 @@ public:
         if (sb) {
             if (hr >= 0 && !asf_rates.valid && !sb->head.empty())
                 tt_asf_parse_header_rates(sb->head.data(), sb->head.size(), &asf_rates);
+            /* the plain Release (not detach) runs in ~open_refs, off the caller's lock */
             open_refs.give(sb);
-            sb->Release();
+            open_refs.hold(sb, [](void *p) { static_cast<StreamBytes *>(p)->Release(); });
         }
         if (hr < 0) { mf = nullptr; return hr == (HRESULT)0x80070002 ? hr : NS_E_UNRECOGNIZED_STREAM_TYPE; }
         if (!scan()) { close(); return NS_E_UNRECOGNIZED_STREAM_TYPE; }
@@ -1482,8 +1482,8 @@ public:
         return p < 0 ? range_start : p;
     }
 
-    /* ---- reading (io_lock held, lock NOT held on entry) ---- */
-    HRESULT fill_peek_idx(size_t si, uint64_t ogen)
+    /* ---- reading (io_lock held, lock NOT held on entry; caller hoists rdr_ref off io_lock) ---- */
+    HRESULT fill_peek_idx(size_t si, uint64_t ogen, tt::CallRefs &rdr_ref, IMFSourceReader_ *&held_rdr)
     {
         for (;;) {
             DWORD mf_idx = 0, gen = 0;
@@ -1491,6 +1491,7 @@ public:
             int sel = 0;
             LONGLONG rstart = 0, rend = -1, asf_dur = 0;
             IMFSourceReader_ *rdr = nullptr;
+            bool added_ref = false;
             {
                 tt::UnwindLock l(lock);
                 if (!is_open() || open_gen != ogen || !mf || si >= streams.size()) return NS_E_NO_MORE_SAMPLES;
@@ -1510,15 +1511,20 @@ public:
                 rend = range_end;
                 asf_dur = asf_rates.duration_100ns;
                 rdr = mf;
-                rdr->AddRef();
+                if (rdr != held_rdr) {
+                    rdr->AddRef();
+                    added_ref = true;
+                }
+            }
+            if (added_ref) {
+                rdr_ref.hold(rdr, [](void *p) { tt::com_release_safe(static_cast<IMFSourceReader_ *>(p)); });
+                held_rdr = rdr;
             }
             DWORD actual = 0, fl = 0;
             LONGLONG ts = 0;
             IMFSample_ *smp = nullptr;
             HRESULT hr = E_FAIL;
             {
-                tt::CallRefs rdr_ref;
-                rdr_ref.hold(rdr, [](void *p) { tt::com_release_safe(static_cast<IMFSourceReader_ *>(p)); });
                 tt::AppCall app;
                 hr = rdr->ReadSample(mf_idx, 0, &actual, &fl, &ts, &smp);
             }
@@ -1562,6 +1568,8 @@ public:
        acquires io_lock -> lock internally and drops lock across SourceReader::ReadSample */
     HRESULT read(WORD stream_num, RawSample *out, OutFmt *fmt_out = nullptr, AllocBox **alloc_out = nullptr, bool lock_alloc = false)
     {
+        tt::CallRefs rdr_ref;
+        IMFSourceReader_ *held_rdr = nullptr;
         tt::UnwindLock io(io_lock);
         size_t want_idx = (size_t)-1;
         size_t n_streams = 0;
@@ -1579,7 +1587,7 @@ public:
             }
         }
         if (want_idx != (size_t)-1) {
-            HRESULT hr = fill_peek_idx(want_idx, ogen);
+            HRESULT hr = fill_peek_idx(want_idx, ogen, rdr_ref, held_rdr);
             if (hr < 0) return hr;
         } else {
             for (size_t i = 0; i < n_streams; i++) {
@@ -1590,7 +1598,7 @@ public:
                     const WmStream &x = streams[i];
                     need = x.selection != WMT_OFF && !x.eos && x.type_hr >= 0;
                 }
-                if (need) (void)fill_peek_idx(i, ogen);
+                if (need) (void)fill_peek_idx(i, ogen, rdr_ref, held_rdr);
             }
         }
         tt::UnwindLock l(lock);
@@ -4322,10 +4330,11 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
+        tt::CallRefs open_refs;
         tt::UnwindLock l(core_.lock);
         if (core_.is_open()) return E_UNEXPECTED_;
         tt::AppCall app;
-        return core_.open(path ? url_s.c_str() : nullptr, stm, true);
+        return core_.open(path ? url_s.c_str() : nullptr, stm, true, open_refs);
     }
 public:
     ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5850,9 +5859,10 @@ public:
         HRESULT hr = E_OUTOFMEMORY;
         if (st_->io_worker.start(st_)) {
             auto do_open = [st = st_, path = saved_path, stm](HRESULT &out_hr) {
+                tt::CallRefs open_refs;
                 tt::UnwindLock c(st->core.lock);
                 if (st->core.is_open()) { out_hr = E_UNEXPECTED_; return; }
-                out_hr = st->core.open(path.empty() ? nullptr : path.c_str(), stm, true);
+                out_hr = st->core.open(path.empty() ? nullptr : path.c_str(), stm, true, open_refs);
             };
             if (!st_->io_worker.call(do_open, hr)) do_open(hr);
         }
@@ -6719,6 +6729,7 @@ public:
         if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         char *u = tt_mf_unix_url((const WCHAR *)pw.c_str());
         if (!u) return E_OUTOFMEMORY;
+        tt::CallRefs open_refs;
         tt::UnwindLock l(core_.lock);
         if (core_.is_open()) { free(u); return NS_E_INVALID_REQUEST; }
         int fd = tt_open_regular_ro(u);
@@ -6816,7 +6827,7 @@ public:
         }
         ::close(fd);
         /* Open via FFmpeg core when available (populates streams/duration/markers), then overlay exact ASF metadata */
-        (void)core_.open(u, nullptr, false);
+        (void)core_.open(u, nullptr, false, open_refs);
         asf_parse_header_metadata(hdr.data(), hdr.size(), core_);
         core_.editor_open = true;
         edit_path_ = u;

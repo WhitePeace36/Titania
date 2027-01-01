@@ -100,16 +100,15 @@ static T *hold_combox(tt::CallRefs &refs, tt::ComBox<T> &&b)
 
 static bool read_wstr_opt(const WCHAR *s, std::u16string &out, size_t max_chars = SIZE_MAX) { return tt_read_guest_wstr(s, out, max_chars, true); }
 
-static HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
+static __attribute__((noinline)) WINAPI HRESULT co_dup_u16(const std::u16string &s, WCHAR **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (WCHAR *)nullptr)) return E_POINTER;
     size_t bytes = (s.size() + 1) * sizeof(WCHAR);
     WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc(bytes);
     if (!p) return E_OUTOFMEMORY;
     if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
     p[s.size()] = 0;
-    *out = p;
+    if (!tt_poke(out, p)) { tt_CoTaskMemFree(p); return E_POINTER; }
     return S_OK;
 }
 
@@ -266,13 +265,11 @@ static HRESULT copy_safe_propvariant(const PROPVARIANT *v, PROPVARIANT *dst)
 
 static HRESULT pv_alloc_wstr_vector(const std::vector<std::u16string> &items, PROPVARIANT *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    memset(out, 0, sizeof(*out));
-    out->vt = (WORD)(0x1000 /* VT_VECTOR */ | 31 /* VT_LPWSTR */);
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+    PROPVARIANT pv{};
+    pv.vt = (WORD)(0x1000 /* VT_VECTOR */ | 31 /* VT_LPWSTR */);
     if (items.empty()) {
-        out->blob.cbSize = 0;
-        out->blob.pBlobData = nullptr;
-        return S_OK;
+        return tt_poke_copy(out, &pv, sizeof(pv)) ? S_OK : E_POINTER;
     }
     size_t arr_bytes = 0;
     if (__builtin_mul_overflow(items.size(), sizeof(WCHAR *), &arr_bytes)) return E_OUTOFMEMORY;
@@ -284,12 +281,16 @@ static HRESULT pv_alloc_wstr_vector(const std::vector<std::u16string> &items, PR
         if (hr < 0) {
             for (size_t j = 0; j < i; j++) tt_CoTaskMemFree(arr[j]);
             tt_CoTaskMemFree(arr);
-            memset(out, 0, sizeof(*out));
             return hr;
         }
     }
-    out->blob.cbSize = (ULONG)items.size();
-    out->blob.pBlobData = (BYTE *)arr;
+    pv.blob.cbSize = (ULONG)items.size();
+    pv.blob.pBlobData = (BYTE *)arr;
+    if (!tt_poke_copy(out, &pv, sizeof(pv))) {
+        for (size_t j = 0; j < items.size(); j++) tt_CoTaskMemFree(arr[j]);
+        tt_CoTaskMemFree(arr);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -1377,26 +1378,30 @@ public:
     TimedTextFormattedText(std::u16string text, IMFTimedTextStyle_ *style)
         : text_(std::move(text)), style_(style) { if (style_) style_->AddRef(); }
     ~TimedTextFormattedText() { if (style_) style_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
-        if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
+        void *z = nullptr;
+        if (!probe_guid_ref(iid)) { (void)tt_poke_copy(out, &z, sizeof z); return E_INVALIDARG; }
         return qi(iid, out, { &IID_IMFTimedTextFormattedText });
     }
     HRESULT WINAPI GetText(WCHAR **text) override { return co_dup_u16(text_, text); }
     DWORD WINAPI GetSubformattingCount() override { return text_.empty() ? 0u : 1u; }
-    HRESULT WINAPI GetSubformatting(DWORD index, DWORD *first_char, DWORD *length, IMFTimedTextStyle_ **style) override
+    HRESULT WINAPI TT_NOSP GetSubformatting(DWORD index, DWORD *first_char, DWORD *length, IMFTimedTextStyle_ **style) override
     {
-        if (!first_char || !length || !style ||
-            !tt_mem_writable(first_char, sizeof(*first_char)) ||
-            !tt_mem_writable(length, sizeof(*length)) ||
-            !tt_mem_writable(style, sizeof(*style)))
+        IMFTimedTextStyle_ *zstyle = nullptr;
+        if (!first_char || !length || !style || !tt_poke_copy(style, &zstyle, sizeof zstyle))
             return E_POINTER;
-        *style = nullptr;
+        if (!tt_mem_writable(first_char, sizeof(*first_char)) || !tt_mem_writable(length, sizeof(*length)))
+            return E_POINTER;
         if (text_.empty() || index != 0) return E_INVALIDARG;
-        *first_char = 0;
-        *length = (DWORD)text_.size();
-        if (style_) { style_->AddRef(); *style = style_; }
+        DWORD zero = 0, len = (DWORD)text_.size();
+        if (!tt_poke_copy(first_char, &zero, sizeof zero) || !tt_poke_copy(length, &len, sizeof len)) return E_POINTER;
+        if (style_) {
+            style_->AddRef();
+            IMFTimedTextStyle_ *st = style_;
+            if (!tt_poke_copy(style, &st, sizeof st)) { style_->Release(); return E_POINTER; }
+        }
         return S_OK;
     }
 };

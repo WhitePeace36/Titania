@@ -2054,11 +2054,9 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
 {
     if (!type || !wfx) return E_POINTER;
     /* a whole WAVEFORMATEX (no 16-byte PCMWAVEFORMAT) whose cbSize fits in size (Win11 26100) */
-    if (size < sizeof(WAVEFORMATEX_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEX_)))
-        return E_INVALIDARG;
     WAVEFORMATEX_ wfx_s = {};
-    memcpy(&wfx_s, wfx, sizeof(wfx_s));
-    asm volatile("" : "+m"(wfx_s));
+    if (size < sizeof(WAVEFORMATEX_) || !tt_peek_copy(&wfx_s, wfx, sizeof(wfx_s)))
+        return E_INVALIDARG;
     WORD cb_extra = wfx_s.cbSize;
     if (cb_extra > size - sizeof(WAVEFORMATEX_))
         return E_INVALIDARG;
@@ -2068,10 +2066,18 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     bool ext = wfx_s.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
     WAVEFORMATEXTENSIBLE_ ext_s = {};
     if (ext) {
-        if (size < sizeof(WAVEFORMATEXTENSIBLE_) || !tt_mem_readable(wfx, sizeof(WAVEFORMATEXTENSIBLE_))) return E_INVALIDARG;
-        memcpy(&ext_s, wfx, sizeof(ext_s));
-        asm volatile("" : "+m"(ext_s));
+        if (size < sizeof(WAVEFORMATEXTENSIBLE_) || !tt_peek_copy(&ext_s, wfx, sizeof(ext_s))) return E_INVALIDARG;
         sub = ext_s.SubFormat;
+    }
+    size_t extra = ext ? 0 : cb_extra;
+    tt::BoxVec<BYTE> extra_b;
+    if (extra) {
+        if (!extra_b.v || !tt::try_vec_grow(*extra_b.v, extra)) return E_OUTOFMEMORY;
+        extra_b.v->resize(extra);
+        if (!tt_peek_copy(extra_b.v->data(), (const BYTE *)(wfx + 1), extra)) {
+            extra_b.v->clear();
+            extra = 0;
+        }
     }
     { tt::AppCall app; type->DeleteAllItems(); }
     if (mf_set_guid(type, MF_MT_MAJOR_TYPE, MFMediaType_Audio) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
@@ -2089,15 +2095,13 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     } else if (mf_set_u32(type, MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
     if ((guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) &&
         mf_set_u32(type, MF_MT_ALL_SAMPLES_INDEPENDENT, 1) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
-    size_t extra = ext ? 0 : cb_extra;
-    if (extra && tt_mem_readable((const BYTE *)(wfx + 1), extra) &&
-        mf_set_blob(type, MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
+    if (extra && mf_set_blob(type, MF_MT_USER_DATA, extra_b.v->data(), (UINT)extra) == E_OUTOFMEMORY) return E_OUTOFMEMORY;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type, WAVEFORMATEX_ **out, UINT *size, UINT flags)
 {
     if (!type || !out) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt_poke(out, (WAVEFORMATEX_ *)nullptr)) return E_POINTER;
     if (!tt_probe_com_iface(type, 16, true)) return E_INVALIDARG;
     GUID major, sub;
     HRESULT hr = mf_get_guid(type, MF_MT_MAJOR_TYPE, &major);
@@ -2149,8 +2153,8 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
             if (bhr == E_OUTOFMEMORY) { tt_CoTaskMemFree(w); return E_OUTOFMEMORY; }
         }
     }
-    *out = w;
-    if (size) *size = n;
+    if (size && !tt_poke(size, n)) { tt_CoTaskMemFree(w); return E_POINTER; }
+    if (!tt_poke(out, w)) { tt_CoTaskMemFree(w); return E_POINTER; }
     return S_OK;
 }
 
@@ -2521,8 +2525,7 @@ void release_marshaled_unk(const void *data, size_t size)
 
 static WINAPI HRESULT tt_MFCreateMediaBufferWrapper(IMFMediaBuffer_ *buf, DWORD offset, DWORD len, IMFMediaBuffer_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (IMFMediaBuffer_ *)nullptr)) return E_POINTER;
     if (!buf) return E_POINTER;
     if (!tt_probe_com_iface(buf, 8, true)) return E_INVALIDARG;
     DWORD cur = 0, max = 0;

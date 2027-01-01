@@ -381,8 +381,8 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     HRESULT WINAPI GetStreamLimits(DWORD *a, DWORD *b, DWORD *c, DWORD *d) override { if (!a || !b || !c || !d) return E_POINTER; *a = *b = *c = *d = 1; return S_OK; }
     HRESULT WINAPI GetStreamCount(DWORD *a, DWORD *b) override { if (!a || !b) return E_POINTER; *a = *b = 1; return S_OK; }
     HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override { if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); return S_OK; }
-    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override { if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); info->dwFlags = 0x200u /* MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES */; return S_OK; }
+    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override { if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; return tt_poke_zero(info, sizeof(*info)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override { if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; MFT_OUTPUT_STREAM_INFO_ out{}; out.dwFlags = 0x200u /* MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES */; return tt_poke_copy(info, &out, sizeof(out)) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = attrs_; if (attrs_) attrs_->AddRef(); return attrs_ ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI GetInputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetOutputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
@@ -2570,12 +2570,8 @@ public:
     }
     HRESULT WINAPI GetTransformForStream(DWORD index, DWORD tindex, GUID *category, IMFTransform_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        if (category) {
-            if (!tt_mem_writable(category, sizeof(*category))) return E_POINTER;
-            memset(category, 0, sizeof(*category));
-        }
+        if (!out || !tt_poke(out, (IMFTransform_ *)nullptr)) return E_POINTER;
+        if (category && !tt_poke_zero(category, sizeof(*category))) return E_POINTER;
         MftBox *box = nullptr;
         GUID cat = {};
         {

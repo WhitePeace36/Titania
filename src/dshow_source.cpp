@@ -1173,30 +1173,41 @@ public:
         stop_ = duration_;
         return S_OK;
     }
+    /* on_disconnect (lock_ held): refs/box made and dropped, and the peers disconnected, off lock_ */
     void remove_outputs()
     {
-        for (auto *o : outs_) {
-            IPin_ *peer = nullptr;
-            if (o->ConnectedTo(&peer) >= 0 && peer) {
-                bool ok = tt_probe_com_slots(peer, { 5 });
-                o->Disconnect();
-                if (ok) {
-                    tt::CallRefs refs;
-                    refs.hold(peer, [](void *p) { tt::com_release_safe((IPin_ *)p); });
-                    tt::AppCall app;
-                    peer->Disconnect();
-                } else {
-                    tt::com_release_safe(peer);
+        tt::CallMutexTempUnlock unl;
+        unl.unlock(&lock_);
+        {
+            tt::BoxVec<SplitOut *> detached;
+            tt::CallRefs refs;
+            unl.relock();
+            bool ok = detached.v && tt::try_vec_grow(*detached.v, outs_.size());
+            if (ok) detached.v->assign(outs_.begin(), outs_.end());
+            for (auto *o : outs_)
+                if (tt::try_vec_grow(dead_, dead_.size() + 1u)) dead_.push_back(o);   /* the application may still hold the pin */
+            outs_.clear();
+            streams_.clear();
+            stop_gen_++;
+            pins_.resize(1);
+            if (IAsyncReader_ *r = reader_) { reader_ = nullptr; refs.hold(r, [](void *p) { tt::com_release_safe((IAsyncReader_ *)p); }); }
+            close();
+            unl.unlock(&lock_);
+            if (ok) {
+                for (auto *o : *detached.v) {
+                    IPin_ *peer = nullptr;
+                    if (o->ConnectedTo(&peer) >= 0 && peer) {
+                        refs.hold(peer, [](void *p) { tt::com_release_safe((IPin_ *)p); });
+                        bool pok = tt_probe_com_slots(peer, { 5 });
+                        o->Disconnect();
+                        if (pok) { tt::AppCall app; peer->Disconnect(); }
+                        refs.undo(peer);
+                    }
+                    o->reset();
                 }
             }
-            o->reset();
-            if (tt::try_vec_grow(dead_, dead_.size() + 1u)) dead_.push_back(o);   /* the application may still hold the pin */
         }
-        outs_.clear();
-        streams_.clear();
-        stop_gen_++;
-        pins_.resize(1);
-        close();
+        unl.relock();
     }
     std::vector<SplitOut *> active()
     {
@@ -1296,38 +1307,38 @@ public:
         }
         undo.end();
     }
-    void snap_allocs(tt::CallRefs &refs, std::vector<IMemAllocator_ *> &out)
+    void snap_allocs(tt::CallRefs &refs, std::vector<IMemAllocator_ *> &out,
+                     std::vector<SplitOut *> &outs, tt::UnwindUndo &weak_u)
     {
-        std::vector<SplitOut *> outs;
+        outs.clear();
         {
             tt::UnwindLock l(lock_);
             if (!outs_.empty() && tt::try_vec_grow(outs, outs_.size()))
                 outs.assign(outs_.begin(), outs_.end());
         }
         for (auto *o : outs) {
-            tt::UnwindUndo u(nullptr, ds::weak_pin_undo, true);
             IMemAllocator_ *a = nullptr;
             ds::WeakStripe *st = nullptr;
             {
                 tt::UnwindLock l(lock_);
                 a = o->alloc_;
-                if (a) st = ds::weak_pin_enter(&o->alloc_, u);
+                if (a) st = ds::weak_pin_enter(&o->alloc_, weak_u);
             }
             if (a && st) {
                 { tt::AppCall app; a->AddRef(); }
-                ds::weak_pin_leave(st, u);
+                ds::weak_pin_leave(st, weak_u);
                 refs.hold(a);
                 out.push_back(a);
             }
         }
     }
-    /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment; noinline: distinct i386 fs:0 frame) */
-    [[gnu::noinline]] HRESULT start_streaming(uint32_t gen, bool set_paused = false)
+    /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment; caller hoists refs/boxes/stop_u) */
+    HRESULT start_streaming(uint32_t gen, tt::CallRefs &refs,
+                            std::vector<SplitOut *> &streams_snap, std::vector<SplitOut *> &dead_snap,
+                            tt::UnwindUndo &stop_u, bool set_paused = false)
     {
-        tt::CallRefs refs;
-        tt::BoxVec<SplitOut *> streams_b, dead_b;
-        if (!streams_b.v || !dead_b.v) return E_OUTOFMEMORY;
-        auto &streams_snap = *streams_b.v, &dead_snap = *dead_b.v;
+        streams_snap.clear();
+        dead_snap.clear();
         LONGLONG seg_start = 0, seg_stop = 0;
         double seg_rate = 1.0;
         {
@@ -1432,7 +1443,7 @@ public:
             }
         }
         if (spawn_failed) {
-            stop_streaming();
+            stop_streaming(stop_u);
             if (set_paused) {
                 tt::UnwindLock l(lock_);
                 if (stop_gen_ == gen && !stop_pending_ && state_ == State_Paused) {
@@ -1469,13 +1480,16 @@ public:
         s->stop_pending_ = false;
         s->cond_broadcast_plain();
     }
-    /* noinline: keep Stop()'s pending_undo and stop_streaming()'s undo in distinct i386 fs:0 frames */
-    [[gnu::noinline]] void stop_streaming()
+    void stop_streaming()
     {
         tt::UnwindUndo undo(nullptr, stop_streaming_undo, /*at_end=*/true);
+        stop_streaming(undo);
+    }
+    void stop_streaming(tt::UnwindUndo &undo)
+    {
         {
             /* lock_ is an unregistered recursive mutex: UnwindLock prevents PlainLock deadlock on TerminateThread,
-             * and NoStop pairs flag transitions with undo.held()/end() atomically (H48-TER-07). */
+             * and NoStop pairs flag transitions with undo.held() atomically (H48-TER-07). */
             tt::UnwindLock l(lock_);
             if (!streaming_ || stopping_) return;
             {
@@ -1525,7 +1539,7 @@ public:
                     stop_pending_ = false;
                     cond_broadcast();
                 }
-                undo.end();
+                undo.held(nullptr);
             }
         }
     }
@@ -1538,7 +1552,10 @@ public:
         self_pin.hold(this);
         tt::CallRefs refs;
         tt::BoxVec<IMemAllocator_ *> allocs_b;
+        tt::BoxVec<SplitOut *> outs_b;
+        tt::UnwindUndo weak_u(nullptr, ds::weak_pin_undo, /*at_end=*/true);
         tt::UnwindUndo pending_undo(nullptr, stop_pending_undo, /*at_end=*/true);
+        tt::UnwindUndo stop_u(nullptr, stop_streaming_undo, /*at_end=*/true);
         tt::UnwindLock sl(state_lock_);
         {
             tt::UnwindLock l(lock_);
@@ -1552,11 +1569,11 @@ public:
                 pending_undo.held(this);
             }
         }
-        if (allocs_b.v) {
-            snap_allocs(refs, *allocs_b.v);
+        if (allocs_b.v && outs_b.v) {
+            snap_allocs(refs, *allocs_b.v, *outs_b.v, weak_u);
             for (auto *a : *allocs_b.v) { tt::AppCall app; a->Decommit(); }
         }
-        stop_streaming();
+        stop_streaming(stop_u);
         {
             tt::UnwindLock l(lock_);
             tt::NoStop ns;
@@ -1569,16 +1586,11 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI Pause() override
+    HRESULT pause_locked(tt::CallRefs &refs, std::vector<IMemAllocator_ *> &allocs,
+                         std::vector<SplitOut *> &outs, std::vector<SplitOut *> &streams_snap,
+                         std::vector<SplitOut *> &dead_snap, tt::UnwindUndo &weak_u,
+                         tt::UnwindUndo &stop_u)
     {
-        tt::CallRefs self_pin;
-        AddRef();
-        self_pin.hold(this);
-        tt::CallRefs refs;
-        tt::BoxVec<IMemAllocator_ *> allocs_b;
-        if (!allocs_b.v) return E_OUTOFMEMORY;
-        tt::UnwindLock sl(state_lock_);
-        auto &allocs = *allocs_b.v;
         bool from_stop = false;
         uint32_t gen = 0;
         {
@@ -1588,9 +1600,10 @@ public:
             gen = stop_gen_;
         }
         if (from_stop) {
-            snap_allocs(refs, allocs);
+            allocs.clear();
+            snap_allocs(refs, allocs, outs, weak_u);
             for (auto *a : allocs) { tt::AppCall app; a->Commit(); }
-            HRESULT shr = start_streaming(gen, true);
+            HRESULT shr = start_streaming(gen, refs, streams_snap, dead_snap, stop_u, true);
             bool cancelled = false;
             { tt::UnwindLock l(lock_); cancelled = (stop_gen_ != gen || stop_pending_); }
             if (cancelled || shr < 0) {
@@ -1606,11 +1619,31 @@ public:
         }
         return S_OK;
     }
+    HRESULT WINAPI Pause() override
+    {
+        tt::CallRefs self_pin;
+        AddRef();
+        self_pin.hold(this);
+        tt::CallRefs refs;
+        tt::BoxVec<IMemAllocator_ *> allocs_b;
+        tt::BoxVec<SplitOut *> outs_b, streams_b, dead_b;
+        if (!allocs_b.v || !outs_b.v || !streams_b.v || !dead_b.v) return E_OUTOFMEMORY;
+        tt::UnwindUndo weak_u(nullptr, ds::weak_pin_undo, /*at_end=*/true);
+        tt::UnwindUndo stop_u(nullptr, stop_streaming_undo, /*at_end=*/true);
+        tt::UnwindLock sl(state_lock_);
+        return pause_locked(refs, *allocs_b.v, *outs_b.v, *streams_b.v, *dead_b.v, weak_u, stop_u);
+    }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
+        tt::CallRefs refs;
+        tt::BoxVec<IMemAllocator_ *> allocs_b;
+        tt::BoxVec<SplitOut *> outs_b, streams_b, dead_b;
+        if (!allocs_b.v || !outs_b.v || !streams_b.v || !dead_b.v) return E_OUTOFMEMORY;
+        tt::UnwindUndo weak_u(nullptr, ds::weak_pin_undo, /*at_end=*/true);
+        tt::UnwindUndo stop_u(nullptr, stop_streaming_undo, /*at_end=*/true);
         tt::UnwindLock sl(state_lock_);
         bool from_stop = false;
         uint32_t gen = 0;
@@ -1620,7 +1653,7 @@ public:
             gen = stop_gen_;
         }
         if (from_stop) {
-            HRESULT hr = Pause();
+            HRESULT hr = pause_locked(refs, *allocs_b.v, *outs_b.v, *streams_b.v, *dead_b.v, weak_u, stop_u);
             if (hr < 0) return hr;
         }
         {
@@ -1634,12 +1667,11 @@ public:
         return S_OK;
     }
     /* a new position while streaming: flush, seek, new segment (state_lock_ held, lock_ not held) */
-    HRESULT restart()
+    HRESULT restart(tt::CallRefs &refs, std::vector<IPin_ *> &peers,
+                    std::vector<SplitOut *> &streams_snap, std::vector<SplitOut *> &dead_snap,
+                    tt::UnwindUndo &stop_u)
     {
-        auto *peers = new (std::nothrow) std::vector<IPin_ *>();
-        if (!peers) return E_OUTOFMEMORY;
-        tt::CallRefs refs;
-        refs.hold(peers, [](void *p) { delete static_cast<std::vector<IPin_ *> *>(p); });
+        peers.clear();
         uint32_t gen = 0;
         {
             std::vector<SplitOut *> act;
@@ -1653,15 +1685,15 @@ public:
                 IPin_ *p = nullptr;
                 if (o->ConnectedTo(&p) >= 0 && p) {
                     refs.hold(p);
-                    if (tt::try_vec_grow(*peers, peers->size() + 1)) peers->push_back(p);
+                    if (tt::try_vec_grow(peers, peers.size() + 1)) peers.push_back(p);
                 }
             }
         }
-        for (auto *p : *peers) {
+        for (auto *p : peers) {
             if (tt_probe_com_slots(p, { 11 })) { tt::AppCall app; p->BeginFlush(); }
         }
-        stop_streaming();
-        for (auto *p : *peers) {
+        stop_streaming(stop_u);
+        for (auto *p : peers) {
             if (tt_probe_com_slots(p, { 12 })) { tt::AppCall app; p->EndFlush(); }
         }
         bool resume = false;
@@ -1669,7 +1701,7 @@ public:
             tt::UnwindLock l(lock_);
             resume = (state_ != State_Stopped && stop_gen_ == gen && !stop_pending_);
         }
-        return resume ? start_streaming(gen) : S_OK;   /* a message handled in the join can have stopped the filter */
+        return resume ? start_streaming(gen, refs, streams_snap, dead_snap, stop_u) : S_OK;   /* a message handled in the join can have stopped the filter */
     }
 };
 
@@ -1983,8 +2015,7 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
             return 2;
         }
         if (n > bytes - off) n = bytes - off;
-        if (!tt_mem_writable(p, n)) return 1;
-        memcpy(p, audio_tmp_ + off, n);
+        if (!tt_poke_copy(p, audio_tmp_ + off, n)) return 1;
         LONGLONG ts = next_audio_, dur = (LONGLONG)((double)(n / oblock_) * 1e7 / orate_);
         REFERENCE_TIME st = (REFERENCE_TIME)((ts - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((ts + dur - s_->start_) / s_->rate_);
         {
@@ -2104,22 +2135,33 @@ void SplitOut::thread(void *p)
     if (eos) o->deliver_eos();
 }
 
+/* lock_ held (ReceiveConnection): the reader's reference is taken and dropped off lock_, open() runs under it */
 HRESULT SplitIn::on_connect(IPin_ *peer)
 {
     if (!peer || !tt_probe_com_slots(peer, {})) return E_POINTER;
-    IAsyncReader_ *r = nullptr;
-    HRESULT qhr = E_NOINTERFACE;
-    GUID iid_ar = IID_IAsyncReader;
-    asm volatile("" : "+m"(iid_ar));
-    { tt::AppCall app; qhr = peer->QueryInterface(iid_ar, (void **)&r); }
-    if (qhr < 0 || !r) return E_NOINTERFACE;
-    if (!tt_probe_com_slots(r, { 7, 8 })) {
-        tt::com_release_safe(r);
-        return VFW_E_TYPE_NOT_ACCEPTED;
+    HRESULT hr = E_NOINTERFACE;
+    tt::CallMutexTempUnlock unl;
+    unl.unlock(&filter_->lock_);
+    {
+        tt::CallRefs refs;
+        IAsyncReader_ *r = nullptr;
+        HRESULT qhr = E_NOINTERFACE;
+        GUID iid_ar = IID_IAsyncReader;
+        asm volatile("" : "+m"(iid_ar));
+        { tt::AppCall app; qhr = peer->QueryInterface(iid_ar, (void **)&r); }
+        if (qhr >= 0 && r) {
+            refs.hold(r, [](void *p) { tt::com_release_safe((IAsyncReader_ *)p); });
+            if (!tt_probe_com_slots(r, { 7, 8 })) {
+                hr = VFW_E_TYPE_NOT_ACCEPTED;
+            } else {
+                unl.relock();
+                hr = peer_ != peer || filter_->state_ != State_Stopped ? VFW_E_NOT_CONNECTED : ((Splitter *)filter_)->open(r);
+                unl.unlock(&filter_->lock_);
+            }
+        }
     }
-    tt::CallRefs refs;
-    refs.hold(r, [](void *p) { tt::com_release_safe((IAsyncReader_ *)p); });
-    return ((Splitter *)filter_)->open(r);
+    unl.relock();
+    return hr;
 }
 void SplitIn::on_disconnect() { ((Splitter *)filter_)->remove_outputs(); }
 
@@ -2151,36 +2193,44 @@ HRESULT SplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWOR
 {
     DWORD cp = cf & AM_SEEKING_PositioningBitsMask, sp = sf & AM_SEEKING_PositioningBitsMask;
     if ((cp && !cur) || (sp && !stop) || seek_ptr_bad(cur, cf) || seek_ptr_bad(stop, sf)) return E_POINTER;
-    LONGLONG in_cur = cp ? *cur : 0;
-    LONGLONG in_stop = sp ? *stop : 0;
-    tt::UnwindLock sl(s_->state_lock_);   /* restart() flushes the filters downstream off s_->lock_ */
+    LONGLONG in_cur = 0, in_stop = 0;
+    if (cp && !tt_peek_copy(&in_cur, cur, sizeof in_cur)) return E_POINTER;
+    if (sp && !tt_peek_copy(&in_stop, stop, sizeof in_stop)) return E_POINTER;
+    tt::CallRefs refs;
+    tt::BoxVec<IPin_ *> peers_b;
+    tt::BoxVec<SplitOut *> streams_b, dead_b;
+    if (!peers_b.v || !streams_b.v || !dead_b.v) return E_OUTOFMEMORY;
+    tt::UnwindUndo stop_u(nullptr, Splitter::stop_streaming_undo, /*at_end=*/true);
     LONGLONG nc = 0, ns = 0;
-    bool seek = false;
     {
-        tt::UnwindLock l(s_->lock_);
-        nc = s_->start_;
-        ns = s_->stop_;
-        if (cp == AM_SEEKING_AbsolutePositioning) nc = in_cur;
-        else if (cp == AM_SEEKING_RelativePositioning) nc = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + in_cur;
-        else if (cp) return E_INVALIDARG;
-        if (sp == AM_SEEKING_AbsolutePositioning) ns = in_stop;
-        else if (sp == AM_SEEKING_RelativePositioning) ns = s_->stop_ + in_stop;
-        else if (sp == AM_SEEKING_IncrementalPositioning) ns = nc + in_stop;
-        if (nc < 0) nc = 0;
-        if (s_->duration_ > 0 && nc > s_->duration_) nc = s_->duration_;
-        if (ns > s_->duration_ && s_->duration_ > 0) ns = s_->duration_;
-        seek = cp != 0;
-        /* the same seek through another renderer (video and audio both pass it up): done once */
-        if (seek && nc == s_->start_ && __atomic_load_n(&s_->delivered_, __ATOMIC_RELAXED) == 0 && ns == s_->stop_) seek = false;
-        s_->start_ = nc; s_->stop_ = ns;
-        if (seek) __atomic_store_n(&s_->position_, nc, __ATOMIC_RELAXED);
+        tt::UnwindLock sl(s_->state_lock_);   /* restart() flushes the filters downstream off s_->lock_ */
+        bool seek = false;
+        {
+            tt::UnwindLock l(s_->lock_);
+            nc = s_->start_;
+            ns = s_->stop_;
+            if (cp == AM_SEEKING_AbsolutePositioning) nc = in_cur;
+            else if (cp == AM_SEEKING_RelativePositioning) nc = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + in_cur;
+            else if (cp) return E_INVALIDARG;
+            if (sp == AM_SEEKING_AbsolutePositioning) ns = in_stop;
+            else if (sp == AM_SEEKING_RelativePositioning) ns = s_->stop_ + in_stop;
+            else if (sp == AM_SEEKING_IncrementalPositioning) ns = nc + in_stop;
+            if (nc < 0) nc = 0;
+            if (s_->duration_ > 0 && nc > s_->duration_) nc = s_->duration_;
+            if (ns > s_->duration_ && s_->duration_ > 0) ns = s_->duration_;
+            seek = cp != 0;
+            /* the same seek through another renderer (video and audio both pass it up): done once */
+            if (seek && nc == s_->start_ && __atomic_load_n(&s_->delivered_, __ATOMIC_RELAXED) == 0 && ns == s_->stop_) seek = false;
+            s_->start_ = nc; s_->stop_ = ns;
+            if (seek) __atomic_store_n(&s_->position_, nc, __ATOMIC_RELAXED);
+        }
+        if (seek) {
+            HRESULT hr = s_->restart(refs, *peers_b.v, *streams_b.v, *dead_b.v, stop_u);
+            if (hr < 0) return hr;
+        }
     }
-    if (seek) {
-        HRESULT hr = s_->restart();
-        if (hr < 0) return hr;
-    }
-    if (cp && (cf & AM_SEEKING_ReturnTime)) *cur = nc;
-    if (sp && (sf & AM_SEEKING_ReturnTime)) *stop = ns;
+    if (cp && (cf & AM_SEEKING_ReturnTime) && !tt_poke_copy(cur, &nc, sizeof nc)) return E_POINTER;
+    if (sp && (sf & AM_SEEKING_ReturnTime) && !tt_poke_copy(stop, &ns, sizeof ns)) return E_POINTER;
     return S_OK;
 }
 HRESULT SplitSeeking::SetRate(double r)

@@ -337,16 +337,20 @@ static WINAPI HRESULT tt_MFInitAttributesFromBlob(IMFAttributes_ *dest, const BY
     if (!tt_probe_com_iface(dest, 33, true)) return E_INVALIDARG;
     if (size < BLOB_HEADER) return E_INVALIDARG;
     if (!tt_mem_readable(buf, size)) return E_POINTER;
+    tt::TryBuf snap_buf;
+    if (!snap_buf.resize(size)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(snap_buf.data(), buf, size)) return E_POINTER;
+    const BYTE *sb = (const BYTE *)snap_buf.data();
     DWORD magic, count;
-    memcpy(&magic, buf, 4); memcpy(&count, buf + 4, 4);
+    memcpy(&magic, sb, 4); memcpy(&count, sb + 4, 4);
     if (magic != BLOB_MAGIC) return E_UNEXPECTED_;
     IMFAttributes_ *tmp = nullptr;
     HRESULT hr = tt_mf_create_attributes(&tmp);
     if (hr < 0) return hr;
     tt::UnwindUndo tmp_undo(tmp, [](void *p) { if (p && !tt_unwind_ending) ((IMFAttributes_ *)p)->Release(); });
-    const BYTE *item = buf + BLOB_HEADER;
+    const BYTE *item = sb + BLOB_HEADER;
     for (DWORD i = 0; i < count && hr >= 0; i++, item += BLOB_ITEM) {
-        if ((size_t)(item - buf) + BLOB_ITEM > size) { hr = E_INVALIDARG; break; }
+        if ((size_t)(item - sb) + BLOB_ITEM > size) { hr = E_INVALIDARG; break; }
         GUID key; ULONGLONG type; UINT u32, len, off; ULONGLONG u64; double d;
         memcpy(&key, item, 16); memcpy(&type, item + 16, 8);
         memcpy(&u32, item + 24, 4); memcpy(&u64, item + 24, 8); memcpy(&d, item + 24, 8);
@@ -357,18 +361,18 @@ static WINAPI HRESULT tt_MFInitAttributesFromBlob(IMFAttributes_ *dest, const BY
         case T_UINT32: hr = tmp->SetUINT32(key, u32); break;
         case T_UINT64: hr = tmp->SetUINT64(key, u64); break;
         case T_DOUBLE: hr = tmp->SetDouble(key, d); break;
-        case T_GUID: if (len == sizeof(GUID) && in_range) { GUID g; memcpy(&g, buf + off, 16); hr = tmp->SetGUID(key, g); } break;
+        case T_GUID: if (len == sizeof(GUID) && in_range) { GUID g; memcpy(&g, sb + off, 16); hr = tmp->SetGUID(key, g); } break;
         case T_STRING:
             if (len >= 2 && !(len & 1) && in_range) {
                 tt::TryBuf s;
                 static const WCHAR nul = 0;
-                if (!s.append(buf + off, len) || !s.append(&nul, sizeof(nul))) { hr = E_OUTOFMEMORY; break; }
+                if (!s.append(sb + off, len) || !s.append(&nul, sizeof(nul))) { hr = E_OUTOFMEMORY; break; }
                 hr = tmp->SetString(key, (const WCHAR *)s.data());
             }
             break;
         case T_BLOB:   /* an empty blob is legal and round-trips */
             if (!len) { static const BYTE none = 0; hr = tmp->SetBlob(key, &none, 0); }
-            else if (in_range) hr = tmp->SetBlob(key, buf + off, len);
+            else if (in_range) hr = tmp->SetBlob(key, sb + off, len);
             break;
         }
     }
@@ -383,13 +387,11 @@ static WINAPI HRESULT tt_MFInitAttributesFromBlob(IMFAttributes_ *dest, const BY
 
 static WINAPI HRESULT tt_MFWrapMediaType(IMFMediaType_ *orig, const GUID *major, const GUID *sub, IMFMediaType_ **out)
 {
-    if (!orig || !major || !sub || !out) return E_POINTER;
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_mem_readable(major, sizeof(*major)) || !tt_mem_readable(sub, sizeof(*sub)))
+    GUID major_g{}, sub_g{};
+    if (!orig || !major || !sub || !out || !tt_mem_writable(out, sizeof(*out)) ||
+        !tt_peek_copy(&major_g, major, sizeof(major_g)) || !tt_peek_copy(&sub_g, sub, sizeof(sub_g)))
         return E_POINTER;
     if (!tt_probe_com_iface(orig, 33, true)) return E_INVALIDARG;
-    GUID major_g, sub_g;
-    memcpy(&major_g, major, sizeof(major_g));
-    memcpy(&sub_g, sub, sizeof(sub_g));
     UINT size = 0;
     HRESULT hr = tt_MFGetAttributesAsBlobSize(orig, &size);
     if (hr < 0) return hr;
@@ -914,8 +916,8 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, cons
 {
     if (!t || !f || size < sizeof *f) return E_INVALIDARG;
     if (!tt_probe_com_iface(t, 33, true) || !tt_mem_readable(f, size)) return E_INVALIDARG;
-    MFVIDEOFORMAT_ hdr;
-    memcpy(&hdr, f, sizeof(hdr));
+    MFVIDEOFORMAT_ hdr{};
+    if (!tt_peek_copy(&hdr, f, sizeof(hdr))) return E_INVALIDARG;
     if (hdr.size != size) return E_INVALIDARG;
     /* the palette is counted past the one entry the struct has, as Windows does; 64-bit, no wrap on i386 */
     const uint32_t pal_entries = hdr.surface.palette_entries;
@@ -1101,19 +1103,18 @@ static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMedi
         *out = t;
         return S_OK;
     }
-    if (!tt_mem_readable(f, sizeof(DWORD))) return E_INVALIDARG;
     DWORD sz = 0;
-    memcpy(&sz, f, sizeof(sz));
-    asm volatile("" : "+r"(sz));   /* prevent GCC from reloading live guest f->size */
+    if (!tt_peek_copy(&sz, f, sizeof(sz))) return E_INVALIDARG;
     if (sz < sizeof(DWORD) || !tt_mem_readable(f, sz)) return E_INVALIDARG;
     if (!tt::can_alloc_hw(sz)) return E_OUTOFMEMORY;
     tt::TryBuf snap;
-    if (!snap.append(f, sz)) return E_OUTOFMEMORY;
+    if (!snap.resize(sz)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(snap.data(), f, sz)) return E_INVALIDARG;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
     if ((hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)snap.data(), sz)) < 0) { t->Release(); return hr; }
-    *out = t;
+    if (!tt_poke(out, t)) { t->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -1129,31 +1130,29 @@ static HRESULT init_from_wfx(IMFMediaType_ *t, const void *f, UINT n)
     if (!init) return E_FAIL;
     WAVEFORMATEX_hdr h = {};
     if (n >= sizeof h) {
-        memcpy(&h, f, sizeof h);
+        if (!tt_peek_copy(&h, f, sizeof h)) return E_INVALIDARG;
         if (sizeof h + h.extra <= n) return init(t, f, n);
         h.extra = 0;
         return init(t, &h, sizeof h);
     }
-    memcpy(&h, f, n < 16 ? n : 16);
+    if (!tt_peek_copy(&h, f, n < 16 ? n : 16)) return E_INVALIDARG;
     return init(t, &h, sizeof h);
 }
 static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMFMediaType_ **out)
 {
-    if (!out || !wfx || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = nullptr;
-    if (!tt_mem_readable(wfx, 16)) return E_INVALIDARG;
+    if (!out || !wfx || !tt_poke(out, (IMFMediaType_ *)nullptr)) return E_INVALIDARG;
     WORD tag = 0;
-    memcpy(&tag, &wfx->tag, sizeof tag);
+    if (!tt_mem_readable(wfx, 16) || !tt_peek_copy(&tag, &wfx->tag, sizeof tag)) return E_INVALIDARG;
     UINT total = 16;
     if (tag != 1 /* WAVE_FORMAT_PCM */) {
-        if (!tt_mem_readable(wfx, sizeof *wfx)) return E_INVALIDARG;
         WORD extra = 0;
-        memcpy(&extra, &wfx->extra, sizeof extra);
+        if (!tt_peek_copy(&extra, &wfx->extra, sizeof extra)) return E_INVALIDARG;
         total = 18u + extra;
         if (!tt_mem_readable(wfx, total)) return E_INVALIDARG;
     }
     tt::TryBuf snap;
-    if (!snap.append(wfx, total)) return E_OUTOFMEMORY;
+    if (!snap.resize(total)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(snap.data(), wfx, total)) return E_INVALIDARG;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
@@ -1254,12 +1253,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, c
     if (!t || !v || size < sizeof *v || !tt_mem_readable(v, size)) return E_INVALIDARG;
     if (!tt_probe_com_iface(t, 27, true)) return E_INVALIDARG;
     GUID sub_snap{};
-    if (sub) {
-        if (!tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
-        memcpy(&sub_snap, sub, sizeof sub_snap);
-    }
+    if (sub && !tt_peek_copy(&sub_snap, sub, sizeof sub_snap)) return E_POINTER;
     std::unique_ptr<tt::TryBuf> snap(new (std::nothrow) tt::TryBuf());
-    if (!snap || !snap->append(v, size)) return E_OUTOFMEMORY;
+    if (!snap || !snap->resize(size)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(snap->data(), v, size)) return E_INVALIDARG;
     tt::UnwindUndo snap_u(snap.get(), delete_trybuf);
     const VIDEOINFOHEADER2_ *sv = (const VIDEOINFOHEADER2_ *)snap->data();
     DWORD px = 0, py = 0;
@@ -1284,12 +1281,10 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, co
     if (!t || !v || size < sizeof *v || !tt_mem_readable(v, size)) return E_INVALIDARG;
     if (!tt_probe_com_iface(t, 27, true)) return E_INVALIDARG;
     GUID sub_snap{};
-    if (sub) {
-        if (!tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
-        memcpy(&sub_snap, sub, sizeof sub_snap);
-    }
+    if (sub && !tt_peek_copy(&sub_snap, sub, sizeof sub_snap)) return E_POINTER;
     std::unique_ptr<tt::TryBuf> snap(new (std::nothrow) tt::TryBuf());
-    if (!snap || !snap->append(v, size)) return E_OUTOFMEMORY;
+    if (!snap || !snap->resize(size)) return E_OUTOFMEMORY;
+    if (!tt_peek_copy(snap->data(), v, size)) return E_INVALIDARG;
     tt::UnwindUndo snap_u(snap.get(), delete_trybuf);
     const VIDEOINFOHEADER_ *sv = (const VIDEOINFOHEADER_ *)snap->data();
     VIDEOINFOHEADER2_ v2;
@@ -1499,17 +1494,17 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG1VideoInfo(IMFMediaType_ *t, con
     if (!tt_probe_com_iface(t, 33, true) || !tt_mem_readable(v, size)) return E_INVALIDARG;
     GUID sub_loc = {};
     if (sub) {
-        if (!tt_mem_readable(sub, sizeof(*sub))) return E_POINTER;
-        memcpy(&sub_loc, sub, sizeof(sub_loc));
+        if (!tt_peek_copy(&sub_loc, sub, sizeof(sub_loc))) return E_POINTER;
         sub = &sub_loc;
     }
     MPEG1VIDEOINFO_ hdr = {};
-    memcpy(&hdr, v, MPEG1_HEADER);
+    if (!tt_peek_copy(&hdr, v, MPEG1_HEADER)) return E_INVALIDARG;
     if (hdr.cb_sequence_header > size - MPEG1_HEADER) return E_INVALIDARG;
     std::unique_ptr<tt::TryBuf> seq;
     if (hdr.cb_sequence_header) {
         seq.reset(new (std::nothrow) tt::TryBuf());
-        if (!seq || !seq->append((const BYTE *)v + MPEG1_HEADER, hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+        if (!seq || !seq->resize(hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(seq->data(), (const BYTE *)v + MPEG1_HEADER, hdr.cb_sequence_header)) return E_INVALIDARG;
     }
     tt::UnwindUndo seq_u(seq.get(), delete_trybuf);
     VIDEOINFOHEADER2_ v2;
@@ -1526,17 +1521,17 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG2VideoInfo(IMFMediaType_ *t, con
     if (!tt_probe_com_iface(t, 33, true) || !tt_mem_readable(v, size)) return E_INVALIDARG;
     GUID sub_loc = {};
     if (sub) {
-        if (!tt_mem_readable(sub, sizeof(*sub))) return E_POINTER;
-        memcpy(&sub_loc, sub, sizeof(sub_loc));
+        if (!tt_peek_copy(&sub_loc, sub, sizeof(sub_loc))) return E_POINTER;
         sub = &sub_loc;
     }
     MPEG2VIDEOINFO_ hdr = {};
-    memcpy(&hdr, v, MPEG2_HEADER);
+    if (!tt_peek_copy(&hdr, v, MPEG2_HEADER)) return E_INVALIDARG;
     if (hdr.cb_sequence_header > size - MPEG2_HEADER) return E_INVALIDARG;
     std::unique_ptr<tt::TryBuf> seq;
     if (hdr.cb_sequence_header) {
         seq.reset(new (std::nothrow) tt::TryBuf());
-        if (!seq || !seq->append((const BYTE *)v + MPEG2_HEADER, hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+        if (!seq || !seq->resize(hdr.cb_sequence_header)) return E_OUTOFMEMORY;
+        if (!tt_peek_copy(seq->data(), (const BYTE *)v + MPEG2_HEADER, hdr.cb_sequence_header)) return E_INVALIDARG;
     }
     tt::UnwindUndo seq_u(seq.get(), delete_trybuf);
     Setter s{ t };
@@ -1732,7 +1727,12 @@ static WINAPI HRESULT tt_MFInitAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GUID
     HRESULT hr;
     { tt::AppCall app; hr = t->GetMajorType(&loc.majortype); }
     if (hr >= 0) hr = mf_get_guid(t, MF_MT_SUBTYPE, &loc.subtype);
-    if (hr < 0) { memset(am, 0, sizeof *am); am->formattype = format; return hr; }
+    if (hr < 0) {
+        AM_MEDIA_TYPE_ zero_am = {};
+        zero_am.formattype = format;
+        (void)tt_poke_copy(am, &zero_am, sizeof zero_am);
+        return hr;
+    }
 
     loc.temporal_compression = !get_u32(t, MF_MT_ALL_SAMPLES_INDEPENDENT);
     loc.fixed_size = get_u32(t, MF_MT_FIXED_SIZE_SAMPLES) ? TRUE : FALSE;
@@ -1939,10 +1939,9 @@ static WINAPI TT_NOSP HRESULT tt_MFConvertToFP16Array(WORD *dest, const float *s
 
 static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const AM_MEDIA_TYPE_ *am)
 {
-    if (!t || !am || !tt_mem_readable(am, sizeof *am)) return E_POINTER;
-    if (!tt_probe_com_iface(t, 27, true)) return E_INVALIDARG;
     AM_MEDIA_TYPE_ snap{};
-    memcpy(&snap, am, sizeof snap);
+    if (!t || !am || !tt_peek_copy(&snap, am, sizeof snap)) return E_POINTER;
+    if (!tt_probe_com_iface(t, 27, true)) return E_INVALIDARG;
     if (snap.cb_format && !snap.format) return E_INVALIDARG;
     /* the type is cleared only once the format is accepted (the VIH, MPEG and WAVEFORMATEX inits clear it) */
     const GUID &ft = snap.formattype;
@@ -3368,9 +3367,11 @@ public:
                                             if (tt::checked_mul<size_t>((size_t)(ih - 1), pitch, &stride_span) &&
                                                 tt::checked_add<size_t>(stride_span, row, &src_bytes) &&
                                                 tt_mem_readable(ilr.pBits, src_bytes)) {
-                                                for (UINT y = 0; y < ih; y++)
-                                                    memcpy(dp + (size_t)y * row, (const BYTE *)ilr.pBits + (size_t)y * pitch, row);
-                                                { tt::AppCall app; dst_buf->SetCurrentLength((DWORD)need); }
+                                                bool cp_ok = true;
+                                                for (UINT y = 0; y < ih; y++) {
+                                                    if (!tt_poke_copy(dp + (size_t)y * row, (const BYTE *)ilr.pBits + (size_t)y * pitch, row)) { cp_ok = false; break; }
+                                                }
+                                                if (cp_ok) { tt::AppCall app; dst_buf->SetCurrentLength((DWORD)need); }
                                             }
                                         }
                                     }
@@ -4796,13 +4797,11 @@ HRESULT WINAPI PresenterDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *
     MFVideoNormalizedRect_ src_loc = {};
     RECT dst_loc = {};
     if (src) {
-        if (!tt_mem_readable(src, sizeof(*src))) return E_POINTER;
-        memcpy(&src_loc, src, sizeof(src_loc));
+        if (!tt_peek_copy(&src_loc, src, sizeof(src_loc))) return E_POINTER;
         if (!valid_norm_rect(&src_loc) || src_loc.left >= src_loc.right || src_loc.top >= src_loc.bottom) return E_INVALIDARG;
     }
     if (dst) {
-        if (!tt_mem_readable(dst, sizeof(*dst))) return E_POINTER;
-        memcpy(&dst_loc, dst, sizeof(dst_loc));
+        if (!tt_peek_copy(&dst_loc, dst, sizeof(dst_loc))) return E_POINTER;
         if (dst_loc.left > dst_loc.right || dst_loc.top > dst_loc.bottom) return E_INVALIDARG;
     }
     EvrComBox<IMFTransform_> *mb = nullptr;
@@ -4897,12 +4896,12 @@ HRESULT WINAPI TT_NOSP PresenterDisplay::RepaintVideo()
 HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time)
 {
     if (!bih || !dib || !size) return E_POINTER;
-    if (!tt_mem_writable(bih, sizeof(*bih)) || !tt_mem_writable(dib, sizeof(*dib)) || !tt_mem_writable(size, sizeof(*size)))
+    DWORD bih_sz = 0;
+    if (!tt_mem_writable(bih, sizeof(*bih)) || !tt_peek_copy(&bih_sz, &bih->biSize, sizeof bih_sz) ||
+        !tt_poke(dib, (BYTE *)nullptr) || !tt_poke(size, (DWORD)0))
         return E_POINTER;
     if (time && !tt_mem_writable(time, sizeof(*time))) return E_POINTER;
-    *dib = nullptr;
-    *size = 0;
-    if (bih->biSize != sizeof *bih) return E_INVALIDARG;
+    if (bih_sz != sizeof *bih) return E_INVALIDARG;
     std::unique_ptr<BYTE, decltype(&free)> copy(nullptr, &free);
     size_t copy_len = 0;
     UINT w = 0, h = 0;
@@ -4922,14 +4921,15 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
     BYTE *mem = (BYTE *)tt_CoTaskMemAlloc(copy_len);
     if (!mem) return E_OUTOFMEMORY;
     memcpy(mem, copy.get(), copy_len);
-    memset(bih, 0, sizeof *bih);
-    bih->biSize = sizeof *bih;
-    bih->biWidth = (LONG)w;
-    bih->biHeight = (LONG)h;
-    bih->biPlanes = 1;
-    bih->biBitCount = 32;
-    bih->biCompression = 0 /* BI_RGB */;
-    bih->biSizeImage = (DWORD)copy_len;
+    BITMAPINFOHEADER_ out_bih{};
+    out_bih.biSize = sizeof out_bih;
+    out_bih.biWidth = (LONG)w;
+    out_bih.biHeight = (LONG)h;
+    out_bih.biPlanes = 1;
+    out_bih.biBitCount = 32;
+    out_bih.biCompression = 0 /* BI_RGB */;
+    out_bih.biSizeImage = (DWORD)copy_len;
+    if (!tt_poke_copy(bih, &out_bih, sizeof out_bih)) { tt_CoTaskMemFree(mem); return E_POINTER; }
     *dib = mem;
     *size = (DWORD)copy_len;
     if (time) *time = ts;
@@ -5268,13 +5268,9 @@ ULONG WINAPI TT_NOSP VideoSurfaceSvc::AddRef() { return b_->AddRef(); }
 ULONG WINAPI TT_NOSP VideoSurfaceSvc::Release() { return VideoSurfaceBuffer::release_cold_ms(b_); }
 HRESULT WINAPI VideoSurfaceSvc::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    GUID svc_g, iid_g;
-    memcpy(&svc_g, psvc, sizeof svc_g);
-    memcpy(&iid_g, piid, sizeof iid_g);
+    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    GUID svc_g{}, iid_g{};
+    if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
     if (guid_eq(svc_g, MR_BUFFER_SERVICE)) {
         if (!b_->surface_ || !tt_probe_com_iface(b_->surface_, 3, true)) return E_NOINTERFACE;
         tt::AppCall app;

@@ -1881,13 +1881,9 @@ ULONG WINAPI D3D9Service::AddRef() { return b->AddRef(); }
 ULONG WINAPI D3D9Service::Release() { return b->Release(); }
 HRESULT WINAPI D3D9Service::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    GUID svc_g, iid_g;
-    memcpy(&svc_g, psvc, sizeof svc_g);
-    memcpy(&iid_g, piid, sizeof iid_g);
+    if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
+    GUID svc_g{}, iid_g{};
+    if (!tt_probe_guid_ref(service, &svc_g) || !tt_probe_guid_ref(iid, &iid_g)) return E_INVALIDARG;
     if (guid_eq(svc_g, MR_BUFFER_SERVICE)) return with_sg(iid_g, [&](const GUID &g) { tt::AppCall app; return b->surface_->QueryInterface(g, out); });
     return MF_E_UNSUPPORTED_SERVICE;
 }
