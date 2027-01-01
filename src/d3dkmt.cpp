@@ -2486,16 +2486,19 @@ static UINT kmt_alloc_global_published(kmt_state *st)
     return 0;
 }
 
-static std::string to_lower_ascii(const std::string &in)
+static bool try_to_lower_ascii(const std::string &in, std::string &out)
 {
-    std::string s = in;
-    for (char &c : s) c = (char)tolower((unsigned char)c);
-    return s;
+    out.clear();
+    if (!tt::try_str_reserve(out, in.size())) return false;
+    out.assign(in);
+    for (char &c : out) c = (char)tolower((unsigned char)c);
+    return true;
 }
 
 static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const std::string &canon)
 {
-    std::string lc = to_lower_ascii(canon);
+    std::string lc;
+    if (!try_to_lower_ascii(canon, lc)) return KMT_STATUS_NO_MEMORY;
     o->name = strdup(canon.c_str());
     if (!o->name) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
@@ -2582,7 +2585,8 @@ static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allo
         if (out_counted) *out_counted = true;
         return o;
     }
-    std::string lc = to_lower_ascii(canon);
+    std::string lc;
+    if (!try_to_lower_ascii(canon, lc)) return nullptr;
     std::string exact;
     {
         kmt_state *st = kmt();
@@ -2971,18 +2975,12 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromLuid(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
-static std::string to_upper_ascii(const std::string &in)
+static bool prefix_with_delim(const char *body, size_t blen, const char *pref)
 {
-    std::string s = in;
-    for (char &c : s) c = (char)toupper((unsigned char)c);
-    return s;
-}
-
-static bool prefix_with_delim(const std::string &body, const std::string &pref)
-{
-    if (body.size() < pref.size() || body.compare(0, pref.size(), pref)) return false;
-    if (body.size() == pref.size()) return true;
-    char next = body[pref.size()];
+    size_t plen = strlen(pref);
+    if (blen < plen || memcmp(body, pref, plen)) return false;
+    if (blen == plen) return true;
+    char next = body[plen];
     return next == '&' || next == '\\';
 }
 
@@ -2999,28 +2997,28 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromDeviceName(void *p)
     if (NTSTATUS st = kmt_read_wstr(d.pDeviceName, wbuf, 1024, &wlen)) return st;
     wbuf[wlen] = 0;
 
-    char *u = tt_w2u(wbuf, (int)wlen);
-    if (!u) return KMT_STATUS_NO_MEMORY;
-    std::string raw(u);
-    free(u);
+    char *u_raw = tt_w2u(wbuf, (int)wlen);
+    if (!u_raw) return KMT_STATUS_NO_MEMORY;
+    std::unique_ptr<char, decltype(&free)> u_guard(u_raw, &free);
+    size_t ulen = strlen(u_raw);
+    for (size_t i = 0; i < ulen; i++) u_raw[i] = (char)toupper((unsigned char)u_raw[i]);
 
-    std::string up = to_upper_ascii(raw);
     std::vector<tt_display_adapter> adapters;
     tt_display_adapters(adapters);
     int matched = -1;
 
     /* 1. GDI display name: \\.\DISPLAYn (or \??\DISPLAYn / \\?\DISPLAYn) */
-    if (!up.compare(0, 11, "\\\\.\\DISPLAY") || !up.compare(0, 11, "\\??\\DISPLAY") || !up.compare(0, 11, "\\\\?\\DISPLAY")) {
-        if (up.size() > 11 && isdigit((unsigned char)up[11])) {
+    if (!strncmp(u_raw, "\\\\.\\DISPLAY", 11) || !strncmp(u_raw, "\\??\\DISPLAY", 11) || !strncmp(u_raw, "\\\\?\\DISPLAY", 11)) {
+        if (ulen > 11 && isdigit((unsigned char)u_raw[11])) {
             int idx = 0;
             bool ok = true;
-            for (size_t i = 11; i < up.size(); i++) {
-                if (!isdigit((unsigned char)up[i]) || idx > 100000) { ok = false; break; }
-                idx = idx * 10 + (up[i] - '0');
+            for (size_t i = 11; i < ulen; i++) {
+                if (!isdigit((unsigned char)u_raw[i]) || idx > 100000) { ok = false; break; }
+                idx = idx * 10 + (u_raw[i] - '0');
             }
             if (ok && idx >= 1 && idx <= tt_wl_monitor_count()) matched = 0;
-        } else if (up.size() > 12 && up[11] == '#' &&
-                   (!up.compare(0, 4, "\\??\\") || !up.compare(0, 4, "\\\\?\\"))) {
+        } else if (ulen > 12 && u_raw[11] == '#' &&
+                   (!strncmp(u_raw, "\\??\\", 4) || !strncmp(u_raw, "\\\\?\\", 4))) {
             /* PnP display/monitor interface path: \??\DISPLAY#... or \\?\DISPLAY#... */
             matched = 0;
         }
@@ -3028,29 +3026,34 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromDeviceName(void *p)
     /* 2. PCI display adapter PnP interface path: \\?\PCI#... or \??\PCI#...
      * Pass 1 checks exact instance IDs (so identical multi-GPU cards resolve to the right instance);
      * Pass 2 falls back to HWID or VEN/DEV prefixes bounded by a delimiter (\0, '&', or '\'). */
-    if (matched < 0 && (!up.compare(0, 8, "\\\\?\\PCI#") || !up.compare(0, 8, "\\??\\PCI#"))) {
-        std::string body = up.substr(4);
-        for (char &c : body) if (c == '#') c = '\\';
-        size_t last_bs = body.rfind('\\');
-        if (last_bs != std::string::npos && last_bs + 1 < body.size() && body[last_bs + 1] == '{') {
+    if (matched < 0 && (!strncmp(u_raw, "\\\\?\\PCI#", 8) || !strncmp(u_raw, "\\??\\PCI#", 8))) {
+        char *body = u_raw + 4;
+        size_t blen = ulen - 4;
+        for (size_t i = 0; i < blen; i++) if (body[i] == '#') body[i] = '\\';
+        char *last_bs = strrchr(body, '\\');
+        if (last_bs && last_bs[1] == '{') {
             /* Win11 rejects GUID_DEVINTERFACE_DISPLAY_ADAPTER ({5B45201D-...}); only GUID_DISPLAY_DEVICE_ARRIVAL opens */
-            if (body.compare(last_bs + 1, std::string::npos, "{5B45201D-F2F2-4F3B-85BB-30FF1F953599}") == 0)
+            if (!strcmp(last_bs + 1, "{5B45201D-F2F2-4F3B-85BB-30FF1F953599}"))
                 return KMT_STATUS_INVALID_PARAMETER;
-            body.resize(last_bs);
+            *last_bs = '\0';
+            blen = (size_t)(last_bs - body);
         }
         for (size_t i = 0; i < adapters.size(); i++) {
-            if (body == to_upper_ascii(tt_display_adapter_id(adapters[i]))) {
+            char aid[128];
+            snprintf(aid, sizeof aid, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X\\3&%08X&0&10",
+                     adapters[i].ven, adapters[i].dev, adapters[i].sdev, adapters[i].sven, adapters[i].rev, adapters[i].hash);
+            if (!strcmp(body, aid)) {
                 matched = (int)i;
                 break;
             }
         }
         if (matched < 0) {
             for (size_t i = 0; i < adapters.size(); i++) {
-                std::string hwid = to_upper_ascii(tt_display_adapter_hwid(adapters[i]));
-                char vd_buf[32];
-                snprintf(vd_buf, sizeof vd_buf, "PCI\\VEN_%04X&DEV_%04X", adapters[i].ven, adapters[i].dev);
-                std::string vd(vd_buf);
-                if (prefix_with_delim(body, hwid) || prefix_with_delim(body, vd)) {
+                char hwid[96], vd[32];
+                snprintf(hwid, sizeof hwid, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%04X%04X&REV_%02X",
+                         adapters[i].ven, adapters[i].dev, adapters[i].sdev, adapters[i].sven, adapters[i].rev);
+                snprintf(vd, sizeof vd, "PCI\\VEN_%04X&DEV_%04X", adapters[i].ven, adapters[i].dev);
+                if (prefix_with_delim(body, blen, hwid) || prefix_with_delim(body, blen, vd)) {
                     matched = (int)i;
                     break;
                 }
@@ -3452,12 +3455,12 @@ struct KMT_DISPLAYMODE {
 };
 static_assert(sizeof(KMT_DISPLAYMODE) == 40, "D3DKMT_DISPLAYMODE ABI");
 
-static void kmt_build_display_modes(const tt_display_adapter &ad, UINT src_id, std::vector<KMT_DISPLAYMODE> &out)
+static size_t kmt_build_display_modes(const tt_display_adapter &ad, UINT src_id, KMT_DISPLAYMODE *out, size_t cap)
 {
-    out.clear();
+    size_t n = 0;
     int mc = tt_wl_monitor_count();
-    if (ad.num_sources > 0 && src_id >= ad.num_sources) return;
-    if (ad.num_sources == 0 && src_id > 0) return;
+    if (ad.num_sources > 0 && src_id >= ad.num_sources) return 0;
+    if (ad.num_sources == 0 && src_id > 0) return 0;
     int mon_idx = (mc > 0 && (int)src_id < mc) ? (int)src_id : 0;
     tt_monitor *m = tt_wl_monitor(mon_idx);
     UINT nw = (m && m->emu_w > 0) ? (UINT)m->emu_w : (m && m->native_w > 0) ? (UINT)m->native_w : 1920u;
@@ -3468,6 +3471,7 @@ static void kmt_build_display_modes(const tt_display_adapter &ad, UINT src_id, s
     if (!rhz) rhz = 60u;
 
     auto push_mode = [&](UINT w, UINT h, UINT fmt, bool pref) {
+        if (n >= cap) return;
         KMT_DISPLAYMODE dm = {};
         dm.Width = w;
         dm.Height = h;
@@ -3479,7 +3483,7 @@ static void kmt_build_display_modes(const tt_display_adapter &ad, UINT src_id, s
         dm.DisplayOrientation = 1u; /* D3DDDI_ROTATION_IDENTITY */
         dm.DisplayFixedOutput = 0u;
         dm.Flags = 1u /* ValidatedAgainstMonitorCaps */ | (pref ? (1u << 8) /* PreferredTiming */ : 0u);
-        out.push_back(dm);
+        out[n++] = dm;
     };
     push_mode(nw, nh, 22u /* D3DDDIFMT_X8R8G8B8 */, true);
     push_mode(nw, nh, 21u /* D3DDDIFMT_A8R8G8B8 */, false);
@@ -3488,6 +3492,7 @@ static void kmt_build_display_modes(const tt_display_adapter &ad, UINT src_id, s
         if (r[0] <= nw && r[1] <= nh && !(r[0] == nw && r[1] == nh))
             push_mode(r[0], r[1], 22u, false);
     }
+    return n;
 }
 
 struct KmtHwmonCacheSlot {
@@ -3613,22 +3618,22 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_CURRENTDISPLAYMODE))) return KMT_STATUS_INVALID_PARAMETER;
         KMT_CURRENTDISPLAYMODE cur = {};
         if (!tt_peek_copy(&cur.VidPnSourceId, d.pPrivateDriverData, sizeof cur.VidPnSourceId)) return KMT_STATUS_INVALID_PARAMETER;
-        std::vector<KMT_DISPLAYMODE> modes;
-        kmt_build_display_modes(ad, cur.VidPnSourceId, modes);
-        if (modes.empty()) return KMT_STATUS_INVALID_PARAMETER;
+        KMT_DISPLAYMODE modes[8];
+        size_t nmodes = kmt_build_display_modes(ad, cur.VidPnSourceId, modes, 8);
+        if (!nmodes) return KMT_STATUS_INVALID_PARAMETER;
         cur.DisplayMode = modes[0];
         return tt_poke_copy(d.pPrivateDriverData, &cur, sizeof cur) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
     }
     case 10: /* KMTQAITYPE_MODELIST */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_DISPLAYMODE)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, d.PrivateDriverDataSize)) return KMT_STATUS_INVALID_PARAMETER;
-        std::vector<KMT_DISPLAYMODE> modes;
-        kmt_build_display_modes(ad, 0, modes);
-        if (modes.empty()) return KMT_STATUS_INVALID_PARAMETER;
+        KMT_DISPLAYMODE modes[8];
+        size_t nmodes = kmt_build_display_modes(ad, 0, modes, 8);
+        if (!nmodes) return KMT_STATUS_INVALID_PARAMETER;
         size_t cap = d.PrivateDriverDataSize / sizeof(KMT_DISPLAYMODE);
-        size_t n = std::min(cap, modes.size());
+        size_t n = std::min(cap, nmodes);
         size_t copy_bytes = n * sizeof(KMT_DISPLAYMODE);
-        if (!tt_poke_copy(d.pPrivateDriverData, modes.data(), copy_bytes)) return KMT_STATUS_INVALID_PARAMETER;
+        if (!tt_poke_copy(d.pPrivateDriverData, modes, copy_bytes)) return KMT_STATUS_INVALID_PARAMETER;
         if (d.PrivateDriverDataSize > copy_bytes &&
             !tt_poke_zero((BYTE *)d.pPrivateDriverData + copy_bytes, d.PrivateDriverDataSize - copy_bytes))
             return KMT_STATUS_INVALID_PARAMETER;
@@ -3781,18 +3786,23 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_adapter_info_sl
         auto fn_open  = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
         auto fn_query = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
         auto fn_close = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-        std::vector<std::string> subkeys;
+        char subkeys[2][256];
+        size_t nsubkeys = 0;
         if (info.QueryType == 1 /* D3DDDI_QUERYREGISTRY_ADAPTERKEY */) {
-            subkeys.push_back("SYSTEM\\CurrentControlSet\\Control\\Video\\"
-                + tt_display_video_guid_str(ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev) + "\\0000");
-            subkeys.push_back("SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000");
+            char guid[40];
+            tt_display_video_guid_fmt(guid, sizeof guid, ad.hash, ad.ven, ad.dev, ad.sven, ad.sdev, ad.rev);
+            snprintf(subkeys[nsubkeys++], sizeof subkeys[0],
+                     "SYSTEM\\CurrentControlSet\\Control\\Video\\%s\\0000", guid);
+            snprintf(subkeys[nsubkeys++], sizeof subkeys[0],
+                     "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000");
         } else {
-            subkeys.push_back(std::string("SYSTEM\\CurrentControlSet\\Services\\") + drv_svc);
+            snprintf(subkeys[nsubkeys++], sizeof subkeys[0],
+                     "SYSTEM\\CurrentControlSet\\Services\\%s", drv_svc);
         }
         if (fn_open && fn_query && fn_close) {
-            for (const auto &sk : subkeys) {
+            for (size_t si = 0; si < nsubkeys; si++) {
                 WCHAR wsk[MAX_PATH];
-                kmt_utf8_to_wbuf(wsk, MAX_PATH, sk.c_str());
+                kmt_utf8_to_wbuf(wsk, MAX_PATH, subkeys[si]);
                 HANDLE hk = nullptr;
                 if (fn_open((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, wsk, 0, 0x20019 /* KEY_READ */, &hk) != 0 || !hk)
                     continue;
@@ -10354,21 +10364,21 @@ static WINAPI NTSTATUS tt_D3DKMTGetDisplayModeList(void *p)
     if (!tt_probe_peek_copy(&d, p, sizeof d)) return KMT_STATUS_ACCESS_VIOLATION;
     kmt_adapter_entry ent;
     if (!kmt_find_open_adapter(d.hAdapter, &ent)) return KMT_STATUS_INVALID_PARAMETER;
-    std::vector<KMT_DISPLAYMODE> modes;
-    kmt_build_display_modes(ent.ad, d.VidPnSourceId, modes);
-    if (modes.empty()) return KMT_STATUS_INVALID_PARAMETER;
+    KMT_DISPLAYMODE modes[8];
+    size_t nmodes = kmt_build_display_modes(ent.ad, d.VidPnSourceId, modes, 8);
+    if (!nmodes) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.pModeList) {
-        d.ModeCount = (UINT)modes.size();
+        d.ModeCount = (UINT)nmodes;
         return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
     }
-    if (d.ModeCount < modes.size()) {
-        d.ModeCount = (UINT)modes.size();
+    if (d.ModeCount < nmodes) {
+        d.ModeCount = (UINT)nmodes;
         return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_BUFFER_TOO_SMALL : KMT_STATUS_ACCESS_VIOLATION;
     }
-    size_t bytes = modes.size() * sizeof(KMT_DISPLAYMODE);
+    size_t bytes = nmodes * sizeof(KMT_DISPLAYMODE);
     if (!kmt_probe_write(d.pModeList, bytes, &pst)) return pst;
-    if (!tt_probe_poke_copy(d.pModeList, modes.data(), bytes)) return KMT_STATUS_ACCESS_VIOLATION;
-    d.ModeCount = (UINT)modes.size();
+    if (!tt_probe_poke_copy(d.pModeList, modes, bytes)) return KMT_STATUS_ACCESS_VIOLATION;
+    d.ModeCount = (UINT)nmodes;
     return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
 }
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTGetMultisampleMethodList(void *p)

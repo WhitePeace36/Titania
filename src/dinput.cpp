@@ -2294,7 +2294,13 @@ public:
         }
         pthread_mutex_lock(&dv->lock);
         if (dv->is_acquired) { pthread_mutex_unlock(&dv->lock); return DIERR_ACQUIRED; }
-        std::vector<int> map(dv->objs.size(), -1);
+        const size_t n_objs = dv->objs.size();
+        std::unique_ptr<int[]> map;
+        if (n_objs) {
+            map.reset(new (std::nothrow) int[n_objs]);
+            if (!map) { pthread_mutex_unlock(&dv->lock); return DIERR_OUTOFMEMORY; }
+            for (size_t i = 0; i < n_objs; i++) map[i] = -1;
+        }
         size_t new_pov_count = 0;
         int new_kbd0_ofs = -1;
         HRESULT hr = DI_OK;

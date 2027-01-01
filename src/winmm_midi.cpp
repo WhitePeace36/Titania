@@ -748,11 +748,14 @@ MMRESULT synth_acquire()
     if (first) {
         g.quit = false; g.ready = false; g.idle = false;
         (void)cached_set_event();   /* prime cached SetEvent before publishing g.event under g.lock */
+        pthread_mutex_unlock(&g.life);
         HANDLE ev = MIDI_API(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         { tt::ScopedLock gl(g.lock); g.event = ev; }
         DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
-        g.thread = ev ? tt_thread_create_native((void *)render_thread, nullptr, &err) : nullptr;
-        if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
+        HANDLE th = ev ? tt_thread_create_native((void *)render_thread, nullptr, &err) : nullptr;
+        pthread_mutex_lock(&g.life);
+        g.thread = th;
+        if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; pthread_cond_broadcast(&g.cv); }
     }
     while (!g.ready) {
         if (tt_process_only_exiter()) {
@@ -2086,17 +2089,29 @@ DWORD WINAPI alsa_in_thread(void *arg)
     }, /*at_end=*/true);
     __atomic_store_n(&m->worker_fid, tt_fiber_id(), __ATOMIC_RELEASE);
     std::vector<uint8_t> sysex;
+    std::vector<pollfd> pfds_heap;
+    pollfd pfds_sbo[8];
     uint8_t dec[1024];
     while (!m->quit.load(std::memory_order_acquire)) {
         int npfd = alsa.p_snd_seq_poll_descriptors_count(m->alsa_seq, POLLIN);
-        std::vector<pollfd> pfds((size_t)(npfd > 0 ? npfd : 0) + 1);
+        size_t nfds = (size_t)(npfd > 0 ? npfd : 0) + 1u;
+        pollfd *pfds = pfds_sbo;
+        if (nfds > 8u) {
+            if (tt::try_vec_grow(pfds_heap, nfds)) {
+                pfds_heap.resize(nfds);
+                pfds = pfds_heap.data();
+            } else {
+                nfds = 1u;
+            }
+        }
         pfds[0].fd = m->wake_pipe[0];
         pfds[0].events = POLLIN;
-        if (npfd > 0) alsa.p_snd_seq_poll_descriptors(m->alsa_seq, &pfds[1], (unsigned)npfd, POLLIN);
+        pfds[0].revents = 0;
+        if (npfd > 0 && nfds > 1u) alsa.p_snd_seq_poll_descriptors(m->alsa_seq, &pfds[1], (unsigned)npfd, POLLIN);
         int pr;
         do {
             tt_known_wait known;
-            pr = poll(pfds.data(), (nfds_t)pfds.size(), -1);   /* (midiInClose writes to wake_pipe) */
+            pr = poll(pfds, (nfds_t)nfds, -1);   /* (midiInClose writes to wake_pipe) */
         } while (pr < 0 && errno == EINTR && !m->quit.load(std::memory_order_acquire));
         if (pr <= 0) continue;
         if (pfds[0].revents & POLLIN) break;
@@ -2107,7 +2122,7 @@ DWORD WINAPI alsa_in_thread(void *arg)
                 size_t len = ev->data.ext.len;
                 for (size_t i = 0; i < len && !m->quit.load(std::memory_order_acquire); i++) {
                     uint8_t b = p[i];
-                    if (b == 0xF0) { sysex.clear(); sysex.push_back(b); continue; }
+                    if (b == 0xF0) { sysex.clear(); if (tt::try_vec_grow(sysex, 1)) sysex.push_back(b); continue; }
                     if (b >= 0xF8) continue;
                     if (sysex.empty()) continue;
                     if ((b & 0x80) && b != 0xF7) { sysex.clear(); continue; }

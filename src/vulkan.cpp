@@ -9735,7 +9735,7 @@ void rswap_free(rswap *r, VkDevice dev)
         delete r;
     rswap_drain_retired();
 }
-bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const std::vector<uint64_t> &mods, uint32_t drm, uint32_t count)
+bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const uint64_t *mods, size_t nmods, uint32_t drm, uint32_t count)
 {
     VkPhysicalDeviceMemoryProperties mp;
     { vk_nosuspend ns; __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE)(r->d->pd, &mp); }
@@ -9752,7 +9752,7 @@ bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, con
     for (uint32_t n = 0; n < count; n++) {
         VkImageFormatListCreateInfo flc = have_fl ? fl_snap : VkImageFormatListCreateInfo{};
         flc.pNext = NULL;
-        VkImageDrmFormatModifierListCreateInfoEXT ml = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, have_fl ? &flc : NULL, (uint32_t)mods.size(), mods.data() };
+        VkImageDrmFormatModifierListCreateInfoEXT ml = { VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT, have_fl ? &flc : NULL, (uint32_t)nmods, mods };
         VkExternalMemoryImageCreateInfo ext = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &ml, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
         VkImageCreateInfo ic = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext };
         if (ci->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) ic.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -9768,7 +9768,7 @@ bool make_images(rswap *r, VkDevice dev, const VkSwapchainCreateInfoKHR *ci, con
         {
             vk_nosuspend ns;
             VkResult res = __atomic_load_n(&tt_real_vkCreateImage, __ATOMIC_ACQUIRE)(dev, &ic, NULL, &im.image);
-            if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, mods.size(), res); return false; }
+            if (res != VK_SUCCESS) { TT_TRACE("remote swapchain: vkCreateImage(format %d, %zu modifiers) -> %d\n", ci->imageFormat, nmods, res); return false; }
             if (!tt::try_vec_grow(r->images, r->images.size() + 1)) {
                 __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)(dev, im.image, NULL);
                 return false;
@@ -10181,13 +10181,17 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
      * driver refuses them (usage, extent, memory), every modifier both sides take, as for a window
      * that is not fullscreen; then linear. Offering the scan-out ones only made a swapchain that
      * worked windowed fail with VK_ERROR_OUT_OF_DEVICE_MEMORY once its window was fullscreen. */
-    std::vector<std::vector<uint64_t>> tries;
+    struct ModSlice { const uint64_t *p; size_t n; };
+    static constexpr uint64_t linear_mod = 0;
+    ModSlice tries[3];
+    size_t ntries = 0;
     bool scan_try = nscan && nscan < mods.size();
-    if (scan_try) tries.emplace_back(mods.begin(), mods.begin() + nscan);
-    tries.push_back(mods);
-    if ((mods.size() > 1 || mods[0] != 0) && std::find(mods.begin(), mods.end(), (uint64_t)0) != mods.end()) tries.push_back(std::vector<uint64_t>{ 0 });
+    if (scan_try) tries[ntries++] = { mods.data(), nscan };
+    tries[ntries++] = { mods.data(), mods.size() };
+    if ((mods.size() > 1 || mods[0] != 0) && std::find(mods.begin(), mods.end(), (uint64_t)0) != mods.end())
+        tries[ntries++] = { &linear_mod, 1 };
     bool ok = false, full = false; uint32_t attempts = 0;
-    for (size_t t = 0; t < tries.size() && !ok && !r->lost; t++) {
+    for (size_t t = 0; t < ntries && !ok && !r->lost; t++) {
         if (t) {   /* what the attempt before left: here and at the owner */
             size_t prev_n = r->images.size();
             {
@@ -10201,8 +10205,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
             for (size_t i = 0; i < prev_n; i++) { m.id = (uint32_t)i; tt_xp_send(sock, &m, sizeof m, -1); }
         }
         attempts++;
-        ok = make_images(r, dev, ci, tries[t], drm, count);
-        full = ok && tries[t].size() == mods.size();
+        ok = make_images(r, dev, ci, tries[t].p, tries[t].n, drm, count);
+        full = ok && tries[t].n == mods.size();
     }
     r->scanout_refused = ok && scan_try && attempts > 1;
     test_last_create = attempts | ((uint32_t)(mods.size() > 255 ? 255 : mods.size()) << 8) | ((nscan > 255 ? 255 : nscan) << 16) | (r->scanout_refused ? 1u << 24 : 0) | (ok ? 1u << 25 : 0) | (full ? 1u << 26 : 0);
@@ -12879,9 +12883,9 @@ int tt_xp_test(HWND hwnd, int what)
                 dr->get_memory_fd = m_gfd; dr->get_modifier = m_gmod;
                 rs->dev = d1; rs->d = dev_ref(dr); rs->sock = sp[0]; rs->w = 64; rs->h = 64;
                 rs->fence = (VkFence)(uintptr_t)0x24CC;
-                std::vector<uint64_t> mods = { 0 };
+                const uint64_t mods[1] = { 0 };
                 h24_ns_hits = 0; h24_ns_bad = 0;
-                bool mi_ok = make_images(rs, d1, &ci, mods, 0x34325258u, 1);
+                bool mi_ok = make_images(rs, d1, &ci, mods, 1, 0x34325258u, 1);
                 rswap_free(rs, d1);   /* closes sp[0] and destroys image/mem/fence under vk_nosuspend */
                 /* make_images hits 8 ICD fns + rswap_free hits 3 ICD fns = 11 total */
                 if (mi_ok && h24_ns_hits == 11 && h24_ns_bad == 0 && tt_nosuspend == 0) bits |= 0x10;

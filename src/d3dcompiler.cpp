@@ -520,6 +520,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
             uint32_t clen = rd_w(pos + 1);
             if (clen < 2 || clen > prog_words - pos) return;
             in.len = clen; in.non_exec = true;
+            if (!tt::try_vec_grow(insts, insts.size() + 1u)) return;
             insts.push_back(in);
             pos += clen;
             continue;
@@ -548,6 +549,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                 }
             }
         }
+        if (!tt::try_vec_grow(insts, insts.size() + 1u)) return;
         insts.push_back(in);
         pos += ilen;
     }
@@ -597,7 +599,8 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
         for (int c = 0; c < 4; c++) swiz |= (uint32_t)((dst.mask & (1u << c)) ? c : first) << (2 * c);
         return (2u /* 4-comp */) | (1u << 2 /* SWIZZLE */) | (swiz << 4) | (1u << 20 /* 1D */);
     };
-    auto make_self_neg_mov = [&](const Sm4Op &dst, uint32_t sat, std::vector<uint32_t> &out) {
+    auto make_self_neg_mov = [&](const Sm4Op &dst, uint32_t sat, std::vector<uint32_t> &out) -> bool {
+        if (!tt::try_vec_grow(out, out.size() + 6u)) return false;
         uint32_t stok = self_swiz_tok(dst);
         out.push_back((6u << 24) | sat | 0x36u /* MOV */);
         out.push_back(dst.tok);
@@ -605,6 +608,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
         out.push_back(stok | 0x80000000u);
         out.push_back(0x00000041u /* EXT_OPERAND_MODIFIER | NEG */);
         out.push_back(dst.reg);
+        return true;
     };
 
     struct NegDef {
@@ -720,7 +724,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                             for (uint32_t w = 0; w < dst.len; w++) iwords_new.push_back(rd_w(dst.off + w));
                             iwords_new.push_back(new_stok);
                             for (uint32_t w = 1; w < nsrc.len; w++) iwords_new.push_back(rd_w(nsrc.off + w));
-                            make_self_neg_mov(dst, sat, iwords_new);
+                            if (!make_self_neg_mov(dst, sat, iwords_new)) return;
                         } else {
                             /* Case B2: nsrc clobbered/mutable; recover exact x = ineg(ineg(x)) from rD, convert, then float-negate */
                             uint32_t ilen2 = 1u + dst.len + src.len;
@@ -734,7 +738,7 @@ static void fix_dxbc_uint_neg(ID3DBlob_ **blob_p)
                             iwords_new.push_back(dst.reg);
                             iwords_new.push_back(self_swiz_tok(dst));
                             iwords_new.push_back(dst.reg);
-                            make_self_neg_mov(dst, sat, iwords_new);
+                            if (!make_self_neg_mov(dst, sat, iwords_new)) return;
                         }
                         repl[ii] = std::move(iwords_new);
                         replaced[ii] = 1;
@@ -1054,6 +1058,11 @@ struct guest_include_proxy final : ID3DInclude_ {
             }
         } else {
             o->copy[0] = 0;
+        }
+        if (!tt::try_vec_grow(st->files, st->files.size() + 1u)) {
+            delete o;
+            if (gdata && tt_probe_com_iface(st->inner, 2, true)) { tt::AppCall app; st->inner->Close(gdata); }
+            return E_OUTOFMEMORY_;
         }
         st->files.push_back(o);
         *data = o->copy;
@@ -2254,13 +2263,23 @@ void split_disasm_inst_lines(const char *text, size_t len, std::vector<std::stri
         if (end > i && text[end - 1] == '\r') end--;
         size_t s = i;
         while (s < end && (text[s] == ' ' || text[s] == '\t')) s++;
-        std::string line(text + s, end - s);
+        std::string line;
+        if (!tt::try_str_reserve(line, end - s)) return;
+        line.assign(text + s, end - s);
         if (in_block) {
-            if (!out.empty()) { out.back() += '\n'; out.back() += line; }
+            if (!out.empty()) {
+                size_t need = 0;
+                if (__builtin_add_overflow(out.back().size(), line.size() + 1u, &need) || !tt::try_str_reserve(out.back(), need))
+                    return;
+                out.back().push_back('\n');
+                out.back().append(line);
+            }
             if (line.find('}') != std::string::npos) in_block = false;
         } else if (!line.empty() && !(line.size() >= 2 && line[0] == '/' && line[1] == '/') && !is_shader_target_header(line)) {
-            out.push_back(line);
-            if (line.find('{') != std::string::npos && line.find('}') == std::string::npos) in_block = true;
+            bool opens = (line.find('{') != std::string::npos && line.find('}') == std::string::npos);
+            if (!tt::try_vec_grow(out, out.size() + 1u)) return;
+            out.push_back(std::move(line));
+            if (opens) in_block = true;
         }
         if (nl < len && text[nl] == '\0') break;
         i = nl + 1;

@@ -323,7 +323,7 @@ typedef BOOL (WINAPI *DSENUMCALLBACKA)(GUID *guid, const char *desc, const char 
 struct EnumA { DSENUMCALLBACKA cb; void *ctx; };
 /* defined in one dsound*.cpp file and used by the others */
 const K32 &k32();
-std::vector<BYTE> copy_format(const WAVEFORMATEX *w);
+bool copy_format(const WAVEFORMATEX *w, std::vector<BYTE> &out);
 HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allow_extra);
 void normalize_format(std::vector<BYTE> &v);
 HRESULT WINAPI get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written);

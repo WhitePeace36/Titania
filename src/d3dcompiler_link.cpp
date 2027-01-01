@@ -241,13 +241,48 @@ TT_GUID(IID_ID3D11FunctionLinkingGraph_, 0x54133220, 0x1ce8, 0x43d3, 0x82, 0x36,
 
 inline uint32_t rd32(const unsigned char *p) { return tt_rd32_le(p); }
 inline void wr32(unsigned char *p, uint32_t v) { tt_wr32_le(p, v); }
+inline bool str_append(std::string &s, const char *p, size_t n)
+{
+    if (!n) return true;
+    size_t need = 0;
+    if (!tt::checked_add(s.size(), n, &need) || !tt::try_str_reserve(s, need)) return false;
+    s.append(p, n);
+    return true;
+}
+inline bool str_append(std::string &s, const char *p) { return str_append(s, p, strlen(p)); }
+inline bool str_append(std::string &s, const std::string &o) { return str_append(s, o.data(), o.size()); }
+inline bool str_append_ch(std::string &s, char c) { return str_append(s, &c, 1); }
+inline bool str_assign(std::string &s, const char *p, size_t n) { s.clear(); return str_append(s, p, n); }
+inline bool str_assign(std::string &s, const char *p) { return str_assign(s, p, strlen(p)); }
+inline bool str_assign(std::string &s, const std::string &o) { return str_assign(s, o.data(), o.size()); }
+template <typename V, typename U>
+inline bool try_push(V &v, U &&x)
+{
+    size_t need = 0;
+    if (!tt::checked_add(v.size(), (size_t)1u, &need) || !tt::try_vec_grow(v, need)) return false;
+    v.push_back(std::forward<U>(x));
+    return true;
+}
+template <typename M>
+inline bool try_copy_map(const M &src, M &dst)
+{
+    dst.clear();
+    for (const auto &kv : src) {
+        if (!tt::try_hash_insert_probe(dst)) { dst.clear(); return false; }
+        dst.emplace(kv.first, kv.second);
+    }
+    return true;
+}
+inline bool buf_append_cstr(tt::TryBuf &b, const char *s) { return b.append(s, strlen(s)); }
+inline bool buf_append_str(tt::TryBuf &b, const std::string &s) { return b.append(s.data(), s.size()); }
+inline bool buf_append_ch(tt::TryBuf &b, char c) { return b.append(&c, 1); }
+
 inline bool read_cstr(const unsigned char *base, size_t size, uint32_t off, std::string &out)
 {
     if (off >= size) return false;
     const unsigned char *end = (const unsigned char *)memchr(base + off, 0, size - off);
     if (!end) return false;
-    out.assign((const char *)(base + off), (size_t)(end - (base + off)));
-    return true;
+    return str_assign(out, (const char *)(base + off), (size_t)(end - (base + off)));
 }
 
 /* ============================================================================
@@ -260,24 +295,38 @@ struct asm_state {
     bool is_ps = false;
     int major = 0, minor = 0;
     bool has_version = false;
+    bool oom = false;
     std::vector<uint32_t> code;
 
-    void err(const std::string &msg)
+    void err(const char *msg)
     {
         char buf[64];
         snprintf(buf, sizeof buf, "(%d): error: ", line);
-        errors += file.empty() ? "memory" : file;
-        errors += buf;
-        errors += msg;
-        errors += '\n';
+        if (!str_append(errors, file.empty() ? "memory" : file.c_str()) ||
+            !str_append(errors, buf) ||
+            !str_append(errors, msg) ||
+            !str_append_ch(errors, '\n'))
+            oom = true;
+    }
+    void err_q(const char *prefix, const std::string &arg, const char *suffix = "")
+    {
+        char buf[64];
+        snprintf(buf, sizeof buf, "(%d): error: ", line);
+        if (!str_append(errors, file.empty() ? "memory" : file.c_str()) ||
+            !str_append(errors, buf) ||
+            !str_append(errors, prefix) ||
+            !str_append(errors, arg) ||
+            !str_append(errors, suffix) ||
+            !str_append_ch(errors, '\n'))
+            oom = true;
     }
 };
 
-std::string to_lower_ascii(const std::string &s)
+bool try_to_lower_ascii(const std::string &s, std::string &out)
 {
-    std::string r = s;
-    for (char &c : r) c = (char)tolower((unsigned char)c);
-    return r;
+    if (!str_assign(out, s)) return false;
+    for (char &c : out) c = (char)tolower((unsigned char)c);
+    return true;
 }
 
 struct GuestCStr {
@@ -315,6 +364,7 @@ bool expand_macros_buf(const std::string &in, const std::unordered_map<std::stri
 {
     if (tt_stack_ends(32768)) return false;
     bool in_q = false;
+    std::string id;
     for (size_t i = 0; i < in.size(); ) {
         if (in[i] == '"') {
             in_q = !in_q;
@@ -322,12 +372,13 @@ bool expand_macros_buf(const std::string &in, const std::unordered_map<std::stri
         } else if (!in_q && (isalpha((unsigned char)in[i]) || in[i] == '_')) {
             size_t j = i + 1;
             while (j < in.size() && (isalnum((unsigned char)in[j]) || in[j] == '_')) j++;
-            std::string id = in.substr(i, j - i);
+            if (!str_assign(id, in.data() + i, j - i)) return false;
             auto it = macros.find(id);
             if (it != macros.end() && !active.count(id)) {
-                active.insert(id);
+                if (!tt::try_hash_insert_probe(active, id.size() + 1u)) return false;
+                auto ins = active.insert(std::move(id));
                 bool ok = expand_macros_buf(it->second, macros, active, dst);
-                active.erase(id);
+                active.erase(ins.first);
                 if (!ok) return false;
             } else {
                 if (!dst.append(id.data(), id.size())) return false;
@@ -451,12 +502,12 @@ bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, 
                   bool &result, std::string &errors)
 {
     /* First resolve defined(X) / defined X before macro expansion */
-    std::string pre;
+    std::string pre, id, sym;
     for (size_t i = 0; i < raw.size(); ) {
         if (isalpha((unsigned char)raw[i]) || raw[i] == '_') {
             size_t j = i + 1;
             while (j < raw.size() && (isalnum((unsigned char)raw[j]) || raw[j] == '_')) j++;
-            std::string id = raw.substr(i, j - i);
+            if (!str_assign(id, raw.data() + i, j - i)) { str_append(errors, "error: out of memory\n"); return false; }
             if (id == "defined") {
                 size_t k = j;
                 while (k < raw.size() && (raw[k] == ' ' || raw[k] == '\t')) k++;
@@ -464,34 +515,34 @@ bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, 
                 if (k < raw.size() && raw[k] == '(') { paren = true; k++; while (k < raw.size() && (raw[k] == ' ' || raw[k] == '\t')) k++; }
                 size_t ne = k;
                 while (ne < raw.size() && (isalnum((unsigned char)raw[ne]) || raw[ne] == '_')) ne++;
-                if (ne == k) { errors += "error: malformed defined() in #if\n"; return false; }
-                std::string sym = raw.substr(k, ne - k);
+                if (ne == k) { str_append(errors, "error: malformed defined() in #if\n"); return false; }
+                if (!str_assign(sym, raw.data() + k, ne - k)) { str_append(errors, "error: out of memory\n"); return false; }
                 if (paren) {
                     while (ne < raw.size() && (raw[ne] == ' ' || raw[ne] == '\t')) ne++;
-                    if (ne >= raw.size() || raw[ne] != ')') { errors += "error: missing ')' in defined()\n"; return false; }
+                    if (ne >= raw.size() || raw[ne] != ')') { str_append(errors, "error: missing ')' in defined()\n"); return false; }
                     ne++;
                 }
-                pre += macros.count(sym) ? " 1 " : " 0 ";
+                if (!str_append(pre, macros.count(sym) ? " 1 " : " 0 ")) { str_append(errors, "error: out of memory\n"); return false; }
                 i = ne;
                 continue;
             }
-            pre += id;
+            if (!str_append(pre, id)) { str_append(errors, "error: out of memory\n"); return false; }
             i = j;
         } else {
-            pre += raw[i++];
+            if (!str_append_ch(pre, raw[i++])) { str_append(errors, "error: out of memory\n"); return false; }
         }
     }
     tt::TryBuf exp;
     std::unordered_set<std::string> active;
     if (!expand_macros_buf(pre, macros, active, exp) || !exp.append("", 1)) {
-        errors += "error: macro expansion failed in #if\n";
+        str_append(errors, "error: macro expansion failed in #if\n");
         return false;
     }
     pp_expr_eval ev{ exp.data() };
     int64_t val = ev.parse_or();
     ev.skip();
     if (!ev.ok || *ev.p != '\0') {
-        errors += "error: invalid #if expression\n";
+        str_append(errors, "error: invalid #if expression\n");
         return false;
     }
     result = (val != 0);
@@ -575,7 +626,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     while (pos < clean_len) {
         const char *nlp = (const char *)memchr(sbuf + pos, '\n', clean_len - pos);
         size_t nl = nlp ? (size_t)(nlp - sbuf) : clean_len;
-        line.assign(sbuf + pos, nl - pos);
+        if (!str_assign(line, sbuf + pos, nl - pos)) { str_append(errors, "error: out of memory\n"); return false; }
         pos = nl < clean_len ? nl + 1 : nl;
 
         /* Strip // and ; comments (outside quotes) */
@@ -595,7 +646,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
             while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) s++;
             size_t e = s;
             while (e < line.size() && isalpha((unsigned char)line[e])) e++;
-            dir.assign(line, s, e - s);
+            if (!str_assign(dir, line.data() + s, e - s)) { str_append(errors, "error: out of memory\n"); return false; }
             size_t a = e;
             while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) a++;
 
@@ -605,25 +656,31 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 bool cond = false;
                 if (parent) {
                     if (dir == "if") {
-                        if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
+                        std::string expr;
+                        if (!str_assign(expr, line.data() + a, line.size() - a)) { str_append(errors, "error: out of memory\n"); return false; }
+                        if (!eval_pp_cond(expr, macros, cond, errors)) return false;
                     } else {
                         size_t ne = a;
                         while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
-                        if (ne == a) { errors += "error: missing identifier in #" + dir + "\n"; return false; }
-                        bool defd = macros.count(line.substr(a, ne - a)) != 0;
+                        if (ne == a) { str_append(errors, "error: missing identifier in #"); str_append(errors, dir); str_append_ch(errors, '\n'); return false; }
+                        std::string sym;
+                        if (!str_assign(sym, line.data() + a, ne - a)) { str_append(errors, "error: out of memory\n"); return false; }
+                        bool defd = macros.count(sym) != 0;
                         cond = (dir == "ifdef") ? defd : !defd;
                     }
                 }
-                conds.push_back({ parent, cond, cond, false });
+                if (!try_push(conds, CondFrame{ parent, cond, cond, false })) { str_append(errors, "error: out of memory\n"); return false; }
                 if (!append_nl()) return false;
                 line_no++;
                 continue;
             } else if (dir == "elif") {
-                if (conds.empty() || conds.back().seen_else) { errors += "error: unexpected #elif\n"; return false; }
+                if (conds.empty() || conds.back().seen_else) { str_append(errors, "error: unexpected #elif\n"); return false; }
                 auto &cf = conds.back();
                 if (cf.parent_active && !cf.any_taken) {
                     bool cond = false;
-                    if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
+                    std::string expr;
+                    if (!str_assign(expr, line.data() + a, line.size() - a)) { str_append(errors, "error: out of memory\n"); return false; }
+                    if (!eval_pp_cond(expr, macros, cond, errors)) return false;
                     cf.this_active = cond;
                     if (cond) cf.any_taken = true;
                 } else {
@@ -633,7 +690,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 line_no++;
                 continue;
             } else if (dir == "else") {
-                if (conds.empty() || conds.back().seen_else) { errors += "error: unexpected #else\n"; return false; }
+                if (conds.empty() || conds.back().seen_else) { str_append(errors, "error: unexpected #else\n"); return false; }
                 auto &cf = conds.back();
                 cf.seen_else = true;
                 cf.this_active = cf.parent_active && !cf.any_taken;
@@ -642,7 +699,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 line_no++;
                 continue;
             } else if (dir == "endif") {
-                if (conds.empty()) { errors += "error: unexpected #endif\n"; return false; }
+                if (conds.empty()) { str_append(errors, "error: unexpected #endif\n"); return false; }
                 conds.pop_back();
                 if (!append_nl()) return false;
                 line_no++;
@@ -658,31 +715,42 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
             if (dir == "define") {
                 size_t ne = a;
                 while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
-                std::string name = line.substr(a, ne - a);
+                std::string name, val;
+                if (!str_assign(name, line.data() + a, ne - a)) { str_append(errors, "error: out of memory\n"); return false; }
                 while (ne < line.size() && (line[ne] == ' ' || line[ne] == '\t')) ne++;
-                std::string val = line.substr(ne);
+                if (!str_assign(val, line.data() + ne, line.size() - ne)) { str_append(errors, "error: out of memory\n"); return false; }
                 while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
-                if (!name.empty()) macros[name] = val;
+                if (!name.empty()) {
+                    auto it = macros.find(name);
+                    if (it != macros.end()) {
+                        it->second = std::move(val);
+                    } else {
+                        if (!tt::try_hash_insert_probe(macros)) { str_append(errors, "error: out of memory\n"); return false; }
+                        macros.emplace(std::move(name), std::move(val));
+                    }
+                }
                 if (!append_nl()) return false;
             } else if (dir == "undef") {
                 size_t ne = a;
                 while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
-                macros.erase(line.substr(a, ne - a));
+                std::string name;
+                if (!str_assign(name, line.data() + a, ne - a)) { str_append(errors, "error: out of memory\n"); return false; }
+                macros.erase(name);
                 if (!append_nl()) return false;
             } else if (dir == "line") {
                 if (!out.append(line.data(), line.size()) || !out.append("\n", 1)) {
-                    errors += "error: out of memory\n";
+                    str_append(errors, "error: out of memory\n");
                     return false;
                 }
             } else if (dir == "include") {
                 if (!inc || a >= line.size() || (line[a] != '"' && line[a] != '<')) {
-                    errors += "error: invalid or unsupported #include directive\n";
+                    str_append(errors, "error: invalid or unsupported #include directive\n");
                     return false;
                 }
                 char close = line[a] == '"' ? '"' : '>';
                 size_t endq = line.find(close, a + 1);
-                if (endq == std::string::npos) { errors += "error: unterminated #include\n"; return false; }
-                inc_name.assign(line, a + 1, endq - a - 1);
+                if (endq == std::string::npos) { str_append(errors, "error: unterminated #include\n"); return false; }
+                if (!str_assign(inc_name, line.data() + a + 1, endq - a - 1)) { str_append(errors, "error: out of memory\n"); return false; }
                 const void *idata = nullptr;
                 UINT ibytes = 0;
                 HRESULT ihr = E_FAIL;
@@ -722,7 +790,9 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     ihr = inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), nested ? src : nullptr, &idata, &ibytes);
                 }
                 if (ihr < 0 || !idata) {
-                    errors += "error: failed to open include '" + inc_name + "'\n";
+                    str_append(errors, "error: failed to open include '");
+                    str_append(errors, inc_name);
+                    str_append(errors, "'\n");
                     return false;
                 }
                 struct AsmIncUndo { ID3DInclude_ *inc; const void *data; bool guest; };
@@ -750,12 +820,16 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 asm_close_inc(inc, idata, is_guest_inc);
                 if (!ok || !append_nl()) return false;
             } else if (dir == "error") {
-                errors += "error: #error " + line.substr(a) + "\n";
+                str_append(errors, "error: #error ");
+                str_append(errors, line.data() + a, line.size() - a);
+                str_append_ch(errors, '\n');
                 return false;
             } else if (dir == "pragma" || dir.empty()) {
                 if (!append_nl()) return false;
             } else {
-                errors += "error: unsupported preprocessor directive '#" + dir + "'\n";
+                str_append(errors, "error: unsupported preprocessor directive '#");
+                str_append(errors, dir);
+                str_append(errors, "'\n");
                 return false;
             }
         } else if (is_active()) {
@@ -804,7 +878,13 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
                 errors += "error: unreadable macro string\n";
                 return false;
             }
-            (*macros)[std::move(name)] = std::move(val);
+            auto mit = macros->find(name);
+            if (mit != macros->end()) {
+                mit->second = std::move(val);
+            } else {
+                if (!tt::try_hash_insert_probe(*macros)) { str_append(errors, "error: out of memory\n"); return false; }
+                macros->emplace(std::move(name), std::move(val));
+            }
         }
     }
     return preprocess_asm_impl(src, len, filename, *macros, inc, is_guest_inc, out, errors, false);
@@ -840,7 +920,8 @@ bool parse_int_expr(const char *&p, int &out)
 
 bool parse_reg_base(const std::string &tok, bool is_ps, int major, int minor, bool is_rel_base, uint32_t &reg_type, uint32_t &reg_num)
 {
-    std::string s = to_lower_ascii(tok);
+    std::string s;
+    if (!try_to_lower_ascii(tok, s)) return false;
     if (s == "opos") { if (is_ps || major >= 3) return false; reg_type = 4; reg_num = 0; return true; }
     if (s == "ofog") { if (is_ps || major >= 3) return false; reg_type = 4; reg_num = 1; return true; }
     if (s == "opts") { if (is_ps || major >= 3) return false; reg_type = 4; reg_num = 2; return true; }
@@ -1018,7 +1099,8 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
     /* Extract trailing _bias, _bx2, _x2, _dz, _dw, _abs modifiers from base_part (if no dot) or tail_part */
     if (!is_dst) {
         auto strip_mod = [&](std::string &target) {
-            std::string lo = to_lower_ascii(target);
+            std::string lo;
+            if (!try_to_lower_ascii(target, lo)) return false;
             struct { const char *sfx; uint32_t mod; } mods[] = {
                 { "_bias", 2 }, { "_bx2", 4 }, { "_x2", 7 }, { "_dz", 9 }, { "_dw", 10 }, { "_abs", 11 }
             };
@@ -1041,10 +1123,11 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
 
     /* Allow bare register prefixes (c[0], c[a0.x], v[a0.x], etc.) when [...] index is present */
     if (lb != std::string::npos) {
-        std::string lo = to_lower_ascii(base_part);
+        std::string lo;
+        if (!try_to_lower_ascii(base_part, lo)) return false;
         if (lo == "c" || lo == "v" || lo == "r" || lo == "o" || lo == "i" || lo == "b" ||
             lo == "t" || lo == "s" || lo == "oc" || lo == "od" || lo == "ot") {
-            base_part += '0';
+            if (!str_append_ch(base_part, '0')) return false;
         }
     }
 
@@ -1144,7 +1227,7 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
             if (rtype != 3 && rtype != 15) return false;
             if (rtype == 3 && is_ps) return false; /* t# is not an address register */
             if (rtype == 15 && !rsw.empty()) return false; /* aL is scalar: no swizzle */
-            if (rtype == 3 && major == 1 && to_lower_ascii(rsw) != "x") return false; /* vs_1_1 requires a0.x */
+            if (rtype == 3 && major == 1 && (rsw.size() != 1 || (rsw[0] != 'x' && rsw[0] != 'X'))) return false; /* vs_1_1 requires a0.x */
             uint32_t sw = 0xE4;
             if (!rsw.empty() && !parse_swizzle(rsw, sw)) return false;
             out.has_rel = true;
@@ -1183,7 +1266,8 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
 
 bool parse_dcl_usage(const std::string &sfx, bool &is_sampler, uint32_t &usage_tok)
 {
-    std::string s = to_lower_ascii(sfx);
+    std::string s;
+    if (!try_to_lower_ascii(sfx, s)) return false;
     is_sampler = false;
     if (s.empty()) { usage_tok = 0x80000000u; return true; }
     if (s == "2d") { is_sampler = true; usage_tok = 0x80000000u | (2u << 27); return true; }
@@ -1272,7 +1356,9 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                 if (end != p) st.line = (int)ln;
                 const char *q1 = strchr(end, '"');
                 const char *q2 = q1 ? strchr(q1 + 1, '"') : nullptr;
-                if (q1 && q2) st.file.assign(q1 + 1, (size_t)(q2 - q1 - 1));
+                if (q1 && q2) {
+                    if (!str_assign(st.file, q1 + 1, (size_t)(q2 - q1 - 1))) { st.oom = true; goto fail; }
+                }
                 continue;
             }
             st.line++;
@@ -1283,9 +1369,9 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
         if (line[0] == '+') {
             if (!st.has_version || !st.is_ps || st.major != 1) { st.err("coissue only allowed in ps_1_x"); goto fail; }
             coissue = true;
-            line = line.substr(1);
+            line.erase(0, 1);
             size_t k = 0; while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) k++;
-            line = line.substr(k);
+            line.erase(0, k);
         }
 
         bool predicated = false;
@@ -1296,20 +1382,23 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
             }
             size_t rp = line.find(')');
             if (rp == std::string::npos) { st.err("unterminated predicate"); goto fail; }
-            std::string pstr = line.substr(1, rp - 1);
+            std::string pstr;
+            if (!str_assign(pstr, line.data() + 1, rp - 1)) { st.oom = true; goto fail; }
             if (!parse_operand(pstr, false, st.is_ps, st.major, st.minor, 0, 0, pred_op)) {
                 st.err("invalid predicate operand"); goto fail;
             }
             predicated = true;
-            line = line.substr(rp + 1);
+            line.erase(0, rp + 1);
             size_t k = 0; while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) k++;
-            line = line.substr(k);
+            line.erase(0, k);
         }
 
         size_t sp = 0;
         while (sp < line.size() && line[sp] != ' ' && line[sp] != '\t') sp++;
-        std::string head = to_lower_ascii(line.substr(0, sp));
-        std::string rest = sp < line.size() ? line.substr(sp) : "";
+        std::string head, rest;
+        if (!str_assign(head, line.data(), sp)) { st.oom = true; goto fail; }
+        for (char &c : head) c = (char)tolower((unsigned char)c);
+        if (sp < line.size() && !str_assign(rest, line.data() + sp, line.size() - sp)) { st.oom = true; goto fail; }
 
         /* Parse version header if not yet seen */
         if (!st.has_version) {
@@ -1319,23 +1408,23 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                 char sep = head[2];
                 if (head[3] >= '1' && head[3] <= '3' && head[4] == sep) {
                     st.major = head[3] - '0';
-                    std::string min_s = head.substr(5);
-                    if (min_s == "0") st.minor = 0;
-                    else if (min_s == "1") st.minor = 1;
-                    else if (min_s == "2") st.minor = 2;
-                    else if (min_s == "3") st.minor = 3;
-                    else if (min_s == "4") st.minor = 4;
-                    else if (min_s == "x") st.minor = 1;
-                    else if (min_s == "sw") st.minor = 0xFF;
-                    else { st.err("invalid shader version '" + head + "'"); goto fail; }
+                    const char *min_s = head.c_str() + 5;
+                    if (!strcmp(min_s, "0")) st.minor = 0;
+                    else if (!strcmp(min_s, "1")) st.minor = 1;
+                    else if (!strcmp(min_s, "2")) st.minor = 2;
+                    else if (!strcmp(min_s, "3")) st.minor = 3;
+                    else if (!strcmp(min_s, "4")) st.minor = 4;
+                    else if (!strcmp(min_s, "x")) st.minor = 1;
+                    else if (!strcmp(min_s, "sw")) st.minor = 0xFF;
+                    else { st.err_q("invalid shader version '", head, "'"); goto fail; }
                     uint32_t ver = (st.is_ps ? 0xFFFF0000u : 0xFFFE0000u) | ((uint32_t)st.major << 8) | (uint32_t)st.minor;
-                    st.code.push_back(ver);
+                    if (!try_push(st.code, ver)) { st.oom = true; goto fail; }
                     st.has_version = true;
                     st.line++;
                     continue;
                 }
             }
-            st.err("expected shader version header (e.g. vs_2_0 / ps_2_0 / vs_3_0 / ps_3_0), got '" + head + "'");
+            st.err_q("expected shader version header (e.g. vs_2_0 / ps_2_0 / vs_3_0 / ps_3_0), got '", head, "'");
             goto fail;
         }
 
@@ -1352,7 +1441,8 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                     size_t a0 = i; while (a0 < seg_end && (rest[a0] == ' ' || rest[a0] == '\t')) a0++;
                     size_t a1 = seg_end; while (a1 > a0 && (rest[a1 - 1] == ' ' || rest[a1 - 1] == '\t')) a1--;
                     if (a1 == a0) { st.err("empty operand in argument list"); goto fail; }
-                    args.push_back(rest.substr(a0, a1 - a0));
+                    std::string arg;
+                    if (!str_assign(arg, rest.data() + a0, a1 - a0) || !try_push(args, std::move(arg))) { st.oom = true; goto fail; }
                     if (comma == std::string::npos || comma >= r1) break;
                     i = comma + 1;
                 }
@@ -1362,13 +1452,17 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
         /* Special directives: def (0x51), defi (0x30), defb (0x2f), dcl* */
         if (head == "def" || head == "defi" || head == "defb") {
             size_t need = (head == "defb") ? 2 : 5;
-            if (args.size() != need) { st.err(head + " requires " + std::to_string(need) + " arguments"); goto fail; }
+            if (args.size() != need) {
+                char msg[96];
+                snprintf(msg, sizeof msg, "%s requires %zu arguments", head.c_str(), need);
+                st.err(msg);
+                goto fail;
+            }
             asm_operand dst{};
-            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, 0, 0, dst)) { st.err("invalid destination in " + head); goto fail; }
+            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, 0, 0, dst)) { st.err_q("invalid destination in ", head); goto fail; }
             uint32_t op = (head == "def") ? 0x51u : (head == "defi") ? 0x30u : 0x2Fu;
             uint32_t plen = (uint32_t)need;
-            st.code.push_back(op | (st.major >= 2 ? (plen << 24) : 0));
-            st.code.push_back(dst.tok);
+            if (!try_push(st.code, op | (st.major >= 2 ? (plen << 24) : 0)) || !try_push(st.code, dst.tok)) { st.oom = true; goto fail; }
             if (head == "def") {
                 for (int k = 1; k <= 4; k++) {
                     char *ep = nullptr;
@@ -1376,7 +1470,7 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                     if (ep != args[k].c_str() && (*ep == 'f' || *ep == 'F')) ep++;
                     if (ep == args[k].c_str() || *ep != '\0') { st.err("invalid float constant"); goto fail; }
                     uint32_t bits; memcpy(&bits, &f, 4);
-                    st.code.push_back(bits);
+                    if (!try_push(st.code, bits)) { st.oom = true; goto fail; }
                 }
             } else if (head == "defi") {
                 for (int k = 1; k <= 4; k++) {
@@ -1390,13 +1484,14 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                     unsigned long uv = strtoul(p, &ep, 0);
                     if (ep == p || *ep != '\0') { st.err("invalid int constant"); goto fail; }
                     int32_t iv = neg ? (int32_t)(0u - (uint32_t)uv) : (int32_t)(uint32_t)uv;
-                    st.code.push_back((uint32_t)iv);
+                    if (!try_push(st.code, (uint32_t)iv)) { st.oom = true; goto fail; }
                 }
             } else {
-                std::string bv = to_lower_ascii(args[1]);
+                std::string bv;
+                if (!try_to_lower_ascii(args[1], bv)) { st.oom = true; goto fail; }
                 uint32_t v = (bv == "true" || bv == "1") ? 1u : (bv == "false" || bv == "0") ? 0u : 2u;
                 if (v == 2u) { st.err("invalid bool constant"); goto fail; }
-                st.code.push_back(v);
+                if (!try_push(st.code, v)) { st.oom = true; goto fail; }
             }
             st.line++;
             continue;
@@ -1404,7 +1499,8 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
 
         if (head == "dcl" || head.compare(0, 4, "dcl_") == 0) {
             if (args.size() != 1) { st.err("dcl requires 1 register argument"); goto fail; }
-            std::string sfx = head.size() > 4 ? head.substr(4) : "";
+            std::string sfx;
+            if (head.size() > 4 && !str_assign(sfx, head.data() + 4, head.size() - 4)) { st.oom = true; goto fail; }
             uint32_t dst_mods = 0;
             /* strip trailing _pp / _centroid from dcl_* (requiring '_' delimiter or full suffix match) */
             auto strip_dcl_mod = [&](const char *m, uint32_t bit) {
@@ -1425,52 +1521,54 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
             if (!st.is_ps && dst_mods != 0) { st.err("dcl modifiers not allowed in vertex shader"); goto fail; }
             bool is_sampler = false;
             uint32_t usage_tok = 0;
-            if (!parse_dcl_usage(sfx, is_sampler, usage_tok)) { st.err("unknown dcl semantic '" + head + "'"); goto fail; }
+            if (!parse_dcl_usage(sfx, is_sampler, usage_tok)) { st.err_q("unknown dcl semantic '", head, "'"); goto fail; }
             asm_operand dst{};
-            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, dst_mods, 0, dst)) { st.err("invalid dcl register '" + args[0] + "'"); goto fail; }
+            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, dst_mods, 0, dst)) { st.err_q("invalid dcl register '", args[0], "'"); goto fail; }
             (void)is_sampler;
-            st.code.push_back(31u | (st.major >= 2 ? (2u << 24) : 0));
-            st.code.push_back(usage_tok);
-            st.code.push_back(dst.tok);
+            if (!try_push(st.code, 31u | (st.major >= 2 ? (2u << 24) : 0)) ||
+                !try_push(st.code, usage_tok) ||
+                !try_push(st.code, dst.tok)) { st.oom = true; goto fail; }
             st.line++;
             continue;
         }
 
         /* Extract instruction modifiers: _sat, _pp, _centroid, _x2/_x4/_x8/_d2/_d4/_d8, and comparison ops _gt/_eq/... */
         uint32_t dst_mods = 0, dst_shift = 0, cmp_ctrl = 0;
-        std::string base_op = head;
+        std::string base_op;
+        if (!str_assign(base_op, head)) { st.oom = true; goto fail; }
         while (true) {
             size_t us = base_op.rfind('_');
             if (us == std::string::npos) break;
-            std::string suf = base_op.substr(us + 1);
-            if (suf == "sat") { dst_mods |= 1; base_op.resize(us); }
-            else if (suf == "pp") { dst_mods |= 2; base_op.resize(us); }
-            else if (suf == "centroid") { dst_mods |= 4; base_op.resize(us); }
-            else if (suf == "x2" || suf == "x4" || suf == "x8" || suf == "d2" || suf == "d4" || suf == "d8") {
-                if (dst_shift != 0 || !st.is_ps || st.major != 1) { st.err("invalid shift modifier on '" + head + "'"); goto fail; }
-                dst_shift = (suf == "x2") ? 1 : (suf == "x4") ? 2 : (suf == "x8") ? 3 :
-                            (suf == "d2") ? 15 : (suf == "d4") ? 14 : 13;
+            const char *suf = base_op.c_str() + us + 1;
+            if (!strcmp(suf, "sat")) { dst_mods |= 1; base_op.resize(us); }
+            else if (!strcmp(suf, "pp")) { dst_mods |= 2; base_op.resize(us); }
+            else if (!strcmp(suf, "centroid")) { dst_mods |= 4; base_op.resize(us); }
+            else if (!strcmp(suf, "x2") || !strcmp(suf, "x4") || !strcmp(suf, "x8") ||
+                     !strcmp(suf, "d2") || !strcmp(suf, "d4") || !strcmp(suf, "d8")) {
+                if (dst_shift != 0 || !st.is_ps || st.major != 1) { st.err_q("invalid shift modifier on '", head, "'"); goto fail; }
+                dst_shift = !strcmp(suf, "x2") ? 1 : !strcmp(suf, "x4") ? 2 : !strcmp(suf, "x8") ? 3 :
+                            !strcmp(suf, "d2") ? 15 : !strcmp(suf, "d4") ? 14 : 13;
                 base_op.resize(us);
             }
-            else if (suf == "gt") { cmp_ctrl = 1; base_op.resize(us); }
-            else if (suf == "eq") { cmp_ctrl = 2; base_op.resize(us); }
-            else if (suf == "ge") { cmp_ctrl = 3; base_op.resize(us); }
-            else if (suf == "lt") { cmp_ctrl = 4; base_op.resize(us); }
-            else if (suf == "ne") { cmp_ctrl = 5; base_op.resize(us); }
-            else if (suf == "le") { cmp_ctrl = 6; base_op.resize(us); }
+            else if (!strcmp(suf, "gt")) { cmp_ctrl = 1; base_op.resize(us); }
+            else if (!strcmp(suf, "eq")) { cmp_ctrl = 2; base_op.resize(us); }
+            else if (!strcmp(suf, "ge")) { cmp_ctrl = 3; base_op.resize(us); }
+            else if (!strcmp(suf, "lt")) { cmp_ctrl = 4; base_op.resize(us); }
+            else if (!strcmp(suf, "ne")) { cmp_ctrl = 5; base_op.resize(us); }
+            else if (!strcmp(suf, "le")) { cmp_ctrl = 6; base_op.resize(us); }
             else break;
         }
-        if (!st.is_ps && (dst_mods & 6u)) { st.err("invalid vertex shader modifier on '" + head + "'"); goto fail; }
+        if (!st.is_ps && (dst_mods & 6u)) { st.err_q("invalid vertex shader modifier on '", head, "'"); goto fail; }
         if (cmp_ctrl != 0) {
             if (base_op == "if") base_op = "ifc";
             else if (base_op == "break") base_op = "breakc";
         }
 
         const asm_op_info *info = find_asm_op(base_op);
-        if (!info) { st.err("unknown instruction '" + head + "'"); goto fail; }
+        if (!info) { st.err_q("unknown instruction '", head, "'"); goto fail; }
         if (st.major >= 2 && ((info->op >= 67 && info->op <= 77) || (info->op >= 82 && info->op <= 87) ||
                               info->op == 89 || info->op == 0xFFFD || base_op == "texcrd")) {
-            st.err("SM1-only instruction '" + head + "' not allowed in SM2+"); goto fail;
+            st.err_q("SM1-only instruction '", head, "' not allowed in SM2+"); goto fail;
         }
 
         int expected_total = info->dsts + info->srcs;
@@ -1482,38 +1580,42 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                 size_t want = (st.major == 1 && st.minor == 4) ? 2 : 3;
                 if (args.size() != want) { st.err("wrong operand count for 'texld'"); goto fail; }
             } else {
-                if (args.size() < 1 || args.size() > 2) { st.err(base_op + " expects 1 or 2 operands"); goto fail; }
+                if (args.size() < 1 || args.size() > 2) { st.err_q("", base_op, " expects 1 or 2 operands"); goto fail; }
             }
         } else if ((int)args.size() != expected_total) {
-            st.err("wrong operand count for '" + head + "'");
+            st.err_q("wrong operand count for '", head, "'");
             goto fail;
         }
 
-        std::vector<uint32_t> params;
+        uint32_t params[16];
+        size_t nparams = 0;
         if (predicated && info->dsts == 0) {
-            params.push_back(pred_op.tok);
+            params[nparams++] = pred_op.tok;
             predicated = false;
         }
         for (size_t a = 0; a < args.size(); a++) {
             bool is_dst = ((int)a < info->dsts);
             asm_operand op{};
             if (!parse_operand(args[a], is_dst, st.is_ps, st.major, st.minor, is_dst ? dst_mods : 0, is_dst ? dst_shift : 0, op)) {
-                st.err("invalid operand '" + args[a] + "'");
+                st.err_q("invalid operand '", args[a], "'");
                 goto fail;
             }
-            params.push_back(op.tok);
-            if (op.has_rel && st.major >= 2) params.push_back(op.rel_tok);
-            if (is_dst && predicated) { params.push_back(pred_op.tok); predicated = false; }
+            if (nparams >= 14) { st.err("too many operand tokens"); goto fail; }
+            params[nparams++] = op.tok;
+            if (op.has_rel && st.major >= 2) params[nparams++] = op.rel_tok;
+            if (is_dst && predicated) { params[nparams++] = pred_op.tok; predicated = false; }
         }
-        if (predicated) params.push_back(pred_op.tok);
+        if (predicated && nparams < 16) params[nparams++] = pred_op.tok;
 
         uint32_t ctrl = info->ctrl | cmp_ctrl;
         uint32_t op_tok = info->op | ((ctrl & 0xFFu) << 16);
-        if (st.major >= 2 && info->op != 0xFFFD) op_tok |= ((uint32_t)params.size() & 0xFu) << 24;
+        if (st.major >= 2 && info->op != 0xFFFD) op_tok |= ((uint32_t)nparams & 0xFu) << 24;
         if (coissue) op_tok |= (1u << 30);
         if (pred_op.tok) op_tok |= (1u << 28);
-        st.code.push_back(op_tok);
-        for (uint32_t w : params) st.code.push_back(w);
+        if (!try_push(st.code, op_tok)) { st.oom = true; goto fail; }
+        for (size_t pi = 0; pi < nparams; pi++) {
+            if (!try_push(st.code, params[pi])) { st.oom = true; goto fail; }
+        }
         st.line++;
     }
 
@@ -1521,7 +1623,7 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
         st.err("empty shader or missing shader version header");
         goto fail;
     }
-    st.code.push_back(0x0000FFFFu); /* D3DSIO_END */
+    if (!try_push(st.code, 0x0000FFFFu)) { st.oom = true; goto fail; } /* D3DSIO_END */
     if (shader) {
         HRESULT hr = new_blob(st.code.data(), st.code.size() * 4, shader);
         if (hr != S_OK) return hr;
@@ -1530,7 +1632,7 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
 
 fail:
     if (errors && !st.errors.empty()) new_blob(st.errors.c_str(), st.errors.size() + 1, errors);
-    return D3DXERR_INVALIDDATA_;
+    return st.oom ? E_OUTOFMEMORY : D3DXERR_INVALIDDATA_;
 }
 
 /* ============================================================================
@@ -1629,12 +1731,17 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
     auto it = cache.find(off);
     if (it != cache.end()) return it->second;
 
+    if (!tt::try_hash_insert_probe(in_progress)) return nullptr;
     in_progress.insert(off);
     struct prog_guard {
         std::unordered_set<uint32_t> &s;
         uint32_t k;
         ~prog_guard() { s.erase(k); }
     } pg{ in_progress, off };
+    auto cache_put = [&](uint32_t k, std::shared_ptr<parsed_type> v) {
+        if (cache.find(k) != cache.end() || tt::try_hash_insert_probe(cache))
+            cache[k] = std::move(v);
+    };
 
     auto t = tt::try_make_shared<parsed_type>();
     if (!t) return nullptr;
@@ -1653,11 +1760,11 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
     if (t->desc.Members > 0) {
         size_t mem_bytes = 0;
         if (!tt::checked_mul((size_t)t->desc.Members, (size_t)12u, &mem_bytes) || mem_off > n || mem_bytes > n - mem_off) {
-            cache[off] = nullptr;
+            cache_put(off, nullptr);
             return nullptr;
         }
         if (!t->members.alloc(t->desc.Members)) {
-            cache[off] = nullptr;
+            cache_put(off, nullptr);
             return nullptr;
         }
         for (uint32_t i = 0; i < t->desc.Members; i++) {
@@ -1666,13 +1773,13 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
             read_cstr(d, n, rd32(d + mo), m.name);
             m.type = parse_rdef_type(d, n, rd32(d + mo + 4), target_ver, cache, in_progress);
             if (!m.type) {
-                cache[off] = nullptr;
+                cache_put(off, nullptr);
                 return nullptr;
             }
             m.offset = rd32(d + mo + 8);
         }
     }
-    cache[off] = t;
+    cache_put(off, t);
     return t;
 }
 
@@ -1855,7 +1962,7 @@ bool parse_library_dxbc(const void *src, SIZE_T size, std::string &lib_creator, 
                     }
                 }
             }
-            if (lib_creator.empty() && !fn.rdef.creator.empty()) lib_creator = fn.rdef.creator;
+            if (lib_creator.empty() && !fn.rdef.creator.empty() && !str_assign(lib_creator, fn.rdef.creator)) return false;
             fn.desc.Version = fn.rdef.target;
             fn.desc.Flags = fn.rdef.flags;
             fn.desc.ConstantBuffers = (UINT)fn.rdef.cbs.size();
@@ -1863,7 +1970,7 @@ bool parse_library_dxbc(const void *src, SIZE_T size, std::string &lib_creator, 
             fn.desc.MinFeatureLevel = 0xb000; /* D3D_FEATURE_LEVEL_11_0 */
             fn.desc.FunctionParameterCount = (INT)fn.params.size();
             fn.desc.HasReturn = fn.has_return ? TRUE : FALSE;
-            funcs.push_back(std::move(fn));
+            if (!try_push(funcs, std::move(fn))) return false;
         }
     }
     return has_lib;
@@ -1956,6 +2063,7 @@ struct LibReflType final : ID3D11ShaderReflectionType_ {
         raw->offset_override = offset;
         raw->next = std::move(cache.pool);
         cache.pool = std::move(obj);
+        if (!tt::try_hash_insert_probe(cache.memo)) return nullptr;
         cache.memo.emplace(k, raw);
         if (d) {
             if (!raw->member_objs.alloc(d->members.size())) return nullptr;
@@ -2244,10 +2352,14 @@ struct ModuleInstance final : tt::LiveCom<ModuleInstance, ID3D11ModuleInstance_>
     SlotBindings binds;
     ~ModuleInstance() { pthread_mutex_destroy(&bind_lock); }
 
-    SlotBindings snapshot_bindings() const
+    bool try_snapshot_bindings(SlotBindings &out) const
     {
         tt::ScopedLock lk(bind_lock);
-        return binds;
+        return try_copy_map(binds.cb_map, out.cb_map) &&
+               try_copy_map(binds.srv_map, out.srv_map) &&
+               try_copy_map(binds.samp_map, out.samp_map) &&
+               try_copy_map(binds.uav_map, out.uav_map) &&
+               try_copy_map(binds.srv_as_uav_map, out.srv_as_uav_map);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2531,13 +2643,20 @@ bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_t
     return true;
 }
 
-bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const SlotBindings &inst, std::string &err)
+bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const SlotBindings &inst, std::string &err, bool *out_oom = nullptr)
 {
-    if (shdr_buf.size() < 8) { err = "error: truncated SHDR/SHEX chunk\n"; return false; }
+    if (shdr_buf.size() < 8) { str_assign(err, "error: truncated SHDR/SHEX chunk\n"); return false; }
     uint32_t total_dw = rd32(shdr_buf.data() + 4);
-    if (total_dw < 2 || total_dw > shdr_buf.size() / 4) { err = "error: invalid SHDR/SHEX length\n"; return false; }
-    std::vector<uint32_t> dw(total_dw);
-    memcpy(dw.data(), shdr_buf.data(), (size_t)total_dw * 4);
+    if (total_dw < 2 || total_dw > shdr_buf.size() / 4) { str_assign(err, "error: invalid SHDR/SHEX length\n"); return false; }
+    size_t dw_bytes = 0;
+    std::vector<uint32_t> dw;
+    if (!tt::checked_mul((size_t)total_dw, sizeof(uint32_t), &dw_bytes) || !tt::try_vec_grow(dw, total_dw)) {
+        if (out_oom) *out_oom = true;
+        str_assign(err, "error: out of memory\n");
+        return false;
+    }
+    dw.resize(total_dw);
+    memcpy(dw.data(), shdr_buf.data(), dw_bytes);
 
     uint32_t pos = 2;
     while (pos < total_dw) {
@@ -2678,19 +2797,26 @@ HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const SlotBin
     }
     std::vector<std::vector<unsigned char>> owned;
     std::vector<dxbc_chunk> patched;
-    owned.reserve(cs.size());
-    patched.reserve(cs.size());
+    if (!tt::try_vec_grow(owned, cs.size()) || !tt::try_vec_grow(patched, cs.size()))
+        return E_OUTOFMEMORY;
     for (const auto &c : cs) {
         if (c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) {
-            owned.emplace_back(c.data, c.data + c.size);
+            std::vector<unsigned char> copy;
+            if (!tt::try_vec_grow(copy, c.size)) return E_OUTOFMEMORY;
+            copy.assign(c.data, c.data + c.size);
+            owned.push_back(std::move(copy));
             std::string perr;
-            if (!patch_shdr_bindings(owned.back(), mi, perr)) {
+            bool oom = false;
+            if (!patch_shdr_bindings(owned.back(), mi, perr, &oom)) {
                 if (!perr.empty()) set_msg(perr.c_str(), perr.size() + 1);
-                return E_FAIL;
+                return oom ? E_OUTOFMEMORY : E_FAIL;
             }
             patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
         } else if (c.tag == TAG_RDEF_) {
-            owned.emplace_back(c.data, c.data + c.size);
+            std::vector<unsigned char> copy;
+            if (!tt::try_vec_grow(copy, c.size)) return E_OUTOFMEMORY;
+            copy.assign(c.data, c.data + c.size);
+            owned.push_back(std::move(copy));
             patch_rdef_bindings(owned.back(), mi);
             patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
         } else {
@@ -2790,7 +2916,7 @@ static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std:
         if (reg != 0xFFFFFFFFu && (!has_any_reg || reg > max_reg)) { max_reg = reg; has_any_reg = true; }
         std::string sname;
         read_cstr(os, os_sz, name_off, sname);
-        if (sysv == 1u /* D3D_NAME_POSITION */ || to_lower_ascii(sname) == "sv_position")
+        if (sysv == 1u /* D3D_NAME_POSITION */ || strcasecmp(sname.c_str(), "sv_position") == 0)
             pos_reg = reg;
     }
     if (pos_reg == 0xFFFFFFFFu)
@@ -2865,7 +2991,12 @@ static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std:
     std::unordered_map<UINT, UINT> need_cb;
     for (const auto &cp : cps) {
         auto it = need_cb.find(cp.slot);
-        if (it == need_cb.end() || cp.entry + 1u > it->second) need_cb[cp.slot] = cp.entry + 1u;
+        if (it == need_cb.end()) {
+            if (!tt::try_hash_insert_probe(need_cb)) return fail_msg("error: out of memory\n");
+            need_cb.emplace(cp.slot, cp.entry + 1u);
+        } else if (cp.entry + 1u > it->second) {
+            it->second = cp.entry + 1u;
+        }
     }
 
     bool has_dcl_temps = false;
@@ -2893,8 +3024,15 @@ static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std:
             uint32_t op = dw[pos + 1];
             uint32_t op_type = (op >> 12) & 0xFFu;
             uint32_t idim = (op >> 20) & 3u;
-            if (op_type == 8 && idim == 2 && !(op & 0x80000000u))
-                existing_cb_pos[dw[pos + 2]] = pos;
+            if (op_type == 8 && idim == 2 && !(op & 0x80000000u)) {
+                uint32_t slot = dw[pos + 2];
+                auto it = existing_cb_pos.find(slot);
+                if (it != existing_cb_pos.end()) it->second = pos;
+                else {
+                    if (!tt::try_hash_insert_probe(existing_cb_pos)) return fail_msg("error: out of memory\n");
+                    existing_cb_pos.emplace(slot, pos);
+                }
+            }
         } else if (opc == 0x3Eu /* RET */) {
             ret_count++;
         }
@@ -3034,9 +3172,8 @@ static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std:
     memcpy(new_sh.data(), out_dw.data(), new_sh.size());
 
     std::vector<dxbc_chunk> rebuilt;
-    if (cs.size() > rebuilt.max_size() || !tt::try_alloc_probe(cs.size() * sizeof(dxbc_chunk)))
+    if (!tt::try_vec_grow(rebuilt, cs.size()))
         return fail_msg("error: out of memory\n");
-    rebuilt.reserve(cs.size());
     for (size_t i = 0; i < cs.size(); i++) {
         if ((int)i == osgn_idx) rebuilt.push_back({ cs[i].tag, new_os.data(), (uint32_t)new_os.size() });
         else if ((int)i == sh_idx) rebuilt.push_back({ cs[i].tag, new_sh.data(), (uint32_t)new_sh.size() });
@@ -3049,68 +3186,77 @@ static bool patch_dxbc_clip_planes(const std::vector<dxbc_chunk> &cs, const std:
 static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const FlgCallRef &call,
                                         const parsed_func *fn, const SlotBindings &lib_binds,
                                         std::unordered_map<UINT, UINT> &cb_sizes, std::string &out_hlsl,
-                                        std::string &err)
+                                        std::string &err, bool *out_oom = nullptr)
 {
-    if (!fn || fn->dxbc_bytes.size() == 0) {
-        err = "error: library function '" + call.func_name + "' has no bytecode\n";
+    auto set_err_fn = [&](const char *prefix, const char *suffix) -> bool {
+        str_assign(err, prefix);
+        str_append(err, call.func_name);
+        str_append(err, suffix);
         return false;
-    }
+    };
+    auto fail_oom = [&]() -> bool {
+        if (out_oom) *out_oom = true;
+        str_assign(err, "error: out of memory\n");
+        return false;
+    };
+    if (!fn || fn->dxbc_bytes.size() == 0)
+        return set_err_fn("error: library function '", "' has no bytecode\n");
     std::vector<dxbc_chunk> sub;
-    if (!parse_dxbc(fn->dxbc_bytes.data(), fn->dxbc_bytes.size(), sub)) {
-        err = "error: invalid DXBC in library function '" + call.func_name + "'\n";
-        return false;
-    }
+    if (!parse_dxbc(fn->dxbc_bytes.data(), fn->dxbc_bytes.size(), sub))
+        return set_err_fn("error: invalid DXBC in library function '", "'\n");
     const dxbc_chunk *shc = nullptr;
     for (const auto &c : sub) {
         if (c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) { shc = &c; break; }
     }
-    if (!shc || shc->size < 8) {
-        err = "error: library function '" + call.func_name + "' has no SHDR/SHEX chunk\n";
-        return false;
-    }
+    if (!shc || shc->size < 8)
+        return set_err_fn("error: library function '", "' has no SHDR/SHEX chunk\n");
     std::vector<unsigned char> sh_buf;
-    if (shc->size > sh_buf.max_size() || !tt::try_alloc_probe(shc->size)) {
-        err = "error: out of memory\n";
-        return false;
-    }
+    if (!tt::try_vec_grow(sh_buf, shc->size)) return fail_oom();
     sh_buf.assign(shc->data, shc->data + shc->size);
-    if (!lib_binds.empty() && !patch_shdr_bindings(sh_buf, lib_binds, err)) return false;
+    if (!lib_binds.empty() && !patch_shdr_bindings(sh_buf, lib_binds, err, out_oom)) return false;
 
     uint32_t total_dw = rd32(sh_buf.data() + 4);
-    if (total_dw < 2 || total_dw > sh_buf.size() / 4) {
-        err = "error: truncated SHDR/SHEX in library function '" + call.func_name + "'\n";
-        return false;
-    }
+    if (total_dw < 2 || total_dw > sh_buf.size() / 4)
+        return set_err_fn("error: truncated SHDR/SHEX in library function '", "'\n");
     std::vector<uint32_t> dw;
-    size_t dw_bytes = (size_t)total_dw * 4u;
-    if (total_dw > dw.max_size() || !tt::try_alloc_probe(dw_bytes)) {
-        err = "error: out of memory\n";
-        return false;
-    }
+    size_t dw_bytes = 0;
+    if (!tt::checked_mul((size_t)total_dw, sizeof(uint32_t), &dw_bytes) || !tt::try_vec_grow(dw, total_dw))
+        return fail_oom();
     dw.resize(total_dw);
     memcpy(dw.data(), sh_buf.data(), dw_bytes);
 
     if ((uint64_t)call.params.size() >= (uint64_t)UINT32_MAX || (uint64_t)fn->params.size() >= (uint64_t)UINT32_MAX) {
-        err = "error: library function parameter count out of range\n";
+        str_assign(err, "error: library function parameter count out of range\n");
         return false;
     }
     uint32_t max_in = std::max<uint32_t>(1u, (uint32_t)call.params.size()), max_out = 1, max_tmp = 1;
     auto param_reg = [](UINT r, uint32_t def) -> uint32_t { return (r == 0xFFFFFFFFu) ? def : r; };
     for (size_t i = 0; i < fn->params.size(); i++) {
         uint32_t ir = param_reg(fn->params[i].desc.FirstInRegister, (uint32_t)i);
-        if (ir == UINT32_MAX) { err = "error: library input register out of range\n"; return false; }
+        if (ir == UINT32_MAX) { str_assign(err, "error: library input register out of range\n"); return false; }
         if (ir + 1u > max_in) max_in = ir + 1u;
         if (fn->params[i].desc.Flags & 2u /* OUT */) {
             uint32_t or_ = param_reg(fn->params[i].desc.FirstOutRegister, (uint32_t)i);
-            if (or_ == UINT32_MAX) { err = "error: library output register out of range\n"; return false; }
+            if (or_ == UINT32_MAX) { str_assign(err, "error: library output register out of range\n"); return false; }
             if (or_ + 1u > max_out) max_out = or_ + 1u;
         }
     }
     uint32_t ret_reg = fn->has_return ? param_reg(fn->ret_param.desc.FirstOutRegister, 0u) : 0u;
     if (fn->has_return) {
-        if (ret_reg == UINT32_MAX) { err = "error: library return register out of range\n"; return false; }
+        if (ret_reg == UINT32_MAX) { str_assign(err, "error: library return register out of range\n"); return false; }
         if (ret_reg + 1u > max_out) max_out = ret_reg + 1u;
     }
+
+    auto cb_size_bump = [&](UINT slot, UINT need) -> bool {
+        auto it = cb_sizes.find(slot);
+        if (it == cb_sizes.end()) {
+            if (!tt::try_hash_insert_probe(cb_sizes)) return false;
+            cb_sizes.emplace(slot, need);
+        } else if (it->second < need) {
+            it->second = need;
+        }
+        return true;
+    };
 
     /* Scan declarations & register bounds */
     for (uint32_t pos = 2; pos < total_dw; ) {
@@ -3118,38 +3264,37 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
         uint32_t opc = tok & 0x7FFu;
         uint32_t len = 0;
         if (opc == 53) {
-            if (pos + 1 >= total_dw) { err = "error: malformed library bytecode\n"; return false; }
+            if (pos + 1 >= total_dw) { str_assign(err, "error: malformed library bytecode\n"); return false; }
             len = dw[pos + 1];
-            if (len < 2 || len > total_dw - pos) { err = "error: malformed library bytecode\n"; return false; }
+            if (len < 2 || len > total_dw - pos) { str_assign(err, "error: malformed library bytecode\n"); return false; }
         } else {
             len = (tok >> 24) & 0x7Fu;
-            if (len == 0 || len > total_dw - pos) { err = "error: malformed library bytecode\n"; return false; }
+            if (len == 0 || len > total_dw - pos) { str_assign(err, "error: malformed library bytecode\n"); return false; }
         }
         if (opc == 104 /* DCL_TEMPS */ && len >= 2) {
-            if (dw[pos + 1] > 4096u) { err = "error: library temp register count out of range\n"; return false; }
+            if (dw[pos + 1] > 4096u) { str_assign(err, "error: library temp register count out of range\n"); return false; }
             if (dw[pos + 1] > max_tmp) max_tmp = dw[pos + 1];
         } else if (opc == 89 /* DCL_CB */ && len >= 4 && !(tok & 0x80000000u)) {
             uint32_t slot = dw[pos + 2], sz = dw[pos + 3];
-            if (slot >= 14u || sz > 4096u) { err = "error: library cbuffer declaration out of range\n"; return false; }
-            if (sz > 0) {
-                auto it = cb_sizes.find(slot);
-                if (it == cb_sizes.end() || it->second < sz) cb_sizes[slot] = sz;
-            }
+            if (slot >= 14u || sz > 4096u) { str_assign(err, "error: library cbuffer declaration out of range\n"); return false; }
+            if (sz > 0 && !cb_size_bump(slot, sz)) return fail_oom();
         }
         pos += len;
     }
 
     static const char kComp[4] = { 'x', 'y', 'z', 'w' };
-    auto comp_mask_str = [](uint8_t mask) -> std::string {
-        std::string s;
-        for (int c = 0; c < 4; c++) if (mask & (1u << c)) s += kComp[c];
-        return s.empty() ? "xyzw" : s;
+    auto comp_mask_buf = [](uint8_t mask, char out[8]) {
+        size_t k = 0;
+        for (int c = 0; c < 4; c++) if (mask & (1u << c)) out[k++] = kComp[c];
+        if (!k) { memcpy(out, "xyzw", 5); return; }
+        out[k] = '\0';
     };
     auto cols_of = [](UINT c) -> UINT { return (c >= 1 && c <= 4) ? c : 4u; };
-    auto slice_str = [&](UINT first_c, UINT ncols) -> std::string {
-        std::string s;
-        for (UINT k = 0; k < ncols && first_c + k < 4u; k++) s += kComp[first_c + k];
-        return s.empty() ? "xyzw" : s;
+    auto slice_buf = [&](UINT first_c, UINT ncols, char out[8]) {
+        size_t k = 0;
+        for (UINT i = 0; i < ncols && first_c + i < 4u; i++) out[k++] = kComp[first_c + i];
+        if (!k) { memcpy(out, "xyzw", 5); return; }
+        out[k] = '\0';
     };
 
     struct DecOp {
@@ -3159,6 +3304,7 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
         bool neg = false, abs_v = false;
         uint32_t imm[4] = {};
     };
+    bool decode_oom = false;
     auto decode_op = [&](uint32_t &p, uint32_t end, DecOp &o) -> bool {
         if (p >= end) return false;
         uint32_t tok = dw[p++];
@@ -3201,76 +3347,91 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
         if (o.type == 0) { if (o.reg >= 4096u) return false; if (o.reg + 1u > max_tmp) max_tmp = o.reg + 1u; }
         if (o.type == 1) { if (o.reg == UINT32_MAX) return false; if (o.reg + 1u > max_in) max_in = o.reg + 1u; }
         if (o.type == 2) { if (o.reg == UINT32_MAX) return false; if (o.reg + 1u > max_out) max_out = o.reg + 1u; }
-        if (o.type == 8) { if (o.reg >= 14u || o.cb_idx >= 4096u) return false; if (cb_sizes[o.reg] < o.cb_idx + 1u) cb_sizes[o.reg] = o.cb_idx + 1u; }
+        if (o.type == 8) {
+            if (o.reg >= 14u || o.cb_idx >= 4096u) return false;
+            if (!cb_size_bump(o.reg, o.cb_idx + 1u)) { decode_oom = true; return false; }
+        }
         return true;
     };
 
-    auto fmt_src = [&](const DecOp &o, uint8_t need_mask) -> std::string {
-        std::string base;
+    auto fmt_src = [&](const DecOp &o, uint8_t need_mask, char out[160]) {
+        char base[128];
         if (o.type == 4 /* IMM32 */) {
-            char b[128];
-            snprintf(b, sizeof b, "float4(asfloat(0x%08Xu), asfloat(0x%08Xu), asfloat(0x%08Xu), asfloat(0x%08Xu))",
+            snprintf(base, sizeof base, "float4(asfloat(0x%08Xu), asfloat(0x%08Xu), asfloat(0x%08Xu), asfloat(0x%08Xu))",
                      o.imm[0], o.imm[1], o.imm[2], o.imm[3]);
-            base = b;
         } else if (o.type == 0) {
-            base = "_r[" + std::to_string(o.reg) + "]";
+            snprintf(base, sizeof base, "_r[%u]", o.reg);
         } else if (o.type == 1) {
-            base = "_v[" + std::to_string(o.reg) + "]";
+            snprintf(base, sizeof base, "_v[%u]", o.reg);
         } else if (o.type == 2) {
-            base = "_o[" + std::to_string(o.reg) + "]";
+            snprintf(base, sizeof base, "_o[%u]", o.reg);
         } else if (o.type == 8) {
-            base = "_tt_cb" + std::to_string(o.reg) + "_v[" + std::to_string(o.cb_idx) + "]";
+            snprintf(base, sizeof base, "_tt_cb%u_v[%u]", o.reg, o.cb_idx);
         } else {
-            base = "float4(0,0,0,0)";
+            snprintf(base, sizeof base, "float4(0,0,0,0)");
         }
-        std::string sw;
+        char sw[8];
+        size_t swk = 0;
         for (int c = 0; c < 4; c++) {
             if (need_mask & (1u << c)) {
                 uint32_t lane = (o.num_comp == 2 && o.type != 4) ? ((o.swiz >> (2 * c)) & 3u) : (uint32_t)c;
-                sw += kComp[lane];
+                sw[swk++] = kComp[lane];
             }
         }
-        if (sw.empty()) sw = "xyzw";
-        std::string e = base + "." + sw;
-        if (o.abs_v) e = "abs(" + e + ")";
-        if (o.neg) e = "(-" + e + ")";
-        return e;
+        if (!swk) memcpy(sw, "xyzw", 5);
+        else sw[swk] = '\0';
+        if (o.neg && o.abs_v) snprintf(out, 160, "(-abs(%s.%s))", base, sw);
+        else if (o.abs_v) snprintf(out, 160, "abs(%s.%s)", base, sw);
+        else if (o.neg) snprintf(out, 160, "(-%s.%s)", base, sw);
+        else snprintf(out, 160, "%s.%s", base, sw);
     };
 
-    auto fmt_dst = [&](const DecOp &o, uint8_t &dmask, bool &is_null, bool &ok) -> std::string {
+    auto fmt_dst = [&](const DecOp &o, uint8_t &dmask, bool &is_null, bool &ok, char out[32]) {
         dmask = (o.num_comp == 2 && o.sel_mode == 0) ? o.mask : 0xFu;
         is_null = false;
         ok = true;
-        if (o.type == 13 /* NULL */) { is_null = true; return ""; }
+        out[0] = '\0';
+        if (o.type == 13 /* NULL */) { is_null = true; return; }
+        char cm[8];
+        comp_mask_buf(dmask, cm);
         if (o.type == 0) {
-            if (o.reg >= max_tmp) { ok = false; return ""; }
-            return "_r[" + std::to_string(o.reg) + "]." + comp_mask_str(dmask);
+            if (o.reg >= max_tmp) { ok = false; return; }
+            snprintf(out, 32, "_r[%u].%s", o.reg, cm);
+            return;
         }
         if (o.type == 2) {
-            if (o.reg >= max_out) { ok = false; return ""; }
-            return "_o[" + std::to_string(o.reg) + "]." + comp_mask_str(dmask);
+            if (o.reg >= max_out) { ok = false; return; }
+            snprintf(out, 32, "_o[%u].%s", o.reg, cm);
+            return;
         }
         ok = false;
-        return "";
     };
 
-    std::string body;
-    auto emit_ret = [&]() {
+    tt::TryBuf body;
+    auto emit_ret = [&]() -> bool {
+        char sl[8], tail[64];
         for (size_t i = 0; i < fn->params.size() && i < call.params.size(); i++) {
             if (fn->params[i].desc.Flags & 2u /* OUT */) {
                 uint32_t or_ = param_reg(fn->params[i].desc.FirstOutRegister, (uint32_t)i);
                 uint32_t oc = fn->params[i].desc.FirstOutComponent;
                 UINT nc = cols_of(fn->params[i].desc.Columns);
-                body += "    " + call.params[i].second + " = _o[" + std::to_string(or_) + "]." + slice_str(oc, nc) + ";\n";
+                slice_buf(oc, nc, sl);
+                int tn = snprintf(tail, sizeof tail, " = _o[%u].%s;\n", or_, sl);
+                if (!buf_append_cstr(body, "    ") || !buf_append_str(body, call.params[i].second) ||
+                    tn < 0 || !body.append(tail, (size_t)tn))
+                    return false;
             }
         }
         if (call.has_return) {
             uint32_t rc = fn->has_return ? fn->ret_param.desc.FirstOutComponent : 0u;
             UINT nc = fn->has_return ? cols_of(fn->ret_param.desc.Columns) : 4u;
-            body += "    return _o[" + std::to_string(ret_reg) + "]." + slice_str(rc, nc) + ";\n";
+            slice_buf(rc, nc, sl);
+            int tn = snprintf(tail, sizeof tail, "    return _o[%u].%s;\n", ret_reg, sl);
+            if (tn < 0 || !body.append(tail, (size_t)tn)) return false;
         } else {
-            body += "    return;\n";
+            if (!buf_append_cstr(body, "    return;\n")) return false;
         }
+        return true;
     };
 
     bool saw_ret = false;
@@ -3284,7 +3445,7 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
         while ((prev & 0x80000000u) && p < end) prev = dw[p++];
         bool sat = ((tok >> 13) & 1u) != 0;
         if (opc == 0x3Eu /* RET */) {
-            emit_ret();
+            if (!emit_ret()) return fail_oom();
             saw_ret = true;
             pos += len;
             continue;
@@ -3292,66 +3453,91 @@ static bool translate_shex_to_hlsl_func(const std::string &mangled_name, const F
         DecOp ops[5];
         uint32_t nops = 0;
         while (p < end && nops < 5) {
-            if (!decode_op(p, end, ops[nops])) { err = "error: unsupported operand in library function '" + call.func_name + "'\n"; return false; }
+            if (!decode_op(p, end, ops[nops])) {
+                if (decode_oom) return fail_oom();
+                return set_err_fn("error: unsupported operand in library function '", "'\n");
+            }
             nops++;
         }
         uint8_t dmask = 0xFu;
         bool dst_null = false, dst_ok = true;
-        std::string dst = nops ? fmt_dst(ops[0], dmask, dst_null, dst_ok) : "";
-        if (nops && !dst_ok) {
-            err = "error: unsupported destination operand in library function '" + call.func_name + "'\n";
-            return false;
-        }
-        std::string rhs;
-        auto wrap_sat = [&](const std::string &x) { return sat ? ("saturate(" + x + ")") : x; };
+        char dst[32] = "";
+        if (nops) fmt_dst(ops[0], dmask, dst_null, dst_ok, dst);
+        if (nops && !dst_ok)
+            return set_err_fn("error: unsupported destination operand in library function '", "'\n");
+        char s1[160], s2[160], s3[160], rhs[640];
+        rhs[0] = '\0';
         switch (opc) {
-        case 0x36 /* MOV */: if (nops >= 2) rhs = fmt_src(ops[1], dmask); break;
-        case 0x00 /* ADD */: if (nops >= 3) rhs = "(" + fmt_src(ops[1], dmask) + " + " + fmt_src(ops[2], dmask) + ")"; break;
-        case 0x38 /* MUL */: if (nops >= 3) rhs = "(" + fmt_src(ops[1], dmask) + " * " + fmt_src(ops[2], dmask) + ")"; break;
-        case 0x0E /* DIV */: if (nops >= 3) rhs = "(" + fmt_src(ops[1], dmask) + " / " + fmt_src(ops[2], dmask) + ")"; break;
-        case 0x32 /* MAD */: if (nops >= 4) rhs = "(" + fmt_src(ops[1], dmask) + " * " + fmt_src(ops[2], dmask) + " + " + fmt_src(ops[3], dmask) + ")"; break;
-        case 0x33 /* MIN */: if (nops >= 3) rhs = "min(" + fmt_src(ops[1], dmask) + ", " + fmt_src(ops[2], dmask) + ")"; break;
-        case 0x34 /* MAX */: if (nops >= 3) rhs = "max(" + fmt_src(ops[1], dmask) + ", " + fmt_src(ops[2], dmask) + ")"; break;
-        case 0x0F /* DP2 */: if (nops >= 3) rhs = "dot(" + fmt_src(ops[1], 0x3) + ", " + fmt_src(ops[2], 0x3) + ")"; break;
-        case 0x10 /* DP3 */: if (nops >= 3) rhs = "dot(" + fmt_src(ops[1], 0x7) + ", " + fmt_src(ops[2], 0x7) + ")"; break;
-        case 0x11 /* DP4 */: if (nops >= 3) rhs = "dot(" + fmt_src(ops[1], 0xF) + ", " + fmt_src(ops[2], 0xF) + ")"; break;
-        case 0x44 /* RSQ */: if (nops >= 2) rhs = "rsqrt(" + fmt_src(ops[1], dmask) + ")"; break;
-        case 0x4B /* SQRT */: if (nops >= 2) rhs = "sqrt(" + fmt_src(ops[1], dmask) + ")"; break;
-        case 0x3C /* RCP */: if (nops >= 2) rhs = "(1.0 / " + fmt_src(ops[1], dmask) + ")"; break;
-        case 0x1D /* FRC */: if (nops >= 2) rhs = "frac(" + fmt_src(ops[1], dmask) + ")"; break;
-        case 0x37 /* MOVC */: if (nops >= 4) rhs = "((asuint(" + fmt_src(ops[1], dmask) + ") != 0u) ? " + fmt_src(ops[2], dmask) + " : " + fmt_src(ops[3], dmask) + ")"; break;
-        default:
-            err = "error: unsupported SM4/5 opcode 0x" + std::to_string(opc) + " in library function '" + call.func_name + "'\n";
-            return false;
+        case 0x36 /* MOV */: if (nops >= 2) { fmt_src(ops[1], dmask, s1); snprintf(rhs, sizeof rhs, "%s", s1); } break;
+        case 0x00 /* ADD */: if (nops >= 3) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); snprintf(rhs, sizeof rhs, "(%s + %s)", s1, s2); } break;
+        case 0x38 /* MUL */: if (nops >= 3) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); snprintf(rhs, sizeof rhs, "(%s * %s)", s1, s2); } break;
+        case 0x0E /* DIV */: if (nops >= 3) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); snprintf(rhs, sizeof rhs, "(%s / %s)", s1, s2); } break;
+        case 0x32 /* MAD */: if (nops >= 4) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); fmt_src(ops[3], dmask, s3); snprintf(rhs, sizeof rhs, "(%s * %s + %s)", s1, s2, s3); } break;
+        case 0x33 /* MIN */: if (nops >= 3) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); snprintf(rhs, sizeof rhs, "min(%s, %s)", s1, s2); } break;
+        case 0x34 /* MAX */: if (nops >= 3) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); snprintf(rhs, sizeof rhs, "max(%s, %s)", s1, s2); } break;
+        case 0x0F /* DP2 */: if (nops >= 3) { fmt_src(ops[1], 0x3, s1); fmt_src(ops[2], 0x3, s2); snprintf(rhs, sizeof rhs, "dot(%s, %s)", s1, s2); } break;
+        case 0x10 /* DP3 */: if (nops >= 3) { fmt_src(ops[1], 0x7, s1); fmt_src(ops[2], 0x7, s2); snprintf(rhs, sizeof rhs, "dot(%s, %s)", s1, s2); } break;
+        case 0x11 /* DP4 */: if (nops >= 3) { fmt_src(ops[1], 0xF, s1); fmt_src(ops[2], 0xF, s2); snprintf(rhs, sizeof rhs, "dot(%s, %s)", s1, s2); } break;
+        case 0x44 /* RSQ */: if (nops >= 2) { fmt_src(ops[1], dmask, s1); snprintf(rhs, sizeof rhs, "rsqrt(%s)", s1); } break;
+        case 0x4B /* SQRT */: if (nops >= 2) { fmt_src(ops[1], dmask, s1); snprintf(rhs, sizeof rhs, "sqrt(%s)", s1); } break;
+        case 0x3C /* RCP */: if (nops >= 2) { fmt_src(ops[1], dmask, s1); snprintf(rhs, sizeof rhs, "(1.0 / %s)", s1); } break;
+        case 0x1D /* FRC */: if (nops >= 2) { fmt_src(ops[1], dmask, s1); snprintf(rhs, sizeof rhs, "frac(%s)", s1); } break;
+        case 0x37 /* MOVC */: if (nops >= 4) { fmt_src(ops[1], dmask, s1); fmt_src(ops[2], dmask, s2); fmt_src(ops[3], dmask, s3); snprintf(rhs, sizeof rhs, "((asuint(%s) != 0u) ? %s : %s)", s1, s2, s3); } break;
+        default: {
+            char pre[64];
+            snprintf(pre, sizeof pre, "error: unsupported SM4/5 opcode 0x%u in library function '", opc);
+            return set_err_fn(pre, "'\n");
         }
-        if (!dst_null && !rhs.empty()) body += "    " + dst + " = " + wrap_sat(rhs) + ";\n";
+        }
+        if (!dst_null && rhs[0]) {
+            if (!buf_append_cstr(body, "    ") || !buf_append_cstr(body, dst) ||
+                !buf_append_cstr(body, sat ? " = saturate(" : " = ") || !buf_append_cstr(body, rhs) ||
+                !buf_append_cstr(body, sat ? ");\n" : ";\n"))
+                return fail_oom();
+        }
         pos += len;
     }
-    if (!saw_ret) emit_ret();
+    if (!saw_ret && !emit_ret()) return fail_oom();
 
-    out_hlsl += call.ret_type + " " + mangled_name + "(";
+    tt::TryBuf fn_hlsl;
+    if (!buf_append_str(fn_hlsl, call.ret_type) || !buf_append_ch(fn_hlsl, ' ') ||
+        !buf_append_str(fn_hlsl, mangled_name) || !buf_append_ch(fn_hlsl, '('))
+        return fail_oom();
     for (size_t i = 0; i < call.params.size(); i++) {
-        if (i) out_hlsl += ", ";
+        if (i && !buf_append_cstr(fn_hlsl, ", ")) return fail_oom();
         if (i < fn->params.size()) {
             UINT fl = fn->params[i].desc.Flags;
-            if ((fl & 3u) == 3u) out_hlsl += "inout ";
-            else if (fl & 2u) out_hlsl += "out ";
+            if ((fl & 3u) == 3u && !buf_append_cstr(fn_hlsl, "inout ")) return fail_oom();
+            else if ((fl & 3u) == 2u && !buf_append_cstr(fn_hlsl, "out ")) return fail_oom();
         }
-        out_hlsl += call.params[i].first + " " + call.params[i].second;
+        if (!buf_append_str(fn_hlsl, call.params[i].first) || !buf_append_ch(fn_hlsl, ' ') ||
+            !buf_append_str(fn_hlsl, call.params[i].second))
+            return fail_oom();
     }
-    out_hlsl += ")\n{\n";
-    out_hlsl += "    float4 _v[" + std::to_string(max_in) + "] = (float4[" + std::to_string(max_in) + "])0;\n";
-    out_hlsl += "    float4 _o[" + std::to_string(max_out) + "] = (float4[" + std::to_string(max_out) + "])0;\n";
-    out_hlsl += "    float4 _r[" + std::to_string(max_tmp) + "] = (float4[" + std::to_string(max_tmp) + "])0;\n";
+    char decls[256];
+    int dn = snprintf(decls, sizeof decls,
+                      ")\n{\n"
+                      "    float4 _v[%u] = (float4[%u])0;\n"
+                      "    float4 _o[%u] = (float4[%u])0;\n"
+                      "    float4 _r[%u] = (float4[%u])0;\n",
+                      max_in, max_in, max_out, max_out, max_tmp, max_tmp);
+    if (dn < 0 || !fn_hlsl.append(decls, (size_t)dn)) return fail_oom();
     for (size_t i = 0; i < call.params.size(); i++) {
         if (i < fn->params.size() && !(fn->params[i].desc.Flags & 1u) && (fn->params[i].desc.Flags & 2u)) continue;
         uint32_t ir = (i < fn->params.size()) ? param_reg(fn->params[i].desc.FirstInRegister, (uint32_t)i) : (uint32_t)i;
         uint32_t ic = (i < fn->params.size()) ? fn->params[i].desc.FirstInComponent : 0u;
         UINT nc = (i < fn->params.size()) ? cols_of(fn->params[i].desc.Columns) : 4u;
-        out_hlsl += "    _v[" + std::to_string(ir) + "]." + slice_str(ic, nc) + " = " + call.params[i].second + ";\n";
+        char sl[8], pfx[64];
+        slice_buf(ic, nc, sl);
+        int pn = snprintf(pfx, sizeof pfx, "    _v[%u].%s = ", ir, sl);
+        if (pn < 0 || !fn_hlsl.append(pfx, (size_t)pn) || !buf_append_str(fn_hlsl, call.params[i].second) ||
+            !buf_append_cstr(fn_hlsl, ";\n"))
+            return fail_oom();
     }
-    out_hlsl += body;
-    out_hlsl += "}\n";
+    if (!fn_hlsl.append(body.data(), body.size()) || !buf_append_cstr(fn_hlsl, "}\n"))
+        return fail_oom();
+    if (!str_append(out_hlsl, fn_hlsl.data(), fn_hlsl.size()))
+        return fail_oom();
     return true;
 }
 
@@ -3444,8 +3630,10 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
 
         int want_stage = target_shader_stage(target_name);
         if (want_stage < 0) {
-            std::string err = std::string("error: unsupported target profile '") + target_name + "'\n";
-            set_msg(err.c_str(), err.size() + 1);
+            tt::TryBuf err;
+            if (buf_append_cstr(err, "error: unsupported target profile '") &&
+                buf_append_cstr(err, target_name) && buf_append_cstr(err, "'\n") && err.append("", 1))
+                set_msg(err.data(), err.size());
             return finish(E_INVALIDARG);
         }
 
@@ -3460,11 +3648,14 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         std::vector<tt::ComPtr<ModuleInstance>> cur_libs;
         {
             tt::ScopedLock lk(lock);
-            cps = clip_planes;
-            cur_libs = libs;
+            if (!tt::try_vec_grow(cps, clip_planes.size()) || !tt::try_vec_grow(cur_libs, libs.size()))
+                return finish(E_OUTOFMEMORY);
+            cps.assign(clip_planes.begin(), clip_planes.end());
+            cur_libs.assign(libs.begin(), libs.end());
         }
 
-        SlotBindings binds = mi->snapshot_bindings();
+        SlotBindings binds;
+        if (!mi->try_snapshot_bindings(binds)) return finish(E_OUTOFMEMORY);
         bool has_rebinds = !binds.empty();
 
         if (mi->is_flg) {
@@ -3473,8 +3664,18 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             if (mi->flg_has_calls) {
                 std::unordered_set<std::string> emitted;
                 for (const auto &call : mi->flg_calls) {
-                    std::string mangled = call.ns.empty() ? call.func_name : (call.ns + "_" + call.func_name);
-                    if (!emitted.insert(mangled).second) continue;
+                    std::string mangled;
+                    if (!call.ns.empty()) {
+                        if (!str_append(mangled, call.ns) || !str_append_ch(mangled, '_') ||
+                            !str_append(mangled, call.func_name))
+                            return finish(E_OUTOFMEMORY);
+                    } else if (!str_assign(mangled, call.func_name)) {
+                        return finish(E_OUTOFMEMORY);
+                    }
+                    if (emitted.count(mangled)) continue;
+                    if (!tt::try_hash_insert_probe(emitted, mangled.size() + 1u))
+                        return finish(E_OUTOFMEMORY);
+                    emitted.insert(mangled);
                     const parsed_func *matched_fn = nullptr;
                     ModuleInstance *matched_lib = nullptr;
                     for (const auto &lib : cur_libs) {
@@ -3487,15 +3688,20 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                         }
                     }
                     if (!matched_fn || !matched_lib) {
-                        std::string err = "error: unresolved external function '" + mangled + "' (not registered via UseLibrary)\n";
-                        set_msg(err.c_str(), err.size() + 1);
+                        tt::TryBuf err;
+                        if (buf_append_cstr(err, "error: unresolved external function '") &&
+                            buf_append_str(err, mangled) &&
+                            buf_append_cstr(err, "' (not registered via UseLibrary)\n") && err.append("", 1))
+                            set_msg(err.data(), err.size());
                         return finish(E_FAIL);
                     }
                     std::string terr;
-                    SlotBindings lbinds = matched_lib->snapshot_bindings();
-                    if (!translate_shex_to_hlsl_func(mangled, call, matched_fn, lbinds, slot_max_entry, ext_funcs_hlsl, terr)) {
+                    SlotBindings lbinds;
+                    if (!matched_lib->try_snapshot_bindings(lbinds)) return finish(E_OUTOFMEMORY);
+                    bool t_oom = false;
+                    if (!translate_shex_to_hlsl_func(mangled, call, matched_fn, lbinds, slot_max_entry, ext_funcs_hlsl, terr, &t_oom)) {
                         if (!terr.empty()) set_msg(terr.c_str(), terr.size() + 1);
-                        return finish(E_FAIL);
+                        return finish(t_oom ? E_OUTOFMEMORY : E_FAIL);
                     }
                 }
             }
@@ -3508,28 +3714,42 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                 }
                 for (const auto &cp : cps) {
                     auto it = slot_max_entry.find(cp.slot);
-                    if (it == slot_max_entry.end() || cp.entry + 1u > it->second) slot_max_entry[cp.slot] = cp.entry + 1u;
+                    if (it == slot_max_entry.end()) {
+                        if (!tt::try_hash_insert_probe(slot_max_entry)) return finish(E_OUTOFMEMORY);
+                        slot_max_entry.emplace(cp.slot, cp.entry + 1u);
+                    } else if (cp.entry + 1u > it->second) {
+                        it->second = cp.entry + 1u;
+                    }
                 }
                 size_t nc = cps.size();
                 if (nc == 1) {
-                    clip_fields += "    float _tt_clip0 : SV_ClipDistance0;\n";
+                    if (!str_append(clip_fields, "    float _tt_clip0 : SV_ClipDistance0;\n")) return finish(E_OUTOFMEMORY);
                 } else if (nc <= 4) {
                     char fl[64];
                     snprintf(fl, sizeof fl, "    float%zu _tt_clip0 : SV_ClipDistance0;\n", nc);
-                    clip_fields += fl;
+                    if (!str_append(clip_fields, fl)) return finish(E_OUTOFMEMORY);
                 } else {
-                    clip_fields += "    float4 _tt_clip0 : SV_ClipDistance0;\n";
-                    if (nc == 5) clip_fields += "    float _tt_clip1 : SV_ClipDistance1;\n";
-                    else clip_fields += "    float2 _tt_clip1 : SV_ClipDistance1;\n";
+                    if (!str_append(clip_fields, "    float4 _tt_clip0 : SV_ClipDistance0;\n") ||
+                        !str_append(clip_fields, nc == 5 ? "    float _tt_clip1 : SV_ClipDistance1;\n"
+                                                         : "    float2 _tt_clip1 : SV_ClipDistance1;\n"))
+                        return finish(E_OUTOFMEMORY);
                 }
                 static const char comps[4] = { 'x', 'y', 'z', 'w' };
                 for (size_t k = 0; k < nc; k++) {
-                    std::string lhs;
-                    if (k < 4) lhs = (nc == 1) ? "_out._tt_clip0" : (std::string("_out._tt_clip0.") + comps[k]);
-                    else lhs = (nc == 5) ? "_out._tt_clip1" : (std::string("_out._tt_clip1.") + comps[k - 4]);
-                    char rhs[128];
+                    char lhs[32], rhs[128];
+                    if (k < 4) {
+                        if (nc == 1) snprintf(lhs, sizeof lhs, "_out._tt_clip0");
+                        else snprintf(lhs, sizeof lhs, "_out._tt_clip0.%c", comps[k]);
+                    } else {
+                        if (nc == 5) snprintf(lhs, sizeof lhs, "_out._tt_clip1");
+                        else snprintf(lhs, sizeof lhs, "_out._tt_clip1.%c", comps[k - 4]);
+                    }
                     snprintf(rhs, sizeof rhs, "_tt_cb%u_v[%u]", cps[k].slot, cps[k].entry);
-                    clip_stmts += "    " + lhs + " = dot(_out." + mi->flg_pos_field + ", " + rhs + ");\n";
+                    if (!str_append(clip_stmts, "    ") || !str_append(clip_stmts, lhs) ||
+                        !str_append(clip_stmts, " = dot(_out.") || !str_append(clip_stmts, mi->flg_pos_field) ||
+                        !str_append(clip_stmts, ", ") || !str_append(clip_stmts, rhs) ||
+                        !str_append(clip_stmts, ");\n"))
+                        return finish(E_OUTOFMEMORY);
                 }
             }
             for (const auto &kv : slot_max_entry) {
@@ -3537,7 +3757,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
                 snprintf(cb_line, sizeof cb_line,
                          "cbuffer _tt_cb%u : register(b%u) { float4 _tt_cb%u_v[%u]; };\n",
                          kv.first, kv.first, kv.first, kv.second);
-                clip_cbs += cb_line;
+                if (!str_append(clip_cbs, cb_line)) return finish(E_OUTOFMEMORY);
             }
 
             /* Substitute placeholders in single O(N) passes and compile via vkd3d HLSL compiler */
@@ -3616,8 +3836,10 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             if (fn.name == entry_name) { found = &fn; break; }
         }
         if (!found || found->dxbc_bytes.size() == 0) {
-            std::string err = std::string("error: entry point '") + entry_name + "' not found in library module\n";
-            set_msg(err.c_str(), err.size() + 1);
+            tt::TryBuf err;
+            if (buf_append_cstr(err, "error: entry point '") && buf_append_cstr(err, entry_name) &&
+                buf_append_cstr(err, "' not found in library module\n") && err.append("", 1))
+                set_msg(err.data(), err.size());
             return finish(E_FAIL);
         }
         const unsigned char *src_bytes = (const unsigned char *)found->dxbc_bytes.data();
@@ -3635,8 +3857,10 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             if ((c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) && c.size >= 4) {
                 int sh_stage = (int)((rd32(c.data) >> 16) & 0xFFFFu);
                 if (sh_stage <= 5 && sh_stage != want_stage) {
-                    std::string err = std::string("error: module shader stage does not match target '") + target_name + "'\n";
-                    set_msg(err.c_str(), err.size() + 1);
+                    tt::TryBuf err;
+                    if (buf_append_cstr(err, "error: module shader stage does not match target '") &&
+                        buf_append_cstr(err, target_name) && buf_append_cstr(err, "'\n") && err.append("", 1))
+                        set_msg(err.data(), err.size());
                     return finish(E_FAIL);
                 }
             }
@@ -4056,14 +4280,20 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         return new_blob(err_copy.c_str(), err_copy.size() + 1, error);
     }
 
-    bool build_hlsl(const char *entry_placeholder, bool for_linker, std::string &hlsl)
+    bool build_hlsl(const char *entry_placeholder, bool for_linker, std::string &hlsl, bool *out_oom = nullptr)
     {
+        if (out_oom) *out_oom = false;
         if (!input_node || !output_node) {
-            last_error = "error: both input and output signatures must be set before generating HLSL\n";
+            str_assign(last_error, "error: both input and output signatures must be set before generating HLSL\n");
             return false;
         }
-        hlsl.clear();
-        hlsl += "// Generated by ID3D11FunctionLinkingGraph\n";
+        auto fail_oom = [&]() -> bool {
+            if (out_oom) *out_oom = true;
+            str_assign(last_error, "error: out of memory\n");
+            return false;
+        };
+        tt::TryBuf b;
+        if (!buf_append_cstr(b, "// Generated by ID3D11FunctionLinkingGraph\n")) return fail_oom();
 
         auto call_ret_type = [](const FlgNodeData &cn) -> std::string {
             if (!cn.has_return) return "void";
@@ -4072,32 +4302,37 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         };
 
         if (for_linker) {
-            hlsl += "/*%CLIP_CBUFFERS%*/\n";
-            hlsl += "/*%EXT_FUNCS%*/\n";
+            if (!buf_append_cstr(b, "/*%CLIP_CBUFFERS%*/\n/*%EXT_FUNCS%*/\n")) return fail_oom();
         } else {
             /* External function prototypes for GenerateHlsl inspection */
             for (const auto &cn : call_nodes) {
-                hlsl += call_ret_type(*cn);
-                hlsl += ' ';
-                if (!cn->ns.empty()) { hlsl += cn->ns; hlsl += '_'; }
-                hlsl += cn->func_name;
-                hlsl += '(';
+                std::string rt = call_ret_type(*cn);
+                if (!buf_append_str(b, rt) || !buf_append_ch(b, ' ')) return fail_oom();
+                if (!cn->ns.empty() && (!buf_append_str(b, cn->ns) || !buf_append_ch(b, '_'))) return fail_oom();
+                if (!buf_append_str(b, cn->func_name) || !buf_append_ch(b, '(')) return fail_oom();
                 size_t nparams = cn->params.size();
                 if (!cn->has_sig) {
                     for (const auto &e : edges)
                         if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
                 }
                 for (size_t i = 0; i < nparams; i++) {
-                    if (i) hlsl += ", ";
+                    if (i && !buf_append_cstr(b, ", ")) return fail_oom();
+                    char pbuf[48];
                     if (i < cn->params.size()) {
-                        hlsl += hlsl_type_name(cn->params[i]);
-                        hlsl += ' ';
-                        hlsl += cn->params[i].name.empty() ? ("p" + std::to_string(i)) : cn->params[i].name;
+                        std::string tn = hlsl_type_name(cn->params[i]);
+                        if (!buf_append_str(b, tn) || !buf_append_ch(b, ' ')) return fail_oom();
+                        if (cn->params[i].name.empty()) {
+                            int n = snprintf(pbuf, sizeof pbuf, "p%zu", i);
+                            if (n < 0 || !b.append(pbuf, (size_t)n)) return fail_oom();
+                        } else if (!buf_append_str(b, cn->params[i].name)) {
+                            return fail_oom();
+                        }
                     } else {
-                        hlsl += "float4 p" + std::to_string(i);
+                        int n = snprintf(pbuf, sizeof pbuf, "float4 p%zu", i);
+                        if (n < 0 || !b.append(pbuf, (size_t)n)) return fail_oom();
                     }
                 }
-                hlsl += ");\n";
+                if (!buf_append_cstr(b, ");\n")) return fail_oom();
             }
         }
 
@@ -4105,49 +4340,52 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         bool has_out = !output_node->params.empty();
 
         if (has_in) {
-            hlsl += "struct FLG_Input {\n";
+            if (!buf_append_cstr(b, "struct FLG_Input {\n")) return fail_oom();
             for (const auto &p : input_node->params) {
-                hlsl += "    ";
-                hlsl += hlsl_interp_prefix(p.interp);
-                hlsl += hlsl_type_name(p);
-                hlsl += ' ';
-                hlsl += p.name;
-                if (!p.semantic.empty()) { hlsl += " : "; hlsl += p.semantic; }
-                hlsl += ";\n";
+                std::string tn = hlsl_type_name(p);
+                if (!buf_append_cstr(b, "    ") || !buf_append_cstr(b, hlsl_interp_prefix(p.interp)) ||
+                    !buf_append_str(b, tn) || !buf_append_ch(b, ' ') || !buf_append_str(b, p.name))
+                    return fail_oom();
+                if (!p.semantic.empty() && (!buf_append_cstr(b, " : ") || !buf_append_str(b, p.semantic))) return fail_oom();
+                if (!buf_append_cstr(b, ";\n")) return fail_oom();
             }
-            hlsl += "};\n";
+            if (!buf_append_cstr(b, "};\n")) return fail_oom();
         }
 
         if (has_out) {
-            hlsl += "struct FLG_Output {\n";
+            if (!buf_append_cstr(b, "struct FLG_Output {\n")) return fail_oom();
             for (const auto &p : output_node->params) {
-                hlsl += "    ";
-                hlsl += hlsl_interp_prefix(p.interp);
-                hlsl += hlsl_type_name(p);
-                hlsl += ' ';
-                hlsl += p.name;
-                if (!p.semantic.empty()) { hlsl += " : "; hlsl += p.semantic; }
-                hlsl += ";\n";
+                std::string tn = hlsl_type_name(p);
+                if (!buf_append_cstr(b, "    ") || !buf_append_cstr(b, hlsl_interp_prefix(p.interp)) ||
+                    !buf_append_str(b, tn) || !buf_append_ch(b, ' ') || !buf_append_str(b, p.name))
+                    return fail_oom();
+                if (!p.semantic.empty() && (!buf_append_cstr(b, " : ") || !buf_append_str(b, p.semantic))) return fail_oom();
+                if (!buf_append_cstr(b, ";\n")) return fail_oom();
             }
-            if (for_linker) hlsl += "/*%CLIP_OUT_FIELDS%*/\n";
-            hlsl += "};\n\n";
+            if (for_linker && !buf_append_cstr(b, "/*%CLIP_OUT_FIELDS%*/\n")) return fail_oom();
+            if (!buf_append_cstr(b, "};\n\n")) return fail_oom();
         }
 
-        hlsl += has_out ? "FLG_Output " : "void ";
-        hlsl += entry_placeholder;
-        hlsl += has_in ? "(FLG_Input _in)\n{\n" : "()\n{\n";
-        if (has_out) hlsl += "    FLG_Output _out = (FLG_Output)0;\n";
+        if (!buf_append_cstr(b, has_out ? "FLG_Output " : "void ") ||
+            !buf_append_cstr(b, entry_placeholder) ||
+            !buf_append_cstr(b, has_in ? "(FLG_Input _in)\n{\n" : "()\n{\n"))
+            return fail_oom();
+        if (has_out && !buf_append_cstr(b, "    FLG_Output _out = (FLG_Output)0;\n")) return fail_oom();
 
-        auto src_expr = [&](const FlgEdge &e) {
-            std::string s;
+        auto append_src_expr = [&](const FlgEdge &e) -> bool {
             if (e.src->kind == FlgNodeKind::Input) {
-                s = "_in." + e.src->params[(size_t)e.src_idx].name;
+                if (!buf_append_cstr(b, "_in.") || !buf_append_str(b, e.src->params[(size_t)e.src_idx].name))
+                    return false;
             } else {
-                if (e.src_idx == -1) s = "_call" + std::to_string(e.src->node_id) + "_ret";
-                else s = "_call" + std::to_string(e.src->node_id) + "_p" + std::to_string(e.src_idx);
+                char vbuf[64];
+                int n = (e.src_idx == -1)
+                    ? snprintf(vbuf, sizeof vbuf, "_call%u_ret", (unsigned)e.src->node_id)
+                    : snprintf(vbuf, sizeof vbuf, "_call%u_p%d", (unsigned)e.src->node_id, (int)e.src_idx);
+                if (n < 0 || !b.append(vbuf, (size_t)n)) return false;
             }
-            if (!e.src_swizzle.empty()) { s += '.'; s += e.src_swizzle; }
-            return s;
+            if (!e.src_swizzle.empty() && (!buf_append_ch(b, '.') || !buf_append_str(b, e.src_swizzle)))
+                return false;
+            return true;
         };
 
         /* Emit call nodes in declaration order, wiring inputs from earlier nodes */
@@ -4158,45 +4396,61 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                     if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
             }
             for (size_t i = 0; i < nparams; i++) {
-                std::string tname = (i < cn->params.size()) ? hlsl_type_name(cn->params[i]) : "float4";
-                std::string vname = "_call" + std::to_string(cn->node_id) + "_p" + std::to_string(i);
-                hlsl += "    " + tname + " " + vname + " = (" + tname + ")0;\n";
+                std::string tname = (i < cn->params.size()) ? hlsl_type_name(cn->params[i]) : std::string("float4");
+                char vname[64];
+                int vn = snprintf(vname, sizeof vname, "_call%u_p%zu", (unsigned)cn->node_id, i);
+                if (vn < 0 || !buf_append_cstr(b, "    ") || !buf_append_str(b, tname) || !buf_append_ch(b, ' ') ||
+                    !b.append(vname, (size_t)vn) || !buf_append_cstr(b, " = (") || !buf_append_str(b, tname) ||
+                    !buf_append_cstr(b, ")0;\n"))
+                    return fail_oom();
                 for (const auto &e : edges) {
                     if (e.dst == cn && e.dst_idx == (INT)i) {
-                        hlsl += "    " + vname;
-                        if (!e.dst_swizzle.empty()) { hlsl += '.'; hlsl += e.dst_swizzle; }
-                        hlsl += " = " + src_expr(e) + ";\n";
+                        if (!buf_append_cstr(b, "    ") || !b.append(vname, (size_t)vn)) return fail_oom();
+                        if (!e.dst_swizzle.empty() && (!buf_append_ch(b, '.') || !buf_append_str(b, e.dst_swizzle)))
+                            return fail_oom();
+                        if (!buf_append_cstr(b, " = ") || !append_src_expr(e) || !buf_append_cstr(b, ";\n"))
+                            return fail_oom();
                     }
                 }
             }
             if (cn->has_return) {
-                std::string ret_var = "_call" + std::to_string(cn->node_id) + "_ret";
-                hlsl += "    " + call_ret_type(*cn) + " " + ret_var + " = ";
-            } else {
-                hlsl += "    ";
+                char ret_var[64];
+                int rn = snprintf(ret_var, sizeof ret_var, "_call%u_ret", (unsigned)cn->node_id);
+                std::string rt = call_ret_type(*cn);
+                if (rn < 0 || !buf_append_cstr(b, "    ") || !buf_append_str(b, rt) || !buf_append_ch(b, ' ') ||
+                    !b.append(ret_var, (size_t)rn) || !buf_append_cstr(b, " = "))
+                    return fail_oom();
+            } else if (!buf_append_cstr(b, "    ")) {
+                return fail_oom();
             }
-            if (!cn->ns.empty()) { hlsl += cn->ns; hlsl += '_'; }
-            hlsl += cn->func_name + "(";
+            if (!cn->ns.empty() && (!buf_append_str(b, cn->ns) || !buf_append_ch(b, '_'))) return fail_oom();
+            if (!buf_append_str(b, cn->func_name) || !buf_append_ch(b, '(')) return fail_oom();
             for (size_t i = 0; i < nparams; i++) {
-                if (i) hlsl += ", ";
-                hlsl += "_call" + std::to_string(cn->node_id) + "_p" + std::to_string(i);
+                if (i && !buf_append_cstr(b, ", ")) return fail_oom();
+                char vname[64];
+                int vn = snprintf(vname, sizeof vname, "_call%u_p%zu", (unsigned)cn->node_id, i);
+                if (vn < 0 || !b.append(vname, (size_t)vn)) return fail_oom();
             }
-            hlsl += ");\n";
+            if (!buf_append_cstr(b, ");\n")) return fail_oom();
         }
 
         /* Wire output assignments */
         if (has_out) {
             for (const auto &e : edges) {
                 if (e.dst == output_node) {
-                    hlsl += "    _out." + output_node->params[(size_t)e.dst_idx].name;
-                    if (!e.dst_swizzle.empty()) { hlsl += '.'; hlsl += e.dst_swizzle; }
-                    hlsl += " = " + src_expr(e) + ";\n";
+                    if (!buf_append_cstr(b, "    _out.") || !buf_append_str(b, output_node->params[(size_t)e.dst_idx].name))
+                        return fail_oom();
+                    if (!e.dst_swizzle.empty() && (!buf_append_ch(b, '.') || !buf_append_str(b, e.dst_swizzle)))
+                        return fail_oom();
+                    if (!buf_append_cstr(b, " = ") || !append_src_expr(e) || !buf_append_cstr(b, ";\n"))
+                        return fail_oom();
                 }
             }
-            if (for_linker) hlsl += "/*%CLIP_STMTS%*/\n";
-            hlsl += "    return _out;\n";
+            if (for_linker && !buf_append_cstr(b, "/*%CLIP_STMTS%*/\n")) return fail_oom();
+            if (!buf_append_cstr(b, "    return _out;\n")) return fail_oom();
         }
-        hlsl += "}\n";
+        if (!buf_append_cstr(b, "}\n")) return fail_oom();
+        if (!str_assign(hlsl, b.data() ? b.data() : "", b.size())) return fail_oom();
         return true;
     }
 
@@ -4206,9 +4460,10 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         *buffer = nullptr;
         if (flags != 0) return fail(E_INVALIDARG, "error: unsupported GenerateHlsl flags\n");
         std::string hlsl;
+        bool oom = false;
         {
             tt::ScopedLock lk(lock);
-            if (!build_hlsl("main", false, hlsl)) return E_FAIL;
+            if (!build_hlsl("main", false, hlsl, &oom)) return oom ? E_OUTOFMEMORY : E_FAIL;
             last_error.clear();
         }
         return new_blob(hlsl.c_str(), hlsl.size() + 1, buffer);
@@ -4227,7 +4482,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         bool built = false, has_calls = false, has_out = false, oom = false;
         {
             tt::ScopedLock lk(lock);
-            built = build_hlsl("%ENTRY%", true, hlsl);
+            built = build_hlsl("%ENTRY%", true, hlsl, &oom);
             if (!built) {
                 if (tt::try_str_reserve(err_copy, last_error.size())) err_copy = last_error;
             } else {
@@ -4441,7 +4696,10 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
     if (!lr) return E_OUTOFMEMORY;
     lr->creator = std::move(creator);
     lr->flags = flags;
-    lr->funcs.reserve(funcs.size());
+    if (!tt::try_vec_grow(lr->funcs, funcs.size())) {
+        lr->Release();
+        return E_OUTOFMEMORY;
+    }
     for (auto &f : funcs) {
         auto fo = tt::try_make_unique<LibFuncRefl>();
         if (!fo) {

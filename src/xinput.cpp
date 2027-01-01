@@ -331,7 +331,8 @@ bool hid_desc_z_rz_before_rx_ry(const uint8_t *d, size_t n)
     struct { uint32_t page, rcount; } stk[8] = {};
     int sp = 0, ord = 0;
     int pos_z = -1, pos_rx = -1, pos_ry = -1, pos_rz = -1;
-    std::vector<uint32_t> usages;
+    uint32_t usages[256];
+    size_t nusages = 0;
     uint32_t umin = 0, umax = 0;
     bool has_min = false, has_max = false;
     auto record = [&](uint32_t full) {
@@ -367,7 +368,7 @@ bool hid_desc_z_rz_before_rx_ry(const uint8_t *d, size_t n)
             else if (tag == 11) { if (sp > 0) { --sp; page = stk[sp].page; rcount = stk[sp].rcount; } }
         } else if (type == 2) {
             uint32_t full = sz == 4 ? val : ((page << 16) | (val & 0xFFFF));
-            if (tag == 0) { if (usages.size() < 256) usages.push_back(full); }
+            if (tag == 0) { if (nusages < 256) usages[nusages++] = full; }
             else if (tag == 1) { umin = full; has_min = true; }
             else if (tag == 2) { umax = full; has_max = true; }
         } else if (type == 0) {
@@ -375,11 +376,11 @@ bool hid_desc_z_rz_before_rx_ry(const uint8_t *d, size_t n)
                 uint32_t cnt = std::min<uint32_t>(rcount, 256);
                 if (has_min && has_max && umax >= umin) {
                     for (uint32_t k = 0; k < cnt; k++) record(k <= umax - umin ? umin + k : umax);
-                } else if (!usages.empty()) {
-                    for (uint32_t k = 0; k < cnt; k++) record(k < usages.size() ? usages[k] : usages.back());
+                } else if (nusages > 0) {
+                    for (uint32_t k = 0; k < cnt; k++) record(k < nusages ? usages[k] : usages[nusages - 1]);
                 }
             }
-            usages.clear(); has_min = has_max = false;
+            nusages = 0; has_min = has_max = false;
         }
     }
     return pos_z >= 0 && pos_rz >= 0 && pos_rx >= 0 && pos_ry >= 0 &&
@@ -898,6 +899,7 @@ bool probe_synthetic(Pad &p)
 }
 
 std::string sysfs(const std::string &p);
+static const char *xinput_sysfs_root(void);
 /* Linux sysfs input capabilities/{key,abs} always format hex words using the kernel's
  * BITS_PER_LONG (64-bit on x86_64/aarch64 even for a 32-bit i386 process), highest word first. */
 unsigned kernel_cap_bits()
@@ -911,14 +913,16 @@ unsigned kernel_cap_bits()
     __atomic_store_n(&bits, b, __ATOMIC_RELAXED);
     return b;
 }
-bool read_caps_stack(const std::string &dev, const char *what, uint64_t *w, size_t max_w, size_t *out_n, unsigned *word_bits)
+bool read_caps_stack(const char *dev, const char *what, uint64_t *w, size_t max_w, size_t *out_n, unsigned *word_bits)
 {
     tt::KeepErrno ke;
     *out_n = 0;
     unsigned bits = kernel_cap_bits();
-    std::string sp = sysfs("/sys/" + dev + "/device/capabilities/" + what);
+    const char *r = xinput_sysfs_root();
+    char sp[PATH_MAX];
+    snprintf(sp, sizeof sp, "%s/sys/%s/device/capabilities/%s", (r && *r) ? r : "", dev, what);
     int fd;
-    do { fd = open(sp.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    do { fd = open(sp, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     char buf[512];
     ssize_t n;
@@ -956,7 +960,7 @@ bool cap_bit_arr(const uint64_t *w, size_t n, unsigned word_bits, unsigned b)
     size_t idx = b / word_bits;
     return idx < n && ((w[n - 1 - idx] >> (b % word_bits)) & 1ULL) != 0;
 }
-bool may_be_controller(const std::string &dev)
+bool may_be_controller(const char *dev)
 {
     uint64_t ew[4], kw[32], aw[8];
     size_t en = 0, kn = 0, an = 0;
@@ -1148,13 +1152,19 @@ void open_device(const std::string &path,
      * (the close of an evdev node waits for the kernel RCU grace period on the calling thread) */
     if (!synthetic || xinput_sysfs_root()) {
         if (access(path.c_str(), R_OK)) return;
-        std::string dev = synthetic ? "class/input/" + path.substr(path.rfind('/') + 1)
-                        : "dev/char/" + std::to_string(major(st.st_rdev)) + ":" + std::to_string(minor(st.st_rdev));
+        char dev[128];
+        if (synthetic) {
+            size_t sl = path.rfind('/');
+            snprintf(dev, sizeof dev, "class/input/%s", sl != std::string::npos ? path.c_str() + sl + 1 : path.c_str());
+        } else {
+            snprintf(dev, sizeof dev, "dev/char/%u:%u", (unsigned)major(st.st_rdev), (unsigned)minor(st.st_rdev));
+        }
         if (!may_be_controller(dev)) return;
     }
     Pad *p = new (std::nothrow) Pad();
     if (!p) return;
-    p->path = path;
+    if (!tt::try_str_reserve(p->path, path.size())) { delete p; return; }
+    p->path.assign(path);
     p->rdev = st.st_rdev; p->ino = st.st_ino;
     p->synthetic = synthetic;
     if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
@@ -1178,12 +1188,14 @@ void open_device(const std::string &path,
     }
     /* Bluetooth/uhid Xbox pads often report EVIOCGID 0000:0000; recover real VID/PID from parent HID uevent. */
     if (!p->vendor && !p->product && !p->syspath.empty()) {
-        std::string up = p->syspath;
+        size_t up_len = p->syspath.size();
         for (int depth = 0; depth < 3; depth++) {
-            size_t sl = up.rfind('/');
+            size_t sl = p->syspath.rfind('/', up_len ? up_len - 1 : 0);
             if (sl == std::string::npos || sl == 0) break;
-            up.resize(sl);
-            FILE *f = fopen((up + "/uevent").c_str(), "re");
+            up_len = sl;
+            char uev[PATH_MAX];
+            snprintf(uev, sizeof uev, "%.*s/uevent", (int)up_len, p->syspath.c_str());
+            FILE *f = fopen(uev, "re");
             if (!f) continue;
             std::string line;
             unsigned b, v, prod;
@@ -1289,14 +1301,29 @@ void scan_dir()
     DIR *d = opendir(xi.dir.c_str());
     if (!d) return;
     std::vector<std::string> names;
-    while (struct dirent *e = readdir(d)) if (!strncmp(e->d_name, "event", 5) && !strchr(e->d_name, '.')) names.push_back(e->d_name);
+    while (struct dirent *e = readdir(d)) {
+        if (!strncmp(e->d_name, "event", 5) && !strchr(e->d_name, '.')) {
+            std::string nm;
+            if (!tt::try_str_reserve(nm, strlen(e->d_name)) || !tt::try_vec_grow(names, names.size() + 1)) continue;
+            nm.assign(e->d_name);
+            names.push_back(std::move(nm));
+        }
+    }
     closedir(d);
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 5) < atoi(b.c_str() + 5); });
     if (names.empty()) return;
     std::shared_ptr<const tt_si_source> src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
     tt_si_policy pol;
     tt_si_load_policy(pol);
-    for (auto &n : names) open_device(xi.dir + "/" + n, src ? &src : nullptr, &pol);
+    std::string full;
+    for (auto &n : names) {
+        size_t need = 0;
+        if (__builtin_add_overflow(xi.dir.size(), n.size() + 1, &need) || !tt::try_str_reserve(full, need)) continue;
+        full.assign(xi.dir);
+        full.push_back('/');
+        full.append(n);
+        open_device(full, src ? &src : nullptr, &pol);
+    }
 }
 
 bool find_supply(const char *dev_path, std::string *dir);
@@ -1304,9 +1331,13 @@ void bat_kick();
 /* find the power supplies of new pads (outside xi.lock: sysfs directory scans) */
 void resolve_batteries(const std::vector<std::pair<uint32_t, std::string>> &todo)
 {
-    std::vector<std::string> dirs(todo.size());
-    std::vector<bool> found(todo.size());
-    for (size_t k = 0; k < todo.size(); k++) found[k] = find_supply(todo[k].second.c_str(), &dirs[k]);
+    if (todo.empty()) return;
+    std::vector<std::string> dirs;
+    std::vector<uint8_t> found;
+    if (!tt::try_vec_grow(dirs, todo.size()) || !tt::try_vec_grow(found, todo.size())) return;
+    dirs.resize(todo.size());
+    found.assign(todo.size(), 0);
+    for (size_t k = 0; k < todo.size(); k++) found[k] = find_supply(todo[k].second.c_str(), &dirs[k]) ? 1u : 0u;
     bool kick = false;
     pthread_mutex_lock(&xi.lock);
     UINT64 now = now_ms();

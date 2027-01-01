@@ -316,16 +316,18 @@ HRESULT parse_format(const WAVEFORMATEX *w, Fmt *f)
 }
 
 /* a copy of a WAVEFORMATEX(+cbSize) for internal/already-validated callers; EXTENSIBLE with 0 valid bits reads back filled in (Vista+) */
-std::vector<BYTE> copy_format(const WAVEFORMATEX *w)
+bool copy_format(const WAVEFORMATEX *w, std::vector<BYTE> &out)
 {
     bool no_extra = (w->wFormatTag == 1 || w->wFormatTag == 3);
     size_t n = sizeof(WAVEFORMATEX) + (no_extra ? 0 : w->cbSize);
-    std::vector<BYTE> v((const BYTE *)w, (const BYTE *)w + n);
-    auto *c = (WAVEFORMATEX *)v.data();
+    out.clear();
+    if (!tt::try_vec_grow(out, n)) return false;
+    out.assign((const BYTE *)w, (const BYTE *)w + n);
+    auto *c = (WAVEFORMATEX *)out.data();
     if (no_extra) c->cbSize = 0;
     if (c->wFormatTag == 0xFFFE && n >= sizeof(WAVEFORMATEXTENSIBLE) && !((WAVEFORMATEXTENSIBLE *)c)->wValidBitsPerSample)
         ((WAVEFORMATEXTENSIBLE *)c)->wValidBitsPerSample = c->wBitsPerSample;
-    return v;
+    return true;
 }
 
 /* Probe and snapshot a guest WAVEFORMATEX(+extra) once (no TOCTOU, no unbounded cbSize OOB read).

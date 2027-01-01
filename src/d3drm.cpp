@@ -790,6 +790,7 @@ public:
             std::vector<tt::IUnknown *> fitems;
             if (e.frame && tt::com_addref_safe(e.frame)) {
                 refs.hold(e.frame, d3drm_rel_unk);
+                if (!d3drm_vec_ready(fitems)) return E_OUTOFMEMORY;
                 fitems.push_back(e.frame);
             }
             farr = new (std::nothrow) D3DRMArray(IID_IDirect3DRMFrameArray_, std::move(fitems));
@@ -2380,6 +2381,8 @@ struct XTextParser {
         if (pos >= len || !x_is_ident0((unsigned char)s[pos])) return false;
         size_t start = pos++;
         while (pos < len && x_is_ident((unsigned char)s[pos])) pos++;
+        out.clear();
+        if (!tt::try_str_reserve(out, pos - start)) return false;
         out.assign(s + start, pos - start);
         return true;
     }
@@ -2391,6 +2394,7 @@ struct XTextParser {
         out.clear();
         while (pos < len && s[pos] != '"') {
             if (s[pos] == '\\' && pos + 1 < len) pos++;
+            if (!tt::try_str_reserve(out, out.size() + 1u)) return false;
             out.push_back(s[pos++]);
         }
         if (pos >= len) return false;
@@ -2440,7 +2444,7 @@ struct XTextParser {
             if (c == '<') { skip_angle(); continue; }
             if (c == '"') {
                 std::string str;
-                if (!read_string(str)) return false;
+                if (!read_string(str) || !d3drm_vec_ready(node.strs)) return false;
                 node.strs.push_back(std::move(str));
                 continue;
             }
@@ -2455,7 +2459,10 @@ struct XTextParser {
                 skip_ws();
                 if (pos >= len || s[pos] != '}') return false;
                 pos++;
-                if (!ref.name.empty()) node.children.push_back(std::move(ref));
+                if (!ref.name.empty()) {
+                    if (!d3drm_vec_ready(node.children)) return false;
+                    node.children.push_back(std::move(ref));
+                }
                 continue;
             }
             if (isdigit((unsigned char)c) || c == '-' || c == '+' || c == '.') {
@@ -2468,7 +2475,7 @@ struct XTextParser {
             }
             if (x_is_ident0((unsigned char)c)) {
                 XNode child;
-                if (!parse_node(child, depth + 1)) return false;
+                if (!parse_node(child, depth + 1) || !d3drm_vec_ready(node.children)) return false;
                 node.children.push_back(std::move(child));
                 continue;
             }
@@ -2492,7 +2499,7 @@ struct XTextParser {
             }
             pos = save;
             XNode n;
-            if (!parse_node(n, 0)) return false;
+            if (!parse_node(n, 0) || !d3drm_vec_ready(roots)) return false;
             roots.push_back(std::move(n));
         }
         return true;
@@ -2517,8 +2524,9 @@ struct XBinParser {
     bool read_str_payload(std::string &out)
     {
         uint32_t n = 0;
-        size_t probe = 0;
-        if (!read_u32(n) || (size_t)n > len - pos || !tt::checked_add((size_t)n, (size_t)1, &probe) || !tt::try_alloc_probe(probe)) return false;
+        if (!read_u32(n) || (size_t)n > len - pos) return false;
+        out.clear();
+        if (!tt::try_str_reserve(out, (size_t)n)) return false;
         out.assign((const char *)b + pos, n);
         pos += n;
         return true;
@@ -2593,7 +2601,7 @@ struct XBinParser {
             }
             if (t == 2) {
                 std::string s;
-                if (!read_str_payload(s)) return false;
+                if (!read_str_payload(s) || !d3drm_vec_ready(node.strs)) return false;
                 node.strs.push_back(std::move(s));
                 continue;
             }
@@ -2607,7 +2615,10 @@ struct XBinParser {
                     if (rt == 1) { if (!read_str_payload(ref.name)) return false; }
                     else if (!skip_payload(rt)) return false;
                 }
-                if (!ref.name.empty()) node.children.push_back(std::move(ref));
+                if (!ref.name.empty()) {
+                    if (!d3drm_vec_ready(node.children)) return false;
+                    node.children.push_back(std::move(ref));
+                }
                 continue;
             }
             if (t == 1) {
@@ -2620,7 +2631,7 @@ struct XBinParser {
                     if (!read_u16(nt)) return false;
                 }
                 if (nt != 10) return false;
-                if (!parse_body(child, depth + 1)) return false;
+                if (!parse_body(child, depth + 1) || !d3drm_vec_ready(node.children)) return false;
                 node.children.push_back(std::move(child));
                 continue;
             }
@@ -2645,7 +2656,7 @@ struct XBinParser {
                     if (!read_u16(nt)) return false;
                 }
                 if (nt != 10) return false;
-                if (!parse_body(n, 0)) return false;
+                if (!parse_body(n, 0) || !d3drm_vec_ready(roots)) return false;
                 roots.push_back(std::move(n));
                 continue;
             }
@@ -5396,8 +5407,7 @@ public:
             }
             tt::CallRefs refs;
             HeapVecPin<D3DRMPickEntry> hits;
-            if (!hits) return E_OUTOFMEMORY;
-            hits.vec().reserve(snap.vec().size());
+            if (!hits || !d3drm_vec_ready(hits.vec(), snap.vec().size())) return E_OUTOFMEMORY;
             for (const auto &v : snap.vec()) {
                 if (v && v.get() && tt::com_addref_safe(v.get())) {
                     refs.hold(v.get(), d3drm_rel_unk);
@@ -7477,11 +7487,29 @@ public:
                         pe.desc.lGroupIdx = 0;
                         pe.desc.vPosition = { p_near.x + rdir.x * dist, p_near.y + rdir.y * dist, p_near.z + rdir.z * dist };
                         pe.desc.dcColor = t.color;
+                        if (!d3drm_vec_ready(hits)) {
+                            t.builder->release();
+                            t.frame->release();
+                            for (auto &hr : hits) {
+                                if (hr.e.visual) tt::com_release_safe(hr.e.visual);
+                                if (hr.e.frame) tt::com_release_safe(hr.e.frame);
+                            }
+                            for (auto &tr : tris) { tr.builder->release(); tr.frame->release(); }
+                            scene->release();
+                            return E_OUTOFMEMORY;
+                        }
                         hits.push_back({ dist, pe });
                     }
                     for (auto &t : tris) { t.builder->release(); t.frame->release(); }
                     std::sort(hits.begin(), hits.end(), [](const HitRec &a, const HitRec &b) { return a.dist < b.dist; });
-                    entries.reserve(hits.size());
+                    if (!d3drm_vec_ready(entries, hits.size())) {
+                        for (auto &hr : hits) {
+                            if (hr.e.visual) tt::com_release_safe(hr.e.visual);
+                            if (hr.e.frame) tt::com_release_safe(hr.e.frame);
+                        }
+                        scene->release();
+                        return E_OUTOFMEMORY;
+                    }
                     for (auto &hr : hits) entries.push_back(hr.e);
                 }
                 scene->release();

@@ -193,6 +193,7 @@ struct Parser {
     void begin_collection(ULONG type)
     {
         if (depth == 0) { top++; ntop++; }
+        if (!tt::try_vec_grow(cstack, cstack.size() + 1)) { bad = true; return; }
         cstack.push_back(cur);
         depth++;
         if (wanted()) {
@@ -200,6 +201,7 @@ struct Parser {
             c.usage_page = nus ? upage[0] : cur.usage_page;
             c.usage_min = umin[0];
             c.bit_field = type;
+            if (!tt::try_vec_grow(colls, colls.size() + 1)) { bad = true; return; }
             colls.push_back(c);
             cur.link_collection = (USHORT)(colls.size() - 1);
             cur.link_usage_page = c.usage_page;
@@ -243,7 +245,9 @@ struct Parser {
 
         std::vector<ValueCaps> &out = vals[type];
         size_t base = out.size();
-        out.resize(base + n);
+        size_t need = 0;
+        if (__builtin_add_overflow(base, (size_t)n, &need) || !tt::try_vec_grow(out, need)) { bad = true; reset_locals(); return; }
+        out.resize(need);
         for (unsigned i = 0; i < n; i++) {
             if (!is_array) start_bit -= (uint32_t)it.report_count * it.bit_size;
             else if (i) it.flags |= CAPS_HAS_MORE;
@@ -308,7 +312,7 @@ struct Parser {
                 case 0x7: cur.bit_size = (USHORT)v; break;
                 case 0x8: cur.report_id = (UCHAR)v; if (v) numbered = true; break;
                 case 0x9: cur.report_count = (USHORT)v; break;
-                case 0xA: gstack.push_back(cur); break;
+                case 0xA: if (!tt::try_vec_grow(gstack, gstack.size() + 1)) bad = true; else gstack.push_back(cur); break;
                 case 0xB: if (gstack.empty()) bad = true; else { copy_globals(cur, gstack.back()); gstack.pop_back(); } break;
                 default: unknown_global((uint8_t)(b & 0xFC), v); break;
                 }
@@ -412,8 +416,15 @@ static bool hid_parse_collection(const uint8_t *desc, size_t len, int want, tt_h
  * until its descriptor is filled from evdev; programs that know those tell them by their length */
 bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, const tt_pad_layout &play, tt_hid_coll *out)
 {
-    std::vector<uint8_t> d = { 0x05, 1, 0x09, (uint8_t)usage, 0xA1, 1, 0x15, 0, 0x27, 0xFF, 0xFF, 0, 0 };
-    auto put = [&](std::initializer_list<int> v) { for (int b : v) d.push_back((uint8_t)b); };
+    std::vector<uint8_t> d;
+    bool ok = true;
+    auto put = [&](std::initializer_list<int> v) {
+        if (!ok) return;
+        size_t need = 0;
+        if (__builtin_add_overflow(d.size(), v.size(), &need) || !tt::try_vec_grow(d, need)) { ok = false; return; }
+        for (int b : v) d.push_back((uint8_t)b);
+    };
+    put({ 0x05, 1, 0x09, (uint8_t)usage, 0xA1, 1, 0x15, 0, 0x27, 0xFF, 0xFF, 0, 0 });
     int naxes = 0, nbuttons = play.xbox ? play.nbuttons : l.nbuttons, nhats = 0;
     if (play.xbox) {
         for (int i = 0; i < 5; i++)
@@ -433,7 +444,8 @@ bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, const tt_pad_la
         nhats++;
     }
     if (nhats % 2) put({ 0x75, 4, 0x95, 1, 0x81, 1 });
-    d.push_back(0xC0);
+    put({ 0xC0 });
+    if (!ok) return false;
     return hid_parse_collection(d.data(), d.size(), 0, out);
 }
 bool tt_hid_describe_pad(uint16_t usage, const tt_joy_layout &l, tt_hid_coll *out)
@@ -1528,10 +1540,10 @@ static void root_init(void)
 }
 const char *tt_hid_dev_dir(void) { pthread_once(&root_once, root_init); return root_dev; }
 
-static bool read_text(const std::string &path, char *out, size_t n)
+static bool read_text(const char *path, char *out, size_t n)
 {
     int fd;
-    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     ssize_t r;
     do { r = read(fd, out, n - 1); } while (r < 0 && errno == EINTR);
@@ -1541,13 +1553,13 @@ static bool read_text(const std::string &path, char *out, size_t n)
     while (r > 0 && (out[r - 1] == '\n' || out[r - 1] == ' ')) out[--r] = 0;
     return true;
 }
-static long read_hex(const std::string &path, long def)
+static long read_hex(const char *path, long def)
 {
     char b[64];
     if (!read_text(path, b, sizeof b) || !*b) return def;
     return strtol(b, NULL, 16);
 }
-static bool exists(const std::string &p) { return access(p.c_str(), F_OK) == 0; }
+static bool exists(const char *p) { return access(p, F_OK) == 0; }
 static uint32_t fnv(const char *s) { return tt_fnv1a_32(s, strlen(s)); }
 
 static bool hid_is_game_controller(const tt_hid_dev *d)
@@ -1562,20 +1574,23 @@ static void free_dev(tt_hid_dev *d);
 
 static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
 {
-    if (!exists(std::string(root_dev) + "/" + sysname)) return nullptr;
-    std::string cls = std::string(root_sys) + "/" + sysname;
-    char *rp = realpath((cls + "/device").c_str(), nullptr);
-    if (!rp) return nullptr;
-    std::string dev = rp;
-    free(rp);
-    struct FreeChar { char *p; ~FreeChar() { free(p); } } uev_buf{(char *)malloc(4096)};
-    if (!uev_buf.p || !read_text(dev + "/uevent", uev_buf.p, 4096)) return nullptr;
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", root_dev, sysname);
+    if (!exists(path)) return nullptr;
+    snprintf(path, sizeof path, "%s/%s/device", root_sys, sysname);
+    struct FreeChar { char *p; ~FreeChar() { free(p); } };
+    FreeChar rp{realpath(path, nullptr)};
+    if (!rp.p) return nullptr;
+    const char *dev = rp.p;
+    FreeChar uev_buf{(char *)malloc(4096)};
+    snprintf(path, sizeof path, "%s/uevent", dev);
+    if (!uev_buf.p || !read_text(path, uev_buf.p, 4096)) return nullptr;
     char *uevent = uev_buf.p;
     tt_hid_dev *d = tt::zalloc<tt_hid_dev>();
     if (!d) return nullptr;
     snprintf(d->sysname, sizeof d->sysname, "%s", sysname);
     snprintf(d->node, sizeof d->node, "%s/%s", root_dev, sysname);
-    snprintf(d->syspath, sizeof d->syspath, "%s", dev.c_str());
+    snprintf(d->syspath, sizeof d->syspath, "%s", dev);
     d->iface = -1;
     d->if_class[0] = 3;
     char uniq[128] = "", phys[128] = "";
@@ -1588,30 +1603,51 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
         else if (!strncmp(line, "HID_PHYS=", 9)) snprintf(phys, sizeof phys, "%s", line + 9);
     }
     /* the USB interface and device above the HID device */
-    std::string up = dev, usb_if, usb_dev;
-    for (int i = 0; i < 4 && up.size() > 1; i++) {
-        up = up.substr(0, up.rfind('/'));
-        if (usb_if.empty() && exists(up + "/bInterfaceNumber")) usb_if = up;
-        if (exists(up + "/idVendor")) { usb_dev = up; break; }
+    size_t up_len = strlen(dev), usb_if_len = 0, usb_dev_len = 0;
+    for (int i = 0; i < 4 && up_len > 1; i++) {
+        size_t sl = up_len;
+        while (sl > 0 && dev[sl - 1] != '/') sl--;
+        if (sl == 0) break;
+        up_len = sl - 1;
+        if (!usb_if_len) {
+            snprintf(path, sizeof path, "%.*s/bInterfaceNumber", (int)up_len, dev);
+            if (exists(path)) usb_if_len = up_len;
+        }
+        snprintf(path, sizeof path, "%.*s/idVendor", (int)up_len, dev);
+        if (exists(path)) { usb_dev_len = up_len; break; }
     }
-    if (!usb_if.empty()) {
-        d->iface = (int)read_hex(usb_if + "/bInterfaceNumber", -1);
-        d->if_class[0] = (uint8_t)read_hex(usb_if + "/bInterfaceClass", 3);
-        d->if_class[1] = (uint8_t)read_hex(usb_if + "/bInterfaceSubClass", 0);
-        d->if_class[2] = (uint8_t)read_hex(usb_if + "/bInterfaceProtocol", 0);
+    if (usb_if_len) {
+        snprintf(path, sizeof path, "%.*s/bInterfaceNumber", (int)usb_if_len, dev);
+        d->iface = (int)read_hex(path, -1);
+        snprintf(path, sizeof path, "%.*s/bInterfaceClass", (int)usb_if_len, dev);
+        d->if_class[0] = (uint8_t)read_hex(path, 3);
+        snprintf(path, sizeof path, "%.*s/bInterfaceSubClass", (int)usb_if_len, dev);
+        d->if_class[1] = (uint8_t)read_hex(path, 0);
+        snprintf(path, sizeof path, "%.*s/bInterfaceProtocol", (int)usb_if_len, dev);
+        d->if_class[2] = (uint8_t)read_hex(path, 0);
     }
-    if (!usb_dev.empty()) {
-        d->num_ifaces = (int)read_hex(usb_dev + "/bNumInterfaces", 1);
-        d->ver = (uint16_t)read_hex(usb_dev + "/bcdDevice", 0);
-        read_text(usb_dev + "/manufacturer", d->manufacturer, sizeof d->manufacturer);
-        read_text(usb_dev + "/product", d->product, sizeof d->product);
-        read_text(usb_dev + "/serial", d->serial, sizeof d->serial);
+    if (usb_dev_len) {
+        snprintf(path, sizeof path, "%.*s/bNumInterfaces", (int)usb_dev_len, dev);
+        d->num_ifaces = (int)read_hex(path, 1);
+        snprintf(path, sizeof path, "%.*s/bcdDevice", (int)usb_dev_len, dev);
+        d->ver = (uint16_t)read_hex(path, 0);
+        snprintf(path, sizeof path, "%.*s/manufacturer", (int)usb_dev_len, dev);
+        read_text(path, d->manufacturer, sizeof d->manufacturer);
+        snprintf(path, sizeof path, "%.*s/product", (int)usb_dev_len, dev);
+        read_text(path, d->product, sizeof d->product);
+        snprintf(path, sizeof path, "%.*s/serial", (int)usb_dev_len, dev);
+        read_text(path, d->serial, sizeof d->serial);
     } else {
         /* the input device the HID driver made knows the version */
-        DIR *in = opendir((dev + "/input").c_str());
+        snprintf(path, sizeof path, "%s/input", dev);
+        DIR *in = opendir(path);
         if (in) {
             struct dirent *e;
-            while ((e = readdir(in))) if (!strncmp(e->d_name, "input", 5)) { d->ver = (uint16_t)read_hex(dev + "/input/" + e->d_name + "/id/version", 0); break; }
+            while ((e = readdir(in))) if (!strncmp(e->d_name, "input", 5)) {
+                snprintf(path, sizeof path, "%s/input/%s/id/version", dev, e->d_name);
+                d->ver = (uint16_t)read_hex(path, 0);
+                break;
+            }
             closedir(in);
         }
         snprintf(d->product, sizeof d->product, "%s", d->name);
@@ -1621,14 +1657,23 @@ static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
         } else snprintf(d->serial, sizeof d->serial, "%s", uniq);
     }
     if (!*d->product) snprintf(d->product, sizeof d->product, "%s", d->name);
-    std::string pos = usb_dev.empty() ? dev.substr(0, dev.rfind('/')) + "/" + phys : usb_dev;
-    d->usb_hash = fnv(pos.c_str());
-    d->hash = fnv((pos + "/" + std::to_string(d->iface)).c_str());
+    char pos[PATH_MAX];
+    if (usb_dev_len) {
+        snprintf(pos, sizeof pos, "%.*s", (int)usb_dev_len, dev);
+    } else {
+        const char *sl = strrchr(dev, '/');
+        int plen = sl ? (int)(sl - dev) : 0;
+        snprintf(pos, sizeof pos, "%.*s/%s", plen, dev, phys);
+    }
+    d->usb_hash = fnv(pos);
+    snprintf(path, sizeof path, "%s/%d", pos, d->iface);
+    d->hash = fnv(path);
 
     /* the report descriptor */
     std::vector<uint8_t> desc;
     int fd;
-    do { fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    snprintf(path, sizeof path, "%s/report_descriptor", dev);
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd >= 0) {
         uint8_t buf[1024];
         for (;;) {
@@ -1683,7 +1728,14 @@ int tt_hid_refresh(void)
     std::vector<std::string> names;
     if (DIR *dir = opendir(root_sys)) {
         struct dirent *e;
-        while ((e = readdir(dir))) if (!strncmp(e->d_name, "hidraw", 6)) names.push_back(e->d_name);
+        while ((e = readdir(dir))) {
+            if (!strncmp(e->d_name, "hidraw", 6)) {
+                std::string nm;
+                if (!tt::try_str_reserve(nm, strlen(e->d_name)) || !tt::try_vec_grow(names, names.size() + 1)) continue;
+                nm.assign(e->d_name);
+                names.push_back(std::move(nm));
+            }
+        }
         closedir(dir);
     }
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 6) < atoi(b.c_str() + 6); });
@@ -1691,11 +1743,18 @@ int tt_hid_refresh(void)
      * so repeated rescans only invoke scan_one() for newly plugged or reconnected devices. */
     struct Probe { std::string name, syspath; size_t cached_idx = SIZE_MAX; };
     std::vector<Probe> probes;
-    probes.reserve(names.size());
+    if (!tt::try_vec_grow(probes, names.size())) return tt_hid_count();
     for (auto &n : names) {
-        if (!exists(std::string(root_dev) + "/" + n)) continue;
-        if (char *real = realpath((std::string(root_sys) + "/" + n + "/device").c_str(), nullptr)) {
-            probes.push_back({ n, real, SIZE_MAX });
+        char pbuf[PATH_MAX];
+        snprintf(pbuf, sizeof pbuf, "%s/%s", root_dev, n.c_str());
+        if (!exists(pbuf)) continue;
+        snprintf(pbuf, sizeof pbuf, "%s/%s/device", root_sys, n.c_str());
+        if (char *real = realpath(pbuf, nullptr)) {
+            std::string sp;
+            if (tt::try_str_reserve(sp, strlen(real))) {
+                sp.assign(real);
+                probes.push_back({ std::move(n), std::move(sp), SIZE_MAX });
+            }
             free(real);
         }
     }
@@ -1719,7 +1778,9 @@ int tt_hid_refresh(void)
         }
     }
     std::vector<tt_hid_dev *> found;
-    for (size_t pi : to_scan_idx) if (tt_hid_dev *d = scan_one(probes[pi].name.c_str(), pol)) found.push_back(d);
+    if (tt::try_vec_grow(found, to_scan_idx.size())) {
+        for (size_t pi : to_scan_idx) if (tt_hid_dev *d = scan_one(probes[pi].name.c_str(), pol)) found.push_back(d);
+    }
     int count = 0;
     bool published = false;
     {
@@ -1784,9 +1845,17 @@ static std::unordered_map<int, uint32_t> evdev_joy_ids;   /* devs_lock: tt_hid_d
 uint16_t tt_hid_pad_usage(const tt_joy_info *j) { return tt_joy_bit(j->keys, BTN_GAMEPAD) ? 5 : 4; }
 void tt_hid_pads(const tt_hid_pad *pads, int n, int *dev)
 {
+    if (n < 0) n = 0;
     tt_si_policy pol;
     if (n) tt_si_load_policy(pol);
-    std::vector<tt_hid_dev *> made((size_t)n);
+    std::vector<tt_hid_dev *> made;
+    if (n > 0) {
+        if (!tt::try_vec_grow(made, (size_t)n)) {
+            for (int i = 0; i < n; i++) dev[i] = -1;
+            return;
+        }
+        made.assign((size_t)n, nullptr);
+    }
     for (int i = 0; i < n; i++) {
         const tt_joy_info &j = *pads[i].joy;
         const tt_hid_dev *raw = pads[i].raw_hid >= 0 ? tt_hid_get(pads[i].raw_hid) : nullptr;
@@ -3130,23 +3199,26 @@ static BOOL put_string(const char *s, void *out, DWORD out_len, DWORD *ret)
     return TRUE;
 }
 
-static std::string hid_usb_dev_dir(const tt_hid_dev *d)
+static bool hid_usb_dev_dir(const tt_hid_dev *d, char *out, size_t cap)
 {
-    if (!d || !d->syspath[0]) return {};
-    std::string up = d->syspath;
-    for (int i = 0; i < 4 && up.size() > 1; i++) {
-        size_t sl = up.rfind('/');
-        if (sl == std::string::npos) break;
-        up.resize(sl);
-        if (exists(up + "/idVendor")) return up;
+    if (!d || !d->syspath[0] || !out || !cap) return false;
+    snprintf(out, cap, "%s", d->syspath);
+    for (int i = 0; i < 4; i++) {
+        char *sl = strrchr(out, '/');
+        if (!sl || sl == out) break;
+        *sl = '\0';
+        char probe[PATH_MAX];
+        snprintf(probe, sizeof probe, "%s/idVendor", out);
+        if (exists(probe)) return true;
     }
-    return {};
+    out[0] = '\0';
+    return false;
 }
 
-static bool hid_read_sysfs_bytes(const std::string &path, std::vector<uint8_t> *out)
+static bool hid_read_sysfs_bytes(const char *path, std::vector<uint8_t> *out)
 {
     int fd;
-    do { fd = open(path.c_str(), O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     out->clear();
     uint8_t chunk[1024];
@@ -3155,6 +3227,12 @@ static bool hid_read_sysfs_bytes(const std::string &path, std::vector<uint8_t> *
         do { r = read(fd, chunk, sizeof chunk); } while (r < 0 && errno == EINTR);
         if (r < 0) { close(fd); out->clear(); return false; }
         if (r == 0) break;
+        size_t need = 0;
+        if (__builtin_add_overflow(out->size(), (size_t)r, &need) || !tt::try_vec_grow(*out, need)) {
+            close(fd);
+            out->clear();
+            return false;
+        }
         out->insert(out->end(), chunk, chunk + r);
     }
     close(fd);
@@ -3164,10 +3242,11 @@ static bool hid_read_sysfs_bytes(const std::string &path, std::vector<uint8_t> *
 static BOOL hid_put_sysfs_string(const tt_hid_dev *d, const char *cached, const char *sysfs_name, void *out, DWORD out_len, DWORD *ret)
 {
     if (cached && *cached) return put_string(cached, out, out_len, ret);
-    std::string usb = hid_usb_dev_dir(d);
-    if (!usb.empty()) {
-        char buf[256] = "";
-        if (read_text(usb + "/" + sysfs_name, buf, sizeof buf) && buf[0])
+    char usb[PATH_MAX];
+    if (hid_usb_dev_dir(d, usb, sizeof usb)) {
+        char path[PATH_MAX], buf[256] = "";
+        snprintf(path, sizeof path, "%s/%s", usb, sysfs_name);
+        if (read_text(path, buf, sizeof buf) && buf[0])
             return put_string(buf, out, out_len, ret);
     }
     return put_string(cached, out, out_len, ret);
@@ -3264,10 +3343,11 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
     }
     case IOCTL_HID_GET_HARDWARE_ID: {
         if (!out) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
-        std::vector<WCHAR> multi;
+        WCHAR multi[512];
+        size_t mlen = 0;
         auto push_id = [&](const char *s) {
-            for (const char *p = s; *p; p++) multi.push_back((WCHAR)(unsigned char)*p);
-            multi.push_back(0);
+            for (const char *p = s; *p && mlen + 2 < 512; p++) multi[mlen++] = (WCHAR)(unsigned char)*p;
+            if (mlen + 1 < 512) multi[mlen++] = 0;
         };
         char line[96];
         if (d->iface >= 0) {
@@ -3291,10 +3371,10 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         push_id(line);
         snprintf(line, sizeof line, "HID\\VID_%04X&PID_%04X", d->vid, d->pid);
         push_id(line);
-        multi.push_back(0);
-        DWORD need = (DWORD)(multi.size() * sizeof(WCHAR));
+        multi[mlen++] = 0;
+        DWORD need = (DWORD)(mlen * sizeof(WCHAR));
         if (out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (!tt_poke_copy(out, multi.data(), need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        if (!tt_poke_copy(out, multi, need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         *ret = need;
         return TRUE;
     }
@@ -3370,13 +3450,15 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
         if (probe_in ? !tt_peek_copy(&idx, in, 4) : (memcpy(&idx, in, 4), false)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
         }
-        std::string usb = hid_usb_dev_dir(d);
-        if (!usb.empty()) {
-            char direct[256] = "";
-            if (read_text(usb + "/string_" + std::to_string(idx), direct, sizeof direct) && direct[0])
+        char usb[PATH_MAX];
+        if (hid_usb_dev_dir(d, usb, sizeof usb)) {
+            char path[PATH_MAX], direct[256] = "";
+            snprintf(path, sizeof path, "%s/string_%lu", usb, (unsigned long)idx);
+            if (read_text(path, direct, sizeof direct) && direct[0])
                 return put_string(direct, out, out_len, ret);
             std::vector<uint8_t> desc;
-            if (hid_read_sysfs_bytes(usb + "/descriptors", &desc) && desc.size() >= 18 && desc[0] >= 18 && desc[1] == 1) {
+            snprintf(path, sizeof path, "%s/descriptors", usb);
+            if (hid_read_sysfs_bytes(path, &desc) && desc.size() >= 18 && desc[0] >= 18 && desc[1] == 1) {
                 if (idx != 0 && idx == desc[14]) return hid_put_sysfs_string(d, d->manufacturer, "manufacturer", out, out_len, ret);
                 if (idx != 0 && idx == desc[15]) return hid_put_sysfs_string(d, d->product, "product", out, out_len, ret);
                 if (idx != 0 && idx == desc[16]) return hid_put_sysfs_string(d, d->serial, "serial", out, out_len, ret);
@@ -3391,10 +3473,18 @@ static WINAPI BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, voi
     case IOCTL_HID_GET_MS_GENRE_DESCRIPTOR: {
         const char *fname = (code == IOCTL_GET_PHYSICAL_DESCRIPTOR) ? "physical_descriptor" : "ms_genre_descriptor";
         std::vector<uint8_t> bytes;
-        bool found = d->syspath[0] && hid_read_sysfs_bytes(std::string(d->syspath) + "/" + fname, &bytes);
+        char path[PATH_MAX];
+        bool found = false;
+        if (d->syspath[0]) {
+            snprintf(path, sizeof path, "%s/%s", d->syspath, fname);
+            found = hid_read_sysfs_bytes(path, &bytes);
+        }
         if (!found) {
-            std::string usb = hid_usb_dev_dir(d);
-            if (!usb.empty()) found = hid_read_sysfs_bytes(usb + "/" + fname, &bytes);
+            char usb[PATH_MAX];
+            if (hid_usb_dev_dir(d, usb, sizeof usb)) {
+                snprintf(path, sizeof path, "%s/%s", usb, fname);
+                found = hid_read_sysfs_bytes(path, &bytes);
+            }
         }
         if (!found) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         if (!out) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }

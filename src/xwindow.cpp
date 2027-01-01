@@ -356,7 +356,7 @@ static void sweep_stale_tables(void)
             }
             unsigned long long ino = strtoull(e->d_name + pl, NULL, 10);
             bool seen = false; for (auto c : cand) seen |= c == ino;
-            if (ino && !seen) cand.push_back(ino);
+            if (ino && !seen && tt::try_vec_grow(cand, cand.size() + 1)) cand.push_back(ino);
         }
         closedir(d);
     }
@@ -747,8 +747,11 @@ void tt_xwin_pids(std::vector<pid_t> *out)
         for (pid_t p : *out) if ((uint32_t)p == pid) { seen = true; break; }
         for (size_t k = 0; !seen && k < dead.size(); k++) seen = dead[k].first == pid && dead[k].second == table[i].tag;
         if (seen) continue;   /* (a dead owner with thousands of slots is asked about once) */
-        if (xwin_pid_alive_cached(i, w)) out->push_back((pid_t)pid);
-        else dead.push_back({ pid, table[i].tag });
+        if (xwin_pid_alive_cached(i, w)) {
+            if (tt::try_vec_grow(*out, out->size() + 1)) out->push_back((pid_t)pid);
+        } else {
+            if (tt::try_vec_grow(dead, dead.size() + 1)) dead.push_back({ pid, table[i].tag });
+        }
     }
 }
 
@@ -1098,8 +1101,15 @@ uint32_t tt_xp_pick_modifiers(const tt_xp_formats *f, uint32_t format, const uin
 bool tt_xp_suboptimal(const tt_xp_formats *f, uint32_t format, const uint64_t *ours, uint32_t n, uint64_t modifier, bool scanout_refused)
 {
     if (!f->count || !n) return false;
-    std::vector<uint64_t> m(n);
-    uint32_t ks = 0, k = tt_xp_pick_modifiers(f, format, ours, n, m.data(), &ks);
+    uint64_t sbo[32];
+    tt::TryBuf heap_m;
+    uint64_t *m = sbo;
+    if (n > 32) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)n, sizeof(uint64_t), &bytes) || !heap_m.reserve(bytes)) return false;
+        m = reinterpret_cast<uint64_t *>(heap_m.data());
+    }
+    uint32_t ks = 0, k = tt_xp_pick_modifiers(f, format, ours, n, m, &ks);
     if (!k) return false;   /* nothing a new swapchain could be made with: this one is the best there is */
     bool listed = false, scan = false;
     for (uint32_t i = 0; i < k && !listed; i++) if (m[i] == modifier) { listed = true; scan = i < ks; }
@@ -2833,7 +2843,7 @@ void tt_wev_targets(uint32_t ev, uint32_t tid, std::vector<pid_t> *out, bool exa
         if (seen) continue;
         uint32_t tag = __atomic_load_n(&s.tag, __ATOMIC_ACQUIRE);
         if (!(exact ? wev_alive(w, tag) : wev_alive_cached(i, w, tag))) { wev_reclaim(s, w); continue; }   /* ended without unhooking */
-        out->push_back((pid_t)pid);
+        if (tt::try_vec_grow(*out, out->size() + 1)) out->push_back((pid_t)pid);
     }
 }
 namespace {

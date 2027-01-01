@@ -296,6 +296,7 @@ static void build_formats()
                     EGLConfig sl_cfg = (pbuf_dpy == dpy) ? pbuf_cfg : find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, want_al, d[0], d[1], sm);
                     if (!sl_cfg && pbuf_dpy != dpy) sl_cfg = find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, 8, d[0], d[1], sm);
                     bool can_bmp = (!dbl && sm == 0 && (sl_cfg != nullptr || pbuf_cfg != nullptr));
+                    if (!tt::try_vec_grow(fmts, fmts.size() + 1)) return;
                     fmts.push_back({ 32, 8, 8, 8, want_al, 16, 8, 0, want_al ? 24 : 0,
                                      d[0], d[1], sm, dbl != 0, can_bmp, can_bmp, gl_wayland, cfg, pbuf_cfg, sl_cfg });
                 }
@@ -306,6 +307,7 @@ static void build_formats()
         EGLConfig sl_cfg = (pbuf_dpy == dpy) ? pcfg : find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, 8, d[0], d[1], 0);
         if (!sl_cfg && pbuf_dpy != dpy) sl_cfg = find_egl_config_on(pbuf_dpy, EGL_PBUFFER_BIT, 0, d[0], d[1], 0);
         if (!pcfg && !sl_cfg) continue;
+        if (!tt::try_vec_grow(fmts, fmts.size() + 1)) return;
         fmts.push_back({ 16, 5, 5, 5, 0, 10, 5, 0, 0, d[0], d[1], 0, false, true, true, false, pcfg ? pcfg : sl_cfg, pcfg, sl_cfg });
     }
 }
@@ -4569,7 +4571,10 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
                 else score += (have - v) * (a == WGL_SAMPLES_ARB || a == WGL_SAMPLE_BUFFERS_ARB ? 100 : 1);
             }
         }
-        if (fits) ok.push_back({ score, fi });
+        if (fits) {
+            if (!tt::try_vec_grow(ok, ok.size() + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            ok.push_back({ score, fi });
+        }
     }
     std::stable_sort(ok.begin(), ok.end(), [](auto &x, auto &y) {
         if (x.first != y.first) return x.first < y.first;
@@ -4578,7 +4583,8 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
         return fx.stencil < fy.stencil;
     });
     std::vector<int> res;
-    res.reserve(std::min<size_t>(ok.size(), max));
+    size_t want_res = std::min<size_t>(ok.size(), max);
+    if (want_res && !tt::try_vec_grow(res, want_res)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (auto &[s, fi] : ok) { if (res.size() >= max) break; res.push_back(fi); }
     if (out && !res.empty() && !tt_poke_copy(out, res.data(), res.size() * sizeof(int))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);

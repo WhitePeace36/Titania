@@ -1537,16 +1537,19 @@ std::vector<Mode> mode_list()
     std::vector<Mode> v;
     DWORD nw = native_w(), nh = native_h();
     static const Mode low[] = { { 320, 200 }, { 320, 240 }, { 400, 300 }, { 512, 384 }, { 640, 400 }, { 640, 480 }, { 800, 600 } };
-    for (const Mode &m : low) if (m.w <= nw && m.h <= nh) v.push_back(m);
+    for (const Mode &m : low) {
+        if (m.w <= nw && m.h <= nh && tt::try_vec_grow(v, v.size() + 1u)) v.push_back(m);
+    }
     tt::GuestScratch<DEVMODEW_> dm;
     if (dm && w32.EnumDisplaySettingsW) {
         for (DWORD i = 0; i < 64; i++) {
             memset(dm.get(), 0, sizeof(DEVMODEW_)); dm->dmSize = sizeof(DEVMODEW_);
             if (!w32.EnumDisplaySettingsW(nullptr, i, dm.get())) break;
+            if (!tt::try_vec_grow(v, v.size() + 1u)) break;
             v.push_back({ dm->dmPelsWidth, dm->dmPelsHeight });
         }
     }
-    v.push_back({ nw, nh });
+    if (tt::try_vec_grow(v, v.size() + 1u)) v.push_back({ nw, nh });
     std::sort(v.begin(), v.end(), [](const Mode &a, const Mode &b) { return a.w != b.w ? a.w < b.w : a.h < b.h; });
     v.erase(std::unique(v.begin(), v.end(), [](const Mode &a, const Mode &b) { return a.w == b.w && a.h == b.h; }), v.end());
     return v;

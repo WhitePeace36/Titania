@@ -1724,6 +1724,7 @@ MCIERROR save_wave_file(Device *d, const str &path)
     BYTE pad = 0;
     bool ok = write_all(hdr, 20) && write_all(d->fmt.data(), fmt_sz) &&
               (!pad_sz || write_all(&pad, 1)) && write_all(dhdr, 8);
+    bool oom = false;
     if (ok && data_sz > 0) {
         if (!d->rec_buf.empty()) {
             size_t off = 0;
@@ -1734,19 +1735,22 @@ MCIERROR save_wave_file(Device *d, const str &path)
             }
         } else if (d->src) {
             d->src->seek(0);
-            std::vector<BYTE> buf(65536u);
-            DWORD rem = data_sz;
-            while (rem > 0) {
-                DWORD want = std::min<DWORD>((DWORD)buf.size(), rem);
-                DWORD got = d->src->read(buf.data(), want);
-                if (!got) { ok = false; break; }
-                if (!write_all(buf.data(), got)) { ok = false; break; }
-                rem -= got;
+            std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[65536u]);
+            if (!buf) { ok = false; oom = true; }
+            else {
+                DWORD rem = data_sz;
+                while (rem > 0) {
+                    DWORD want = std::min<DWORD>(65536u, rem);
+                    DWORD got = d->src->read(buf.get(), want);
+                    if (!got) { ok = false; break; }
+                    if (!write_all(buf.get(), got)) { ok = false; break; }
+                    rem -= got;
+                }
             }
         }
     }
     ch(hf);
-    return ok ? (MCIERROR)0 : MCIERR_FILE_NOT_SAVED;
+    return oom ? MCIERR_OUT_OF_MEMORY : ok ? (MCIERROR)0 : MCIERR_FILE_NOT_SAVED;
 }
 
 /* ends playback (the position stays where it got to); a pending play notification is aborted.
@@ -2299,24 +2303,29 @@ MCIERROR do_sysinfo(UINT id, DWORD flags, SYSINFO_PARMS *p, Ctx &cx)
         unsigned n = 0;
         if (flags & MCI_SYSINFO_OPEN) { for (auto *d : devices) if (!d->zombie && (!want || d->devtype == want)) n++; }
         else n = installed(want);
-        *result = std::to_string(n);
+        char nbuf[32];
+        snprintf(nbuf, sizeof nbuf, "%u", n);
+        *result = nbuf;
     } else if (flags & MCI_SYSINFO_NAME) {
         if (flags & MCI_SYSINFO_OPEN) {
             unsigned n = 0; Device *hit = nullptr;
             for (auto *d : devices) if (!d->zombie && (!want || d->devtype == want) && ++n == sp.dwNumber) { hit = d; break; }
             if (!hit) return MCIERR_OUTOFRANGE;
-            *result = hit->alias;
+            if (!tt::try_str_reserve(*result, hit->alias.size())) return MCIERR_OUT_OF_MEMORY;
+            result->assign(hit->alias);
         } else {
             unsigned n = 0; const char *hit = nullptr;
             for (auto &t : types) if (t.driver && (!want || t.devtype == want) && ++n == sp.dwNumber) { hit = t.name; break; }
             if (!hit) return MCIERR_OUTOFRANGE;
-            *result = hit;
+            size_t hlen = strlen(hit);
+            if (!tt::try_str_reserve(*result, hlen)) return MCIERR_OUT_OF_MEMORY;
+            result->assign(hit, hlen);
         }
     } else if (flags & MCI_SYSINFO_INSTALLNAME) {
         if (id == MCI_ALL_DEVICE_ID) return MCIERR_CANNOT_USE_ALL;
         return MCIERR_INVALID_DEVICE_NAME;
     } else return MCIERR_MISSING_PARAMETER;
-    if (cx.ret) { *cx.ret = *result; return 0; }
+    if (cx.ret) { *cx.ret = std::move(*result); return 0; }
     bool fault = false;
     while (!put_str(*result, sp.lpstrReturn, sp.dwRetSize, cx.wide, &fault)) {
         if (!fault) return MCIERR_PARAM_OVERFLOW;
@@ -3386,7 +3395,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
         Device *d = nullptr;
         MCIERROR r = do_open(flags, &pb.open, type, flags & MCI_OPEN_ELEMENT ? dev : str(), alias, &d, &l);
         if (r) return r;
-        if (result) *result = std::to_string(d->id);
+        if (result) { char nbuf[32]; snprintf(nbuf, sizeof nbuf, "%u", (unsigned)d->id); *result = nbuf; }
         if (flags & MCI_NOTIFY) post_notify(cb, MCI_NOTIFY_SUCCESSFUL, d->id);
         return 0;
     }
@@ -3694,14 +3703,46 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
     }
     if (!r && result) {
         switch (msg == MCI_STATUS || msg == MCI_GETDEVCAPS || msg == MCI_WHERE ? rtype : (msg == MCI_INFO || msg == MCI_SYSINFO) ? R_STR : R_NONE) {
-        case R_INT: *result = std::to_string(msg == MCI_STATUS ? (unsigned long)pb.status.dwReturn : (unsigned long)pb.caps.dwReturn); break;
+        case R_INT: {
+            char nbuf[32];
+            int n = snprintf(nbuf, sizeof nbuf, "%lu", msg == MCI_STATUS ? (unsigned long)pb.status.dwReturn : (unsigned long)pb.caps.dwReturn);
+            if (n > 0 && tt::try_str_reserve(*result, (size_t)n)) result->assign(nbuf, (size_t)n);
+            else if (n > 0) r = MCIERR_OUT_OF_MEMORY;
+            break;
+        }
         case R_BOOL: *result = (msg == MCI_STATUS ? pb.status.dwReturn : pb.caps.dwReturn) ? "true" : "false"; break;
-        case R_MODE: *result = mode_name((DWORD)pb.status.dwReturn); break;
-        case R_FORMAT: *result = format_name((DWORD)pb.status.dwReturn); break;
-        case R_DEVTYPE: { const char *n = devtype_name(pb.caps.dwReturn); *result = n ? n : "other"; break; }
-        case R_STR: *result = out; break;
-        case R_RECT: *result = std::to_string(pb.rect.rc.left) + " " + std::to_string(pb.rect.rc.top) + " " +
-                               std::to_string(pb.rect.rc.right) + " " + std::to_string(pb.rect.rc.bottom); break;
+        case R_MODE: {
+            const char *mn = mode_name((DWORD)pb.status.dwReturn);
+            size_t ml = strlen(mn);
+            if (tt::try_str_reserve(*result, ml)) result->assign(mn, ml);
+            else r = MCIERR_OUT_OF_MEMORY;
+            break;
+        }
+        case R_FORMAT: {
+            const char *fn = format_name((DWORD)pb.status.dwReturn);
+            size_t fl = strlen(fn);
+            if (tt::try_str_reserve(*result, fl)) result->assign(fn, fl);
+            else r = MCIERR_OUT_OF_MEMORY;
+            break;
+        }
+        case R_DEVTYPE: {
+            const char *n = devtype_name(pb.caps.dwReturn);
+            if (!n) n = "other";
+            size_t nl = strlen(n);
+            if (tt::try_str_reserve(*result, nl)) result->assign(n, nl);
+            else r = MCIERR_OUT_OF_MEMORY;
+            break;
+        }
+        case R_STR: *result = std::move(out); break;
+        case R_RECT: {
+            char rbuf[64];
+            int n = snprintf(rbuf, sizeof rbuf, "%d %d %d %d",
+                             (int)pb.rect.rc.left, (int)pb.rect.rc.top,
+                             (int)pb.rect.rc.right, (int)pb.rect.rc.bottom);
+            if (n > 0 && tt::try_str_reserve(*result, (size_t)n)) result->assign(rbuf, (size_t)n);
+            else if (n > 0) r = MCIERR_OUT_OF_MEMORY;
+            break;
+        }
         default: break;
         }
     }
