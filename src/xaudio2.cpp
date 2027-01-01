@@ -338,7 +338,10 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     if (dev) dev->Release();
     if (en) en->Release();
     if (hr != S_OK) {
-        TT_TRACE("xaudio2: open_device('%s') failed hr=0x%08x\n", device ? tt::U8(device).c_str() : "", (unsigned)hr);
+        if (__builtin_expect(tt_debug, 0)) {
+            tt::U8 dev_u8(device ? device : (const WCHAR *)u"");
+            TT_TRACE("xaudio2: open_device('%s') failed hr=0x%08x\n", (device && dev_u8.c_str()) ? dev_u8.c_str() : "", (unsigned)hr);
+        }
         return XAUDIO2_E_DEVICE_INVALIDATED;
     }
     WAVEFORMATEX *mix = nullptr;

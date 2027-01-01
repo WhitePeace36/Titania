@@ -653,22 +653,35 @@ private:
         return p;
     }
     /* the device interface path Windows reports: \\?\SWD#MMDEVAPI#<endpoint id>#{render/capture interface class} */
-    static std::vector<WCHAR> interface_path(const DsDevInfo &d)
+    static bool interface_path(const DsDevInfo &d, std::vector<WCHAR> &w)
     {
+        w.clear();
+        static const char pfx[] = "\\\\?\\SWD#MMDEVAPI#";
+        const char *sfx = d.flow ? "#{2eef81be-33fa-4800-9670-1cd474972c3f}" : "#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
         tt::U8 id8(d.id.data());
-        std::string s = "\\\\?\\SWD#MMDEVAPI#" + std::string(id8.c_str() ? id8.c_str() : "") +
-                        (d.flow ? "#{2eef81be-33fa-4800-9670-1cd474972c3f}" : "#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
-        std::vector<WCHAR> w;
-        for (char ch : s) w.push_back((WCHAR)(unsigned char)ch);
-        w.push_back(0);
-        return w;
+        if (!id8.c_str()) return false;
+        size_t plen = sizeof(pfx) - 1u, ilen = strlen(id8.c_str()), slen = strlen(sfx);
+        size_t total = 0;
+        if (!tt::checked_add(plen, ilen, &total) || !tt::checked_add(total, slen, &total) ||
+            !tt::checked_add(total, (size_t)1u, &total) || !tt::try_vec_grow(w, total))
+            return false;
+        w.resize(total);
+        size_t pos = 0;
+        for (size_t i = 0; i < plen; i++) w[pos++] = (WCHAR)(unsigned char)pfx[i];
+        for (size_t i = 0; i < ilen; i++) w[pos++] = (WCHAR)(unsigned char)id8.c_str()[i];
+        for (size_t i = 0; i < slen; i++) w[pos++] = (WCHAR)(unsigned char)sfx[i];
+        w[pos] = 0;
+        return true;
     }
-    static std::vector<char> narrow(const std::vector<WCHAR> &w)
+    static bool narrow(const std::vector<WCHAR> &w, std::vector<char> &a)
     {
+        a.clear();
         int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, w.data(), -1, nullptr, 0, nullptr, nullptr);
-        std::vector<char> a(n > 0 ? n : 1, 0);
+        size_t sz = n > 0 ? (size_t)n : 1u;
+        if (!tt::try_vec_grow(a, sz)) return false;
+        a.assign(sz, 0);
         if (n > 0) k32().WideCharToMultiByte(0, 0, w.data(), -1, a.data(), n, nullptr, nullptr);
-        return a;
+        return true;
     }
     /* the device a DESCRIPTION asks about: a GUID or a DSDEVID_* alias (GUID_NULL: the default playback device) */
     static bool lookup(const GUID &want, DsDevInfo *out)
@@ -684,7 +697,8 @@ private:
     }
     bool fill_w(const DsDevInfo &d, DescW *w, bool store)
     {
-        std::vector<WCHAR> iface = interface_path(d);
+        std::vector<WCHAR> iface;
+        if (store && !interface_path(d, iface)) return false;
         w->Type = DSDEV_TYPE_WDM; w->DataFlow = d.flow; w->DeviceId = d.guid; w->WaveDeviceId = d.wave_id;
         if (store) {
             WCHAR *desc, *mod, *ifc;
@@ -701,7 +715,10 @@ private:
     }
     bool fill_a(const DsDevInfo &d, DescA *a)
     {
-        std::vector<char> dn = narrow(d.name), di = narrow(d.id), ifc_s = narrow(interface_path(d));
+        std::vector<WCHAR> ifc_w;
+        std::vector<char> dn, di, ifc_s;
+        if (!interface_path(d, ifc_w) || !narrow(d.name, dn) || !narrow(d.id, di) || !narrow(ifc_w, ifc_s))
+            return false;
         a->Type = DSDEV_TYPE_WDM; a->DataFlow = d.flow; a->DeviceId = d.guid; a->WaveDeviceId = d.wave_id;
         char *desc, *mod, *ifc;
         {
@@ -844,7 +861,12 @@ public:
                 } else if (id == 7) {
                     DescA *o = nullptr;
                     {
-                        std::vector<char> nm = narrow(d.name), md = narrow(d.id), ifc_a = narrow(interface_path(d));
+                        std::vector<WCHAR> ifc_w;
+                        std::vector<char> nm, md, ifc_a;
+                        if (!interface_path(d, ifc_w) || !narrow(d.name, nm) || !narrow(d.id, md) || !narrow(ifc_w, ifc_a)) {
+                            hr = E_OUTOFMEMORY;
+                            break;
+                        }
                         size_t off_nm = sizeof(DescA), off_md = 0, off_ifc = 0, total = 0;
                         if (!tt::checked_add(off_nm, nm.size(), &off_md) ||
                             !tt::checked_add(off_md, md.size(), &off_ifc) ||
@@ -862,7 +884,8 @@ public:
                 } else {
                     DescW *o = nullptr;
                     {
-                        std::vector<WCHAR> ifc_w = interface_path(d);
+                        std::vector<WCHAR> ifc_w;
+                        if (!interface_path(d, ifc_w)) { hr = E_OUTOFMEMORY; break; }
                         size_t sz_nm = 0, sz_md = 0, sz_ifc = 0;
                         size_t off_nm = (sizeof(DescW) + alignof(WCHAR) - 1) & ~(alignof(WCHAR) - 1);
                         size_t off_md = 0, off_ifc = 0, total = 0;

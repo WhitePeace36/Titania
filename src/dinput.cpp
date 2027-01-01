@@ -670,7 +670,7 @@ struct Device {
     ~Device() { pthread_mutex_destroy(&lock); }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release();
-    void build_objects();
+    bool build_objects();
     int find_obj(DWORD how, DWORD id) const;
     void axis_props_reset();
     LONG scale_axis(const dobj &o, int raw) const;
@@ -699,12 +699,16 @@ struct Device {
     HRESULT WINAPI handle_input_lost();                 /* NO locks held */
 };
 
-void Device::build_objects()
+bool Device::build_objects()
 {
     for (int &k : kbd_index) k = -1;
-    auto add = [&](const GUID &g, DWORD type, DWORD flags, WORD page, WORD usage, std::string name, int src, int native) {
-        dobj o; o.guid = g; o.type = type; o.flags = flags; o.page = page; o.usage = usage; o.name = std::move(name); o.src = src; o.native_ofs = native;
-        objs.push_back(o);
+    auto add = [&](const GUID &g, DWORD type, DWORD flags, WORD page, WORD usage, const char *name, int src, int native) -> bool {
+        size_t nlen = name ? strlen(name) : 0;
+        dobj o; o.guid = g; o.type = type; o.flags = flags; o.page = page; o.usage = usage; o.src = src; o.native_ofs = native;
+        if (!tt::try_str_reserve(o.name, nlen) || !tt::try_vec_grow(objs, objs.size() + 1u)) return false;
+        if (nlen) o.name.assign(name, nlen);
+        objs.push_back(std::move(o));
+        return true;
     };
     if (d.kind == KBD) {
         for (auto &k : dik_names) {
@@ -714,14 +718,18 @@ void Device::build_objects()
                 (k.dik >= 0x91 && k.dik <= 0x97) || k.dik == 0xB3)
                 continue;
             kbd_index[k.dik] = (int)objs.size();
-            add(GUID_Key, DIDFT_PSHBUTTON | (k.dik << 8), 0, 0, 0, k.name, k.dik, k.dik);
+            if (!add(GUID_Key, DIDFT_PSHBUTTON | (k.dik << 8), 0, 0, 0, k.name, k.dik, k.dik)) return false;
             n_buttons++;
         }
     } else if (d.kind == MOUSE) {
-        add(GUID_XAxis, DIDFT_RELAXIS | (0 << 8), DIDOI_ASPECTPOSITION, 0, 0, "X-axis", 0, 0);
-        add(GUID_YAxis, DIDFT_RELAXIS | (1 << 8), DIDOI_ASPECTPOSITION, 0, 0, "Y-axis", 1, 4);
-        add(GUID_ZAxis, DIDFT_RELAXIS | (2 << 8), DIDOI_ASPECTPOSITION, 0, 0, "Wheel", 2, 8);
-        for (int i = 0; i < 5; i++) add(GUID_Button, DIDFT_PSHBUTTON | ((3 + i) << 8), 0, 0, 0, "Button " + std::to_string(i), 3 + i, 12 + i);
+        if (!add(GUID_XAxis, DIDFT_RELAXIS | (0 << 8), DIDOI_ASPECTPOSITION, 0, 0, "X-axis", 0, 0) ||
+            !add(GUID_YAxis, DIDFT_RELAXIS | (1 << 8), DIDOI_ASPECTPOSITION, 0, 0, "Y-axis", 1, 4) ||
+            !add(GUID_ZAxis, DIDFT_RELAXIS | (2 << 8), DIDOI_ASPECTPOSITION, 0, 0, "Wheel", 2, 8))
+            return false;
+        for (int i = 0; i < 5; i++) {
+            char nb[24]; snprintf(nb, sizeof nb, "Button %d", i);
+            if (!add(GUID_Button, DIDFT_PSHBUTTON | ((3 + i) << 8), 0, 0, 0, nb, 3 + i, 12 + i)) return false;
+        }
         n_axes = 3; n_buttons = 5;
         relative = false;
     } else {
@@ -742,9 +750,10 @@ void Device::build_objects()
                 int code = play.ax[i];
                 if (code == -1) continue;
                 bool act = ff && (code == ABS_X || code == ABS_Y);
-                add(*xbox_axes[i].guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u),
-                    DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u), 1, xbox_axes[i].usage,
-                    xbox_axes[i].name, code, xbox_axes[i].native);
+                if (!add(*xbox_axes[i].guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u),
+                         DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u), 1, xbox_axes[i].usage,
+                         xbox_axes[i].name, code, xbox_axes[i].native))
+                    return false;
                 if (code == TT_PAD_COMBINED_Z) { objs.back().raw_min = 0; objs.back().raw_max = 65535; }
                 else { objs.back().raw_min = j.abs[code].min; objs.back().raw_max = j.abs[code].max; }
                 n_axes++;
@@ -756,8 +765,9 @@ void Device::build_objects()
                 int native = a.guid == &GUID_Slider ? 24 + 4 * (slider < 2 ? slider : 1) : 4 * (int)(&a - joy_axes);
                 if (a.guid == &GUID_Slider) slider++;
                 bool act = ff && (a.code == ABS_X || a.code == ABS_Y);
-                add(*a.guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u), DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u),
-                    1, a.usage, a.name, a.code, native);
+                if (!add(*a.guid, DIDFT_ABSAXIS | (n_axes << 8) | (act ? (DWORD)DIDFT_FFACTUATOR : 0u), DIDOI_ASPECTPOSITION | (act ? (DWORD)DIDOI_FFACTUATOR : 0u),
+                         1, a.usage, a.name, a.code, native))
+                    return false;
                 objs.back().raw_min = j.abs[a.code].min; objs.back().raw_max = j.abs[a.code].max;
                 n_axes++;
             }
@@ -765,33 +775,42 @@ void Device::build_objects()
         for (int h = 0; h < 4; h++) {
             if (play.xbox && h == 2 && play.lt_code == ABS_HAT2Y) continue;
             if (!j.abs[ABS_HAT0X + 2 * h].present && !j.abs[ABS_HAT0Y + 2 * h].present) continue;
-            add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", h, 32 + 4 * n_povs);
+            if (!add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", h, 32 + 4 * n_povs)) return false;
             n_povs++;
         }
         bool dpad = tt_joy_bit(j.keys, BTN_DPAD_UP) && tt_joy_bit(j.keys, BTN_DPAD_DOWN);
-        if (dpad && !j.abs[ABS_HAT0X].present && n_povs < 4) { add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", DPAD_POV, 32 + 4 * n_povs); n_povs++; }
+        if (dpad && !j.abs[ABS_HAT0X].present && n_povs < 4) {
+            if (!add(GUID_POV, DIDFT_POV | (n_povs << 8), 0, 1, 0x39, "Hat Switch", DPAD_POV, 32 + 4 * n_povs)) return false;
+            n_povs++;
+        }
         if (play.xbox) {
             for (int i = 0; i < play.nbuttons && n_buttons < 128; i++) {
-                add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
-                    9, (WORD)(n_buttons + 1), "Button " + std::to_string(n_buttons), play.buttons[i], 48 + n_buttons);
+                char nb[24]; snprintf(nb, sizeof nb, "Button %d", n_buttons);
+                if (!add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
+                         9, (WORD)(n_buttons + 1), nb, play.buttons[i], 48 + n_buttons))
+                    return false;
                 n_buttons++;
             }
         } else {
             /* buttons: joystick/gamepad range first, then misc and trigger-happy buttons */
-            std::vector<int> codes;
-            for (int k = BTN_JOYSTICK; k < BTN_DIGI; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-            for (int k = BTN_MISC; k < BTN_MOUSE; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-            for (int k = BTN_TRIGGER_HAPPY; k < KEY_CNT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
+            int codes[128];
+            int ncodes = 0;
+            auto push_code = [&](int k) { if (ncodes < 128) codes[ncodes++] = k; };
+            for (int k = BTN_JOYSTICK; k < BTN_DIGI; k++) if (tt_joy_bit(j.keys, k)) push_code(k);
+            for (int k = BTN_MISC; k < BTN_MOUSE; k++) if (tt_joy_bit(j.keys, k)) push_code(k);
+            for (int k = BTN_TRIGGER_HAPPY; k < KEY_CNT; k++) if (tt_joy_bit(j.keys, k)) push_code(k);
             if (!dpad || j.abs[ABS_HAT0X].present)
-                for (int k = BTN_DPAD_UP; k <= BTN_DPAD_RIGHT; k++) if (tt_joy_bit(j.keys, k)) codes.push_back(k);
-            for (int k : codes) {
-                if (n_buttons >= 128) break;
-                add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
-                    9, (WORD)(n_buttons + 1), "Button " + std::to_string(n_buttons), k, 48 + n_buttons);
+                for (int k = BTN_DPAD_UP; k <= BTN_DPAD_RIGHT; k++) if (tt_joy_bit(j.keys, k)) push_code(k);
+            for (int ci = 0; ci < ncodes && n_buttons < 128; ci++) {
+                char nb[24]; snprintf(nb, sizeof nb, "Button %d", n_buttons);
+                if (!add(GUID_Button, DIDFT_PSHBUTTON | (n_buttons << 8) | (ff ? (DWORD)DIDFT_FFEFFECTTRIGGER : 0u), ff ? (DWORD)DIDOI_FFEFFECTTRIGGER : 0u,
+                         9, (WORD)(n_buttons + 1), nb, codes[ci], 48 + n_buttons))
+                    return false;
                 n_buttons++;
             }
         }
     }
+    return true;
 }
 int Device::find_obj(DWORD how, DWORD id) const
 {
@@ -2850,11 +2869,18 @@ public:
                 !tt_probe_read_range(rgFileEffects, arr_bytes, &pst))
                 return E_POINTER_;
         }
-        auto append_u32 = [](std::vector<uint8_t> &v, uint32_t x) {
-            uint8_t b[4]; tt_wr32_le(b, x); v.insert(v.end(), b, b + 4);
+        auto append_bytes = [](std::vector<uint8_t> &v, const void *p, size_t n) -> bool {
+            if (!n) return true;
+            size_t need = 0;
+            if (!tt::checked_add(v.size(), n, &need) || !tt::try_vec_grow(v, need)) return false;
+            v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n);
+            return true;
         };
-        auto append_bytes = [](std::vector<uint8_t> &v, const void *p, size_t n) {
-            if (n) v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n);
+        auto append_u32 = [&](std::vector<uint8_t> &v, uint32_t x) -> bool {
+            uint8_t b[4]; tt_wr32_le(b, x); return append_bytes(v, b, 4);
+        };
+        auto append_zero = [&](std::vector<uint8_t> &v) -> bool {
+            uint8_t z = 0; return append_bytes(v, &z, 1);
         };
         std::vector<uint8_t> body;
         for (DWORD i = 0; i < dwEntries; i++) {
@@ -2900,58 +2926,68 @@ public:
                     return E_POINTER_;
             }
             std::vector<uint8_t> list_body;
-            auto append_data_chunk = [&](const void *p, size_t n) -> bool {
-                if constexpr (sizeof(size_t) > 4) { if ((uint64_t)n > UINT32_MAX) return false; }
-                append_bytes(list_body, "data", 4);
-                append_u32(list_body, (uint32_t)n);
-                append_bytes(list_body, p, n);
-                if (n & 1u) list_body.push_back(0);
-                return true;
+            auto append_data_chunk = [&](const void *p, size_t n) -> HRESULT {
+                if constexpr (sizeof(size_t) > 4) { if ((uint64_t)n > UINT32_MAX) return DIERR_INVALIDPARAM; }
+                if (!append_bytes(list_body, "data", 4) ||
+                    !append_u32(list_body, (uint32_t)n) ||
+                    !append_bytes(list_body, p, n) ||
+                    ((n & 1u) && !append_zero(list_body)))
+                    return DIERR_OUTOFMEMORY;
+                return DI_OK;
             };
-            append_bytes(list_body, "efct", 4);
+            if (!append_bytes(list_body, "efct", 4)) return DIERR_OUTOFMEMORY;
             char name64[64] = {};
             size_t nlen = strnlen(fe.szFriendlyName, sizeof(name64) - 1);
             if (nlen) memcpy(name64, fe.szFriendlyName, nlen);
-            append_bytes(list_body, name64, sizeof(name64));
             /* 56-byte 32-bit DIEFFECT wire block matching Win11 dinput8 .ffe format. */
-            append_u32(list_body, eff_sz == sizeof(DIEFFECT_) ? 56u : 52u);
-            append_u32(list_body, eff.dwFlags);
-            append_u32(list_body, eff.dwDuration);
-            append_u32(list_body, eff.dwSamplePeriod);
-            append_u32(list_body, eff.dwGain);
-            append_u32(list_body, eff.dwTriggerButton);
-            append_u32(list_body, eff.dwTriggerRepeatInterval);
-            append_u32(list_body, eff.cAxes);
-            append_u32(list_body, eff.cAxes ? 1u : 0u);
-            append_u32(list_body, eff.cAxes ? 1u : 0u);
-            append_u32(list_body, has_env ? 1u : 0u);
-            append_u32(list_body, eff.cbTypeSpecificParams);
-            append_u32(list_body, eff.cbTypeSpecificParams ? 1u : 0u);
-            append_u32(list_body, eff_sz == sizeof(DIEFFECT_) ? eff.dwStartDelay : 0u);
-            append_bytes(list_body, &fe.GuidEffect, 16);
-            append_u32(list_body, 0u);
-            if (has_env && !append_data_chunk(&env, sizeof(DIENVELOPE_))) return DIERR_INVALIDPARAM;
-            if (eff.cAxes) {
-                if (!append_data_chunk(ax_buf.data(), ax_buf.size()) ||
-                    !append_data_chunk(dir_buf.data(), dir_buf.size()))
-                    return DIERR_INVALIDPARAM;
+            if (!append_bytes(list_body, name64, sizeof(name64)) ||
+                !append_u32(list_body, eff_sz == sizeof(DIEFFECT_) ? 56u : 52u) ||
+                !append_u32(list_body, eff.dwFlags) ||
+                !append_u32(list_body, eff.dwDuration) ||
+                !append_u32(list_body, eff.dwSamplePeriod) ||
+                !append_u32(list_body, eff.dwGain) ||
+                !append_u32(list_body, eff.dwTriggerButton) ||
+                !append_u32(list_body, eff.dwTriggerRepeatInterval) ||
+                !append_u32(list_body, eff.cAxes) ||
+                !append_u32(list_body, eff.cAxes ? 1u : 0u) ||
+                !append_u32(list_body, eff.cAxes ? 1u : 0u) ||
+                !append_u32(list_body, has_env ? 1u : 0u) ||
+                !append_u32(list_body, eff.cbTypeSpecificParams) ||
+                !append_u32(list_body, eff.cbTypeSpecificParams ? 1u : 0u) ||
+                !append_u32(list_body, eff_sz == sizeof(DIEFFECT_) ? eff.dwStartDelay : 0u) ||
+                !append_bytes(list_body, &fe.GuidEffect, 16) ||
+                !append_u32(list_body, 0u))
+                return DIERR_OUTOFMEMORY;
+            if (has_env) {
+                HRESULT chr = append_data_chunk(&env, sizeof(DIENVELOPE_));
+                if (chr != DI_OK) return chr;
             }
-            if (eff.cbTypeSpecificParams && !append_data_chunk(spec_buf.data(), spec_buf.size()))
-                return DIERR_INVALIDPARAM;
+            if (eff.cAxes) {
+                HRESULT chr = append_data_chunk(ax_buf.data(), ax_buf.size());
+                if (chr != DI_OK) return chr;
+                chr = append_data_chunk(dir_buf.data(), dir_buf.size());
+                if (chr != DI_OK) return chr;
+            }
+            if (eff.cbTypeSpecificParams) {
+                HRESULT chr = append_data_chunk(spec_buf.data(), spec_buf.size());
+                if (chr != DI_OK) return chr;
+            }
             if constexpr (sizeof(size_t) > 4) { if ((uint64_t)list_body.size() > UINT32_MAX) return DIERR_INVALIDPARAM; }
 
-            append_bytes(body, "LIST", 4);
-            append_u32(body, (uint32_t)list_body.size());
-            append_bytes(body, list_body.data(), list_body.size());
-            if (list_body.size() & 1u) body.push_back(0);
+            if (!append_bytes(body, "LIST", 4) ||
+                !append_u32(body, (uint32_t)list_body.size()) ||
+                !append_bytes(body, list_body.data(), list_body.size()) ||
+                ((list_body.size() & 1u) && !append_zero(body)))
+                return DIERR_OUTOFMEMORY;
             if ((uint64_t)body.size() > (uint64_t)UINT32_MAX - 20ull) return DIERR_INVALIDPARAM;
         }
         std::vector<uint8_t> out;
-        append_bytes(out, "RIFF", 4);
-        append_u32(out, (uint32_t)(20u + body.size()));
-        append_bytes(out, "FORC", 4);
-        append_bytes(out, &GUID_FORC_File, 16);
-        append_bytes(out, body.data(), body.size());
+        if (!append_bytes(out, "RIFF", 4) ||
+            !append_u32(out, (uint32_t)(20u + body.size())) ||
+            !append_bytes(out, "FORC", 4) ||
+            !append_bytes(out, &GUID_FORC_File, 16) ||
+            !append_bytes(out, body.data(), body.size()))
+            return DIERR_OUTOFMEMORY;
 
         typedef HANDLE (WINAPI *cf_t)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -3163,11 +3199,18 @@ void Device::release()
 
 Device *make_device(const dev_desc &d, DWORD version)
 {
+    constexpr size_t dq_chunk = sizeof(DIDEVICEOBJECTDATA_) > 512u ? sizeof(DIDEVICEOBJECTDATA_) : 512u;
+    if (!tt::try_alloc_probe(sizeof(Device) + dq_chunk + 16u * sizeof(void *))) return nullptr;
     Device *v = new (std::nothrow) Device();
     if (!v) return nullptr;
+    if (!tt::try_str_reserve(v->d.inst_name, d.inst_name.size()) ||
+        !tt::try_str_reserve(v->d.prod_name, d.prod_name.size())) {
+        delete v;
+        return nullptr;
+    }
     v->d = d;
     v->version = version;
-    v->build_objects();
+    if (!v->build_objects()) { delete v; return nullptr; }
     v->number = d.joy_id - 1;
     if (d.kind == JOY && !(v->place = joy_place(d.info)).empty()) {
         tt_joy_list_buf js;
@@ -3926,28 +3969,36 @@ public:
     WINAPI HRESULT find_device(const GUID *cls, const C *name, GUID *out)
     {
         if (!cls || !name || !out) return E_POINTER_;
-        if (!tt_mem_readable(cls, sizeof(GUID)) || !tt_mem_writable(out, sizeof(GUID))) return E_POINTER_;
-        size_t nlen = 0;
+        GUID cg{};
+        if (!tt_peek_copy(&cg, cls, sizeof(GUID))) return E_POINTER_;
+        if (!tt_mem_writable(out, sizeof(GUID))) return E_POINTER_;
+        bool oom = false;
+        std::string want_a;
+        std::u16string want_w;
         if constexpr (sizeof(C) == 2) {
-            if (!tt_safe_wcsnlen((const WCHAR *)name, 32768, &nlen)) return E_POINTER_;
+            if (!tt_peek_guest_wstr((const WCHAR *)name, want_w, false, &oom))
+                return oom ? DIERR_OUTOFMEMORY : E_POINTER_;
         } else {
-            if (!tt_safe_cstrnlen((const char *)name, 32768, &nlen)) return E_POINTER_;
+            if (!tt_peek_guest_astr((const char *)name, want_a, false, &oom))
+                return oom ? DIERR_OUTOFMEMORY : E_POINTER_;
         }
-        GUID cg;
-        memcpy(&cg, cls, sizeof(GUID));
         if (!(cg == GUID_DEVCLASS_HIDCLASS)) return DIERR_DEVICENOTREG;
-        char want[260];
+        auto match_want = [&](const char *want) -> HRESULT {
+            for (const dev_desc &d : all_devices()) {
+                if (d.kind == JOY && (d.prod_name == want || strstr(want, d.info.path))) {
+                    if (!tt_poke_copy(out, &d.instance, sizeof(GUID))) return E_POINTER_;
+                    return DI_OK;
+                }
+            }
+            return DIERR_DEVICENOTREG;
+        };
         if constexpr (sizeof(C) == 2) {
-            char *u = tt_w2u((const WCHAR *)name, (int)nlen);
-            snprintf(want, sizeof want, "%s", u ? u : "");
-            free(u);
+            tt::U8 u8((const WCHAR *)want_w.c_str());
+            if (!u8.c_str()) return DIERR_OUTOFMEMORY;
+            return match_want(u8.c_str());
         } else {
-            size_t cp = nlen < sizeof(want) - 1 ? nlen : sizeof(want) - 1;
-            memcpy(want, name, cp);
-            want[cp] = 0;
+            return match_want(want_a.c_str());
         }
-        for (const dev_desc &d : all_devices()) if (d.kind == JOY && (d.prod_name == want || strstr(want, d.info.path))) { *out = d.instance; return DI_OK; }
-        return DIERR_DEVICENOTREG;
     }
 };
 
@@ -4444,7 +4495,12 @@ public:
         auto *st = new (std::nothrow) EnumTypesState();
         if (!st) { tb_undo.end(); return DIERR_OUTOFMEMORY; }
         tt::UnwindUndo st_undo(st, [](void *p) { delete static_cast<EnumTypesState *>(p); });
-        st->seen.reserve((size_t)st->js.n);
+        if (st->js.n > 0 && !tt::try_vec_grow(st->seen, (size_t)st->js.n)) {
+            st_undo.end();
+            delete st;
+            tb_undo.end();
+            return DIERR_OUTOFMEMORY;
+        }
         HRESULT hr = DI_OK;
         for (int i = 0; i < st->js.n; i++) {
             joy_type_name(st->js[i], tb->t);
@@ -4454,7 +4510,14 @@ public:
             }
             if (dup) continue;
             if (!tt_code_callable((const void *)cb)) { hr = DIERR_INVALIDPARAM; break; }
-            st->seen.emplace_back((const char16_t *)tb->t);
+            std::u16string entry;
+            size_t tlen = tt_wcslen(tb->t);
+            if (!tt::try_str_reserve(entry, tlen) || !tt::try_vec_grow(st->seen, st->seen.size() + 1u)) {
+                hr = DIERR_OUTOFMEMORY;
+                break;
+            }
+            entry.assign((const char16_t *)tb->t, tlen);
+            st->seen.push_back(std::move(entry));
             BOOL cont;
             { tt::AppCall app; cont = cb(tb->t, ctx); }
             if (cont == DIENUM_STOP) break;

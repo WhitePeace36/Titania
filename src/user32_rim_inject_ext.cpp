@@ -757,7 +757,9 @@ static NTSTATUS rim_register_common(
 
     PinnedEvent pinned_ev = pin_event_handle(hPnpNotificationEvent);
 
-    auto *reg = new (std::nothrow) RimRegObj();
+    constexpr size_t r_chunk = sizeof(RimPacket) > 512u ? sizeof(RimPacket) : 512u;
+    auto *reg = tt::try_alloc_probe(sizeof(RimRegObj) + r_chunk + 16u * sizeof(void *))
+        ? new (std::nothrow) RimRegObj() : nullptr;
     if (!reg) {
         release_pinned_event(pinned_ev);
         return RIM_STATUS_INSUFFICIENT_RESOURCES;
@@ -873,7 +875,9 @@ static WINAPI NTSTATUS tt_RIMAddInputObserver(
 
     PinnedEvent pinned_ev = pin_event_handle(hInputReadyEvent);
 
-    auto *obs = new (std::nothrow) RimObserverObj();
+    constexpr size_t r_chunk = sizeof(RimPacket) > 512u ? sizeof(RimPacket) : 512u;
+    auto *obs = tt::try_alloc_probe(sizeof(RimObserverObj) + r_chunk + 16u * sizeof(void *))
+        ? new (std::nothrow) RimObserverObj() : nullptr;
     if (!obs) {
         release_pinned_event(pinned_ev);
         return RIM_STATUS_INSUFFICIENT_RESOURCES;

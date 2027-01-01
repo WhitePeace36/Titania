@@ -2117,9 +2117,18 @@ static embed *embed_of(HWND child)
     tt_wl_unlock();
     return e;
 }
+static inline bool xwin_try_channel_probe() noexcept
+{
+    constexpr size_t f_chunk = sizeof(frame) > 512u ? sizeof(frame) : 512u;
+    constexpr size_t m_chunk = sizeof(tt_xp_msg) > 512u ? sizeof(tt_xp_msg) : 512u;
+    constexpr size_t i_chunk = sizeof(int) > 512u ? sizeof(int) : 512u;
+    return tt::try_alloc_probe(sizeof(channel) + f_chunk + m_chunk + i_chunk + 48u * sizeof(void *));
+}
 bool tt_xwin_serve_present(int sock, uint32_t hwnd)
 {
-    channel *c = new (std::nothrow) channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
+    channel *c = xwin_try_channel_probe()
+        ? new (std::nothrow) channel{ sock, (HWND)(uintptr_t)hwnd, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false }
+        : nullptr;
     if (!c) return false;
     if (!tt_window_get(c->hwnd)) c->e = embed_of(c->hwnd);   /* a swapchain on a child of another process embedded here */
     bool ok = start_channel(c);
@@ -2290,7 +2299,9 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
     if (sock < 0) return true;
     struct tt_wl_embed *s = tt_wl_embed_create();   /* NULL without a compositor: placement, input and coordinates still work */
     embed *e = new (std::nothrow) embed{ ch, ph, owner, s, NULL, {}, false, NULL, {}, {}, {}, {}, false, 0, false, false, false, false, NULL, 0, 0 };
-    channel *c = new (std::nothrow) channel{ sock, ch, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false };
+    channel *c = (e && xwin_try_channel_probe())
+        ? new (std::nothrow) channel{ sock, ch, {}, {}, false, false, 0, 0, NULL, 0, 0, {}, {}, 0, 0, false, 0, 0, {}, false }
+        : nullptr;
     if (!e || !c) { tt_wl_embed_destroy(s); delete c; delete e; return false; }
     c->e = e; c->ctl = true; e->ctl = c;
     tt_wl_lock();
@@ -2873,7 +2884,11 @@ void *wev_thread(void *)
 void tt_wev_send(const std::vector<pid_t> &pids, const tt_xm_hdr &h)
 {
     tt::ScopedLock l(wev_qlock);
-    if (!wev_queue) wev_queue = new (std::nothrow) std::deque<wev_item>;
+    if (!wev_queue) {
+        constexpr size_t w_chunk = sizeof(wev_item) > 512u ? sizeof(wev_item) : 512u;
+        if (tt::try_alloc_probe(sizeof(std::deque<wev_item>) + w_chunk + 16u * sizeof(void *)))
+            wev_queue = new (std::nothrow) std::deque<wev_item>;
+    }
     if (!wev_queue) return;
     if (!wev_thread_up) {
         pthread_t t; pthread_attr_t at; pthread_attr_init(&at);

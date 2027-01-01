@@ -1711,7 +1711,9 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
     {
         tt::U8 u8((const WCHAR *)ctx->wfile.c_str());
         if (!u8.c_str()) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
-        ctx->name.assign(u8.c_str());
+        size_t ulen = strlen(u8.c_str());
+        if (!tt::try_str_reserve(ctx->name, ulen)) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
+        ctx->name.assign(u8.c_str(), ulen);
     }
     HRESULT hr = compile2_impl<47>(ctx->src.data(), ctx->src.size(), ctx->name.c_str(), (const WCHAR *)ctx->wfile.c_str(), defs, inc, entry, target, flags, eff, 0, nullptr, 0, shader, err);
     ctx_undo.end();
@@ -2833,10 +2835,10 @@ static WINAPI BOOL tt_DebugSetMute(void)
 
 static WINAPI HRESULT tt_D3DReturnFailure1(HRESULT hr, DWORD line, const char *file)
 {
-    if (hr < 0 && !__atomic_load_n(&g_d3dc_debug_mute, __ATOMIC_ACQUIRE)) {
-        size_t flen = 0;
-        if (file && tt_safe_strnlen(file, 1, 256, &flen))
-            TT_TRACE("D3DReturnFailure1: hr=0x%08x at %.*s:%u\n", (unsigned)hr, (int)flen, file, (unsigned)line);
+    if (__builtin_expect(tt_debug, 0) && hr < 0 && !__atomic_load_n(&g_d3dc_debug_mute, __ATOMIC_ACQUIRE)) {
+        std::string fsnap;
+        if (file && tt_peek_guest_astr(file, fsnap))
+            TT_TRACE("D3DReturnFailure1: hr=0x%08x at %s:%u\n", (unsigned)hr, fsnap.c_str(), (unsigned)line);
         else
             TT_TRACE("D3DReturnFailure1: hr=0x%08x at <d3dcompiler>:%u\n", (unsigned)hr, (unsigned)line);
     }

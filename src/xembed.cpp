@@ -327,7 +327,9 @@ ClientRef open_client(HWND e, HWND parent)
     if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.pid <= 0) { close(s); return ClientRef(); }
     if (cr.pid != pid) TT_TRACE("window %p: composed by process %d (the parent's process %d is embedded there)\n", e, (int)cr.pid, (int)pid);
     pid = cr.pid;
-    client *c = new (std::nothrow) client();
+    constexpr size_t b_chunk = sizeof(tt_xp_msg) > 512u ? sizeof(tt_xp_msg) : 512u;
+    client *c = tt::try_alloc_probe(sizeof(client) + b_chunk + 16u * sizeof(void *))
+        ? new (std::nothrow) client() : nullptr;
     if (!c) { close(s); return ClientRef(); }
     /* shortcut: not asked again when a window above parent gets another parent */
     c->bitmap_there = tt_xwin_owner(bitmap_window(parent, &c->parent_none), NULL) == pid;
@@ -615,7 +617,9 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
     if (what == 14) {   /* H35-SC-06/SC-08: unbounded subhost map, O(S) subhost sync prune, and refcounted client teardown */
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
-        client *c = new (std::nothrow) client();
+        constexpr size_t b_chunk = sizeof(tt_xp_msg) > 512u ? sizeof(tt_xp_msg) : 512u;
+        client *c = tt::try_alloc_probe(sizeof(client) + b_chunk + 16u * sizeof(void *))
+            ? new (std::nothrow) client() : nullptr;
         if (!c) { close(sv[0]); close(sv[1]); return -1; }
         c->refs = 2;   /* local test ref + clients vector */
         c->e = child; c->parent = parent; c->pid = getpid(); c->sock = sv[0];

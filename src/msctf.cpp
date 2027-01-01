@@ -2542,7 +2542,9 @@ public:
         CompositionImpl *drop_comp = nullptr;
         AcpSinkImpl *sink = nullptr;
         bool was_advised = false;
-        auto *drop_pending = new (std::nothrow) std::deque<PendingSessionEntry>();
+        constexpr size_t ps_chunk = sizeof(PendingSessionEntry) > 512u ? sizeof(PendingSessionEntry) : 512u;
+        auto *drop_pending = tt::try_alloc_probe(sizeof(std::deque<PendingSessionEntry>) + ps_chunk + 16u * sizeof(void *))
+            ? new (std::nothrow) std::deque<PendingSessionEntry>() : nullptr;
         pthread_mutex_lock(&lock_);
         acp = std::move(text_store_);
         ocs = std::move(owner_comp_sink_);

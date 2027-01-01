@@ -477,7 +477,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     DWORD time = 0;
     bool found = false, oom = false;
     uintptr_t taken_stack[64];
-    std::vector<uintptr_t> taken_vec;
+    tt::TryBuf taken_buf;
     size_t taken_n = 0;
     msgq_lock(q);
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
@@ -497,8 +497,11 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                 if (end > max) next = bsize;
                 else {
                     if (taken_n >= 64) {
-                        size_t want = taken_vec.empty() ? 65u : taken_vec.size() + 1u;
-                        if (!tt::try_vec_grow(taken_vec, want)) { oom = true; return false; }
+                        size_t want_n = taken_n + 1u, want_b = 0;
+                        if (!tt::checked_mul(want_n, sizeof(uintptr_t), &want_b) || !taken_buf.reserve(want_b)) {
+                            oom = true;
+                            return false;
+                        }
                     }
                     if (end > rib_cap) {
                         uint64_t ncap = rib_cap ? (uint64_t)rib_cap : 4096u;
@@ -524,8 +527,8 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                     if (taken_n < 64) {
                         taken_stack[taken_n] = lp;
                     } else {
-                        if (taken_vec.empty()) taken_vec.assign(taken_stack, taken_stack + 64);
-                        taken_vec.push_back(lp);
+                        if (taken_buf.empty()) (void)taken_buf.assign(taken_stack, sizeof(taken_stack));
+                        (void)taken_buf.append(&lp, sizeof(lp));
                     }
                     taken_n++;
                     total = (UINT)end;
@@ -546,7 +549,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     if (oom && !count) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
     if (total && !tt_poke_copy(data, rib_buf, total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
     if (taken_n) {
-        const uintptr_t *tptr = taken_vec.empty() ? taken_stack : taken_vec.data();
+        const uintptr_t *tptr = taken_buf.empty() ? taken_stack : reinterpret_cast<const uintptr_t *>(taken_buf.data());
         size_t ti = 0;
         msgq_lock(q);
         pthread_mutex_lock(&raw_lock);

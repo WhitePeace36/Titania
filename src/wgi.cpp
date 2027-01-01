@@ -1146,7 +1146,14 @@ public:
         if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke(v, (IInspectable *)nullptr)) return E_POINTER;
         View *view = new (std::nothrow) View(&vv_motor);
         if (!view) return E_OUTOFMEMORY;
-        if (IInspectable *m = dev->ff_motor()) view->items.push_back(m);
+        if (IInspectable *m = dev->ff_motor()) {
+            if (!tt::try_vec_grow(view->items, view->items.size() + 1u)) {
+                m->Release();
+                static_cast<IVectorView *>(view)->Release();
+                return E_OUTOFMEMORY;
+            }
+            view->items.push_back(m);
+        }
         return wgi_out_ptr(v, static_cast<IInspectable *>(static_cast<IVectorView *>(view)));
     }
     HRESULT WINAPI TT_NOSP get_HardwareProductId(UINT16 *v) override { return wgi_poke_out(v, dev->info.product); }

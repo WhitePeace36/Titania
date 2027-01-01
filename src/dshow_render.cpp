@@ -17,6 +17,7 @@
  * Audio renderers write PCM ahead of its time (200 ms) into a streaming buffer that plays from Run.
  */
 #include "dshow.h"
+#include <optional>
 #include "com.h"
 #include "util/oleaut_decl.h"
 #include "util/call_refs.h"
@@ -6172,7 +6173,7 @@ public:
     /* WaveOut */
     WinMM mm_ = {};
     HANDLE wo_ = nullptr;
-    std::deque<WAVEHDR_ *> hdrs_;
+    std::optional<std::deque<WAVEHDR_ *>> hdrs_;
     std::vector<WAVEHDR_ *> hdr_pool_;   /* reused prepared WAVEHDR_ buffers (capacity in dwUser) */
     LONGLONG queued_ = 0;
     static constexpr UINT WAVE_MAPPER_ = 0xFFFFFFFF;
@@ -6302,7 +6303,7 @@ public:
         IDirectSound_ *old_ds = nullptr;
         HANDLE old_wo = nullptr;
         WinMM old_mm = {};
-        std::deque<WAVEHDR_ *> old_hdrs;
+        std::optional<std::deque<WAVEHDR_ *>> old_hdrs;
         std::vector<WAVEHDR_ *> old_pool;
         bool drained = true;
         {
@@ -6324,7 +6325,7 @@ public:
         }
         if (old_wo) {
             old_mm.waveOutReset(old_wo);
-            reclaim_list(old_mm, old_wo, old_hdrs, true);
+            if (old_hdrs) reclaim_list(old_mm, old_wo, *old_hdrs, true);
             free_pool_list(old_mm, old_wo, old_pool);
             old_mm.waveOutClose(old_wo);
         }
@@ -6409,7 +6410,7 @@ public:
         IDirectSound_ *old_ds = nullptr;
         HANDLE old_wo = nullptr;
         WinMM old_mm = {};
-        std::deque<WAVEHDR_ *> old_hdrs;
+        std::optional<std::deque<WAVEHDR_ *>> old_hdrs;
         std::vector<WAVEHDR_ *> old_pool;
         bool drained = true;
         {
@@ -6439,7 +6440,7 @@ public:
         }
         if (old_wo) {
             old_mm.waveOutReset(old_wo);
-            reclaim_list(old_mm, old_wo, old_hdrs, true);
+            if (old_hdrs) reclaim_list(old_mm, old_wo, *old_hdrs, true);
             free_pool_list(old_mm, old_wo, old_pool);
             old_mm.waveOutClose(old_wo);
         }
@@ -6460,7 +6461,7 @@ public:
         buf_->SetCurrentPosition(0);
         write_ = 0; last_play_ = 0; written_ = played_ = 0;
     }
-    void reclaim(bool all) { reclaim_list(mm_, wo_, hdrs_, all, &queued_, &hdr_pool_); }
+    void reclaim(bool all) { if (hdrs_) reclaim_list(mm_, wo_, *hdrs_, all, &queued_, &hdr_pool_); }
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
     void write_ds(const BYTE *p, DWORD n, tt::UnwindLock<pthread_mutex_t> &dev_l)
     {
@@ -6550,7 +6551,11 @@ public:
     void write_wo_pooled(const BYTE *src, DWORD n)
     {
         reclaim(false);
-        if (!tt::try_deque_push_ok(hdrs_)) return;
+        if (!hdrs_) {
+            if (!tt::try_alloc_probe(512u + 16u * sizeof(void *))) return;
+            hdrs_.emplace();
+        }
+        if (!tt::try_deque_push_ok(*hdrs_)) return;
         WAVEHDR_ *h = nullptr;
         size_t best_i = (size_t)-1;
         size_t best_cap = SIZE_MAX;
@@ -6588,7 +6593,7 @@ public:
             pool_return_hdr(mm_, wo_, hdr_pool_, h);
             return;
         }
-        hdrs_.push_back(h);
+        hdrs_->push_back(h);
         queued_ += n;
     }
     void render(const SampleSnap &snap) override

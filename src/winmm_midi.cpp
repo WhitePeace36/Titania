@@ -1471,7 +1471,9 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         }
     }
     if (stream) {
-        Stream *s = new (std::nothrow) Stream();
+        constexpr size_t s_chunk = sizeof(StreamBuf) > 512u ? sizeof(StreamBuf) : 512u;
+        Stream *s = tt::try_alloc_probe(sizeof(Stream) + s_chunk + 16u * sizeof(void *))
+            ? new (std::nothrow) Stream() : nullptr;
         if (!s) {
             if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
             if (o->alsa_seq) alsa.p_snd_seq_close(o->alsa_seq);
@@ -2521,7 +2523,9 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
     if (!get_in_port(id, &port)) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     if (port.kind == PORT_ALSA_SEQ && tt_process_only_exiter()) return MMSYSERR_NODRIVER;
-    MidiIn *m = new (std::nothrow) MidiIn();
+    constexpr size_t m_chunk = sizeof(MIDIHDR_ *) > 512u ? sizeof(MIDIHDR_ *) : 512u;
+    MidiIn *m = tt::try_alloc_probe(sizeof(MidiIn) + m_chunk + 16u * sizeof(void *))
+        ? new (std::nothrow) MidiIn() : nullptr;
     if (!m) return MMSYSERR_NOMEM;
     m->dev = id;
     m->kind = port.kind;

@@ -538,7 +538,9 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
 static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
 {
     if (!lc) return nullptr;
-    ContextState *st = new (std::nothrow) ContextState();
+    constexpr size_t q_chunk = sizeof(WtPacket) > 512u ? sizeof(WtPacket) : 512u;
+    ContextState *st = tt::try_alloc_probe(sizeof(ContextState) + q_chunk + 16u * sizeof(void *))
+        ? new (std::nothrow) ContextState() : nullptr;
     if (!st) return nullptr;
     pthread_mutex_lock(&g_wt_mu);
     if (!tt::try_vec_grow(g_contexts, g_contexts.size() + 1)) {

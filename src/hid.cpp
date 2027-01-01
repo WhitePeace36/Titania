@@ -1910,6 +1910,7 @@ struct tt_hidh {
     };
     std::deque<pend> pending;
     std::deque<pend> writes;         /* overlapped output reports; the writer is sending the first */
+    tt::TryBuf read_buf;             /* preallocated before starting reader() so reader never allocates */
     uint64_t wseq;
     bool usb, sock;                  /* write() waits for a USB transfer; a test root's socket */
     pthread_cond_t wc;
@@ -2052,8 +2053,8 @@ static int take_report_ex(int fd, bool numbered, const uint8_t *ids, uint32_t le
 static void *reader(void *arg)
 {
     tt_hidh *h = (tt_hidh *)arg;
-    size_t cap = std::max<size_t>(4096, h->len[0]);
-    std::vector<uint8_t> buf(cap + 1);
+    uint8_t *buf = h->read_buf.bytes();
+    size_t cap = h->read_buf.size() > 0 ? h->read_buf.size() - 1u : 0u;
     struct stat fd_st;
     bool have_st = (fstat(h->fd, &fd_st) == 0);
     bool is_sock = h->sock || (have_st && S_ISSOCK(fd_st.st_mode));
@@ -2072,17 +2073,17 @@ static void *reader(void *arg)
         int max_burst = (fd_nonblock || is_sock) ? 16 : 1;
         for (int burst = 0; burst < max_burst; burst++) {
             if (burst > 0 && __atomic_load_n(&h->stop, __ATOMIC_RELAXED)) { eof = true; break; }
-            int r = take_report_ex(h->fd, h->numbered, h->ids[0], L, buf.data(), cap, burst > 0 && is_sock);
+            int r = take_report_ex(h->fd, h->numbered, h->ids[0], L, buf, cap, burst > 0 && is_sock);
             if (r < 0) { eof = true; break; }
             if (r == 0) break;
             if (r == 2) continue;
             pthread_mutex_lock(&h->m);
             if (!h->pending.empty()) {
-                tt_hidh::pend p = h->pending.front();
+                tt_hidh::pend p = std::move(h->pending.front());
                 h->pending.pop_front();
                 h->completing.begin();
                 pthread_mutex_unlock(&h->m);
-                if (tt_poke_copy(p.buf, buf.data(), L))
+                if (tt_poke_copy(p.buf, buf, L))
                     hid_finish_pend(h->obj, p, 0, L);
                 else
                     hid_finish_pend(h->obj, p, (DWORD)STATUS_ACCESS_VIOLATION, 0);
@@ -2090,7 +2091,7 @@ static void *reader(void *arg)
                 continue;
             }
             if (h->count == h->nbuf) { h->head = (h->head + 1) % h->nbuf; h->count--; }   /* full: drop the oldest */
-            memcpy(h->ring + ((h->head + h->count) % h->nbuf) * L, buf.data(), L);
+            memcpy(h->ring + ((h->head + h->count) % h->nbuf) * L, buf, L);
             h->count++;
             if (!h->syncs.empty()) {
                 if (__atomic_load_n(&h->completing.waiters, __ATOMIC_RELAXED)) pthread_cond_broadcast(&h->c);
@@ -2101,16 +2102,20 @@ static void *reader(void *arg)
     }
     pthread_mutex_lock(&h->m);
     h->dead = true;
-    std::deque<tt_hidh::pend> left;
-    left.swap(h->pending);
     bool stopping = h->stop;
-    if (!left.empty()) h->completing.begin();
+    bool had_pend = !h->pending.empty();
+    if (had_pend) h->completing.begin();
     pthread_cond_broadcast(&h->c);
-    pthread_mutex_unlock(&h->m);
-    if (!left.empty()) {
-        for (auto &p : left) hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
-        h->completing.end_unlocked(&h->c, &h->m);
+    while (!h->pending.empty()) {
+        tt_hidh::pend p = std::move(h->pending.front());
+        h->pending.pop_front();
+        pthread_mutex_unlock(&h->m);
+        hid_finish_pend(h->obj, p, stopping ? ST_CANCELLED : ST_NOT_CONNECTED, 0);
+        pthread_mutex_lock(&h->m);
+        stopping = h->stop;
     }
+    pthread_mutex_unlock(&h->m);
+    if (had_pend) h->completing.end_unlocked(&h->c, &h->m);
     return NULL;
 }
 
@@ -2479,7 +2484,9 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    tt_hidh *h = new (std::nothrow) tt_hidh();
+    constexpr size_t pend_chunk = sizeof(tt_hidh::pend) > 512u ? sizeof(tt_hidh::pend) : 512u;
+    tt_hidh *h = tt::try_alloc_probe(sizeof(tt_hidh) + 2u * (pend_chunk + 16u * sizeof(void *)))
+        ? new (std::nothrow) tt_hidh() : nullptr;
     if (!h) {
         free(ring);
         if (fd >= 0) close(fd);
@@ -2513,6 +2520,12 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     o->u.file.hid = h;
     h->obj = o;
     if (fd >= 0 && rd && h->len[0]) {
+        size_t rcap = std::max<size_t>(4096, h->len[0]);
+        if (!h->read_buf.resize(rcap + 1u)) {
+            tt_object_release(o);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_HANDLE_VALUE;
+        }
         h->stop_fd = eventfd(0, EFD_CLOEXEC);
         if (h->stop_fd >= 0) {   /* (without it the reader could never be stopped: the close hung in the join) */
             pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);

@@ -138,6 +138,16 @@ static size_t ext_pnext_node_size(VkStructureType t);
 static bool vk_pnext_readable(const void *head);
 static VKT_WINAPI bool vk_pnext_writable(void *head);
 template <typename B> static bool ext_append_cloned_pnext(const VkBaseInStructure *s, B &bufs, const void ***tail);
+template <typename D>
+static inline bool vk_try_opt_deque_init(std::optional<D> &opt)
+{
+    if (opt) return true;
+    using T = typename D::value_type;
+    constexpr size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    if (!tt::try_alloc_probe(chunk_bytes + 16u * sizeof(void *))) return false;
+    opt.emplace();
+    return true;
+}
 
 static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
@@ -257,7 +267,9 @@ static void tt_wrap_vkGetDeviceQueue(VkDevice dev, uint32_t qfi, uint32_t qi, Vk
     fn(dev, qfi, qi, &q);
     if (q) {
         tt::ScopedLock l(vk_lock);
-        (*queue_devs())[q] = dev;
+        auto *m = queue_devs();
+        if (m->find(q) != m->end() || tt::try_hash_insert_probe(*m))
+            (*m)[q] = dev;
     }
     (void)tt_poke_copy(pQueue, &q, sizeof q);
 }
@@ -273,7 +285,9 @@ static void tt_wrap_vkGetDeviceQueue2(VkDevice dev, const VkDeviceQueueInfo2 *pQ
     fn(dev, &qi_snap, &q);
     if (q) {
         tt::ScopedLock l(vk_lock);
-        (*queue_devs())[q] = dev;
+        auto *m = queue_devs();
+        if (m->find(q) != m->end() || tt::try_hash_insert_probe(*m))
+            (*m)[q] = dev;
     }
     (void)tt_poke_copy(pQueue, &q, sizeof q);
 }
@@ -784,7 +798,8 @@ static void phys_dev_record(VkInstance inst, const VkPhysicalDevice *pds, uint32
         if (alive) {
             auto *m = phys_dev_insts();
             for (uint32_t i = 0; i < count; i++)
-                if (snap.p[i]) (*m)[snap.p[i]] = inst;
+                if (snap.p[i] && (m->find(snap.p[i]) != m->end() || tt::try_hash_insert_probe(*m)))
+                    (*m)[snap.p[i]] = inst;
         }
     }
 }
@@ -2876,9 +2891,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             last_dbg = node_idx;
         s = hdr.pNext;
     }
-    std::deque<VkDebugUtilsMessengerCreateInfoEXT> dbg_utils_copies;
-    std::deque<VkDebugReportCallbackCreateInfoEXT> dbg_report_copies;
-    std::deque<std::vector<char>> other_copies;
+    std::optional<std::deque<VkDebugUtilsMessengerCreateInfoEXT>> dbg_utils_copies;
+    std::optional<std::deque<VkDebugReportCallbackCreateInfoEXT>> dbg_report_copies;
+    std::optional<std::deque<std::vector<char>>> other_copies;
     std::vector<cb_wrap *> ci_wraps;
     if (last_dbg >= 0) {
         c.pNext = NULL;
@@ -2900,13 +2915,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                     free(exts);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
-                if (!tt::try_deque_push_ok(dbg_utils_copies)) {
+                if (!vk_try_opt_deque_init(dbg_utils_copies) || !tt::try_deque_push_ok(*dbg_utils_copies)) {
                     for (cb_wrap *pw : ci_wraps) free(pw);
                     free(exts);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
-                dbg_utils_copies.push_back(du);
-                auto &d = dbg_utils_copies.back();
+                dbg_utils_copies->push_back(du);
+                auto &d = dbg_utils_copies->back();
                 d.pNext = NULL;
                 if (d.pfnUserCallback) {
                     cb_wrap *w = (cb_wrap *)malloc(sizeof *w);
@@ -2926,13 +2941,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                     free(exts);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
-                if (!tt::try_deque_push_ok(dbg_report_copies)) {
+                if (!vk_try_opt_deque_init(dbg_report_copies) || !tt::try_deque_push_ok(*dbg_report_copies)) {
                     for (cb_wrap *pw : ci_wraps) free(pw);
                     free(exts);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
-                dbg_report_copies.push_back(dr);
-                auto &d = dbg_report_copies.back();
+                dbg_report_copies->push_back(dr);
+                auto &d = dbg_report_copies->back();
                 d.pNext = NULL;
                 if (d.pfnCallback) {
                     cb_wrap *w = (cb_wrap *)malloc(sizeof *w);
@@ -3702,15 +3717,10 @@ static char *pnext_buf(std::deque<std::vector<char>> &bufs, size_t sz)
     bufs.emplace_back(sz);
     return bufs.back().data();
 }
-template <typename D>
-static inline bool vk_try_opt_deque_init(std::optional<D> &opt)
+static char *pnext_buf(std::optional<std::deque<std::vector<char>>> &bufs, size_t sz)
 {
-    if (opt) return true;
-    using T = typename D::value_type;
-    constexpr size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    if (!tt::try_alloc_probe(chunk_bytes + 16u * sizeof(void *))) return false;
-    opt.emplace();
-    return true;
+    if (!vk_try_opt_deque_init(bufs)) return nullptr;
+    return pnext_buf(*bufs, sz);
 }
 /* the clones of one frame's present (local_queue_present): on the stack, the heap only beyond it (H9P-3) */
 struct pnext_room { alignas(8) char buf[512]; size_t used = 0; std::vector<std::vector<char>> more; };
@@ -3809,8 +3819,8 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
         c.pNext = NULL;
         const void **tail = &c.pNext;
         const void *after_last = NULL;
-        std::deque<std::vector<char>> bufs;
-        std::deque<VkPhysicalDeviceExternalImageFormatInfo> ext_copies;
+        std::optional<std::deque<std::vector<char>>> bufs;
+        std::optional<std::deque<VkPhysicalDeviceExternalImageFormatInfo>> ext_copies;
         int i = 0;
         for (const VkBaseInStructure *s = (const VkBaseInStructure *)info_snap.pNext; s && i <= last_mod; i++) {
             VkBaseInStructure hdr;
@@ -3821,9 +3831,9 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
                 if (!vk_read_val((const VkPhysicalDeviceExternalImageFormatInfo *)s, &ext)) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 ext.pNext = NULL;
                 if (ext.handleType & WIN32_MEM_ALL_BITS) ext.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-                if (!tt::try_deque_push_ok(ext_copies)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-                ext_copies.push_back(ext);
-                auto &e = ext_copies.back();
+                if (!vk_try_opt_deque_init(ext_copies) || !tt::try_deque_push_ok(*ext_copies)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+                ext_copies->push_back(ext);
+                auto &e = ext_copies->back();
                 *tail = &e; tail = &e.pNext;
             } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4129,8 +4139,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
     c.pNext = NULL;
     const void **tail = &c.pNext;
     const void *after_last = NULL;
-    std::deque<std::vector<char>> bufs;
-    std::deque<VkExternalMemoryImageCreateInfo> ext_copies;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::optional<std::deque<VkExternalMemoryImageCreateInfo>> ext_copies;
     int i = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci_snap.pNext; s && i <= last_mod; i++) {
         VkBaseInStructure hdr;
@@ -4141,9 +4151,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
             if (!vk_read_val((const VkExternalMemoryImageCreateInfo *)s, &e)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             e.pNext = NULL;
             e.handleTypes = mem_types_to_host(e.handleTypes);
-            if (!tt::try_deque_push_ok(ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            ext_copies.push_back(e);
-            auto &stored = ext_copies.back();
+            if (!vk_try_opt_deque_init(ext_copies) || !tt::try_deque_push_ok(*ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            ext_copies->push_back(e);
+            auto &stored = ext_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_NV) {
             VkExternalMemoryImageCreateInfoNV nv;
@@ -4152,9 +4162,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
                 VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL,
                 (nv.handleTypes & NV_MEM_ALL_BITS) ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
             };
-            if (!tt::try_deque_push_ok(ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            ext_copies.push_back(e);
-            auto &stored = ext_copies.back();
+            if (!vk_try_opt_deque_init(ext_copies) || !tt::try_deque_push_ok(*ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            ext_copies->push_back(e);
+            auto &stored = ext_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
             zero_out();
@@ -4215,8 +4225,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
     c.pNext = NULL;
     const void **tail = &c.pNext;
     const void *after_last = NULL;
-    std::deque<std::vector<char>> bufs;
-    std::deque<VkExternalMemoryBufferCreateInfo> ext_copies;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::optional<std::deque<VkExternalMemoryBufferCreateInfo>> ext_copies;
     int i = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci_snap.pNext; s && i <= last_mod; i++) {
         VkBaseInStructure hdr;
@@ -4227,9 +4237,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
             if (!vk_read_val((const VkExternalMemoryBufferCreateInfo *)s, &e)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             e.pNext = NULL;
             e.handleTypes = mem_types_to_host(e.handleTypes);
-            if (!tt::try_deque_push_ok(ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            ext_copies.push_back(e);
-            auto &stored = ext_copies.back();
+            if (!vk_try_opt_deque_init(ext_copies) || !tt::try_deque_push_ok(*ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            ext_copies->push_back(e);
+            auto &stored = ext_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
             zero_out();
@@ -4296,8 +4306,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     c.pNext = NULL;
     const void **tail = &c.pNext;
     const void *after_last = NULL;
-    std::deque<std::vector<char>> bufs;
-    std::deque<VkExportMemoryAllocateInfo> exp_copies;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::optional<std::deque<VkExportMemoryAllocateInfo>> exp_copies;
     VkImportMemoryFdInfoKHR imp_fd = {};
     int import_fd = -1;
     bool track_mem = false;
@@ -4324,9 +4334,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
                 meta.export_types |= (orig_ht & WIN32_MEM_ALL_BITS);
             }
             e.handleTypes = mem_types_to_host(e.handleTypes);
-            if (!tt::try_deque_push_ok(exp_copies)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            exp_copies.push_back(e);
-            auto &stored = exp_copies.back();
+            if (!vk_try_opt_deque_init(exp_copies) || !tt::try_deque_push_ok(*exp_copies)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            exp_copies->push_back(e);
+            auto &stored = exp_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_NV) {
             VkExportMemoryAllocateInfoNV nv;
@@ -4341,9 +4351,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
                 VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL,
                 has_nv ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
             };
-            if (!tt::try_deque_push_ok(exp_copies)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            exp_copies.push_back(e);
-            auto &stored = exp_copies.back();
+            if (!vk_try_opt_deque_init(exp_copies) || !tt::try_deque_push_ok(*exp_copies)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            exp_copies->push_back(e);
+            auto &stored = exp_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR) {
             VkExportMemoryWin32HandleInfoKHR_ ew;
@@ -4558,8 +4568,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     c.pNext = NULL;
     const void **tail = &c.pNext;
     const void *after_last = NULL;
-    std::deque<std::vector<char>> bufs;
-    std::deque<VkExportSemaphoreCreateInfo> exp_copies;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::optional<std::deque<VkExportSemaphoreCreateInfo>> exp_copies;
     bool has_export_win32 = false;
     ext_export_meta meta = {};
 
@@ -4575,9 +4585,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             uint32_t orig_ht = (uint32_t)e.handleTypes;
             if (orig_ht & WIN32_SEM_ALL_BITS) meta.export_types |= (orig_ht & WIN32_SEM_ALL_BITS);
             e.handleTypes = sem_types_to_host(e.handleTypes);
-            if (!tt::try_deque_push_ok(exp_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            exp_copies.push_back(e);
-            auto &stored = exp_copies.back();
+            if (!vk_try_opt_deque_init(exp_copies) || !tt::try_deque_push_ok(*exp_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            exp_copies->push_back(e);
+            auto &stored = exp_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR) {
             VkExportSemaphoreWin32HandleInfoKHR_ ew;
@@ -4591,9 +4601,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
                 zero_out();
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
-            if (!bufs.empty() && bufs.back().size() >= sizeof(VkSemaphoreTypeCreateInfo) &&
-                ((const VkBaseInStructure *)bufs.back().data())->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
-                const auto *st = (const VkSemaphoreTypeCreateInfo *)bufs.back().data();
+            if (bufs && !bufs->empty() && bufs->back().size() >= sizeof(VkSemaphoreTypeCreateInfo) &&
+                ((const VkBaseInStructure *)bufs->back().data())->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+                const auto *st = (const VkSemaphoreTypeCreateInfo *)bufs->back().data();
                 meta.is_timeline = (st->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE);
                 meta.initial_value = st->initialValue;
             }
@@ -4623,7 +4633,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
         VkSemaphoreCreateInfo c2 = ci_snap;
         c2.pNext = NULL;
         const void **t2 = &c2.pNext;
-        std::deque<std::vector<char>> bufs2;
+        std::optional<std::deque<std::vector<char>>> bufs2;
         int j = 0;
         for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci_snap.pNext; s && j <= last_mod; j++) {
             VkBaseInStructure hdr;
@@ -4775,8 +4785,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     c.pNext = NULL;
     const void **tail = &c.pNext;
     const void *after_last = NULL;
-    std::deque<std::vector<char>> bufs;
-    std::deque<VkExportFenceCreateInfo> exp_copies;
+    std::optional<std::deque<std::vector<char>>> bufs;
+    std::optional<std::deque<VkExportFenceCreateInfo>> exp_copies;
     bool has_export_win32 = false;
     ext_export_meta meta = {};
 
@@ -4792,9 +4802,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             uint32_t orig_ht = (uint32_t)e.handleTypes;
             if (orig_ht & WIN32_FENCE_ALL_BITS) meta.export_types |= (orig_ht & WIN32_FENCE_ALL_BITS);
             e.handleTypes = fence_types_to_host(e.handleTypes);
-            if (!tt::try_deque_push_ok(exp_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-            exp_copies.push_back(e);
-            auto &stored = exp_copies.back();
+            if (!vk_try_opt_deque_init(exp_copies) || !tt::try_deque_push_ok(*exp_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+            exp_copies->push_back(e);
+            auto &stored = exp_copies->back();
             *tail = &stored; tail = &stored.pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR) {
             VkExportFenceWin32HandleInfoKHR_ ew;
@@ -6979,7 +6989,10 @@ static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQ
                 }
             }
             if (!enqueued && !k) {
-                km_queue *cand = new (std::nothrow) km_queue{ .q = q, .dev = dev, .wait = wf, .status = gs, .destroy = df, .th = {} };
+                constexpr size_t km_chunk = sizeof(km_pending) > 512u ? sizeof(km_pending) : 512u;
+                km_queue *cand = tt::try_alloc_probe(sizeof(km_queue) + km_chunk + 16u * sizeof(void *))
+                    ? new (std::nothrow) km_queue{ .q = q, .dev = dev, .wait = wf, .status = gs, .destroy = df, .th = {} }
+                    : nullptr;
                 if (cand) {
                     sigset_t all, old;
                     sigfillset(&all);
@@ -9415,8 +9428,8 @@ struct rswap {
     uint32_t timing_queue_cap = 0;
     uint64_t timing_props_counter = 1;
     uint64_t time_domains_counter = 1;
-    std::deque<rpending> pending_timings;
-    std::deque<rtiming> past_timings;
+    std::optional<std::deque<rpending>> pending_timings;
+    std::optional<std::deque<rtiming>> past_timings;
     union { tt_xp_msg m; tt_xp_formats f; } rx_buf = {};   /* drain_nonblock receive buffer (serialized by r->reading) */
     rswap() {
         pthread_mutex_init(&mu, NULL);
@@ -9530,13 +9543,19 @@ std::vector<uint64_t> device_modifiers(VkPhysicalDevice pd, VkFormat f)
     VkFormatProperties2 fp = { VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &ml };
     { vk_nosuspend ns; fp2(pd, f, &fp); }
     if (!ml.drmFormatModifierCount) return {};
-    std::vector<VkDrmFormatModifierPropertiesEXT> p(ml.drmFormatModifierCount);
+    std::vector<VkDrmFormatModifierPropertiesEXT> p;
+    if (!tt::try_vec_grow(p, ml.drmFormatModifierCount)) return {};
+    p.resize(ml.drmFormatModifierCount);
     ml.pDrmFormatModifierProperties = p.data();
     { vk_nosuspend ns; fp2(pd, f, &fp); }
     std::vector<uint64_t> r;
     size_t n = std::min<size_t>(ml.drmFormatModifierCount, p.size());
-    for (size_t i = 0; i < n; i++)
-        if (p[i].drmFormatModifierPlaneCount == 1 && (p[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) r.push_back(p[i].drmFormatModifier);
+    for (size_t i = 0; i < n; i++) {
+        if (p[i].drmFormatModifierPlaneCount == 1 && (p[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
+            if (!tt::try_vec_grow(r, r.size() + 1u)) break;
+            r.push_back(p[i].drmFormatModifier);
+        }
+    }
     return r;
 }
 /* ---- DRM syncobjs. They are kernel objects independent of the driver, so any render node that
@@ -9623,7 +9642,10 @@ bool sync_setup(rswap *r)
 {
     int drm = sync_drm();
     if (drm < 0) return false;
+    size_t need_fds = 0;
+    if (!tt::checked_add(r->images.size(), (size_t)1u, &need_fds)) return false;
     std::vector<int> fds;
+    if (!tt::try_vec_grow(fds, need_fds)) return false;
     bool ok = (r->acquire = so_create(drm)) && (r->carrier = so_create(drm));
     if (ok) { fds.push_back(so_export(drm, r->acquire)); ok = fds.back() >= 0; }
     for (size_t i = 0; ok && i < r->images.size(); i++) {
@@ -9883,13 +9905,15 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
             if (pid && pid > r->completed_present_id) r->completed_present_id = pid;
             bool matched = false;
             rpending pend = {};
-            if (pid != 0) {
-                for (auto it = r->pending_timings.begin(); it != r->pending_timings.end(); ++it) {
-                    if (it->present_id == pid) { pend = *it; r->pending_timings.erase(it); matched = true; break; }
-                }
-            } else {
-                for (auto it = r->pending_timings.begin(); it != r->pending_timings.end(); ++it) {
-                    if (it->present_id == 0) { pend = *it; r->pending_timings.erase(it); matched = true; break; }
+            if (r->pending_timings) {
+                if (pid != 0) {
+                    for (auto it = r->pending_timings->begin(); it != r->pending_timings->end(); ++it) {
+                        if (it->present_id == pid) { pend = *it; r->pending_timings->erase(it); matched = true; break; }
+                    }
+                } else {
+                    for (auto it = r->pending_timings->begin(); it != r->pending_timings->end(); ++it) {
+                        if (it->present_id == 0) { pend = *it; r->pending_timings->erase(it); matched = true; break; }
+                    }
                 }
             }
             if (r->timing_queue_cap > 0 && (!matched || pend.record_timing)) {
@@ -9905,8 +9929,9 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
                     t.stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
                 t.time_domain_id = (matched && pend.time_domain_id) ? pend.time_domain_id : 1;
                 t.presented = presented;
-                while (r->past_timings.size() >= r->timing_queue_cap) r->past_timings.pop_front();
-                if (tt::try_deque_push_ok(r->past_timings)) r->past_timings.push_back(t);
+                if (r->past_timings)
+                    while (r->past_timings->size() >= r->timing_queue_cap) r->past_timings->pop_front();
+                if (vk_try_opt_deque_init(r->past_timings) && tt::try_deque_push_ok(*r->past_timings)) r->past_timings->push_back(t);
             }
         }
     }
@@ -10124,7 +10149,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     r->format = ci->imageFormat;
     r->mode = ci->presentMode;
     /* the owner's compositor formats come first (per-call buffer so concurrent swapchains never stall on a static lock) */
-    std::vector<uint64_t> ours = device_modifiers(r->d->pd, ci->imageFormat), mods(ours.size());
+    std::vector<uint64_t> ours = device_modifiers(r->d->pd, ci->imageFormat), mods;
+    if (!ours.empty()) {
+        if (!tt::try_vec_grow(mods, ours.size())) { rswap_free(r, dev); return VK_ERROR_OUT_OF_HOST_MEMORY; }
+        mods.resize(ours.size());
+    }
     bool owner_sync; uint32_t nscan = 0;
     r->drm = drm;
     {
@@ -10520,8 +10549,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
 namespace {
 struct present_chain {
     struct counted { VkStructureType sType; const void *pNext; uint32_t swapchainCount; const void *entries; };   /* the layout they share */
-    std::deque<counted> counted_links;
-    std::deque<std::vector<char>> arrays;
+    std::optional<std::deque<counted>> counted_links;
+    std::optional<std::deque<std::vector<char>>> arrays;
     VkDeviceGroupPresentInfoKHR group;
     VkFrameBoundaryEXT boundary;
     const void *head = NULL;
@@ -10546,18 +10575,19 @@ bool slice_present_chain(const void *chain, const std::vector<uint32_t> &pos, pr
         if (!entries) return true;
         size_t arr_bytes = 0;
         if (!tt::checked_mul(pos.size(), size, &arr_bytes) ||
-            !tt::try_deque_push_ok(out->arrays, arr_bytes))
+            !vk_try_opt_deque_init(out->arrays) ||
+            !tt::try_deque_push_ok(*out->arrays, arr_bytes))
             return false;
-        out->arrays.emplace_back(arr_bytes);   /* zeroed: an entry the application's array does not have */
+        out->arrays->emplace_back(arr_bytes);   /* zeroed: an entry the application's array does not have */
         for (size_t k = 0; k < pos.size(); k++) {
             if (pos[k] < have) {
                 size_t off = 0;
                 if (!tt::checked_mul((size_t)pos[k], size, &off) ||
-                    !tt_peek_copy(out->arrays.back().data() + k * size, (const char *)entries + off, size))
+                    !tt_peek_copy(out->arrays->back().data() + k * size, (const char *)entries + off, size))
                     return false;
             }
         }
-        *dst = out->arrays.back().data();
+        *dst = out->arrays->back().data();
         return true;
     };
     const VkBaseInStructure *slow = (const VkBaseInStructure *)chain;
@@ -10572,9 +10602,9 @@ bool slice_present_chain(const void *chain, const std::vector<uint32_t> &pos, pr
             if (!tt_peek_copy(&c, fast, sizeof c)) return false;
             const void *arr = NULL;
             if (!slice(c.entries, c.swapchainCount, size, &arr)) return false;
-            if (!tt::try_deque_push_ok(out->counted_links)) return false;
-            out->counted_links.push_back({ c.sType, NULL, (uint32_t)pos.size(), arr });
-            *tail = &out->counted_links.back(); tail = &out->counted_links.back().pNext;
+            if (!vk_try_opt_deque_init(out->counted_links) || !tt::try_deque_push_ok(*out->counted_links)) return false;
+            out->counted_links->push_back({ c.sType, NULL, (uint32_t)pos.size(), arr });
+            *tail = &out->counted_links->back(); tail = &out->counted_links->back().pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR) {
             if (!tt_peek_copy(&out->group, fast, sizeof out->group)) return false;
             out->group.pNext = NULL;
@@ -10797,7 +10827,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                 if (r->sync && !was_lost) pt = ++r->serial;
                 bool rec_timing = (r->timing_queue_cap > 0) && (!ti || ti->presentStageQueries != 0);
                 bool want_fb = (guest_pid != 0) || (ti != NULL && ti->presentStageQueries != 0) || (r->timing_queue_cap > 0);
-                if (want_fb && !was_lost && tt::try_deque_push_ok(r->pending_timings)) {
+                if (want_fb && !was_lost && vk_try_opt_deque_init(r->pending_timings) && tt::try_deque_push_ok(*r->pending_timings)) {
                     m.flags |= XPP_FEEDBACK;
                     m.modifier = guest_pid;
                     rpending p = {};
@@ -10806,7 +10836,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                     p.stage_queries = ti ? ti->presentStageQueries : 0;
                     p.time_domain_id = ti ? ti->timeDomainId : 1;
                     p.record_timing = rec_timing;
-                    r->pending_timings.push_back(p);
+                    r->pending_timings->push_back(p);
                 }
             }
             if (pt) {
@@ -11373,8 +11403,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT
     tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     r->timing_queue_cap = size;
-    while (r->past_timings.size() > size) r->past_timings.pop_front();
-    if (size == 0) r->pending_timings.clear();
+    if (r->past_timings) while (r->past_timings->size() > size) r->past_timings->pop_front();
+    if (size == 0 && r->pending_timings) r->pending_timings->clear();
     return VK_SUCCESS;
 }
 static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_timing_props(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
@@ -11576,7 +11606,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
         {
             tt::ScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
-            avail_pre = (uint32_t)r->past_timings.size();
+            avail_pre = r->past_timings ? (uint32_t)r->past_timings->size() : 0u;
         }
         probe_n = pin.presentationTimingCount < avail_pre ? pin.presentationTimingCount : avail_pre;
         if (probe_n > 0) {
@@ -11625,14 +11655,14 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
         if (!lost) {
             tp_cnt = r->timing_props_counter;
             td_cnt = r->time_domains_counter;
-            avail = (uint32_t)r->past_timings.size();
+            avail = r->past_timings ? (uint32_t)r->past_timings->size() : 0u;
             if (props && pin.pPresentationTimings) {
                 uint32_t n = pin.presentationTimingCount < avail ? pin.presentationTimingCount : avail;
                 if (n > probe_n) n = probe_n;
                 incomplete = avail > n;
                 for (uint32_t i = 0; i < n; i++) {
-                    taken[taken_n++] = r->past_timings.front();
-                    r->past_timings.pop_front();
+                    taken[taken_n++] = r->past_timings->front();
+                    r->past_timings->pop_front();
                 }
             }
         }
@@ -12046,9 +12076,9 @@ int tt_xp_test(HWND hwnd, int what)
         if (tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 4) == VK_SUCCESS) {
             {
                 tt::ScopedLock l(s->mu);
-                if (tt::try_deque_push_n_ok(s->pending_timings, 2)) {
-                    s->pending_timings.push_back({ 20, 777000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
-                    s->pending_timings.push_back({ 21, 888000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
+                if (vk_try_opt_deque_init(s->pending_timings) && tt::try_deque_push_n_ok(*s->pending_timings, 2)) {
+                    s->pending_timings->push_back({ 20, 777000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
+                    s->pending_timings->push_back({ 21, 888000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
                 }
             }
             uint64_t mono_p20 = clock_ns(CLOCK_MONOTONIC);

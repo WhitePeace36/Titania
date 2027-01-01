@@ -959,7 +959,10 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (type == CALLBACK_WINDOW && cb && !WAVE_API("user32", "IsWindow", BOOL (WINAPI *)(HANDLE))((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
-    wave_out *w = new (std::nothrow) wave_out();
+    constexpr size_t q_chunk = sizeof(queued) > 512u ? sizeof(queued) : 512u;
+    constexpr size_t p_chunk = sizeof(std::pair<WAVEHDR_ *, uint64_t>) > 512u ? sizeof(std::pair<WAVEHDR_ *, uint64_t>) : 512u;
+    wave_out *w = tt::try_alloc_probe(sizeof(wave_out) + q_chunk + p_chunk + 32u * sizeof(void *))
+        ? new (std::nothrow) wave_out() : nullptr;
     if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
     memcpy(&w->fmt, sfmt, 16);
@@ -1687,7 +1690,9 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (type == CALLBACK_WINDOW && cb && !WAVE_API("user32", "IsWindow", BOOL (WINAPI *)(HANDLE))((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
-    wave_in *w = new (std::nothrow) wave_in();
+    constexpr size_t q_chunk = sizeof(queued) > 512u ? sizeof(queued) : 512u;
+    wave_in *w = tt::try_alloc_probe(sizeof(wave_in) + q_chunk + 16u * sizeof(void *))
+        ? new (std::nothrow) wave_in() : nullptr;
     if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
     memcpy(&w->fmt, sfmt, 16);

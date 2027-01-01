@@ -1457,13 +1457,28 @@ static struct {
     int cx, cy, cw, ch;
     std::u16string preedit, commit; int cbegin = -1, cend = -1; unsigned before, after; bool pending;
 } ti;
-static std::u16string u16_of(const char *s) { std::u16string o; if (!s) return o; tt::U16 w(s); if (w.c_str()) o = (const char16_t *)w.c_str(); return o; }
+static void u16_assign(std::u16string &out, const char *s)
+{
+    out.clear();
+    if (!s || !*s) return;
+    tt::U16 w(s);
+    if (!w.c_str()) return;
+    size_t n = tt_wcslen(w.c_str());
+    if (!tt::try_str_reserve(out, n)) return;
+    out.assign((const char16_t *)w.c_str(), n);
+}
 /* UTF-8 byte offset -> UTF-16 index */
 static int u16_index(const char *s, int byte)
 {
     if (!s || byte < 0) return -1;
-    std::string pre(s, (size_t)byte < strlen(s) ? (size_t)byte : strlen(s));
-    return (int)u16_of(pre.c_str()).size();
+    size_t slen = strlen(s);
+    size_t n = (size_t)byte < slen ? (size_t)byte : slen;
+    if (!n) return 0;
+    WCHAR *w = tt_u2w(s, (int)(n > (size_t)INT_MAX ? (size_t)INT_MAX : n));
+    if (!w) return -1;
+    int idx = (int)tt_wcslen(w);
+    free(w);
+    return idx;
 }
 /* under the lock: the caret rectangle (application units) in ww->surface's coordinates (scaled, letterboxed) */
 static void ti_send_rect(struct tt_wl_window *ww)
@@ -1515,14 +1530,14 @@ static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s)
 }
 static void ti_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, int32_t b, int32_t e)
 {
-    ti.preedit = u16_of(text); ti.cbegin = b < 0 ? -1 : u16_index(text, b); ti.cend = e < 0 ? -1 : u16_index(text, e); ti.pending = true;
+    u16_assign(ti.preedit, text); ti.cbegin = b < 0 ? -1 : u16_index(text, b); ti.cend = e < 0 ? -1 : u16_index(text, e); ti.pending = true;
 }
-static void ti_commit(void *d, struct zwp_text_input_v3 *t, const char *text) { ti.commit = u16_of(text); ti.pending = true; }
+static void ti_commit(void *d, struct zwp_text_input_v3 *t, const char *text) { u16_assign(ti.commit, text); ti.pending = true; }
 static void ti_delete(void *d, struct zwp_text_input_v3 *t, uint32_t before, uint32_t after) { ti.before = before; ti.after = after; ti.pending = true; }
 static void ti_done(void *d, struct zwp_text_input_v3 *t, uint32_t serial)
 {
     /* the state of this done replaces the preedit: a done without preedit_string clears it */
-    std::u16string pre = ti.preedit, com = ti.commit;
+    std::u16string pre = std::move(ti.preedit), com = std::move(ti.commit);
     int b = ti.cbegin, e = ti.cend; unsigned bf = ti.before, af = ti.after;
     ti.preedit.clear(); ti.commit.clear(); ti.cbegin = ti.cend = -1; ti.before = ti.after = 0; ti.pending = false;
     __atomic_store_n(&ti.active_preedit, !pre.empty(), __ATOMIC_RELEASE);

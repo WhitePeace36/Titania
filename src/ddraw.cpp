@@ -2832,11 +2832,15 @@ void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_ch
             bool was_flip_link = !(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
             c->parents.erase(std::remove(c->parents.begin(), c->parents.end(), s), c->parents.end());
             if (was_flip_link) clear_manual_flip_caps_if_unlinked(c);
-            explicit_children.push_back({ c, cver });
+            if (out_children) {
+                if (tt::try_vec_grow(*out_children, out_children->size() + 1))
+                    out_children->push_back({ c, cver });
+            } else if (tt::try_vec_grow(explicit_children, explicit_children.size() + 1)) {
+                explicit_children.push_back({ c, cver });
+            }
         }
     s->attached.clear(); s->attached_ver.clear();
-    if (out_children) out_children->insert(out_children->end(), explicit_children.begin(), explicit_children.end());
-    else for (const auto &c : explicit_children) surf_release_impl(c.first, c.second);
+    if (!out_children) for (const auto &c : explicit_children) surf_release_impl(c.first, c.second);
     bool s_is_flip_child = !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
     for (Surface *p : s->parents) {
         detach_from(p, s);        /* an explicitly attached surface going away */
@@ -2844,15 +2848,19 @@ void surface_free_one(Surface *s, std::vector<std::pair<Surface *, int>> *out_ch
     }
     s->parents.clear();
     if (s->pal) {
-        if (out_pals) out_pals->push_back(s->pal);
-        else palette_release(s->pal);
+        if (out_pals) {
+            if (tt::try_vec_grow(*out_pals, out_pals->size() + 1)) out_pals->push_back(s->pal);
+        } else {
+            palette_release(s->pal);
+        }
         s->pal = nullptr;
     }
     if (s->clip) s->clip->Release();
     storage_release(s->st);
     for (PrivData &p : s->priv) if (p.unk) {
-        if (out_unks) out_unks->push_back(p.unk);
-        else if (!tt_unwind_ending && tt_probe_com_slots(p.unk, { 2 }, false)) { tt::AppCall app; p.unk->Release(); }
+        if (out_unks) {
+            if (tt::try_vec_grow(*out_unks, out_unks->size() + 1)) out_unks->push_back(p.unk);
+        } else if (!tt_unwind_ending && tt_probe_com_slots(p.unk, { 2 }, false)) { tt::AppCall app; p.unk->Release(); }
     }
     d->surfaces.erase(std::remove(d->surfaces.begin(), d->surfaces.end(), s), d->surfaces.end());
     if (d->primary == s) { d->primary = nullptr; d->gdi_surface = nullptr; }

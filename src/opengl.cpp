@@ -1409,11 +1409,18 @@ static uintptr_t alloc_dbg_id()
     pthread_mutex_unlock(&dbg_lock);
     return id;
 }
+struct egl_attrs {
+    EGLint v[32] = { EGL_NONE };
+    size_t n = 1;
+    const EGLint *data() const { return v; }
+    size_t size() const { return n; }
+    EGLint operator[](size_t i) const { return v[i]; }
+};
 struct glctx {
     uint32_t magic;
     EGLDisplay edpy;
     EGLContext ctx;
-    std::vector<EGLint> attrs;
+    egl_attrs attrs;
     EGLenum api;
     int fmt;
     glctx *share;
@@ -4592,7 +4599,7 @@ enum : int {
     WGL_LOSE_CONTEXT_ON_RESET_ARB = 0x8252,
 };
 
-static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, int fmt, DWORD *err_out, bool use_pbuf_dpy = false)
+static glctx *create_ctx(void *share_h, const egl_attrs &attrs, EGLenum api, int fmt, DWORD *err_out, bool use_pbuf_dpy = false)
 {
     pthread_mutex_lock(&gl_lock);
     glctx *share = nullptr;
@@ -4631,7 +4638,7 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
     }
     glctx *c = new (std::nothrow) glctx();
     if (!c) { h_eglDestroyContext(edpy, e); if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
-    c->magic = CTX_MAGIC; c->edpy = edpy; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->fmt = fmt; c->share = share;
+    c->magic = CTX_MAGIC; c->edpy = edpy; c->ctx = e; c->attrs = attrs; c->api = api; c->fmt = fmt; c->share = share;
     c->group = std::move(group);
     c->dbg_id = alloc_dbg_id();
     pthread_mutex_lock(&gl_lock);
@@ -4696,18 +4703,24 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     if (profile & ~7 || !profile || (profile & (profile - 1))) { tt_set_last_error(ERROR_INVALID_PROFILE_ARB); return nullptr; }
     EGLenum api = profile == WGL_CONTEXT_ES2_PROFILE_BIT_EXT ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
     auto build_attrs = [&](int maj, int min, bool force_compat) {
-        std::vector<EGLint> attrs = { EGL_CONTEXT_MAJOR_VERSION, maj, EGL_CONTEXT_MINOR_VERSION, min };
+        egl_attrs attrs;
+        attrs.n = 0;
+        auto put = [&](EGLint k, EGLint val) {
+            if (attrs.n + 2 < 32) { attrs.v[attrs.n++] = k; attrs.v[attrs.n++] = val; }
+        };
+        put(EGL_CONTEXT_MAJOR_VERSION, maj);
+        put(EGL_CONTEXT_MINOR_VERSION, min);
         if (api == EGL_OPENGL_API && (maj > 3 || (maj == 3 && min >= 2)))   /* profiles exist from 3.2 on */
-            attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_PROFILE_MASK,
+            put(EGL_CONTEXT_OPENGL_PROFILE_MASK,
                 (!force_compat && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
-                    ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT });
-        if (flags & WGL_CONTEXT_DEBUG_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE });
+                    ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT);
+        if (flags & WGL_CONTEXT_DEBUG_BIT_ARB) put(EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE);
         if ((flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) && api == EGL_OPENGL_API && maj >= 3)
-            attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, EGL_TRUE });
-        if (flags & WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_ROBUST_ACCESS, EGL_TRUE });
-        if (reset == WGL_LOSE_CONTEXT_ON_RESET_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_LOSE_CONTEXT_ON_RESET });
-        if (no_error && has_no_error) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE });
-        attrs.push_back(EGL_NONE);
+            put(EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, EGL_TRUE);
+        if (flags & WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB) put(EGL_CONTEXT_OPENGL_ROBUST_ACCESS, EGL_TRUE);
+        if (reset == WGL_LOSE_CONTEXT_ON_RESET_ARB) put(EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_LOSE_CONTEXT_ON_RESET);
+        if (no_error && has_no_error) put(EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE);
+        attrs.v[attrs.n++] = EGL_NONE;
         return attrs;
     };
     DWORD err = ERROR_INVALID_VERSION_ARB;
@@ -4750,7 +4763,7 @@ static WINAPI void *tt_wglCreateContext(HDC dc)
     if (!fmt) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     bmp_dc_info bi = query_bmp_dc(dc);
     DWORD err = ERROR_INVALID_PIXEL_FORMAT;
-    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, &err, bi.is_bmp);
+    glctx *c = create_ctx(nullptr, egl_attrs{}, EGL_OPENGL_API, fmt, &err, bi.is_bmp);
     if (!c) { tt_set_last_error(err); return nullptr; }
     if (bi.is_bmp) { c->is_bitmap = true; c->bmp_w = bi.w; c->bmp_h = bi.h; c->bmp_bpp = bi.bpp; }
     return c;
@@ -4917,7 +4930,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     bool b_used = b->used;
     bool b_core = b->is_core;
     EGLenum b_api = b->api;
-    std::vector<EGLint> b_attrs = b->attrs;
+    egl_attrs b_attrs = b->attrs;
     pid_t b_prev_owner = b->owner;
     gl_state_snap saved_st = {};
     bool have_st = false;
