@@ -3702,6 +3702,16 @@ static char *pnext_buf(std::deque<std::vector<char>> &bufs, size_t sz)
     bufs.emplace_back(sz);
     return bufs.back().data();
 }
+template <typename D>
+static inline bool vk_try_opt_deque_init(std::optional<D> &opt)
+{
+    if (opt) return true;
+    using T = typename D::value_type;
+    constexpr size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
+    if (!tt::try_alloc_probe(chunk_bytes + 16u * sizeof(void *))) return false;
+    opt.emplace();
+    return true;
+}
 /* the clones of one frame's present (local_queue_present): on the stack, the heap only beyond it (H9P-3) */
 struct pnext_room { alignas(8) char buf[512]; size_t used = 0; std::vector<std::vector<char>> more; };
 static char *pnext_buf(pnext_room &r, size_t sz)
@@ -5218,8 +5228,9 @@ static tt_object *ext_pin_imported_nt(HANDLE handle, const WCHAR *name)
     if (!ext_copy_win32_name(name, &wname) || wname.empty()) return nullptr;
     const char16_t *s = wname.data();
     size_t n = wname.size();
-    bool is_global = false;
-    std::u16string prefix = u"Session\\1\\";
+    std::u16string prefix;
+    const char16_t *pfx_p = u"Session\\1\\";
+    size_t pfx_n = 10u;
     auto has_pfx = [](const char16_t *p, size_t len, const char *lit, size_t *out_len) -> bool {
         size_t m = strlen(lit);
         if (len < m) return false;
@@ -5235,7 +5246,7 @@ static tt_object *ext_pin_imported_nt(HANDLE handle, const WCHAR *name)
     };
     size_t plen = 0;
     if (s[0] == u'\\') {
-        if (has_pfx(s, n, "\\BaseNamedObjects\\", &plen)) { is_global = true; s += plen; n -= plen; }
+        if (has_pfx(s, n, "\\BaseNamedObjects\\", &plen)) { pfx_p = u"Global\\"; pfx_n = 7u; s += plen; n -= plen; }
         else if (has_pfx(s, n, "\\Sessions\\", &plen)) {
             s += plen; n -= plen;
             size_t d = 0;
@@ -5250,14 +5261,14 @@ static tt_object *ext_pin_imported_nt(HANDLE handle, const WCHAR *name)
             prefix.assign(u"Session\\");
             prefix.append(sess, d);
             prefix.push_back(u'\\');
+            pfx_p = prefix.data();
+            pfx_n = prefix.size();
         } else return nullptr;
-    } else if (has_pfx(s, n, "Global\\", &plen)) { is_global = true; s += plen; n -= plen; }
+    } else if (has_pfx(s, n, "Global\\", &plen)) { pfx_p = u"Global\\"; pfx_n = 7u; s += plen; n -= plen; }
     else if (has_pfx(s, n, "Local\\", &plen)) { s += plen; n -= plen; }
     if (!n) return nullptr;
     for (size_t i = 0; i < n; i++) if (s[i] == u'\\') return nullptr;
     std::u16string u16;
-    const char16_t *pfx_p = is_global ? u"Global\\" : prefix.data();
-    size_t pfx_n = is_global ? 7u : prefix.size();
     size_t un = 0;
     if (!tt::checked_add(pfx_n, n, &un) || un > (size_t)INT_MAX || !tt::try_str_reserve(u16, un)) return nullptr;
     u16.assign(pfx_p, pfx_n);
@@ -7103,7 +7114,8 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                     d12.waitSemaphoreValuesCount, d12.pWaitSemaphoreValues,
                     d12.signalSemaphoreValuesCount, d12.pSignalSemaphoreValues
                 };
-                if (!tl_infos) tl_infos.emplace();
+                if (!vk_try_opt_deque_init(tl_infos) || !tt::try_deque_push_ok(*tl_infos))
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
                 tl_infos->push_back(tl);
                 auto &stored = tl_infos->back();
                 sub_tl[i] = &stored;
@@ -7117,13 +7129,14 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
                      !vk_can_read_array(tl.pSignalSemaphoreValues, tl.signalSemaphoreValueCount)))
                     return VK_ERROR_INVALID_EXTERNAL_HANDLE;
                 tl.pNext = NULL;
-                if (!tl_infos) tl_infos.emplace();
+                if (!vk_try_opt_deque_init(tl_infos) || !tt::try_deque_push_ok(*tl_infos))
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
                 tl_infos->push_back(tl);
                 auto &stored = tl_infos->back();
                 sub_tl[i] = &stored;
                 *tail = &stored; tail = &stored.pNext;
             } else {
-                if (!bufs) bufs.emplace();
+                if (!vk_try_opt_deque_init(bufs)) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (!ext_append_cloned_pnext(s, *bufs, &tail)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
             s = hdr.pNext;
@@ -7457,7 +7470,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
                 if (cr != VK_SUCCESS) return cr;
                 if (!raw_acqs[i].empty() || !raw_rels[i].empty()) any_km = true;
             } else {
-                if (!bufs) bufs.emplace();
+                if (!vk_try_opt_deque_init(bufs)) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (!ext_append_cloned_pnext(s, *bufs, &tail)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
             s = hdr.pNext;

@@ -1711,6 +1711,21 @@ struct alignas(64) KmtFastRwLock {
 
     uint32_t w = 0;
     uint32_t wr_waiters = 0; /* writers currently in wrlock() slow path */
+    static void promote_nested_suspend()
+    {
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
+            /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
+            tt_thread *t = tt_current();
+            uint32_t two = 2u;
+            if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+                uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
+                while ((int32_t)(ack - req) < 0 &&
+                       !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
+                tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
+            }
+        }
+    }
     WINAPI __attribute__((noinline, cold)) void rdlock_slow()
     {
         for (;;) {
@@ -1728,18 +1743,7 @@ struct alignas(64) KmtFastRwLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
-            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
-                tt_thread *t = tt_current();
-                uint32_t two = 2u;
-                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-                    while ((int32_t)(ack - req) < 0 &&
-                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
-                }
-            }
+            promote_nested_suspend();
             syscall(SYS_futex, &w, FUTEX_WAIT_BITSET_PRIVATE, want, nullptr, nullptr, BITSET_RD);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -1807,18 +1811,7 @@ struct alignas(64) KmtFastRwLock {
             /* Nested tt_nosuspend_enter: wrlock() is called under st->lock (tt_nosuspend >= 1). */
             tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
-                tt_thread *t = tt_current();
-                uint32_t two = 2u;
-                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-                    while ((int32_t)(ack - req) < 0 &&
-                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
-                }
-            }
+            promote_nested_suspend();
             syscall(SYS_futex, &w, FUTEX_WAIT_BITSET_PRIVATE, want, nullptr, nullptr, BITSET_WR);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             tt_nosuspend_leave();
@@ -7818,13 +7811,14 @@ static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string
 
     const WCHAR *s = wbuf;
     size_t n = wlen;
-    bool is_global = false;
-    std::u16string prefix = u"Session\\1\\";
+    std::u16string prefix;
+    const char16_t *pfx_p = u"Session\\1\\";
+    size_t pfx_n = 10u;
     size_t plen = 0;
 
     if (s[0] == (WCHAR)'\\') {
         if (kmt_prefix_ci(s, n, "\\BaseNamedObjects\\", &plen)) {
-            is_global = true;
+            pfx_p = u"Global\\"; pfx_n = 7u;
             s += plen; n -= plen;
         } else if (kmt_prefix_ci(s, n, "\\Sessions\\", &plen)) {
             s += plen; n -= plen;
@@ -7840,11 +7834,13 @@ static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string
             prefix.assign(u"Session\\");
             prefix.append((const char16_t *)sess, d);
             prefix.push_back(u'\\');
+            pfx_p = prefix.data();
+            pfx_n = prefix.size();
         } else {
             return false;
         }
     } else if (kmt_prefix_ci(s, n, "Global\\", &plen)) {
-        is_global = true; s += plen; n -= plen;
+        pfx_p = u"Global\\"; pfx_n = 7u; s += plen; n -= plen;
     } else if (kmt_prefix_ci(s, n, "Local\\", &plen)) {
         s += plen; n -= plen;
     }
@@ -7857,8 +7853,6 @@ static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string
     }
 
     std::u16string u16;
-    const char16_t *pfx_p = is_global ? u"Global\\" : prefix.data();
-    size_t pfx_n = is_global ? 7u : prefix.size();
     size_t un = 0;
     if (!tt::checked_add(pfx_n, n, &un) || !tt::checked_add(un, extra, &un) ||
         un > (size_t)INT_MAX || !tt::try_str_reserve(u16, un))

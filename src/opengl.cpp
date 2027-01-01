@@ -2039,7 +2039,8 @@ static void gl_record_fbos(GLsizei n, const GLuint *ids)
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) return;
     tt::guest_array<GLuint, 16> copy((size_t)n);
-    if (!copy.p || !copy.read(ids, (size_t)n)) return;
+    if (!copy.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return; }
+    if (!copy.read(ids, (size_t)n)) return;
     if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API) gl_mark_group_obj(cur_ctx->group.get());
     for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) {
         if (!cur_ctx->gen_fbos.count(id) && !tt::try_hash_insert_probe(cur_ctx->gen_fbos)) {
@@ -2126,7 +2127,8 @@ static void gl_record_rbos(GLsizei n, const GLuint *ids)
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(GLuint), &bytes) || !tt_mem_readable(ids, bytes)) return;
     tt::guest_array<GLuint, 16> copy((size_t)n);
-    if (!copy.p || !copy.read(ids, (size_t)n)) return;
+    if (!copy.p) { gl_set_pending_error(GL_OUT_OF_MEMORY); return; }
+    if (!copy.read(ids, (size_t)n)) return;
     gl_share_group *g = cur_ctx->group.get();
     tt::ScopedLock l(g->lock);
     gl_mark_group_obj(g);
