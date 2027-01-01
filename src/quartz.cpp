@@ -46,6 +46,9 @@
 #include <unordered_set>
 #include <math.h>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 
 namespace ds {
@@ -3654,7 +3657,7 @@ EnumFilters::EnumFilters(Graph *g, std::vector<FilterBox *> boxes, LONG ver, siz
     }
     delete self;
 }
-HRESULT WINAPI EnumFilters::Next(ULONG n, IBaseFilter_ **out, ULONG *got)
+HRESULT WINAPI TT_NOSP EnumFilters::Next(ULONG n, IBaseFilter_ **out, ULONG *got)
 {
     if ((got && !tt_mem_writable(got, sizeof(*got))) || !out || (n > 1 && !got) ||
         !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;
@@ -3702,7 +3705,7 @@ HRESULT WINAPI EnumFilters::Clone(IEnumFilters_ **out)
 HRESULT MediaControl::Run() { return g->run(); }
 HRESULT MediaControl::Pause() { return g->pause(); }
 HRESULT MediaControl::Stop() { return g->stop(); }
-HRESULT MediaControl::GetState(LONG ms, OAFilterState *state)
+TT_NOSP HRESULT MediaControl::GetState(LONG ms, OAFilterState *state)
 {
     if (!state) return E_POINTER;
     FILTER_STATE s;
@@ -3711,7 +3714,7 @@ HRESULT MediaControl::GetState(LONG ms, OAFilterState *state)
     return hr;
 }
 HRESULT MediaControl::RenderFile(BSTR file) { return g->RenderFile(file, nullptr); }
-HRESULT MediaControl::StopWhenReady()
+TT_NOSP HRESULT MediaControl::StopWhenReady()
 {
     Graph::Pin pin(g);
     HRESULT hr = g->pause();
@@ -3929,7 +3932,7 @@ HRESULT Seeking::GetCapabilities(DWORD *caps)
     for (auto *x : s) x->Release();
     return S_OK;
 }
-HRESULT Seeking::CheckCapabilities(DWORD *caps)
+TT_NOSP HRESULT Seeking::CheckCapabilities(DWORD *caps)
 {
     if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
     DWORD have;
@@ -3945,7 +3948,7 @@ HRESULT Seeking::GetTimeFormat(GUID *fmt)
     *fmt = g->copied(g->time_format_);
     return S_OK;
 }
-HRESULT Seeking::IsUsingTimeFormat(const GUID *fmt)
+TT_NOSP HRESULT Seeking::IsUsingTimeFormat(const GUID *fmt)
 {
     if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_POINTER;
     return *fmt == g->copied(g->time_format_) ? S_OK : S_FALSE;
@@ -4283,13 +4286,13 @@ static bool reftime_to_100ns(REFTIME t, LONGLONG *out)
     *out = (LONGLONG)(t * 1e7);
     return true;
 }
-HRESULT Position::put_CurrentPosition(REFTIME t)
+TT_NOSP HRESULT Position::put_CurrentPosition(REFTIME t)
 {
     LONGLONG p = 0;
     if (!reftime_to_100ns(t, &p)) return E_INVALIDARG;
     return g->ms_.SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
 }
-HRESULT Position::get_CurrentPosition(REFTIME *t)
+TT_NOSP HRESULT Position::get_CurrentPosition(REFTIME *t)
 {
     if (!t) return E_POINTER;
     LONGLONG p;
@@ -4297,7 +4300,7 @@ HRESULT Position::get_CurrentPosition(REFTIME *t)
     if (hr >= 0) *t = p / 1e7;
     return hr;
 }
-HRESULT Position::get_StopTime(REFTIME *t)
+TT_NOSP HRESULT Position::get_StopTime(REFTIME *t)
 {
     if (!t) return E_POINTER;
     LONGLONG p;
@@ -4305,7 +4308,7 @@ HRESULT Position::get_StopTime(REFTIME *t)
     if (hr >= 0) *t = p / 1e7;
     return hr;
 }
-HRESULT Position::put_StopTime(REFTIME t)
+TT_NOSP HRESULT Position::put_StopTime(REFTIME t)
 {
     LONGLONG p = 0;
     if (!reftime_to_100ns(t, &p)) return E_INVALIDARG;
@@ -4313,14 +4316,14 @@ HRESULT Position::put_StopTime(REFTIME t)
 }
 HRESULT Position::put_Rate(double r) { return g->ms_.SetRate(r); }
 HRESULT Position::get_Rate(double *r) { return g->ms_.GetRate(r); }
-HRESULT Position::CanSeekForward(LONG *v)
+TT_NOSP HRESULT Position::CanSeekForward(LONG *v)
 {
     if (!v) return E_POINTER;
     DWORD c = AM_SEEKING_CanSeekForwards;
     *v = g->ms_.CheckCapabilities(&c) == S_OK ? -1 : 0;
     return S_OK;
 }
-HRESULT Position::CanSeekBackward(LONG *v)
+TT_NOSP HRESULT Position::CanSeekBackward(LONG *v)
 {
     if (!v) return E_POINTER;
     DWORD c = AM_SEEKING_CanSeekBackwards;
@@ -4659,7 +4662,7 @@ public:
         if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI get_Filter(tt::IUnknown **out) override
+    HRESULT WINAPI TT_NOSP get_Filter(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -4678,7 +4681,7 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI get_IsFileSource(LONG *out) override
+    HRESULT WINAPI TT_NOSP get_IsFileSource(LONG *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         IFileSourceFilter_ *fs = nullptr;
@@ -4770,7 +4773,7 @@ public:
         *c = (LONG)items_.size();
         return S_OK;
     }
-    HRESULT WINAPI Item(LONG idx, tt::IUnknown **out) override
+    HRESULT WINAPI TT_NOSP Item(LONG idx, tt::IUnknown **out) override
     {
         if (!out || !tt_poke(out, (tt::IUnknown *)nullptr)) return E_POINTER;
         if (idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
@@ -4822,7 +4825,7 @@ public:
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
-    HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override
+    HRESULT WINAPI TT_NOSP Next(ULONG n, IBaseFilter_ **out, ULONG *got) override
     {
         if ((got && !tt_mem_writable(got, sizeof(*got))) || !out || (n > 1 && !got) ||
             !tt_probe_write_array(out, n, sizeof(*out))) return E_POINTER;

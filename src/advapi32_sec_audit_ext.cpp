@@ -39,6 +39,7 @@
 #include "util/actrl.h"
 #include "util/keep_last_error.h"
 #include "util/ascii.h"
+#include "util/builtin_api.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_scratch.h"
@@ -123,11 +124,7 @@ constexpr ULONG TRUSTEE_ACCESS_EXPLICIT_    = 0x00000001u;
 extern "C" WINAPI void *tt_LocalFree(void *h);
 using SaveLastError = tt::KeepLastError;
 
-template <typename Fn>
-static Fn lookup_api(const char *dll, const char *name)
-{
-    return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
-}
+TT_DEFINE_CACHED_API(lookup_api)
 
 /* BaseSetLastNTError: Windows' table (bug: a short list here sent every other status to ERROR_INVALID_PARAMETER) */
 static DWORD ntstatus_to_win32_sec(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
@@ -770,7 +767,8 @@ static WINAPI BOOLEAN tt_AuditLookupCategoryIdFromCategoryGuid(const GUID_S_ *ca
     return FALSE;
 }
 
-static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *guid, char **ppsz_name)
+using audit_lookup_w_fn_t = BOOLEAN (WINAPI *)(const GUID_S_ *, WCHAR **);
+static BOOLEAN audit_lookup_name_a_via_w(audit_lookup_w_fn_t wfn, const GUID_S_ *guid, char **ppsz_name)
 {
     GUID_S_ g = {};
     if (!tt_probe_read_guid(guid, &g) || !ppsz_name ||
@@ -783,8 +781,6 @@ static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *gu
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    typedef BOOLEAN (WINAPI *wfn_t)(const GUID_S_ *, WCHAR **);
-    auto wfn = lookup_api<wfn_t>("sechost", w_export);
     if (!wfn) {
         tt_set_last_error(ERR_CALL_NOT_IMPL_);
         return FALSE;
@@ -812,12 +808,12 @@ static BOOLEAN audit_lookup_name_a_via_w(const char *w_export, const GUID_S_ *gu
 
 static WINAPI BOOLEAN tt_AuditLookupCategoryNameA(const GUID_S_ *cat_guid, char **ppsz_name)
 {
-    return audit_lookup_name_a_via_w("AuditLookupCategoryNameW", cat_guid, ppsz_name);
+    return audit_lookup_name_a_via_w(lookup_api<audit_lookup_w_fn_t>("sechost", "AuditLookupCategoryNameW"), cat_guid, ppsz_name);
 }
 
 static WINAPI BOOLEAN tt_AuditLookupSubCategoryNameA(const GUID_S_ *sub_guid, char **ppsz_name)
 {
-    return audit_lookup_name_a_via_w("AuditLookupSubCategoryNameW", sub_guid, ppsz_name);
+    return audit_lookup_name_a_via_w(lookup_api<audit_lookup_w_fn_t>("sechost", "AuditLookupSubCategoryNameW"), sub_guid, ppsz_name);
 }
 
 static WINAPI BOOLEAN tt_AuditQueryGlobalSaclA(const char *obj_type, ACL_ **pp_acl)

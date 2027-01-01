@@ -59,7 +59,6 @@ TT_GUID(IID_ISynchronizeHandle, 0x00000031, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x
 constexpr HRESULT CAT_E_CATIDNOEXIST = (HRESULT)0x80040160, CAT_E_NODESCRIPTION = (HRESULT)0x80040161;
 typedef std::u16string ustr;
 
-template <class F> F adv(const char *name) { return (F)tt_builtin_lookup("advapi32", name); }
 #define TT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #define TT_ADV(name, ...) TT_API("advapi32", name, __VA_ARGS__)
 /* a registry key under HKEY_CLASSES_ROOT, closed on destruction */
@@ -202,7 +201,7 @@ public:
             DWORD len = 0;
             while (len < 127 && item.desc[len]) len++;
             ustr text((const char16_t *)item.desc, len);
-            LONG e = adv<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD)>("RegSetValueExW")(k.k, wname, 0, 1 /* REG_SZ */, text.c_str(), (len + 1) * (DWORD)sizeof(WCHAR));
+            LONG e = TT_ADV("RegSetValueExW", LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD))(k.k, wname, 0, 1 /* REG_SZ */, text.c_str(), (len + 1) * (DWORD)sizeof(WCHAR));
             if (e) return hr_of(e);
         }
         return S_OK;

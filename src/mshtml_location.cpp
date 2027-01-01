@@ -25,6 +25,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 #define TT_CACHED_BUILTIN(dll, name) \
     ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
@@ -128,13 +131,13 @@ template <typename Owner>
 struct LocDispExSub final : public IDispatchEx_loc {
     Owner *o_;
     explicit LocDispExSub(Owner *o) : o_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
     ULONG WINAPI AddRef() override { return o_->AddRef(); }
     ULONG WINAPI Release() override { return o_->Release(); }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
+    HRESULT WINAPI TT_NOSP GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
+    HRESULT WINAPI TT_NOSP GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, nm, c, l, d); }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
+    HRESULT WINAPI TT_NOSP Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
     HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
@@ -142,7 +145,7 @@ struct LocDispExSub final : public IDispatchEx_loc {
         WCHAR *nm = reinterpret_cast<WCHAR *>(bstrName);
         return o_->GetIDsOfNames(GUID{}, &nm, 1, 0, pid);
     }
-    HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
+    HRESULT WINAPI TT_NOSP InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
     {
         return o_->Invoke(id, GUID{}, lcid, wFlags, pdp, pvarRes, pei, nullptr);
     }
@@ -484,7 +487,7 @@ public:
         return false;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -869,7 +872,7 @@ public:
     HtmlStorageObj(std::u16string origin, bool is_local, uintptr_t doc_token = 0, std::u16string doc_url = {})
         : origin_(std::move(origin)), doc_url_(std::move(doc_url)), doc_token_(doc_token), is_local_(is_local) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -1161,7 +1164,7 @@ class HtmlPluginsColObj final : public IHTMLPluginsCollection_m {
     LocDispExSub<HtmlPluginsColObj> dispex_{ this };
 public:
     void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1191,7 +1194,7 @@ class HtmlMimeTypesColObj final : public IHTMLMimeTypesCol_m {
     LocDispExSub<HtmlMimeTypesColObj> dispex_{ this };
 public:
     void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1228,7 +1231,7 @@ class HtmlNavigatorObj final : public IOmNavigator_m {
         pthread_mutex_destroy(&mu_);
     }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1264,7 +1267,7 @@ public:
     }
     struct NavToStringFn final : public IDispatchEx_loc {
         LONG refs_ = 1;
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE; GUID giid{};
             if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1449,7 +1452,7 @@ class HtmlScreenObj final : public IHTMLScreen_m {
     }
 
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1522,7 +1525,7 @@ public:
     {
         if (host_) host_->host_addref();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1643,7 +1646,7 @@ class HtmlDataTransferObj final : public IHTMLDataTransfer_m {
     ~HtmlDataTransferObj() { pthread_mutex_destroy(&mu_); }
 public:
     explicit HtmlDataTransferObj(bool cb) : clipboard_backed_(cb) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         static constexpr GUID kIID_DT = { 0x3050F4B3, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -1662,10 +1665,10 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlDataTransferObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { UINT z = 0; return (n && tt_probe_poke_copy(n, &z, sizeof z)) ? S_OK : E_POINTER; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **t) override { if (t) { void *z = nullptr; tt_probe_poke_copy(t, &z, sizeof z); } return E_NOTIMPL; }
+    HRESULT WINAPI TT_NOSP GetTypeInfoCount(UINT *n) override { UINT z = 0; return (n && tt_probe_poke_copy(n, &z, sizeof z)) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP GetTypeInfo(UINT, LCID, ::ITypeInfo **t) override { if (t) { void *z = nullptr; tt_probe_poke_copy(t, &z, sizeof z); } return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI TT_NOSP Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (res) {
             VARIANT z{}; tt_VariantInit(&z);
@@ -1923,7 +1926,7 @@ class HtmlPerformanceNavObj final : public IHTMLPerformanceNavigation_m {
     LONG refs_ = 1;
     LocDispExSub<HtmlPerformanceNavObj> dispex_{ this };
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1992,7 +1995,7 @@ public:
     {
         if (host_) host_->host_addref();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -2106,7 +2109,7 @@ public:
         nav_ = new (std::nothrow) HtmlPerformanceNavObj();
         timing_ = new (std::nothrow) HtmlPerformanceTimingObj(host_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -2254,7 +2257,7 @@ class HtmlOptionFactoryObj final : public IHTMLOptionFactory_m {
     ~HtmlOptionFactoryObj() { if (host_) host_->host_release(); }
 public:
     explicit HtmlOptionFactoryObj(IMshtmlDocumentHost *host) : host_(host) { if (host_) host_->host_addref(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -2365,7 +2368,7 @@ class HtmlImageFactoryObj final : public IHTMLImageFactory_m {
     ~HtmlImageFactoryObj() { if (host_) host_->host_release(); }
 public:
     explicit HtmlImageFactoryObj(IMshtmlDocumentHost *host) : host_(host) { if (host_) host_->host_addref(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -4426,7 +4429,7 @@ public:
         if (pomWindowResult) { if (!tt_mem_writable(pomWindowResult, sizeof(void *))) return E_POINTER; *pomWindowResult = nullptr; }
         return E_NOTIMPL;
     }
-    HRESULT WINAPI get_self(IHTMLWindow2_m **p) override
+    HRESULT WINAPI TT_NOSP get_self(IHTMLWindow2_m **p) override
     {
         if (!p) return E_POINTER;
         IHTMLWindow2_m *self = this;
@@ -4471,7 +4474,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI get_window(IHTMLWindow2_m **p) override
+    HRESULT WINAPI TT_NOSP get_window(IHTMLWindow2_m **p) override
     {
         if (!p) return E_POINTER;
         IHTMLWindow2_m *self = this;

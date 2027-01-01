@@ -40,6 +40,7 @@
  */
 #include "security_internal.h"
 #include "util/ascii.h"
+#include "util/builtin_api.h"
 #include "util/keep_last_error.h"
 #include "util/sd_probe.h"
 #include "util/file_save.h"
@@ -132,11 +133,7 @@ constexpr size_t MAX_PATH_CHARS_             = 0; /* unused; kept 0 while call s
 
 using SaveLastError = tt::KeepLastError;
 
-template <typename Fn>
-static Fn lookup_api(const char *dll, const char *name)
-{
-    return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
-}
+TT_DEFINE_CACHED_API(lookup_api)
 
 static size_t align8(size_t n) { return (n + 7u) & ~(size_t)7u; }
 static bool align8_checked(size_t n, size_t *out)

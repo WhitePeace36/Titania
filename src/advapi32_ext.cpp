@@ -6,6 +6,7 @@
 #include "file_internal.h"
 #include "util/actrl.h"
 #include "util/ascii.h"
+#include "util/builtin_api.h"
 #include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -32,10 +33,13 @@
 #include <unistd.h>
 #include <new>
 extern __thread bool tt_spawn_no_job;   /* spawn.cpp */
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 
-template <class F> inline F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+TT_DEFINE_CACHED_API(api)
 
 /* ---- Error & NTSTATUS constants ---- */
 constexpr DWORD ERR_SUCCESS_              = 0;
@@ -833,7 +837,7 @@ static WINAPI BOOL tt_AreAnyAccessesGranted(DWORD granted, DWORD desired)
     return (granted & desired) != 0 ? TRUE : FALSE;
 }
 
-static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
+static WINAPI TT_NOSP BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
 {
     if (!ace_out || !tt_mem_writable(ace_out, sizeof(void *))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -865,7 +869,7 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
     return TRUE;
 }
 
-static WINAPI BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD info_class)
+static WINAPI TT_NOSP BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD info_class)
 {
     if (info_class != 1 /* AclRevisionInformation */ || !info || len < sizeof(DWORD) || !tt_mem_readable(info, sizeof(DWORD))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -3971,7 +3975,7 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
     return TRUE;
 }
 
-static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, DWORD bufsz, void *buf, DWORD *req, void *reserved)
+static WINAPI TT_NOSP BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, DWORD bufsz, void *buf, DWORD *req, void *reserved)
 {
     (void)reserved;
     if (!safer_valid_scope(scope) || !req || !tt_mem_writable(req, sizeof(DWORD))) {

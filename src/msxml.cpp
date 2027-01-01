@@ -742,7 +742,7 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
         *res = {};
         return owner->Invoke(id, r, l, f, p, res, e, ae);
     }
-    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
+    HRESULT WINAPI TT_NOSP GetDispID(BSTR name, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
@@ -833,7 +833,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
         }
         return owner->Invoke(id, g, l, f, p, res, e, ae);
     }
-    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
+    HRESULT WINAPI TT_NOSP GetDispID(BSTR name, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
@@ -852,7 +852,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
+    HRESULT WINAPI TT_NOSP GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
         if (id >= COLL_BASE) {
@@ -4452,7 +4452,7 @@ struct NodeDispExObj final : IDispatchEx_ {
     NodeUnk *unk;
     explicit NodeDispExObj(NodeUnk *u) : unk(u) { unk->AddRef(); }
     ~NodeDispExObj() { unk->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -6232,7 +6232,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         Enum(ParseErrorCollection *o, size_t start = 0) : owner(o), idx(start) { owner->AddRef(); }
         ~Enum() { pthread_mutex_destroy(&mu); owner->Release(); }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = NULL;
@@ -6330,7 +6330,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
         pthread_mutex_destroy(&mu);
         for (IDispatch *u : items) if (u) u->Release();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -6657,13 +6657,13 @@ struct DetachedDtdItemBase : I {
     HRESULT WINAPI put_nodeTypedValue(VARIANT) override { return E_FAIL; }
     HRESULT WINAPI get_dataType(VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_INVALIDARG; tt_VariantInit(v); v->vt = VT_NULL; return S_FALSE; }
     HRESULT WINAPI put_dataType(BSTR) override { return E_FAIL; }
-    HRESULT WINAPI get_xml(BSTR *o) override { return str_out(o, bstr8n("")); }
+    HRESULT WINAPI TT_NOSP get_xml(BSTR *o) override { return str_out(o, bstr8n("")); }
     HRESULT WINAPI transformNode(IXMLDOMNode *, BSTR *o) override { if (o) { if (!tt_mem_writable(o, sizeof(BSTR))) return E_POINTER; *o = NULL; } return E_FAIL; }
     HRESULT WINAPI selectNodes(BSTR, IXMLDOMNodeList **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; LOCK; *o = static_list({}, owner_doc, true); return S_OK; }
     HRESULT WINAPI selectSingleNode(BSTR, IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
     HRESULT WINAPI get_parsed(VARIANT_BOOL *o) override { if (!o || !tt_mem_writable(o, sizeof(VARIANT_BOOL))) return E_INVALIDARG; *o = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_namespaceURI(BSTR *o) override { return str_out(o, bstr8n("")); }
-    HRESULT WINAPI get_prefix(BSTR *o) override { return str_out(o, bstr8n("")); }
+    HRESULT WINAPI TT_NOSP get_namespaceURI(BSTR *o) override { return str_out(o, bstr8n("")); }
+    HRESULT WINAPI TT_NOSP get_prefix(BSTR *o) override { return str_out(o, bstr8n("")); }
     HRESULT WINAPI get_baseName(BSTR *o) override { return str_out(o, bstr8n(name_)); }
     HRESULT WINAPI transformNodeToObject(IXMLDOMNode *, VARIANT) override { return E_FAIL; }
     HRESULT out_opt_var(const std::string &s, VARIANT *v)
@@ -6681,7 +6681,7 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
     EntityNode(Document *d, std::string n, std::string pub, std::string sys, std::string notn, std::string txt)
         : DetachedDtdItemBase<IXMLDOMEntity>(d, 6, std::move(n), "entity", std::move(pub), std::move(sys), std::move(txt)),
           notation_name_(std::move(notn)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -6718,7 +6718,7 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
 struct NotationNode final : DetachedDtdItemBase<IXMLDOMNotation> {
     NotationNode(Document *d, std::string n, std::string pub, std::string sys)
         : DetachedDtdItemBase<IXMLDOMNotation>(d, 12, std::move(n), "notation", std::move(pub), std::move(sys), "") {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_poke_zero(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -11731,7 +11731,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
         size_t idx = 0;
         Enum(DocNamespacesCollection *o, size_t start = 0) : owner(o), idx(start) { owner->AddRef(); }
         ~Enum() { owner->Release(); }
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = NULL;

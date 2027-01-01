@@ -34,6 +34,9 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
@@ -1965,7 +1968,7 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return a_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *d) override { return a_->GetIDsOfNames(r, n, c, l, d); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return a_->Invoke(id, r, l, f, dp, vr, ei, ae); }
-        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
+        HRESULT WINAPI TT_NOSP GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
         {
             if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
             *pid = -1;
@@ -2100,7 +2103,7 @@ public:
         return mshtml_alloc_bstr(s, p);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -2846,7 +2849,7 @@ public:
             *p = VARIANT_FALSE;
             return S_OK;
         }
-        HRESULT WINAPI appendChild(IHTMLDOMNode_d *nc, IHTMLDOMNode_d **out) override { return n_->appendChild(nc, out); }
+        HRESULT WINAPI TT_NOSP appendChild(IHTMLDOMNode_d *nc, IHTMLDOMNode_d **out) override { return n_->appendChild(nc, out); }
         HRESULT WINAPI insertBefore(IHTMLDOMNode_d *nc, VARIANT ref, IHTMLDOMNode_d **out) override { return n_->insertBefore(nc, ref, out); }
         HRESULT WINAPI removeChild(IHTMLDOMNode_d *oc, IHTMLDOMNode_d **out) override { return n_->removeChild(oc, out); }
         HRESULT WINAPI replaceChild(IHTMLDOMNode_d *nc, IHTMLDOMNode_d *oc, IHTMLDOMNode_d **out) override { return n_->replaceChild(nc, oc, out); }
@@ -5865,7 +5868,7 @@ public:
         par->Release();
         return hr;
     }
-    HRESULT WINAPI appendChild(IHTMLDOMNode_d *newChild, IHTMLDOMNode_d **out) override
+    HRESULT WINAPI TT_NOSP appendChild(IHTMLDOMNode_d *newChild, IHTMLDOMNode_d **out) override
     {
         VARIANT empty;
         tt_VariantInit(&empty);
@@ -7020,7 +7023,7 @@ public:
     explicit DomEnumVariant(std::vector<IDispatch *> items, size_t pos = 0)
         : items_(std::move(items)), pos_(pos) {}
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -7078,7 +7081,7 @@ template<typename Owner>
 struct SimpleDispExSub final : IDispatchEx_d {
     Owner *o_;
     explicit SimpleDispExSub(Owner *o) : o_(o) {}
-    HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
     ULONG WINAPI AddRef() override { return o_->AddRef(); }
     ULONG WINAPI Release() override { return o_->Release(); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -7107,7 +7110,7 @@ public:
     {
         if (parent_) parent_->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -7787,7 +7790,7 @@ public:
         return true;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -8201,7 +8204,7 @@ public:
     {
         if (owner_) owner_->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -8498,7 +8501,7 @@ class HtmlRectObj final : public IHTMLRect_d {
     SimpleDispExSub<HtmlRectObj> dispex_;
 public:
     HtmlRectObj(LONG l = 0, LONG t = 0, LONG r = 0, LONG b = 0) : left_(l), top_(t), right_(r), bottom_(b), dispex_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -8532,7 +8535,7 @@ class HtmlRectCollectionObj final : public IHTMLRectCollection_d {
     SimpleDispExSub<HtmlRectCollectionObj> dispex_;
 public:
     HtmlRectCollectionObj() : dispex_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -8617,7 +8620,7 @@ class DomImplementationObj final : public IHTMLDOMImplementation_d {
     struct Impl2Sub final : public IHTMLDOMImplementation2_d {
         DomImplementationObj *o_;
         explicit Impl2Sub(DomImplementationObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -8692,7 +8695,7 @@ class DomImplementationObj final : public IHTMLDOMImplementation_d {
     SimpleDispExSub<DomImplementationObj> dispex_;
 public:
     explicit DomImplementationObj(std::shared_ptr<DomTree> tree) : tree_(std::move(tree)), impl2_(this), dispex_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -8797,7 +8800,7 @@ public:
         pthread_mutex_unlock(&tree_->mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -9403,7 +9406,7 @@ class HtmlTxtRangeObj final : public IHTMLTxtRange_d {
     struct CmdTargetSub final : IOleCommandTarget_dom {
         HtmlTxtRangeObj *r_;
         explicit CmdTargetSub(HtmlTxtRangeObj *r) : r_(r) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return r_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return r_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return r_->AddRef(); }
         ULONG WINAPI Release() override { return r_->Release(); }
         HRESULT WINAPI QueryStatus(const GUID *, ULONG cCmds, void *prgCmds, void *) override
@@ -9492,7 +9495,7 @@ public:
             __atomic_load_n(&g_txt_range_vtbl, __ATOMIC_RELAXED)));
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -10028,7 +10031,7 @@ class HtmlSelectionObj final : public IHTMLSelectionObject_d {
     struct Sel2Sub final : public IHTMLSelectionObject2_d {
         HtmlSelectionObj *o_;
         explicit Sel2Sub(HtmlSelectionObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -10047,7 +10050,7 @@ class HtmlSelectionObj final : public IHTMLSelectionObject_d {
 
 public:
     explicit HtmlSelectionObj(std::shared_ptr<DomTree> tree) : tree_(std::move(tree)), dispex_(this), sel2_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -13577,7 +13580,7 @@ class StaticNodeListObj final : public IHTMLDOMChildrenCollection_d {
     ~StaticNodeListObj() { for (DomNode *n : items_) if (n) n->Release(); }
 public:
     explicit StaticNodeListObj(std::vector<DomNode *> items) : items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -13872,7 +13875,7 @@ public:
     {
         tt_mshtml_style_store_sync_from_attr(style_store_, body, ie9_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -13905,7 +13908,7 @@ class HtmlStyleSheetRulesColObj final : public IHTMLStyleSheetRulesCol_d {
 public:
     HtmlStyleSheetRulesColObj(std::vector<std::pair<std::u16string, std::u16string>> rules, bool ie9)
         : rules_(std::move(rules)), ie9_(ie9) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -13980,7 +13983,7 @@ public:
         if (owner_) owner_->AddRef();
         if (parent_sheet_) parent_sheet_->AddRef();
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -14026,7 +14029,7 @@ public:
         ~ImportColObj() { if (parent_) parent_->Release(); }
     public:
         explicit ImportColObj(HtmlStyleSheetObj *p) : parent_(p) { if (parent_) parent_->AddRef(); }
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE; GUID giid{};
             if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -14320,7 +14323,7 @@ class HtmlStyleSheetsColObj final : public IHTMLStyleSheetsCol_d {
     }
 public:
     explicit HtmlStyleSheetsColObj(std::shared_ptr<DomTree> tree) : tree_(std::move(tree)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;

@@ -46,6 +46,9 @@ extern bool tt_process_in_exit_process(void);
 #include <dlfcn.h>
 #include <limits.h>
 #include <math.h>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 /* Direct3D 9 slices the VMR calls (SDK vtable order up to the last method used) */
 using tt::StackGuid;
@@ -1629,7 +1632,7 @@ public:
         HRESULT WINAPI IsDirty() override { return S_FALSE; }
         HRESULT WINAPI Load(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
         HRESULT WINAPI Save(void *pStm, BOOL) override { return pStm ? S_OK : E_INVALIDARG; }
-        HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
+        HRESULT WINAPI TT_NOSP GetSizeMax(ULONGLONG *pcbSize) override
         {
             ULONGLONG zero = 0;
             return (pcbSize && tt_mem_writable(pcbSize, sizeof(ULONGLONG)) && tt_probe_poke_copy(pcbSize, &zero, sizeof(zero))) ? S_OK : E_POINTER;
@@ -1705,7 +1708,7 @@ public:
     struct CoppStub final : IAMCertifiedOutputProtection_r_ {
         tt::IUnknown *o_; explicit CoppStub(tt::IUnknown *o) : o_(o) {}
         DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI KeyExchange(GUID *rnd, BYTE **cert, DWORD *len) override
+        HRESULT WINAPI TT_NOSP KeyExchange(GUID *rnd, BYTE **cert, DWORD *len) override
         {
             BYTE *null_c = nullptr;
             DWORD zero_l = 0;
@@ -1787,7 +1790,7 @@ public:
             *cnt = 0;
             return r_->connected_() ? S_OK : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI GetUncompFormatsSupported(const GUID *g, DWORD *cnt, void *) override
+        HRESULT WINAPI TT_NOSP GetUncompFormatsSupported(const GUID *g, DWORD *cnt, void *) override
         {
             DWORD zero = 0;
             if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) tt_poke_copy(cnt, &zero, sizeof zero);
@@ -1801,7 +1804,7 @@ public:
                 return E_POINTER;
             return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI GetCompBufferInfo(const GUID *g, const void *fmt, DWORD *cnt, void *) override
+        HRESULT WINAPI TT_NOSP GetCompBufferInfo(const GUID *g, const void *fmt, DWORD *cnt, void *) override
         {
             DWORD zero = 0;
             if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) tt_poke_copy(cnt, &zero, sizeof zero);
@@ -1810,7 +1813,7 @@ public:
                 return E_POINTER;
             return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI GetInternalCompBufferInfo(DWORD *cnt, void *) override
+        HRESULT WINAPI TT_NOSP GetInternalCompBufferInfo(DWORD *cnt, void *) override
         {
             if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
             DWORD zero = 0;
@@ -1827,7 +1830,7 @@ public:
             if (!info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER;
             return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
         }
-        HRESULT WINAPI GetBuffer(DWORD, DWORD, BOOL, void **buf, LONG *stride) override
+        HRESULT WINAPI TT_NOSP GetBuffer(DWORD, DWORD, BOOL, void **buf, LONG *stride) override
         {
             void *null_b = nullptr;
             LONG zero_s = 0;
@@ -3588,7 +3591,7 @@ HRESULT VideoWindowImpl::put_AutoShow(LONG v)
     r->autoshow_ = v;
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_AutoShow(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, r->autoshow_); }
+TT_NOSP HRESULT VideoWindowImpl::get_AutoShow(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, r->autoshow_); }
 HRESULT VideoWindowImpl::put_WindowState(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3609,7 +3612,7 @@ HRESULT VideoWindowImpl::put_BackgroundPalette(LONG v)
     r->palette_ = v;
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_BackgroundPalette(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, r->palette_); }
+TT_NOSP HRESULT VideoWindowImpl::get_BackgroundPalette(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, r->palette_); }
 HRESULT VideoWindowImpl::put_Visible(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3635,7 +3638,7 @@ HRESULT VideoWindowImpl::put_Left(LONG v)
     move_window(r->hwnd_, v, rc.top, rc.right - rc.left, rc.bottom - rc.top);
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_Left(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, window_rect(r->hwnd_).left); }
+TT_NOSP HRESULT VideoWindowImpl::get_Left(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, window_rect(r->hwnd_).left); }
 HRESULT VideoWindowImpl::put_Width(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3644,7 +3647,7 @@ HRESULT VideoWindowImpl::put_Width(LONG v)
     move_window(r->hwnd_, rc.left, rc.top, v, rc.bottom - rc.top);
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_Width(LONG *v) { VW_CHECK(v); RECT rc = window_rect(r->hwnd_); return dsr_poke_long(v, rc.right - rc.left); }
+TT_NOSP HRESULT VideoWindowImpl::get_Width(LONG *v) { VW_CHECK(v); RECT rc = window_rect(r->hwnd_); return dsr_poke_long(v, rc.right - rc.left); }
 HRESULT VideoWindowImpl::put_Top(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3652,7 +3655,7 @@ HRESULT VideoWindowImpl::put_Top(LONG v)
     move_window(r->hwnd_, rc.left, v, rc.right - rc.left, rc.bottom - rc.top);
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_Top(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, window_rect(r->hwnd_).top); }
+TT_NOSP HRESULT VideoWindowImpl::get_Top(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, window_rect(r->hwnd_).top); }
 HRESULT VideoWindowImpl::put_Height(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3661,7 +3664,7 @@ HRESULT VideoWindowImpl::put_Height(LONG v)
     move_window(r->hwnd_, rc.left, rc.top, rc.right - rc.left, v);
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_Height(LONG *v) { VW_CHECK(v); RECT rc = window_rect(r->hwnd_); return dsr_poke_long(v, rc.bottom - rc.top); }
+TT_NOSP HRESULT VideoWindowImpl::get_Height(LONG *v) { VW_CHECK(v); RECT rc = window_rect(r->hwnd_); return dsr_poke_long(v, rc.bottom - rc.top); }
 HRESULT VideoWindowImpl::put_Owner(OAHWND v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3682,7 +3685,7 @@ HRESULT VideoWindowImpl::put_Owner(OAHWND v)
     w32.SetWindowPos(r->hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_FRAMECHANGED_);
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_Owner(OAHWND *v)
+TT_NOSP HRESULT VideoWindowImpl::get_Owner(OAHWND *v)
 {
     VW_CHECK(v);
     return dsr_poke_oahwnd(v, (OAHWND)r->owner_);
@@ -3693,8 +3696,8 @@ HRESULT VideoWindowImpl::put_MessageDrain(OAHWND v)
     r->drain_ = (HWND)v;
     return S_OK;
 }
-HRESULT VideoWindowImpl::get_MessageDrain(OAHWND *v) { VW_CHECK(v); return dsr_poke_oahwnd(v, (OAHWND)r->drain_); }
-HRESULT VideoWindowImpl::get_BorderColor(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, (LONG)r->border_); }
+TT_NOSP HRESULT VideoWindowImpl::get_MessageDrain(OAHWND *v) { VW_CHECK(v); return dsr_poke_oahwnd(v, (OAHWND)r->drain_); }
+TT_NOSP HRESULT VideoWindowImpl::get_BorderColor(LONG *v) { VW_CHECK(v); return dsr_poke_long(v, (LONG)r->border_); }
 HRESULT VideoWindowImpl::put_BorderColor(LONG v)
 {
     if (!r->hwnd_ || !r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -3983,7 +3986,7 @@ HRESULT BasicVideoImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DIS
     }
 }
 
-HRESULT VideoWindowImpl::get_FullScreenMode(LONG *v)
+TT_NOSP HRESULT VideoWindowImpl::get_FullScreenMode(LONG *v)
 {
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
     if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
@@ -4025,7 +4028,7 @@ HRESULT VideoWindowImpl::SetWindowPosition(LONG l, LONG t, LONG w, LONG h)
     move_window(r->hwnd_, l, t, w, h);
     return S_OK;
 }
-HRESULT VideoWindowImpl::GetWindowPosition(LONG *l, LONG *t, LONG *w, LONG *h)
+TT_NOSP HRESULT VideoWindowImpl::GetWindowPosition(LONG *l, LONG *t, LONG *w, LONG *h)
 {
     if (!l || !t || !w || !h ||
         !tt_mem_writable(l, sizeof(*l)) || !tt_mem_writable(t, sizeof(*t)) ||
@@ -4046,7 +4049,7 @@ static bool vmr_stopped(VideoRenderer *r)
     tt::UnwindLock l(r->lock_);
     return r->state_ == State_Stopped;
 }
-HRESULT VideoWindowImpl::GetMinIdealImageSize(LONG *w, LONG *h)
+TT_NOSP HRESULT VideoWindowImpl::GetMinIdealImageSize(LONG *w, LONG *h)
 {
     if (!w || !h || !tt_mem_writable(w, sizeof(*w)) || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -4075,7 +4078,7 @@ HRESULT VideoWindowImpl::HideCursor(LONG hide)
     r->cursor_hidden_ = hide;
     return S_OK;
 }
-HRESULT VideoWindowImpl::IsCursorHidden(LONG *hidden) { VW_CHECK(hidden); return dsr_poke_long(hidden, r->cursor_hidden_); }
+TT_NOSP HRESULT VideoWindowImpl::IsCursorHidden(LONG *hidden) { VW_CHECK(hidden); return dsr_poke_long(hidden, r->cursor_hidden_); }
 
 /* ---- IBasicVideo ---- */
 #define BV_CHECK(p) if (!(p) || !tt_mem_writable((p), sizeof(*(p)))) return E_POINTER; if (!r->connected_()) return VFW_E_NOT_CONNECTED
@@ -4120,8 +4123,8 @@ HRESULT BasicVideoImpl::get_BitErrorRate(LONG *v)
     }
     return dsr_poke_long(v, val);
 }
-HRESULT BasicVideoImpl::get_VideoWidth(LONG *v) { BV_CHECK(v); return dsr_poke_long(v, r->w_); }
-HRESULT BasicVideoImpl::get_VideoHeight(LONG *v) { BV_CHECK(v); return dsr_poke_long(v, r->h_); }
+TT_NOSP HRESULT BasicVideoImpl::get_VideoWidth(LONG *v) { BV_CHECK(v); return dsr_poke_long(v, r->w_); }
+TT_NOSP HRESULT BasicVideoImpl::get_VideoHeight(LONG *v) { BV_CHECK(v); return dsr_poke_long(v, r->h_); }
 HRESULT BasicVideoImpl::SetSourcePosition(LONG l, LONG t, LONG w, LONG h)
 {
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -4179,10 +4182,10 @@ HRESULT BasicVideoImpl::SetDefaultDestinationPosition()
 #define BV_SRC(name, get, set) \
     HRESULT BasicVideoImpl::get_##name(LONG *v) { LONG l, t, w, h; if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; HRESULT hr = GetSourcePosition(&l, &t, &w, &h); return hr < 0 ? hr : dsr_poke_long(v, get); } \
     HRESULT BasicVideoImpl::put_##name(LONG v) { LONG l, t, w, h; HRESULT hr = GetSourcePosition(&l, &t, &w, &h); if (hr < 0) return hr; set; return SetSourcePosition(l, t, w, h); }
-BV_SRC(SourceLeft, l, l = v)
-BV_SRC(SourceTop, t, t = v)
-BV_SRC(SourceWidth, w, w = v)
-BV_SRC(SourceHeight, h, h = v)
+TT_NOSP BV_SRC(SourceLeft, l, l = v)
+TT_NOSP BV_SRC(SourceTop, t, t = v)
+TT_NOSP BV_SRC(SourceWidth, w, w = v)
+TT_NOSP BV_SRC(SourceHeight, h, h = v)
 #define BV_DST(name, get, set) \
     HRESULT BasicVideoImpl::get_##name(LONG *v) { LONG l, t, w, h; if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; HRESULT hr = GetDestinationPosition(&l, &t, &w, &h); return hr < 0 ? hr : dsr_poke_long(v, get); } \
     HRESULT BasicVideoImpl::put_##name(LONG v) { LONG l, t, w, h; HRESULT hr = GetDestinationPosition(&l, &t, &w, &h); if (hr < 0) return hr; set; return SetDestinationPosition(l, t, w, h); }
@@ -4190,7 +4193,7 @@ BV_DST(DestinationLeft, l, l = v)
 BV_DST(DestinationTop, t, t = v)
 BV_DST(DestinationWidth, w, w = v)
 BV_DST(DestinationHeight, h, h = v)
-HRESULT BasicVideoImpl::GetVideoSize(LONG *w, LONG *h)
+TT_NOSP HRESULT BasicVideoImpl::GetVideoSize(LONG *w, LONG *h)
 {
     if (!w || !h || !tt_mem_writable(w, sizeof(*w)) || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -4372,7 +4375,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
     if (!poked) return E_POINTER;
     return dsr_poke_long(size, (LONG)need);
 }
-HRESULT BasicVideoImpl::GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *)
+TT_NOSP HRESULT BasicVideoImpl::GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *)
 {
     if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -4382,7 +4385,7 @@ HRESULT BasicVideoImpl::GetVideoPaletteEntries(LONG, LONG, LONG *got, LONG *)
 }
 HRESULT BasicVideoImpl::IsUsingDefaultSource() { if (!r->connected_()) return VFW_E_NOT_CONNECTED; return r->src_default_ ? S_OK : S_FALSE; }
 HRESULT BasicVideoImpl::IsUsingDefaultDestination() { if (!r->connected_()) return VFW_E_NOT_CONNECTED; return r->dst_default_ ? S_OK : S_FALSE; }
-HRESULT BasicVideoImpl::GetPreferredAspectRatio(LONG *x, LONG *y)
+TT_NOSP HRESULT BasicVideoImpl::GetPreferredAspectRatio(LONG *x, LONG *y)
 {
     if (!x || !y || !tt_mem_writable(x, sizeof(*x)) || !tt_mem_writable(y, sizeof(*y))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
@@ -4441,7 +4444,7 @@ HRESULT FilterConfig::SetNumberOfStreams(DWORD n)
     }
     return S_OK;
 }
-HRESULT FilterConfig::GetNumberOfStreams(DWORD *n)
+TT_NOSP HRESULT FilterConfig::GetNumberOfStreams(DWORD *n)
 {
     if (!n) return E_POINTER;
     const DWORD c = ds::locked_copy(r->lock_, r->streams_);
@@ -4493,7 +4496,7 @@ HRESULT WindowlessControl::GetMaxIdealVideoSize(LONG *w, LONG *h)
     if (!tt_poke_copy(w, &vw, sizeof vw) || !tt_poke_copy(h, &vh, sizeof vh)) return E_POINTER;
     return S_OK;
 }
-HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT *dst)
+TT_NOSP HRESULT WindowlessControl::SetVideoPosition(const RECT *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
     RECT s, d;
@@ -4570,9 +4573,9 @@ HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
     return S_OK;
 }
 HRESULT WindowlessControl::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
-HRESULT WindowlessControl::GetBorderColor(DWORD *c) { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; return dsr_poke_dword(c, tt::locked_copy(r->frame_lock_, r->border_)); }
+TT_NOSP HRESULT WindowlessControl::GetBorderColor(DWORD *c) { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; return dsr_poke_dword(c, tt::locked_copy(r->frame_lock_, r->border_)); }
 HRESULT WindowlessControl::SetColorKey(DWORD c) { r->color_key_ = c; return S_OK; }
-HRESULT WindowlessControl::GetColorKey(DWORD *c) { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; return dsr_poke_dword(c, r->color_key_); }
+TT_NOSP HRESULT WindowlessControl::GetColorKey(DWORD *c) { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; return dsr_poke_dword(c, r->color_key_); }
 
 /* ---- IVMRSurfaceAllocatorNotify9 ---- */
 HRESULT AllocNotify::QueryInterface(const GUID &iid, void **out)
@@ -4879,7 +4882,7 @@ HRESULT EvrDisplay::GetIdealVideoSize(SIZE *mn, SIZE *mx)
     if (mx && !tt_poke_copy(mx, &vmx, sizeof vmx)) return E_POINTER;
     return S_OK;
 }
-HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
+TT_NOSP HRESULT EvrDisplay::SetVideoPosition(const MFVideoNormalizedRect_ *src, const RECT *dst)
 {
     if (!src && !dst) return E_POINTER;
     if (src && !tt_mem_readable(src, sizeof *src)) return E_POINTER;
@@ -4935,7 +4938,7 @@ HRESULT EvrDisplay::SetAspectRatioMode(DWORD m)
     r->ar_mode_ = (m & 1) ? 1 : 0;   /* MFVideoARMode_PreservePicture: letterboxed */
     return S_OK;
 }
-HRESULT EvrDisplay::GetAspectRatioMode(DWORD *m)
+TT_NOSP HRESULT EvrDisplay::GetAspectRatioMode(DWORD *m)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER;
     DWORD v = tt::locked_copy(r->frame_lock_, r->ar_mode_);
@@ -4948,7 +4951,7 @@ HRESULT EvrDisplay::SetVideoWindow(HWND hwnd)
     r->clip_ = hwnd;
     return S_OK;
 }
-HRESULT EvrDisplay::GetVideoWindow(HWND *hwnd)
+TT_NOSP HRESULT EvrDisplay::GetVideoWindow(HWND *hwnd)
 {
     if (!hwnd || !tt_mem_writable(hwnd, sizeof(*hwnd))) return E_POINTER;
     HWND h = ds::locked_copy(r->lock_, r->clip_);
@@ -4998,7 +5001,7 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     return S_OK;
 }
 HRESULT EvrDisplay::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
-HRESULT EvrDisplay::GetBorderColor(DWORD *c)
+TT_NOSP HRESULT EvrDisplay::GetBorderColor(DWORD *c)
 {
     if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
     DWORD v = tt::locked_copy(r->frame_lock_, r->border_);
@@ -5012,7 +5015,7 @@ HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
     r->streams_ = n;
     return S_OK;
 }
-HRESULT EvrConfig::GetNumberOfStreams(DWORD *n)
+TT_NOSP HRESULT EvrConfig::GetNumberOfStreams(DWORD *n)
 {
     if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     const DWORD c = ds::locked_copy(r->lock_, r->streams_);
@@ -5338,7 +5341,7 @@ HRESULT VideoRenderer::DDrawVideoStub::SetSwitches(DWORD sw)
     r_->ddv_switches_ = sw;
     return S_OK;
 }
-HRESULT VideoRenderer::DDrawVideoStub::GetCaps(void *caps)
+TT_NOSP HRESULT VideoRenderer::DDrawVideoStub::GetCaps(void *caps)
 {
     if (!caps || !tt_mem_readable(caps, sizeof(DWORD))) return E_POINTER;
     DWORD sz = 0;
@@ -5347,7 +5350,7 @@ HRESULT VideoRenderer::DDrawVideoStub::GetCaps(void *caps)
     if (!tt_poke_zero(caps, sz) || !tt_poke_copy(caps, &sz, sizeof(sz))) return E_POINTER;
     return S_OK;
 }
-HRESULT VideoRenderer::DDrawVideoStub::GetEmulatedCaps(void *caps) { return GetCaps(caps); }
+TT_NOSP HRESULT VideoRenderer::DDrawVideoStub::GetEmulatedCaps(void *caps) { return GetCaps(caps); }
 HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceDesc(void *sd)
 {
     if (!sd || !tt_mem_readable(sd, sizeof(DWORD))) return E_POINTER;
@@ -5510,7 +5513,7 @@ HRESULT VideoRenderer::VmrDeintStub::GetNumberOfDeinterlaceModes(void *desc, DWO
     *num = 0;
     return S_OK;
 }
-HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceModeCaps(GUID *mode, void *desc, void *caps)
+TT_NOSP HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceModeCaps(GUID *mode, void *desc, void *caps)
 {
     if (!mode || !tt_mem_readable(mode, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(DWORD)) ||
         !caps || !tt_mem_writable(caps, sizeof(VMRDeinterlaceCaps_r_)))
@@ -5560,7 +5563,7 @@ HRESULT VideoRenderer::VmrDeintStub::GetActualDeinterlaceMode(DWORD stream, GUID
     return GetDeinterlaceMode(stream, mode);
 }
 
-HRESULT VideoRenderer::VmrBmpStub::SetAlphaBitmap(const void *bmp)
+TT_NOSP HRESULT VideoRenderer::VmrBmpStub::SetAlphaBitmap(const void *bmp)
 {
     size_t sz = (r_->kind_ == KIND_VMR9) ? sizeof(VMR9AlphaBitmap_r_) : sizeof(VMRAlphaBitmap_r_);
     if (!bmp || !tt_mem_readable(bmp, sz)) return E_POINTER;
@@ -5572,11 +5575,11 @@ HRESULT VideoRenderer::VmrBmpStub::SetAlphaBitmap(const void *bmp)
     r_->alpha_bmp_set_ = ((in.dwFlags & 1u /* VMRBitmap_Disable */) == 0);
     return S_OK;
 }
-HRESULT VideoRenderer::VmrBmpStub::UpdateAlphaBitmapParameters(const void *bmp)
+TT_NOSP HRESULT VideoRenderer::VmrBmpStub::UpdateAlphaBitmapParameters(const void *bmp)
 {
     return SetAlphaBitmap(bmp);
 }
-HRESULT VideoRenderer::VmrBmpStub::GetAlphaBitmapParameters(void *bmp)
+TT_NOSP HRESULT VideoRenderer::VmrBmpStub::GetAlphaBitmapParameters(void *bmp)
 {
     size_t sz = (r_->kind_ == KIND_VMR9) ? sizeof(VMR9AlphaBitmap_r_) : sizeof(VMRAlphaBitmap_r_);
     if (!bmp || !tt_mem_writable(bmp, sz)) return E_POINTER;
@@ -6000,7 +6003,7 @@ public:
         AudioRenderer *r_; explicit DS3DBufStub(AudioRenderer *r) : r_(r) {}
         DS_DELEGATE_UNKNOWN(r_)
         static bool valid_vec(float x, float y, float z) { return x == x && y == y && z == z; }
-        HRESULT WINAPI GetAllParameters(void *p) override
+        HRESULT WINAPI TT_NOSP GetAllParameters(void *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(DS3DBUFFER_r_))) return E_POINTER;
             DWORD sz = 0;
@@ -6019,7 +6022,7 @@ public:
             if (out_a) *out_a = cur.dwOutsideConeAngle;
             return S_OK;
         }
-        HRESULT WINAPI GetConeOrientation(void *v) override
+        HRESULT WINAPI TT_NOSP GetConeOrientation(void *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
             const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.vConeOrientation);
@@ -6050,21 +6053,21 @@ public:
             *m = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.dwMode);
             return S_OK;
         }
-        HRESULT WINAPI GetPosition(void *v) override
+        HRESULT WINAPI TT_NOSP GetPosition(void *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
             const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.vPosition);
             memcpy(v, &cur, sizeof(D3DVECTOR_r_));
             return S_OK;
         }
-        HRESULT WINAPI GetVelocity(void *v) override
+        HRESULT WINAPI TT_NOSP GetVelocity(void *v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
             const auto cur = tt::locked_copy(r_->dev_lock_, r_->ds3d_params_.vVelocity);
             memcpy(v, &cur, sizeof(D3DVECTOR_r_));
             return S_OK;
         }
-        HRESULT WINAPI SetAllParameters(const void *p, DWORD apply) override
+        HRESULT WINAPI TT_NOSP SetAllParameters(const void *p, DWORD apply) override
         {
             if (!p || !tt_mem_readable(p, sizeof(DS3DBUFFER_r_))) return E_POINTER;
             if (apply > 1u) return E_INVALIDARG;
@@ -6705,7 +6708,7 @@ HRESULT BasicAudioImpl::put_Volume(LONG v)
     r->apply_volume();
     return S_OK;
 }
-HRESULT BasicAudioImpl::get_Volume(LONG *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; return dsr_poke_long(v, r->volume_); }
+TT_NOSP HRESULT BasicAudioImpl::get_Volume(LONG *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; return dsr_poke_long(v, r->volume_); }
 HRESULT BasicAudioImpl::put_Balance(LONG v)
 {
     if (v > 10000 || v < -10000) return E_INVALIDARG;
@@ -6714,7 +6717,7 @@ HRESULT BasicAudioImpl::put_Balance(LONG v)
     r->apply_volume();
     return S_OK;
 }
-HRESULT BasicAudioImpl::get_Balance(LONG *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; return dsr_poke_long(v, r->balance_); }
+TT_NOSP HRESULT BasicAudioImpl::get_Balance(LONG *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; return dsr_poke_long(v, r->balance_); }
 
 /* ================================================================== the null renderer */
 

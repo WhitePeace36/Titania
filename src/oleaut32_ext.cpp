@@ -32,6 +32,7 @@
 #include "util/stack_room.h"
 #include "util/try_shared.h"
 #include "util/box_vec.h"
+#include "util/builtin_api.h"
 #include "util/unwind_undo.h"
 #include "util/com_cold.h"
 #ifndef TT_NOSP
@@ -63,15 +64,7 @@ WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lci
 namespace {
 
 #define EXT_API(dll, name) ({ static void *tt_slot_ = nullptr; tt_cached_builtin(&tt_slot_, "" dll, "" name); })
-/* Kept for untouched CreateTypeInfoView call sites (lines 6027/6203); content-checked so it can never alias. */
-template <class F> static inline F ext_api(const char *dll, const char *n)
-{
-    if (!strcmp(dll, "oleaut32")) {
-        if (!strcmp(n, "GetErrorInfo")) return (F)EXT_API("oleaut32", "GetErrorInfo");
-        if (!strcmp(n, "DispCallFunc")) return (F)EXT_API("oleaut32", "DispCallFunc");
-    }
-    return (F)tt_builtin_lookup(dll, n);
-}
+TT_DEFINE_CACHED_API(ext_api)
 
 struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
 struct UDATE_ { SYSTEMTIME_ st; USHORT wDayOfYear; };
@@ -7538,7 +7531,7 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
     lib->Release();
     return hr;
 }
-HRESULT WINAPI CreateTypeInfoView::GetContainingTypeLib(ITypeLib **out, UINT *idx)
+HRESULT WINAPI TT_NOSP CreateTypeInfoView::GetContainingTypeLib(ITypeLib **out, UINT *idx)
 {
     if (out && !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     if (idx && !tt_poke_zero(idx, sizeof(*idx))) return E_POINTER;
@@ -7575,7 +7568,7 @@ UINT WINAPI CreateTypeLibView::GetTypeInfoCount()
     tt::ScopedLock l(parent->lock);
     return (UINT)parent->types.size();
 }
-HRESULT WINAPI CreateTypeLibView::GetTypeInfo(UINT index, ITypeInfo **out)
+HRESULT WINAPI TT_NOSP CreateTypeLibView::GetTypeInfo(UINT index, ITypeInfo **out)
 {
     if (!out) return E_INVALIDARG;
     if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;
@@ -7602,7 +7595,7 @@ HRESULT WINAPI TT_NOSP CreateTypeLibView::GetTypeInfoType(UINT index, int *out)
     }
     return tt_probe_poke_copy(out, &k, sizeof(k)) ? S_OK : E_POINTER;
 }
-HRESULT WINAPI CreateTypeLibView::GetTypeInfoOfGuid(const GUID &g, ITypeInfo **out)
+HRESULT WINAPI TT_NOSP CreateTypeLibView::GetTypeInfoOfGuid(const GUID &g, ITypeInfo **out)
 {
     if (!out) return E_INVALIDARG;
     if (!tt_poke_zero(out, sizeof(*out))) return E_POINTER;

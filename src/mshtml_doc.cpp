@@ -18,6 +18,9 @@
 #include "util/locked_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 #include <climits>
 #include <cstdlib>
@@ -487,9 +490,9 @@ class HtmlNamespaceCollectionObj final : public IHTMLNamespaceCollection_dc {
     struct DispExSub final : IDispatchEx_dc {
         HtmlNamespaceCollectionObj *o_;
         explicit DispExSub(HtmlNamespaceCollectionObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
-        ULONG WINAPI Release() override { return o_->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, nm, c, l, d); }
@@ -506,7 +509,7 @@ class HtmlNamespaceCollectionObj final : public IHTMLNamespaceCollection_dc {
     DispExSub dispex_;
 public:
     HtmlNamespaceCollectionObj() : dispex_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -519,7 +522,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 0, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
     {
@@ -549,7 +552,7 @@ public:
 class EmptyEnumUnknown final : public IEnumUnknown_dc {
     LONG refs_ = 1;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -557,7 +560,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(r == 0, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, tt::IUnknown **rgelt, ULONG *fetched) override
     {
         if (fetched) { if (!tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER; *fetched = 0; }
@@ -1835,7 +1838,7 @@ public:
     struct SupportErrSub final : ISupportErrorInfo_dc {
         DocExtensionsImpl *e_; explicit SupportErrSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IUNK_DELEGATE
-        HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override
+        HRESULT WINAPI TT_NOSP InterfaceSupportsErrorInfo(const GUID &riid) override
         {
             const GUID *p = tt_refiid_ptr(riid);
             if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
@@ -1898,7 +1901,7 @@ public:
         HRESULT WINAPI UnRegisterForDirtyRange(DWORD) override { return E_NOTIMPL; }
         HRESULT WINAPI GetAndClearDirtyRange(DWORD, void *, void *) override { return E_NOTIMPL; }
         LONG    WINAPI GetVersionNumber() override { return 1; }
-        HRESULT WINAPI GetMasterElement(void **p) override
+        HRESULT WINAPI TT_NOSP GetMasterElement(void **p) override
         {
             /* Win11 26100 (S149-RP-35): top-level HTMLDocument is not a viewlink slave -> S_OK with *p = NULL. */
             void *master = nullptr;
@@ -2149,7 +2152,7 @@ public:
             }
             delete self;
         }
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             static constexpr GUID kIID_ISeg = { 0x3050F683, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             static constexpr GUID kIID_IElemSeg = { 0x3050F68F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
@@ -2225,7 +2228,7 @@ public:
             }
             delete self;
         }
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             static constexpr GUID kIID_ISelSvc = { 0x3050F684, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -2681,7 +2684,7 @@ class MarkupPointerObj final : public IMarkupPointer2_dc {
     }
 public:
     explicit MarkupPointerObj(IMshtmlDocumentHost *host) : host_(host) { if (host_) host_->host_addref(); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;

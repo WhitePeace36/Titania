@@ -80,6 +80,9 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid); /* misc.cpp */
 WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
@@ -1059,7 +1062,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
     struct BiSub final : IInternetBindInfo_m {
         MonProtSink *o_;
         explicit BiSub(MonProtSink *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, void *) override { if (grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) *grfBINDF = 0x1; return S_OK; }
@@ -1068,10 +1071,10 @@ struct MonProtSink final : IInternetProtocolSink_m {
     struct SpSub final : IServiceProvider_m {
         MonProtSink *o_;
         explicit SpSub(MonProtSink *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
-        HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryService(const GUID &svc, const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE; GUID gsvc{}, giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1085,7 +1088,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
     struct NegSub final : IHttpNegotiate_m {
         MonProtSink *o_;
         explicit NegSub(MonProtSink *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI BeginningTransaction(const WCHAR *, const WCHAR *, DWORD, WCHAR **pp) override
@@ -1274,7 +1277,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         IInternetProtocolEx_m *old = detach_proto_host();
         if (old && probe_com_obj(old, 3)) { tt::AppCall app; old->Release(); }
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -2032,7 +2035,7 @@ struct DocCloseFn final : public IDispatch {
     struct DxSub final : public IDispatch {
         DocCloseFn *f_;
         explicit DxSub(DocCloseFn *f) : f_(f) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **pp) override { return f_->QueryInterface(r, pp); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **pp) override { return f_->QueryInterface(r, pp); }
         ULONG WINAPI AddRef() override { return f_->AddRef(); }
         ULONG WINAPI Release() override { return f_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return f_->GetTypeInfoCount(n); }
@@ -2049,7 +2052,7 @@ struct DocCloseFn final : public IDispatch {
         virtual HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
     } dx_{ this };
     explicit DocCloseFn(bool ie9) : ie9_(ie9) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -2769,7 +2772,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
-        HRESULT WINAPI QueryStatus(const GUID *pguidCmdGroup, ULONG cCmds, OLECMD_m *prgCmds, OLECMDTEXT_m *) override
+        HRESULT WINAPI TT_NOSP QueryStatus(const GUID *pguidCmdGroup, ULONG cCmds, OLECMD_m *prgCmds, OLECMDTEXT_m *) override
         {
             if (!prgCmds || cCmds == 0) return E_INVALIDARG;
             size_t bytes = 0;
@@ -3375,7 +3378,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     public:
         explicit EnumConnectionsObj(std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> items, size_t pos = 0)
             : items_(std::move(items)), pos_(pos) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             static constexpr GUID IID_IEnumConnections_l = { 0xB196B287, 0xBAB4, 0x101A, { 0xB6,0x9C,0x00,0xAA,0x00,0x34,0x1D,0x07 } };
             HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -3465,7 +3468,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HtmlDocumentObj *o_;
         GUID conn_iid_;
         ConnPointSub(HtmlDocumentObj *o, const GUID &iid) : o_(o), conn_iid_(iid) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE;
             GUID giid{};
@@ -5752,7 +5755,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
     struct SiteSub final : public IObjectWithSite_m {
         HtmlPopupObj *o_;
         explicit SiteSub(HtmlPopupObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI SetSite(tt::IUnknown *s) override
@@ -5807,7 +5810,7 @@ public:
         delete self;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -5924,7 +5927,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
     struct PersistFileSub final : public IPersistFile_m {
         PersistentZoneIdentifierObj *o_;
         explicit PersistFileSub(PersistentZoneIdentifierObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetClassID(GUID *pClassID) override
@@ -6073,7 +6076,7 @@ public:
     PersistentZoneIdentifierObj() : persist_file_(this) {}
     ~PersistentZoneIdentifierObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -9203,7 +9206,7 @@ public:
     HtmlLoadOptionsObj() = default;
     ~HtmlLoadOptionsObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -9343,7 +9346,7 @@ public:
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -9558,7 +9561,7 @@ class PropertyPageObj final : public IPropertyPage_m {
     struct DispSub final : public IDispatch {
         PropertyPageObj *o_;
         explicit DispSub(PropertyPageObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
@@ -9599,7 +9602,7 @@ public:
         delete self;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -9993,7 +9996,7 @@ class HtmlDocClassFactory final : public tt::Com<HtmlDocClassFactory, IClassFact
     GUID clsid_;
 public:
     explicit HtmlDocClassFactory(const GUID &clsid) : clsid_(clsid) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -10043,7 +10046,7 @@ class ProtoClassFactory final : public tt::Com<ProtoClassFactory, IClassFactory_
     struct CfInfoSub final : public IInternetProtocolInfo_m {
         ProtoClassFactory *o_;
         explicit CfInfoSub(ProtoClassFactory *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI ParseUrl(const WCHAR *pwzUrl, DWORD ParseAction, DWORD,
@@ -10068,7 +10071,7 @@ class ProtoClassFactory final : public tt::Com<ProtoClassFactory, IClassFactory_
     CfInfoSub info_;
 public:
     explicit ProtoClassFactory(ProtoKind k) : kind_(k), info_(this) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};

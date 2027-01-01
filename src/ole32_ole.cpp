@@ -1583,14 +1583,6 @@ static WINAPI HRESULT tt_OleNoteObjectVisible(tt::IUnknown *unk, BOOL visible)
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
 namespace {
-using get_cf_name_fn_t = int (WINAPI *)(UINT, WCHAR *, int);
-static get_cf_name_fn_t g_get_cf_name_w = nullptr;
-static WINAPI __attribute__((noinline, cold)) get_cf_name_fn_t resolve_get_cf_name_w()
-{
-    get_cf_name_fn_t fn = (get_cf_name_fn_t)tt_builtin_lookup("user32", "GetClipboardFormatNameW");
-    __atomic_store_n(&g_get_cf_name_w, fn, __ATOMIC_RELEASE);
-    return fn;
-}
 static inline __attribute__((always_inline)) bool name_is(const WCHAR *n, const char *s)
 {
     for (; *s; s++, n++) if (*n != (WCHAR)*s) return false;
@@ -1617,8 +1609,7 @@ static WINAPI __attribute__((noinline)) HRESULT query_from_data_ms(IDataObject_ 
         if (fe.ptd) tt_CoTaskMemFree(fe.ptd);
         WCHAR name[128] = {};
         if (fe.cfFormat >= 0xC000) {
-            get_cf_name_fn_t fn = __atomic_load_n(&g_get_cf_name_w, __ATOMIC_ACQUIRE);
-            if (__builtin_expect(!fn, 0)) fn = resolve_get_cf_name_w();
+            auto fn = API_FN("user32", "GetClipboardFormatNameW", int (WINAPI *)(UINT, WCHAR *, int));
             if (fn) fn(fe.cfFormat, name, 128);
         }
         if (link) {

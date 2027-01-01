@@ -24,6 +24,9 @@
 #include <new>
 #include <unordered_map>
 #include <unordered_set>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 bool tt_is_script_dispatch(const void *p);
 
@@ -490,7 +493,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
     struct DispExSub final : public IDispatchEx_ev {
         HtmlEventObj *o_;
         explicit DispExSub(HtmlEventObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -518,7 +521,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
     struct Ev2Sub final : public IHTMLEventObj2_ev {
         HtmlEventObj *o_;
         explicit Ev2Sub(HtmlEventObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -679,7 +682,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
     struct Ev3Sub final : public IHTMLEventObj3_ev {
         HtmlEventObj *o_;
         explicit Ev3Sub(HtmlEventObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -707,7 +710,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
     struct Ev4Sub final : public IHTMLEventObj4_ev {
         HtmlEventObj *o_;
         explicit Ev4Sub(HtmlEventObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -720,7 +723,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
     struct Ev5Sub final : public IHTMLEventObj5_ev {
         HtmlEventObj *o_;
         explicit Ev5Sub(HtmlEventObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -752,7 +755,7 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
     struct Ev6Sub final : public IHTMLEventObj6_ev {
         HtmlEventObj *o_;
         explicit Ev6Sub(HtmlEventObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o_->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -768,7 +771,7 @@ public:
     ~HtmlEventObj() { unreg_html_ev(this); }
     std::shared_ptr<EventData> data() const { return d_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1185,7 +1188,7 @@ public:
     ~DomEventObj() { unreg_dom_ev(this); }
     std::shared_ptr<EventData> data() const { return d_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -1838,7 +1841,7 @@ class StoreConnPointObj final : public IConnectionPoint_ev {
 public:
     StoreConnPointObj(std::shared_ptr<EventTargetStore> st, tt::IUnknown *owner, const GUID &diid, bool takes_ev)
         : st_(std::move(st)), owner_(box_from_guest(owner)), diid_(diid), takes_ev_(takes_ev) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;

@@ -23,6 +23,9 @@
 #include <stdarg.h>
 #include <unordered_map>
 #include <unordered_set>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 static locale_t css_c_num_loc() noexcept
@@ -2722,7 +2725,7 @@ public:
     IHTMLCSSStyleDeclaration_s *as_css1() { return &css1_; }
     IHTMLRuleStyle_s *as_rule() { return &rule_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
@@ -2920,7 +2923,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
     struct DispExSub final : public IDispatchEx_s {
         HtmlCurrentStyleObj *o_;
         explicit DispExSub(HtmlCurrentStyleObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -2940,7 +2943,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
     struct Cur2Sub final : public IHTMLCurrentStyle2_s {
         HtmlCurrentStyleObj *o_;
         explicit Cur2Sub(HtmlCurrentStyleObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -2959,7 +2962,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
     struct Cur3Sub final : public IHTMLCurrentStyle3_s {
         HtmlCurrentStyleObj *o_;
         explicit Cur3Sub(HtmlCurrentStyleObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -2976,7 +2979,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
     struct Cur4Sub final : public IHTMLCurrentStyle4_s {
         HtmlCurrentStyleObj *o_;
         explicit Cur4Sub(HtmlCurrentStyleObj *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
@@ -2996,7 +2999,7 @@ public:
         if (bridge_) bridge_->style_addref();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
         if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;

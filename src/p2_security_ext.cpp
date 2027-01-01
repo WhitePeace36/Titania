@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "security_internal.h"
+#include "util/builtin_api.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -38,6 +39,7 @@
 
 namespace {
 using HRESULT = LONG;
+TT_DEFINE_CACHED_API(sec_api)
 
 /* ---- Shared string & memory helpers ---- */
 static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t max_chars = SIZE_MAX, bool *oom = nullptr)
@@ -313,7 +315,7 @@ static bool sid_bytes_equal(const std::vector<BYTE> &a, void *b_sid)
 {
     if (a.empty() || !b_sid) return false;
     using eq_sid_t = BOOL (WINAPI *)(void *, void *);
-    auto pEq = (eq_sid_t)tt_builtin_lookup("advapi32", "EqualSid");
+    auto pEq = sec_api<eq_sid_t>("advapi32", "EqualSid");
     if (!pEq) return false;
     return pEq((void *)a.data(), b_sid) != FALSE;
 }
@@ -633,7 +635,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     }
 
     using get_tok_info_t = BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *);
-    auto pGTI = (get_tok_info_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
+    auto pGTI = sec_api<get_tok_info_t>("advapi32", "GetTokenInformation");
     if (!pGTI) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 
     DWORD need = 0;
@@ -827,8 +829,8 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
 
     using get_acli_t  = BOOL (WINAPI *)(void *, void *, DWORD, DWORD);
     using get_ace_t   = BOOL (WINAPI *)(void *, DWORD, void **);
-    auto pGetAclI  = (get_acli_t)tt_builtin_lookup("advapi32", "GetAclInformation");
-    auto pGetAce   = (get_ace_t)tt_builtin_lookup("advapi32", "GetAce");
+    auto pGetAclI  = sec_api<get_acli_t>("advapi32", "GetAclInformation");
+    auto pGetAce   = sec_api<get_ace_t>("advapi32", "GetAce");
     /* the program's callbacks and other threads can change the descriptor: the rights come from this copy */
     sd_snap &sd = acs->sd;
     NTSTATUS pst = 0;
@@ -2151,7 +2153,7 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
         char hbuf[256] = {};
         DWORD hlen = sizeof(hbuf);
         using gcn_t = BOOL (WINAPI *)(char *, DWORD *);
-        auto pGCN = (gcn_t)tt_builtin_lookup("kernel32", "GetComputerNameA");
+        auto pGCN = sec_api<gcn_t>("kernel32", "GetComputerNameA");
         if (pGCN && pGCN(hbuf, &hlen) && hlen > 0) host.assign(hbuf, hlen);
         else host = "LOCALHOST";
     }
@@ -2682,7 +2684,7 @@ static WINAPI DWORD tt_DsGetSpnW(DWORD svc_type, const WCHAR *svc_class, const W
         WCHAR hbuf[256] = {};
         DWORD hlen = 256;
         using gcnw_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
-        auto pGCN = (gcnw_t)tt_builtin_lookup("kernel32", "GetComputerNameW");
+        auto pGCN = sec_api<gcnw_t>("kernel32", "GetComputerNameW");
         if (pGCN && pGCN(hbuf, &hlen) && hlen > 0) host.assign((const char16_t *)hbuf, hlen);
         else host = u"LOCALHOST";
     }
@@ -4250,8 +4252,8 @@ static WINAPI DWORD scardsvr_ctrl_handler(DWORD ctrl, DWORD event_type, void *ev
     (void)event_type; (void)event_data; (void)context;
     using set_status_t = BOOL (WINAPI *)(HANDLE, SERVICE_STATUS_SC_ *);
     using set_event_t  = BOOL (WINAPI *)(HANDLE);
-    auto pSetStatus = (set_status_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
-    auto pSetEvent  = (set_event_t)tt_builtin_lookup("kernel32", "SetEvent");
+    auto pSetStatus = sec_api<set_status_t>("advapi32", "SetServiceStatus");
+    auto pSetEvent  = sec_api<set_event_t>("kernel32", "SetEvent");
 
     HANDLE hsvc = nullptr;
     HANDLE hev = nullptr;
@@ -4289,11 +4291,11 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     using wait_t      = DWORD (WINAPI *)(HANDLE, DWORD);
     using close_t     = BOOL (WINAPI *)(HANDLE);
 
-    auto pCreateEv = (create_ev_t)tt_builtin_lookup("kernel32", "CreateEventW");
-    auto pRegCtrl  = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");
-    auto pSetSt    = (set_st_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
-    auto pWait     = (wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
-    auto pClose    = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    auto pCreateEv = sec_api<create_ev_t>("kernel32", "CreateEventW");
+    auto pRegCtrl  = sec_api<reg_ctrl_t>("advapi32", "RegisterServiceCtrlHandlerExW");
+    auto pSetSt    = sec_api<set_st_t>("advapi32", "SetServiceStatus");
+    auto pWait     = sec_api<wait_t>("kernel32", "WaitForSingleObject");
+    auto pClose    = sec_api<close_t>("kernel32", "CloseHandle");
     if (!pCreateEv || !pRegCtrl || !pSetSt || !pWait || !pClose) return;
 
     HANDLE ev = pCreateEv(nullptr, TRUE, FALSE, nullptr);

@@ -79,6 +79,9 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 template <class T>
 [[gnu::noinline, gnu::cold]] static void WINAPI tt_com_delete_ms(T *p) { delete p; }
@@ -1659,7 +1662,7 @@ public:
         tt::SelfPin<DMUnknown> self_pin(outer_);
         return unimpl_save_ ? E_NOTIMPL : core_->save_stream(pStm, fClearDirty);
     }
-    HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override { return unimpl_size_max_ ? E_NOTIMPL : core_->get_size_max(pcbSize); }
+    HRESULT WINAPI TT_NOSP GetSizeMax(uint64_t *pcbSize) override { return unimpl_size_max_ ? E_NOTIMPL : core_->get_size_max(pcbSize); }
 };
 
 /* ================================================================== Master Clock */
@@ -1669,7 +1672,7 @@ class DmMasterClock final : public DMComBase<DmMasterClock, DMReferenceClock> {
     int64_t offset_100ns_ = 0;
 public:
     explicit DmMasterClock(int64_t offset = 0) : offset_100ns_(offset) {}
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -1799,7 +1802,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -2254,7 +2257,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetChannelPriority(DWORD dwChannelGroup, DWORD dwChannel, DWORD *pdwPriority) override
+    HRESULT WINAPI TT_NOSP GetChannelPriority(DWORD dwChannelGroup, DWORD dwChannel, DWORD *pdwPriority) override
     {
         if (!pdwPriority || !tt_mem_writable(pdwPriority, sizeof(DWORD))) return E_POINTER;
         if (dwChannel >= 16) return E_INVALIDARG;
@@ -2268,7 +2271,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetFormat(WAVEFORMATEX_dm *pWaveFormatEx, DWORD *pdwWaveFormatExSize) override
+    HRESULT WINAPI TT_NOSP GetFormat(WAVEFORMATEX_dm *pWaveFormatEx, DWORD *pdwWaveFormatExSize) override
     {
         if (!pdwWaveFormatExSize || !tt_mem_writable(pdwWaveFormatExSize, sizeof(DWORD))) return E_POINTER;
         {
@@ -2369,10 +2372,10 @@ public:
     }
 };
 
-HRESULT WINAPI SynthKsTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP SynthKsTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI SynthKsTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI SynthKsTearOff::Release() { return outer_->Release(); }
-HRESULT WINAPI SynthKsTearOff::KsProperty(KSIDENTIFIER_ *p, ULONG pl, void *d, ULONG dl, ULONG *br) { return outer_->ks_property(p, pl, d, dl, br); }
+HRESULT WINAPI TT_NOSP SynthKsTearOff::KsProperty(KSIDENTIFIER_ *p, ULONG pl, void *d, ULONG dl, ULONG *br) { return outer_->ks_property(p, pl, d, dl, br); }
 
 class DirectMusicSynthSinkObj;
 
@@ -2383,7 +2386,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override;
     ULONG   WINAPI AddRef() override;
     ULONG   WINAPI Release() override;
-    HRESULT WINAPI KsProperty(KSIDENTIFIER_ *Property, ULONG PropertyLength, void *PropertyData, ULONG DataLength, ULONG *BytesReturned) override
+    HRESULT WINAPI TT_NOSP KsProperty(KSIDENTIFIER_ *Property, ULONG PropertyLength, void *PropertyData, ULONG DataLength, ULONG *BytesReturned) override
     {
         if (!Property || PropertyLength < sizeof(KSIDENTIFIER_) || !tt_mem_readable(Property, sizeof(KSIDENTIFIER_)))
             return E_INVALIDARG;
@@ -2440,7 +2443,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -2557,7 +2560,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetDesiredBufferSize(DWORD *pdwBufferSizeInSamples) override
+    HRESULT WINAPI TT_NOSP GetDesiredBufferSize(DWORD *pdwBufferSizeInSamples) override
     {
         if (!pdwBufferSizeInSamples || !tt_mem_writable(pdwBufferSizeInSamples, sizeof(DWORD))) return E_POINTER;
         DWORD total = 0;
@@ -2572,7 +2575,7 @@ public:
     }
 };
 
-HRESULT WINAPI SinkKsTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP SinkKsTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI SinkKsTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI SinkKsTearOff::Release() { return outer_->Release(); }
 
@@ -2601,7 +2604,7 @@ public:
     }
     bool valid() const { return data_ != nullptr; }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -2617,7 +2620,7 @@ public:
         used_ = 0; read_pos_ = 0;
         return S_OK;
     }
-    HRESULT WINAPI TotalTime(REFERENCE_TIME *prtTime) override
+    HRESULT WINAPI TT_NOSP TotalTime(REFERENCE_TIME *prtTime) override
     {
         if (!prtTime || !tt_mem_writable(prtTime, sizeof(REFERENCE_TIME))) return E_POINTER;
         REFERENCE_TIME max_delta = 0;
@@ -2698,7 +2701,7 @@ public:
         read_pos_ = 0;
         return S_OK;
     }
-    HRESULT WINAPI GetNextEvent(REFERENCE_TIME *prt, DWORD *pdwChannelGroup, DWORD *pdwLength, BYTE **ppData) override
+    HRESULT WINAPI TT_NOSP GetNextEvent(REFERENCE_TIME *prt, DWORD *pdwChannelGroup, DWORD *pdwLength, BYTE **ppData) override
     {
         if (prt && !tt_mem_writable(prt, sizeof(REFERENCE_TIME))) return E_POINTER;
         if (pdwChannelGroup && !tt_mem_writable(pdwChannelGroup, sizeof(DWORD))) return E_POINTER;
@@ -2729,7 +2732,7 @@ public:
         if (ppData) *ppData = data;
         return S_OK;
     }
-    HRESULT WINAPI GetRawBufferPtr(BYTE **ppData) override
+    HRESULT WINAPI TT_NOSP GetRawBufferPtr(BYTE **ppData) override
     {
         if (!tt_probe_out_ptr((void **)ppData)) return E_POINTER;
         BYTE *d = nullptr;
@@ -2737,7 +2740,7 @@ public:
         if (!put_guest(ppData, d)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetStartTime(REFERENCE_TIME *prt) override
+    HRESULT WINAPI TT_NOSP GetStartTime(REFERENCE_TIME *prt) override
     {
         if (!prt || !tt_mem_writable(prt, sizeof(REFERENCE_TIME))) return E_POINTER;
         REFERENCE_TIME st = 0;
@@ -2749,7 +2752,7 @@ public:
         if (!put_guest(prt, st)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetUsedBytes(DWORD *pcb) override
+    HRESULT WINAPI TT_NOSP GetUsedBytes(DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
         DWORD u = 0;
@@ -2757,7 +2760,7 @@ public:
         if (!put_guest(pcb, u)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetMaxBytes(DWORD *pcb) override
+    HRESULT WINAPI TT_NOSP GetMaxBytes(DWORD *pcb) override
     {
         if (!pcb || !tt_mem_writable(pcb, sizeof(DWORD))) return E_POINTER;
         DWORD c = 0;
@@ -2765,7 +2768,7 @@ public:
         if (!put_guest(pcb, c)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetBufferFormat(GUID *pGuidFormat) override
+    HRESULT WINAPI TT_NOSP GetBufferFormat(GUID *pGuidFormat) override
     {
         if (!pGuidFormat || !tt_mem_writable(pGuidFormat, sizeof(GUID))) return E_POINTER;
         GUID fmt = {};
@@ -2793,7 +2796,7 @@ class DirectMusicInstrumentObj final : public DMComBase<DirectMusicInstrumentObj
     std::atomic<DWORD> patch_{ 0 };
 public:
     explicit DirectMusicInstrumentObj(DWORD p) : patch_(p) {}
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -2818,7 +2821,7 @@ public:
 
 class DirectMusicDownloadedInstObj final : public DMComBase<DirectMusicDownloadedInstObj, IDirectMusicDownloadedInstrument_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -2843,7 +2846,7 @@ public:
     }
     ~DirectMusicDownloadObj() { if (buf_) { tt_heap_free(buf_); buf_ = nullptr; } }
     bool valid(DWORD want) const { return want == 0 || (buf_ != nullptr && size_ == want); }
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -3005,7 +3008,7 @@ public:
     }
     ~DirectMusicCollectionObj() { pthread_mutex_destroy(&inst_mtx_); }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -3168,7 +3171,7 @@ public:
         return hr;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -3389,7 +3392,7 @@ public:
         if (synth_) return synth_->SetNumChannelGroups(dwChannelGroups);
         return S_OK;
     }
-    HRESULT WINAPI GetNumChannelGroups(DWORD *pdwChannelGroups) override
+    HRESULT WINAPI TT_NOSP GetNumChannelGroups(DWORD *pdwChannelGroups) override
     {
         if (!pdwChannelGroups || !tt_mem_writable(pdwChannelGroups, sizeof(DWORD))) return E_POINTER;
         DWORD cg = 0;
@@ -3402,12 +3405,12 @@ public:
     {
         return synth_ ? synth_->SetChannelPriority(g, c, p) : S_OK;
     }
-    HRESULT WINAPI GetChannelPriority(DWORD g, DWORD c, DWORD *p) override
+    HRESULT WINAPI TT_NOSP GetChannelPriority(DWORD g, DWORD c, DWORD *p) override
     {
         return synth_ ? synth_->GetChannelPriority(g, c, p) : E_POINTER;
     }
     HRESULT WINAPI SetDirectSound(void *pDirectSound, void *pDirectSoundBuffer) override;
-    HRESULT WINAPI GetFormat(WAVEFORMATEX_dm *pWF, DWORD *pWFSz, DWORD *pBufSz) override
+    HRESULT WINAPI TT_NOSP GetFormat(WAVEFORMATEX_dm *pWF, DWORD *pWFSz, DWORD *pBufSz) override
     {
         if (!pWFSz || !tt_mem_writable(pWFSz, sizeof(DWORD))) return E_POINTER;
         if (pBufSz && !tt_mem_writable(pBufSz, sizeof(DWORD))) return E_POINTER;
@@ -3423,10 +3426,10 @@ public:
     }
 };
 
-HRESULT WINAPI PortDownloadTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP PortDownloadTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI PortDownloadTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI PortDownloadTearOff::Release() { return outer_->Release(); }
-HRESULT WINAPI PortDownloadTearOff::GetBuffer(DWORD dwDLId, IDirectMusicDownload_ **pp) { return outer_->get_download_buffer(dwDLId, pp); }
+HRESULT WINAPI TT_NOSP PortDownloadTearOff::GetBuffer(DWORD dwDLId, IDirectMusicDownload_ **pp) { return outer_->get_download_buffer(dwDLId, pp); }
 HRESULT WINAPI PortDownloadTearOff::AllocateBuffer(DWORD dwSize, IDirectMusicDownload_ **pp)
 {
     if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
@@ -3453,14 +3456,14 @@ HRESULT WINAPI PortDownloadTearOff::GetAppend(DWORD *pdwAppend)
 HRESULT WINAPI PortDownloadTearOff::Download(IDirectMusicDownload_ *p) { return outer_->download_buffer(p); }
 HRESULT WINAPI PortDownloadTearOff::Unload(IDirectMusicDownload_ *p)   { return outer_->unload_buffer(p); }
 
-HRESULT WINAPI PortThruTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP PortThruTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI PortThruTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI PortThruTearOff::Release() { return outer_->Release(); }
 
-HRESULT WINAPI PortKsTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP PortKsTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI PortKsTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI PortKsTearOff::Release() { return outer_->Release(); }
-HRESULT WINAPI PortKsTearOff::KsProperty(KSIDENTIFIER_ *p, ULONG pl, void *d, ULONG dl, ULONG *br) { return outer_->ks_property(p, pl, d, dl, br); }
+HRESULT WINAPI TT_NOSP PortKsTearOff::KsProperty(KSIDENTIFIER_ *p, ULONG pl, void *d, ULONG dl, ULONG *br) { return outer_->ks_property(p, pl, d, dl, br); }
 
 class DirectMusicObj final : public DMComBase<DirectMusicObj, IDirectMusic8_> {
     pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
@@ -3536,7 +3539,7 @@ public:
         return out_old.get();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -3639,7 +3642,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetMasterClock(GUID *pguidClock, DMReferenceClock **ppReferenceClock) override
+    HRESULT WINAPI TT_NOSP GetMasterClock(GUID *pguidClock, DMReferenceClock **ppReferenceClock) override
     {
         if (pguidClock && !tt_mem_writable(pguidClock, sizeof(GUID))) return E_POINTER;
         if (ppReferenceClock && !tt_probe_out_ptr((void **)ppReferenceClock)) return E_POINTER;
@@ -3658,7 +3661,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI SetMasterClock(const GUID *rguidClock) override
+    HRESULT WINAPI TT_NOSP SetMasterClock(const GUID *rguidClock) override
     {
         GUID cg = {};
         if (!read_guid(rguidClock, cg)) return E_POINTER;
@@ -4189,7 +4192,7 @@ public:
         out.insert(out.end(), it->second->seq_events_.begin(), it->second->seq_events_.end());
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -4404,7 +4407,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI IsParamSupported(const GUID *rguidType) override
+    HRESULT WINAPI TT_NOSP IsParamSupported(const GUID *rguidType) override
     {
         if (kind_ == DmTrackKind::SignPost || kind_ == DmTrackKind::Seq || kind_ == DmTrackKind::SysEx) return E_NOTIMPL;
         GUID g = {};
@@ -4479,7 +4482,7 @@ public:
         if (!pStateData) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetParamEx(const GUID *rguidType, REFERENCE_TIME rtTime, REFERENCE_TIME *prtNext, void *pParam, void *, DWORD) override
+    HRESULT WINAPI TT_NOSP GetParamEx(const GUID *rguidType, REFERENCE_TIME rtTime, REFERENCE_TIME *prtNext, void *pParam, void *, DWORD) override
     {
         if (kind_ == DmTrackKind::SignPost || kind_ == DmTrackKind::Seq || kind_ == DmTrackKind::SysEx) return E_NOTIMPL;
         if (prtNext && !tt_mem_writable(prtNext, sizeof(REFERENCE_TIME))) return E_POINTER;
@@ -4542,7 +4545,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -4638,7 +4641,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetTool(DWORD dwIndex, IDirectMusicTool8_ **ppTool) override
+    HRESULT WINAPI TT_NOSP GetTool(DWORD dwIndex, IDirectMusicTool8_ **ppTool) override
     {
         if (!tt_probe_out_ptr((void **)ppTool)) return E_POINTER;
         ComRef<IDirectMusicTool8_> t;
@@ -4744,7 +4747,7 @@ public:
         { tt::ScopedLock l(mtx_); old = std::move(ds_buffer_); ds_buffer_ = std::move(next); }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -4896,7 +4899,7 @@ public:
     void mark_finished() { tt::ScopedLock l(mtx_); finished_ = true; }
     bool is_finished() { tt::ScopedLock l(mtx_); return finished_; }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -4907,7 +4910,7 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT WINAPI GetRepeats(DWORD *pdwRepeats) override
+    HRESULT WINAPI TT_NOSP GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
         DWORD r = 0;
@@ -4915,7 +4918,7 @@ public:
         if (!put_guest(pdwRepeats, r)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetSegment(IDirectMusicSegment8_ **ppSegment) override
+    HRESULT WINAPI TT_NOSP GetSegment(IDirectMusicSegment8_ **ppSegment) override
     {
         if (!tt_probe_out_ptr((void **)ppSegment)) return E_POINTER;
         ComRef<IDirectMusicSegment8_> s;
@@ -4925,7 +4928,7 @@ public:
         if (!put_guest(ppSegment, s.get())) { dm_callref_release(s.get()); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetStartTime(MUSIC_TIME_ *pmtStart) override
+    HRESULT WINAPI TT_NOSP GetStartTime(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
         MUSIC_TIME_ st = 0;
@@ -4933,7 +4936,7 @@ public:
         if (!put_guest(pmtStart, st)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetSeek(MUSIC_TIME_ *pmtSeek) override
+    HRESULT WINAPI TT_NOSP GetSeek(MUSIC_TIME_ *pmtSeek) override
     {
         if (!pmtSeek || !tt_mem_writable(pmtSeek, sizeof(MUSIC_TIME_))) return E_POINTER;
         MUSIC_TIME_ sk = 0;
@@ -4941,7 +4944,7 @@ public:
         if (!put_guest(pmtSeek, sk)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetStartPoint(MUSIC_TIME_ *pmtStart) override
+    HRESULT WINAPI TT_NOSP GetStartPoint(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
         MUSIC_TIME_ sp = 0;
@@ -4949,7 +4952,7 @@ public:
         if (!put_guest(pmtStart, sp)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI SetTrackConfig(const GUID *rguid, DWORD, DWORD, DWORD, DWORD) override
+    HRESULT WINAPI TT_NOSP SetTrackConfig(const GUID *rguid, DWORD, DWORD, DWORD, DWORD) override
     {
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
@@ -5237,7 +5240,7 @@ public:
         return out;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -5255,7 +5258,7 @@ public:
         return E_NOINTERFACE;
     }
 
-    HRESULT WINAPI GetLength(MUSIC_TIME_ *pmtLength) override
+    HRESULT WINAPI TT_NOSP GetLength(MUSIC_TIME_ *pmtLength) override
     {
         if (!pmtLength || !tt_mem_writable(pmtLength, sizeof(MUSIC_TIME_))) return E_POINTER;
         MUSIC_TIME_ len = 0;
@@ -5270,7 +5273,7 @@ public:
         length_ = mtLength;
         return S_OK;
     }
-    HRESULT WINAPI GetRepeats(DWORD *pdwRepeats) override
+    HRESULT WINAPI TT_NOSP GetRepeats(DWORD *pdwRepeats) override
     {
         if (!pdwRepeats || !tt_mem_writable(pdwRepeats, sizeof(DWORD))) return E_POINTER;
         DWORD r = 0;
@@ -5284,7 +5287,7 @@ public:
         repeats_ = dwRepeats;
         return S_OK;
     }
-    HRESULT WINAPI GetDefaultResolution(DWORD *pdwResolution) override
+    HRESULT WINAPI TT_NOSP GetDefaultResolution(DWORD *pdwResolution) override
     {
         if (!pdwResolution || !tt_mem_writable(pdwResolution, sizeof(DWORD))) return E_POINTER;
         DWORD res = 0;
@@ -5359,7 +5362,7 @@ public:
         delete snap;
         return hr;
     }
-    HRESULT WINAPI GetTrackGroup(IDirectMusicTrack8_ *pTrack, DWORD *pdwGroupBits) override
+    HRESULT WINAPI TT_NOSP GetTrackGroup(IDirectMusicTrack8_ *pTrack, DWORD *pdwGroupBits) override
     {
         if (!pTrack || !pdwGroupBits || !tt_mem_writable(pdwGroupBits, sizeof(DWORD))) return E_POINTER;
         DWORD grp = 0;
@@ -5427,7 +5430,7 @@ public:
         st_refs.give(st);
         return S_OK;
     }
-    HRESULT WINAPI GetGraph(IDirectMusicGraph_ **ppGraph) override
+    HRESULT WINAPI TT_NOSP GetGraph(IDirectMusicGraph_ **ppGraph) override
     {
         if (!tt_probe_out_ptr((void **)ppGraph)) return E_POINTER;
         ComRef<IDirectMusicGraph_> g;
@@ -5553,7 +5556,7 @@ public:
         start_point_ = mtStart;
         return S_OK;
     }
-    HRESULT WINAPI GetStartPoint(MUSIC_TIME_ *pmtStart) override
+    HRESULT WINAPI TT_NOSP GetStartPoint(MUSIC_TIME_ *pmtStart) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
         MUSIC_TIME_ sp = 0;
@@ -5569,7 +5572,7 @@ public:
         loop_end_ = mtEnd;
         return S_OK;
     }
-    HRESULT WINAPI GetLoopPoints(MUSIC_TIME_ *pmtStart, MUSIC_TIME_ *pmtEnd) override
+    HRESULT WINAPI TT_NOSP GetLoopPoints(MUSIC_TIME_ *pmtStart, MUSIC_TIME_ *pmtEnd) override
     {
         if (!pmtStart || !tt_mem_writable(pmtStart, sizeof(MUSIC_TIME_))) return E_POINTER;
         if (!pmtEnd || !tt_mem_writable(pmtEnd, sizeof(MUSIC_TIME_))) return E_POINTER;
@@ -5595,7 +5598,7 @@ public:
         pchannels_.swap(v);
         return S_OK;
     }
-    HRESULT WINAPI SetTrackConfig(const GUID *rguid, DWORD, DWORD, DWORD, DWORD) override
+    HRESULT WINAPI TT_NOSP SetTrackConfig(const GUID *rguid, DWORD, DWORD, DWORD, DWORD) override
     {
         GUID g = {};
         if (!read_guid(rguid, g)) return E_POINTER;
@@ -6420,7 +6423,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -7073,7 +7076,7 @@ public:
     }
 
     HRESULT WINAPI SetPrepareTime(DWORD dwMilliSeconds) override { tt::ScopedLock l(mtx_); prepare_ms_ = dwMilliSeconds; return S_OK; }
-    HRESULT WINAPI GetPrepareTime(DWORD *pdwMilliSeconds) override
+    HRESULT WINAPI TT_NOSP GetPrepareTime(DWORD *pdwMilliSeconds) override
     {
         if (!pdwMilliSeconds || !tt_mem_writable(pdwMilliSeconds, sizeof(DWORD))) return E_POINTER;
         DWORD v = 0;
@@ -7081,7 +7084,7 @@ public:
         return put_guest(pdwMilliSeconds, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetBumperLength(DWORD dwMilliSeconds) override { tt::ScopedLock l(mtx_); bumper_ms_ = dwMilliSeconds; return S_OK; }
-    HRESULT WINAPI GetBumperLength(DWORD *pdwMilliSeconds) override
+    HRESULT WINAPI TT_NOSP GetBumperLength(DWORD *pdwMilliSeconds) override
     {
         if (!pdwMilliSeconds || !tt_mem_writable(pdwMilliSeconds, sizeof(DWORD))) return E_POINTER;
         DWORD v = 0;
@@ -7316,7 +7319,7 @@ public:
         if (kept_tool) refs.give(kept_tool);
         return S_OK;
     }
-    HRESULT WINAPI GetGraph(IDirectMusicGraph_ **ppGraph) override
+    HRESULT WINAPI TT_NOSP GetGraph(IDirectMusicGraph_ **ppGraph) override
     {
         if (!tt_probe_out_ptr((void **)ppGraph)) return E_POINTER;
         ComRef<IDirectMusicGraph_> g;
@@ -7542,7 +7545,7 @@ public:
         return hr;
     }
     HRESULT WINAPI Invalidate(MUSIC_TIME_, DWORD) override { return S_OK; }
-    HRESULT WINAPI GetParam(const GUID *rguidType, DWORD, DWORD, MUSIC_TIME_, MUSIC_TIME_ *pmtNext, void *pParam) override
+    HRESULT WINAPI TT_NOSP GetParam(const GUID *rguidType, DWORD, DWORD, MUSIC_TIME_, MUSIC_TIME_ *pmtNext, void *pParam) override
     {
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
@@ -7558,12 +7561,12 @@ public:
         }
         return DMUS_E_NOT_FOUND_;
     }
-    HRESULT WINAPI SetParam(const GUID *rguidType, DWORD, DWORD, MUSIC_TIME_, void *) override
+    HRESULT WINAPI TT_NOSP SetParam(const GUID *rguidType, DWORD, DWORD, MUSIC_TIME_, void *) override
     {
         GUID g = {};
         return read_guid(rguidType, g) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetGlobalParam(const GUID *rguidType, void *pParam, DWORD dwSize) override
+    HRESULT WINAPI TT_NOSP GetGlobalParam(const GUID *rguidType, void *pParam, DWORD dwSize) override
     {
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
@@ -7636,7 +7639,7 @@ public:
         }
         return E_INVALIDARG;
     }
-    HRESULT WINAPI GetLatencyTime(REFERENCE_TIME *prtTime) override
+    HRESULT WINAPI TT_NOSP GetLatencyTime(REFERENCE_TIME *prtTime) override
     {
         if (!prtTime || !tt_mem_writable(prtTime, sizeof(REFERENCE_TIME))) return E_POINTER;
         REFERENCE_TIME now = 0;
@@ -7645,7 +7648,7 @@ public:
         *prtTime = (REFERENCE_TIME)((uint64_t)now + 200000ull); /* +20 ms latency */
         return S_OK;
     }
-    HRESULT WINAPI GetQueueTime(REFERENCE_TIME *prtTime) override
+    HRESULT WINAPI TT_NOSP GetQueueTime(REFERENCE_TIME *prtTime) override
     {
         if (!prtTime || !tt_mem_writable(prtTime, sizeof(REFERENCE_TIME))) return E_POINTER;
         REFERENCE_TIME now = 0;
@@ -7796,7 +7799,7 @@ public:
         { tt::ScopedLock l(mtx_); old = std::move(default_ap_); default_ap_ = std::move(next); }
         return S_OK;
     }
-    HRESULT WINAPI GetDefaultAudioPath(IDirectMusicAudioPath_ **ppAudioPath) override
+    HRESULT WINAPI TT_NOSP GetDefaultAudioPath(IDirectMusicAudioPath_ **ppAudioPath) override
     {
         if (!tt_probe_out_ptr((void **)ppAudioPath)) return E_POINTER;
         ComRef<IDirectMusicAudioPath_> ap;
@@ -7806,13 +7809,13 @@ public:
         if (!put_guest(ppAudioPath, ap.get())) { dm_callref_release(ap.get()); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetParamEx(const GUID *rguidType, DWORD, DWORD dwGroupBits, DWORD dwIndex, MUSIC_TIME_ mtTime, MUSIC_TIME_ *pmtNext, void *pParam) override
+    HRESULT WINAPI TT_NOSP GetParamEx(const GUID *rguidType, DWORD, DWORD dwGroupBits, DWORD dwIndex, MUSIC_TIME_ mtTime, MUSIC_TIME_ *pmtNext, void *pParam) override
     {
         return GetParam(rguidType, dwGroupBits, dwIndex, mtTime, pmtNext, pParam);
     }
 };
 
-HRESULT WINAPI PerfGraphTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP PerfGraphTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI PerfGraphTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI PerfGraphTearOff::Release() { return outer_->Release(); }
 HRESULT WINAPI PerfGraphTearOff::StampPMsg(DMUS_PMSG_ *pPMSG) { return outer_->perf_graph_stamp(pPMSG); }
@@ -7820,7 +7823,7 @@ HRESULT WINAPI PerfGraphTearOff::InsertTool(IDirectMusicTool8_ *t, DWORD *pch, D
 HRESULT WINAPI PerfGraphTearOff::GetTool(DWORD idx, IDirectMusicTool8_ **out) { return outer_->perf_graph_get(idx, out); }
 HRESULT WINAPI PerfGraphTearOff::RemoveTool(IDirectMusicTool8_ *t) { return outer_->perf_graph_remove(t); }
 
-HRESULT WINAPI PerfOutputTool::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP PerfOutputTool::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI PerfOutputTool::AddRef() { return outer_->AddRef(); }
 ULONG   WINAPI PerfOutputTool::Release() { return outer_->Release(); }
 
@@ -7855,7 +7858,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -7872,7 +7875,7 @@ public:
         return E_NOINTERFACE;
     }
     HRESULT WINAPI Compose() override { return S_OK; }
-    HRESULT WINAPI GetParam(const GUID *rguidType, DWORD, DWORD, MUSIC_TIME_, MUSIC_TIME_ *pmtNext, void *) override
+    HRESULT WINAPI TT_NOSP GetParam(const GUID *rguidType, DWORD, DWORD, MUSIC_TIME_, MUSIC_TIME_ *pmtNext, void *) override
     {
         GUID g = {};
         if (!read_guid(rguidType, g)) return E_POINTER;
@@ -7919,7 +7922,7 @@ class DirectMusicBandObj final : public DMComBase<DirectMusicBandObj, IDirectMus
 public:
     DirectMusicBandObj() : core_(CLSID_DirectMusicBand_), dmobj_(this, &core_), persist_(this, &core_, nullptr, nullptr, true, true) {}
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -7964,7 +7967,7 @@ class DirectMusicChordMapObj final : public DMComBase<DirectMusicChordMapObj, ID
     std::atomic<DWORD> scale_{ 0x00AB5AB5u }; /* C major scale bitmask */
 public:
     DirectMusicChordMapObj() : core_(CLSID_DirectMusicChordMap_), dmobj_(this, &core_), persist_(this, &core_, nullptr, nullptr, true, false) {}
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -7990,7 +7993,7 @@ public:
 
 class DirectMusicComposerObj final : public DMComBase<DirectMusicComposerObj, IDirectMusicComposer_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8074,7 +8077,7 @@ class DirectMusicStyleObj final : public DMComBase<DirectMusicStyleObj, IDirectM
 public:
     DirectMusicStyleObj() : core_(CLSID_DirectMusicStyle_), dmobj_(this, &core_), persist_(this, &core_, nullptr, nullptr, true, false) {}
     ~DirectMusicStyleObj() { pthread_mutex_destroy(&mtx_); }
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8136,7 +8139,7 @@ public:
         if (!read_wstr_safe(pwszName, DMUS_MAX_NAME_, nm)) return E_POINTER;
         return S_FALSE;
     }
-    HRESULT WINAPI GetTimeSignature(DMUS_TIMESIGNATURE_ *pTS) override
+    HRESULT WINAPI TT_NOSP GetTimeSignature(DMUS_TIMESIGNATURE_ *pTS) override
     {
         if (!pTS || !tt_mem_writable(pTS, sizeof(DMUS_TIMESIGNATURE_))) return E_POINTER;
         DMUS_TIMESIGNATURE_ ts = {};
@@ -8151,7 +8154,7 @@ public:
         *pdwMin = 0; *pdwMax = 0;
         return S_OK;
     }
-    HRESULT WINAPI GetTempo(double *pTempo) override
+    HRESULT WINAPI TT_NOSP GetTempo(double *pTempo) override
     {
         if (!pTempo || !tt_mem_writable(pTempo, sizeof(double))) return E_POINTER;
         double t = 0.0;
@@ -8212,7 +8215,7 @@ public:
     DirectMusicPatternTrackObj()
         : core_(CLSID_DirectMusicAuditionTrack_), persist_(this, &core_, nullptr, nullptr, false, false, true), pat_(this) {}
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8237,7 +8240,7 @@ public:
     }
     HRESULT WINAPI EndPlay(void *) override { return S_OK; }
     HRESULT WINAPI Play(void *, MUSIC_TIME_, MUSIC_TIME_, MUSIC_TIME_, DWORD, IDirectMusicPerformance8_ *, IDirectMusicSegmentState8_ *, DWORD) override { return S_OK; }
-    HRESULT WINAPI GetParam(const GUID *g, MUSIC_TIME_, MUSIC_TIME_ *pn, void *) override
+    HRESULT WINAPI TT_NOSP GetParam(const GUID *g, MUSIC_TIME_, MUSIC_TIME_ *pn, void *) override
     {
         GUID x = {}; if (!read_guid(g, x)) return E_POINTER;
         if (pn) {
@@ -8246,18 +8249,18 @@ public:
         }
         return DMUS_E_GET_UNSUPPORTED_;
     }
-    HRESULT WINAPI SetParam(const GUID *g, MUSIC_TIME_, void *) override
+    HRESULT WINAPI TT_NOSP SetParam(const GUID *g, MUSIC_TIME_, void *) override
     {
         GUID x = {}; return read_guid(g, x) ? DMUS_E_SET_UNSUPPORTED_ : E_POINTER;
     }
-    HRESULT WINAPI IsParamSupported(const GUID *g) override
+    HRESULT WINAPI TT_NOSP IsParamSupported(const GUID *g) override
     {
         GUID x = {};
         if (!read_guid(g, x)) return E_POINTER;
         return param_supported(x) ? S_OK : DMUS_E_TYPE_UNSUPPORTED_;
     }
-    HRESULT WINAPI AddNotificationType(const GUID *g) override { GUID x = {}; return read_guid(g, x) ? S_OK : E_POINTER; }
-    HRESULT WINAPI RemoveNotificationType(const GUID *g) override { GUID x = {}; return read_guid(g, x) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP AddNotificationType(const GUID *g) override { GUID x = {}; return read_guid(g, x) ? S_OK : E_POINTER; }
+    HRESULT WINAPI TT_NOSP RemoveNotificationType(const GUID *g) override { GUID x = {}; return read_guid(g, x) ? S_OK : E_POINTER; }
     HRESULT WINAPI Clone(MUSIC_TIME_, MUSIC_TIME_, IDirectMusicTrack8_ **pp) override
     {
         if (!tt_probe_out_ptr((void **)pp)) return E_POINTER;
@@ -8270,7 +8273,7 @@ public:
     {
         return pStateData ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetParamEx(const GUID *g, REFERENCE_TIME, REFERENCE_TIME *pn, void *, void *, DWORD) override
+    HRESULT WINAPI TT_NOSP GetParamEx(const GUID *g, REFERENCE_TIME, REFERENCE_TIME *pn, void *, void *, DWORD) override
     {
         GUID x = {}; if (!read_guid(g, x)) return E_POINTER;
         if (pn) {
@@ -8279,7 +8282,7 @@ public:
         }
         return DMUS_E_GET_UNSUPPORTED_;
     }
-    HRESULT WINAPI SetParamEx(const GUID *g, REFERENCE_TIME, void *, void *, DWORD) override
+    HRESULT WINAPI TT_NOSP SetParamEx(const GUID *g, REFERENCE_TIME, void *, void *, DWORD) override
     {
         GUID x = {}; return read_guid(g, x) ? DMUS_E_SET_UNSUPPORTED_ : E_POINTER;
     }
@@ -8287,7 +8290,7 @@ public:
     HRESULT WINAPI Join(IDirectMusicTrack8_ *, MUSIC_TIME_, DMUnknown *, DWORD, IDirectMusicTrack8_ **) override { return E_NOTIMPL; }
 };
 
-HRESULT WINAPI PatternTrackIfaceTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
+HRESULT WINAPI TT_NOSP PatternTrackIfaceTearOff::QueryInterface(const GUID *riid, void **ppv) { return outer_->QueryInterface(riid, ppv); }
 ULONG   WINAPI PatternTrackIfaceTearOff::AddRef()  { return outer_->AddRef(); }
 ULONG   WINAPI PatternTrackIfaceTearOff::Release() { return outer_->Release(); }
 
@@ -8334,7 +8337,7 @@ public:
                    tt_guid_eq(clsid, CLSID_DirectSoundWave_), false) {}
     ~DirectMusicSimpleObject() { pthread_mutex_destroy(&wave_mtx_); }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8480,7 +8483,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8745,7 +8748,7 @@ public:
     explicit DirectMusicDispatchObj(const GUID &clsid)
         : core_(clsid), dmobj_(this, &core_), persist_(this, &core_) {}
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8793,7 +8796,7 @@ public:
         if (low == u"setvolume") { rgDispId[0] = 4; return S_OK; }
         return DISP_E_UNKNOWNNAME;
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID *riid, LCID, WORD, DISPPARAMS *, VARIANT *pVarResult, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI TT_NOSP Invoke(DISPID id, const GUID *riid, LCID, WORD, DISPPARAMS *, VARIANT *pVarResult, EXCEPINFO *, UINT *) override
     {
         GUID g = {};
         if (riid && (!read_guid(riid, g) || !tt_guid_eq(g, GUID_NULL_))) return (HRESULT)0x80020001;
@@ -8821,7 +8824,7 @@ public:
           persist_(this, &core_, nullptr, nullptr, true, false) {}
     ~DirectMusicContainerObj() { pthread_mutex_destroy(&mtx_); }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -8996,7 +8999,7 @@ public:
         return r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -9589,7 +9592,7 @@ class DmClassFactoryObj final : public DMComBase<DmClassFactoryObj, DMClassFacto
     GUID clsid_;
 public:
     explicit DmClassFactoryObj(const GUID &c) : clsid_(c) {}
-    HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
@@ -9599,7 +9602,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI CreateInstance(DMUnknown *pUnkOuter, const GUID *riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP CreateInstance(DMUnknown *pUnkOuter, const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
