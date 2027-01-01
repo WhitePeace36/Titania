@@ -276,6 +276,7 @@ public:
                 return S_OK;
             }
         }
+        if (!tt::try_vec_grow(r_, r_.size() + 1)) return E_OUTOFMEMORY;
         r_.push_back({ s, e });
         return S_OK;
     }
@@ -2912,13 +2913,15 @@ public:
         { tt::AppCall app; effect->AddRef(); }
         auto *ref = new (std::nothrow) tt_mf_ifaces::ComRef<tt::IUnknown>(effect, false);
         if (!ref) { tt::com_release_safe(effect); return E_OUTOFMEMORY; }
-        bool raced = false;
+        bool raced = false, oom = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) raced = true;
+            else if (!tt::try_vec_grow(list, list.size() + 1)) oom = true;
             else list.push_back({ ref, optional != 0 });
         }
         if (raced) { ref->drop(); return MF_E_SHUTDOWN; }
+        if (oom) { ref->drop(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI InsertVideoEffect(tt::IUnknown *effect, BOOL optional) override { return insert_effect(video_effects_, effect, optional); }

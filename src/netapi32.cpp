@@ -774,7 +774,13 @@ static size_t net_resume_start(uint8_t tag, DWORD_PTR raw_h, const Vec &sorted, 
     {
         tt::ScopedLock lk(g_net_resume_mu);
         for (const auto &e : g_net_resume) {
-            if (e.tag == tag && e.h == h) { last_key = e.key; found = true; break; }
+            if (e.tag == tag && e.h == h) {
+                if (tt::try_str_reserve(last_key, e.key.size())) {
+                    last_key = e.key;
+                    found = true;
+                }
+                break;
+            }
         }
     }
     if (!found) return std::min<size_t>(h & 0xFFFFu, sorted.size());
@@ -1027,6 +1033,31 @@ static std::vector<NetAdapter> collect_adapters()
 }
 
 /* ---- Local SAM-like Users, Groups, LocalGroups, Shares, Uses, Schedules, NetBIOS ---- */
+static bool try_copy_u16(std::u16string &dst, const std::u16string &src)
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst = src;
+    return true;
+}
+static bool try_assign_u16(std::u16string &dst, const char16_t *src)
+{
+    size_t n = std::char_traits<char16_t>::length(src);
+    if (!tt::try_str_reserve(dst, n)) return false;
+    dst.assign(src, n);
+    return true;
+}
+static bool try_join_u16(std::u16string &dst, const std::u16string &a, const char16_t *mid, const std::u16string &b)
+{
+    size_t ml = std::char_traits<char16_t>::length(mid), need = 0;
+    if (!tt::checked_add(a.size(), ml, &need) || !tt::checked_add(need, b.size(), &need) ||
+        !tt::try_str_reserve(dst, need))
+        return false;
+    dst.assign(a);
+    dst.append(mid, ml);
+    dst.append(b);
+    return true;
+}
+
 struct UserRec {
     std::u16string name;
     std::u16string full_name;
@@ -1041,21 +1072,20 @@ struct UserRec {
     tt_sec::sid_buf sid{};
     bool           builtin = false;
 
-    UserRec public_copy() const
+    bool try_public_copy(UserRec *out) const
     {
         UserRec c;
-        c.name        = name;
-        c.full_name   = full_name;
-        c.comment     = comment;
-        c.usr_comment = usr_comment;
-        c.home_dir    = home_dir;
-        c.script_path = script_path;
-        c.priv        = priv;
-        c.flags       = flags;
-        c.rid         = rid;
-        c.sid         = sid;
-        c.builtin     = builtin;
-        return c;
+        if (!try_copy_u16(c.name, name) || !try_copy_u16(c.full_name, full_name) ||
+            !try_copy_u16(c.comment, comment) || !try_copy_u16(c.usr_comment, usr_comment) ||
+            !try_copy_u16(c.home_dir, home_dir) || !try_copy_u16(c.script_path, script_path))
+            return false;
+        c.priv    = priv;
+        c.flags   = flags;
+        c.rid     = rid;
+        c.sid     = sid;
+        c.builtin = builtin;
+        *out = std::move(c);
+        return true;
     }
 };
 
@@ -1171,88 +1201,122 @@ struct NetState {
     void ensure_init_locked()
     {
         if (initialized) return;
-        initialized = true;
 
         std::u16string me = local_user_u16();
         tt_sec::sid_buf me_sid = tt_sec::user_sid();
         tt_sec::sid_buf admin_sid = domain_rid_sid(500);
         tt_sec::sid_buf guest_sid = domain_rid_sid(501);
 
+        std::vector<UserRec> init_users;
+        std::vector<GlobalGroupRec> init_groups;
+        std::vector<LocalGroupRec> init_local_groups;
+        std::vector<ShareRec> init_shares;
+        if (!tt::try_vec_grow(init_users, 3u) || !tt::try_vec_grow(init_groups, 1u) ||
+            !tt::try_vec_grow(init_local_groups, 3u) || !tt::try_vec_grow(init_shares, 3u))
+            return;
+
         UserRec cur;
-        cur.name = me;
-        cur.full_name = me;
-        cur.home_dir = u"C:\\users\\" + me;
+        if (!try_copy_u16(cur.name, me) || !try_copy_u16(cur.full_name, me) ||
+            !try_join_u16(cur.home_dir, {}, u"C:\\users\\", me))
+            return;
         cur.priv = USER_PRIV_USER_;
         cur.flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_;
         cur.rid = 1000;
         cur.sid = me_sid;
         cur.builtin = true;
-        users.push_back(cur);
+        init_users.push_back(std::move(cur));
 
         if (!ieq_u16(me, u"Administrator")) {
             UserRec adm;
-            adm.name = u"Administrator";
-            adm.full_name = u"Administrator";
-            adm.comment = u"Built-in account for administering the computer/domain";
+            if (!try_assign_u16(adm.name, u"Administrator") || !try_assign_u16(adm.full_name, u"Administrator") ||
+                !try_assign_u16(adm.comment, u"Built-in account for administering the computer/domain"))
+                return;
             adm.priv = USER_PRIV_ADMIN_;
             adm.flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_ | UF_DONT_EXPIRE_PASSWD_;
             adm.rid = 500;
             adm.sid = admin_sid;
             adm.builtin = true;
-            users.push_back(adm);
+            init_users.push_back(std::move(adm));
         }
         if (!ieq_u16(me, u"Guest")) {
             UserRec gst;
-            gst.name = u"Guest";
-            gst.full_name = u"Guest";
-            gst.comment = u"Built-in account for guest access to the computer/domain";
+            if (!try_assign_u16(gst.name, u"Guest") || !try_assign_u16(gst.full_name, u"Guest") ||
+                !try_assign_u16(gst.comment, u"Built-in account for guest access to the computer/domain"))
+                return;
             gst.priv = USER_PRIV_GUEST_;
             gst.flags = UF_SCRIPT_ | UF_NORMAL_ACCOUNT_ | UF_ACCOUNTDISABLE_ | UF_PASSWD_NOTREQD_;
             gst.rid = 501;
             gst.sid = guest_sid;
             gst.builtin = true;
-            users.push_back(gst);
+            init_users.push_back(std::move(gst));
         }
 
         GlobalGroupRec none_g;
-        none_g.name = u"None";
-        none_g.comment = u"Ordinary users";
+        if (!try_assign_u16(none_g.name, u"None") || !try_assign_u16(none_g.comment, u"Ordinary users") ||
+            !tt::try_vec_grow(none_g.members, init_users.size()))
+            return;
         none_g.rid = 513;
         none_g.sid = tt_sec::none_group_sid();
-        for (const auto &u : users) none_g.members.push_back(u.name);
-        groups.push_back(std::move(none_g));
+        for (const auto &u : init_users) {
+            std::u16string nm;
+            if (!try_copy_u16(nm, u.name)) return;
+            none_g.members.push_back(std::move(nm));
+        }
+        init_groups.push_back(std::move(none_g));
 
         LocalGroupRec admins;
-        admins.name = u"Administrators";
-        admins.comment = u"Administrators have complete and unrestricted access to the computer/domain";
+        if (!try_assign_u16(admins.name, u"Administrators") ||
+            !try_assign_u16(admins.comment, u"Administrators have complete and unrestricted access to the computer/domain") ||
+            !tt::try_vec_grow(admins.members, 2u))
+            return;
         admins.rid = 544;
         admins.sid = tt_sec::make_sid(5, { 32, 544 });
         admins.members.push_back(me_sid);
         if (!tt_sec::sid_eq(me_sid.b, admin_sid.b)) admins.members.push_back(admin_sid);
         admins.builtin = true;
-        local_groups.push_back(std::move(admins));
+        init_local_groups.push_back(std::move(admins));
 
         LocalGroupRec usrs;
-        usrs.name = u"Users";
-        usrs.comment = u"Users are prevented from making accidental or intentional system-wide changes";
+        if (!try_assign_u16(usrs.name, u"Users") ||
+            !try_assign_u16(usrs.comment, u"Users are prevented from making accidental or intentional system-wide changes") ||
+            !tt::try_vec_grow(usrs.members, 1u))
+            return;
         usrs.rid = 545;
         usrs.sid = tt_sec::make_sid(5, { 32, 545 });
         usrs.members.push_back(me_sid);
         usrs.builtin = true;
-        local_groups.push_back(std::move(usrs));
+        init_local_groups.push_back(std::move(usrs));
 
         LocalGroupRec gsts;
-        gsts.name = u"Guests";
-        gsts.comment = u"Guests have the same access as members of the Users group by default";
+        if (!try_assign_u16(gsts.name, u"Guests") ||
+            !try_assign_u16(gsts.comment, u"Guests have the same access as members of the Users group by default") ||
+            !tt::try_vec_grow(gsts.members, 1u))
+            return;
         gsts.rid = 546;
         gsts.sid = tt_sec::make_sid(5, { 32, 546 });
         gsts.members.push_back(guest_sid);
         gsts.builtin = true;
-        local_groups.push_back(std::move(gsts));
+        init_local_groups.push_back(std::move(gsts));
 
-        shares.push_back({ u"IPC$",   STYPE_IPC_ | STYPE_SPECIAL_,      u"Remote IPC",    0, SHI_USES_UNLIMITED_, 0, u"",            0 });
-        shares.push_back({ u"ADMIN$", STYPE_DISKTREE_ | STYPE_SPECIAL_, u"Remote Admin",  0, SHI_USES_UNLIMITED_, 0, u"C:\\Windows", 0 });
-        shares.push_back({ u"C$",     STYPE_DISKTREE_ | STYPE_SPECIAL_, u"Default share", 0, SHI_USES_UNLIMITED_, 0, u"C:\\",        0 });
+        auto add_share = [&](const char16_t *nm, DWORD tp, const char16_t *rem, const char16_t *pth) -> bool {
+            ShareRec s{};
+            if (!try_assign_u16(s.netname, nm) || !try_assign_u16(s.remark, rem) || !try_assign_u16(s.path, pth))
+                return false;
+            s.type = tp;
+            s.max_uses = SHI_USES_UNLIMITED_;
+            init_shares.push_back(std::move(s));
+            return true;
+        };
+        if (!add_share(u"IPC$",   STYPE_IPC_ | STYPE_SPECIAL_,      u"Remote IPC",    u"") ||
+            !add_share(u"ADMIN$", STYPE_DISKTREE_ | STYPE_SPECIAL_, u"Remote Admin",  u"C:\\Windows") ||
+            !add_share(u"C$",     STYPE_DISKTREE_ | STYPE_SPECIAL_, u"Default share", u"C:\\"))
+            return;
+
+        users = std::move(init_users);
+        groups = std::move(init_groups);
+        local_groups = std::move(init_local_groups);
+        shares = std::move(init_shares);
+        initialized = true;
     }
 
     UserRec *find_user_locked(const std::u16string &name)
@@ -1301,36 +1365,35 @@ struct NetState {
         return false;
     }
 
-    void describe_sid_locked(const tt_sec::sid_buf &sid, std::u16string &name_out, std::u16string &dom_name_out, DWORD &usage_out)
+    bool describe_sid_locked(const tt_sec::sid_buf &sid, const std::u16string &comp,
+                             std::u16string &name_out, std::u16string &dom_name_out, DWORD &usage_out)
     {
-        std::u16string comp = local_computer_u16();
         if (const UserRec *u = find_user_by_sid_locked(sid.b)) {
-            name_out = u->name;
-            dom_name_out = comp + u"\\" + u->name;
+            if (!try_copy_u16(name_out, u->name) || !try_join_u16(dom_name_out, comp, u"\\", u->name)) return false;
             usage_out = 1; /* SidTypeUser */
-            return;
+            return true;
         }
         for (const auto &g : groups) {
             if (tt_sec::sid_eq(g.sid.b, sid.b)) {
-                name_out = g.name;
-                dom_name_out = comp + u"\\" + g.name;
+                if (!try_copy_u16(name_out, g.name) || !try_join_u16(dom_name_out, comp, u"\\", g.name)) return false;
                 usage_out = 2; /* SidTypeGroup */
-                return;
+                return true;
             }
         }
         for (const auto &lg : local_groups) {
             if (tt_sec::sid_eq(lg.sid.b, sid.b)) {
-                name_out = lg.name;
-                dom_name_out = u"BUILTIN\\" + lg.name;
+                if (!try_copy_u16(name_out, lg.name) || !try_join_u16(dom_name_out, {}, u"BUILTIN\\", lg.name)) return false;
                 usage_out = 4; /* SidTypeAlias */
-                return;
+                return true;
             }
         }
         char *ss = tt_sec::sid_string(sid.b);
-        name_out = ss ? tt_utf8_to_u16(ss) : u"";
+        std::u16string u16 = ss ? tt_utf8_to_u16(ss) : std::u16string();
         free(ss);
-        dom_name_out = name_out;
+        if (!try_copy_u16(dom_name_out, u16)) return false;
+        name_out = std::move(u16);
         usage_out = 8; /* SidTypeUnknown */
+        return true;
     }
 };
 
@@ -1668,8 +1731,15 @@ static WINAPI DWORD tt_NetWkstaTransportEnum(LPCWSTR servername, DWORD level, LP
     {
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
+        size_t need = 0;
+        if (!tt::checked_add(all.size(), st.custom_wksta_transports.size(), &need) ||
+            !tt::try_vec_grow(all, need))
+            return ERROR_NOT_ENOUGH_MEMORY;
         for (const auto &c : st.custom_wksta_transports) {
-            all.push_back({ c.name, c.address, c.qos, c.vcs, c.wan_ish });
+            XportItem xi{ {}, {}, c.qos, c.vcs, c.wan_ish };
+            if (!try_copy_u16(xi.name, c.name) || !try_copy_u16(xi.addr, c.address))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            all.push_back(std::move(xi));
         }
     }
     auto key_of = [](const XportItem &x) -> const std::u16string & { return x.name; };
@@ -1849,7 +1919,11 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
     if (level >= 502) {   /* SERVER_INFO_502/503: server tunables, all defaults (0); 503 adds the domain */
         struct SERVER_INFO_503_ { DWORD a[18]; LPWSTR domain; DWORD b[23]; };
         std::u16string wg;
-        { auto &st = net_state(); tt::ScopedLock lk(st.mu); wg = st.join_name; }
+        {
+            auto &st = net_state();
+            tt::ScopedLock lk(st.mu);
+            if (!try_copy_u16(wg, st.join_name)) return ERROR_NOT_ENOUGH_MEMORY;
+        }
         FlatBuf fb;
         fb.reserve_bytes(level == 502 ? 18 * sizeof(DWORD) : sizeof(SERVER_INFO_503_), 8);
         if (level == 503) fb.reserve_str(wg);
@@ -1861,12 +1935,16 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
     }
 
     std::u16string comp, comment;
+    bool empty_comp = false;
     {
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
-        comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
-        comment = st.server_comment;
+        empty_comp = st.primary_computer_name.empty();
+        if ((!empty_comp && !try_copy_u16(comp, st.primary_computer_name)) ||
+            !try_copy_u16(comment, st.server_comment))
+            return ERROR_NOT_ENOUGH_MEMORY;
     }
+    if (empty_comp) comp = local_computer_u16();
     std::u16string upath = u"C:\\Users";
     FlatBuf fb;
     struct SERVER_INFO_103_ : SERVER_INFO_102_ { DWORD sv103_capabilities; };   /* 103: 102 + capabilities (0) */
@@ -2934,7 +3012,7 @@ static WINAPI DWORD tt_NetUserGetInfo(LPCWSTR server, LPCWSTR user, DWORD level,
         st.ensure_init_locked();
         UserRec *u = st.find_user_locked(uname);
         if (!u) return NERR_UserNotFound_;
-        found = u->public_copy();
+        if (!u->try_public_copy(&found)) return ERROR_NOT_ENOUGH_MEMORY;
     }
     std::vector<UserRec> one = { std::move(found) };
     return pack_user_info(one, level, MAX_PREFERRED_LEN_, buf, nullptr, nullptr);
@@ -2962,6 +3040,7 @@ static WINAPI DWORD tt_NetUserEnum(LPCWSTR servername, DWORD level, DWORD filter
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
         st.ensure_init_locked();
+        if (!tt::try_vec_grow(filtered, st.users.size())) return ERROR_NOT_ENOUGH_MEMORY;
         for (const auto &u : st.users) {
             if (filter != 0) {
                 bool ok = false;
@@ -2972,7 +3051,9 @@ static WINAPI DWORD tt_NetUserEnum(LPCWSTR servername, DWORD level, DWORD filter
                 if ((filter & FILTER_SERVER_) && (u.flags & 0x2000u)) ok = true;
                 if (!ok) continue;
             }
-            filtered.push_back(u.public_copy());
+            UserRec uc;
+            if (!u.try_public_copy(&uc)) return ERROR_NOT_ENOUGH_MEMORY;
+            filtered.push_back(std::move(uc));
         }
     }
     auto key_of = [](const UserRec &u) -> const std::u16string & { return u.name; };
@@ -3152,7 +3233,13 @@ static WINAPI DWORD tt_NetUserGetGroups(LPCWSTR servername, LPCWSTR username, DW
         if (!st.find_user_locked(uname)) return NERR_UserNotFound_;
         for (const auto &g : st.groups) {
             for (const auto &m : g.members) {
-                if (ieq_u16(m, uname)) { matched.push_back({ g.name, g.attributes }); break; }
+                if (ieq_u16(m, uname)) {
+                    std::u16string gn;
+                    if (!try_copy_u16(gn, g.name) || !tt::try_vec_grow(matched, matched.size() + 1u))
+                        return ERROR_NOT_ENOUGH_MEMORY;
+                    matched.push_back({ std::move(gn), g.attributes });
+                    break;
+                }
             }
         }
     }
@@ -3211,7 +3298,13 @@ static WINAPI DWORD tt_NetUserGetLocalGroups(LPCWSTR servername, LPCWSTR usernam
         if (!u) return NERR_UserNotFound_;
         for (const auto &lg : st.local_groups) {
             for (const auto &msid : lg.members) {
-                if (tt_sec::sid_eq(msid.b, u->sid.b)) { matched.push_back(lg.name); break; }
+                if (tt_sec::sid_eq(msid.b, u->sid.b)) {
+                    std::u16string lgn;
+                    if (!try_copy_u16(lgn, lg.name) || !tt::try_vec_grow(matched, matched.size() + 1u))
+                        return ERROR_NOT_ENOUGH_MEMORY;
+                    matched.push_back(std::move(lgn));
+                    break;
+                }
             }
         }
     }
@@ -3503,16 +3596,20 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
     switch (level) {
     case 0: {
         if (!ieq_u16(nn, u->name) && st.find_user_locked(nn)) return NERR_UserExists_;
-        std::u16string old_name = u->name;
-        u->name = nn;
         for (auto &g : st.groups)
             for (auto &m : g.members)
-                if (ieq_u16(m, old_name)) m = nn;
+                if (ieq_u16(m, u->name) && !tt::try_str_reserve(m, nn.size()))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+        std::u16string old_name = std::move(u->name);
+        u->name = std::move(nn);
+        for (auto &g : st.groups)
+            for (auto &m : g.members)
+                if (ieq_u16(m, old_name)) m = u->name;
         return NERR_Success_;
     }
     case 1: case 2: case 3: case 4: {
         if (has_pw && pw.size() < st.modal_min_passwd_len) return NERR_PasswordTooShort_;
-        if (has_pw) { wipe_u16(u->password); u->password = pw; }
+        if (has_pw) { wipe_u16(u->password); u->password = std::move(pw); }
         u->priv = priv_val;
         u->home_dir = std::move(hd);
         u->comment = std::move(cmt);
@@ -3527,7 +3624,7 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
     case 1003: {
         if (pw.size() < st.modal_min_passwd_len) return NERR_PasswordTooShort_;
         wipe_u16(u->password);
-        u->password = pw;
+        u->password = std::move(pw);
         return NERR_Success_;
     }
     case 1005: case 1008: case 1017: case 1024: case 1025: case 1051: {
@@ -3673,7 +3770,12 @@ static WINAPI DWORD tt_NetQueryDisplayInformation(LPCWSTR servername, DWORD leve
             auto &st = net_state();
             tt::ScopedLock lk(st.mu);
             st.ensure_init_locked();
-            for (const auto &u : st.users) sorted.push_back(u.public_copy());
+            if (!tt::try_vec_grow(sorted, st.users.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            for (const auto &u : st.users) {
+                UserRec uc;
+                if (!u.try_public_copy(&uc)) return ERROR_NOT_ENOUGH_MEMORY;
+                sorted.push_back(std::move(uc));
+            }
         }
         std::sort(sorted.begin(), sorted.end(), [](const UserRec &a, const UserRec &b) {
             return iless_u16(a.name, b.name);
@@ -3715,7 +3817,16 @@ static WINAPI DWORD tt_NetQueryDisplayInformation(LPCWSTR servername, DWORD leve
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
         st.ensure_init_locked();
-        sorted = st.groups;
+        if (!tt::try_vec_grow(sorted, st.groups.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        for (const auto &g : st.groups) {
+            GlobalGroupRec gc;
+            if (!try_copy_u16(gc.name, g.name) || !try_copy_u16(gc.comment, g.comment))
+                return ERROR_NOT_ENOUGH_MEMORY;
+            gc.rid = g.rid;
+            gc.attributes = g.attributes;
+            gc.sid = g.sid;
+            sorted.push_back(std::move(gc));
+        }
     }
     std::sort(sorted.begin(), sorted.end(), [](const GlobalGroupRec &a, const GlobalGroupRec &b) {
         return iless_u16(a.name, b.name);
@@ -3766,9 +3877,19 @@ static WINAPI DWORD tt_NetGetDisplayInformationIndex(LPCWSTR servername, DWORD l
         tt::ScopedLock lk(st.mu);
         st.ensure_init_locked();
         if (level == 1) {
-            for (const auto &u : st.users) names.push_back(u.name);
+            if (!tt::try_vec_grow(names, st.users.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            for (const auto &u : st.users) {
+                std::u16string nm;
+                if (!try_copy_u16(nm, u.name)) return ERROR_NOT_ENOUGH_MEMORY;
+                names.push_back(std::move(nm));
+            }
         } else {
-            for (const auto &g : st.groups) names.push_back(g.name);
+            if (!tt::try_vec_grow(names, st.groups.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            for (const auto &g : st.groups) {
+                std::u16string nm;
+                if (!try_copy_u16(nm, g.name)) return ERROR_NOT_ENOUGH_MEMORY;
+                names.push_back(std::move(nm));
+            }
         }
     }
     std::sort(names.begin(), names.end(), iless_u16);
@@ -4459,6 +4580,7 @@ static WINAPI DWORD tt_NetLocalGroupGetMembers(LPCWSTR servername, LPCWSTR local
         std::u16string dom_name;
         std::u16string key;
     };
+    std::u16string comp = local_computer_u16();
     std::vector<MemberItem> all_items;
     {
         auto &st = net_state();
@@ -4466,14 +4588,16 @@ static WINAPI DWORD tt_NetLocalGroupGetMembers(LPCWSTR servername, LPCWSTR local
         st.ensure_init_locked();
         LocalGroupRec *g = st.find_local_group_locked(gname);
         if (!g) return NERR_GroupNotFound_;
+        if (!tt::try_vec_grow(all_items, g->members.size())) return ERROR_NOT_ENOUGH_MEMORY;
         for (size_t i = 0; i < g->members.size(); i++) {
             MemberItem mi{};
             mi.sid = g->members[i];
-            st.describe_sid_locked(mi.sid, mi.name, mi.dom_name, mi.usage);
-            mi.key = sid_hex_key(mi.sid);
+            if (!st.describe_sid_locked(mi.sid, comp, mi.name, mi.dom_name, mi.usage))
+                return ERROR_NOT_ENOUGH_MEMORY;
             all_items.push_back(std::move(mi));
         }
     }
+    for (auto &mi : all_items) mi.key = sid_hex_key(mi.sid);
     auto key_of = [](const MemberItem &m) -> const std::u16string & { return m.key; };
     std::sort(all_items.begin(), all_items.end(), [&](const MemberItem &a, const MemberItem &b) { return iless_u16(a.key, b.key); });
     DWORD_PTR prev_rh = resumehandle ? *resumehandle : 0;

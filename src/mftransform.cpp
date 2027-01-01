@@ -4799,6 +4799,7 @@ public:
                 ob.pSample->Release();
                 if (frame.empty()) return false;
                 tt::ScopedLock l(mp3_lock_);
+                if (!tt::try_vec_grow(mp3_frames_, mp3_frames_.size() + 1)) return false;
                 mp3_frames_.push_back(std::move(frame));
                 return true;
             };
@@ -5627,7 +5628,21 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
     std::vector<Candidate> all, res;
     if (flags & 0x10) {
         tt::ScopedLock l(local_lock);
-        for (auto &c : local_mfts) if (tt_guid_eq(category, null) || tt_guid_eq(c.category, category)) { all.push_back(c); if (c.factory) c.factory->pin(); }
+        for (auto &c : local_mfts) {
+            if (!tt_guid_eq(category, null) && !tt_guid_eq(c.category, category)) continue;
+            Candidate copy;
+            copy.clsid = c.clsid; copy.category = c.category; copy.flags = c.flags; copy.factory = c.factory;
+            if (!tt::try_str_reserve(copy.name, c.name.size()) ||
+                !tt::try_vec_grow(copy.in, c.in.size()) ||
+                !tt::try_vec_grow(copy.out, c.out.size()) ||
+                !tt::try_vec_grow(all, all.size() + 1))
+                break;
+            copy.name = c.name;
+            copy.in = c.in;
+            copy.out = c.out;
+            all.push_back(std::move(copy));
+            if (c.factory) c.factory->pin();
+        }
     }
     const size_t locals = all.size();
     for (auto &m : builtin_mfts) {

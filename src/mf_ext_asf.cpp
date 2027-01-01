@@ -350,6 +350,28 @@ HRESULT clone_type(IMFMediaType_ *src, IMFMediaType_ **out)
 
 /* ---------------------------------------------------------------- stream configuration */
 struct PayloadExt { GUID id; WORD data_size; std::vector<BYTE> info; };
+static bool copy_payload_ext(const PayloadExt &src, PayloadExt *dst)
+{
+    dst->id = src.id;
+    dst->data_size = src.data_size;
+    dst->info.clear();
+    if (!src.info.empty()) {
+        if (!tt::try_vec_grow(dst->info, src.info.size())) return false;
+        dst->info.assign(src.info.begin(), src.info.end());
+    }
+    return true;
+}
+static bool copy_payload_exts(const std::vector<PayloadExt> &src, std::vector<PayloadExt> *dst)
+{
+    dst->clear();
+    if (!tt::try_vec_grow(*dst, src.size())) return false;
+    for (const PayloadExt &e : src) {
+        PayloadExt ce;
+        if (!copy_payload_ext(e, &ce)) { dst->clear(); return false; }
+        dst->push_back(std::move(ce));
+    }
+    return true;
+}
 
 pthread_mutex_t stream_cfg_live_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<const void *> live_stream_configs;
@@ -361,10 +383,12 @@ class StreamConfig final : public Attributes<StreamConfig, IMFASFStreamConfig_> 
     std::vector<PayloadExt> exts_;
 public:
     StreamConfig() = default;
-    void TT_NOSP publish()
+    bool publish()
     {
         tt::ScopedLock l(stream_cfg_live_lock);
+        if (!tt::try_hash_insert_probe(live_stream_configs)) return false;
         live_stream_configs.insert(static_cast<IMFASFStreamConfig_ *>(this));
+        return true;
     }
     void unreg()
     {
@@ -486,7 +510,7 @@ public:
         {
             tt::CallLock l(&lock_);
             if (i >= exts_.size()) return MF_E_INVALIDINDEX;
-            e = exts_[i];
+            if (!copy_payload_ext(exts_[i], &e)) return E_OUTOFMEMORY;
         }
         if (id) *id = e.id;
         if (data_size) *data_size = e.data_size;
@@ -503,9 +527,14 @@ public:
     HRESULT WINAPI AddPayloadExtension(GUID id, WORD data_size, BYTE *info, DWORD info_size) override
     {
         if (info_size > 0xFFFF || (info_size && (!info || !tt_mem_readable(info, info_size)))) return E_INVALIDARG;
-        PayloadExt e{ id, data_size, std::vector<BYTE>(info, info + info_size) };
+        PayloadExt e{ id, data_size, {} };
+        if (info_size) {
+            if (!tt::try_vec_grow(e.info, info_size)) return E_OUTOFMEMORY;
+            e.info.assign(info, info + info_size);
+        }
         tt::CallLock l(&lock_);
         if (exts_.size() >= 0xFFFF) return E_INVALIDARG;
+        if (!tt::try_vec_grow(exts_, exts_.size() + 1)) return E_OUTOFMEMORY;
         exts_.push_back(std::move(e));
         return S_OK;
     }
@@ -524,15 +553,24 @@ public:
         StreamConfig *c = new (std::nothrow) StreamConfig;
         if (!c) return nullptr;
         ObjRef<IMFMediaType_> *t = nullptr;
+        bool ok = true;
         {
             tt::CallLock l(&lock_);
-            c->items_ = items_;
-            c->number_ = __atomic_load_n(&number_, __ATOMIC_ACQUIRE);
-            c->exts_ = exts_;
-            t = type_;
-            if (t) t->grab();
+            if (!tt::try_vec_grow(c->items_, items_.size()) || !copy_payload_exts(exts_, &c->exts_)) {
+                ok = false;
+            } else {
+                for (const auto &it : items_) {
+                    tt_mfattr::Value cv;
+                    if (!tt_mfattr::copy_value(it.second, &cv)) { ok = false; break; }
+                    c->items_.emplace_back(it.first, std::move(cv));
+                }
+            }
+            if (ok) {
+                c->number_ = __atomic_load_n(&number_, __ATOMIC_ACQUIRE);
+                t = type_;
+                if (t) t->grab();
+            }
         }
-        bool ok = true;
         if (t) {
             IMFMediaType_ *ct = nullptr;
             if (clone_type(t->ptr, &ct) < 0) {
@@ -543,20 +581,27 @@ public:
             }
             t->drop();
         }
-        if (!ok) { c->Release(); return nullptr; }
-        c->publish();
+        if (!ok || !c->publish()) { c->Release(); return nullptr; }
         return c;
     }
     /* snapshot for the header writer and the mux */
-    void snapshot(WORD *number, IMFMediaType_ **type, std::vector<PayloadExt> *exts)
+    bool snapshot(WORD *number, IMFMediaType_ **type, std::vector<PayloadExt> *exts)
     {
         ObjRef<IMFMediaType_> *t = nullptr;
+        bool ok = true;
         {
             tt::CallLock l(&lock_);
             *number = __atomic_load_n(&number_, __ATOMIC_ACQUIRE);
-            t = type_;
-            if (t) t->grab();
-            if (exts) *exts = exts_;
+            if (exts && !copy_payload_exts(exts_, exts)) {
+                ok = false;
+            } else {
+                t = type_;
+                if (t) t->grab();
+            }
+        }
+        if (!ok) {
+            *type = nullptr;
+            return false;
         }
         if (t) {
             t->ptr->AddRef();
@@ -565,6 +610,7 @@ public:
         } else {
             *type = nullptr;
         }
+        return true;
     }
     void set_number_unchecked(WORD n) { __atomic_store_n(&number_, n, __ATOMIC_RELEASE); }
     void set_type_owned(IMFMediaType_ *t)
@@ -575,7 +621,13 @@ public:
         { tt::CallLock l(&lock_); old = type_; type_ = next; }
         if (old) old->drop();
     }
-    void add_ext(PayloadExt e) { tt::CallLock l(&lock_); exts_.push_back(std::move(e)); }
+    bool add_ext(PayloadExt e)
+    {
+        tt::CallLock l(&lock_);
+        if (!tt::try_vec_grow(exts_, exts_.size() + 1)) return false;
+        exts_.push_back(std::move(e));
+        return true;
+    }
 };
 
 StreamConfig *acquire_own_stream_config(IMFASFStreamConfig_ *p)
@@ -645,10 +697,10 @@ HRESULT copy_stream_config(IMFASFStreamConfig_ *src, StreamConfig **out)
             gbuf_undo.end();
             tt_heap_free(gbuf);
         }
-        if (hr >= 0) c->add_ext(std::move(e));
+        if (hr >= 0 && !c->add_ext(std::move(e))) hr = E_OUTOFMEMORY;
     }
     if (hr < 0) { c_undo.end(); c->Release(); return hr; }
-    c->publish();
+    if (!c->publish()) { c_undo.end(); c->Release(); return E_OUTOFMEMORY; }
     c_undo.end();
     *out = c;
     return S_OK;
@@ -953,11 +1005,16 @@ public:
         WORD num = c->GetStreamNumber();
         if (!num || num > MAX_STREAM_NUMBER) { c->Release(); return MF_E_INVALIDSTREAMNUMBER; }
         StreamConfig *old = nullptr;
+        bool oom = false;
         {
             tt::CallLock l(&lock_);
             for (StreamConfig *&s : streams_) if (s->GetStreamNumber() == num) { old = s; s = c; break; }
-            if (!old) streams_.push_back(c);
+            if (!old) {
+                if (!tt::try_vec_grow(streams_, streams_.size() + 1)) oom = true;
+                else streams_.push_back(c);
+            }
         }
+        if (oom) { c->Release(); return E_OUTOFMEMORY; }
         if (old) old->Release();
         return S_OK;
     }
@@ -982,7 +1039,7 @@ public:
         HRESULT hr = c->SetMediaType(type);
         c_undo.end();
         if (hr < 0) { c->Release(); return hr; }
-        c->publish();
+        if (!c->publish()) { c->Release(); return E_OUTOFMEMORY; }
         IMFASFStreamConfig_ *out_p = c;
         if (!tt_probe_poke_copy(out, &out_p, sizeof out_p)) {
             c->Release();
@@ -1016,8 +1073,13 @@ public:
         MutualExclusion *c = nullptr;
         HRESULT hr = copy_mutex(m, &c);
         if (hr < 0) return hr;
-        tt::CallLock l(&lock_);
-        mutexes_.push_back(c);
+        bool oom = false;
+        {
+            tt::CallLock l(&lock_);
+            if (!tt::try_vec_grow(mutexes_, mutexes_.size() + 1)) oom = true;
+            else mutexes_.push_back(c);
+        }
+        if (oom) { c->Release(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveMutualExclusion(DWORD i) override
@@ -1490,7 +1552,7 @@ public:
             WORD num = 0;
             IMFMediaType_ *t = nullptr;
             std::vector<PayloadExt> exts;
-            s->snapshot(&num, &t, &exts);
+            if (!s->snapshot(&num, &t, &exts)) { hr = E_OUTOFMEMORY; break; }
             GUID stype = {};
             std::vector<uint8_t> ts;
             hr = t ? type_specific_from_media_type(t, &stype, &ts) : MF_E_INVALIDMEDIATYPE;
@@ -1635,7 +1697,7 @@ public:
         if (!c) { t->Release(); return E_OUTOFMEMORY; }
         c->set_number_unchecked(num);
         c->set_type_owned(t);
-        c->publish();
+        if (!c->publish()) { c->Release(); return E_OUTOFMEMORY; }
         return prof->add_stream(c);
     }
     static HRESULT parse_header_extension(tt::ByteReader r, Profile *prof)
@@ -1688,14 +1750,17 @@ public:
             existing->Release();
         }
         HRESULT hr = S_OK;
-        if (c) { for (PayloadExt &e : exts) c->add_ext(std::move(e)); c->Release(); }
-        else {
+        if (c) {
+            for (PayloadExt &e : exts) if (!c->add_ext(std::move(e))) { hr = E_OUTOFMEMORY; break; }
+            c->Release();
+        } else {
             c = new (std::nothrow) StreamConfig;
             if (!c) return E_OUTOFMEMORY;
             c->set_number_unchecked(num);
-            for (PayloadExt &e : exts) c->add_ext(std::move(e));
-            c->publish();
-            hr = prof->add_stream(c);
+            for (PayloadExt &e : exts) if (!c->add_ext(std::move(e))) { hr = E_OUTOFMEMORY; break; }
+            if (hr >= 0 && !c->publish()) hr = E_OUTOFMEMORY;
+            if (hr < 0) c->Release();
+            else hr = prof->add_stream(c);
         }
         if (hr >= 0 && r.remaining() >= 24) {   /* an embedded Stream Properties Object */
             GUID g; uint64_t osize = 0;
@@ -2185,7 +2250,7 @@ public:
         for (StreamConfig *s : ss) {
             Stream st = {};
             IMFMediaType_ *t = nullptr;
-            s->snapshot(&st.number, &t, &st.exts);
+            if (!s->snapshot(&st.number, &t, &st.exts)) { hr = E_OUTOFMEMORY; break; }
             GUID major = {};
             if (t) { t->GetGUID(MF_MT_MAJOR_TYPE, &major); t->Release(); }
             st.audio = guid_eq(major, MFMediaType_Audio);
@@ -2195,7 +2260,7 @@ public:
             streams.push_back(std::move(st));
         }
         release_all(ss);
-        if (streams.empty()) hr = MF_E_NOT_INITIALIZED;
+        if (hr >= 0 && streams.empty()) hr = MF_E_NOT_INITIALIZED;
         return hr;
     }
     Stream *find(WORD n) { for (Stream &s : streams) if (s.number == n) return &s; return nullptr; }
@@ -3151,10 +3216,12 @@ class ReadResult final : public tt::Com<ReadResult, tt::IUnknown> {
 public:
     ULONG got = 0;
     ReadResult() = default;
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(read_result_live_lock);
+        if (!tt::try_hash_insert_probe(live_read_results)) return false;
         live_read_results.insert(static_cast<tt::IUnknown *>(this));
+        return true;
     }
     void unreg()
     {
@@ -3297,7 +3364,7 @@ public:
         ReadResult *rr = new (std::nothrow) ReadResult;
         if (!rr) return E_OUTOFMEMORY;
         HRESULT read_hr = Read(buf, n, &rr->got);
-        rr->publish();
+        if (!rr->publish()) { rr->Release(); return E_OUTOFMEMORY; }
         IMFAsyncResult_ *r = nullptr;
         HRESULT hr = tt_mf_create_async_result(rr, cb, state, &r);
         rr->Release();
@@ -4287,7 +4354,10 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
         hr = c->SetMediaType(t);
         c->set_number_unchecked(num++);
         c_undo.end();
-        if (hr >= 0) { c->publish(); hr = p->add_stream(c); }
+        if (hr >= 0) {
+            if (!c->publish()) { c->Release(); hr = E_OUTOFMEMORY; }
+            else hr = p->add_stream(c);
+        }
         else c->Release();
     }
     AsfSink *sink = nullptr;
@@ -4381,7 +4451,10 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
                 if (hr >= 0) hr = c->SetMediaType(t);
                 c->set_number_unchecked(num);
                 c_undo.end();
-                if (hr >= 0) { c->publish(); hr = p->add_stream(c); c = nullptr; }
+                if (hr >= 0) {
+                    if (!c->publish()) hr = E_OUTOFMEMORY;
+                    else { hr = p->add_stream(c); c = nullptr; }
+                }
             }
         }
         if (c) c->Release();

@@ -47,7 +47,7 @@ extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* 
 /* ================================================================== startup */
 
 static pthread_mutex_t g_mf_sock_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<bool> g_mf_sock_stack;
+static std::vector<uint8_t> g_mf_sock_stack;
 static uint32_t g_mf_sock_refs = 0;
 
 bool tt_mf_started(void) { return tt_rtwq_started(); }
@@ -63,9 +63,20 @@ static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
     HRESULT hr = tt_rtwq_startup();
     if (hr >= 0) {
         bool sock = !(flags & 1u /* MFSTARTUP_NOSOCKET */);
-        tt::ScopedLock l(g_mf_sock_lock);
-        g_mf_sock_stack.push_back(sock);
-        if (sock) g_mf_sock_refs++;
+        bool oom = false;
+        {
+            tt::ScopedLock l(g_mf_sock_lock);
+            if (!tt::try_vec_grow(g_mf_sock_stack, g_mf_sock_stack.size() + 1)) {
+                oom = true;
+            } else {
+                g_mf_sock_stack.push_back(sock ? 1u : 0u);
+                if (sock) g_mf_sock_refs++;
+            }
+        }
+        if (oom) {
+            tt_rtwq_shutdown();
+            return E_OUTOFMEMORY;
+        }
     }
     return hr;
 }
@@ -75,7 +86,7 @@ static WINAPI HRESULT tt_MFShutdown(void)
     if (hr >= 0) {
         tt::ScopedLock l(g_mf_sock_lock);
         if (!g_mf_sock_stack.empty()) {
-            bool sock = g_mf_sock_stack.back();
+            bool sock = g_mf_sock_stack.back() != 0;
             g_mf_sock_stack.pop_back();
             if (sock && g_mf_sock_refs > 0) g_mf_sock_refs--;
         }

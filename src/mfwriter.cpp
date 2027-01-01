@@ -2013,6 +2013,11 @@ public:
                 delete s;
                 return MF_E_INVALIDREQUEST;
             }
+            if (!tt::try_vec_grow(streams_, streams_.size() + 1)) {
+                l.unlock();
+                delete s;
+                return E_OUTOFMEMORY;
+            }
             idx = (DWORD)streams_.size();
             streams_.push_back(s);
             refs.give(target);

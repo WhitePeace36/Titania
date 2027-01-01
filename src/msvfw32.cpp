@@ -3362,6 +3362,7 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
                 if (!ic.driver_path.empty()) copy_wstr_w(it.info.szDriver, 128, (const WCHAR *)ic.driver_path.c_str());
                 it.enumerable = !(ic.flags & ICINSTALL_DRIVER_);
             }
+            if (!tt::try_vec_grow(snap, snap.size() + 1)) return FALSE;
             snap.push_back(it);
         }
     }
@@ -3382,6 +3383,7 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
         it.info.fccHandler = b.fccHandler;
         it.info.dwVersionICM = ICVERSION_;
         copy_wstr_n(it.info.szDriver, 128, b.driver);
+        if (!tt::try_vec_grow(snap, snap.size() + 1)) return FALSE;
         snap.push_back(it);
     }
 
@@ -3467,7 +3469,14 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
         tt::ScopedLock l(g_ic_lock);
         for (const auto &ic : g_installed) {
             if (ic.fccType == ft && ic.fccHandler == fh) {
-                found = ic;
+                if ((ic.flags & ICINSTALL_DRIVER_) && !tt::try_str_reserve(found.driver_path, ic.driver_path.size()))
+                    return nullptr;
+                found.fccType = ic.fccType;
+                found.fccHandler = ic.fccHandler;
+                found.flags = ic.flags;
+                found.proc = ic.proc;
+                found.hdrv = ic.hdrv;
+                if (ic.flags & ICINSTALL_DRIVER_) found.driver_path = ic.driver_path;
                 has_inst = true;
                 break;
             }
@@ -3490,6 +3499,11 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
             e->owns_hdrv = false;
             e->ready = true;
             tt::ScopedLock l(g_ic_lock);
+            if (!tt::try_vec_grow(g_hics, g_hics.size() + 1)) {
+                l.unlock();
+                delete e;
+                return nullptr;
+            }
             if ((g_next_hic += 4) == 0) g_next_hic = 0x40410000u;
             HANDLE h = (HANDLE)g_next_hic;
             e->h = h;

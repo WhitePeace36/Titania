@@ -824,16 +824,26 @@ static WINAPI HRESULT tt_SLGetSLIDList(HSLC hSLC, SLIDTYPE eQueryIdType, const S
         results.push_back(WINDOWS_PRO_SKU_ID);
     } else if ((eReturnIdType == SL_ID_LICENSE_FILE || eReturnIdType == SL_ID_LICENSE ||
                 eReturnIdType == SL_ID_ALL_LICENSE_FILES || eReturnIdType == SL_ID_ALL_LICENSES) && query_matches()) {
+        bool oom = false;
         pthread_mutex_lock(&sl_lock);
-        for (const auto &kv : sl_licenses) results.push_back(kv.first);
+        if (!tt::try_vec_grow(results, sl_licenses.size())) oom = true;
+        else for (const auto &kv : sl_licenses) results.push_back(kv.first);
         pthread_mutex_unlock(&sl_lock);
+        if (oom) return E_OUTOFMEMORY;
     } else if (eReturnIdType == SL_ID_PKEY && query_matches()) {
+        bool oom = false;
         pthread_mutex_lock(&sl_lock);
-        if (!sl_default_pkey_uninstalled) results.push_back(WINDOWS_PRO_PKEY_ID);
-        for (const auto &kv : sl_pkeys) {
-            if (!(kv.first == WINDOWS_PRO_PKEY_ID)) results.push_back(kv.first);
+        size_t need = sl_pkeys.size() + (sl_default_pkey_uninstalled ? 0u : 1u);
+        if (!tt::try_vec_grow(results, need)) {
+            oom = true;
+        } else {
+            if (!sl_default_pkey_uninstalled) results.push_back(WINDOWS_PRO_PKEY_ID);
+            for (const auto &kv : sl_pkeys) {
+                if (!(kv.first == WINDOWS_PRO_PKEY_ID)) results.push_back(kv.first);
+            }
         }
         pthread_mutex_unlock(&sl_lock);
+        if (oom) return E_OUTOFMEMORY;
     }
 
     if (results.empty()) return SL_E_VALUE_NOT_FOUND;
@@ -1253,14 +1263,20 @@ static WINAPI HRESULT tt_SLGetInstalledProductKeyIds(HSLC hSLC, const SLID *pPro
     if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
 
     std::vector<SLID> ids;
+    bool oom = false;
     pthread_mutex_lock(&sl_lock);
-    if (sku_id == WINDOWS_PRO_SKU_ID && !sl_default_pkey_uninstalled)
-        ids.push_back(WINDOWS_PRO_PKEY_ID);
-    for (const auto &kv : sl_pkeys) {
-        if (kv.second.sku_id == sku_id && !(kv.first == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled))
-            ids.push_back(kv.first);
+    if (!tt::try_vec_grow(ids, sl_pkeys.size() + 1u)) {
+        oom = true;
+    } else {
+        if (sku_id == WINDOWS_PRO_SKU_ID && !sl_default_pkey_uninstalled)
+            ids.push_back(WINDOWS_PRO_PKEY_ID);
+        for (const auto &kv : sl_pkeys) {
+            if (kv.second.sku_id == sku_id && !(kv.first == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled))
+                ids.push_back(kv.first);
+        }
     }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) return E_OUTOFMEMORY;
 
     if (ids.empty()) return SL_E_VALUE_NOT_FOUND;
 
@@ -1287,8 +1303,15 @@ static WINAPI HRESULT tt_SLSetCurrentProductKey(HSLC hSLC, const SLID *pProductS
     pthread_mutex_lock(&sl_lock);
     bool exists = (sl_pkeys.find(pkid) != sl_pkeys.end()) ||
                   (pkid == WINDOWS_PRO_PKEY_ID && !sl_default_pkey_uninstalled);
-    if (exists) sl_current_pkey[sku_id] = pkid;
+    bool oom = false;
+    if (exists) {
+        if (sl_current_pkey.find(sku_id) == sl_current_pkey.end() && !tt::try_hash_insert_probe(sl_current_pkey))
+            oom = true;
+        else
+            sl_current_pkey[sku_id] = pkid;
+    }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) return E_OUTOFMEMORY;
     return exists ? S_OK : SL_E_PKEY_NOT_INSTALLED;
 }
 
@@ -1444,8 +1467,16 @@ static WINAPI HRESULT tt_SLPersistRTSPayloadOverride(HSLC hSLC, const SLID *pApp
     /* Per MSDN: 20-bit value in 3 bytes; high nibble of Byte[0] must be zero. */
     if ((data[0] & 0xF0u) != 0) return E_INVALIDARG;
 
+    std::vector<BYTE> v;
+    if (!tt::try_vec_grow(v, 3u)) return E_OUTOFMEMORY;
+    v.assign(data, data + 3);
+
     pthread_mutex_lock(&sl_lock);
-    sl_rts_overrides[sku_id] = std::vector<BYTE>(data, data + 3);
+    if (sl_rts_overrides.find(sku_id) == sl_rts_overrides.end() && !tt::try_hash_insert_probe(sl_rts_overrides)) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_OUTOFMEMORY;
+    }
+    sl_rts_overrides[sku_id] = std::move(v);
     pthread_mutex_unlock(&sl_lock);
     return S_OK;
 }
@@ -1756,11 +1787,18 @@ static WINAPI HRESULT tt_SLFireEvent(HSLC hSLC, LPCWSTR pwszEventId, const SLID 
      * sl_ev_lock -> sl_lock (never reversed). */
     pthread_mutex_lock(&sl_ev_lock);
     pthread_mutex_lock(&sl_lock);
+    bool oom = false;
     for (const auto &e : sl_events) {
-        if (e.event_id == key && e.app_id == app_id && e.dup_handle)
+        if (e.event_id == key && e.app_id == app_id && e.dup_handle) {
+            if (!tt::try_vec_grow(to_signal, to_signal.size() + 1u)) { oom = true; break; }
             to_signal.push_back(e.dup_handle);
+        }
     }
     pthread_mutex_unlock(&sl_lock);
+    if (oom) {
+        pthread_mutex_unlock(&sl_ev_lock);
+        return E_OUTOFMEMORY;
+    }
 
     typedef BOOL (WINAPI *SetEvent_t)(HANDLE);
     static void *s_set_event = nullptr;
@@ -1879,6 +1917,10 @@ static WINAPI HRESULT tt_SLSetAuthenticationData(HSLC hSLC, UINT cbValue, const 
     if (sl_handles.find((uintptr_t)hSLC) == sl_handles.end()) {
         pthread_mutex_unlock(&sl_lock);
         return E_INVALIDARG;
+    }
+    if (sl_auth_data.find((uintptr_t)hSLC) == sl_auth_data.end() && !tt::try_hash_insert_probe(sl_auth_data)) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_OUTOFMEMORY;
     }
     sl_auth_data[(uintptr_t)hSLC] = std::move(data);
     pthread_mutex_unlock(&sl_lock);
@@ -2000,7 +2042,16 @@ static WINAPI HRESULT tt_SLRegisterPlugin(HSLC hSLC, LPCWSTR pwszServiceName, LP
 
     std::u16string key = ascii_lower(svc);
     pthread_mutex_lock(&sl_lock);
-    sl_plugins[key] = SLPluginEntry{ std::move(path), dwFlags };
+    auto it = sl_plugins.find(key);
+    if (it != sl_plugins.end()) {
+        it->second = SLPluginEntry{ std::move(path), dwFlags };
+    } else {
+        if (!tt::try_hash_insert_probe(sl_plugins)) {
+            pthread_mutex_unlock(&sl_lock);
+            return E_OUTOFMEMORY;
+        }
+        sl_plugins.emplace(std::move(key), SLPluginEntry{ std::move(path), dwFlags });
+    }
     pthread_mutex_unlock(&sl_lock);
     return S_OK;
 }
@@ -2082,6 +2133,10 @@ static WINAPI HRESULT tt_SLInstallSAMLicense(const SLID *pApplicationId, UINT cb
     HRESULT cpy_hr = sl_copy_guest_blob(pbXmlLicenseData, cbXmlLicenseData, data);
     if (cpy_hr != S_OK) return cpy_hr;
     pthread_mutex_lock(&sl_lock);
+    if (sl_sam_licenses.find(app_id) == sl_sam_licenses.end() && !tt::try_hash_insert_probe(sl_sam_licenses)) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_OUTOFMEMORY;
+    }
     sl_sam_licenses[app_id] = std::move(data);
     pthread_mutex_unlock(&sl_lock);
     return S_OK;
@@ -2267,6 +2322,11 @@ static WINAPI HRESULT tt_SLpSetActivationInProgress(HSLC hSLC, const SLID *pAppl
     if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
     if (is_null_guid(app_id)) return E_INVALIDARG;
     pthread_mutex_lock(&sl_lock);
+    if (sl_activation_in_progress.find(app_id) == sl_activation_in_progress.end() &&
+        !tt::try_hash_insert_probe(sl_activation_in_progress)) {
+        pthread_mutex_unlock(&sl_lock);
+        return E_OUTOFMEMORY;
+    }
     sl_activation_in_progress.insert(app_id);
     pthread_mutex_unlock(&sl_lock);
     return S_OK;
@@ -2374,6 +2434,11 @@ static WINAPI HRESULT tt_SLpTriggerServiceWorker(DWORD dwFlags)
     std::vector<HANDLE> to_signal;
     pthread_mutex_lock(&sl_ev_lock);
     pthread_mutex_lock(&sl_lock);
+    if (!tt::try_vec_grow(to_signal, sl_events.size())) {
+        pthread_mutex_unlock(&sl_lock);
+        pthread_mutex_unlock(&sl_ev_lock);
+        return E_OUTOFMEMORY;
+    }
     sl_worker_trigger_count++;
     sl_worker_last_flags = dwFlags;
     for (const auto &e : sl_events) {

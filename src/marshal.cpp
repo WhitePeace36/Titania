@@ -766,7 +766,7 @@ struct StubTeardown {
     StubMgr *sm = nullptr;
     tt::IUnknown *identity = nullptr;
     void *orig_vtbl = nullptr;
-    std::vector<tt::IUnknown *> ifaces;
+    std::vector<StubIface> ifaces;
 };
 static void marshal_drain_retired_all(void);
 TT_RETIRE_DRAIN_HOOK(marshal_retire_hook, marshal_drain_retired_all)
@@ -958,7 +958,7 @@ static StubTeardown stub_detach_locked(StubMgr *sm)
     td.sm = sm; /* takes table's cpp_ref */
     td.identity = sm->identity;
     td.orig_vtbl = sm->orig_vtbl;
-    for (auto &it : sm->ifaces) td.ifaces.push_back(it.ptr);
+    td.ifaces = std::move(sm->ifaces);
     sm->ifaces.clear();
     return td;
 }
@@ -968,7 +968,7 @@ static void stub_finish_teardown_now(StubTeardown *td)
     bool vtbl_ok = valid_vtbl_match(td->identity, td->orig_vtbl);
     if (vtbl_ok) {
         while (!td->ifaces.empty()) {
-            tt::IUnknown *p = td->ifaces.back();
+            tt::IUnknown *p = td->ifaces.back().ptr;
             td->ifaces.pop_back();
             if (p) safe_release(p);
         }
@@ -1074,6 +1074,17 @@ static StubMgr *stub_get_or_create(tt::IUnknown *id, long apt, tt::UnwindUndo *s
             ex->addref_cpp();
             winner = ex;
         } else {
+            size_t n1 = 0, n2 = 0, need = 0;
+            if (!tt::hash_insert_probe_bytes(stubs_by_oid, &n1) ||
+                !tt::hash_insert_probe_bytes(stubs_by_id, &n2) ||
+                __builtin_add_overflow(n1, n2, &need) ||
+                !tt::try_alloc_probe(need)) {
+                id_undo.end();
+                l.unlock();
+                delete fresh;
+                safe_release(id);
+                return nullptr;
+            }
             fresh->oid = next_oid++;
             stubs_by_oid[fresh->oid] = stubs_by_id[id] = fresh;
             winner = fresh;

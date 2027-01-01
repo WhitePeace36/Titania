@@ -732,7 +732,7 @@ bool header_has_token_ci(const std::string &val, const char *tok)
     return false;
 }
 
-std::string format_http_date_header()
+size_t format_http_date_header_buf(char *buf, size_t cap)
 {
     static const char days[7][4] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     static const char mons[12][4] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
@@ -740,11 +740,18 @@ std::string format_http_date_header()
     clock_gettime(CLOCK_REALTIME, &ts);
     struct tm tm;
     gmtime_r(&ts.tv_sec, &tm);
-    char buf[64];
-    int n = snprintf(buf, sizeof buf, "Date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n",
+    int n = snprintf(buf, cap, "Date: %s, %02d %s %04d %02d:%02d:%02d GMT\r\n",
                      days[(unsigned)tm.tm_wday % 7], tm.tm_mday, mons[(unsigned)tm.tm_mon % 12],
                      tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
-    return std::string(buf, n > 0 ? (size_t)n : 0);
+    if (n <= 0) { if (cap) buf[0] = '\0'; return 0; }
+    return (size_t)n < cap ? (size_t)n : (cap ? cap - 1u : 0u);
+}
+
+std::string format_http_date_header()
+{
+    char buf[64];
+    size_t n = format_http_date_header_buf(buf, sizeof buf);
+    return std::string(buf, n);
 }
 
 /* ================================================================== URL prefix parsing & routing */
@@ -2797,18 +2804,21 @@ FlushRes flush_tx_locked(HttpConn *conn, AsyncDoneList &done)
 
 void send_simple_error_and_close_locked(HttpConn *conn, int code, const char *reason, AsyncDoneList &done)
 {
-    char head[256];
-    snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\n", code, reason);
-    std::string resp = head;
-    resp += format_http_date_header();
-    resp += "Content-Type: text/html; charset=utf-8\r\n"
-            "Content-Length: 0\r\n"
-            "Connection: close\r\n\r\n";
-    if (!conn->tx_append_mem(resp.data(), resp.size())) {
+    char date[64];
+    format_http_date_header_buf(date, sizeof date);
+    char resp[512];
+    int n = snprintf(resp, sizeof resp,
+                     "HTTP/1.1 %d %s\r\n%s"
+                     "Content-Type: text/html; charset=utf-8\r\n"
+                     "Content-Length: 0\r\n"
+                     "Connection: close\r\n\r\n",
+                     code, reason ? reason : "", date);
+    size_t rlen = (n > 0) ? ((size_t)n < sizeof resp ? (size_t)n : sizeof resp - 1u) : 0u;
+    if (!conn->tx_append_mem(resp, rlen)) {
         destroy_conn_locked(conn, done);
         return;
     }
-    conn->tx_queued += resp.size();
+    conn->tx_queued += rlen;
     conn->disconnect_after_tx = true;
     conn->req_state = ReqState::Finishing;
     /* Never dereference conn after flush_tx_locked: DestroyedOk/DestroyedErr freed conn (H1) */
@@ -3246,11 +3256,17 @@ int try_parse_headers_locked(HttpConn *conn)
             std::string nm;
             if (!tt::try_str_reset_resize(nm, h.n_len)) return -1;
             if (h.n_len) memcpy(nm.data(), buf.data() + h.n_off, h.n_len);
+            if (!tt::try_vec_grow(conn->req_unknown_headers, conn->req_unknown_headers.size() + 1)) return -1;
             conn->req_unknown_headers.emplace_back(std::move(nm), std::move(val));
         }
     }
 
     /* Validate request-target, Host authority + port match, and normalize dot-segments (M5) */
+    auto copy_slice = [](std::string &dst, const std::string &src, size_t off, size_t len) -> bool {
+        if (!tt::try_str_reset_resize(dst, len)) return false;
+        if (len) memcpy(dst.data(), src.data() + off, len);
+        return true;
+    };
     std::string raw_path;
     if (!conn->req_raw_url.empty() && conn->req_raw_url[0] == '/') {
         if (conn->req_ver_minor >= 1 && !conn->req_known_present[HdrHost]) return -1;
@@ -3266,19 +3282,20 @@ int try_parse_headers_locked(HttpConn *conn)
         }
         size_t q = conn->req_raw_url.find('?');
         if (q != std::string::npos) {
-            raw_path = conn->req_raw_url.substr(0, q);
-            conn->req_query = conn->req_raw_url.substr(q);
+            if (!copy_slice(raw_path, conn->req_raw_url, 0, q) ||
+                !copy_slice(conn->req_query, conn->req_raw_url, q, conn->req_raw_url.size() - q))
+                return -1;
         } else {
-            raw_path = conn->req_raw_url;
+            if (!copy_slice(raw_path, conn->req_raw_url, 0, conn->req_raw_url.size())) return -1;
         }
         if (!normalize_abs_path(raw_path, conn->req_norm_path)) return -1;
     } else if (conn->req_raw_url.size() >= 7 && iequals(conn->req_raw_url.data(), 7, "http://", 7)) {
         size_t slash = conn->req_raw_url.find('/', 7);
         size_t qmark = conn->req_raw_url.find('?', 7);
         size_t hend = std::min(slash, qmark);
-        std::string auth = (hend == std::string::npos)
-                               ? conn->req_raw_url.substr(7)
-                               : conn->req_raw_url.substr(7, hend - 7);
+        std::string auth;
+        size_t auth_len = (hend == std::string::npos) ? (conn->req_raw_url.size() - 7) : (hend - 7);
+        if (!copy_slice(auth, conn->req_raw_url, 7, auth_len)) return -1;
         uint16_t req_port = conn->local_port;
         bool has_port = false;
         if (!validate_authority(auth, conn->local_port, conn->req_canon_host, req_port, has_port))
@@ -3286,14 +3303,17 @@ int try_parse_headers_locked(HttpConn *conn)
         if (has_port && req_port != conn->local_port) return -1;
         if (slash != std::string::npos && slash < qmark) {
             if (qmark != std::string::npos) {
-                raw_path = conn->req_raw_url.substr(slash, qmark - slash);
-                conn->req_query = conn->req_raw_url.substr(qmark);
+                if (!copy_slice(raw_path, conn->req_raw_url, slash, qmark - slash) ||
+                    !copy_slice(conn->req_query, conn->req_raw_url, qmark, conn->req_raw_url.size() - qmark))
+                    return -1;
             } else {
-                raw_path = conn->req_raw_url.substr(slash);
+                if (!copy_slice(raw_path, conn->req_raw_url, slash, conn->req_raw_url.size() - slash)) return -1;
             }
         } else {
             raw_path = "/";
-            if (qmark != std::string::npos) conn->req_query = conn->req_raw_url.substr(qmark);
+            if (qmark != std::string::npos &&
+                !copy_slice(conn->req_query, conn->req_raw_url, qmark, conn->req_raw_url.size() - qmark))
+                return -1;
         }
         if (!normalize_abs_path(raw_path, conn->req_norm_path)) return -1;
     } else if (conn->req_verb == VerbOPTIONS && conn->req_raw_url == "*") {

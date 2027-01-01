@@ -326,8 +326,14 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
                         for (const auto &ic : r->client_cert_chain_der) {
                             if (ic.empty() || ic.size() > (size_t)LONG_MAX) continue;
                             const unsigned char *ip = (const unsigned char *)ic.data();
-                            if (void *ix = ossl.d2i_x509(nullptr, &ip, (long)ic.size()))
+                            if (void *ix = ossl.d2i_x509(nullptr, &ip, (long)ic.size())) {
+                                if (!tt::try_vec_grow(chain_x509, chain_x509.size() + 1u)) {
+                                    ossl.x509_free(ix);
+                                    parse_ok = false;
+                                    break;
+                                }
                                 chain_x509.push_back(ix);
+                            }
                         }
                     }
                 }
@@ -655,12 +661,25 @@ static bool parse_jar_line(const char *data, jar_cookie &c)   /* Netscape format
     return true;
 }
 /* the inverse; no dot before the domain, as Windows exports it (run10/sweep137 q1440.cookie.wave_1035.*) */
+static bool append_jar_line(std::string &r, const jar_cookie &c, bool with_nl)
+{
+    char exp[32];
+    int elen = snprintf(exp, sizeof exp, "%lld", (long long)c.expires);
+    size_t el = elen > 0 ? (size_t)elen : 0u;
+    const char *pre = c.httponly ? "#HttpOnly_" : "";
+    const char *sub = c.subdomains ? "\tTRUE\t" : "\tFALSE\t";
+    const char *sec = c.secure ? "\tTRUE\t" : "\tFALSE\t";
+    size_t add = strlen(pre) + c.domain.size() + strlen(sub) + c.path.size() + strlen(sec) + el + 1u + c.name.size() + 1u + c.value.size() + (with_nl ? 1u : 0u);
+    size_t need = 0;
+    if (__builtin_add_overflow(r.size(), add, &need) || !tt::try_str_reserve(r, need)) return false;
+    r.append(pre).append(c.domain).append(sub).append(c.path).append(sec).append(exp, el).append("\t").append(c.name).append("\t").append(c.value);
+    if (with_nl) r.push_back('\n');
+    return true;
+}
 static std::string jar_line(const jar_cookie &c)
 {
     std::string r;
-    r.reserve(64 + c.domain.size() + c.path.size() + c.name.size() + c.value.size());
-    r.append(c.httponly ? "#HttpOnly_" : "").append(c.domain).append(c.subdomains ? "\tTRUE\t" : "\tFALSE\t");
-    r.append(c.path).append(c.secure ? "\tTRUE\t" : "\tFALSE\t").append(std::to_string(c.expires)).append("\t").append(c.name).append("\t").append(c.value);
+    (void)append_jar_line(r, c, false);
     return r;
 }
 static bool domain_covers(const std::string &dom, const std::string &host)
@@ -871,7 +890,7 @@ std::string tt_http_cookies_netscape(tt_http_share *s)
     if (!s || !cu_ready()) return r;
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec;
     tt::ScopedLock l(s->jar_mu);
-    for (const jar_cookie &c : s->cookies) if (c.expires && !expired(c, now)) r += jar_line(c) + '\n';
+    for (const jar_cookie &c : s->cookies) if (c.expires && !expired(c, now)) { if (!append_jar_line(r, c, true)) break; }
     return r;
 }
 /* One cookies.txt line into the jar. False: a cookie that is not stored for its domain. As recorded (run8/sweep124
@@ -921,8 +940,10 @@ static std::string get_cookies_impl(tt_http_share *s, const char *url, bool http
     for (const jar_cookie &c : s->cookies) {
         if ((!all && !long_cookie(c)) || (name && c.name != name) || !cookie_matches(c, host, secure, httponly_ok, now)) continue;
         if (!(for_request ? path_matches(c.path, path) : !dir.compare(0, c.path.size(), c.path))) continue;
+        size_t add = (r.empty() ? 0u : 2u) + c.name.size() + 1u + c.value.size(), need = 0;
+        if (__builtin_add_overflow(r.size(), add, &need) || !tt::try_str_reserve(r, need)) break;
         if (!r.empty()) r += "; ";
-        r += c.name + "=" + c.value;
+        r.append(c.name).append("=").append(c.value);
     }
     return r;
 }
@@ -1650,7 +1671,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         } else if (!interim) {
             xfer *x = (xfer *)u;
             bool is_chunked = false;
-            std::string ce_tok;
+            std::string_view ce_tok;
             int ce_cnt = 0;
             for (const auto &h : r->resp) {
                 if (ieq(h.first, "Transfer-Encoding") && strcasestr(h.second.c_str(), "chunked"))
@@ -1663,7 +1684,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
                         if (c == std::string_view::npos) c = n;
                         std::string_view t = trim_view(sv.substr(i, c - i));
                         if (!t.empty() && !(t.size() == 8 && !tt_ascii_strncasecmp(t.data(), "identity", 8))) {
-                            if (ce_cnt == 0) ce_tok.assign(t.data(), t.size());
+                            if (ce_cnt == 0) ce_tok = t;
                             ce_cnt++;
                         }
                         i = c + (c < n ? 1 : 0);
@@ -1672,8 +1693,9 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             }
             int dmode = 0;
             if (ce_cnt == 1 && x->decomp_mask) {
-                if ((ieq(ce_tok, "gzip") || ieq(ce_tok, "x-gzip")) && (x->decomp_mask & TT_HTTP_DECOMP_GZIP)) dmode = 1;
-                else if (ieq(ce_tok, "deflate") && (x->decomp_mask & TT_HTTP_DECOMP_DEFLATE)) dmode = 2;
+                if (((ce_tok.size() == 4 && !tt_ascii_strncasecmp(ce_tok.data(), "gzip", 4)) ||
+                     (ce_tok.size() == 6 && !tt_ascii_strncasecmp(ce_tok.data(), "x-gzip", 6))) && (x->decomp_mask & TT_HTTP_DECOMP_GZIP)) dmode = 1;
+                else if (ce_tok.size() == 7 && !tt_ascii_strncasecmp(ce_tok.data(), "deflate", 7) && (x->decomp_mask & TT_HTTP_DECOMP_DEFLATE)) dmode = 2;
             }
             if (dmode) {
                 x->reset_decomp();
@@ -1810,6 +1832,13 @@ bool inflate_feed(xfer *x, tt_http_req *r, const uint8_t *data, size_t len)
                     pthread_cond_wait(&r->cv, &r->mu);
                 if (r->cancel) { pthread_mutex_unlock(&r->mu); return false; }
                 if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
+                size_t need = 0;
+                if (__builtin_add_overflow(r->body.size(), produced, &need) || !tt::try_str_reserve(r->body, need)) {
+                    if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_OTHER; r->errtext = "out of memory"; }
+                    pthread_cond_broadcast(&r->cv);
+                    pthread_mutex_unlock(&r->mu);
+                    return false;
+                }
                 r->body.append(out, produced);
                 r->received += produced;
                 r->last_data_ms = now_ms();
@@ -1855,6 +1884,13 @@ size_t on_body(char *p, size_t sz, size_t n, void *u)
         if (r->auth_wait) { r->auth_wait = false; r->headers_done = true; r->sent = true; }   /* a final 401/407 */
         if (r->body.size() - r->body_pos >= BODY_MAX) { r->paused = true; pthread_mutex_unlock(&r->mu); return CURL_WRITEFUNC_PAUSE; }
         if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
+        size_t need = 0;
+        if (__builtin_add_overflow(r->body.size(), len, &need) || !tt::try_str_reserve(r->body, need)) {
+            if (r->err == TT_HTTP_OK) { r->err = TT_HTTP_OTHER; r->errtext = "out of memory"; }
+            pthread_cond_broadcast(&r->cv);
+            pthread_mutex_unlock(&r->mu);
+            return 0;
+        }
         r->body.append(p, len);
         r->received += len;
         if (len) chunk_track().record(r, r->received);
@@ -3482,7 +3518,13 @@ DWORD tt_ws_recv_frame(tt_ws_conn *c, void *buf, DWORD len, DWORD *got, DWORD *t
             pthread_mutex_lock(&c->close_mu);
             if (!c->close_received.load(std::memory_order_relaxed)) {
                 if (n == 1) c->close_err = WS_ERR_PROTO_;
-                else if (n >= 2) { c->close_status = (USHORT)(pl[0] << 8 | pl[1]); c->close_reason.assign((const char *)pl + 2, (size_t)n - 2); }
+                else if (n >= 2) {
+                    c->close_status = (USHORT)(pl[0] << 8 | pl[1]);
+                    if (tt::try_str_reserve(c->close_reason, (size_t)n - 2))
+                        c->close_reason.assign((const char *)pl + 2, (size_t)n - 2);
+                    else
+                        c->close_err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                }
                 else c->close_status = 1005;
                 c->close_received.store(true, std::memory_order_release);
             }
@@ -3942,31 +3984,74 @@ int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index,
     pthread_mutex_lock(&r->mu);
     int rc = 1;
     auto &hdrs = reqh ? r->headers : r->resp;
-    if (l == 45 /* REQUEST_METHOD */) { out = r->method; rc = 0; }
-    else if (l == 22 || l == 21) {   /* RAW_HEADERS_CRLF / RAW_HEADERS (NUL-separated, double NUL at the end) */
+    if (l == 45 /* REQUEST_METHOD */) {
+        if (tt::try_str_reserve(out, r->method.size())) { out = r->method; rc = 0; }
+    } else if (l == 22 || l == 21) {   /* RAW_HEADERS_CRLF / RAW_HEADERS (NUL-separated, double NUL at the end) */
         std::string s;
+        bool ok = true;
         if (reqh) {
-            std::string path = r->url; size_t p = path.find("://"); p = p == std::string::npos ? 0 : path.find('/', p + 3);
-            s = r->method + " " + (p == std::string::npos ? "/" : path.substr(p)) + " HTTP/1.1\r\n";
-            for (auto &h : r->headers) s += h.first + ": " + h.second + "\r\n";
-            s += "\r\n";
-        } else s = r->raw;
-        if (l == 21) {
-            std::string z; size_t a = 0;
-            while (a < s.size()) { size_t e = s.find("\r\n", a); if (e == std::string::npos) e = s.size(); if (e > a) { z.append(s, a, e - a); z += '\0'; } a = e + 2; }
-            s = z;   /* the final NUL comes from the terminator */
+            std::string_view url(r->url);
+            size_t p = url.find("://"); p = p == std::string_view::npos ? 0 : url.find('/', p + 3);
+            std::string_view req_path = (p == std::string_view::npos) ? std::string_view("/") : url.substr(p);
+            size_t total = 0;
+            ok = !__builtin_add_overflow(r->method.size(), (size_t)1u, &total) &&
+                 !__builtin_add_overflow(total, req_path.size(), &total) &&
+                 !__builtin_add_overflow(total, (size_t)11u, &total); /* " HTTP/1.1\r\n" */
+            for (const auto &h : r->headers) {
+                if (!ok) break;
+                ok = !__builtin_add_overflow(total, h.first.size(), &total) &&
+                     !__builtin_add_overflow(total, (size_t)2u, &total) &&
+                     !__builtin_add_overflow(total, h.second.size(), &total) &&
+                     !__builtin_add_overflow(total, (size_t)2u, &total);
+            }
+            if (ok) ok = !__builtin_add_overflow(total, (size_t)2u, &total) && tt::try_str_reserve(s, total);
+            if (ok) {
+                s.append(r->method).append(" ").append(req_path).append(" HTTP/1.1\r\n");
+                for (const auto &h : r->headers) s.append(h.first).append(": ").append(h.second).append("\r\n");
+                s.append("\r\n");
+            }
+        } else {
+            ok = tt::try_str_reserve(s, r->raw.size());
+            if (ok) s = r->raw;
         }
-        out = s; rc = 0;
+        if (ok && l == 21) {
+            std::string z;
+            size_t zneed = 0;
+            ok = !__builtin_add_overflow(s.size(), (size_t)1u, &zneed) && tt::try_str_reserve(z, zneed);
+            if (ok) {
+                size_t a = 0;
+                while (a < s.size()) {
+                    size_t e = s.find("\r\n", a);
+                    if (e == std::string::npos) e = s.size();
+                    if (e > a) { z.append(s, a, e - a); z.push_back('\0'); }
+                    a = e + 2;
+                }
+                s = std::move(z);   /* the final NUL comes from the terminator */
+            }
+        }
+        if (ok) { out = std::move(s); rc = 0; }
     } else if (!reqh && (l == 18 || l == 19 || l == 20)) {
         if (!r->headers_done && !r->status) rc = 1;
-        else { char b[16]; snprintf(b, sizeof b, "%ld", r->status); out = l == 18 ? r->version : l == 19 ? std::string(b) : r->status_text; rc = 0; }
-        if (idx) rc = 1;
+        else if (!idx) {
+            char b[32];
+            int bl = snprintf(b, sizeof b, "%ld", r->status);
+            size_t blen = bl > 0 ? std::min<size_t>((size_t)bl, sizeof(b) - 1u) : 0u;
+            std::string_view src = l == 18 ? std::string_view(r->version)
+                                 : l == 19 ? std::string_view(b, blen)
+                                           : std::string_view(r->status_text);
+            if (tt::try_str_reserve(out, src.size())) { out.assign(src.data(), src.size()); rc = 0; }
+        }
     } else {
         const char *name = l == 0xFFFF ? custom : l < 96 ? query_names[l] : nullptr;
         if (!name) rc = 2;
         else {
             DWORD k = 0;
-            for (auto &h : hdrs) if (!strcasecmp(h.first.c_str(), name)) { if (k++ == idx) { out = h.second; rc = 0; break; } }
+            for (auto &h : hdrs) if (!strcasecmp(h.first.c_str(), name)) {
+                if (k++ == idx) {
+                    if (tt::try_str_reserve(out, h.second.size())) { out = h.second; rc = 0; }
+                    break;
+                }
+            }
         }
     }
     pthread_mutex_unlock(&r->mu);

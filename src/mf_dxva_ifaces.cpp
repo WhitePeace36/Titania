@@ -2588,13 +2588,21 @@ public:
     HRESULT WINAPI get_KeySystem(BSTR *key_system) override
     {
         std::u16string ks;
-        { tt::ScopedLock l(lock_); ks = key_system_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(ks, key_system_.size())) return E_OUTOFMEMORY;
+            ks = key_system_;
+        }
         return bstr_dup_u16(ks, key_system);
     }
     HRESULT WINAPI get_SessionId(BSTR *session_id) override
     {
         std::u16string sid;
-        { tt::ScopedLock l(lock_); sid = session_id_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_str_reserve(sid, session_id_.size())) return E_OUTOFMEMORY;
+            sid = session_id_;
+        }
         return bstr_dup_u16(sid, session_id);
     }
     HRESULT WINAPI Update(const BYTE *key, DWORD key_len) override
@@ -2669,10 +2677,15 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            ks = key_system_;
             char buf[32];
-            snprintf(buf, sizeof(buf), "%u", next_session_id_++);
-            for (const char *p = buf; *p; p++) sid.push_back((char16_t)(unsigned char)*p);
+            int n = snprintf(buf, sizeof(buf), "%u", next_session_id_);
+            size_t slen = n > 0 ? (size_t)n : 0u;
+            if (!tt::try_str_reserve(ks, key_system_.size()) ||
+                !tt::try_str_reserve(sid, slen))
+                return E_OUTOFMEMORY;
+            next_session_id_++;
+            ks = key_system_;
+            for (size_t i = 0; i < slen; i++) sid.push_back((char16_t)(unsigned char)buf[i]);
         }
         MediaKeySession *s = new (std::nothrow) MediaKeySession(std::move(ks), std::move(sid), std::move(nb));
         if (!s) return E_OUTOFMEMORY;

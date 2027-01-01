@@ -313,24 +313,38 @@ static void read_medium(disk &d)
 }
 /* the last list and the kernel's event number it is from: a disk that comes, goes or changes raises that number */
 static pthread_mutex_t kept_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::string kept_event;
-static std::vector<disk> kept;
-static std::vector<udev_file> kept_udev;
+struct KeptDisks {
+    uint32_t refs = 1;
+    std::string event;
+    std::vector<disk> disks;
+    std::vector<udev_file> udev;
+};
+static KeptDisks *kept_state = nullptr;
+static void kept_release(KeptDisks *k)
+{
+    if (k && __atomic_sub_fetch(&k->refs, 1u, __ATOMIC_ACQ_REL) == 0) delete k;
+}
 static bool kept_disks(const std::string &event, std::vector<disk> &out)
 {
-    std::vector<udev_file> udev;
+    KeptDisks *snap = nullptr;
     {
         tt::ScopedLock l(kept_lock);
-        if (event.empty() || event != kept_event) return false;
-        out = kept; udev = kept_udev;
+        if (event.empty() || !kept_state || event != kept_state->event) return false;
+        snap = kept_state;
+        __atomic_add_fetch(&snap->refs, 1u, __ATOMIC_RELAXED);
     }
-    for (auto &u : udev) if (version_of(u.path) != u.version) return false;
-    for (auto &d : out) if (d.removable || !d.size) {   /* a size that was 0 changes without an event */
-        disk now = d;
-        read_medium(now);
-        if (now.size != d.size || now.sector != d.sector) return false;
+    bool ok = !snap->disks.empty();
+    for (auto &u : snap->udev) if (ok && version_of(u.path) != u.version) { ok = false; break; }
+    if (ok) {
+        for (auto &d : snap->disks) if (d.removable || !d.size) {   /* a size that was 0 changes without an event */
+            disk now = d;
+            read_medium(now);
+            if (now.size != d.size || now.sector != d.sector) { ok = false; break; }
+        }
     }
-    return !out.empty();
+    if (ok) out = snap->disks;
+    kept_release(snap);
+    return ok;
 }
 /* The physical disks in PHYSICALDRIVE order (programs read drive 0's serial): the disk drive_c is on, then fixed
  * disks, then removable and USB ones, each by serial (bug: by kernel name, so a USB stick probed as sda became
@@ -399,8 +413,22 @@ std::vector<disk> physical_disks()
     for (size_t i = 0; i < out.size(); i++) { out[i].number = shared ? num[i] : (int)i; out[i].arrival = shared ? arr[i] : (unsigned)i; }
     std::sort(out.begin(), out.end(), [](const disk &a, const disk &b) { return a.number < b.number; });
     if (!event.empty() && shared && read_line("/sys/kernel/uevent_seqnum") == event) {   /* (also: descriptors had not run out) */
-        tt::ScopedLock l(kept_lock);
-        kept = out; kept_udev = udev; kept_event = event;
+        KeptDisks *next = new (std::nothrow) KeptDisks;
+        if (next && tt::try_str_reserve(next->event, event.size()) &&
+            tt::try_vec_grow(next->disks, out.size())) {
+            next->event = event;
+            next->disks = out;
+            next->udev = std::move(udev);
+            KeptDisks *old = nullptr;
+            {
+                tt::ScopedLock l(kept_lock);
+                old = kept_state;
+                kept_state = next;
+            }
+            kept_release(old);
+        } else {
+            delete next;
+        }
     }
     return out;
 }

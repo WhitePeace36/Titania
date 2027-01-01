@@ -1852,6 +1852,11 @@ static WINAPI ASN1error_e tt_ASN1_CreateDecoderEx(
 
     {
         tt::ScopedLock l(g_asn1_lock);
+        if (!tt::try_hash_insert_probe(g_decoders)) {
+            l.unlock();
+            free(impl);
+            return ASN1_ERR_MEMORY_;
+        }
         g_decoders.insert(impl);
     }
     ASN1decoding_t dec_out = &impl->pub;
@@ -2232,6 +2237,13 @@ static WINAPI ASN1error_e tt_ASN1_CreateWorld(ASN1module_t pModule, void **ppWor
     if (e < 0) { tt_ASN1_CloseEncoder2(w->enc); free(w); return e; }
     {
         tt::ScopedLock l(g_asn1_lock);
+        if (!tt::try_hash_insert_probe(g_worlds)) {
+            l.unlock();
+            tt_ASN1_CloseEncoder2(w->enc);
+            tt_ASN1_CloseDecoder(w->dec);
+            free(w);
+            return ASN1_ERR_MEMORY_;
+        }
         g_worlds.insert(w);
     }
     void *wptr = w;

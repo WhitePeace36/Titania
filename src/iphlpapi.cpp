@@ -5707,6 +5707,7 @@ DWORD create_port_res(std::vector<port_reservation> &tbl, USHORT start_net, USHO
         uint32_t re = (uint32_t)r.start_host + (uint32_t)r.count;
         if (start < re && (uint32_t)r.start_host < end) return 183 /* ERROR_ALREADY_EXISTS */;
     }
+    if (!tt::try_vec_grow(tbl, tbl.size() + 1)) return ERR_NOT_ENOUGH_MEMORY;
     uint64_t tok = next_port_res_token++;
     tbl.push_back({ tok, (uint16_t)start, count, 0 });
     l.unlock();

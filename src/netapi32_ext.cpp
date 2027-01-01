@@ -1506,9 +1506,26 @@ static WINAPI DWORD tt_NetConfigSet(LPCWSTR server, LPCWSTR reserved1, LPCWSTR c
         return ERROR_NOACCESS;
     if (comp.empty() || key.empty()) return ERROR_INVALID_PARAMETER;
 
+    std::u16string ucomp = upper_u16(comp), ukey = upper_u16(key);
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    es.config[upper_u16(comp)][upper_u16(key)] = std::move(val);
+    auto cit = es.config.find(ucomp);
+    if (cit == es.config.end()) {
+        size_t n1 = sizeof(decltype(es.config)::value_type) + sizeof(void *) * 4u + 64u;
+        size_t n2 = sizeof(decltype(cit->second)::value_type) + sizeof(void *) * 4u + 64u;
+        if (!tt::try_alloc_probe(n1 + n2)) return ERROR_NOT_ENOUGH_MEMORY;
+        cit = es.config.emplace(std::move(ucomp), std::map<std::u16string, std::u16string>{}).first;
+        cit->second.emplace(std::move(ukey), std::move(val));
+    } else {
+        auto kit = cit->second.find(ukey);
+        if (kit != cit->second.end()) {
+            kit->second = std::move(val);
+        } else {
+            size_t n2 = sizeof(decltype(cit->second)::value_type) + sizeof(void *) * 4u + 64u;
+            if (!tt::try_alloc_probe(n2)) return ERROR_NOT_ENOUGH_MEMORY;
+            cit->second.emplace(std::move(ukey), std::move(val));
+        }
+    }
     return NERR_Success_;
 }
 
@@ -1522,14 +1539,16 @@ static WINAPI DWORD tt_NetConfigGet(LPCWSTR server, LPCWSTR component, LPCWSTR p
     std::u16string comp, param;
     if (!read_guest_wstr(component, comp, 256) || !read_guest_wstr(parameter, param, 256))
         return ERROR_NOACCESS;
+    std::u16string ucomp = upper_u16(comp), uparam = upper_u16(param);
     std::u16string val;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
-        auto cit = es.config.find(upper_u16(comp));
+        auto cit = es.config.find(ucomp);
         if (cit == es.config.end()) return NERR_CfgCompNotFound_;
-        auto pit = cit->second.find(upper_u16(param));
+        auto pit = cit->second.find(uparam);
         if (pit == cit->second.end()) return NERR_CfgParamNotFound_;
+        if (!tt::try_str_reserve(val, pit->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
         val = pit->second;
     }
     size_t chars = 0, bytes = 0;
@@ -1555,12 +1574,21 @@ static WINAPI DWORD tt_NetConfigGetAll(LPCWSTR server, LPCWSTR component, LPBYTE
     std::u16string comp;
     if (!read_guest_wstr(component, comp, 256)) return ERROR_NOACCESS;
 
+    std::u16string comp_u = upper_u16(comp);
     std::u16string multi;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
-        auto cit = es.config.find(upper_u16(comp));
+        auto cit = es.config.find(comp_u);
         if (cit == es.config.end()) return NERR_CfgCompNotFound_;
+        size_t total = 2u; /* trailing NUL(s) */
+        for (const auto &kv : cit->second) {
+            if (!tt::checked_add(total, kv.first.size(), &total) ||
+                !tt::checked_add(total, (size_t)2u, &total) ||
+                !tt::checked_add(total, kv.second.size(), &total))
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        if (!tt::try_str_reserve(multi, total)) return ERROR_NOT_ENOUGH_MEMORY;
         for (const auto &kv : cit->second) {
             multi += kv.first;
             multi.push_back(u'=');
