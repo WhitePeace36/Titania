@@ -358,13 +358,33 @@ LangTagMemo *thread_lang_tag_memo()
 }
 #endif
 
+#ifdef TT_HAVE_HARFBUZZ
+static pthread_once_t dwrite_no_hb_once = PTHREAD_ONCE_INIT;
+static bool dwrite_no_hb_val = false;
+static bool dwrite_no_hb_ready = false;
+static void dwrite_no_hb_init(void)
+{
+    dwrite_no_hb_val = getenv("TITANIA_DWRITE_NO_HARFBUZZ") != nullptr;
+    __atomic_store_n(&dwrite_no_hb_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static bool dwrite_no_hb_slow(void)
+{
+    pthread_once(&dwrite_no_hb_once, dwrite_no_hb_init);
+    return dwrite_no_hb_val;
+}
+static inline bool dwrite_no_hb(void)
+{
+    return __builtin_expect(__atomic_load_n(&dwrite_no_hb_ready, __ATOMIC_ACQUIRE), 1)
+           ? dwrite_no_hb_val : dwrite_no_hb_slow();
+}
+#endif
+
 /* the OpenType language system tags of a locale, best first. shortcut: needs the host's HarfBuzz (its BCP 47 table);
  * without it only the default language systems are used, upgrade with a table of our own if hosts without it matter */
 unsigned language_tags_n(const WCHAR *locale, size_t len, UINT32 *tags /* [4] */)
 {
 #ifdef TT_HAVE_HARFBUZZ
-    static const bool no_hb = getenv("TITANIA_DWRITE_NO_HARFBUZZ") != nullptr;
-    const tt_hb_api *hb = locale && len && !no_hb ? tt_harfbuzz() : nullptr;
+    const tt_hb_api *hb = locale && len && !dwrite_no_hb() ? tt_harfbuzz() : nullptr;
     if (!hb || len > (size_t)INT_MAX) return 0;
     char sbuf[128];
     std::unique_ptr<char[]> hbuf;

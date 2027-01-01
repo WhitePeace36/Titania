@@ -1134,10 +1134,23 @@ void refresh_filter(bool force = false)   /* no lock held */
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
 }
 
-static const char *xinput_sysfs_root(void)
+static pthread_once_t xinput_sysfs_once = PTHREAD_ONCE_INIT;
+static const char *xinput_sysfs_val = nullptr;
+static bool xinput_sysfs_ready = false;
+static void xinput_sysfs_init(void)
 {
-    static const char *const root = getenv("TITANIA_SYSFS");
-    return root;
+    xinput_sysfs_val = getenv("TITANIA_SYSFS");
+    __atomic_store_n(&xinput_sysfs_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static const char *xinput_sysfs_slow(void)
+{
+    pthread_once(&xinput_sysfs_once, xinput_sysfs_init);
+    return xinput_sysfs_val;
+}
+static inline const char *xinput_sysfs_root(void)
+{
+    return __builtin_expect(__atomic_load_n(&xinput_sysfs_ready, __ATOMIC_ACQUIRE), 1)
+           ? xinput_sysfs_val : xinput_sysfs_slow();
 }
 
 void open_device(const std::string &path,
@@ -2303,13 +2316,22 @@ template <class F> static auto with_filtered_lock(F &&fn)
         if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs);
     }
 }
+static pthread_once_t joy_dev_dir_once = PTHREAD_ONCE_INIT;
+static const char *joy_dev_dir_val = nullptr;
+static void joy_dev_dir_init(void)
+{
+    const char *d = getenv("TITANIA_INPUT_DIR");
+    __atomic_store_n(&joy_dev_dir_val, d && *d ? d : "/dev/input", __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static const char *joy_dev_dir_slow(void)
+{
+    pthread_once(&joy_dev_dir_once, joy_dev_dir_init);
+    return __atomic_load_n(&joy_dev_dir_val, __ATOMIC_ACQUIRE);
+}
 const char *tt_joy_dev_dir(void)
 {
-    static const char *const dir = []() -> const char * {
-        const char *d = getenv("TITANIA_INPUT_DIR");
-        return d && *d ? d : "/dev/input";
-    }();
-    return dir;
+    const char *d = __atomic_load_n(&joy_dev_dir_val, __ATOMIC_ACQUIRE);
+    return __builtin_expect(d != nullptr, 1) ? d : joy_dev_dir_slow();
 }
 int tt_joy_list(tt_joy_info *out, int max)
 {

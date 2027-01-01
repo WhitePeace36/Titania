@@ -29902,3 +29902,17 @@ src/win32u_ext.cpp                     ^test_h78_p1_av2_1440\b
 src/uxtheme_ext.cpp                    ^test_h78_p1_av2_1440\b
 src/propsys.cpp                        ^test_h78_p1_av2_1440\b
 tests/test_h78_p1_av2_1440.c           ^test_h78_p1_av2_1440\b
+src/gdiplus_path.cpp                   ^test_h78_p1_perf2_1440\b
+src/gdiplus_brush.cpp                  ^test_h78_p1_perf2_1440\b
+src/dwrite_analysis.cpp                ^test_h78_p1_perf2_1440\b
+src/oleaut32.cpp                       ^test_h78_p1_perf2_1440\b
+src/oleaut32_ext.cpp                   ^test_h78_p1_perf2_1440\b
+src/oleaut32_num.cpp                   ^test_h78_p1_perf2_1440\b
+src/oleaut32_var.cpp                   ^test_h78_p1_perf2_1440\b
+src/wmi.cpp                            ^test_h78_p1_perf2_1440\b
+src/webservices_xml.cpp                ^test_h78_p1_perf2_1440\b
+src/actctx.cpp                         ^test_h78_p1_perf2_1440\b
+src/crypto_ncrypt.inc                  ^test_h78_p1_perf2_1440\b
+src/crypto_ssl.inc                     ^test_h78_p1_perf2_1440\b
+src/xinput.cpp                         ^test_h78_p1_perf2_1440\b
+tests/test_h78_p1_perf2_1440.c         ^test_h78_p1_perf2_1440\b

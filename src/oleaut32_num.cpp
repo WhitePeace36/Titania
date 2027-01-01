@@ -29,10 +29,28 @@ static TT_COLD_FN uintptr_t oa_num_set_gle_cold(uintptr_t err, uintptr_t)
     tt_set_last_error((DWORD)err);
     return 0;
 }
+static pthread_once_t oa_num_c_loc_once = PTHREAD_ONCE_INIT;
+static locale_t oa_num_c_loc_val = (locale_t)0;
+static bool oa_num_c_loc_ready = false;
+static void oa_num_c_loc_init(void)
+{
+    oa_num_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    __atomic_store_n(&oa_num_c_loc_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static locale_t oa_num_c_loc_slow(void) noexcept
+{
+    pthread_once(&oa_num_c_loc_once, oa_num_c_loc_init);
+    return oa_num_c_loc_val;
+}
+static inline locale_t oa_num_c_num_loc(void) noexcept
+{
+    return __builtin_expect(__atomic_load_n(&oa_num_c_loc_ready, __ATOMIC_ACQUIRE), 1)
+           ? oa_num_c_loc_val : oa_num_c_loc_slow();
+}
 __attribute__((format(printf, 3, 4)))
 static int oa_num_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t loc = oa_num_c_num_loc();
     locale_t prev = loc ? uselocale(loc) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);
@@ -84,7 +102,7 @@ u128 shr_round(u128 p, int s)
 }
 struct dec { u128 m; int scale = 0; bool neg = false; };
 
-WINAPI TT_NOSP WCHAR locale_char(LCID lcid, DWORD type, WCHAR dflt)
+WINAPI WCHAR locale_char(LCID lcid, DWORD type, WCHAR dflt)
 {
     WCHAR b[8];
     b[0] = 0;
@@ -174,7 +192,7 @@ HRESULT parse_number(const WCHAR *s, LCID lcid, dec *out, bool c_locale = false)
     return heap_d.empty() ? from_digits(dbuf, nd, exp10, neg, out)
                           : from_digits(heap_d.data(), heap_d.size(), exp10, neg, out);
 }
-WINAPI TT_NOSP BSTR dec_to_bstr(const dec &d, LCID lcid)
+WINAPI BSTR dec_to_bstr(const dec &d, LCID lcid)
 {
     char buf[40]; int n = 0; u128 m = d.m;
     do { buf[n++] = (char)('0' + m.divmod(10)); } while (!m.zero());
@@ -264,7 +282,7 @@ struct tok { int kind; int64_t num; int digits; WCHAR sep; };     /* kind: 0 num
 }
 
 /* VAR_TIMEVALUEONLY 1, VAR_DATEVALUEONLY 2 */
-static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, DATE *out)
+static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, DATE *out)
 {
     if (!s) return DISP_E_TYPEMISMATCH;
     if (!out) return E_INVALIDARG;
@@ -443,7 +461,7 @@ static WINAPI TT_NOSP HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG
     return S_OK;
 }
 /* the locale's short date and long time, without the part that is zero (a time alone, a date alone) */
-static WINAPI TT_NOSP HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *out)
+static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
     BSTR z = nullptr;
@@ -651,7 +669,7 @@ HRESULT tt_ole_dec_from_cy(CY_ c, DECIMAL_ *o) { return tt_VarDecFromCy(c, o); }
 
 /* OleTranslateColor: OLE_COLOR -> COLORREF. 0x80000000|n is system color n, 0x01xxxxxx a palette
  * index (needs the palette), 0x02xxxxxx a palette-relative RGB, 0x00xxxxxx plain RGB */
-static WINAPI TT_NOSP HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
+static WINAPI HRESULT tt_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD *out)
 {
     DWORD r;
     switch (clr >> 24) {

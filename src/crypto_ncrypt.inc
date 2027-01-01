@@ -2411,7 +2411,24 @@ struct CngCfgState {
     std::unordered_map<std::string, std::shared_ptr<tt::TryBuf>> func_props; /* key: cng_fp_key + "|" + PROP_UPPER */
     std::unordered_map<HANDLE, tt::Ref> notify_events;
 };
-WINAPI __attribute__((noinline)) CngCfgState &cng_cfg() { static CngCfgState s; return s; }
+pthread_once_t g_cng_cfg_once = PTHREAD_ONCE_INIT;
+CngCfgState *g_cng_cfg = nullptr;
+alignas(CngCfgState) unsigned char g_cng_cfg_buf[sizeof(CngCfgState)];
+void cng_cfg_construct(void)
+{
+    CngCfgState *s = new (g_cng_cfg_buf) CngCfgState();
+    __atomic_store_n(&g_cng_cfg, s, __ATOMIC_RELEASE);
+}
+WINAPI __attribute__((noinline, cold)) CngCfgState *cng_cfg_init()
+{
+    pthread_once(&g_cng_cfg_once, cng_cfg_construct);
+    return __atomic_load_n(&g_cng_cfg, __ATOMIC_ACQUIRE);
+}
+inline CngCfgState &cng_cfg()
+{
+    CngCfgState *s = __atomic_load_n(&g_cng_cfg, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *cng_cfg_init();
+}
 
 std::string cng_upper(const std::string &s)
 {
@@ -3718,13 +3735,18 @@ struct DpapiNgState {
     std::set<void *> handles;
     std::unordered_map<std::string, std::string> named_descs; /* key: "u:<UPPER>" or "m:<UPPER>" */
 };
+pthread_once_t g_dpapi_ng_once = PTHREAD_ONCE_INIT;
 DpapiNgState *g_dpapi_ng = nullptr;
+alignas(DpapiNgState) unsigned char g_dpapi_ng_buf[sizeof(DpapiNgState)];
+void dpapi_ng_construct(void)
+{
+    DpapiNgState *s = new (g_dpapi_ng_buf) DpapiNgState();
+    __atomic_store_n(&g_dpapi_ng, s, __ATOMIC_RELEASE);
+}
 WINAPI __attribute__((noinline, cold)) DpapiNgState *dpapi_ng_init()
 {
-    alignas(DpapiNgState) static unsigned char buf[sizeof(DpapiNgState)];
-    static DpapiNgState *s = new (buf) DpapiNgState();
-    __atomic_store_n(&g_dpapi_ng, s, __ATOMIC_RELEASE);
-    return s;
+    pthread_once(&g_dpapi_ng_once, dpapi_ng_construct);
+    return __atomic_load_n(&g_dpapi_ng, __ATOMIC_ACQUIRE);
 }
 inline DpapiNgState &dpapi_ng()
 {

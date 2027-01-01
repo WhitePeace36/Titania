@@ -85,10 +85,23 @@ static WINAPI TT_NOSP bool oa_var_peek_copy(void *dst, const void *src, size_t n
 {
     return tt_peek_copy(dst, src, n);
 }
-static locale_t oa_var_c_num_loc() noexcept
+static pthread_once_t oa_var_c_loc_once = PTHREAD_ONCE_INIT;
+static locale_t oa_var_c_loc_val = (locale_t)0;
+static bool oa_var_c_loc_ready = false;
+static void oa_var_c_loc_init(void)
 {
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return loc;
+    oa_var_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    __atomic_store_n(&oa_var_c_loc_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static locale_t oa_var_c_loc_slow(void) noexcept
+{
+    pthread_once(&oa_var_c_loc_once, oa_var_c_loc_init);
+    return oa_var_c_loc_val;
+}
+static inline locale_t oa_var_c_num_loc() noexcept
+{
+    return __builtin_expect(__atomic_load_n(&oa_var_c_loc_ready, __ATOMIC_ACQUIRE), 1)
+           ? oa_var_c_loc_val : oa_var_c_loc_slow();
 }
 __attribute__((format(printf, 3, 4)))
 static int oa_var_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
@@ -178,7 +191,7 @@ constexpr int64_t CY_SCALE = 10000;
 constexpr double CY_MIN_D = -922337203685477.5808;
 constexpr double CY_MAX_D =  922337203685477.5807;
 
-WINAPI TT_NOSP WCHAR get_locale_char(LCID lcid, DWORD lctype, WCHAR fallback)
+WINAPI WCHAR get_locale_char(LCID lcid, DWORD lctype, WCHAR fallback)
 {
     WCHAR buf[16];
     buf[0] = 0;
@@ -573,7 +586,7 @@ __attribute__((noinline)) HRESULT disp_get_default(IDispatch *pdisp, LCID lcid, 
 }
 
 /* Single shared core for all 15 Var<Dst>FromDisp exports (shrink-wrapped past !pdisp/!out) */
-WINAPI TT_NOSP __attribute__((noinline)) HRESULT var_from_disp_core(IDispatch *pdisp, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *r)
+WINAPI __attribute__((noinline)) HRESULT var_from_disp_core(IDispatch *pdisp, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *r)
 {
     if (!pdisp) return DISP_E_TYPEMISMATCH;
     VARIANT v;
@@ -618,7 +631,7 @@ WINAPI TT_NOSP BSTR bstr_from_ascii_num(const char *buf, LCID lcid)
     return b;
 }
 
-WINAPI TT_NOSP BSTR bstr_from_u64(uint64_t mag, bool neg)
+WINAPI BSTR bstr_from_u64(uint64_t mag, bool neg)
 {
     WCHAR tmp[24], out[24];
     int n = 0, o = 0;
@@ -740,7 +753,7 @@ WINAPI TT_NOSP __attribute__((noinline)) HRESULT variant_resolve(const VARIANT *
 
 /* ================================================================== VarParseNumFromStr / VarNumFromParseNum */
 
-static WINAPI TT_NOSP HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig);
+static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig);
 static WINAPI TT_NOSP HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
 {
     if (!pnumprs || !rgbDig) return E_INVALIDARG;
@@ -750,7 +763,7 @@ static WINAPI TT_NOSP HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lci
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((dwFlags & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI TT_NOSP HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
+static WINAPI HRESULT parse_num_from_str_core(const WCHAR *strIn, LCID lcid, ULONG dwFlags, NUMPARSE *pnumprs, BYTE *rgbDig)
 {
     ULONG inFlags = pnumprs->dwInFlags;
     ULONG outFlags = 0;
@@ -1059,7 +1072,7 @@ static __attribute__((noinline)) double parse_num_to_dbl_sysv(const BYTE *rgbDig
     return c ? strtod_l(s.c_str(), nullptr, c) : strtod(s.c_str(), nullptr);
 }
 
-static WINAPI TT_NOSP __attribute__((noinline)) double parse_num_to_dbl_ms(const BYTE *rgbDig, int ndig, int pwr, bool neg, bool is_zero)
+static WINAPI __attribute__((noinline)) double parse_num_to_dbl_ms(const BYTE *rgbDig, int ndig, int pwr, bool neg, bool is_zero)
 {
     if (is_zero) return neg ? -0.0 : 0.0;
     return parse_num_to_dbl_sysv(rgbDig, ndig, pwr, neg, false);
@@ -1075,7 +1088,7 @@ static __attribute__((noinline)) bool parse_num_to_r4_sysv(const BYTE *rgbDig, i
     return fits;
 }
 
-static WINAPI TT_NOSP __attribute__((noinline)) bool parse_num_to_r4_ms(const BYTE *rgbDig, int ndig, int pwr, bool neg, bool is_zero, float *out_fv)
+static WINAPI __attribute__((noinline)) bool parse_num_to_r4_ms(const BYTE *rgbDig, int ndig, int pwr, bool neg, bool is_zero, float *out_fv)
 {
     if (is_zero) { *out_fv = neg ? -0.0f : 0.0f; return true; }
     return parse_num_to_r4_sysv(rgbDig, ndig, pwr, neg, false, out_fv);
@@ -1346,7 +1359,7 @@ static WINAPI TT_NOSP HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgb
 }
 
 /* Parse string into a single target VTBIT_* using VarParseNumFromStr + VarNumFromParseNum */
-static WINAPI TT_NOSP HRESULT parse_str_to_vt(const WCHAR *s, LCID lcid, ULONG flags, ULONG vtbit, VARIANT *out)
+static WINAPI HRESULT parse_str_to_vt(const WCHAR *s, LCID lcid, ULONG flags, ULONG vtbit, VARIANT *out)
 {
     if (!s) return DISP_E_TYPEMISMATCH;   /* no string is no number (Windows) */
     if (!out) return E_INVALIDARG;
@@ -2195,7 +2208,7 @@ static __attribute__((noinline)) void r4_to_ascii_slow(float v, char buf[64])
         snprintf(p, 64 - (size_t)(p - buf), "E%+03d", exp10);
     }
 }
-static WINAPI TT_NOSP HRESULT tt_VarBstrFromR4(float v, LCID lcid, ULONG flags, BSTR *o)
+static WINAPI HRESULT tt_VarBstrFromR4(float v, LCID lcid, ULONG flags, BSTR *o)
 {
     (void)flags;
     if (!o) return E_INVALIDARG;
@@ -2988,7 +3001,7 @@ static WINAPI TT_NOSP HRESULT tt_VarMod(VARIANT *pvarLeft, VARIANT *pvarRight, V
     return S_OK;
 }
 
-static WINAPI TT_NOSP HRESULT tt_VarPow(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarResult)
+static WINAPI HRESULT tt_VarPow(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarResult)
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     ResolvedVar rl, rr;
@@ -3181,7 +3194,7 @@ static WINAPI TT_NOSP HRESULT tt_VarInt(VARIANT *pvarIn, VARIANT *pvarResult)
     return var_commit(pvarResult, res);
 }
 
-static WINAPI TT_NOSP HRESULT tt_VarRound(VARIANT *pvarIn, int cDecimals, VARIANT *pvarResult)
+static WINAPI HRESULT tt_VarRound(VARIANT *pvarIn, int cDecimals, VARIANT *pvarResult)
 {
     if (!pvarIn || !pvarResult || cDecimals < 0) return E_INVALIDARG;
     ResolvedVar rs;

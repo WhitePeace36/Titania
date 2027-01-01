@@ -746,9 +746,27 @@ static HRESULT num_to_int(const num &n, int64_t lo, int64_t hi, int64_t *out)
     *out = (int64_t)r;
     return S_OK;
 }
+static pthread_once_t oa_c_loc_once = PTHREAD_ONCE_INIT;
+static locale_t oa_c_loc_val = (locale_t)0;
+static bool oa_c_loc_ready = false;
+static void oa_c_loc_init(void)
+{
+    oa_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    __atomic_store_n(&oa_c_loc_ready, true, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static locale_t oa_c_loc_slow(void) noexcept
+{
+    pthread_once(&oa_c_loc_once, oa_c_loc_init);
+    return oa_c_loc_val;
+}
+static inline locale_t oa_c_num_loc(void) noexcept
+{
+    return __builtin_expect(__atomic_load_n(&oa_c_loc_ready, __ATOMIC_ACQUIRE), 1)
+           ? oa_c_loc_val : oa_c_loc_slow();
+}
 static __attribute__((format(printf, 3, 4))) int oa_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t loc = oa_c_num_loc();
     locale_t prev = loc ? uselocale(loc) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);
@@ -1264,13 +1282,18 @@ struct SaRefState {
     std::unordered_map<void *, SaRefEntry> datas;
 };
 static std::atomic<uint32_t> g_sa_pin_count{0};
+static pthread_once_t g_sa_ref_once = PTHREAD_ONCE_INIT;
 static SaRefState *g_sa_ref_state = nullptr;
+alignas(SaRefState) static unsigned char g_sa_ref_storage[sizeof(SaRefState)];
+static void sa_ref_state_construct(void)
+{
+    SaRefState *s = new (g_sa_ref_storage) SaRefState();
+    __atomic_store_n(&g_sa_ref_state, s, __ATOMIC_RELEASE);
+}
 static WINAPI __attribute__((noinline, cold)) SaRefState *sa_ref_state_init()
 {
-    alignas(SaRefState) static unsigned char storage[sizeof(SaRefState)];
-    static auto *s = new (storage) SaRefState();
-    __atomic_store_n(&g_sa_ref_state, s, __ATOMIC_RELEASE);
-    return s;
+    pthread_once(&g_sa_ref_once, sa_ref_state_construct);
+    return __atomic_load_n(&g_sa_ref_state, __ATOMIC_ACQUIRE);
 }
 static SaRefState &sa_ref_state()
 {

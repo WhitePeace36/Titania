@@ -193,11 +193,24 @@ void *tt_actctx_fiber_new(void);
 void tt_actctx_fiber_free(void *state);
 static pthread_mutex_t inherit_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t inherit_count = 0;
-static std::unordered_map<uint64_t, actctx *> &inherit_map()
+using InheritMap = std::unordered_map<uint64_t, actctx *>;
+static pthread_once_t inherit_map_once = PTHREAD_ONCE_INIT;
+static InheritMap *inherit_map_ptr = nullptr;
+alignas(InheritMap) static unsigned char inherit_map_buf[sizeof(InheritMap)];
+static void inherit_map_construct(void)
 {
-    alignas(std::unordered_map<uint64_t, actctx *>) static unsigned char buf[sizeof(std::unordered_map<uint64_t, actctx *>)];
-    static auto *m = new (buf) std::unordered_map<uint64_t, actctx *>;
-    return *m;
+    InheritMap *m = new (inherit_map_buf) InheritMap();
+    __atomic_store_n(&inherit_map_ptr, m, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static InheritMap *inherit_map_init(void)
+{
+    pthread_once(&inherit_map_once, inherit_map_construct);
+    return __atomic_load_n(&inherit_map_ptr, __ATOMIC_ACQUIRE);
+}
+static inline InheritMap &inherit_map()
+{
+    InheritMap *m = __atomic_load_n(&inherit_map_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(m != nullptr, 1) ? *m : *inherit_map_init();
 }
 extern bool tt_tp_owns_thread(const tt_thread *t);   /* threadpool.cpp */
 void tt_actctx_thread_prepare(const tt_thread *t)
@@ -338,11 +351,24 @@ void tt_actctx_fiber_free(void *state)
 /* the live contexts: a handle is looked up, never dereferenced first (a probe of the memory cost
  * ~500 ns per Activate/Deactivate pair, and a readable block holding the magic passed) */
 static pthread_rwlock_t live_lock = PTHREAD_RWLOCK_INITIALIZER;
-static WINAPI __attribute__((noinline)) std::unordered_set<const actctx *> &live()
+using LiveSet = std::unordered_set<const actctx *>;
+static pthread_once_t live_once = PTHREAD_ONCE_INIT;
+static LiveSet *live_ptr = nullptr;
+alignas(LiveSet) static unsigned char live_buf[sizeof(LiveSet)];
+static void live_construct(void)
 {
-    alignas(std::unordered_set<const actctx *>) static unsigned char buf[sizeof(std::unordered_set<const actctx *>)];
-    static auto *s = new (buf) std::unordered_set<const actctx *>;
-    return *s;
+    LiveSet *s = new (live_buf) LiveSet();
+    __atomic_store_n(&live_ptr, s, __ATOMIC_RELEASE);
+}
+static WINAPI __attribute__((noinline, cold)) LiveSet *live_init(void)
+{
+    pthread_once(&live_once, live_construct);
+    return __atomic_load_n(&live_ptr, __ATOMIC_ACQUIRE);
+}
+static inline LiveSet &live()
+{
+    LiveSet *s = __atomic_load_n(&live_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *live_init();
 }
 static actctx *ctx_unused;   /* under live_lock */
 static actctx *ctx_new(void)
@@ -2205,11 +2231,24 @@ static void build_sxs_sections(sxs_set &set)
     }
 }
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
-static std::vector<std::vector<BYTE>> &retired_sxs_records()
+using RetiredSxsVec = std::vector<std::vector<BYTE>>;
+static pthread_once_t retired_sxs_once = PTHREAD_ONCE_INIT;
+static RetiredSxsVec *retired_sxs_ptr = nullptr;
+alignas(RetiredSxsVec) static unsigned char retired_sxs_buf[sizeof(RetiredSxsVec)];
+static void retired_sxs_construct(void)
 {
-    alignas(std::vector<std::vector<BYTE>>) static unsigned char buf[sizeof(std::vector<std::vector<BYTE>>)];
-    static auto *v = new (buf) std::vector<std::vector<BYTE>>;
-    return *v;
+    RetiredSxsVec *v = new (retired_sxs_buf) RetiredSxsVec();
+    __atomic_store_n(&retired_sxs_ptr, v, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static RetiredSxsVec *retired_sxs_init(void)
+{
+    pthread_once(&retired_sxs_once, retired_sxs_construct);
+    return __atomic_load_n(&retired_sxs_ptr, __ATOMIC_ACQUIRE);
+}
+static inline RetiredSxsVec &retired_sxs_records()
+{
+    RetiredSxsVec *v = __atomic_load_n(&retired_sxs_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v != nullptr, 1) ? *v : *retired_sxs_init();
 }
 
 /* a new set in the place of an old one (sxs_lock held for writing) */
@@ -2294,11 +2333,24 @@ static sxs_set process_set;
 static int sxs_proc_has_classes = -1;       /* -1 unresolved, 0 resolved & empty, 1 resolved & non-empty (atomic fast-path for CoCreateInstance) */
 static int sxs_proc_has_activatables = -1;  /* same fast-path for RoGetActivationFactory */
 struct module_set { std::string path; sxs_set set; };
-static std::map<const void *, module_set> &module_sets()
+using ModuleSetMap = std::map<const void *, module_set>;
+static pthread_once_t module_sets_once = PTHREAD_ONCE_INIT;
+static ModuleSetMap *module_sets_ptr = nullptr;
+alignas(ModuleSetMap) static unsigned char module_sets_buf[sizeof(ModuleSetMap)];
+static void module_sets_construct(void)
 {
-    alignas(std::map<const void *, module_set>) static unsigned char buf[sizeof(std::map<const void *, module_set>)];
-    static auto *m = new (buf) std::map<const void *, module_set>;
-    return *m;
+    ModuleSetMap *m = new (module_sets_buf) ModuleSetMap();
+    __atomic_store_n(&module_sets_ptr, m, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static ModuleSetMap *module_sets_init(void)
+{
+    pthread_once(&module_sets_once, module_sets_construct);
+    return __atomic_load_n(&module_sets_ptr, __ATOMIC_ACQUIRE);
+}
+static inline ModuleSetMap &module_sets()
+{
+    ModuleSetMap *m = __atomic_load_n(&module_sets_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(m != nullptr, 1) ? *m : *module_sets_init();
 }
 /* tt_sxs_flush counts it up: created contexts resolve again */
 static unsigned sxs_generation;
@@ -3475,41 +3527,52 @@ struct wndclass_redirect_entry {
     std::vector<uint8_t> blob;
 };
 
-static const std::vector<wndclass_redirect_entry> &comctl_wndclass_table()
+using WndclassRedirectTable = std::vector<wndclass_redirect_entry>;
+static pthread_once_t comctl_wndclass_once = PTHREAD_ONCE_INIT;
+static const WndclassRedirectTable *comctl_wndclass_ptr = nullptr;
+alignas(WndclassRedirectTable) static unsigned char comctl_wndclass_buf[sizeof(WndclassRedirectTable)];
+static void comctl_wndclass_construct(void)
 {
-    static const std::vector<wndclass_redirect_entry> tbl = []() {
-        static const char *const classes[] = {
-            "Button", "ComboBox", "ComboLBox", "Edit", "ListBox", "ScrollBar", "Static",
-            "ComboBoxEx32", "msctls_hotkey32", "msctls_progress32", "msctls_statusbar32",
-            "msctls_trackbar32", "msctls_updown32", "NativeFontCtl", "ReBarWindow32",
-            "SysAnimate32", "SysDateTimePick32", "SysHeader32", "SysIPAddress32", "SysLink",
-            "SysListView32", "SysMonthCal32", "SysPager", "SysTabControl32", "SysTreeView32",
-            "ToolbarWindow32", "tooltips_class32",
-        };
-        static const char mod_name[] = "comctl32.dll";
-        std::vector<wndclass_redirect_entry> out;
-        out.reserve(sizeof(classes) / sizeof(classes[0]));
-        for (const char *cls : classes) {
-            std::string ver_name = std::string(TT_COMCTL_ASM_VERSION "!") + cls;
-            ULONG name_bytes = (ULONG)(ver_name.size() * sizeof(WCHAR));
-            ULONG mod_bytes = (ULONG)((sizeof(mod_name) - 1) * sizeof(WCHAR));
-            ULONG name_off = (ULONG)sizeof(wndclass_redirect_data);
-            ULONG mod_off = name_off + name_bytes + sizeof(WCHAR);
-            ULONG total = mod_off + mod_bytes + sizeof(WCHAR);
-            wndclass_redirect_entry e;
-            e.lower_name = lower(cls);
-            e.blob.resize(total, 0);
-            wndclass_redirect_data hdr = { (ULONG)sizeof(wndclass_redirect_data), 0, name_bytes, name_off, mod_bytes, mod_off };
-            memcpy(e.blob.data(), &hdr, sizeof hdr);
-            WCHAR *dst_name = (WCHAR *)(e.blob.data() + name_off);
-            for (size_t i = 0; i < ver_name.size(); i++) dst_name[i] = (WCHAR)(unsigned char)ver_name[i];
-            WCHAR *dst_mod = (WCHAR *)(e.blob.data() + mod_off);
-            for (size_t i = 0; i < sizeof(mod_name) - 1; i++) dst_mod[i] = (WCHAR)(unsigned char)mod_name[i];
-            out.push_back(std::move(e));
-        }
-        return out;
-    }();
-    return tbl;
+    static const char *const classes[] = {
+        "Button", "ComboBox", "ComboLBox", "Edit", "ListBox", "ScrollBar", "Static",
+        "ComboBoxEx32", "msctls_hotkey32", "msctls_progress32", "msctls_statusbar32",
+        "msctls_trackbar32", "msctls_updown32", "NativeFontCtl", "ReBarWindow32",
+        "SysAnimate32", "SysDateTimePick32", "SysHeader32", "SysIPAddress32", "SysLink",
+        "SysListView32", "SysMonthCal32", "SysPager", "SysTabControl32", "SysTreeView32",
+        "ToolbarWindow32", "tooltips_class32",
+    };
+    static const char mod_name[] = "comctl32.dll";
+    WndclassRedirectTable *out = new (comctl_wndclass_buf) WndclassRedirectTable();
+    out->reserve(sizeof(classes) / sizeof(classes[0]));
+    for (const char *cls : classes) {
+        std::string ver_name = std::string(TT_COMCTL_ASM_VERSION "!") + cls;
+        ULONG name_bytes = (ULONG)(ver_name.size() * sizeof(WCHAR));
+        ULONG mod_bytes = (ULONG)((sizeof(mod_name) - 1) * sizeof(WCHAR));
+        ULONG name_off = (ULONG)sizeof(wndclass_redirect_data);
+        ULONG mod_off = name_off + name_bytes + sizeof(WCHAR);
+        ULONG total = mod_off + mod_bytes + sizeof(WCHAR);
+        wndclass_redirect_entry e;
+        e.lower_name = lower(cls);
+        e.blob.resize(total, 0);
+        wndclass_redirect_data hdr = { (ULONG)sizeof(wndclass_redirect_data), 0, name_bytes, name_off, mod_bytes, mod_off };
+        memcpy(e.blob.data(), &hdr, sizeof hdr);
+        WCHAR *dst_name = (WCHAR *)(e.blob.data() + name_off);
+        for (size_t i = 0; i < ver_name.size(); i++) dst_name[i] = (WCHAR)(unsigned char)ver_name[i];
+        WCHAR *dst_mod = (WCHAR *)(e.blob.data() + mod_off);
+        for (size_t i = 0; i < sizeof(mod_name) - 1; i++) dst_mod[i] = (WCHAR)(unsigned char)mod_name[i];
+        out->push_back(std::move(e));
+    }
+    __atomic_store_n(&comctl_wndclass_ptr, out, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static const WndclassRedirectTable *comctl_wndclass_init(void)
+{
+    pthread_once(&comctl_wndclass_once, comctl_wndclass_construct);
+    return __atomic_load_n(&comctl_wndclass_ptr, __ATOMIC_ACQUIRE);
+}
+static inline const WndclassRedirectTable &comctl_wndclass_table()
+{
+    const WndclassRedirectTable *t = __atomic_load_n(&comctl_wndclass_ptr, __ATOMIC_ACQUIRE);
+    return __builtin_expect(t != nullptr, 1) ? *t : *comctl_wndclass_init();
 }
 
 static void fill_asm_meta(KEYED_DATA_ASM_META &meta, DWORD flags, ULONG size, const sxs_set &set, ULONG roster)

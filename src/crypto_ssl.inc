@@ -225,7 +225,24 @@ struct SslState {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::set<void *> handles;
 };
-WINAPI __attribute__((noinline)) SslState &ssl_state() { static SslState s; return s; }
+pthread_once_t g_ssl_state_once = PTHREAD_ONCE_INIT;
+SslState *g_ssl_state = nullptr;
+alignas(SslState) unsigned char g_ssl_state_buf[sizeof(SslState)];
+void ssl_state_construct(void)
+{
+    SslState *s = new (g_ssl_state_buf) SslState();
+    __atomic_store_n(&g_ssl_state, s, __ATOMIC_RELEASE);
+}
+WINAPI __attribute__((noinline, cold)) SslState *ssl_state_init()
+{
+    pthread_once(&g_ssl_state_once, ssl_state_construct);
+    return __atomic_load_n(&g_ssl_state, __ATOMIC_ACQUIRE);
+}
+inline SslState &ssl_state()
+{
+    SslState *s = __atomic_load_n(&g_ssl_state, __ATOMIC_ACQUIRE);
+    return __builtin_expect(s != nullptr, 1) ? *s : *ssl_state_init();
+}
 
 bool ssl_register(ssl_obj *o)
 {
