@@ -2924,12 +2924,22 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
     return t;
 }
 /* the root in the file code page (bug: read as UTF-8, a 1252 or Shift-JIS directory was "no root dir") */
-static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_a2w(r, -1, tt_file_cp()) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
+static WINAPI UINT tt_GetDriveTypeA(LPCSTR r)
+{
+    if (!r) return tt_GetDriveTypeW(NULL);
+    WCHAR *w = tt_a2w(r, -1, tt_file_cp());
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 1 /* DRIVE_NO_ROOT_DIR */; }
+    UINT t = tt_GetDriveTypeW(w);
+    free(w);
+    return t;
+}
 static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
 {
     tt::KeepErrno ke;
     if (p && !p[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = a ? tt_win_to_unix(a) : nullptr; free(a);
+    char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1);
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    char *u = tt_win_to_unix(a); free(a);
     if (!u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     struct statvfs s; struct stat st; int r = tt_statvfs(u, &s);
     bool dir = !r && !stat(u, &st) && S_ISDIR(st.st_mode);
@@ -2941,7 +2951,15 @@ static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG
     if (free_) *free_ = (ULONGLONG)s.f_bfree * s.f_frsize;
     return TRUE;
 }
-static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f) { WCHAR *w = p ? tt_a2w(p, -1, tt_file_cp()) : NULL; BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f); free(w); return r; }
+static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f)
+{
+    if (!p) return tt_GetDiskFreeSpaceExW(NULL, a, t, f);
+    WCHAR *w = tt_a2w(p, -1, tt_file_cp());
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f);
+    free(w);
+    return r;
+}
 /* GetDiskSpaceInformation: the volume of any existing path, in 4 KiB allocation units (8 sectors of 512 bytes, as
  * GetDiskFreeSpace reports). Actual*: the whole volume; Caller*: what this user may use (statvfs's f_bavail: without
  * the blocks reserved for root). No pools or storage reserve. */
@@ -2963,7 +2981,8 @@ static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION
         free(cwd);
     } else {
         char *a = tt_w2u(p, -1);
-        u = a && *a ? tt_win_to_unix(a) : NULL;
+        if (!a) return (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY);
+        u = *a ? tt_win_to_unix(a) : NULL;
         free(a);
     }
     struct statvfs s;
@@ -2987,7 +3006,11 @@ static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION
 static WINAPI LONG tt_GetDiskSpaceInformationA(LPCSTR p, DISK_SPACE_INFORMATION_ *info)
 {
     if (!p) return tt_GetDiskSpaceInformationW(NULL, info);
-    WCHAR *w = tt_a2w(p, -1, tt_file_cp()); LONG r = tt_GetDiskSpaceInformationW(w, info); free(w); return r;
+    WCHAR *w = tt_a2w(p, -1, tt_file_cp());
+    if (!w) return (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY);
+    LONG r = tt_GetDiskSpaceInformationW(w, info);
+    free(w);
+    return r;
 }
 /* GetVolumeInformation: a drive's root ("C:\\", "\\\\?\\C:\\", its "\\\\?\\Volume{GUID}\\" name; NULL: the current drive's).
  * The serial is the one the file APIs report for files on the volume (src/fingerprint.cpp; bug: 0x48434C4E for

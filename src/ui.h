@@ -4,6 +4,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "user.h"
+#include "util/guest_probe.h"
 #include "util/sent_text.h"
 #include <string>
 #include <vector>
@@ -163,24 +164,40 @@ constexpr int I_IMAGECALLBACK_ = -1;
 inline std::u16string text_in(const void *p, bool ansi)
 {
     if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
-    if (!ansi) return std::u16string((const char16_t *)p);
-    tt::A16 w((const char *)p);   /* the ANSI code page */
-    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+    std::u16string out;
+    if (!ansi) {
+        if (!tt_peek_guest_wstr((const WCHAR *)p, out)) return u"";
+        return out;
+    }
+    std::string tmp;
+    if (!tt_peek_guest_astr((const char *)p, tmp)) return u"";
+    tt::A16 w(tmp.c_str());
+    if (!w.c_str()) return u"";
+    size_t wn = tt_wcslen(w.c_str());
+    if (!tt::try_str_reset_resize(out, wn)) return u"";
+    if (wn) memcpy(&out[0], w.c_str(), wn * sizeof(WCHAR));
+    return out;
 }
 /* copy into a caller's buffer of n characters; the characters copied (without the terminator) */
 inline int text_out(const std::u16string &s, void *buf, int n, bool ansi)
 {
     if (!buf || n <= 0) return 0;
     if (!ansi) {
-        int k = (int)s.size() < n - 1 ? (int)s.size() : n - 1;
-        memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
-        return k;
+        size_t k = s.size() < (size_t)(n - 1) ? s.size() : (size_t)(n - 1);
+        WCHAR z = 0;
+        if (!tt_mem_writable(buf, (k + 1) * sizeof(WCHAR))) return 0;
+        if (k && !tt_probe_poke_copy(buf, s.data(), k * sizeof(WCHAR))) return 0;
+        if (!tt_probe_poke_copy((WCHAR *)buf + k, &z, sizeof(z))) return 0;
+        return (int)k;
     }
     tt::A8 u((const WCHAR *)s.c_str());
-    if (!u.c_str()) { ((char *)buf)[0] = 0; return 0; }
-    int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
-    memcpy(buf, u.c_str(), (size_t)k); ((char *)buf)[k] = 0;
-    return k;
+    if (!u.c_str()) return 0;
+    size_t len = strlen(u.c_str()), k = len < (size_t)(n - 1) ? len : (size_t)(n - 1);
+    char z = 0;
+    if (!tt_mem_writable(buf, k + 1)) return 0;
+    if (k && !tt_probe_poke_copy(buf, u.c_str(), k)) return 0;
+    if (!tt_probe_poke_copy((char *)buf + k, &z, 1)) return 0;
+    return (int)k;
 }
 inline int ci_compare(const std::u16string &a, const std::u16string &b)
 {

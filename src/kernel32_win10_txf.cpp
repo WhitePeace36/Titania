@@ -540,8 +540,9 @@ static WINAPI HANDLE tt_CreateFileMappingNumaA(HANDLE file, void *sa, DWORD prot
                                                LPCSTR name, DWORD node)
 {
     std::string aname;
-    if (name && !tt_probe_copy_astr(name, aname)) {
-        tt_set_last_error(ERR_NOACCESS);
+    DWORD perr = ERR_NOACCESS;
+    if (name && !tt_probe_copy_astr_err(name, aname, SIZE_MAX, &perr)) {
+        tt_set_last_error(perr);
         return nullptr;
     }
     static void *s_cfm;
@@ -553,6 +554,10 @@ static WINAPI HANDLE tt_CreateFileMappingNumaA(HANDLE file, void *sa, DWORD prot
     }
     if (!name) return fn(file, sa, protect, max_hi, max_lo, nullptr, node);
     tt::A16 wname(aname.c_str());
+    if (!wname.c_str()) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return fn(file, sa, protect, max_hi, max_lo, wname.c_str(), node);
 }
 

@@ -48,7 +48,15 @@ static CDECL int tt__wmkdir(const WCHAR *p) { if (!p) return crt_no_name(); retu
 static CDECL int tt__wrmdir(const WCHAR *p) { if (!p) return crt_no_name(); return crt_win32(RemoveDirectoryW_k()(p)); }
 static CDECL int tt__wunlink(const WCHAR *p) { if (!p) return crt_no_name(); return crt_win32(DeleteFileW_k()(p)); }
 static CDECL int tt__wremove(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(DeleteFileW_k()(p)); }
-template <bool U = false> static CDECL int tt_remove(const char *p) { if (!p) return crt_no_name(); WCHAR *w = crt_path_to_w(p, U); int r = tt__wremove(w); free(w); return r; }
+template <bool U = false> static CDECL int tt_remove(const char *p)
+{
+    if (!p) return crt_no_name();
+    WCHAR *w = crt_path_to_w(p, U);
+    if (!w) { errno = ENOMEM; return -1; }
+    int r = tt__wremove(w);
+    free(w);
+    return r;
+}
 template <bool U = false> static CDECL int tt__unlink(const char *p) { return tt_remove<U>(p); }
 /* _access: existence, and for mode 2 (write) a file without the read-only attribute (GetFileAttributes' view) in one
  * stat: _access sits in asset-probe loops (review 221 M1: through GetFileAttributesW it cost two more conversions, a
@@ -177,7 +185,15 @@ static CDECL unsigned tt__getdiskfree(unsigned disk, ms_diskfree_t *d)
     return err;
 }
 /* the narrow forms: paths in the active CRT code page (ACP or UTF-8) */
-template <bool U = false, class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_no_name(); WCHAR *w = crt_path_to_w(p, U); int r = f(w); free(w); return r; }
+template <bool U = false, class F> static int crt_acp1(const char *p, F f)
+{
+    if (!p) return crt_no_name();
+    WCHAR *w = crt_path_to_w(p, U);
+    if (!w) { errno = ENOMEM; return -1; }
+    int r = f(w);
+    free(w);
+    return r;
+}
 template <bool U = false> static CDECL int tt__rmdir(const char *p) { return crt_acp1<U>(p, [](const WCHAR *w) { return tt__wrmdir(w); }); }
 /* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
  * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
@@ -212,7 +228,9 @@ template <crt_dll D> static CDECL int tt_rename(const char *a, const char *b)
 {
     if (!a || (!b && D == CRT_UCRT)) return crt_no_name();   /* (sweep368 none.ucrtbase.rename(ab,NULL)) */
     if (!b) return crt_null();   /* msvcrt.dll reads through it (EXC C0000005): that Titania does not copy */
-    WCHAR *x = crt_path_to_w(a, D != CRT_MSVCRT), *y = crt_path_to_w(b, D != CRT_MSVCRT); int r = tt__wrename(x, y); free(x); free(y); return r;
+    WCHAR *x = crt_path_to_w(a, D != CRT_MSVCRT), *y = x ? crt_path_to_w(b, D != CRT_MSVCRT) : NULL;
+    if (!x || !y) { free(x); free(y); errno = ENOMEM; return -1; }
+    int r = tt__wrename(x, y); free(x); free(y); return r;
 }
 template <bool U = false> static CDECL int tt__mkdir(const char *p) { return crt_acp1<U>(p, [](const WCHAR *w) { return tt__wmkdir(w); }); }
 /* the "_o_" wide names: no recording of NULL, so the handler as before */
@@ -263,8 +281,23 @@ static CDECL int u8_chmod(const char *path, int mode)
     free(u);
     return r;
 }
-template <crt_dll D> static CDECL int tt__chmod(const char *path, int mode) { if (!path && D != CRT_SHARED) return crt_null<D>(); return crt_ctype_cp(nullptr, D != CRT_MSVCRT) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
-template <crt_dll D> static CDECL int tt__wchmod(const WCHAR *path, int mode) { if (!path && D != CRT_SHARED) return crt_null<D>(); char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
+template <crt_dll D> static CDECL int tt__chmod(const char *path, int mode)
+{
+    if (!path) return D != CRT_SHARED ? crt_null<D>() : (errno = ENOENT, -1);
+    if (crt_ctype_cp(nullptr, D != CRT_MSVCRT) == 65001) return u8_chmod(path, mode);
+    tt::AU u(path);
+    if (!u.c_str()) { errno = ENOMEM; return -1; }
+    return u8_chmod(u, mode);
+}
+template <crt_dll D> static CDECL int tt__wchmod(const WCHAR *path, int mode)
+{
+    if (!path) return D != CRT_SHARED ? crt_null<D>() : (errno = ENOENT, -1);
+    char *a = tt_w2u(path, -1);
+    if (!a) { errno = ENOMEM; return -1; }
+    int r = u8_chmod(a, mode);
+    free(a);
+    return r;
+}
 /* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2: the UCRT's abort fast-fails, msvcrt.cpp) */
 unsigned crt_abort_flags = 3;
 static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask)
@@ -385,17 +418,29 @@ static WINAPI intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *
 static WCHAR **argv_w(const char *const *a, bool acp = false, bool ucrt = false)
 {
     if (!a) return NULL;
-    int n = 0; while (a[n]) n++;
-    WCHAR **w = (WCHAR **)calloc((size_t)n + 1, sizeof *w);
+    size_t n = 0; while (a[n]) n++;
+    if (n == SIZE_MAX) return NULL;
+    WCHAR **w = (WCHAR **)calloc(n + 1, sizeof *w);
     if (!w) return NULL;
-    for (int i = 0; i < n; i++) w[i] = acp ? tt_a2w(a[i], -1, tt_acp) : crt_path_to_w(a[i], ucrt);
+    for (size_t i = 0; i < n; i++) {
+        w[i] = acp ? tt_a2w(a[i], -1, tt_acp) : crt_path_to_w(a[i], ucrt);
+        if (!w[i]) {
+            for (size_t j = 0; j < i; j++) free(w[j]);
+            free(w);
+            return NULL;
+        }
+    }
     return w;
 }
-static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
+static void argv_w_free(WCHAR **w) { if (!w) return; for (size_t i = 0; w[i]; i++) free(w[i]); free(w); }
 static WINAPI intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search, bool ucrt = false)
 {
     WCHAR *p = path ? crt_path_to_w(path, ucrt) : NULL;
-    WCHAR **a = argv_w(argv, false, ucrt), **e = argv_w(envp, true, ucrt);
+    if (path && !p) { errno = ENOMEM; return -1; }
+    WCHAR **a = argv ? argv_w(argv, false, ucrt) : NULL;
+    if (argv && !a) { free(p); errno = ENOMEM; return -1; }
+    WCHAR **e = envp ? argv_w(envp, true, ucrt) : NULL;
+    if (envp && !e) { free(p); argv_w_free(a); errno = ENOMEM; return -1; }
     intptr_t r = spawn_w(mode, p, a, e, search, false);
     free(p); argv_w_free(a); argv_w_free(e);
     return r;
@@ -415,15 +460,26 @@ template <crt_dll D> static CDECL intptr_t tt__spawnvpe(int m, const char *p, co
 #define SPAWN_L(name, C, fn, search, env)                                                              \
     template <crt_dll D> static CDECL intptr_t name(int m, const C *p, const C *a0, ...)               \
     {                                                                                                  \
-        const C *args[256]; int n = 0; args[n++] = a0;                                                 \
+        const C *stk[256]; size_t n = 0; stk[n++] = a0;                                                \
+        std::vector<const C *> dyn; bool oom = false;                                                  \
         tt_va_list ap; tt_va_start(ap, a0);                                                            \
-        bool many = false;                                                                             \
-        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) { if (n < 255) args[n++] = x; else many = true; } \
-        args[n] = NULL;                                                                                \
+        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) {                            \
+            if (dyn.empty() && n < 255) stk[n++] = x;                                                  \
+            else if (!oom) {                                                                           \
+                if (dyn.empty()) {                                                                     \
+                    if (!tt::try_vec_grow(dyn, 512)) { oom = true; continue; }                         \
+                    dyn.assign(stk, stk + n);                                                          \
+                }                                                                                      \
+                if (!tt::try_vec_grow(dyn, dyn.size() + 2)) { oom = true; continue; }                  \
+                dyn.push_back(x);                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        if (!oom) { if (dyn.empty()) stk[n] = NULL; else dyn.push_back(NULL); }                        \
         const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
         tt_va_end(ap);                                                                                 \
         if (bad_mode<D>(m)) return -1;                                                                 \
-        if (many) { errno = E2BIG; return -1; }                                                        \
+        if (oom) { errno = ENOMEM; return -1; }                                                        \
+        const C *const *args = dyn.empty() ? stk : dyn.data();                                         \
         if constexpr (sizeof(C) == 1) return fn(m, p, args, e, search, D != CRT_MSVCRT);               \
         else return fn(m, p, args, e, search);                                                         \
     }
@@ -481,7 +537,14 @@ static int system_w(const WCHAR *cmd, bool wide_env = true)
     return r;
 }
 static CDECL int tt__wsystem(const WCHAR *c) { return system_w(c); }
-template <bool U = false> static CDECL int tt_system(const char *c) { WCHAR *w = c ? crt_path_to_w(c, U) : NULL; int r = system_w(w, false); free(w); return r; }
+template <bool U = false> static CDECL int tt_system(const char *c)
+{
+    WCHAR *w = c ? crt_path_to_w(c, U) : NULL;
+    if (c && !w) { errno = ENOMEM; return -1; }
+    int r = system_w(w, false);
+    free(w);
+    return r;
+}
 
 struct popen_ent { void *file; HANDLE proc; };
 static std::vector<popen_ent> popen_list;
@@ -555,7 +618,10 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true, 
 template <bool U = false> static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m, true, U); }
 template <bool U = false> static CDECL void *tt__popen(const char *c, const char *m)
 {
-    WCHAR *wc = c ? crt_path_to_w(c, U) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;
+    WCHAR *wc = c ? crt_path_to_w(c, U) : NULL;
+    if (c && !wc) { errno = ENOMEM; return NULL; }
+    WCHAR *wm = m ? tt_u2w(m, -1) : NULL;
+    if (m && !wm) { free(wc); errno = ENOMEM; return NULL; }
     void *f = popen_w(wc, wm, false, U);
     free(wc); free(wm);
     return f;
@@ -588,14 +654,25 @@ static CDECL intptr_t tt__wexecvpe(const WCHAR *p, const WCHAR *const *a, const 
 #define EXEC_L(name, C, fn, search, env)                                                               \
     template <bool U = false> static CDECL intptr_t name(const C *p, const C *a0, ...)                 \
     {                                                                                                  \
-        const C *args[256]; int n = 0; args[n++] = a0;                                                 \
+        const C *stk[256]; size_t n = 0; stk[n++] = a0;                                                \
+        std::vector<const C *> dyn; bool oom = false;                                                  \
         tt_va_list ap; tt_va_start(ap, a0);                                                            \
-        bool many = false;                                                                             \
-        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) { if (n < 255) args[n++] = x; else many = true; } \
-        args[n] = NULL;                                                                                \
+        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) {                            \
+            if (dyn.empty() && n < 255) stk[n++] = x;                                                  \
+            else if (!oom) {                                                                           \
+                if (dyn.empty()) {                                                                     \
+                    if (!tt::try_vec_grow(dyn, 512)) { oom = true; continue; }                         \
+                    dyn.assign(stk, stk + n);                                                          \
+                }                                                                                      \
+                if (!tt::try_vec_grow(dyn, dyn.size() + 2)) { oom = true; continue; }                  \
+                dyn.push_back(x);                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        if (!oom) { if (dyn.empty()) stk[n] = NULL; else dyn.push_back(NULL); }                        \
         const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
         tt_va_end(ap);                                                                                 \
-        if (many) { errno = E2BIG; return -1; }       /* all arguments read first: the environment follows them */ \
+        if (oom) { errno = ENOMEM; return -1; }                                                        \
+        const C *const *args = dyn.empty() ? stk : dyn.data();                                         \
         if constexpr (sizeof(C) == 1) return fn(2, p, args, e, search, U);                             \
         else return fn(2, p, args, e, search);                                                         \
     }
@@ -713,7 +790,9 @@ static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { if (!m || !p) retur
 static CDECL int tt__stat64(const char *p, ms_stat64 *m)
 {
     if (!m || !p) return crt_null<CRT_MSVCRT>();
-    WCHAR *w = crt_path_to_w(p); ms_stat64 s; int r = tt_crt_stat_path(w, &s, false); free(w); if (!r) *m = s; return r;
+    WCHAR *w = crt_path_to_w(p);
+    if (!w) { errno = ENOMEM; return -1; }
+    ms_stat64 s; int r = tt_crt_stat_path(w, &s, false); free(w); if (!r) *m = s; return r;
 }
 CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
 template <crt_dll D> static CDECL int fstat64_(int fd, ms_stat64 *m) { if (!m || fd == -1) { if (m) memset(m, 0, sizeof *m); crt_refuse<D>(m ? EBADF : EINVAL); return -1; } return tt__fstat64(fd, m); }

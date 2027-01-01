@@ -2110,8 +2110,10 @@ int cmp_num(const NumVal &a, const NumVal &b)
 bool parse_wstr_num(const WCHAR *s, NumKind target, NumVal *out)
 {
     if (!s) return false;
+    std::u16string ws;
+    if (!tt_peek_guest_wstr(s, ws)) return false;
     tt::KeepErrno ke;
-    char *u = tt_w2u(s, -1);
+    char *u = tt_w2u((const WCHAR *)ws.c_str(), -1);
     if (!u) return false;
     char *p = u;
     while (*p == ' ' || *p == '\t') p++;
@@ -2142,12 +2144,22 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
     char buf[64];
     switch (v.vt) {
     case VT_EMPTY: case VT_NULL: return {};
-    case VT_LPWSTR: case VT_BSTR:
-        return v.pwszVal ? std::u16string((const char16_t *)v.pwszVal, tt_wcslen(v.pwszVal)) : std::u16string();
+    case VT_LPWSTR: case VT_BSTR: {
+        if (!v.pwszVal) return {};
+        std::u16string r;
+        if (!tt_peek_guest_wstr(v.pwszVal, r)) { *ok = false; return {}; }
+        return r;
+    }
     case VT_LPSTR: {
         if (!v.pszVal) return {};
-        WCHAR *w = tt_u2w(v.pszVal, -1);
-        std::u16string r = w ? std::u16string((const char16_t *)w, tt_wcslen(w)) : std::u16string();
+        std::string s;
+        if (!tt_peek_guest_astr(v.pszVal, s)) { *ok = false; return {}; }
+        WCHAR *w = tt_u2w(s.c_str(), -1);
+        if (!w) { *ok = false; return {}; }
+        std::u16string r;
+        size_t wn = tt_wcslen(w);
+        if (!tt::try_str_reset_resize(r, wn)) { free(w); *ok = false; return {}; }
+        if (wn) memcpy(&r[0], w, wn * sizeof(WCHAR));
         free(w);
         return r;
     }
@@ -2183,9 +2195,15 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
         std::u16string out;
         WCHAR *const *arr = (WCHAR *const *)v.ca.pElems;
         for (ULONG i = 0; i < v.ca.cElems; i++) {
+            const WCHAR *s = nullptr;
+            if (arr && !tt_peek_copy(&s, arr + i, sizeof(s))) { *ok = false; return {}; }
+            std::u16string elem;
+            if (s && !tt_peek_guest_wstr(s, elem)) { *ok = false; return {}; }
+            size_t add = (i ? 2u : 0u), want = 0;
+            if (!tt::checked_add(add, elem.size(), &add) || !tt::checked_add(out.size(), add, &want) ||
+                !tt::try_str_reserve(out, want)) { *ok = false; return {}; }
             if (i) out += u"; ";
-            const WCHAR *s = arr ? arr[i] : nullptr;
-            if (s) out.append((const char16_t *)s, tt_wcslen(s));
+            if (!elem.empty()) out.append(elem);
         }
         return out;
     }
@@ -2198,22 +2216,26 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
         USHORT elem_vt = v.vt & VT_TYPEMASK;
         const BYTE *p = (const BYTE *)v.ca.pElems;
         for (ULONG i = 0; i < v.ca.cElems; i++) {
-            if (i) out += u"; ";
-            if (!p) continue;
             char b2[64] = {};
-            switch (elem_vt) {
-            case VT_I1: snprintf(b2, sizeof b2, "%d", (int)((const signed char *)p)[i]); break;
-            case VT_UI1: snprintf(b2, sizeof b2, "%u", (unsigned)p[i]); break;
-            case VT_I2: snprintf(b2, sizeof b2, "%d", (int)((const short *)p)[i]); break;
-            case VT_UI2: snprintf(b2, sizeof b2, "%u", (unsigned)((const USHORT *)p)[i]); break;
-            case VT_I4: snprintf(b2, sizeof b2, "%d", (int)((const LONG *)p)[i]); break;
-            case VT_UI4: snprintf(b2, sizeof b2, "%u", (unsigned)((const ULONG *)p)[i]); break;
-            case VT_I8: snprintf(b2, sizeof b2, "%lld", (long long)((const int64_t *)p)[i]); break;
-            case VT_UI8: snprintf(b2, sizeof b2, "%llu", (unsigned long long)((const uint64_t *)p)[i]); break;
-            case VT_R4: ps_c_snprintf(b2, sizeof b2, "%g", (double)((const float *)p)[i]); break;
-            case VT_R8: ps_c_snprintf(b2, sizeof b2, "%g", ((const double *)p)[i]); break;
+            if (p) {
+                switch (elem_vt) {
+                case VT_I1: { signed char val = 0; if (!tt_peek_copy(&val, p + (size_t)i, 1)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%d", (int)val); break; }
+                case VT_UI1: { BYTE val = 0; if (!tt_peek_copy(&val, p + (size_t)i, 1)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%u", (unsigned)val); break; }
+                case VT_I2: { short val = 0; if (!tt_peek_copy(&val, (const short *)p + i, 2)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%d", (int)val); break; }
+                case VT_UI2: { USHORT val = 0; if (!tt_peek_copy(&val, (const USHORT *)p + i, 2)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%u", (unsigned)val); break; }
+                case VT_I4: { LONG val = 0; if (!tt_peek_copy(&val, (const LONG *)p + i, 4)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%d", (int)val); break; }
+                case VT_UI4: { ULONG val = 0; if (!tt_peek_copy(&val, (const ULONG *)p + i, 4)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%u", (unsigned)val); break; }
+                case VT_I8: { int64_t val = 0; if (!tt_peek_copy(&val, (const int64_t *)p + i, 8)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%lld", (long long)val); break; }
+                case VT_UI8: { uint64_t val = 0; if (!tt_peek_copy(&val, (const uint64_t *)p + i, 8)) { *ok = false; return {}; } snprintf(b2, sizeof b2, "%llu", (unsigned long long)val); break; }
+                case VT_R4: { float val = 0; if (!tt_peek_copy(&val, (const float *)p + i, 4)) { *ok = false; return {}; } ps_c_snprintf(b2, sizeof b2, "%g", (double)val); break; }
+                case VT_R8: { double val = 0; if (!tt_peek_copy(&val, (const double *)p + i, 8)) { *ok = false; return {}; } ps_c_snprintf(b2, sizeof b2, "%g", val); break; }
+                }
             }
-            for (const char *c = b2; *c; c++) out.push_back((char16_t)(unsigned char)*c);
+            size_t blen = strlen(b2), add = (i ? 2u : 0u), want = 0;
+            if (!tt::checked_add(add, blen, &add) || !tt::checked_add(out.size(), add, &want) ||
+                !tt::try_str_reserve(out, want)) { *ok = false; return {}; }
+            if (i) out += u"; ";
+            for (size_t k = 0; k < blen; k++) out.push_back((char16_t)(unsigned char)b2[k]);
         }
         return out;
     }
@@ -2419,9 +2441,8 @@ static WINAPI HRESULT tt_InitVariantFromGUIDAsString(const GUID *guid, void *pva
 
 static WINAPI HRESULT tt_InitVariantFromBuffer(const void *buf, UINT cb, void *pvar)
 {
-    if (!pvar || !tt_mem_writable(pvar, sizeof(VAR))) return E_POINTER_;
     VAR v = {};
-    memcpy(pvar, &v, sizeof v);
+    if (!pvar || !tt_poke_copy(pvar, &v, sizeof v)) return E_POINTER_;
     if (cb > 0 && (!buf || !tt_mem_readable(buf, cb))) return E_INVALIDARG_;
     void *psa = sa_create_vector(VT_UI1, 0, cb);
     if (!psa) { tt_set_last_nt_error((NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */); return E_OUTOFMEMORY_; }
@@ -2429,13 +2450,13 @@ static WINAPI HRESULT tt_InitVariantFromBuffer(const void *buf, UINT cb, void *p
         void *data = nullptr;
         HRESULT hr = sa_access(psa, &data);
         if (hr < 0) { sa_destroy(psa); return hr; }
-        memcpy(data, buf, cb);
+        if (!tt_peek_copy(data, buf, cb)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
         hr = sa_unaccess(psa);
         if (hr < 0) { sa_destroy(psa); return hr; }
     }
     v.vt = (USHORT)(VT_ARRAY | VT_UI1);
     v.byref = psa;
-    memcpy(pvar, &v, sizeof v);
+    if (!tt_poke_copy(pvar, &v, sizeof v)) { sa_destroy(psa); return E_POINTER_; }
     tt_set_last_error(0);
     return S_OK;
 }
@@ -2475,7 +2496,8 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
         if (v2.vt == VT_CLSID) {
             g2 = read_guid(v2.puuid);
         } else if ((v2.vt == VT_LPWSTR || v2.vt == VT_BSTR) && v2.pwszVal) {
-            if (!parse_guid_any(v2.pwszVal, &g2)) return -1;
+            std::u16string s2;
+            if (!tt_peek_guest_wstr(v2.pwszVal, s2) || !parse_guid_any((const WCHAR *)s2.c_str(), &g2)) return -1;
         } else {
             return -1;
         }
@@ -2487,8 +2509,18 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
     if ((v1.vt == (VT_VECTOR | VT_UI1) || v1.vt == VT_BLOB) && v2.vt == v1.vt) {
         ULONG n1 = v1.ca.cElems, n2 = v2.ca.cElems;
         ULONG m = n1 < n2 ? n1 : n2;
-        int r = (m && v1.ca.pElems && v2.ca.pElems) ? memcmp(v1.ca.pElems, v2.ca.pElems, m) : 0;
-        if (r) return r < 0 ? -1 : 1;
+        if (m && v1.ca.pElems && v2.ca.pElems) {
+            BYTE b1[256], b2[256];
+            for (ULONG off = 0; off < m; ) {
+                ULONG chunk = (m - off > (ULONG)sizeof b1) ? (ULONG)sizeof b1 : (m - off);
+                bool ok1 = tt_peek_copy(b1, (const BYTE *)v1.ca.pElems + off, chunk);
+                bool ok2 = tt_peek_copy(b2, (const BYTE *)v2.ca.pElems + off, chunk);
+                if (!ok1 || !ok2) return ok1 == ok2 ? 0 : (ok1 ? 1 : -1);
+                int r = memcmp(b1, b2, chunk);
+                if (r) return r < 0 ? -1 : 1;
+                off += chunk;
+            }
+        }
         return n1 < n2 ? -1 : (n1 > n2 ? 1 : 0);
     }
 
@@ -2499,7 +2531,13 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
         WCHAR *const *a1 = (WCHAR *const *)v1.ca.pElems;
         WCHAR *const *a2 = (WCHAR *const *)v2.ca.pElems;
         for (ULONG i = 0; i < m; i++) {
-            int r = cmp_wstr_flags(a1 ? a1[i] : nullptr, a2 ? a2[i] : nullptr, flags);
+            const WCHAR *p1_s = nullptr, *p2_s = nullptr;
+            if (a1 && !tt_peek_copy(&p1_s, a1 + i, sizeof(p1_s))) return -1;
+            if (a2 && !tt_peek_copy(&p2_s, a2 + i, sizeof(p2_s))) return -1;
+            std::u16string s1, s2;
+            if (p1_s && !tt_peek_guest_wstr(p1_s, s1)) return -1;
+            if (p2_s && !tt_peek_guest_wstr(p2_s, s2)) return -1;
+            int r = cmp_wstr_flags((const WCHAR *)s1.c_str(), (const WCHAR *)s2.c_str(), flags);
             if (r) return r;
         }
         return n1 < n2 ? -1 : (n1 > n2 ? 1 : 0);
@@ -2547,7 +2585,9 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
             if (parse_wstr_num(v2.pwszVal, n1.kind, &parsed)) return cmp_num(n1, parsed);
             return (int)v1.vt - (int)v2.vt;
         } else if (v2.vt == VT_LPSTR && v2.pszVal) {
-            WCHAR *w = tt_u2w(v2.pszVal, -1);
+            std::string s2;
+            if (!tt_peek_guest_astr(v2.pszVal, s2)) return (int)v1.vt - (int)v2.vt;
+            WCHAR *w = tt_u2w(s2.c_str(), -1);
             NumVal parsed;
             bool ok = w && parse_wstr_num(w, n1.kind, &parsed);
             free(w);
@@ -2584,9 +2624,10 @@ static WINAPI INT tt_VariantCompare(const void *p1, const void *p2)
     if (n1.kind != NumKind::None && n2.kind != NumKind::None) return cmp_num(n1, n2);
 
     if (v1.vt == VT_BSTR && v2.vt == VT_BSTR) {
-        const WCHAR *a = v1.bstrVal ? v1.bstrVal : (const WCHAR *)u"";
-        const WCHAR *b = v2.bstrVal ? v2.bstrVal : (const WCHAR *)u"";
-        return wcscmp_w(a, b);
+        std::u16string a, b;
+        if (v1.bstrVal && !tt_peek_guest_wstr(v1.bstrVal, a)) return 0;
+        if (v2.bstrVal && !tt_peek_guest_wstr(v2.bstrVal, b)) return 0;
+        return wcscmp_w((const WCHAR *)a.c_str(), (const WCHAR *)b.c_str());
     }
 
     return 0;

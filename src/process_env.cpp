@@ -4189,16 +4189,34 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
 }
 static WINAPI BOOL tt_SetEnvironmentStringsA(LPSTR env)
 {
-    if (!env || !*env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<WCHAR> wblock;
-    for (const char *p = env; *p; ) {
-        const std::string e(p);   /* read once, as above */
+    const char *p = env;
+    for (;;) {
+        std::string e;
+        bool oom = false;
+        if (!tt_peek_guest_astr(p, e, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (e.empty()) break;
         p += e.size() + 1;
-        WCHAR *w = tt_acp2w(e.c_str(), (int)e.size());
+        WCHAR *w = tt_acp2w(e.c_str(), -1);
         if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        size_t n = tt_wcslen(w);
+        size_t n = tt_wcslen(w), want = 0;
+        if (!tt::checked_add(wblock.size(), n + 1, &want) || !tt::try_vec_grow(wblock, want)) {
+            free(w);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         wblock.insert(wblock.end(), w, w + n + 1);
         free(w);
+    }
+    if (wblock.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t want = 0;
+    if (!tt::checked_add(wblock.size(), (size_t)1, &want) || !tt::try_vec_grow(wblock, want)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
     }
     wblock.push_back(0);
     return tt_SetEnvironmentStringsW(wblock.data());
@@ -4292,6 +4310,7 @@ static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD 
 static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
 {
     WCHAR *ws = src ? tt_a2w(src, -1, tt_acp) : NULL;
+    if (src && !ws) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     WCHAR *wd = NULL;
     for (DWORD nw = expand_env(ws, NULL, 0), got; ; nw = got) {   /* again when a variable got longer in between */
         free(wd);
@@ -4299,11 +4318,13 @@ static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD si
         if (!wd || (got = expand_env(ws, wd, nw)) <= nw) break;
     }
     free(ws);
-    char *a = wd ? tt_w2a(wd, -1, tt_acp) : NULL;
+    if (!wd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    char *a = tt_w2a(wd, -1, tt_acp);
     free(wd);
-    DWORD need = a ? (DWORD)strlen(a) + 1 : 1;
-    if (size > need && dst && a) memcpy(dst, a, need);
-    else if (dst) *dst = 0;
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD need = (DWORD)strlen(a) + 1;
+    if (size > need && dst) memcpy(dst, a, need);
+    else if (dst && size) *dst = 0;
     free(a);
     return need >= size ? need + 1 : need;
 }

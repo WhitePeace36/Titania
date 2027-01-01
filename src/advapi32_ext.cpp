@@ -1234,11 +1234,19 @@ static WINAPI BOOL tt_LookupPrivilegeDisplayNameA(const char *sys, const char *n
 {
     if (sys) {
         std::string ss;
-        if (!tt_peek_guest_astr(sys, ss)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+        bool oom = false;
+        if (!tt_peek_guest_astr(sys, ss, false, &oom)) {
+            tt_set_last_error(oom ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : ERR_INVALID_PARAMETER_);
+            return FALSE;
+        }
         if (!ss.empty()) {
             tt::A16 ws(ss.c_str());
             const WCHAR *wp = ws.c_str();
-            std::u16string u16 = wp ? std::u16string((const char16_t *)wp, tt_wcslen(wp)) : std::u16string();
+            if (!wp) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+            std::u16string u16;
+            size_t wn = tt_wcslen(wp);
+            if (!tt::try_str_reset_resize(u16, wn)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+            if (wn) memcpy(&u16[0], wp, wn * sizeof(WCHAR));
             if (!is_local_system_name_u16(u16)) {
                 tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */);
                 return FALSE;
@@ -1246,9 +1254,10 @@ static WINAPI BOOL tt_LookupPrivilegeDisplayNameA(const char *sys, const char *n
         }
     }
     std::string na;
-    if (!name || !tt_peek_guest_astr(name, na) || !cch || !tt_mem_writable(cch, sizeof(DWORD)) ||
+    bool na_oom = false;
+    if (!name || !tt_peek_guest_astr(name, na, false, &na_oom) || !cch || !tt_mem_writable(cch, sizeof(DWORD)) ||
         !lang || !tt_mem_writable(lang, sizeof(DWORD))) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        tt_set_last_error(na_oom ? 8 /* ERROR_NOT_ENOUGH_MEMORY */ : ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     if (na.empty() || na.size() > 64) { tt_set_last_error(ERR_NO_SUCH_PRIVILEGE_); return FALSE; }

@@ -428,26 +428,33 @@ static NTSTATUS multi_append_ustr_buf_impl(RTL_UNICODE_STRING_BUFFER_ *dst,
         }
     }
     SIZE_T orig_len = d.String.Length;
-    if (orig_len > 0 && d.String.Buffer != (WCHAR *)d.ByteBuffer.Buffer) {
+    std::vector<BYTE> orig;
+    bool copy_orig = (orig_len > 0 && d.String.Buffer != (WCHAR *)d.ByteBuffer.Buffer);
+    if (copy_orig) {
         if (!tt::try_alloc_probe(orig_len)) return ST_NO_MEMORY;
-        std::vector<BYTE> orig;
         orig.resize(orig_len);
         if (!tt_peek_copy(orig.data(), d.String.Buffer, orig_len)) return ST_ACCESS_VIOLATION;
         st = tt_RtlpEnsureBufferSize(1u /* NO_COPY */, &dst->ByteBuffer, total + sizeof(WCHAR));
         if (st != ST_SUCCESS) return st;
-        memcpy(dst->ByteBuffer.Buffer, orig.data(), orig_len);
     } else {
         st = tt_RtlpEnsureBufferSize(0, &dst->ByteBuffer, total + sizeof(WCHAR));
         if (st != ST_SUCCESS) return st;
     }
-    BYTE *out = dst->ByteBuffer.Buffer;
-    if (!payload.empty()) memcpy(out + orig_len, payload.data(), payload.size());
+    RTL_BUFFER_ bb = {};
+    if (!tt_peek_copy(&bb, &dst->ByteBuffer, sizeof(bb))) return ST_ACCESS_VIOLATION;
+    BYTE *out = bb.Buffer;
+    SIZE_T cap = bb.Size;
+    if (!out || cap < total + sizeof(WCHAR)) return ST_ACCESS_VIOLATION;
+    if (copy_orig && !tt_poke_copy(out, orig.data(), orig_len)) return ST_ACCESS_VIOLATION;
+    if (!payload.empty() && !tt_poke_copy(out + orig_len, payload.data(), payload.size()))
+        return ST_ACCESS_VIOLATION;
     WCHAR nul = 0;
-    memcpy(out + total, &nul, sizeof(WCHAR));
-    dst->String.Buffer = (WCHAR *)out;
-    dst->String.Length = (USHORT)total;
-    SIZE_T cap = dst->ByteBuffer.Size;
-    dst->String.MaximumLength = (USHORT)(cap > 0xFFFEu ? 0xFFFEu : cap);
+    if (!tt_poke_copy(out + total, &nul, sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+    UNICODE_STRING new_str = {};
+    new_str.Buffer = (WCHAR *)out;
+    new_str.Length = (USHORT)total;
+    new_str.MaximumLength = (USHORT)(cap > 0xFFFEu ? 0xFFFEu : cap);
+    if (!tt_poke_copy(&dst->String, &new_str, sizeof(new_str))) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 

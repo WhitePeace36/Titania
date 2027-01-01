@@ -92,7 +92,7 @@ template <crt_dll D, class T, bool big_size, bool big_time> static int stat_to(c
     int r;
     if (by_fd) r = tt_crt_stat_fd(fd, &s);
     else if (w) r = tt_crt_stat_path(w, &s, ucrt);
-    else { WCHAR *t = crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(p, -1) : tt_acp2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
+    else { WCHAR *t = crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(p, -1) : tt_acp2w(p, -1); if (!t) return fail(12 /* ENOMEM */), -1; r = tt_crt_stat_path(t, &s, ucrt); free(t); }
     if (r) return -1;
     if (!big_time) { s.atime_ = tt_time_sat(s.atime_); s.mtime_ = tt_time_sat(s.mtime_); s.ctime_ = tt_time_sat(s.ctime_); }   /* (i386) */
     if ((!big_size && s.size > 0x7FFFFFFF) || (!big_time && (s.mtime_ > 0x7FFFFFFF || s.atime_ > 0x7FFFFFFF || s.ctime_ > 0x7FFFFFFF)))

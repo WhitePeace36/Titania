@@ -2137,13 +2137,23 @@ template <crt_dll D> static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *
 template <crt_dll D> static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
 {
     constexpr bool ucrt = D != CRT_MSVCRT;
-    WCHAR *wp = p ? crt_path_to_w(p, ucrt) : NULL, *w = tt__wfullpath<D>(NULL, wp, 0);
+    WCHAR *wp = p ? crt_path_to_w(p, ucrt) : NULL;
+    if (p && !wp) { errno = ENOMEM; return NULL; }
+    WCHAR *w = tt__wfullpath<D>(NULL, wp, 0);
     free(wp);
     if (!w) return NULL;
     int need = crt_w_to_path(w, NULL, 0, ucrt);
-    if (!b) { b = (char *)tt_heap_alloc((size_t)need, false); n = (size_t)need; }   /* freed with free() */
-    else if (n < (size_t)need) { tt_heap_free(w); errno = n || D != CRT_MSVCRT ? ERANGE : EINVAL; return NULL; }
-    if (b) crt_w_to_path(w, b, need, ucrt);
+    if (need <= 0) { tt_heap_free(w); errno = ENOMEM; return NULL; }
+    if (!b) {
+        b = (char *)tt_heap_alloc((size_t)need, false);
+        if (!b) { tt_heap_free(w); errno = ENOMEM; return NULL; }
+        n = (size_t)need;
+    } else if (n < (size_t)need) {
+        tt_heap_free(w);
+        errno = n || D != CRT_MSVCRT ? ERANGE : EINVAL;
+        return NULL;
+    }
+    crt_w_to_path(w, b, need, ucrt);
     tt_heap_free(w);
     return b;
 }
@@ -2490,7 +2500,7 @@ template <crt_dll D> static CDECL int tt__findclose(intptr_t h)
     return 0;
 }
 #define FIND_PAIR(suffix, layout)                                                                                         \
-    template <crt_dll D> static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s, D != CRT_MSVCRT) : NULL; intptr_t r = find_first<D>(w, o, layout, false); free(w); return r; } \
+    template <crt_dll D> static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s, D != CRT_MSVCRT) : NULL; if (s && !w) { errno = ENOMEM; return -1; } intptr_t r = find_first<D>(w, o, layout, false); free(w); return r; } \
     template <crt_dll D> static CDECL int tt__findnext##suffix(intptr_t h, void *o) { return find_next<D>(h, o, layout, false); }               \
     template <crt_dll D> static CDECL intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first<D>(s, o, layout, true); }    \
     template <crt_dll D> static CDECL int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next<D>(h, o, layout, true); }

@@ -30213,3 +30213,17 @@ src/kernel32_p3_ext.cpp                ^test_audio_exit_cutout_1440\b
 src/debugapi.cpp                       ^test_audio_exit_cutout_1440\b
 src/spawn.cpp                          ^test_audio_exit_cutout_1440\b
 tests/test_audio_exit_cutout_1440.c    ^test_audio_exit_cutout_1440\b
+src/kernel32_ext.cpp                   ^test_h82_p0_av1_1440\b
+src/ui.h                               ^test_h82_p0_av1_1440\b
+src/propsys.cpp                        ^test_h82_p0_av1_1440\b
+src/file_path.cpp                      ^test_h82_p0_av1_1440\b
+src/kernel32_win10_txf.cpp             ^test_h82_p0_av1_1440\b
+src/advapi32_ext.cpp                   ^test_h82_p0_av1_1440\b
+src/rasapi32.cpp                       ^test_h82_p0_av1_1440\b
+src/msvcrt_file.cpp                    ^test_h82_p0_av1_1440\b
+src/msvcrt.cpp                         ^test_h82_p0_av1_1440\b
+src/msvcrt_extra.cpp                   ^test_h82_p0_av1_1440\b
+src/msvcrt_io.cpp                      ^test_h82_p0_av1_1440\b
+src/process_env.cpp                    ^test_h82_p0_av1_1440\b
+src/ntdll_rtl_str_ext.cpp              ^test_h82_p0_av1_1440\b
+tests/test_h82_p0_av1_1440.c           ^test_h82_p0_av1_1440\b

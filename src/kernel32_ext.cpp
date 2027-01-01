@@ -980,7 +980,19 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     free(u);
     return TRUE;
 }
-static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_acp2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
+static WINAPI BOOL tt_SetDllDirectoryA(const char *dir)
+{
+    if (!dir) return tt_SetDllDirectoryW(NULL);
+    std::string a;
+    bool oom = false;
+    if (!tt_peek_guest_astr(dir, a, false, &oom))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER, FALSE);
+    WCHAR *w = tt_acp2w(a.c_str(), -1);
+    if (!w) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    BOOL r = tt_SetDllDirectoryW(w);
+    free(w);
+    return r;
+}
 /* the length without the NUL; too small: the size needed with it, and an empty string in the buffer (Windows 7+; a
  * buffer of size 0 is left untouched: Wine's module tests mark clearing it as broken, XP/2003 only) */
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
@@ -1004,7 +1016,8 @@ static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
 {
     const std::u16string text = tt::locked_copy(set_dll_dir_lock, set_dll_dir);
-    char *a = tt_w2acp((const WCHAR *)text.c_str(), -1);
+    char *a = text.empty() ? NULL : tt_w2acp((const WCHAR *)text.c_str(), -1);
+    if (!text.empty() && !a) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
     size_t n = a ? strlen(a) : 0;
     if (len < n + 1) {
         free(a);
@@ -8029,12 +8042,8 @@ struct USERENV_PROFILEINFOA_ {
     HANDLE hProfile;
 };
 
-static WINAPI BOOL tt_LoadUserProfileW(HANDLE token, USERENV_PROFILEINFOW_ *info)
+static BOOL load_user_profile_open(HANDLE token, HANDLE *hkey_out)
 {
-    if (!token) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    if (!info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
-        !info->lpUserName || !info->lpUserName[0])
-        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!userenv_token_ok(token)) return FALSE;
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     static void *ro_slot_;
@@ -8043,25 +8052,58 @@ static WINAPI BOOL tt_LoadUserProfileW(HANDLE token, USERENV_PROFILEINFOW_ *info
     static const WCHAR empty[] = { 0 };
     if (!ro || ro((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, empty, 0, 0xF003Fu /* KEY_ALL_ACCESS */, &hkey) != 0)
         return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-    info->hProfile = hkey;
+    *hkey_out = hkey;
+    return TRUE;
+}
+
+static void close_user_profile_key(HANDLE hkey)
+{
+    typedef LONG (WINAPI *rc_t)(HANDLE);
+    static void *rc_slot_;
+    rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "advapi32", "RegCloseKey");
+    if (rc && hkey) rc(hkey);
+}
+
+static WINAPI BOOL tt_LoadUserProfileW(HANDLE token, USERENV_PROFILEINFOW_ *info)
+{
+    if (!token) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    USERENV_PROFILEINFOW_ snap = {};
+    if (!info || !tt_peek_copy(&snap, info, sizeof(snap)) || !tt_mem_writable(info, sizeof(snap)) ||
+        snap.dwSize != sizeof(snap) || !snap.lpUserName)
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    std::u16string user;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(snap.lpUserName, user, false, &oom))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER, FALSE);
+    if (user.empty()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    HANDLE hkey = nullptr;
+    if (!load_user_profile_open(token, &hkey)) return FALSE;
+    if (!tt_poke_copy(&info->hProfile, &hkey, sizeof(hkey))) {
+        close_user_profile_key(hkey);
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    }
     return TRUE;
 }
 
 static WINAPI BOOL tt_LoadUserProfileA(HANDLE token, USERENV_PROFILEINFOA_ *info)
 {
-    if (!token || !info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
-        !info->lpUserName || !info->lpUserName[0])
+    if (!token) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    USERENV_PROFILEINFOA_ snap = {};
+    if (!info || !tt_peek_copy(&snap, info, sizeof(snap)) || !tt_mem_writable(info, sizeof(snap)) ||
+        snap.dwSize != sizeof(snap) || !snap.lpUserName)
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    WCHAR *wu = tt_acp2w(info->lpUserName, -1);
-    if (!wu) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
-    USERENV_PROFILEINFOW_ wi = {};
-    wi.dwSize = sizeof(wi);
-    wi.dwFlags = info->dwFlags;
-    wi.lpUserName = wu;
-    BOOL ok = tt_LoadUserProfileW(token, &wi);
-    free(wu);
-    if (ok) info->hProfile = wi.hProfile;
-    return ok;
+    std::string user;
+    bool oom = false;
+    if (!tt_peek_guest_astr(snap.lpUserName, user, false, &oom))
+        return set_error_ret(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER, FALSE);
+    if (user.empty()) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    HANDLE hkey = nullptr;
+    if (!load_user_profile_open(token, &hkey)) return FALSE;
+    if (!tt_poke_copy(&info->hProfile, &hkey, sizeof(hkey))) {
+        close_user_profile_key(hkey);
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    }
+    return TRUE;
 }
 
 static WINAPI BOOL tt_UnloadUserProfile(HANDLE token, HANDLE profile)

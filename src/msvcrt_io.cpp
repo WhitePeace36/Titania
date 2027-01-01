@@ -638,6 +638,7 @@ int sopen_a(const char *path, int oflags, int sh, int pmode, int *fd, int secure
     *fd = -1;
     if (!path) { fail_pmt(EINVAL_); return EINVAL_; }
     WCHAR *w = crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(path, -1) : tt_acp2w(path, -1);
+    if (!w) { *crt_errno_ptr() = ENOMEM_; return ENOMEM_; }
     int r = tt_crt_wsopen(w, oflags, sh, pmode, fd, secure, ucrt);
     free(w);
     return r;

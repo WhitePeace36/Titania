@@ -175,30 +175,36 @@ template <typename C> bool rasentry_size(DWORD s)
         s == ver(offsetof(T, fDisableIKEv2Fragmentation)) || s == sizeof(T);
 }
 
-/* strings: W snapshotted, A snapshotted and converted from the ANSI code page (NULL stays NULL; unreadable -> invalid=true) */
+/* strings: W snapshotted, A snapshotted and converted from the ANSI code page (NULL stays NULL; unreadable/OOM -> invalid=true) */
 struct wstr {
-    bool invalid; std::u16string buf; const WCHAR *w;
-    explicit wstr(const WCHAR *s) : invalid(false), w(nullptr)
+    bool invalid; bool oom; std::u16string buf; const WCHAR *w;
+    explicit wstr(const WCHAR *s) : invalid(false), oom(false), w(nullptr)
     {
         if (s) {
-            if (!tt_peek_guest_wstr(s, buf)) invalid = true;
+            if (!tt_peek_guest_wstr(s, buf, false, &oom)) invalid = true;
             else w = reinterpret_cast<const WCHAR *>(buf.c_str());
         }
     }
-    explicit wstr(const char *s) : invalid(false), w(nullptr)
+    explicit wstr(const char *s) : invalid(false), oom(false), w(nullptr)
     {
         if (s) {
             std::string a;
-            if (!tt_peek_guest_astr(s, a)) { invalid = true; return; }
+            if (!tt_peek_guest_astr(s, a, false, &oom)) { invalid = true; return; }
             tt::A16 conv(a.c_str());
-            if (conv.c_str()) {
-                buf.assign(reinterpret_cast<const char16_t *>(conv.c_str()));
-                w = reinterpret_cast<const WCHAR *>(buf.c_str());
-            }
+            if (!conv.c_str()) { invalid = true; oom = true; return; }
+            size_t n = tt_wcslen(conv.c_str());
+            if (!tt::try_str_reset_resize(buf, n)) { invalid = true; oom = true; return; }
+            if (n) memcpy(&buf[0], conv.c_str(), n * sizeof(WCHAR));
+            w = reinterpret_cast<const WCHAR *>(buf.c_str());
         }
     }
+    DWORD err(DWORD fault_err = ERROR_INVALID_PARAMETER) const { return oom ? ERROR_NOT_ENOUGH_MEMORY : fault_err; }
     operator const WCHAR *() const { return w; }
 };
+static inline DWORD wstr_err(const wstr &a, const wstr &b, DWORD d = ERROR_INVALID_PARAMETER)
+{
+    return (a.oom || b.oom) ? ERROR_NOT_ENOUGH_MEMORY : d;
+}
 
 /* a phonebook path (NULL or "": the system's) must name a file */
 DWORD book_check(const WCHAR *book)
@@ -214,7 +220,7 @@ DWORD book_check(const WCHAR *book)
 }
 DWORD book_check(const wstr &book)
 {
-    return book.invalid ? ERROR_INVALID_PARAMETER : book_check(book.w);
+    return book.invalid ? book.err() : book_check(book.w);
 }
 
 /* RasValidateEntryName's rules: 1..RAS_MaxEntryName characters, not starting with '.', not blank, no control characters or \ / : * ? < > | */
@@ -1102,7 +1108,7 @@ template <typename C> static DWORD enum_entries(const C *reserved, const C *book
         if (!entry_size<C>(esz) || in_cb < sizeof(DWORD)) return ERROR_INVALID_SIZE;
     }
     wstr wb(book);
-    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid) return wb.err();
     std::vector<pbk::file> books;
     if (DWORD r = open_books(wb, &books)) return r;
     struct item { const pbk::file *f; std::u16string name; };
@@ -1270,7 +1276,7 @@ template <typename C> static DWORD dial(void *ext, const C *book, rasdialparams<
     if (!tt_peek_copy(entry_buf, p->szEntryName, sizeof entry_buf)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;   /* nothing to hang up: the connection never started */
     wstr wb(book);
-    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid) return wb.err();
     if (DWORD r = book_check(wb)) return r;
     /* a named entry is looked up in the phonebook; then (and for "", which dials szPhoneNumber) a device of its type is
      * opened, and there is none */
@@ -1300,7 +1306,7 @@ template <typename C> static DWORD get_entry_props(const C *book, const C *entry
     (void)dev;
     if (!cb || !writable(cb, sizeof *cb) || (devcb && !writable(devcb, sizeof *devcb))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     if (book && wb.w && !*wb.w) return ERROR_CANNOT_OPEN_PHONEBOOK;
     DWORD s = 0;
     if (e) {
@@ -1342,7 +1348,7 @@ template <typename C> static DWORD set_entry_props(const C *book, const C *entry
     if (cb < s) return ERROR_BUFFER_TOO_SMALL;
     if (!readable(e, cb)) return ERROR_BUFFER_INVALID;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     std::vector<pbk::file> books;
     if (DWORD r = pbk::books(wb, &books)) return r;
     if (!name_valid(we)) return ERROR_INVALID_NAME;
@@ -1399,7 +1405,7 @@ template <typename C> static DWORD entry_dial_params(const C *book, rasdialparam
 {
     if (!p || (!set && !pw) || !readable(p, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book);
-    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid) return wb.err();
     if (book && wb.w && !*wb.w) return ERROR_CANNOT_OPEN_PHONEBOOK;
     DWORD s = p->dwSize;
     if (!dialparams_size<C>(s)) return ERROR_INVALID_SIZE;
@@ -1447,7 +1453,7 @@ template <typename C> static DWORD credentials(const C *book, const C *entry, ra
     if (!entry || !c || !(set ? readable(c, sizeof *c) : writable(c, sizeof *c))) return ERROR_INVALID_PARAMETER;
     if (c->dwSize != sizeof *c) return ERROR_INVALID_SIZE;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     DWORD mask = c->dwMask;
     if (mask & (CM_ServerPSK | CM_DDMPSK)) {   /* the keys of a RAS server and demand-dial router: none runs here */
         if (DWORD r = book_check(wb)) return r;
@@ -1499,7 +1505,7 @@ static WINAPI DWORD tt_RasSetCredentialsA(const char *book, const char *entry, r
 /* deleting an entry deletes what was saved for it */
 static DWORD delete_entry(const wstr &book, const wstr &entry)
 {
-    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
+    if (book.invalid || entry.invalid || !entry.w) return wstr_err(book, entry);
     DWORD uid = 0;
     DWORD r = change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
         uid = uid_of(f.read_lines(s));
@@ -1520,7 +1526,7 @@ template <typename C> struct rassubentry {
 };
 static DWORD delete_subentry(const wstr &book, const wstr &entry, DWORD sub)
 {
-    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
+    if (book.invalid || entry.invalid || !entry.w) return wstr_err(book, entry);
     return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
         std::vector<pbk::line> &l = f.lines(s);
         int n = pbk::link_count(l);
@@ -1541,7 +1547,7 @@ template <typename C> static DWORD set_subentry_props(const C *book, const C *en
     if (cb < sizeof *p) return ERROR_BUFFER_TOO_SMALL;
     if (!readable(p, cb)) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     link_info lk;
     lk.dev_type = u8_of(p->szDeviceType, MAX_DEVTYPE + 1);
     lk.dev_name = u8_of(p->szDeviceName, MAX_DEVNAME + 1);
@@ -1569,7 +1575,7 @@ template <typename C> static DWORD get_subentry_props(const C *book, const C *en
     (void)dev;
     if (!entry || !cb || !writable(cb, sizeof *cb) || (devcb && !writable(devcb, sizeof *devcb))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid || !*we.w) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid || !*we.w) return wstr_err(wb, we);
     found f;
     if (DWORD r = find_entry(wb, we, &f)) return r;
     std::vector<pbk::line> l = f.lines();
@@ -1600,7 +1606,7 @@ static WINAPI DWORD tt_RasGetSubEntryPropertiesA(const char *b, const char *e, D
 /* custom authentication data: the entry's, in its phonebook (CustomAuthData, hexadecimal) */
 static DWORD set_custom_auth(const wstr &book, const wstr &entry, const BYTE *data, DWORD cb)
 {
-    if (book.invalid || entry.invalid || !entry.w || !*entry.w || (cb && (!data || !readable(data, cb)))) return ERROR_INVALID_PARAMETER;
+    if (book.invalid || entry.invalid || !entry.w || !*entry.w || (cb && (!data || !readable(data, cb)))) return wstr_err(book, entry);
     std::string h;
     if (cb && !hex_try(data, cb, &h)) return ERROR_NOT_ENOUGH_MEMORY;
     return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
@@ -1620,7 +1626,7 @@ static WINAPI DWORD tt_RasRenameEntryW(const WCHAR *book, const WCHAR *from, con
 {
     if (!from || !to) return ERROR_INVALID_PARAMETER;
     wstr wb(book), wf(from);
-    if (wb.invalid || wf.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || wf.invalid) return wstr_err(wb, wf);
     if (DWORD r = book_check(wb)) return r;
     if (!name_valid(to)) return ERROR_INVALID_NAME;
     return change_entry(wb, wf, [&](pbk::file &f, int s) -> DWORD {
@@ -1634,21 +1640,21 @@ static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const
 {
     if (!from || !to) return ERROR_INVALID_PARAMETER;
     wstr wb(book), wf(from), wt(to);
-    if (wb.invalid || wf.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || wf.invalid) return wstr_err(wb, wf);
     if (DWORD r = book_check(wb)) return r;
-    if (wt.invalid) return ERROR_INVALID_NAME;
+    if (wt.invalid) return wt.err(ERROR_INVALID_NAME);
     return tt_RasRenameEntryW(wb, wf, wt);
 }
 /* a well-formed name no entry of the phonebook (NULL: of either system phonebook) has */
 static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *entry)
 {
     wstr wb(book), we(entry);
-    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid) return wb.err();
     if (book && !*wb) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
     std::vector<pbk::file> books;
     if (DWORD r = open_books(wb, &books)) return r;
     if (!entry) return ERROR_INVALID_PARAMETER;
-    if (we.invalid || !name_valid(we)) return ERROR_INVALID_NAME;
+    if (we.invalid || !name_valid(we)) return we.err(ERROR_INVALID_NAME);
     for (const pbk::file &f : books)
         if (f.find(we) >= 0) return ERROR_ALREADY_EXISTS;
     return 0;
@@ -1656,18 +1662,18 @@ static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *ent
 static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry)
 {
     wstr wb(book), we(entry);
-    if (wb.invalid) return ERROR_INVALID_PARAMETER;
-    if (book && !*book) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
-    if (we.invalid) return ERROR_INVALID_NAME;
+    if (wb.invalid) return wb.err();
+    if (book && !*wb) { tt_set_last_error(ERROR_INVALID_NAME); return ERROR_CANNOT_OPEN_PHONEBOOK; }
+    if (we.invalid) return we.err(ERROR_INVALID_NAME);
     return tt_RasValidateEntryNameW(wb, we);
 }
 /* the phonebook dialogs: Titania has no dial-up entry editor UI */
-static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; wstr wb(book); if (wb.invalid) return ERROR_INVALID_PARAMETER; if (DWORD r = book_check(wb)) return r; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book) { (void)hwnd; wstr wb(book); if (wb.invalid) return ERROR_INVALID_PARAMETER; if (DWORD r = book_check(wb)) return r; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; wstr wb(book); if (wb.invalid) return wb.err(); if (DWORD r = book_check(wb)) return r; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book) { (void)hwnd; wstr wb(book); if (wb.invalid) return wb.err(); if (DWORD r = book_check(wb)) return r; return ERROR_NOT_SUPPORTED; }
 /* an operation Titania does not offer on an existing entry (the entry is looked up first, as Windows does) */
 static DWORD unsupported_for_entry(const wstr &book, const wstr &entry)
 {
-    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
+    if (book.invalid || entry.invalid || !entry.w) return wstr_err(book, entry);
     found f;
     if (DWORD r = find_entry(book, entry, &f)) return r;
     return ERROR_NOT_SUPPORTED;
@@ -1894,7 +1900,7 @@ template <typename C> static DWORD get_ad_address(const C *addr, DWORD *reserved
         !tt_mem_writable(cb, sizeof *cb) || !tt_mem_writable(n, sizeof *n))
         return ERROR_INVALID_PARAMETER;
     wstr wa(addr);
-    if (wa.invalid) return ERROR_INVALID_PARAMETER;
+    if (wa.invalid) return wa.err();
     if (e) {
         DWORD sz = 0;
         if (!tt_peek_copy(&sz, &e->dwSize, sizeof sz)) return ERROR_INVALID_PARAMETER;
@@ -1909,7 +1915,7 @@ template <typename C> static DWORD set_ad_address(const C *addr, DWORD reserved,
 {
     if (!addr || reserved) return ERROR_INVALID_PARAMETER;
     wstr wa(addr);
-    if (wa.invalid) return ERROR_INVALID_PARAMETER;
+    if (wa.invalid) return wa.err();
     if (!e || !n) return 0;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof *e, &bytes) || cb < bytes || !tt_mem_readable(e, bytes))
@@ -2009,7 +2015,7 @@ template <typename C> static DWORD get_custom_auth_data(const C *book, const C *
 {
     if (!entry || !cb || !writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
     found f;
@@ -2037,7 +2043,7 @@ template <typename C> static DWORD get_eap_user_data(HANDLE token, const C *book
     (void)token;
     if (!cb || !writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
     found f;
@@ -2064,7 +2070,7 @@ template <typename C> static DWORD set_eap_user_data(HANDLE token, const C *book
     (void)token;
     if (cb && (!buf || !readable(buf, cb))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
     std::string snap;
@@ -2102,7 +2108,7 @@ template <typename C> static DWORD get_eap_user_identity(const C *book, const C 
     if (!id || !writable(id, sizeof(*id))) return ERROR_INVALID_PARAMETER;
     *id = nullptr;
     wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || we.invalid) return wstr_err(wb, we);
     if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
     found f;
@@ -3240,7 +3246,7 @@ static WINAPI DWORD tt_RnaGetConnEntry(const char *name, void *entry)
 {
     if (!name || !entry || !tt_mem_writable(entry, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr we(name);
-    if (we.invalid || !we.w || !*we.w) return ERROR_INVALID_PARAMETER;
+    if (we.invalid || !we.w || !*we.w) return we.err();
     found f;
     if (DWORD r = find_entry(nullptr, we, &f)) return r;
     DWORD sz = sizeof(DWORD);
@@ -3340,7 +3346,7 @@ static DWORD rna_dial_entry_lookup(const char *entry)
 {
     if (!entry) return ERROR_INVALID_PARAMETER;
     wstr we(entry);
-    if (we.invalid || !we.w || !*we.w) return ERROR_INVALID_PARAMETER;
+    if (we.invalid || !we.w || !*we.w) return we.err();
     found f;
     if (DWORD r = find_entry(nullptr, we, &f)) return r;
     return ERROR_PORT_NOT_AVAILABLE;
