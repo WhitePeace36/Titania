@@ -16,6 +16,7 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
@@ -443,7 +444,7 @@ template <class T> T *capi_reg(T *o)
 {
     if (!o) return nullptr;
     CapiShard &sh = capi_shard(o);
-    CryptoWrLock l(sh.lock);
+    tt::SysvScopedWrLock l(sh.lock);
     if (!sh.set) sh.set = new (sh.set_buf) std::unordered_set<const void *>();
     if (!tt::try_hash_insert_probe(*sh.set)) return nullptr;
     sh.set->insert(o);
@@ -495,7 +496,7 @@ template <class T> static BOOL capi_publish_out(T *o, ULONG_PTR *out)
         bool owned = false;
         {
             CapiShard &sh = capi_shard(o);
-            CryptoWrLock l(sh.lock);
+            tt::SysvScopedWrLock l(sh.lock);
             owned = sh.set && sh.set->erase(o) != 0;
         }
         if (owned) capi_put(o);
@@ -510,7 +511,7 @@ static WINAPI __attribute__((noinline)) BOOL capi_release_prov(ULONG_PTR hp, DWO
     bool dead = false;
     {
         CapiShard &sh = capi_shard((const void *)hp);
-        CryptoWrLock l(sh.lock);
+        tt::SysvScopedWrLock l(sh.lock);
         if (!sh.set || !sh.set->count((const void *)hp)) return fail(bad_err);
         p = (capi_prov *)hp;
         if (p->magic != CAPI_PROV_MAGIC) return fail(bad_err);
@@ -522,7 +523,7 @@ static WINAPI __attribute__((noinline)) BOOL capi_release_prov(ULONG_PTR hp, DWO
     if (dead) {
         std::unordered_set<capi_hash *> orphaned;
         {
-            tt::ScopedLock pl(p->lock);
+            tt::SysvScopedLock pl(p->lock);
             p->dead = true;
             orphaned.swap(p->live_hashes);
         }
@@ -530,7 +531,7 @@ static WINAPI __attribute__((noinline)) BOOL capi_release_prov(ULONG_PTR hp, DWO
             bool erased = false;
             {
                 CapiShard &sh = capi_shard(oh);
-                CryptoWrLock l(sh.lock);
+                tt::SysvScopedWrLock l(sh.lock);
                 if (sh.set && sh.set->erase(oh) > 0) erased = true;
             }
             if (erased) capi_put(oh);
@@ -546,7 +547,7 @@ static WINAPI __attribute__((noinline)) BOOL capi_destroy_key(ULONG_PTR hk, cons
     capi_key *k = nullptr;
     {
         CapiShard &sh = capi_shard((const void *)hk);
-        CryptoWrLock l(sh.lock);
+        tt::SysvScopedWrLock l(sh.lock);
         if (!sh.set || !sh.set->count((const void *)hk)) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
         k = (capi_key *)hk;
         if (k->magic != CAPI_KEY_MAGIC) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
@@ -567,7 +568,7 @@ static BOOL capi_publish_hash_out(capi_hash *h, ULONG_PTR *out)
     }
     bool tracked = false, oom = false;
     if (capi_prov *p = h->prov) {
-        tt::ScopedLock pl(p->lock);
+        tt::SysvScopedLock pl(p->lock);
         if (!p->dead) {
             if (!tt::try_hash_insert_probe(p->live_hashes)) {
                 oom = true;
@@ -582,7 +583,7 @@ static BOOL capi_publish_hash_out(capi_hash *h, ULONG_PTR *out)
         bool owned = false;
         {
             CapiShard &sh = capi_shard(h);
-            CryptoWrLock l(sh.lock);
+            tt::SysvScopedWrLock l(sh.lock);
             owned = sh.set && sh.set->erase(h) != 0;
         }
         if (owned) capi_put(h);
@@ -593,13 +594,13 @@ static BOOL capi_publish_hash_out(capi_hash *h, ULONG_PTR *out)
         bool owned = false;
         {
             CapiShard &sh = capi_shard(h);
-            CryptoWrLock l(sh.lock);
+            tt::SysvScopedWrLock l(sh.lock);
             owned = sh.set && sh.set->erase(h) != 0;
         }
         bool untracked = false;
         if (tracked) {
             if (capi_prov *p = h->prov) {
-                tt::ScopedLock pl(p->lock);
+                tt::SysvScopedLock pl(p->lock);
                 untracked = p->live_hashes.erase(h) > 0;
             }
         }
@@ -615,7 +616,7 @@ static WINAPI __attribute__((noinline)) BOOL capi_destroy_hash(ULONG_PTR hh, con
     capi_hash *h = nullptr;
     {
         CapiShard &sh = capi_shard((const void *)hh);
-        CryptoWrLock l(sh.lock);
+        tt::SysvScopedWrLock l(sh.lock);
         if (!sh.set || !sh.set->count((const void *)hh)) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
         h = (capi_hash *)hh;
         if (h->magic != CAPI_HASH_MAGIC) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
@@ -624,7 +625,7 @@ static WINAPI __attribute__((noinline)) BOOL capi_destroy_hash(ULONG_PTR hh, con
     }
     bool was_tracked = false;
     if (capi_prov *p = h->prov) {
-        tt::ScopedLock pl(p->lock);
+        tt::SysvScopedLock pl(p->lock);
         was_tracked = p->live_hashes.erase(h) > 0;
     }
     if (was_tracked) capi_put(h);
@@ -3039,7 +3040,7 @@ pthread_mutex_t mem_crypt_des3_mu = PTHREAD_MUTEX_INITIALIZER;
 
 __attribute__((noinline, cold)) EVP_CIPHER *mem_crypt_des3_init_cold()
 {
-    tt::ScopedLock lk(mem_crypt_des3_mu);
+    tt::SysvScopedLock lk(mem_crypt_des3_mu);
     EVP_CIPHER *c = mem_crypt_des3_ptr.load(std::memory_order_relaxed);
     if (!c) {
         /* 3DES-CBC is in OpenSSL's default provider; cipher_fetch falls back to the legacy one should that change */
@@ -3051,7 +3052,7 @@ __attribute__((noinline, cold)) EVP_CIPHER *mem_crypt_des3_init_cold()
 
 __attribute__((noinline, cold)) const mem_crypt_key *mem_crypt_scope_key_init_cold(unsigned slot)
 {
-    tt::ScopedLock lk(mem_crypt_keys_mu);
+    tt::SysvScopedLock lk(mem_crypt_keys_mu);
     mem_crypt_slot &s = mem_crypt_keys[slot];
     if (s.ready.load(std::memory_order_relaxed)) return &s.k;
     mem_crypt_key tmp{};
@@ -3463,13 +3464,13 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_create_multihash_ms(voi
     void *handle = (void *)((t.seq.fetch_add(1u, std::memory_order_relaxed) << 2) | 2u);
     bool ok;
     {
-        tt::ScopedLock lk(t.mu);
+        tt::SysvScopedLock lk(t.mu);
         if ((ok = tt::try_hash_insert_probe(t.map))) t.map.emplace(handle, std::move(mh));
     }
     if (!ok) return ST_NO_MEMORY;   /* (mh, and its children, go outside the lock) */
     if (!tt_poke(out, handle)) {
         std::shared_ptr<cng_multihash> drop;   /* (released after lk, outside the lock) */
-        tt::ScopedLock lk(t.mu);
+        tt::SysvScopedLock lk(t.mu);
         auto it = t.map.find(handle);
         if (it != t.map.end()) { drop = std::move(it->second); t.map.erase(it); }
         return ST_INVALID_PARAMETER;
@@ -3491,7 +3492,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ bcrypt_process_multi_ops_ms(vo
 
     std::shared_ptr<cng_multihash> mh;
     if (MultiHashTable *tp = mh_table_ptr.load(std::memory_order_acquire)) {
-        tt::ScopedLock lk(tp->mu);
+        tt::SysvScopedLock lk(tp->mu);
         auto it = tp->map.find(hHash);
         if (it != tp->map.end()) mh = it->second;
     }
@@ -3545,7 +3546,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS_ bcrypt_destroy_multihash
 {
     std::shared_ptr<cng_multihash> mh;
     if (MultiHashTable *tp = mh_table_ptr.load(std::memory_order_acquire)) {
-        tt::ScopedLock lk(tp->mu);
+        tt::SysvScopedLock lk(tp->mu);
         auto it = tp->map.find(h);
         if (it != tp->map.end()) {
             mh = std::move(it->second);

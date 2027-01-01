@@ -1094,34 +1094,48 @@ struct MonProtSink final : IInternetProtocolSink_m {
         HRESULT WINAPI BeginningTransaction(const WCHAR *, const WCHAR *, DWORD, WCHAR **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = nullptr;
-            tt::ScopedLock lk2(o_->mu_);
-            std::u16string hdrs = o_->extra_headers_;
-            lk2.unlock();
+            WCHAR *null_w = nullptr;
+            if (!tt_poke_copy(pp, &null_w, sizeof(null_w))) return E_POINTER;
+            tt::TryBuf hdrs;
+            {
+                tt::ScopedLock lk2(o_->mu_);
+                if (!o_->extra_headers_.empty() &&
+                    !hdrs.append(o_->extra_headers_.c_str(), (o_->extra_headers_.size() + 1) * sizeof(char16_t)))
+                    return E_OUTOFMEMORY;
+            }
             if (!hdrs.empty()) {
-                size_t bytes = (hdrs.size() + 1) * sizeof(char16_t);
-                auto *buf = static_cast<WCHAR *>(tt_CoTaskMemAlloc(bytes));
+                auto *buf = static_cast<WCHAR *>(tt_CoTaskMemAlloc(hdrs.size()));
                 if (!buf) return E_OUTOFMEMORY;
-                memcpy(buf, hdrs.c_str(), bytes);
-                *pp = buf;
+                memcpy(buf, hdrs.data(), hdrs.size());
+                if (!tt_poke_copy(pp, &buf, sizeof(buf))) {
+                    tt_CoTaskMemFree(buf);
+                    return E_POINTER;
+                }
             }
             return S_OK;
         }
         HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *, const WCHAR *, WCHAR **pp) override
         {
-            tt::ScopedLock lk2(o_->mu_);
-            o_->http_status_ = dwResponseCode;
-            std::u16string hdrs = o_->extra_headers_;
-            lk2.unlock();
+            tt::TryBuf hdrs;
+            {
+                tt::ScopedLock lk2(o_->mu_);
+                o_->http_status_ = dwResponseCode;
+                if (pp && !o_->extra_headers_.empty() &&
+                    !hdrs.append(o_->extra_headers_.c_str(), (o_->extra_headers_.size() + 1) * sizeof(char16_t)))
+                    return E_OUTOFMEMORY;
+            }
             if (pp) {
                 if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-                *pp = nullptr;
+                WCHAR *null_w = nullptr;
+                if (!tt_poke_copy(pp, &null_w, sizeof(null_w))) return E_POINTER;
                 if (!hdrs.empty()) {
-                    size_t bytes = (hdrs.size() + 1) * sizeof(char16_t);
-                    auto *buf = static_cast<WCHAR *>(tt_CoTaskMemAlloc(bytes));
+                    auto *buf = static_cast<WCHAR *>(tt_CoTaskMemAlloc(hdrs.size()));
                     if (!buf) return E_OUTOFMEMORY;
-                    memcpy(buf, hdrs.c_str(), bytes);
-                    *pp = buf;
+                    memcpy(buf, hdrs.data(), hdrs.size());
+                    if (!tt_poke_copy(pp, &buf, sizeof(buf))) {
+                        tt_CoTaskMemFree(buf);
+                        return E_POINTER;
+                    }
                 }
             }
             return S_OK;
@@ -9242,29 +9256,27 @@ public:
 
     HRESULT WINAPI QueryOption(DWORD dwOption, void *pBuffer, ULONG *pcbBuf) override
     {
-        if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(ULONG))) return E_INVALIDARG;
-        ULONG cap = *pcbBuf;
+        ULONG cap = 0;
+        if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(ULONG)) || !tt_peek_copy(&cap, pcbBuf, sizeof(cap)))
+            return E_INVALIDARG;
         std::shared_ptr<tt::TryBuf> val;
-        tt::ScopedLock lk2(mu_);
-        auto it = opts_.find(dwOption);
-        if (it != opts_.end()) val = it->second;
-        lk2.unlock();
-        if (!val) {
-            *pcbBuf = 0;
-            return S_OK;
+        {
+            tt::ScopedLock lk2(mu_);
+            auto it = opts_.find(dwOption);
+            if (it != opts_.end()) val = it->second;
         }
-        ULONG sz = (ULONG)val->size();
+        ULONG sz = val ? (ULONG)val->size() : 0;
         if (sz == 0) {
-            *pcbBuf = 0;
+            if (!tt_poke_copy(pcbBuf, &sz, sizeof(sz))) return E_INVALIDARG;
             return S_OK;
         }
         if (cap < sz) {
-            *pcbBuf = sz;
+            if (!tt_poke_copy(pcbBuf, &sz, sizeof(sz))) return E_INVALIDARG;
             return E_FAIL; /* Matches Wine/Windows IOptionArray::QueryOption */
         }
         if (!pBuffer || !tt_mem_writable(pBuffer, sz)) return E_POINTER;
-        memcpy(pBuffer, val->data(), sz);
-        *pcbBuf = sz;
+        if (!tt_poke_copy(pBuffer, val->data(), sz)) return E_POINTER;
+        if (!tt_poke_copy(pcbBuf, &sz, sizeof(sz))) return E_INVALIDARG;
         return S_OK;
     }
 
@@ -9275,7 +9287,8 @@ public:
         std::shared_ptr<tt::TryBuf> sp(tb);
         if (cbBuf > 0) {
             if (!pBuffer || !tt_mem_readable(pBuffer, cbBuf)) return E_INVALIDARG;
-            if (!sp->append(pBuffer, cbBuf)) return E_OUTOFMEMORY;
+            if (!sp->resize(cbBuf)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(sp->data(), pBuffer, cbBuf)) return E_INVALIDARG;
         }
         std::shared_ptr<tt::TryBuf> old;
         tt::ScopedLock lk2(mu_);

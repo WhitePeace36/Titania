@@ -23,6 +23,7 @@
 #endif
 #include "util/box_vec.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include <unordered_map>
 #include "util/filetime.h"
 #include "util/guid.h"
@@ -259,7 +260,7 @@ void unpin_class_reap(DWORD cookie)
 {
     tt::IUnknown *drop = nullptr;
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         auto it = classes.find(cookie);
         if (it != classes.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
             drop = it->second.obj;
@@ -278,7 +279,7 @@ void drain_retired_classes()
         tt::IUnknown *drop = nullptr;
         bool more = false;
         {
-            tt::ScopedWrLock l(classes_lock);
+            tt::SysvScopedWrLock l(classes_lock);
             __atomic_store_n(&classes_retired_pending, 0, __ATOMIC_SEQ_CST);
             for (auto it = classes.begin(); it != classes.end(); ++it) {
                 if (!it->second.revoked) continue;
@@ -362,7 +363,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     bool need_wr = false;
     tt::UnwindUndo pin_u(nullptr, unpin_class_unwind, /*at_end=*/true);
     {
-        tt::ScopedRdLock l(classes_lock);
+        tt::SysvScopedRdLock l(classes_lock);
         if (reg_class *c = pick_locked(clsid, ctx, apt)) {
             if (single_use(*c)) need_wr = true;
             else {
@@ -376,7 +377,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
         }
     }
     if (need_wr) {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         if (reg_class *c = pick_locked(clsid, ctx, apt)) {
             if (single_use(*c)) {
                 c->used = true;
@@ -396,7 +397,7 @@ tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt, long *reg_
     bool added = tt::com_addref_safe(obj);
     bool maybe_dead = false;
     {
-        tt::ScopedRdLock l(classes_lock);
+        tt::SysvScopedRdLock l(classes_lock);
         pin_u.end();
         if (__atomic_sub_fetch(&pinned_c->in_use, 1, __ATOMIC_SEQ_CST) == 0 && pinned_c->revoked) {
             __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_RELEASE);
@@ -420,7 +421,7 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
     bool unpublish = false;
     tt::UnwindUndo pin_u(nullptr, unpin_class_unwind, /*at_end=*/true);
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         if (reg_class *c = pick_locked(clsid, CLSCTX_LOCAL_SERVER, -1)) {
             if (single_use(*c)) c->used = true;
             __atomic_add_fetch(&c->in_use, 1, __ATOMIC_ACQ_REL);
@@ -433,7 +434,7 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
         bool added = tt::com_addref_safe(obj);
         bool maybe_dead = false;
         {
-            tt::ScopedRdLock l(classes_lock);
+            tt::SysvScopedRdLock l(classes_lock);
             pin_u.end();
             if (__atomic_sub_fetch(&pinned_c->in_use, 1, __ATOMIC_SEQ_CST) == 0 && pinned_c->revoked) {
                 __atomic_add_fetch(&classes_retired_pending, 1, __ATOMIC_RELEASE);
@@ -457,7 +458,7 @@ void tt_com_revoke_apartment(long apt)
     std::vector<tt::IUnknown *> drop;
     std::vector<GUID> unpublish;
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         for (auto it = classes.begin(); it != classes.end();) {
             if (!it->second.revoked && it->second.apt == apt) {
                 it->second.revoked = true;
@@ -505,7 +506,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     bool publish = false;
     bool oom = false;
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         do { k = ++next_cookie; } while (!k || classes.count(k));
         auto git = classes_by_clsid.find(local_clsid);
         bool created_g = false;
@@ -556,7 +557,7 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
     GUID g = {};
     bool unpublish = false;
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         auto it = classes.find(cookie);
         /* revoked before: S_OK again; a cookie that was never given out: an error */
         if (it == classes.end()) return cookie && cookie <= next_cookie ? S_OK : CO_E_OBJNOTREG;
@@ -582,7 +583,7 @@ static WINAPI HRESULT tt_CoResumeClassObjects(void)
     std::vector<GUID> pub;
     bool pending = false;
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         /* no local server registered as suspended: Windows' request to the service control manager is empty and fails;
          * in-process registrations stay suspended, what CoSuspendClassObjects hid is back all the same */
         size_t pub_cnt = 0;
@@ -611,7 +612,7 @@ static WINAPI HRESULT tt_CoSuspendClassObjects(void)
     tt_com_mta_drain_retired_inline();
     std::vector<GUID> pub;
     {
-        tt::ScopedWrLock l(classes_lock);
+        tt::SysvScopedWrLock l(classes_lock);
         size_t pub_cnt = 0;
         for (auto &kv : classes)
             if (!kv.second.revoked && (kv.second.ctx & CLSCTX_LOCAL_SERVER)) pub_cnt++;
@@ -837,7 +838,7 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     mod_undo.end();
     bool dup = false;
     {
-        tt::ScopedLock lk(servers_lock);
+        tt::SysvScopedLock lk(servers_lock);
         for (server_dll &s : servers) if (s.mod == m) { s.used = true; s.models |= model; s.ok_since_100ns = 0; dup = true; break; }
         if (!dup && tt::try_vec_grow(servers, servers.size() + 1)) servers.push_back({ m, false, true, model, 0 });
     }
@@ -1469,7 +1470,7 @@ void tt_com_builtin_reg_entries(std::vector<tt_com_builtin_reg_class> &classes,
 static bool is_registered_in_mta(const GUID &clsid, DWORD ctx)
 {
     if (__builtin_expect(__atomic_load_n(&classes_live_count, __ATOMIC_ACQUIRE) == 0, 1)) return false;
-    tt::ScopedRdLock l(classes_lock);
+    tt::SysvScopedRdLock l(classes_lock);
     auto git = classes_by_clsid.find(clsid);
     if (git == classes_by_clsid.end()) return false;
     for (DWORD ck : git->second) {
@@ -1717,7 +1718,7 @@ static void com_unload_all_servers(void)
 {
     std::vector<HMODULE> unload;
     {
-        tt::ScopedLock lk(servers_lock);
+        tt::SysvScopedLock lk(servers_lock);
         size_t w = 0;
         for (size_t i = 0; i < servers.size(); i++) {
             if (!servers[i].probing && tt::try_vec_grow(unload, unload.size() + 1)) {
@@ -1812,7 +1813,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
      * DllCanUnloadNow unlocked (Win11 26100 RUN27 JG 5: DllCanUnloadNow is asked on every call even for
      * non-matching ThreadingModel/apartment combinations). */
     {
-        tt::ScopedLock lk(servers_lock);
+        tt::SysvScopedLock lk(servers_lock);
         for (server_dll &s : servers) {
             if (s.probing) continue;
             if (!tt::try_vec_grow(cand->mods, cand->mods.size() + 1) || !try_hmod_set_insert(cand->mod_set, s.mod))
@@ -1837,7 +1838,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
     if (!now_100ns) now_100ns = 1;
     uint64_t delay_100ns = (uint64_t)(delay == 0xFFFFFFFFu ? 600000u : delay) * 10000ull;
     {
-        tt::ScopedLock lk(servers_lock);
+        tt::SysvScopedLock lk(servers_lock);
         size_t w = 0;
         for (size_t i = 0; i < servers.size(); i++) {
             server_dll &s = servers[i];
@@ -2024,7 +2025,7 @@ bool rot_write_file_locked(const std::string &path, bool has_orpc_ref, const orp
 bool rot_write_file(const std::string &path, bool has_orpc_ref, const orpc::ObjRef &ref, FILETIME changed,
                     const std::vector<BYTE> &comp, const std::vector<BYTE> &mk, const std::vector<BYTE> &obj)
 {
-    tt::ScopedLock fl(rot_file_lock);
+    tt::SysvScopedLock fl(rot_file_lock);
     return rot_write_file_locked(path, has_orpc_ref, ref, changed, comp, mk, obj);
 }
 bool rot_read_file(const std::string &path, rot_file_hdr *hdr, std::vector<BYTE> *comp,
@@ -2179,7 +2180,7 @@ void drain_retired_rot()
         rot_entry dead{};
         bool have = false, more = false;
         {
-            tt::ScopedWrLock l(rot_lock);
+            tt::SysvScopedWrLock l(rot_lock);
             __atomic_store_n(&rot_retired_pending, 0, __ATOMIC_SEQ_CST);
             for (auto it = rot.begin(); it != rot.end(); ++it) {
                 if (!it->second.revoked) continue;
@@ -2207,7 +2208,7 @@ void rot_unpin(const std::vector<DWORD> &cookies, tt::UnwindUndo *u = nullptr)
     if (cookies.empty()) { if (u) u->end(); return; }
     std::vector<DWORD> maybe_dead;
     {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         for (DWORD ck : cookies) {
             auto it = rot.find(ck);
             if (it == rot.end()) continue;
@@ -2223,7 +2224,7 @@ void rot_unpin(const std::vector<DWORD> &cookies, tt::UnwindUndo *u = nullptr)
     if (maybe_dead.empty()) return;
     std::vector<rot_entry> dead;
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         for (DWORD ck : maybe_dead) {
             auto it = rot.find(ck);
             if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
@@ -2241,7 +2242,7 @@ void rot_unpin_entries(const std::vector<rot_entry *> &entries, tt::UnwindUndo *
     if (entries.empty()) { if (u) u->end(); return; }
     std::vector<DWORD> maybe_dead;
     {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         for (rot_entry *e : entries) {
             if (__atomic_sub_fetch(&e->in_use, 1, __ATOMIC_SEQ_CST) == 0 && e->revoked) {
                 if (tt::try_vec_grow(maybe_dead, maybe_dead.size() + 1))
@@ -2255,7 +2256,7 @@ void rot_unpin_entries(const std::vector<rot_entry *> &entries, tt::UnwindUndo *
     if (maybe_dead.empty()) return;
     std::vector<rot_entry> dead;
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         for (DWORD ck : maybe_dead) {
             auto it = rot.find(ck);
             if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
@@ -2510,7 +2511,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
 {
     drain_retired_rot();
     if (comp && !comp->empty()) {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         auto cit = rot_by_comp.find(bytes_hash(comp->data(), comp->size()));
         if (cit != rot_by_comp.end()) {
             for (DWORD ck : cit->second) {
@@ -2528,7 +2529,7 @@ DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
     DWORD fast_hit = 0;
     tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_vec_unwind, /*at_end=*/true);
     {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         auto mit = rot_by_moniker.find(name);
         if (mit != rot_by_moniker.end()) {
             for (DWORD ck : mit->second) {
@@ -2577,7 +2578,7 @@ HRESULT rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnkno
     if (!raw_obj.v) return E_OUTOFMEMORY;
     tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
     {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         auto it = rot.find(ck);
         if (it != rot.end() && !it->second.revoked) {
             __atomic_add_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL);
@@ -2664,7 +2665,7 @@ void rot_publish(rot_entry &e, bool strong)
 void rot_unpublish(rot_entry &e)
 {
     if (!e.file.empty()) {
-        tt::ScopedLock fl(rot_file_lock);
+        tt::SysvScopedLock fl(rot_file_lock);
         unlink(e.file.c_str());
         e.file.clear();
     }
@@ -2758,13 +2759,13 @@ HRESULT rot_note_change_time_impl(DWORD cookie, FILETIME ft)
     bool pinned = false;
     {
         /* Lock order: rot_file_lock -> rot_lock so concurrent NoteChangeTime disk writes stay in exact commit order. */
-        tt::ScopedLock fl(rot_file_lock);
+        tt::SysvScopedLock fl(rot_file_lock);
         std::string file;
         bool has_orpc = false;
         orpc::ObjRef ref{};
         std::vector<BYTE> comp, mk, obj;
         {
-            tt::ScopedWrLock l(rot_lock);
+            tt::SysvScopedWrLock l(rot_lock);
             auto it = rot.find(cookie);
             if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
             it->second.changed = ft;
@@ -2808,7 +2809,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     DWORD k = 0;
     bool oom = false;
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         do { k = ++rot_next; } while (!k || rot.count(k));
         rot_entry e{};
         e.cookie = k;
@@ -2881,7 +2882,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
     rot_entry dead{};
     bool has_dead = false;
     {
-        tt::ScopedLock fl(rot_file_lock);
+        tt::SysvScopedLock fl(rot_file_lock);
         bool rewrite = false;
         FILETIME latest_ft{};
         std::string file_copy;
@@ -2896,7 +2897,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
             else prep_ok = false;
         }
         {
-            tt::ScopedWrLock l(rot_lock);
+            tt::SysvScopedWrLock l(rot_lock);
             auto it = rot.find(k);
             if (it != rot.end()) {
                 if (!it->second.revoked && prep_ok) {
@@ -2916,7 +2917,7 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector
         if (rewrite) rot_write_file_locked(copy.file, true, copy.ref, latest_ft, copy.comp, copy.raw_mk, {});
     }
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         auto it = rot.find(k);
         if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_SEQ_CST) == 0 && it->second.revoked) {
             dead = rot_take_and_erase_locked(it);
@@ -2938,7 +2939,7 @@ HRESULT rot_revoke(DWORD cookie)
     rot_entry dead;
     bool destroy_now = false;
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         auto it = rot.find(cookie);
         if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
         it->second.revoked = true;
@@ -3046,7 +3047,7 @@ public:
         bool ok = false;
         FILETIME ft = {};
         if (ck) {
-            tt::ScopedRdLock l(rot_lock);
+            tt::SysvScopedRdLock l(rot_lock);
             auto it = rot.find(ck);
             if (it != rot.end() && !it->second.revoked) { ft = it->second.changed; ok = true; }
         }
@@ -3072,7 +3073,7 @@ public:
         bool oom = false;
         tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_vec_unwind, /*at_end=*/true);
         {
-            tt::ScopedRdLock l(rot_lock);
+            tt::SysvScopedRdLock l(rot_lock);
             for (auto &kv : rot) {
                 rot_entry &e = kv.second;
                 if (e.revoked) continue;
@@ -3150,7 +3151,7 @@ void tt_rot_clean_apartment(DWORD apt_id)
     drain_retired_rot();
     std::vector<rot_entry> dead;
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         for (auto it = rot.begin(); it != rot.end(); ) {
             auto cur = it++;
             if (cur->second.revoked || cur->second.apt_id != apt_id) continue;
@@ -3237,7 +3238,7 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
     bool dup = false;
     DWORD k = 0;
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         dup = rot_find_cookie_by_key_locked(key, key_len) != 0;
         do { k = ++rot_next; } while (!k || rot.count(k));
         rot_entry e{};
@@ -3291,7 +3292,7 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
     rot_entry dead{};
     bool has_dead = false;
     {
-        tt::ScopedLock fl(rot_file_lock);
+        tt::SysvScopedLock fl(rot_file_lock);
         bool rewrite = false;
         FILETIME latest_ft{};
         std::string file_copy;
@@ -3301,7 +3302,7 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
             else prep_ok = false;
         }
         {
-            tt::ScopedWrLock l(rot_lock);
+            tt::SysvScopedWrLock l(rot_lock);
             auto it = rot.find(k);
             if (it != rot.end()) {
                 if (!it->second.revoked && prep_ok) {
@@ -3318,7 +3319,7 @@ HRESULT tt_rot_irot_register(const BYTE *key, size_t key_len, const BYTE *obj, s
         if (rewrite) rot_write_file_locked(copy.file, false, {}, latest_ft, copy.comp, copy.raw_mk, copy.raw_obj);
     }
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         auto it = rot.find(k);
         if (it != rot.end() && __atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked) {
             dead = rot_take_and_erase_locked(it);
@@ -3347,7 +3348,7 @@ HRESULT tt_rot_irot_revoke(DWORD cookie, BYTE **obj_out, size_t *obj_len, BYTE *
     tt::IUnknown *pinned_obj = nullptr;
     tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
     {
-        tt::ScopedWrLock l(rot_lock);
+        tt::SysvScopedWrLock l(rot_lock);
         auto it = rot.find(cookie);
         if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
         if (obj_out) {
@@ -3410,7 +3411,7 @@ HRESULT tt_rot_irot_is_running(DWORD win_pid, const BYTE *key, size_t key_len)
     pid_t self_pid = getpid();
     pid_t target_pid = win_pid ? tt_linux_id(win_pid) : 0;
     if (!target_pid || target_pid == self_pid) {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         if (rot_find_cookie_by_key_locked(key, key_len) != 0) return S_OK;
     }
     if (!target_pid || target_pid != self_pid) {
@@ -3438,7 +3439,7 @@ HRESULT tt_rot_irot_get_object(DWORD win_pid, const BYTE *key, size_t key_len,
         bool oom = false;
         tt::UnwindUndo pin_u((void *)nullptr, unpin_rot_one_unwind, /*at_end=*/true);
         {
-            tt::ScopedRdLock l(rot_lock);
+            tt::SysvScopedRdLock l(rot_lock);
             ck = rot_find_cookie_by_key_locked(key, key_len);
             if (ck) {
                 auto it = rot.find(ck);
@@ -3520,7 +3521,7 @@ HRESULT tt_rot_irot_get_time(DWORD win_pid, const BYTE *key, size_t key_len, tt_
     pid_t self_pid = getpid();
     pid_t target_pid = win_pid ? tt_linux_id(win_pid) : 0;
     if (!target_pid || target_pid == self_pid) {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         DWORD ck = rot_find_cookie_by_key_locked(key, key_len);
         if (ck) {
             auto it = rot.find(ck);
@@ -3549,7 +3550,7 @@ HRESULT tt_rot_irot_enum_running(void ***items_out, size_t *count_out)
     std::vector<std::vector<BYTE>> mks;
     bool oom = false;
     {
-        tt::ScopedRdLock l(rot_lock);
+        tt::SysvScopedRdLock l(rot_lock);
         for (const auto &kv : rot) {
             if (!kv.second.revoked && !kv.second.raw_mk.empty()) {
                 std::vector<BYTE> mk_copy;
@@ -3788,7 +3789,7 @@ public:
         { tt::AppCall app; obj->AddRef(); }
         refs.hold(obj, safe_rel_unk);
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             if (!tt::try_vec_grow(bound_, bound_.size() + 1)) return E_OUTOFMEMORY;
             bound_.push_back(obj);
             refs.give(obj);
@@ -3834,7 +3835,7 @@ public:
             for (;;) {
                 tt::IUnknown *o = nullptr;
                 {
-                    tt::ScopedLock lk(lock_);
+                    tt::SysvScopedLock lk(lock_);
                     if (!bound_.empty()) { o = bound_.back(); bound_.pop_back(); }
                 }
                 if (!o) break;
@@ -3843,7 +3844,7 @@ public:
             return S_OK;
         }
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             b->v.swap(bound_);
         }
         if (b->v.empty()) { delete b; return S_OK; }
@@ -3923,7 +3924,7 @@ public:
         tt::IUnknown *old = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             long i = find_param(dup);
             if (i >= 0) {
                 if (params_[(size_t)i].in_use == 0) {
@@ -3957,7 +3958,7 @@ public:
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             for (size_t j = 0; j < params_.size(); j++) {
                 if (params_[j].id != id) continue;
                 if (--params_[j].in_use == 0 && params_[j].revoked) {
@@ -3986,7 +3987,7 @@ public:
         tt::IUnknown *obj = nullptr;
         uint64_t id = 0;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             long i = find_param(kcopy.get());
             if (i < 0) { delete pin; return E_FAIL; }
             obj = params_[(size_t)i].obj;
@@ -4030,7 +4031,7 @@ public:
         WCHAR *drop_key = nullptr;
         tt::IUnknown *drop_obj = nullptr;
         {
-            tt::ScopedLock lk(lock_);
+            tt::SysvScopedLock lk(lock_);
             long i = find_param(kcopy.get());
             if (i < 0) return E_FAIL;
             params_[(size_t)i].revoked = true;

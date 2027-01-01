@@ -2240,10 +2240,10 @@ static WINAPI LONG tt_LocalEnroll(DWORD dwFlags, const WCHAR *pRequestString, vo
     const cr::BLOB empty_blob{ 0, nullptr };
     const cr::CERT_CONTEXT *null_cert = nullptr;
     const DWORD zero_rid = 0;
-    if (pCertBlob) memcpy(pCertBlob, &empty_blob, sizeof(empty_blob));
-    if (pHashBlob) memcpy(pHashBlob, &empty_blob, sizeof(empty_blob));
-    if (pCertContext) memcpy(pCertContext, &null_cert, sizeof(null_cert));
-    if (pRequestId) memcpy(pRequestId, &zero_rid, sizeof(zero_rid));
+    if (pCertBlob && !tt_poke_copy(pCertBlob, &empty_blob, sizeof(empty_blob))) return (LONG)E_INVALIDARG_U32_;
+    if (pHashBlob && !tt_poke_copy(pHashBlob, &empty_blob, sizeof(empty_blob))) return (LONG)E_INVALIDARG_U32_;
+    if (pCertContext && !tt_poke_copy(pCertContext, &null_cert, sizeof(null_cert))) return (LONG)E_INVALIDARG_U32_;
+    if (pRequestId && !tt_poke_copy(pRequestId, &zero_rid, sizeof(zero_rid))) return (LONG)E_INVALIDARG_U32_;
 
     const cr::CERT_CONTEXT *cert = create_local_self_signed_cert(pwszFriendlyName);
     if (!cert) return (LONG)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */
@@ -2282,20 +2282,27 @@ static WINAPI LONG tt_LocalEnroll(DWORD dwFlags, const WCHAR *pRequestString, vo
 
     if (pStore && pAddCert)
         pAddCert(pStore, cert, CERT_ADD_REPLACE_EXISTING_, nullptr);
+    auto rollback = [&]() {
+        if (der) tt_LocalFree(der);
+        if (hb) tt_LocalFree(hb);
+        if (pFreeCert) pFreeCert(cert);
+    };
+    if (pRequestId) {
+        DWORD rid = 1;
+        if (!tt_poke_copy(pRequestId, &rid, sizeof(rid))) { rollback(); return (LONG)E_INVALIDARG_U32_; }
+    }
     if (pCertBlob && der) {
         cr::BLOB b{ cert->cbCertEncoded, der };
-        memcpy(pCertBlob, &b, sizeof(b));
+        if (!tt_poke_copy(pCertBlob, &b, sizeof(b))) { rollback(); return (LONG)E_INVALIDARG_U32_; }
+        der = nullptr;
     }
     if (pHashBlob && hb) {
         cr::BLOB b{ hcb, hb };
-        memcpy(pHashBlob, &b, sizeof(b));
-    }
-    if (pRequestId) {
-        DWORD rid = 1;
-        memcpy(pRequestId, &rid, sizeof(rid));
+        if (!tt_poke_copy(pHashBlob, &b, sizeof(b))) { rollback(); return (LONG)E_INVALIDARG_U32_; }
+        hb = nullptr;
     }
     if (pCertContext) {
-        memcpy(pCertContext, &cert, sizeof(cert));
+        if (!tt_poke_copy(pCertContext, &cert, sizeof(cert))) { rollback(); return (LONG)E_INVALIDARG_U32_; }
     } else if (pFreeCert) {
         pFreeCert(cert);
     }

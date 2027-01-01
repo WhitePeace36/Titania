@@ -2692,6 +2692,24 @@ struct SurfReleaseCleanup {
     std::vector<Palette *> pals;
     std::vector<tt::IUnknown *> unks;
 };
+alignas(SurfReleaseCleanup) static unsigned char surf_cleanup_em_buf[sizeof(SurfReleaseCleanup)];
+static bool surf_cleanup_em_busy = false;
+static SurfReleaseCleanup *surf_cleanup_alloc()
+{
+    if (auto *st = new (std::nothrow) SurfReleaseCleanup()) return st;
+    if (!__atomic_exchange_n(&surf_cleanup_em_busy, true, __ATOMIC_ACQ_REL))
+        return new (surf_cleanup_em_buf) SurfReleaseCleanup();
+    return nullptr;
+}
+static void surf_cleanup_free(SurfReleaseCleanup *st)
+{
+    if (st == reinterpret_cast<SurfReleaseCleanup *>(surf_cleanup_em_buf)) {
+        st->~SurfReleaseCleanup();
+        __atomic_store_n(&surf_cleanup_em_busy, false, __ATOMIC_RELEASE);
+    } else {
+        delete st;
+    }
+}
 static void surf_release_cleanup_drain(void *p)
 {
     auto *st = static_cast<SurfReleaseCleanup *>(p);
@@ -2722,12 +2740,12 @@ static void surf_release_cleanup_drain(void *p)
         }
     }
     undo.end();
-    delete st;
+    surf_cleanup_free(st);
 }
 static void WINAPI __attribute__((noinline, cold)) surf_destroy_last(Surface *r)
 {
     HWND paint_h = nullptr;
-    auto *st = new (std::nothrow) SurfReleaseCleanup();
+    auto *st = surf_cleanup_alloc();
     if (st) {
         {
             Guard g;
@@ -2759,10 +2777,29 @@ static void WINAPI __attribute__((noinline, cold)) surf_destroy_last(Surface *r)
         if (paint_h && w32.PostMessageW)
             w32.PostMessageW(paint_h, 0x0F /* WM_PAINT */, 0, 0);
         for (Palette *p : out_pals) palette_release(p);
+        std::vector<Palette *>().swap(out_pals);
         if (d && rv) dd_iface_release(d, rv);
-        for (const auto &c : out_children) surf_release_impl(c.first, c.second);
-        for (tt::IUnknown *u : out_unks)
-            if (!tt_unwind_ending && u && tt_probe_com_slots(u, { 2 }, false)) { tt::AppCall app; u->Release(); }
+        if (!out_children.empty() || !out_unks.empty()) {
+            /* surface_destroy just freed Surface; retry boxed cleanup so SEH unwind cannot leak vectors/refs. */
+            if (auto *st2 = surf_cleanup_alloc()) {
+                st2->children = std::move(out_children);
+                st2->unks = std::move(out_unks);
+                surf_release_cleanup_drain(st2);
+            } else {
+                while (!out_children.empty()) {
+                    auto c = out_children.back();
+                    out_children.pop_back();
+                    if (out_children.empty()) std::vector<std::pair<Surface *, int>>().swap(out_children);
+                    surf_release_impl(c.first, c.second);
+                }
+                while (!out_unks.empty()) {
+                    tt::IUnknown *u = out_unks.back();
+                    out_unks.pop_back();
+                    if (out_unks.empty()) std::vector<tt::IUnknown *>().swap(out_unks);
+                    if (!tt_unwind_ending && u && tt_probe_com_slots(u, { 2 }, false)) { tt::AppCall app; u->Release(); }
+                }
+            }
+        }
     }
     ddraw_drain_retired();
 }

@@ -17,6 +17,7 @@
 #include "util/handle_rights.h"
 #include "util/named_object.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/fd_io.h"
 #include "util/readlink_str.h"
 #include "util/pe_view.h"
@@ -505,7 +506,7 @@ bool eq_u16_ci(const std::u16string &a, const std::u16string &b)
 void forget_known_sec(tt_object *obj)
 {
     if (!obj || !known_secs_bloom.may_match((uintptr_t)obj)) return;
-    tt::ScopedWrLock lk(image_view_meta_lock);
+    tt::SysvScopedWrLock lk(image_view_meta_lock);
     if (known_secs_map && known_secs_map->erase(obj))
         known_secs_bloom.remove_locked((uintptr_t)obj);
 }
@@ -515,7 +516,7 @@ void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
     struct stat st;
     if (fstat(obj->u.mapping.fd, &st) != 0) return;
     std::u16string wp = known_dll_win_path(dll, wow64);
-    tt::ScopedWrLock lk(image_view_meta_lock);
+    tt::SysvScopedWrLock lk(image_view_meta_lock);
     if (!known_secs_map) known_secs_map = new (std::nothrow) std::unordered_map<tt_object *, known_sec_meta>();
     if (!known_secs_map) return;
     auto it = known_secs_map->find(obj);
@@ -536,7 +537,7 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     std::u16string wp;
     bool from_known = false;
     if (sec_obj && fst_ok && known_secs_bloom.may_match((uintptr_t)sec_obj)) {
-        tt::ScopedRdLock lk(image_view_meta_lock);
+        tt::SysvScopedRdLock lk(image_view_meta_lock);
         if (known_secs_map) {
             auto it = known_secs_map->find(sec_obj);
             if (it != known_secs_map->end() && it->second.dev == fst.st_dev && it->second.ino == fst.st_ino) {
@@ -563,7 +564,7 @@ void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t 
     }
     if (wp.empty() && !has_file) return;
     uintptr_t lo = (uintptr_t)base, hi = lo + size;
-    tt::ScopedWrLock lk(image_view_meta_lock);
+    tt::SysvScopedWrLock lk(image_view_meta_lock);
     if (!image_views_meta) image_views_meta = new (std::nothrow) std::map<uintptr_t, image_view_meta>();
     if (!image_views_meta) return;
     /* Erase any existing entries overlapping [lo, hi) in O(log N + overlaps); entries stay disjoint. */
@@ -591,7 +592,7 @@ void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
 void forget_image_view_meta(const void *base)
 {
     if (!base || !image_views_meta_bloom.may_match((uintptr_t)base)) return;
-    tt::ScopedWrLock lk(image_view_meta_lock);
+    tt::SysvScopedWrLock lk(image_view_meta_lock);
     if (image_views_meta && image_views_meta->erase((uintptr_t)base))
         image_views_meta_bloom.remove_locked((uintptr_t)base);
 }
@@ -786,7 +787,7 @@ bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, imag
     }
     bool found = false;
     if (image_views_meta_bloom.may_match((uintptr_t)mbi.AllocationBase)) {
-        tt::ScopedRdLock lk(image_view_meta_lock);
+        tt::SysvScopedRdLock lk(image_view_meta_lock);
         if (image_views_meta) {
             auto it = image_views_meta->find((uintptr_t)mbi.AllocationBase);
             if (it != image_views_meta->end()) {
@@ -1380,7 +1381,7 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
     void *ebase = nullptr;
     std::u16string wp;
     {
-        tt::ScopedRdLock lk(image_view_meta_lock);
+        tt::SysvScopedRdLock lk(image_view_meta_lock);
         if (!image_views_meta) return false;
         auto it = image_views_meta->upper_bound((uintptr_t)addr);
         if (it != image_views_meta->begin()) {
@@ -1397,7 +1398,7 @@ bool tt_image_view_win_path(const void *addr, std::u16string *out)
         if (out) *out = std::move(wp);
         return true;
     }
-    tt::ScopedWrLock lk(image_view_meta_lock);
+    tt::SysvScopedWrLock lk(image_view_meta_lock);
     if (image_views_meta) {
         auto it = image_views_meta->find((uintptr_t)ebase);
         if (it != image_views_meta->end() && it->second.win_path == wp) {
@@ -2197,7 +2198,7 @@ void part_last_close(void *p)
     if (!mp || !mp->owner) return;
     tt_object *drop = nullptr;
     {
-        tt::ScopedLock lk(g_part_lock);
+        tt::SysvScopedLock lk(g_part_lock);
         if (!tt_object_is_permanent(mp->owner) && __atomic_load_n(&mp->owner->handles, __ATOMIC_ACQUIRE) <= 0) {
             auto &v = named_parts();
             for (size_t i = 0; i < v.size(); ++i) {
@@ -2506,7 +2507,7 @@ void awe_wait_unwind(void *p)   /* at_end=true: PlainLock-only, zero heap/contai
  * thread termination while parked in pthread_cond_wait cleanly decrements g_awe_waiters. */
 struct AweWaitGuard {
     tt::UnwindUndo undo;
-    tt::ScopedLock lk;
+    tt::SysvScopedLock lk;
     __attribute__((always_inline)) AweWaitGuard() : undo(nullptr, awe_wait_unwind, /*at_end=*/true), lk(g_awe_lock) {}
     __attribute__((always_inline)) ~AweWaitGuard() {}
     void wait()
@@ -2627,7 +2628,7 @@ void awe_drain_retired_grows()
             while (r < 0 && errno == EINTR);
         }
         {
-            tt::ScopedLock lk(g_awe_lock);
+            tt::SysvScopedLock lk(g_awe_lock);
             auto &slots = awe_free_slots();
             if (tok->have && tt::try_vec_grow(slots, slots.size() + tok->have))
                 slots.insert(slots.end(), tok->taken, tok->taken + tok->have);
@@ -2661,7 +2662,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
     bool no_mem = false;
     bool need_grow = false;
     {
-        tt::ScopedLock lk(g_awe_lock);
+        tt::SysvScopedLock lk(g_awe_lock);
         int awe_fd = awe_ensure_fd_only_locked();
         auto &p2s = awe_pfn_to_slot();
         auto &slots = awe_free_slots();
@@ -2700,7 +2701,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
         uint64_t deficit = 0;
         tt::UnwindUndo grow_undo(nullptr, awe_grow_retire_at_end, /*at_end=*/true);
         if (tok) {
-            tt::ScopedLock lk(g_awe_lock);
+            tt::SysvScopedLock lk(g_awe_lock);
             int awe_fd = awe_ensure_fd_only_locked();
             auto &p2s = awe_pfn_to_slot();
             auto &slots = awe_free_slots();
@@ -2761,7 +2762,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                                    (off_t)old_bytes, (off_t)(new_bytes - old_bytes)); }
                 while (r < 0 && errno == EINTR);
                 {
-                    tt::ScopedLock lk(g_awe_lock);
+                    tt::SysvScopedLock lk(g_awe_lock);
                     auto &slots = awe_free_slots();
                     if (tok->have && tt::try_vec_grow(slots, slots.size() + tok->have))
                         slots.insert(slots.end(), tok->taken, tok->taken + tok->have);
@@ -2770,7 +2771,7 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 }
                 no_mem = true;
             } else {
-                tt::ScopedLock lk(g_awe_lock);
+                tt::SysvScopedLock lk(g_awe_lock);
                 auto &p2s = awe_pfn_to_slot();
                 auto &slots = awe_free_slots();
                 size_t extra_free = (size_t)(tok->grow_to - (tok->grow_from + deficit));
@@ -2885,13 +2886,13 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                 }
             }
             {
-                tt::ScopedLock lk(g_awe_lock);
+                tt::SysvScopedLock lk(g_awe_lock);
                 if (owner) awe_busy_remove_locked(owner);
                 tt_nosuspend_leave();
             }
             /* Punch/zero rolled-back slots off tt_nosuspend so fresh allocations never see stale bytes. */
             awe_zero_slots(rb_fd, ret_slots.data(), ret_slots.size());
-            tt::ScopedLock lk(g_awe_lock);
+            tt::SysvScopedLock lk(g_awe_lock);
             auto &slots = awe_free_slots();
             if (tt::try_vec_grow(slots, slots.size() + ret_slots.size()))
                 slots.insert(slots.end(), ret_slots.begin(), ret_slots.end());
@@ -2985,7 +2986,7 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     if (count == 0) return ST_SUCCESS;
     bool too_many = false;
     {
-        tt::ScopedLock lk(g_awe_lock);
+        tt::SysvScopedLock lk(g_awe_lock);
         too_many = (size_t)count > awe_pfn_to_slot().size();
     }
     if (too_many) {
@@ -3084,13 +3085,13 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
     if (!bad && (unmap_n || freed_n)) {
         if (unmap_n) {
             (void)tt_vm_awe_remap_locked(nullptr, 0, unmap_ops.p, unmap_n, true);
-            tt::ScopedLock lk(g_awe_lock);
+            tt::SysvScopedLock lk(g_awe_lock);
             awe_busy_remove_locked(busy_owner);
             tt_nosuspend_leave();
         }
         if (freed_n) {
             awe_zero_slots(awe_fd, freed_slots.p, freed_n);
-            tt::ScopedLock lk(g_awe_lock);
+            tt::SysvScopedLock lk(g_awe_lock);
             auto &slots = awe_free_slots();
             if (tt::try_vec_grow(slots, slots.size() + freed_n))
                 slots.insert(slots.end(), freed_slots.p, freed_slots.p + freed_n);
@@ -3141,7 +3142,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
         tt_awe_map_op op = { base, total_bytes, -1, 0, -1, 0 };
         int rc = tt_vm_awe_remap_locked(base, total_bytes, &op, 1, false);
         {
-            tt::ScopedLock lk(g_awe_lock);
+            tt::SysvScopedLock lk(g_awe_lock);
             if (rc == 0) {
                 for (ULONG_PTR i = 0; i < num_pages; i++)
                     awe_va_unbind_locked((uintptr_t)(base + i * 4096u));
@@ -3216,7 +3217,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     int rc = tt_vm_awe_remap_locked(base, total_bytes, ops.p, n, false, gens.p);
 
     {
-        tt::ScopedLock lk(g_awe_lock);
+        tt::SysvScopedLock lk(g_awe_lock);
         auto &p2s = awe_pfn_to_slot();
         if (rc == 0) {
             for (size_t i = 0; i < n; i++)
@@ -3372,7 +3373,7 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     int rc = tt_vm_awe_remap_locked(nullptr, 0, ops.p, n, false, pfn_array ? gens.p : nullptr);
 
     {
-        tt::ScopedLock lk(g_awe_lock);
+        tt::SysvScopedLock lk(g_awe_lock);
         auto &p2s = awe_pfn_to_slot();
         if (rc == 0) {
             for (size_t i = 0; i < n; i++) {
@@ -3498,7 +3499,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         tt_object *pin_obj = nullptr;
         std::vector<tt_object *> dead;
         {
-        tt::ScopedLock lk(g_part_lock);
+        tt::SysvScopedLock lk(g_part_lock);
         auto &v = named_parts();
         for (size_t i = 0; i < v.size(); ) {
             if (!tt_object_is_permanent(v[i].obj) && __atomic_load_n(&v[i].obj->handles, __ATOMIC_ACQUIRE) <= 0) {
@@ -3611,7 +3612,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
     if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
     {
-        tt::ScopedLock lk(g_part_lock);
+        tt::SysvScopedLock lk(g_part_lock);
         mp->id = g_next_part_id++;
     }
     o->u.custom.kind = PART_OBJ_KIND;
@@ -3684,7 +3685,7 @@ static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_acce
     NTSTATUS out_st = ST_OBJECT_NAME_NOT_FOUND;
     std::vector<tt_object *> dead;
     {
-        tt::ScopedLock lk(g_part_lock);
+        tt::SysvScopedLock lk(g_part_lock);
         auto &v = named_parts();
         for (size_t i = 0; i < v.size(); ) {
             if (!tt_object_is_permanent(v[i].obj) && __atomic_load_n(&v[i].obj->handles, __ATOMIC_ACQUIRE) <= 0) {
@@ -3792,7 +3793,7 @@ static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, UL
         cfg.StandbyPages = avail_p / 4;
         cfg.MaximumCommitLimit = total_p;
         {
-            tt::ScopedLock lk(tmp->lock);
+            tt::SysvScopedLock lk(tmp->lock);
             cfg.PartitionId = tmp->id;
         }
         return tt_poke_copy(info_buf, &cfg, std::min<ULONG>(info_len, full_sz)) ? ST_SUCCESS : ST_ACCESS_VIOLATION;
@@ -3801,7 +3802,7 @@ static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, UL
         if (info_len != sizeof(ULONG) || !info_buf) return ST_INFO_LEN_MISMATCH_;
         ULONG bits = 0;
         if (!tt_peek_copy(&bits, info_buf, sizeof bits)) return ST_ACCESS_VIOLATION;
-        tt::ScopedLock lk(tmp->lock);
+        tt::SysvScopedLock lk(tmp->lock);
         if (info_class == 6) tmp->attributes |= bits;
         else tmp->attributes &= ~bits;
         return ST_SUCCESS;

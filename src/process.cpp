@@ -2623,9 +2623,9 @@ void tt_process::thread_let_go(tt_thread *t, thread_end how)
         tt_nosuspend_enter();
         defer_undo->held(nullptr);
         defer_undo->end();
-        defer_undo->~UnwindUndo();
         ::tt_retire_obj_defer_leave();
         tt_nosuspend_leave();
+        defer_undo->~UnwindUndo();
     }
     if (how != THREAD_STOPPED) { ::tt_retire_obj_drain(); ::tt_tp_drain_retired(); ::tt_state_drain_retired(); ::tt_temp_resume_drain_retired(); }
 }

@@ -1404,15 +1404,8 @@ void notify_nsi_callbacks(uint32_t mod, UINT table, const std::vector<BYTE> &key
     delete snap;
 }
 
-std::vector<BYTE> default_security_descriptor()
-{
-    /* Minimal valid self-relative SECURITY_DESCRIPTOR (20 bytes: Rev=1, Control=SE_SELF_RELATIVE) */
-    std::vector<BYTE> sd(20, 0);
-    sd[0] = 1;       /* SECURITY_DESCRIPTOR_REVISION */
-    sd[2] = 0x00;
-    sd[3] = 0x80;    /* SE_SELF_RELATIVE = 0x8000 */
-    return sd;
-}
+/* Minimal valid self-relative SECURITY_DESCRIPTOR (20 bytes: Rev=1, Control=SE_SELF_RELATIVE = 0x8000) */
+static constexpr BYTE k_default_sd[20] = { 1, 0, 0x00, 0x80 };
 
 DWORD do_set_all(uint32_t mod, UINT table, const table_spec &sp,
                  UINT store, UINT action, const void *key, UINT key_sz,
@@ -2317,19 +2310,28 @@ static WINAPI DWORD tt_NsiObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
         return NSI_ERR_INVALID_PARAM;
 
     std::vector<BYTE> sd;
+    const BYTE *src = k_default_sd;
+    size_t src_len = sizeof(k_default_sd);
     {
         tt::ScopedLock l(g_nsi_store_lock);
         auto it = g_obj_security.find({ mod, (UINT)own.table });
-        sd = (it != g_obj_security.end()) ? it->second : default_security_descriptor();
+        if (it != g_obj_security.end()) {
+            if (!tt::try_vec_grow(sd, it->second.size()))
+                return NSI_ERR_NOT_ENOUGH_MEM;
+            sd.resize(it->second.size());
+            if (!sd.empty()) memcpy(sd.data(), it->second.data(), sd.size());
+            src = sd.data();
+            src_len = sd.size();
+        }
     }
 
-    DWORD sd_len = (DWORD)sd.size();
-    if (!own.sec_desc || own.sec_desc_len < sd.size()) {
+    DWORD sd_len = (DWORD)src_len;
+    if (!own.sec_desc || own.sec_desc_len < src_len) {
         if (!tt_poke(&user_params->sec_desc_len, sd_len)) return NSI_ERR_INVALID_PARAM;
         return NSI_ERR_INSUFFICIENT_BUF;
     }
-    if (!tt_mem_writable(own.sec_desc, sd.size())) return NSI_ERR_INVALID_PARAM;
-    if (!tt_poke_copy(own.sec_desc, sd.data(), sd.size()) || !tt_poke(&user_params->sec_desc_len, sd_len))
+    if (!tt_mem_writable(own.sec_desc, src_len)) return NSI_ERR_INVALID_PARAM;
+    if (!tt_poke_copy(own.sec_desc, src, src_len) || !tt_poke(&user_params->sec_desc_len, sd_len))
         return NSI_ERR_INVALID_PARAM;
     return NSI_ERR_SUCCESS;
 }
