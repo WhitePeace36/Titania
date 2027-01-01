@@ -3944,21 +3944,47 @@ static bool st_copy_wstr_out(const std::u16string &src, WCHAR *buf, DWORD cchBuf
 }
 
 /* ---- 1. Persisted Registry / File Location (9) ---- */
-static std::u16string persisted_reg_path(const std::u16string &id, const std::u16string &defPath)
+static bool persisted_reg_path(const std::u16string &id, const std::u16string &defPath, std::u16string &out)
 {
-    if (!defPath.empty()) return defPath;
-    std::u16string r = u"Software\\Microsoft\\Windows\\CurrentVersion\\State\\";
-    r += id;
-    return r;
+    out.clear();
+    if (!defPath.empty()) {
+        if (!tt::try_str_reserve(out, defPath.size())) return false;
+        out.assign(defPath);
+        return true;
+    }
+    static constexpr char16_t kPfx[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\State\\";
+    constexpr size_t kPfxLen = (sizeof(kPfx) / sizeof(kPfx[0])) - 1;
+    size_t need = 0;
+    if (!tt::checked_add(kPfxLen, id.size(), &need) || !tt::try_str_reserve(out, need)) return false;
+    out.assign(kPfx, kPfxLen);
+    out.append(id);
+    return true;
+}
+
+static bool persisted_reg_subpath(const std::u16string &id, const std::u16string &sub, std::u16string &out)
+{
+    if (!persisted_reg_path(id, u"", out)) return false;
+    if (!sub.empty()) {
+        size_t need = 0;
+        if (!tt::checked_add(out.size(), (size_t)1u, &need) ||
+            !tt::checked_add(need, sub.size(), &need) ||
+            !tt::try_str_reserve(out, need)) {
+            out.clear();
+            return false;
+        }
+        out.push_back(u'\\');
+        out.append(sub);
+    }
+    return true;
 }
 
 static WINAPI DWORD tt_GetPersistedRegistryLocationW(const WCHAR *stateId, const WCHAR *defaultRegPath,
                                                      WCHAR *outBuf, DWORD outBufBytes, DWORD *pBytesNeeded)
 {
-    std::u16string id, defp;
+    std::u16string id, defp, res;
     if (!st_read_wstr_w705(stateId, id) || id.empty()) return ERROR_INVALID_PARAMETER;
     if (defaultRegPath && !st_read_wstr_w705(defaultRegPath, defp)) return ERROR_INVALID_PARAMETER;
-    std::u16string res = persisted_reg_path(id, defp);
+    if (!persisted_reg_path(id, defp, res)) return ERROR_NOT_ENOUGH_MEMORY;
     if (!st_copy_wstr_out(res, outBuf, outBufBytes, pBytesNeeded, true)) return ERROR_MORE_DATA;
     return ERROR_SUCCESS;
 }
@@ -3966,10 +3992,20 @@ static WINAPI DWORD tt_GetPersistedRegistryLocationW(const WCHAR *stateId, const
 static WINAPI DWORD tt_GetPersistedFileLocationW(const WCHAR *stateId, const WCHAR *defaultPath,
                                                  WCHAR *outBuf, DWORD outBufCch, DWORD *pCchNeeded)
 {
-    std::u16string id, defp;
+    std::u16string id, defp, res;
     if (!st_read_wstr_w705(stateId, id) || id.empty()) return ERROR_INVALID_PARAMETER;
     if (defaultPath && !st_read_wstr_w705(defaultPath, defp)) return ERROR_INVALID_PARAMETER;
-    std::u16string res = !defp.empty() ? defp : (u"C:\\ProgramData\\" + id);
+    if (!defp.empty()) {
+        res = std::move(defp);
+    } else {
+        static constexpr char16_t kPfx[] = u"C:\\ProgramData\\";
+        constexpr size_t kPfxLen = (sizeof(kPfx) / sizeof(kPfx[0])) - 1;
+        size_t need = 0;
+        if (!tt::checked_add(kPfxLen, id.size(), &need) || !tt::try_str_reserve(res, need))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        res.assign(kPfx, kPfxLen);
+        res.append(id);
+    }
     if (!st_copy_wstr_out(res, outBuf, outBufCch, pCchNeeded, false)) return ERROR_INSUFFICIENT_BUFFER;
     return ERROR_SUCCESS;
 }
@@ -3978,12 +4014,11 @@ static WINAPI DWORD tt_GetPersistedRegistryValueW(const WCHAR *stateId,
                                                   const WCHAR *subKey, const WCHAR *value, DWORD flags,
                                                   DWORD *pType, void *pvData, DWORD cbData, DWORD *pcbData)
 {
-    std::u16string id, sub, val;
+    std::u16string id, sub, val, full;
     if (!st_read_wstr_w705(stateId, id) || id.empty()) return ERROR_INVALID_PARAMETER;
     if (subKey && !st_read_wstr_w705(subKey, sub)) return ERROR_INVALID_PARAMETER;
     if (value && !st_read_wstr_w705(value, val)) return ERROR_INVALID_PARAMETER;
-    std::u16string full = persisted_reg_path(id, u"");
-    if (!sub.empty()) { full.push_back(u'\\'); full += sub; }
+    if (!persisted_reg_subpath(id, sub, full)) return ERROR_NOT_ENOUGH_MEMORY;
     static void *s_;
     auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))
         tt_cached_builtin(&s_, "advapi32", "RegGetValueW");
@@ -3995,17 +4030,15 @@ static WINAPI DWORD tt_GetPersistedRegistryValueW(const WCHAR *stateId,
     return (DWORD)r;
 }
 
-static WINAPI DWORD tt_SetPersistedRegistryValue(const WCHAR *stateId,
-                                                 const WCHAR *subKey, const WCHAR *value, DWORD type,
-                                                 const void *data, DWORD cbData)
+static DWORD set_persisted_reg_value_impl(const WCHAR *stateId, const WCHAR *subKey, const WCHAR *value,
+                                          DWORD type, const void *data, DWORD cbData, bool data_is_guest)
 {
-    std::u16string id, sub, val;
+    std::u16string id, sub, val, full;
     if (!st_read_wstr_w705(stateId, id) || id.empty()) return ERROR_INVALID_PARAMETER;
     if (subKey && !st_read_wstr_w705(subKey, sub)) return ERROR_INVALID_PARAMETER;
     if (value && !st_read_wstr_w705(value, val)) return ERROR_INVALID_PARAMETER;
-    if (cbData > 0 && (!data || !tt_probe_read(data, cbData))) return ERROR_NOACCESS;
-    std::u16string full = persisted_reg_path(id, u"");
-    if (!sub.empty()) { full.push_back(u'\\'); full += sub; }
+    if (data_is_guest && cbData > 0 && (!data || !tt_probe_read(data, cbData))) return ERROR_NOACCESS;
+    if (!persisted_reg_subpath(id, sub, full)) return ERROR_NOT_ENOUGH_MEMORY;
     static void *ck_s_, *sv_s_, *cl_s_;
     auto pCK = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))
         tt_cached_builtin(&ck_s_, "advapi32", "RegCreateKeyExW");
@@ -4021,17 +4054,24 @@ static WINAPI DWORD tt_SetPersistedRegistryValue(const WCHAR *stateId,
     return (DWORD)r;
 }
 
+static WINAPI DWORD tt_SetPersistedRegistryValue(const WCHAR *stateId,
+                                                 const WCHAR *subKey, const WCHAR *value, DWORD type,
+                                                 const void *data, DWORD cbData)
+{
+    return set_persisted_reg_value_impl(stateId, subKey, value, type, data, cbData, true);
+}
+
 static WINAPI DWORD tt_SetPersistedRegistryDWORD(const WCHAR *stateId,
                                                  const WCHAR *subKey, const WCHAR *value, DWORD dw)
 {
-    return tt_SetPersistedRegistryValue(stateId, subKey, value, 4 /* REG_DWORD */, &dw, sizeof(dw));
+    return set_persisted_reg_value_impl(stateId, subKey, value, 4 /* REG_DWORD */, &dw, sizeof(dw), false);
 }
 
 static WINAPI DWORD tt_SetPersistedRegistryBOOL(const WCHAR *stateId,
                                                 const WCHAR *subKey, const WCHAR *value, BOOL b)
 {
     DWORD dw = b ? 1u : 0u;
-    return tt_SetPersistedRegistryValue(stateId, subKey, value, 4 /* REG_DWORD */, &dw, sizeof(dw));
+    return set_persisted_reg_value_impl(stateId, subKey, value, 4 /* REG_DWORD */, &dw, sizeof(dw), false);
 }
 
 static WINAPI DWORD tt_SetPersistedRegistryString(const WCHAR *stateId,
@@ -4042,19 +4082,18 @@ static WINAPI DWORD tt_SetPersistedRegistryString(const WCHAR *stateId,
     size_t bytes = 0;
     if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
         return ERROR_INVALID_PARAMETER;
-    return tt_SetPersistedRegistryValue(stateId, subKey, value, 1 /* REG_SZ */,
-                                        s.c_str(), (DWORD)bytes);
+    return set_persisted_reg_value_impl(stateId, subKey, value, 1 /* REG_SZ */,
+                                        s.c_str(), (DWORD)bytes, false);
 }
 
 static WINAPI DWORD tt_DeletePersistedRegistryValue(const WCHAR *stateId,
                                                     const WCHAR *subKey, const WCHAR *value)
 {
-    std::u16string id, sub, val;
+    std::u16string id, sub, val, full;
     if (!st_read_wstr_w705(stateId, id) || id.empty()) return ERROR_INVALID_PARAMETER;
     if (subKey && !st_read_wstr_w705(subKey, sub)) return ERROR_INVALID_PARAMETER;
     if (value && !st_read_wstr_w705(value, val)) return ERROR_INVALID_PARAMETER;
-    std::u16string full = persisted_reg_path(id, u"");
-    if (!sub.empty()) { full.push_back(u'\\'); full += sub; }
+    if (!persisted_reg_subpath(id, sub, full)) return ERROR_NOT_ENOUGH_MEMORY;
     static void *ok_s_, *dv_s_, *cl_s_;
     auto pOK = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))tt_cached_builtin(&ok_s_, "advapi32", "RegOpenKeyExW");
     auto pDV = (LONG (WINAPI *)(HANDLE, const WCHAR *))tt_cached_builtin(&dv_s_, "advapi32", "RegDeleteValueW");

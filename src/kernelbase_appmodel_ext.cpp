@@ -1665,9 +1665,9 @@ static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker
     if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
 
     std::u16string mon, disp;
-    if (!probe_copy_wstr(moniker, mon, 256, &err)) return hr_from_win32(err);
+    if (!probe_copy_wstr(moniker, mon, SIZE_MAX, &err)) return hr_from_win32(err);
     if (mon.empty()) return E_INVALIDARG;
-    if (!probe_copy_wstr(displayName, disp, 512, &err)) return hr_from_win32(err);
+    if (!probe_copy_wstr(displayName, disp, SIZE_MAX, &err)) return hr_from_win32(err);
 
     std::string key = sid_bytes_key(sid_bytes);
     tt::ScopedLock lk(g_ac_mu);
@@ -1982,7 +1982,7 @@ static WINAPI HRESULT tt_AppXGetApplicationData(const WCHAR *packageFullName,
     std::u16string full, app, prop;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
     if (!probe_copy_wstr(applicationId, app, PKG_PRAID_MAX_KB2, &err)) return hr_from_win32(err);
-    if (!probe_copy_wstr(propertyName, prop, 256, &err)) return hr_from_win32(err);
+    if (!probe_copy_wstr(propertyName, prop, SIZE_MAX, &err)) return hr_from_win32(err);
     ParsedFullName parsed;
     if (!parse_full_name(full, parsed) || !validate_praid(app) || prop.empty())
         return E_INVALIDARG;
@@ -3312,7 +3312,7 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
         if (!am_read_wstr(lifetimeArtifact, artifact)) return (HRESULT_W705)0x80070057;
         if (!am_artifact_exists(lifetimeKind, artifact)) return (HRESULT_W705)0x8007078B;   /* HRESULT_FROM_WIN32(ERROR_CONTEXT_EXPIRED) */
     }
-    std::u16string full = fam + u"_1.0.0.0_neutral__0000000000000", name, pid;
+    std::u16string full, name, pid;
     if (!(options & 1 /* DoNotVerifyDependencyResolution */)) {
         std::vector<std::u16string> found;
         if (parse_family_name(fam, name, pid)) reg_enum_installed_packages_by_family(name, pid, found);
@@ -3323,7 +3323,17 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
         auto it = std::find_if_not(found.begin(), found.end(), old);
         if (it == found.end()) return (HRESULT_W705)0x80670016;   /* STATEREPOSITORY_E_DEPENDENCY_NOT_RESOLVED */
         full = std::move(*it);
-    } else if (fam.empty()) return (HRESULT_W705)0x80070057;
+    } else if (fam.empty()) {
+        return (HRESULT_W705)0x80070057;
+    } else {
+        static constexpr char16_t kSuf[] = u"_1.0.0.0_neutral__0000000000000";
+        constexpr size_t kSufLen = (sizeof(kSuf) / sizeof(kSuf[0])) - 1;
+        size_t need = 0;
+        if (!tt::checked_add(fam.size(), kSufLen, &need) || !tt::try_str_reserve(full, need))
+            return (HRESULT_W705)0x8007000E;
+        full.assign(fam);
+        full.append(kSuf, kSufLen);
+    }
     uint32_t seq;
     {
         tt::ScopedLock lk(g_pkgdep_lock);

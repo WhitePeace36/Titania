@@ -1112,7 +1112,7 @@ public:
         return tt_probe_poke_copy(cProps, &n, sizeof n) ? S_OK : E_POINTER_;
     }
 
-    HRESULT WINAPI TT_NOSP GetAt(DWORD iProp, PROPERTYKEY *pkey) override
+    HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
     {
         if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_POINTER_;
         PROPERTYKEY k{};

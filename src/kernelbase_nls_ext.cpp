@@ -939,7 +939,7 @@ static WINAPI int tt_GetStringScripts(DWORD dwFlags, const WCHAR *lpString, int 
 
     std::u16string text;
     DWORD perr = 0;
-    if (!probe_copy_wstr_n(lpString, cchString, text, 65536, &perr)) {
+    if (!probe_copy_wstr_n(lpString, cchString, text, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return 0;
     }
@@ -1018,8 +1018,8 @@ static WINAPI BOOL tt_VerifyScripts(DWORD dwFlags, const WCHAR *lpLocaleScripts,
 
     std::u16string loc_str, test_str;
     DWORD perr = 0;
-    if (!probe_copy_wstr_n(lpLocaleScripts, cchLocaleScripts, loc_str, 4096, &perr) ||
-        !probe_copy_wstr_n(lpTestScripts, cchTestScripts, test_str, 4096, &perr)) {
+    if (!probe_copy_wstr_n(lpLocaleScripts, cchLocaleScripts, loc_str, SIZE_MAX, &perr) ||
+        !probe_copy_wstr_n(lpTestScripts, cchTestScripts, test_str, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1191,7 +1191,7 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
 
     DWORD perr = 0;
     std::u16string src, lang_str, dir_str;
-    if (!probe_copy_wstr(SourceString, src, 32768, &perr)) {
+    if (!probe_copy_wstr(SourceString, src, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1199,7 +1199,7 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
         tt_set_last_error(perr);
         return FALSE;
     }
-    if (Directory && !probe_copy_wstr(Directory, dir_str, 32768, &perr)) {
+    if (Directory && !probe_copy_wstr(Directory, dir_str, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1391,7 +1391,7 @@ static WINAPI DWORD tt_GetConsoleAliasesW(WCHAR *lpAliasBuffer, DWORD AliasBuffe
     }
     std::u16string exe;
     DWORD perr = 0;
-    if (!probe_copy_wstr(lpExeName, exe, 32768, &perr)) {
+    if (!probe_copy_wstr(lpExeName, exe, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return 0;
     }
@@ -1434,7 +1434,7 @@ static WINAPI DWORD tt_GetConsoleAliasesA(char *lpAliasBuffer, DWORD AliasBuffer
     }
     std::string exea;
     DWORD perr = 0;
-    if (!probe_copy_astr(lpExeName, exea, 32768, &perr)) {
+    if (!probe_copy_astr(lpExeName, exea, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return 0;
     }
@@ -1756,7 +1756,7 @@ static WINAPI int tt_SpecialMBToWC(void *pHashNode, DWORD dwFlags,
     } else {
         std::string tmp;
         DWORD perr = 0;
-        if (!probe_copy_astr(lpMultiByteStr, tmp, 65536, &perr)) {
+        if (!probe_copy_astr(lpMultiByteStr, tmp, SIZE_MAX, &perr)) {
             tt_set_last_error(perr);
             return 0;
         }
@@ -2627,7 +2627,7 @@ static WINAPI HRESULT tt_SHLoadIndirectStringInternal(const WCHAR *pszSource, WC
 
     DWORD perr = 0;
     std::u16string src;
-    if (!probe_copy_wstr(pszSource, src, 32768, &perr)) return hr_from_win32_kb4(perr);
+    if (!probe_copy_wstr(pszSource, src, SIZE_MAX, &perr)) return hr_from_win32_kb4(perr);
 
     std::u16string resolved;
     DWORD rerr = 0;

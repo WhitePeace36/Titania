@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/code_ptr.h"
 #include "util/unwind_undo.h"
 #include "msi.h"
@@ -17,7 +18,6 @@
 #include <vector>
 
 using msi::api;
-using msi::ansi_to_u16;
 using msi::u16_to_ansi;
 using msi::wz;
 using msi::wc;
@@ -96,7 +96,8 @@ bool probe_astr(const char *s, ustr &out)
 {
     std::string a;
     if (!tt_peek_guest_astr(s, a, true)) { out.clear(); return false; }
-    out = s ? ansi_to_u16(a.c_str()) : ustr();
+    if (!s) { out.clear(); return true; }
+    if (!tt_acp_to_u16(a, out)) { out.clear(); return false; }
     return true;
 }
 

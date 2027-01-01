@@ -310,6 +310,30 @@ static void test_kb_nls_long(void)
         CHECK(FAILED(pReg((const WCHAR *)g_noaccess_page)), "WerRegisterAppLocalDump NOACCESS fails");
         free(path);
     }
+
+    /* Same-TU caps removed in kernelbase_nls_ext.cpp: SpecialMBToWC (-1, >65536B) & GetStringScripts (>65536W) */
+    typedef int (WINAPI *SpecialMB_t)(void *, DWORD, const char *, int, WCHAR *, int);
+    typedef int (WINAPI *GetScripts_t)(DWORD, const WCHAR *, int, WCHAR *, int);
+    SpecialMB_t pSmb = (SpecialMB_t)GetProcAddress(hKb, "SpecialMBToWC");
+    GetScripts_t pGss = (GetScripts_t)GetProcAddress(hKb, "GetStringScripts");
+    if (pSmb) {
+        char *big_a = alloc_long_astr(70000, 'A');
+        if (big_a) {
+            int n = pSmb(NULL, 0, big_a, -1, NULL, 0);
+            CHECK(n == 70001, "SpecialMBToWC cbMultiByte=-1 >65536B n=%d err=%lu", n, (unsigned long)GetLastError());
+            free(big_a);
+        }
+    }
+    if (pGss) {
+        WCHAR *big_w = alloc_long_wstr(70000, L'A');
+        if (big_w) {
+            WCHAR scripts[32] = {0};
+            int n = pGss(0, big_w, -1, scripts, 32);
+            CHECK(n > 0 && wcsstr(scripts, L"Latn") != NULL,
+                  "GetStringScripts >65536W n=%d err=%lu", n, (unsigned long)GetLastError());
+            free(big_w);
+        }
+    }
 }
 
 /* 7. kernelbase_state_ext.cpp: H78-LIM-01 (>512/>1024W) + H78-AV-07 (fault-safe st_copy_wstr_out) */
@@ -359,6 +383,41 @@ static void test_kb_state_long_and_av07(void)
     }
     free(state_id);
     free(def_path);
+
+    /* Non-LAA i386 regression: SetPersistedRegistryString / DWORD / BOOL pass host stack/heap buffers */
+    typedef DWORD (WINAPI *SetStr_t)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
+    typedef DWORD (WINAPI *SetDw_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD);
+    typedef DWORD (WINAPI *SetBool_t)(const WCHAR *, const WCHAR *, const WCHAR *, BOOL);
+    typedef DWORD (WINAPI *GetVal_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD, DWORD *);
+    typedef DWORD (WINAPI *DelVal_t)(const WCHAR *, const WCHAR *, const WCHAR *);
+    SetStr_t pSetStr = (SetStr_t)GetProcAddress(hKb, "SetPersistedRegistryString");
+    SetDw_t pSetDw = (SetDw_t)GetProcAddress(hKb, "SetPersistedRegistryDWORD");
+    SetBool_t pSetBool = (SetBool_t)GetProcAddress(hKb, "SetPersistedRegistryBOOL");
+    GetVal_t pGetVal = (GetVal_t)GetProcAddress(hKb, "GetPersistedRegistryValueW");
+    DelVal_t pDelVal = (DelVal_t)GetProcAddress(hKb, "DeletePersistedRegistryValue");
+    if (pSetStr && pSetDw && pSetBool && pGetVal && pDelVal) {
+        const WCHAR *sid = L"H78Av2StateTest";
+        const WCHAR *sub = L"Sub";
+        WCHAR *long_val = alloc_long_wstr(4500, L'V');
+        if (long_val) {
+            DWORD rc = pSetStr(sid, sub, L"StrVal", long_val);
+            CHECK(rc == ERROR_SUCCESS, "SetPersistedRegistryString >4096W rc=%lu", (unsigned long)rc);
+            DWORD rc2 = pSetDw(sid, sub, L"DwVal", 0x12345678u);
+            CHECK(rc2 == ERROR_SUCCESS, "SetPersistedRegistryDWORD rc=%lu", (unsigned long)rc2);
+            DWORD rc3 = pSetBool(sid, sub, L"BoolVal", TRUE);
+            CHECK(rc3 == ERROR_SUCCESS, "SetPersistedRegistryBOOL rc=%lu", (unsigned long)rc3);
+
+            DWORD dw_out = 0, ty = 0, cb = sizeof(dw_out);
+            DWORD rcg = pGetVal(sid, sub, L"DwVal", 0, &ty, &dw_out, cb, &cb);
+            CHECK(rcg == ERROR_SUCCESS && dw_out == 0x12345678u,
+                  "GetPersistedRegistryValueW DwVal rc=%lu val=0x%lx", (unsigned long)rcg, (unsigned long)dw_out);
+
+            pDelVal(sid, sub, L"StrVal");
+            pDelVal(sid, sub, L"DwVal");
+            pDelVal(sid, sub, L"BoolVal");
+            free(long_val);
+        }
+    }
 }
 
 /* 8. kernelbase_appmodel_ext.cpp: unbounded non-spec strings + preserved Win11 spec cap */

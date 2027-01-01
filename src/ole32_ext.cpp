@@ -4044,11 +4044,11 @@ public:
     }
     HRESULT WINAPI Draw(DWORD a, LONG l, void *va, void *td, HDC ht, HDC hd, const RECT_ *rb, const RECT_ *rw, BOOL (WINAPI *c)(ULONG_PTR), ULONG_PTR d) override { return cache_->Draw(a, l, va, td, ht, hd, rb, rw, c, d); }
     HRESULT WINAPI GetColorSet(DWORD a, LONG l, void *va, void *td, HDC h, void **o) override { return cache_->GetColorSet(a, l, va, td, h, o); }
-    HRESULT WINAPI TT_NOSP Freeze(DWORD a, LONG l, void *va, DWORD *o) override { return cache_->Freeze(a, l, va, o); }
+    HRESULT WINAPI Freeze(DWORD a, LONG l, void *va, DWORD *o) override { return cache_->Freeze(a, l, va, o); }
     HRESULT WINAPI Unfreeze(DWORD f) override { return cache_->Unfreeze(f); }
     HRESULT WINAPI SetAdvise(DWORD a, DWORD f, tt::IUnknown *s) override { return cache_->SetAdvise(a, f, s); }
     HRESULT WINAPI GetAdvise(DWORD *a, DWORD *f, tt::IUnknown **s) override { return cache_->GetAdvise(a, f, s); }
-    HRESULT WINAPI TT_NOSP GetExtent(DWORD a, LONG l, void *td, SIZE_ *sz) override
+    HRESULT WINAPI GetExtent(DWORD a, LONG l, void *td, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(a, l, td, sz) == S_OK) return S_OK;
