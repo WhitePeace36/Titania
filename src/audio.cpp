@@ -4257,11 +4257,9 @@ public:
     HRESULT WINAPI SetDisplayName(LPCWSTR n, const GUID *ctx) override
     {
         if (!n) return NULL_REF_;
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(n, 32768, &nlen)) return E_POINTER;
         std::u16string v;
-        if (!tt::try_str_reset_resize(v, nlen)) return E_OUTOFMEMORY;
-        if (nlen && !tt_peek_copy(&v[0], n, nlen * sizeof(WCHAR))) return E_POINTER;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(n, v, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
@@ -4299,11 +4297,9 @@ public:
     HRESULT WINAPI SetIconPath(LPCWSTR p, const GUID *ctx) override
     {
         if (!p) return NULL_REF_;
-        size_t plen = 0;
-        if (!tt_safe_cwcsnlen(p, 32768, &plen)) return E_POINTER;
         std::u16string v;
-        if (!tt::try_str_reset_resize(v, plen)) return E_OUTOFMEMORY;
-        if (plen && !tt_peek_copy(&v[0], p, plen * sizeof(WCHAR))) return E_POINTER;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(p, v, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
@@ -6624,11 +6620,9 @@ public:
     {
         if (!id || !out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (!tt_poke(out, (IMMDevice *)nullptr)) return E_POINTER;
-        size_t id_len = 0;
-        if (!tt_safe_cwcsnlen(id, 32768, &id_len)) return E_POINTER;
         std::u16string id_w;
-        if (!tt::try_str_reset_resize(id_w, id_len)) return E_OUTOFMEMORY;
-        if (id_len && !tt_peek_copy(&id_w[0], id, id_len * sizeof(WCHAR))) return E_POINTER;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(id, id_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         audio_drain_retired_items();
         if (be.impl) be.impl->ensure_connected();
         tt::U8 s((const WCHAR *)id_w.c_str());

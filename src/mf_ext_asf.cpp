@@ -4565,10 +4565,17 @@ static WINAPI HRESULT tt_MFCreateASFMediaSinkActivate(const WCHAR *file, IMFASFC
 {
     if (!file || !ci || !out) return E_INVALIDARG;
     if (!probe_out_ptr((void **)out)) return E_POINTER;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(file, 32767, &len) || !len || len >= 32767) return E_INVALIDARG;
-    std::vector<WCHAR> path(file, file + len);
-    path.push_back(0);
+    std::u16string snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(file, snap, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (snap.empty()) return E_INVALIDARG;
+    size_t need = 0;
+    if (!tt::checked_add(snap.size(), (size_t)1u, &need)) return E_OUTOFMEMORY;
+    std::vector<WCHAR> path;
+    if (!tt::try_vec_grow(path, need)) return E_OUTOFMEMORY;
+    path.resize(need, 0);
+    memcpy(path.data(), snap.data(), snap.size() * sizeof(WCHAR));
     Profile *p = nullptr;
     HRESULT hr = profile_of(ci, &p);
     if (hr < 0) return hr;

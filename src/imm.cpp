@@ -5423,7 +5423,12 @@ static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const 
         }
     } else if (searchType == 2u /* ImeInfoExImeWindow */ || searchType == 3u /* ImeInfoExImeFileName */) {
         std::u16string key;
-        if (!tt_read_guest_wstr((LPCWSTR)pvSearchKey, key, 260) || key.empty()) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr((LPCWSTR)pvSearchKey, key, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (key.empty()) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }

@@ -6587,8 +6587,11 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
         tt_set_last_error(0x36b7u);
         return REGDB_E_CLASSNOTREG_;
     }
-    size_t flen = 0;
-    if (!szFile || !tt_safe_cwcsnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0 || !ppavi)
+    std::u16string fsnap;
+    bool oom = false;
+    if (!szFile || !tt_peek_guest_wstr(szFile, fsnap, false, &oom))
+        return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
+    if (fsnap.empty() || nStreams <= 0 || !ppavi)
         return AVIERR_BADPARAM_;
     if (!tt_probe_read_array(ppavi, (size_t)nStreams, sizeof(IAVIStream_ *)))
         return AVIERR_BADPARAM_;
@@ -6600,15 +6603,17 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
     auto *in_streams = (IAVIStream_ **)calloc((size_t)nStreams, sizeof(IAVIStream_ *));
     if (!in_streams) return AVIERR_MEMORY_;
     snap_refs.hold(in_streams, free);
-    memcpy(in_streams, ppavi, (size_t)nStreams * sizeof(IAVIStream_ *));
+    if (!tt_peek_copy(in_streams, ppavi, (size_t)nStreams * sizeof(IAVIStream_ *)))
+        return AVIERR_BADPARAM_;
     AVICOMPRESSOPTIONS_ **in_opts = nullptr;
     if (plpOptions) {
         in_opts = (AVICOMPRESSOPTIONS_ **)calloc((size_t)nStreams, sizeof(AVICOMPRESSOPTIONS_ *));
         if (!in_opts) return AVIERR_MEMORY_;
         snap_refs.hold(in_opts, free);
-        memcpy(in_opts, plpOptions, (size_t)nStreams * sizeof(AVICOMPRESSOPTIONS_ *));
+        if (!tt_peek_copy(in_opts, plpOptions, (size_t)nStreams * sizeof(AVICOMPRESSOPTIONS_ *)))
+            return AVIERR_BADPARAM_;
     }
-    return avi_save_vw_core(szFile, pclsidHandler, lpfnCallback, nStreams, in_streams, in_opts);
+    return avi_save_vw_core((const WCHAR *)fsnap.c_str(), pclsidHandler, lpfnCallback, nStreams, in_streams, in_opts);
 }
 
 static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
@@ -6643,8 +6648,11 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
 {
     if (nStreams < 0 || (size_t)nStreams > AVI_RIFF_MAX_STREAMS)
         return AVIERR_INTERNAL_;
-    size_t flen = 0;
-    if (!szFile || !tt_safe_cwcsnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0)
+    std::u16string fsnap;
+    bool oom = false;
+    if (!szFile || !tt_peek_guest_wstr(szFile, fsnap, false, &oom))
+        return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
+    if (fsnap.empty() || nStreams <= 0)
         return AVIERR_BADPARAM_;
     if (pclsidHandler && !avi_clsid_is_known_file(pclsidHandler)) {
         tt_set_last_error(0x36b7u);
@@ -6667,7 +6675,7 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
         opts[(size_t)i]    = __builtin_va_arg(ap, AVICOMPRESSOPTIONS_ *);
     }
     tt_va_end(ap);
-    return avi_save_vw_core(szFile, pclsidHandler, lpfnCallback, nStreams, streams, opts);
+    return avi_save_vw_core((const WCHAR *)fsnap.c_str(), pclsidHandler, lpfnCallback, nStreams, streams, opts);
 }
 
 static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
@@ -6675,9 +6683,13 @@ static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAV
 {
     if (nStreams < 0 || (size_t)nStreams > AVI_RIFF_MAX_STREAMS)
         return AVIERR_INTERNAL_;
-    size_t flen = 0;
-    if (!szFile || !tt_safe_cstrnlen(szFile, 32768, &flen) || flen == 0 || nStreams <= 0)
+    std::string fsnap;
+    bool oom = false;
+    if (!szFile || !tt_peek_guest_astr(szFile, fsnap, false, &oom))
+        return oom ? AVIERR_MEMORY_ : AVIERR_BADPARAM_;
+    if (fsnap.empty() || nStreams <= 0)
         return AVIERR_BADPARAM_;
+    if (fsnap.size() > (size_t)INT_MAX) return AVIERR_MEMORY_;
     if (pclsidHandler && !avi_clsid_is_known_file(pclsidHandler)) {
         tt_set_last_error(0x36b7u);
         return REGDB_E_CLASSNOTREG_;
@@ -6699,7 +6711,7 @@ static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAV
         opts[(size_t)i]    = __builtin_va_arg(ap, AVICOMPRESSOPTIONS_ *);
     }
     tt_va_end(ap);
-    WCHAR *w = tt_acp2w(szFile, -1);
+    WCHAR *w = tt_acp2w(fsnap.data(), (int)fsnap.size());
     if (!w) return AVIERR_MEMORY_;
     va_refs.hold(w, free);
     return avi_save_vw_core(w, pclsidHandler, lpfnCallback, nStreams, streams, opts);

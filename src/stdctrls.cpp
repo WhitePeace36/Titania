@@ -21,6 +21,7 @@
 #include "controls_ref.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/unwind_undo.h"
 #include <climits>
@@ -1662,17 +1663,19 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
 std::u16string from_lparam(HWND h, LPARAM lp)
 {
     if (!lp) return {};
-    constexpr size_t MAX_EDIT_STR = 0x7FFFFFFEu;
     tt_window *w = tt_window_get(h);
-    size_t len = 0;
     if (w && w->unicode) {
-        if (!tt_safe_cwcsnlen((const WCHAR *)lp, MAX_EDIT_STR, &len) || !len) return {};
-        return std::u16string((const char16_t *)lp, len);
+        std::u16string s;
+        if (!tt_peek_guest_wstr((const WCHAR *)lp, s) || s.empty()) return {};
+        return s;
     }
-    if (!tt_safe_cstrnlen((const char *)lp, MAX_EDIT_STR, &len) || !len) return {};
-    WCHAR *u = tt_acp2w((const char *)lp, (int)len);   /* an ANSI window: the ANSI code page */
+    std::string a;
+    if (!tt_peek_guest_astr((const char *)lp, a) || a.empty() || a.size() > (size_t)INT_MAX) return {};
+    WCHAR *u = tt_acp2w(a.data(), (int)a.size());   /* an ANSI window: the ANSI code page */
     if (!u) return {};
-    std::u16string s((const char16_t *)u);
+    size_t ulen = tt_wcslen(u);
+    std::u16string s;
+    if (tt::try_str_reserve(s, ulen)) s.assign((const char16_t *)u, ulen);
     free(u);
     return s;
 }

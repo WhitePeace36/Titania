@@ -2755,10 +2755,10 @@ static WINAPI HRESULT tt_PropVariantToGUID(const PROPVARIANT *ppropvar, GUID *gu
         return tt_poke_copy(guid, &g, sizeof g) ? S_OK : E_POINTER_;
     }
     if (v.vt == VT_LPSTR && v.pszVal) {
-        size_t slen = 0;
-        if (!tt_safe_cstrnlen(v.pszVal, 64, &slen)) return E_INVALIDARG_;
-        WCHAR *w = tt_u2w(v.pszVal, (int)slen);
-        bool ok = w && parse_braced_guid(w, &g) && w[38] == 0;
+        std::string snap;
+        if (tt_peek_cstr_u8(v.pszVal, snap, 64, false) != TT_PROBE_STR_OK) return E_INVALIDARG_;
+        WCHAR *w = tt_u2w(snap.c_str(), (int)snap.size());
+        bool ok = w && tt_wcslen(w) == 38 && parse_braced_guid(w, &g);
         free(w);
         if (!ok) return E_INVALIDARG_;
         return tt_poke_copy(guid, &g, sizeof g) ? S_OK : E_POINTER_;
@@ -6183,17 +6183,22 @@ static WINAPI HRESULT tt_InitVariantFromStringArray(const WCHAR *const *strs, UL
         if (hr < 0) { sa_destroy(psa); return hr; }
         WCHAR **dst = (WCHAR **)data;
         for (ULONG i = 0; i < cElems; i++) {
-            const WCHAR *s = strs[i];
-            size_t len = 0;
-            if (s && !tt_safe_cwcsnlen(s, 0x3FFFFFFF, &len)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
-            dst[i] = len <= kMaxBstrChars ? tt_alloc_bstr(s ? s : (const WCHAR *)u"", len) : nullptr;
+            const WCHAR *s = nullptr;
+            if (!tt_peek_copy(&s, &strs[i], sizeof s)) { sa_unaccess(psa); sa_destroy(psa); return E_INVALIDARG_; }
+            std::u16string snap;
+            bool oom = false;
+            if (s && !tt_peek_guest_wstr(s, snap, false, &oom)) {
+                sa_unaccess(psa); sa_destroy(psa);
+                return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+            }
+            dst[i] = snap.size() <= kMaxBstrChars ? tt_alloc_bstr((const WCHAR *)snap.c_str(), snap.size()) : nullptr;
             if (!dst[i]) { sa_unaccess(psa); sa_destroy(psa); return E_OUTOFMEMORY_; }
         }
         sa_unaccess(psa);
     }
     v.vt = (USHORT)(VT_ARRAY | VT_BSTR);
     v.byref = psa;
-    memcpy(pvar, &v, sizeof v);
+    if (!tt_poke_copy(pvar, &v, sizeof v)) { sa_destroy(psa); return E_POINTER_; }
     return S_OK;
 }
 
@@ -7299,18 +7304,25 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStr(IPropertyBag_ps *bag, const WCHAR
     size_t bytes = 0;
     if (!buf || cch <= 0 || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
         return E_INVALIDARG;
-    buf[0] = 0;
+    WCHAR nul = 0;
+    if (!tt_poke_copy(buf, &nul, sizeof nul)) return E_POINTER_;
     PROPVARIANT v{};
     HRESULT hr = pb_read_var(bag, name, VT_BSTR, &v);
     if (hr < 0) return hr;
     if (v.pwszVal) {
+        std::u16string snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(v.pwszVal, snap, false, &oom)) {
+            pb_var_clear(&v);
+            return oom ? E_OUTOFMEMORY : E_POINTER_;
+        }
         size_t max_copy = (size_t)cch - 1;
-        size_t probe = max_copy ? max_copy : 1;
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(v.pwszVal, probe, &len)) { pb_var_clear(&v); return E_POINTER_; }
-        size_t copy = len < max_copy ? len : max_copy;
-        if (copy) memcpy(buf, v.pwszVal, copy * sizeof(WCHAR));
-        buf[copy] = 0;
+        size_t copy = snap.size() < max_copy ? snap.size() : max_copy;
+        if ((copy && !tt_poke_copy(buf, snap.data(), copy * sizeof(WCHAR))) ||
+            !tt_poke_copy(buf + copy, &nul, sizeof nul)) {
+            pb_var_clear(&v);
+            return E_POINTER_;
+        }
     }
     pb_var_clear(&v);
     return S_OK;

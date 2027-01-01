@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
@@ -316,41 +317,66 @@ struct STRRET_ { UINT type; union { WCHAR *ole; UINT offset; char cstr[260]; }; 
 enum { STRRET_WSTR_ = 0, STRRET_OFFSET_ = 1, STRRET_CSTR_ = 2 };
 void co_free(void *p) { tt_CoTaskMemFree(p); }
 void *co_alloc(size_t n) { return tt_CoTaskMemAlloc(n); }
+bool try_to_w(const char *s, wstr &out)
+{
+    out.clear();
+    if (!s || !*s) return true;
+    int n = tt_acp_to_utf16(s, -1, nullptr, 0);
+    if (n <= 0) return n == 0;
+    if (!tt::try_str_reserve(out, (size_t)n)) return false;
+    out.resize((size_t)n);
+    tt_acp_to_utf16(s, -1, &out[0], n);
+    while (!out.empty() && !out.back()) out.pop_back();
+    return true;
+}
 /* the STRRET's text as UTF-16 (taking ownership of a WSTR); false: no string */
 bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
 {
     wide = false;
-    if (!tt_mem_readable(sr, sizeof(*sr))) return false;
-    switch (sr->type) {
+    STRRET_ local{};
+    if (!sr || !tt_peek_copy(&local, sr, sizeof local)) return false;
+    switch (local.type) {
     case STRRET_WSTR_: {
         wide = true;
-        size_t n;
-        if (!tt_mem_writable(sr, sizeof(*sr)) || !sr->ole || !tt_safe_wcsnlen(sr->ole, 1u << 20, &n)) return false;
-        out.assign(sr->ole, n);
-        co_free(sr->ole); sr->ole = nullptr;
+        if (!tt_mem_writable(sr, sizeof(*sr)) || !local.ole) return false;
+        std::u16string snap;
+        if (!tt_peek_guest_wstr(local.ole, snap)) return false;
+        if (!tt::try_str_reserve(out, snap.size())) return false;
+        out.assign((const WCHAR *)snap.data(), snap.size());
+        WCHAR *nil = nullptr;
+        if (!tt_poke_copy(&sr->ole, &nil, sizeof nil)) return false;
+        co_free(local.ole);
         return true;
     }
-    case STRRET_CSTR_: out = to_w(std::string(sr->cstr, strnlen(sr->cstr, sizeof(sr->cstr))).c_str()); return true;
+    case STRRET_CSTR_: {
+        char tmp[sizeof(local.cstr) + 1];
+        size_t n = strnlen(local.cstr, sizeof(local.cstr));
+        memcpy(tmp, local.cstr, n);
+        tmp[n] = '\0';
+        return try_to_w(tmp, out);
+    }
     case STRRET_OFFSET_: {
-        const UINT off = sr->offset;
-        uint16_t cb;
-        if (!pidl || !tt_mem_readable(pidl, 2)) return false;
-        memcpy(&cb, pidl, 2);
+        const UINT off = local.offset;
+        uint16_t cb = 0;
+        if (!pidl || !tt_peek_copy(&cb, pidl, sizeof cb)) return false;
+        std::string snap;
         if (cb) {
             if (cb < 2 || off >= cb || (uintptr_t)pidl > UINTPTR_MAX - off) return false;
             const char *s = (const char *)pidl + off;
-            size_t n;
-            if (!tt_safe_strnlen(s, 1, cb - off, &n)) return false;
-            out = to_w(std::string(s, n).c_str());
-            return true;
+            size_t rem = (size_t)(cb - off);
+            tt_probe_str_status st = tt_peek_cstr_u8(s, snap, rem, false);
+            if (st == TT_PROBE_STR_TOO_LONG) {
+                if (!tt::try_str_reset_resize(snap, rem) || !tt_peek_copy(&snap[0], s, rem)) return false;
+            } else if (st != TT_PROBE_STR_OK) {
+                return false;
+            }
+            return try_to_w(snap.c_str(), out);
         }
-        /* cb == 0: synthetic/zero-header PIDL (as Windows allows); fault-safe and bounded */
-        if (off > (1u << 16) || (uintptr_t)pidl > UINTPTR_MAX - off) return false;
+        /* cb == 0: synthetic/zero-header PIDL (as Windows allows); fault-safe single-pass peek */
+        if ((uintptr_t)pidl > UINTPTR_MAX - off) return false;
         const char *s = (const char *)pidl + off;
-        size_t n;
-        if (!tt_safe_strnlen(s, 1, 1u << 16, &n)) return false;
-        out = to_w(std::string(s, n).c_str());
-        return true;
+        if (!tt_peek_guest_astr(s, snap)) return false;
+        return try_to_w(snap.c_str(), out);
     }
     }
     return false;

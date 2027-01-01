@@ -116,10 +116,8 @@ static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 }
 static WINAPI void *tt_ILCreateFromPathA(const char *path)
 {
-    size_t len = 0;
-    if (!path || !tt_safe_cstrnlen(path, 32768, &len)) return nullptr;
-    std::string local(len, '\0');
-    if (len && !tt_peek_copy(&local[0], path, len)) return nullptr;
+    std::string local;
+    if (!path || !tt_peek_guest_astr(path, local)) return nullptr;
     wstr w = to_wa(local);
     return tt_ILCreateFromPathW(w.c_str());
 }
@@ -1663,9 +1661,12 @@ static wstr file_title_name(const wstr &file)
 }
 static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
 {
-    size_t len = 0;
-    if (!file || !tt_safe_wcsnlen(file, 32768, &len) || len == 0) return -10;
-    wstr name = file_title_name(wstr(file, len));
+    std::u16string fsnap;
+    if (!file || !tt_peek_guest_wstr(file, fsnap) || fsnap.empty()) return -10;
+    wstr wf;
+    if (!tt::try_str_reserve(wf, fsnap.size())) return -1;
+    wf.assign((const WCHAR *)fsnap.data(), fsnap.size());
+    wstr name = file_title_name(wf);
     size_t need = name.size() + 1;
     if (need > 32767) return -1;
     if (!buf || need > n) return (short)need;
@@ -1675,17 +1676,14 @@ static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
 }
 static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
 {
-    size_t len = 0;
-    if (!file || !tt_safe_cstrnlen(file, 32768, &len) || len == 0) return -10;
-    std::string local(len, '\0');
-    if (!tt_peek_copy(&local[0], file, len)) return -10;
+    std::string local;
+    if (!file || !tt_peek_guest_astr(file, local) || local.empty()) return -10;
     wstr wf = to_wa(local);
     wstr name = file_title_name(wf);
     std::string a = to_a(name.c_str());
     size_t need = a.size() + 1;
     if (buf && need <= n) {
-        if (!tt_mem_writable(buf, need)) return -10;
-        memcpy(buf, a.c_str(), need);
+        if (!tt_poke_copy(buf, a.c_str(), need)) return -10;
         return 0;
     }
     size_t i = wf.find_last_of((const WCHAR *)u"\\/:");

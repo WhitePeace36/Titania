@@ -1001,24 +1001,32 @@ static WINAPI HRESULT tt_DMOStrToGuidW(const WCHAR *szStr, GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
     if (!tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(szStr, 39, &len)) return E_POINTER;
+    std::u16string snap;
+    switch (tt_peek_cstr_u16(szStr, snap, 39, false)) {
+    case TT_PROBE_STR_OK:       break;
+    case TT_PROBE_STR_TOO_LONG: return E_INVALIDARG;
+    case TT_PROBE_STR_OOM:      return E_OUTOFMEMORY;
+    default:                    return E_POINTER;
+    }
     GUID g{};
-    if (!tt_guid_parse_w(szStr, len, &g, TT_GUID_BRACES_OPT)) return E_INVALIDARG;
-    memcpy(pguid, &g, sizeof(GUID));
-    return S_OK;
+    if (!tt_guid_parse_w((const WCHAR *)snap.data(), snap.size(), &g, TT_GUID_BRACES_OPT)) return E_INVALIDARG;
+    return tt_poke_copy(pguid, &g, sizeof(GUID)) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_DMOStrToGuidA(const char *szStr, GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
     if (!tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
-    size_t len = 0;
-    if (!tt_safe_strnlen(szStr, 1, 39, &len)) return E_POINTER;
+    std::string snap;
+    switch (tt_peek_cstr_u8(szStr, snap, 39, false)) {
+    case TT_PROBE_STR_OK:       break;
+    case TT_PROBE_STR_TOO_LONG: return E_INVALIDARG;
+    case TT_PROBE_STR_OOM:      return E_OUTOFMEMORY;
+    default:                    return E_POINTER;
+    }
     GUID g{};
-    if (!tt_guid_parse_a(szStr, len, &g, TT_GUID_BRACES_OPT)) return E_INVALIDARG;
-    memcpy(pguid, &g, sizeof(GUID));
-    return S_OK;
+    if (!tt_guid_parse_a(snap.data(), snap.size(), &g, TT_GUID_BRACES_OPT)) return E_INVALIDARG;
+    return tt_poke_copy(pguid, &g, sizeof(GUID)) ? S_OK : E_POINTER;
 }
 
 TT_EXPORTS("msdmo", msdmo,

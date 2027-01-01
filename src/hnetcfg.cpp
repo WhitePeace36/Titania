@@ -3493,7 +3493,7 @@ static bool probe_bstr_opt(BSTR b, OptStr &out)
 {
     if (!b) { out.set = false; out.val.clear(); return true; }
     std::u16string tmp;
-    if (!tt_read_guest_wstr((const WCHAR *)b, tmp, 4096)) return false;
+    if (!tt_peek_guest_wstr((const WCHAR *)b, tmp)) return false;
     out.set = true;
     out.val = std::move(tmp);
     return true;

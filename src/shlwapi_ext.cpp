@@ -2221,44 +2221,58 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
         return owner_title;
     };
     if (fUnicode) {
-        std::unique_ptr<WCHAR[]> tbuf(new (std::nothrow) WCHAR[1024]{});
-        WCHAR cbuf[256] = {};
-        if (!tbuf) return 0;
-        auto load_w = [&](const void *src, WCHAR *dst, int cap) -> const WCHAR * {
+        std::u16string tbuf, cbuf;
+        auto load_w = [&](const void *src, std::u16string &dst) -> const WCHAR * {
             if (!src) return nullptr;
-            if ((uintptr_t)src <= 0xFFFFu)
-                return (pLsw && pLsw(hInst, (UINT)(uintptr_t)src, dst, cap) > 0) ? dst : nullptr;
-            size_t n = 0;
-            if (!tt_safe_wcsnlen((const WCHAR *)src, (size_t)cap, &n)) return nullptr;
-            size_t cp = n < (size_t)cap ? n : (size_t)cap - 1u;
-            if (cp) memcpy(dst, src, cp * sizeof(WCHAR));
-            dst[cp] = 0;
-            return dst;
+            if ((uintptr_t)src <= 0xFFFFu) {
+                if (!pLsw) return nullptr;
+                for (size_t cap = 256;; ) {
+                    if (!tt::try_str_reset_resize(dst, cap)) return nullptr;
+                    int got = pLsw(hInst, (UINT)(uintptr_t)src, (WCHAR *)dst.data(), (int)cap);
+                    if (got <= 0) { dst.clear(); return nullptr; }
+                    if ((size_t)got + 1u < cap) { dst.resize((size_t)got); return (const WCHAR *)dst.c_str(); }
+                    size_t next = 0;
+                    if (!tt::checked_mul(cap, (size_t)2u, &next) || next > (size_t)INT_MAX) {
+                        dst.resize((size_t)got);
+                        return (const WCHAR *)dst.c_str();
+                    }
+                    cap = next;
+                }
+            }
+            if (!tt_peek_guest_wstr((const WCHAR *)src, dst)) return nullptr;
+            return (const WCHAR *)dst.c_str();
         };
-        const WCHAR *t = load_w(lpcText, tbuf.get(), 1024);
-        const WCHAR *c = caption_or_owner(load_w(lpcTitle, cbuf, 256));
+        const WCHAR *t = load_w(lpcText, tbuf);
+        const WCHAR *c = caption_or_owner(load_w(lpcTitle, cbuf));
         WCHAR *msg = nullptr;
         if (t && pFmw) pFmw(fm_flags, t, 0, 0, (WCHAR *)&msg, 0, va_safe ? &va_safe : nullptr);
         int r = pMb(hWnd, msg ? msg : (t ? t : W_("")), c, fuStyle);
         if (msg) tt_LocalFree(msg);
         return r;
     }
-    std::unique_ptr<char[]> tbuf(new (std::nothrow) char[1024]{});
-    char cbuf[256] = {};
-    if (!tbuf) return 0;
-    auto load_a = [&](const void *src, char *dst, int cap) -> const char * {
+    std::string tbuf, cbuf;
+    auto load_a = [&](const void *src, std::string &dst) -> const char * {
         if (!src) return nullptr;
-        if ((uintptr_t)src <= 0xFFFFu)
-            return (pLsa && pLsa(hInst, (UINT)(uintptr_t)src, dst, cap) > 0) ? dst : nullptr;
-        size_t n = 0;
-        if (!tt_safe_strnlen((const char *)src, 1, (size_t)cap, &n)) return nullptr;
-        size_t cp = n < (size_t)cap ? n : (size_t)cap - 1u;
-        if (cp) memcpy(dst, src, cp);
-        dst[cp] = 0;
-        return dst;
+        if ((uintptr_t)src <= 0xFFFFu) {
+            if (!pLsa) return nullptr;
+            for (size_t cap = 256;; ) {
+                if (!tt::try_str_reset_resize(dst, cap)) return nullptr;
+                int got = pLsa(hInst, (UINT)(uintptr_t)src, dst.data(), (int)cap);
+                if (got <= 0) { dst.clear(); return nullptr; }
+                if ((size_t)got + 1u < cap) { dst.resize((size_t)got); return dst.c_str(); }
+                size_t next = 0;
+                if (!tt::checked_mul(cap, (size_t)2u, &next) || next > (size_t)INT_MAX) {
+                    dst.resize((size_t)got);
+                    return dst.c_str();
+                }
+                cap = next;
+            }
+        }
+        if (!tt_peek_guest_astr((const char *)src, dst)) return nullptr;
+        return dst.c_str();
     };
-    const char *t = load_a(lpcText, tbuf.get(), 1024);
-    const char *c = load_a(lpcTitle, cbuf, 256);
+    const char *t = load_a(lpcText, tbuf);
+    const char *c = load_a(lpcTitle, cbuf);
     char *msg = nullptr;
     if (t && pFma) pFma(fm_flags, t, 0, 0, (char *)&msg, 0, va_safe ? &va_safe : nullptr);
     tt::A16 tw(msg ? msg : (t ? t : ""));

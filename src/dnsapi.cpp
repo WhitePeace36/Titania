@@ -940,24 +940,30 @@ static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, voi
     sd_drain_retired();
     (void)reserved;
     if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
-    size_t slen = 0;
-    if (!name || !tt_safe_cstrnlen(name, 512, &slen)) return ERROR_INVALID_PARAMETER;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    std::string sname;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, sname, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     std::vector<sockaddr_storage> servers;
     if (extra && !extract_ip4_servers(extra, servers)) return ERROR_INVALID_PARAMETER;
-    return (LONG)query_to(name, type, opts, CS_UTF8, out, servers.empty() ? nullptr : &servers);
+    return (LONG)query_to(sname.c_str(), type, opts, CS_UTF8, out, servers.empty() ? nullptr : &servers);
 }
 static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     sd_drain_retired();
     (void)reserved;
     if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
-    size_t wlen = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 512, &wlen)) return ERROR_INVALID_PARAMETER;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    std::u16string wname;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, wname, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     std::vector<sockaddr_storage> servers;
     if (extra && !extract_ip4_servers(extra, servers)) return ERROR_INVALID_PARAMETER;
-    tt::U8 nu(name);
+    tt::U8 nu((const WCHAR *)wname.c_str());
     if (!nu.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     return (LONG)query_to(nu.c_str(), type, opts, CS_UNICODE, out, servers.empty() ? nullptr : &servers);
 }
@@ -968,12 +974,15 @@ static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *
     sd_drain_retired();
     (void)reserved;
     if (opts & 0xF0000000u) return ERROR_INVALID_PARAMETER;
-    size_t slen = 0;
-    if (!name || !tt_safe_cstrnlen(name, 512, &slen)) return ERROR_INVALID_PARAMETER;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    std::string aname;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, aname, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     std::vector<sockaddr_storage> servers;
     if (extra && !extract_ip4_servers(extra, servers)) return ERROR_INVALID_PARAMETER;
-    tt::AU nu(name);
+    tt::AU nu(aname.c_str());
     if (!nu.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     return (LONG)query_to(nu.c_str(), type, opts, CS_ANSI, out, servers.empty() ? nullptr : &servers);
 }
@@ -5146,19 +5155,20 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
         return ERROR_INVALID_PARAMETER;
 
     std::string raw_qname, qname;
-    if (!safe_read_u8(req.QueryName, 512, raw_qname) || !normalize_browse_name(raw_qname, qname))
+    if (!safe_read_u8(req.QueryName, 0, raw_qname) || !normalize_browse_name(raw_qname, qname))
         return ERROR_INVALID_PARAMETER;
     std::string canon = canon_dns_name(qname);
 
     mdns_ensure_started();
     mdns_drain_if_idle();
 
+    if (!tt::try_alloc_probe(sizeof(browse_op) + 1024u)) return ERROR_NOT_ENOUGH_MEMORY;
     browse_op *op = new (std::nothrow) browse_op;
     if (!op) return ERROR_NOT_ENOUGH_MEMORY;
     op->version = req.Version;
     op->if_index = req.InterfaceIndex;
-    op->query_name = qname;
-    op->canon_qname = canon;
+    op->query_name = std::move(qname);
+    op->canon_qname = std::move(canon);
     if (req.Version == DNS_QUERY_REQUEST_VERSION2_) op->cb_v2 = req.pBrowseCallbackV2;
     else op->cb_v1 = req.pBrowseCallback;
     op->ctx = req.pQueryContext;
@@ -5759,13 +5769,14 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
     mdns_ensure_started();
     mdns_drain_if_idle();
 
+    if (!tt::try_alloc_probe(sizeof(mdns_query_op) + 1024u)) return ERROR_NOT_ENOUGH_MEMORY;
     mdns_query_op *op = new (std::nothrow) mdns_query_op;
     if (!op) return ERROR_NOT_ENOUGH_MEMORY;
     op->query_options = req.QueryOptions;
     op->qtype = req.QueryType;
     op->if_index = req.InterfaceIndex;
-    op->query_name = qname;
-    op->canon_qname = canon;
+    op->query_name = std::move(qname);
+    op->canon_qname = std::move(canon);
     op->cb = req.pQueryCallback;
     op->ctx = req.pQueryContext;
     op->caller_handle = pHandle;
@@ -8313,20 +8324,28 @@ LONG query_ex1_impl(void *req, int cs)
     if (!tt_probe_peek_copy(&qi, req, copy_sz)) return ERROR_INVALID_PARAMETER;
     if (!qi.pName) return ERROR_INVALID_PARAMETER;
     std::string name;
+    bool oom = false;
     if (cs == CS_UNICODE) {
         std::u16string w;
-        if (!tt_read_guest_wstr((const WCHAR *)qi.pName, w, 512)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_guest_wstr((const WCHAR *)qi.pName, w, false, &oom))
+            return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
         tt::U8 u((const WCHAR *)w.c_str());
         if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
-        name = u.c_str();
+        size_t ulen = strlen(u.c_str());
+        if (!tt::try_str_reserve(name, ulen)) return ERROR_NOT_ENOUGH_MEMORY;
+        name.assign(u.c_str(), ulen);
     } else if (cs == CS_ANSI) {
         std::string a;
-        if (!tt_read_guest_astr((const char *)qi.pName, a, 512)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_guest_astr((const char *)qi.pName, a, false, &oom))
+            return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
         tt::AU u(a.c_str());
         if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
-        name = u.c_str();
+        size_t ulen = strlen(u.c_str());
+        if (!tt::try_str_reserve(name, ulen)) return ERROR_NOT_ENOUGH_MEMORY;
+        name.assign(u.c_str(), ulen);
     } else {
-        if (!tt_read_guest_astr((const char *)qi.pName, name, 512)) return ERROR_INVALID_PARAMETER;
+        if (!tt_peek_guest_astr((const char *)qi.pName, name, false, &oom))
+            return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     }
     std::vector<sockaddr_storage> servers;
     if (copy_sz >= sizeof qi && qi.pServerList && !extract_ip4_servers(qi.pServerList, servers))
@@ -8369,7 +8388,10 @@ static WINAPI LONG tt_DnsQueryRaw(const void *req, void *cancel)
         if (!tt_probe_peek_copy(wire_q.data(), rq.dnsQueryRaw, rq.dnsQueryRawSize)) return ERROR_INVALID_PARAMETER;
     } else if (rq.dnsQueryName) {
         std::u16string w;
-        if (!tt_read_guest_wstr(rq.dnsQueryName, w, 512) || w.empty()) return ERROR_INVALID_PARAMETER;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(rq.dnsQueryName, w, false, &oom))
+            return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        if (w.empty()) return ERROR_INVALID_PARAMETER;
         std::string nm = to8((const WCHAR *)w.c_str(), CS_UNICODE);
         BYTE qbuf[1472];
         DWORD qlen = sizeof qbuf;
@@ -8379,6 +8401,7 @@ static WINAPI LONG tt_DnsQueryRaw(const void *req, void *cancel)
         BOOL ok = write_question(qbuf, &qlen, nm, rq.dnsQueryType ? rq.dnsQueryType : (WORD)T_A_, xid, TRUE);
         tt_set_last_error(keep);
         if (!ok) return ERROR_INVALID_PARAMETER;
+        if (!tt::try_vec_grow(wire_q, qlen)) return ERROR_NOT_ENOUGH_MEMORY;
         wire_q.assign(qbuf, qbuf + qlen);
     } else {
         return ERROR_INVALID_PARAMETER;
@@ -8538,9 +8561,11 @@ static DWORD validate_server_probe(const sockaddr_storage &ss, socklen_t sl, con
 static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *query, DWORD *status)
 {
     std::u16string qw;
-    if (!sa || !query || !status || !tt_mem_writable(status, sizeof *status) || !tt_mem_readable(sa, sizeof(WORD))
-        || !tt_read_guest_wstr(query, qw, 1024))
+    bool oom = false;
+    if (!sa || !query || !status || !tt_mem_writable(status, sizeof *status) || !tt_mem_readable(sa, sizeof(WORD)))
         return ERROR_INVALID_PARAMETER;
+    if (!tt_peek_guest_wstr(query, qw, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     WORD fam = 0;
     if (!tt_probe_peek_copy(&fam, sa, sizeof fam)) return ERROR_INVALID_PARAMETER;
     sockaddr_storage ss = {};
@@ -8632,7 +8657,12 @@ static DWORD validate_server_array_u8(DWORD cnt, const DWORD *ips, const std::st
 static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
 {
     std::u16string w;
-    if (!query || !tt_read_guest_wstr(query, w, 1024)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
+    bool oom = false;
+    if (!query || !tt_peek_guest_wstr(query, w, false, &oom)) {
+        DWORD err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        tt_set_last_error(err);
+        return err;
+    }
     std::string q8;
     if (!w.empty()) q8 = to8((const WCHAR *)w.c_str(), CS_UNICODE);
     return validate_server_array_u8(cnt, ips, &q8);
@@ -8640,7 +8670,12 @@ static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, con
 static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query)
 {
     std::string q8;
-    if (!query || !tt_read_guest_astr(query, q8, 1024)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
+    bool oom = false;
+    if (!query || !tt_peek_guest_astr(query, q8, false, &oom)) {
+        DWORD err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        tt_set_last_error(err);
+        return err;
+    }
     return validate_server_array_u8(cnt, ips, &q8);
 }
 static WINAPI DWORD tt_DnsResolverOp(DWORD op, void *in, void *out) { (void)op; (void)in; (void)out; return 0; }
@@ -9503,21 +9538,26 @@ static WINAPI BYTE *tt_Dns_WriteDottedNameToPacket(BYTE *pos, const BYTE *end, c
 {
     (void)dom;
     if (!pos || !end || !name || pos >= end) return nullptr;
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(name, 255, &n)) return nullptr;
-    const char *s = name, *se = name + n;
-    BYTE *cur = pos;
+    std::string snap;
+    if (!tt_peek_guest_astr(name, snap)) return nullptr;
+    BYTE wire[256];
+    size_t wlen = 0;
+    const char *s = snap.data(), *se = s + snap.size();
     while (s < se) {
         const char *dot = s;
         while (dot < se && *dot != '.') dot++;
         size_t ll = (size_t)(dot - s);
-        if (ll > 63 || cur >= end || 1u + ll >= (size_t)(end - cur) || !tt_mem_writable(cur, 1 + ll)) return nullptr;
-        if (ll > 0) { *cur++ = (BYTE)ll; memcpy(cur, s, ll); cur += ll; }
+        if (ll > 63 || (ll > 0 && wlen + 1u + ll > 254u)) return nullptr;
+        if (ll > 0) {
+            wire[wlen++] = (BYTE)ll;
+            memcpy(wire + wlen, s, ll);
+            wlen += ll;
+        }
         s = (dot < se) ? (dot + 1) : se;
     }
-    if (cur >= end || !tt_mem_writable(cur, 1)) return nullptr;
-    *cur++ = 0;
-    return cur;
+    wire[wlen++] = 0;
+    if (wlen > (size_t)(end - pos) || !tt_poke_copy(pos, wire, wlen)) return nullptr;
+    return pos + wlen;
 }
 static WINAPI TT_NOSP BOOL tt_Dns_WriteQuestionToMessage(DnsMsgBuf_ *m, const char *name, WORD type, BOOL unicode)
 {

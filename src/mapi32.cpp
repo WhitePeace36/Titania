@@ -5353,16 +5353,14 @@ static WINAPI BOOL tt_EncodeID(ULONG cbEID, const BYTE *lpEID, LPSTR lpsz)
 static WINAPI BOOL tt_FDecodeID(LPSTR lpsz, ULONG *lpcbEID, BYTE *lpEID)
 {
     if (!lpsz || !lpcbEID || !tt_mem_writable(lpcbEID, sizeof(ULONG))) return FALSE;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(lpsz, SIZE_MAX, &len)) return FALSE;
+    std::string snap;
+    if (!tt_peek_guest_astr(lpsz, snap)) return FALSE;
     std::vector<uint8_t> dec;
-    if (!tt_base64_decode(lpsz, len, dec, TT_B64_STRICT)) return FALSE;
-    if (lpEID) {
-        if (!dec.empty() && !tt_mem_writable(lpEID, dec.size())) return FALSE;
-        if (!dec.empty()) memcpy(lpEID, dec.data(), dec.size());
-    }
-    *lpcbEID = (ULONG)dec.size();
-    return TRUE;
+    if (!tt_base64_decode(snap.data(), snap.size(), dec, TT_B64_STRICT)) return FALSE;
+    if (dec.size() > UINT32_MAX) return FALSE;
+    if (lpEID && !dec.empty() && !tt_poke_copy(lpEID, dec.data(), dec.size())) return FALSE;
+    ULONG out_sz = (ULONG)dec.size();
+    return tt_poke_copy(lpcbEID, &out_sz, sizeof out_sz) ? TRUE : FALSE;
 }
 
 static WINAPI HRESULT tt_HrSzFromEntryID(ULONG cbEntry, const BYTE *lpEntry, LPSTR *lpsz)

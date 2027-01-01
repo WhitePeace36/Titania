@@ -754,18 +754,23 @@ static WINAPI DWORD tt_CheckEscapesW(WCHAR *psz, DWORD cch)
     size_t bytes = 0;
     if (!psz || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes)) return 0;
     if (!tt_mem_writable(psz, bytes)) return 0;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(psz, cch, &len)) return 0;
+    std::u16string snap;
+    tt_probe_str_status st = tt_peek_cstr_u16(psz, snap, cch, false);
+    if (st == TT_PROBE_STR_TOO_LONG) return cch;
+    if (st != TT_PROBE_STR_OK) return 0;
+    size_t len = snap.size();
     bool needs_quote = false;
     for (size_t i = 0; i < len; i++) {
-        WCHAR c = psz[i];
+        char16_t c = snap[i];
         if (c == u' ' || c == u'"' || c == u',' || c == u';' || c == u'^') { needs_quote = true; break; }
     }
-    if (needs_quote && len + 3 <= cch) {
-        memmove(psz + 1, psz, len * sizeof(WCHAR));
-        psz[0] = u'"';
-        psz[len + 1] = u'"';
-        psz[len + 2] = 0;
+    if (needs_quote && len + 3 <= (size_t)cch) {
+        std::u16string out;
+        if (!tt::try_str_reserve(out, len + 2)) return 0;
+        out.push_back(u'"');
+        out.append(snap);
+        out.push_back(u'"');
+        if (!tt_poke_copy(psz, out.c_str(), (len + 3) * sizeof(WCHAR))) return 0;
         return (DWORD)(len + 2);
     }
     return (DWORD)len;
@@ -775,18 +780,23 @@ static WINAPI DWORD tt_CheckEscapesA(char *psz, DWORD cch)
 {
     if (!psz || !cch) return 0;
     if (!tt_mem_writable(psz, cch)) return 0;
-    size_t len = 0;
-    if (!tt_safe_strnlen(psz, 1, cch, &len)) return 0;
+    std::string snap;
+    tt_probe_str_status st = tt_peek_cstr_u8(psz, snap, cch, false);
+    if (st == TT_PROBE_STR_TOO_LONG) return cch;
+    if (st != TT_PROBE_STR_OK) return 0;
+    size_t len = snap.size();
     bool needs_quote = false;
     for (size_t i = 0; i < len; i++) {
-        char c = psz[i];
+        char c = snap[i];
         if (c == ' ' || c == '"' || c == ',' || c == ';' || c == '^') { needs_quote = true; break; }
     }
-    if (needs_quote && len + 3 <= cch) {
-        memmove(psz + 1, psz, len);
-        psz[0] = '"';
-        psz[len + 1] = '"';
-        psz[len + 2] = 0;
+    if (needs_quote && len + 3 <= (size_t)cch) {
+        std::string out;
+        if (!tt::try_str_reserve(out, len + 2)) return 0;
+        out.push_back('"');
+        out.append(snap);
+        out.push_back('"');
+        if (!tt_poke_copy(psz, out.c_str(), len + 3)) return 0;
         return (DWORD)(len + 2);
     }
     return (DWORD)len;
@@ -2028,20 +2038,21 @@ static WINAPI HRESULT tt_StgMakeUniqueName(tt::IUnknown *pstgParent, const WCHAR
     };
     if (!tt_probe_com_iface(pstgParent, 6, false)) return E_INVALIDARG;
     IStgVtbl_fs *vt = nullptr;
-    memcpy(&vt, pstgParent, sizeof(vt));
-    size_t spec_len = 0;
-    if (!tt_safe_cwcsnlen(pszFileSpec, 241, &spec_len) || spec_len == 0 || spec_len > 240) return E_INVALIDARG;
+    if (!tt_peek_copy(&vt, pstgParent, sizeof(vt))) return E_INVALIDARG;
+    std::u16string spec;
+    if (tt_peek_cstr_u16(pszFileSpec, spec, 241, false) != TT_PROBE_STR_OK || spec.empty() || spec.size() > 240)
+        return E_INVALIDARG;
     static constexpr GUID kIStream = { 0x0000000c, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     static constexpr GUID kIStorage = { 0x0000000b, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     GUID giid{};
-    memcpy(&giid, riid, sizeof(giid));
+    if (!tt_peek_copy(&giid, riid, sizeof(giid))) return E_INVALIDARG;
     bool want_stream = (giid == kIStream);
     bool want_storage = (giid == kIStorage);
     if (!want_stream && !want_storage) return E_NOINTERFACE;
     if (!tt_probe_com_slots(pstgParent, { want_stream ? 3u : 5u }, false)) return E_INVALIDARG;
     WCHAR name[260] = {};
-    memcpy(name, pszFileSpec, spec_len * sizeof(WCHAR));
-    size_t len = spec_len;
+    size_t len = spec.size();
+    memcpy(name, spec.data(), len * sizeof(WCHAR));
     name[len] = 0;
     for (int idx = 0; idx < 100; idx++) {
         WCHAR cand[260] = {};

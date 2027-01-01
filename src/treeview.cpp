@@ -30,6 +30,7 @@
 #include "util/retire_drain.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
+#include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -514,17 +515,20 @@ struct TvGdiGuard {
 };
 std::u16string tv_text_in(const void *p, bool ansi)
 {
-    if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
+    if (!p || p == LPSTR_TEXTCALLBACK_) return {};
     if (!ansi) {
-        size_t n = 0;
-        if (!tt_safe_cwcsnlen((const WCHAR *)p, 65536, &n)) return u"";
-        return std::u16string((const char16_t *)p, n);
+        std::u16string out;
+        if (!tt_peek_guest_wstr((const WCHAR *)p, out)) return {};
+        return out;
     }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen((const char *)p, 65536, &n)) return u"";
-    std::string tmp((const char *)p, n);
+    std::string tmp;
+    if (!tt_peek_guest_astr((const char *)p, tmp)) return {};
     tt::A16 w(tmp.c_str());
-    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
+    if (!w.c_str()) return {};
+    size_t wlen = tt_wcslen(w.c_str());
+    std::u16string out;
+    if (tt::try_str_reserve(out, wlen)) out.assign((const char16_t *)w.c_str(), wlen);
+    return out;
 }
 int tv_text_out(const std::u16string &s, void *buf, int n, bool ansi)
 {

@@ -1020,15 +1020,25 @@ static HWND WINAPI tt_capCreateCaptureWindowA(LPCSTR lpszWindowName, DWORD dwSty
     std::u16string title;
     const WCHAR *title_ptr = nullptr;
     if (lpszWindowName) {
-        size_t len = 0;
-        if (!tt_safe_strnlen(lpszWindowName, 1, 4096, &len)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        std::string snap;
+        bool oom = false;
+        if (!tt_peek_guest_astr(lpszWindowName, snap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
             return nullptr;
         }
-        int wlen = tt_acp_to_utf16(lpszWindowName, (int)len, nullptr, 0);
-        if (wlen < 0) return nullptr;
-        title.resize((size_t)wlen);
-        if (wlen > 0) tt_acp_to_utf16(lpszWindowName, (int)len, (WCHAR *)title.data(), wlen);
+        if (snap.size() > (size_t)INT_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        if (!snap.empty()) {
+            int wlen = tt_acp_to_utf16(snap.data(), (int)snap.size(), nullptr, 0);
+            if (wlen < 0) return nullptr;
+            if (!tt::try_str_reset_resize(title, (size_t)wlen)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
+            if (wlen > 0) tt_acp_to_utf16(snap.data(), (int)snap.size(), (WCHAR *)title.data(), wlen);
+        }
         title_ptr = (const WCHAR *)title.c_str();
     }
     return tt_capCreateCaptureWindowW(title_ptr, dwStyle, x, y, nWidth, nHeight, hwndParent, nID);

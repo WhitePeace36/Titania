@@ -1413,10 +1413,15 @@ static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
 }
 static WINAPI BOOL tt_SetDefaultPrinterA(LPCSTR name)
 {
-    size_t nlen = 0;
-    if (name && !tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_wstr w = from_acp(name);
-    return tt_SetDefaultPrinterW(name ? w.c_str() : nullptr);
+    if (!name) return tt_SetDefaultPrinterW(nullptr);
+    std::string na;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, na, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_wstr w = from_acp(na.c_str());
+    return tt_SetDefaultPrinterW(w.c_str());
 }
 
 /* ---- DocumentProperties */

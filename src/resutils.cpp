@@ -1149,35 +1149,38 @@ static WINAPI DWORD tt_ResUtilDupParameterBlock(BYTE *pOutParams, const BYTE *pI
     for (size_t i = 0; i < n; i++) {
         const auto &it = pPropertyTable[i];
         if (it.Format == CLUSPROP_FORMAT_SZ_ || it.Format == CLUSPROP_FORMAT_EXPAND_SZ_) {
+            const WCHAR *src = nullptr;
             if (!param_ptr_ok(pInParams, it.Offset, sizeof(WCHAR *)) ||
                 !param_ptr_ok(pOutParams, it.Offset, sizeof(WCHAR *)) ||
-                !tt_mem_readable(pInParams + it.Offset, sizeof(WCHAR *)) ||
-                !tt_mem_writable(pOutParams + it.Offset, sizeof(WCHAR *)))
+                !tt_peek_copy(&src, pInParams + it.Offset, sizeof(WCHAR *)))
                 return ERROR_INVALID_PARAMETER;
-            const WCHAR *src = nullptr;
-            memcpy(&src, pInParams + it.Offset, sizeof(WCHAR *));
             WCHAR *dup = nullptr;
             if (src) {
-                size_t len = 0;
-                if (!tt_safe_cwcsnlen(src, 0x3FFFFFFF, &len)) return ERROR_INVALID_PARAMETER;
-                dup = resutil_dup_wstr(src, len);
+                std::u16string snap;
+                bool oom = false;
+                if (!tt_peek_guest_wstr(src, snap, false, &oom))
+                    return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+                dup = resutil_dup_wstr((const WCHAR *)snap.c_str(), snap.size());
                 if (!dup) return ERROR_NOT_ENOUGH_MEMORY;
             }
-            memcpy(pOutParams + it.Offset, &dup, sizeof(WCHAR *));
+            if (!tt_poke_copy(pOutParams + it.Offset, &dup, sizeof(WCHAR *))) {
+                if (dup) tt_LocalFree(dup);
+                return ERROR_INVALID_PARAMETER;
+            }
         } else if (it.Format == CLUSPROP_FORMAT_DWORD_ || it.Format == CLUSPROP_FORMAT_LONG_) {
+            DWORD val = 0;
             if (!param_ptr_ok(pInParams, it.Offset, sizeof(DWORD)) ||
                 !param_ptr_ok(pOutParams, it.Offset, sizeof(DWORD)) ||
-                !tt_mem_readable(pInParams + it.Offset, sizeof(DWORD)) ||
-                !tt_mem_writable(pOutParams + it.Offset, sizeof(DWORD)))
+                !tt_peek_copy(&val, pInParams + it.Offset, sizeof(DWORD)) ||
+                !tt_poke_copy(pOutParams + it.Offset, &val, sizeof(DWORD)))
                 return ERROR_INVALID_PARAMETER;
-            memcpy(pOutParams + it.Offset, pInParams + it.Offset, sizeof(DWORD));
         } else if (it.Format == CLUSPROP_FORMAT_ULARGE_INTEGER_ || it.Format == CLUSPROP_FORMAT_LARGE_INTEGER_) {
+            ULONGLONG val = 0;
             if (!param_ptr_ok(pInParams, it.Offset, sizeof(ULONGLONG)) ||
                 !param_ptr_ok(pOutParams, it.Offset, sizeof(ULONGLONG)) ||
-                !tt_mem_readable(pInParams + it.Offset, sizeof(ULONGLONG)) ||
-                !tt_mem_writable(pOutParams + it.Offset, sizeof(ULONGLONG)))
+                !tt_peek_copy(&val, pInParams + it.Offset, sizeof(ULONGLONG)) ||
+                !tt_poke_copy(pOutParams + it.Offset, &val, sizeof(ULONGLONG)))
                 return ERROR_INVALID_PARAMETER;
-            memcpy(pOutParams + it.Offset, pInParams + it.Offset, sizeof(ULONGLONG));
         }
     }
     return ERROR_SUCCESS;

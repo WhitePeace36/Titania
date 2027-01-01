@@ -5891,11 +5891,10 @@ static bool wvt_encode_oid(const char *pszObjId, std::vector<BYTE> &out, DWORD &
         return true;
     }
     std::string oid_s;
-    switch (tt_peek_cstr_u8(pszObjId, oid_s, 1024, false)) {
-    case TT_PROBE_STR_OK:       break;
-    case TT_PROBE_STR_TOO_LONG: err = E_ASN1_LARGE; return false;
-    case TT_PROBE_STR_OOM:      err = ERROR_NOT_ENOUGH_MEMORY; return false;
-    default:                    err = E_ACCESS_VIOLATION; return false;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszObjId, oid_s, false, &oom)) {
+        err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION;
+        return false;
     }
     if (oid_s.empty()) {
         if (!wvt_vec_ensure(out, 2, err, true)) return false;
@@ -7195,10 +7194,14 @@ static WINAPI BOOL tt_CatalogCompactHashDatabase(const WCHAR *pwszDbPath, const 
                                                  const WCHAR *pwszTempPath, DWORD dwFlags)
 {
     (void)dwFlags;
-    size_t n = 0;
-    if (pwszDbPath && !tt_safe_wcsnlen(pwszDbPath, 32768, &n)) return fail(ERROR_INVALID_PARAMETER);
-    if (pwszDbName && !tt_safe_wcsnlen(pwszDbName, 32768, &n)) return fail(ERROR_INVALID_PARAMETER);
-    if (pwszTempPath && !tt_safe_wcsnlen(pwszTempPath, 32768, &n)) return fail(ERROR_INVALID_PARAMETER);
+    std::u16string tmp;
+    bool oom = false;
+    if (pwszDbPath && !tt_peek_guest_wstr(pwszDbPath, tmp, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+    if (pwszDbName && !tt_peek_guest_wstr(pwszDbName, tmp, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+    if (pwszTempPath && !tt_peek_guest_wstr(pwszTempPath, tmp, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 
@@ -7650,8 +7653,12 @@ static WINAPI WVT_HRESULT_ tt_WTGetSignatureInfo(const WCHAR *pszFile, HANDLE hF
         *phStateData = nullptr;
     }
     if (!psiginfo || !tt_mem_writable(psiginfo, sizeof(DWORD))) return WVT_E_INVALIDARG_;
-    size_t n = 0;
-    if (pszFile && !tt_safe_wcsnlen(pszFile, 32768, &n)) return WVT_E_INVALIDARG_;
+    if (pszFile) {
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pszFile, tmp, false, &oom))
+            return oom ? (WVT_HRESULT_)0x8007000Eu : WVT_E_INVALIDARG_;
+    }
     return (WVT_HRESULT_)0x800B0100u /* TRUST_E_NOSIGNATURE */;
 }
 
@@ -7711,8 +7718,12 @@ static WINAPI WVT_HRESULT_ tt_WTLogConfigCiScriptEvent(const void *pEvent, DWORD
                                                        DWORD hrResult, void *pvReserved)
 {
     (void)pEvent; (void)dwFlags; (void)hrResult; (void)pvReserved;
-    size_t n = 0;
-    if (pwszPath && !tt_safe_wcsnlen(pwszPath, 32768, &n)) return WVT_E_INVALIDARG_;
+    if (pwszPath) {
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pwszPath, tmp, false, &oom))
+            return oom ? (WVT_HRESULT_)0x8007000Eu : WVT_E_INVALIDARG_;
+    }
     return WVT_S_OK_;
 }
 
@@ -7720,8 +7731,12 @@ static WINAPI WVT_HRESULT_ tt_WTLogConfigCiSignerEvent(const void *pEvent, DWORD
                                                        DWORD hrResult)
 {
     (void)pEvent; (void)dwFlags; (void)hrResult;
-    size_t n = 0;
-    if (pwszSigner && !tt_safe_wcsnlen(pwszSigner, 1024, &n)) return WVT_E_INVALIDARG_;
+    if (pwszSigner) {
+        std::u16string tmp;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pwszSigner, tmp, false, &oom))
+            return oom ? (WVT_HRESULT_)0x8007000Eu : WVT_E_INVALIDARG_;
+    }
     return WVT_S_OK_;
 }
 
@@ -7825,9 +7840,10 @@ static WINAPI BOOL tt_WintrustUserWriteabilityCheck(const WCHAR *pwszPath)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(pwszPath, 32768, &n) || n == 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::u16string tmp;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pwszPath, tmp, false, &oom) || tmp.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     return FALSE;

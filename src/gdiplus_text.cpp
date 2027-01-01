@@ -622,12 +622,9 @@ static GpStatus add_font_bytes(GpFontCollection *c, const BYTE *p, size_t n, con
     if (!prep_family_pairs(names, pairs)) return OutOfMemory;
     std::u16string fcopy;
     if (file_opt) {
-        size_t flen = 0;
-        if (!tt_safe_cwcsnlen(file_opt, 32768, &flen)) return InvalidParameter;
-        size_t fbytes = 0;
-        if (flen && (!tt::checked_mul(flen, sizeof(WCHAR), &fbytes) || !tt::try_alloc_probe(fbytes + 32))) return OutOfMemory;
-        fcopy.resize(flen);
-        if (flen && !tt_peek_copy(&fcopy[0], file_opt, fbytes)) return InvalidParameter;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(file_opt, fcopy, false, &oom))
+            return oom ? OutOfMemory : InvalidParameter;
     }
     size_t map_probe = 0;
     if (!tt::checked_mul(pairs.size(), (size_t)256, &map_probe)) return OutOfMemory;

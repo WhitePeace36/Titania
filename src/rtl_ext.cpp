@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include "nls.h"
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -203,13 +204,22 @@ static WINAPI NTSTATUS tt_RtlAppendAsciizToString(STRING_ *dst, const char *src)
 {
     if (!dst) return ST_INVALID_PARAMETER;
     if (!src) return ST_SUCCESS;
-    size_t avail = dst->MaximumLength >= dst->Length ? (size_t)(dst->MaximumLength - dst->Length) : 0;
-    size_t n = 0;
-    if (!tt_safe_strnlen(src, 1, avail + 1, &n)) return ST_ACCESS_VIOLATION;
-    if (n + dst->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
-    if (n && !dst->Buffer) return ST_INVALID_PARAMETER;
-    if (n) memmove(dst->Buffer + dst->Length, src, n);
-    dst->Length = (USHORT)(dst->Length + n);
+    STRING_ d{};
+    if (!tt_peek_copy(&d, dst, sizeof d)) return ST_ACCESS_VIOLATION;
+    size_t avail = d.MaximumLength >= d.Length ? (size_t)(d.MaximumLength - d.Length) : 0;
+    std::string snap;
+    switch (tt_peek_cstr_u8(src, snap, avail + 1, false)) {
+    case TT_PROBE_STR_OK:       break;
+    case TT_PROBE_STR_TOO_LONG: return ST_BUFFER_TOO_SMALL;
+    case TT_PROBE_STR_OOM:      return ST_NO_MEMORY;
+    default:                    return ST_ACCESS_VIOLATION;
+    }
+    size_t n = snap.size();
+    if (n + d.Length > d.MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (n && !d.Buffer) return ST_INVALID_PARAMETER;
+    if (n && !tt_poke_copy(d.Buffer + d.Length, snap.data(), n)) return ST_ACCESS_VIOLATION;
+    USHORT new_len = (USHORT)(d.Length + n);
+    if (!tt_poke_copy(&dst->Length, &new_len, sizeof new_len)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlInitAnsiStringEx(STRING_ *s, const char *src)

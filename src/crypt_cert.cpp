@@ -637,13 +637,24 @@ static WINAPI BOOL tt_CertSetEnhancedKeyUsage(const CERT_CONTEXT *c, const USAGE
 static BOOL change_eku(const CERT_CONTEXT *c, const char *oid, bool add)
 {
     std::string oid_s;
-    if (!c || !oid || !tt_peek_guest_astr(oid, oid_s)) return fail(E_INVALIDARG_);
+    bool oom = false;
+    if (!c || !oid || !tt_peek_guest_astr(oid, oid_s, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
     std::vector<std::string> ids; bool present;
     eku_prop(c, ids, &present);
     auto it = std::find(ids.begin(), ids.end(), oid_s);
-    if (add) { if (it != ids.end()) return TRUE; ids.push_back(std::move(oid_s)); }
-    else { if (it == ids.end()) return TRUE; ids.erase(it); if (ids.empty()) return tt_CertSetEnhancedKeyUsage(c, nullptr); }
-    std::vector<char *> p; for (auto &s : ids) p.push_back((char *)s.c_str());
+    if (add) {
+        if (it != ids.end()) return TRUE;
+        if (!tt::try_vec_grow(ids, ids.size() + 1u)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        ids.push_back(std::move(oid_s));
+    } else {
+        if (it == ids.end()) return TRUE;
+        ids.erase(it);
+        if (ids.empty()) return tt_CertSetEnhancedKeyUsage(c, nullptr);
+    }
+    std::vector<char *> p;
+    if (!tt::try_vec_grow(p, ids.size())) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    for (auto &s : ids) p.push_back((char *)s.c_str());
     USAGE u = { (DWORD)p.size(), p.data() };
     return tt_CertSetEnhancedKeyUsage(c, &u);
 }

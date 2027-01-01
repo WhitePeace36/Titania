@@ -587,7 +587,10 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
         !tt_peek_copy(&snap, info, sizeof snap))
         return fail(ERROR_FILE_NOT_FOUND);
     std::u16string pname_w;
-    if (!tt_read_guest_wstr(phys_name, pname_w, 256) || pname_w.empty()) return fail(ERROR_FILE_NOT_FOUND);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(phys_name, pname_w, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_FILE_NOT_FOUND);
+    if (pname_w.empty()) return fail(ERROR_FILE_NOT_FOUND);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(ERROR_FILE_NOT_FOUND);
@@ -604,21 +607,43 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     bool prov_is_str = ((uintptr_t)snap.pszOpenStoreProvider >> 16) != 0;
     std::string prov_str;
     if (prov_is_str) {
-        if (!peek_astr_local(snap.pszOpenStoreProvider, prov_str, 512))
-            return fail(E_INVALIDARG_);
+        if (!tt_peek_guest_astr(snap.pszOpenStoreProvider, prov_str, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
     }
 
-    std::string full = sub + "\\PhysicalStores\\" + w2u((const WCHAR *)pname_w.c_str());
+    tt::U8 pname_u8((const WCHAR *)pname_w.c_str());
+    if (!pname_u8.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    static constexpr char kPhysMid[] = "\\PhysicalStores\\";
+    size_t p8len = strlen(pname_u8.c_str()), flen = 0;
+    if (!tt::checked_add(sub.size(), sizeof(kPhysMid) - 1u, &flen) || !tt::checked_add(flen, p8len, &flen))
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
+    std::string full;
+    if (!tt::try_str_reserve(full, flen)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    full.append(sub);
+    full.append(kPhysMid, sizeof(kPhysMid) - 1u);
+    full.append(pname_u8.c_str(), p8len);
+    tt::U16 wfull_u(full.c_str());
+    if (!wfull_u.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    size_t wf_len = tt_wcslen(wfull_u.c_str());
+    std::vector<WCHAR> wfull;
+    if (!tt::try_vec_grow(wfull, wf_len + 1u)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    wfull.assign(wfull_u.c_str(), wfull_u.c_str() + wf_len + 1u);
     tt::RegSet reg;
-    LONG rc = reg.open(root, u2w(full));
+    LONG rc = reg.open(root, wfull);
     auto set = [&](const char16_t *n, DWORD type, const void *d, size_t cb) { if (!rc) rc = reg.set(n, type, d, cb); };
     set(u"OpenFlags", 4, &snap.dwOpenFlags, sizeof(DWORD));
     set(u"Flags", 4, &snap.dwFlags, sizeof(DWORD));
     set(u"Priority", 4, &snap.dwPriority, sizeof(DWORD));
     set(u"OpenEncodingType", 4, &snap.dwOpenEncodingType, sizeof(DWORD));
     if (prov_is_str) {
-        std::vector<WCHAR> wprov = u2w(prov_str);
-        set(u"OpenStoreProvider", 1, wprov.data(), wprov.size() * 2);
+        tt::U16 wprov(prov_str.c_str());
+        if (!wprov.c_str()) { reg.undo(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        size_t wp_bytes = 0;
+        if (!tt::checked_mul(tt_wcslen(wprov.c_str()) + 1u, sizeof(WCHAR), &wp_bytes)) {
+            reg.undo();
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        set(u"OpenStoreProvider", 1, wprov.c_str(), wp_bytes);
     } else if (snap.pszOpenStoreProvider) {
         DWORD pid = (DWORD)((uintptr_t)snap.pszOpenStoreProvider & 0xFFFFu);
         set(u"OpenStoreProvider", 4, &pid, sizeof(DWORD));
@@ -4478,8 +4503,11 @@ static WINAPI BOOL tt_I_CryptGetFileVersion(const WCHAR *file, DWORD *hi, DWORD 
 {
     if (!hi || !tt_mem_writable(hi, sizeof *hi) || !lo || !tt_mem_writable(lo, sizeof *lo))
         return fail(ERROR_INVALID_PARAMETER);
-    size_t n = 0;
-    if (!file || !tt_safe_cwcsnlen(file, 32768, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
+    std::u16string fsnap;
+    bool oom = false;
+    if (!file || !tt_peek_guest_wstr(file, fsnap, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+    if (fsnap.empty()) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_poke(hi, (DWORD)((10u << 16) | 0u)) || !tt_poke(lo, (DWORD)((26100u << 16) | 1u)))
         return fail(ERROR_INVALID_PARAMETER);
     return TRUE;

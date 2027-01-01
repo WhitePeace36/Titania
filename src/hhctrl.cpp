@@ -997,10 +997,8 @@ static WINAPI int tt_doWinMain(HANDLE hinst, char *cmdline)
 {
     (void)hinst;
     if (!cmdline) return 0;
-    size_t n = 0;
-    if (!tt_safe_strnlen(cmdline, 1, 8192, &n) || n == 0) return 0;
     std::string s;
-    if (!try_assign_str(s, cmdline, n)) return 0;
+    if (!tt_peek_guest_astr(cmdline, s) || s.empty()) return 0;
     size_t pos = 0;
     while (pos < s.size() && isspace((unsigned char)s[pos])) pos++;
     int mapid = -1;

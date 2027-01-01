@@ -39,6 +39,19 @@ bool can_alloc(uint64_t n)
     return tt::try_alloc_probe((size_t)n);
 }
 
+static bool try_bvec_grow(std::vector<bool> &v, size_t want) noexcept
+{
+    if (want <= v.capacity()) return true;
+    size_t cap = v.capacity(), grow = want;
+    if (cap && cap <= SIZE_MAX / 2 && cap * 2 > grow) grow = cap * 2;
+    if (!tt::try_alloc_probe(grow / 8 + 64)) {
+        if (grow == want || !tt::try_alloc_probe(want / 8 + 64)) return false;
+        grow = want;
+    }
+    v.reserve(grow);
+    return true;
+}
+
 static inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 static inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 static inline uint64_t rd64(const uint8_t *p) { return tt_rd64_le(p); }
@@ -522,12 +535,21 @@ HRESULT File::alloc_sector(uint32_t *out)
         }
         /* a new FAT sector covers itself and the entries after it */
         uint32_t f = (uint32_t)fat.size();
-        if (fat.size() + per > 0xFFFFFFF0ull) return STG_E_MEDIUMFULL;
-        fat.resize(fat.size() + per, FREESECT);
+        size_t new_fat_sz = 0, new_fs = 0, new_ds = 0;
+        if (!tt::checked_add(fat.size(), (size_t)per, &new_fat_sz) || (uint64_t)new_fat_sz > 0xFFFFFFF0ull)
+            return STG_E_MEDIUMFULL;
+        bool need_difat = fat_secs.size() + 1 > 109 + (uint64_t)difat_secs.size() * (per - 1);
+        if (!tt::checked_add(fat_secs.size(), (size_t)1u, &new_fs) ||
+            !tt::try_vec_grow(fat, new_fat_sz) ||
+            !tt::try_vec_grow(fat_secs, new_fs) ||
+            !try_bvec_grow(fat_dirty, new_fs) ||
+            (need_difat && (!tt::checked_add(difat_secs.size(), (size_t)1u, &new_ds) || !tt::try_vec_grow(difat_secs, new_ds))))
+            return STG_E_INSUFFICIENTMEMORY;
+        fat.resize(new_fat_sz, FREESECT);
         fat_secs.push_back(f);
         fat_dirty.push_back(true);
         set_fat(f, FATSECT);
-        if (fat_secs.size() > 109 + (uint64_t)difat_secs.size() * (per - 1)) {
+        if (need_difat) {
             uint32_t d = f + 1;
             set_fat(d, DIFSECT);
             difat_secs.push_back(d);
@@ -557,9 +579,19 @@ HRESULT File::alloc_mini(uint32_t *out)
         uint32_t sec;
         HRESULT hr = alloc_sector(&sec);
         if (hr < 0) return hr;
+        size_t new_mf_sz = 0, new_mfs = 0;
+        if (!tt::checked_add(minifat.size(), (size_t)per, &new_mf_sz) ||
+            !tt::checked_add(minifat_secs.size(), (size_t)1u, &new_mfs) ||
+            !tt::try_vec_grow(minifat, new_mf_sz) ||
+            !tt::try_vec_grow(minifat_secs, new_mfs) ||
+            !try_bvec_grow(minifat_dirty, new_mfs)) {
+            set_fat(sec, FREESECT);
+            if (sec < free_hint) free_hint = sec;
+            return STG_E_INSUFFICIENTMEMORY;
+        }
         if (!minifat_secs.empty()) set_fat(minifat_secs.back(), sec);
         minifat_secs.push_back(sec);
-        minifat.resize(minifat.size() + per, FREESECT);
+        minifat.resize(new_mf_sz, FREESECT);
         minifat_dirty.push_back(true);
         hdr_dirty = true;
     }
@@ -613,19 +645,26 @@ static void trim_tail_meta(const TailSnap &s, uint32_t per, bool shadow, unsigne
         if (!dir_dirty.empty()) dir_dirty[0] = true;
         modified = true;
     }
-    if (minifat_secs.size() > s.minifat_secs && std::all_of(minifat.begin() + (ptrdiff_t)(s.minifat_secs * per), minifat.end(), [](uint32_t v) { return v == FREESECT; })) {
+    size_t mf_trim = 0;
+    if (minifat_secs.size() > s.minifat_secs && tt::checked_mul(s.minifat_secs, (size_t)per, &mf_trim) &&
+        mf_trim <= minifat.size() &&
+        std::all_of(minifat.begin() + (ptrdiff_t)mf_trim, minifat.end(), [](uint32_t v) { return v == FREESECT; })) {
         for (size_t j = s.minifat_secs; j < minifat_secs.size(); j++) if (minifat_secs[j] < fat.size()) put_fat(minifat_secs[j], FREESECT);
         minifat_secs.resize(s.minifat_secs);
         if (s.minifat_secs) put_fat(minifat_secs.back(), ENDOFCHAIN);
-        minifat.resize(s.minifat_secs * per);
-        minifat_dirty.resize(s.minifat_secs);
+        minifat.resize(mf_trim);
+        if (s.minifat_secs < minifat_dirty.size()) minifat_dirty.resize(s.minifat_secs);
         mini_free_hint = 0;
         meta_shrank = true;
     }
+    size_t f_trim = 0;
     if (!shadow && fat_secs.size() > s.fat_secs && dir_secs.size() == s.dir_secs &&
-        std::all_of(fat.begin() + (ptrdiff_t)(s.fat_secs * per), fat.end(), [](uint32_t v) { return v == FREESECT || v == FATSECT || v == DIFSECT; })) {
-        fat_secs.resize(s.fat_secs); fat.resize(s.fat_secs * per); fat_dirty.resize(s.fat_secs);
-        difat_secs.resize(s.difat_secs); free_hint = 0;
+        tt::checked_mul(s.fat_secs, (size_t)per, &f_trim) && f_trim <= fat.size() &&
+        std::all_of(fat.begin() + (ptrdiff_t)f_trim, fat.end(), [](uint32_t v) { return v == FREESECT || v == FATSECT || v == DIFSECT; })) {
+        fat_secs.resize(s.fat_secs); fat.resize(f_trim);
+        if (s.fat_secs < fat_dirty.size()) fat_dirty.resize(s.fat_secs);
+        if (s.difat_secs < difat_secs.size()) difat_secs.resize(s.difat_secs);
+        free_hint = 0;
         meta_shrank = true;
     }
     uint64_t used = 0;
@@ -701,6 +740,7 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
         else dir[idx].start = ENDOFCHAIN;
     } else if (nn > on) {
         if (!mini && nn > 0xFFFFFFF0ull) return STG_E_MEDIUMFULL;
+        if (nn > (uint64_t)SIZE_MAX || !tt::try_vec_grow(c, (size_t)nn)) return STG_E_INSUFFICIENTMEMORY;
         for (uint64_t k = on; k < nn; k++) {
             uint32_t s;
             hr = mini ? alloc_mini(&s) : alloc_sector(&s);
@@ -788,13 +828,27 @@ HRESULT File::alloc_entry(uint32_t *out)
     uint32_t s;
     HRESULT hr = alloc_sector(&s);
     if (hr < 0) return hr;
+    uint32_t first = (uint32_t)dir.size(), epp = ss / 128;
+    size_t new_dir = 0, new_dsecs = 0, new_free = 0;
+    if (!tt::checked_add(dir.size(), (size_t)epp, &new_dir) ||
+        !tt::checked_add(dir_secs.size(), (size_t)1u, &new_dsecs) ||
+        !tt::checked_add(free_entries.size(), (size_t)(epp ? epp - 1u : 0u), &new_free) ||
+        !tt::try_vec_grow(dir_secs, new_dsecs) ||
+        !try_bvec_grow(dir_dirty, new_dsecs) ||
+        !tt::try_vec_grow(dir, new_dir) ||
+        !tt::try_vec_grow(parent, new_dir) ||
+        !tt::try_vec_grow(egen, new_dir) ||
+        !tt::try_vec_grow(free_entries, new_free)) {
+        set_fat(s, FREESECT);
+        if (s < free_hint) free_hint = s;
+        return STG_E_INSUFFICIENTMEMORY;
+    }
     set_fat(dir_secs.back(), s);
     dir_secs.push_back(s);
     dir_dirty.push_back(true);
-    uint32_t first = (uint32_t)dir.size(), epp = ss / 128;
-    dir.resize(dir.size() + epp);
-    parent.resize(dir.size(), NOSTREAM);
-    egen.resize(dir.size());
+    dir.resize(new_dir);
+    parent.resize(new_dir, NOSTREAM);
+    egen.resize(new_dir);
     for (uint32_t i = first; i < dir.size(); i++) egen[i] = gen_next++;
     for (size_t i = dir.size(); i-- > (size_t)first + 1;) free_entries.push_back((uint32_t)i);
     hdr_dirty = true;
@@ -1149,11 +1203,21 @@ HRESULT File::flush_once(bool last, size_t &wrote)
     }
     std::vector<uint8_t> out;
     std::vector<Part> at;
-    auto add = [&](uint32_t s, std::vector<bool> *flags, size_t k) { at.push_back({ s, flags, k }); out.resize(out.size() + ss); return &out[out.size() - ss]; };
+    auto add = [&](uint32_t s, std::vector<bool> *flags, size_t k) -> uint8_t * {
+        size_t next_out = 0;
+        if (!tt::checked_add(out.size(), (size_t)ss, &next_out) ||
+            !tt::try_vec_grow(at, at.size() + 1u) ||
+            !tt::try_vec_grow(out, next_out))
+            return nullptr;
+        at.push_back({ s, flags, k });
+        out.resize(next_out);
+        return &out[next_out - ss];
+    };
     /* DIFAT sectors: FAT sector numbers after the header's 109, chained */
     if (hdr_dirty)
         for (size_t k = 0; k < difat_secs.size(); k++) {
             uint8_t *sec = add(difat_secs[k], nullptr, 0);
+            if (!sec) return STG_E_INSUFFICIENTMEMORY;
             for (uint32_t i = 0; i + 1 < per; i++) {
                 size_t fi = 109 + k * (per - 1) + i;
                 wr32(&sec[i * 4], fi < fat_secs.size() ? fat_secs[fi] : FREESECT);
@@ -1162,15 +1226,17 @@ HRESULT File::flush_once(bool last, size_t &wrote)
         }
     for (size_t k = 0; k < minifat_secs.size(); k++) {
         if (!minifat_dirty[k]) continue;
-        minifat_dirty[k] = false;
         uint8_t *sec = add(minifat_secs[k], &minifat_dirty, k);
+        if (!sec) return STG_E_INSUFFICIENTMEMORY;
+        minifat_dirty[k] = false;
         for (uint32_t i = 0; i < per; i++) wr32(&sec[i * 4], minifat[k * per + i]);
     }
     uint32_t epp = ss / 128;
     for (size_t k = 0; k < dir_secs.size(); k++) {
         if (!dir_dirty[k]) continue;
-        dir_dirty[k] = false;
         uint8_t *sec = add(dir_secs[k], &dir_dirty, k);
+        if (!sec) return STG_E_INSUFFICIENTMEMORY;
+        dir_dirty[k] = false;
         for (uint32_t e = 0; e < epp; e++) {
             const Entry &en = dir[k * epp + e];
             uint8_t *d = &sec[e * 128];
@@ -1189,11 +1255,14 @@ HRESULT File::flush_once(bool last, size_t &wrote)
     }
     for (size_t k = 0; k < fat_secs.size(); k++) {
         if (!fat_dirty[k]) continue;
-        fat_dirty[k] = false;
         uint8_t *sec = add(fat_secs[k], &fat_dirty, k);
+        if (!sec) return STG_E_INSUFFICIENTMEMORY;
+        fat_dirty[k] = false;
         for (uint32_t i = 0; i < per; i++) wr32(&sec[i * 4], fat[k * per + i]);
     }
-    std::vector<uint8_t> h(ss, 0);
+    std::vector<uint8_t> h;
+    if (!tt::try_vec_grow(h, ss)) return STG_E_INSUFFICIENTMEMORY;
+    h.assign(ss, 0);
     memcpy(h.data(), SIG, 8);
     memcpy(&h[8], hdr_clsid, 16);
     wr16(&h[0x18], 0x3E); wr16(&h[0x1A], shift == 12 ? 4 : 3); wr16(&h[0x1C], 0xFFFE); wr16(&h[0x1E], (uint16_t)shift); wr16(&h[0x20], 6);
@@ -1211,7 +1280,10 @@ HRESULT File::flush_once(bool last, size_t &wrote)
      * so STG_E_MEDIUMFULL leaves on-disk directory/FAT intact; write higher sectors first for sparse backings */
     auto used = [&] { for (size_t s = fat.size(); s-- > 0;) if (fat[s] != FREESECT) return (uint64_t)s + 1; return (uint64_t)0; };
     uint64_t snap_used = used();
-    std::vector<size_t> order(at.size());
+    std::vector<size_t> order;
+    if (!tt::try_vec_grow(order, at.size()) || !tt::try_vec_grow(todo, at.size()))
+        return STG_E_INSUFFICIENTMEMORY;
+    order.resize(at.size());
     for (size_t k = 0; k < at.size(); k++) order[k] = k;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return at[a].sec > at[b].sec; });
     todo.resize(at.size());
@@ -1263,7 +1335,8 @@ bool File::read_stream(uint32_t idx, std::vector<uint8_t> &out) const
     if (idx >= dir.size() || dir[idx].type != T_STREAM) return false;
     const std::vector<uint32_t> *c;
     if (self->get_chain(idx, c) < 0) return false;   /* the chain covers the size: the size is bounded by the file */
-    if (!can_alloc(dir[idx].size)) return false;
+    if (dir[idx].size > (uint64_t)SIZE_MAX || !can_alloc(dir[idx].size) || !tt::try_vec_grow(out, (size_t)dir[idx].size))
+        return false;
     out.resize((size_t)dir[idx].size);
     return !out.size() || self->io(idx, 0, out.data(), out.size(), false) >= 0;
 }
@@ -1274,6 +1347,7 @@ bool File::stream_sectors(uint32_t idx, std::vector<uint32_t> &secs) const
     if (idx >= dir.size() || dir[idx].type != T_STREAM || is_mini(idx, dir[idx].size)) return false;
     const std::vector<uint32_t> *c;
     if (self->get_chain(idx, c) < 0) return false;
+    if (!tt::try_vec_grow(secs, c->size())) return false;
     secs = *c;
     return true;
 }

@@ -5293,15 +5293,20 @@ static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksA(const char *machine, char *buf)
     bool hm = false; std::string m;
     if (!read_opt_guest_str_a(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
     if (!buf) return PDH_INVALID_ARGUMENT_;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(buf, PDH_MAX_STR, &len) || !tt_mem_writable(buf, len + 1)) return PDH_INVALID_ARGUMENT_;
+    std::string snap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(buf, snap, false, &oom))
+        return oom ? (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */ : PDH_INVALID_ARGUMENT_;
+    size_t len = snap.size();
+    if (!tt_mem_writable(buf, len + 1)) return PDH_INVALID_ARGUMENT_;
     size_t s = 0;
-    while (s < len && (buf[s] == ' ' || buf[s] == '\t')) s++;
+    while (s < len && (snap[s] == ' ' || snap[s] == '\t')) s++;
     size_t e = len;
-    while (e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t')) e--;
+    while (e > s && (snap[e - 1] == ' ' || snap[e - 1] == '\t')) e--;
     size_t n = e - s;
-    if (s > 0 && n > 0) memmove(buf, buf + s, n);
-    buf[n] = '\0';
+    if (s > 0 && n > 0) memmove(&snap[0], snap.data() + s, n);
+    snap.resize(n);
+    if (!tt_poke_copy(buf, snap.c_str(), n + 1)) return PDH_INVALID_ARGUMENT_;
     return PDH_CSTATUS_VALID_DATA_;
 }
 static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksW(const WCHAR *machine, WCHAR *buf)
@@ -5309,16 +5314,21 @@ static WINAPI PDH_STATUS tt_PdhiPlaFormatBlanksW(const WCHAR *machine, WCHAR *bu
     bool hm = false; std::string m;
     if (!read_opt_guest_str_w(machine, hm, m)) return PDH_INVALID_ARGUMENT_;
     if (!buf) return PDH_INVALID_ARGUMENT_;
-    size_t len = 0;
+    std::u16string snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(buf, snap, false, &oom))
+        return oom ? (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */ : PDH_INVALID_ARGUMENT_;
+    size_t len = snap.size();
     size_t wbytes = 0;
-    if (!tt_safe_cwcsnlen(buf, PDH_MAX_STR, &len) || !tt::checked_mul(len + 1, sizeof(WCHAR), &wbytes) || !tt_mem_writable(buf, wbytes)) return PDH_INVALID_ARGUMENT_;
+    if (!tt::checked_mul(len + 1, sizeof(WCHAR), &wbytes) || !tt_mem_writable(buf, wbytes)) return PDH_INVALID_ARGUMENT_;
     size_t s = 0;
-    while (s < len && (buf[s] == u' ' || buf[s] == u'\t')) s++;
+    while (s < len && (snap[s] == u' ' || snap[s] == u'\t')) s++;
     size_t e = len;
-    while (e > s && (buf[e - 1] == u' ' || buf[e - 1] == u'\t')) e--;
+    while (e > s && (snap[e - 1] == u' ' || snap[e - 1] == u'\t')) e--;
     size_t n = e - s;
-    if (s > 0 && n > 0) memmove(buf, buf + s, n * sizeof(WCHAR));
-    buf[n] = 0;
+    if (s > 0 && n > 0) memmove(&snap[0], snap.data() + s, n * sizeof(WCHAR));
+    snap.resize(n);
+    if (!tt_poke_copy(buf, snap.c_str(), (n + 1) * sizeof(WCHAR))) return PDH_INVALID_ARGUMENT_;
     return PDH_CSTATUS_VALID_DATA_;
 }
 static WINAPI PDH_STATUS tt_PdhiPlaGetVersion(const WCHAR *machine, DWORD *ver)

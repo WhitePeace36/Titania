@@ -1092,17 +1092,25 @@ static WINAPI HRESULT tt_MFCreateURLFromPath(const WCHAR *path, WCHAR **url)
     if (!path || !url) return E_POINTER;
     if (!tt_mem_writable(url, sizeof *url)) return E_INVALIDARG;
     *url = nullptr;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(path, 32767, &len) || len >= 32767) return E_INVALIDARG;
+    std::u16string psnap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, psnap, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    size_t len = psnap.size();
     typedef HRESULT (WINAPI *ucfp_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
     const ucfp_t ucfp = (ucfp_t)tt_mfx_fn("shlwapi", "UrlCreateFromPathW");
     if (!ucfp) return E_FAIL;
+    size_t init_n = 0;
+    if (!tt::checked_mul(len, (size_t)3u, &init_n) || !tt::checked_add(init_n, (size_t)16u, &init_n))
+        return E_OUTOFMEMORY;
+    if constexpr (sizeof(size_t) > 4) {
+        if (init_n > (size_t)UINT32_MAX) return E_OUTOFMEMORY;
+    }
     std::vector<WCHAR> buf;
-    size_t init_n = len * 3 + 16;
     if (!tt::try_vec_grow(buf, init_n)) return E_OUTOFMEMORY;
     buf.resize(init_n);
     DWORD cch = (DWORD)buf.size();
-    HRESULT hr = ucfp(path, buf.data(), &cch, 0);
+    HRESULT hr = ucfp((const WCHAR *)psnap.c_str(), buf.data(), &cch, 0);
     if (hr == E_POINTER && (size_t)cch >= buf.size()) {
         size_t need = 0;
         if (!tt::checked_add((size_t)cch, (size_t)1, &need)) return E_OUTOFMEMORY;
@@ -1113,7 +1121,7 @@ static WINAPI HRESULT tt_MFCreateURLFromPath(const WCHAR *path, WCHAR **url)
             return E_OUTOFMEMORY;
         buf.resize(need);
         cch = (DWORD)buf.size();
-        hr = ucfp(path, buf.data(), &cch, 0);
+        hr = ucfp((const WCHAR *)psnap.c_str(), buf.data(), &cch, 0);
     }
     if (hr < 0) return hr;
     if (cch >= buf.size()) return E_FAIL;
@@ -1230,11 +1238,11 @@ static WINAPI HRESULT tt_MFRecordError(HRESULT hr)
 }
 static WINAPI __attribute__((noinline, cold)) void mf_trace_error_cold(HRESULT hr, const char *file, DWORD line, const char *func)
 {
-    size_t nf = 0, nfn = 0;
-    bool okf = file && tt_safe_strnlen(file, 1, 260, &nf);
-    bool okfn = func && tt_safe_strnlen(func, 1, 260, &nfn);
-    tt_log("mfplat: MFTraceError %#x at %.*s:%u (%.*s)\n", (unsigned)hr, okf ? (int)nf : 1, okf ? file : "?",
-           (unsigned)line, okfn ? (int)nfn : 1, okfn ? func : "?");
+    std::string sf, sfn;
+    bool okf = file && tt_peek_guest_astr(file, sf);
+    bool okfn = func && tt_peek_guest_astr(func, sfn);
+    tt_log("mfplat: MFTraceError %#x at %s:%u (%s)\n", (unsigned)hr, okf ? sf.c_str() : "?",
+           (unsigned)line, okfn ? sfn.c_str() : "?");
 }
 static WINAPI HRESULT tt_MFTraceError(HRESULT hr, const char *file, DWORD line, const char *func, DWORD flags)
 {
@@ -1244,9 +1252,9 @@ static WINAPI HRESULT tt_MFTraceError(HRESULT hr, const char *file, DWORD line, 
 }
 static WINAPI __attribute__((noinline, cold)) void mf_trace_func_enter_cold(const char *function)
 {
-    size_t n = 0;
-    bool ok = function && tt_safe_strnlen(function, 1, 260, &n);
-    tt_log("mfplat: MFTraceFuncEnter %.*s\n", ok ? (int)n : 1, ok ? function : "?");
+    std::string sf;
+    bool ok = function && tt_peek_guest_astr(function, sf);
+    tt_log("mfplat: MFTraceFuncEnter %s\n", ok ? sf.c_str() : "?");
 }
 static WINAPI void tt_MFTraceFuncEnter(const char *function, const void *obj, DWORD flags, DWORD reserved)
 {
@@ -2379,11 +2387,17 @@ public:
     }
     HRESULT set_file(const WCHAR *path)
     {
-        size_t len = 0;
         if (!path) return E_INVALIDARG;
-        if (!tt_safe_wcsnlen(path, 32767, &len) || len >= 32767) return E_INVALIDARG;
-        std::vector<WCHAR> tmp(len + 1, 0);
-        if (len && !tt_peek_copy(tmp.data(), path, len * sizeof(WCHAR))) return E_POINTER;
+        std::u16string snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(path, snap, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        size_t need = 0;
+        if (!tt::checked_add(snap.size(), (size_t)1u, &need)) return E_OUTOFMEMORY;
+        std::vector<WCHAR> tmp;
+        if (!tt::try_vec_grow(tmp, need)) return E_OUTOFMEMORY;
+        tmp.resize(need, 0);
+        if (!snap.empty()) memcpy(tmp.data(), snap.data(), snap.size() * sizeof(WCHAR));
         GuestObjRef<IMFActivate_> *old_bs = nullptr;
         {
             tt::ScopedLock l(cfg_lock_);

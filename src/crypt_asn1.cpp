@@ -1273,14 +1273,14 @@ bool e_oid(ectx &c, const char *oid, bytes &o)
     bytes v;
     if (!oid) return c.fail(E_INVALIDARG_);   /* a structure with a NULL OID (Windows) */
     std::string oid_s;
-    switch (tt_peek_cstr_u8(oid, oid_s, 1024, false)) {
-    case TT_PROBE_STR_OK:       break;
-    case TT_PROBE_STR_TOO_LONG: return c.fail(E_ASN1_BADARGS);
-    case TT_PROBE_STR_OOM:      return c.fail(ERROR_NOT_ENOUGH_MEMORY);
-    default:                    return c.fail(E_ACCESS_VIOLATION);
-    }
+    bool oom = false;
+    if (!tt_peek_guest_astr(oid, oid_s, false, &oom))
+        return c.fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
     if (oid_s.empty()) return c.fail(E_INVALIDARG_);   /* an empty OID string is no OID (Win11 26100: EKU, names) */
     if (!oid_encode(oid_s.c_str(), v)) return c.fail(E_ASN1_BADARGS);   /* Windows: CRYPT_E_ASN1_ERROR family */
+    size_t on = 0;
+    if (!tt::checked_add(o.size(), v.size() + 10u, &on) || !tt::try_vec_grow(o, on))
+        return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     der_put(o, T_OID, v);
     return true;
 }
@@ -1391,9 +1391,18 @@ bool e_unicode_snap(ectx &c, DWORD type, const std::u16string &snap, bytes &o)
     const WCHAR *s = reinterpret_cast<const WCHAR *>(snap.data());
     size_t n = snap.size();
     bytes v;
+    auto put_checked = [&](BYTE tag) -> bool {
+        size_t on = 0, add = 0;
+        if (!tt::checked_add(v.size(), (size_t)10u, &add) || !tt::checked_add(o.size(), add, &on) ||
+            !tt::try_vec_grow(o, on))
+            return c.fail(ERROR_NOT_ENOUGH_MEMORY);
+        der_put(o, tag, v);
+        return true;
+    };
     auto narrow = [&](BYTE tag, bool (*okch)(WCHAR), DWORD err) {
+        if (!tt::try_vec_grow(v, n)) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
         for (size_t i = 0; i < n; i++) { if (okch && !okch(s[i])) return c.fail(err, (DWORD)i); v.push_back((BYTE)s[i]); }
-        der_put(o, tag, v); return true;
+        return put_checked(tag);
     };
     switch (type & 0xFF) {
     case 0: case 1: case 2: return c.fail(E_NOT_CHAR_STRING);
@@ -1405,12 +1414,25 @@ bool e_unicode_snap(ectx &c, DWORD type, const std::u16string &snap, bytes &o)
     case 8: return narrow(T_GRAPHIC, nullptr, 0);
     case 9: return narrow(T_VISIBLE, nullptr, 0);
     case 10: return narrow(T_GENERAL, nullptr, 0);
-    case 11: for (size_t i = 0; i < n; i++) { uint32_t cp = s[i];
-                 if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00); }
-                 v.push_back((BYTE)(cp >> 24)); v.push_back((BYTE)(cp >> 16)); v.push_back((BYTE)(cp >> 8)); v.push_back((BYTE)cp); }
-             der_put(o, T_UNIVERSAL, v); return true;
-    case 12: for (size_t i = 0; i < n; i++) { v.push_back((BYTE)(s[i] >> 8)); v.push_back((BYTE)s[i]); } der_put(o, T_BMP, v); return true;
+    case 11: {
+        size_t need = 0;
+        if (!tt::checked_mul(n, (size_t)4u, &need) || !tt::try_vec_grow(v, need)) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
+        for (size_t i = 0; i < n; i++) {
+            uint32_t cp = s[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) { cp = 0x10000 + ((cp - 0xD800) << 10) + (s[++i] - 0xDC00); }
+            v.push_back((BYTE)(cp >> 24)); v.push_back((BYTE)(cp >> 16)); v.push_back((BYTE)(cp >> 8)); v.push_back((BYTE)cp);
+        }
+        return put_checked(T_UNIVERSAL);
+    }
+    case 12: {
+        size_t need = 0;
+        if (!tt::checked_mul(n, (size_t)2u, &need) || !tt::try_vec_grow(v, need)) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
+        for (size_t i = 0; i < n; i++) { v.push_back((BYTE)(s[i] >> 8)); v.push_back((BYTE)s[i]); }
+        return put_checked(T_BMP);
+    }
     case 13: {
+        size_t need = 0;
+        if (!tt::checked_mul(n, (size_t)3u, &need) || !tt::try_vec_grow(v, need)) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
         for (size_t i = 0; i < n; i++) {
             uint32_t cp = s[i];
             if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < n && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
@@ -1421,7 +1443,7 @@ bool e_unicode_snap(ectx &c, DWORD type, const std::u16string &snap, bytes &o)
             else if (cp < 0x10000) { v.push_back((BYTE)(0xE0 | (cp >> 12))); v.push_back((BYTE)(0x80 | ((cp >> 6) & 0x3F))); v.push_back((BYTE)(0x80 | (cp & 0x3F))); }
             else { v.push_back((BYTE)(0xF0 | (cp >> 18))); v.push_back((BYTE)(0x80 | ((cp >> 12) & 0x3F))); v.push_back((BYTE)(0x80 | ((cp >> 6) & 0x3F))); v.push_back((BYTE)(0x80 | (cp & 0x3F))); }
         }
-        der_put(o, T_UTF8, v); return true;
+        return put_checked(T_UTF8);
     }
     default: return c.fail(E_ASN1_CHOICE);
     }
@@ -1506,11 +1528,16 @@ bool e_ia5w(ectx &c, BYTE tag, const WCHAR *s, bytes &o, DWORD entry)
         bool oom = false;
         if (!tt_peek_guest_wstr(s, ws, false, &oom))
             return c.fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
+        if (!tt::try_vec_grow(v, ws.size())) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
         for (size_t i = 0; i < ws.size(); i++) {
             if (ws[i] > 0x7F) return c.fail(E_INVALID_IA5, (entry << 16) | (DWORD)i);
             v.push_back((BYTE)ws[i]);
         }
     }
+    size_t on = 0, add = 0;
+    if (!tt::checked_add(v.size(), (size_t)10u, &add) || !tt::checked_add(o.size(), add, &on) ||
+        !tt::try_vec_grow(o, on))
+        return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     der_put(o, tag, v);
     return true;
 }
@@ -1529,14 +1556,15 @@ bool e_alt_entry(ectx &c, const ALT_ENTRY &e, bytes &o, DWORD idx)
         bytes v;
         std::string oid_s;
         if (e.pszRegisteredID) {
-            switch (tt_peek_cstr_u8(e.pszRegisteredID, oid_s, 1024, false)) {
-            case TT_PROBE_STR_OK:       break;
-            case TT_PROBE_STR_TOO_LONG: return c.fail(E_ASN1_BADARGS);
-            case TT_PROBE_STR_OOM:      return c.fail(ERROR_NOT_ENOUGH_MEMORY);
-            default:                    return c.fail(E_ACCESS_VIOLATION);
-            }
+            bool oom = false;
+            if (!tt_peek_guest_astr(e.pszRegisteredID, oid_s, false, &oom))
+                return c.fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
         }
         if (!oid_encode(oid_s.c_str(), v)) return c.fail(E_ASN1_BADARGS);
+        size_t on = 0, add = 0;
+        if (!tt::checked_add(v.size(), (size_t)10u, &add) || !tt::checked_add(o.size(), add, &on) ||
+            !tt::try_vec_grow(o, on))
+            return c.fail(ERROR_NOT_ENOUGH_MEMORY);
         der_put(o, 0x88, v); return true;
     }
     case 4: case 6: if (!blob_ok(c, e.blob)) return false; e_blob_raw(e.blob, o); return true;
@@ -2418,7 +2446,9 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
     std::string type_s;
     const char *type_key = type;
     if (((uintptr_t)type >> 16)) {
-        if (!tt_read_guest_astr(type, type_s, 512)) return fail(ERROR_INVALID_PARAMETER);
+        bool oom = false;
+        if (!tt_peek_guest_astr(type, type_s, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         type_key = type_s.c_str();
     }
     tt_set_last_error(0);
@@ -2557,7 +2587,9 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     std::string type_s;
     const char *type_key = type;
     if (((uintptr_t)type >> 16)) {
-        if (!tt_read_guest_astr(type, type_s, 512)) return fail(ERROR_INVALID_PARAMETER);
+        bool oom = false;
+        if (!tt_peek_guest_astr(type, type_s, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         type_key = type_s.c_str();
     }
     const coder *cd = valid_encoding(enc) ? find_coder(type_key) : nullptr;
@@ -2969,25 +3001,22 @@ static WINAPI const OID_INFO_ *tt_CryptFindOIDInfo(DWORD keytype, void *key, DWO
     DWORD key_alg = 0, key_sign[2] = {};
     switch (keytype) {
     case 1:
-        if (!tt_read_guest_astr((const char *)key, key_oid, 1024)) return nullptr;
+        if (!tt_peek_guest_astr((const char *)key, key_oid)) return nullptr;
         break;
     case 2:
     case 5:
-        if (!tt_read_guest_wstr((const WCHAR *)key, key_w, 1024)) return nullptr;
+        if (!tt_peek_guest_wstr((const WCHAR *)key, key_w)) return nullptr;
         break;
     case 3:
-        if (!tt_mem_readable(key, sizeof(DWORD))) return nullptr;
-        memcpy(&key_alg, key, sizeof(DWORD));
+        if (!tt_peek_copy(&key_alg, key, sizeof(DWORD))) return nullptr;
         break;
     case 4:
-        if (!tt_mem_readable(key, sizeof(key_sign))) return nullptr;
-        memcpy(key_sign, key, sizeof(key_sign));
+        if (!tt_peek_copy(key_sign, key, sizeof(key_sign))) return nullptr;
         break;
     case 6: {
         const WCHAR *ptrs[2] = {};
-        if (!tt_mem_readable(key, sizeof(ptrs))) return nullptr;
-        memcpy(ptrs, key, sizeof(ptrs));
-        if (!tt_read_guest_wstr(ptrs[0], key_w, 1024) || !tt_read_guest_wstr(ptrs[1], key_w2, 1024))
+        if (!tt_peek_copy(ptrs, key, sizeof(ptrs))) return nullptr;
+        if (!tt_peek_guest_wstr(ptrs[0], key_w) || !tt_peek_guest_wstr(ptrs[1], key_w2))
             return nullptr;
         break;
     }
@@ -3080,24 +3109,36 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
 
 static WINAPI BOOL tt_CryptUnregisterOIDInfo(const OID_INFO_ *info)
 {
-    if (!info || !tt_mem_readable(info, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    DWORD cb = 0;
+    if (!info || !tt_peek_copy(&cb, &info->cbSize, sizeof cb)) return fail(E_INVALIDARG_);
     const size_t min_sz = sizeof(OID_INFO_) - 2 * sizeof(void *);
-    DWORD cb = __atomic_load_n(&info->cbSize, __ATOMIC_RELAXED);
     if (cb != sizeof(OID_INFO_) && cb != min_sz) return fail(E_INVALIDARG_);
-    if (!tt_mem_readable(info, cb)) return fail(E_INVALIDARG_);
     OID_INFO_ in{};
-    memcpy(&in, info, cb);
+    if (!tt_peek_copy(&in, info, cb)) return fail(E_INVALIDARG_);
     std::string oid;
-    if (!in.pszOID || !tt_peek_guest_astr(in.pszOID, oid) || oid.empty()) return fail(E_INVALIDARG_);
+    bool oom = false;
+    if (!in.pszOID || !tt_peek_guest_astr(in.pszOID, oid, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
+    if (oid.empty()) return fail(E_INVALIDARG_);
 
     typedef LONG (WINAPI *rd_t)(HANDLE, const WCHAR *);
     auto rdel = (rd_t)TT_CACHED_BUILTIN("advapi32", "RegDeleteKeyW");
     LONG rc = ERROR_FILE_NOT_FOUND;
     if (rdel) {
-        std::string sub = "Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CryptDllFindOIDInfo\\" +
-                          oid + "!" + std::to_string(in.dwGroupId);
-        std::vector<WCHAR> wsub = u2w(sub);
-        rc = rdel((HANDLE)(LONG_PTR)(int)0x80000002, wsub.data());
+        static constexpr char kOidPfx[] = "Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CryptDllFindOIDInfo\\";
+        char gbuf[16];
+        int glen = snprintf(gbuf, sizeof gbuf, "!%u", (unsigned)in.dwGroupId);
+        size_t need = 0;
+        if (glen < 0 || !tt::checked_add(sizeof(kOidPfx) - 1u + (size_t)glen, oid.size(), &need))
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        std::string sub;
+        if (!tt::try_str_reserve(sub, need)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        sub.append(kOidPfx, sizeof(kOidPfx) - 1u);
+        sub.append(oid);
+        sub.append(gbuf, (size_t)glen);
+        tt::U16 wsub(sub.c_str());
+        if (!wsub.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        rc = rdel((HANDLE)(LONG_PTR)(int)0x80000002, wsub.c_str());
     }
     if (rc != 0) return fail(ERROR_FILE_NOT_FOUND);
     return TRUE;
@@ -3142,7 +3183,7 @@ static WINAPI const char *tt_CertAlgIdToOID(DWORD a) { return oid_from_algid(a);
 static WINAPI DWORD tt_CertOIDToAlgId(const char *oid)
 {
     std::string s;
-    if (!oid || !tt_read_guest_astr(oid, s, 512)) return 0;
+    if (!oid || !tt_peek_guest_astr(oid, s)) return 0;
     return algid_from_oid(s.c_str());
 }
 
@@ -3467,7 +3508,9 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
     std::string type_s;
     const char *safe_type = type;
     if ((uintptr_t)type >> 16) {
-        if (!tt_read_guest_astr(type, type_s, 512)) return fail(E_ACCESS_VIOLATION);
+        bool oom = false;
+        if (!tt_peek_guest_astr(type, type_s, false, &oom))
+            return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
         safe_type = type_s.c_str();
     }
     std::vector<WCHAR> s;

@@ -489,7 +489,9 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     if (!target_n || !link_n) { tt_set_last_error(!link_n ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     bool is_dir_link = (flags & 1u) != 0;
     if (w_has_trailing_sep((const WCHAR *)link_snap.c_str()) && !is_dir_link) { tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
-    std::u16string link_clean = link_snap;
+    std::u16string link_clean;
+    if (!tt::try_str_reserve(link_clean, link_n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    link_clean.assign(link_snap);
     if (is_dir_link) {
         while (link_clean.size() > 1 && (link_clean.back() == u'\\' || link_clean.back() == u'/'))
             link_clean.pop_back();
@@ -501,7 +503,10 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     free(lu);
     if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    std::string orig_t(tu);
+    size_t tu_len = strlen(tu);
+    std::string orig_t;
+    if (!tt::try_str_reserve(orig_t, tu_len)) { free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    orig_t.assign(tu, tu_len);
     bool rooted = (target_snap[0] == u'\\' || target_snap[0] == u'/') && (target_snap.size() < 2 || (target_snap[1] != u'\\' && target_snap[1] != u'/'));
     bool q_prefix = !strncmp(tu, "\\\\?\\", 4) || !strncmp(tu, "\\??\\", 4);
     bool save_rt = false;

@@ -1613,14 +1613,15 @@ HRESULT color_context_simple(Factory *f, const D2D1_SIMPLE_COLOR_PROFILE *p, ID2
 HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1ColorContext *>(nullptr))) return E_POINTER;
-    size_t nlen = 0;
-    if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+    std::u16string nsnap;
+    bool oom = false;
+    if (!name || !tt_peek_guest_wstr(name, nsnap, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     auto create = D2D_API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     auto size_of = D2D_API("kernel32", "GetFileSizeEx", BOOL (WINAPI *)(HANDLE, int64_t *));
     auto close = D2D_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     auto last_error = D2D_API("kernel32", "GetLastError", DWORD (WINAPI *)(void));
     auto failure = [&] { DWORD e = last_error(); return e ? (HRESULT)(0x80070000u | (e & 0xffff)) : E_FAIL; };
-    HANDLE h = create(name, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    HANDLE h = create((const WCHAR *)nsnap.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return failure();
     int64_t n = 0;
     DWORD got = 0;

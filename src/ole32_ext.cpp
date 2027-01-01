@@ -831,7 +831,19 @@ class ObjrefMoniker final : public IMoniker {
     struct LiveReg {
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         std::unordered_map<const void *, ObjrefMoniker *> map;
-        static LiveReg &get() { static LiveReg *r = new LiveReg(); return *r; }
+        static LiveReg *get()
+        {
+            static LiveReg *r = nullptr;
+            LiveReg *p = __atomic_load_n(&r, __ATOMIC_ACQUIRE);
+            if (p) return p;
+            LiveReg *n = new (std::nothrow) LiveReg();
+            if (!n) return nullptr;
+            if (!__atomic_compare_exchange_n(&r, &p, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                delete n;
+                return p;
+            }
+            return n;
+        }
     };
     bool try_addref()
     {
@@ -845,23 +857,25 @@ class ObjrefMoniker final : public IMoniker {
     static ObjrefMoniker *acquire_live(const void *p)
     {
         if (!p) return nullptr;
-        auto &r = LiveReg::get();
-        tt::ScopedLock l(r.mu);
-        auto it = r.map.find(p);
-        if (it == r.map.end()) return nullptr;
+        LiveReg *r = LiveReg::get();
+        if (!r) return nullptr;
+        tt::ScopedLock l(r->mu);
+        auto it = r->map.find(p);
+        if (it == r->map.end()) return nullptr;
         return it->second->try_addref() ? it->second : nullptr;
     }
     bool register_live()
     {
-        auto &r = LiveReg::get();
-        tt::ScopedLock l(r.mu);
-        if (!tt::try_hash_insert_probe(r.map)) return false;
-        r.map.emplace(static_cast<IMoniker *>(this), this);
-        if (!tt::try_hash_insert_probe(r.map)) {
-            r.map.erase(static_cast<IMoniker *>(this));
+        LiveReg *r = LiveReg::get();
+        if (!r) return false;
+        tt::ScopedLock l(r->mu);
+        if (!tt::try_hash_insert_probe(r->map)) return false;
+        r->map.emplace(static_cast<IMoniker *>(this), this);
+        if (!tt::try_hash_insert_probe(r->map)) {
+            r->map.erase(static_cast<IMoniker *>(this));
             return false;
         }
-        r.map.emplace(static_cast<IMarshal_e *>(&marshal_), this);
+        r->map.emplace(static_cast<IMarshal_e *>(&marshal_), this);
         return true;
     }
 public:
@@ -879,22 +893,20 @@ public:
     }
     ~ObjrefMoniker()
     {
-        {
-            auto &r = LiveReg::get();
-            tt::ScopedLock l(r.mu);
-            r.map.erase(static_cast<IMoniker *>(this));
-            r.map.erase(static_cast<IMarshal_e *>(&marshal_));
+        if (LiveReg *r = LiveReg::get()) {
+            tt::ScopedLock l(r->mu);
+            r->map.erase(static_cast<IMoniker *>(this));
+            r->map.erase(static_cast<IMarshal_e *>(&marshal_));
         }
     }
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<ObjrefMoniker *>(p);
         if (!self || tt_unwind_ending) return;
-        {
-            auto &r = LiveReg::get();
-            tt::ScopedLock l(r.mu);
-            r.map.erase(static_cast<IMoniker *>(self));
-            r.map.erase(static_cast<IMarshal_e *>(&self->marshal_));
+        if (LiveReg *r = LiveReg::get()) {
+            tt::ScopedLock l(r->mu);
+            r->map.erase(static_cast<IMoniker *>(self));
+            r->map.erase(static_cast<IMarshal_e *>(&self->marshal_));
         }
         if (tt::IUnknown *u = self->obj_) {
             tt::UnwindUndo retry(self, destroy);
@@ -4262,31 +4274,36 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *
                                                WCHAR *name, DWORD count, MULTI_QI_ *results)
 {
     if (!name || !count || !results) return E_INVALIDARG;
-    size_t nlen = 0, rbytes = 0;
-    if (!tt_safe_cwcsnlen(name, 32768, &nlen)) return E_POINTER;
+    std::u16string name_snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, name_snap, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+    size_t rbytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(MULTI_QI_), &rbytes) || !tt_mem_writable(results, rbytes)) return E_INVALIDARG;
-    if (clsid && !tt_mem_readable(clsid, sizeof(*clsid))) return E_INVALIDARG;
-    for (DWORD i = 0; i < count; i++) if (results[i].pItf) return E_INVALIDARG;
-    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
-    for (DWORD i = 0; i < count; i++) { results[i].pItf = nullptr; results[i].hr = E_NOINTERFACE; }
     GUID c = {};
-    if (clsid) memcpy(&c, clsid, sizeof(c));
+    if (clsid && !tt_peek_copy(&c, clsid, sizeof(c))) return E_INVALIDARG;
+    std::vector<MULTI_QI_> local_res;
+    if (!tt::try_vec_grow(local_res, count)) return E_OUTOFMEMORY;
+    local_res.resize(count);
+    if (!tt_peek_copy(local_res.data(), results, rbytes)) return E_INVALIDARG;
+    for (DWORD i = 0; i < count; i++) if (local_res[i].pItf) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    auto fail_all = [&](HRESULT fhr) -> HRESULT {
+        for (DWORD i = 0; i < count; i++) { local_res[i].pItf = nullptr; local_res[i].hr = fhr; }
+        (void)tt_poke_copy(results, local_res.data(), rbytes);
+        return fhr;
+    };
+    for (DWORD i = 0; i < count; i++) { local_res[i].pItf = nullptr; local_res[i].hr = E_NOINTERFACE; }
+    if (!tt_poke_copy(results, local_res.data(), rbytes)) return E_INVALIDARG;
     if (c == CLSID_NULL_e) {
-        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "GetClassFile")(name, &c);
+        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "GetClassFile")((const WCHAR *)name_snap.c_str(), &c);
         if (hr < 0) return hr;
     }
     tt::IUnknown *obj = nullptr;
     HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
         &c, outer, ctx, &IID_IUnknown_e, (void **)&obj);
     (void)server_info;
-    if (hr < 0) {
-        for (DWORD i = 0; i < count; i++) results[i].hr = hr;
-        return hr;
-    }
-    if (!obj || !tt_probe_com_iface(obj, 3, true)) {
-        for (DWORD i = 0; i < count; i++) results[i].hr = E_UNEXPECTED_;
-        return E_UNEXPECTED_;
-    }
+    if (hr < 0) return fail_all(hr);
+    if (!obj || !tt_probe_com_iface(obj, 3, true)) return fail_all(E_UNEXPECTED_);
     tt::CallRefs refs;
     refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     IPersistFile_ *pf = nullptr;
@@ -4295,28 +4312,28 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *
     if (hr >= 0 && pf) refs.hold(pf, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     if (hr < 0 || !pf || !tt_probe_com_iface(pf, 6, true)) {
         if (hr >= 0) hr = E_NOINTERFACE;
-        for (DWORD i = 0; i < count; i++) results[i].hr = hr;
-        return hr;
+        return fail_all(hr);
     }
     { tt::AppCall app; hr = pf->Load(name, mode); }
     refs.undo(pf);
-    if (hr < 0) {
-        for (DWORD i = 0; i < count; i++) results[i].hr = hr;
-        return hr;
-    }
+    if (hr < 0) return fail_all(hr);
     DWORD ok = 0;
     for (DWORD i = 0; i < count; i++) {
-        results[i].pItf = nullptr;
-        const GUID *piid = results[i].pIID;
-        if (piid && tt_mem_readable(piid, sizeof(GUID))) {
-            GUID req_iid;
-            memcpy(&req_iid, piid, sizeof(req_iid));
+        local_res[i].pItf = nullptr;
+        const GUID *piid = local_res[i].pIID;
+        GUID req_iid{};
+        if (piid && tt_peek_copy(&req_iid, piid, sizeof(req_iid))) {
             tt::AppCall app;
-            results[i].hr = obj->QueryInterface(req_iid, (void **)&results[i].pItf);
+            local_res[i].hr = obj->QueryInterface(req_iid, (void **)&local_res[i].pItf);
         } else {
-            results[i].hr = piid ? E_POINTER : E_INVALIDARG;
+            local_res[i].hr = piid ? E_POINTER : E_INVALIDARG;
         }
-        if (results[i].hr >= 0) ok++;
+        if (local_res[i].hr >= 0) ok++;
+    }
+    if (!tt_poke_copy(results, local_res.data(), rbytes)) {
+        for (DWORD i = 0; i < count; i++)
+            if (local_res[i].pItf) tt::com_release_safe(local_res[i].pItf);
+        return E_POINTER;
     }
     if (ok == count) return S_OK;
     return ok ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;

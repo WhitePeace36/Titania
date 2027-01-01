@@ -1386,22 +1386,24 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
             if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, "null-name");
             tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
         }
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr;
+        std::u16string path_snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, path_snap, false, &oom)) {
+            tt_set_last_error(oom ? 8u /* ERROR_NOT_ENOUGH_MEMORY */ : 998u /* ERROR_NOACCESS */);
+            return nullptr;
         }
-        wstring16 path_snap(name, nlen);
-        LPCWSTR safe_path = path_snap.c_str();
+        LPCWSTR safe_path = (LPCWSTR)path_snap.c_str();
         tt::U8 u(safe_path);
+        const char *u_dbg = u.c_str() ? u.c_str() : "";
         char *p = tt_image_file_path(safe_path);
         tt::TryBuf buf;
         if (!p || !read_icon_file(p, buf)) {
-            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
+            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u_dbg);
             free(p);
             tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr;
         }
         if (buf.size() == 0) {
-            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
+            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u_dbg);
             free(p);
             tt_set_last_error(1006 /* ERROR_FILE_INVALID */);
             return nullptr;
@@ -1411,7 +1413,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         if (!h) tt_set_last_error(0);
         if (__builtin_expect(tt_debug, 0)) {
             icon_ref o = get_icon(h);
-            log_cursor_create("LoadFromFile", h, icon, o ? o->w : cx, o ? o->h : cy, o ? o->hx : 0, o ? o->hy : 0, p ? p : u.c_str());
+            log_cursor_create("LoadFromFile", h, icon, o ? o->w : cx, o ? o->h : cy, o ? o->hx : 0, o ? o->hy : 0, p ? p : u_dbg);
         }
         free(p);
         return h;
