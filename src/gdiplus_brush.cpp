@@ -277,7 +277,10 @@ static GpStatus new_path_gradient(const GpPath &p, ARGB center, INT wrap, GpBrus
 static GpStatus path_from_points(const GpPointF *pts, INT n, INT wrap, GpBrush **out)
 {
     GpPath p;
-    for (INT i = 0; i < n; i++) { p.pts.push_back(pts[i]); p.types.push_back(i ? PathPointTypeLine : PathPointTypeStart); }
+    if (n > 0 && (!tt::try_vec_grow(p.pts, (size_t)n) || !tt::try_vec_grow(p.types, (size_t)n))) return OutOfMemory;
+    p.pts.resize((size_t)n);
+    if (n > 0 && !tt_peek_copy(p.pts.data(), pts, (size_t)n * sizeof(GpPointF))) return InvalidParameter;
+    for (INT i = 0; i < n; i++) p.types.push_back(i ? PathPointTypeLine : PathPointTypeStart);
     return new_path_gradient(p, 0xff000000, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreatePathGradient(const GpPointF *pts, INT n, INT wrap, GpBrush **out)
@@ -304,7 +307,11 @@ static WINAPI GpStatus tt_GdipCreatePathGradientI(const GpPoint *pts, INT n, INT
         if (!heap) return OutOfMemory;
         f = heap.get();
     }
-    for (INT i = 0; i < n; i++) f[i] = GpPointF{ (REAL)pts[i].X, (REAL)pts[i].Y };
+    for (INT i = 0; i < n; i++) {
+        GpPoint pt{};
+        if (!tt_peek_copy(&pt, pts + i, sizeof(pt))) return InvalidParameter;
+        f[i] = GpPointF{ (REAL)pt.X, (REAL)pt.Y };
+    }
     return path_from_points(f, n, wrap, out);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipCreatePathGradientFromPath(const GpPath *p, GpBrush **out)
@@ -375,15 +382,16 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientPointCount(GpBrush *b, INT 
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientRect(GpBrush *b, GpRectF *r)
 {
     if (!b || !r) return InvalidParameter;
-    if (!is_path(b) || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
-    *r = b->rect;
+    if (!is_path(b) || !tt_poke_copy(r, &b->rect, sizeof(*r))) return InvalidParameter;
     return Ok;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientRectI(GpBrush *b, GpRect *r)
 {
     if (!r || !b) return InvalidParameter;
     if (!is_path(b) || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
-    *r = GpRect{ round_i(b->rect.X), round_i(b->rect.Y), round_i(b->rect.Width), round_i(b->rect.Height) };
+    if (!tt_poke(&r->X, round_i(b->rect.X)) || !tt_poke(&r->Y, round_i(b->rect.Y)) ||
+        !tt_poke(&r->Width, round_i(b->rect.Width)) || !tt_poke(&r->Height, round_i(b->rect.Height)))
+        return InvalidParameter;
     return Ok;
 }
 /* the count is the path's points (Windows), the colours fill up with the last one */
@@ -396,13 +404,14 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPathGradientSurroundColorCount(GpBrush 
 static WINAPI GpStatus tt_GdipGetPathGradientSurroundColorsWithCount(GpBrush *b, ARGB *c, INT *n)
 {
     if (!b || !c || !n) return InvalidParameter;
-    if (!is_path(b) || !tt_mem_writable(n, sizeof(*n))) return InvalidParameter;
-    INT cap = 0;
-    tt_read_once(cap, n);
+    uint32_t cap_u = 0;
+    if (!is_path(b) || !tt_mem_writable(n, sizeof(*n)) || !tt_peek_u32(n, &cap_u)) return InvalidParameter;
+    INT cap = (INT)cap_u;
     if (cap < b->pg_points || (b->pg_points > 0 && !tt_probe_write_array(c, (size_t)b->pg_points, sizeof(*c)))) return InvalidParameter;
-    for (INT i = 0; i < b->pg_points; i++) c[i] = b->surround[std::min((size_t)i, b->surround.size() - 1)];
-    *n = (INT)b->surround.size();
-    return Ok;
+    for (INT i = 0; i < b->pg_points; i++) {
+        if (!tt_poke(c + i, b->surround[std::min((size_t)i, b->surround.size() - 1)])) return InvalidParameter;
+    }
+    return tt_poke(n, (INT)b->surround.size()) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipSetPathGradientSurroundColorsWithCount(GpBrush *b, const ARGB *c, INT *n)
 {
@@ -628,28 +637,32 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out)
 }
 
 /* ================================================================== matrices and coordinate spaces */
-static WINAPI TT_NOSP GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
+static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!r || !pt || !out || !tt_mem_readable(r, sizeof(*r)) || !tt_probe_read_array(pt, 3, sizeof(*pt)) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
-    if (r->Width == 0 || r->Height == 0) { if (!tt_poke(out, (GpMatrix *)nullptr)) return InvalidParameter; return OutOfMemory; }   /* no map from an empty rect */
+    GpRectF rv{};
+    GpPointF p[3]{};
+    if (!r || !pt || !out || !tt_peek_copy(&rv, r, sizeof(rv)) || !tt_peek_copy(p, pt, sizeof(p)) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    if (rv.Width == 0 || rv.Height == 0) { if (!tt_poke(out, (GpMatrix *)nullptr)) return InvalidParameter; return OutOfMemory; }   /* no map from an empty rect */
     GpMatrix *m = new (std::nothrow) GpMatrix();
     if (!m) { (void)tt_poke(out, (GpMatrix *)nullptr); return OutOfMemory; }
-    m->m[0] = (pt[1].X - pt[0].X) / r->Width; m->m[1] = (pt[1].Y - pt[0].Y) / r->Width;
-    m->m[2] = (pt[2].X - pt[0].X) / r->Height; m->m[3] = (pt[2].Y - pt[0].Y) / r->Height;
-    m->m[4] = pt[0].X - r->X * m->m[0] - r->Y * m->m[2];
-    m->m[5] = pt[0].Y - r->X * m->m[1] - r->Y * m->m[3];
+    m->m[0] = (p[1].X - p[0].X) / rv.Width; m->m[1] = (p[1].Y - p[0].Y) / rv.Width;
+    m->m[2] = (p[2].X - p[0].X) / rv.Height; m->m[3] = (p[2].Y - p[0].Y) / rv.Height;
+    m->m[4] = p[0].X - rv.X * m->m[0] - rv.Y * m->m[2];
+    m->m[5] = p[0].Y - rv.X * m->m[1] - rv.Y * m->m[3];
     gp_obj_reg(m, GP_KIND_MATRIX);
     if (!tt_poke(out, m)) { gp_obj_unreg(m, GP_KIND_MATRIX); delete m; return InvalidParameter; }
     return Ok;
 }
-static WINAPI TT_NOSP GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt, GpMatrix **out)
+static WINAPI GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt, GpMatrix **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!r || !pt || !out || !tt_mem_readable(r, sizeof(*r)) || !tt_probe_read_array(pt, 3, sizeof(*pt)) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
-    GpRectF rf{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
+    GpRect rv{};
+    GpPoint pi[3]{};
+    if (!r || !pt || !out || !tt_peek_copy(&rv, r, sizeof(rv)) || !tt_peek_copy(pi, pt, sizeof(pi)) || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
+    GpRectF rf{ (REAL)rv.X, (REAL)rv.Y, (REAL)rv.Width, (REAL)rv.Height };
     GpPointF p[3];
-    for (int i = 0; i < 3; i++) p[i] = GpPointF{ (REAL)pt[i].X, (REAL)pt[i].Y };
+    for (int i = 0; i < 3; i++) p[i] = GpPointF{ (REAL)pi[i].X, (REAL)pi[i].Y };
     return tt_GdipCreateMatrix3(&rf, p, out);
 }
 static WINAPI TT_NOSP GpStatus tt_GdipIsMatrixEqual(const GpMatrix *a, const GpMatrix *b, BOOL *r)
@@ -680,8 +693,10 @@ static WINAPI TT_NOSP GpStatus tt_GdipTransformMatrixPointsI(const GpMatrix *m, 
     if (!m || !pts || n <= 0) return InvalidParameter;
     if (!gp_valid(m, GP_KIND_MATRIX) || !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
-        GpPointF p = xf(*m, (REAL)pts[i].X, (REAL)pts[i].Y);
-        pts[i] = GpPoint{ round_i(p.X), round_i(p.Y) };
+        uint32_t ux = 0, uy = 0;
+        if (!tt_peek_u32(&pts[i].X, &ux) || !tt_peek_u32(&pts[i].Y, &uy)) return InvalidParameter;
+        GpPointF p = xf(*m, (REAL)(INT)ux, (REAL)(INT)uy);
+        if (!tt_poke(&pts[i].X, round_i(p.X)) || !tt_poke(&pts[i].Y, round_i(p.Y))) return InvalidParameter;
     }
     return Ok;
 }
@@ -690,8 +705,14 @@ static WINAPI TT_NOSP GpStatus tt_GdipVectorTransformMatrixPoints(const GpMatrix
     if (!m || !pts || n <= 0) return InvalidParameter;
     if (!gp_valid(m, GP_KIND_MATRIX) || !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
-        REAL x = pts[i].X, y = pts[i].Y;
-        pts[i] = GpPointF{ x * m->m[0] + y * m->m[2], x * m->m[1] + y * m->m[3] };
+        uint32_t ux = 0, uy = 0;
+        if (!tt_peek_u32(&pts[i].X, &ux) || !tt_peek_u32(&pts[i].Y, &uy)) return InvalidParameter;
+        REAL x, y;
+        memcpy(&x, &ux, 4); memcpy(&y, &uy, 4);
+        REAL nx = x * m->m[0] + y * m->m[2], ny = x * m->m[1] + y * m->m[3];
+        uint32_t onx, ony;
+        memcpy(&onx, &nx, 4); memcpy(&ony, &ny, 4);
+        if (!tt_poke((uint32_t *)&pts[i].X, onx) || !tt_poke((uint32_t *)&pts[i].Y, ony)) return InvalidParameter;
     }
     return Ok;
 }
@@ -700,8 +721,11 @@ static WINAPI GpStatus tt_GdipVectorTransformMatrixPointsI(const GpMatrix *m, Gp
     if (!m || !pts || n <= 0) return InvalidParameter;
     if (!gp_valid(m, GP_KIND_MATRIX) || !tt_probe_write_array(pts, (size_t)n, sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
-        REAL x = (REAL)pts[i].X, y = (REAL)pts[i].Y;
-        pts[i] = GpPoint{ round_i(x * m->m[0] + y * m->m[2]), round_i(x * m->m[1] + y * m->m[3]) };
+        uint32_t ux = 0, uy = 0;
+        if (!tt_peek_u32(&pts[i].X, &ux) || !tt_peek_u32(&pts[i].Y, &uy)) return InvalidParameter;
+        REAL x = (REAL)(INT)ux, y = (REAL)(INT)uy;
+        if (!tt_poke(&pts[i].X, round_i(x * m->m[0] + y * m->m[2])) ||
+            !tt_poke(&pts[i].Y, round_i(x * m->m[1] + y * m->m[3]))) return InvalidParameter;
     }
     return Ok;
 }
@@ -726,7 +750,12 @@ static WINAPI GpStatus tt_GdipTransformPoints(GpGraphics *g, INT dst, INT src, G
     if (dst == src) return Ok;
     GpMatrix m;
     if (!space_matrix(g, dst, src, m)) return InvalidParameter;
-    for (INT i = 0; i < n; i++) pts[i] = xf(m, pts[i].X, pts[i].Y);
+    for (INT i = 0; i < n; i++) {
+        GpPointF pt{};
+        if (!tt_peek_copy(&pt, pts + i, sizeof(pt))) return InvalidParameter;
+        pt = xf(m, pt.X, pt.Y);
+        if (!tt_poke_copy(pts + i, &pt, sizeof(pt))) return InvalidParameter;
+    }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipTransformPointsI(GpGraphics *g, INT dst, INT src, GpPoint *pts, INT n)
@@ -738,8 +767,11 @@ static WINAPI GpStatus tt_GdipTransformPointsI(GpGraphics *g, INT dst, INT src, 
     GpMatrix m;
     if (!space_matrix(g, dst, src, m)) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
-        GpPointF p = xf(m, (REAL)pts[i].X, (REAL)pts[i].Y);
-        pts[i] = GpPoint{ round_i(p.X), round_i(p.Y) };
+        GpPoint pi{};
+        if (!tt_peek_copy(&pi, pts + i, sizeof(pi))) return InvalidParameter;
+        GpPointF p = xf(m, (REAL)pi.X, (REAL)pi.Y);
+        GpPoint out{ round_i(p.X), round_i(p.Y) };
+        if (!tt_poke_copy(pts + i, &out, sizeof(out))) return InvalidParameter;
     }
     return Ok;
 }
@@ -967,7 +999,11 @@ static WINAPI TT_NOSP GpStatus tt_GdipSetImageAttributesRemapTable(GpImageAttrib
         if (!tt_probe_read_array(map, (size_t)n, 2u * sizeof(*map))) return InvalidParameter;
         if (!tt::try_vec_grow(d.remap, n)) return OutOfMemory;
         d.remap.clear();
-        for (UINT i = 0; i < n; i++) d.remap.push_back({ map[2 * i], map[2 * i + 1] });
+        for (UINT i = 0; i < n; i++) {
+            uint32_t k0 = 0, k1 = 0;
+            if (!tt_peek_u32(map + 2 * i, &k0) || !tt_peek_u32(map + 2 * i + 1, &k1)) { d.remap.clear(); return InvalidParameter; }
+            d.remap.push_back({ k0, k1 });
+        }
         if (d.remap.size() > 8) {
             std::stable_sort(d.remap.begin(), d.remap.end(),
                 [](const std::pair<ARGB, ARGB> &x, const std::pair<ARGB, ARGB> &y) { return x.first < y.first; });
@@ -1011,16 +1047,14 @@ static WINAPI TT_NOSP GpStatus tt_GdipResetImageAttributes(GpImageAttributes *a,
 /* ColorPalette { UINT Flags, Count; ARGB Entries[] } through the type's adjustments */
 static WINAPI GpStatus tt_GdipGetImageAttributesAdjustedPalette(GpImageAttributes *a, UINT *pal, INT type)
 {
-    if (!a || !pal || !adj_type_ok(type) || type == 0 || !tt_mem_readable(pal, 8)) return InvalidParameter;
-    UINT cnt = 0;
-    tt_read_once(cnt, pal + 1);
+    uint32_t cnt = 0;
+    if (!a || !pal || !adj_type_ok(type) || type == 0 || !tt_mem_readable(pal, 8) || !tt_peek_u32(pal + 1, &cnt)) return InvalidParameter;
     if (!cnt || !tt_probe_write_array(pal + 2, cnt, 4u)) return InvalidParameter;
     const GpAdjust &d = a->get(type);
     if (!d.active()) return Ok;
     for (UINT i = 0; i < cnt; i++) {
-        UINT v = 0;
-        tt_read_once(v, pal + 2 + i);
-        pal[2 + i] = gp_adjust_color(d, v);
+        uint32_t v = 0;
+        if (!tt_peek_u32(pal + 2 + i, &v) || !tt_poke(pal + 2 + i, gp_adjust_color(d, v))) return InvalidParameter;
     }
     return Ok;
 }

@@ -4104,8 +4104,9 @@ static WINAPI HRESULT tt_SHGetLocalizedName(const WCHAR *pszPath, WCHAR *pszResM
     if (raw_id < 0) raw_id = -raw_id;
     int id = raw_id > 0x7FFFFFFFLL ? 0x7FFFFFFF : (int)raw_id;
     if (mod.size() + 1 > cch) return (HRESULT)0x8007007A /* ERROR_INSUFFICIENT_BUFFER */;
-    memcpy(pszResModule, mod.c_str(), (mod.size() + 1) * sizeof(WCHAR));
-    *pidsRes = id;
+    if (!tt_poke_copy(pszResModule, mod.c_str(), (mod.size() + 1) * sizeof(WCHAR)) ||
+        !tt_poke_copy(pidsRes, &id, sizeof(id)))
+        return E_INVALIDARG;
     return S_OK;
 }
 

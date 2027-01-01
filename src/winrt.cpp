@@ -1250,8 +1250,10 @@ WINAPI HRESULT rb_pdefault(RoBuilder *self, const char *kind, const WCHAR *name,
     std::vector<std::u16string> elems;
     elems.reserve(n);
     for (UINT32 i = 0; i < n; i++) {
+        const WCHAR *ep = nullptr;
+        if (!tt_peek_copy(&ep, el + i, sizeof(ep))) return E_INVALIDARG;
         std::u16string elem;
-        if (HRESULT hr = read_ro_wstr(el[i], elem); FAILED_(hr)) return hr;
+        if (HRESULT hr = read_ro_wstr(ep, elem); FAILED_(hr)) return hr;
         elems.push_back(std::move(elem));
     }
     b->kind = kind;
@@ -1278,8 +1280,10 @@ WINAPI HRESULT rb_struct(RoBuilder *self, const WCHAR *name, UINT32 n, const WCH
         flds.reserve(n);
     }
     for (UINT32 i = 0; i < n; i++) {
+        const WCHAR *fp = nullptr;
+        if (!tt_peek_copy(&fp, fields + i, sizeof(fp))) return E_INVALIDARG;
         std::u16string fld;
-        if (HRESULT hr = read_ro_wstr(fields[i], fld); FAILED_(hr)) return hr;
+        if (HRESULT hr = read_ro_wstr(fp, fld); FAILED_(hr)) return hr;
         flds.push_back(std::move(fld));
     }
     b->sig = "struct(" + u8((const WCHAR *)nm.c_str());   /* the fields' types are resolved by the caller */

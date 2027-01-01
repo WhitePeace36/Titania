@@ -601,8 +601,8 @@ static WINAPI LONG tt_SHRegEnumUSKeyW(void *h, DWORD i, WCHAR *name, DWORD *len,
 { return enum_us_key_w(h, i, name, len, flags, true); }
 static WINAPI LONG tt_SHRegEnumUSKeyA(void *h, DWORD i, char *name, DWORD *len, int flags)
 {
-    if (!len || !tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
-    DWORD cap = *len;
+    DWORD cap = 0;
+    if (!len || !tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &cap)) return ERROR_INVALID_PARAMETER;
     WCHAR sb[256];
     std::vector<WCHAR> hb;
     WCHAR *bp = sb;
@@ -649,10 +649,10 @@ static WINAPI LONG tt_SHRegEnumUSValueW(void *h, DWORD i, WCHAR *name, DWORD *nl
 { return enum_us_value_w(h, i, name, nlen, type, data, dlen, flags, true); }
 static WINAPI LONG tt_SHRegEnumUSValueA(void *h, DWORD i, char *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags)
 {
-    if (!nlen || !tt_mem_writable(nlen, sizeof(*nlen))) return ERROR_INVALID_PARAMETER;
+    DWORD ncap = 0;
+    if (!nlen || !tt_mem_writable(nlen, sizeof(*nlen)) || !tt_peek_u32(nlen, &ncap)) return ERROR_INVALID_PARAMETER;
     if (type && !tt_mem_writable(type, sizeof(*type))) return ERROR_INVALID_PARAMETER;
     if (dlen && !tt_mem_writable(dlen, sizeof(*dlen))) return ERROR_INVALID_PARAMETER;
-    DWORD ncap = *nlen;
     WCHAR sb[256];
     std::vector<WCHAR> hb;
     WCHAR *bp = sb;

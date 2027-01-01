@@ -597,7 +597,7 @@ static WINAPI GpStatus tt_GdipGetPropertyIdList(GpImage *img, UINT n, UINT *list
     if (img->type != ImageTypeBitmap) return NotImplemented;
     if (n != img->props.size()) return InvalidParameter;
     if (n && !tt_probe_write_array(list, n, sizeof(UINT))) return InvalidParameter;
-    for (UINT i = 0; i < n; i++) list[i] = img->props[i].id;
+    for (UINT i = 0; i < n; i++) if (!tt_poke(list + i, img->props[i].id)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPropertyItemSize(GpImage *img, UINT id, UINT *size)
@@ -1147,9 +1147,8 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
     switch (type) {
     case PaletteTypeCustom: return Ok;
     case PaletteTypeOptimal: {
-        if (!b || !tt_mem_writable(pal, 2 * sizeof(UINT))) return InvalidParameter;
-        UINT cap = 0;
-        tt_read_once(cap, pal + 1);
+        uint32_t cap = 0;
+        if (!b || !tt_mem_writable(pal, 2 * sizeof(UINT)) || !tt_peek_u32(pal + 1, &cap)) return InvalidParameter;
         if (desired < 0 || cap < (UINT)desired) return GenericError;
         if (b->locked) return WrongState;
         /* an optimal palette of desired colours from the bitmap (WIC's median cut) */
@@ -1185,9 +1184,8 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
     case PaletteTypeFixedBW: case PaletteTypeFixedHalftone8: case PaletteTypeFixedHalftone27: case PaletteTypeFixedHalftone64:
     case PaletteTypeFixedHalftone125: case PaletteTypeFixedHalftone216: case PaletteTypeFixedHalftone252:
     case PaletteTypeFixedHalftone256: {
-        if (!tt_mem_writable(pal, 2 * sizeof(UINT))) return InvalidParameter;
-        UINT cap = 0;
-        tt_read_once(cap, pal + 1);
+        uint32_t cap = 0;
+        if (!tt_mem_writable(pal, 2 * sizeof(UINT)) || !tt_peek_u32(pal + 1, &cap)) return InvalidParameter;
         bool ok;
         std::vector<WICColor> c = wic_predefined_palette((DWORD)type, false, &ok);
         if (!ok) return OutOfMemory;

@@ -1097,13 +1097,14 @@ HRESULT WINAPI PathKeyList::GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWS
     path_key k = (*ks)[idx];
     unlock();
 
-    if (cim_type) *cim_type = k.cim;
+    if (cim_type && !tt_poke_copy(cim_type, &k.cim, sizeof(k.cim))) return WBEM_E_INVALID_PARAMETER;
     if (name_len) {
         HRESULT hr = copy_out_u16(k.name, name_len, name);
         if (FAILED(hr)) return hr;
     }
     if (val_len) {
-        ULONG vcap = *val_len;
+        ULONG vcap = 0;
+        if (!tt_peek_copy(&vcap, val_len, sizeof(vcap))) return WBEM_E_INVALID_PARAMETER;
         if (vcap > 0 && !val) return WBEM_E_INVALID_PARAMETER;
         auto write_val = [&](const void *src, ULONG need) -> HRESULT {
             if (!val && vcap == 0) { return tt_poke_copy(val_len, &need, sizeof(need)) ? S_OK : WBEM_E_INVALID_PARAMETER; }
@@ -1143,22 +1144,27 @@ HRESULT WINAPI PathKeyList::GetKey2(ULONG idx, ULONG flags, ULONG *name_len, LPW
     path_key k = (*ks)[idx];
     unlock();
 
-    if (cim_type) *cim_type = k.cim;
+    if (cim_type && !tt_poke_copy(cim_type, &k.cim, sizeof(k.cim))) return WBEM_E_INVALID_PARAMETER;
     if (name_len) {
         HRESULT hr = copy_out_u16(k.name, name_len, name);
         if (FAILED(hr)) return hr;
     }
-    tt_VariantInit(val);
+    VARIANT out_v;
+    tt_VariantInit(&out_v);
     if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {
-        val->vt = VT_BSTR; val->bstrVal = bstr(k.str_val);
+        out_v.vt = VT_BSTR; out_v.bstrVal = bstr(k.str_val);
     } else if (k.cim == CIM_BOOLEAN) {
-        val->vt = VT_BOOL; val->boolVal = k.num_val ? VARIANT_TRUE : VARIANT_FALSE;
+        out_v.vt = VT_BOOL; out_v.boolVal = k.num_val ? VARIANT_TRUE : VARIANT_FALSE;
     } else if (k.cim == CIM_SINT64) {
-        val->vt = VT_BSTR; val->bstrVal = bstr_u8(std::to_string((LONGLONG)k.num_val));
+        out_v.vt = VT_BSTR; out_v.bstrVal = bstr_u8(std::to_string((LONGLONG)k.num_val));
     } else if (k.cim == CIM_UINT64) {
-        val->vt = VT_BSTR; val->bstrVal = bstr_u8(std::to_string(k.num_val));
+        out_v.vt = VT_BSTR; out_v.bstrVal = bstr_u8(std::to_string(k.num_val));
     } else {
-        val->vt = VT_I4; val->lVal = (LONG)k.num_val;
+        out_v.vt = VT_I4; out_v.lVal = (LONG)k.num_val;
+    }
+    if (!tt_poke_copy(val, &out_v, sizeof(out_v))) {
+        if (out_v.vt == VT_BSTR && out_v.bstrVal) tt_SysFreeString(out_v.bstrVal);
+        return WBEM_E_INVALID_PARAMETER;
     }
     return S_OK;
 }

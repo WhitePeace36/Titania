@@ -303,7 +303,8 @@ public:
         if (pcItemsFetched && !tt_mem_writable(pcItemsFetched, sizeof(*pcItemsFetched))) return E_POINTER;
         if (cItemsToFetch > 0 && !tt_probe_write_array(pCLSID, cItemsToFetch, sizeof(GUID))) return E_POINTER;
         if (Names && cItemsToFetch > 0 && !tt_probe_write_array(Names, cItemsToFetch, sizeof(WCHAR *))) return E_POINTER;
-        if (pcItemsFetched) *pcItemsFetched = 0;
+        DWORD zero = 0;
+        if (pcItemsFetched && !tt_poke_copy(pcItemsFetched, &zero, sizeof(zero))) return E_POINTER;
         if (cItemsToFetch == 0) return S_OK;
 
         size_t start_pos = 0;
@@ -316,31 +317,48 @@ public:
             pos_ += to_copy;
         }
 
-        for (DWORD i = 0; i < to_copy; i++) {
-            const DmoEntry &e = items_[start_pos + i];
-            pCLSID[i] = e.clsid;
-            if (Names) {
-                if (e.has_name) {
-                    WCHAR *copy = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(e.name.c_str()));
-                    if (!copy) {
-                        for (DWORD j = 0; j < i; j++) {
-                            if (Names[j]) {
-                                tt_CoTaskMemFree(Names[j]);
-                                Names[j] = nullptr;
-                            }
+        auto rollback = [&]() {
+            tt::ScopedLock lock(mu_);
+            if (pos_ == start_pos + to_copy) pos_ = start_pos;
+        };
+
+        std::vector<GUID> clsids;
+        std::vector<WCHAR *> names;
+        if (to_copy > 0) {
+            if (!tt::try_vec_grow(clsids, to_copy) || (Names && !tt::try_vec_grow(names, to_copy))) {
+                rollback();
+                return E_OUTOFMEMORY;
+            }
+            for (DWORD i = 0; i < to_copy; i++) {
+                const DmoEntry &e = items_[start_pos + i];
+                clsids.push_back(e.clsid);
+                if (Names) {
+                    if (e.has_name) {
+                        WCHAR *copy = tt_co_wcsdup(reinterpret_cast<const WCHAR *>(e.name.c_str()));
+                        if (!copy) {
+                            for (WCHAR *p : names) if (p) tt_CoTaskMemFree(p);
+                            rollback();
+                            return E_OUTOFMEMORY;
                         }
-                        tt::ScopedLock lock(mu_);
-                        if (pos_ == start_pos + to_copy) pos_ = start_pos;
-                        return E_OUTOFMEMORY;
+                        names.push_back(copy);
+                    } else {
+                        names.push_back(nullptr);
                     }
-                    Names[i] = copy;
-                } else {
-                    Names[i] = nullptr;
                 }
+            }
+            if (!tt_poke_copy(pCLSID, clsids.data(), clsids.size() * sizeof(GUID)) ||
+                (Names && !tt_poke_copy(Names, names.data(), names.size() * sizeof(WCHAR *)))) {
+                for (WCHAR *p : names) if (p) tt_CoTaskMemFree(p);
+                rollback();
+                return E_POINTER;
             }
         }
 
-        if (pcItemsFetched) *pcItemsFetched = to_copy;
+        if (pcItemsFetched && !tt_poke_copy(pcItemsFetched, &to_copy, sizeof(to_copy))) {
+            for (WCHAR *p : names) if (p) tt_CoTaskMemFree(p);
+            rollback();
+            return E_POINTER;
+        }
         return to_copy == cItemsToFetch ? S_OK : S_FALSE;
     }
 
@@ -873,33 +891,41 @@ static WINAPI HRESULT tt_DMOGetTypes(
         have_key = g_reg.RegOpenKeyExW(root.h, dmo_str, 0, KEY_READ_, dmo_key.put()) == ERROR_SUCCESS_;
     }
 
+    ULONG zero = 0;
     if (!have_key) {
         const BuiltinDmoInfo *bi = find_builtin_dmo(clsid);
         if (!bi) return E_FAIL;
-        if (pulInputTypesSupplied) *pulInputTypesSupplied = 0;
-        if (pulOutputTypesSupplied) *pulOutputTypesSupplied = 0;
+        if (pulInputTypesSupplied && !tt_poke_copy(pulInputTypesSupplied, &zero, sizeof(zero))) return E_POINTER;
+        if (pulOutputTypesSupplied && !tt_poke_copy(pulOutputTypesSupplied, &zero, sizeof(zero))) return E_POINTER;
         if (ulInputTypesRequested > 0) {
             ULONG n = (ULONG)std::min<size_t>(bi->n_in, (size_t)ulInputTypesRequested);
-            for (ULONG i = 0; i < n; i++) pInTypes[i] = { bi->major, bi->in_subs[i] };
-            *pulInputTypesSupplied = n;
+            for (ULONG i = 0; i < n; i++) {
+                DMO_PARTIAL_MEDIATYPE_ mt{ bi->major, bi->in_subs[i] };
+                if (!tt_poke_copy(pInTypes + i, &mt, sizeof(mt))) return E_POINTER;
+            }
+            if (!tt_poke_copy(pulInputTypesSupplied, &n, sizeof(n))) return E_POINTER;
         }
         if (ulOutputTypesRequested > 0) {
             ULONG n = (ULONG)std::min<size_t>(bi->n_out, (size_t)ulOutputTypesRequested);
-            for (ULONG i = 0; i < n; i++) pOutTypes[i] = { bi->major, bi->out_subs[i] };
-            *pulOutputTypesSupplied = n;
+            for (ULONG i = 0; i < n; i++) {
+                DMO_PARTIAL_MEDIATYPE_ mt{ bi->major, bi->out_subs[i] };
+                if (!tt_poke_copy(pOutTypes + i, &mt, sizeof(mt))) return E_POINTER;
+            }
+            if (!tt_poke_copy(pulOutputTypesSupplied, &n, sizeof(n))) return E_POINTER;
         }
         return S_OK;
     }
 
-    if (pulInputTypesSupplied) *pulInputTypesSupplied = 0;
-    if (pulOutputTypesSupplied) *pulOutputTypesSupplied = 0;
+    if (pulInputTypesSupplied && !tt_poke_copy(pulInputTypesSupplied, &zero, sizeof(zero))) return E_POINTER;
+    if (pulOutputTypesSupplied && !tt_poke_copy(pulOutputTypesSupplied, &zero, sizeof(zero))) return E_POINTER;
 
     if (ulInputTypesRequested > 0) {
         std::vector<DMO_PARTIAL_MEDIATYPE_> in_types;
         if (read_reg_types(dmo_key.h, wstr_u16(u"InputTypes"), in_types) && !in_types.empty()) {
             ULONG n = (ULONG)std::min<size_t>(in_types.size(), (size_t)ulInputTypesRequested);
-            memcpy(pInTypes, in_types.data(), (size_t)n * sizeof(DMO_PARTIAL_MEDIATYPE_));
-            *pulInputTypesSupplied = n;
+            if (!tt_poke_copy(pInTypes, in_types.data(), (size_t)n * sizeof(DMO_PARTIAL_MEDIATYPE_)) ||
+                !tt_poke_copy(pulInputTypesSupplied, &n, sizeof(n)))
+                return E_POINTER;
         }
     }
 
@@ -907,8 +933,9 @@ static WINAPI HRESULT tt_DMOGetTypes(
         std::vector<DMO_PARTIAL_MEDIATYPE_> out_types;
         if (read_reg_types(dmo_key.h, wstr_u16(u"OutputTypes"), out_types) && !out_types.empty()) {
             ULONG n = (ULONG)std::min<size_t>(out_types.size(), (size_t)ulOutputTypesRequested);
-            memcpy(pOutTypes, out_types.data(), (size_t)n * sizeof(DMO_PARTIAL_MEDIATYPE_));
-            *pulOutputTypesSupplied = n;
+            if (!tt_poke_copy(pOutTypes, out_types.data(), (size_t)n * sizeof(DMO_PARTIAL_MEDIATYPE_)) ||
+                !tt_poke_copy(pulOutputTypesSupplied, &n, sizeof(n)))
+                return E_POINTER;
         }
     }
 
@@ -930,6 +957,17 @@ static WINAPI HRESULT tt_DMOEnum(
     if ((cInTypes > 0 && !pInTypes) || (cOutTypes > 0 && !pOutTypes)) return E_INVALIDARG;
     if (cInTypes > 0 && !tt_probe_read_array(pInTypes, cInTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
     if (cOutTypes > 0 && !tt_probe_read_array(pOutTypes, cOutTypes, sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
+    std::vector<DMO_PARTIAL_MEDIATYPE_> in_snap, out_snap;
+    if (cInTypes > 0) {
+        if (!tt::try_vec_grow(in_snap, cInTypes)) return E_OUTOFMEMORY;
+        in_snap.resize(cInTypes);
+        if (!tt_peek_copy(in_snap.data(), pInTypes, (size_t)cInTypes * sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
+    }
+    if (cOutTypes > 0) {
+        if (!tt::try_vec_grow(out_snap, cOutTypes)) return E_OUTOFMEMORY;
+        out_snap.resize(cOutTypes);
+        if (!tt_peek_copy(out_snap.data(), pOutTypes, (size_t)cOutTypes * sizeof(DMO_PARTIAL_MEDIATYPE_))) return E_POINTER;
+    }
     if (!ensure_reg_api()) return E_FAIL;
 
     std::vector<DmoEntry> items;
@@ -969,13 +1007,13 @@ static WINAPI HRESULT tt_DMOEnum(
 
                 if (cInTypes > 0) {
                     if (!read_reg_types(dmo_key.h, wstr_u16(u"InputTypes"), reg_types) ||
-                        !any_types_match(reg_types.data(), reg_types.size(), pInTypes, cInTypes))
+                        !any_types_match(reg_types.data(), reg_types.size(), in_snap.data(), cInTypes))
                         continue;
                 }
 
                 if (cOutTypes > 0) {
                     if (!read_reg_types(dmo_key.h, wstr_u16(u"OutputTypes"), reg_types) ||
-                        !any_types_match(reg_types.data(), reg_types.size(), pOutTypes, cOutTypes))
+                        !any_types_match(reg_types.data(), reg_types.size(), out_snap.data(), cOutTypes))
                         continue;
                 }
 
@@ -989,7 +1027,11 @@ static WINAPI HRESULT tt_DMOEnum(
 
     EnumDMO *en = new (std::nothrow) EnumDMO(std::move(items), 0);
     if (!en) return E_OUTOFMEMORY;
-    *ppEnum = en;
+    IEnumDMO_ *out = en;
+    if (!tt_poke_copy(ppEnum, &out, sizeof(out))) {
+        en->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

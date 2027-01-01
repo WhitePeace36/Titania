@@ -3020,7 +3020,7 @@ static DWORD reg_drv_enum_w(RegDrvKind k, HANDLE hServer, DWORD *pIndex, DWORD *
     if (!tt_poke_copy(dst, &nul, sizeof(WCHAR))) return kErrInvalidParameter;
     DWORD idx_out = (DWORD)names.size();
     if (!tt_poke_copy(pIndex, &idx_out, sizeof(idx_out))) return kErrInvalidParameter;
-    *pEntries = count;
+    if (!tt_poke_copy(pEntries, &count, sizeof(count))) return kErrInvalidParameter;
     return kErrSuccess;
 }
 
@@ -3243,7 +3243,7 @@ static WINAPI DWORD tt_RegWinStationEnumerateW(HANDLE hServer, DWORD *pIndex, DW
     if (!tt_poke_copy(dst, &nul, sizeof(WCHAR))) return kErrInvalidParameter;
     DWORD idx_out = (DWORD)names.size();
     if (!tt_poke_copy(pIndex, &idx_out, sizeof(idx_out))) return kErrInvalidParameter;
-    *pEntries = count;
+    if (!tt_poke_copy(pEntries, &count, sizeof(count))) return kErrInvalidParameter;
     return kErrSuccess;
 }
 

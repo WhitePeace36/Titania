@@ -777,10 +777,10 @@ static HRESULT string_a(HRESULT hr, const wstr &w, char *out, DWORD *len, DWORD 
 }
 static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, const char *extra, char *out, DWORD *len)
 {
-    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+    DWORD cap = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &cap)) return E_POINTER;
     std::string extra_a;
     if (extra && !tt_read_guest_astr(extra, extra_a)) return E_INVALIDARG;
-    DWORD cap = *len;
     wstr e = extra ? to_w(extra_a.c_str()) : wstr(), w;
     HRESULT hr = with_assoc(flags, assoc ? assoc->c_str() : nullptr, key, [&](QueryAssociations *q) {
         DWORD n = 0;
@@ -791,7 +791,7 @@ static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, cons
         while (!w.empty() && !w.back()) w.pop_back();
         return r;
     });
-    if (FAILED(hr) && str >= STR_COMMAND && str < STR_MAX && out && cap > 0 && tt_mem_writable(out, 1)) out[0] = 0;
+    if (FAILED(hr) && str >= STR_COMMAND && str < STR_MAX && out && cap > 0) { char nul = 0; (void)tt_poke_copy(out, &nul, 1); }
     return string_a(hr, w, out, len, cap, flags);
 }
 static WINAPI HRESULT tt_AssocQueryStringA(DWORD flags, int str, const char *assoc, const char *extra, char *out, DWORD *len)

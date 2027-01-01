@@ -565,8 +565,8 @@ struct ObjState {
     }
     [[gnu::noinline]] HRESULT WINAPI get_name(DWORD *sz, char *out)
     {
-        if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
-        DWORD cap = *sz;
+        DWORD cap = 0;
+        if (!sz || !tt_mem_writable(sz, sizeof(DWORD)) || !tt_peek_copy(&cap, sz, sizeof(cap))) return E_INVALIDARG;
         std::string snap;
         {
             tt::ScopedLock l(mu);
@@ -1982,18 +1982,22 @@ public:
                     return E_OUTOFMEMORY;
                 if (!tt_probe_read_array(fdata, total, sizeof(unsigned))) return E_INVALIDARG;
                 if (!d3drm_can_commit(combined)) return E_OUTOFMEMORY;
-                if (!g.face_data.try_assign(fdata, total)) return E_OUTOFMEMORY;
+                if (!g.face_data.try_resize(total)) return E_OUTOFMEMORY;
+                if (total && !tt_peek_copy(g.face_data.data(), fdata, fbytes)) return E_INVALIDARG;
             } else {
                 size_t idx = 0;
                 for (unsigned f = 0; f < fc; f++) {
-                    if (!tt_mem_readable(fdata + idx, sizeof(unsigned))) return E_INVALIDARG;
-                    unsigned n = fdata[idx];
-                    size_t cnt = 0, next_idx = 0;
+                    unsigned n = 0;
+                    if (!tt_peek_copy(&n, fdata + idx, sizeof(n))) return E_INVALIDARG;
+                    size_t cnt = 0, next_idx = 0, cbytes = 0;
                     if (!tt::checked_add((size_t)n, (size_t)1, &cnt) ||
-                        !tt::checked_add(idx, cnt, &next_idx))
+                        !tt::checked_add(idx, cnt, &next_idx) ||
+                        !tt::checked_mul(cnt, sizeof(unsigned), &cbytes))
                         return E_OUTOFMEMORY;
                     if (!tt_probe_read_array(fdata + idx, cnt, sizeof(unsigned))) return E_INVALIDARG;
-                    if (!g.face_data.try_append(fdata + idx, cnt)) return E_OUTOFMEMORY;
+                    size_t base = g.face_data.size();
+                    if (!g.face_data.try_resize(next_idx)) return E_OUTOFMEMORY;
+                    if (!tt_peek_copy(g.face_data.data() + base, fdata + idx, cbytes)) return E_INVALIDARG;
                     idx = next_idx;
                 }
             }
@@ -2007,7 +2011,11 @@ public:
             gid = (D3DRMGROUPINDEX)groups_.size();
             groups_.push_back(std::move(g));
         }
-        *ret = gid;
+        if (!tt_poke_copy(ret, &gid, sizeof(gid))) {
+            tt::ScopedLock l(st_.mu);
+            if (groups_.size() == (size_t)gid + 1) groups_.pop_back();
+            return E_INVALIDARG;
+        }
         return D3DRM_OK_;
     }
     HRESULT WINAPI SetVertices(D3DRMGROUPINDEX id, unsigned idx, unsigned cnt, D3DRMVERTEX_ *vals) override
@@ -2112,7 +2120,8 @@ public:
         if ((vc && !tt_mem_writable(vc, 4)) || (fc && !tt_mem_writable(fc, 4)) ||
             (vpf && !tt_mem_writable(vpf, 4)) || (fdsz && !tt_mem_writable(fdsz, 4)))
             return E_INVALIDARG;
-        DWORD cap = fdsz ? *fdsz : 0;
+        DWORD cap = 0;
+        if (fdsz && !tt_peek_copy(&cap, fdsz, sizeof(cap))) return E_INVALIDARG;
         unsigned lvc = 0, lfc = 0, lvpf = 0;
         DWORD need = 0;
         TryVec<unsigned> fd;
@@ -2128,9 +2137,9 @@ public:
             if (fdsz && fdata && cap >= need && need) oom = !fd.try_copy_from(g.face_data);
         }
         if (oom) return E_OUTOFMEMORY;
-        if (vc) *vc = lvc;
-        if (fc) *fc = lfc;
-        if (vpf) *vpf = lvpf;
+        if (vc && !tt_poke_copy(vc, &lvc, sizeof(lvc))) return E_INVALIDARG;
+        if (fc && !tt_poke_copy(fc, &lfc, sizeof(lfc))) return E_INVALIDARG;
+        if (vpf && !tt_poke_copy(vpf, &lvpf, sizeof(lvpf))) return E_INVALIDARG;
         if (fdsz) {
             if (fdata) {
                 if (cap < need) { (void)tt_poke_copy(fdsz, &need, sizeof(need)); return D3DRMERR_BADVALUE_; }
@@ -5571,7 +5580,12 @@ public:
                 return E_INVALIDARG;
             D3DRMMATRIX4D_ cur;
             { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
-            for (DWORD i = 0; i < cnt; i++) { D3DVECTOR_ sv = src[i]; dst[i] = vec_transform(cur, sv); }
+            for (DWORD i = 0; i < cnt; i++) {
+                D3DVECTOR_ sv{};
+                if (!tt_peek_copy(&sv, src + i, sizeof(sv))) return E_INVALIDARG;
+                D3DVECTOR_ dv = vec_transform(cur, sv);
+                if (!tt_poke_copy(dst + i, &dv, sizeof(dv))) return E_INVALIDARG;
+            }
             return D3DRM_OK_;
         }
         HRESULT WINAPI InverseTransformVectors(tt::IUnknown *, DWORD cnt, D3DVECTOR_ *dst, D3DVECTOR_ *src) override
@@ -5581,7 +5595,12 @@ public:
             D3DRMMATRIX4D_ cur, inv;
             { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
             if (!mat_invert(inv, cur)) return D3DRMERR_BADVALUE_;
-            for (DWORD i = 0; i < cnt; i++) { D3DVECTOR_ sv = src[i]; dst[i] = vec_transform(inv, sv); }
+            for (DWORD i = 0; i < cnt; i++) {
+                D3DVECTOR_ sv{};
+                if (!tt_peek_copy(&sv, src + i, sizeof(sv))) return E_INVALIDARG;
+                D3DVECTOR_ dv = vec_transform(inv, sv);
+                if (!tt_poke_copy(dst + i, &dv, sizeof(dv))) return E_INVALIDARG;
+            }
             return D3DRM_OK_;
         }
         HRESULT WINAPI SetTraversalOptions(DWORD fl) override { if (fl & ~3u) return D3DRMERR_BADVALUE_; tt::ScopedLock l(f->st_.mu); f->traversal_opts_ = fl; return D3DRM_OK_; }
@@ -7749,8 +7768,11 @@ public:
             VpParams vp{};
             v->snapshot_vp(vp);
             for (DWORD i = 0; i < cnt; i++) {
-                D3DVECTOR_ sv = src[i];
-                vp_transform_pt(vp, sv, dst[i]);
+                D3DVECTOR_ sv{};
+                D3DRMVECTOR4D_ dv{};
+                if (!tt_peek_copy(&sv, src + i, sizeof(sv))) return E_INVALIDARG;
+                vp_transform_pt(vp, sv, dv);
+                if (!tt_poke_copy(dst + i, &dv, sizeof(dv))) return E_INVALIDARG;
             }
             return D3DRM_OK_;
         }
@@ -7761,8 +7783,11 @@ public:
             VpParams vp{};
             v->snapshot_vp(vp);
             for (DWORD i = 0; i < cnt; i++) {
-                D3DRMVECTOR4D_ sv = src[i];
-                vp_inverse_transform_pt(vp, sv, dst[i]);
+                D3DRMVECTOR4D_ sv{};
+                D3DVECTOR_ dv{};
+                if (!tt_peek_copy(&sv, src + i, sizeof(sv))) return E_INVALIDARG;
+                vp_inverse_transform_pt(vp, sv, dv);
+                if (!tt_poke_copy(dst + i, &dv, sizeof(dv))) return E_INVALIDARG;
             }
             return D3DRM_OK_;
         }
@@ -8558,8 +8583,8 @@ public:
     }
     HRESULT WINAPI GetPlaneIDs(DWORD *cnt, DWORD *ids, DWORD) override
     {
-        if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
-        DWORD want = *cnt;
+        DWORD want = 0;
+        if (!cnt || !tt_mem_writable(cnt, 4) || !tt_peek_copy(&want, cnt, sizeof(want))) return E_INVALIDARG;
         std::vector<DWORD> snap;
         DWORD total = 0;
         {
@@ -8571,12 +8596,11 @@ public:
                 for (DWORD i = 0; i < n; ++i) snap.push_back(planes_[i].id);
             }
         }
-        if (!ids) { *cnt = total; return D3DRM_OK_; }
+        if (!ids) return tt_poke_copy(cnt, &total, sizeof(total)) ? D3DRM_OK_ : E_INVALIDARG;
         DWORD n = (DWORD)snap.size();
-        if (n && !tt_probe_write_array(ids, n, 4)) return E_INVALIDARG;
-        for (DWORD i = 0; i < n; ++i) ids[i] = snap[i];
-        *cnt = n;
-        return D3DRM_OK_;
+        if (n && (!tt_probe_write_array(ids, n, 4) || !tt_poke_copy(ids, snap.data(), (size_t)n * 4)))
+            return E_INVALIDARG;
+        return tt_poke_copy(cnt, &n, sizeof(n)) ? D3DRM_OK_ : E_INVALIDARG;
     }
     HRESULT WINAPI GetPlane(DWORD id, tt::IUnknown *, D3DVECTOR_ *pt, D3DVECTOR_ *norm, DWORD) override
     {
@@ -9809,9 +9833,9 @@ static D3DRMQUATERNION_ *WINAPI tt_D3DRMQuaternionMultiply(D3DRMQUATERNION_ *ret
 
 static void WINAPI tt_D3DRMMatrixFromQuaternion(D3DRMMATRIX4D_ m, D3DRMQUATERNION_ *q)
 {
-    if (!m || !q || !tt_mem_writable(m, sizeof(D3DRMMATRIX4D_)) || !tt_mem_readable(q, sizeof *q))
+    D3DRMQUATERNION_ qv{};
+    if (!m || !q || !tt_mem_writable(m, sizeof(D3DRMMATRIX4D_)) || !tt_peek_copy(&qv, q, sizeof(qv)))
         return;
-    D3DRMQUATERNION_ qv = *q;
     double w = qv.s, x = qv.v.x, y = qv.v.y, z = qv.v.z;
     D3DRMMATRIX4D_ out;
     out[0][0] = (D3DVALUE)(1.0 - 2.0 * (y * y + z * z));
@@ -9830,7 +9854,7 @@ static void WINAPI tt_D3DRMMatrixFromQuaternion(D3DRMMATRIX4D_ m, D3DRMQUATERNIO
     out[3][1] = 0.0f;
     out[3][2] = 0.0f;
     out[3][3] = 1.0f;
-    memcpy(m, out, sizeof out);
+    (void)tt_poke_copy(m, out, sizeof out);
 }
 
 static D3DRMQUATERNION_ *WINAPI tt_D3DRMQuaternionFromRotation(D3DRMQUATERNION_ *ret, D3DVECTOR_ *axis, D3DVALUE theta)

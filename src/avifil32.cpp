@@ -2352,16 +2352,14 @@ HRESULT WINAPI AviFileImpl::ReadData(DWORD ckid, void *lpData, LONG *lpcbData)
     }
     if (oom) return AVIERR_MEMORY_;
     if (!found) {
-        *lpcbData = 0;
-        return AVIERR_NODATA_;
+        LONG zero = 0;
+        return tt_poke_copy(lpcbData, &zero, sizeof zero) ? AVIERR_NODATA_ : AVIERR_BADPARAM_;
     }
     if (!lpData) {
-        *lpcbData = need;
-        return AVIERR_OK_;
+        return tt_poke_copy(lpcbData, &need, sizeof need) ? AVIERR_OK_ : AVIERR_BADPARAM_;
     }
     if (cap < need) {
-        *lpcbData = need;
-        return AVIERR_BUFFERTOOSMALL_;
+        return tt_poke_copy(lpcbData, &need, sizeof need) ? AVIERR_BUFFERTOOSMALL_ : AVIERR_BADPARAM_;
     }
     if (need > 0) {
         if (!tt_mem_writable(lpData, (size_t)need) || !tt_poke_copy(lpData, out.data(), (size_t)need))
@@ -2584,12 +2582,11 @@ HRESULT WINAPI AviStreamImpl::ReadFormat(LONG lPos, void *lpFormat, LONG *lpcbFo
     }
     if (oom) return AVIERR_MEMORY_;
     if (!has_fmt) {
-        *lpcbFormat = 0;
-        return AVIERR_NODATA_;
+        LONG zero = 0;
+        return tt_poke_copy(lpcbFormat, &zero, sizeof zero) ? AVIERR_NODATA_ : AVIERR_BADPARAM_;
     }
     if (!lpFormat) {
-        *lpcbFormat = need;
-        return AVIERR_OK_;
+        return tt_poke_copy(lpcbFormat, &need, sizeof need) ? AVIERR_OK_ : AVIERR_BADPARAM_;
     }
     if (!out.empty()) {
         if (!tt_mem_writable(lpFormat, out.size()) || !tt_poke_copy(lpFormat, out.data(), out.size()))
@@ -3031,16 +3028,14 @@ HRESULT WINAPI AviStreamImpl::ReadData(DWORD fcc, void *lp, LONG *lpcb)
     }
     if (oom) return AVIERR_MEMORY_;
     if (!found) {
-        *lpcb = 0;
-        return AVIERR_NODATA_;
+        LONG zero = 0;
+        return tt_poke_copy(lpcb, &zero, sizeof zero) ? AVIERR_NODATA_ : AVIERR_BADPARAM_;
     }
     if (!lp) {
-        *lpcb = need;
-        return AVIERR_OK_;
+        return tt_poke_copy(lpcb, &need, sizeof need) ? AVIERR_OK_ : AVIERR_BADPARAM_;
     }
     if (cap < need) {
-        *lpcb = need;
-        return AVIERR_BUFFERTOOSMALL_;
+        return tt_poke_copy(lpcb, &need, sizeof need) ? AVIERR_BUFFERTOOSMALL_ : AVIERR_BADPARAM_;
     }
     if (need > 0) {
         if (!tt_mem_writable(lp, (size_t)need) || !tt_poke_copy(lp, out.data(), (size_t)need))
@@ -3200,8 +3195,8 @@ public:
             }
         }
         if (oom) return AVIERR_MEMORY_;
-        if (!lpFormat) { *lpcbFormat = need; return AVIERR_OK_; }
-        if (cap < need) { *lpcbFormat = need; return AVIERR_BUFFERTOOSMALL_; }
+        if (!lpFormat) return tt_poke_copy(lpcbFormat, &need, sizeof need) ? AVIERR_OK_ : AVIERR_BADPARAM_;
+        if (cap < need) return tt_poke_copy(lpcbFormat, &need, sizeof need) ? AVIERR_BUFFERTOOSMALL_ : AVIERR_BADPARAM_;
         if (need > 0) {
             if (!tt_mem_writable(lpFormat, (size_t)need) || !tt_poke_copy(lpFormat, out.data(), (size_t)need))
                 return AVIERR_BADPARAM_;

@@ -1839,23 +1839,28 @@ static WINAPI HRESULT tt_wiasDownSampleBuffer(LONG lFlags, WIA_DOWNSAMPLE_INFO_ 
         return E_INVALIDARG;
     info.ulActualSize = (ULONG)dst_need;
     if (!info.pDestBuffer) {
-        pInfo->ulActualSize = info.ulActualSize;
-        return S_OK;
+        return tt_poke(&pInfo->ulActualSize, info.ulActualSize) ? S_OK : E_INVALIDARG;
     }
     if (!info.pSrcBuffer || info.ulSrcBufSize < src_need || info.ulDestBufSize < dst_need ||
         !tt_mem_readable(info.pSrcBuffer, src_need) || !tt_mem_writable(info.pDestBuffer, dst_need))
         return E_INVALIDARG;
+    std::vector<BYTE> sbuf, dbuf;
+    if (!tt::try_vec_grow(sbuf, src_stride) || !tt::try_vec_grow(dbuf, dst_stride))
+        return E_OUTOFMEMORY;
+    sbuf.resize(src_stride);
+    dbuf.resize(dst_stride);
     for (ULONG y = 0; y < info.ulDownSampledHeight; y++) {
         ULONG sy = (ULONG)(((uint64_t)y * info.ulOriginalHeight) / info.ulDownSampledHeight);
         const BYTE *srow = info.pSrcBuffer + (size_t)sy * src_stride;
         BYTE *drow = info.pDestBuffer + (size_t)y * dst_stride;
+        if (!tt_peek_copy(sbuf.data(), srow, src_stride)) return E_INVALIDARG;
         for (ULONG x = 0; x < info.ulDownSampledWidth; x++) {
             ULONG sx = (ULONG)(((uint64_t)x * info.ulOriginalWidth) / info.ulDownSampledWidth);
-            memcpy(drow + (size_t)x * bpp, srow + (size_t)sx * bpp, bpp);
+            memcpy(dbuf.data() + (size_t)x * bpp, sbuf.data() + (size_t)sx * bpp, bpp);
         }
+        if (!tt_poke_copy(drow, dbuf.data(), dst_stride)) return E_INVALIDARG;
     }
-    pInfo->ulActualSize = info.ulActualSize;
-    return S_OK;
+    return tt_poke(&pInfo->ulActualSize, info.ulActualSize) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wiasGetChangedValueFloat(BYTE *pWiasContext, WIA_PROPERTY_CONTEXT_ *pContext,
@@ -2160,16 +2165,29 @@ static WINAPI HRESULT tt_wiasGetPropertyAttributes(BYTE *pWiasContext, LONG cPro
             }
         }
     }
+    std::vector<WIA_PROPVARIANT_> out_pv;
     if (pPropVar) {
+        if (!tt::try_vec_grow(out_pv, (size_t)cPropSpec)) return E_OUTOFMEMORY;
+        out_pv.assign((size_t)cPropSpec, WIA_PROPVARIANT_{});
         for (LONG i = 0; i < cPropSpec; i++) {
-            if (!wia_fill_pv_from_prop(vals[(size_t)i], false, &pPropVar[i])) {
-                for (LONG j = 0; j < i; j++) wia_clear_pv(&pPropVar[j]);
-                for (LONG j = i; j < cPropSpec; j++) memset(&pPropVar[j], 0, sizeof(pPropVar[j]));
+            if (!wia_fill_pv_from_prop(vals[(size_t)i], false, &out_pv[(size_t)i])) {
+                for (LONG j = 0; j < i; j++) wia_clear_pv(&out_pv[(size_t)j]);
+                (void)tt_poke_zero(pPropVar, (size_t)cPropSpec * sizeof(WIA_PROPVARIANT_));
                 return E_OUTOFMEMORY;
             }
         }
+        if (!tt_poke_copy(pPropVar, out_pv.data(), (size_t)cPropSpec * sizeof(WIA_PROPVARIANT_))) {
+            for (LONG j = 0; j < cPropSpec; j++) wia_clear_pv(&out_pv[(size_t)j]);
+            return E_INVALIDARG;
+        }
     }
-    for (LONG i = 0; i < cPropSpec; i++) pulAccessFlags[i] = flags[(size_t)i];
+    if (!tt_poke_copy(pulAccessFlags, flags.data(), (size_t)cPropSpec * sizeof(ULONG))) {
+        if (pPropVar) {
+            for (LONG j = 0; j < cPropSpec; j++) wia_clear_pv(&out_pv[(size_t)j]);
+            (void)tt_poke_zero(pPropVar, (size_t)cPropSpec * sizeof(WIA_PROPVARIANT_));
+        }
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -2211,9 +2229,11 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
             !tt_probe_read_array(ei.pEndorserValues, ei.ulNumEndorserValues, sizeof(WIA_ENDORSER_VALUE_)))
             return E_INVALIDARG;
         for (ULONG i = 0; i < ei.ulNumEndorserValues; i++) {
+            WIA_ENDORSER_VALUE_ ev{};
+            if (!tt_peek_copy(&ev, ei.pEndorserValues + i, sizeof(ev))) return E_INVALIDARG;
             std::u16string tk, val;
-            if (ei.pEndorserValues[i].wszTokenName && w4_read_wstr(ei.pEndorserValues[i].wszTokenName, tk)) {
-                if (ei.pEndorserValues[i].wszValue) w4_read_wstr(ei.pEndorserValues[i].wszValue, val);
+            if (ev.wszTokenName && w4_read_wstr(ev.wszTokenName, tk)) {
+                if (ev.wszValue) w4_read_wstr(ev.wszValue, val);
                 custom.emplace_back(tt_u16_to_utf8(tk), tt_u16_to_utf8(val));
             }
         }
@@ -2332,20 +2352,31 @@ static WINAPI HRESULT tt_wiasReadMultiple(BYTE *pWiasContext, ULONG ulCount, con
             }
         }
     }
+    std::vector<WIA_PROPVARIANT_> out_pv, out_old;
+    if (!tt::try_vec_grow(out_pv, ulCount) || (pvOld && !tt::try_vec_grow(out_old, ulCount)))
+        return E_OUTOFMEMORY;
+    out_pv.assign(ulCount, WIA_PROPVARIANT_{});
+    if (pvOld) out_old.assign(ulCount, WIA_PROPVARIANT_{});
     for (ULONG i = 0; i < ulCount; i++) {
-        memset(&pv[i], 0, sizeof(pv[i]));
-        if (pvOld) memset(&pvOld[i], 0, sizeof(pvOld[i]));
         if (found[i]) {
-            bool ok = wia_fill_pv_from_prop(snaps[i], false, &pv[i]);
-            if (ok && pvOld) ok = wia_fill_pv_from_prop(snaps[i], snaps[i].has_old, &pvOld[i]);
+            bool ok = wia_fill_pv_from_prop(snaps[i], false, &out_pv[i]);
+            if (ok && pvOld) ok = wia_fill_pv_from_prop(snaps[i], snaps[i].has_old, &out_old[i]);
             if (!ok) {
                 for (ULONG j = 0; j <= i; j++) {
-                    wia_clear_pv(&pv[j]);
-                    if (pvOld) wia_clear_pv(&pvOld[j]);
+                    wia_clear_pv(&out_pv[j]);
+                    if (pvOld) wia_clear_pv(&out_old[j]);
                 }
                 return E_OUTOFMEMORY;
             }
         }
+    }
+    if (!tt_poke_copy(pv, out_pv.data(), (size_t)ulCount * sizeof(WIA_PROPVARIANT_)) ||
+        (pvOld && !tt_poke_copy(pvOld, out_old.data(), (size_t)ulCount * sizeof(WIA_PROPVARIANT_)))) {
+        for (ULONG j = 0; j < ulCount; j++) {
+            wia_clear_pv(&out_pv[j]);
+            if (pvOld) wia_clear_pv(&out_old[j]);
+        }
+        return E_INVALIDARG;
     }
     return S_OK;
 }
@@ -2581,9 +2612,13 @@ static WINAPI HRESULT tt_wiasSetItemPropNames(BYTE *pWiasContext, LONG cItemProp
     std::vector<std::pair<std::string, ULONG>> pairs;
     if (!tt::try_vec_grow(pairs, (size_t)cItemProps)) return E_OUTOFMEMORY;
     for (LONG i = 0; i < cItemProps; i++) {
+        LPWSTR nm = nullptr;
+        ULONG id = 0;
+        if (!tt_peek_copy(&nm, ppNames + i, sizeof(nm)) || !tt_peek_copy(&id, ppId + i, sizeof(id)))
+            return E_INVALIDARG;
         std::u16string ws;
-        if (!ppNames[i] || !w4_read_wstr(ppNames[i], ws)) return E_INVALIDARG;
-        pairs.emplace_back(tt_u16_to_utf8(ws), ppId[i]);
+        if (!nm || !w4_read_wstr(nm, ws)) return E_INVALIDARG;
+        pairs.emplace_back(tt_u16_to_utf8(ws), id);
     }
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
@@ -2736,8 +2771,10 @@ static WINAPI HRESULT tt_wiasSetValidListStr(BYTE *pWiasContext, ULONG propid, U
     std::vector<std::u16string> vals;
     if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
     for (ULONG i = 0; i < ulCount; i++) {
+        BSTR bs = nullptr;
+        if (!tt_peek_copy(&bs, pbstrValues + i, sizeof(bs))) return E_INVALIDARG;
         std::u16string s;
-        if (!pbstrValues[i] || !w4_read_wstr(pbstrValues[i], s)) return E_INVALIDARG;
+        if (!bs || !w4_read_wstr(bs, s)) return E_INVALIDARG;
         vals.push_back(std::move(s));
     }
     tt::ScopedLock lk(g_wia_mu);
@@ -4656,9 +4693,10 @@ public:
             if (take > 0 && !tt::try_vec_grow(out, take)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < take; i++) out.push_back(entries_[cursor_++].second);
         }
-        for (size_t i = 0; i < out.size(); i++) prgpv[i] = out[i];
-        if (pcFetched) *pcFetched = (ULONG)out.size();
-        return out.size() == cFetch ? S_OK : S_FALSE;
+        ULONG fetched = (ULONG)out.size();
+        if (fetched && !tt_poke_copy(prgpv, out.data(), out.size() * sizeof(void *))) return E_POINTER;
+        if (pcFetched && !tt_poke_copy(pcFetched, &fetched, sizeof(fetched))) return E_POINTER;
+        return fetched == cFetch ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Stats() override { return S_OK; }
 };
@@ -5400,11 +5438,17 @@ static BOOL ess_encode_impl(BYTE tag_id, const void *pvStructInfo, DWORD dwFlags
         return TRUE;
     }
     if (!pvEncoded) {
-        *pcbEncoded = total;
+        if (!tt_poke(pcbEncoded, total)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
-    DWORD cap = *pcbEncoded;
-    *pcbEncoded = total;
+    DWORD cap = 0;
+    if (!tt_peek_u32(pcbEncoded, &cap) || !tt_poke(pcbEncoded, total)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cap < total) {
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
@@ -5428,12 +5472,17 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pbEncoded[0] != 0x30 || pbEncoded[2] != 0x02 || pbEncoded[3] != 0x01 ||
-        pbEncoded[4] != expected_tag || pbEncoded[5] != 0x04) {
+    BYTE hdr[7];
+    if (!tt_peek_copy(hdr, pbEncoded, sizeof(hdr))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (hdr[0] != 0x30 || hdr[2] != 0x02 || hdr[3] != 0x01 ||
+        hdr[4] != expected_tag || hdr[5] != 0x04) {
         tt_set_last_error(0x80093102u /* CRYPT_E_ASN1_BADTAG */);
         return FALSE;
     }
-    DWORD plen = pbEncoded[6];
+    DWORD plen = hdr[6];
     if (plen == 0 || 7u + plen > cbEncoded) {
         tt_set_last_error(0x80093102u);
         return FALSE;
@@ -5479,11 +5528,17 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         return TRUE;
     }
     if (!pvStructInfo) {
-        *pcbStructInfo = plen;
+        if (!tt_poke(pcbStructInfo, plen)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         return TRUE;
     }
-    DWORD cap = *pcbStructInfo;
-    *pcbStructInfo = plen;
+    DWORD cap = 0;
+    if (!tt_peek_u32(pcbStructInfo, &cap) || !tt_poke(pcbStructInfo, plen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (cap < plen) {
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
@@ -6544,10 +6599,10 @@ static HRESULT smime_get_best_alg(void *pvSmimeCap, bool want_hash, BYTE *pbAlg,
     }
     if (!found) return MIME_E_NOT_FOUND_W4;
     DWORD need = (DWORD)best_oid.size();
-    if (pdwBits) *pdwBits = best_bits;
-    if (!pbAlg) { *pcbAlg = need; return S_OK; }
-    DWORD cap = *pcbAlg;
-    *pcbAlg = need;
+    if (pdwBits && !tt_poke(pdwBits, best_bits)) return E_INVALIDARG;
+    if (!pbAlg) return tt_poke(pcbAlg, need) ? S_OK : E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(pcbAlg, &cap) || !tt_poke(pcbAlg, need)) return E_INVALIDARG;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
     if (!tt_poke_copy(pbAlg, best_oid.data(), need)) return E_INVALIDARG;
     return S_OK;
@@ -6593,9 +6648,9 @@ static WINAPI HRESULT tt_MimeOleSMimeCapsFull(void *pvSmimeCap, BOOL fFull, BOOL
         for (const auto &a : ctx->algs) blob.insert(blob.end(), a.oid_der.begin(), a.oid_der.end());
     }
     DWORD need = (DWORD)blob.size();
-    if (!pbOut) { *pcbOut = need; return S_OK; }
-    DWORD cap = *pcbOut;
-    *pcbOut = need;
+    if (!pbOut) return tt_poke(pcbOut, need) ? S_OK : E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(pcbOut, &cap) || !tt_poke(pcbOut, need)) return E_INVALIDARG;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
     if (need > 0 && !tt_poke_copy(pbOut, blob.data(), need)) return E_INVALIDARG;
     return S_OK;
@@ -6617,9 +6672,9 @@ static WINAPI HRESULT tt_MimeOleSMimeCapsFromDlg(HWND hwndDlg, DWORD idEnc, DWOR
     (void)hwndDlg; (void)idEnc; (void)idHash; (void)dwFlags;
     if (!tt_probe_write_obj(pcbOut)) return E_INVALIDARG;
     DWORD need = (DWORD)sizeof(kOidAes256);
-    if (!pbOut) { *pcbOut = need; return S_OK; }
-    DWORD cap = *pcbOut;
-    *pcbOut = need;
+    if (!pbOut) return tt_poke(pcbOut, need) ? S_OK : E_INVALIDARG;
+    DWORD cap = 0;
+    if (!tt_peek_u32(pcbOut, &cap) || !tt_poke(pcbOut, need)) return E_INVALIDARG;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
     if (!tt_poke_copy(pbOut, kOidAes256, need)) return E_INVALIDARG;
     return S_OK;

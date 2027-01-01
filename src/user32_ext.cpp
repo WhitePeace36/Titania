@@ -70,8 +70,8 @@ static WINAPI int tt_LoadStringW(HINSTANCE inst, UINT id, LPWSTR buf, int n)
         return s ? len : 0;   /* a read-only pointer into the resource */
     }
     if (!s || !len) {
-        if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-        buf[0] = 0;
+        WCHAR nul = 0;
+        if (!tt_mem_writable(buf, sizeof(WCHAR)) || !tt_poke_copy(buf, &nul, sizeof(nul))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
         return 0;
     }
@@ -92,8 +92,8 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
     if (!buf || n < 0) return 0;
     if (!s || !len) {
         if (n > 0) {
-            if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-            buf[0] = 0;
+            char nul = 0;
+            if (!tt_mem_writable(buf, 1) || !tt_poke_copy(buf, &nul, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         }
         if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
         return 0;
@@ -286,13 +286,18 @@ static WINAPI int tt_TranslateAcceleratorA(HWND h, HANDLE ha, MSG *m) { return t
 static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf)
 {
     if (!buf || !tt_mem_writable(buf, 9 * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    return tt_kbd_name(tt_user_thread_hkl(), buf);
+    WCHAR w[9];
+    if (!tt_kbd_name(tt_user_thread_hkl(), w)) return FALSE;
+    if (!tt_poke_copy(buf, w, sizeof(w))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return TRUE;
 }
 static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
 {
     if (!buf || !tt_mem_writable(buf, 9)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     WCHAR w[9]; tt_kbd_name(tt_user_thread_hkl(), w);
-    for (int i = 0; i < 9; i++) buf[i] = (char)w[i];
+    char a[9];
+    for (int i = 0; i < 9; i++) a[i] = (char)w[i];
+    if (!tt_poke_copy(buf, a, sizeof(a))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* ------------------------------------------------------------------ layered windows, window regions */
