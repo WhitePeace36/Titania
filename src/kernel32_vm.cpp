@@ -36,6 +36,7 @@ extern "C" { extern __attribute__((visibility("hidden"))) uint8_t tt_syscall_rec
 #include "util/try_alloc.h"
 #include "util/readlink_str.h"
 #include "util/unwind_undo.h"
+#include "util/unwind_lock.h"
 #include "util/plain_lock.h"
 #include "util/io_threads.h"
 #include "util/nosuspend.h"
@@ -376,11 +377,15 @@ static inline bool vm_range_on_cur_stack(uintptr_t lo, uintptr_t hi)
     uintptr_t shi = sp < ~(uintptr_t)0 - 0x4000u ? (sp + 0x4000u) : ~(uintptr_t)0;
     return lo < shi && hi > slo;
 }
-static WINAPI __attribute__((noinline, cold)) void vm_busy_wake_ms(void)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void vm_busy_wake_ms(void)
 {
+#if defined(__x86_64__)
+    tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)&vm_busy_seq, FUTEX_WAKE_PRIVATE, INT_MAX, 0, 0, 0);
+#else
     int se = errno;
     syscall(SYS_futex, &vm_busy_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     errno = se;
+#endif
 }
 static WINAPI bool vm_busy_add_locked(uintptr_t lo, uintptr_t hi)
 {
@@ -11128,9 +11133,12 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
     };
     for (;;) {
         int fd;
-        do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        {
+            tt::NoStop ns;
+            do { fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+            if (fd >= 0) { tt::ScopedLock l(g_high_seal.lock); g_high_seal.fd = fd; }
+        }
         if (fd < 0) break;
-        { tt::ScopedLock l(g_high_seal.lock); g_high_seal.fd = fd; }
 
         size_t nvma = 0, carry = 0;
         bool discard_rest = false, overflowed = false, read_err = false;

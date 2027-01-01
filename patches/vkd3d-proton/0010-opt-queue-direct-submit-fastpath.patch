@@ -62,7 +62,7 @@ index c97af6a..4233422 100644
  struct vkd3d_waiting_fence_sparse_bind_info
  {
      struct d3d12_resource **resources;
-@@ -24062,10 +24086,189 @@ static uint64_t d3d12_command_queue_latency_frame_id(struct d3d12_command_queue
+@@ -24062,10 +24086,209 @@ static uint64_t d3d12_command_queue_latency_frame_id(struct d3d12_command_queue
      return id;
  }
  
@@ -97,6 +97,7 @@ index c97af6a..4233422 100644
 +    VkSemaphoreSubmitInfo serializing_wait_info;
 +    VkSemaphoreSubmitInfo *binary_semaphore_info;
 +    struct vkd3d_fence_wait_info fence_info;
++    bool release_allocators = false;
 +    VkSubmitInfo2 submit_desc;
 +    VkQueue vk_queue;
 +    unsigned int i;
@@ -216,7 +217,6 @@ index c97af6a..4233422 100644
 +                    &vkd3d_waiting_fence_release_submission, sizeof(*submission_info));
 +            submission_info->command_allocators = heap_allocators;
 +            submission_info->num_command_allocators = command_list_count;
-+            heap_allocators = NULL;
 +        }
 +        else
 +        {
@@ -229,10 +229,30 @@ index c97af6a..4233422 100644
 +
 +        /* Must enqueue before unlocking queue_lock so subsequent Signal() sees allocator release first. */
 +        if (FAILED(hr = vkd3d_enqueue_timeline_semaphore(&command_queue->fence_worker, &fence_info, NULL)))
-+            ERR("Failed to enqueue timeline semaphore.\n");
++        {
++            ERR("Failed to enqueue timeline semaphore, hr %#x.\n", hr);
++            release_allocators = true;
++        }
++        else
++        {
++            heap_allocators = NULL;
++        }
 +    }
 +
 +    pthread_mutex_unlock(&command_queue->queue_lock);
++
++    if (release_allocators)
++    {
++        VkSemaphoreWaitInfo wait_info;
++        memset(&wait_info, 0, sizeof(wait_info));
++        wait_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
++        wait_info.semaphoreCount = 1;
++        wait_info.pSemaphores = &vkd3d_queue->submission_timeline;
++        wait_info.pValues = &signal_semaphore_infos[0].value;
++        VK_CALL(vkWaitSemaphores(command_queue->device->vk_device, &wait_info, UINT64_MAX));
++        for (i = 0; i < command_list_count; i++)
++            d3d12_command_allocator_dec_ref(allocators[i]);
++    }
 +
 +    vkd3d_free(heap_allocators);
 +    if (low_latency_swapchain)
@@ -252,7 +272,7 @@ index c97af6a..4233422 100644
      struct vkd3d_queue_timeline_trace_cookie timeline_cookie;
      struct vkd3d_initial_transition *transitions;
      size_t num_transitions, num_command_buffers;
-@@ -24079,7 +24282,10 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24079,7 +24302,10 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
      unsigned int *breadcrumb_indices;
  #endif
      unsigned int cmd_submit_count;
@@ -263,7 +283,7 @@ index c97af6a..4233422 100644
      uint32_t *cmd_cost;
      unsigned int iter;
      unsigned int i;
-@@ -24107,6 +24313,15 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24107,6 +24333,15 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
      indirect_barrier_hoist_index = 0;
      fixup_sink_begin_index = UINT32_MAX;
  
@@ -279,7 +299,7 @@ index c97af6a..4233422 100644
      for (i = command_list_count; i != 0; --i)
      {
          cmd_list = d3d12_command_list_from_iface(command_lists[i - 1]);
-@@ -24129,6 +24344,9 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24129,6 +24364,9 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
              return;
          }
  
@@ -289,7 +309,7 @@ index c97af6a..4233422 100644
  #ifdef VKD3D_ENABLE_PROFILING
          vkd3d_timestamp_profiler_submit_command_list(command_queue->device->timestamp_profiler, cmd_list);
  #endif
-@@ -24146,6 +24364,8 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24146,6 +24384,8 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
  
          for (iter = 0; iter < cmd_list->cmd.iteration_count; iter++)
          {
@@ -298,7 +318,7 @@ index c97af6a..4233422 100644
              if (cmd_list->cmd.iterations[iter].vk_post_indirect_barrier_commands)
                  num_command_buffers++;
              assert(cmd_list->cmd.iterations[iter].vk_command_buffer);
-@@ -24159,23 +24379,37 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24159,23 +24399,37 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
              num_command_buffers++;
      }
  
@@ -349,7 +369,7 @@ index c97af6a..4233422 100644
      }
  
  #ifdef VKD3D_ENABLE_BREADCRUMBS
-@@ -24252,9 +24486,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24252,9 +24506,12 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
                          "Command list %p is not associated with an allocator.\n", command_lists[i]);
              }
  
@@ -365,7 +385,7 @@ index c97af6a..4233422 100644
  #ifdef VKD3D_ENABLE_BREADCRUMBS
              vkd3d_free(breadcrumb_indices);
  #endif
-@@ -24445,6 +24682,38 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24445,6 +24702,38 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
  
      assert(cmd_submit_count == num_command_buffers);
  
@@ -404,7 +424,7 @@ index c97af6a..4233422 100644
      sub.type = VKD3D_SUBMISSION_EXECUTE;
      sub.execute.cmd = buffers;
      sub.execute.cmd_cost = cmd_cost;
-@@ -24453,7 +24722,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
+@@ -24453,7 +24742,7 @@ VKD3D_METHODENTRY(void) d3d12_command_queue_ExecuteCommandLists(ID3D12CommandQue
      sub.execute.num_command_allocators = command_list_count;
      for (i = 0; i < command_list_count; i++)
          d3d12_command_allocator_inc_ref(allocators[i]);
@@ -413,7 +433,7 @@ index c97af6a..4233422 100644
  #ifdef VKD3D_ENABLE_BREADCRUMBS
      sub.execute.breadcrumb_indices = breadcrumb_indices;
      sub.execute.breadcrumb_indices_count = breadcrumb_indices ? command_list_count : 0;
-@@ -24489,6 +24758,18 @@ VKD3D_METHODENTRY(HRESULT) d3d12_command_queue_Signal(ID3D12CommandQueue *iface,
+@@ -24489,6 +24778,18 @@ VKD3D_METHODENTRY(HRESULT) d3d12_command_queue_Signal(ID3D12CommandQueue *iface,
  
      TRACE("iface %p, fence %p, value %#"PRIx64".\n", iface, fence_iface, value);
  
@@ -432,7 +452,7 @@ index c97af6a..4233422 100644
      d3d12_fence_iface_inc_ref((d3d12_fence_iface *)fence_iface);
  
      sub.type = VKD3D_SUBMISSION_SIGNAL;
-@@ -26497,6 +26778,7 @@ static void d3d12_command_queue_acquire_serialized(struct d3d12_command_queue *q
+@@ -26497,6 +26798,7 @@ static void d3d12_command_queue_acquire_serialized(struct d3d12_command_queue *q
  
      pthread_mutex_lock(&queue->queue_lock);
  
@@ -440,7 +460,7 @@ index c97af6a..4233422 100644
      current_drain = ++queue->drain_count;
      d3d12_command_queue_add_submission_locked(queue, &sub);
  
-@@ -26506,6 +26788,7 @@ static void d3d12_command_queue_acquire_serialized(struct d3d12_command_queue *q
+@@ -26506,6 +26808,7 @@ static void d3d12_command_queue_acquire_serialized(struct d3d12_command_queue *q
  
  static void d3d12_command_queue_release_serialized(struct d3d12_command_queue *queue)
  {
@@ -448,7 +468,7 @@ index c97af6a..4233422 100644
      pthread_mutex_unlock(&queue->queue_lock);
  }
  
-@@ -26731,6 +27014,7 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
+@@ -26731,6 +27034,7 @@ static HRESULT d3d12_command_queue_init(struct d3d12_command_queue *queue,
      queue->submissions_size = 0;
      queue->drain_count = 0;
      queue->queue_drain_count = 0;

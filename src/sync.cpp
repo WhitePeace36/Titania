@@ -3699,9 +3699,33 @@ static WINAPI __attribute__((noinline, cold)) void fast_rwlock_wrlock_slow(tt::F
     }
     errno = saved_errno;
 }
-static WINAPI __attribute__((noinline, cold)) void fast_rwlock_rdunlock_slow(tt::FastRwLock *l)
+#if defined(__x86_64__)
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+static WINAPI __attribute__((noinline, cold)) long frw_futex_wake_bitset_trace(uint32_t *addr, int n, uint32_t mask)
 {
     int saved_errno = errno;
+    long r = tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_BITSET_PRIVATE, n, NULL, NULL, mask);
+    errno = saved_errno;
+    return r;
+}
+#endif
+static WINAPI TT_NOSP __attribute__((noinline, cold)) long frw_futex_wake_bitset(uint32_t *addr, int n, uint32_t mask)
+{
+#if defined(__x86_64__)
+    if (__builtin_expect(tt_wake_syscall == syscall, 1)) {
+        long r = tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)addr, FUTEX_WAKE_BITSET_PRIVATE, (long)n, 0, 0, (long)mask);
+        return (unsigned long)r >= (unsigned long)-4095L ? -1 : r;
+    }
+    return frw_futex_wake_bitset_trace(addr, n, mask);
+#else
+    int saved_errno = errno;
+    long r = tt_wake_syscall(SYS_futex, addr, FUTEX_WAKE_BITSET_PRIVATE, n, NULL, NULL, mask);
+    errno = saved_errno;
+    return r;
+#endif
+}
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void fast_rwlock_rdunlock_slow(tt::FastRwLock *l)
+{
     uint32_t v = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
     while ((v & FRW_RTURN) && !(v & (FRW_EXCL | FRW_RD_MASK))) {
         if (__atomic_compare_exchange_n(&l->state, &v, v & ~FRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
@@ -3710,17 +3734,15 @@ static WINAPI __attribute__((noinline, cold)) void fast_rwlock_rdunlock_slow(tt:
         }
     }
     if ((v & FRW_WWAIT_MASK) && !(v & (FRW_EXCL | FRW_RD_MASK)))
-        tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, FRW_BIT_EXCL);
-    errno = saved_errno;
+        frw_futex_wake_bitset(&l->state, 1, FRW_BIT_EXCL);
 }
-static WINAPI __attribute__((noinline, cold)) void fast_rwlock_wrunlock_slow(tt::FastRwLock *l)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) void fast_rwlock_wrunlock_slow(tt::FastRwLock *l)
 {
-    int saved_errno = errno;
     uint32_t v = __atomic_load_n(&l->state, __ATOMIC_RELAXED);
     for (;;) {
         if ((v & FRW_WWAIT_MASK) && (v & FRW_RWAIT)) {
             if (__atomic_compare_exchange_n(&l->state, &v, (v & ~(FRW_EXCL | FRW_RWAIT)) | FRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-                if (tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, FRW_BIT_READ) <= 0) {
+                if (frw_futex_wake_bitset(&l->state, INT32_MAX, FRW_BIT_READ) <= 0) {
                     v = __atomic_load_n(&l->state, __ATOMIC_ACQUIRE);
                     while ((v & FRW_RTURN) && !(v & (FRW_EXCL | FRW_RD_MASK))) {
                         if (__atomic_compare_exchange_n(&l->state, &v, v & ~FRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
@@ -3729,24 +3751,23 @@ static WINAPI __attribute__((noinline, cold)) void fast_rwlock_wrunlock_slow(tt:
                         }
                     }
                     if ((v & FRW_WWAIT_MASK) && !(v & (FRW_EXCL | FRW_RD_MASK)))
-                        tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, FRW_BIT_EXCL);
+                        frw_futex_wake_bitset(&l->state, 1, FRW_BIT_EXCL);
                 }
                 break;
             }
         } else if (v & FRW_WWAIT_MASK) {
             if (__atomic_compare_exchange_n(&l->state, &v, v & ~FRW_EXCL, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
-                tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, FRW_BIT_EXCL);
+                frw_futex_wake_bitset(&l->state, 1, FRW_BIT_EXCL);
                 break;
             }
         } else {
             if (__atomic_compare_exchange_n(&l->state, &v, v & ~(FRW_EXCL | FRW_RWAIT), true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
                 if (v & FRW_RWAIT)
-                    tt_wake_syscall(SYS_futex, &l->state, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, FRW_BIT_READ);
+                    frw_futex_wake_bitset(&l->state, INT32_MAX, FRW_BIT_READ);
                 break;
             }
         }
     }
-    errno = saved_errno;
 }
 WINAPI TT_NOSP void tt_fast_rwlock_rdlock_ns(tt::FastRwLock *l)
 {

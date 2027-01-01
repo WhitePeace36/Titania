@@ -28551,3 +28551,12 @@ tests/test_h65_p3_seh_msg_1440.c       ^test_h65_p3_seh_msg_1440\b
 src/mshtml_dom.cpp                     ^test_sib_stl_t4c_1440\b
 src/p2_web_script_classes.cpp          ^test_sib_stl_t4c_1440\b
 tests/test_sib_stl_t4c_1440.c          ^test_sib_stl_t4c_1440\b
+src/util/secureboot.h                  ^test_h69_p3_misc_1440\b
+src/ntdll_sysadmin_syscalls.cpp        ^test_h69_p3_misc_1440\b
+src/registry.cpp                       ^test_h69_p3_misc_1440\b
+src/kernel32_vm.cpp                    ^test_h69_p3_misc_1440\b
+src/iocp.cpp                           ^test_h69_p3_misc_1440\b
+src/sync.cpp                           ^test_h69_p3_misc_1440\b
+src/d2d1.cpp                           ^test_h69_p3_misc_1440\b
+src/msvcrt.cpp                         ^test_h69_p3_misc_1440\b
+tests/test_h69_p3_misc_1440.c          ^test_h69_p3_misc_1440\b

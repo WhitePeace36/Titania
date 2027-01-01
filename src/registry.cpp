@@ -44,6 +44,9 @@
 #include "util/readlink_str.h"
 #include "util/display_guid.h"
 #include "util/gpu_name.h"
+#if defined(__x86_64__)
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+#endif
 #include "util/fd_io.h"
 #include "util/fd_sync.h"
 #include "util/keep_errno.h"
@@ -455,9 +458,13 @@ struct RegRwLock {
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();
     }
-    static WINAPI __attribute__((noinline, cold)) void futex_wake_all(uint32_t *st)
+    static WINAPI TT_NOSP __attribute__((noinline, cold)) void futex_wake_all(uint32_t *st)
     {
+#if defined(__x86_64__)
+        tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)st, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
+#else
         syscall(SYS_futex, st, FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
+#endif
     }
     static WINAPI __attribute__((noinline, cold)) void rdlock_slow_ms(RegRwLock *self, uint32_t *st)
     {

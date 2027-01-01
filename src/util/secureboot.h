@@ -21,28 +21,45 @@ const char *tt_rt_dir(void);   /* hbroker.cpp: the user's private runtime direct
  * with each read of the SecureBoot variable (tests/secureboot_once.sh) */
 inline WINAPI __attribute__((noinline, cold)) const char *tt_efi_test_root(void)
 {
-    static const char *const root = [] {
+    static uintptr_t cached = 0;   /* 0: uninit, 1: none, else const char * */
+    uintptr_t v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!v, 0)) {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *r = getenv("TITANIA_TEST_EFI_ROOT");
-        return h && !strcmp(h, "1") && r && *r == '/' ? r : nullptr;
-    }();
-    return root;
+        v = (h && !strcmp(h, "1") && r && *r == '/') ? (uintptr_t)r : (uintptr_t)1u;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v == 1u ? nullptr : (const char *)v;
 }
 inline const char *tt_efi_root(void) { const char *t = tt_efi_test_root(); return t ? t : "/sys/firmware/efi"; }
 
+inline WINAPI __attribute__((noinline, cold)) uint8_t tt_efi_is_uefi_slow(uint8_t *state)
+{
+    uint8_t s = (access(tt_efi_root(), F_OK) == 0) ? 2u : 1u;
+    __atomic_store_n(state, s, __ATOMIC_RELEASE);
+    return s;
+}
 inline bool tt_efi_is_uefi(void)
 {
-    static const bool present = (access(tt_efi_root(), F_OK) == 0);
-    return present;
+    static uint8_t state = 0;   /* 0: uninit, 1: no, 2: yes */
+    uint8_t s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!s, 0)) s = tt_efi_is_uefi_slow(&state);
+    return s == 2u;
 }
 
+inline WINAPI __attribute__((noinline, cold)) uint8_t tt_efi_has_efivars_slow(uint8_t *state)
+{
+    char p[512];
+    int n = snprintf(p, sizeof p, "%s/efivars", tt_efi_root());
+    uint8_t s = (n > 0 && (size_t)n < sizeof p && access(p, F_OK) == 0) ? 2u : 1u;
+    __atomic_store_n(state, s, __ATOMIC_RELEASE);
+    return s;
+}
 inline bool tt_efi_has_efivars(void)
 {
-    static const bool present = [] {
-        char p[512];
-        int n = snprintf(p, sizeof p, "%s/efivars", tt_efi_root());
-        return n > 0 && (size_t)n < sizeof p && access(p, F_OK) == 0;
-    }();
-    return present;
+    static uint8_t state = 0;   /* 0: uninit, 1: no, 2: yes */
+    uint8_t s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!s, 0)) s = tt_efi_has_efivars_slow(&state);
+    return s == 2u;
 }
 
 static inline bool tt_efi_read_var(const char *name, const void *guid16, std::vector<uint8_t> &data_out,

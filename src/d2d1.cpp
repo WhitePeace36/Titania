@@ -2523,17 +2523,47 @@ static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2
     refs.give(ctx);
     return S_OK;
 }
-static WINAPI void tt_D2D1MakeRotateMatrix(FLOAT angle, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
+static WINAPI __attribute__((noinline, cold)) void d2d_sincos_slow(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
+static WINAPI __attribute__((noinline, cold)) float d2d_tan_slow(float x) { return tanf(x); }
+static inline bool d2d_sincos_d(float x, double *s, double *c)
 {
-    if (!m || !tt_mem_writable(m, sizeof(*m))) return;
-    float a = angle * 3.14159265358979f / 180, s = sinf(a), co = cosf(a);
+    double q = x * 0.63661977236758134, aq = q < 0 ? -q : q;
+    if (__builtin_expect(!(aq < 1048576.0), 0)) return false;
+    int k = (int)(q + (q < 0 ? -0.5 : 0.5));
+    double r = (x - k * 0x1.921fb544p+0) - k * 0x1.0b4611a626331p-34, r2 = r * r;
+    double sn = r * (1 + r2 * (-1.0 / 6 + r2 * (1.0 / 120 + r2 * (-1.0 / 5040 + r2 * (1.0 / 362880 + r2 * (-1.0 / 39916800))))));
+    double cs = 1 + r2 * (-0.5 + r2 * (1.0 / 24 + r2 * (-1.0 / 720 + r2 * (1.0 / 40320 + r2 * (-1.0 / 3628800 + r2 * (1.0 / 479001600))))));
+    double sv = (k & 1) ? cs : sn, cv = (k & 1) ? sn : cs;
+    if (k & 2) sv = -sv;
+    if ((k + 1) & 2) cv = -cv;
+    *s = sv;
+    *c = cv;
+    return true;
+}
+static inline void d2d_sincos(float x, float *s, float *c)
+{
+    double sv, cv;
+    if (__builtin_expect(d2d_sincos_d(x, &sv, &cv), 1)) { *s = (float)sv; *c = (float)cv; return; }
+    d2d_sincos_slow(x, s, c);
+}
+static inline float d2d_tan(float x)
+{
+    double sv, cv;
+    if (__builtin_expect(d2d_sincos_d(x, &sv, &cv) && (cv < -1e-6 || cv > 1e-6), 1)) return (float)(sv / cv);
+    return d2d_tan_slow(x);
+}
+static WINAPI TT_NOSP void tt_D2D1MakeRotateMatrix(FLOAT angle, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
+{
+    if (!m) return;
+    float s, co;
+    d2d_sincos(angle * 3.14159265358979f / 180, &s, &co);
     D2D1_MATRIX_3X2_F r = { co, s, -s, co, c.x - c.x * co + c.y * s, c.y - c.x * s - c.y * co };
     tt_poke_copy(m, &r, sizeof r);
 }
-static WINAPI void tt_D2D1MakeSkewMatrix(FLOAT ax, FLOAT ay, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
+static WINAPI TT_NOSP void tt_D2D1MakeSkewMatrix(FLOAT ax, FLOAT ay, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
 {
-    if (!m || !tt_mem_writable(m, sizeof(*m))) return;
-    float tx = tanf(ax * 3.14159265358979f / 180), ty = tanf(ay * 3.14159265358979f / 180);
+    if (!m) return;
+    float tx = d2d_tan(ax * 3.14159265358979f / 180), ty = d2d_tan(ay * 3.14159265358979f / 180);
     D2D1_MATRIX_3X2_F r = { 1, ty, tx, 1, -c.y * tx, -c.x * ty };
     tt_poke_copy(m, &r, sizeof r);
 }
@@ -2547,19 +2577,20 @@ static WINAPI TT_NOSP BOOL tt_D2D1IsMatrixInvertible(const D2D1_MATRIX_3X2_F *m)
 static WINAPI TT_NOSP BOOL tt_D2D1InvertMatrix(D2D1_MATRIX_3X2_F *m)
 {
     D2D1_MATRIX_3X2_F v;
-    if (!m || !tt_peek_copy(&v, m, sizeof v) || !tt_mem_writable(m, sizeof(*m))) return FALSE;
+    if (!m || !tt_peek_copy(&v, m, sizeof v)) return FALSE;
     Mat i;
     if (!invert(v, &i)) return FALSE;
     D2D1_MATRIX_3X2_F r = i;
     return tt_poke_copy(m, &r, sizeof r) ? TRUE : FALSE;
 }
-static WINAPI void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c)
+static WINAPI TT_NOSP void tt_D2D1SinCos(FLOAT a, FLOAT *s, FLOAT *c)
 {
-    float sv = sinf(a), cv = cosf(a);
-    if (s && tt_mem_writable(s, sizeof(*s))) tt_poke(s, sv);
-    if (c && tt_mem_writable(c, sizeof(*c))) tt_poke(c, cv);
+    float sv, cv;
+    d2d_sincos(a, &sv, &cv);
+    if (s) tt_poke(s, sv);
+    if (c) tt_poke(c, cv);
 }
-static WINAPI FLOAT tt_D2D1Tan(FLOAT a) { return tanf(a); }
+static WINAPI TT_NOSP FLOAT tt_D2D1Tan(FLOAT a) { return d2d_tan(a); }
 static WINAPI FLOAT tt_D2D1Vec3Length(FLOAT x, FLOAT y, FLOAT z) { return fast_sqrtf(x * x + y * y + z * z); }
 static WINAPI TT_NOSP FLOAT tt_D2D1ComputeMaximumScaleFactor(const D2D1_MATRIX_3X2_F *m)
 {

@@ -352,7 +352,23 @@ WINAPI __attribute__((noinline, cold)) int ms_futex_wait_abs(uint32_t *a, uint32
     long r = tt_wait_syscall(SYS_futex, a, FUTEX_WAIT_BITSET_PRIVATE, v, abs, NULL, FUTEX_BITSET_MATCH_ANY);
     return r < 0 ? -errno : 0;
 }
-WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { tt::KeepErrno ke; return tt_futex_wake(a, n); }
+#if defined(__x86_64__)
+extern "C" WINAPI __attribute__((visibility("hidden"))) long tt_host_syscall6_ms(long nr, long a1, long a2, long a3, long a4, long a5, long a6);
+static WINAPI __attribute__((noinline, cold)) int ms_futex_wake_trace(uint32_t *a, int n) { tt::KeepErrno ke; return tt_futex_wake(a, n); }
+#endif
+WINAPI TT_NOSP __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n)
+{
+#if defined(__x86_64__)
+    if (__builtin_expect(tt_wake_syscall == syscall, 1)) {
+        long r = tt_host_syscall6_ms(SYS_futex, (long)(uintptr_t)a, FUTEX_WAKE_PRIVATE, (long)n, 0, 0, 0);
+        return (unsigned long)r >= (unsigned long)-4095L ? -1 : (int)r;
+    }
+    return ms_futex_wake_trace(a, n);
+#else
+    tt::KeepErrno ke;
+    return tt_futex_wake(a, n);
+#endif
+}
 WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 WINAPI __attribute__((noinline, cold)) void ms_clock_mono(struct timespec *ts) { tt::KeepErrno ke; clock_gettime(CLOCK_MONOTONIC, ts); }
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);   /* kernel32.cpp: leaf invariant-TSC QPC (0 XMM spills) */

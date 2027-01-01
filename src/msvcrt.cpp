@@ -1000,11 +1000,15 @@ static BOOL WINAPI signal_console_event(DWORD event)
     return TRUE;
 }
 static int8_t g_sig_console_reg = 0;
+static pthread_mutex_t g_sig_console_mu = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI __attribute__((noinline, cold)) void signal_console_register_cold(void)
 {
     typedef BOOL (WINAPI *set_t)(BOOL (WINAPI *)(DWORD), BOOL);
-    static const BOOL registered = ((set_t)tt_builtin_lookup("kernel32", "SetConsoleCtrlHandler"))(signal_console_event, TRUE);
-    (void)registered;
+    static void *s_set;
+    tt::ScopedLock l(g_sig_console_mu);
+    if (__atomic_load_n(&g_sig_console_reg, __ATOMIC_ACQUIRE)) return;
+    set_t fn = (set_t)tt_cached_builtin(&s_set, "kernel32", "SetConsoleCtrlHandler");
+    if (fn) fn(signal_console_event, TRUE);
     __atomic_store_n(&g_sig_console_reg, 1, __ATOMIC_RELEASE);
 }
 template <crt_dll D> static CDECL void *tt_signal(int sig, void *h)

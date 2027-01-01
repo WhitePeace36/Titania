@@ -10884,6 +10884,7 @@ run "test_dxvk_vkd3d_p3_1440 (Hunt 64 P3 #2/#3: native-host vkd3d-proton wait_ha
 run "test_sib_cxa_api_direct14_1440 (w1440-sib-cxa-api-direct14: per-call-site literal-enforced tt_cached_builtin slots across 14 files + concurrent slot stress)" "TEST_SIB_CXA_API_DIRECT14_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_cxa_api_direct14_1440.exe
 run "test_h65_p3_seh_msg_1440 (Hunt 65 P3 #2: tt_mf_attr_lock/unlock & Attributes::lock_ 0-spill recursive CallMutex)" "TEST_H65_P3_SEH_MSG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p3_seh_msg_1440.exe
 run "test_sib_stl_t4c_1440 (OOM-guarded locked STL mutations in mshtml_dom.cpp [135 sites] & p2_web_script_classes.cpp [176 sites])" "TEST_SIB_STL_T4C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t4c_1440.exe
+run "test_h69_p3_misc_1440 (Hunt 69 P3 misc: EFI atomic cache, contended futex wakes, d2d1 math, VM high_seal NoStop, msvcrt signal cached reg)" "TEST_H69_P3_MISC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h69_p3_misc_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
