@@ -9067,8 +9067,7 @@ public:
     }
     HRESULT WINAPI GetNamedValue(const WCHAR *pszName, PROPVARIANT *ppropvar) override
     {
-        if (!ppropvar || !tt_mem_writable(ppropvar, sizeof *ppropvar)) return E_POINTER;
-        memset(ppropvar, 0, sizeof *ppropvar);
+        if (!ppropvar || !tt_mem_writable(ppropvar, sizeof *ppropvar) || !tt_poke_zero(ppropvar, sizeof *ppropvar)) return E_POINTER;
         if (!pszName) return E_INVALIDARG;
         std::u16string key;
         if (!copy_name(pszName, &key)) return E_POINTER;
@@ -9085,17 +9084,19 @@ public:
         HRESULT hr = prop_copy(&tmp, &box->val);
         box->unpin();
         if (hr < 0) return hr;
-        memcpy(ppropvar, &tmp, sizeof tmp);
+        if (!tt_poke_copy(ppropvar, &tmp, sizeof tmp)) {
+            prop_clear(&tmp);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetNamedValue(const WCHAR *pszName, const PROPVARIANT *propvar) override
     {
-        if (!propvar || !tt_mem_readable(propvar, sizeof *propvar)) return E_POINTER;
+        PROPVARIANT src = {};
+        if (!propvar || !tt_mem_readable(propvar, sizeof *propvar) || !tt_peek_copy(&src, propvar, sizeof src)) return E_POINTER;
         if (!pszName) return E_INVALIDARG;
         std::u16string key;
         if (!copy_name(pszName, &key)) return E_POINTER;
-        PROPVARIANT src = {};
-        memcpy(&src, propvar, sizeof src);
         PropBox *nb = nullptr;
         if (src.vt != VT_EMPTY) {
             nb = new (std::nothrow) PropBox();

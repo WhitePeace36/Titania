@@ -612,21 +612,21 @@ GUID fourcc_guid(DWORD fcc) { GUID g = MFAudioFormat_PCM; g.d1 = fcc; return g; 
 template <class N> HRESULT copy_wstr(const std::string &s, WCHAR *buf, N *len)
 {
     if (!len) return E_INVALIDARG;
-    if (!tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-    N cap = *len;
+    N cap = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&cap, len, sizeof(cap))) return E_POINTER;
     asm volatile("" : "+r"(cap));
     tt::U16 w(s.c_str());
     if (!w.c_str()) return E_OUTOFMEMORY;
     size_t n = tt_wcslen(w.c_str()) + 1;
     if (n > (size_t)std::numeric_limits<N>::max()) return ASF_E_BUFFERTOOSMALL;
-    if (!buf) { *len = (N)n; return S_OK; }
-    if ((size_t)cap < n) { *len = (N)n; return ASF_E_BUFFERTOOSMALL; }
+    N nn = (N)n;
+    if (!buf) return tt_poke_copy(len, &nn, sizeof(nn)) ? S_OK : E_POINTER;
+    if ((size_t)cap < n) return tt_poke_copy(len, &nn, sizeof(nn)) ? ASF_E_BUFFERTOOSMALL : E_POINTER;
     size_t bytes = 0;
-    if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+    if (!tt::checked_mul<size_t>(n, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes) ||
+        !tt_poke_copy(buf, w.c_str(), bytes))
         return E_POINTER;
-    memcpy(buf, w.c_str(), bytes);
-    *len = (N)n;
-    return S_OK;
+    return tt_poke_copy(len, &nn, sizeof(nn)) ? S_OK : E_POINTER;
 }
 
 static int wmv_open_regular_out(const char *path, int flags, mode_t mode)
@@ -1408,6 +1408,7 @@ public:
     HRESULT seek(LONGLONG start, LONGLONG dur)
     {
         if (start < 0 || dur < 0) return E_INVALIDARG;
+        tt::CallRefs rdr_ref;
         tt::UnwindLock io(io_lock);
         bool ok = false;
         IMFSourceReader_ *rdr = nullptr;
@@ -1424,7 +1425,6 @@ public:
             ogen = open_gen;
         }
         if (rdr) {
-            tt::CallRefs rdr_ref;
             rdr_ref.hold(rdr, [](void *p) { tt::com_release_safe(static_cast<IMFSourceReader_ *>(p)); });
             PROPVARIANT pv{};
             pv.vt = VT_I8; pv.hVal = start;
@@ -1733,8 +1733,8 @@ public:
         if (len && !tt_mem_readable(value, len)) return E_POINTER;
         if (!tt_u16_to_utf8(name_w, key)) return E_OUTOFMEMORY;
         DWORD v4 = 0; WORD v2 = 0;
-        if (len >= 2) memcpy(&v2, value, 2);
-        if (len >= 4) memcpy(&v4, value, 4);
+        if (len >= 2 && !tt_peek_copy(&v2, value, 2)) return E_POINTER;
+        if (len >= 4 && !tt_peek_copy(&v4, value, 4)) return E_POINTER;
         tt::UnwindLock l(lock);
         if (!is_open()) return E_UNEXPECTED_;
         WmStream *s = by_output(o);
@@ -2063,8 +2063,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMStreamList, &IID_IWMMutualExclusion }); }
     HRESULT WINAPI GetStreams(WORD *arr, WORD *count) override
     {
-        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
-        WORD cap = *count;
+        WORD cap = 0;
+        if (!count || !tt_mem_writable(count, sizeof(*count)) || !tt_peek_copy(&cap, count, sizeof(cap))) return E_INVALIDARG;
         asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
         std::vector<WORD> snap;
@@ -2073,10 +2073,10 @@ public:
             if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
             snap.assign(streams_.begin(), streams_.end());
         }
-        if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)snap.size();
-        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WORD));
-        return S_OK;
+        WORD cnt = (WORD)snap.size();
+        if (arr && cap < snap.size()) return tt_poke_copy(count, &cnt, sizeof(cnt)) ? ASF_E_BUFFERTOOSMALL : E_INVALIDARG;
+        if (arr && !snap.empty() && !tt_poke_copy(arr, snap.data(), snap.size() * sizeof(WORD))) return E_POINTER;
+        return tt_poke_copy(count, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI AddStream(WORD num) override
     {
@@ -2123,8 +2123,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMStreamList, &IID_IWMBandwidthSharing }); }
     HRESULT WINAPI GetStreams(WORD *arr, WORD *count) override
     {
-        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
-        WORD cap = *count;
+        WORD cap = 0;
+        if (!count || !tt_mem_writable(count, sizeof(*count)) || !tt_peek_copy(&cap, count, sizeof(cap))) return E_INVALIDARG;
         asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
         std::vector<WORD> snap;
@@ -2133,10 +2133,10 @@ public:
             if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
             snap.assign(streams_.begin(), streams_.end());
         }
-        if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)snap.size();
-        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WORD));
-        return S_OK;
+        WORD cnt = (WORD)snap.size();
+        if (arr && cap < snap.size()) return tt_poke_copy(count, &cnt, sizeof(cnt)) ? ASF_E_BUFFERTOOSMALL : E_INVALIDARG;
+        if (arr && !snap.empty() && !tt_poke_copy(arr, snap.data(), snap.size() * sizeof(WORD))) return E_POINTER;
+        return tt_poke_copy(count, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI AddStream(WORD num) override
     {
@@ -2195,8 +2195,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMStreamPrioritization }); }
     HRESULT WINAPI GetPriorityRecords(WM_STREAM_PRIORITY_RECORD_ *arr, WORD *count) override
     {
-        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
-        WORD cap = *count;
+        WORD cap = 0;
+        if (!count || !tt_mem_writable(count, sizeof(*count)) || !tt_peek_copy(&cap, count, sizeof(cap))) return E_INVALIDARG;
         asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(*arr))) return E_POINTER;
         std::vector<WM_STREAM_PRIORITY_RECORD_> snap;
@@ -2205,10 +2205,10 @@ public:
             if (!tt::try_vec_grow(snap, recs_.size())) return E_OUTOFMEMORY;
             snap = recs_;
         }
-        if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
-        *count = (WORD)snap.size();
-        if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(*arr));
-        return S_OK;
+        WORD cnt = (WORD)snap.size();
+        if (arr && cap < snap.size()) return tt_poke_copy(count, &cnt, sizeof(cnt)) ? ASF_E_BUFFERTOOSMALL : E_INVALIDARG;
+        if (arr && !snap.empty() && !tt_poke_copy(arr, snap.data(), snap.size() * sizeof(*arr))) return E_POINTER;
+        return tt_poke_copy(count, &cnt, sizeof(cnt)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SetPriorityRecords(WM_STREAM_PRIORITY_RECORD_ *arr, WORD count) override
     {

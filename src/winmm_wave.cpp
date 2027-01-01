@@ -1411,15 +1411,14 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
             return MMSYSERR_NOMEM;
         }
         ULONG need = (ULONG)need_bytes;
-        if (want_size) { tt_CoTaskMemFree(id); *(ULONG *)a = need; return MMSYSERR_NOERROR; }
+        if (want_size) { tt_CoTaskMemFree(id); return tt_poke_copy((void *)a, &need, sizeof need) ? MMSYSERR_NOERROR : MMSYSERR_INVALPARAM; }
         std::u16string s;
         if (!tt::try_str_reserve(s, total_ch)) { tt_CoTaskMemFree(id); return MMSYSERR_NOMEM; }
         if (pre_n) s.append(pre, pre_n);
         if (id_n) s.append((const char16_t *)id, id_n);
         tt_CoTaskMemFree(id);
         if (suf_n) s.append(suf, suf_n);
-        if (b < need || !tt_mem_writable((void *)a, need)) return MMSYSERR_INVALPARAM;
-        memcpy((void *)a, s.c_str(), need);
+        if (b < need || !tt_mem_writable((void *)a, need) || !tt_poke_copy((void *)a, s.c_str(), need)) return MMSYSERR_INVALPARAM;
         return MMSYSERR_NOERROR;
     }
     }

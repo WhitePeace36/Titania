@@ -485,16 +485,17 @@ class WorkQueueServices final : public tt::Com<WorkQueueServices, IMFWorkQueueSe
 
     static HRESULT copy_class_out(const std::u16string &cls, WCHAR *buf, DWORD *len)
     {
-        if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        DWORD cap = 0;
+        if (!len || !tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&cap, len, sizeof(cap))) return E_POINTER;
         DWORD need = (DWORD)(cls.size() + 1);
-        DWORD cap = *len;
-        *len = need;
+        if (!tt_poke_copy(len, &need, sizeof(need))) return E_POINTER;
         if (!buf) return S_OK;
         if (cap < need) return MF_E_BUFFERTOOSMALL;
         size_t bytes = (size_t)need * sizeof(WCHAR);
         if (!tt_mem_writable(buf, bytes)) return E_POINTER;
-        if (!cls.empty()) memcpy(buf, cls.data(), cls.size() * sizeof(WCHAR));
-        buf[cls.size()] = 0;
+        if (!cls.empty() && !tt_poke_copy(buf, cls.data(), cls.size() * sizeof(WCHAR))) return E_POINTER;
+        WCHAR nul = 0;
+        if (!tt_poke_copy(buf + cls.size(), &nul, sizeof(nul))) return E_POINTER;
         return S_OK;
     }
     static HRESULT fire_async(IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown *obj, HRESULT status)

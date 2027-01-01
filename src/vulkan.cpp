@@ -264,7 +264,7 @@ static void tt_wrap_vkGetDeviceQueue(VkDevice dev, uint32_t qfi, uint32_t qi, Vk
     PFN_vkGetDeviceQueue fn = __atomic_load_n(&host_vkGetDeviceQueue, __ATOMIC_ACQUIRE);
     if (!fn || !dev || !pQueue || !vk_can_write(pQueue, sizeof *pQueue)) return;
     VkQueue q = VK_NULL_HANDLE;
-    fn(dev, qfi, qi, &q);
+    { vk_nosuspend ns; fn(dev, qfi, qi, &q); }
     if (q) {
         tt::ScopedLock l(vk_lock);
         auto *m = queue_devs();
@@ -282,7 +282,7 @@ static void tt_wrap_vkGetDeviceQueue2(VkDevice dev, const VkDeviceQueueInfo2 *pQ
         (qi_snap.pNext && !vk_pnext_readable(qi_snap.pNext)))
         return;
     VkQueue q = VK_NULL_HANDLE;
-    fn(dev, &qi_snap, &q);
+    { vk_nosuspend ns; fn(dev, &qi_snap, &q); }
     if (q) {
         tt::ScopedLock l(vk_lock);
         auto *m = queue_devs();
@@ -466,7 +466,7 @@ static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocation
     if (__builtin_expect(img != VK_NULL_HANDLE && multiplanar_image_bloom.may_match(vk_image_key(img)), 0))
         multiplanar_image_erase(dev, img);
     PFN_vkDestroyImage fn = __atomic_load_n(&host_vkDestroyImage, __ATOMIC_ACQUIRE);
-    if (fn) fn(dev, img, a);
+    if (fn) { vk_nosuspend ns; fn(dev, img, a); }
 }
 [[gnu::noinline, gnu::cold]] static void copy_img_to_buf_filtered(
     PFN_vkCmdCopyImageToBuffer fn, VkCommandBuffer cb, VkImage src, VkImageLayout layout,
@@ -488,7 +488,7 @@ static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocation
         if (aspect_plane_index(regions[i].imageSubresource.aspectMask) < planes)
             valid[n++] = regions[i];
     }
-    if (n) fn(cb, src, layout, dst, n, valid);
+    if (n) { vk_nosuspend ns; fn(cb, src, layout, dst, n, valid); }
     free(heap_buf);
 }
 static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout layout,
@@ -503,7 +503,7 @@ static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkIm
             return;
         }
     }
-    fn(cb, src, layout, dst, count, regions);
+    { vk_nosuspend ns; fn(cb, src, layout, dst, count, regions); }
 }
 [[gnu::noinline, gnu::cold]] static void copy_img_to_buf2_filtered(
     PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *info)
@@ -530,7 +530,7 @@ static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkIm
         VkCopyImageToBufferInfo2 copy = *info;
         copy.regionCount = n;
         copy.pRegions = valid;
-        fn(cb, &copy);
+        { vk_nosuspend ns; fn(cb, &copy); }
     }
     free(heap_buf);
 }
@@ -546,7 +546,7 @@ static inline void wrap_copy_img_to_buf2_impl(PFN_vkCmdCopyImageToBuffer2 fn, Vk
             }
         }
     }
-    fn(cb, info);
+    { vk_nosuspend ns; fn(cb, info); }
 }
 static void tt_wrap_vkCmdCopyImageToBuffer2(VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *info)
 {
@@ -577,10 +577,11 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
     PFN_vkGetPhysicalDeviceProperties gprops = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
     if (!gprops) return true;
     VkPhysicalDeviceProperties props = {};
-    gprops(pd, &props);
+    { vk_nosuspend ns; gprops(pd, &props); }
     if (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) return true;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
-    PFN_vkDeviceWaitIdle wi = real_gdpa ? (PFN_vkDeviceWaitIdle)real_gdpa(dev, "vkDeviceWaitIdle") : NULL;
+    PFN_vkDeviceWaitIdle wi = NULL;
+    if (real_gdpa) { vk_nosuspend ns; wi = (PFN_vkDeviceWaitIdle)real_gdpa(dev, "vkDeviceWaitIdle"); }
     if (!wi) wi = __atomic_load_n(&tt_real_vkDeviceWaitIdle, __ATOMIC_ACQUIRE);
     if (!wi) return true;
     tt::ScopedLock l(vk_lock);
@@ -612,14 +613,14 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
             if (e.dev == dev) { wi = e.wait_idle; break; }
         }
     }
-    if (wi) wi(dev);
+    if (wi) { vk_nosuspend ns; wi(dev); }
 }
 static void tt_wrap_vkDestroyPipeline(VkDevice dev, VkPipeline pipeline, const VkAllocationCallbacks *a)
 {
     if (__builtin_expect(pipeline != VK_NULL_HANDLE && __atomic_load_n(&cpu_icd_dev_count, __ATOMIC_RELAXED) > 0, 0))
         cpu_icd_wait_idle_before_destroy(dev);
     PFN_vkDestroyPipeline fn = __atomic_load_n(&host_vkDestroyPipeline, __ATOMIC_ACQUIRE);
-    if (fn) fn(dev, pipeline, a);
+    if (fn) { vk_nosuspend ns; fn(dev, pipeline, a); }
 }
 #ifndef __x86_64__
 static PFN_vkMapMemory host_vkMapMemory;
@@ -642,14 +643,15 @@ static VkResult tt_wrap_vkMapMemory(VkDevice dev, VkDeviceMemory mem, VkDeviceSi
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
     if (!ppData || !vk_can_write(ppData, sizeof *ppData)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *local_p = NULL;
-    VkResult r = fn(dev, mem, off, sz, flags, &local_p);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(dev, mem, off, sz, flags, &local_p); }
     if (__builtin_expect(r == VK_SUCCESS && local_p == MAP_FAILED, 0)) {
         void *nil = NULL;
         tt_poke_copy(ppData, &nil, sizeof nil);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
     if (r == VK_SUCCESS && !tt_poke_copy(ppData, &local_p, sizeof local_p)) {
-        if (auto ufn = __atomic_load_n(&tt_real_vkUnmapMemory, __ATOMIC_ACQUIRE)) ufn(dev, mem);
+        if (auto ufn = __atomic_load_n(&tt_real_vkUnmapMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; ufn(dev, mem); }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     return r;
@@ -663,14 +665,15 @@ static VkResult tt_wrap_vkMapMemory2(VkDevice dev, const VkMemoryMapInfo *info, 
         !ppData || !vk_can_write(ppData, sizeof *ppData))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *local_p = NULL;
-    VkResult r = fn(dev, &info_snap, &local_p);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(dev, &info_snap, &local_p); }
     if (__builtin_expect(r == VK_SUCCESS && local_p == MAP_FAILED, 0)) {
         void *nil = NULL;
         tt_poke_copy(ppData, &nil, sizeof nil);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
     if (r == VK_SUCCESS && !tt_poke_copy(ppData, &local_p, sizeof local_p)) {
-        if (auto ufn = __atomic_load_n(&tt_real_vkUnmapMemory, __ATOMIC_ACQUIRE)) ufn(dev, info_snap.memory);
+        if (auto ufn = __atomic_load_n(&tt_real_vkUnmapMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; ufn(dev, info_snap.memory); }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     return r;
@@ -684,14 +687,15 @@ static VkResult tt_wrap_vkMapMemory2KHR(VkDevice dev, const VkMemoryMapInfoKHR *
         !ppData || !vk_can_write(ppData, sizeof *ppData))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     void *local_p = NULL;
-    VkResult r = fn(dev, &info_snap, &local_p);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(dev, &info_snap, &local_p); }
     if (__builtin_expect(r == VK_SUCCESS && local_p == MAP_FAILED, 0)) {
         void *nil = NULL;
         tt_poke_copy(ppData, &nil, sizeof nil);
         return VK_ERROR_MEMORY_MAP_FAILED;
     }
     if (r == VK_SUCCESS && !tt_poke_copy(ppData, &local_p, sizeof local_p)) {
-        if (auto ufn = __atomic_load_n(&tt_real_vkUnmapMemory, __ATOMIC_ACQUIRE)) ufn(dev, info_snap.memory);
+        if (auto ufn = __atomic_load_n(&tt_real_vkUnmapMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; ufn(dev, info_snap.memory); }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     return r;
@@ -760,7 +764,7 @@ static void tt_wrap_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkP
 {
     PFN_vkGetPhysicalDeviceMemoryProperties fn = __atomic_load_n(&host_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE);
     if (!fn || !mp || !vk_can_write(mp, sizeof *mp)) return;
-    fn(pd, mp);
+    { vk_nosuspend ns; fn(pd, mp); }
     clamp_32bit_mem_props(mp, NULL);
 }
 static void tt_wrap_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *mp)
@@ -770,7 +774,7 @@ static void tt_wrap_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, Vk
     if (!fn || !mp || !vk_can_write(mp, sizeof *mp) || !vk_read_val(mp, &snap) ||
         (snap.pNext && !vk_pnext_writable(snap.pNext)))
         return;
-    fn(pd, mp);
+    { vk_nosuspend ns; fn(pd, mp); }
     clamp_32bit_mem_props(&mp->memoryProperties, snap.pNext);
 }
 static void tt_wrap_vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2KHR *mp)
@@ -780,7 +784,7 @@ static void tt_wrap_vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice pd,
     if (!fn || !mp || !vk_can_write(mp, sizeof *mp) || !vk_read_val(mp, &snap) ||
         (snap.pNext && !vk_pnext_writable(snap.pNext)))
         return;
-    fn(pd, mp);
+    { vk_nosuspend ns; fn(pd, mp); }
     clamp_32bit_mem_props(&mp->memoryProperties, snap.pNext);
 }
 #endif
@@ -808,27 +812,36 @@ static int vk_pd_pref_rank(VkInstance instance, VkPhysicalDevice pd, const tt_gp
 {
     PFN_vkGetInstanceProcAddr gipa = __atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE);
     if (!gipa) return 1;
-    auto gp = (PFN_vkGetPhysicalDeviceProperties)gipa(instance, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceProperties gp = NULL;
+    { vk_nosuspend ns; gp = (PFN_vkGetPhysicalDeviceProperties)gipa(instance, "vkGetPhysicalDeviceProperties"); }
     if (!gp) return 1;
     VkPhysicalDeviceProperties props = {};
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
     bool have_pci = false;
     if (pref.mode == TT_GPU_PREF_PCI_BDF) {
-        auto gp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(instance, "vkGetPhysicalDeviceProperties2");
-        auto edep = (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
+        PFN_vkGetPhysicalDeviceProperties2 gp2 = NULL;
+        PFN_vkEnumerateDeviceExtensionProperties edep = NULL;
+        {
+            vk_nosuspend ns;
+            gp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(instance, "vkGetPhysicalDeviceProperties2");
+            edep = (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
+        }
         if (gp2 && edep) {
             uint32_t ne = 0;
-            if (edep(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
+            VkResult nrc;
+            { vk_nosuspend ns; nrc = edep(pd, NULL, &ne, NULL); }
+            if (nrc == VK_SUCCESS && ne > 0) {
                 size_t ext_bytes = 0;
                 if (tt::checked_mul((size_t)ne, sizeof(VkExtensionProperties), &ext_bytes)) {
                     std::unique_ptr<VkExtensionProperties[]> exts(new (std::nothrow) VkExtensionProperties[ne]);
                     uint32_t cap = ne;
-                    VkResult er = exts ? edep(pd, NULL, &ne, exts.get()) : VK_ERROR_OUT_OF_HOST_MEMORY;
+                    VkResult er = VK_ERROR_OUT_OF_HOST_MEMORY;
+                    if (exts) { vk_nosuspend ns; er = edep(pd, NULL, &ne, exts.get()); }
                     if (exts && (er == VK_SUCCESS || er == VK_INCOMPLETE)) {
                         for (uint32_t i = 0; i < ne && i < cap; i++) {
                             if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
                                 VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
-                                gp2(pd, &p2);
+                                { vk_nosuspend ns; gp2(pd, &p2); }
                                 props = p2.properties;
                                 have_pci = true;
                                 break;
@@ -839,7 +852,7 @@ static int vk_pd_pref_rank(VkInstance instance, VkPhysicalDevice pd, const tt_gp
             }
         }
     }
-    if (!have_pci) gp(pd, &props);
+    if (!have_pci) { vk_nosuspend ns; gp(pd, &props); }
     switch (pref.mode) {
     case TT_GPU_PREF_HIGH_PERFORMANCE:
         if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 0;
@@ -872,7 +885,8 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
     tt_gpu_pref pref = (pds && cap > 0) ? tt_gpu_preference_get() : tt_gpu_pref{};
     if (pref.mode != TT_GPU_PREF_NONE) {
         uint32_t total = 0;
-        VkResult rc = fn(instance, &total, NULL);
+        VkResult rc;
+        { vk_nosuspend ns; rc = fn(instance, &total, NULL); }
         if (rc == VK_SUCCESS && total > 1) {
             size_t abytes = 0;
             std::unique_ptr<VkPhysicalDevice[]> all;
@@ -880,7 +894,7 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
                 all.reset(new (std::nothrow) VkPhysicalDevice[total]);
             if (all) {
                 uint32_t acap = total;
-                rc = fn(instance, &total, all.get());
+                { vk_nosuspend ns; rc = fn(instance, &total, all.get()); }
                 if (total > acap) total = acap;
                 if ((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && total > 0) {
                     std::vector<std::pair<int, VkPhysicalDevice>> ranked;
@@ -903,7 +917,8 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
     uint32_t local_n = cap;
     tt::guest_array<VkPhysicalDevice, 16> local_pds(pds ? cap : 0);
     if (pds && cap && !local_pds.p) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkResult r = fn(instance, &local_n, pds ? (cap ? local_pds.p : local_pds.fixed) : NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(instance, &local_n, pds ? (cap ? local_pds.p : local_pds.fixed) : NULL); }
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
         uint32_t written = pds ? (local_n < cap ? local_n : cap) : 0;
         if ((written && !tt_poke_copy(pds, local_pds.p, (size_t)written * sizeof(VkPhysicalDevice))) ||
@@ -920,7 +935,10 @@ static bool enum_pd_groups_ranked(PFN_vkEnumeratePhysicalDeviceGroups fn, VkInst
 {
     tt_gpu_pref pref = (groups && cap > 0) ? tt_gpu_preference_get() : tt_gpu_pref{};
     uint32_t total = 0;
-    if (pref.mode == TT_GPU_PREF_NONE || fn(instance, &total, NULL) != VK_SUCCESS || total < 2) return false;
+    if (pref.mode == TT_GPU_PREF_NONE) return false;
+    VkResult grc;
+    { vk_nosuspend ns; grc = fn(instance, &total, NULL); }
+    if (grc != VK_SUCCESS || total < 2) return false;
     size_t abytes = 0;
     if (!tt::checked_mul((size_t)total, sizeof(VkPhysicalDeviceGroupProperties), &abytes)) return false;
     std::unique_ptr<VkPhysicalDeviceGroupProperties[]> all(new (std::nothrow) VkPhysicalDeviceGroupProperties[total]);
@@ -928,7 +946,8 @@ static bool enum_pd_groups_ranked(PFN_vkEnumeratePhysicalDeviceGroups fn, VkInst
     for (uint32_t i = 0; i < total; i++)
         all[i] = VkPhysicalDeviceGroupProperties{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES, NULL, 0, {}, VK_FALSE };
     uint32_t acap = total;
-    VkResult rc = fn(instance, &total, all.get());
+    VkResult rc;
+    { vk_nosuspend ns; rc = fn(instance, &total, all.get()); }
     if (total > acap) total = acap;
     if (rc < 0 || !total) return false;
     std::vector<std::pair<int, uint32_t>> ranked;
@@ -969,7 +988,7 @@ static VkResult tt_wrap_enum_pd_groups_impl(PFN_vkEnumeratePhysicalDeviceGroups 
     VkResult r;
     if (!enum_pd_groups_ranked(fn, instance, count, cap, groups, &r)) {
         uint32_t local_n = cap;
-        r = fn(instance, &local_n, groups);
+        { vk_nosuspend ns; r = fn(instance, &local_n, groups); }
         if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
             if (!tt_poke_copy(count, &local_n, sizeof local_n)) return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -1360,8 +1379,12 @@ static bool dev_dispatch_register(VkDevice dev)
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     /* Probe non-loader-intercepted core Vulkan 1.0 commands (vkDestroyDevice is intercepted by
      * libvulkan.so.1 and returns the identical loader trampoline for every ICD). */
-    void *p0 = real_gdpa ? (void *)real_gdpa(dev, "vkCmdDraw") : NULL;
-    void *p1 = real_gdpa ? (void *)real_gdpa(dev, "vkDeviceWaitIdle") : NULL;
+    void *p0 = NULL, *p1 = NULL;
+    if (real_gdpa) {
+        vk_nosuspend ns;
+        p0 = (void *)real_gdpa(dev, "vkCmdDraw");
+        p1 = (void *)real_gdpa(dev, "vkDeviceWaitIdle");
+    }
     tt::ScopedLock l(vk_lock);
     auto *ld = live_devs();
     if (!tt::try_vec_grow(*ld, ld->size() + 1u)) return false;
@@ -1824,7 +1847,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceSupportKHR(Vk
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceSupportKHR, __ATOMIC_ACQUIRE);
     if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
     VkBool32 local_sup = VK_FALSE;
-    VkResult r = fn(pd, qf, s, &local_sup);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(pd, qf, s, &local_sup); }
     if (r == VK_SUCCESS && local_sup && surface_is_wayland(s)) local_sup = tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(pd, qf);
     if (r == VK_SUCCESS && !tt_poke_copy(sup, &local_sup, sizeof local_sup)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return r;
@@ -2094,7 +2118,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDevicePresentRectanglesKHR
     uint32_t local_n = cap;
     tt::guest_array<VkRect2D, 16> local_rects(rects ? cap : 0);
     if (rects && cap && !local_rects.p) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkResult r = real_fn(pd, s, &local_n, rects ? local_rects.p : NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(pd, s, &local_n, rects ? local_rects.p : NULL); }
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
         if (rects && local_n > 0) {
             if (local_n > cap) local_n = cap;
@@ -2139,7 +2164,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormatsKHR(Vk
     uint32_t local_n = cap;
     tt::guest_array<VkSurfaceFormatKHR, 32> local_fmts(fmts ? cap : 0);
     if (fmts && cap && !local_fmts.p) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    VkResult r = real_fn(pd, s, &local_n, fmts ? local_fmts.p : NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(pd, s, &local_n, fmts ? local_fmts.p : NULL); }
     if (r == VK_SUCCESS && fmts) {
         if (local_n > cap) local_n = cap;
         sort_surface_formats(local_fmts.p, local_n);
@@ -2151,11 +2177,14 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormatsKHR(Vk
     /* On truncated queries (e.g. *n == 1), fetch & sort the full host list so B8G8R8A8_UNORM still lands at index 0 */
     if (r == VK_INCOMPLETE && fmts && cap > 0) {
         uint32_t total = 0;
-        if (real_fn(pd, s, &total, NULL) == VK_SUCCESS && total > 0) {
+        VkResult rc0;
+        { vk_nosuspend ns; rc0 = real_fn(pd, s, &total, NULL); }
+        if (rc0 == VK_SUCCESS && total > 0) {
             std::unique_ptr<VkSurfaceFormatKHR[]> all(new (std::nothrow) VkSurfaceFormatKHR[total]);
             if (all) {
                 uint32_t got_n = total;
-                VkResult r2 = real_fn(pd, s, &got_n, all.get());
+                VkResult r2;
+                { vk_nosuspend ns; r2 = real_fn(pd, s, &got_n, all.get()); }
                 if (r2 == VK_SUCCESS || r2 == VK_INCOMPLETE) {
                     uint32_t got = got_n < total ? got_n : total;
                     sort_surface_formats(all.get(), got);
@@ -2198,7 +2227,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormats2KHR(V
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     uint32_t local_n = cap;
-    VkResult r = real_fn(pd, info, &local_n, fmts ? local_fmts.p : NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(pd, info, &local_n, fmts ? local_fmts.p : NULL); }
     if (r == VK_SUCCESS && fmts) {
         if (local_n > cap) local_n = cap;
         sort_surface_formats2(local_fmts.p, local_n);
@@ -2212,12 +2242,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormats2KHR(V
         for (uint32_t i = 0; i < cap; i++) if (local_fmts.p[i].pNext) { any_pnext = true; break; }
         if (!any_pnext) {
             uint32_t total = 0;
-            if (real_fn(pd, info, &total, NULL) == VK_SUCCESS && total > 0) {
+            VkResult rc0;
+            { vk_nosuspend ns; rc0 = real_fn(pd, info, &total, NULL); }
+            if (rc0 == VK_SUCCESS && total > 0) {
                 std::unique_ptr<VkSurfaceFormat2KHR[]> all(new (std::nothrow) VkSurfaceFormat2KHR[total]);
                 if (all) {
                     for (uint32_t i = 0; i < total; i++) { all[i] = {}; all[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR; }
                     uint32_t got_n = total;
-                    VkResult r2 = real_fn(pd, info, &got_n, all.get());
+                    VkResult r2;
+                    { vk_nosuspend ns; r2 = real_fn(pd, info, &got_n, all.get()); }
                     if (r2 == VK_SUCCESS || r2 == VK_INCOMPLETE) {
                         uint32_t got = got_n < total ? got_n : total;
                         sort_surface_formats2(all.get(), got);
@@ -2306,13 +2339,17 @@ static void fix_device_luid(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p,
     if (!pci && ven_dev_matches > 1 && pd && real_fn) {
         PFN_vkEnumerateDeviceExtensionProperties edep = __atomic_load_n(&tt_real_vkEnumerateDeviceExtensionProperties, __ATOMIC_ACQUIRE);
         uint32_t ne = 0;
-        if (edep && edep(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
+        VkResult erc = VK_ERROR_INITIALIZATION_FAILED;
+        if (edep) { vk_nosuspend ns; erc = edep(pd, NULL, &ne, NULL); }
+        if (erc == VK_SUCCESS && ne > 0) {
             std::unique_ptr<VkExtensionProperties[]> exts(new (std::nothrow) VkExtensionProperties[ne]);
-            if (exts && edep(pd, NULL, &ne, exts.get()) == VK_SUCCESS) {
+            VkResult erc2 = VK_ERROR_OUT_OF_HOST_MEMORY;
+            if (exts) { vk_nosuspend ns; erc2 = edep(pd, NULL, &ne, exts.get()); }
+            if (exts && erc2 == VK_SUCCESS) {
                 for (uint32_t i = 0; i < ne; i++) {
                     if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
                         VkPhysicalDeviceProperties2 q2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci_q };
-                        real_fn(pd, &q2);
+                        { vk_nosuspend ns; real_fn(pd, &q2); }
                         pci = &pci_q;
                         break;
                     }
@@ -2361,7 +2398,7 @@ static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2(VkPhysicalDe
     VkPhysicalDeviceProperties2 p_in = {};
     if (!p || !vk_can_write(p, sizeof *p) || !tt_peek_copy(&p_in, p, sizeof p_in) || !vk_pnext_writable(p_in.pNext)) return;
     PFN_vkGetPhysicalDeviceProperties2 real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
-    real_fn(pd, p);
+    { vk_nosuspend ns; real_fn(pd, p); }
     fix_device_luid(pd, p, real_fn);
 }
 static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
@@ -2369,7 +2406,7 @@ static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2KHR(VkPhysica
     VkPhysicalDeviceProperties2 p_in = {};
     if (!p || !vk_can_write(p, sizeof *p) || !tt_peek_copy(&p_in, p, sizeof p_in) || !vk_pnext_writable(p_in.pNext)) return;
     PFN_vkGetPhysicalDeviceProperties2KHR real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties2KHR, __ATOMIC_ACQUIRE);
-    real_fn(pd, p);
+    { vk_nosuspend ns; real_fn(pd, p); }
     fix_device_luid(pd, p, real_fn);
 }
 static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
@@ -2583,7 +2620,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceVersion(uint32_t *v)
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
     PFN_vkEnumerateInstanceVersion fn = __atomic_load_n(&tt_real_vkEnumerateInstanceVersion, __ATOMIC_ACQUIRE);
     uint32_t ver = VK_API_VERSION_1_0;
-    VkResult r = fn ? fn(&ver) : VK_SUCCESS;
+    VkResult r = VK_SUCCESS;
+    if (fn) { vk_nosuspend ns; r = fn(&ver); }
     if (r == VK_SUCCESS && !tt_poke_copy(v, &ver, sizeof ver)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return r;
 }
@@ -2649,7 +2687,7 @@ static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, ui
         if (had_wayland) push_synth("VK_KHR_win32_surface", 6);
         uint32_t inst_ver = VK_API_VERSION_1_0;
         PFN_vkEnumerateInstanceVersion eiv = __atomic_load_n(&tt_real_vkEnumerateInstanceVersion, __ATOMIC_ACQUIRE);
-        if (eiv) eiv(&inst_ver);
+        if (eiv) { vk_nosuspend ns; eiv(&inst_ver); }
         if ((had_ext_mem_caps || inst_ver >= VK_API_VERSION_1_1) && !has_nv_ext_mem_caps)
             push_synth("VK_NV_external_memory_capabilities", 1);
     } else {
@@ -2692,7 +2730,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceExtensionProperties(
     if (p && cap && !vk_can_write_array(p, cap)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     PFN_vkEnumerateInstanceExtensionProperties fn = __atomic_load_n(&tt_real_vkEnumerateInstanceExtensionProperties, __ATOMIC_ACQUIRE);
     uint32_t total = 0;
-    VkResult r = fn(NULL, &total, NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(NULL, &total, NULL); }
     if (r != VK_SUCCESS) return r;
     size_t acnt = 0, abytes = 0;
     if (!tt::checked_add((size_t)total, (size_t)1, &acnt) ||
@@ -2701,7 +2740,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceExtensionProperties(
     VkExtensionProperties *all = (VkExtensionProperties *)calloc(acnt, sizeof *all);
     if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t alloc_total = total;
-    r = fn(NULL, &total, all);   /* (VK_INCOMPLETE: an ICD changed meanwhile, total holds what came) */
+    { vk_nosuspend ns; r = fn(NULL, &total, all); }   /* (VK_INCOMPLETE: an ICD changed meanwhile, total holds what came) */
     if (r < 0) { free(all); return r; }
     if (total > alloc_total) total = alloc_total;
     r = filter_extensions(all, total, n, p, true);
@@ -2717,7 +2756,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceExtensionProperties(Vk
     if (p && cap && !vk_can_write_array(p, cap)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     PFN_vkEnumerateDeviceExtensionProperties fn = __atomic_load_n(&tt_real_vkEnumerateDeviceExtensionProperties, __ATOMIC_ACQUIRE);
     uint32_t total = 0;
-    VkResult r = fn(pd, NULL, &total, NULL);
+    VkResult r;
+    { vk_nosuspend ns; r = fn(pd, NULL, &total, NULL); }
     if (r != VK_SUCCESS) return r;
     size_t acnt = 0, abytes = 0;
     if (!tt::checked_add((size_t)total, (size_t)1, &acnt) ||
@@ -2726,7 +2766,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceExtensionProperties(Vk
     VkExtensionProperties *all = (VkExtensionProperties *)calloc(acnt, sizeof *all);
     if (!all) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t alloc_total = total;
-    r = fn(pd, NULL, &total, all);   /* (VK_INCOMPLETE: an ICD changed meanwhile, total holds what came) */
+    { vk_nosuspend ns; r = fn(pd, NULL, &total, all); }   /* (VK_INCOMPLETE: an ICD changed meanwhile, total holds what came) */
     if (r < 0) { free(all); return r; }
     if (total > alloc_total) total = alloc_total;
     r = filter_extensions(all, total, n, p, false);
@@ -2861,13 +2901,17 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     if (need_surface && wayland) {
         PFN_vkEnumerateInstanceExtensionProperties eiep = __atomic_load_n(&tt_real_vkEnumerateInstanceExtensionProperties, __ATOMIC_ACQUIRE);
         uint32_t total = 0;
-        if (eiep && eiep(NULL, &total, NULL) == VK_SUCCESS && total > 0) {
+        VkResult erc = VK_ERROR_INITIALIZATION_FAILED;
+        if (eiep) { vk_nosuspend ns; erc = eiep(NULL, &total, NULL); }
+        if (erc == VK_SUCCESS && total > 0) {
             size_t hbytes = 0;
             if (tt::checked_mul((size_t)total, sizeof(VkExtensionProperties), &hbytes)) {
                 std::unique_ptr<VkExtensionProperties[]> all(new (std::nothrow) VkExtensionProperties[total]);
                 if (all) {
                     uint32_t cap = total;
-                    if (eiep(NULL, &total, all.get()) >= 0) {
+                    VkResult erc2;
+                    { vk_nosuspend ns; erc2 = eiep(NULL, &total, all.get()); }
+                    if (erc2 >= 0) {
                         if (total > cap) total = cap;
                         for (uint32_t i = 0; i < total; i++)
                             if (!strcmp(all[i].extensionName, "VK_EXT_headless_surface")) { exts[n++] = "VK_EXT_headless_surface"; break; }
@@ -3506,6 +3550,7 @@ static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool wan
     rec.ext_fence_win32 = want_fence;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     if (real_gdpa) {
+        vk_nosuspend ns;
         if (want_mem || want_nv_mem) {
             rec.get_memory_fd = (PFN_vkGetMemoryFdKHR)real_gdpa(dev, "vkGetMemoryFdKHR");
             rec.get_memory_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)real_gdpa(dev, "vkGetMemoryFdPropertiesKHR");
@@ -3814,6 +3859,7 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
     }
     VkResult r;
     if (last_mod < 0) {
+        vk_nosuspend ns;
         r = real_fn(pd, &info_snap, props);
     } else {
         VkPhysicalDeviceImageFormatInfo2 c = info_snap;
@@ -3842,7 +3888,7 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
             s = hdr.pNext;
         }
         *tail = after_last;
-        r = real_fn(pd, &c, props);
+        { vk_nosuspend ns; r = real_fn(pd, &c, props); }
     }
     if (r == VK_SUCCESS && props_snap.pNext) {
         for (VkBaseOutStructure *x = (VkBaseOutStructure *)props_snap.pNext; x;) {
@@ -3902,7 +3948,7 @@ static void ext_buffer_props_impl(PFN_vkGetPhysicalDeviceExternalBufferPropertie
         return;
     }
     if (c.handleType & WIN32_MEM_ALL_BITS) c.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-    real_fn(pd, &c, props);
+    { vk_nosuspend ns; real_fn(pd, &c, props); }
     VkExternalMemoryProperties ep = {};
     if (vk_read_val(&props->externalMemoryProperties, &ep)) {
         ep.exportFromImportedHandleTypes = mem_types_to_win32(ep.exportFromImportedHandleTypes);
@@ -3941,7 +3987,7 @@ static void ext_semaphore_props_impl(PFN_vkGetPhysicalDeviceExternalSemaphorePro
     }
     VkExternalSemaphoreHandleTypeFlags req_win32_ht = (c.handleType & WIN32_SEM_ALL_BITS);
     if (req_win32_ht) c.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-    real_fn(pd, &c, props);
+    { vk_nosuspend ns; real_fn(pd, &c, props); }
     VkExternalSemaphoreProperties out_p = {};
     if (!vk_read_val(props, &out_p)) return;
     if (req_win32_ht) {
@@ -3998,7 +4044,7 @@ static void ext_fence_props_impl(PFN_vkGetPhysicalDeviceExternalFenceProperties 
         return;
     }
     if (c.handleType & WIN32_FENCE_ALL_BITS) c.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
-    real_fn(pd, &c, props);
+    { vk_nosuspend ns; real_fn(pd, &c, props); }
     VkExternalFenceProperties out_p = {};
     if (vk_read_val(props, &out_p)) {
         out_p.exportFromImportedHandleTypes = fence_types_to_win32(out_p.exportFromImportedHandleTypes);
@@ -4028,7 +4074,8 @@ static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetPhysicalDeviceExternalImag
     if (externalHandleType == 0) {
         PFN_vkGetPhysicalDeviceImageFormatProperties fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties, __ATOMIC_ACQUIRE);
         if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
-        VkResult r = fn(pd, format, type, tiling, usage, flags, &local_props.imageFormatProperties);
+        VkResult r;
+        { vk_nosuspend ns; r = fn(pd, format, type, tiling, usage, flags, &local_props.imageFormatProperties); }
         if (!tt_poke_copy(props, &local_props, sizeof local_props)) return VK_ERROR_OUT_OF_HOST_MEMORY;
         return r;
     }
@@ -4054,7 +4101,8 @@ static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetPhysicalDeviceExternalImag
     };
     VkExternalImageFormatProperties efp = { VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES, NULL, {} };
     VkImageFormatProperties2 ifp = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &efp, {} };
-    VkResult r = fn2(pd, &ifi, &ifp);
+    VkResult r;
+    { vk_nosuspend ns; r = fn2(pd, &ifi, &ifp); }
     if (r != VK_SUCCESS) {
         tt_poke_copy(props, &local_props, sizeof local_props);
         return r;
@@ -4092,7 +4140,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
         bool added_mp = false;
         if (__builtin_expect(local_h && vk_format_plane_count(ci_snap.format) > 1, 0)) {
             if (!multiplanar_image_add(dev, local_h, vk_format_plane_count(ci_snap.format))) {
-                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
                 zero_out();
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
@@ -4100,14 +4148,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
         }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
             if (added_mp) multiplanar_image_erase(dev, local_h);
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyImage, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
     };
     if (__builtin_expect(!ci_snap.pNext, 1)) {
         VkImage local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         return finish(r, local_h);
     }
     if (!vk_pnext_readable(ci_snap.pNext)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
@@ -4133,7 +4182,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
     }
     if (last_mod < 0) {
         VkImage local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         return finish(r, local_h);
     }
     VkImageCreateInfo c = ci_snap;
@@ -4175,7 +4225,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
     }
     *tail = after_last;
     VkImage local_h = VK_NULL_HANDLE;
-    VkResult r = real_fn(dev, &c, NULL, &local_h);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(dev, &c, NULL, &local_h); }
     return finish(r, local_h);
 }
 
@@ -4195,14 +4246,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
     auto finish = [&](VkResult r, VkBuffer local_h) -> VkResult {
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyBuffer, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyBuffer, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
     };
     if (__builtin_expect(!ci_snap.pNext, 1)) {
         VkBuffer local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         return finish(r, local_h);
     }
     if (!vk_pnext_readable(ci_snap.pNext)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
@@ -4219,7 +4271,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
     }
     if (last_mod < 0) {
         VkBuffer local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         return finish(r, local_h);
     }
     VkBufferCreateInfo c = ci_snap;
@@ -4250,7 +4303,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
     }
     *tail = after_last;
     VkBuffer local_h = VK_NULL_HANDLE;
-    VkResult r = real_fn(dev, &c, NULL, &local_h);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(dev, &c, NULL, &local_h); }
     return finish(r, local_h);
 }
 
@@ -4532,10 +4586,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     if (!ci || !vk_read_val(ci, &ci_snap)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     if (__builtin_expect(!ci_snap.pNext, 1)) {
         VkSemaphore local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
@@ -4556,10 +4611,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     }
     if (last_mod < 0) {
         VkSemaphore local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
@@ -4627,7 +4683,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     }
 
     VkSemaphore sem_h = VK_NULL_HANDLE;
-    VkResult r = real_fn(dev, &c, NULL, &sem_h);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(dev, &c, NULL, &sem_h); }
     if (r == VK_ERROR_INVALID_EXTERNAL_HANDLE && meta.export_types != 0) {
         /* Host ICD lacks OPAQUE_FD_BIT for this semaphore type (e.g. lavapipe): create a local host
          * semaphore and synthesize the Win32/KMT sync handle in Titania. */
@@ -4649,12 +4706,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             s = hdr.pNext;
         }
         *t2 = after_last;
-        r = real_fn(dev, &c2, NULL, &sem_h);
+        { vk_nosuspend ns; r = real_fn(dev, &c2, NULL, &sem_h); }
         if (r == VK_SUCCESS) {
             meta.sw_sem = true;
             meta.sw_sync = tt_kmt_sync_create_sw(meta.initial_value, meta.is_timeline);
             if (!meta.sw_sync) {
-                if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) dfn(dev, sem_h, NULL);
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, sem_h, NULL); }
                 zero_out();
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
@@ -4662,7 +4719,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     }
     if (r != VK_SUCCESS) { zero_out(); return r; }
     if (!tt_poke_copy(out, &sem_h, sizeof sem_h)) {
-        if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) dfn(dev, sem_h, NULL);
+        if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, sem_h, NULL); }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if ((has_export_win32 || meta.export_types) && sem_h != VK_NULL_HANDLE) {
@@ -4693,7 +4750,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             }
         }
         if (!tracked) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) dfn(dev, sem_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, sem_h, NULL); }
             zero_out();
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -4749,10 +4806,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     if (!ci || !vk_read_val(ci, &ci_snap)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     if (__builtin_expect(!ci_snap.pNext, 1)) {
         VkFence local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
@@ -4773,10 +4831,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     }
     if (last_mod < 0) {
         VkFence local_h = VK_NULL_HANDLE;
-        VkResult r = real_fn(dev, &ci_snap, NULL, &local_h);
+        VkResult r;
+        { vk_nosuspend ns; r = real_fn(dev, &ci_snap, NULL, &local_h); }
         if (__builtin_expect(r != VK_SUCCESS, 0)) { zero_out(); return r; }
         if (!tt_poke_copy(out, &local_h, sizeof local_h)) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) dfn(dev, local_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, local_h, NULL); }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         return r;
@@ -4823,10 +4882,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     *tail = after_last;
 
     VkFence fence_h = VK_NULL_HANDLE;
-    VkResult r = real_fn(dev, &c, NULL, &fence_h);
+    VkResult r;
+    { vk_nosuspend ns; r = real_fn(dev, &c, NULL, &fence_h); }
     if (r != VK_SUCCESS) { zero_out(); return r; }
     if (!tt_poke_copy(out, &fence_h, sizeof fence_h)) {
-        if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) dfn(dev, fence_h, NULL);
+        if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, fence_h, NULL); }
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if ((has_export_win32 || meta.export_types) && fence_h != VK_NULL_HANDLE) {
@@ -4852,7 +4912,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             }
         }
         if (!tracked) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) dfn(dev, fence_h, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, fence_h, NULL); }
             zero_out();
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -7765,10 +7825,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     c.enabledExtensionCount = (uint32_t)exts.size(); c.ppEnabledExtensionNames = exts.data();
     PFN_vkCreateDevice real_cd = __atomic_load_n(&tt_real_vkCreateDevice, __ATOMIC_ACQUIRE);
     VkDevice dev = VK_NULL_HANDLE;
-    VkResult r = real_cd(pd, &c, NULL, &dev);
+    VkResult r;
+    { vk_nosuspend ns; r = real_cd(pd, &c, NULL, &dev); }
     if (r != VK_SUCCESS && exts.size() != base_exts.size()) {
         c.enabledExtensionCount = (uint32_t)base_exts.size(); c.ppEnabledExtensionNames = base_exts.data();
-        r = real_cd(pd, &c, NULL, &dev);
+        { vk_nosuspend ns; r = real_cd(pd, &c, NULL, &dev); }
         exts.assign(base_exts.begin(), base_exts.end());
     }
     if (r == VK_SUCCESS) {
@@ -10289,14 +10350,16 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, V
             if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
             uint32_t local_n = cap;
             if (!out) {
-                VkResult res = fn(dev, s, &local_n, NULL);
+                VkResult res;
+                { vk_nosuspend ns; res = fn(dev, s, &local_n, NULL); }
                 if (res >= 0 && !tt_poke_copy(n, &local_n, sizeof local_n)) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, res, true, local_n);
                 return res;
             }
             tt::guest_array<VkImage, 16> local_imgs(cap);
             if (cap && !local_imgs.p) return VK_ERROR_OUT_OF_HOST_MEMORY;
-            VkResult res = fn(dev, s, &local_n, cap ? local_imgs.p : local_imgs.fixed);
+            VkResult res;
+            { vk_nosuspend ns; res = fn(dev, s, &local_n, cap ? local_imgs.p : local_imgs.fixed); }
             if (res >= 0) {
                 uint32_t written = local_n < cap ? local_n : cap;
                 if ((written && !tt_poke_copy(out, local_imgs.p, (size_t)written * sizeof(VkImage))) ||
@@ -10955,28 +11018,37 @@ static inline VkResult wsi_queue_present(VkQueue q, const VkPresentInfoKHR *pi, 
 static bool wsi_gamma_possible(VkDevice dev, const VkSwapchainCreateInfoKHR *ci)
 {
     dev_ref d = dev_of(dev);
+    if (!d) return false;
     VkSurfaceCapabilitiesKHR caps = {};
     VkImageFormatProperties p;
     const VkImageUsageFlags usage = ci->imageUsage | VK_GAMMA_USAGE;
-    return d && __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps) == VK_SUCCESS &&
-           (caps.supportedUsageFlags & usage) == usage &&
-           __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties, __ATOMIC_ACQUIRE)(d->pd, ci->imageFormat, VK_IMAGE_TYPE_2D,
-               VK_IMAGE_TILING_OPTIMAL, usage, 0, &p) == VK_SUCCESS;
+    VkResult rc;
+    { vk_nosuspend ns; rc = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(d->pd, ci->surface, &caps); }
+    if (rc != VK_SUCCESS || (caps.supportedUsageFlags & usage) != usage) return false;
+    {
+        vk_nosuspend ns;
+        rc = __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties, __ATOMIC_ACQUIRE)(d->pd, ci->imageFormat, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, usage, 0, &p);
+    }
+    return rc == VK_SUCCESS;
 }
 static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR sc)
 {
     dev_ref d = dev_of(dev);
     if (!d) return NULL;
     VkPhysicalDeviceMemoryProperties mem;
-    __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE)(d->pd, &mem);
     auto props = __atomic_load_n(&tt_real_vkGetPhysicalDeviceQueueFamilyProperties, __ATOMIC_ACQUIRE);
     uint32_t n = 0;
-    props(d->pd, &n, NULL);
+    {
+        vk_nosuspend ns;
+        __atomic_load_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE)(d->pd, &mem);
+        props(d->pd, &n, NULL);
+    }
     std::vector<VkQueueFamilyProperties> qf;
     if (n) {
         if (!tt::try_vec_grow(qf, n)) return NULL;
         qf.resize(n);
-        props(d->pd, &n, qf.data());
+        { vk_nosuspend ns; props(d->pd, &n, qf.data()); }
     }
     std::vector<vk_queue_family> draw;
     for (const vk_queue_family &f : d->families) {
@@ -11404,7 +11476,7 @@ static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t 
         md_buf[out_n].pNext = NULL;
         out_n++;
     }
-    if (out_n) real_fn(dev, out_n, sc_buf, md_buf);
+    if (out_n) { vk_nosuspend ns; real_fn(dev, out_n, sc_buf, md_buf); }
 }
 static __attribute__((noinline)) VkResult wsi_local_swapchain_status_sysv(VkDevice dev, VkSwapchainKHR s)
 {
@@ -11761,13 +11833,17 @@ static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateIn
     (void)ci;
     PFN_vkEnumerateDeviceExtensionProperties edep = __atomic_load_n(&tt_real_vkEnumerateDeviceExtensionProperties, __ATOMIC_ACQUIRE);
     uint32_t n = 0;
-    if (!edep || edep(pd, NULL, &n, NULL) != VK_SUCCESS || !n) return;
+    if (!edep) return;
+    VkResult erc;
+    { vk_nosuspend ns; erc = edep(pd, NULL, &n, NULL); }
+    if (erc != VK_SUCCESS || !n) return;
     size_t hbytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(VkExtensionProperties), &hbytes)) return;
     std::unique_ptr<VkExtensionProperties[]> have(new (std::nothrow) VkExtensionProperties[n]);
     if (!have) return;
     uint32_t cap = n;
-    if (edep(pd, NULL, &n, have.get()) < 0) return;
+    { vk_nosuspend ns; erc = edep(pd, NULL, &n, have.get()); }
+    if (erc < 0) return;
     if (n > cap) n = cap;
     for (const char *want : remote_exts) {
         bool supported = false, enabled = false;
@@ -11794,13 +11870,16 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDev
         all = all && on;
     }
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
-    d->get_memory_fd = real_gdpa ? (PFN_vkGetMemoryFdKHR)real_gdpa(dev, "vkGetMemoryFdKHR") : NULL;
-    d->import_semaphore_fd = real_gdpa ? (PFN_vkImportSemaphoreFdKHR)real_gdpa(dev, "vkImportSemaphoreFdKHR") : NULL;
-    d->import_fence_fd = real_gdpa ? (PFN_vkImportFenceFdKHR)real_gdpa(dev, "vkImportFenceFdKHR") : NULL;
-    d->get_fence_fd = real_gdpa ? (PFN_vkGetFenceFdKHR)real_gdpa(dev, "vkGetFenceFdKHR") : NULL;
-    d->get_modifier = real_gdpa ? (PFN_vkGetImageDrmFormatModifierPropertiesEXT)real_gdpa(dev, "vkGetImageDrmFormatModifierPropertiesEXT") : NULL;
-    if (real_gdpa && !(d->release = (PFN_vkReleaseSwapchainImagesKHR)real_gdpa(dev, "vkReleaseSwapchainImagesKHR")))
-        d->release = (PFN_vkReleaseSwapchainImagesKHR)real_gdpa(dev, "vkReleaseSwapchainImagesEXT");
+    if (real_gdpa) {
+        vk_nosuspend ns;
+        d->get_memory_fd = (PFN_vkGetMemoryFdKHR)real_gdpa(dev, "vkGetMemoryFdKHR");
+        d->import_semaphore_fd = (PFN_vkImportSemaphoreFdKHR)real_gdpa(dev, "vkImportSemaphoreFdKHR");
+        d->import_fence_fd = (PFN_vkImportFenceFdKHR)real_gdpa(dev, "vkImportFenceFdKHR");
+        d->get_fence_fd = (PFN_vkGetFenceFdKHR)real_gdpa(dev, "vkGetFenceFdKHR");
+        d->get_modifier = (PFN_vkGetImageDrmFormatModifierPropertiesEXT)real_gdpa(dev, "vkGetImageDrmFormatModifierPropertiesEXT");
+        if (!(d->release = (PFN_vkReleaseSwapchainImagesKHR)real_gdpa(dev, "vkReleaseSwapchainImagesKHR")))
+            d->release = (PFN_vkReleaseSwapchainImagesKHR)real_gdpa(dev, "vkReleaseSwapchainImagesEXT");
+    }
     d->ok = all && d->get_memory_fd && d->import_semaphore_fd && d->import_fence_fd && d->get_modifier;
     /* explicit sync: the present fence must be exportable as a sync file */
     auto fp_core = __atomic_load_n(&tt_real_vkGetPhysicalDeviceExternalFenceProperties, __ATOMIC_ACQUIRE);
@@ -11809,7 +11888,7 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDev
     if (d->ok && fence_props && d->get_fence_fd) {
         VkPhysicalDeviceExternalFenceInfo fi = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO, NULL, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT };
         VkExternalFenceProperties fp = { VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES };
-        fence_props(pd, &fi, &fp);
+        { vk_nosuspend ns; fence_props(pd, &fi, &fp); }
         d->sync_fd = (fp.externalFenceFeatures & VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT) != 0;
     }
     bool pushed = false;
@@ -13308,7 +13387,8 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
     if (!f || f->level != 2) return NULL;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     if (!real_gdpa) return NULL;
-    void *host = (void *)real_gdpa(dev, name);   /* respects enabled extensions */
+    void *host = NULL;
+    { vk_nosuspend ns; host = (void *)real_gdpa(dev, name); }   /* respects enabled extensions */
     if (!host) return NULL;
     /* In single-ICD processes, store the direct ICD pointer (host) into *f->real to bypass
      * libvulkan.so.1's loader trampoline. If multiple ICDs exist or two devices resolve different
@@ -13469,11 +13549,15 @@ static VkResult vk_host_create_instance(const VkInstanceCreateInfo *ci, const Vk
     if (has_surface && wayland && !has_headless) {
         PFN_vkEnumerateInstanceExtensionProperties eiep = __atomic_load_n(&tt_real_vkEnumerateInstanceExtensionProperties, __ATOMIC_ACQUIRE);
         uint32_t total = 0;
-        if (eiep && eiep(NULL, &total, NULL) == VK_SUCCESS && total > 0) {
+        VkResult erc = VK_ERROR_INITIALIZATION_FAILED;
+        if (eiep) { vk_nosuspend ns; erc = eiep(NULL, &total, NULL); }
+        if (erc == VK_SUCCESS && total > 0) {
             std::unique_ptr<VkExtensionProperties[]> all(new (std::nothrow) VkExtensionProperties[total]);
             if (all) {
                 uint32_t cap = total;
-                if (eiep(NULL, &total, all.get()) >= 0) {
+                VkResult erc2;
+                { vk_nosuspend ns; erc2 = eiep(NULL, &total, all.get()); }
+                if (erc2 >= 0) {
                     if (total > cap) total = cap;
                     for (uint32_t i = 0; i < total; i++) {
                         if (!strcmp(all[i].extensionName, "VK_EXT_headless_surface")) {
@@ -14010,7 +14094,8 @@ extern "C" PFN_vkVoidFunction tt_vk_host_gdpa(VkDevice dev, const char *name)
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)tt_vk_host_gdpa;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     if (!real_gdpa) return NULL;
-    PFN_vkVoidFunction host = real_gdpa(dev, name);
+    PFN_vkVoidFunction host = NULL;
+    { vk_nosuspend ns; host = real_gdpa(dev, name); }
     if (!host) return NULL;
     if (PFN_vkVoidFunction w = vk_host_dev_intercept(name)) {
         vk_host_record_dev_fn(dev, name, (void *)host);
@@ -14024,7 +14109,8 @@ extern "C" PFN_vkVoidFunction tt_vk_host_gipa(VkInstance inst, const char *name)
     if (!name || !vk_load()) return NULL;
     if (!strcmp(name, "vkGetInstanceProcAddr")) return (PFN_vkVoidFunction)tt_vk_host_gipa;
     if (!strcmp(name, "vkCreateInstance")) return (PFN_vkVoidFunction)vk_host_create_instance;
-    PFN_vkVoidFunction host = host_gipa(inst, name);
+    PFN_vkVoidFunction host = NULL;
+    { vk_nosuspend ns; host = host_gipa(inst, name); }
     if (!host || !inst) return host;
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)tt_vk_host_gdpa;
     if (!strcmp(name, "vkDestroyInstance")) return (PFN_vkVoidFunction)vk_host_destroy_instance;

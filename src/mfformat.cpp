@@ -2005,74 +2005,65 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *da
     bool is_vih2 = repr == FORMAT_VideoInfo2_;
     bool is_wfx = repr == FORMAT_WaveFormatEx;
     bool is_mfvf = repr == FORMAT_MFVideoFormat_;
-    if (out && !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    IMFMediaType_ *null_t = nullptr;
+    if (out && (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &null_t, sizeof null_t))) return E_POINTER;
     if (!is_am && !is_vih && !is_vih2 && !is_wfx && !is_mfvf) {
-        if (out) *out = nullptr;
         return MF_E_UNSUPPORTED_REPRESENTATION;
     }
     if (!data || !out) {
-        if (out) *out = nullptr;
         return E_INVALIDARG;
     }
-    *out = nullptr;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
     if (is_am) {
-        if (!tt_mem_readable(data, sizeof(AM_MEDIA_TYPE_))) { hr = E_INVALIDARG; }
+        AM_MEDIA_TYPE_ am;
+        if (!tt_mem_readable(data, sizeof(AM_MEDIA_TYPE_)) || !tt_peek_copy(&am, data, sizeof am)) { hr = E_INVALIDARG; }
         else {
-            AM_MEDIA_TYPE_ am;
-            memcpy(&am, data, sizeof am);
             hr = tt_MFInitMediaTypeFromAMMediaType(t, &am);
         }
     } else if (is_vih) {
-        if (!tt_mem_readable(data, sizeof(VIDEOINFOHEADER_))) { hr = E_INVALIDARG; }
+        VIDEOINFOHEADER_ vih;
+        if (!tt_mem_readable(data, sizeof(VIDEOINFOHEADER_)) || !tt_peek_copy(&vih, data, sizeof vih)) { hr = E_INVALIDARG; }
         else {
-            VIDEOINFOHEADER_ vih;
-            memcpy(&vih, data, sizeof vih);
             GUID sub = {};
             const GUID *psub = nullptr;
             if (vih.bmi.biCompression && vih.bmi.biCompression != 3 /* BI_BITFIELDS */) { sub = mf_subtype(vih.bmi.biCompression); psub = &sub; }
             hr = tt_MFInitMediaTypeFromVideoInfoHeader(t, &vih, (UINT)sizeof vih, psub);
         }
     } else if (is_vih2) {
-        if (!tt_mem_readable(data, sizeof(VIDEOINFOHEADER2_))) { hr = E_INVALIDARG; }
+        VIDEOINFOHEADER2_ vih2;
+        if (!tt_mem_readable(data, sizeof(VIDEOINFOHEADER2_)) || !tt_peek_copy(&vih2, data, sizeof vih2)) { hr = E_INVALIDARG; }
         else {
-            VIDEOINFOHEADER2_ vih2;
-            memcpy(&vih2, data, sizeof vih2);
             GUID sub = {};
             const GUID *psub = nullptr;
             if (vih2.bmi.biCompression && vih2.bmi.biCompression != 3 /* BI_BITFIELDS */) { sub = mf_subtype(vih2.bmi.biCompression); psub = &sub; }
             hr = tt_MFInitMediaTypeFromVideoInfoHeader2(t, &vih2, (UINT)sizeof vih2, psub);
         }
     } else if (is_wfx) {
-        if (!tt_mem_readable(data, 16)) { hr = E_INVALIDARG; }
+        WORD tag = 0, extra = 0;
+        if (!tt_mem_readable(data, 16) || !tt_peek_copy(&tag, data, sizeof tag)) { hr = E_INVALIDARG; }
         else {
-            WORD tag = 0, extra = 0;
-            memcpy(&tag, data, sizeof tag);
             UINT sz = 16;   /* PCMWAVEFORMAT */
             bool ok = true;
             if (tag != 1 /* WAVE_FORMAT_PCM */) {
-                if (!tt_mem_readable(data, 18)) ok = false;
-                else {
-                    memcpy(&extra, (const BYTE *)data + 16, sizeof extra);
-                    sz = (UINT)(18u + extra);
-                }
+                if (!tt_mem_readable(data, 18) || !tt_peek_copy(&extra, (const BYTE *)data + 16, sizeof extra)) ok = false;
+                else sz = (UINT)(18u + extra);
             }
             if (!ok || !tt_mem_readable(data, sz)) {
                 hr = E_INVALIDARG;
             } else {
                 tt::TryBuf snap;
-                if (!snap.append(data, sz)) hr = E_OUTOFMEMORY;
+                if (!snap.resize(sz)) hr = E_OUTOFMEMORY;
+                else if (!tt_peek_copy(snap.data(), data, sz)) hr = E_INVALIDARG;
                 else hr = init_from_wfx(t, snap.data(), sz);
             }
         }
     } else {   /* FORMAT_MFVideoFormat */
         DWORD sz = 0;
-        if (!tt_mem_readable(data, sizeof sz)) {
+        if (!tt_mem_readable(data, sizeof sz) || !tt_peek_copy(&sz, data, sizeof sz)) {
             hr = E_INVALIDARG;
         } else {
-            memcpy(&sz, data, sizeof sz);
             asm volatile("" : "+r"(sz));
             if (sz < sizeof(MFVIDEOFORMAT_) || !tt_mem_readable(data, sz)) {
                 hr = E_INVALIDARG;
@@ -2080,13 +2071,14 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *da
                 hr = E_OUTOFMEMORY;
             } else {
                 tt::TryBuf snap;
-                if (!snap.append(data, sz)) hr = E_OUTOFMEMORY;
+                if (!snap.resize(sz)) hr = E_OUTOFMEMORY;
+                else if (!tt_peek_copy(snap.data(), data, sz)) hr = E_INVALIDARG;
                 else hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)snap.data(), sz);
             }
         }
     }
     if (hr < 0) { t->Release(); return hr; }
-    *out = t;
+    if (!tt_poke_copy(out, &t, sizeof t)) { t->Release(); return E_POINTER; }
     return S_OK;
 }
 

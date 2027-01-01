@@ -523,17 +523,16 @@ public:
             if (i >= exts_.size()) return MF_E_INVALIDINDEX;
             if (!copy_payload_ext(exts_[i], &e)) return E_OUTOFMEMORY;
         }
-        if (id) *id = e.id;
-        if (data_size) *data_size = e.data_size;
+        if (id && !tt_poke_copy(id, &e.id, sizeof e.id)) return E_POINTER;
+        if (data_size && !tt_poke_copy(data_size, &e.data_size, sizeof e.data_size)) return E_POINTER;
         if (!info_size) return S_OK;
-        if (!tt_mem_writable(info_size, sizeof *info_size)) return E_INVALIDARG;
+        DWORD cap = 0;
+        if (!tt_mem_writable(info_size, sizeof *info_size) || !tt_peek_copy(&cap, info_size, sizeof cap)) return E_INVALIDARG;
         DWORD need = (DWORD)e.info.size();
-        if (!info) { *info_size = need; return S_OK; }
-        if (*info_size < need) { *info_size = need; return MF_E_BUFFERTOOSMALL; }
-        if (need && !tt_mem_writable(info, need)) return E_INVALIDARG;
-        if (need) memcpy(info, e.info.data(), need);
-        *info_size = need;
-        return S_OK;
+        if (!info) return tt_poke_copy(info_size, &need, sizeof need) ? S_OK : E_INVALIDARG;
+        if (cap < need) return tt_poke_copy(info_size, &need, sizeof need) ? MF_E_BUFFERTOOSMALL : E_INVALIDARG;
+        if (need && (!tt_mem_writable(info, need) || !tt_poke_copy(info, e.info.data(), need))) return E_INVALIDARG;
+        return tt_poke_copy(info_size, &need, sizeof need) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI AddPayloadExtension(GUID id, WORD data_size, BYTE *info, DWORD info_size) override
     {
@@ -541,7 +540,8 @@ public:
         PayloadExt e{ id, data_size, {} };
         if (info_size) {
             if (!tt::try_vec_grow(e.info, info_size)) return E_OUTOFMEMORY;
-            e.info.assign(info, info + info_size);
+            e.info.resize(info_size);
+            if (!tt_peek_copy(e.info.data(), info, info_size)) return E_INVALIDARG;
         }
         tt::CallLock l(&lock_);
         if (exts_.size() >= 0xFFFF) return E_INVALIDARG;

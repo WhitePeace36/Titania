@@ -1856,12 +1856,13 @@ static WINAPI HRESULT tt_MFCancelCreateFile(tt::IUnknown *cookie)
 
 /* ================================================================== the media source */
 
-#ifdef TT_HAVE_FFMPEG
 namespace {
 class MediaSource;
 struct IOrigin : tt_mf_ifaces::IMFMediaSourceEx_ { MediaSource *self; };
 
+#ifdef TT_HAVE_FFMPEG
 static size_t av_pkt_bytes(const AVPacket *p) { return (p && p->size > 0) ? (size_t)p->size : 0u; }
+#endif
 
 class SourceStream final : public EventGen<SourceStream, IMFMediaStream_> {
 public:
@@ -1869,16 +1870,18 @@ public:
     MediaSource *owner = nullptr;    /* owning MediaSource (valid for SourceStream's lifetime; delegates COM refs) */
     MediaSource *source = nullptr;   /* active until Shutdown() clears it (guarded by source_lock_, no cyclic ref) */
     IMFStreamDescriptor_ *sd = nullptr;
+#ifdef TT_HAVE_FFMPEG
     int av_index = 0;
     AVStream *st = nullptr;
     TtAvAnnexB annexb;
+    std::deque<AVPacket *> packets;
+    size_t packet_bytes = 0;
+#endif
     struct SampleReq {
         tt::IUnknown *token;
         bool thin;
     };
     bool active = false, was_active = false, eos = false, active_thin = false;
-    std::deque<AVPacket *> packets;
-    size_t packet_bytes = 0;
     std::deque<SampleReq> requests;   /* tokens (nullptr allowed) + requested thin state */
     ~SourceStream();
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
@@ -1910,6 +1913,7 @@ public:
         tt::ScopedLock l(source_lock_);
         return source != nullptr;
     }
+#ifdef TT_HAVE_FFMPEG
     bool push_packet(AVPacket *p)
     {
         if (!tt::try_deque_push_ok(packets)) return false;
@@ -1932,6 +1936,9 @@ public:
         packets.clear();
         packet_bytes = 0;
     }
+#else
+    void clear_packets() {}
+#endif
     void clear()
     {
         clear_packets();
@@ -1958,6 +1965,7 @@ public:
     void shutdown() { shutdown_queue(); }
 };
 
+#ifdef TT_HAVE_FFMPEG
 /* Thin wrapper that masks a >= 2^31 Hz WAV sample rate to 48 kHz for FFmpeg's signed-int wavdec. */
 class WavSrPatchStream final : public tt::Com<WavSrPatchStream, IMFByteStream_> {
     LONG own_refs_ = 1;
@@ -2023,6 +2031,83 @@ public:
     HRESULT WINAPI Flush() override { tt::AppCall a; return inner_.get()->Flush(); }
     HRESULT WINAPI Close() override { tt::AppCall a; return inner_.get()->Close(); }
 };
+#endif
+
+static HRESULT make_pcm_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, IMFSample_ **out)
+{
+    if (!out || n > UINT32_MAX) return E_INVALIDARG;
+    *out = nullptr;
+    IMFSample_ *smp = nullptr;
+    IMFMediaBuffer_ *buf = nullptr;
+    HRESULT hr = tt_mf_create_sample(&smp);
+    if (hr < 0 || !smp) return hr < 0 ? hr : E_OUTOFMEMORY;
+    hr = tt_mf_create_memory_buffer((DWORD)n, &buf);
+    if (hr < 0 || !buf) { smp->Release(); return hr < 0 ? hr : E_OUTOFMEMORY; }
+    BYTE *dst = nullptr;
+    hr = buf->Lock(&dst, nullptr, nullptr);
+    if (hr >= 0 && dst && n) memcpy(dst, data, n);
+    if (hr >= 0) buf->Unlock();
+    if (hr >= 0) hr = buf->SetCurrentLength((DWORD)n);
+    if (hr >= 0) hr = smp->AddBuffer(buf);
+    buf->Release();
+    if (hr < 0) { smp->Release(); return hr; }
+    smp->SetSampleTime(ts);
+    smp->SetSampleDuration(dur);
+    *out = smp;
+    return S_OK;
+}
+
+static bool wav_pread_exact(int fd, uint64_t off, uint8_t *dst, size_t n, size_t *got_out)
+{
+    size_t done = 0;
+    while (done < n) {
+        ssize_t r = pread(fd, dst + done, n - done, (off_t)(off + done));
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    if (got_out) *got_out = done;
+    return done > 0;
+}
+
+static bool wav_bs_read_at(IMFByteStream_ *bs, uint64_t off, uint8_t *dst, size_t n, size_t *got_out, tt::CallRefs *refs = nullptr)
+{
+    if (got_out) *got_out = 0;
+    if (!bs || !n || n > UINT32_MAX) return false;
+    HRESULT shr;
+    { tt::AppCall app; shr = bs->SetCurrentPosition((QWORD)off); }
+    if (shr < 0) return false;
+    BYTE *gbuf = (BYTE *)tt_heap_alloc(n, false);
+    if (!gbuf) return false;
+    if (refs) {
+        refs->hold(gbuf, [](void *p) { tt_heap_free(p); });
+        size_t total = 0;
+        while (total < n) {
+            ULONG got = 0;
+            HRESULT rhr;
+            { tt::AppCall app; rhr = bs->Read(gbuf + total, (ULONG)(n - total), &got); }
+            if (rhr < 0 || got == 0 || got > n - total) break;
+            total += got;
+        }
+        if (total && dst != gbuf) memcpy(dst, gbuf, total);
+        refs->undo(gbuf);
+        if (got_out) *got_out = total;
+        return total > 0;
+    }
+    tt::CallRefs grefs;
+    grefs.hold(gbuf, [](void *p) { tt_heap_free(p); });
+    size_t total = 0;
+    while (total < n) {
+        ULONG got = 0;
+        HRESULT rhr;
+        { tt::AppCall app; rhr = bs->Read(gbuf + total, (ULONG)(n - total), &got); }
+        if (rhr < 0 || got == 0 || got > n - total) break;
+        total += got;
+    }
+    if (total && dst != gbuf) memcpy(dst, gbuf, total);
+    if (got_out) *got_out = total;
+    return total > 0;
+}
 
 static void inspect_pcm_wav_hdr(const std::vector<uint8_t> &buf, bool &bad_pcm, size_t &sr_off, uint32_t &raw_sr)
 {
@@ -2077,8 +2162,18 @@ public:
     std::string url_;
     tt::ComBox<IMFByteStream_> bytes_;
     tt::ComBox<IMFByteStream_> io_bytes_;
+#ifdef TT_HAVE_FFMPEG
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
+#endif
+    bool wav_mode_ = false;
+    bool wav_seekable_ = false;
+    int wav_fd_ = -1;
+    uint64_t wav_data_off_ = 0;
+    uint64_t wav_data_size_ = 0;
+    uint64_t wav_pos_ = 0;
+    uint32_t wav_sr_ = 0;
+    uint32_t wav_block_align_ = 0;
     uint32_t io_active_ = 0;
     bool pending_close_ = false;
     std::vector<SourceStream *> streams_;
@@ -2125,7 +2220,14 @@ public:
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_mf_ifaces::delete_source_ext_state(ex);
         }
+#ifdef TT_HAVE_FFMPEG
         tt_av_close(&self->fmt_, &self->io_);
+#endif
+        if (self->wav_fd_ >= 0) {
+            int fd = self->wav_fd_;
+            self->wav_fd_ = -1;
+            ::close(fd);
+        }
         if (auto *in = self->io_bytes_.detach()) {
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             in->release();
@@ -2159,9 +2261,132 @@ public:
     void grab_ref() { AddRef(); }
     MediaSource() { self = this; }
     ~MediaSource() = default;
+    HRESULT open_wav_fallback(const char *url, IMFByteStream_ *bs, const std::vector<uint8_t> &hdr_buf, bool bs_seekable, uint64_t file_size)
+    {
+        if (hdr_buf.size() < 12 || memcmp(hdr_buf.data(), "RIFF", 4) != 0 || memcmp(hdr_buf.data() + 8, "WAVE", 4) != 0)
+            return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        int fd = -1;
+        if (url && url[0] && !bs) {
+            fd = tt_open_regular_ro(url);
+            if (fd < 0) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+            struct stat st{};
+            if (!fstat(fd, &st) && st.st_size > 0) file_size = (uint64_t)st.st_size;
+        }
+        auto read_at = [&](uint64_t off, uint8_t *dst, size_t n) -> bool {
+            if (off + n <= hdr_buf.size()) { memcpy(dst, hdr_buf.data() + off, n); return true; }
+            size_t got = 0;
+            if (fd >= 0) return wav_pread_exact(fd, off, dst, n, &got) && got == n;
+            if (bs && bs_seekable) return wav_bs_read_at(bs, off, dst, n, &got) && got == n;
+            return false;
+        };
+        auto fail_close = [&](HRESULT hr) -> HRESULT {
+            if (fd >= 0) ::close(fd);
+            return hr;
+        };
+        bool have_fmt = false, have_data = false;
+        GUID sub = MFAudioFormat_PCM;
+        uint16_t ch = 0, bps = 0, valid_bps = 0, hdr_ba = 0;
+        uint32_t sr = 0, ch_mask = 0;
+        uint64_t data_off = 0, data_sz = 0;
+        uint64_t limit = file_size > hdr_buf.size() ? file_size : (uint64_t)hdr_buf.size();
+        for (uint64_t p = 12; p + 8 <= limit; ) {
+            uint8_t chdr[8];
+            if (!read_at(p, chdr, 8)) break;
+            uint32_t csz = tt_rd32_le(chdr + 4);
+            if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16) {
+                uint8_t fbuf[40] = {};
+                size_t want = csz >= 40 ? 40 : 16;
+                if (!read_at(p + 8, fbuf, want)) break;
+                uint16_t tag = tt_rd16_le(fbuf);
+                ch = tt_rd16_le(fbuf + 2);
+                sr = tt_rd32_le(fbuf + 4);
+                hdr_ba = tt_rd16_le(fbuf + 12);
+                bps = tt_rd16_le(fbuf + 14);
+                if (tag == 1u /* WAVE_FORMAT_PCM */) {
+                    sub = MFAudioFormat_PCM;
+                    have_fmt = (ch > 0 && sr > 0 && (bps == 8u || bps == 16u || bps == 24u || bps == 32u));
+                } else if (tag == 3u /* WAVE_FORMAT_IEEE_FLOAT */) {
+                    sub = MFAudioFormat_Float;
+                    have_fmt = (ch > 0 && sr > 0 && (bps == 32u || bps == 64u));
+                } else if (tag == 0xFFFEu /* WAVE_FORMAT_EXTENSIBLE */ && want >= 40) {
+                    valid_bps = tt_rd16_le(fbuf + 18);
+                    ch_mask = tt_rd32_le(fbuf + 20);
+                    GUID sg{};
+                    memcpy(&sg, fbuf + 24, 16);
+                    if (guid_eq(sg, MFAudioFormat_PCM) && (bps == 8u || bps == 16u || bps == 24u || bps == 32u)) {
+                        sub = MFAudioFormat_PCM; have_fmt = (ch > 0 && sr > 0);
+                    } else if (guid_eq(sg, MFAudioFormat_Float) && (bps == 32u || bps == 64u)) {
+                        sub = MFAudioFormat_Float; have_fmt = (ch > 0 && sr > 0);
+                    }
+                }
+            } else if (memcmp(chdr, "data", 4) == 0) {
+                data_off = p + 8;
+                data_sz = csz;
+                have_data = true;
+                if (have_fmt) break;
+            }
+            uint64_t step = 8ull + (uint64_t)csz + ((uint64_t)csz & 1ull);
+            if (step > limit - p) break;
+            p += step;
+        }
+        if (!have_fmt || !have_data) return fail_close(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        uint32_t block_align = (uint32_t)ch * (uint32_t)(bps / 8u);
+        if (!block_align || (hdr_ba && hdr_ba != block_align)) return fail_close(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+        if (file_size > data_off && (data_sz == 0 || data_sz > file_size - data_off)) data_sz = file_size - data_off;
+        data_sz -= data_sz % block_align;
+        constexpr size_t ss_probe = sizeof(SourceStream) + 2u * (512u + 32u * sizeof(void *));
+        SourceStream *s = tt::try_alloc_probe(ss_probe) ? new (std::nothrow) SourceStream : nullptr;
+        if (!s) return fail_close(E_OUTOFMEMORY);
+        s->owner = this;
+        IMFMediaType_ *t = nullptr;
+        if (tt_mf_create_media_type(&t) < 0 || !t) { SourceStream::destroy(s); return fail_close(E_OUTOFMEMORY); }
+        t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        t->SetGUID(MF_MT_SUBTYPE, sub);
+        t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+        t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sr);
+        t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bps);
+        t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align);
+        uint64_t abps = (uint64_t)sr * (uint64_t)block_align;
+        t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, abps > UINT32_MAX ? UINT32_MAX : (UINT32)abps);
+        t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        t->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+        if (ch_mask) t->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, ch_mask);
+        if (valid_bps && valid_bps <= bps) t->SetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, valid_bps);
+        if (tt_mf_create_stream_descriptor(0, 1, &t, &s->sd) < 0 || !s->sd) {
+            t->Release();
+            SourceStream::destroy(s);
+            return fail_close(E_OUTOFMEMORY);
+        }
+        IMFMediaTypeHandler_ *h = nullptr;
+        if (s->sd->GetMediaTypeHandler(&h) >= 0 && h) {
+            h->SetCurrentMediaType(t);
+            h->Release();
+        }
+        t->Release();
+        if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) { SourceStream::destroy(s); return fail_close(E_OUTOFMEMORY); }
+        streams_.push_back(s);
+        IMFStreamDescriptor_ *sd0 = s->sd;
+        HRESULT pd_hr = tt_mf_create_presentation_descriptor(1, &sd0, &pd_);
+        if (pd_hr < 0 || !pd_) return fail_close(pd_hr < 0 ? pd_hr : E_OUTOFMEMORY);
+        pd_->SelectStream(0);
+        uint64_t frames = data_sz / block_align;
+        uint64_t dur = (frames / sr) * 10000000ull + ((frames % sr) * 10000000ull) / sr;
+        pd_->SetUINT64(MF_PD_DURATION, dur);
+        if (file_size) pd_->SetUINT64(MF_PD_TOTAL_FILE_SIZE, file_size);
+        pd_->SetString(MF_PD_MIME_TYPE, (const WCHAR *)u"audio/wav");
+        wav_mode_ = true;
+        wav_fd_ = fd;
+        wav_seekable_ = (fd >= 0) || bs_seekable;
+        wav_data_off_ = data_off;
+        wav_data_size_ = data_sz;
+        wav_pos_ = 0;
+        wav_sr_ = sr;
+        wav_block_align_ = block_align;
+        return S_OK;
+    }
+
     HRESULT open(const char *url, IMFByteStream_ *bs)
     {
-        if (!tt_av_load()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         tt::CallRefs self_pin;
         grab_ref();
         self_pin.hold(this);
@@ -2170,6 +2395,8 @@ public:
         if (bs && !tt::ComBox<IMFByteStream_>::retain(bs, bytes_)) return E_OUTOFMEMORY;
         /* Probe up to 64 KiB at offset 0 BEFORE tt_av_open so byte-stream reads stay 0x40000-aligned and AvIo position stays in sync. */
         std::vector<uint8_t> hdr_buf;
+        bool bs_seekable = false;
+        QWORD bs_len = 0;
         {
             constexpr size_t kMaxProbe = 65536;
             if (url && url[0]) {
@@ -2187,16 +2414,16 @@ public:
                 HRESULT chr;
                 { tt::AppCall app; chr = bs->GetCapabilities(&bscaps); }
                 bool cap_seek = chr < 0 || (bscaps & 4 /* MFBYTESTREAM_IS_SEEKABLE */) != 0;
-                QWORD blen = 0;
+                bs_seekable = cap_seek;
                 HRESULT lhr = E_FAIL, shr = E_FAIL;
                 if (cap_seek) {
                     tt::AppCall app;
-                    lhr = bs->GetLength(&blen);
-                    if (lhr >= 0 && blen > 0)
+                    lhr = bs->GetLength(&bs_len);
+                    if (lhr >= 0 && bs_len > 0)
                         shr = bs->SetCurrentPosition(0);
                 }
-                if (cap_seek && lhr >= 0 && blen > 0 && shr >= 0) {
-                    ULONG want = (ULONG)(blen < kMaxProbe ? blen : kMaxProbe), got = 0;
+                if (cap_seek && lhr >= 0 && bs_len > 0 && shr >= 0) {
+                    ULONG want = (ULONG)(bs_len < kMaxProbe ? bs_len : kMaxProbe), got = 0;
                     BYTE *gbuf = (BYTE *)tt_heap_alloc(want, false);
                     if (gbuf) {
                         tt::CallRefs grefs;
@@ -2210,9 +2437,13 @@ public:
         }
         bool bad_pcm_wav = false;
         size_t wav_sr_off = SIZE_MAX;
-        uint32_t wav_raw_sr = 0, wav_patched_sr = 0;
+        uint32_t wav_raw_sr = 0;
         inspect_pcm_wav_hdr(hdr_buf, bad_pcm_wav, wav_sr_off, wav_raw_sr);
         if (bad_pcm_wav) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+#ifdef TT_HAVE_FFMPEG
+        if (!tt_av_load())
+            return open_wav_fallback(url, bs, hdr_buf, bs_seekable, bs_len);
+        uint32_t wav_patched_sr = 0;
         HRESULT hr = tt_av_open(url, bs, &fmt_, &io_);
         if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE && wav_sr_off != SIZE_MAX && bytes_) {
             WavSrPatchStream *pbs = new (std::nothrow) WavSrPatchStream(bytes_, wav_sr_off);
@@ -2462,6 +2693,10 @@ public:
             free(w);
         }
         return S_OK;
+#else
+        (void)wav_sr_off; (void)wav_raw_sr;
+        return open_wav_fallback(url, bs, hdr_buf, bs_seekable, bs_len);
+#endif
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
@@ -2535,7 +2770,10 @@ public:
         {
             tt::UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            v = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
+            if (wav_mode_) v = 4 /* CAN_PAUSE */ | (wav_seekable_ ? 2 /* CAN_SEEK */ : 0);
+#ifdef TT_HAVE_FFMPEG
+            else v = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
+#endif
         }
         return tt_poke(caps, v) ? S_OK : E_POINTER;
     }
@@ -2563,20 +2801,29 @@ public:
     }
     void drain_pending_close()
     {
+#ifdef TT_HAVE_FFMPEG
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
+#endif
+        int drop_fd = -1;
         tt::ComBox<IMFByteStream_> drop_bs;
         tt::ComBox<IMFByteStream_> drop_io_bs;
         {
             SafeHostLock l(&lock_);
             if (!pending_close_ || io_active_) return;
             pending_close_ = false;
+#ifdef TT_HAVE_FFMPEG
             drop_fmt = fmt_; fmt_ = nullptr;
             drop_io = io_; io_ = nullptr;
+#endif
+            drop_fd = wav_fd_; wav_fd_ = -1;
             drop_bs = std::move(bytes_);
             drop_io_bs = std::move(io_bytes_);
         }
+#ifdef TT_HAVE_FFMPEG
         tt_av_close(&drop_fmt, &drop_io);
+#endif
+        if (drop_fd >= 0) ::close(drop_fd);
     }
     static void io_leave(void *p)
     {
@@ -2588,6 +2835,19 @@ public:
     /* called under io_lock_ with lock_ NOT held */
     void seek_io(LONGLONG t)
     {
+        if (wav_mode_) {
+            tt::UnwindLock l(lock_);
+            if (state_ == SHUTDOWN) return;
+            uint64_t frames = (t <= 0 || !wav_sr_) ? 0
+                : ((uint64_t)t / 10000000ull) * wav_sr_ + (((uint64_t)t % 10000000ull) * wav_sr_) / 10000000ull;
+            uint64_t off = (wav_block_align_ && frames <= wav_data_size_ / wav_block_align_)
+                ? frames * wav_block_align_ : wav_data_size_;
+            wav_pos_ = off;
+            for (auto *s : streams_) s->eos = false;
+            demux_eof_ = false; ended_ = false;
+            return;
+        }
+#ifdef TT_HAVE_FFMPEG
         AVFormatContext *fc = nullptr;
         tt::UnwindUndo undo((void *)nullptr, io_leave, /*at_end=*/true);
         {
@@ -2611,6 +2871,7 @@ public:
             for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
             demux_eof_ = false; ended_ = false;
         }
+#endif
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
@@ -2727,8 +2988,11 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
+#ifdef TT_HAVE_FFMPEG
         AVFormatContext *drop_fmt = nullptr;
         AVIOContext *drop_io = nullptr;
+#endif
+        int drop_fd = -1;
         tt::ComBoxPin<IMFByteStream_> drop_bs;
         tt::ComBoxPin<IMFByteStream_> drop_io_bs;
         {
@@ -2740,18 +3004,26 @@ public:
                 s->clear_packets();
                 s->shutdown();
                 s->detach_source();
+#ifdef TT_HAVE_FFMPEG
                 s->st = nullptr;
+#endif
             }
             if (io_active_) {
                 pending_close_ = true;
             } else {
+#ifdef TT_HAVE_FFMPEG
                 drop_fmt = fmt_; fmt_ = nullptr;
                 drop_io = io_; io_ = nullptr;
+#endif
+                drop_fd = wav_fd_; wav_fd_ = -1;
                 drop_bs.set(std::move(bytes_));
                 drop_io_bs.set(std::move(io_bytes_));
             }
         }
+#ifdef TT_HAVE_FFMPEG
         tt_av_close(&drop_fmt, &drop_io);
+#endif
+        if (drop_fd >= 0) ::close(drop_fd);
         for (;;) {
             tt::IUnknown *tok = nullptr;
             {
@@ -2780,6 +3052,7 @@ public:
         for (auto *s : streams_) if (s->active && !s->requests.empty()) { worker_ = true; ref(); return true; }
         return false;
     }
+#ifdef TT_HAVE_FFMPEG
     /* called under io_lock_ with lock_ NOT held */
     void demux_io()
     {
@@ -2833,15 +3106,122 @@ public:
         free_p.end();
         av.av_packet_free(&p);
     }
+#endif
     struct DeliverDrop {
         tt::IUnknown *token = nullptr;
         IMFSample_ *smp = nullptr;
         std::deque<SourceStream::SampleReq> reqs;
     };
+    void deliver_eos_locked(SourceStream *s, SourceStream::SampleReq req, DeliverDrop &drop)
+    {
+        if (req.thin != s->active_thin) {
+            s->active_thin = req.thin;
+            PROPVARIANT tv = {};
+            tv.vt = VT_INT;
+            tv.lVal = s->active_thin ? 1 : 0;
+            s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
+        }
+        drop.token = req.token;
+        drop.reqs.swap(s->requests);
+        s->eos = true;
+        s->event(MEEndOfStream);
+        bool all = true;
+        for (auto *x : streams_) if (x->active && !x->eos) all = false;
+        if (all && !ended_) { ended_ = true; event(MEEndOfPresentation); }
+    }
+    void deliver_wav_io(SourceStream *s, SourceStream::SampleReq req, DeliverDrop &drop,
+                        tt::CallRefs &io_refs, tt::UnwindUndo &undo)
+    {
+        uint64_t pos = 0, rem = 0;
+        int fd = -1;
+        tt::ComBox<IMFByteStream_> bs_box;
+        {
+            tt::UnwindLock l(lock_);
+            if (state_ == SHUTDOWN) { drop.token = req.token; return; }
+            pos = wav_pos_;
+            rem = pos < wav_data_size_ ? wav_data_size_ - pos : 0;
+            if (rem < wav_block_align_) {
+                deliver_eos_locked(s, req, drop);
+                return;
+            }
+            tt::NoStop ns;
+            fd = wav_fd_;
+            if (fd < 0) bs_box = bytes_;
+            io_active_++;
+            undo.held(this);
+        }
+        IMFByteStream_ *bs_ptr = hold_comref(io_refs, std::move(bs_box));
+        uint64_t target = wav_sr_ >= 10u ? (uint64_t)(wav_sr_ / 10u) : 1024ull;
+        uint64_t chunk = target * wav_block_align_;
+        if (chunk < 4096ull) chunk = ((4096ull + wav_block_align_ - 1ull) / wav_block_align_) * wav_block_align_;
+        if (chunk > 65536ull) chunk = (65536ull / wav_block_align_) * wav_block_align_;
+        if (chunk == 0) chunk = wav_block_align_;
+        if (chunk > rem) chunk = (rem / wav_block_align_) * wav_block_align_;
+        uint8_t *buf = chunk ? (uint8_t *)malloc((size_t)chunk) : nullptr;
+        size_t got = 0;
+        if (buf) {
+            io_refs.hold(buf, free);
+            if (fd >= 0) wav_pread_exact(fd, wav_data_off_ + pos, buf, (size_t)chunk, &got);
+            else if (bs_ptr) wav_bs_read_at(bs_ptr, wav_data_off_ + pos, buf, (size_t)chunk, &got, &io_refs);
+            got -= got % wav_block_align_;
+        }
+        undo.back();
+        {
+            tt::UnwindLock l(lock_);
+            {
+                tt::NoStop ns;
+                if (io_active_ > 0) io_active_--;
+                undo.held(nullptr);
+            }
+            if (state_ == SHUTDOWN) {
+                if (buf) io_refs.undo(buf);
+                drop.token = req.token;
+                return;
+            }
+            if (got == 0) {
+                if (buf) io_refs.undo(buf);
+                deliver_eos_locked(s, req, drop);
+                return;
+            }
+            wav_pos_ = pos + got;
+        }
+        uint64_t start_frames = pos / wav_block_align_;
+        uint64_t got_frames = got / wav_block_align_;
+        LONGLONG ts = (LONGLONG)((start_frames / wav_sr_) * 10000000ull + ((start_frames % wav_sr_) * 10000000ull) / wav_sr_);
+        LONGLONG dur = (LONGLONG)((got_frames / wav_sr_) * 10000000ull + ((got_frames % wav_sr_) * 10000000ull) / wav_sr_);
+        IMFSample_ *smp = nullptr;
+        HRESULT hr = make_pcm_sample(buf, got, ts, dur, &smp);
+        if (buf) io_refs.undo(buf);
+        tt::UnwindLock l(lock_);
+        if (state_ == SHUTDOWN) {
+            drop.token = req.token;
+            drop.smp = smp;
+            return;
+        }
+        if (req.thin != s->active_thin && !req.thin) {
+            s->active_thin = req.thin;
+            PROPVARIANT tv = {};
+            tv.vt = VT_INT;
+            tv.lVal = 0;
+            s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
+        }
+        if (hr < 0) {
+            drop.token = req.token;
+            s->event(MEError_, hr);
+            return;
+        }
+        smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        if (req.token) { smp->SetUnknown(MFSampleExtension_Token, req.token); drop.token = req.token; }
+        s->event_unk(MEMediaSample, smp);
+        drop.smp = smp;
+    }
     /* answers `req` of `s` under io_lock_ (lock_ taken only around short state transitions);
        stashes tokens/samples without allocating under lock_ so worker releases them off-lock */
-    void deliver_io(SourceStream *s, SourceStream::SampleReq req, DeliverDrop &drop)
+    void deliver_io(SourceStream *s, SourceStream::SampleReq req, DeliverDrop &drop,
+                    tt::CallRefs &io_refs, tt::UnwindUndo &io_u)
     {
+        if (wav_mode_) { deliver_wav_io(s, req, drop, io_refs, io_u); return; }
+#ifdef TT_HAVE_FFMPEG
         AVPacket *p = nullptr;
         bool skipped = false;
         AVRational tb = { 1, 10000000 };
@@ -2886,20 +3266,7 @@ public:
                 drop.token = req.token;
                 return;
             }
-            if (req.thin != s->active_thin) {
-                s->active_thin = req.thin;
-                PROPVARIANT tv = {};
-                tv.vt = VT_INT;
-                tv.lVal = s->active_thin ? 1 : 0;
-                s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
-            }
-            drop.token = req.token;
-            drop.reqs.swap(s->requests);
-            s->eos = true;
-            s->event(MEEndOfStream);
-            bool all = true;
-            for (auto *x : streams_) if (x->active && !x->eos) all = false;
-            if (all && !ended_) { ended_ = true; event(MEEndOfPresentation); }
+            deliver_eos_locked(s, req, drop);
             return;
         }
         LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, tb);
@@ -2935,6 +3302,11 @@ public:
         if (token) { smp->SetUnknown(MFSampleExtension_Token, token); drop.token = token; }
         s->event_unk(MEMediaSample, smp);
         drop.smp = smp;
+#else
+        tt::UnwindLock l(lock_);
+        if (state_ == SHUTDOWN) { drop.token = req.token; return; }
+        deliver_eos_locked(s, req, drop);
+#endif
     }
     static void worker_leave(void *p)
     {
@@ -2984,6 +3356,8 @@ public:
             drop.smp = nullptr;
             drop.reqs.clear();
             bool done = false;
+            tt::CallRefs tok_guard;
+            tt::UnwindUndo io_u((void *)nullptr, io_leave, /*at_end=*/true);
             {
                 tt::UnwindLock iol(src->io_lock_);
                 SourceStream *s = nullptr;
@@ -2996,9 +3370,8 @@ public:
                     else { req = s->requests.front(); s->requests.pop_front(); }
                 }
                 if (!done) {
-                    tt::CallRefs tok_guard;
                     if (req.token) tok_guard.hold(req.token, [](void *o) { tt::com_release_safe(static_cast<tt::IUnknown *>(o)); });
-                    src->deliver_io(s, req, drop);
+                    src->deliver_io(s, req, drop, tok_guard, io_u);
                     if (req.token) tok_guard.give(req.token);
                 }
             }
@@ -3360,10 +3733,6 @@ bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs)
     }
     return ok;
 }
-#else
-static HRESULT create_source(const char *, IMFByteStream_ *, IMFMediaSource_ **) { return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
-bool tt_mf_source_origin(tt::IUnknown *, char **url, IMFByteStream_ **bs) { *url = nullptr; *bs = nullptr; return false; }
-#endif
 
 /* ================================================================== the source resolver */
 

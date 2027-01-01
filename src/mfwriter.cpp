@@ -160,10 +160,11 @@ static const GUID *extension_container(const WCHAR *url)
     return nullptr;
 }
 
-#ifdef TT_HAVE_FFMPEG
 namespace {
-constexpr AVRational TB_100NS = { 1, 10000000 };
 constexpr DWORD THROTTLE = 4;   /* samples a stream may have queued before WriteSample waits */
+
+#ifdef TT_HAVE_FFMPEG
+constexpr AVRational TB_100NS = { 1, 10000000 };
 
 /* avcodec_get_supported_config (FFmpeg 7.1+); older ones list the formats in AVCodec */
 typedef int (*supported_config_t)(const AVCodecContext *, const AVCodec *, int, unsigned, const void **, int *);
@@ -219,6 +220,7 @@ AVSampleFormat pcm_format(const GUID &sub, UINT bits)
     if (!tt_guid_eq(sub, MFAudioFormat_PCM)) return AV_SAMPLE_FMT_NONE;
     return bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 16 || !bits ? AV_SAMPLE_FMT_S16 : bits == 32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_NONE;
 }
+#endif
 UINT get_u32(IMFAttributes_ *a, const GUID &k, UINT def)
 {
     if (!a) return def;
@@ -230,6 +232,7 @@ UINT get_u32(IMFAttributes_ *a, const GUID &k, UINT def)
     return hr >= 0 ? v : def;
 }
 
+#ifdef TT_HAVE_FFMPEG
 /* the planes of an uncompressed frame whose first row is at scan0, `pitch` bytes apart (negative:
  * bottom-up, single-plane formats only) */
 void fill_planes(AVPixelFormat pix, bool swap_uv, BYTE *scan0, LONG pitch, int h, uint8_t *data[4], int lines[4])
@@ -243,6 +246,7 @@ void fill_planes(AVPixelFormat pix, bool swap_uv, BYTE *scan0, LONG pitch, int h
         if (swap_uv) { uint8_t *x = data[1]; data[1] = data[2]; data[2] = x; }
     }
 }
+#endif
 
 enum OpKind { OP_SAMPLE, OP_TICK, OP_MARKER, OP_ENDSEG, OP_FLUSH, OP_FINALIZE, OP_QUIT };
 struct Op { OpKind kind; DWORD stream; IMFSample_ *sample; LONGLONG time; void *ctx; DWORD len = 0; };
@@ -646,11 +650,12 @@ struct Stream {
     enum Mode { NONE, PASS, ENCODE, CONVERT } mode = NONE;
     struct MftEntry { GUID cat; MftBox *box; };
     std::vector<MftEntry> mfts;
+#ifdef TT_HAVE_FFMPEG
     AVCodecContext *enc = nullptr;
     AVStream *st = nullptr;
     /* input layout */
-    AVPixelFormat in_pix = AV_PIX_FMT_NONE; bool in_swap = false; int in_w = 0, in_h = 0; LONG in_stride = 0;
-    AVSampleFormat in_sfmt = AV_SAMPLE_FMT_NONE; int in_rate = 0, in_ch = 0, in_block = 0; UINT in_mask = 0;
+    AVPixelFormat in_pix = AV_PIX_FMT_NONE; bool in_swap = false;
+    AVSampleFormat in_sfmt = AV_SAMPLE_FMT_NONE;
     AVRational fps = { 30, 1 };
     SwsContext *sws = nullptr;
     SwrContext *swr = nullptr;
@@ -658,9 +663,12 @@ struct Stream {
     int64_t next_apts = AV_NOPTS_VALUE, last_vpts = AV_NOPTS_VALUE;
     int64_t apts_floor = AV_NOPTS_VALUE;   /* after a Flush: where the audio written so far ends */
     int64_t last_dts = AV_NOPTS_VALUE;     /* PASS into a file: the muxer needs increasing DTS */
-    bool resync = false;                   /* a tick or discontinuity: audio restarts at the next sample's time */
     TtAvOut conv;                   /* CONVERT */
     std::vector<uint8_t> src_copy;  /* tt_av_guard_2d */
+#endif
+    int in_w = 0, in_h = 0; LONG in_stride = 0;
+    int in_rate = 0, in_ch = 0, in_block = 0; UINT in_mask = 0;
+    bool resync = false;                   /* a tick or discontinuity: audio restarts at the next sample's time */
     MF_SINK_WRITER_STATISTICS_ stats = {};
     DWORD queued = 0;               /* samples waiting for the worker */
     DWORD throttled = 0;            /* WriteSample threads waiting on throttle_cond */
@@ -674,12 +682,14 @@ struct Stream {
 
     void close_codec()
     {
+#ifdef TT_HAVE_FFMPEG
         if (enc) av.avcodec_free_context(&enc);
         if (sws) { av.sws_freeContext(sws); sws = nullptr; }
         if (swr) av.swr_free(&swr);
         if (fifo) { av.av_audio_fifo_free(fifo); fifo = nullptr; }
         conv.reset();
         next_apts = last_vpts = AV_NOPTS_VALUE;
+#endif
         mode = NONE;
     }
     void drain_guest()
@@ -757,10 +767,13 @@ public:
     IMFSinkWriterCallback2_ *callback2_ = nullptr;
     bool throttle_ = true, low_latency_ = false, no_converters_ = false;
     /* file */
+#ifdef TT_HAVE_FFMPEG
     AVFormatContext *fmt_ = nullptr;
     AVIOContext *io_ = nullptr;
+#endif
     IMFByteStream_ *bs_ = nullptr;
     bool own_bs_ = false;
+    bool wav_sink_mode_ = false;
     /* media sink */
     IMFMediaSink_ *sink_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
@@ -820,19 +833,21 @@ public:
                 self->streams_.pop_back();
                 delete s;
             }
+#ifdef TT_HAVE_FFMPEG
             if (self->fmt_) { av.avformat_free_context(self->fmt_); self->fmt_ = nullptr; }
             if (self->io_) { av.av_free(self->io_->buffer); av.avio_context_free(&self->io_); }
-            if (self->bs_ && self->own_bs_) {
-                self->own_bs_ = false;
-                if (tt_probe_com_iface(self->bs_, 15, true)) { tt::AppCall app; self->bs_->Close(); }
-            }
-            if (auto *x = self->bs_) { self->bs_ = nullptr; tt::com_release_safe(x); }
+#endif
             if (self->clock_ && !self->clock_stopped_) {
                 self->clock_stopped_ = true;
                 self->clock_->Stop();
             }
             if (auto *x = self->clock_) { self->clock_ = nullptr; x->Release(); }
             if (auto *x = self->sink_) { self->sink_ = nullptr; tt::com_release_safe(x); }
+            if (self->bs_ && self->own_bs_) {
+                self->own_bs_ = false;
+                if (tt_probe_com_iface(self->bs_, 15, true)) { tt::AppCall app; self->bs_->Close(); }
+            }
+            if (auto *x = self->bs_) { self->bs_ = nullptr; tt::com_release_safe(x); }
             if (auto *x = self->callback2_) { self->callback2_ = nullptr; tt::com_release_safe(x); }
             if (auto *x = self->callback_) { self->callback_ = nullptr; tt::com_release_safe(x); }
             cont.end();
@@ -842,8 +857,10 @@ public:
                 self->streams_.pop_back();
                 delete s;
             }
+#ifdef TT_HAVE_FFMPEG
             if (self->fmt_) { av.avformat_free_context(self->fmt_); self->fmt_ = nullptr; }
             if (self->io_) { av.av_free(self->io_->buffer); av.avio_context_free(&self->io_); }
+#endif
         }
         delete self;
     }
@@ -889,6 +906,7 @@ public:
         low_latency_ = get_u32(attrs, MF_LOW_LATENCY, 0) != 0;
         no_converters_ = get_u32(attrs, MF_READWRITE_DISABLE_CONVERTERS, 0) != 0;
     }
+#ifdef TT_HAVE_FFMPEG
     static int io_write(void *opaque, const uint8_t *buf, int n)
     {
         if (!opaque || n < 0 || (n > 0 && !buf)) return AVERROR(EINVAL);
@@ -949,6 +967,12 @@ public:
         fmt_->pb = io_;
         fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
         if (tt_guid_eq(container, MFTranscodeContainerType_FMPEG4)) av.av_opt_set(fmt_->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+        return S_OK;
+    }
+#endif
+    HRESULT open_wav(IMFByteStream_ *bs, bool own)
+    {
+        bs_ = bs; own_bs_ = own; wav_sink_mode_ = true;
         return S_OK;
     }
     HRESULT open_sink(IMFMediaSink_ *sink)
@@ -1046,12 +1070,12 @@ public:
             s->params = params;
         }
         HRESULT hr = S_OK;
+#ifdef TT_HAVE_FFMPEG
         ULONGLONG fs = 0, fr = 0;
         if (s->target->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 || in->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0)
             if ((UINT)fr && (fr >> 32)) s->fps = AVRational{ (int)(fr >> 32), (int)(UINT)fr };
+#endif
         UINT tbits = get_u32(s->target, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
-        bool target_pcm = !video && pcm_format(tsub, tbits) != AV_SAMPLE_FMT_NONE;
-        bool target_raw = video ? tt_av_pixel_format(tsub, &s->in_swap) != AV_PIX_FMT_NONE : target_pcm;
         UINT in_mask = video ? 0 : get_u32(in, MF_MT_AUDIO_CHANNEL_MASK, 0);
         UINT tgt_mask = video ? 0 : get_u32(s->target, MF_MT_AUDIO_CHANNEL_MASK, 0);
         bool same_mask = !in_mask || !tgt_mask || in_mask == tgt_mask;
@@ -1065,9 +1089,18 @@ public:
                 s->in_mask = in_mask;
             }
             s->mode = Stream::PASS;
-            if (fmt_ && video && target_raw) return MF_E_TOPO_CODEC_NOT_FOUND;   /* no raw video in the containers Windows writes */
+#ifdef TT_HAVE_FFMPEG
+            if (fmt_ && video && tt_av_pixel_format(tsub, &s->in_swap) != AV_PIX_FMT_NONE) return MF_E_TOPO_CODEC_NOT_FOUND;   /* no raw video in the containers Windows writes */
+#endif
             return S_OK;
         }
+#ifndef TT_HAVE_FFMPEG
+        (void)hr;
+        return MF_E_TOPO_CODEC_NOT_FOUND;
+#else
+        if (!tt_av_load()) return MF_E_TOPO_CODEC_NOT_FOUND;
+        bool target_pcm = !video && pcm_format(tsub, tbits) != AV_SAMPLE_FMT_NONE;
+        bool target_raw = video ? tt_av_pixel_format(tsub, &s->in_swap) != AV_PIX_FMT_NONE : target_pcm;
         /* the input must be uncompressed */
         if (video) {
             s->in_pix = tt_av_pixel_format(isub, &s->in_swap);
@@ -1098,8 +1131,10 @@ public:
         if ((hr = open_encoder(s, tsub, tbits, in)) < 0) { s->close_codec(); return hr; }
         s->mode = Stream::ENCODE;
         return S_OK;
+#endif
     }
 
+#ifdef TT_HAVE_FFMPEG
     HRESULT open_encoder(Stream *s, const GUID &tsub, UINT tbits, IMFMediaType_ *in)
     {
         AVCodecID id = s->video ? tt_av_codec_of(MFMediaType_Video, tsub)
@@ -1227,6 +1262,7 @@ public:
         st->time_base = s->video ? AVRational{ 1, 90000 } : AVRational{ 1, cp->sample_rate ? cp->sample_rate : 1 };
         return S_OK;
     }
+#endif
 
     /* ---------------------------------------------------------------- the worker */
     static void unwind_worker(void *p)
@@ -1417,6 +1453,9 @@ public:
             if (smp->GetSampleDuration(&d) < 0) d = 0;
         }
         if (s->mode == Stream::PASS || s->mode == Stream::NONE) return pass(s, smp, t, d);
+#ifndef TT_HAVE_FFMPEG
+        return MF_E_TOPO_CODEC_NOT_FOUND;
+#else
         UINT disc = 0;
         if (!s->video) {
             tt::StackGuid sg_disc(MFSampleExtension_Discontinuity);
@@ -1442,6 +1481,7 @@ public:
         refs.undo(b);
         if (hr >= 0) { tt::ScopedLock l(lock_); s->stats.llLastTimestampEncoded = t; s->stats.qwNumSamplesEncoded++; }
         return hr;
+#endif
     }
     HRESULT pass(Stream *s, IMFSample_ *smp, LONGLONG t, LONGLONG d)
     {
@@ -1455,6 +1495,10 @@ public:
             if (!pushed) { tt::com_release_safe(smp); return E_OUTOFMEMORY; }
             return deliver(s, false);
         }
+#ifndef TT_HAVE_FFMPEG
+        (void)t; (void)d;
+        return MF_E_TOPO_CODEC_NOT_FOUND;
+#else
         tt::CallRefs refs;
         IMFMediaBuffer_ *b = nullptr;
         HRESULT hr;
@@ -1504,6 +1548,7 @@ public:
         refs.undo(b);   /* Release */
         if (hr >= 0) processed(s, t, len);
         return hr;
+#endif
     }
     void processed(Stream *s, LONGLONG t, DWORD bytes)
     {
@@ -1512,6 +1557,7 @@ public:
         s->stats.qwNumSamplesProcessed++;
         s->stats.qwByteCountProcessed += bytes;
     }
+#ifdef TT_HAVE_FFMPEG
     HRESULT video_sample(Stream *s, IMFMediaBuffer_ *b, LONGLONG t, LONGLONG d)
     {
         tt::CallRefs refs;
@@ -1714,6 +1760,7 @@ public:
     }
     /* Flush on the worker: the samples not yet given to the sink, and a new encoder (its buffered
      * frames, the resampler and the FIFO are dropped); the timestamps written stay the floor */
+#endif
     void flush_stream(Stream *s)
     {
         {
@@ -1728,6 +1775,7 @@ public:
             }
         }
         if (s->sink && tt_probe_com_iface(s->sink, 13, true)) { tt::AppCall app; s->sink->Flush(); }
+#ifdef TT_HAVE_FFMPEG
         tt::ScopedLock l(lock_);   /* against PlaceEncodingParameters */
         if (s->mode != Stream::ENCODE || !s->input) return;
         int64_t vpts = s->last_vpts, end = s->next_apts != AV_NOPTS_VALUE ? s->next_apts : s->apts_floor;
@@ -1736,7 +1784,9 @@ public:
         s->apts_floor = end;
         s->resync = false;
         if (hr < 0 && error_ >= 0) { error_ = hr; wake_throttled_all_locked(); }
+#endif
     }
+#ifdef TT_HAVE_FFMPEG
     /* converts n input samples (none: the resampler's rest) into the FIFO */
     HRESULT resample(Stream *s, const uint8_t **in, int n)
     {
@@ -1825,6 +1875,7 @@ public:
         if (hr >= 0 && s->sink) hr = deliver(s, end);
         return hr;
     }
+#endif
     /* hands queued samples to the stream sink as it requests them; `all`: waits until none is left */
     HRESULT deliver(Stream *s, bool all)
     {
@@ -1877,19 +1928,24 @@ public:
         HRESULT hr = S_OK;
         for (auto *s : streams_) {
             HRESULT r = S_OK;
+#ifdef TT_HAVE_FFMPEG
             if (s->mode == Stream::ENCODE) {
                 if (!s->video) {
                     if ((r = resample(s, nullptr, 0)) >= 0) r = pump_audio(s, true);
                 }
                 if (r >= 0) r = drain(s, true);
-            } else if (s->sink) r = deliver(s, true);
+            } else
+#endif
+            if (s->sink) r = deliver(s, true);
             if (r < 0 && hr >= 0) hr = r;
         }
+#ifdef TT_HAVE_FFMPEG
         if (fmt_) {
             if (av.av_write_trailer(fmt_) < 0 && hr >= 0) hr = E_FAIL;
             if (bs_) { { tt::AppCall app; own_bs_ ? bs_->Close() : bs_->Flush(); } own_bs_ = false; }
             return hr;
         }
+#endif
         /* a media sink: end the segment of each stream, wait for the sink to answer, finalize it */
         for (auto *s : streams_) {
             { tt::ScopedLock l(lock_); s->marker_seen = false; }
@@ -1936,6 +1992,7 @@ public:
             }
         }
         if (clock_) clock_->Stop();
+        if (wav_sink_mode_ && bs_) { { tt::AppCall app; own_bs_ ? bs_->Close() : bs_->Flush(); } own_bs_ = false; }
         return hr;
     }
 
@@ -1991,17 +2048,42 @@ public:
         refs.hold(target);
         { tt::AppCall app; type->CopyAllItems(target); }
         DWORD stream_id = 0;
+        bool need_wav_sink = false;
         {
             tt::ScopedLock l(lock_);
             if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
-            if (sink_) {
+            if (wav_sink_mode_) {
+                if (video) return MF_E_INVALIDMEDIATYPE;
+                if (sink_ || !streams_.empty()) return MF_E_STREAMSINKS_FIXED;
+                need_wav_sink = true;
+            } else if (sink_) {
                 stream_id = next_stream_id_++;
-            } else if (tt_av_codec_of(major, sub) == AV_CODEC_ID_NONE && pcm_codec(sub, bps) == AV_CODEC_ID_NONE) {
+            }
+#ifdef TT_HAVE_FFMPEG
+            else if (tt_av_codec_of(major, sub) == AV_CODEC_ID_NONE && pcm_codec(sub, bps) == AV_CODEC_ID_NONE) {
                 return MF_E_INVALIDMEDIATYPE;   /* nothing a container can hold */
             }
+#else
+            else {
+                (void)bps;
+                return MF_E_TOPO_CODEC_NOT_FOUND;
+            }
+#endif
         }
+        IMFMediaSink_ *wav_ms = nullptr;
         IMFStreamSink_ *ss = nullptr;
-        if (sink_) {   /* sink_ is immutable for Writer's lifetime */
+        if (need_wav_sink) {
+            typedef HRESULT (WINAPI *wave_sink_t)(IMFByteStream_ *, IMFMediaType_ *, IMFMediaSink_ **);
+            auto create_wav = (wave_sink_t)MFWRITER_CACHED_BUILTIN("mfsrcsnk", "MFCreateWAVEMediaSink");
+            if (!create_wav) return MF_E_TOPO_CODEC_NOT_FOUND;
+            HRESULT hr = create_wav(bs_, target, &wav_ms);
+            if (hr < 0 || !wav_ms) return hr < 0 ? hr : E_FAIL;
+            refs.hold(wav_ms, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSink_ *>(p)); });
+            { tt::AppCall app; hr = wav_ms->GetStreamSinkByIndex(0, &ss); }
+            if (hr < 0 || !ss) return hr < 0 ? hr : E_FAIL;
+            refs.hold(ss, [](void *p) { tt::com_release_safe(static_cast<IMFStreamSink_ *>(p)); });
+            if (!tt_probe_com_iface(ss, 13, true)) return E_INVALIDARG;
+        } else if (sink_) {   /* sink_ is immutable for Writer's lifetime */
             HRESULT hr;
             { tt::AppCall app; hr = sink_->AddStreamSink(stream_id, target, &ss); }
             if (hr < 0) return hr;
@@ -2017,15 +2099,19 @@ public:
         DWORD idx = 0;
         {
             tt::ScopedLock l(lock_);
-            if (state_ != INITIAL) {
+            if (state_ != INITIAL || (need_wav_sink && (sink_ || !streams_.empty()))) {
                 l.unlock();
                 delete s;
-                return MF_E_INVALIDREQUEST;
+                return (need_wav_sink && state_ == INITIAL) ? MF_E_STREAMSINKS_FIXED : MF_E_INVALIDREQUEST;
             }
             if (!tt::try_vec_grow(streams_, streams_.size() + 1)) {
                 l.unlock();
                 delete s;
                 return E_OUTOFMEMORY;
+            }
+            if (need_wav_sink) {
+                sink_ = wav_ms;
+                refs.give(wav_ms);
             }
             idx = (DWORD)streams_.size();
             streams_.push_back(s);
@@ -2082,10 +2168,12 @@ public:
                     old_mfts.swap(s->mfts);
                     new_mode = s->mode;
                     is_video = s->video;
+#ifdef TT_HAVE_FFMPEG
                     if (new_mode == Stream::ENCODE && is_video) {
                         bool yuv = s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P || s->in_pix == AV_PIX_FMT_YUYV422;
                         need_vp = !yuv;
                     }
+#endif
                     if (s->target && snap_target) s->target->CopyAllItems(snap_target);
                 }
             }
@@ -2168,6 +2256,7 @@ public:
         HRESULT hr = S_OK;
         for (auto *s : streams_)
             if (s->mode == Stream::NONE) s->mode = Stream::PASS;   /* no input type: the samples are already in the target type */
+#ifdef TT_HAVE_FFMPEG
         if (fmt_) {
             for (auto *s : streams_) {
                 s->st = av.avformat_new_stream(fmt_, nullptr);
@@ -2179,7 +2268,9 @@ public:
                 } else if ((hr = pass_stream(s, s->st)) < 0) return hr;
             }
             if (av.avformat_write_header(fmt_, nullptr) < 0) return MF_E_INVALIDMEDIATYPE;   /* a codec the container does not hold */
-        } else {
+        } else
+#endif
+        {
             /* the writer's clock on the sink's own time source, or the system's */
             typedef HRESULT (WINAPI *clock_t_)(IMFPresentationClock_ **);
             typedef HRESULT (WINAPI *source_t)(IMFPresentationTimeSource_ **);
@@ -2375,13 +2466,23 @@ public:
         tt::CallRefs self_refs;
         AddRef();
         self_refs.hold(this);
-        IMFMediaSink_ *sk = sink_;   /* immutable after open_sink() */
+        IMFMediaSink_ *sk = nullptr;
         bool use_file_sink = false;
         if (index == MEDIASINK) {
-            if (!sk) {
+            {
                 tt::ScopedLock l(lock_);
-                if (fmt_ && state_ >= WRITING && tt_guid_eq(svc, GUID_NULL_)) use_file_sink = true;
-                else return MF_E_UNSUPPORTED_SERVICE;
+                sk = sink_;
+                if (!sk) {
+#ifdef TT_HAVE_FFMPEG
+                    if (fmt_ && state_ >= WRITING && tt_guid_eq(svc, GUID_NULL_)) use_file_sink = true;
+                    else
+#endif
+                    return MF_E_UNSUPPORTED_SERVICE;
+                }
+            }
+            if (sk) {
+                if (!tt::com_addref_safe(sk)) return E_INVALIDARG;
+                self_refs.hold(sk, [](void *p) { tt::com_release_safe(static_cast<IMFMediaSink_ *>(p)); });
             }
         } else {
             MftBox *box = nullptr;
@@ -2816,7 +2917,6 @@ HRESULT WINAPI FileMediaSink::GetStreamSinkById(DWORD id, IMFStreamSink_ **out)
 static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
 {
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
-    if (!tt_av_load()) return MF_E_TOPO_CODEC_NOT_FOUND;
     constexpr size_t wr_probe = sizeof(Writer) +
         (sizeof(Op) > 512u ? sizeof(Op) : 512u) + 32u * sizeof(void *);
     Writer *w = tt::try_alloc_probe(wr_probe) ? new (std::nothrow) Writer : nullptr;
@@ -2838,16 +2938,26 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
         const GUID *c = ghr >= 0 ? &container : url ? extension_container(url) : nullptr;
         const char *muxer = c ? container_muxer(*c) : nullptr;
         if (!muxer) return E_INVALIDARG;
-        /* an FFmpeg built without that muxer (32-bit distribution builds lack mp4/wav): no writer, and no
-         * empty file left behind */
-        if (!av.av_guess_format(muxer, nullptr, nullptr)) {
-            tt_log("mfwriter: this FFmpeg has no '%s' muxer\n", muxer);
-            return MF_E_TOPO_CODEC_NOT_FOUND;
+        bool is_wav = tt_guid_eq(*c, MFTranscodeContainerType_WAVE);
+        bool use_ffmpeg = false;
+#ifdef TT_HAVE_FFMPEG
+        if (tt_av_load()) {
+            if (av.av_guess_format(muxer, nullptr, nullptr)) use_ffmpeg = true;
+            else if (!is_wav) {
+                tt_log("mfwriter: this FFmpeg has no '%s' muxer\n", muxer);
+                return MF_E_TOPO_CODEC_NOT_FOUND;
+            }
         }
+#endif
+        if (!use_ffmpeg && !is_wav) return MF_E_TOPO_CODEC_NOT_FOUND;
         bool own = !bs;
         if (own && (hr = tt_mf_create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, url, &bs)) < 0) return hr;
         if (!own) { tt::AppCall app; bs->AddRef(); }
-        hr = w->open_file(muxer, *c, bs, own);
+#ifdef TT_HAVE_FFMPEG
+        if (use_ffmpeg) hr = w->open_file(muxer, *c, bs, own);
+        else
+#endif
+        hr = w->open_wav(bs, own);
     }
     if (hr < 0) return hr;
     IMFSinkWriter_ *pub = w;
@@ -2855,12 +2965,6 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
     refs.give(w);
     return S_OK;
 }
-#else
-static HRESULT create_writer(const WCHAR *, IMFByteStream_ *, IMFMediaSink_ *, IMFAttributes_ *, IMFSinkWriter_ **)
-{
-    return tt_mf_started() ? MF_E_TOPO_CODEC_NOT_FOUND : MF_E_PLATFORM_NOT_INITIALIZED;
-}
-#endif
 
 static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
 {

@@ -20,6 +20,7 @@
 #include <optional>
 #include "com.h"
 #include "util/oleaut_decl.h"
+#include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -1353,7 +1354,6 @@ public:
     EvrVideoRenderer evr_{ this };
     EvrEventSink eve_{ this };
     OverlayImpl ov_{ this };
-    static constexpr DWORD kMaxVmrSurfaces = 64;
     struct FrameBuf {
         LONG refs = 1;
         size_t n = 0;
@@ -2834,7 +2834,7 @@ public:
         };
         refs.hold(box_raw, drop_s7);
         auto *front = static_cast<IDirectDrawSurface7_r_ *>(front_raw);
-        DWORD limit = std::min(n, kMaxVmrSurfaces);
+        DWORD limit = n;
         if (!tt::try_vec_grow(box_raw->v, limit ? limit : 1u)) {
             if (tt_probe_com_slots(a7, { 4 })) { tt::AppCall app; a7->FreeSurface(id); }
             return E_OUTOFMEMORY;
@@ -3055,7 +3055,7 @@ public:
             if (hr >= 0) break;
         }
         if (hr >= 0) {
-            DWORD cnt = n ? std::min(n, kMaxVmrSurfaces) : 1u;
+            DWORD cnt = n ? n : 1u;
             Surfaces9Box *acq_raw = new (std::nothrow) Surfaces9Box();
             if (!acq_raw) {
                 { tt::AppCall app; a9->TerminateDevice(id); }
@@ -4741,13 +4741,12 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     if (!info || !n || !s || !tt_mem_writable(info, sizeof(*info)) || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     VMR9AllocationInfo loc{};
     DWORD req_n = 0;
-    memcpy(&loc, info, sizeof(loc));
-    memcpy(&req_n, n, sizeof(req_n));
+    if (!tt_peek_copy(&loc, info, sizeof(loc)) || !tt_peek_copy(&req_n, n, sizeof(req_n))) return E_POINTER;
     if (!req_n || !loc.dwWidth || !loc.dwHeight) return E_INVALIDARG;
     constexpr DWORD offscreen_texture = VMR9AllocFlag_OffscreenSurface | VMR9AllocFlag_TextureSurface;
     if ((loc.dwFlags & offscreen_texture) == offscreen_texture) return E_INVALIDARG;   /* Win11: one kind of surface */
-    if (req_n > VideoRenderer::kMaxVmrSurfaces) return E_OUTOFMEMORY;
     tt::CallRefs refs;
+    tt::BoxVec<IDirect3DSurface9_ *> staged_box;
     VideoRenderer::ApBox *dev_b = nullptr;
     {
         Notify9Pin pin(state_);
@@ -4763,14 +4762,17 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     if (!dev_b) return E_FAIL;
     /* Win11: fewer buffers than MinBuffers allocates none and succeeds (checked after device presence) */
     if (req_n < loc.MinBuffers) { DWORD z = 0; tt_poke_copy(n, &z, sizeof z); return S_OK; }
-    if (!tt_mem_writable(s, (size_t)req_n * sizeof(*s))) return E_POINTER;
+    size_t s_bytes = 0;
+    if (!tt::checked_mul((size_t)req_n, sizeof(*s), &s_bytes) || !tt_mem_writable(s, s_bytes)) return E_POINTER;
+    if (!staged_box.v || !tt::try_vec_grow(*staged_box.v, (size_t)req_n)) return E_OUTOFMEMORY;
+    auto &staged = *staged_box.v;
+    staged.resize((size_t)req_n, nullptr);
     IDirect3DDevice9_ *dev = static_cast<IDirect3DDevice9_ *>(dev_b->p);
     if (!loc.Format) {
         loc.Format = D3DFMT_X8R8G8B8;   /* Win11 reports the format it picked */
         tt_poke_copy(&info->Format, &loc.Format, sizeof(loc.Format));
     }
     UINT fmt = loc.Format;
-    IDirect3DSurface9_ *staged[VideoRenderer::kMaxVmrSurfaces] = {};
     auto rel_com = [](void *x) { tt::com_release_safe(static_cast<tt::IUnknown *>(x)); };
     for (DWORD i = 0; i < req_n; i++) {
         HRESULT hr = E_FAIL;
@@ -4806,14 +4808,14 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
             if (hr >= 0 && sf) refs.hold(sf, rel_com);
         }
         if (hr < 0 || !sf) {
-            tt_poke_zero(s, (size_t)req_n * sizeof(*s));
+            tt_poke_zero(s, s_bytes);
             DWORD z = 0;
             tt_poke_copy(n, &z, sizeof z);   /* Win11: no surfaces on failure */
             return hr < 0 ? hr : E_FAIL;
         }
         staged[i] = sf;
     }
-    if (!tt_poke_copy(s, staged, (size_t)req_n * sizeof(*s))) return E_POINTER;
+    if (!tt_poke_copy(s, staged.data(), s_bytes)) return E_POINTER;
     for (DWORD i = 0; i < req_n; i++) refs.give(staged[i]);
     return S_OK;
 }

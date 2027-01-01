@@ -3303,12 +3303,12 @@ void custom_effects_destroy(void *p) { delete static_cast<CustomRegistry *>(p); 
 HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR *xml, const void *b, UINT32 n, void *factory_fn)
 {
     const GUID *pclsid = tt_refiid_ptr(clsid);
-    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g;
+    if (!pclsid || !tt_peek_copy(&g, pclsid, sizeof(g))) return E_INVALIDARG;
     if (!xml || !factory_fn || !tt_code_callable(factory_fn) || (n && !b)) return E_INVALIDARG;
     if (n && (n > SIZE_MAX / sizeof(PropertyBinding_) || !tt_mem_readable(b, (size_t)n * sizeof(PropertyBinding_)))) return E_INVALIDARG;
     std::u16string xml_u16;
     if (!tt_read_guest_wstr(xml, xml_u16, SIZE_MAX)) return E_INVALIDARG;
-    GUID g = *pclsid;
     if (desc_of(g)) return E_INVALIDARG;
     auto cd = tt::try_make_shared<CustomEffectDesc>();
     if (!cd) return E_OUTOFMEMORY;
@@ -3318,7 +3318,7 @@ HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR 
     if (FAILED(hr)) return hr;
     for (UINT32 i = 0; i < n; i++) {
         PropertyBinding_ bind;
-        memcpy(&bind, (const BYTE *)b + (size_t)i * sizeof(bind), sizeof(bind));
+        if (!tt_peek_copy(&bind, (const BYTE *)b + (size_t)i * sizeof(bind), sizeof(bind))) return E_INVALIDARG;
         if (!bind.propertyName) return D2DERR_INVALID_PROPERTY;
         std::u16string bname_u16;
         if (!tt_read_guest_wstr(bind.propertyName, bname_u16, SIZE_MAX)) return E_INVALIDARG;

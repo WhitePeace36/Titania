@@ -8987,14 +8987,12 @@ public:
             *ppMoniker = nullptr;
         }
         if (!tt_mem_readable(&clsidFilter, sizeof(GUID)) || !Name) return E_POINTER;
+        GUID f{}, cat = CLSID_LegacyAmFilterCategory;
+        if (!tt_probe_peek_copy(&f, &clsidFilter, sizeof(GUID))) return E_POINTER;
+        if (pclsidCategory && (!tt_mem_readable(pclsidCategory, sizeof(GUID)) || !tt_probe_peek_copy(&cat, pclsidCategory, sizeof(GUID))))
+            return E_POINTER;
         std::u16string nm;
         if (!safe_read_wstr(Name, 512, &nm)) return E_POINTER;
-        GUID f{}, cat = CLSID_LegacyAmFilterCategory;
-        memcpy(&f, &clsidFilter, sizeof(GUID));
-        if (pclsidCategory) {
-            if (!tt_mem_readable(pclsidCategory, sizeof(GUID))) return E_POINTER;
-            memcpy(&cat, pclsidCategory, sizeof(GUID));
-        }
         FilterRegEntry e{};
         e.clsid = f;
         e.category = cat;
@@ -9104,7 +9102,7 @@ public:
                 return E_POINTER;
             if (!tt::try_vec_grow(in_types, cnt)) return E_OUTOFMEMORY;
             in_types.resize(cnt);
-            memcpy(in_types.data(), pInputTypes, bytes);
+            if (!tt_probe_peek_copy(in_types.data(), pInputTypes, bytes)) return E_POINTER;
         }
         if (cOutputTypes > 0) {
             size_t cnt = 0, bytes = 0;
@@ -9113,7 +9111,7 @@ public:
                 return E_POINTER;
             if (!tt::try_vec_grow(out_types, cnt)) return E_OUTOFMEMORY;
             out_types.resize(cnt);
-            memcpy(out_types.data(), pOutputTypes, bytes);
+            if (!tt_probe_peek_copy(out_types.data(), pOutputTypes, bytes)) return E_POINTER;
         }
 
         std::vector<FilterRegEntry> matched;
@@ -15778,13 +15776,16 @@ public:
         if (pType && !tt_mem_readable(pType, sizeof(GUID))) return E_POINTER;
         if (pfCompressor && !tt_probe_com_iface(pfCompressor, 3, true)) return E_POINTER;
         if (pfRenderer && !tt_probe_com_iface(pfRenderer, 3, true)) return E_POINTER;
+        GUID cat{};
+        bool has_cat = false;
+        if (pCategory) {
+            if (!tt_probe_peek_copy(&cat, pCategory, sizeof(GUID))) return E_POINTER;
+            has_cat = true;
+        }
         std::shared_ptr<IGraphBuilder_> g_sp;
         HRESULT hr = ensure_graph(&g_sp);
         if (hr < 0) return hr;
 
-        GUID cat{};
-        bool has_cat = false;
-        if (pCategory) { memcpy(&cat, pCategory, sizeof(GUID)); has_cat = true; }
         bool used_smart_tee_preview = false;
         bool source_is_pin = false;
 
@@ -16395,13 +16396,12 @@ public:
      * acquires COM refs outside lock_ (avoiding re-entrancy deadlocks), then
      * decrements snap_inflight_ and wakes any DmoOutPin::Disconnect() draining
      * before it releases detached pin/allocator refs. `refs` holds the references. */
-    bool snap_outputs(tt::CallRefs &refs, tt::BoxVec<OutPinSnap> &out_box, DWORD *out_count)
+    bool snap_outputs(tt::CallRefs &refs, tt::BoxVec<OutPinSnap> &out_box, DWORD *out_count, tt::UnwindUndo &u)
     {
         if (!out_box.v) { if (out_count) *out_count = 0; return false; }
         auto &res = *out_box.v;
         res.clear();
         DWORD nout = 0;
-        tt::UnwindUndo u((void *)nullptr, snap_over, /*at_end=*/true);
         {
             tt::UnwindLock l(lock_);
             size_t out_n = 0;
@@ -16444,13 +16444,12 @@ public:
             }
             if (wake) cond_broadcast();
         }
-        u.end();
         if (out_count) *out_count = nout;
         return true;
     }
 
-    /* Helper called with state_lock_ held by Pause() and Run(). */
-    HRESULT pause_locked()
+    /* Helper called with state_lock_ held by Pause() and Run(). Caller constructs refs/outs_box/snap_u outside state_lock_. */
+    HRESULT pause_locked(tt::CallRefs &refs, tt::BoxVec<OutPinSnap> &outs_box, tt::UnwindUndo &snap_u)
     {
         {
             tt::UnwindLock l(lock_);
@@ -16466,9 +16465,7 @@ public:
         if (hr < 0) return hr;
         /* Commit output allocators before exposing State_Paused so an immediate
          * Receive() sees committed output allocators; roll back on failure. */
-        tt::CallRefs refs;
-        tt::BoxVec<OutPinSnap> outs_box;
-        if (!snap_outputs(refs, outs_box, nullptr)) {
+        if (!snap_outputs(refs, outs_box, nullptr, snap_u)) {
             with_dmo({ 19 }, [](IMediaObject_ *mo) { mo->FreeStreamingResources(); return S_OK; });
             return E_OUTOFMEMORY;
         }
@@ -16508,6 +16505,9 @@ public:
         AddRef();
         tt::CallRefs self_pin;
         self_pin.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
+        tt::CallRefs refs;
+        tt::BoxVec<OutPinSnap> outs_box;
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
         tt::UnwindLock sl(state_lock_);
         {
             tt::UnwindLock l(lock_);
@@ -16519,9 +16519,7 @@ public:
             eos_ = false;
             cond_broadcast();
         }
-        tt::CallRefs refs;
-        tt::BoxVec<OutPinSnap> outs_box;
-        if (snap_outputs(refs, outs_box, nullptr)) {
+        if (snap_outputs(refs, outs_box, nullptr, snap_u)) {
             for (auto &s : *outs_box.v) if (s.alloc && tt_probe_com_slots(s.alloc, { 6 })) { tt::AppCall app; s.alloc->Decommit(); }
         }
 
@@ -16542,14 +16540,20 @@ public:
         AddRef();
         tt::CallRefs self_pin;
         self_pin.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
+        tt::CallRefs refs;
+        tt::BoxVec<OutPinSnap> outs_box;
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
         tt::UnwindLock sl(state_lock_);
-        return pause_locked();
+        return pause_locked(refs, outs_box, snap_u);
     }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
         AddRef();
         tt::CallRefs self_pin;
         self_pin.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
+        tt::CallRefs refs;
+        tt::BoxVec<OutPinSnap> outs_box;
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
         tt::UnwindLock sl(state_lock_);
         bool need_pause = false;
         {
@@ -16559,7 +16563,7 @@ public:
             need_pause = (state_ == State_Stopped);
         }
         if (need_pause) {
-            HRESULT hr = pause_locked();
+            HRESULT hr = pause_locked(refs, outs_box, snap_u);
             if (hr < 0) return hr;
         }
         {
@@ -16694,7 +16698,8 @@ public:
         }
         tt::CallRefs refs;
         tt::BoxVec<OutPinSnap> outs_box;
-        if (!snap_outputs(refs, outs_box, &nout)) return E_OUTOFMEMORY;
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
+        if (!snap_outputs(refs, outs_box, &nout, snap_u)) return E_OUTOFMEMORY;
         const auto &outs = *outs_box.v;
 
         HRESULT hr = S_OK;
@@ -16755,7 +16760,8 @@ public:
         }
         tt::CallRefs refs;
         tt::BoxVec<OutPinSnap> outs_box;
-        if (snap_outputs(refs, outs_box, nullptr)) {
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
+        if (snap_outputs(refs, outs_box, nullptr, snap_u)) {
             for (auto &s : *outs_box.v) if (s.peer && tt_probe_com_slots(s.peer, { 15 })) { tt::AppCall app; s.peer->BeginFlush(); }
         }
         return S_OK;
@@ -16776,7 +16782,8 @@ public:
         }
         tt::CallRefs refs;
         tt::BoxVec<OutPinSnap> outs_box;
-        if (snap_outputs(refs, outs_box, nullptr)) {
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
+        if (snap_outputs(refs, outs_box, nullptr, snap_u)) {
             for (auto &s : *outs_box.v) if (s.peer && tt_probe_com_slots(s.peer, { 16 })) { tt::AppCall app; s.peer->EndFlush(); }
         }
         return S_OK;
@@ -16788,7 +16795,8 @@ public:
         self_pin.hold(this, [](void *x) { static_cast<DmoWrapperFilter *>(x)->Release(); });
         tt::CallRefs refs;
         tt::BoxVec<OutPinSnap> outs_box;
-        if (snap_outputs(refs, outs_box, nullptr)) {
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
+        if (snap_outputs(refs, outs_box, nullptr, snap_u)) {
             for (auto &s : *outs_box.v) if (s.peer && tt_probe_com_slots(s.peer, { 17 })) { tt::AppCall app; s.peer->NewSegment(start, stop, rate); }
         }
         return S_OK;
@@ -16817,7 +16825,8 @@ public:
             }
         }
         tt::BoxVec<OutPinSnap> outs_box;
-        if (!snap_outputs(refs, outs_box, &nout)) {
+        tt::UnwindUndo snap_u((void *)nullptr, snap_over, /*at_end=*/true);
+        if (!snap_outputs(refs, outs_box, &nout, snap_u)) {
             {
                 tt::UnwindLock l(lock_);
                 tt::NoStop ns;
@@ -16886,22 +16895,30 @@ public:
         }
         return E_UNEXPECTED;
     }
-    void destroy() override
+    [[gnu::noinline, gnu::cold]] static void release_dmo_refs(void *p)
     {
-        tt::IUnknown *iu = nullptr;
-        std::shared_ptr<IMediaObject_> old_dmo;
-        std::shared_ptr<IWMResizerProps_> old_rp;
-        {
-            tt::UnwindLock l(lock_);
-            iu = inner_unk_; inner_unk_ = nullptr;
-            old_rp = std::move(rp_);
-            old_dmo = std::move(dmo_);
+        if (!p || tt_unwind_ending) return;
+        auto *f = static_cast<DmoWrapperFilter *>(p);
+        tt::UnwindUndo retry(f, release_dmo_refs);
+        for (;;) {
+            tt::IUnknown *iu = nullptr;
+            std::shared_ptr<IMediaObject_> old_dmo;
+            std::shared_ptr<IWMResizerProps_> old_rp;
+            {
+                tt::UnwindLock l(f->lock_);
+                if (f->rp_) old_rp = std::move(f->rp_);
+                else if (f->dmo_) old_dmo = std::move(f->dmo_);
+                else if (f->inner_unk_) { iu = f->inner_unk_; f->inner_unk_ = nullptr; }
+                else break;
+            }
+            old_rp.reset();
+            old_dmo.reset();
+            if (iu) tt::com_release_safe(iu);
         }
-        old_rp.reset();
-        old_dmo.reset();
-        if (iu) iu->Release();
+        retry.end();
     }
-    ~DmoWrapperFilter() { destroy(); }
+    void destroy() override { release_dmo_refs(this); }
+    ~DmoWrapperFilter() override = default;
 
     HRESULT query_extra(const GUID &iid, void **out) override
     {
@@ -16925,7 +16942,14 @@ public:
             cur_rp = rp_;
         }
         if (iu) {
-            return iu->QueryInterface(iid, out);
+            if (!tt_probe_com_iface(iu, 3, true)) return E_POINTER;
+            void *p = nullptr;
+            HRESULT hr = ds_qi(iu, iid, &p);
+            if (hr >= 0 && p && !ds_poke(out, p)) {
+                tt::com_release_safe(static_cast<tt::IUnknown *>(p));
+                return E_POINTER;
+            }
+            return hr;
         }
         if (cur_dmo && iid == IID_IMediaObject_) {
             AddRef();

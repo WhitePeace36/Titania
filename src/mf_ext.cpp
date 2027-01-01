@@ -3199,7 +3199,10 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
     {
         if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
         tt::TryBuf tmp;
-        if (cb && !tmp.append(data, cb)) return E_OUTOFMEMORY;
+        if (cb) {
+            if (!tmp.resize(cb)) return E_OUTOFMEMORY;
+            if (!tt_peek_copy(tmp.data(), data, cb)) return E_INVALIDARG;
+        }
         tt::ScopedLock l(lock_);
         field.swap(tmp);
         have = true;
@@ -3208,20 +3211,18 @@ class NetCredential final : public tt::Com<NetCredential, IMFNetCredential_> {
     HRESULT get(const tt::TryBuf &field, BYTE *data, DWORD *cb)
     {
         if (!cb) return E_POINTER;
-        if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
-        DWORD cap = *cb;
+        DWORD cap = 0;
+        if (!tt_mem_writable(cb, sizeof *cb) || !tt_peek_copy(&cap, cb, sizeof cap)) return E_INVALIDARG;
         tt::TryBuf snap;
         {
             tt::ScopedLock l(lock_);
             if (field.size() && !snap.append(field.data(), field.size())) return E_OUTOFMEMORY;
         }
         DWORD need = (DWORD)snap.size();
-        if (!data) { *cb = need; return S_OK; }
-        if (cap < need) { *cb = need; return E_NOT_SUFFICIENT_BUFFER; }
-        if (need && !tt_mem_writable(data, need)) return E_INVALIDARG;
-        if (need) memcpy(data, snap.data(), need);
-        *cb = need;
-        return S_OK;
+        if (!data) return tt_poke_copy(cb, &need, sizeof need) ? S_OK : E_INVALIDARG;
+        if (cap < need) return tt_poke_copy(cb, &need, sizeof need) ? E_NOT_SUFFICIENT_BUFFER : E_INVALIDARG;
+        if (need && (!tt_mem_writable(data, need) || !tt_poke_copy(data, snap.data(), need))) return E_INVALIDARG;
+        return tt_poke_copy(cb, &need, sizeof need) ? S_OK : E_INVALIDARG;
     }
 public:
     ~NetCredential() { pthread_mutex_destroy(&lock_); }
