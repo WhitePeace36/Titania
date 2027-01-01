@@ -3835,7 +3835,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
     DWORD state = 0;
     HRESULT hr = DI_OK;
     {
-        tt::SysvScopedLock l(v_->lock);
+        tt::ScopedLock l(v_->lock);
         if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
         else {
             bool any_dl = false, any_play = false;

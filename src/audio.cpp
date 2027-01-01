@@ -2295,7 +2295,7 @@ public:
     struct MixFmt { unsigned rate, channels; DWORD mask; };
     MixFmt mix_format()
     {
-        tt::SysvScopedLock l(be.lock);
+        tt::ScopedLock l(be.lock);
         Device *d = device();
         return { d->rate, d->channels, d->mask };
     }
@@ -3976,7 +3976,7 @@ class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         PlainSessionRef s(cur_session());
-        { tt::SysvScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
+        { tt::ScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
         session_volume_changed(s, &g);
         return S_OK;
     }
@@ -4002,7 +4002,7 @@ public:
     {
         if (!v) return NULL_REF_;
         float val;
-        { PlainSessionRef s(cur_session()); tt::SysvScopedLock l(sess_lock); val = s->master; }
+        { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->master; }
         *v = val;
         return S_OK;
     }
@@ -4011,7 +4011,7 @@ public:
     {
         if (!m) return NULL_REF_;
         BOOL val;
-        { PlainSessionRef s(cur_session()); tt::SysvScopedLock l(sess_lock); val = s->mute; }
+        { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->mute; }
         *m = val;
         return S_OK;
     }
@@ -4111,7 +4111,7 @@ public:
         float val = 0.0f;
         {
             PlainSessionRef s(cur_session());
-            tt::SysvScopedLock l(sess_lock);
+            tt::ScopedLock l(sess_lock);
             if (i >= ch_count_locked(s)) return E_INVALIDARG;
             val = s->chvol[i];
         }
@@ -4130,7 +4130,7 @@ public:
         float tmp[32];
         {
             PlainSessionRef s(cur_session());
-            tt::SysvScopedLock l(sess_lock);
+            tt::ScopedLock l(sess_lock);
             if (n != ch_count_locked(s) || n > 32) return E_INVALIDARG;
             for (UINT32 i = 0; i < n; i++) tmp[i] = s->chvol[i];
         }
@@ -5048,7 +5048,7 @@ public:
     {
         if (!n) return E_POINTER;
         UINT v;
-        { tt::SysvScopedLock l(be.vlock); v = d_->vol.channels; }
+        { tt::ScopedLock l(be.vlock); v = d_->vol.channels; }
         *n = v;
         return S_OK;
     }
@@ -5131,7 +5131,7 @@ public:
         if (!step && !count) return E_POINTER;
         vol_t raw = 0;
         if (step) {
-            tt::SysvScopedLock l(be.vlock);
+            tt::ScopedLock l(be.vlock);
             raw = vol_max(d_->vol);
         }
         if (step) *step = step_of(raw);
@@ -5281,7 +5281,7 @@ public:
 
 class PropertyStore final : public tt::Com<PropertyStore, IPropertyStore> {
     Device *d_;
-    bool is_render() const { tt::SysvScopedLock l(be.lock); return d_->flow == eRender; }
+    bool is_render() const { tt::ScopedLock l(be.lock); return d_->flow == eRender; }
 public:
     explicit PropertyStore(Device *d) : d_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStore }); }
@@ -6121,7 +6121,7 @@ public:
     {
         if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
         DWORD spk = 0x3;
-        { tt::SysvScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
+        { tt::ScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
         return tt_poke(mask, spatial_native_mask(spk)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) override
@@ -6584,7 +6584,7 @@ public:
     {
         if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
         DWORD v;
-        { tt::SysvScopedLock l(be.lock); v = d_->state; }
+        { tt::ScopedLock l(be.lock); v = d_->state; }
         return tt_probe_poke_copy(s, &v, sizeof v) ? S_OK : E_POINTER;
     }
 };

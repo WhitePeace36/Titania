@@ -2236,17 +2236,27 @@ static WINAPI TT_NOSP HRESULT dom_interface_supports_error_info(const GUID &riid
     const GUID *p = tt_refiid_ptr(riid);
     GUID g;
     if (!p || !tt_peek_copy(&g, p, sizeof g)) return S_FALSE;
-    if (same(g, IID_IDispatch_) || same(g, IID_IDispatchEx_) || same(g, IID_Node) ||
-        same(g, IID_Document) || same(g, IID_Document2) || same(g, IID_Document3) ||
-        same(g, IID_Element) || same(g, IID_Attribute) || same(g, IID_Text) ||
-        same(g, IID_Comment) || same(g, IID_PI) || same(g, IID_CDATA) ||
-        same(g, IID_DocumentType) || same(g, IID_Fragment) || same(g, IID_EntityRef) ||
-        same(g, IID_CharacterData) || same(g, IID_NodeList) || same(g, IID_NamedNodeMap) ||
-        same(g, IID_Selection) || same(g, IID_Implementation) || same(g, IID_ParseError) ||
-        same(g, IID_IXMLDOMParseError2) || same(g, IID_ParseErrorCollection_) ||
-        same(g, IID_IXMLDOMNotation) || same(g, IID_IXMLDOMEntity) ||
-        same(g, IID_SchemaCollection) || same(g, IID_SchemaCollection2))
-        return S_OK;
+    uint64_t g0, g1;
+    memcpy(&g0, (const char *)&g, 8);
+    memcpy(&g1, (const char *)&g + 8, 8);
+    static const GUID *const kSupported[] = {
+        &IID_IDispatch_, &IID_IDispatchEx_, &IID_Node,
+        &IID_Document, &IID_Document2, &IID_Document3,
+        &IID_Element, &IID_Attribute, &IID_Text,
+        &IID_Comment, &IID_PI, &IID_CDATA,
+        &IID_DocumentType, &IID_Fragment, &IID_EntityRef,
+        &IID_CharacterData, &IID_NodeList, &IID_NamedNodeMap,
+        &IID_Selection, &IID_Implementation, &IID_ParseError,
+        &IID_IXMLDOMParseError2, &IID_ParseErrorCollection_,
+        &IID_IXMLDOMNotation, &IID_IXMLDOMEntity,
+        &IID_SchemaCollection, &IID_SchemaCollection2,
+    };
+    for (const GUID *s : kSupported) {
+        uint64_t s0, s1;
+        memcpy(&s0, (const char *)s, 8);
+        memcpy(&s1, (const char *)s + 8, 8);
+        if (g0 == s0 && g1 == s1) return S_OK;
+    }
     return S_FALSE;
 }
 template <class Owner> struct MsxSupportErrorInfoTearOff final : ISupportErrorInfo_ {

@@ -414,6 +414,8 @@ static void test_wsi05_audio_mfsinks(void)
                 static const GUID IID_IMFGetService_ = { 0xfa993888, 0x4383, 0x415a, { 0xa9, 0x30, 0xdd, 0x47, 0x2a, 0x8c, 0xf6, 0xf7 } };
                 static const GUID MF_RATE_CONTROL_SERVICE_ = { 0x866fa297, 0xb802, 0x4bf8, { 0x9d, 0xc9, 0x5e, 0x3b, 0x6a, 0x9f, 0x53, 0xc9 } };
                 static const GUID IID_IMFRateSupport_ = { 0x0a9ccdbc, 0xd797, 0x4563, { 0x96, 0x67, 0x94, 0xec, 0x5d, 0x79, 0x29, 0x2d } };
+                static const GUID MR_POLICY_VOLUME_SERVICE_ = { 0x1abaa2ac, 0x9d3b, 0x47c6, { 0xab, 0x48, 0xc5, 0x95, 0x06, 0xde, 0x78, 0x4d } };
+                static const GUID IID_IMFSimpleAudioVolume_ = { 0x089edf13, 0xcf71, 0x4338, { 0x8d, 0x13, 0x9e, 0x56, 0x9d, 0xbd, 0xc3, 0x19 } };
 
                 IUnknown *ts = NULL;
                 if (IUnknown_QueryInterface(sink, &IID_IMFPresentationTimeSource_, (void **)&ts) == S_OK && ts) {
@@ -446,11 +448,17 @@ static void test_wsi05_audio_mfsinks(void)
                     CHECK(((get_svc_t)gvt[3])(gs, &MF_RATE_CONTROL_SERVICE_, &IID_IMFRateSupport_, (void **)&rs) == S_OK && rs,
                           "Services::GetService(RATE_CONTROL)");
                     if (rs) IUnknown_Release(rs);
+                    IUnknown *sv = NULL;
+                    CHECK(((get_svc_t)gvt[3])(gs, &MR_POLICY_VOLUME_SERVICE_, &IID_IMFSimpleAudioVolume_, (void **)&sv) == S_OK && sv,
+                          "Services::GetService(POLICY_VOLUME)");
+                    if (sv) IUnknown_Release(sv);
                     CHECK(((get_svc_t)gvt[3])(gs, &MF_RATE_CONTROL_SERVICE_, &IID_IMFRateSupport_, (void **)(uintptr_t)0x1000) == E_POINTER,
                           "Services::GetService(bad out) -> E_POINTER");
                     if (ro_page) {
                         CHECK(((get_svc_t)gvt[3])(gs, &MF_RATE_CONTROL_SERVICE_, &IID_IMFRateSupport_, (void **)ro_page) == E_POINTER,
                               "Services::GetService(readonly out) -> E_POINTER");
+                        CHECK(((get_svc_t)gvt[3])(gs, &MR_POLICY_VOLUME_SERVICE_, &IID_IMFSimpleAudioVolume_, (void **)ro_page) == E_POINTER,
+                              "Services::GetService(POLICY_VOLUME readonly out) -> E_POINTER");
                     }
                     void *tmp = (void *)(uintptr_t)0x1234;
                     CHECK(((get_svc_t)gvt[3])(gs, (const GUID *)(uintptr_t)0x1000, &IID_IMFRateSupport_, &tmp) == E_INVALIDARG && tmp == NULL,

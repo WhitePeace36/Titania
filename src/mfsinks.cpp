@@ -2136,7 +2136,14 @@ HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void *
         if (!tt_poke_copy(out, &p, sizeof p)) { sink->Release(); return E_POINTER; }
         return S_OK;
     }
-    return sink->r_->service(svc_g, iid_g, out);
+    void *res = nullptr;
+    HRESULT hr = sink->r_->service(svc_g, iid_g, &res);
+    if (hr < 0) return hr;
+    if (!tt_poke_copy(out, &res, sizeof res)) {
+        if (res) static_cast<tt::IUnknown *>(res)->Release();
+        return E_POINTER;
+    }
+    return hr;
 }
 
 /* the activation object every sink comes with */
