@@ -704,6 +704,11 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
     }
     if (restored_sel >= 0 && same_owner) {
         bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0);
+        if (!in_ucall && restored_sel == 0) {
+            uintptr_t glo = tt_low_in_room(*(const uintptr_t *)(teb + TEB_DeallocationStack));
+            uintptr_t ghi = *(const uintptr_t *)(teb + TEB_StackBase);
+            if (glo && ghi > glo && (sp < glo || sp > ghi)) in_ucall = true;
+        }
         *(uint8_t *)(teb + 0x340) = !in_ucall ? 1u : (uint8_t)restored_sel;
     }
 }
@@ -1423,8 +1428,12 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
 #ifdef __x86_64__
-    uintptr_t kcb_teb378 = tt_wine_frame_base ? *(const uintptr_t *)(tt_teb() + 0x378) : 0u;
-    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && kcb_teb378 < tt_wine_frame_base && (*(const uint32_t *)(kcb_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0), 0);
+    uint8_t *kcb_teb = tt_teb();
+    uintptr_t kcb_teb378 = tt_wine_frame_base ? *(const uintptr_t *)(kcb_teb + 0x378) : 0u;
+    bool ucall_paused = __builtin_expect(
+        tt_unix_call_depth != 0 ||
+        (tt_wine_frame_base && ((kcb_teb378 < tt_wine_frame_base && (*(const uint32_t *)(kcb_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0) ||
+                                *(const uint8_t *)(kcb_teb + 0x340) == 0u)), 0);
 #else
     bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
 #endif

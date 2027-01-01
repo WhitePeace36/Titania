@@ -1920,6 +1920,7 @@ static size_t walk_limit(void)
     uintptr_t lo = tt_low_in_room(*(uintptr_t *)(tt_teb() + TEB_DeallocationStack)), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return (hi > lo ? (hi - lo) / 8 : 0) + 4096;   /* (lower: a program's own stack, entered without a DeallocationStack) */
 }
+extern "C" bool tt_fiber_held_sys_bounds(uintptr_t sp, uintptr_t *lo, uintptr_t *hi);
 static bool frame_left(uintptr_t a, uintptr_t sp)
 {
     uintptr_t lo = tt_low_in_room(tt_stack_low(tt_teb())), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
@@ -1931,10 +1932,19 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
         return a >= slo && a <= shi && a < sp;
     if (has_ntb && sp >= nlo && sp <= nhi)
         return a >= nlo && a <= nhi && a < sp;
-    if (lo && hi && !(sp >= lo && sp <= hi))
+    if (lo && hi && !(sp >= lo && sp <= hi)) {
+        uintptr_t hlo = 0, hhi = 0;
+        if (tt_fiber_held_sys_bounds(sp, &hlo, &hhi))
+            return a >= hlo && a <= hhi && a < sp;
         return false;   /* cross-stack target (another fiber) */
+    }
     if (has_sys && a >= slo && a <= shi)
         return true;    /* unwinding from SYSSTACK back to guest stack */
+    {
+        uintptr_t hlo = 0, hhi = 0;
+        if (tt_fiber_held_sys_bounds(a, &hlo, &hhi))
+            return true;    /* unwinding from migrated SYSSTACK back to guest stack */
+    }
     if (has_ntb && a >= nlo && a <= nhi)
         return a < tt_ntb_stack_cur;   /* only unwound bridge frames; outer live bridge frames stay above tt_ntb_stack_cur */
     return (!lo || !hi || (a >= lo && a < hi)) && a < sp;
@@ -2190,8 +2200,12 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     veh_tramp_t tramp = (veh_tramp_t)tt_ntdll_veh_call_thunk();
     return call_veh_common(head, rec, ctx, handled_fn_out, [&](veh_fn fn, EXCEPTION_POINTERS *ep) -> LONG {
         uintptr_t ucall_slot[3];
-        uintptr_t veh_teb378 = (tt_wine_frame_base && tt_thread_has_teb()) ? *(const uintptr_t *)(tt_teb() + 0x378) : 0u;
-        bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && veh_teb378 && veh_teb378 < tt_wine_frame_base && (*(const uint32_t *)(veh_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0), 0);
+        uint8_t *veh_teb = (tt_wine_frame_base && tt_thread_has_teb()) ? tt_teb() : nullptr;
+        uintptr_t veh_teb378 = veh_teb ? *(const uintptr_t *)(veh_teb + 0x378) : 0u;
+        bool ucall_paused = __builtin_expect(
+            tt_unix_call_depth != 0 ||
+            (veh_teb && ((veh_teb378 && veh_teb378 < tt_wine_frame_base && (*(const uint32_t *)(veh_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0) ||
+                         *(const uint8_t *)(veh_teb + 0x340) == 0u)), 0);
         if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
         LONG rr = (tramp && kued_ret_slot)
             ? tt_veh_enter((const void *)fn, ep, kued_ret_slot, (const void *)tramp)
@@ -2231,8 +2245,12 @@ extern "C" void *tt_instr_continue;   /* instrcb.cpp */
 static void __attribute__((noreturn)) continue_execution(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     uintptr_t ucall_slot[3];
-    uintptr_t cur_teb378 = (tt_wine_frame_base && tt_thread_has_teb()) ? *(const uintptr_t *)(tt_teb() + 0x378) : 0u;
-    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && cur_teb378 && cur_teb378 < tt_wine_frame_base && (*(const uint32_t *)(cur_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0), 0);
+    uint8_t *cur_teb = (tt_wine_frame_base && tt_thread_has_teb()) ? tt_teb() : nullptr;
+    uintptr_t cur_teb378 = cur_teb ? *(const uintptr_t *)(cur_teb + 0x378) : 0u;
+    bool ucall_paused = __builtin_expect(
+        tt_unix_call_depth != 0 ||
+        (cur_teb && ((cur_teb378 && cur_teb378 < tt_wine_frame_base && (*(const uint32_t *)(cur_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0) ||
+                     *(const uint8_t *)(cur_teb + 0x340) == 0u)), 0);
     if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
     ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))__atomic_load_n(&tt_instr_continue, __ATOMIC_ACQUIRE))(ctx, FALSE);
     if (__builtin_expect(ucall_paused, 0)) tt_unix_call_unpause(ucall_slot);

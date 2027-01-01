@@ -14,7 +14,6 @@
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/plain_lock.h"
-#include "util/retire_drain.h"
 #include "util/nosuspend.h"
 #include "util/unwind_undo.h"
 #include "util/fiber_tls.h"
@@ -1792,6 +1791,7 @@ public:
         BYTE z = 0;
         tt_poke_copy(result, &z, sizeof z);
         if (!callback || !tt_probe_com_iface(callback, 4, true)) return E_INVALIDARG;
+        drain_retired();
 
         tt::SelfPin<DispatcherQueueImpl> pin(this);
         { tt::AppCall app; callback->AddRef(); }
@@ -2097,15 +2097,15 @@ HRESULT WINAPI ShutdownStartingArgs::GetDeferral(IInspectable **result)
     return S_OK;
 }
 
-static void dq_drain_retired_cb();
-TT_RETIRE_DRAIN_HOOK(g_dq_retire_drain_hook, dq_drain_retired_cb)
+/* Drained strictly at unlocked coremessaging API entry points (never inside TT_RETIRE_DRAIN_HOOK:
+ * FinishState/shutdown/controller cleanup invokes guest COM Release/Invoke and DestroyWindow). */
+static void dq_drain_retired_all();
 
 void DispatcherQueueImpl::dq_retire_finish_state(FinishState *s)
 {
     FinishState *h = __atomic_load_n(&g_retired_finish_states, __ATOMIC_RELAXED);
     do { s->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_finish_states, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_dq_retire_drain_hook);
 }
 
 void DispatcherQueueImpl::dq_retire_shutdown_begin(DispatcherQueueImpl *q)
@@ -2113,7 +2113,6 @@ void DispatcherQueueImpl::dq_retire_shutdown_begin(DispatcherQueueImpl *q)
     DispatcherQueueImpl *h = __atomic_load_n(&g_retired_dq_shutdowns, __ATOMIC_RELAXED);
     do { q->next_retired_shutdown_ = h; }
     while (!__atomic_compare_exchange_n(&g_retired_dq_shutdowns, &h, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_dq_retire_drain_hook);
 }
 
 void DispatcherQueueImpl::drain_retired()
@@ -2121,10 +2120,8 @@ void DispatcherQueueImpl::drain_retired()
     if (__builtin_expect(!__atomic_load_n(&g_retired_finish_states, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_dq_shutdowns, __ATOMIC_ACQUIRE), 1))
         return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_dq_retire_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush_fs(nullptr, [](void *p) {
         auto *rem = static_cast<FinishState *>(p);
         if (!rem) return;
@@ -2133,7 +2130,6 @@ void DispatcherQueueImpl::drain_retired()
         auto *h = __atomic_load_n(&g_retired_finish_states, __ATOMIC_RELAXED);
         do { tail->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_finish_states, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_dq_retire_drain_hook);
     }, /*at_end=*/true);
     tt::UnwindUndo repush_dq(nullptr, [](void *p) {
         auto *rem = static_cast<DispatcherQueueImpl *>(p);
@@ -2143,7 +2139,6 @@ void DispatcherQueueImpl::drain_retired()
         auto *h = __atomic_load_n(&g_retired_dq_shutdowns, __ATOMIC_RELAXED);
         do { tail->next_retired_shutdown_ = h; }
         while (!__atomic_compare_exchange_n(&g_retired_dq_shutdowns, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_dq_retire_drain_hook);
     }, /*at_end=*/true);
     FinishState *fs_list = nullptr;
     DispatcherQueueImpl *dq_list = nullptr;
@@ -2180,7 +2175,7 @@ void DispatcherQueueImpl::drain_retired()
 }
 
 static void dq_drain_retired_ctrls();
-static void dq_drain_retired_cb()
+static void dq_drain_retired_all()
 {
     DispatcherQueueImpl::drain_retired();
     dq_drain_retired_ctrls();
@@ -2410,16 +2405,13 @@ public:
         auto *h = __atomic_load_n(&g_retired_ctrls_, __ATOMIC_RELAXED);
         do { c->next_retired_ = h; }
         while (!__atomic_compare_exchange_n(&g_retired_ctrls_, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_dq_retire_drain_hook);
     }
 
     static void drain_retired()
     {
         if (__builtin_expect(!__atomic_load_n(&g_retired_ctrls_, __ATOMIC_ACQUIRE), 1)) return;
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-            tt_retire_drain_mark(&g_dq_retire_drain_hook);
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
             return;
-        }
         tt::UnwindUndo repush(nullptr, [](void *p) {
             auto *rem = static_cast<DispatcherQueueControllerImpl *>(p);
             if (!rem) return;
@@ -2428,7 +2420,6 @@ public:
             auto *h = __atomic_load_n(&g_retired_ctrls_, __ATOMIC_RELAXED);
             do { tail->next_retired_ = h; }
             while (!__atomic_compare_exchange_n(&g_retired_ctrls_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&g_dq_retire_drain_hook);
         }, /*at_end=*/true);
         tt::UnwindUndo cur_seh(nullptr, finish_seh_release);
         tt::UnwindUndo cur_end(nullptr, [](void *p) {
@@ -2531,6 +2522,7 @@ public:
                     delete this;
                 }
             }
+            dq_drain_retired_all();
         });
         return (ULONG)r;
     }
@@ -2561,6 +2553,7 @@ public:
 
     HRESULT WINAPI ShutdownQueueAsync(IAsyncAction_CM **operation) override
     {
+        dq_drain_retired_all();
         if (!operation || !tt_mem_writable(operation, sizeof(*operation))) return E_POINTER;
         IAsyncAction_CM *nul = nullptr;
         if (!tt_probe_poke_copy(operation, &nul, sizeof(nul))) return E_POINTER;
@@ -2572,6 +2565,7 @@ static void dq_drain_retired_ctrls() { DispatcherQueueControllerImpl::drain_reti
 
 HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **out)
 {
+    dq_drain_retired_all();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (options.dwSize != sizeof(DispatcherQueueOptions_)) return E_INVALIDARG;
     if (options.threadType != DQTYPE_DEDICATED_ && options.threadType != DQTYPE_CURRENT_) return E_INVALIDARG;
@@ -2751,6 +2745,7 @@ HRESULT WINAPI DqStaticsTearOff::GetRuntimeClassName(HSTRING *name) { return own
 HRESULT WINAPI DqStaticsTearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }
 HRESULT WINAPI DqStaticsTearOff::GetForCurrentThread(IDispatcherQueue_CM **result)
 {
+    dq_drain_retired_all();
     if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
     *result = nullptr;
     DWORD tid = cm_current_tid();
@@ -2833,6 +2828,7 @@ HRESULT WINAPI DqcStaticsTearOff::CreateOnDedicatedThread(IDispatcherQueueContro
 
 HRESULT dq_factory(const GUID &iid, void **out)
 {
+    dq_drain_retired_all();
     if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
     static DispatcherQueueFactory *cached = nullptr;
     DispatcherQueueFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -2848,6 +2844,7 @@ HRESULT dq_factory(const GUID &iid, void **out)
 
 HRESULT dqc_factory(const GUID &iid, void **out)
 {
+    dq_drain_retired_all();
     if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
     static DispatcherQueueControllerFactory *cached = nullptr;
     DispatcherQueueControllerFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -2951,6 +2948,7 @@ static WINAPI HRESULT tt_CreateDispatcherQueueForCurrentThread(IDispatcherQueueC
 
 static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM **result)
 {
+    dq_drain_retired_all();
     if (!result || !tt_mem_writable(result, sizeof(*result)) ||
         !tt_poke(result, (IDispatcherQueue_CM *)nullptr))
         return E_POINTER;

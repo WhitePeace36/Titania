@@ -2306,6 +2306,7 @@ static void dead_threads_push(tt_thread *t)
     __atomic_store_n(&dead_threads, t, __ATOMIC_RELEASE);
     dead_lock_leave();
 }
+extern "C" bool tt_fiber_owner_pinned(uint64_t serial);
 static void reap_threads(tt_thread *ended, bool push = true)
 {
     if (!ended && !__atomic_load_n(&dead_threads, __ATOMIC_ACQUIRE)) return;
@@ -2323,7 +2324,7 @@ static void reap_threads(tt_thread *ended, bool push = true)
     while (cand) {
         tt_thread *l = cand;
         cand = l->reap_next;
-        if (l != ended && pthread_tryjoin_np(l->pthread, NULL) == 0) {
+        if (l != ended && !tt_fiber_owner_pinned(l->serial) && pthread_tryjoin_np(l->pthread, NULL) == 0) {
             l->reap_next = gone;
             gone = l;
         } else {

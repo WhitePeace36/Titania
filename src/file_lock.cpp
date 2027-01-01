@@ -289,18 +289,29 @@ static void fl_unlist(tt_flocks *l, fl_kwait &w)   /* flocks_m held */
 static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock busy, bool excl)
 {
     int fd = -1;
+    tt::UnwindUndo fd_undo(nullptr, [](void *p) { close((int)(intptr_t)p - 1); }, /*at_end=*/true);
     if (fl_dummy() >= 0) {
-        if (excl) fd = fcntl(l->kfd, F_DUPFD_CLOEXEC, 3);
-        else {   /* (opened outside l->mu, a no-suspend region) */
+        if (excl) {
+            tt::NoStop ns;
+            fd = fcntl(l->kfd, F_DUPFD_CLOEXEC, 3);
+            if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
+        } else {   /* (opened outside l->mu, a no-suspend region) */
             uint32_t g = __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST);
             fl_unlock(l);
             char p[48]; snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
-            do fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
+            {
+                tt::NoStop ns;
+                do fd = open(p, O_RDONLY | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
+                if (fd >= 0) fd_undo.held((void *)(intptr_t)(fd + 1));
+            }
             fl_lock(l);
-            if (g != __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST)) { if (fd >= 0) close(fd); return; }
+            if (g != __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST)) {
+                if (fd >= 0) { tt::NoStop ns; fd_undo.end(); close(fd); }
+                return;
+            }
         }
     }
-    if (fd < 0) { fl_pause(l); return; }
+    if (fd < 0) { fd_undo.end(); fl_pause(l); return; }
     tt_iowake_prepare();
     pid_t self_tid = 0;
     if (tt_thread_has_teb()) self_tid = __atomic_load_n(&tt_current()->tid, __ATOMIC_RELAXED);
@@ -309,9 +320,17 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
         if (!tls_tid) tls_tid = (pid_t)syscall(SYS_gettid);
         self_tid = tls_tid;
     }
-    if (!tt::try_vec_grow(l->kw, l->kw.size() + 1u)) { close(fd); fl_pause(l); return; }
-    w = { fd, self_tid, excl, true, false };
-    l->kw.push_back(&w);
+    if (!tt::try_vec_grow(l->kw, l->kw.size() + 1u)) {
+        { tt::NoStop ns; fd_undo.end(); close(fd); }
+        fl_pause(l);
+        return;
+    }
+    {
+        tt::NoStop ns;
+        fd_undo.end();
+        w = { fd, self_tid, excl, true, false };
+        l->kw.push_back(&w);
+    }
     tt_nosuspend_enter();
     fl_unlock(l);
     sigset_t m, old;

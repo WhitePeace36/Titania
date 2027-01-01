@@ -5305,9 +5305,9 @@ struct AsyncState {
 };
 tt::FiberVal<AsyncState *> AsyncState::tl_state;
 __thread uint64_t AsyncState::tl_thr_run_id;
+/* Drained strictly at unlocked wmvcore entry points (never inside TT_RETIRE_DRAIN_HOOK:
+ * AsyncState::destroy joins worker threads and invokes guest COM Release). */
 static AsyncState *g_retired_wmv_states = nullptr;
-static void wmv_drain_retired_states() { AsyncState::drain_retired_states(); }
-TT_RETIRE_DRAIN_HOOK(g_wmv_state_drain_hook, wmv_drain_retired_states)
 static void wmv_repush_retired_states(void *p)
 {
     auto *list = static_cast<AsyncState *>(p);
@@ -5317,22 +5317,18 @@ static void wmv_repush_retired_states(void *p)
     AsyncState *head = __atomic_load_n(&g_retired_wmv_states, __ATOMIC_RELAXED);
     do { tail->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_wmv_states, &head, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_wmv_state_drain_hook);
 }
 void AsyncState::retire_state(AsyncState *s)
 {
     AsyncState *head = __atomic_load_n(&g_retired_wmv_states, __ATOMIC_RELAXED);
     do { s->next_retired = head; }
     while (!__atomic_compare_exchange_n(&g_retired_wmv_states, &head, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_wmv_state_drain_hook);
 }
 void AsyncState::drain_retired_states()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_wmv_states, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_wmv_state_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, wmv_repush_retired_states, /*at_end=*/true);
     AsyncState *list = nullptr;
     {
@@ -5732,6 +5728,7 @@ public:
     explicit AsyncReader(AsyncState *st) : st_(st) {}
     HRESULT open(const WCHAR *url, IStream_ *stm, IWMReaderCallback_ *cb, void *ctx)
     {
+        AsyncState::drain_retired_states();
         if ((!url && !stm) || !cb) return E_INVALIDARG;
         std::u16string url_w;
         std::string saved_url;
@@ -5899,6 +5896,7 @@ public:
     }
     HRESULT start(QWORD t, QWORD dur, float rate, void *ctx)
     {
+        AsyncState::drain_retired_states();
         if (!(rate > 0)) return E_INVALIDARG;
         if ((LONGLONG)t < 0 && t != WM_START_CURRENTPOSITION) return E_INVALIDARG;
         if ((LONGLONG)dur < 0) dur = 0;   /* past any end: to the end */
@@ -8125,6 +8123,7 @@ static void wmv_raise_av(ULONG_PTR write, ULONG_PTR addr)
 
 static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader_ **out)
 {
+    AsyncState::drain_retired_states();
     if (!out || !tt_mem_writable(out, sizeof(*out))) { wmv_raise_av(1, (ULONG_PTR)out); return E_POINTER; }
     auto *obj = new (std::nothrow) SyncReader;
     if (!obj) return E_OUTOFMEMORY;
@@ -8135,6 +8134,7 @@ static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader
 static WINAPI HRESULT tt_WMCreateSyncReaderPriv(IWMSyncReader_ **out) { return tt_WMCreateSyncReader(nullptr, 0, out); }
 static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
 {
+    AsyncState::drain_retired_states();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     AsyncState *st = new (std::nothrow) AsyncState;
     if (!st) return E_OUTOFMEMORY;
