@@ -1845,6 +1845,8 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     __atomic_store_n(&shutdown_threads_dead, 1, __ATOMIC_RELEASE);
     tt_look_wake();
     alarm(5);   /* (again: a thread stopped in its debug event had put it off, send_event) */
+    set_shutdown_phase("audio_exit");
+    tt_audio_process_exit();
     /* Win11 26100 (kernel32:loader Phase 5): ExitProcess acquires FastPebLock directly and
      * intentionally deadlocks (never running DLL_PROCESS_DETACH) if a terminated thread held it. */
     set_shutdown_phase("fast_peb_lock");

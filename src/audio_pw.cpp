@@ -29,6 +29,7 @@
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/props.h>
 #include <spa/pod/builder.h>
@@ -54,6 +55,7 @@ struct { PW_FUNCS(PW_DECL) } pw;
 /* nullptr, or why libpipewire is unusable */
 void *pw_lib;
 extern "C" void tt_nostop_refresh(void);
+extern "C" void tt_audio_signal_arm(void);
 const char *load_pw()
 {
     void *h = dlopen("libpipewire-0.3.so.0", RTLD_NOW | RTLD_LOCAL);
@@ -826,6 +828,14 @@ public:
         LoopLock l;
         if (s_ && !is_invalidated() && __atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTED)
             pw.p_pw_stream_flush(s_, false);
+        static const int test_hold_ms = []() {
+            const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_PW_HOLD_LOCK_MS");
+            return (h && !strcmp(h, "1") && v) ? atoi(v) : 0;
+        }();
+        if (__builtin_expect(test_hold_ms > 0, 0)) {
+            struct timespec ts = { test_hold_ms / 1000, (long)(test_hold_ms % 1000) * 1000000L }, rem = {};
+            while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
+        }
     }
     uint32_t WINAPI TT_NOSP buffered_frames(uint32_t period) override
     {
@@ -993,6 +1003,7 @@ public:
         context = ctx;
         __atomic_store_n(&loop, lp, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&pw_shutting_down, __ATOMIC_SEQ_CST)) { fail = "process exiting"; return false; }
+        tt_audio_signal_arm();
         LoopLock l;
         if (connect_locked()) return true;
         if (__atomic_load_n(&core_state, __ATOMIC_ACQUIRE) == CORE_CONNECTING) fail = "the PipeWire server does not answer";
@@ -1137,36 +1148,98 @@ public:
     void set_mute(const std::string &device, int flow, bool mute) override { set_props(device, flow, nullptr, mute); }
 };
 
+uint32_t pw_exit_done = 0;
+
+void *audio_exit_worker(void *)
+{
+    pw_thread_loop *lp = __atomic_load_n(&loop, __ATOMIC_ACQUIRE);
+    if (lp) {
+        LoopLock l;
+        __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
+        set_retry_locked(false);
+        std::vector<PwStream *> dead_streams;
+        dead_streams.swap(active_streams);
+        for (PwStream *s : dead_streams) destroy_stream_locked(s);
+        for (Node *n : nodes)
+            if (n->proxy) spa_hook_remove(&n->listener);
+        nodes.clear();
+        if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
+        if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
+        if (core) {
+            if (registry) spa_hook_remove(&registry_listener);
+            spa_hook_remove(&core_listener);
+            pw.p_pw_core_disconnect(core);   /* destroys registry & bound proxies, closes PipeWire socket */
+            core = nullptr;
+            registry = nullptr;
+        }
+        pw.p_pw_thread_loop_signal(lp, false);
+    }
+    __atomic_store_n(&pw_exit_done, 1u, __ATOMIC_RELEASE);
+    tt_futex_wake(&pw_exit_done, INT_MAX);
+    return nullptr;
+}
+
 } // namespace
 
 Backend *tt_audio_be::make_pipewire_backend() { return new (std::nothrow) PwBackend(); }
 
 /* Disconnect active PipeWire streams and core before _exit() / exit_mm() so the server drops
  * our PW_STREAM_FLAG_RT_PROCESS node immediately instead of xrunning the shared sink while the
- * kernel tears down the process address space. Safe from any thread; idempotent. */
+ * kernel tears down the process address space. Runs locked teardown on a detached helper thread
+ * with a bounded 200 ms wait so a wedged/dead holder of LoopLock or audio locks can never hang
+ * exit, and racing exiters wait for the in-flight teardown rather than exiting prematurely. */
 extern "C" void tt_audio_process_exit(void)
 {
-    if (__atomic_exchange_n(&pw_shutting_down, true, __ATOMIC_SEQ_CST)) return;
+    bool first = !__atomic_exchange_n(&pw_shutting_down, true, __ATOMIC_SEQ_CST);
     __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
     pw_thread_loop *lp = __atomic_load_n(&loop, __ATOMIC_SEQ_CST);
-    if (!lp || pw_loop_depth > 0 || pw.p_pw_thread_loop_in_thread(lp)) return;
-    LoopLock l;
-    __atomic_store_n(&core_state, CORE_DEAD, __ATOMIC_RELEASE);
-    set_retry_locked(false);
-    std::vector<PwStream *> dead_streams;
-    dead_streams.swap(active_streams);
-    for (PwStream *s : dead_streams) destroy_stream_locked(s);
-    for (Node *n : nodes)
-        if (n->proxy) spa_hook_remove(&n->listener);
-    nodes.clear();
-    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
-    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
-    if (core) {
-        if (registry) spa_hook_remove(&registry_listener);
-        spa_hook_remove(&core_listener);
-        pw.p_pw_core_disconnect(core);   /* destroys registry & bound proxies, closes PipeWire socket */
-        core = nullptr;
-        registry = nullptr;
+    if (!lp) {
+        if (first) {
+            __atomic_store_n(&pw_exit_done, 1u, __ATOMIC_RELEASE);
+            tt_futex_wake(&pw_exit_done, INT_MAX);
+        }
+        return;
     }
-    pw.p_pw_thread_loop_signal(lp, false);
+    if (first) {
+        if (pw_loop_depth > 0 || pw.p_pw_thread_loop_in_thread(lp)) {
+            __atomic_store_n(&pw_exit_done, 1u, __ATOMIC_RELEASE);
+            tt_futex_wake(&pw_exit_done, INT_MAX);
+            return;
+        }
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        long min_stk = sysconf(_SC_THREAD_STACK_MIN);
+        size_t stk_sz = (min_stk > 0 && (size_t)min_stk > (128u << 10)) ? (size_t)min_stk : (128u << 10);
+        pthread_attr_setstacksize(&attr, stk_sz);
+        sigset_t all, prev;
+        sigfillset(&all);
+        sigdelset(&all, SIGSEGV);
+        sigdelset(&all, SIGBUS);
+        sigdelset(&all, SIGFPE);
+        sigdelset(&all, SIGILL);
+        sigdelset(&all, SIGABRT);
+        pthread_sigmask(SIG_SETMASK, &all, &prev);
+        pthread_t th;
+        int rc = pthread_create(&th, &attr, audio_exit_worker, nullptr);
+        pthread_sigmask(SIG_SETMASK, &prev, nullptr);
+        pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            __atomic_store_n(&pw_exit_done, 1u, __ATOMIC_RELEASE);
+            tt_futex_wake(&pw_exit_done, INT_MAX);
+            return;
+        }
+    }
+    struct timespec dl = {};
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_nsec += 200000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000L; }
+    while (!__atomic_load_n(&pw_exit_done, __ATOMIC_ACQUIRE)) {
+        struct timespec now = {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t rem_ns = (int64_t)(dl.tv_sec - now.tv_sec) * 1000000000LL + (dl.tv_nsec - now.tv_nsec);
+        if (rem_ns <= 0) break;
+        struct timespec rel = { (time_t)(rem_ns / 1000000000LL), (long)(rem_ns % 1000000000LL) };
+        if (tt_futex_wait(&pw_exit_done, 0u, &rel) < 0 && errno == ETIMEDOUT) break;
+    }
 }

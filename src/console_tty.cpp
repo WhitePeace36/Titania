@@ -212,7 +212,13 @@ void raise_default(int sig)
     pthread_sigmask(SIG_UNBLOCK, &s, nullptr);
     raise(sig);
 }
-void on_end(int sig, siginfo_t *, void *) { tt_console_exit(); raise_default(sig); }
+extern "C" bool tt_debug_signal_dump(int sig);
+void on_end(int sig, siginfo_t *, void *)
+{
+    tt_console_exit();
+    if ((sig == SIGTERM || sig == SIGHUP) && tt_debug_signal_dump(sig)) return;
+    raise_default(sig);
+}
 void on_stop(int sig, siginfo_t *, void *)
 {
     const int e = errno;

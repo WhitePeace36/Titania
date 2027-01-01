@@ -416,6 +416,7 @@ void detach(void)
     while (__atomic_load_n(&port_sending, __ATOMIC_SEQ_CST)) usleep(50);
     close(fd);
 }
+extern "C" void tt_audio_process_exit(void);
 void hangup(void)
 {
     /* DebugSetProcessKillOnExit(TRUE), the default: the debugger's end is ours; not once we are ending anyway (the
@@ -423,6 +424,7 @@ void hangup(void)
     if (kill_on_exit && __atomic_load_n(&attach_answered, __ATOMIC_ACQUIRE) && !__atomic_load_n(&exiting, __ATOMIC_ACQUIRE)) {
         TT_TRACE("debugger gone: process ends\n");
         tt_own_exit_claim(STATUS_DEBUGGER_INACTIVE_);
+        tt_audio_process_exit();
         tt_console_exit();   /* the terminal's mode */
         kill(getpid(), SIGKILL);
         for (;;) pause();

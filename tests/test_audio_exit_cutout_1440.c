@@ -107,6 +107,17 @@ static void pump_quanta(ActiveStream *st, int count)
 
 static volatile LONG g_worker_started = 0;
 
+static DWORD WINAPI hold_lock_worker(LPVOID param)
+{
+    ActiveStream *st = (ActiveStream *)param;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IAudioClient_Stop(st->ac);
+    InterlockedExchange(&g_worker_started, 1);
+    /* With TITANIA_TEST_HOOKS=1 TITANIA_TEST_PW_HOLD_LOCK_MS=3000, Reset()->flush() holds LoopLock for 3 s. */
+    IAudioClient_Reset(st->ac);
+    return 0;
+}
+
 static DWORD WINAPI concurrent_audio_worker(LPVOID param)
 {
     ActiveStream *main_st = (ActiveStream *)param;
@@ -216,6 +227,14 @@ int main(int argc, char **argv)
             while (!InterlockedCompareExchange(&g_worker_started, 0, 0)) Sleep(1);
             Sleep(30);
             TerminateProcess(GetCurrentProcess(), 45);
+            return 1;
+        }
+        if (!strcmp(argv[1], "--contended-lock")) {
+            HANDLE th = CreateThread(NULL, 0, hold_lock_worker, &st, 0, NULL);
+            if (!th) { printf("FAIL: CreateThread err=%lu\n", GetLastError()); return 4; }
+            while (!InterlockedCompareExchange(&g_worker_started, 0, 0)) Sleep(1);
+            Sleep(80);
+            TerminateProcess(GetCurrentProcess(), 48);
             return 1;
         }
         if (!strcmp(argv[1], "--terminate-big")) {

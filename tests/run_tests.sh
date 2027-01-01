@@ -11228,21 +11228,44 @@ try:
     rb = subprocess.run([titania, exe, "--terminate-big"], env=run_env, capture_output=True, text=True, timeout=30)
     if rb.returncode != 47:
         fail("--terminate-big rc=%d want 47 out=%r err=%r" % (rb.returncode, rb.stdout, rb.stderr))
+    # Contended LoopLock: worker holds PipeWire LoopLock for 3 s during TerminateProcess; exit must stay bounded (~200 ms)
+    c_env = run_env.copy(); c_env["TITANIA_TEST_HOOKS"] = "1"; c_env["TITANIA_TEST_PW_HOLD_LOCK_MS"] = "3000"
+    t0 = time.monotonic()
+    rc_c = subprocess.run([titania, exe, "--contended-lock"], env=c_env, capture_output=True, text=True, timeout=10)
+    dt_c = time.monotonic() - t0
+    if rc_c.returncode != 48:
+        fail("--contended-lock rc=%d want 48 out=%r err=%r" % (rc_c.returncode, rc_c.stdout, rc_c.stderr))
+    if dt_c >= 1.5:
+        fail("--contended-lock took %.3fs (expected bounded ~0.2s wait, not 3s lock hold)" % dt_c)
+    # External SIGTERM in normal (non-debug, no TITANIA_DEBUG/TITANIA_LOG) gameplay mode
+    psig0 = subprocess.Popen([titania, exe, "--sigterm-wait"], env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line0 = psig0.stdout.readline()
+    if "READY" not in line0:
+        psig0.kill()
+        fail("--sigterm-wait (non-debug) did not reach READY: %r" % line0)
+    psig0.send_signal(signal.SIGTERM)
+    try:
+        rc_sig0 = psig0.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        psig0.kill()
+        fail("--sigterm-wait (non-debug) hung after SIGTERM")
+    if rc_sig0 != -signal.SIGTERM and rc_sig0 != 128 + signal.SIGTERM:
+        fail("--sigterm-wait (non-debug) unexpected rc=%d" % rc_sig0)
     # External SIGTERM under debug_sig_dump path (TITANIA_DEBUG=1)
     sig_env = run_env.copy(); sig_env["TITANIA_DEBUG"] = "1"
     psig = subprocess.Popen([titania, exe, "--sigterm-wait"], env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     line = psig.stdout.readline()
     if "READY" not in line:
         psig.kill()
-        fail("--sigterm-wait did not reach READY: %r" % line)
+        fail("--sigterm-wait (debug) did not reach READY: %r" % line)
     psig.send_signal(signal.SIGTERM)
     try:
         rc_sig = psig.wait(timeout=10)
     except subprocess.TimeoutExpired:
         psig.kill()
-        fail("--sigterm-wait hung after SIGTERM")
+        fail("--sigterm-wait (debug) hung after SIGTERM")
     if rc_sig != -signal.SIGTERM and rc_sig != 128 + signal.SIGTERM:
-        fail("--sigterm-wait unexpected rc=%d" % rc_sig)
+        fail("--sigterm-wait (debug) unexpected rc=%d" % rc_sig)
     time.sleep(0.1)
     pw_f.flush()
     log_txt = open(pw_log).read()

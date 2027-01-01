@@ -5145,9 +5145,10 @@ void job_self_line_locked(job *j)
 }
 extern "C" {
 void tt_win32u_job_destroyed(const void *job_data);
+void tt_audio_process_exit(void);
 }
 job *job_find_locked(uint32_t id);
-void job_ends_self(uint32_t code) { tt_exit_by_job(nullptr); if (tt_own_exit_claim(code)) { tt_console_exit(); kill(getpid(), SIGKILL); } }
+void job_ends_self(uint32_t code) { tt_exit_by_job(nullptr); if (tt_own_exit_claim(code)) { tt_audio_process_exit(); tt_console_exit(); kill(getpid(), SIGKILL); } }
 /* off the lists (job_lock), then gone */
 void job_unlist_locked(job *j)
 {

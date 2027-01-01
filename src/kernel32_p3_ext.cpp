@@ -6828,10 +6828,12 @@ static WINAPI BOOL tt_CommConfigDialogA(const char *name, HWND hwnd, void *cc)
     return FALSE;
 }
 
+extern "C" void tt_audio_process_exit(void);
 static WINAPI void tt_FatalExit(int exit_code)
 {
     fprintf(stderr, "FatalExit(%d)\n", exit_code);
     tt_own_exit_claim((uint32_t)exit_code);
+    tt_audio_process_exit();
     tt_console_exit();   /* the terminal's mode */
     _exit(exit_code);
 }

@@ -4508,30 +4508,41 @@ extern "C" bool tt_debug_signal_dump(int sig)
     return handled;
 }
 extern "C" void tt_audio_process_exit(void);   /* audio_pw.cpp */
-static void sigterm_debug_init(void)
+static void sigterm_watcher_arm(void)
 {
-    if (tt_debug < 1 && tt_log_fd_cached() < 0) return;
+    static int armed;
+    if (__atomic_exchange_n(&armed, 1, __ATOMIC_ACQ_REL)) return;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     long min_stk = sysconf(_SC_THREAD_STACK_MIN);
     size_t stk_sz = (min_stk > 0 && (size_t)min_stk > (128u << 10)) ? (size_t)min_stk : (128u << 10);
     pthread_attr_setstacksize(&attr, stk_sz);
+    sigset_t all, prev;
+    sigfillset(&all);
+    sigdelset(&all, SIGSEGV);
+    sigdelset(&all, SIGBUS);
+    sigdelset(&all, SIGFPE);
+    sigdelset(&all, SIGILL);
+    sigdelset(&all, SIGABRT);
+    pthread_sigmask(SIG_SETMASK, &all, &prev);
     pthread_t sth;
     int rc = pthread_create(&sth, &attr, [](void *) -> void * {
         while (!__atomic_load_n(&debug_sig_num, __ATOMIC_ACQUIRE))
             tt_futex_wait(&debug_sig_num, 0, NULL);
         int sig = (int)__atomic_load_n(&debug_sig_num, __ATOMIC_ACQUIRE);
-        extern void tt_dump_thread_stacks(void);
-        extern void tt_relay_dump_all(int n);
-        tt_process::tt_log_flush_sync();
-        tt_log("%s: thread stacks\n", sig == SIGINT ? "SIGINT" : "SIGTERM");
-        tt_dump_thread_stacks();
-        if (tt_debug >= 1) tt_relay_dump_all(60);
-        fflush(stderr);
-        struct timespec ts = { 0, 200000000 }, rem = {};   /* let SIG_STACKDUMP handlers flush to stderr */
-        while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
-        fflush(stderr);
+        if (tt_debug >= 1 || tt_log_fd_cached() >= 0) {
+            extern void tt_dump_thread_stacks(void);
+            extern void tt_relay_dump_all(int n);
+            tt_process::tt_log_flush_sync();
+            tt_log("%s: thread stacks\n", sig == SIGINT ? "SIGINT" : sig == SIGHUP ? "SIGHUP" : "SIGTERM");
+            tt_dump_thread_stacks();
+            if (tt_debug >= 1) tt_relay_dump_all(60);
+            fflush(stderr);
+            struct timespec ts = { 0, 200000000 }, rem = {};   /* let SIG_STACKDUMP handlers flush to stderr */
+            while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
+            fflush(stderr);
+        }
         tt_audio_process_exit();
         __atomic_store_n(&debug_sig_dumping, 0, __ATOMIC_RELEASE);
         struct sigaction dfl = {};
@@ -4543,12 +4554,13 @@ static void sigterm_debug_init(void)
         raise(sig);
         _exit(128 + sig);
     }, NULL);
+    pthread_sigmask(SIG_SETMASK, &prev, NULL);
     pthread_attr_destroy(&attr);
     if (!rc) {
         __atomic_store_n(&debug_sig_dumping, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&debug_sig_ready, 1, __ATOMIC_RELEASE);
         struct sigaction prev_term = {};
-        if (!tt_eos_raw_sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
+        if (!tt_eos_raw_sigaction(SIGTERM, NULL, &prev_term) && !(prev_term.sa_flags & SA_SIGINFO) && prev_term.sa_handler == SIG_DFL) {
             struct sigaction sa = {};
             sa.sa_sigaction = tt_sig_entry<[](int, siginfo_t *, void *) {
                 tt_console_exit();   /* the terminal's mode */
@@ -4567,6 +4579,15 @@ static void sigterm_debug_init(void)
             tt_eos_raw_sigaction(SIGTERM, &sa, NULL);
         }
     }
+}
+static void sigterm_debug_init(void)
+{
+    if (tt_debug < 1 && tt_log_fd_cached() < 0) return;
+    sigterm_watcher_arm();
+}
+extern "C" void tt_audio_signal_arm(void)
+{
+    sigterm_watcher_arm();
 }
 
 static pid_t main_early_tid;

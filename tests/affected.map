@@ -30208,4 +30208,8 @@ tests/test_h81_p1_dlk_1440.c           ^test_h81_p1_dlk_1440\b
 src/audio_pw.cpp                       ^test_audio_exit_cutout_1440\b
 src/process_thread.cpp                 ^test_audio_exit_cutout_1440\b
 src/process.cpp                        ^test_audio_exit_cutout_1440\b
+src/console_tty.cpp                    ^test_audio_exit_cutout_1440\b
+src/kernel32_p3_ext.cpp                ^test_audio_exit_cutout_1440\b
+src/debugapi.cpp                       ^test_audio_exit_cutout_1440\b
+src/spawn.cpp                          ^test_audio_exit_cutout_1440\b
 tests/test_audio_exit_cutout_1440.c    ^test_audio_exit_cutout_1440\b
