@@ -5553,8 +5553,8 @@ static HRESULT WINAPI dp1_Initialize(void *p, const GUID *g) { return dp4_Initia
 static HRESULT WINAPI dp1_Open(void *p, const void *d)
 {
     DP4Obj *s = dp4_from_dp1(p);
-    DWORD sz = 0;
-    if (!d || !tt_mem_readable(d, 4) || !tt_peek_copy(&sz, d, 4)) return E_INVALIDARG;
+    uint32_t sz = 0;
+    if (!d || (uintptr_t)d + 3u < (uintptr_t)d || !tt_peek_u32(d, &sz)) return E_INVALIDARG;
     if (sz < 4 || sz > 4096 || !tt_mem_readable(d, sz)) return E_INVALIDARG;
     std::vector<BYTE> copy;
     if (!tt::try_vec_grow(copy, sz)) return E_OUTOFMEMORY;

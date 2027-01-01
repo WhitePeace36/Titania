@@ -57,6 +57,8 @@ static void test_gdi(void *na_page)
     CHECK(hp != NULL, "CreatePenIndirect valid");
     if (hp) DeleteObject(hp);
     CHECK(CreatePenIndirect((const LOGPEN *)na_page) == NULL, "CreatePenIndirect(na_page)");
+    CHECK(CreatePenIndirect(NULL) == NULL, "CreatePenIndirect(NULL)");
+    CHECK(CreatePenIndirect((const LOGPEN *)(uintptr_t)-4) == NULL, "CreatePenIndirect(wrap)");
 
     LOGBRUSH lb = { BS_SOLID, RGB(40, 50, 60), 0 };
     DWORD ustyle[2] = { 4, 2 };

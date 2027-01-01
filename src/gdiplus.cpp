@@ -1145,11 +1145,11 @@ static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 }
 static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 {
-    UINT hdr[2] = {};
-    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, sizeof(hdr)) || !tt_peek_copy(hdr, pal, sizeof(hdr)))
+    uint32_t flags = 0, cnt = 0;
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || (uintptr_t)pal + 7u < (uintptr_t)pal ||
+        !tt_peek_u32(pal, &flags) || !tt_peek_u32(pal + 1, &cnt))
         return InvalidParameter;
     if (img->type == ImageTypeMetafile) return GenericError;
-    UINT flags = hdr[0], cnt = hdr[1];
     if (cnt > 256 || (cnt && !tt_mem_readable(pal + 2, 4 * (size_t)cnt))) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
     decltype(b->pal) entries;

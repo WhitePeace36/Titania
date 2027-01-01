@@ -754,11 +754,16 @@ static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
     gdi_pen *p = new_pen(style, width < 0 ? (int)(0u - (unsigned)width) : width, c);   /* the width's magnitude */
     return p ? gdi_add_ms(p) : nullptr;
 }
-static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
+static WINAPI TT_NOSP HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 {
-    LOGPEN_ copy{};
-    if (!lp || !tt_mem_readable(lp, sizeof copy) || !tt_peek_copy(&copy, lp, sizeof copy)) return nullptr;
-    return tt_CreatePen((int)copy.lopnStyle, copy.lopnWidth.x, copy.lopnColor);
+    if (!lp || (uintptr_t)lp + sizeof(LOGPEN_) - 1u < (uintptr_t)lp) return nullptr;
+    const uint8_t *p = (const uint8_t *)lp;
+    uint32_t style = 0, width = 0, color = 0;
+    if (!tt_peek_u32(p + offsetof(LOGPEN_, lopnStyle), &style) ||
+        !tt_peek_u32(p + offsetof(LOGPEN_, lopnWidth) + offsetof(POINT, x), &width) ||
+        !tt_peek_u32(p + offsetof(LOGPEN_, lopnColor), &color))
+        return nullptr;
+    return tt_CreatePen((int)style, (int)width, color);
 }
 /* ExtCreatePen validates as win32k does: style entries only for PS_USERSTYLE (1..16 of them, for
  * geometric pens not all zero and none negative), PS_INSIDEFRAME only geometric, PS_ALTERNATE only
