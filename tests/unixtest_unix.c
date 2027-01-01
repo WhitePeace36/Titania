@@ -585,4 +585,35 @@ static int direct_fork(unsigned *fork_sp)
     return ok && pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 static NTSTATUS fork_fn(void *args) { ((struct fork_params *)args)->fn = direct_fork; return 0; }
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn, stack_call, com_call };
+/* 12: KeUserModeCallback -> NtCallbackReturn stress (420x direct + 32x from inside inner unixcall) verifying zero TEB+0x378 drift */
+struct kcb_stress_params { int iters; int inner_iters; int ok; };
+static NTSTATUS kcb_stress(void *args)
+{
+    struct kcb_stress_params *p = args;
+    uint8_t *teb = (uint8_t *)NtCurrentTeb();
+#ifdef __x86_64__
+    uintptr_t wf0 = teb ? *(const uintptr_t *)(teb + 0x378) : 0;
+#endif
+    int ok = 1;
+    for (int i = 0; i < p->iters; i++) {
+        void *ret = NULL; uint32_t len = 0;
+        if (KeUserModeCallback(0, "loop", 5, &ret, &len) != 0x77 || len != 5 || !ret || memcmp(ret, "pong", 5) != 0) {
+            ok = 0; break;
+        }
+    }
+    for (int i = 0; ok && i < p->inner_iters; i++) {
+        void *ret = NULL; uint32_t len = 0;
+        if (KeUserModeCallback(1, "inner", 6, &ret, &len) != 0x78 || len != 4 || !ret || memcmp(ret, "inn", 4) != 0) {
+            ok = 0; break;
+        }
+    }
+#ifdef __x86_64__
+    uintptr_t wf1 = teb ? *(const uintptr_t *)(teb + 0x378) : 0;
+    if (!wf0 || wf0 != wf1) ok = 0;
+#else
+    (void)teb;
+#endif
+    p->ok = ok;
+    return 0;
+}
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn, stack_call, com_call, kcb_stress };

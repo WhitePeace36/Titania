@@ -2501,6 +2501,8 @@ enum : uint32_t {
     NT_BODY_NT2UNIX_OFF       = 0x2E0, /* 16-byte aligned x64 wine_nt_to_unix_file_name: Proton 11 unixcall 0xd wrapper (62 bytes) */
     NT_BODY_SRVCALL_OFF       = 0x320, /* 16-byte aligned x64 wine_server_call: Proton 11 22-byte inline unixcall 0x3 wrapper */
     NT_BODY_KUCB_OFF          = 0x340, /* 32-byte aligned x64 KiUserCallbackDispatcher: PEB/KCB prologue + jmp [ptrs+0x40] */
+    NT_BODY_WINE_VER_OFF      = 0x360, /* 16-byte aligned wine_get_version: in-image lea rax,[rip+str]; ret (x64) / mov eax,imm; ret (i386) */
+    NT_BODY_WINE_BID_OFF      = 0x370, /* 16-byte aligned wine_get_build_id: in-image lea rax,[rip+str]; ret (x64) / mov eax,imm; ret (i386) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 55,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
@@ -2530,6 +2532,8 @@ enum : uint32_t {
     NT_DATA_FLTUSED_OFF = 0x40,   /* ntdll!_fltused (int32_t = 1) in .data page */
     NT_DATA_SYSCALL_OFF = 0x50,   /* ntdll!__wine_syscall_dispatcher pointer in .data page */
     NT_DATA_UNIXHANDLE_OFF = 0x60,/* ntdll!__wine_unixlib_handle (uint64_t) in .data page */
+    NT_DATA_WINE_VER_OFF = 0x70,  /* ntdll!wine_get_version in-image string ("10.0" / "11.0", 16 bytes) */
+    NT_DATA_WINE_BID_OFF = 0x80,  /* ntdll!wine_get_build_id in-image string ("wine-10.0" / "wine-11.0", 16 bytes) */
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
     NT_DATA_LDR_OFF     = 0x400,  /* ntdll in-image ldr_global_mem (PEB->Ldr, LdrpHashTable[32], PEB->LoaderLock) */
@@ -4325,6 +4329,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #else
                     else if (tt_str_is(en, "KiFastSystemCallRet")) { f = ntb_rva + NT_BODY_KFSCRET_OFF; has_special = true; }
 #endif
+                    else if (tt_str_is(en, "wine_get_version") && !relay) { f = ntb_rva + NT_BODY_WINE_VER_OFF; has_special = true; }
+                    else if (tt_str_is(en, "wine_get_build_id") && !relay) { f = ntb_rva + NT_BODY_WINE_BID_OFF; has_special = true; }
                     else if (tt_str_is(en, "DbgUserBreakPoint")) { f = ntb_rva + NT_BODY_USERBP_OFF; has_special = true; }
                     else if (tt_str_is(en, "DbgBreakPoint")) { f = ntb_rva + NT_BODY_DBGBP_OFF; has_special = true; }
                 }
@@ -4640,6 +4646,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_NT2UNIX_OFF,  L.nt_body_rva + NT_BODY_NT2UNIX_OFF + 62u, L.unwind_rva + 176u);
             pdata_add(L.nt_body_rva + NT_BODY_SRVCALL_OFF,  L.nt_body_rva + NT_BODY_SRVCALL_OFF + 22u);
             pdata_add(L.nt_body_rva + NT_BODY_KUCB_OFF,     L.nt_body_rva + NT_BODY_KUCB_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 52u);
+            pdata_add(L.nt_body_rva + NT_BODY_WINE_VER_OFF, L.nt_body_rva + NT_BODY_WINE_VER_OFF + 8u);
+            pdata_add(L.nt_body_rva + NT_BODY_WINE_BID_OFF, L.nt_body_rva + NT_BODY_WINE_BID_OFF + 8u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -4658,6 +4666,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             for (uint32_t i = 1; i <= 2; i++) reloc_add(ntb_rva + NT_BODY_START32_OFF + 16u * i + 2);
             reloc_add(ntb_rva + NT_BODY_WOW64_TRANS_OFF + 2);
             reloc_add(ntb_rva + NT_BODY_WOW64_SYSCALL_OFF + 2);
+            reloc_add(ntb_rva + NT_BODY_WINE_VER_OFF + 1);
+            reloc_add(ntb_rva + NT_BODY_WINE_BID_OFF + 1);
         }
         reloc_flush();
         if (!reloc_ok) ok = false;
@@ -5722,6 +5732,17 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     int32_t kucb_disp = (int32_t)((int64_t)ptr_rva + 0x40 - ((int64_t)code_rva + NT_BODY_KUCB_OFF + 30));
     memcpy(kucb + NT_BODY_JMP + 2, &kucb_disp, 4);
     memcpy(at + NT_BODY_KUCB_OFF, kucb, sizeof kucb);
+    /* Wine 11 in-image wine_get_version / wine_get_build_id: lea rax, [rip+str]; ret (zero host calls / %gs safe). */
+    static_assert((NT_BODY_WINE_VER_OFF & 15u) == 0 && NT_BODY_WINE_VER_OFF + 8u <= NT_BODY_WINE_BID_OFF, "wine_ver fits");
+    static_assert((NT_BODY_WINE_BID_OFF & 15u) == 0 && NT_BODY_WINE_BID_OFF + 8u <= 0x1000u, "wine_bid fits");
+    uint8_t wver[8] = { 0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3 };
+    int32_t wver_disp = (int32_t)((int64_t)(data_rva + NT_DATA_WINE_VER_OFF) - ((int64_t)code_rva + NT_BODY_WINE_VER_OFF + 7));
+    memcpy(wver + 3, &wver_disp, 4);
+    memcpy(at + NT_BODY_WINE_VER_OFF, wver, sizeof wver);
+    uint8_t wbid[8] = { 0x48, 0x8D, 0x05, 0, 0, 0, 0, 0xC3 };
+    int32_t wbid_disp = (int32_t)((int64_t)(data_rva + NT_DATA_WINE_BID_OFF) - ((int64_t)code_rva + NT_BODY_WINE_BID_OFF + 7));
+    memcpy(wbid + 3, &wbid_disp, 4);
+    memcpy(at + NT_BODY_WINE_BID_OFF, wbid, sizeof wbid);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -5776,8 +5797,18 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva, u
     uint32_t sc_slot = image_base + data_rva + NT_DATA_WOW64_OFF;
     memcpy(at + NT_BODY_WOW64_SYSCALL_OFF + 2, &sc_slot, 4);
     static const uint8_t ntdll_dm32[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x0C, 0x00 };   /* mov eax, 1; ret 12 */
-    static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm32 <= 0x1000, "ntdll_dm32 fits page");
+    static_assert((NT_BODY_DLLMAIN_OFF & 15u) == 0 && NT_BODY_DLLMAIN_OFF + sizeof ntdll_dm32 <= NT_BODY_WINE_VER_OFF, "ntdll_dm32 fits");
+    static_assert((NT_BODY_WINE_VER_OFF & 15u) == 0 && NT_BODY_WINE_VER_OFF + 6u <= NT_BODY_WINE_BID_OFF, "wine_ver32 fits");
+    static_assert((NT_BODY_WINE_BID_OFF & 15u) == 0 && NT_BODY_WINE_BID_OFF + 6u <= 0x1000u, "wine_bid32 fits");
     memcpy(at + NT_BODY_DLLMAIN_OFF, ntdll_dm32, sizeof ntdll_dm32);
+    uint8_t wver32[6] = { 0xB8, 0, 0, 0, 0, 0xC3 };
+    uint32_t wver_va = image_base + data_rva + NT_DATA_WINE_VER_OFF;
+    memcpy(wver32 + 1, &wver_va, 4);
+    memcpy(at + NT_BODY_WINE_VER_OFF, wver32, sizeof wver32);
+    uint8_t wbid32[6] = { 0xB8, 0, 0, 0, 0, 0xC3 };
+    uint32_t wbid_va = image_base + data_rva + NT_DATA_WINE_BID_OFF;
+    memcpy(wbid32 + 1, &wbid_va, 4);
+    memcpy(at + NT_BODY_WINE_BID_OFF, wbid32, sizeof wbid32);
 }
 #endif
 /* Lock-free (when relay is off) unwrap of any in-image builtin .text thunk (both x64 and i386:
@@ -6182,6 +6213,10 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
             for (uint32_t off = 0; off <= 0x40; off += 8) memcpy(b + L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             int32_t flt = 1;
             memcpy(b + L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
+            const char *wv = wine_sig ? "11.0" : "10.0";
+            const char *wb = wine_sig ? "wine-11.0" : "wine-10.0";
+            memcpy(b + L.data_rva + NT_DATA_WINE_VER_OFF, wv, strlen(wv) + 1u);
+            memcpy(b + L.data_rva + NT_DATA_WINE_BID_OFF, wb, strlen(wb) + 1u);
             uint32_t blk_sz = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
             memcpy(b + L.data_rva + NT_DATA_INITBLK_OFF, &blk_sz, sizeof blk_sz);
         }
@@ -7123,9 +7158,10 @@ void tt_eos_log_pre_k32(void *teb)
     hex_n(nb ? (uintptr_t)(nb + NT_BODY_KUED_OFF) : 0, 16, kued16);
     hex_n(ntmap_addr, 32, ntmap32);
     char line[768];
+    unsigned long live_rsp = (unsigned long)(uintptr_t)&line;
     int n = snprintf(line, sizeof line,
-        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb370=0x%lx teb378=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
-        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb370, teb378, teb33c,
+        "eos-diag(pre-k32): kuser_disp=0x%lx nt_sys=0x%lx nt_udisp=0x%lx nt_uh=0x%lx nt_fa=0x%x nt_lfa=0x%x ldr_n=%d nt_base=0x%lx teb370=0x%lx teb378=0x%lx live_rsp=0x%lx teb33c=0x%x f_rip=0x%lx f_ins=0x%04x f_rsp=0x%lx f_ret=0x%lx sys16=%s udisp16=%s ldr16=%s gpa16=%s ldrload16=%s ruts16=%s\n",
+        kuser_disp, nt_sys, nt_udisp, nt_uh, nt_fa, nt_lfa, ldr_n, (unsigned long)(uintptr_t)nt_base, teb370, teb378, live_rsp, teb33c,
         (unsigned long)f_rip, (unsigned)f_ins, (unsigned long)f_rsp, (unsigned long)f_ret,
         sys16, udisp16, ldr16, gpa16, ldrload16, ruts16);
     if (n > 0)
@@ -7940,14 +7976,21 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             pe_sum_at(disk_sum, L.nt_body_rva, at, 0x1000);
             for (uint32_t off = 0; off <= 0x40; off += 8) pe_sum_at(disk_sum, L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
+            const char *wv_disk = wine_sig ? "11.0" : "10.0";
+            const char *wb_disk = wine_sig ? "wine-11.0" : "wine-10.0";
+            pe_sum_at(disk_sum, L.data_rva + NT_DATA_WINE_VER_OFF, wv_disk, strlen(wv_disk) + 1u);
+            pe_sum_at(disk_sum, L.data_rva + NT_DATA_WINE_BID_OFF, wb_disk, strlen(wb_disk) + 1u);
             uint32_t blk_sz = sizeof(PS_SYSTEM_DLL_INIT_BLOCK);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_INITBLK_OFF, &blk_sz, sizeof blk_sz);
             extern void *tt_unix_call_dispatcher_fn(void);
             extern void *tt_wine_syscall_dispatcher_fn(void);
             extern UINT64 tt_wine_ntdll_unixlib_handle(void);
+            extern bool tt_anticheat_eos_process(void);
             void *fn_ucall = tt_unix_call_dispatcher_fn();
             void *fn_sc = tt_wine_syscall_dispatcher_fn();
             UINT64 uh = tt_wine_ntdll_unixlib_handle();
+            const char *wv_live = tt_anticheat_eos_process() ? "11.0" : "10.0";
+            const char *wb_live = tt_anticheat_eos_process() ? "wine-11.0" : "wine-10.0";
             memcpy(ptrs + 0x00, &fn_uts, sizeof fn_uts);
             memcpy(ptrs + 0x08, &fn_tpw, sizeof fn_tpw);
             memcpy(ptrs + 0x10, &fn_tpwait, sizeof fn_tpwait);
@@ -7961,6 +8004,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
             memcpy(data_pg + NT_DATA_UNIXHANDLE_OFF, &uh, sizeof uh);
+            memcpy(data_pg + NT_DATA_WINE_VER_OFF, wv_live, strlen(wv_live) + 1u);
+            memcpy(data_pg + NT_DATA_WINE_BID_OFF, wb_live, strlen(wb_live) + 1u);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             /* x86-64 .data stays PROT_READ | PROT_WRITE matching Characteristics 0xC0000040 & PAGE_READWRITE */
@@ -7993,11 +8038,16 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             void *fn_ucall = tt_unix_call_dispatcher_fn();
             void *fn_sc = tt_wine_syscall_dispatcher_fn();
             UINT64 uh = tt_wine_ntdll_unixlib_handle();
+            extern bool tt_anticheat_eos_process(void);
+            const char *wv_live = tt_anticheat_eos_process() ? "11.0" : "10.0";
+            const char *wb_live = tt_anticheat_eos_process() ? "wine-11.0" : "wine-10.0";
             memcpy(data_pg + NT_DATA_WOW64_OFF, &fn_w64, sizeof fn_w64);
             memcpy(data_pg + NT_DATA_UNIXCALL_OFF, &fn_ucall, sizeof fn_ucall);
             memcpy(data_pg + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
             memcpy(data_pg + NT_DATA_SYSCALL_OFF, &fn_sc, sizeof fn_sc);
             memcpy(data_pg + NT_DATA_UNIXHANDLE_OFF, &uh, sizeof uh);
+            memcpy(data_pg + NT_DATA_WINE_VER_OFF, wv_live, strlen(wv_live) + 1u);
+            memcpy(data_pg + NT_DATA_WINE_BID_OFF, wb_live, strlen(wb_live) + 1u);
             memcpy(data_pg + NT_DATA_INITBLK_OFF, &init_blk, sizeof init_blk);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             __atomic_store_n(&tt_ntdll_wow64_tr, fn_w64, __ATOMIC_RELEASE);
@@ -11765,6 +11815,8 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 #else
             if (!strcmp(lookup, "KiFastSystemCallRet")) return nb + NT_BODY_KFSCRET_OFF;
 #endif
+            if (!strcmp(lookup, "wine_get_version") && !relay_enabled()) return nb + NT_BODY_WINE_VER_OFF;
+            if (!strcmp(lookup, "wine_get_build_id") && !relay_enabled()) return nb + NT_BODY_WINE_BID_OFF;
             if (!strcmp(lookup, "DbgUserBreakPoint")) return nb + NT_BODY_USERBP_OFF;
             if (!strcmp(lookup, "DbgBreakPoint")) return nb + NT_BODY_DBGBP_OFF;
         }

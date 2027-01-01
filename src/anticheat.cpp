@@ -899,6 +899,32 @@ static void replay_main_exe_via_ntdll(void)
     apply_prots();
 }
 #endif
+#ifdef __x86_64__
+extern "C" void tt_eos_call_on_stack(void *new_sp, void (*fn)(void *), void *arg);
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl tt_eos_call_on_stack\n.hidden tt_eos_call_on_stack\n.type tt_eos_call_on_stack,@function\n"
+    "tt_eos_call_on_stack:\n"
+    "    .cfi_startproc\n"
+    "    pushq %rbp\n"
+    "    .cfi_def_cfa_offset 16\n"
+    "    .cfi_offset %rbp, -16\n"
+    "    movq %rsp, %rbp\n"
+    "    .cfi_def_cfa_register %rbp\n"
+    "    movq %rdi, %rsp\n"
+    "    andq $-16, %rsp\n"
+    "    movq %rdx, %rdi\n"
+    "    callq *%rsi\n"
+    "    movq %rbp, %rsp\n"
+    "    popq %rbp\n"
+    "    .cfi_def_cfa %rsp, 8\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size tt_eos_call_on_stack, . - tt_eos_call_on_stack\n"
+    ".popsection\n"
+);
+#endif
 void tt_anticheat_name_process(const char *exe)   /* the original thread, once the main thread runs */
 {
     if (!eos_game()) return;
@@ -968,6 +994,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
                 extern void tt_unixlib_preload_shim();
                 tt_unixlib_preload_shim();
+                extern void *tt_wine_syscall_table(void);
+                *(void **)(teb + 0x370) = tt_wine_syscall_table();
                 tt_ldr_eos_begin();
                 replay_main_exe_via_ntdll();
             } else {
@@ -1065,7 +1093,16 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 memcpy(frame + 0xd8, &mxcsr, 4);
             }
         }
-        tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &actx);
+        if (seeded_frame) {
+            struct fb_pivot_ctx { void (*after)(const char *, void *); void *ctx; } pctx = { +after_core_dll, &actx };
+            auto run_fb = [](void *p) {
+                const fb_pivot_ctx *c = (const fb_pivot_ctx *)p;
+                tt_builtin_file_back_base_dlls_cb(c->after, c->ctx);
+            };
+            tt_eos_call_on_stack((void *)((uintptr_t)(seeded_frame - 0x40u) & ~(uintptr_t)15u), +run_fb, &pctx);
+        } else {
+            tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &actx);
+        }
         tt_ldr_eos_restore();
         if (gs_borrowed) {
             uint8_t *teb = (uint8_t *)game_main_teb;

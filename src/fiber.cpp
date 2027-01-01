@@ -30,7 +30,9 @@
 extern "C" {
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;
+__attribute__((visibility("hidden"))) extern __thread size_t tt_unix_call_n;
 }
+extern int tt_syscall_fiber_parked_count(void);
 #else
 #define TEB_FiberData    0x010
 #endif
@@ -191,6 +193,23 @@ static void cross_park_push_locked(uint64_t owner_serial, int dec_sys, int dec_n
     sync_park_pending_locked();
 }
 #ifdef __x86_64__
+static void fiber_reclaim_teb378(uintptr_t cur_sp)
+{
+    if (!tt_wine_frame_root || !tt_thread_has_teb() || tt_syscall_fiber_parked_count() != 0)
+        return;
+    uint8_t *teb = tt_teb();
+    uintptr_t root = tt_wine_frame_root;
+    uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
+    if (cur >= root) return;
+    uintptr_t slo = 0, shi = 0;
+    bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && root + 0x400u > shi) shi = root + 0x400u;
+    bool on_sys = has_sys && cur_sp >= slo && cur_sp <= shi;
+    if (!on_sys && !tt_unix_call_n && cur == tt_wine_frame_base) {
+        *(uintptr_t *)(teb + 0x378) = root;
+        tt_wine_frame_base = root;
+    }
+}
 static bool ntb_rec_in_range(const tt_ntb_host_frame *r, uintptr_t lo, uintptr_t hi)
 {
     for (; r; r = r->prev_host) {
@@ -264,6 +283,9 @@ static void fiber_reclaim_parked_slow(tt_thread *t, uintptr_t cur_sp)
     if (tot_sys) {
         tt_syscall_fiber_park(-tot_sys);
         tt_syscall_stack_unwind(cur_sp);
+#ifdef __x86_64__
+        fiber_reclaim_teb378(cur_sp);
+#endif
     }
 }
 extern "C" __attribute__((noinline, cold)) void tt_fiber_reclaim_parked(tt_thread *t)
@@ -666,6 +688,8 @@ struct tt_fiber_park64 {
     uintptr_t owner_ntb_lo, owner_ntb_hi;
     uintptr_t prev_sys_cur, lowered_sys_cur;
     uintptr_t prev_ntb_cur, lowered_ntb_cur;
+    uintptr_t lowered_teb378;
+    uint32_t teb378_drop;
     uint8_t parked_sys, parked_ntb, has_ntb_frames;
 };
 static_assert(offsetof(tt_fiber, rsp) == 8, "tt_fiber::rsp offset for asm");
@@ -1091,17 +1115,34 @@ static __attribute__((noinline, cold)) void fiber_switch_pre_park_slow(
     p->cur_sp = cur_sp;
     p->owner_sys_lo = p->owner_sys_hi = p->owner_ntb_lo = p->owner_ntb_hi = 0;
     p->prev_sys_cur = p->lowered_sys_cur = p->prev_ntb_cur = p->lowered_ntb_cur = 0;
+    p->lowered_teb378 = 0;
+    p->teb378_drop = 0;
     p->parked_sys = parked_sys ? 1 : 0;
     p->parked_ntb = parked_ntb ? 1 : 0;
     p->has_ntb_frames = has_ntb_frames ? 1 : 0;
     if (parked_sys) {
         tt_syscall_stack_bounds(&p->owner_sys_lo, &p->owner_sys_hi);
+        if (tt_wine_frame_root && tt_wine_frame_root + 0x400u > p->owner_sys_hi)
+            p->owner_sys_hi = tt_wine_frame_root + 0x400u;
         p->prev_sys_cur = tt_sys_stack_cur;
         p->lowered_sys_cur = (cur_sp - 512u) & ~(uintptr_t)15u;
         if (p->lowered_sys_cur >= tt_sys_stack_lo && p->lowered_sys_cur < p->prev_sys_cur)
             tt_sys_stack_cur = p->lowered_sys_cur;
         else
             p->lowered_sys_cur = p->prev_sys_cur;
+        if (tt_wine_frame_root && tt_sys_stack_lo) {
+            uint8_t *teb = tt_teb();
+            uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
+            if (cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + 0x900u) {
+                uintptr_t target = cur_sp - 0x500u;
+                uintptr_t drop = ((teb378 - target + 0x2FFu) / 0x300u) * 0x300u;
+                if (drop && teb378 > tt_sys_stack_lo + 0x400u + drop && (teb378 - drop) + 0x300u <= cur_sp) {
+                    *(uintptr_t *)(teb + 0x378) = teb378 - drop;
+                    p->teb378_drop = (uint32_t)drop;
+                    p->lowered_teb378 = teb378 - drop;
+                }
+            }
+        }
         from->parked_sys_owner = owner_serial;
         tt_syscall_fiber_park(1);
     }
@@ -1140,6 +1181,15 @@ static __attribute__((noinline, cold)) void fiber_switch_post_park_slow(tt_fiber
             else if (tt_ntb_stack_cur < p->prev_ntb_cur) tt_ntb_stack_cur = p->prev_ntb_cur;
         }
         if (p->parked_sys) {
+            if (p->teb378_drop && tt_wine_frame_root) {
+                uint8_t *teb = tt_teb();
+                uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
+                if (cur == p->lowered_teb378 && cur <= tt_wine_frame_root - p->teb378_drop) {
+                    *(uintptr_t *)(teb + 0x378) = cur + p->teb378_drop;
+                    tt_wine_frame_base = (tt_wine_frame_base <= tt_wine_frame_root - p->teb378_drop)
+                                       ? (tt_wine_frame_base + p->teb378_drop) : tt_wine_frame_root;
+                }
+            }
             tt_syscall_fiber_park(-1);
             if (tt_sys_stack_cur == p->lowered_sys_cur) tt_sys_stack_cur = p->prev_sys_cur;
             tt_syscall_stack_unwind(p->cur_sp);
@@ -1190,26 +1240,37 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     tt_ntb_host_rec = to->ntb_host_rec;
     to->ntb_host_rec = NULL;
     uintptr_t sys_lo = tt_sys_stack_lo, sys_top = tt_sys_stack_top;
+    uintptr_t sys_hi = tt_wine_frame_root ? (tt_wine_frame_root + 0x400u) : sys_top;
+    bool on_sys = (sys_lo && sys_hi > sys_lo && cur_sp >= sys_lo && cur_sp <= sys_hi);
     uint8_t *teb = tt_teb();
     uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
+    if (!on_sys && !tt_unix_call_n && tt_wine_frame_root && teb378 < tt_wine_frame_root &&
+        teb378 == tt_wine_frame_base && !tt_syscall_fiber_parked_count()) {
+        *(uintptr_t *)(teb + 0x378) = tt_wine_frame_root;
+        tt_wine_frame_base = tt_wine_frame_root;
+        teb378 = tt_wine_frame_root;
+    }
     bool has_wine_ucall = (tt_wine_frame_root && teb378 < tt_wine_frame_root);
     from->wine_active_delta = (tt_wine_frame_base > teb378) ? (tt_wine_frame_base - teb378) : 0u;
     from->wine_sud_sel = *(const uint8_t *)(teb + 0x340);
-    if (tt_wine_frame_root) {
-        uintptr_t td = to->wine_active_delta;
-        tt_wine_frame_base = (td && teb378 <= tt_wine_frame_root - td) ? (teb378 + td)
-                           : (td ? tt_wine_frame_root : teb378);
-        to->wine_active_delta = 0;
-    }
     *(uint8_t *)(teb + 0x340) = to->wine_sud_sel;
-    bool parked_sys = (sys_lo && sys_top > sys_lo && cur_sp >= sys_lo && cur_sp <= sys_top) || has_wine_ucall;
+    bool parked_sys = on_sys || (has_wine_ucall && tt_unix_call_n != 0);
     bool parked_ntb = tt_ntb_on_stack(cur_sp);
     bool has_ntb_frames = parked_ntb || (from->ntb_host_rec != NULL);
     p->parked_sys = 0;
     p->parked_ntb = 0;
     p->has_ntb_frames = 0;
+    p->teb378_drop = 0;
+    p->lowered_teb378 = 0;
     if (__builtin_expect(parked_sys || has_ntb_frames || __atomic_load_n(&held_park_pending, __ATOMIC_ACQUIRE) != 0, 0))
         fiber_switch_pre_park_slow(p, t, from, to, cur_sp, parked_sys, parked_ntb, has_ntb_frames);
+    if (tt_wine_frame_root) {
+        teb378 = *(const uintptr_t *)(teb + 0x378);
+        uintptr_t td = to->wine_active_delta;
+        tt_wine_frame_base = (td && teb378 <= tt_wine_frame_root - td) ? (teb378 + td)
+                           : (td ? tt_wine_frame_root : teb378);
+        to->wine_active_delta = 0;
+    }
     /* the stack last, after every call but the stack switch itself (bug: tt_seh_fiber_swap, whose frame is larger than
      * what was touched above, reached the guard with the other fiber's bounds in the TEB: a fatal host fault) */
     from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
@@ -1505,6 +1566,9 @@ static WINAPI void tt_DeleteFiber(void *fiber)
             if (cur && cur->serial == owner) {
                 tt_syscall_fiber_park(-1);
                 tt_syscall_stack_unwind((uintptr_t)__builtin_frame_address(0));
+#ifdef __x86_64__
+                fiber_reclaim_teb378((uintptr_t)__builtin_frame_address(0));
+#endif
             } else {
                 pthread_mutex_lock(&conv_fiber_lock);
                 cross_park_push_locked(owner, 1, 0);

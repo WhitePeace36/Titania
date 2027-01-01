@@ -89,6 +89,10 @@ static inline const uint8_t *xstate_ymm_restore_flags(const CONTEXT *c, DWORD f,
     if (k == XstateYmmKind::InitState) return TT_YMMH_ZERO;
     return nullptr;
 }
+extern "C" {
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;  /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;  /* unixlib.cpp */
+}
 static inline void seh_frames_left_fast(uintptr_t sp);
 extern "C" void tt_seh_frames_left(uintptr_t sp);
 /* A SetThreadContext made while this thread was inside a raise, an unwind or a longjmp (process_suspend.cpp tt_pe_new) counts from
@@ -1775,6 +1779,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
         if (__builtin_expect(ddepth > 0, 0)) {
             uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
             bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + 0x400u > shi) shi = tt_wine_frame_root + 0x400u;
             bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
             if (has_sys && sp >= slo && sp <= shi) {
                 while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= slo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
@@ -1920,6 +1925,7 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
     uintptr_t lo = tt_low_in_room(tt_stack_low(tt_teb())), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + 0x400u > shi) shi = tt_wine_frame_root + 0x400u;
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     if (has_sys && sp >= slo && sp <= shi)
         return a >= slo && a <= shi && a < sp;
@@ -2021,12 +2027,10 @@ static void unwind_locks_drop(uintptr_t sp)
  * wait for a thread that wants one of their locks. Frame by frame, not all up front: the block may end this unwind with
  * its own to a nearer frame, and what lies above that stays live. */
 extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t));   /* unixlib.cpp */
-extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp);                     /* unixlib.cpp */
+extern "C" void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp, uintptr_t sys_sp);     /* unixlib.cpp */
 extern "C" void tt_unix_call_unpause(uintptr_t slot[3]);                                 /* unixlib.cpp */
 extern "C" {
 __attribute__((visibility("hidden"))) extern __thread int tt_unix_call_depth;        /* unixlib.cpp */
-__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;  /* unixlib.cpp */
-__attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;  /* unixlib.cpp */
 }
 extern "C" __attribute__((visibility("hidden"))) __thread size_t tt_unix_call_n;         /* unixlib.cpp */
 extern void tt_frame_thread_exit(void);                                                  /* frame_trace.cpp */
@@ -2085,6 +2089,7 @@ static void asan_unpoison_left_stack(uintptr_t sp)
     uint8_t *teb = tt_teb();
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    if (has_sys && tt_wine_frame_root && tt_wine_frame_root + 0x400u > shi) shi = tt_wine_frame_root + 0x400u;
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
     if (has_sys && sp >= slo && sp <= shi) {
         if (sp > slo) __asan_unpoison_memory_region((const void *)slo, sp - slo);
@@ -2185,8 +2190,9 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     veh_tramp_t tramp = (veh_tramp_t)tt_ntdll_veh_call_thunk();
     return call_veh_common(head, rec, ctx, handled_fn_out, [&](veh_fn fn, EXCEPTION_POINTERS *ep) -> LONG {
         uintptr_t ucall_slot[3];
-        bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_base), 0);
-        if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
+        uintptr_t veh_teb378 = (tt_wine_frame_base && tt_thread_has_teb()) ? *(const uintptr_t *)(tt_teb() + 0x378) : 0u;
+        bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && veh_teb378 && veh_teb378 < tt_wine_frame_base && (*(const uint32_t *)(veh_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0), 0);
+        if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
         LONG rr = (tramp && kued_ret_slot)
             ? tt_veh_enter((const void *)fn, ep, kued_ret_slot, (const void *)tramp)
             : tt_veh_enter(ep, NULL, 0, (const void *)fn);
@@ -2224,7 +2230,12 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
 extern "C" void *tt_instr_continue;   /* instrcb.cpp */
 static void __attribute__((noreturn)) continue_execution(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
+    uintptr_t ucall_slot[3];
+    uintptr_t cur_teb378 = (tt_wine_frame_base && tt_thread_has_teb()) ? *(const uintptr_t *)(tt_teb() + 0x378) : 0u;
+    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && cur_teb378 && cur_teb378 < tt_wine_frame_base && (*(const uint32_t *)(cur_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0), 0);
+    if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
     ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))__atomic_load_n(&tt_instr_continue, __ATOMIC_ACQUIRE))(ctx, FALSE);
+    if (__builtin_expect(ucall_paused, 0)) tt_unix_call_unpause(ucall_slot);
     tt_RtlRestoreContext(ctx, rec);
 }
 static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_rip, DWORD64 orig_rsp)
@@ -5156,7 +5167,12 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     /* Windows x64 ABI has zero red zone; KiUserExceptionDispatcher requires 16-byte alignment */
     /* host code has a red zone (SysV), and its fault's frame has the caller's context above it */
     uintptr_t ff_top = (uintptr_t)rsp;
-    if (host_fault) ff_top = rsp >= 128 + sizeof(CONTEXT) ? ((ff_top - 128) & ~(uintptr_t)15u) - sizeof(CONTEXT) : 0;
+    if (host_fault) {
+        ff_top = rsp >= 128 + sizeof(CONTEXT) ? ((ff_top - 128) & ~(uintptr_t)15u) - sizeof(CONTEXT) : 0;
+    } else if (tt_wine_frame_root && tt_thread_has_teb() && *(const uint8_t *)(tt_teb() + 0x340) == 0u) {
+        /* Guest SysV unixcall running on SYSSTACK (TEB+0x340==0): preserve its 128-byte SysV red zone. */
+        ff_top = rsp >= 128u ? (ff_top - 128u) : 0;
+    }
     const size_t ff_sz = __builtin_expect(tt_xstate_flags() & TT_XS_AVX512, 0)
                        ? (offsetof(fault_frame, xs) + tt_xstate_fault_size()) : sizeof(fault_frame);
     uintptr_t ff_addr = (ff_top >= ff_sz) ? ((ff_top - ff_sz) & ~(uintptr_t)63u) : 0;   /* (the XSTATE: 64-aligned) */

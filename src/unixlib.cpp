@@ -232,6 +232,8 @@ const char *tt_runtime_binary_path(void)
 #ifdef __x86_64__
 extern "C" char tt_syscall_fast_dispatch[];
 extern void tt_syscall_update_dispatcher(void *fn);
+extern void tt_syscall_get_dispatch_tables(void *const **, uint32_t *, void *const **, uint32_t *, void **);
+extern void tt_syscall_set_wine_sdt(void *sdt);
 #endif
 #ifdef __x86_64__
 static const uint8_t ntdll_unixlib_sentinel = 0;
@@ -266,7 +268,7 @@ ntdll_sigaction_fn shim_sigaction_fn;   /* __tt_ntdll_sigaction resolved from sh
 ntdll_set_sigsys_fn shim_set_sigsys_fn; /* __tt_set_sigsys_handler resolved from shim_handle */
 ntdll_set_sig_fn shim_set_sig_fn;    /* __tt_set_sig_handler resolved from shim_handle */
 ntdll_get_counters_fn shim_get_counters_fn; /* __tt_ntdll_get_counters resolved from shim_handle */
-void *shim_sig_trampolines[5];       /* 0:sys 1:fault 2:trap 3:ctrl 4:usr1 inside ntdll.so */
+void *shim_sig_trampolines[8];       /* 0:sys 1:fault 2:trap 3:int 4:usr1 5:quit 6:fpe 7:abrt inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 #ifdef __x86_64__
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
@@ -298,13 +300,25 @@ void record_shim(void *h)
     __atomic_store_n(&shim_rt_sigaction_fn, (ntdll_rt_sigaction_fn)dlsym(h, "__tt_ntdll_rt_sigaction"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
     __atomic_store_n(&shim_set_sig_fn, (ntdll_set_sig_fn)dlsym(h, "__tt_set_sig_handler"), __ATOMIC_RELEASE);
-    static const char *const tramp_names[5] = {
+    static const char *const tramp_names[8] = {
         "__tt_ntdll_sigsys_trampoline", "__tt_ntdll_sigfault_trampoline",
         "__tt_ntdll_sigtrap_trampoline", "__tt_ntdll_sigctrl_trampoline",
-        "__tt_ntdll_sigusr1_trampoline"
+        "__tt_ntdll_sigusr1_trampoline", "__tt_ntdll_sigquit_trampoline",
+        "__tt_ntdll_sigfpe_trampoline", "__tt_ntdll_sigabrt_trampoline"
     };
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 8; i++)
         __atomic_store_n(&shim_sig_trampolines[i], dlsym(h, tramp_names[i]), __ATOMIC_RELEASE);
+    if (auto init_sc = (void (*)(void *const *, uint32_t, void *const *, uint32_t, void *))dlsym(h, "__tt_init_syscall_tables")) {
+        void *const *nt_tbl = nullptr, *const *w32_tbl = nullptr;
+        uint32_t nt_cnt = 0, w32_cnt = 0;
+        void *instr_fn = nullptr;
+        tt_syscall_get_dispatch_tables(&nt_tbl, &nt_cnt, &w32_tbl, &w32_cnt, &instr_fn);
+        init_sc(nt_tbl, nt_cnt, w32_tbl, w32_cnt, instr_fn);
+    }
+    if (auto get_sdt = (void *(*)(void))dlsym(h, "__tt_get_syscall_table")) {
+        if (void *sdt = get_sdt())
+            tt_syscall_set_wine_sdt(sdt);
+    }
     if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
         set_disp((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
@@ -394,7 +408,7 @@ void (*tt_unixlib_set_sig_handler(void))(int, void *)
 }
 void *tt_unixlib_sig_trampoline(int slot)
 {
-    return (slot >= 0 && slot < 5) ? __atomic_load_n(&shim_sig_trampolines[slot], __ATOMIC_ACQUIRE) : nullptr;
+    return (slot >= 0 && slot < 8) ? __atomic_load_n(&shim_sig_trampolines[slot], __ATOMIC_ACQUIRE) : nullptr;
 }
 void *tt_unixlib_sigsys_trampoline(void)
 {
@@ -403,7 +417,7 @@ void *tt_unixlib_sigsys_trampoline(void)
 bool tt_unixlib_is_sig_trampoline(const void *fn)
 {
     if (!fn) return false;
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 8; i++)
         if (__atomic_load_n(&shim_sig_trampolines[i], __ATOMIC_ACQUIRE) == fn) return true;
     return false;
 }
@@ -603,16 +617,18 @@ struct ucall_frame {
     uintptr_t sp;
     int depth;
 #ifdef __x86_64__
-    uintptr_t wine_delta;   /* paused (tt_wine_frame_base - teb378) delta (thread-independent) */
-    uintptr_t owner_teb;    /* TEB that recorded wine_delta/prev_sel (0 for non-pause frames) */
-    int8_t prev_sel;        /* paused TEB+0x340 SUD selector (-1 for non-pause frames) */
+    uintptr_t prev_teb378;     /* TEB+0x378 before tt_unix_call_pause */
+    uintptr_t prev_frame_base; /* tt_wine_frame_base before tt_unix_call_pause */
+    uintptr_t lowered_teb378;  /* TEB+0x378 after tt_unix_call_pause */
+    uintptr_t owner_teb;       /* TEB that paused (0 for non-pause frames) */
+    int8_t prev_sel;           /* paused TEB+0x340 SUD selector (-1 for non-pause frames) */
 #endif
 };
 constexpr size_t UCALL_MAX = 32;
 __thread ucall_frame ucall_items[UCALL_MAX];
 
 /* ---- KeUserModeCallback / NtCallbackReturn ---- */
-struct cb_frame { sigjmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
+struct cb_frame { sigjmp_buf jb; uintptr_t kcb_sp; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
 tt::FiberVal<cb_frame *> cb_top;
 struct cb_buf_tls { void *ptr = nullptr; size_t size = 0; ~cb_buf_tls() { free(ptr); } };
 tt::FiberObj<cb_buf_tls> cb_buf;
@@ -641,24 +657,31 @@ static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
     return fsp <= sp && sp - fsp < (16u << 20);
 }
 #ifdef __x86_64__
+extern int tt_syscall_fiber_parked_count(void);
 static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t),
-                                 uintptr_t restored_delta, uintptr_t restored_owner, int restored_sel)
+                                 uintptr_t restored_teb378, uintptr_t restored_base, uintptr_t restored_owner, int restored_sel)
 {
     if (!tt_wine_frame_root || !tt_thread_has_teb()) return;
     uint8_t *teb = tt_teb();
     uintptr_t root = tt_wine_frame_root;
     uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
-    uintptr_t wlo = root - 0x3C00u, whi = root + 0x400u;
-    bool sp_in_wine = (sp >= wlo && sp <= whi);
     uintptr_t slo = 0, shi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+    uintptr_t wlo = has_sys ? slo : (root - 0x3C00u), whi = root + 0x400u;
+    bool sp_in_wine = (sp >= wlo && sp <= whi);
     bool same_owner = ((uintptr_t)teb == restored_owner);
-    if (restored_delta && same_owner) {
-        tt_wine_frame_base = (tt_wine_frame_base <= root - restored_delta) ? (tt_wine_frame_base + restored_delta) : root;
+    if (same_owner && restored_teb378 && restored_teb378 <= root && !tt_syscall_fiber_parked_count()) {
+        if (restored_teb378 > cur) {
+            cur = restored_teb378;
+            *(uintptr_t *)(teb + 0x378) = cur;
+        }
+        if (restored_base && restored_base <= root && restored_base > tt_wine_frame_base)
+            tt_wine_frame_base = restored_base;
     }
-    if (cur < root && (root - cur) % 0x300u == 0 && (root - cur) <= 0x3C00u) {
+    uintptr_t stop = (tt_wine_frame_base && tt_wine_frame_base <= root) ? tt_wine_frame_base : root;
+    if (cur < stop && cur >= wlo && (root - cur) % 0x300u == 0) {
         uintptr_t orig_cur = cur;
-        while (cur < root) {
+        while (cur < stop) {
             uintptr_t outer = cur + 0x300u;
             uintptr_t saved_rsp = *(const uintptr_t *)(outer + 0x88u);
             uintptr_t call_sp = saved_rsp - 8u; /* entry RSP holding return address (caller's RSP == saved_rsp) */
@@ -673,28 +696,32 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
         if (cur != orig_cur) {
             *(uintptr_t *)(teb + 0x378) = cur;
             if (tt_wine_frame_base < cur) tt_wine_frame_base = cur;
-            if (cur >= tt_wine_frame_base) *(uint8_t *)(teb + 0x340) = 1u;
+            bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0);
+            if (!in_ucall) *(uint8_t *)(teb + 0x340) = 1u;
             else if (restored_sel >= 0 && same_owner) *(uint8_t *)(teb + 0x340) = (uint8_t)restored_sel;
             return;
         }
     }
-    if (restored_sel >= 0 && same_owner)
-        *(uint8_t *)(teb + 0x340) = (cur >= tt_wine_frame_base) ? 1u : (uint8_t)restored_sel;
+    if (restored_sel >= 0 && same_owner) {
+        bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0);
+        *(uint8_t *)(teb + 0x340) = !in_ucall ? 1u : (uint8_t)restored_sel;
+    }
 }
-static inline void ucall_push(uintptr_t sp, int depth, uintptr_t wine_delta = 0, uintptr_t owner_teb = 0, int8_t prev_sel = -1)
+static inline void ucall_push(uintptr_t sp, int depth, uintptr_t prev_teb378 = 0, uintptr_t prev_base = 0, uintptr_t lowered_teb378 = 0, uintptr_t owner_teb = 0, int8_t prev_sel = -1)
 {
-    uintptr_t rdelta = 0, rowner = 0;
+    uintptr_t rteb378 = 0, rbase = 0, rowner = 0;
     int rsel = -1;
     while (tt_unix_call_n && ucall_left_same_stack(ucall_items[tt_unix_call_n - 1].sp, sp)) {
         if (ucall_items[tt_unix_call_n - 1].owner_teb) {
-            rdelta += ucall_items[tt_unix_call_n - 1].wine_delta;
-            rowner = ucall_items[tt_unix_call_n - 1].owner_teb;
-            rsel = ucall_items[tt_unix_call_n - 1].prev_sel;
+            rteb378 = ucall_items[tt_unix_call_n - 1].prev_teb378;
+            rbase   = ucall_items[tt_unix_call_n - 1].prev_frame_base;
+            rowner  = ucall_items[tt_unix_call_n - 1].owner_teb;
+            rsel    = ucall_items[tt_unix_call_n - 1].prev_sel;
         }
         tt_unix_call_n--;
     }
-    if (rowner) wine_frame_unwind_to(sp, ucall_left_same_stack, rdelta, rowner, rsel);
-    if (tt_unix_call_n < UCALL_MAX) ucall_items[tt_unix_call_n++] = { sp, depth, wine_delta, owner_teb, prev_sel };
+    if (rowner) wine_frame_unwind_to(sp, ucall_left_same_stack, rteb378, rbase, rowner, rsel);
+    if (tt_unix_call_n < UCALL_MAX) ucall_items[tt_unix_call_n++] = { sp, depth, prev_teb378, prev_base, lowered_teb378, owner_teb, prev_sel };
     tt_unix_call_depth = depth;
 }
 #else
@@ -905,44 +932,66 @@ UINT64 tt_wine_ntdll_unixlib_handle(void)
 #endif
 }
 extern "C" {
-void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp)
+void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp, uintptr_t sys_sp)
 {
     slot[0] = sp;
 #ifdef __x86_64__
-    uintptr_t delta = 0, teb_addr = 0;
+    uintptr_t prev_teb378 = 0, prev_base = 0, lowered_teb378 = 0, teb_addr = 0;
     int8_t prev_sel = -1;
     if (tt_wine_frame_root && tt_thread_has_teb()) {
         uint8_t *teb = tt_teb();
         teb_addr = (uintptr_t)teb;
         prev_sel = (int8_t)*(const uint8_t *)(teb + 0x340);
         uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
-        if (tt_wine_frame_base > cur) delta = tt_wine_frame_base - cur;
+        prev_teb378 = cur;
+        prev_base = tt_wine_frame_base;
+        uintptr_t slo = 0, shi = 0, prot_sp = 0;
+        if (tt_syscall_stack_bounds(&slo, &shi)) {
+            if (sp >= slo && sp < cur) prot_sp = sp;
+            if (sys_sp >= slo && sys_sp < cur && (!prot_sp || sys_sp < prot_sp)) prot_sp = sys_sp;
+        }
+        if (prot_sp && prot_sp > slo + 0x900u) {
+            uintptr_t pad = (prot_sp > slo + 0x4400u) ? 0x4000u : 0x500u;
+            uintptr_t target = prot_sp - pad;
+            uintptr_t d = ((cur - target + 0x2FFu) / 0x300u) * 0x300u;
+            if (d && cur > slo + 0x400u + d && (cur - d) + 0x300u <= prot_sp) {
+                cur -= d;
+                *(uintptr_t *)(teb + 0x378) = cur;
+            }
+        }
+        lowered_teb378 = cur;
         tt_wine_frame_base = cur;
         *(uint8_t *)(teb + 0x340) = 1u;
     }
-    ucall_push(sp, 0, delta, teb_addr, prev_sel);
+    ucall_push(sp, 0, prev_teb378, prev_base, lowered_teb378, teb_addr, prev_sel);
 #else
+    (void)sys_sp;
     ucall_push(sp, 0);
 #endif
 }
 void tt_unix_call_unpause(uintptr_t slot[3])
 {
 #ifdef __x86_64__
-    uintptr_t delta = 0, owner_teb = 0;
+    uintptr_t prev_teb378 = 0, prev_base = 0, lowered_teb378 = 0, owner_teb = 0;
     int8_t prev_sel = -1;
     if (tt_unix_call_n && ucall_items[tt_unix_call_n - 1].sp == slot[0]) {
-        delta = ucall_items[tt_unix_call_n - 1].wine_delta;
-        owner_teb = ucall_items[tt_unix_call_n - 1].owner_teb;
-        prev_sel = ucall_items[tt_unix_call_n - 1].prev_sel;
+        prev_teb378    = ucall_items[tt_unix_call_n - 1].prev_teb378;
+        prev_base      = ucall_items[tt_unix_call_n - 1].prev_frame_base;
+        lowered_teb378 = ucall_items[tt_unix_call_n - 1].lowered_teb378;
+        owner_teb      = ucall_items[tt_unix_call_n - 1].owner_teb;
+        prev_sel       = ucall_items[tt_unix_call_n - 1].prev_sel;
     }
 #endif
     ucall_pop(slot[0]);
 #ifdef __x86_64__
     if (owner_teb && tt_wine_frame_root && tt_thread_has_teb() && (uintptr_t)tt_teb() == owner_teb) {
         uint8_t *teb = tt_teb();
-        if (delta) {
-            uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
-            tt_wine_frame_base = (cur <= tt_wine_frame_root - delta) ? (cur + delta) : tt_wine_frame_root;
+        uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
+        if (prev_teb378 && cur == lowered_teb378 && prev_teb378 <= tt_wine_frame_root) {
+            *(uintptr_t *)(teb + 0x378) = prev_teb378;
+            if (prev_base && prev_base <= tt_wine_frame_root) tt_wine_frame_base = prev_base;
+        } else if (prev_base && prev_base <= tt_wine_frame_root && prev_base > tt_wine_frame_base && !tt_syscall_fiber_parked_count()) {
+            tt_wine_frame_base = prev_base;
         }
         if (prev_sel >= 0) *(uint8_t *)(teb + 0x340) = (uint8_t)prev_sel;
     }
@@ -951,18 +1000,19 @@ void tt_unix_call_unpause(uintptr_t slot[3])
 void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t))
 {
 #ifdef __x86_64__
-    uintptr_t rdelta = 0, rowner = 0;
+    uintptr_t rteb378 = 0, rbase = 0, rowner = 0;
     int rsel = -1;
     while (tt_unix_call_n && left(ucall_items[tt_unix_call_n - 1].sp, sp)) {
         if (ucall_items[tt_unix_call_n - 1].owner_teb) {
-            rdelta += ucall_items[tt_unix_call_n - 1].wine_delta;
-            rowner = ucall_items[tt_unix_call_n - 1].owner_teb;
-            rsel = ucall_items[tt_unix_call_n - 1].prev_sel;
+            rteb378 = ucall_items[tt_unix_call_n - 1].prev_teb378;
+            rbase   = ucall_items[tt_unix_call_n - 1].prev_frame_base;
+            rowner  = ucall_items[tt_unix_call_n - 1].owner_teb;
+            rsel    = ucall_items[tt_unix_call_n - 1].prev_sel;
         }
         tt_unix_call_n--;
     }
     tt_unix_call_depth = tt_unix_call_n ? ucall_items[tt_unix_call_n - 1].depth : 0;
-    wine_frame_unwind_to(sp, left, rdelta, rowner, rsel);
+    wine_frame_unwind_to(sp, left, rteb378, rbase, rowner, rsel);
 #else
     if (__builtin_expect(!tt_unix_call_n, 1)) return;
     while (tt_unix_call_n && left(ucall_items[tt_unix_call_n - 1].sp, sp)) tt_unix_call_n--;
@@ -1078,6 +1128,7 @@ static CDECL NTSTATUS tt_wine_server_handle_to_fd(HANDLE handle, unsigned int ac
     }
     return ST_NOT_IMPLEMENTED;
 }
+extern "C" void tt_seh_frames_left(uintptr_t sp);
 /* the callback's result is copied: its stack is gone once we are back in KeUserModeCallback */
 static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS status)
 {
@@ -1102,6 +1153,7 @@ static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS st
     f->ret = copy_buf;
     f->ret_len = ret_len;
     f->status = status;
+    if (f->kcb_sp) tt_seh_frames_left(f->kcb_sp);
     tt_real_siglongjmp(f->jb, 1);
 }
 
@@ -1342,6 +1394,7 @@ HOST int __wine_dbg_header(int cls, wine_debug_channel *ch, const char *function
 
 static __attribute__((noinline)) void kcb_invoke(cb_frame *f, void *fn, const void *args, ULONG len, void *seh)
 {
+    f->kcb_sp = (uintptr_t)__builtin_frame_address(0);
     if (!sigsetjmp(f->jb, 0)) f->status = ((NTSTATUS (WINAPI *)(void *, ULONG))fn)((void *)args, len);   /* plain return: no result buffer */
     else *(void **)tt_teb() = seh;   /* NtCallbackReturn from inside a __try: its frames are gone with the stack (review 88 L6) */
 }
@@ -1364,17 +1417,18 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     NTSTATUS pst = 0;
     if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return ST_NOT_IMPLEMENTED;
     cb_frame f;
-    f.ret = nullptr; f.ret_len = 0;
+    f.kcb_sp = 0; f.ret = nullptr; f.ret_len = 0;
     tt::UnwindUndo top_unwind([&] { return (void *)(f.prev = cb_top.get()); }, [](void *p) { cb_top.set((cb_frame *)p); });
     if (!cb_top.set(&f)) { top_unwind.end(); return ST_NO_MEMORY; }
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
 #ifdef __x86_64__
-    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_base), 0);
+    uintptr_t kcb_teb378 = tt_wine_frame_base ? *(const uintptr_t *)(tt_teb() + 0x378) : 0u;
+    bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0 || (tt_wine_frame_base && kcb_teb378 < tt_wine_frame_base && (*(const uint32_t *)(kcb_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0), 0);
 #else
     bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);
 #endif
-    if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
+    if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, (uintptr_t)ucall_slot);
     {
         tt::AppCall app_call;
         kcb_invoke(&f, fn, args, len, seh);

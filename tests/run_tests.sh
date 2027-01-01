@@ -10885,6 +10885,59 @@ run "test_sib_cxa_api_direct14_1440 (w1440-sib-cxa-api-direct14: per-call-site l
 run "test_h65_p3_seh_msg_1440 (Hunt 65 P3 #2: tt_mf_attr_lock/unlock & Attributes::lock_ 0-spill recursive CallMutex)" "TEST_H65_P3_SEH_MSG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h65_p3_seh_msg_1440.exe
 run "test_sib_stl_t4c_1440 (OOM-guarded locked STL mutations in mshtml_dom.cpp [135 sites] & p2_web_script_classes.cpp [176 sites])" "TEST_SIB_STL_T4C_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_sib_stl_t4c_1440.exe
 run "test_h69_p3_misc_1440 (Hunt 69 P3 misc: EFI atomic cache, contended futex wakes, d2d1 math, VM high_seal NoStop, msvcrt signal cached reg)" "TEST_H69_P3_MISC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h69_p3_misc_1440.exe
+run "test_bodycam_p28_1440 (Bodycam Pass 28: ntdll.so wine_sdt+0x370 dispatch, SYSSTACK pivot for k32/kb mmap, unixcall movq %rcx,%rsp + PROT_NONE guard, 8 distinct signal trampolines, in-image wine_get_version/build_id)" "TEST_BODYCAM_P28_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p28_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p28"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p28 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_BODYCAM_P28_1440 OK"); sys.exit(0)
+ntso = os.path.abspath("../ntdll.so")
+syms = set(line.split()[-1] for line in subprocess.check_output(["nm", "-D", "--defined-only", ntso], text=True).splitlines() if line.strip())
+for need in ("__tt_ntdll_sigsys_trampoline", "__tt_ntdll_sigfault_trampoline", "__tt_ntdll_sigtrap_trampoline",
+             "__tt_ntdll_sigctrl_trampoline", "__tt_ntdll_sigusr1_trampoline", "__tt_ntdll_sigquit_trampoline",
+             "__tt_ntdll_sigfpe_trampoline", "__tt_ntdll_sigabrt_trampoline", "__tt_get_syscall_table"):
+    if need not in syms: fail("ntdll.so missing " + need)
+td = tempfile.mkdtemp(prefix="tt-p28-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    tlog = os.path.join(td, "tt.log")
+    ep28 = base_env.copy()
+    ep28.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "TITANIA_DEBUG": "1", "TITANIA_LOG": tlog,
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_LOG_P28": "1"})
+    rp28 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p28"],
+                          env=ep28, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    dtxt = open(tlog).read() if os.path.exists(tlog) else ""
+    if rp28.returncode != 0:
+        fail("--eos-p28 failed rc=%d out=%r err=%r log=%r" % (rp28.returncode, rp28.stdout, rp28.stderr, ltxt))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        want = "V19_P28 %s sp_pivot_ok=1 sdt_in_ntso=1 sig8_ok=1 ver_in_img=1" % dll
+        if want not in ltxt:
+            fail("missing %r in P28 v19 log: %r" % (want, ltxt))
+    m = re.search(r"eos-diag\(pre-k32\):.*teb378=0x([0-9a-f]+) live_rsp=0x([0-9a-f]+).*f_rsp=0x([0-9a-f]+)", dtxt)
+    if not m:
+        fail("missing teb378/live_rsp/f_rsp in eos-diag(pre-k32): %r" % dtxt[-1000:])
+    t378, lrsp, frsp = int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)
+    if not (lrsp < t378 and (t378 - lrsp) < 0x40000 and abs(frsp - lrsp) > 0x100000):
+        fail("bad pre-k32 stack geometry: teb378=%#x live_rsp=%#x f_rsp=%#x" % (t378, lrsp, frsp))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P28_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

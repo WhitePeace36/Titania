@@ -80,6 +80,7 @@ static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
 {
     NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
     char reply[5] = "pong";
+    if (len == 5 && !memcmp(args, "loop", 5)) ret(reply, 5, 0x77);   /* fast 420-iteration stress path */
     /* Topic 527: NtCallbackReturn must probe guest ret before memcpy/realloc (no host SIGSEGV,
      * preserving STATUS_ACCESS_VIOLATION and STATUS_GUARD_PAGE_VIOLATION while leaving callback active). */
     CHECK(ret(NULL, 16, 0x55) == (NTSTATUS)0xC0000005);
@@ -103,6 +104,32 @@ static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
     tib->ExceptionList = (void *)&frame;
     if (len == 5 && !memcmp(args, "ping", 5)) ret(reply, 5, 0x77);   /* does not return */
     return 0x66;
+}
+static dispatcher_t g_kcb_inner_disp;
+#ifdef _WIN64
+__attribute__((sysv_abi, noinline))
+static NTSTATUS kcb_inner_ucall_ret(void *arg)
+{
+    NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)arg;
+    char reply[4] = "inn";
+    ret(reply, 4, 0x78);   /* NtCallbackReturn from inside an inner unixcall on SYSSTACK */
+    return 0;
+}
+#endif
+static NTSTATUS WINAPI cb_inner_ucall(void *args, ULONG len)
+{
+    (void)args; (void)len;
+    NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
+#ifdef _WIN64
+    if (g_kcb_inner_disp) {
+        typedef NTSTATUS (__attribute__((sysv_abi)) *fn_t)(void *);
+        fn_t tbl[1] = { kcb_inner_ucall_ret };
+        g_kcb_inner_disp((UINT64)(uintptr_t)tbl, 0, (void *)ret);
+    }
+#endif
+    char reply[4] = "inn";
+    ret(reply, 4, 0x78);
+    return 0x67;
 }
 
 #ifdef _WIN64
@@ -250,6 +277,15 @@ __declspec(dllexport) int run_unix_tests(void)
         *peb_table = table;
         memset(hp.cb_data, 0, sizeof hp.cb_data);
         CHECK(dispatch(handle, 1, &hp) == 0 && hp.cb_status == 0x77 && !strcmp(hp.cb_data, "pong"));   /* the next one returns as ever */
+    }
+    /* Pass 28 review #2: 420x KeUserModeCallback -> NtCallbackReturn + 32x inner-unixcall NtCallbackReturn unwind */
+    {
+        static void *stress_table[2] = { (void *)cb_ping, (void *)cb_inner_ucall };
+        struct { int iters, inner_iters, ok; } ks = { 420, 32, 0 };
+        g_kcb_inner_disp = dispatch;
+        *peb_table = stress_table;
+        CHECK(dispatch(handle, 12, &ks) == 0 && ks.ok == 1);
+        *peb_table = table;
     }
     *peb_table = saved;
 

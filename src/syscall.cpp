@@ -572,6 +572,7 @@ extern "C" {
 __attribute__((visibility("hidden"))) void *tt_nt_dispatch_table[NSYS];
 __attribute__((visibility("hidden"))) void *tt_w32_dispatch_table[NW32];
 extern char tt_syscall_fast_dispatch[];
+extern char tt_instr_nt_entry[];
 }
 struct wine_service_table {
     void **service_table;
@@ -596,7 +597,27 @@ static wine_service_table wine_sdt[4] = {
     { nullptr, nullptr, 0, nullptr },
     { nullptr, nullptr, 0, nullptr },
 };
-void *tt_wine_syscall_table(void) { return (void *)wine_sdt; }
+static void *ntdll_wine_sdt;
+void *tt_wine_syscall_table(void)
+{
+    void *sdt = __atomic_load_n(&ntdll_wine_sdt, __ATOMIC_ACQUIRE);
+    return sdt ? sdt : (void *)wine_sdt;
+}
+void tt_syscall_set_wine_sdt(void *sdt)
+{
+    if (!sdt) return;
+    __atomic_store_n(&ntdll_wine_sdt, sdt, __ATOMIC_RELEASE);
+    extern void tt_process_update_wine_sdt(void *sdt);   /* process.cpp */
+    tt_process_update_wine_sdt(sdt);
+}
+void tt_syscall_get_dispatch_tables(void *const **nt_out, uint32_t *nt_cnt, void *const **w32_out, uint32_t *w32_cnt, void **instr_out)
+{
+    if (nt_out) *nt_out = tt_nt_dispatch_table;
+    if (nt_cnt) *nt_cnt = NSYS;
+    if (w32_out) *w32_out = tt_w32_dispatch_table;
+    if (w32_cnt) *w32_cnt = NW32;
+    if (instr_out) *instr_out = (void *)tt_instr_nt_entry;
+}
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
         "tt_syscall_fast_dispatch:\n"
@@ -926,6 +947,7 @@ void tt_syscall_fiber_park(int delta)
     tt_sys_fiber_parked += delta;
     if (tt_sys_fiber_parked < 0) tt_sys_fiber_parked = 0;
 }
+int tt_syscall_fiber_parked_count(void) { return tt_sys_fiber_parked; }
 void tt_syscall_stack_unwind(uintptr_t sp)
 {
     uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
@@ -1965,7 +1987,11 @@ __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_ba
 [[gnu::always_inline]] static inline bool is_guest_sud_pc(uintptr_t site)
 {
     if (__builtin_expect(tt_unix_call_depth > 0, 0)) return false;
-    if (__builtin_expect(tt_wine_frame_base && tt_thread_has_teb() && *(const uintptr_t *)(tt_teb() + 0x378) < tt_wine_frame_base, 0)) return false;
+    if (__builtin_expect(tt_wine_frame_base && tt_thread_has_teb(), 0)) {
+        uintptr_t cur = *(const uintptr_t *)(tt_teb() + 0x378);
+        if (__builtin_expect(cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0, 0))
+            return false;
+    }
     if (__builtin_expect(eos_sud_passthrough, 0)) return in_pe_image_cached(site);
     if (in_pe_image_hit_only(site)) return true;
     if (__builtin_expect(tt_vm_is_guest_region_nowait((const void *)site), 1)) return true;
@@ -2312,9 +2338,9 @@ void tt_syscall_eos_register_sigsys(void)
     void *ctrl_fn = tt_ctrl_signal_entry();
     void *usr1_fn = (void *)tt_sig_entry<eos_usr1_handler>;
     void *sys_fn = (void *)tt_sig_entry<sigsys_handler, true, true>;
-    void *targets[5] = { sys_fn, fault_fn, trap_fn, ctrl_fn, usr1_fn };
-    void *tramps[5] = {};
-    for (int i = 0; i < 5; i++) {
+    void *targets[8] = { sys_fn, fault_fn, trap_fn, ctrl_fn, usr1_fn, ctrl_fn, fault_fn, fault_fn };
+    void *tramps[8] = {};
+    for (int i = 0; i < 8; i++) {
         void *tr = tt_unixlib_sig_trampoline(i);
         if (set_sig && tr && targets[i]) {
             set_sig(i, targets[i]);
@@ -2329,8 +2355,8 @@ void tt_syscall_eos_register_sigsys(void)
     sigemptyset(&sa.sa_mask);
     for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&sa.sa_mask, s);   /* 0x10012a07 */
     const struct { int sig; int slot; bool keep_ign; } table[] = {
-        { SIGINT, 3, true }, { SIGFPE, 1, false }, { SIGABRT, 1, false },
-        { SIGQUIT, 3, true }, { SIGUSR1, 4, false }, { SIGTRAP, 2, false },
+        { SIGINT, 3, true }, { SIGFPE, 6, false }, { SIGABRT, 7, false },
+        { SIGQUIT, 5, true }, { SIGUSR1, 4, false }, { SIGTRAP, 2, false },
         { SIGSEGV, 1, false }, { SIGILL, 1, false }, { SIGBUS, 1, false },
     };
     __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
@@ -3182,6 +3208,7 @@ void tt_syscall_fiber_park(int delta)
     tt_sys_fiber_parked += delta;
     if (tt_sys_fiber_parked < 0) tt_sys_fiber_parked = 0;
 }
+int tt_syscall_fiber_parked_count(void) { return tt_sys_fiber_parked; }
 void tt_syscall_stack_unwind(uintptr_t sp)
 {
     uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;

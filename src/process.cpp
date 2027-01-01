@@ -1589,6 +1589,12 @@ void tt_thread_list_add(tt_thread *t)
     DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     struct Woke { ~Woke() { tt_kuser_woke(); } } woke;   /* the page's clock runs for it (after the lock) */
     tt::ScopedWrLock wlk(tt_threads_lock);
+#if TT_64
+    if (teb) {
+        extern void *tt_wine_syscall_table(void);
+        __atomic_store_n((void **)(teb + 0x370), tt_wine_syscall_table(), __ATOMIC_RELEASE);
+    }
+#endif
     tt_thread *old_head = tt_threads;
     t->next = old_head;
     tt_threads = t;
@@ -2504,7 +2510,15 @@ tt_thread *tt_thread_setup(void *, void *)
     tt_fls_thread_init(t);
     return t;
 }
-#ifndef __x86_64__
+#ifdef __x86_64__
+void tt_process_update_wine_sdt(void *sdt)
+{
+    if (!sdt) return;
+    tt::ScopedRdLock rlk(tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (t->teb) __atomic_store_n((void **)(t->teb + 0x370), sdt, __ATOMIC_RELEASE);
+}
+#else
 /* loader.cpp: once ntdll maps its in-image Wow64Transition stub, update TEB.WOW32Reserved on already-bound threads. */
 void tt_process_update_wow64_transition(void *fn)
 {
