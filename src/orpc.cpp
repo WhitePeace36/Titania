@@ -2840,8 +2840,7 @@ bool put_guest_bytes(Wr &w, const void *src, size_t len)
 /* Pre-check full RPCOLEMESSAGE writability and write Buffer last so a partial RW->RO fault never leaves a freed pointer. */
 WINAPI TT_NOSP bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen, ULONG drep)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(msg, sizeof(*msg), &pst)) return false;
+    if (!tt_mem_writable(msg, sizeof(*msg))) return false;
     if (!tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) return false;
     if (blen && !tt_poke_copy(&msg->BufferLength, blen, sizeof *blen)) return false;
     if (!tt_poke_copy(&msg->Buffer, &b, sizeof b)) {
@@ -2867,9 +2866,8 @@ struct ChannelBase : IRpcChannelBuffer_ {
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     HRESULT WINAPI TT_NOSP GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
     {
-        NTSTATUS pst = 0;
         ULONG blen = 0;
-        if (!msg || !tt_probe_write_range(msg, sizeof(*msg), &pst) || !tt_peek_copy(&blen, &msg->BufferLength, sizeof blen))
+        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&blen, &msg->BufferLength, sizeof blen))
             return E_INVALIDARG;
         void *b = ndr_buffer(blen);
         if (!b) return E_OUTOFMEMORY;
@@ -2881,9 +2879,8 @@ struct ChannelBase : IRpcChannelBuffer_ {
     }
     HRESULT WINAPI TT_NOSP FreeBuffer(RPCOLEMESSAGE_ *msg) override
     {
-        NTSTATUS pst = 0;
         void *b = nullptr;
-        if (!msg || !tt_probe_write_range(msg, sizeof(*msg), &pst) || !tt_peek_copy(&b, &msg->Buffer, sizeof b))
+        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&b, &msg->Buffer, sizeof b))
             return E_INVALIDARG;
         void *z = nullptr;
         if (!tt_poke_copy(&msg->Buffer, &z, sizeof z)) return E_POINTER;
@@ -2892,8 +2889,7 @@ struct ChannelBase : IRpcChannelBuffer_ {
     }
     HRESULT WINAPI TT_NOSP GetDestCtx(DWORD *ctx, void **pv) override
     {
-        NTSTATUS pst = 0;
-        if ((pv && !tt_probe_write_range(pv, sizeof(*pv), &pst)) || (ctx && !tt_probe_write_range(ctx, sizeof(*ctx), &pst)))
+        if ((pv && !tt_mem_writable(pv, sizeof(*pv))) || (ctx && !tt_mem_writable(ctx, sizeof(*ctx))))
             return E_POINTER;
         if (pv && !tt_poke_zero(pv, sizeof(*pv)))
             return E_POINTER;
