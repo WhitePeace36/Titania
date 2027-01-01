@@ -720,11 +720,9 @@ void cert_idx_reindex_props(cprops *p)
     {
         tt::ScopedLock pl(p->lock);
         for (context *x : p->idx_owners) {
+            if (!tt::try_vec_grow(owners, owners.size() + 1u)) break;
             store_ref sr = as_store(x->st);
-            if (sr) {
-                if (!tt::try_vec_grow(owners, owners.size() + 1u)) break;
-                owners.emplace_back(std::move(sr), ctx_addref(x));
-            }
+            if (sr) owners.emplace_back(std::move(sr), ctx_addref(x));
         }
     }
     for (auto &o : owners) {

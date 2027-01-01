@@ -490,9 +490,30 @@ static void test_long_guest_strings(void)
             }
             free(huge_sym);
         }
+
+        /* LoadEnclaveImageW (>32768-char path passes directly to CreateFileW without cap/wbuf) */
+        typedef BOOL (WINAPI *leiw_t)(void *, const WCHAR *);
+        leiw_t pLeiw = (leiw_t)GetProcAddress(hKb, "LoadEnclaveImageW");
+        if (pLeiw) {
+            size_t n = 33000;
+            WCHAR *long_img = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+            CHECK(long_img != NULL, "malloc long_img");
+            if (long_img) {
+                long_img[0] = L'C'; long_img[1] = L':'; long_img[2] = L'\\';
+                for (size_t i = 3; i < n; i++) long_img[i] = (i % 64 == 0) ? L'\\' : L'a';
+                long_img[n] = 0;
+                int dummy_enc = 0;
+                SetLastError(0);
+                BOOL ok = pLeiw(&dummy_enc, long_img);
+                DWORD le = GetLastError();
+                CHECK(!ok && le != ERROR_INVALID_PARAMETER,
+                      "LoadEnclaveImageW(33000) ok=%d le=%lu (must not reject on 32768 cap)", ok, (unsigned long)le);
+                free(long_img);
+            }
+        }
     }
 
-    /* 6c. t2embed: TTEnableEmbeddingForFacename / TTIsEmbeddingEnabledForFacename (>256 chars) */
+    /* 6c. t2embed: TTEnableEmbeddingForFacename / TTIsEmbeddingEnabledForFacename (>256 chars, mixed-case in-place lower) */
     HMODULE hT2 = LoadLibraryA("t2embed.dll");
     CHECK(hT2 != NULL, "LoadLibraryA(t2embed.dll)");
     if (hT2) {
@@ -502,16 +523,88 @@ static void test_long_guest_strings(void)
         t2is_t pIs = (t2is_t)GetProcAddress(hT2, "TTIsEmbeddingEnabledForFacename");
         CHECK(pEn && pIs, "t2embed facename exports");
         if (pEn && pIs) {
-            char long_face[400];
-            memset(long_face, 'F', 350);
+            char long_face[400], long_face_lo[400];
+            for (int i = 0; i < 350; i++) {
+                long_face[i] = (i & 1) ? 'F' : 'g';
+                long_face_lo[i] = (i & 1) ? 'f' : 'g';
+            }
             long_face[350] = 0;
+            long_face_lo[350] = 0;
             BOOL enabled = TRUE;
-            CHECK(pEn(long_face, FALSE) == 0, "TTEnableEmbeddingForFacename(350, FALSE)");
-            CHECK(pIs(long_face, &enabled) == 0 && enabled == FALSE, "TTIsEmbeddingEnabledForFacename(350) == FALSE");
-            CHECK(pEn(long_face, TRUE) == 0, "TTEnableEmbeddingForFacename(350, TRUE)");
-            CHECK(pIs(long_face, &enabled) == 0 && enabled == TRUE, "TTIsEmbeddingEnabledForFacename(350) == TRUE");
+            CHECK(pEn(long_face, FALSE) == 0, "TTEnableEmbeddingForFacename(350 mixed, FALSE)");
+            CHECK(pIs(long_face_lo, &enabled) == 0 && enabled == FALSE, "TTIsEmbeddingEnabledForFacename(350 lower) == FALSE");
+            CHECK(pEn(long_face_lo, TRUE) == 0, "TTEnableEmbeddingForFacename(350 lower, TRUE)");
+            CHECK(pIs(long_face, &enabled) == 0 && enabled == TRUE, "TTIsEmbeddingEnabledForFacename(350 mixed) == TRUE");
         }
         FreeLibrary(hT2);
+    }
+}
+
+/* ---- 7. fwpuclnt zero-alloc FwpmEngineClose0 sub drain + KTM MoveFileTransactedW ---- */
+static void WINAPI dummy_fwp_sub_cb(void *ctx, const void *ch) { (void)ctx; (void)ch; }
+
+static void test_fwpuclnt_and_ktm_move(void)
+{
+    HMODULE hFwp = LoadLibraryA("fwpuclnt.dll");
+    if (hFwp) {
+        typedef DWORD (WINAPI *open_t)(const WCHAR *, UINT32, void *, const void *, HANDLE *);
+        typedef DWORD (WINAPI *close_t)(HANDLE);
+        typedef DWORD (WINAPI *sub_t)(HANDLE, const void *, void *, void *, HANDLE *);
+        open_t  pOpen  = (open_t)GetProcAddress(hFwp, "FwpmEngineOpen0");
+        close_t pClose = (close_t)GetProcAddress(hFwp, "FwpmEngineClose0");
+        sub_t   pSub   = (sub_t)GetProcAddress(hFwp, "FwpmProviderSubscribeChanges0");
+        if (pOpen && pClose && pSub) {
+            HANDLE eng = NULL;
+            DWORD rc = pOpen(NULL, 10 /* RPC_C_AUTHN_WINNT */, NULL, NULL, &eng);
+            CHECK(rc == 0 && eng != NULL, "FwpmEngineOpen0 rc=0x%08lx", (unsigned long)rc);
+            if (rc == 0 && eng) {
+                /* FWPM_PROVIDER_SUBSCRIPTION0: { void *enumTemplate; UINT32 flags; GUID sessionKey; } */
+                struct { void *tmpl; UINT32 flags; GUID sk; } sub_desc;
+                memset(&sub_desc, 0, sizeof(sub_desc));
+                HANDLE hSub = NULL;
+                rc = pSub(eng, &sub_desc, (void *)dummy_fwp_sub_cb, NULL, &hSub);
+                CHECK(rc == 0 && hSub != NULL, "FwpmProviderSubscribeChanges0 rc=0x%08lx", (unsigned long)rc);
+                /* Close engine directly while subscription is still active to exercise stack-local drain loop */
+                rc = pClose(eng);
+                CHECK(rc == 0, "FwpmEngineClose0 draining active sub rc=0x%08lx", (unsigned long)rc);
+            }
+        }
+        FreeLibrary(hFwp);
+    }
+
+    HMODULE hKtm = LoadLibraryA("ktmw32.dll");
+    HMODULE hK32 = GetModuleHandleA("kernel32.dll");
+    if (hKtm && hK32) {
+        typedef HANDLE (WINAPI *ct_t)(void *, GUID *, DWORD, DWORD, DWORD, DWORD, WCHAR *);
+        typedef BOOL   (WINAPI *rb_t)(HANDLE);
+        typedef BOOL   (WINAPI *mft_t)(const WCHAR *, const WCHAR *, void *, void *, DWORD, HANDLE);
+        ct_t  pCT  = (ct_t)GetProcAddress(hKtm, "CreateTransaction");
+        rb_t  pRB  = (rb_t)GetProcAddress(hKtm, "RollbackTransaction");
+        mft_t pMFT = (mft_t)GetProcAddress(hK32, "MoveFileTransactedW");
+        if (pCT && pRB && pMFT) {
+            WCHAR tmp[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+            if (GetTempPathW(MAX_PATH, tmp) > 0) {
+                _snwprintf(src, MAX_PATH, L"%sh72_tx_src_%lu.tmp", tmp, (unsigned long)GetCurrentProcessId());
+                _snwprintf(dst, MAX_PATH, L"%sh72_tx_dst_%lu.tmp", tmp, (unsigned long)GetCurrentProcessId());
+                HANDLE hf = CreateFileW(src, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD w = 0;
+                    WriteFile(hf, "tx", 2, &w, NULL);
+                    CloseHandle(hf);
+                    HANDLE tx = pCT(NULL, NULL, 0, 0, 0, 0, NULL);
+                    CHECK(tx != INVALID_HANDLE_VALUE && tx != NULL, "CreateTransaction");
+                    if (tx && tx != INVALID_HANDLE_VALUE) {
+                        BOOL mok = pMFT(src, dst, NULL, NULL, MOVEFILE_REPLACE_EXISTING, tx);
+                        CHECK(mok != FALSE, "MoveFileTransactedW ok=%d err=%lu", mok, (unsigned long)GetLastError());
+                        CHECK(pRB(tx) != FALSE, "RollbackTransaction");
+                        CloseHandle(tx);
+                    }
+                    DeleteFileW(src);
+                    DeleteFileW(dst);
+                }
+            }
+        }
+        FreeLibrary(hKtm);
     }
 }
 
@@ -523,6 +616,7 @@ int main(void)
     test_dirwatch_pdh_urlmon_tv_rm();
     test_fso_full_path_long();
     test_long_guest_strings();
+    test_fwpuclnt_and_ktm_move();
 
     if (g_fail) {
         fprintf(stderr, "TEST_H72_P0_AV_STL_1440 FAILED (%d failures)\n", g_fail);

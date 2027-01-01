@@ -3400,20 +3400,9 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
             else ++eit;
         }
 
-        /* Remove and drain any subscriptions owned by this session */
-        std::vector<FwpSubPtr> closing_subs;
-        size_t n_closing = 0;
-        for (const auto &kv : eng.subs) if (kv.second->engine == engineHandle) n_closing++;
-        (void)tt::try_vec_grow(closing_subs, n_closing);
-        for (auto sbit = eng.subs.begin(); sbit != eng.subs.end(); ) {
-            if (sbit->second->engine == engineHandle) {
-                sbit->second->unsubscribed = true;
-                if (tt::try_vec_grow(closing_subs, closing_subs.size() + 1u))
-                    closing_subs.push_back(sbit->second);
-                sbit = eng.subs.erase(sbit);
-            } else {
-                ++sbit;
-            }
+        /* Mark subscriptions owned by this session unsubscribed first so matches_subscription skips them */
+        for (auto &kv : eng.subs) {
+            if (kv.second->engine == engineHandle) kv.second->unsubscribed = true;
         }
         eng.sessions.erase(sit);
 
@@ -3440,7 +3429,19 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
             if (eng.active_write_txn) collect_and_erase(eng.txn_staging, false);
         }
 
-        for (const auto &sub : closing_subs) drain_sub_locked(eng, sub);
+        /* Drain and erase each session subscription using a single stack-local ref (zero heap alloc) */
+        for (;;) {
+            FwpSubPtr sub;
+            for (auto sbit = eng.subs.begin(); sbit != eng.subs.end(); ++sbit) {
+                if (sbit->second->engine == engineHandle) {
+                    sub = std::move(sbit->second);
+                    eng.subs.erase(sbit);
+                    break;
+                }
+            }
+            if (!sub) break;
+            drain_sub_locked(eng, sub);
+        }
     }
     dispatch_notifs(notifs);
     return 0;

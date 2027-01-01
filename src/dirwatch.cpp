@@ -1961,6 +1961,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     tt_dirwatch *w = o->u.file.watch;
     if (!tt::try_deque_push_ok(w->reqs)) {
         pthread_mutex_unlock(&dw_lock);
+        if (ov) (void)tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC0000017u /* STATUS_NO_MEMORY */);
         if (discard) watch_discard(discard);
         if (sw) {
             {

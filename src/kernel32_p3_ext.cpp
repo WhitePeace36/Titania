@@ -2425,18 +2425,16 @@ static BOOL tx_move_file_owned(std::unique_ptr<MovePaths_> paths, LPPROGRESS_ROU
                                 const bool fresh = dit != t->staged_files.end() ? dit->second.fresh : !same && !dst_exists;
                                 if (dit != t->staged_files.end() && dit->second.stage_unix != src_stage)
                                     old_dst_stage = std::move(dit->second.stage_unix);
+                                if (need_src_ins) (void)t->staged_files.try_emplace(std::move(src_key_c));
+                                if (need_dst_ins) (void)t->staged_files.try_emplace(std::move(dst_key_c));
                                 if (!same) {
-                                    if (need_src_ins) sit = t->staged_files.try_emplace(std::move(src_key_c)).first;
+                                    sit = t->staged_files.find(src_key);
                                     sit->second.target_unix = std::move(src_unix_c);
                                     if (!sit->second.fresh) tt_ktm::tx_hold_name(src_key, sit->second);
                                     tt_ktm::tx_file_gone(t.ptr, sit);
                                 }
                                 bool noreplace = same ? src_noreplace : (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
-                                if (need_dst_ins) {
-                                    dit = t->staged_files.try_emplace(std::move(dst_key_c)).first;
-                                } else {
-                                    dit = t->staged_files.find(dst_key);
-                                }
+                                dit = t->staged_files.find(dst_key);
                                 auto &ent = dit->second;
                                 ent = { std::move(dst_unix_c), std::move(stage_unix_c), std::move(stage_win_c), false, noreplace, own_delete, std::move(dst_name_c), false, fresh, ent.held };
                                 if (fresh && !same) tt_ktm::tx_hold_name(dst_key, ent);

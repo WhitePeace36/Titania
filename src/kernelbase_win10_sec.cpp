@@ -237,9 +237,7 @@ static BOOL load_enclave_image_w_impl(void *lpEnclaveAddress, const std::u16stri
         tt_set_last_error(ERROR_NOT_SUPPORTED);
         return FALSE;
     }
-    std::vector<WCHAR> wbuf(path.size() + 1, 0);
-    memcpy(wbuf.data(), path.data(), path.size() * sizeof(WCHAR));
-    HANDLE hf = pCreateFileW(wbuf.data(), 0x80000000u /* GENERIC_READ */, 0x5u /* READ|DELETE */,
+    HANDLE hf = pCreateFileW(reinterpret_cast<const WCHAR *>(path.c_str()), 0x80000000u /* GENERIC_READ */, 0x5u /* READ|DELETE */,
                              nullptr, 3u /* OPEN_EXISTING */, 0x80u /* NORMAL */, nullptr);
     if (hf == INVALID_HANDLE_VALUE) {
         /* Preserve CreateFileW's exact LastError (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND / ...) */

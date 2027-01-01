@@ -3651,8 +3651,9 @@ static std::u16string fso_full_path(const std::u16string &p)
     }
     std::vector<WCHAR> vbuf;
     for (int tries = 0; tries < 4 && n > 0; tries++) {
+        if (n >= UINT32_MAX) return p;
         size_t cap = (size_t)n + 1u;
-        if (cap > UINT32_MAX || !tt::try_vec_grow(vbuf, cap)) return p;
+        if (!tt::try_vec_grow(vbuf, cap)) return p;
         vbuf.resize(cap);
         DWORD n2 = gfp(reinterpret_cast<const WCHAR *>(p.c_str()), (DWORD)cap, vbuf.data(), nullptr);
         if (n2 == 0) return p;

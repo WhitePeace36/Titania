@@ -71,16 +71,11 @@ pthread_mutex_t t2_mu = PTHREAD_MUTEX_INITIALIZER;
 std::set<embedded_font *> t2_fonts;
 std::set<std::string> t2_disabled_faces;
 
-std::string ascii_lower(const char *s)
+void ascii_lower_in_place(std::string &s)
 {
-    std::string r;
-    if (!s) return r;
-    for (; *s; s++) {
-        char c = *s;
+    for (char &c : s) {
         if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        r.push_back(c);
     }
-    return r;
 }
 
 inline uint16_t be16(const uint8_t *p) { return tt_rd16_be(p); }
@@ -275,11 +270,11 @@ static LONG tt_is_embedding_enabled_facename_impl(LPCSTR facename, BOOL *enabled
         face_snap = facename;
     }
     if (!enabled || !tt_probe_write_range(enabled, sizeof(BOOL), &st)) return T2_E_PBENABLEDINVALID;
-    std::string key = ascii_lower(face_snap.c_str());
+    ascii_lower_in_place(face_snap);
     BOOL res = TRUE;
     {
         tt::ScopedLock g(t2_mu);
-        res = t2_disabled_faces.count(key) ? FALSE : TRUE;
+        res = t2_disabled_faces.count(face_snap) ? FALSE : TRUE;
     }
     *enabled = res;
     return T2_E_NONE;
@@ -297,12 +292,12 @@ static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
     if (!tt_probe_copy_astr_err(facename, face_snap, SIZE_MAX, &perr))
         return perr == 8u ? T2_E_NOFREEMEMORY : T2_E_FACENAMEINVALID;
     if (face_snap.empty()) return T2_E_FACENAMEINVALID;
-    std::string key = ascii_lower(face_snap.c_str());
+    ascii_lower_in_place(face_snap);
     tt::ScopedLock g(t2_mu);
-    if (enable) t2_disabled_faces.erase(key);
-    else if (!t2_disabled_faces.count(key)) {
+    if (enable) t2_disabled_faces.erase(face_snap);
+    else if (!t2_disabled_faces.count(face_snap)) {
         if (!tt::try_alloc_probe(sizeof(std::string) + 64u)) return T2_E_NOFREEMEMORY;
-        t2_disabled_faces.insert(std::move(key));
+        t2_disabled_faces.insert(std::move(face_snap));
     }
     return T2_E_NONE;
 }
