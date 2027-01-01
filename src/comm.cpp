@@ -218,10 +218,13 @@ namespace {
 void wake_engine(tt_comm *c)
 {
     if (!c || c->wake < 0) return;
+    tt::NoStop ns;
     if (__atomic_exchange_n(&c->wake_pending, 1u, __ATOMIC_SEQ_CST)) return;
     tt::KeepErrno keep_errno;
     uint64_t one = 1;
-    while (write(c->wake, &one, 8) < 0 && errno == EINTR) {}
+    ssize_t r;
+    do { r = write(c->wake, &one, 8); } while (r < 0 && errno == EINTR);
+    if (r < 0 && errno != EAGAIN) __atomic_store_n(&c->wake_pending, 0u, __ATOMIC_SEQ_CST);
 }
 
 int modem_bits(tt_comm *c)
