@@ -1093,14 +1093,13 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromSubtype(const GUID *sub, IMFM
 
 static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMediaType_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!out || !tt_poke(out, (IMFMediaType_ *)nullptr)) return E_INVALIDARG;
     if (!f) {
         IMFMediaType_ *t = nullptr;
         HRESULT hr = tt_mf_create_media_type(&t);
         if (hr < 0) return hr;
         t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        *out = t;
+        if (!tt_poke(out, t)) { t->Release(); return E_POINTER; }
         return S_OK;
     }
     DWORD sz = 0;
@@ -1158,7 +1157,7 @@ static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMF
     if (hr < 0) return hr;
     /* PCM callers often leave cbSize as garbage or pass a 16-byte PCMWAVEFORMAT: it has no extra bytes */
     if ((hr = init_from_wfx(t, snap.data(), total)) < 0) { t->Release(); return hr; }
-    *out = t;   /* answers IMFAudioMediaType */
+    if (!tt_poke(out, t)) { t->Release(); return E_POINTER; }   /* answers IMFAudioMediaType */
     return S_OK;
 }
 
@@ -4929,10 +4928,13 @@ HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **
     out_bih.biBitCount = 32;
     out_bih.biCompression = 0 /* BI_RGB */;
     out_bih.biSizeImage = (DWORD)copy_len;
-    if (!tt_poke_copy(bih, &out_bih, sizeof out_bih)) { tt_CoTaskMemFree(mem); return E_POINTER; }
-    *dib = mem;
-    *size = (DWORD)copy_len;
-    if (time) *time = ts;
+    if (!tt_poke_copy(bih, &out_bih, sizeof out_bih) ||
+        !tt_poke(size, (DWORD)copy_len) ||
+        (time && !tt_poke_copy(time, &ts, sizeof ts)) ||
+        !tt_poke(dib, mem)) {
+        tt_CoTaskMemFree(mem);
+        return E_POINTER;
+    }
     return S_OK;
 }
 HRESULT WINAPI TT_NOSP PresenterDisplay::SetBorderColor(DWORD color) { MfGuard l(p_->lock_); p_->border_ = color; return S_OK; }

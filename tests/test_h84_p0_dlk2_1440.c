@@ -227,11 +227,25 @@ static void test_h84_wsi02_mfplay(const WCHAR *wav_path)
         IMFPMediaItem_Release(item);
     }
 
-    /* MediaPlayer getters with RO pages + valid calls */
+    /* MediaPlayer getters & SetPosition/GetPosition/GetDuration with RO/NA pages + valid calls */
     CHECK(IMFPMediaPlayer_GetVolume(pl, (float *)g_ro_page) == E_POINTER, "GetVolume(ro)");
     CHECK(IMFPMediaPlayer_GetBalance(pl, (float *)g_ro_page) == E_POINTER, "GetBalance(ro)");
     CHECK(IMFPMediaPlayer_GetMute(pl, (BOOL *)g_ro_page) == E_POINTER, "GetMute(ro)");
     CHECK(IMFPMediaPlayer_GetVideoSourceRect(pl, (MFVideoNormalizedRect *)g_ro_page) == E_POINTER, "GetVideoSourceRect(ro)");
+    {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        CHECK(IMFPMediaPlayer_SetPosition(pl, (const GUID *)g_na_page, &pv) == E_POINTER, "SetPosition(na_guid)");
+        CHECK(IMFPMediaPlayer_SetPosition(pl, &T_GUID_NULL, (const PROPVARIANT *)g_na_page) == E_POINTER, "SetPosition(na_pv)");
+        CHECK(IMFPMediaPlayer_GetPosition(pl, (const GUID *)g_na_page, &pv) == E_POINTER, "GetPosition(na_guid)");
+        CHECK(IMFPMediaPlayer_GetPosition(pl, &T_GUID_NULL, (PROPVARIANT *)g_ro_page) == E_POINTER, "GetPosition(ro_pv)");
+        CHECK(IMFPMediaPlayer_GetDuration(pl, (const GUID *)g_na_page, &pv) == E_POINTER, "Player::GetDuration(na_guid)");
+        CHECK(IMFPMediaPlayer_GetDuration(pl, &T_GUID_NULL, (PROPVARIANT *)g_ro_page) == E_POINTER, "Player::GetDuration(ro_pv)");
+        CHECK(SUCCEEDED(IMFPMediaPlayer_GetPosition(pl, &T_GUID_NULL, &pv)) && pv.vt == VT_I8, "GetPosition(valid)");
+        PropVariantClear(&pv);
+        CHECK(SUCCEEDED(IMFPMediaPlayer_GetDuration(pl, &T_GUID_NULL, &pv)) && pv.vt == VT_I8, "Player::GetDuration(valid)");
+        PropVariantClear(&pv);
+    }
     float vol = -1.0f, bal = -2.0f;
     BOOL mute = TRUE;
     CHECK(SUCCEEDED(IMFPMediaPlayer_GetVolume(pl, &vol)) && vol >= 0.0f && vol <= 1.0f, "GetVolume(valid)");
@@ -330,6 +344,24 @@ static void test_h84_wsi03_05_mf(void)
             CHECK(FAILED(hr), "GetAMSubtypeFromD3DFormat(ro) hr=0x%08lx", (unsigned long)hr);
             hr = pAmD3d(21, &sub);
             CHECK(SUCCEEDED(hr), "GetAMSubtypeFromD3DFormat(valid) hr=0x%08lx", (unsigned long)hr);
+        }
+        typedef HRESULT (WINAPI *mk_vmt_t)(const void *, IMFMediaType **);
+        typedef HRESULT (WINAPI *mk_amt_t)(const WAVEFORMATEX *, IMFMediaType **);
+        typedef HRESULT (WINAPI *sock_t)(LPCWSTR, void *, DWORD *);
+        mk_vmt_t pMkVmt = (mk_vmt_t)(void *)GetProcAddress(hmf, "MFCreateVideoMediaType");
+        mk_amt_t pMkAmt = (mk_amt_t)(void *)GetProcAddress(hmf, "MFCreateAudioMediaType");
+        sock_t   pSock  = (sock_t)(void *)GetProcAddress(hmf, "MFGetSockaddrFromNumericName");
+        if (pMkVmt) CHECK(pMkVmt(NULL, (IMFMediaType **)g_ro_page) == E_INVALIDARG, "MFCreateVideoMediaType(NULL, ro)");
+        if (pMkAmt) {
+            WAVEFORMATEX wf2;
+            memset(&wf2, 0, sizeof wf2);
+            wf2.wFormatTag = WAVE_FORMAT_PCM; wf2.nChannels = 1; wf2.nSamplesPerSec = 8000;
+            wf2.wBitsPerSample = 16; wf2.nBlockAlign = 2; wf2.nAvgBytesPerSec = 16000;
+            CHECK(pMkAmt(&wf2, (IMFMediaType **)g_ro_page) == E_INVALIDARG, "MFCreateAudioMediaType(ro)");
+        }
+        if (pSock) {
+            BYTE sbuf[64];
+            CHECK(pSock(L"127.0.0.1", sbuf, (DWORD *)g_ro_page) == E_INVALIDARG, "MFGetSockaddrFromNumericName(ro_cb)");
         }
         FreeLibrary(hmf);
     }

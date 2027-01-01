@@ -4446,8 +4446,6 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
     if (!ref.ptr) return FALSE;
     int64_t t_start = monotonic_ms();
 
-    DdHic *old_hic = nullptr;
-    HANDLE old_pal = nullptr;
     BOOL result = FALSE;
     tt::BoxVec<uint8_t> in_hdr_box, out_hdr_box;   /* copies: the codec can call DrawDibBegin or DrawDibEnd with the same handle */
     tt::CallRefs draw_refs;
@@ -4531,7 +4529,14 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
                 unl.relock();
             }
             if (!prep_ok) return FALSE;
+            DdHic *old_hic = nullptr;
+            HANDLE old_pal = nullptr;
             drawdib_commit_begin_locked(dd, hdc, wFlags, prep, draw_refs, &old_hic, &old_pal);
+            if (old_hic) draw_refs.hold(old_hic, [](void *p) { static_cast<DdHic *>(p)->release(); });
+            if (old_pal) draw_refs.hold(old_pal, [](void *p) {
+                auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
+                if (del_obj) del_obj(p);
+            });
         }
 
         do {
@@ -4643,11 +4648,6 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
         } while (0);
     }
 
-    if (old_hic) old_hic->release();
-    if (old_pal) {
-        auto del_obj = VFW_API("gdi32", "DeleteObject", BOOL (WINAPI *)(HANDLE));
-        if (del_obj) del_obj(old_pal);
-    }
     return result;
 }
 

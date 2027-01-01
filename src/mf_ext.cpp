@@ -1505,7 +1505,8 @@ static WINAPI HRESULT tt_MFGetNumericNameFromSockaddr(const void *sa, DWORD cb_s
 static WINAPI HRESULT tt_MFGetSockaddrFromNumericName(const WCHAR *name, void *addr, DWORD *cb)
 {
     if (!name || !addr || !cb) return E_POINTER;
-    if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
+    DWORD in_cb = 0;
+    if (!tt_mem_writable(cb, sizeof *cb) || !tt_peek_copy(&in_cb, cb, sizeof in_cb)) return E_INVALIDARG;
     std::u16string wname;
     bool oom = false;
     if (!tt_peek_guest_wstr(name, wname, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
@@ -1566,7 +1567,7 @@ static WINAPI HRESULT tt_MFGetSockaddrFromNumericName(const WCHAR *name, void *a
         v6.family = AF_INET6_W; v6.port = be_port;
         memcpy(buf, &v6, sizeof v6); size = sizeof v6;
     } else return E_INVALIDARG;
-    if (*cb < size) { (void)tt_poke(cb, (DWORD)size); return E_NOT_SUFFICIENT_BUFFER; }
+    if (in_cb < size) { (void)tt_poke(cb, (DWORD)size); return E_NOT_SUFFICIENT_BUFFER; }
     if (!tt_poke_copy(addr, buf, size)) return E_INVALIDARG;
     if (!tt_poke(cb, (DWORD)size)) return E_INVALIDARG;
     return S_OK;

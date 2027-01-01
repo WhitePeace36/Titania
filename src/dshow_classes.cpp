@@ -7311,7 +7311,6 @@ public:
         tt::CallMutexTempUnlock unl;
         unl.unlock(&lock_);
         {
-            tt::SelfPin self_pin(static_cast<IBaseFilter_ *>(this));
             tt::CallRefs refs;
             tt::BoxVec<PullSplitterOutPin *> detached;
             unl.relock();
@@ -8989,9 +8988,8 @@ public:
     HRESULT WINAPI UnregisterFilter(const GUID *pclsidCategory, const WCHAR *szInstance, const GUID &Filter) override
     {
         (void)szInstance;
-        if (!tt_mem_readable(&Filter, sizeof(GUID))) return E_POINTER;
         GUID f{}, cat = CLSID_LegacyAmFilterCategory;
-        memcpy(&f, &Filter, sizeof(GUID));
+        if (!tt_probe_guid_ref(Filter, &f)) return E_POINTER;
         if (pclsidCategory && !tt_peek_copy(&cat, pclsidCategory, sizeof(GUID))) return E_POINTER;
         pthread_mutex_lock(&g_reg_lock);
         seed_builtin_filters_locked();

@@ -2493,20 +2493,24 @@ public:
         pthread_cond_broadcast(&cond_);
         return S_OK;
     }
-    HRESULT WINAPI SetPosition(const GUID *guidPositionType, const PROPVARIANT *pvPositionValue) override
+    HRESULT WINAPI TT_NOSP SetPosition(const GUID *guidPositionType, const PROPVARIANT *pvPositionValue) override
     {
         if (!guidPositionType || !pvPositionValue) return E_POINTER;
-        if (!guid_eq(*guidPositionType, GUID_NULL_)) {
+        GUID pos_type{};
+        if (!tt_probe_read_guid(guidPositionType, &pos_type)) return E_POINTER;
+        if (!guid_eq(pos_type, GUID_NULL_)) {
             tt::ScopedLock l(lock_);
             return shutdown_ ? MF_E_SHUTDOWN : E_INVALIDARG;
         }
+        PROPVARIANT pv{};
+        if (!tt_peek_copy(&pv, pvPositionValue, sizeof pv)) return E_POINTER;
         LONGLONG target = 0;
-        if (pvPositionValue->vt == VT_I8) {
-            if (pvPositionValue->hVal < 0) return E_INVALIDARG;
-            target = pvPositionValue->hVal;
-        } else if (pvPositionValue->vt == VT_UI8) {
-            if (pvPositionValue->uhVal > (ULONGLONG)INT64_MAX) return E_INVALIDARG;
-            target = (LONGLONG)pvPositionValue->uhVal;
+        if (pv.vt == VT_I8) {
+            if (pv.hVal < 0) return E_INVALIDARG;
+            target = pv.hVal;
+        } else if (pv.vt == VT_UI8) {
+            if (pv.uhVal > (ULONGLONG)INT64_MAX) return E_INVALIDARG;
+            target = (LONGLONG)pv.uhVal;
         } else {
             return E_INVALIDARG;
         }
@@ -2519,10 +2523,11 @@ public:
         pthread_cond_broadcast(&cond_);
         return S_OK;
     }
-    HRESULT WINAPI GetPosition(const GUID *guidPositionType, PROPVARIANT *pvPositionValue) override
+    HRESULT WINAPI TT_NOSP GetPosition(const GUID *guidPositionType, PROPVARIANT *pvPositionValue) override
     {
         if (!guidPositionType || !pvPositionValue) return E_POINTER;
-        GUID pos_type = *guidPositionType;
+        GUID pos_type{};
+        if (!tt_probe_read_guid(guidPositionType, &pos_type)) return E_POINTER;
         tt::ComBox<IMFPresentationClock_> clk;
         LONGLONG pos = 0;
         bool playing = false;
@@ -2539,15 +2544,16 @@ public:
             LONGLONG t = 0;
             if (clk.get()->GetTime(&t) >= 0 && t >= 0) pos = t;
         }
-        memset(pvPositionValue, 0, sizeof *pvPositionValue);
-        pvPositionValue->vt = VT_I8;
-        pvPositionValue->hVal = pos;
-        return S_OK;
+        PROPVARIANT pv{};
+        pv.vt = VT_I8;
+        pv.hVal = pos;
+        return tt_poke_copy(pvPositionValue, &pv, sizeof pv) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI GetDuration(const GUID *guidPositionType, PROPVARIANT *pvDurationValue) override
+    HRESULT WINAPI TT_NOSP GetDuration(const GUID *guidPositionType, PROPVARIANT *pvDurationValue) override
     {
         if (!guidPositionType || !pvDurationValue) return E_POINTER;
-        GUID pos_type = *guidPositionType;
+        GUID pos_type{};
+        if (!tt_probe_read_guid(guidPositionType, &pos_type)) return E_POINTER;
         MediaItem *item = nullptr;
         {
             tt::ScopedLock l(lock_);

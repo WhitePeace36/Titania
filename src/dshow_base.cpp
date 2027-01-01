@@ -1267,6 +1267,7 @@ ULONG BasePin::AddRef() { return filter_->AddRef(); }
 ULONG BasePin::Release() { return filter_->Release(); }
 HRESULT BasePin::Disconnect()
 {
+    FilterPin self_pin(filter_);
     DShowRef peer_box;
     AM_MEDIA_TYPE old_mt = {};
     {
@@ -1626,6 +1627,7 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
 }
 HRESULT OutputPin::Disconnect()
 {
+    FilterPin self_pin(filter_);
     IMemAllocator_ *alloc = nullptr;
     IMemInputPin_ *input = nullptr;
     DShowBox *peer_box = nullptr;
@@ -1823,6 +1825,7 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
 }
 HRESULT InputPin::Disconnect()
 {
+    FilterPin self_pin(filter_);
     DShowRef alloc_box;
     DShowRef peer_box;
     AM_MEDIA_TYPE old_mt = {};
@@ -1846,6 +1849,7 @@ HRESULT InputPin::Disconnect()
 HRESULT input_pin_dynamic_disconnect(InputPin *pin)
 {
     if (!pin) return E_FAIL;
+    FilterPin self_pin(pin->filter_);
     DShowRef alloc_box;
     DShowRef peer_box;
     AM_MEDIA_TYPE old_mt = {};
