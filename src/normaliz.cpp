@@ -7,6 +7,9 @@
  * takes a fast path without calling into ICU.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/try_alloc.h"
 #include <unicode/uchar.h>
 #include <unicode/uidna.h>
 #include <unicode/unorm2.h>
@@ -680,17 +683,21 @@ static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHA
 static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char *dst, int dstlen)
 {
     if (!src || !srclen || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    size_t probed = 0;
+    std::string asnap;
     if (srclen < 0) {
-        if (!tt_safe_cstrnlen(src, (size_t)INT_MAX, &probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        tt_probe_str_status st = tt_peek_cstr_u8(src, asnap, (size_t)INT_MAX, false);
+        if (st == TT_PROBE_STR_OOM) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+        if (st != TT_PROBE_STR_OK) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     } else {
         if (!tt_mem_readable(src, (size_t)srclen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (!tt::try_str_reset_resize(asnap, (size_t)srclen)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+        if (!tt_peek_copy(&asnap[0], src, (size_t)srclen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     }
     if (dstlen && !tt_mem_writable(dst, (size_t)dstlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    size_t slen = srclen < 0 ? probed : (size_t)srclen;
+    size_t slen = asnap.size();
     bool all_ascii = true;
     for (size_t i = 0; i < slen; i++) {
-        if ((unsigned char)src[i] >= 0x80u) { all_ascii = false; break; }
+        if ((unsigned char)asnap[i] >= 0x80u) { all_ascii = false; break; }
     }
     if (all_ascii) {
         const DWORD valid = 0x10 | 0x20 | 0x40 | 0x80 | 0x2000;
@@ -702,27 +709,41 @@ static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char 
         int need = (int)slen + term;
         if (!dstlen) return need;
         if (need > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-        if (slen) memcpy(dst, src, slen);
-        if (term) dst[slen] = 0;
+        if (slen && !tt_poke_copy(dst, asnap.data(), slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        if (term) {
+            char nul = 0;
+            if (!tt_poke_copy(dst + slen, &nul, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        }
         return need;
     }
     /* Preserve explicit lengths including embedded NULs and 1-byte NUL inputs (no tt_wcslen truncation). */
-    int wn = tt_acp_to_utf16(src, srclen, nullptr, 0);
+    int alen = srclen < 0 ? -1 : (int)slen;
+    int wn = tt_acp_to_utf16(asnap.data(), alen, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
-    std::vector<WCHAR> w((size_t)wn);
-    if (tt_acp_to_utf16(src, srclen, w.data(), wn) <= 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
+    std::vector<WCHAR> w;
+    if (!tt::try_vec_grow(w, (size_t)wn)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+    w.resize((size_t)wn);
+    if (tt_acp_to_utf16(asnap.data(), alen, w.data(), wn) <= 0) { tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION_); return 0; }
     int wpass = srclen < 0 ? -1 : wn;
     int n = tt_FoldStringW(flags, w.data(), wpass, nullptr, 0);
     if (!n) return 0;
-    std::vector<WCHAR> out((size_t)n);
-    tt_FoldStringW(flags, w.data(), wpass, out.data(), n);
+    std::vector<WCHAR> out;
+    if (!tt::try_vec_grow(out, (size_t)n)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+    out.resize((size_t)n);
+    if (!tt_FoldStringW(flags, w.data(), wpass, out.data(), n)) return 0;
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     static void *w2m_slot;
     w2m_t w2m = (w2m_t)tt_cached_builtin(&w2m_slot, "kernel32", "WideCharToMultiByte");
     int need = w2m(0, 0, out.data(), n, nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return 0;
     if (!dstlen) return need;
     if (need > dstlen) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
-    return w2m(0, 0, out.data(), n, dst, dstlen, nullptr, nullptr);
+    std::string out_a;
+    if (!tt::try_str_reset_resize(out_a, (size_t)need)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return 0; }
+    int got = w2m(0, 0, out.data(), n, &out_a[0], need, nullptr, nullptr);
+    if (got <= 0) return 0;
+    if (!tt_poke_copy(dst, out_a.data(), (size_t)got)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    return got;
 }
 
 static NTSTATUS rtl_idn_wrap(int (WINAPI *fn)(DWORD, const WCHAR *, int, WCHAR *, int),

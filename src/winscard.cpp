@@ -656,36 +656,45 @@ static LONG introduce_card_type_impl(SCARDCONTEXT_ hContext, const std::string &
                                      DWORD cbAtrLen)
 {
     if (name.empty() || cbAtrLen > MAX_ATR_LEN_) return SCARD_E_INVALID_PARAMETER_;
-    if (pguidPrimaryProvider && !tt_mem_readable(pguidPrimaryProvider, sizeof(GUID)))
-        return SCARD_E_INVALID_PARAMETER_;
+    CardTypeEntry entry;
+    if (!tt::try_str_reserve(entry.name, name.size())) return SCARD_E_NO_MEMORY_;
+    entry.name = name;
+    if (pguidPrimaryProvider) {
+        if (!tt_mem_readable(pguidPrimaryProvider, sizeof(GUID)) ||
+            !tt_peek_copy(&entry.primary_provider, pguidPrimaryProvider, sizeof(GUID)))
+            return SCARD_E_INVALID_PARAMETER_;
+        entry.has_primary_provider = true;
+    }
     if (dwInterfaceCount > 0) {
         if (!rgguidInterfaces) return SCARD_E_INVALID_PARAMETER_;
         size_t bytes = 0;
         if (__builtin_mul_overflow((size_t)dwInterfaceCount, sizeof(GUID), &bytes) ||
             !tt_mem_readable(rgguidInterfaces, bytes))
             return SCARD_E_INVALID_PARAMETER_;
-        if (!tt::try_alloc_probe(bytes)) return SCARD_E_NO_MEMORY_;
+        if (!tt::try_vec_grow(entry.interfaces, dwInterfaceCount)) return SCARD_E_NO_MEMORY_;
+        entry.interfaces.resize(dwInterfaceCount);
+        if (!tt_peek_copy(entry.interfaces.data(), rgguidInterfaces, bytes))
+            return SCARD_E_INVALID_PARAMETER_;
     }
     if (cbAtrLen > 0) {
         if (!pbAtr || !tt_mem_readable(pbAtr, cbAtrLen)) return SCARD_E_INVALID_PARAMETER_;
         if (pbAtrMask && !tt_mem_readable(pbAtrMask, cbAtrLen)) return SCARD_E_INVALID_PARAMETER_;
+        if (!tt::try_vec_grow(entry.atr, cbAtrLen) || !tt::try_vec_grow(entry.atr_mask, cbAtrLen))
+            return SCARD_E_NO_MEMORY_;
+        entry.atr.resize(cbAtrLen);
+        if (!tt_peek_copy(entry.atr.data(), pbAtr, cbAtrLen)) return SCARD_E_INVALID_PARAMETER_;
+        if (pbAtrMask) {
+            entry.atr_mask.resize(cbAtrLen);
+            if (!tt_peek_copy(entry.atr_mask.data(), pbAtrMask, cbAtrLen))
+                return SCARD_E_INVALID_PARAMETER_;
+        } else {
+            entry.atr_mask.assign(cbAtrLen, 0xFF);
+        }
     }
 
-    CardTypeEntry entry;
-    entry.name = name;
-    if (pguidPrimaryProvider) {
-        entry.primary_provider = *pguidPrimaryProvider;
-        entry.has_primary_provider = true;
-    }
-    if (dwInterfaceCount > 0)
-        entry.interfaces.assign(rgguidInterfaces, rgguidInterfaces + dwInterfaceCount);
-    if (cbAtrLen > 0) {
-        entry.atr.assign(pbAtr, pbAtr + cbAtrLen);
-        if (pbAtrMask)
-            entry.atr_mask.assign(pbAtrMask, pbAtrMask + cbAtrLen);
-        else
-            entry.atr_mask.assign(cbAtrLen, 0xFF);
-    }
+    std::string key_copy;
+    if (!tt::try_str_reserve(key_copy, name.size())) return SCARD_E_NO_MEMORY_;
+    key_copy = name;
 
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
@@ -694,7 +703,16 @@ static LONG introduce_card_type_impl(SCARDCONTEXT_ hContext, const std::string &
         pthread_mutex_unlock(&g_scard_lock);
         return err;
     }
-    g_card_types[name] = std::move(entry);
+    auto it = g_card_types.find(key_copy);
+    if (it != g_card_types.end()) {
+        it->second = std::move(entry);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_card_types)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&g_scard_lock);
+            return SCARD_E_NO_MEMORY_;
+        }
+        g_card_types.emplace(std::move(key_copy), std::move(entry));
+    }
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;
 }

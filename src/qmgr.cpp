@@ -1924,11 +1924,16 @@ public:
         if (!Ranges || !tt::checked_mul((size_t)RangeCount, sizeof(*Ranges), &bytes) || !tt_mem_readable(Ranges, bytes))
             return E_INVALIDARG;
         if (RangeCount > 500) return BG_E_TOO_MANY_RANGES_IN_FILE_;
-        std::vector<BG_FILE_RANGE_> ranges(Ranges, Ranges + RangeCount);
+        std::vector<BG_FILE_RANGE_> ranges;
+        if (!tt::try_vec_grow(ranges, RangeCount)) return E_OUTOFMEMORY;
+        ranges.resize(RangeCount);
+        if (!tt_peek_copy(ranges.data(), Ranges, bytes)) return E_INVALIDARG;
         for (const auto &r : ranges)
             if (!r.Length || r.InitialOffset == BG_LENGTH_TO_EOF_ || (r.Length != BG_LENGTH_TO_EOF_ && r.Length > ~r.InitialOffset))
                 return BG_E_INVALID_RANGE_;
-        std::vector<BG_FILE_RANGE_> sorted = ranges;
+        std::vector<BG_FILE_RANGE_> sorted;
+        if (!tt::try_vec_grow(sorted, ranges.size())) return E_OUTOFMEMORY;
+        sorted.assign(ranges.begin(), ranges.end());
         std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.InitialOffset < b.InitialOffset; });
         for (size_t i = 1; i < sorted.size(); i++)
             if (sorted[i - 1].Length > sorted[i].InitialOffset - sorted[i - 1].InitialOffset) return BG_E_OVERLAPPING_RANGES_;

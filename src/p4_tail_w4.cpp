@@ -2706,7 +2706,8 @@ static WINAPI HRESULT tt_wiasSetValidListFloat(BYTE *pWiasContext, ULONG propid,
         return E_INVALIDARG;
     std::vector<FLOAT> vals;
     if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
-    vals.assign(pfValues, pfValues + ulCount);
+    vals.resize(ulCount);
+    if (!tt_peek_copy(vals.data(), pfValues, (size_t)ulCount * sizeof(FLOAT))) return E_INVALIDARG;
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2727,7 +2728,8 @@ static WINAPI HRESULT tt_wiasSetValidListGuid(BYTE *pWiasContext, ULONG propid, 
         return E_INVALIDARG;
     std::vector<GUID> vals;
     if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
-    vals.assign(pguidValues, pguidValues + ulCount);
+    vals.resize(ulCount);
+    if (!tt_peek_copy(vals.data(), pguidValues, (size_t)ulCount * sizeof(GUID))) return E_INVALIDARG;
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2747,7 +2749,8 @@ static WINAPI HRESULT tt_wiasSetValidListLong(BYTE *pWiasContext, ULONG propid, 
         return E_INVALIDARG;
     std::vector<LONG> vals;
     if (!tt::try_vec_grow(vals, ulCount)) return E_OUTOFMEMORY;
-    vals.assign(plValues, plValues + ulCount);
+    vals.resize(ulCount);
+    if (!tt_peek_copy(vals.data(), plValues, (size_t)ulCount * sizeof(LONG))) return E_INVALIDARG;
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
@@ -2989,7 +2992,8 @@ static WINAPI HRESULT tt_wiasWritePropBin(BYTE *pWiasContext, ULONG propid, LONG
     std::vector<BYTE> copy;
     if (cbVal > 0) {
         if (!tt::try_vec_grow(copy, (size_t)cbVal)) return E_OUTOFMEMORY;
-        copy.assign(pbVal, pbVal + cbVal);
+        copy.resize((size_t)cbVal);
+        if (!tt_peek_copy(copy.data(), pbVal, (size_t)cbVal)) return E_INVALIDARG;
     }
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);

@@ -2091,7 +2091,8 @@ static WINAPI __attribute__((noinline)) HRESULT script_shape_ot_ms(HDC hdc, void
                 rf.start = at;
                 rf.end = at + len;
                 if (!tt::try_vec_grow(rf.recs, (size_t)rp.cotfRecords) || !tt::try_vec_grow(ranges, ranges.size() + 1)) return E_OUTOFMEMORY;
-                rf.recs.assign(rp.potfRecords, rp.potfRecords + rp.cotfRecords);
+                rf.recs.resize((size_t)rp.cotfRecords);
+                if (!tt_peek_copy(rf.recs.data(), rp.potfRecords, (size_t)rp.cotfRecords * sizeof(*rp.potfRecords))) return E_INVALIDARG;
                 total_feats += rp.cotfRecords;
                 ranges.push_back(std::move(rf));
             }
@@ -2100,7 +2101,7 @@ static WINAPI __attribute__((noinline)) HRESULT script_shape_ot_ms(HDC hdc, void
     }
     tt::guest_array<WCHAR, 256> in_chars((size_t)n);
     if (!in_chars.p) return E_OUTOFMEMORY;
-    memcpy(in_chars.p, chars, (size_t)n * sizeof(WCHAR));
+    if (!tt_peek_copy(in_chars.p, chars, (size_t)n * sizeof(WCHAR))) return E_INVALIDARG;
     std::vector<SCRIPT_VISATTR_> va;
     int ng = 0;
     HRESULT hr = shape(hdc, psc, psa, tag_script, tag_lang, ranges, in_chars.p, n, max, out, logclust, nullptr, &va, &ng, glyph_props, sizeof(*glyph_props));
@@ -2866,7 +2867,8 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
         if (tab_copy.cTabStops > 0 && tab_copy.pTabStops) {
             if (!usp_buf_r(tab_copy.pTabStops, tab_copy.cTabStops, sizeof(int))) return E_INVALIDARG;
             if (!tt::try_vec_grow(tab_stops, (size_t)tab_copy.cTabStops)) return E_OUTOFMEMORY;
-            tab_stops.assign(tab_copy.pTabStops, tab_copy.pTabStops + tab_copy.cTabStops);
+            tab_stops.resize((size_t)tab_copy.cTabStops);
+            if (!tt_peek_copy(tab_stops.data(), tab_copy.pTabStops, (size_t)tab_copy.cTabStops * sizeof(int))) return E_INVALIDARG;
         }
     }
     if ((flags & SSA_GLYPHS) && !hdc) return E_PENDING_;
@@ -2878,18 +2880,27 @@ static WINAPI __attribute__((noinline)) HRESULT script_string_analyse_ms(HDC hdc
         WCHAR pw = 0;
         if (charset != -1) {
             const char *a = (const char *)str;
+            char abuf[2] = {};
+            if (!tt_peek_copy(abuf, a, 1)) { delete d; return E_INVALIDARG; }
+            int len = 1;
+            if (n > 1 && tt_acp_lead((unsigned char)abuf[0]) && tt_mem_readable(a, 2) && tt_peek_copy(abuf + 1, a + 1, 1)) len = 2;
             WCHAR w[2] = {};
-            int len = n > 1 && tt_acp_lead((unsigned char)a[0]) && tt_mem_readable(a, 2) ? 2 : 1;
-            if (tt_acp_to_utf16(a, len, w, 2) > 0) pw = w[0];
-        } else pw = *(const WCHAR *)str;
+            if (tt_acp_to_utf16(abuf, len, w, 2) > 0) pw = w[0];
+        } else {
+            if (!tt_peek_copy(&pw, str, sizeof(WCHAR))) { delete d; return E_INVALIDARG; }
+        }
         if (!usp_vec_fill(d->text, (size_t)n, pw)) { delete d; return E_OUTOFMEMORY; }
     } else if (charset != -1) {
+        std::string asnap;
+        if (!tt::try_str_reset_resize(asnap, (size_t)n)) { delete d; return E_OUTOFMEMORY; }
+        if (!tt_peek_copy(&asnap[0], str, (size_t)n)) { delete d; return E_INVALIDARG; }
         if (!usp_vec_resize(d->text, (size_t)n)) { delete d; return E_OUTOFMEMORY; }
-        int w = tt_acp_to_utf16((const char *)str, n, d->text.data(), n);
+        int w = tt_acp_to_utf16(asnap.data(), n, d->text.data(), n);
         d->text.resize((size_t)std::max(w, 0));
     } else {
         if (!tt::try_vec_grow(d->text, (size_t)n)) { delete d; return E_OUTOFMEMORY; }
-        d->text.assign((const WCHAR *)str, (const WCHAR *)str + n);
+        d->text.resize((size_t)n);
+        if (!tt_peek_copy(d->text.data(), str, (size_t)n * sizeof(WCHAR))) { delete d; return E_INVALIDARG; }
     }
     n = (int)d->text.size();
     if (!n) { delete d; return E_INVALIDARG; }

@@ -5553,10 +5553,13 @@ static HRESULT WINAPI dp1_Initialize(void *p, const GUID *g) { return dp4_Initia
 static HRESULT WINAPI dp1_Open(void *p, const void *d)
 {
     DP4Obj *s = dp4_from_dp1(p);
-    if (!d || !tt_mem_readable(d, 4)) return E_INVALIDARG;
-    DWORD sz = 0; memcpy(&sz, d, 4);
+    DWORD sz = 0;
+    if (!d || !tt_mem_readable(d, 4) || !tt_peek_copy(&sz, d, 4)) return E_INVALIDARG;
     if (sz < 4 || sz > 4096 || !tt_mem_readable(d, sz)) return E_INVALIDARG;
-    std::vector<BYTE> copy((const BYTE *)d, (const BYTE *)d + sz);
+    std::vector<BYTE> copy;
+    if (!tt::try_vec_grow(copy, sz)) return E_OUTOFMEMORY;
+    copy.resize(sz);
+    if (!tt_peek_copy(copy.data(), d, sz)) return E_INVALIDARG;
     tt::ScopedLock l(s->mtx);
     if (!s->initialized) return DPERR_UNINITIALIZED_;
     s->session_desc = std::move(copy);

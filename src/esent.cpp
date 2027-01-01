@@ -4783,19 +4783,25 @@ static WINAPI LONG tt_JetCreateIndexW(ULONG_PTR sesid, ULONG_PTR tableid, const 
     std::vector<std::pair<std::string, bool>> parsed_cols;
     if (szKey && cbKey >= sizeof(WCHAR)) {
         size_t nchars = cbKey / sizeof(WCHAR);
+        std::vector<WCHAR> ksnap;
+        if (!tt::try_vec_grow(ksnap, nchars)) return JET_errOutOfMemory;
+        ksnap.resize(nchars);
+        if (!tt_peek_copy(ksnap.data(), szKey, nchars * sizeof(WCHAR))) return JET_errInvalidParameter;
         size_t pos = 0;
-        while (pos < nchars && szKey[pos] != 0) {
+        while (pos < nchars && ksnap[pos] != 0) {
             size_t start = pos;
-            while (pos < nchars && szKey[pos] != 0) pos++;
+            while (pos < nchars && ksnap[pos] != 0) pos++;
             bool desc = false;
-            if (start < pos && (szKey[start] == u'+' || szKey[start] == u'-')) {
-                desc = (szKey[start] == u'-');
+            if (start < pos && (ksnap[start] == u'+' || ksnap[start] == u'-')) {
+                desc = (ksnap[start] == u'-');
                 start++;
             }
-            std::vector<WCHAR> ws(szKey + start, szKey + pos);
-            ws.push_back(0);
-            std::string colname = wstr_to_utf8(ws.data());
-            if (!colname.empty()) parsed_cols.push_back({ colname, desc });
+            std::string colname;
+            if (!tt_u16_to_utf8(ksnap.data() + start, pos - start, colname)) return JET_errOutOfMemory;
+            if (!colname.empty()) {
+                if (!tt::try_vec_grow(parsed_cols, parsed_cols.size() + 1u)) return JET_errOutOfMemory;
+                parsed_cols.push_back({ std::move(colname), desc });
+            }
             if (pos < nchars) pos++;
         }
     }
@@ -4860,9 +4866,15 @@ static WINAPI LONG tt_JetCreateIndexA(ULONG_PTR sesid, ULONG_PTR tableid, const 
 {
     A2WOpt n(szIndexName);
     if (n.invalid) return JET_errInvalidParameter;
-    if (cbKey && (!szKey || !tt_mem_readable(szKey, cbKey))) return JET_errInvalidParameter;
     std::u16string wkey;
-    if (!tt_acp_to_u16(szKey, cbKey, wkey)) return JET_errInvalidParameter;
+    if (cbKey) {
+        if (!szKey || !tt_mem_readable(szKey, cbKey)) return JET_errInvalidParameter;
+        std::string akey;
+        if (!tt::try_str_reset_resize(akey, cbKey)) return JET_errOutOfMemory;
+        if (!tt_peek_copy(&akey[0], szKey, cbKey)) return JET_errInvalidParameter;
+        if (!tt_acp_to_u16(akey, wkey)) return JET_errOutOfMemory;
+    }
+    if (wkey.size() > (size_t)(UINT32_MAX / sizeof(WCHAR))) return JET_errOutOfMemory;
     return tt_JetCreateIndexW(sesid, tableid, n.get(), grbit, wkey.empty() ? nullptr : (const WCHAR *)wkey.data(),
                               (ULONG)(wkey.size() * sizeof(WCHAR)), lDensity);
 }
@@ -5585,9 +5597,10 @@ static WINAPI LONG tt_JetGetBookmark(ULONG_PTR sesid, ULONG_PTR tableid, void *p
         if (LONG ce = cursor_row_err(cit->second.get(), t)) return ce;
         bm = make_bookmark(*t, t->rows[(size_t)cit->second->row_index]);
     }
-    if (pcbActual) *pcbActual = (ULONG)bm.size();
+    ULONG bsz = (ULONG)bm.size();
+    if (pcbActual && !tt_poke(pcbActual, bsz)) return JET_errInvalidParameter;
     if (!pvBookmark || cbMax < bm.size()) return JET_errBufferTooSmall;
-    memcpy(pvBookmark, bm.data(), bm.size());
+    if (!bm.empty() && !tt_poke_copy(pvBookmark, bm.data(), bm.size())) return JET_errInvalidParameter;
     return JET_errSuccess;
 }
 
@@ -5595,7 +5608,10 @@ static WINAPI LONG tt_JetGotoBookmark(ULONG_PTR sesid, ULONG_PTR tableid, void *
 {
     if (!pvBookmark || cbBookmark == 0 || cbBookmark > 256 || !tt_mem_readable(pvBookmark, cbBookmark))
         return JET_errInvalidParameter;
-    std::vector<BYTE> want((const BYTE *)pvBookmark, (const BYTE *)pvBookmark + cbBookmark);
+    std::vector<BYTE> want;
+    if (!tt::try_vec_grow(want, cbBookmark)) return JET_errOutOfMemory;
+    want.resize(cbBookmark);
+    if (!tt_peek_copy(want.data(), pvBookmark, cbBookmark)) return JET_errInvalidParameter;
     tt::ScopedRdLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
     if (!find_session(sesid, &inst) || !inst) return JET_errInvalidSesid;

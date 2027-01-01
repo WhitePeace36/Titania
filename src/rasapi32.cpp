@@ -3186,8 +3186,9 @@ static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb)
     if (!h) return ERROR_INVALID_HANDLE;
     std::vector<BYTE> tmp;
     if (cb > 0) {
-        if ((size_t)cb > tmp.max_size() || !tt::try_alloc_probe(cb)) return ERROR_NOT_ENOUGH_MEMORY;
-        tmp.assign(buf, buf + cb);
+        if (!tt::try_vec_grow(tmp, cb)) return ERROR_NOT_ENOUGH_MEMORY;
+        tmp.resize(cb);
+        if (!tt_peek_copy(tmp.data(), buf, cb)) return ERROR_INVALID_PARAMETER;
     }
     tt::ScopedLock lk(ras_conn_lock);
     auto it = g_ras_scripts.find(h);

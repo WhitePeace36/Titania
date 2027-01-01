@@ -7,6 +7,7 @@
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -952,9 +953,17 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
                                        nullptr, pcchMaxDomainName ? &need_d : nullptr,
                                        nullptr, pcchMaxPassword ? &need_p : nullptr);
     if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
-    std::vector<WCHAR> wu(need_u ? need_u : 1, 0);
-    std::vector<WCHAR> wd(need_d ? need_d : 1, 0);
-    std::vector<WCHAR> wp(need_p ? need_p : 1, 0);
+    size_t nu = need_u ? (size_t)need_u : 1u;
+    size_t nd = need_d ? (size_t)need_d : 1u;
+    size_t np = need_p ? (size_t)need_p : 1u;
+    std::vector<WCHAR> wu, wd, wp;
+    if (!tt::try_vec_grow(wu, nu) || !tt::try_vec_grow(wd, nd) || !tt::try_vec_grow(wp, np)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    wu.assign(nu, 0);
+    wd.assign(nd, 0);
+    wp.assign(np, 0);
     DWORD cu = (DWORD)wu.size(), cd = (DWORD)wd.size(), cp = (DWORD)wp.size();
     BOOL ok = tt_CredUnPackAuthenticationBufferW(dwFlags, pAuthBuffer, cbAuthBuffer,
                                                  wu.data(), &cu,
@@ -964,13 +973,21 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
         if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
         return FALSE;
     }
-    auto conv_acp = [](const WCHAR *ws, DWORD cch, std::vector<char> &out) -> bool {
+    bool conv_oom = false;
+    auto conv_acp = [&](const WCHAR *ws, DWORD cch, std::vector<char> &out) -> bool {
         size_t wlen = 0;
         while (wlen < cch && ws[wlen]) wlen++;
-        if (wlen == 0) { out.assign(1, '\0'); return true; }
+        if (wlen == 0) {
+            if (!tt::try_vec_grow(out, 1u)) { conv_oom = true; return false; }
+            out.assign(1, '\0');
+            return true;
+        }
+        if (wlen > (size_t)INT_MAX) return false;
         int need = tt_utf16_to_acp(ws, (int)wlen, nullptr, 0);
         if (need < 0) return false;
-        out.resize((size_t)need + 1);
+        size_t sz = (size_t)need + 1u;
+        if (!tt::try_vec_grow(out, sz)) { conv_oom = true; return false; }
+        out.resize(sz);
         if (need > 0) tt_utf16_to_acp(ws, (int)wlen, out.data(), need);
         out[(size_t)need] = '\0';
         return true;
@@ -982,22 +999,30 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
     if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
     if (!conv_ok) {
         if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(conv_oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
     DWORD ru = (DWORD)vu.size();
     DWORD rd = pcchMaxDomainName ? (DWORD)vd.size() : 0;
     DWORD rp = pcchMaxPassword ? (DWORD)vp.size() : 0;
-    bool small = (!pszUserName || *pcchMaxUserName < ru);
-    if (pcchMaxDomainName && (!pszDomainName || *pcchMaxDomainName < rd)) small = true;
-    if (pcchMaxPassword && (!pszPassword || *pcchMaxPassword < rp)) small = true;
-    if (small) {
-        *pcchMaxUserName = ru;
-        if (pcchMaxDomainName) *pcchMaxDomainName = rd;
-        if (pcchMaxPassword) *pcchMaxPassword = rp;
+    DWORD cap_u = 0, cap_d = 0, cap_p = 0;
+    if (!tt_peek_copy(&cap_u, pcchMaxUserName, sizeof(cap_u)) ||
+        (pcchMaxDomainName && !tt_peek_copy(&cap_d, pcchMaxDomainName, sizeof(cap_d))) ||
+        (pcchMaxPassword && !tt_peek_copy(&cap_p, pcchMaxPassword, sizeof(cap_p)))) {
         if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
-        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    bool small = (!pszUserName || cap_u < ru);
+    if (pcchMaxDomainName && (!pszDomainName || cap_d < rd)) small = true;
+    if (pcchMaxPassword && (!pszPassword || cap_p < rp)) small = true;
+    if (small) {
+        bool pok = tt_poke(pcchMaxUserName, ru) &&
+                   (!pcchMaxDomainName || tt_poke(pcchMaxDomainName, rd)) &&
+                   (!pcchMaxPassword || tt_poke(pcchMaxPassword, rp));
+        if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
+        tt_set_last_error(pok ? ERROR_INSUFFICIENT_BUFFER : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (!tt_mem_writable(pszUserName, ru) ||
@@ -1007,11 +1032,11 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(pszUserName, vu.data(), ru);
-    *pcchMaxUserName = ru;
-    if (pcchMaxDomainName) { memcpy(pszDomainName, vd.data(), rd); *pcchMaxDomainName = rd; }
-    if (pcchMaxPassword) { memcpy(pszPassword, vp.data(), rp); *pcchMaxPassword = rp; }
+    bool w_ok = tt_poke_copy(pszUserName, vu.data(), ru) && tt_poke(pcchMaxUserName, ru) &&
+                (!pcchMaxDomainName || (tt_poke_copy(pszDomainName, vd.data(), rd) && tt_poke(pcchMaxDomainName, rd))) &&
+                (!pcchMaxPassword || (tt_poke_copy(pszPassword, vp.data(), rp) && tt_poke(pcchMaxPassword, rp)));
     if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
+    if (!w_ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 

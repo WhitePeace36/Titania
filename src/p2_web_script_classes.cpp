@@ -5530,7 +5530,9 @@ public:
         DWORD dummy = 0;
         DWORD sz = (gvis && gvi && vqv) ? gvis(reinterpret_cast<const WCHAR *>(fn.c_str()), &dummy) : 0;
         if (sz > 0) {
-            std::vector<uint8_t> buf(sz);
+            std::vector<uint8_t> buf;
+            if (!tt::try_vec_grow(buf, sz)) return E_OUTOFMEMORY;
+            buf.resize(sz);
             void *pffi = nullptr;
             UINT flen = 0;
             struct VS_FFI_ { DWORD sig, sv, fvMS, fvLS; };

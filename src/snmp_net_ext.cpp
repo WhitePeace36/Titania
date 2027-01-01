@@ -4266,38 +4266,46 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
 {
     SnmpTrapRecord rec;
     if (ent) {
-        if (!tt_mem_readable(ent, sizeof(*ent))) return false;
-        AsnObjectIdentifier_ es = *ent;
+        AsnObjectIdentifier_ es{};
+        if (!tt_mem_readable(ent, sizeof(es)) || !tt_peek_copy(&es, ent, sizeof(es))) return false;
         if (es.idLength > 0) {
             size_t b = 0;
             if (!es.ids || !tt::checked_mul((size_t)es.idLength, sizeof(UINT), &b) ||
                 !tt_mem_readable(es.ids, b) || !tt::try_vec_grow(rec.enterprise, es.idLength))
                 return false;
-            rec.enterprise.assign(es.ids, es.ids + es.idLength);
+            rec.enterprise.resize(es.idLength);
+            if (!tt_peek_copy(rec.enterprise.data(), es.ids, b)) return false;
         }
     } else {
+        if (!tt::try_vec_grow(rec.enterprise, 12u)) return false;
         rec.enterprise.assign(g_ms_enterprise_ids, g_ms_enterprise_ids + 12);
     }
     rec.generic_trap = (int32_t)gen;
     rec.specific_trap = (int32_t)spec;
     rec.timestamp = ts;
     if (vbl) {
-        if (!tt_mem_readable(vbl, sizeof(*vbl))) return false;
-        SnmpVarBindList_ vs = *vbl;
+        SnmpVarBindList_ vs{};
+        if (!tt_mem_readable(vbl, sizeof(vs)) || !tt_peek_copy(&vs, vbl, sizeof(vs))) return false;
         if (vs.len > 0) {
             size_t b = 0;
             if (!vs.list || !tt::checked_mul((size_t)vs.len, sizeof(SnmpVarBind_), &b) ||
-                !tt_mem_readable(vs.list, b) || !tt::try_vec_grow(rec.vbs, vs.len))
+                !tt_mem_readable(vs.list, b))
                 return false;
-            for (UINT i = 0; i < vs.len; i++) {
-                SnmpVarBind_ vb = vs.list[i];
+            std::vector<SnmpVarBind_> vbs_snap;
+            if (!tt::try_vec_grow(vbs_snap, vs.len) || !tt::try_vec_grow(rec.vbs, vs.len))
+                return false;
+            vbs_snap.resize(vs.len);
+            if (!tt_peek_copy(vbs_snap.data(), vs.list, b)) return false;
+            for (const SnmpVarBind_ &vb : vbs_snap) {
                 SnmpTrapRecord::VbEntry ve;
                 if (vb.name.idLength > 0) {
                     size_t nb = 0;
                     if (!vb.name.ids || vb.name.idLength > 128u ||
-                        !tt::checked_mul((size_t)vb.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(vb.name.ids, nb))
+                        !tt::checked_mul((size_t)vb.name.idLength, sizeof(UINT), &nb) || !tt_mem_readable(vb.name.ids, nb) ||
+                        !tt::try_vec_grow(ve.oid, vb.name.idLength))
                         return false;
-                    ve.oid.assign(vb.name.ids, vb.name.ids + vb.name.idLength);
+                    ve.oid.resize(vb.name.idLength);
+                    if (!tt_peek_copy(ve.oid.data(), vb.name.ids, nb)) return false;
                 }
                 ve.asn_type = vb.value.asnType;
                 switch (ve.asn_type) {
@@ -4318,8 +4326,9 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
                     if (vb.value.asnValue.string.length > 0 && vb.value.asnValue.string.stream &&
                         tt_mem_readable(vb.value.asnValue.string.stream, vb.value.asnValue.string.length)) {
                         if (!tt::try_vec_grow(ve.octets, vb.value.asnValue.string.length)) return false;
-                        ve.octets.assign(vb.value.asnValue.string.stream,
-                                         vb.value.asnValue.string.stream + vb.value.asnValue.string.length);
+                        ve.octets.resize(vb.value.asnValue.string.length);
+                        if (!tt_peek_copy(ve.octets.data(), vb.value.asnValue.string.stream, vb.value.asnValue.string.length))
+                            return false;
                     }
                     break;
                 case ASN_OBJECTIDENTIFIER_:
@@ -4327,10 +4336,11 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
                         size_t ob = 0;
                         if (!vb.value.asnValue.object.ids || vb.value.asnValue.object.idLength > 128u ||
                             !tt::checked_mul((size_t)vb.value.asnValue.object.idLength, sizeof(UINT), &ob) ||
-                            !tt_mem_readable(vb.value.asnValue.object.ids, ob))
+                            !tt_mem_readable(vb.value.asnValue.object.ids, ob) ||
+                            !tt::try_vec_grow(ve.val_oid, vb.value.asnValue.object.idLength))
                             return false;
-                        ve.val_oid.assign(vb.value.asnValue.object.ids,
-                                          vb.value.asnValue.object.ids + vb.value.asnValue.object.idLength);
+                        ve.val_oid.resize(vb.value.asnValue.object.idLength);
+                        if (!tt_peek_copy(ve.val_oid.data(), vb.value.asnValue.object.ids, ob)) return false;
                     }
                     break;
                 default:
@@ -5190,8 +5200,8 @@ static bool wsnmp_read_vb(const smiOID_ *name, const smiVALUE_ *val, WinSnmpVb &
 {
     err_out = 0;
     out = WinSnmpVb{};
-    if (!name || !tt_mem_readable(name, sizeof(*name))) { err_out = SNMPAPI_OID_INVALID_; return false; }
-    smiOID_ n = *name;
+    smiOID_ n{};
+    if (!name || !tt_mem_readable(name, sizeof(n)) || !tt_peek_copy(&n, name, sizeof(n))) { err_out = SNMPAPI_OID_INVALID_; return false; }
     if (n.len > 0) {
         size_t nb = 0;
         if (!n.ptr || n.len > 128u || !tt::checked_mul((size_t)n.len, sizeof(uint32_t), &nb) ||
@@ -5199,14 +5209,16 @@ static bool wsnmp_read_vb(const smiOID_ *name, const smiVALUE_ *val, WinSnmpVb &
             err_out = SNMPAPI_OID_INVALID_;
             return false;
         }
-        out.oid.assign(n.ptr, n.ptr + n.len);
+        if (!tt::try_vec_grow(out.oid, n.len)) { err_out = SNMPAPI_ALLOC_ERROR_; return false; }
+        out.oid.resize(n.len);
+        if (!tt_peek_copy(out.oid.data(), n.ptr, nb)) { err_out = SNMPAPI_OID_INVALID_; return false; }
     }
     if (!val) {
         out.syntax = 0x05; /* SNMP_SYNTAX_NULL */
         return true;
     }
-    if (!tt_mem_readable(val, sizeof(*val))) { err_out = SNMPAPI_SYNTAX_INVALID_; return false; }
-    smiVALUE_ v = *val;
+    smiVALUE_ v{};
+    if (!tt_mem_readable(val, sizeof(v)) || !tt_peek_copy(&v, val, sizeof(v))) { err_out = SNMPAPI_SYNTAX_INVALID_; return false; }
     out.syntax = v.syntax;
     switch (v.syntax) {
     case 0x02: /* INT */
@@ -5235,7 +5247,11 @@ static bool wsnmp_read_vb(const smiOID_ *name, const smiVALUE_ *val, WinSnmpVb &
                 err_out = SNMPAPI_ALLOC_ERROR_;
                 return false;
             }
-            out.octets.assign(v.value.string.ptr, v.value.string.ptr + v.value.string.len);
+            out.octets.resize(v.value.string.len);
+            if (!tt_peek_copy(out.octets.data(), v.value.string.ptr, v.value.string.len)) {
+                err_out = SNMPAPI_SIZE_INVALID_;
+                return false;
+            }
         }
         break;
     case 0x06: /* OID */
@@ -5247,7 +5263,15 @@ static bool wsnmp_read_vb(const smiOID_ *name, const smiVALUE_ *val, WinSnmpVb &
                 err_out = SNMPAPI_OID_INVALID_;
                 return false;
             }
-            out.val_oid.assign(v.value.oid.ptr, v.value.oid.ptr + v.value.oid.len);
+            if (!tt::try_vec_grow(out.val_oid, v.value.oid.len)) {
+                err_out = SNMPAPI_ALLOC_ERROR_;
+                return false;
+            }
+            out.val_oid.resize(v.value.oid.len);
+            if (!tt_peek_copy(out.val_oid.data(), v.value.oid.ptr, ob)) {
+                err_out = SNMPAPI_OID_INVALID_;
+                return false;
+            }
         }
         break;
     case 0x05: /* NULL */
@@ -5754,12 +5778,11 @@ static WINAPI DWORD tt_SnmpListen(HANDLE ent, DWORD status)
 
 static WINAPI HANDLE tt_SnmpStrToContext(HANDLE sess, const smiOCTETS_ *str)
 {
-    if (!str || !tt_mem_readable(str, sizeof(*str))) {
+    smiOCTETS_ snap{};
+    if (!str || !tt_mem_readable(str, sizeof(snap)) || !tt_peek_copy(&snap, str, sizeof(snap))) {
         auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
         return nullptr;
     }
-    smiOCTETS_ snap{};
-    memcpy(&snap, str, sizeof snap);
     std::vector<BYTE> data;
     if (snap.len > 0) {
         if (!snap.ptr || !tt_mem_readable(snap.ptr, snap.len)) {
@@ -5770,7 +5793,11 @@ static WINAPI HANDLE tt_SnmpStrToContext(HANDLE sess, const smiOCTETS_ *str)
             auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return nullptr;
         }
-        data.assign(snap.ptr, snap.ptr + snap.len);
+        data.resize(snap.len);
+        if (!tt_peek_copy(data.data(), snap.ptr, snap.len)) {
+            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
+            return nullptr;
+        }
     }
     auto &st = wsnmp_state();
     tt::ScopedLock lk(st.mu);
@@ -6455,14 +6482,19 @@ static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE 
     }
     std::vector<uint32_t> noid;
     if (notf) {
-        if (!tt_mem_readable(notf, sizeof(*notf))) return SNMPAPI_FAILURE_;
-        smiOID_ ns = *notf;
+        smiOID_ ns{};
+        if (!tt_mem_readable(notf, sizeof(ns)) || !tt_peek_copy(&ns, notf, sizeof(ns))) return SNMPAPI_FAILURE_;
         if (ns.len > 0) {
             size_t nb = 0;
             if (!ns.ptr || ns.len > 128u || !tt::checked_mul((size_t)ns.len, sizeof(uint32_t), &nb) ||
                 !tt_mem_readable(ns.ptr, nb))
                 return SNMPAPI_FAILURE_;
-            noid.assign(ns.ptr, ns.ptr + ns.len);
+            if (!tt::try_vec_grow(noid, ns.len)) {
+                auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                return SNMPAPI_FAILURE_;
+            }
+            noid.resize(ns.len);
+            if (!tt_peek_copy(noid.data(), ns.ptr, nb)) return SNMPAPI_FAILURE_;
         }
     }
     auto &st = wsnmp_state();
@@ -8339,7 +8371,8 @@ static WINAPI DWORD tt_SetClusterNetworkPriorityOrder(HANDLE h, DWORD count, con
         if (!nets || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nets, b))
             return ERROR_INVALID_PARAMETER;
         if (!tt::try_vec_grow(net_list, count)) return ERROR_NOT_ENOUGH_MEMORY;
-        net_list.assign(nets, nets + count);
+        net_list.resize(count);
+        if (!tt_peek_copy(net_list.data(), nets, b)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(h);
@@ -8708,7 +8741,8 @@ static WINAPI DWORD tt_SetClusterGroupNodeList(HANDLE h, DWORD count, const HAND
         if (!nodes || !tt::checked_mul((size_t)count, sizeof(HANDLE), &b) || !tt_mem_readable(nodes, b))
             return ERROR_INVALID_PARAMETER;
         if (!tt::try_vec_grow(node_list, count)) return ERROR_NOT_ENOUGH_MEMORY;
-        node_list.assign(nodes, nodes + count);
+        node_list.resize(count);
+        if (!tt_peek_copy(node_list.data(), nodes, b)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.groups.find(h);
@@ -9495,12 +9529,19 @@ static WINAPI LONG tt_ClusterRegSetValue(HANDLE hKey, const WCHAR *valName, DWOR
     std::vector<BYTE> v;
     if (cbData > 0) {
         if (!tt::try_vec_grow(v, cbData)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
-        v.assign(data, data + cbData);
+        v.resize(cbData);
+        if (!tt_peek_copy(v.data(), data, cbData)) return (LONG)ERROR_INVALID_PARAMETER;
     }
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
-    it->second.values[vn] = { type, std::move(v) };
+    auto vit = it->second.values.find(vn);
+    if (vit != it->second.values.end()) {
+        vit->second = { type, std::move(v) };
+    } else {
+        if (!tt::try_hash_insert_probe(it->second.values)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+        it->second.values.emplace(std::move(vn), std::pair<DWORD, std::vector<BYTE>>{ type, std::move(v) });
+    }
     it->second.val_cur.valid = false;
     return ERROR_SUCCESS;
 }

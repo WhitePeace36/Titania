@@ -11,6 +11,7 @@
 #include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/dib.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
 #include <unistd.h>
@@ -755,8 +756,9 @@ static WINAPI HGDIOBJ tt_CreatePen(int style, int width, COLORREF c)
 }
 static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 {
-    if (!lp || !tt_mem_readable(lp, sizeof *lp)) return nullptr;
-    return tt_CreatePen((int)lp->lopnStyle, lp->lopnWidth.x, lp->lopnColor);
+    LOGPEN_ copy{};
+    if (!lp || !tt_mem_readable(lp, sizeof copy) || !tt_peek_copy(&copy, lp, sizeof copy)) return nullptr;
+    return tt_CreatePen((int)copy.lopnStyle, copy.lopnWidth.x, copy.lopnColor);
 }
 /* ExtCreatePen validates as win32k does: style entries only for PS_USERSTYLE (1..16 of them, for
  * geometric pens not all zero and none negative), PS_INSIDEFRAME only geometric, PS_ALTERNATE only
@@ -764,20 +766,27 @@ static WINAPI HGDIOBJ tt_CreatePenIndirect(const LOGPEN_ *lp)
 static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ *lb, DWORD nstyle, const DWORD *ustyle)
 {
     ensure_stock();
-    if (!lb || !tt_mem_readable(lb, sizeof *lb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    LOGBRUSH_ lbc{};
+    if (!lb || !tt_mem_readable(lb, sizeof lbc) || !tt_peek_copy(&lbc, lb, sizeof lbc)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     bool geometric = (style & 0xF0000) == 0x10000 /* PS_GEOMETRIC */;
     auto invalid = [] { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HGDIOBJ)nullptr; };
     if ((nstyle || ustyle) && (style & 0xF) != 7 /* PS_USERSTYLE */) return invalid();
+    DWORD us_snap[16];
     switch (style & 0xF) {
     case 5: return stock[8];   /* PS_NULL */
     case 0: case 1: case 2: case 3: case 4: break;
     case 7:
         if (!ustyle) return invalid();
         if ((int)nstyle <= 0) return nullptr;   /* no error code, as on Windows */
-        if (nstyle > 16 || !tt_mem_readable(ustyle, (size_t)nstyle * sizeof(DWORD))) return invalid();
+        if (nstyle > 16 || !tt_mem_readable(ustyle, (size_t)nstyle * sizeof(DWORD)) ||
+            !tt_peek_copy(us_snap, ustyle, (size_t)nstyle * sizeof(DWORD)))
+            return invalid();
         if (geometric) {
             bool all_zero = true;
-            for (DWORD i = 0; i < nstyle; i++) { if ((int)ustyle[i] < 0) return invalid(); if (ustyle[i]) all_zero = false; }
+            for (DWORD i = 0; i < nstyle; i++) { if ((int)us_snap[i] < 0) return invalid(); if (us_snap[i]) all_zero = false; }
             if (all_zero) return invalid();
         }
         break;
@@ -786,16 +795,21 @@ static WINAPI HGDIOBJ tt_ExtCreatePen(DWORD style, DWORD width, const LOGBRUSH_ 
     default: return invalid();
     }
     if (geometric) {
-        if (lb->lbStyle == 1 /* BS_NULL */) return stock[8];
-        if (lb->lbStyle != 0 && lb->lbStyle != 2 && lb->lbStyle != 3 && lb->lbStyle != 5 && lb->lbStyle != 6) return invalid();
-    } else if (width != 1 || lb->lbStyle != 0 /* BS_SOLID */) return invalid();
-    bool pat = lb->lbStyle == 3 || lb->lbStyle == 5 || lb->lbStyle == 6;
-    gdi_pen *p = new_pen((int)style, (int)width < 0 ? (int)(0u - width) : (int)width, pat ? 0 : lb->lbColor);
+        if (lbc.lbStyle == 1 /* BS_NULL */) return stock[8];
+        if (lbc.lbStyle != 0 && lbc.lbStyle != 2 && lbc.lbStyle != 3 && lbc.lbStyle != 5 && lbc.lbStyle != 6) return invalid();
+    } else if (width != 1 || lbc.lbStyle != 0 /* BS_SOLID */) return invalid();
+    std::vector<DWORD> uvec;
+    if ((style & 0xF) == 7) {
+        if (!tt::try_vec_grow(uvec, nstyle)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        uvec.assign(us_snap, us_snap + nstyle);
+    }
+    bool pat = lbc.lbStyle == 3 || lbc.lbStyle == 5 || lbc.lbStyle == 6;
+    gdi_pen *p = new_pen((int)style, (int)width < 0 ? (int)(0u - width) : (int)width, pat ? 0 : lbc.lbColor);
     if (!p) return nullptr;
     p->type = G_EXTPEN; p->ext = true;
-    p->brush_style = lb->lbStyle == 5 ? 6 /* BS_DIBPATTERNPT */ : (int)lb->lbStyle;
-    p->hatch = lb->lbHatch;
-    if ((style & 0xF) == 7) p->user_style.assign(ustyle, ustyle + nstyle);
+    p->brush_style = lbc.lbStyle == 5 ? 6 /* BS_DIBPATTERNPT */ : (int)lbc.lbStyle;
+    p->hatch = lbc.lbHatch;
+    if ((style & 0xF) == 7) p->user_style = std::move(uvec);
     return gdi_add_ms(p);
 }
 WINAPI HGDIOBJ tt_gdi::tt_CreateSolidBrush(COLORREF c) { ensure_stock(); gdi_brush *b = new_brush(0, c, 0); return b ? gdi_add_ms(b) : nullptr; }
@@ -919,17 +933,35 @@ HGDIOBJ tt_gdi::create_dib_pattern_brush_hglobal(void *g, UINT usage)
     if (!br && err) tt_set_last_error(err);
     return br;
 }
-static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
+static WINAPI __attribute__((noinline, cold)) HGDIOBJ create_null_brush_slow_ms(void)
 {
-    LOGBRUSH_ copy{};
-    if (!lb || !tt_probe_peek_copy(&copy, lb, sizeof copy)) return nullptr;
-    switch (copy.lbStyle) {
-    case 0: return tt_CreateSolidBrush(copy.lbColor);
-    case 1: ensure_stock(); return stock[5];                                                     /* BS_NULL -> stock NULL_BRUSH */
-    case 2: return tt_CreateHatchBrush((int)copy.lbHatch, copy.lbColor);
-    case 3: case 7: return tt_CreatePatternBrush((HGDIOBJ)copy.lbHatch);                         /* BS_PATTERN, BS_PATTERN8X8 */
-    case 5: return create_dib_pattern_brush_hglobal((void *)copy.lbHatch, copy.lbColor & 0xFFFF); /* BS_DIBPATTERN */
-    case 6: return tt_CreateDIBPatternBrushPt((const void *)copy.lbHatch, copy.lbColor & 0xFFFF); /* BS_DIBPATTERNPT */
+    ensure_stock();
+    return stock[5];
+}
+static WINAPI __attribute__((noinline)) HGDIOBJ create_dib_pattern_brush_hglobal_ms(void *g, UINT usage)
+{
+    return create_dib_pattern_brush_hglobal(g, usage);
+}
+static WINAPI TT_NOSP HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
+{
+    if (!lb || (uintptr_t)lb + sizeof(LOGBRUSH_) - 1u < (uintptr_t)lb) return nullptr;
+    const uint8_t *p = (const uint8_t *)lb;
+    uint32_t style = 0, color = 0;
+    void *hatch = nullptr;
+    if (!tt_peek_u32(p + offsetof(LOGBRUSH_, lbStyle), &style) ||
+        !tt_peek_u32(p + offsetof(LOGBRUSH_, lbColor), &color) ||
+        !tt_peek_ptr(p + offsetof(LOGBRUSH_, lbHatch), &hatch))
+        return nullptr;
+    switch (style) {
+    case 0: return tt_CreateSolidBrush(color);
+    case 1:
+        if (__builtin_expect(!__atomic_load_n(&stock_ready, __ATOMIC_ACQUIRE), 0))
+            return create_null_brush_slow_ms();
+        return stock[5];                                                                /* BS_NULL -> stock NULL_BRUSH */
+    case 2: return tt_CreateHatchBrush((int)(intptr_t)hatch, color);
+    case 3: case 7: return tt_CreatePatternBrush((HGDIOBJ)hatch);                       /* BS_PATTERN, BS_PATTERN8X8 */
+    case 5: return create_dib_pattern_brush_hglobal_ms(hatch, color & 0xFFFFu);         /* BS_DIBPATTERN */
+    case 6: return tt_CreateDIBPatternBrushPt(hatch, color & 0xFFFFu);                  /* BS_DIBPATTERNPT */
     }
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return nullptr;

@@ -2220,14 +2220,14 @@ static WINAPI DWORD tt_PwdChangePasswordA(LPCSTR lpProvider, HWND hWnd, DWORD fl
     return wnet_ret(WN_CANCEL_);
 }
 
-static std::string pw_cache_key(const char *res, WORD cbRes, BYTE nType)
+static DWORD pw_cache_key(const char *res, WORD cbRes, BYTE nType, std::string &k)
 {
-    std::string k;
-    k.reserve(3 + cbRes);
-    k.push_back((char)nType);
-    k.push_back(':');
-    if (cbRes && res) k.append(res, cbRes);
-    return k;
+    k.clear();
+    if (!tt::try_str_reset_resize(k, (size_t)2 + cbRes)) return WN_OUT_OF_MEMORY_;
+    k[0] = (char)nType;
+    k[1] = ':';
+    if (cbRes && (!res || !tt_peek_copy(&k[2], res, cbRes))) { k.clear(); return WN_BAD_POINTER_; }
+    return WN_NO_ERROR_;
 }
 
 static WINAPI DWORD tt_WNetCachePassword(LPSTR pbResource, WORD cbResource, LPSTR pbPassword,
@@ -2239,9 +2239,17 @@ static WINAPI DWORD tt_WNetCachePassword(LPSTR pbResource, WORD cbResource, LPST
     if (cbPassword && (!pbPassword || !tt_mem_readable(pbPassword, cbPassword)))
         return wnet_ret(WN_BAD_POINTER_);
     if (cbResource == 0) return wnet_ret(WN_BAD_VALUE_);
-    std::string key = pw_cache_key(pbResource, cbResource, nType);
+    std::string key;
+    if (DWORD ke = pw_cache_key(pbResource, cbResource, nType, key)) return wnet_ret(ke);
     std::vector<uint8_t> val;
-    if (cbPassword) val.assign((const uint8_t *)pbPassword, (const uint8_t *)pbPassword + cbPassword);
+    if (cbPassword) {
+        if (!tt::try_vec_grow(val, cbPassword)) return wnet_ret(WN_OUT_OF_MEMORY_);
+        val.resize(cbPassword);
+        if (!tt_peek_copy(val.data(), pbPassword, cbPassword)) {
+            explicit_bzero(val.data(), val.size());
+            return wnet_ret(WN_BAD_POINTER_);
+        }
+    }
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
     auto it = st.pw_cache.find(key);
@@ -2334,10 +2342,12 @@ static WINAPI DWORD tt_WNetGetCachedPassword(LPSTR pbResource, WORD cbResource, 
     if (!pcbPassword || !tt_mem_writable(pcbPassword, sizeof(WORD))) return wnet_ret(WN_BAD_POINTER_);
     if (cbResource == 0) return wnet_ret(WN_BAD_VALUE_);
     if (!pbResource || !tt_mem_readable(pbResource, cbResource)) return wnet_ret(WN_BAD_POINTER_);
-    WORD cap = *pcbPassword;
+    WORD cap = 0;
+    if (!tt_peek_copy(&cap, pcbPassword, sizeof(cap))) return wnet_ret(WN_BAD_POINTER_);
     if (cap > 0 && (!pbPassword || !tt_mem_writable(pbPassword, cap))) return wnet_ret(WN_BAD_POINTER_);
 
-    std::string key = pw_cache_key(pbResource, cbResource, nType);
+    std::string key;
+    if (DWORD ke = pw_cache_key(pbResource, cbResource, nType, key)) return wnet_ret(ke);
     std::vector<uint8_t> val;
     bool found = false;
     {
@@ -2351,16 +2361,18 @@ static WINAPI DWORD tt_WNetGetCachedPassword(LPSTR pbResource, WORD cbResource, 
         }
     }
     if (!found) return wnet_ret(WN_NOT_CONNECTED_);
+    WORD vsz = (WORD)val.size();
     if (val.size() > cap) {
-        *pcbPassword = (WORD)val.size();
         if (!val.empty()) explicit_bzero(val.data(), val.size());
+        if (!tt_poke_copy(pcbPassword, &vsz, sizeof(vsz))) return wnet_ret(WN_BAD_POINTER_);
         return wnet_ret(WN_MORE_DATA_);
     }
+    bool ok = true;
     if (!val.empty()) {
-        memcpy(pbPassword, val.data(), val.size());
+        ok = tt_poke_copy(pbPassword, val.data(), val.size());
         explicit_bzero(val.data(), val.size());
     }
-    *pcbPassword = (WORD)val.size();
+    if (!ok || !tt_poke_copy(pcbPassword, &vsz, sizeof(vsz))) return wnet_ret(WN_BAD_POINTER_);
     return WN_NO_ERROR_;
 }
 
@@ -2368,7 +2380,8 @@ static WINAPI UINT tt_WNetRemoveCachedPassword(LPSTR pbResource, WORD cbResource
 {
     if (cbResource == 0) return wnet_ret(WN_BAD_VALUE_);
     if (!pbResource || !tt_mem_readable(pbResource, cbResource)) return wnet_ret(WN_BAD_POINTER_);
-    std::string key = pw_cache_key(pbResource, cbResource, nType);
+    std::string key;
+    if (DWORD ke = pw_cache_key(pbResource, cbResource, nType, key)) return wnet_ret(ke);
     auto &st = mpr_state();
     tt::ScopedLock lk(st.mu);
     auto it = st.pw_cache.find(key);

@@ -2018,28 +2018,31 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
 
 static CDECL void tt_pcap_freecode(win_bpf_program *fp)
 {
-    if (!fp || !tt_mem_writable(fp, sizeof(win_bpf_program))) return;
-    void *insns = fp->bf_insns;
+    win_bpf_program fp_snap{};
+    if (!fp || !tt_mem_writable(fp, sizeof(win_bpf_program)) || !tt_peek_copy(&fp_snap, fp, sizeof(fp_snap))) return;
+    void *insns = fp_snap.bf_insns;
     bool owned = false;
     if (insns) { tt::ScopedLock l(g_pcap_lock); owned = (g_pcap_bpf_insns.erase(insns) != 0); }
     if (owned) tt_heap_free(insns);
-    fp->bf_insns = nullptr;
-    fp->bf_len = 0;
+    win_bpf_program zero{};
+    (void)tt_poke_copy(fp, &zero, sizeof(zero));
 }
 
 static CDECL int tt_pcap_setfilter(PcapHandle *p, win_bpf_program *fp)
 {
-    if (!p || !fp || !tt_mem_readable(fp, sizeof(win_bpf_program))) return PCAP_ERROR;
     win_bpf_program fp_snap{};
-    memcpy(&fp_snap, fp, sizeof(fp_snap));
+    if (!p || !fp || !tt_mem_readable(fp, sizeof(win_bpf_program)) || !tt_peek_copy(&fp_snap, fp, sizeof(fp_snap)))
+        return PCAP_ERROR;
     if (fp_snap.bf_len > MAX_BPF_INSNS) return PCAP_ERROR;
+    std::vector<win_bpf_insn> filter_snap;
     if (fp_snap.bf_len) {
         size_t bytes = (size_t)fp_snap.bf_len * sizeof(win_bpf_insn);
         if (!fp_snap.bf_insns || !tt_mem_readable(fp_snap.bf_insns, bytes)) return PCAP_ERROR;
-        p->filter.assign(fp_snap.bf_insns, fp_snap.bf_insns + fp_snap.bf_len);
-    } else {
-        p->filter.clear();
+        if (!tt::try_vec_grow(filter_snap, fp_snap.bf_len)) return PCAP_ERROR;
+        filter_snap.resize(fp_snap.bf_len);
+        if (!tt_peek_copy(filter_snap.data(), fp_snap.bf_insns, bytes)) return PCAP_ERROR;
     }
+    p->filter = std::move(filter_snap);
     HostPcapApi &h = host_pcap();
     if (p->host && h.setfilter) {
         win_bpf_program host_fp = { (uint32_t)p->filter.size(), p->filter.empty() ? nullptr : p->filter.data() };

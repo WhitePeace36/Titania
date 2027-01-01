@@ -1452,16 +1452,14 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
         ed.Level = str_level;
         ed.Keyword = str_kw;
     } else {
-        if (!tt_mem_readable(desc, sizeof ed)) return ERROR_NOACCESS;
-        memcpy(&ed, desc, sizeof ed);
+        if (!tt_mem_readable(desc, sizeof ed) || !tt_peek_copy(&ed, desc, sizeof ed)) return ERROR_NOACCESS;
         if (data_cnt && !tt_mem_readable(data, (size_t)data_cnt * sizeof(etw_event_data_descriptor)))
             return ERROR_NOACCESS;
     }
 
     GUID act = {};
     if (activity) {
-        if (!tt_mem_readable(activity, sizeof act)) return ERROR_NOACCESS;
-        memcpy(&act, activity, sizeof act);
+        if (!tt_mem_readable(activity, sizeof act) || !tt_peek_copy(&act, activity, sizeof act)) return ERROR_NOACCESS;
     } else {
         memcpy(&act, tt_teb() + TEB_ActivityId, sizeof act);
     }
@@ -1489,8 +1487,8 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
     } else {
         size_t total = 0;
         for (ULONG k = 0; k < data_cnt; k++) {
-            etw_event_data_descriptor dd;
-            memcpy(&dd, &data[k], sizeof dd);
+            etw_event_data_descriptor dd{};
+            if (!tt_peek_copy(&dd, &data[k], sizeof dd)) return ERROR_NOACCESS;
             if (!dd.Size) continue;
             if (!dd.Ptr) return ERROR_INVALID_PARAMETER;
             if (!TT_64 && (dd.Ptr >> 32) != 0) return ERROR_NOACCESS;
@@ -1500,8 +1498,9 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
             const BYTE *src = (const BYTE *)(uintptr_t)dd.Ptr;
             if (!tt_mem_readable(src, take)) return ERROR_NOACCESS;
             size_t old_sz = payload.size();
+            if (!tt::try_vec_grow(payload, old_sz + take)) return ERROR_NOT_ENOUGH_MEMORY;
             payload.resize(old_sz + take);
-            memcpy(payload.data() + old_sz, src, take);
+            if (!tt_peek_copy(payload.data() + old_sz, src, take)) return ERROR_NOACCESS;
             total += take;
         }
     }

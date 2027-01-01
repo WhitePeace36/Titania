@@ -6561,10 +6561,14 @@ static bool compute_patch_sig_stream(uint64_t fsize, ReadAtFn &&read_at, ULONG f
 
     struct ZeroRange { uint64_t off, end; };
     std::vector<ZeroRange> zeros;
-    zeros.reserve((size_t)ignore_cnt + 3u);
+    size_t zero_cap = 0;
+    if (!tt::checked_add((size_t)ignore_cnt, (size_t)3u, &zero_cap) || !tt::try_vec_grow(zeros, zero_cap)) {
+        out_err = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
     for (ULONG i = 0; i < ignore_cnt; i++) {
         PATCH_IGNORE_RANGE_ r{};
-        memcpy(&r, ignores + i, sizeof(r));
+        if (!tt_peek_copy(&r, ignores + i, sizeof(r))) { out_err = 0xC0000005u; return false; }
         if ((uint64_t)r.OffsetInOldFile >= fsize || r.LengthInBytes == 0) continue;
         uint64_t lim = std::min<uint64_t>(r.LengthInBytes, fsize - (uint64_t)r.OffsetInOldFile);
         zeros.push_back({ (uint64_t)r.OffsetInOldFile, (uint64_t)r.OffsetInOldFile + lim });

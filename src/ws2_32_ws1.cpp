@@ -736,67 +736,91 @@ static int set_service_impl(DWORD ns, DWORD op, DWORD flags, const void *info_p,
 {
     (void)flags;
     if (status) {
-        if (!user_writable(status, sizeof *status)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        *status = 0;
+        DWORD zero = 0;
+        if (!user_writable(status, sizeof *status) || !tt_poke(status, zero)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     }
-    if (async || !info_p || !user_readable(info_p, sizeof(WS_SERVICE_INFO_))) {
+    WS_SERVICE_INFO_ si{};
+    if (async || !info_p || !user_readable(info_p, sizeof(si)) || !tt_peek_copy(&si, info_p, sizeof(si))) {
         set_wsa(ERROR_INVALID_PARAMETER_);
         return SOCKET_ERROR;
     }
     if (op < 1 || op > 5) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
-    const auto *si = (const WS_SERVICE_INFO_ *)info_p;
-    if (!si->lpServiceType || !user_readable(si->lpServiceType, sizeof(WS_GUID))) {
+    RnrSvcEntry rec;
+    rec.ns = ns ? ns : 12 /* NS_DNS */;
+    if (!si.lpServiceType || !user_readable(si.lpServiceType, sizeof(WS_GUID)) ||
+        !tt_peek_copy(&rec.type, si.lpServiceType, sizeof(WS_GUID))) {
         set_wsa(ERROR_INVALID_PARAMETER_);
         return SOCKET_ERROR;
     }
-    RnrSvcEntry rec;
-    rec.ns = ns ? ns : 12 /* NS_DNS */;
-    rec.type = *si->lpServiceType;
-    if (!read_rnr_str(si->lpServiceName, wide, rec.name) ||
-        !read_rnr_str(si->lpComment, wide, rec.comment) ||
-        !read_rnr_str(si->lpLocale, wide, rec.locale) ||
-        !read_rnr_str(si->lpMachineName, wide, rec.machine)) {
+    if (!read_rnr_str(si.lpServiceName, wide, rec.name) ||
+        !read_rnr_str(si.lpComment, wide, rec.comment) ||
+        !read_rnr_str(si.lpLocale, wide, rec.locale) ||
+        !read_rnr_str(si.lpMachineName, wide, rec.machine)) {
         set_wsa(WSAEFAULT);
         return SOCKET_ERROR;
     }
     if ((op == 1 || op == 2) && rec.name.empty()) { set_wsa(ERROR_INVALID_PARAMETER_); return SOCKET_ERROR; }
-    rec.display_hint = si->dwDisplayHint;
-    rec.version = si->dwVersion;
-    rec.time = si->dwTime;
-    if (si->lpServiceAddress) {
-        if (!user_readable(si->lpServiceAddress, sizeof(DWORD))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        DWORD cnt = si->lpServiceAddress->dwAddressCount;
+    rec.display_hint = si.dwDisplayHint;
+    rec.version = si.dwVersion;
+    rec.time = si.dwTime;
+    if (si.lpServiceAddress) {
+        DWORD cnt = 0;
+        if (!user_readable(si.lpServiceAddress, sizeof(DWORD)) || !tt_peek_copy(&cnt, si.lpServiceAddress, sizeof(cnt))) {
+            set_wsa(WSAEFAULT);
+            return SOCKET_ERROR;
+        }
         if (cnt > 0) {
             size_t arr_bytes = 0, need = 0;
             if (!tt::checked_mul<size_t>(cnt, sizeof(WS_SERVICE_ADDRESS_), &arr_bytes) ||
                 !tt::checked_add<size_t>(offsetof(WS_SERVICE_ADDRESSES_, Addresses), arr_bytes, &need) ||
-                !user_readable(si->lpServiceAddress, need)) {
+                !user_readable(si.lpServiceAddress, need)) {
                 set_wsa(WSAEFAULT);
                 return SOCKET_ERROR;
             }
-            for (DWORD i = 0; i < cnt; i++) {
-                const auto &sa = si->lpServiceAddress->Addresses[i];
+            std::vector<WS_SERVICE_ADDRESS_> sa_arr;
+            if (!tt::try_vec_grow(sa_arr, cnt) || !tt::try_vec_grow(rec.addrs, cnt)) {
+                set_wsa(WSAENOBUFS);
+                return SOCKET_ERROR;
+            }
+            sa_arr.resize(cnt);
+            if (!tt_peek_copy(sa_arr.data(), (const uint8_t *)si.lpServiceAddress + offsetof(WS_SERVICE_ADDRESSES_, Addresses), arr_bytes)) {
+                set_wsa(WSAEFAULT);
+                return SOCKET_ERROR;
+            }
+            for (const auto &sa : sa_arr) {
                 RnrSvcAddr a;
                 a.type = sa.dwAddressType;
                 a.flags = sa.dwAddressFlags;
                 if (sa.dwAddressLength) {
                     if (!sa.lpAddress || !user_readable(sa.lpAddress, sa.dwAddressLength)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-                    a.addr.assign(sa.lpAddress, sa.lpAddress + sa.dwAddressLength);
+                    if (!tt::try_vec_grow(a.addr, sa.dwAddressLength)) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+                    a.addr.resize(sa.dwAddressLength);
+                    if (!tt_peek_copy(a.addr.data(), sa.lpAddress, sa.dwAddressLength)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
                 }
                 if (sa.dwPrincipalLength) {
                     if (!sa.lpPrincipal || !user_readable(sa.lpPrincipal, sa.dwPrincipalLength)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-                    a.principal.assign(sa.lpPrincipal, sa.lpPrincipal + sa.dwPrincipalLength);
+                    if (!tt::try_vec_grow(a.principal, sa.dwPrincipalLength)) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+                    a.principal.resize(sa.dwPrincipalLength);
+                    if (!tt_peek_copy(a.principal.data(), sa.lpPrincipal, sa.dwPrincipalLength)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
                 }
                 rec.addrs.push_back(std::move(a));
             }
         }
     }
-    if (si->ServiceSpecificInfo.cbSize) {
-        if (!si->ServiceSpecificInfo.pBlobData || !user_readable(si->ServiceSpecificInfo.pBlobData, si->ServiceSpecificInfo.cbSize)) {
+    if (si.ServiceSpecificInfo.cbSize) {
+        if (!si.ServiceSpecificInfo.pBlobData || !user_readable(si.ServiceSpecificInfo.pBlobData, si.ServiceSpecificInfo.cbSize)) {
             set_wsa(WSAEFAULT);
             return SOCKET_ERROR;
         }
-        rec.blob.assign(si->ServiceSpecificInfo.pBlobData, si->ServiceSpecificInfo.pBlobData + si->ServiceSpecificInfo.cbSize);
+        if (!tt::try_vec_grow(rec.blob, si.ServiceSpecificInfo.cbSize)) {
+            set_wsa(WSAENOBUFS);
+            return SOCKET_ERROR;
+        }
+        rec.blob.resize(si.ServiceSpecificInfo.cbSize);
+        if (!tt_peek_copy(rec.blob.data(), si.ServiceSpecificInfo.pBlobData, si.ServiceSpecificInfo.cbSize)) {
+            set_wsa(WSAEFAULT);
+            return SOCKET_ERROR;
+        }
     }
 
     tt::ScopedLock lk(g_rnr_svc_lock);

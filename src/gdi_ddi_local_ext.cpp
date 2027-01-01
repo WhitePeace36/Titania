@@ -3488,18 +3488,19 @@ static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG
                                          ULONG flRed, ULONG flGreen, ULONG flBlue)
 {
     (void)flRed; (void)flGreen; (void)flBlue;
+    std::vector<ULONG> colors;
+    size_t cbytes = 0;
+    if (cColors && pulColors && tt::checked_mul((size_t)cColors, sizeof(ULONG), &cbytes) &&
+        tt_mem_readable(pulColors, cbytes)) {
+        if (!tt::try_vec_grow(colors, cColors)) return nullptr;
+        colors.resize(cColors);
+        if (!tt_peek_copy(colors.data(), pulColors, cbytes)) return nullptr;
+    }
     auto *p = new (std::nothrow) EngPalObj{};
     if (!p) return nullptr;
     p->flType = iMode;
     p->cColors = cColors;
-    size_t cbytes = 0;
-    if (cColors && pulColors && tt::checked_mul((size_t)cColors, sizeof(ULONG), &cbytes) &&
-        tt_mem_readable(pulColors, cbytes)) {
-        void *volatile probe = malloc(cbytes);
-        if (!probe) { delete p; return nullptr; }
-        free(probe);
-        p->colors.assign(pulColors, pulColors + cColors);
-    }
+    p->colors = std::move(colors);
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(g_eng_lock);

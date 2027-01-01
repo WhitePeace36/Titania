@@ -2118,7 +2118,12 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
             g_saved_sys_colors.erase(it);
         }
         if (pSsc && !saved.empty()) {
-            std::vector<int> idx(saved.size());
+            std::vector<int> idx;
+            if (!tt::try_vec_grow(idx, saved.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            idx.resize(saved.size());
             for (size_t i = 0; i < saved.size(); i++) idx[i] = (int)i;
             pSsc((int)saved.size(), idx.data(), saved.data());
         }
@@ -2140,9 +2145,19 @@ static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pB
             return 0;
         }
     }
-    std::vector<DWORD> backup((size_t)n), apply((size_t)n);
-    std::vector<int> idx((size_t)n);
-    memcpy(apply.data(), pPens, bytes);
+    std::vector<DWORD> backup, apply;
+    std::vector<int> idx;
+    if (!tt::try_vec_grow(backup, (size_t)n) || !tt::try_vec_grow(apply, (size_t)n) || !tt::try_vec_grow(idx, (size_t)n)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    backup.resize((size_t)n);
+    apply.resize((size_t)n);
+    idx.resize((size_t)n);
+    if (!tt_peek_copy(apply.data(), pPens, bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     for (size_t i = 0; i < (size_t)n; i++) {
         idx[i] = (int)i;
         backup[i] = pGsc ? pGsc((int)i) : 0;

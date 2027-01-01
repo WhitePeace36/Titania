@@ -671,7 +671,12 @@ static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const 
             if (sz && !tt_mem_readable(base, sz)) return RPC_X_BAD_STUB_DATA;
             m->Buffer += sz;
             if (target_fc == FC_PSTRUCT) {
-                std::vector<uint8_t> wire_copy(base, base + sz);
+                std::vector<uint8_t> wire_copy;
+                if (sz) {
+                    if (!tt::try_vec_grow(wire_copy, sz)) return RPC_S_OUT_OF_MEMORY;
+                    wire_copy.resize(sz);
+                    if (!tt_peek_copy(wire_copy.data(), base, sz)) return RPC_X_BAD_STUB_DATA;
+                }
                 e.cur_struct = base;
                 uint8_t *saved_end = m->BufferEnd;
                 m->BufferEnd = wire_copy.data() + wire_copy.size();

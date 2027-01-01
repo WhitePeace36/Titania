@@ -171,12 +171,14 @@ static WINAPI HANDLE tt_LoadAcceleratorsW(HINSTANCE inst, LPCWSTR name)
     const BYTE *p = (const BYTE *)resource(inst, name, RT_ACCELERATOR_, &size);
     if (!p) return nullptr;
     std::vector<ACCEL_> e;
-    for (DWORD off = 0; off + 8 <= size; off += 8) {   /* { WORD fFlags, wAnsi, wId, pad } */
-        WORD f, key, id; memcpy(&f, p + off, 2); memcpy(&key, p + off + 2, 2); memcpy(&id, p + off + 4, 2);
-        e.push_back({ (BYTE)(f & 0x7F), key, id });
-        if (f & 0x80) break;
+    for (DWORD off = 0; size - off >= 8; off += 8) {   /* { WORD fFlags, wAnsi, wId, pad } */
+        WORD rec[4] = {};
+        if (!tt_peek_copy(rec, p + off, sizeof(rec))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+        if (!tt::try_vec_grow(e, e.size() + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        e.push_back({ (BYTE)(rec[0] & 0x7F), rec[1], rec[2] });
+        if (rec[0] & 0x80) break;
     }
-    return new_accel(e);
+    return new_accel(std::move(e));
 }
 static WINAPI HANDLE tt_LoadAcceleratorsA(HINSTANCE inst, LPCSTR name)
 {
@@ -193,8 +195,12 @@ static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {
     if (n <= 0 || n > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!a) return nullptr;   /* Win11: NULL with a valid count fails without an error code */
-    if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    std::vector<ACCEL_> v(a, a + n);
+    size_t bytes = (size_t)n * sizeof(ACCEL_);
+    if (!tt_mem_readable(a, bytes)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
+    std::vector<ACCEL_> v;
+    if (!tt::try_vec_grow(v, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    v.resize((size_t)n);
+    if (!tt_peek_copy(v.data(), a, bytes)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     for (ACCEL_ &e : v) e.fVirt &= 0x7Fu;
     return new_accel(std::move(v));
 }

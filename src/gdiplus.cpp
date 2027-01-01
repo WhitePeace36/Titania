@@ -1145,14 +1145,20 @@ static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 }
 static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 {
-    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, 8)) return InvalidParameter;
+    UINT hdr[2] = {};
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, sizeof(hdr)) || !tt_peek_copy(hdr, pal, sizeof(hdr)))
+        return InvalidParameter;
     if (img->type == ImageTypeMetafile) return GenericError;
-    UINT flags = 0, cnt = 0;
-    tt_read_once(flags, pal);
-    tt_read_once(cnt, pal + 1);
+    UINT flags = hdr[0], cnt = hdr[1];
     if (cnt > 256 || (cnt && !tt_mem_readable(pal + 2, 4 * (size_t)cnt))) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
-    b->pal.assign(pal + 2, pal + 2 + cnt);
+    decltype(b->pal) entries;
+    if (cnt) {
+        if (!tt::try_vec_grow(entries, cnt)) return OutOfMemory;
+        entries.resize(cnt);
+        if (!tt_peek_copy(entries.data(), pal + 2, 4 * (size_t)cnt)) return InvalidParameter;
+    }
+    b->pal = std::move(entries);
     b->palflags = flags;
     b->dirty();
     return Ok;
