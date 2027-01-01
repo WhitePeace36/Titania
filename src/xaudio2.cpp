@@ -1189,7 +1189,8 @@ void Engine::process_pass(float *out, UINT32 frames)
     auto engine_cbs = [this](bool start) {
         if (!tt::try_vec_grow(pass_cbs, cbs.size())) return;
         pass_cbs.assign(cbs.begin(), cbs.end());
-        for (IXAudio2EngineCallback *cb : pass_cbs) {
+        for (size_t i = 0; i < pass_cbs.size(); i++) {
+            IXAudio2EngineCallback *cb = pass_cbs[i];
             if (quit) return;   /* released from a callback: the application may have freed the others */
             if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
             set_busy(&cb_busy, cb);
@@ -1210,9 +1211,15 @@ void Engine::process_pass(float *out, UINT32 frames)
                 v->in.shrink_len(0);
         }
     }
-    for (Voice *v : order) if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
+    for (size_t i = 0; i < order.size(); i++) {
+        Voice *v = order[i];
+        if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
+    }
     if (!quit) {   /* after the final Release no effect (XAPO) and no callback runs */
-        for (Voice *v : subs) if (!v->dead && !quit) process_mix(v, nullptr, 0);
+        for (size_t i = 0; i < subs.size(); i++) {
+            Voice *v = subs[i];
+            if (!v->dead && !quit) process_mix(v, nullptr, 0);
+        }
         if (m && master == m && !m->dead && !quit) process_mix(m, out, frames);
         engine_cbs(false);
     }
@@ -1233,7 +1240,8 @@ void Engine::device_lost()
     tt_log("xaudio2: the audio device was invalidated; OnCriticalError\n");
     if (!tt::try_vec_grow(pass_cbs, cbs.size())) return;
     pass_cbs.assign(cbs.begin(), cbs.end());   /* callbacks (and other threads meanwhile) may unregister */
-    for (IXAudio2EngineCallback *cb : pass_cbs) {
+    for (size_t i = 0; i < pass_cbs.size(); i++) {
+        IXAudio2EngineCallback *cb = pass_cbs[i];
         if (quit) break;   /* released meanwhile: the application may have freed the others */
         if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
         set_busy(&cb_busy, cb);

@@ -784,14 +784,6 @@ GUID hash_guid_parts(const char *a, size_t an, const char *b, size_t bn)
     for (int i = 0; i < 8; i++) g.d4[i] = (BYTE)((h2 >> (56 - i * 8)) & 0xFF);
     return g;
 }
-GUID hash_guid(const std::string &name)
-{
-    return hash_guid_parts(name.data(), name.size(), "", 0);
-}
-std::string endpoint_guid(const std::string &name)
-{
-    return tt_guid_format_a(hash_guid(name), true, true);
-}
 
 /* "Speakers (Realtek Audio)" -> device description "Speakers", interface name "Realtek Audio", the whole as friendly name */
 void endpoint_names(const std::string &desc, std::string *dev_desc, std::string *iface, std::string *friendly)
@@ -915,7 +907,12 @@ void tell_guesses()
         be.guess[f] = false;
         if (!tell[f]) continue;
         be.told[f] = be.def[f];
-        if (be.def[f]) ids[f] = be.def[f]->id;
+        if (be.def[f]) {
+            if (tt::try_str_reserve(ids[f], be.def[f]->id.size()))
+                ids[f].assign(be.def[f]->id);
+            else
+                tell[f] = false;
+        }
     }
     pthread_mutex_unlock(&be.lock);
     for (int f = 0; f < 2; f++) if (tell[f]) post_device_event(2, ids[f], 0, f);
@@ -1601,15 +1598,29 @@ void backend_init()
     if (!be.def[eRender]) {
         Device *d = new (std::nothrow) Device();
         if (d) {
-            d->desc = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
-            d->guid = endpoint_guid("render:");
-            d->container_guid = hash_guid("container:null");
-            d->id = "{0.0.0.00000000}." + d->guid;
-            d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
-            if (tt::try_vec_grow(be.devs[eRender], be.devs[eRender].size() + 1u))
+            static const char kNullDesc[] = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
+            static const char kRenderIdPfx[] = "{0.0.0.00000000}.";
+            char guid_buf[40], id_buf[64];
+            tt_guid_format_a(hash_guid_parts("render:", 7, "", 0), guid_buf, sizeof guid_buf, true, true);
+            const size_t desc_len = sizeof(kNullDesc) - 1;
+            const size_t guid_len = strlen(guid_buf);
+            const size_t id_pfx_len = sizeof(kRenderIdPfx) - 1;
+            const size_t id_len = id_pfx_len + guid_len;
+            memcpy(id_buf, kRenderIdPfx, id_pfx_len);
+            memcpy(id_buf + id_pfx_len, guid_buf, guid_len + 1);
+            if (tt::try_str_reserve(d->desc, desc_len) &&
+                tt::try_str_reserve(d->guid, guid_len) &&
+                tt::try_str_reserve(d->id, id_len) &&
+                tt::try_vec_grow(be.devs[eRender], be.devs[eRender].size() + 1u)) {
+                d->desc.assign(kNullDesc, desc_len);
+                d->guid.assign(guid_buf, guid_len);
+                d->container_guid = hash_guid_parts("container:null", 14, "", 0);
+                d->id.assign(id_buf, id_len);
+                d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
                 be.devs[eRender].push_back(d);
-            else
+            } else {
                 delete d;
+            }
         }
     }
     pick_defaults_locked();
