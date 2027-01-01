@@ -919,41 +919,20 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
 
     void stop_all_timers_unlocked(HWND hw)
     {
-        struct TimerBatch {
-            DispatcherQueueTimerImpl *items[32];
-            size_t pos = 0, n = 0;
-            static void unwind(void *p)
-            {
-                auto *b = static_cast<TimerBatch *>(p);
-                if (!b || tt_unwind_ending) return;
-                tt::UnwindUndo rearm(b, unwind);
-                while (b->pos < b->n) {
-                    DispatcherQueueTimerImpl *t = b->items[b->pos++];
-                    if (t) { t->stop_on_shutdown(); t->Release(); }
-                }
-                rearm.end();
-            }
-        };
         for (;;) {
-            TimerBatch b;
+            DispatcherQueueTimerImpl *t = nullptr;
             {
                 tt::ScopedLock lk2(lock_);
-                while (!timers_.empty() && b.n < std::size(b.items)) {
-                    DispatcherQueueTimerImpl *t = timers_.back();
+                while (!timers_.empty()) {
+                    DispatcherQueueTimerImpl *cand = timers_.back();
                     timers_.pop_back();
-                    if (t && t->try_addref()) b.items[b.n++] = t;
+                    if (cand && cand->try_addref()) { t = cand; break; }
                 }
             }
-            if (!b.n) break;
-            tt::UnwindUndo bu(&b, TimerBatch::unwind);
-            while (b.pos < b.n) {
-                DispatcherQueueTimerImpl *t = b.items[b.pos++];
-                if (!t) continue;
-                if (hw) cm_kill_timer(hw, t->timer_id());
-                t->stop_on_shutdown();
-                t->Release();
-            }
-            bu.end();
+            if (!t) break;
+            if (hw) cm_kill_timer(hw, t->timer_id());
+            t->stop_on_shutdown();
+            t->Release();
         }
     }
 

@@ -4617,6 +4617,7 @@ enum : int {
 
 static glctx *create_ctx(void *share_h, const egl_attrs &attrs, EGLenum api, int fmt, DWORD *err_out, bool use_pbuf_dpy = false)
 {
+    tt::UnwindUndo create_undo(nullptr, undo_creating, /*at_end=*/true);
     pthread_mutex_lock(&gl_lock);
     glctx *share = nullptr;
     if (share_h) {
@@ -4636,7 +4637,6 @@ static glctx *create_ctx(void *share_h, const egl_attrs &attrs, EGLenum api, int
     }
     EGLContext share_ectx = share ? share->ctx : EGL_NO_CONTEXT;
     EGLDisplay edpy = share ? share->edpy : (use_pbuf_dpy && pbuf_dpy != EGL_NO_DISPLAY ? pbuf_dpy : dpy);
-    tt::UnwindUndo create_undo(nullptr, undo_creating, /*at_end=*/true);
     if (share) {
         group->creating++;
         create_undo.held(group.get());
@@ -4930,6 +4930,7 @@ static inline bool wgl_share_retry_once()
 static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
 {
     pid_t me = tt_tid_fast();
+    tt::UnwindUndo create_undo(nullptr, undo_creating, /*at_end=*/true);
     pthread_mutex_lock(&gl_lock);
     auto ita = contexts.find(ha), itb = contexts.find(hb);
     if (ita == contexts.end() || itb == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -4994,7 +4995,6 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     int b_fmt = b->fmt;
     std::shared_ptr<gl_share_group> a_group = a->group, b_group = b->group;
     uintptr_t b_id = b->dbg_id;
-    tt::UnwindUndo create_undo(nullptr, undo_creating, /*at_end=*/true);
     a_group->creating++;
     create_undo.held(a_group.get());
     tt_nosuspend_enter();
