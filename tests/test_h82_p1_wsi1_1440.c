@@ -287,6 +287,34 @@ static void test_h82_wsi01_wav_source(void)
             IMFByteStream_Release(fbs);
         }
 
+        /* Truncated 44-byte WAV claiming huge data_sz must clamp data_sz to 0 (duration == 0) */
+        unsigned char twav[44];
+        memcpy(twav, wav, 44);
+        uint32_t huge_data = 1000000u;
+        memcpy(twav + 40, &huge_data, 4);
+        IMFByteStream *tbs = make_mem_bytestream(twav, sizeof(twav));
+        if (tbs) {
+            otype = MF_OBJECT_INVALID; unk = NULL;
+            hr = IMFSourceResolver_CreateObjectFromByteStream(res, tbs, L"trunc.wav", MF_RESOLUTION_MEDIASOURCE, NULL, &otype, &unk);
+            CHECK(hr == S_OK && unk, "truncated 44-byte WAV resolve hr=0x%08lx", (unsigned long)hr);
+            if (unk) {
+                IMFMediaSource *ms = NULL;
+                if (SUCCEEDED(IUnknown_QueryInterface(unk, &IID_IMFMediaSource, (void **)&ms)) && ms) {
+                    IMFPresentationDescriptor *tpd = NULL;
+                    if (SUCCEEDED(IMFMediaSource_CreatePresentationDescriptor(ms, &tpd)) && tpd) {
+                        UINT64 tdur = 12345;
+                        HRESULT dhr = IMFPresentationDescriptor_GetUINT64(tpd, &MF_PD_DURATION, &tdur);
+                        CHECK(dhr != S_OK || tdur == 0, "truncated WAV duration=%llu (expected 0)", (unsigned long long)tdur);
+                        IMFPresentationDescriptor_Release(tpd);
+                    }
+                    IMFMediaSource_Shutdown(ms);
+                    IMFMediaSource_Release(ms);
+                }
+                IUnknown_Release(unk);
+            }
+            IMFByteStream_Release(tbs);
+        }
+
         /* Bad PCM WAV (0 channels) must fail with MF_E_UNSUPPORTED_BYTESTREAM_TYPE */
         unsigned char bwav[64];
         memcpy(bwav, wav, 64);
@@ -787,6 +815,19 @@ static void test_h82_wsi04_fault_safe(void)
                     if (actual > 0) {
                         hr = IDWriteFontSet1_GetFontAxisRanges(fs1, (DWRITE_FONT_AXIS_RANGE *)g_ro_page, actual, &actual);
                         CHECK(hr == E_INVALIDARG, "GetFontAxisRanges ro arr hr=0x%08lx", (unsigned long)hr);
+                    }
+                    /* Slot 7: per-font GetFontAxisRanges(font_index, ...) */
+                    UINT32 fcnt = IDWriteFontSet_GetFontCount(fs);
+                    if (fcnt > 0) {
+                        UINT32 fa = 0;
+                        hr = fs1->lpVtbl->GetFontAxisRanges_(fs1, 0, NULL, 0, &fa);
+                        CHECK(hr == S_OK || hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER), "GetFontAxisRanges(idx) size hr=0x%08lx", (unsigned long)hr);
+                        hr = fs1->lpVtbl->GetFontAxisRanges_(fs1, 0, NULL, 0, (UINT32 *)g_ro_page);
+                        CHECK(hr == E_INVALIDARG, "GetFontAxisRanges(idx) ro actual hr=0x%08lx", (unsigned long)hr);
+                        if (fa > 0) {
+                            hr = fs1->lpVtbl->GetFontAxisRanges_(fs1, 0, (DWRITE_FONT_AXIS_RANGE *)g_ro_page, fa, &fa);
+                            CHECK(hr == E_INVALIDARG, "GetFontAxisRanges(idx) ro arr hr=0x%08lx", (unsigned long)hr);
+                        }
                     }
                     IDWriteFontSet1_Release(fs1);
                 }

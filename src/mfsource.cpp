@@ -2070,15 +2070,17 @@ static bool wav_pread_exact(int fd, uint64_t off, uint8_t *dst, size_t n, size_t
     return done > 0;
 }
 
-static bool wav_bs_read_at(IMFByteStream_ *bs, uint64_t off, uint8_t *dst, size_t n, size_t *got_out, tt::CallRefs *refs = nullptr)
+static bool wav_bs_read_at(IMFByteStream_ *bs, uint64_t off, uint8_t *dst, size_t n, size_t *got_out,
+                           tt::CallRefs *refs = nullptr, bool *oom_out = nullptr)
 {
     if (got_out) *got_out = 0;
+    if (oom_out) *oom_out = false;
     if (!bs || !n || n > UINT32_MAX) return false;
     HRESULT shr;
     { tt::AppCall app; shr = bs->SetCurrentPosition((QWORD)off); }
     if (shr < 0) return false;
     BYTE *gbuf = (BYTE *)tt_heap_alloc(n, false);
-    if (!gbuf) return false;
+    if (!gbuf) { if (oom_out) *oom_out = true; return false; }
     if (refs) {
         refs->hold(gbuf, [](void *p) { tt_heap_free(p); });
         size_t total = 0;
@@ -2273,7 +2275,7 @@ public:
             if (!fstat(fd, &st) && st.st_size > 0) file_size = (uint64_t)st.st_size;
         }
         auto read_at = [&](uint64_t off, uint8_t *dst, size_t n) -> bool {
-            if (off + n <= hdr_buf.size()) { memcpy(dst, hdr_buf.data() + off, n); return true; }
+            if (off <= hdr_buf.size() && n <= hdr_buf.size() - off) { memcpy(dst, hdr_buf.data() + off, n); return true; }
             size_t got = 0;
             if (fd >= 0) return wav_pread_exact(fd, off, dst, n, &got) && got == n;
             if (bs && bs_seekable) return wav_bs_read_at(bs, off, dst, n, &got) && got == n;
@@ -2289,7 +2291,7 @@ public:
         uint32_t sr = 0, ch_mask = 0;
         uint64_t data_off = 0, data_sz = 0;
         uint64_t limit = file_size > hdr_buf.size() ? file_size : (uint64_t)hdr_buf.size();
-        for (uint64_t p = 12; p + 8 <= limit; ) {
+        for (uint64_t p = 12; p <= limit && limit - p >= 8; ) {
             uint8_t chdr[8];
             if (!read_at(p, chdr, 8)) break;
             uint32_t csz = tt_rd32_le(chdr + 4);
@@ -2332,7 +2334,7 @@ public:
         if (!have_fmt || !have_data) return fail_close(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
         uint32_t block_align = (uint32_t)ch * (uint32_t)(bps / 8u);
         if (!block_align || (hdr_ba && hdr_ba != block_align)) return fail_close(MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
-        if (file_size > data_off && (data_sz == 0 || data_sz > file_size - data_off)) data_sz = file_size - data_off;
+        if (file_size >= data_off && (data_sz == 0 || data_sz > file_size - data_off)) data_sz = file_size - data_off;
         data_sz -= data_sz % block_align;
         constexpr size_t ss_probe = sizeof(SourceStream) + 2u * (512u + 32u * sizeof(void *));
         SourceStream *s = tt::try_alloc_probe(ss_probe) ? new (std::nothrow) SourceStream : nullptr;
@@ -3158,11 +3160,12 @@ public:
         if (chunk == 0) chunk = wav_block_align_;
         if (chunk > rem) chunk = (rem / wav_block_align_) * wav_block_align_;
         uint8_t *buf = chunk ? (uint8_t *)malloc((size_t)chunk) : nullptr;
+        bool oom = (chunk != 0 && !buf);
         size_t got = 0;
         if (buf) {
             io_refs.hold(buf, free);
             if (fd >= 0) wav_pread_exact(fd, wav_data_off_ + pos, buf, (size_t)chunk, &got);
-            else if (bs_ptr) wav_bs_read_at(bs_ptr, wav_data_off_ + pos, buf, (size_t)chunk, &got, &io_refs);
+            else if (bs_ptr) wav_bs_read_at(bs_ptr, wav_data_off_ + pos, buf, (size_t)chunk, &got, &io_refs, &oom);
             got -= got % wav_block_align_;
         }
         undo.back();
@@ -3176,6 +3179,12 @@ public:
             if (state_ == SHUTDOWN) {
                 if (buf) io_refs.undo(buf);
                 drop.token = req.token;
+                return;
+            }
+            if (oom) {
+                if (buf) io_refs.undo(buf);
+                drop.token = req.token;
+                s->event(MEError_, E_OUTOFMEMORY);
                 return;
             }
             if (got == 0) {

@@ -1536,15 +1536,18 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet4> {
     /* Slot 7 of IDWriteFontSet1: GetFontAxisRanges(font_index, ...) */
     HRESULT WINAPI GetFontAxisRanges(UINT32 font_index, DWRITE_FONT_AXIS_RANGE_ *axis_ranges, UINT32 num_ranges, UINT32 *actual_num_ranges) override
     {
-        if (!actual_num_ranges || !tt_mem_writable(actual_num_ranges, sizeof(*actual_num_ranges))) return E_INVALIDARG;
-        *actual_num_ranges = 0;
+        UINT32 zero = 0;
+        if (!actual_num_ranges || !tt_mem_writable(actual_num_ranges, sizeof(*actual_num_ranges)) ||
+            !tt_probe_poke_copy(actual_num_ranges, &zero, sizeof(zero)))
+            return E_INVALIDARG;
         if (font_index >= entries.size() || (num_ranges && !axis_ranges)) return E_INVALIDARG;
         auto rs = entries[font_index]->effective_ranges();
         size_t cb = 0, copy_n = std::min<size_t>(num_ranges, rs.size());
         if (copy_n && (!tt::checked_mul(copy_n, sizeof(DWRITE_FONT_AXIS_RANGE_), &cb) || !tt_mem_writable(axis_ranges, cb)))
             return E_INVALIDARG;
-        *actual_num_ranges = (UINT32)rs.size();
-        if (copy_n) memcpy(axis_ranges, rs.data(), cb);
+        if (copy_n && !tt_probe_poke_copy(axis_ranges, rs.data(), cb)) return E_INVALIDARG;
+        UINT32 total = (UINT32)rs.size();
+        if (!tt_probe_poke_copy(actual_num_ranges, &total, sizeof(total))) return E_INVALIDARG;
         return num_ranges < rs.size() ? E_NOT_SUFFICIENT_BUFFER_ : S_OK;
     }
     /* Slot 8 of IDWriteFontSet1: GetFontAxisRanges(axis_ranges, ...) */

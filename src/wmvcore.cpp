@@ -1685,13 +1685,15 @@ public:
             tt::UnwindLock l(lock);
             return is_open() ? E_INVALIDARG : E_UNEXPECTED_;
         }
-        if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
+        WORD cap = 0;
+        if (!tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(len, sizeof(*len)) ||
+            !tt_peek_copy(&cap, len, sizeof(cap)))
+            return E_POINTER;
+        asm volatile("" : "+r"(cap));
         std::u16string name_w;
         std::string key;
         bool oom = false;
         if (!tt_peek_guest_wstr(name, name_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
-        WORD cap = *len;
-        asm volatile("" : "+r"(cap));
         if (value && cap && !tt_mem_writable(value, cap)) return E_POINTER;
         if (!tt_u16_to_utf8(name_w, key)) return E_OUTOFMEMORY;
         int dtype = 0;
@@ -1714,10 +1716,12 @@ public:
             sz = setting_size(d.type);
             val = s->settings[found];
         }
-        if (value && cap < sz) { *len = sz; return ASF_E_BUFFERTOOSMALL; }
-        *type = dtype;
-        *len = sz;
-        if (value) { if (sz == 2) { WORD w = (WORD)val; memcpy(value, &w, 2); } else memcpy(value, &val, 4); }
+        if (value && cap < sz) return tt_poke_copy(len, &sz, sizeof(sz)) ? ASF_E_BUFFERTOOSMALL : E_POINTER;
+        if (!tt_poke_copy(type, &dtype, sizeof(dtype)) || !tt_poke_copy(len, &sz, sizeof(sz))) return E_POINTER;
+        if (value) {
+            if (sz == 2) { WORD w = (WORD)val; if (!tt_poke_copy(value, &w, 2)) return E_POINTER; }
+            else if (!tt_poke_copy(value, &val, 4)) return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT set_setting(DWORD o, const WCHAR *name, int type, const BYTE *value, WORD len)
