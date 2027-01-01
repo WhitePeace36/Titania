@@ -448,10 +448,21 @@ static WINAPI BOOL tt_AppendMenuW(HMENU h, UINT flags, UINT_PTR id, LPCWSTR text
     tt::ScopedLock l(menu_lock);
     return insert_flags(m.get(), (UINT)-1, flags & ~MF_BYPOSITION_, id, tptr);
 }
+static bool copy_flags_text_a(LPCSTR text, std::string *out)
+{
+    tt_probe_str_status st = tt_peek_cstr_u8(text, *out, SIZE_MAX, false);
+    if (st != TT_PROBE_STR_OK) {
+        tt_set_last_error(st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return false;
+    }
+    return true;
+}
 static WINAPI BOOL tt_AppendMenuA(HMENU h, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_AppendMenuW(h, flags, id, (LPCWSTR)text);
-    tt::A16 w(text);
+    std::string snap;
+    if (!copy_flags_text_a(text, &snap)) return FALSE;
+    tt::A16 w(snap.c_str());
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_AppendMenuW(h, flags, id, w.c_str());
 }
@@ -467,7 +478,9 @@ static WINAPI BOOL tt_InsertMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
 static WINAPI BOOL tt_InsertMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_InsertMenuW(h, pos, flags, id, (LPCWSTR)text);
-    tt::A16 w(text);
+    std::string snap;
+    if (!copy_flags_text_a(text, &snap)) return FALSE;
+    tt::A16 w(snap.c_str());
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_InsertMenuW(h, pos, flags, id, w.c_str());
 }
@@ -608,14 +621,18 @@ template <class C> static int menu_string_fail(C *buf, int n, DWORD err)
 static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT flags)
 {
     std::u16string text;
-    bool found = false;
+    bool found = false, oom = false;
     {
         MenuRef m = get_menu(h);
         if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
-        if (i) { found = true; text = i->text; }
+        if (i) {
+            if (!tt::try_str_reserve(text, i->text.size())) oom = true;
+            else { found = true; text = i->text; }
+        }
     }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (!found) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
     int len = (int)text.size();
     if (!buf || n <= 0) return len;
@@ -3214,22 +3231,31 @@ static WINAPI BOOL tt_SetMenuItemBitmaps(HMENU h, UINT pos, UINT flags, HANDLE u
 static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT flags)
 {
     std::u16string text;
-    bool found = false;
+    bool found = false, oom = false;
     {
         MenuRef m = get_menu(h);
         if (!m) return menu_string_fail(buf, n, ERROR_INVALID_PARAMETER);
         tt::ScopedLock l(menu_lock);
         item *i = find_item(m.get(), pos, flags & MF_BYPOSITION_);
-        if (i) { found = true; text = i->text; }
+        if (i) {
+            if (!tt::try_str_reserve(text, i->text.size())) oom = true;
+            else { found = true; text = i->text; }
+        }
     }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (!found) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
     if (!buf || n <= 0) {
         tt::A8 s((const WCHAR *)text.c_str());
         if (!s.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         return (int)strlen(s.c_str());
     }
-    size_t cap = std::min<size_t>((size_t)n, text.size() * 4 + 1);
-    std::string tmp(cap, '\0');
+    size_t max_bytes = text.size() <= (SIZE_MAX - 1) / 4 ? text.size() * 4 + 1 : SIZE_MAX;
+    size_t cap = std::min<size_t>((size_t)n, max_bytes);
+    std::string tmp;
+    if (!tt::try_str_reset_resize(tmp, cap)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     tt_utf16_to_acp_cut((const WCHAR *)text.data(), text.size(), tmp.data(), cap);
     size_t len = strlen(tmp.c_str());
     if (!tt_mem_writable(buf, len + 1) || !tt_poke_copy(buf, tmp.c_str(), len + 1)) {
@@ -3241,7 +3267,9 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
 static WINAPI BOOL tt_ModifyMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_ModifyMenuW(h, pos, flags, id, (LPCWSTR)text);
-    tt::A16 w(text);
+    std::string snap;
+    if (!copy_flags_text_a(text, &snap)) return FALSE;
+    tt::A16 w(snap.c_str());
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_ModifyMenuW(h, pos, flags, id, w.c_str());
 }

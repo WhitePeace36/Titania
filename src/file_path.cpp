@@ -1063,12 +1063,21 @@ static BOOL u8_CreateDirectoryEx(LPCSTR t, LPCSTR p, const void *sa)
     free(tu);
     return TRUE;
 }
-BOOL tt_dir_create_w(const WCHAR *p, void *sa, struct stat *made) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa, made); free(a); return r; }
+BOOL tt_dir_create_w(const WCHAR *p, void *sa, struct stat *made)
+{
+    char *a = p ? tt_w2u(p, -1) : nullptr;
+    if (p && !a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BOOL r = u8_CreateDirectory(a, sa, made);
+    free(a);
+    return r;
+}
 static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { return tt_dir_create_w(p, sa, nullptr); }
 static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa)
 {
     char *tu = t ? tt_w2u(t, -1) : nullptr;
+    if (t && !tu) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     char *pu = p ? tt_w2u(p, -1) : nullptr;
+    if (p && !pu) { free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL r = u8_CreateDirectoryEx(tu, pu, sa);
     free(tu);
     free(pu);
@@ -1459,7 +1468,14 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     if (strncmp(ua, ub, folder) || strchr(ua + folder, '/')) on_disk(ua);   /* another one than ub's */
     return TRUE;
 }
-static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
+static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f)
+{
+    char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr;
+    if ((a && !x) || (b && !y)) { free(x); free(y); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BOOL r = u8_MoveFileEx(x, y, f);
+    free(x); free(y);
+    return r;
+}
 static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 2 /* MOVEFILE_COPY_ALLOWED: a file may go to another drive, as documented */); }
 /* the creation time that the file shows, as what is kept */
 static uint64_t created_of(const tt_dos_attrib &d, const tt_btime &birth) { return d.created ? d.created : (uint64_t)tt_unix_ft64(&birth); }
@@ -1630,6 +1646,11 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
 static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags, void *x, void *y)
 {
     char *a = replaced ? tt_w2u(replaced, -1) : NULL, *b = replacement ? tt_w2u(replacement, -1) : NULL, *c = backup ? tt_w2u(backup, -1) : NULL;
+    if ((replaced && !a) || (replacement && !b) || (backup && !c)) {
+        free(a); free(b); free(c);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     BOOL r = u8_ReplaceFile(a, b, c, flags, x, y);
     free(a); free(b); free(c);
     return r;
@@ -1970,10 +1991,25 @@ static WINAPI BOOL copy_file(const char *a, const char *b, DWORD flags, copy_cal
     return TRUE;
 }
 static BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail, bool sync) { return copy_file(a, b, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, false, sync }); }
-WINAPI BOOL tt_copy_file_over(const WCHAR *a, const WCHAR *b, BOOL fail) { tt::U8 x(a), y(b); return copy_file(x, y, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, true, false }); }
-static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, {}); }
+WINAPI BOOL tt_copy_file_over(const WCHAR *a, const WCHAR *b, BOOL fail)
+{
+    tt::U8 x(a), y(b);
+    if ((a && !x.c_str()) || (b && !y.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return copy_file(x, y, fail ? 1 : 0, { nullptr, nullptr, nullptr, nullptr, true, false });
+}
+static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f)
+{
+    tt::U8 x(a), y(b);
+    if ((a && !x.c_str()) || (b && !y.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return copy_file(x, y, f ? 1 : 0, {});
+}
 static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
-{ if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr; return copy_file(x, y, f, { p, nullptr, d, c, false, false, x, y }); }
+{
+    if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr;
+    if ((a && !x) || (b && !y)) { free(x); free(y); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return copy_file(x, y, f, { p, nullptr, d, c, false, false, x, y });
+}
 static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f)
 {
     if (f & ~0x32C4780Fu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1981,6 +2017,7 @@ static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d
     char *x = nullptr, *y = nullptr;
     const char *pa = !a ? nullptr : tt_au_same(a, cp) ? a : (x = tt_a2u(a, -1, cp));
     const char *pb = !b ? nullptr : tt_au_same(b, cp) ? b : (y = tt_a2u(b, -1, cp));
+    if ((a && !pa) || (b && !pb)) { free(x); free(y); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return copy_file(pa, pb, f, { p, nullptr, d, c, false, false, x, y });
 }
 /* CopyFile2: CopyFileEx with an HRESULT and callbacks of its own */
@@ -1990,6 +2027,7 @@ static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMET
     COPYFILE2_EXTENDED_PARAMETERS_ ep_s{};
     if (ep && !tt_peek_copy(&ep_s, ep, sizeof ep_s)) return (LONG)(0x80070000u | ERROR_NOACCESS);
     char *x = a ? tt_w2u(a, -1) : nullptr, *y = b ? tt_w2u(b, -1) : nullptr;
+    if ((a && !x) || (b && !y)) { free(x); free(y); return (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY); }
     if (copy_file(x, y, ep ? ep_s.dwCopyFlags : 0, ep ? copy_calls{ nullptr, ep_s.pProgressRoutine, ep_s.pvCallbackContext, ep_s.pfCancel, false, false, x, y } : copy_calls{ nullptr, nullptr, nullptr, nullptr, false, false, x, y })) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFF));   /* HRESULT_FROM_WIN32 */
 }

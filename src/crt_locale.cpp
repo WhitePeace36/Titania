@@ -412,19 +412,17 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
         unsigned short *tab = (unsigned short *)malloc((128 + 256) * sizeof(unsigned short));
 #else
         unsigned short *tab = (unsigned short *)tt_heap_alloc((128 + 256) * sizeof(unsigned short), false);
-        if (!tab) { free_uninterned_locinfo(li); return nullptr; }
 #endif
-        if (tab) {
-            li->ctype1 = tab;
-            li->pctype = tab += 128;
-            memcpy(tab - 128, base_pctype - 128, (128 + 256) * sizeof(unsigned short));
-            for (int c = 0x80; c < 256; c++) {
-                char ch = (char)c; WCHAR w; WORD c1 = 0;
-                if (utf8) tab[c] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0;
-                else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c] = 0x8000;   /* _LEADBYTE */
-                else tab[c] = crt_mb_char(ccp, &ch, 1, &w) == 1 && gst(1 /* CT_CTYPE1 */, &w, 1, &c1) ? c1 & 0x1ff : 0;
-                if (c < 255) tab[c - 256] = tab[c];   /* -1 stays EOF */
-            }
+        if (!tab) { free_uninterned_locinfo(li); return nullptr; }
+        li->ctype1 = tab;
+        li->pctype = tab += 128;
+        memcpy(tab - 128, base_pctype - 128, (128 + 256) * sizeof(unsigned short));
+        for (int c = 0x80; c < 256; c++) {
+            char ch = (char)c; WCHAR w; WORD c1 = 0;
+            if (utf8) tab[c] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0;
+            else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c] = 0x8000;   /* _LEADBYTE */
+            else tab[c] = crt_mb_char(ccp, &ch, 1, &w) == 1 && gst(1 /* CT_CTYPE1 */, &w, 1, &c1) ? c1 & 0x1ff : 0;
+            if (c < 255) tab[c - 256] = tab[c];   /* -1 stays EOF */
         }
     }
     li->lc_codepage = ccp;

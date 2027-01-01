@@ -1300,29 +1300,29 @@ static WINAPI BOOL unregister_class(const void *name, HINSTANCE inst, bool unico
 #endif
 static WINAPI TT_NOSP ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
 {
-    if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-    WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
+    WNDCLASSEXW local;
+    if (!wc || !tt_mem_readable(wc, sizeof *wc) || !tt_peek_copy(&local, wc, sizeof local)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return register_class_ms(&local, true);
 }
 static WINAPI TT_NOSP ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc)
 {
-    if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-    WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
+    WNDCLASSEXW local;
+    if (!wc || !tt_mem_readable(wc, sizeof *wc) || !tt_peek_copy(&local, wc, sizeof local)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return register_class_ms(&local, false);
 }
 static WINAPI TT_NOSP ATOM tt_RegisterClassW(const WNDCLASSW *w)
 {
-    if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-    WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
+    WNDCLASSW lw;
+    if (!w || !tt_mem_readable(w, sizeof *w) || !tt_peek_copy(&lw, w, sizeof lw)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
     return register_class_ms(&e, true);
 }
 static WINAPI TT_NOSP ATOM tt_RegisterClassA(const WNDCLASSW *w)
 {
-    if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-    WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
+    WNDCLASSW lw;
+    if (!w || !tt_mem_readable(w, sizeof *w) || !tt_peek_copy(&lw, w, sizeof lw)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
     return register_class_ms(&e, false);
 }
@@ -1331,15 +1331,15 @@ static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { return unre
 /* GetClassInfo*: the class's atom as the BOOL, as Windows */
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(998 /* ERROR_NOACCESS, NULL too (Wine's class tests) */); return FALSE; }
+    WNDCLASSEXW out;
+    if (!wc || !tt_mem_writable(wc, sizeof *wc) || !tt_peek_copy(&out, wc, sizeof out)) { tt_set_last_error(998 /* ERROR_NOACCESS, NULL too (Wine's class tests) */); return FALSE; }
     tt_class copy;
     const tt_class *c = find_or_system_class(class_key(n, true, i ? i : system_inst), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
-    WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra;
     out.hInstance = (c->system || c->global) ? i : c->inst;
     out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = c->menu_w; out.lpszClassName = (LPCWSTR)n; out.hIconSm = c->icon_sm ? c->icon_sm : c->icon_sm_intern;
-    memcpy(wc, &out, sizeof out);
+    if (!tt_poke_copy(wc, &out, sizeof out)) { tt_set_last_error(998); return FALSE; }
     return c->atom;
 }
 static WINAPI TT_NOSP BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
@@ -1351,23 +1351,23 @@ static WINAPI TT_NOSP BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wc
     if (!atom) return FALSE;
     /* WNDCLASSW: WNDCLASSEXW without cbSize and hIconSm (the padding differs: copy by field) */
     wcw w = { ex.style, ex.lpfnWndProc, ex.cbClsExtra, ex.cbWndExtra, ex.hInstance, ex.hIcon, ex.hCursor, ex.hbrBackground, (LPCWSTR)ex.lpszMenuName, (LPCWSTR)ex.lpszClassName };
-    memcpy(wcp, &w, sizeof w);
+    if (!tt_poke_copy(wcp, &w, sizeof w)) { tt_set_last_error(998); return FALSE; }
     return atom;
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(998 /* ERROR_NOACCESS, NULL too (Wine's class tests) */); return FALSE; }
+    WNDCLASSEXW out;
+    if (!wc || !tt_mem_writable(wc, sizeof *wc) || !tt_peek_copy(&out, wc, sizeof out)) { tt_set_last_error(998 /* ERROR_NOACCESS, NULL too (Wine's class tests) */); return FALSE; }
     tt_class copy;
     const tt_class *c = find_or_system_class(class_key(n, false, i ? i : system_inst), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
-    WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     /* every field, as the W function (bug: cbClsExtra, icons, background, both names were left as the caller had them) */
     out.lpfnWndProc = class_proc_for(c, false); out.style = c->style;
     out.hInstance = (c->system || c->global) ? i : c->inst;
     out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
     out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm ? c->icon_sm : c->icon_sm_intern;
     out.lpszMenuName = (LPCWSTR)class_menu_a(c); out.lpszClassName = (LPCWSTR)n;
-    memcpy(wc, &out, sizeof out);
+    if (!tt_poke_copy(wc, &out, sizeof out)) { tt_set_last_error(998); return FALSE; }
     return c->atom;
 }
 static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
@@ -1379,7 +1379,7 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     HINSTANCE out_inst = (c->system || c->global) ? i : c->inst;
     wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, out_inst, c->icon, c->cursor, c->background, class_menu_a(c), (LPCSTR)n };
-    memcpy(wcp, &w, sizeof w);
+    if (!tt_poke_copy(wcp, &w, sizeof w)) { tt_set_last_error(998); return FALSE; }
     return c->atom;
 }
 /* another process's window: its owner says (bug: 0 without an error for any window not of this process) */
@@ -1418,8 +1418,11 @@ WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
             }
             int l = (int)strlen(pc); if (l >= n) l = n - 1;
             if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
-            for (int i = 0; i < l; i++) buf[i] = (WCHAR)pc[i];
-            buf[l] = 0;
+            WCHAR tmp[16];
+            if (l > 15) l = 15;
+            for (int i = 0; i < l; i++) tmp[i] = (WCHAR)(unsigned char)pc[i];
+            tmp[l] = 0;
+            if (!tt_poke_copy(buf, tmp, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
             return l;
         }
         return foreign_class_name(h, buf, n, false);
@@ -1855,8 +1858,11 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
 int tt_user32::padded_border()
 {
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-    if (!peb || !tt_mem_readable(peb + PEB_OSMajorVersion + 0x14, sizeof(ULONG))) peb = tt_peb;
-    return peb && *(const ULONG *)(peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */) >= 6 ? 4 : 0;
+    ULONG major = 0;
+    if (!peb || !tt_peek_copy(&major, peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */, sizeof major)) {
+        if (!tt_peb || !tt_peek_copy(&major, tt_peb + PEB_OSMajorVersion + 0x14, sizeof major)) return 0;
+    }
+    return major >= 6 ? 4 : 0;
 }
 /* AdjustWindowRectEx's border of a top-level frame: the outer edge (1 for a lone static edge, else 2 for a dialog or
  * sizing frame), the sizing border with its padding, then the inner line. A captioned window that cannot be sized

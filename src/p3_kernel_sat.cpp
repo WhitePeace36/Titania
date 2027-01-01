@@ -6153,6 +6153,7 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
     if (provider && !tt_mem_writable(provider, sizeof(*provider))) return E_POINTER;
     if (buf_len && !tt_mem_writable(buf_len, sizeof(*buf_len))) return E_POINTER;
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
+    if (!u.c_str()) return E_OUTOFMEMORY;
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return (HRESULT)0x80070002u;
     struct stat st{};
@@ -6162,21 +6163,24 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
     free(up);
     if (!exists) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     if (!has_wof) {
-        if (is_external) *is_external = FALSE;
-        if (provider) *provider = 0;
-        if (buf_len) *buf_len = 0;
+        BOOL f = FALSE;
+        ULONG z = 0;
+        if (is_external && !tt_probe_poke_copy(is_external, &f, sizeof f)) return E_POINTER;
+        if (provider && !tt_probe_poke_copy(provider, &z, sizeof z)) return E_POINTER;
+        if (buf_len && !tt_probe_poke_copy(buf_len, &z, sizeof z)) return E_POINTER;
         return S_OK;
     }
-    if (is_external) *is_external = TRUE;
-    if (provider) *provider = meta.provider;
+    BOOL t = TRUE;
+    if (is_external && !tt_probe_poke_copy(is_external, &t, sizeof t)) return E_POINTER;
+    if (provider && !tt_probe_poke_copy(provider, &meta.provider, sizeof meta.provider)) return E_POINTER;
     if (buf_len) {
-        ULONG cap = *buf_len;
+        ULONG cap = 0;
+        if (!tt_probe_peek_copy(&cap, buf_len, sizeof cap)) return E_POINTER;
         ULONG need = (ULONG)meta.info.size();
-        *buf_len = need;
+        if (!tt_probe_poke_copy(buf_len, &need, sizeof need)) return E_POINTER;
         if (ext_info && need > 0) {
             if (cap < need) return (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
-            if (!tt_mem_writable(ext_info, need)) return E_POINTER;
-            memcpy(ext_info, meta.info.data(), need);
+            if (!tt_mem_writable(ext_info, need) || !tt_probe_poke_copy(ext_info, meta.info.data(), need)) return E_POINTER;
         }
     }
     return S_OK;
@@ -6185,16 +6189,18 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
 static WINAPI BOOL tt_WofShouldCompressBinaries(const WCHAR *volume, ULONG *algorithm)
 {
     /* Win11 26100 S145-OPEN-7: leaves LastError untouched on NULL/invalid params */
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !algorithm || !tt_mem_writable(algorithm, sizeof(*algorithm)))
+    WCHAR ch = 0;
+    ULONG z = 0;
+    if (!volume || !tt_probe_peek_copy(&ch, volume, sizeof ch) || !ch || !algorithm || !tt_probe_poke_copy(algorithm, &z, sizeof z))
         return FALSE;
-    *algorithm = 0;
     return FALSE;
 }
 
 static WINAPI HRESULT tt_WofEnumEntries(const WCHAR *volume, ULONG provider, void *enum_proc, void *user_data)
 {
     (void)user_data;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !enum_proc) return E_INVALIDARG;
+    WCHAR ch = 0;
+    if (!volume || !tt_probe_peek_copy(&ch, volume, sizeof ch) || !ch || !enum_proc) return E_INVALIDARG;
     if (provider != 1 && provider != 2) return E_INVALIDARG;
     return S_OK;
 }
@@ -6202,7 +6208,8 @@ static WINAPI HRESULT tt_WofEnumEntries(const WCHAR *volume, ULONG provider, voi
 static WINAPI HRESULT tt_WofFileEnumFiles(const WCHAR *volume, ULONG algorithm, void *enum_proc, void *user_data)
 {
     (void)algorithm; (void)user_data;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !enum_proc) return E_INVALIDARG;
+    WCHAR ch = 0;
+    if (!volume || !tt_probe_peek_copy(&ch, volume, sizeof ch) || !ch || !enum_proc) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -6212,7 +6219,8 @@ static WINAPI HRESULT tt_WofGetDriverVersion(HANDLE file_or_volume, ULONG provid
     if (!file_or_volume || tt_is_pseudo_handle(file_or_volume) || !tt::handle(file_or_volume))
         return (HRESULT)0x80070006u;
     if (provider != 1 && provider != 2) return E_INVALIDARG;
-    *wof_version = 1;
+    ULONG ver = 1;
+    if (!tt_probe_poke_copy(wof_version, &ver, sizeof ver)) return E_POINTER;
     return S_OK;
 }
 
@@ -6268,6 +6276,7 @@ static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_pa
     if (!tt_read_guest_wstr(volume, vol) || vol.empty() || !tt_read_guest_wstr(wim_path, wim) || wim.empty())
         return E_INVALIDARG;
     tt::U8 u(reinterpret_cast<const WCHAR *>(wim.c_str()));
+    if (!u.c_str()) return E_OUTOFMEMORY;
     char *up = tt_win_to_unix(u.c_str());
     if (!up) return (HRESULT)0x80070002u;
     struct stat st{};
@@ -6292,7 +6301,8 @@ static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_pa
 static WINAPI HRESULT tt_WofWimEnumFiles(const WCHAR *volume, ULONGLONG data_source_id, void *enum_proc, void *user_data)
 {
     (void)data_source_id; (void)user_data;
-    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !enum_proc) return E_INVALIDARG;
+    WCHAR ch = 0;
+    if (!volume || !tt_probe_peek_copy(&ch, volume, sizeof ch) || !ch || !enum_proc) return E_INVALIDARG;
     return S_OK;
 }
 

@@ -792,30 +792,35 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
                     uint32_t sig = 0; uint16_t magic = 0;
                     if (tt_probe_peek_copy(&sig, base + lfanew, 4) && tt_probe_peek_copy(&magic, base + lfanew + 0x18, 2)) {
                         uint32_t dd_off = (magic == 0x20Bu) ? 0x88u : (magic == 0x10Bu ? 0x78u : 0u);
-                        uint32_t num_dirs = 0, imp_rva = 0;
+                        uint32_t size_of_image = 0, num_dirs = 0, imp_rva = 0;
                         if (sig == 0x00004550u && dd_off &&
+                            tt_probe_peek_copy(&size_of_image, base + lfanew + 0x50u, 4) &&
                             tt_probe_peek_copy(&num_dirs, base + lfanew + dd_off - 4u, 4) &&
                             tt_probe_peek_copy(&imp_rva, base + lfanew + dd_off + 8u, 4) &&
-                            num_dirs > 1u && imp_rva) {
-                            for (uint32_t d = 0; d < 64u; ++d) {
+                            num_dirs > 1u && imp_rva && imp_rva < size_of_image) {
+                            const size_t max_descs = ((size_t)size_of_image - imp_rva) / 20u;
+                            for (size_t d = 0; d < max_descs; ++d) {
                                 const uint8_t *dp = base + imp_rva + d * 20u;
                                 uint32_t desc[5] = {};
                                 if (!tt_probe_peek_copy(desc, dp, sizeof desc)) break;
                                 uint32_t ilt_rva = desc[0], name_rva = desc[3], iat_rva = desc[4];
-                                if (!ilt_rva || !name_rva || !iat_rva) break;
+                                if (!name_rva || !iat_rva) break;
+                                if (!ilt_rva || name_rva >= size_of_image || ilt_rva >= size_of_image || iat_rva >= size_of_image) continue;
                                 std::string dll;
-                                if (!tt_read_guest_astr((const char *)(base + name_rva), dll, 64)) continue;
+                                if (!tt_read_guest_astr((const char *)(base + name_rva), dll)) continue;
                                 if (strcasecmp(dll.c_str(), "user32.dll") && strcasecmp(dll.c_str(), "user32")) continue;
                                 constexpr uintptr_t ORD_BIT = (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1);
-                                for (uint32_t k = 0; k < 256u; ++k) {
+                                const size_t max_thunks = ((size_t)size_of_image - (ilt_rva > iat_rva ? ilt_rva : iat_rva)) / sizeof(uintptr_t);
+                                for (size_t k = 0; k < max_thunks; ++k) {
                                     const uint8_t *ip = base + ilt_rva + k * sizeof(uintptr_t);
                                     const uint8_t *ap = base + iat_rva + k * sizeof(uintptr_t);
                                     uintptr_t ilt = 0;
                                     if (!tt_probe_peek_copy(&ilt, ip, sizeof ilt)) break;
                                     if (!ilt) break;
                                     if (ilt & ORD_BIT) continue;
+                                    if (ilt >= (uintptr_t)size_of_image || (uintptr_t)size_of_image - ilt <= 2u) continue;
                                     std::string fn;
-                                    if (!tt_read_guest_astr((const char *)(base + ilt + 2u), fn, 64)) continue;
+                                    if (!tt_read_guest_astr((const char *)(base + ilt + 2u), fn)) continue;
                                     if (fn == "WaitForInputIdle") {
                                         uintptr_t p = 0;
                                         if (tt_probe_peek_copy(&p, ap, sizeof p) && p && p != ilt && tt_code_callable((const void *)p))

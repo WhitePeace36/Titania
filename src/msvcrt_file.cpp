@@ -190,7 +190,8 @@ CDECL int tt_crt::u8_chdir(const char *p)
     auto scd = (scd_t)TT_CACHED_BUILTIN("kernel32", "SetCurrentDirectoryW");
     if (!p) { crt_einval(); return -1; }
     WCHAR *w = tt_u2w(p, -1);
-    int r = w && scd && scd(w) ? 0 : -1;
+    if (!w) { errno = ENOMEM; return -1; }
+    int r = scd && scd(w) ? 0 : -1;
     free(w);
     if (r) errno = tt_get_last_error() == ERROR_ACCESS_DENIED ? EACCES : ENOENT;   /* (_dosmaperr) */
     if (r == 0) {
@@ -218,7 +219,14 @@ template <bool U = false> static CDECL int tt__mkdir(const char *p) { return crt
 #define PATH_O(name) static CDECL int o_##name(const WCHAR *p) { return p ? tt_##name(p) : crt_null(); }
 PATH_O(_wmkdir) PATH_O(_wrmdir) PATH_O(_wunlink)
 static CDECL int o__wrename(const WCHAR *a, const WCHAR *b) { return a && b ? tt__wrename(a, b) : crt_null(); }
-template <crt_dll D> static CDECL int tt__chdir(const char *p) { if (!p && D != CRT_SHARED) return crt_null<D>(); return crt_ctype_cp(nullptr, D != CRT_MSVCRT) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
+template <crt_dll D> static CDECL int tt__chdir(const char *p)
+{
+    if (!p && D != CRT_SHARED) return crt_null<D>();
+    if (!p || crt_ctype_cp(nullptr, D != CRT_MSVCRT) == 65001) return u8_chdir(p);
+    tt::AU u(p);
+    if (!u.c_str()) { errno = ENOMEM; return -1; }
+    return u8_chdir(u);
+}
 template <crt_dll D> static CDECL char *tt__getcwd(char *b, int n)
 {
     if (b ? n <= 0 : D != CRT_MSVCRT && n < 0) { crt_refuse<D>(D == CRT_MSVCRT ? ERANGE : EINVAL); return NULL; }

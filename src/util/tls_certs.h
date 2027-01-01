@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "guest_probe.h"
+#include "try_alloc.h"
 
 #define TT_TLS_CACHED_BUILTIN_(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 
@@ -88,8 +90,7 @@ static inline std::vector<X509 *> tt_cert_store_intermediates_x509(const void *c
         void *hCertStore;
     };
     CertCtxView cc{};
-    if (!tt_mem_readable(cert_ctx, sizeof cc)) return out;
-    memcpy(&cc, cert_ctx, sizeof cc);
+    if (!tt_probe_peek_copy(&cc, cert_ctx, sizeof cc)) return out;
 
     typedef const void *(WINAPI *enum_fn)(void *, const void *);
     typedef void *(WINAPI *open_fn)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
@@ -106,18 +107,21 @@ static inline std::vector<X509 *> tt_cert_store_intermediates_x509(const void *c
         const void *cur = nullptr;
         while ((cur = pEnum(store, cur)) != nullptr) {
             CertCtxView item{};
-            if (!tt_mem_readable(cur, sizeof item)) continue;
-            memcpy(&item, cur, sizeof item);
+            if (!tt_probe_peek_copy(&item, cur, sizeof item)) continue;
             if (!item.pbCertEncoded || !item.cbCertEncoded ||
                 (sizeof(long) < 8 && item.cbCertEncoded > (DWORD)LONG_MAX) ||
                 !tt_mem_readable(item.pbCertEncoded, item.cbCertEncoded))
                 continue;
-            const unsigned char *p = item.pbCertEncoded;
-            X509 *x = d2i_X509(nullptr, &p, (long)item.cbCertEncoded);
+            std::vector<unsigned char> der;
+            if (!tt::try_vec_grow(der, item.cbCertEncoded)) continue;
+            der.resize(item.cbCertEncoded);
+            if (!tt_probe_peek_copy(der.data(), item.pbCertEncoded, item.cbCertEncoded)) continue;
+            const unsigned char *p = der.data();
+            X509 *x = d2i_X509(nullptr, &p, (long)der.size());
             if (!x) continue;
             bool dup = (X509_cmp(x, leaf) == 0);
             for (X509 *e : cands) { if (!dup && X509_cmp(x, e) == 0) { dup = true; break; } }
-            if (dup) X509_free(x);
+            if (dup || !tt::try_vec_grow(cands, cands.size() + 1)) X509_free(x);
             else cands.push_back(x);
         }
     };
@@ -155,7 +159,7 @@ static inline std::vector<X509 *> tt_cert_store_intermediates_x509(const void *c
         }
         if (!iss) break;
         if (X509_check_issued(iss, iss) == X509_V_OK) break;   /* omit self-signed root */
-        if (X509_up_ref(iss) != 1) break;
+        if (!tt::try_vec_grow(out, out.size() + 1) || X509_up_ref(iss) != 1) break;
         out.push_back(iss);
         cur = iss;
     }
@@ -170,12 +174,20 @@ static inline std::vector<std::string> tt_cert_store_intermediates_der(const voi
 {
     std::vector<X509 *> xs = tt_cert_store_intermediates_x509(cert_ctx, leaf);
     std::vector<std::string> ders;
-    ders.reserve(xs.size());
+    bool ok = tt::try_vec_grow(ders, xs.size());
     for (X509 *x : xs) {
-        unsigned char *der = nullptr;
-        int n = i2d_X509(x, &der);
-        if (n > 0 && der) ders.emplace_back((const char *)der, (size_t)n);
-        OPENSSL_free(der);
+        if (ok) {
+            unsigned char *der = nullptr;
+            int n = i2d_X509(x, &der);
+            if (n > 0 && der) {
+                std::string s;
+                if (tt::try_str_reset_resize(s, (size_t)n)) {
+                    memcpy(s.data(), der, (size_t)n);
+                    ders.push_back(std::move(s));
+                }
+            }
+            OPENSSL_free(der);
+        }
         X509_free(x);
     }
     return ders;

@@ -444,13 +444,15 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     /* the existing file first: when it is missing, that is the error, whatever the new name (run17 sweep215 devname) */
     char *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
-    DWORD te = tu ? tt_ads_resolve_unix(tu, &t, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    if (!tu) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    DWORD te = tt_ads_resolve_unix(tu, &t, nullptr, nullptr);
     free(tu);
     struct stat tst;
     if (!te && lstat(t, &tst)) te = tt_path_error(t, errno);
     if (te) { free(t); return set_error_ret(te, FALSE); }
     char *lu = tt_w2u(link, -1);
-    DWORD le = !lu ? ERROR_PATH_NOT_FOUND : tt_device_error(lu, TT_DEV_LINK);
+    if (!lu) { free(t); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE); }
+    DWORD le = tt_device_error(lu, TT_DEV_LINK);
     if (!le) le = tt_new_name_resolve_unix(lu, &l, nullptr, t);
     free(lu);
     if (le) { free(l); free(t); return set_error_ret(le, FALSE); }
@@ -470,7 +472,12 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
 }
 static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void *sa)
 {
-    WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOL r = tt_CreateHardLinkW(l, t, sa); free(l); free(t); return r;
+    if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1);
+    if (!l || !t) { free(l); free(t); return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE); }
+    BOOL r = tt_CreateHardLinkW(l, t, sa);
+    free(l); free(t);
+    return r;
 }
 /* relative targets stay relative (with '/' separators); absolute ones are translated */
 static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
@@ -2893,20 +2900,29 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                 hs = alloc_heaps(got, &cap);
                 got = hs ? gph(cap, hs) : 0;
             }
-            if (!hs || got > cap) got = 0;
+            if (!hs) {
+                snapshot_destroy(s);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return (HANDLE)(LONG_PTR)-1;
+            }
+            if (got > cap) got = 0;
             if (got) {
                 s->heaps = (HEAPLIST32_ *)calloc(got, sizeof *s->heaps);
-                if (s->heaps) {
-                    for (DWORD i = 0; i < got; i++) {
-                        HEAPLIST32_ &e = s->heaps[s->nheaps++];
-                        e.dwSize = sizeof e;
-                        e.th32ProcessID = tt_win_id(tt_self_pid());
-                        e.th32HeapID = (ULONG_PTR)hs[i];
-                        e.dwFlags = i == 0 ? 1u /* HF32_DEFAULT */ : 0u;
-                    }
+                if (!s->heaps) {
+                    tt_heap_free(hs);
+                    snapshot_destroy(s);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return (HANDLE)(LONG_PTR)-1;
+                }
+                for (DWORD i = 0; i < got; i++) {
+                    HEAPLIST32_ &e = s->heaps[s->nheaps++];
+                    e.dwSize = sizeof e;
+                    e.th32ProcessID = tt_win_id(tt_self_pid());
+                    e.th32HeapID = (ULONG_PTR)hs[i];
+                    e.dwFlags = i == 0 ? 1u /* HF32_DEFAULT */ : 0u;
                 }
             }
-            if (hs) tt_heap_free(hs);
+            tt_heap_free(hs);
         }
     }
     extern LONG tt_proclist_base_priority(const tt_procinfo &p);
@@ -2925,10 +2941,14 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     }
     if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: in tt_visible_processes' order ([System Process], System, then the oldest first) */
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
+        if (!s->procs) {
+            snapshot_destroy(s);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return (HANDLE)(LONG_PTR)-1;
+        }
         DWORD self_pid = tt_self_pid();
         for (size_t i = 0; i < others.size(); i++) {
             const tt_procinfo &o = others[i];
-            if (!s->procs) break;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
             q.dwSize = sizeof q; q.th32ProcessID = tt_win_id(o.pid); q.th32ParentProcessID = tt_win_id(o.ppid); q.pcPriClassBase = proc_bp[i];
             if (o.pid == self_pid) {
@@ -2949,32 +2969,47 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     if (flags & 0x8) {   /* modules (TH32CS_SNAPMODULE; TH32CS_SNAPMODULE32 alone yields none) */
         if (remote) {
             s->mods = (MODULEENTRY32W_ *)calloc(rmods.empty() ? 1 : rmods.size(), sizeof *s->mods);
-            if (s->mods) {
-                for (const MODULEENTRY32W_ &e : rmods) s->mods[s->nmods++] = e;
+            if (!s->mods) {
+                snapshot_destroy(s);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return (HANDLE)(LONG_PTR)-1;
             }
+            for (const MODULEENTRY32W_ &e : rmods) s->mods[s->nmods++] = e;
         } else {
-            tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; a load may add one: n bounds the copy */
-            int n = 0; TT_FOR_EACH_MODULE(m) n++;
-            s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
-            for (tt_module *m = s->mods ? tt_modlist_first() : nullptr; m && s->nmods < n; m = tt_modlist_next(m)) {
-                if (m->builtin && m->refcount <= 0) continue;   /* freed */
-                MODULEENTRY32W_ &e = s->mods[s->nmods++];
-                e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = tt_win_id(tt_self_pid()); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
-                e.modBaseAddr = m->base; e.modBaseSize = tt_module_size(m); e.hModule = (HMODULE)m->base;
-                std::u16string ldr_full, ldr_base;
-                bool has_full = m->ldr && peek_ldr_ustr(&m->ldr->FullDllName, ldr_full);
-                bool has_base = m->ldr && peek_ldr_ustr(&m->ldr->BaseDllName, ldr_base);
-                if (has_full) {
-                    copy_wstr(e.szExePath, (const WCHAR *)ldr_full.c_str(), 260);
-                    copy_wstr(e.szModule, has_base ? (const WCHAR *)ldr_base.c_str() : base_name((const WCHAR *)ldr_full.c_str()), 256);
-                } else if (m->win_path) {
-                    copy_wstr(e.szExePath, m->win_path, 260);
-                    copy_wstr(e.szModule, has_base ? (const WCHAR *)ldr_base.c_str() : base_name(m->win_path), 256);
+            bool mods_oom = false;
+            {
+                tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; a load may add one: n bounds the copy */
+                int n = 0; TT_FOR_EACH_MODULE(m) n++;
+                s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
+                if (!s->mods) {
+                    mods_oom = true;
                 } else {
-                    if (has_base) copy_wstr(e.szModule, (const WCHAR *)ldr_base.c_str(), 256);
-                    else wide_from_ascii(e.szModule, m->name, 256);
-                    wide_from_ascii(e.szExePath, m->name, 260);
+                    for (tt_module *m = tt_modlist_first(); m && s->nmods < n; m = tt_modlist_next(m)) {
+                        if (m->builtin && m->refcount <= 0) continue;   /* freed */
+                        MODULEENTRY32W_ &e = s->mods[s->nmods++];
+                        e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = tt_win_id(tt_self_pid()); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
+                        e.modBaseAddr = m->base; e.modBaseSize = tt_module_size(m); e.hModule = (HMODULE)m->base;
+                        std::u16string ldr_full, ldr_base;
+                        bool has_full = m->ldr && peek_ldr_ustr(&m->ldr->FullDllName, ldr_full);
+                        bool has_base = m->ldr && peek_ldr_ustr(&m->ldr->BaseDllName, ldr_base);
+                        if (has_full) {
+                            copy_wstr(e.szExePath, (const WCHAR *)ldr_full.c_str(), 260);
+                            copy_wstr(e.szModule, has_base ? (const WCHAR *)ldr_base.c_str() : base_name((const WCHAR *)ldr_full.c_str()), 256);
+                        } else if (m->win_path) {
+                            copy_wstr(e.szExePath, m->win_path, 260);
+                            copy_wstr(e.szModule, has_base ? (const WCHAR *)ldr_base.c_str() : base_name(m->win_path), 256);
+                        } else {
+                            if (has_base) copy_wstr(e.szModule, (const WCHAR *)ldr_base.c_str(), 256);
+                            else wide_from_ascii(e.szModule, m->name, 256);
+                            wide_from_ascii(e.szExePath, m->name, 260);
+                        }
+                    }
                 }
+            }
+            if (mods_oom) {
+                snapshot_destroy(s);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return (HANDLE)(LONG_PTR)-1;
             }
         }
     }

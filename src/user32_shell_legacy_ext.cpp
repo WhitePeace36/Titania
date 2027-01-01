@@ -1622,7 +1622,8 @@ static WINAPI BOOL tt_TranslateMessageEx(const MSG *lpMsg, UINT flags)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(lpMsg, sizeof(MSG))) {
+    MSG m{};
+    if (!tt_probe_read(lpMsg, sizeof(MSG)) || !tt_peek_copy(&m, lpMsg, sizeof(m))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1630,8 +1631,6 @@ static WINAPI BOOL tt_TranslateMessageEx(const MSG *lpMsg, UINT flags)
         tt_set_last_error(U32_ERR_INVALID_FLAGS);
         return FALSE;
     }
-    MSG m{};
-    memcpy(&m, lpMsg, sizeof(m));
     return tt_TranslateMessage(&m);
 }
 

@@ -1383,36 +1383,43 @@ static WINAPI TT_NOSP DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *e
 
 int tt_ws2::fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len)
 {
+    static_assert(TT_WS2_PROTO_COUNT < 32);
     static const int list[TT_WS2_PROTO_COUNT][3] = { { AF_INET, SOCK_STREAM, IPPROTO_TCP }, { AF_INET, SOCK_DGRAM, IPPROTO_UDP },
                                                      { AF_INET6, SOCK_STREAM, IPPROTO_TCP }, { AF_INET6, SOCK_DGRAM, IPPROTO_UDP },
                                                      { AF_UNIX, SOCK_STREAM, 0 } };
     if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    std::vector<int> protos;
+    unsigned match_mask = want ? 0u : ((1u << TT_WS2_PROTO_COUNT) - 1u);
     if (want) {
-        for (size_t i = 0; i < 64; i++) {
-            if (!user_readable(want + i, sizeof(int))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-            int v = want[i];
+        const size_t max_i = (UINTPTR_MAX - (uintptr_t)want) / sizeof(int);
+        for (size_t i = 0; ; i++) {
+            int v = 0;
+            if (i > max_i || !user_readable(want + i, sizeof(int)) || !tt_peek_copy(&v, want + i, sizeof v)) {
+                set_wsa(WSAEFAULT); return SOCKET_ERROR;
+            }
             if (!v) break;
-            protos.push_back(v);
+            for (size_t j = 0; j < TT_WS2_PROTO_COUNT; j++)
+                if (list[j][2] == v) match_mask |= (1u << j);
         }
     }
     int n = 0; WSAPROTOCOL_INFOW_ tmp[TT_WS2_PROTO_COUNT];
-    for (auto &l : list) {
-        bool ok = !want;
-        for (int p : protos) if (p == l[2]) { ok = true; break; }
-        if (ok) protocol_info(&tmp[n++], l[0], l[1], l[2]);
-    }
+    for (size_t j = 0; j < TT_WS2_PROTO_COUNT; j++)
+        if (match_mask & (1u << j)) protocol_info(&tmp[n++], list[j][0], list[j][1], list[j][2]);
     DWORD need = (DWORD)(n * sizeof(WSAPROTOCOL_INFOW_));
-    if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
-    if (need && !user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    memcpy(buf, tmp, need);
+    DWORD cur = 0;
+    if (!tt_peek_copy(&cur, len, sizeof cur)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!buf || cur < need) {
+        if (!tt_poke(len, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        set_wsa(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    if (need && (!user_writable(buf, need) || !tt_poke_copy(buf, tmp, need))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return n;
 }
 static WINAPI int tt_WSAEnumProtocolsW(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len) { if (not_started()) return SOCKET_ERROR; return fill_protocols(protos, buf, len); }
 WINAPI int tt_ws2::tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err)
 {
     int r = fill_protocols(protos, buf, len);
-    if (r < 0 && err && user_writable(err, sizeof *err)) *err = wsa_error;
+    if (r < 0 && err && user_writable(err, sizeof *err)) (void)tt_poke(err, (int)wsa_error);
     tt_set_last_error(0);
     return r;
 }
@@ -1421,12 +1428,26 @@ static WINAPI int tt_WSCGetProviderPath(WS_GUID *id, WCHAR *path, int *len, int 
     tt_set_last_error(0);
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     static const char p[] = "%SystemRoot%\\system32\\mswsock.dll";
-    auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };
-    if (!id || !user_readable(id, sizeof *id) || !len || !user_writable(len, sizeof *len)) { set_err(WSAEFAULT); return SOCKET_ERROR; }
-    if (memcmp(id, &msafd, sizeof msafd) != 0) { set_err(WSAEINVAL); return SOCKET_ERROR; }
-    if (!path || *len < (int)sizeof p || !user_writable(path, (size_t)*len * sizeof(WCHAR))) { *len = sizeof p; set_err(WSAEFAULT); return SOCKET_ERROR; }
-    tt_utf8_to_utf16(p, -1, path, *len);
-    *len = sizeof p;
+    auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) (void)tt_poke(err, e); };
+    WS_GUID id_snap{};
+    int cap = 0;
+    if (!id || !user_readable(id, sizeof *id) || !tt_peek_copy(&id_snap, id, sizeof id_snap) ||
+        !len || !user_writable(len, sizeof *len) || !tt_peek_copy(&cap, len, sizeof cap)) {
+        set_err(WSAEFAULT); return SOCKET_ERROR;
+    }
+    if (memcmp(&id_snap, &msafd, sizeof msafd) != 0) { set_err(WSAEINVAL); return SOCKET_ERROR; }
+    int need = (int)sizeof p;
+    if (!path || cap < need || !user_writable(path, (size_t)cap * sizeof(WCHAR))) {
+        (void)tt_poke(len, need);
+        set_err(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    WCHAR wp[sizeof p];
+    tt_utf8_to_utf16(p, -1, wp, need);
+    if (!tt_poke_copy(path, wp, (size_t)need * sizeof(WCHAR)) || !tt_poke(len, need)) {
+        set_err(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
     return 0;
 }
 WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_ *info)
@@ -2331,8 +2352,8 @@ static WINAPI DWORD tt_WahDestroyHandleContextTable(void *table)
 }
 static WINAPI WahHandleContext_ *tt_WahInsertHandleContext(void *table, WahHandleContext_ *ctx)
 {
-    if (!ctx || !user_readable(ctx, sizeof *ctx)) return nullptr;
-    HANDLE key = ctx->Handle;
+    HANDLE key = nullptr;
+    if (!ctx || !user_readable(ctx, sizeof *ctx) || !tt_peek_copy(&key, &ctx->Handle, sizeof key)) return nullptr;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return nullptr;
     WahHandleContext_ *prev = nullptr;
@@ -2371,8 +2392,8 @@ static WINAPI WahHandleContext_ *tt_WahReferenceContextByHandle(void *table, HAN
 }
 static WINAPI DWORD tt_WahRemoveHandleContext(void *table, WahHandleContext_ *ctx)
 {
-    if (!ctx || !user_readable(ctx, sizeof *ctx)) return WSAEINVAL;
-    HANDLE key = ctx->Handle;
+    HANDLE key = nullptr;
+    if (!ctx || !user_readable(ctx, sizeof *ctx) || !tt_peek_copy(&key, &ctx->Handle, sizeof key)) return WSAEINVAL;
     WahContextTable *wt = wah_table_get(table);
     if (!wt) return WSAEINVAL;
     pthread_mutex_lock(&wt->mu);

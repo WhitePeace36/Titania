@@ -849,7 +849,9 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
         set_wsa(WSAEFAULT); return WSAEFAULT;
     }
     uint16_t af = 0;
-    memcpy(&af, sa, sizeof af);
+    if (!tt_peek_copy(&af, sa, sizeof af)) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
     if (af != AF_INET && af != 23 /* AF_INET6 */) {
         set_wsa(WSAEAFNOSUPPORT); return WSAEAFNOSUPPORT;
     }
@@ -863,7 +865,20 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     if ((host && hl && !user_writable(host, hl)) || (serv && sl && !user_writable(serv, sl))) {
         set_wsa(WSAEFAULT); return WSAEFAULT;
     }
-    sockaddr_storage ss; socklen_t n = addr_in(sa, salen, &ss);
+    sockaddr_storage sa_snap = {};
+    size_t copy_n = std::min<size_t>((size_t)salen, sizeof sa_snap);
+    if (!tt_peek_copy(&sa_snap, sa, copy_n)) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
+    memcpy(&af, &sa_snap, sizeof af);
+    if (af != AF_INET && af != 23 /* AF_INET6 */) {
+        set_wsa(WSAEAFNOSUPPORT); return WSAEAFNOSUPPORT;
+    }
+    if ((af == AF_INET && salen < (int)sizeof(sockaddr_in)) ||
+        (af == 23 /* AF_INET6 */ && salen < (int)sizeof(sockaddr_in6))) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
+    sockaddr_storage ss; socklen_t n = addr_in(&sa_snap, (int)copy_n, &ss);
     if (!n) { set_wsa(WSAEAFNOSUPPORT); return WSAEAFNOSUPPORT; }
     bool want_h = host && hl, want_s = serv && sl;
     if (!want_h && !want_s) { set_wsa(0); return 0; }
@@ -878,8 +893,16 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     if (db_serv)
         if (int e = serv_port_name(((sockaddr_in *)&ss)->sin_port, flags & 0x10, sv, sizeof sv)) { set_wsa(e); return e; }   /* (sin6_port: same offset) */
     /* a text that does not fit: ERROR_INSUFFICIENT_BUFFER, and the buffer holds its first characters without a NUL (Win11 26100) */
-    auto put = [](char *out, DWORD cap, const char *s) { size_t len = strlen(s) + 1; memcpy(out, s, std::min<size_t>(len, cap)); return len <= cap; };
-    if ((want_h && !put(host, hl, h)) || (want_s && !put(serv, sl, sv))) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
+    bool faulted = false;
+    auto put = [&](char *out, DWORD cap, const char *s) {
+        size_t len = strlen(s) + 1;
+        if (!tt_poke_copy(out, s, std::min<size_t>(len, cap))) { faulted = true; return false; }
+        return len <= cap;
+    };
+    bool ok_h = !want_h || put(host, hl, h);
+    bool ok_s = !faulted && (!want_s || put(serv, sl, sv));
+    if (faulted) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (!ok_h || !ok_s) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
     set_wsa(0);   /* Windows clears it on success (bug: an earlier call's error stayed) */
     return 0;
 }
@@ -977,7 +1000,8 @@ static WINAPI ws_hostent *tt_gethostbyaddr(const char *addr, int len, int type)
     if (!addr && !len && !type) { set_wsa(WSAEINVAL); return nullptr; }
     if (!addr || len < 0 || (len > 0 && !user_readable(addr, (size_t)len))) { set_wsa(WSAEFAULT); return nullptr; }
     if (type != AF_INET || len != 4) { set_wsa(WSAEAFNOSUPPORT); return nullptr; }
-    char host[256]; sockaddr_in sin = {}; sin.sin_family = AF_INET; memcpy(&sin.sin_addr, addr, 4);
+    char host[256]; sockaddr_in sin = {}; sin.sin_family = AF_INET;
+    if (!tt_peek_copy(&sin.sin_addr, addr, 4)) { set_wsa(WSAEFAULT); return nullptr; }
     if (getnameinfo((sockaddr *)&sin, sizeof sin, host, sizeof host, nullptr, 0, NI_NAMEREQD)) { set_wsa(WSAHOST_NOT_FOUND); return nullptr; }
     return tt_gethostbyname(host);
 }
@@ -990,8 +1014,7 @@ static WINAPI int tt_gethostname(char *n, int len)
     char b[256];
     snprintf(b, sizeof b, "%s", tt_fp::dns_host_name().c_str());
     size_t l = strlen(b) + 1;
-    if (!n || len < 0 || (size_t)len < l || !user_writable(n, l)) return fault();
-    memcpy(n, b, l);
+    if (!n || len < 0 || (size_t)len < l || !user_writable(n, l) || !tt_poke_copy(n, b, l)) return fault();
     set_wsa(0);
     return 0;
 }
@@ -1000,9 +1023,9 @@ static WINAPI int tt_GetHostNameW(LPWSTR n, int len)
     if (not_started()) return SOCKET_ERROR;
     char b[256];
     snprintf(b, sizeof b, "%s", tt_fp::dns_host_name().c_str());
-    int l = tt_utf8_to_utf16(b, -1, nullptr, 0);
-    if (!n || len < l || !user_writable(n, (size_t)l * sizeof(WCHAR))) return fault();
-    tt_utf8_to_utf16(b, -1, n, len);
+    WCHAR wb[256];
+    int l = tt_utf8_to_utf16(b, -1, wb, (int)(sizeof wb / sizeof wb[0]));
+    if (l <= 0 || !n || len < l || !user_writable(n, (size_t)l * sizeof(WCHAR)) || !tt_poke_copy(n, wb, (size_t)l * sizeof(WCHAR))) return fault();
     set_wsa(0);
     return 0;
 }
@@ -1070,17 +1093,18 @@ static WINAPI int tt_inet_pton(int af, const char *src, void *dst)
 static int ntop_text(int af, const void *src, char *b /* 64 */)
 {
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
-    if (!src || !user_readable(src, af == AF_INET ? 4 : 16)) { set_wsa(WSAEINVAL); return -1; }
-    if (af == AF_INET) { const BYTE *a = (const BYTE *)src; return snprintf(b, 64, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]); }
-    return tt_ipv6_format(src, 0, 0, b);
+    size_t slen = af == AF_INET ? 4 : 16;
+    BYTE a[16];
+    if (!src || !user_readable(src, slen) || !tt_peek_copy(a, src, slen)) { set_wsa(WSAEINVAL); return -1; }
+    if (af == AF_INET) return snprintf(b, 64, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+    return tt_ipv6_format(a, 0, 0, b);
 }
 static WINAPI const char *tt_inet_ntop(int af, const void *src, char *dst, size_t n)
 {
     char b[64];
     int l = ntop_text(af, src, b);
     if (l < 0) return nullptr;
-    if (!dst || n < (size_t)l + 1 || !user_writable(dst, (size_t)l + 1)) { set_wsa(WSAEINVAL); return nullptr; }
-    memcpy(dst, b, (size_t)l + 1);
+    if (!dst || n < (size_t)l + 1 || !user_writable(dst, (size_t)l + 1) || !tt_poke_copy(dst, b, (size_t)l + 1)) { set_wsa(WSAEINVAL); return nullptr; }
     return dst;
 }
 static WINAPI int tt_InetPtonW(int af, LPCWSTR src, void *dst)
@@ -1102,14 +1126,27 @@ static WINAPI LPCWSTR tt_InetNtopW(int af, const void *src, LPWSTR dst, size_t n
     char b[64];
     int l = ntop_text(af, src, b);
     if (l < 0) return nullptr;
-    if (!dst || n < (size_t)l + 1 || !user_writable(dst, ((size_t)l + 1) * sizeof(WCHAR))) { set_wsa(WSAEINVAL); return nullptr; }
-    for (int i = 0; i <= l; i++) dst[i] = (WCHAR)(unsigned char)b[i];
+    WCHAR wb[64];
+    for (int i = 0; i <= l; i++) wb[i] = (WCHAR)(unsigned char)b[i];
+    if (!dst || n < (size_t)l + 1 || !user_writable(dst, ((size_t)l + 1) * sizeof(WCHAR)) || !tt_poke_copy(dst, wb, ((size_t)l + 1) * sizeof(WCHAR))) { set_wsa(WSAEINVAL); return nullptr; }
     return dst;
 }
 static WINAPI UINT tt_htons(USHORT v) { return (UINT)__builtin_bswap16(v); }
 static WINAPI ULONG tt_htonl(ULONG v) { return __builtin_bswap32(v); }
-static WINAPI int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap16(v); return 0; }   /* bug: no socket or pointer check */
-static WINAPI int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o) { if (wsa_swap_check(s, o)) return SOCKET_ERROR; *o = __builtin_bswap16(v); return 0; }
+static WINAPI int tt_WSAHtons(SOCKET s, USHORT v, USHORT *o)
+{
+    if (wsa_swap_check(s, o)) return SOCKET_ERROR;
+    USHORT swapped = __builtin_bswap16(v);
+    if (!tt_poke_copy(o, &swapped, sizeof swapped)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    return 0;
+}
+static WINAPI int tt_WSANtohs(SOCKET s, USHORT v, USHORT *o)
+{
+    if (wsa_swap_check(s, o)) return SOCKET_ERROR;
+    USHORT swapped = __builtin_bswap16(v);
+    if (!tt_poke_copy(o, &swapped, sizeof swapped)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    return 0;
+}
 
 
 /* ------------------------------------------------------------------ protocols, WSAAsyncGetXByY */
@@ -2229,56 +2266,62 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    auto clear_res = [&]() { (void)tt_poke(result, (ws_addrinfoexw *)nullptr); };
     std::u16string name_u16, serv_u16;
     if (name) {
         bool oom = false;
         if (!tt_peek_guest_wstr(name, name_u16, false, &oom)) {
             int err = oom ? ERROR_NOT_ENOUGH_MEMORY : WSAEFAULT;
-            *result = nullptr; set_wsa(err); return err;
+            clear_res(); set_wsa(err); return err;
         }
     }
     if (service) {
         bool oom = false;
         if (!tt_peek_guest_wstr(service, serv_u16, false, &oom)) {
             int err = oom ? ERROR_NOT_ENOUGH_MEMORY : WSAEFAULT;
-            *result = nullptr; set_wsa(err); return err;
+            clear_res(); set_wsa(err); return err;
         }
     }
     ws_addrinfoexw hints_snap = {};
     if (hints) {
-        if (!user_readable(hints, sizeof *hints)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
-        memcpy(&hints_snap, hints, sizeof hints_snap);
+        if (!user_readable(hints, sizeof *hints) || !tt_peek_copy(&hints_snap, hints, sizeof hints_snap)) { clear_res(); set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
     WS_GAI_TIMEVAL to_snap = {};
     if (timeout) {
-        if (!user_readable(timeout, sizeof *timeout)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
-        memcpy(&to_snap, timeout, sizeof to_snap);
-        if (to_snap.tv_sec < 0 || to_snap.tv_usec < 0) { *result = nullptr; set_wsa(WSAEINVAL); return WSAEINVAL; }
+        if (!user_readable(timeout, sizeof *timeout) || !tt_peek_copy(&to_snap, timeout, sizeof to_snap)) { clear_res(); set_wsa(WSAEFAULT); return WSAEFAULT; }
+        if (to_snap.tv_sec < 0 || to_snap.tv_usec < 0) { clear_res(); set_wsa(WSAEINVAL); return WSAEINVAL; }
     }
-    if (cancel && !user_writable(cancel, sizeof *cancel)) { *result = nullptr; set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (cancel && !user_writable(cancel, sizeof *cancel)) { clear_res(); set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {
-        *result = nullptr;
+        clear_res();
         set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
         return 10108;
     }
     if (!ov) {
+        ws_addrinfoexw *res = nullptr;
         int r = gai_ex(name ? (const WCHAR *)name_u16.c_str() : nullptr,
                        service ? (const WCHAR *)serv_u16.c_str() : nullptr,
-                       hints ? &hints_snap : nullptr, result);
+                       hints ? &hints_snap : nullptr, &res);
+        if (!tt_poke(result, res)) {
+            if (res) tt_FreeAddrInfoExW(res);
+            set_wsa(WSAEFAULT);
+            return WSAEFAULT;
+        }
         set_wsa(r);   /* 0 on success, as Windows */
         return r;
     }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    HANDLE ov_ev = ov->hEvent;
+    HANDLE ov_ev = nullptr;
+    if (!tt_peek_copy(&ov_ev, &ov->hEvent, sizeof ov_ev)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (cb && ov_ev) { set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
     if (cb && !tt_code_callable((const void *)cb)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
+    if (!name && !service) { clear_res(); set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
     WCHAR *name_snap = nullptr, *serv_snap = nullptr;
     if (name) {
-        if (int ce = dup_u16_wstr(name_u16, &name_snap)) { *result = nullptr; set_wsa(ce); return ce; }
+        if (int ce = dup_u16_wstr(name_u16, &name_snap)) { clear_res(); set_wsa(ce); return ce; }
     }
     if (service) {
-        if (int ce = dup_u16_wstr(serv_u16, &serv_snap)) { free(name_snap); *result = nullptr; set_wsa(ce); return ce; }
+        if (int ce = dup_u16_wstr(serv_u16, &serv_snap)) { free(name_snap); clear_res(); set_wsa(ce); return ce; }
     }
     gai_drain_and_respawn();
     /* Prime cached host/computer names on this Windows thread before publishing q so gai_lookup_task
@@ -2287,7 +2330,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     gai_req *q = new (std::nothrow) gai_req();
     if (!q) {
         free(name_snap); free(serv_snap);
-        *result = nullptr;
+        clear_res();
         set_wsa(ERROR_NOT_ENOUGH_MEMORY);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
@@ -2302,10 +2345,17 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         if (now_ns >= 0 && add_ns <= (uint64_t)(std::numeric_limits<int64_t>::max() - now_ns))
             q->deadline_ns = now_ns + (int64_t)add_ns;
     }
-    ov->Pointer = result;   /* as Windows leaves it */
-    *result = nullptr;
+    if (!tt_poke(&ov->Pointer, (void *)result) || !tt_poke(result, (ws_addrinfoexw *)nullptr)) {
+        delete q;
+        set_wsa(WSAEFAULT);
+        return WSAEFAULT;
+    }
     if (!cb) tt_overlapped_start(ov);
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
+    if (!tt_poke<true>(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS)) {
+        delete q;
+        set_wsa(WSAEFAULT);
+        return WSAEFAULT;
+    }
     bool ok = false;
     {
         tt::UnwindUndo q_undo(q, gai_submit_undo, /*at_end=*/true);
@@ -2414,8 +2464,7 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     gai_drain_and_respawn();
     (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
-    if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-    *result = nullptr;
+    if (!user_writable(result, sizeof *result) || !tt_poke(result, (ws_addrinfoexw *)nullptr)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     if (ov || timeout || cb || cancel) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     std::string name_snap, serv_snap;
     if (name) {
@@ -2434,8 +2483,7 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     }
     ws_addrinfoexw hints_snap = {};
     if (hints) {
-        if (!user_readable(hints, sizeof *hints)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
-        memcpy(&hints_snap, hints, sizeof hints_snap);
+        if (!user_readable(hints, sizeof *hints) || !tt_peek_copy(&hints_snap, hints, sizeof hints_snap)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     }
     if (ns != 0 /* NS_ALL */ && ns != 12 /* NS_DNS */) {
         set_wsa(10108 /* WSASERVICE_NOT_FOUND */);
@@ -2452,7 +2500,7 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
             if (!u.c_str()) { tt_FreeAddrInfoExW(w); set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
             snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str());
         }
-    *result = w;
+    if (!tt_poke(result, w)) { tt_FreeAddrInfoExW(w); set_wsa(WSAEFAULT); return WSAEFAULT; }
     return 0;
 }
 static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov)
@@ -2460,7 +2508,10 @@ static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov)
     gai_drain_and_respawn();
     if (!ov) return WSAEINVAL;
     if (!user_readable(ov, sizeof *ov)) return WSAEFAULT;
-    return (int)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+    void *st = nullptr;
+    if (!tt_peek_ptr(&ov->Internal, &st)) return WSAEFAULT;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return (int)(ULONG_PTR)st;
 }
 
 /* ------------------------------------------------------------------ address strings */
@@ -2470,8 +2521,10 @@ static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov)
  * with %scope and [..]:port, Bluetooth (AA:BB:CC:DD:EE:FF)[:port] (Windows 10 1809+) */
 static int address_text(const void *sa, DWORD len, char *buf /* 64 */)
 {
-    if (len < 2 || !user_readable(sa, len < 32 ? len : 32)) return WSAEFAULT;
-    const BYTE *p = (const BYTE *)sa;
+    size_t take = len < 32 ? len : 32;
+    if (len < 2 || !user_readable(sa, take)) return WSAEFAULT;
+    BYTE p[32] = {};
+    if (!tt_peek_copy(p, sa, take)) return WSAEFAULT;
     USHORT fam; memcpy(&fam, p, 2);
     if (fam == AF_INET) {
         if (len < 16) return WSAEFAULT;

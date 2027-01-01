@@ -19,6 +19,7 @@
 #include <vector>
 #include "util/ascii.h"
 #include "util/fd_io.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 
 namespace cr {
@@ -186,15 +187,44 @@ template <class F> BOOL fill_out(void *buf, DWORD *len, F build)
     packer sz{ nullptr, 0 };
     size_t need = build(sz);
     if (sz.overflow || need > 0xFFFFFFFFu) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (!buf) { *len = (DWORD)need; return TRUE; }
-    if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
-    if (need && !tt_mem_writable(buf, need)) return fail(E_ACCESS_VIOLATION);
-    memset(buf, 0, need);
-    packer pk{ (BYTE *)buf, *len };
-    build(pk);
-    if (pk.overflow) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    *len = (DWORD)need;
-    return TRUE;
+    DWORD need_dw = (DWORD)need;
+    if (!buf) return tt_probe_poke_copy(len, &need_dw, sizeof need_dw) ? TRUE : fail(E_ACCESS_VIOLATION);
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, len, sizeof cap)) return fail(E_ACCESS_VIOLATION);
+    if (cap < need) {
+        if (!tt_probe_poke_copy(len, &need_dw, sizeof need_dw)) return fail(E_ACCESS_VIOLATION);
+        return fail(ERROR_MORE_DATA);
+    }
+    if (!need) return tt_probe_poke_copy(len, &need_dw, sizeof need_dw) ? TRUE : fail(E_ACCESS_VIOLATION);
+    if (!tt_mem_writable(buf, need)) return fail(E_ACCESS_VIOLATION);
+    /* Build into two adjacent host-staged buffers so embedded pointers relocate cleanly to guest buf. */
+    size_t stride = 0, total = 0;
+    if (!tt::checked_add(need, sizeof(uintptr_t) - 1u, &stride)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    stride &= ~(sizeof(uintptr_t) - 1u);
+    if (!tt::checked_mul(stride, (size_t)2u, &total) || !tt::can_alloc_hw(total)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    BYTE *stage = (BYTE *)calloc(1, total);
+    if (!stage) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    BYTE *b1 = stage, *b2 = stage + stride;
+    packer pk1{ b1, need }, pk2{ b2, need };
+    build(pk1);
+    build(pk2);
+    if (pk1.overflow || pk2.overflow) { free(stage); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    const uintptr_t a1 = (uintptr_t)b1, delta = (uintptr_t)b2 - a1, dst_base = (uintptr_t)buf;
+    for (size_t off = 0; off + sizeof(uintptr_t) <= need; ) {
+        uintptr_t v1 = 0, v2 = 0;
+        memcpy(&v1, b1 + off, sizeof v1);
+        memcpy(&v2, b2 + off, sizeof v2);
+        if (v1 != v2 && v1 >= a1 && v1 < a1 + need && (uintptr_t)(v2 - v1) == delta) {
+            uintptr_t rv = dst_base + (v1 - a1);
+            memcpy(b1 + off, &rv, sizeof rv);
+            off += sizeof(uintptr_t);
+        } else {
+            off += 1u;
+        }
+    }
+    BOOL ok = tt_probe_poke_copy(buf, b1, need) && tt_probe_poke_copy(len, &need_dw, sizeof need_dw);
+    free(stage);
+    return ok ? TRUE : fail(E_ACCESS_VIOLATION);
 }
 BOOL put_bytes(const void *d, size_t n, void *out, DWORD *len);
 

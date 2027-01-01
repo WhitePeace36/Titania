@@ -29,6 +29,7 @@
 #include <vector>
 #include "util/sent_text.h"
 #include "util/try_alloc.h"
+#include "util/guest_probe.h"
 #include <limits.h>
 extern __thread bool tt_actctx_used;
 
@@ -1100,19 +1101,18 @@ static inline void *xl_ansi_ordinal(const void *p, bool to_uni)
 {
     if (!((ULONG_PTR)p >> 16)) return nullptr;
     if (to_uni) {
-        const unsigned char *b = (const unsigned char *)p;
-        if (!tt_mem_readable(b, 2) || b[0] != 0xFF) return nullptr;
+        unsigned char b[3] = {};
+        if (!tt_probe_peek_copy(b, p, 2) || b[0] != 0xFF) return nullptr;
         unsigned lo = b[1];
-        bool has3 = tt_mem_readable(b, 3);
-        unsigned hi = has3 ? b[2] : 0;
+        unsigned hi = tt_probe_peek_copy(b + 2, (const unsigned char *)p + 2, 1) ? b[2] : 0;
         if (!lo && !hi) return nullptr;
         WCHAR *o = (WCHAR *)malloc(3 * sizeof(WCHAR));
         if (!o) return nullptr;
         o[0] = 0xFFFF; o[1] = (WCHAR)(lo | (hi << 8)); o[2] = 0;
         return o;
     }
-    const WCHAR *ws = (const WCHAR *)p;
-    if (!tt_mem_readable(ws, 2 * sizeof(WCHAR)) || ws[0] != 0xFFFF) return nullptr;
+    WCHAR ws[2] = {};
+    if (!tt_probe_peek_copy(ws, p, sizeof ws) || ws[0] != 0xFFFF) return nullptr;
     unsigned char *o = (unsigned char *)malloc(4);
     if (!o) return nullptr;
     o[0] = 0xFF; o[1] = (unsigned char)(ws[1] & 0xFF); o[2] = (unsigned char)(ws[1] >> 8); o[3] = 0;
@@ -1137,8 +1137,8 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
         }
         return call(m, char_wtoa(wp), lp);
     case 0x0087: {   /* WM_GETDLGCODE: the character in lParam's MSG in the receiver's kind (Windows, Wine; review 99 L5) */
-        if (!lp || !tt_mem_readable((const void *)lp, sizeof(MSG)) || !value_char_msg(((const MSG *)lp)->message)) return call(m, wp, lp);
-        MSG c = *(const MSG *)lp;
+        MSG c;
+        if (!lp || !tt_probe_peek_copy(&c, (const void *)lp, sizeof c) || !value_char_msg(c.message)) return call(m, wp, lp);
         if (to_uni) { WPARAM x = c.wParam; if (char_atow(c.message == WM_CHAR ? 0x0103 : c.message, &x, slot)) c.wParam = x; }   /* no lead byte kept */
         else if (!tt_cp_is_utf8(tt_acp)) {
             if (c.message == WM_CHAR) { unsigned char b[2]; int n = char_acp((WCHAR)c.wParam, b); c.wParam = (c.wParam & ~(WPARAM)0xFFFF) | b[0] | (n == 2 ? (WPARAM)b[1] << 8 : 0); }
@@ -1256,7 +1256,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
                 char *a = tt_w2acp((const WCHAR *)t, k);
                 if (a) {
                     size_t n = std::min(strlen(a), cap), bytes = std::min(n + 1, cap);
-                    if (tt_mem_writable((void *)lp, bytes)) { memcpy((void *)lp, a, bytes); r = (LRESULT)n; }
+                    if (tt_mem_writable((void *)lp, bytes) && tt_probe_poke_copy((void *)lp, a, bytes)) r = (LRESULT)n;
                     else r = -1;
                     free(a);
                 }
@@ -1264,7 +1264,7 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
                 WCHAR *u = tt_acp2w((const char *)t, k);
                 if (u) {
                     size_t n = std::min(tt_wcslen(u), cap / 2), bytes = std::min((n + 1) * 2, cap);
-                    if (tt_mem_writable((void *)lp, bytes)) { memcpy((void *)lp, u, bytes); r = (LRESULT)n; }
+                    if (tt_mem_writable((void *)lp, bytes) && tt_probe_poke_copy((void *)lp, u, bytes)) r = (LRESULT)n;
                     else r = -1;
                     free(u);
                 }

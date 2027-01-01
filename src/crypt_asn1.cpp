@@ -3477,8 +3477,9 @@ static bool hex_value(const std::vector<WCHAR> &val, std::vector<BYTE> &out)
 static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWORD *len, const WCHAR **err_at)
 {
     (void)enc;
-    if (err_at && !tt_mem_writable(err_at, sizeof(*err_at))) return fail(ERROR_INVALID_PARAMETER);
-    if (err_at) *err_at = nullptr;
+    const WCHAR *nul_w = nullptr;
+    if (err_at && (!tt_mem_writable(err_at, sizeof(*err_at)) || !tt_poke_copy(err_at, &nul_w, sizeof nul_w)))
+        return fail(ERROR_INVALID_PARAMETER);
     if (!len || !tt_mem_writable(len, sizeof(*len))) return fail(ERROR_INVALID_PARAMETER);
     std::u16string x500_snap;
     if (x500) {
@@ -3489,7 +3490,11 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         x500 = (const WCHAR *)u"";   /* Win11 26100: a NULL string is the empty name */
     }
     const WCHAR *base = reinterpret_cast<const WCHAR *>(x500_snap.c_str());
-    auto map_err = [&](const WCHAR *pos) { return x500 + (pos - base); };
+    auto set_err_at = [&](const WCHAR *pos) {
+        if (!err_at) return;
+        const WCHAR *ep = x500 + (pos - base);
+        (void)tt_poke_copy(err_at, &ep, sizeof ep);
+    };
     DWORD fmt = type & 0xFFFF;
     if (fmt == STR_SIMPLE && *base) return fail(E_INVALIDARG_);   /* Win11 26100: CERT_SIMPLE_NAME_STR cannot be parsed back (but "" is an empty name) */
     struct item { std::string oid; std::vector<WCHAR> val; bool plus; bool quoted; };
@@ -3511,7 +3516,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         while (!key.empty() && key.back() == ' ') key.pop_back();
         std::string oid;
         if (*p != '=') {
-            if (err_at) *err_at = map_err(ks);
+            set_err_at(ks);
             return fail(E_INVALID_X500);
         } else {
             p++;
@@ -3520,7 +3525,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
             if (!strncasecmp(k.c_str(), "OID.", 4)) k = k.substr(4);
             if (!k.empty() && isdigit((unsigned char)k[0])) oid = k;
             else if (const char *o = oid_of_short_name(key)) oid = o;
-            else { if (err_at) *err_at = map_err(ks); return fail(E_INVALID_X500); }
+            else { set_err_at(ks); return fail(E_INVALID_X500); }
         }
         while (*p == ' ') p++;
         std::vector<WCHAR> val;
@@ -3528,7 +3533,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         if (quoted) {
             const WCHAR *open = p++;
             for (;;) {
-                if (!*p) { if (err_at) *err_at = map_err(open); return fail(E_INVALID_X500); }   /* at the opening quote (Win11 26100) */
+                if (!*p) { set_err_at(open); return fail(E_INVALID_X500); }   /* at the opening quote (Win11 26100) */
                 if (*p == '"') { if (p[1] == '"') { val.push_back('"'); p += 2; continue; } p++; break; }
                 val.push_back(*p++);
             }
@@ -3541,7 +3546,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         plus_next = false;
         if (*p == '+' && !(type & STR_NO_PLUS)) { plus_next = true; p++; }
         else if (*p && is_sep(*p)) p++;
-        else if (*p) { if (err_at) *err_at = map_err(p); return fail(E_INVALID_X500); }
+        else if (*p) { set_err_at(p); return fail(E_INVALID_X500); }
     }
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) return fail(ERROR_FILE_NOT_FOUND);   /* no encoder (checked after parsing) */
     /* encode: one RDN per item unless joined with '+'; the value type: printable when it fits */
@@ -3587,10 +3592,12 @@ static WINAPI BOOL tt_CertStrToNameW(DWORD enc, const WCHAR *x500, DWORD type, v
 static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, void *res, BYTE *out, DWORD *len, const char **err)
 {
     (void)res;
-    if (err && !tt_mem_writable(err, sizeof(*err))) return fail(ERROR_INVALID_PARAMETER);
-    if (err) *err = nullptr;
+    const char *nul_p = nullptr;
+    if (err && (!tt_mem_writable(err, sizeof(*err)) || !tt_poke_copy(err, &nul_p, sizeof nul_p)))
+        return fail(ERROR_INVALID_PARAMETER);
     if (!x500) {
-        if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+        DWORD z = 0;
+        if (len && tt_mem_writable(len, sizeof(*len))) (void)tt_poke(len, z);
         return FALSE;
     }
     std::string x500_a;
@@ -3604,12 +3611,12 @@ static WINAPI BOOL tt_CertStrToNameA(DWORD enc, const char *x500, DWORD type, vo
     BOOL r = str_to_name(enc, w.c_str(), type, out, len, &e);
     if (!r && err && e && e >= w.c_str()) {   /* map the error position back to the narrow string */
         size_t off_w = (size_t)(e - w.c_str());
+        const char *ep = x500;
         if (off_w <= (size_t)INT_MAX) {
             tt::A8 pre(w.c_str(), (int)off_w);
-            *err = x500 + strlen(pre.c_str() ? pre.c_str() : "");
-        } else {
-            *err = x500;
+            ep = x500 + strlen(pre.c_str() ? pre.c_str() : "");
         }
+        (void)tt_poke_copy(err, &ep, sizeof ep);
     }
     return r;
 }
