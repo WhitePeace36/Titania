@@ -1483,8 +1483,8 @@ struct RT {
     void WINAPI __attribute__((noipa)) draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options);
     void WINAPI __attribute__((noinline, cold)) begin_draw_dc_wic();
     void WINAPI TT_NOSP __attribute__((noipa)) begin_draw();
-    HRESULT WINAPI __attribute__((noinline)) end_draw_active(D2D1_TAG *t1, D2D1_TAG *t2);
-    HRESULT WINAPI TT_NOSP __attribute__((noipa)) end_draw(D2D1_TAG *t1, D2D1_TAG *t2);
+    HRESULT WINAPI __attribute__((noinline)) end_draw_active(D2D1_TAG *t1, D2D1_TAG *t2, tt::UnwindUndo &draw_u, tt::UnwindUndo &draw_end_u);
+    HRESULT WINAPI TT_NOSP __attribute__((noipa)) end_draw(D2D1_TAG *t1, D2D1_TAG *t2, tt::UnwindUndo &draw_u, tt::UnwindUndo &draw_end_u);
     HRESULT WINAPI __attribute__((noinline)) flush_active(D2D1_TAG *t1, D2D1_TAG *t2)
     {
         leave();
@@ -1648,9 +1648,10 @@ static void layer_unwind_cleanup(void *p)
             }
         }
         if (rel_bmp || rel_brush || rel_layer) {
-            FUnlock u(st->rt->factory);
-            tt::UnwindUndo lu(rel_layer, [](void *q) { if (q) static_cast<Layer *>(q)->Release(); });
-            tt::UnwindUndo bu(rel_brush, [](void *q) { if (q) static_cast<ID2D1Brush *>(q)->Release(); });
+            FUnlock u(st->rt->factory, /*defer_drain=*/true);
+            tt::UnwindUndo lu(rel_layer, [](void *q) { if (q && !tt_unwind_ending) static_cast<Layer *>(q)->Release(); });
+            tt::UnwindUndo bu(rel_brush, [](void *q) { if (q && !tt_unwind_ending) static_cast<ID2D1Brush *>(q)->Release(); });
+            u.drain();
             if (rel_bmp) rel_bmp->Release();
             bu.end();
             if (rel_brush) rel_brush->Release();
@@ -1681,9 +1682,10 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         }
         if (lo) lo->in_use = false;
         if (rel_bmp || ob || lo) {
-            FUnlock u(factory);
-            tt::UnwindUndo lu(lo, [](void *q) { if (q) static_cast<Layer *>(q)->Release(); });
-            tt::UnwindUndo bu(ob, [](void *q) { if (q) static_cast<ID2D1Brush *>(q)->Release(); });
+            FUnlock u(factory, /*defer_drain=*/true);
+            tt::UnwindUndo lu(lo, [](void *q) { if (q && !tt_unwind_ending) static_cast<Layer *>(q)->Release(); });
+            tt::UnwindUndo bu(ob, [](void *q) { if (q && !tt_unwind_ending) static_cast<ID2D1Brush *>(q)->Release(); });
+            u.drain();
             if (rel_bmp) rel_bmp->Release();
             bu.end();
             if (ob) ob->Release();
@@ -1701,32 +1703,45 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
             release_entry(layer_tex, ob, lo);
             return;
         }
-        tt::UnwindUndo st_u(st, layer_unwind_cleanup);
-        Params p;
-        memset(&p, 0, sizeof p);
-        p.m0[0] = 1.0f / layer_tex->w; p.m1[1] = 1.0f / layer_tex->h;
-        p.mode[0] = 3;
-        p.misc[0] = st->e.opacity;
-        p.misc[3] = fmt_linear(layer_tex->pf.format) ? 1.f : 0.f;
-        ClipInfo ci;
-        st->restore_state = true;
-        bool visible = true;
-        if (st->e.opacity_brush) {
-            BrushSpace bs = { st->e.brush_xf, st->e.brush_unit, st->e.brush_dpix, st->e.brush_dpiy };
-            visible = setup_opacity(st->e.opacity_brush, p, &bs);
+        tt::IUnknown *self_r = self;
+        self_r->AddRef();
+        {
+            FUnlock unl(factory, /*defer_drain=*/true);
+            tt::UnwindUndo self_u(self_r, pin_release_v);
+            tt::UnwindUndo st_u(st, layer_unwind_cleanup);
+            unl.drain();
+            {
+                FLock rl(factory);
+                st->saved_blend = blend;
+                Params p;
+                memset(&p, 0, sizeof p);
+                p.m0[0] = 1.0f / layer_tex->w; p.m1[1] = 1.0f / layer_tex->h;
+                p.mode[0] = 3;
+                p.misc[0] = st->e.opacity;
+                p.misc[3] = fmt_linear(layer_tex->pf.format) ? 1.f : 0.f;
+                ClipInfo ci;
+                st->restore_state = true;
+                bool visible = true;
+                if (st->e.opacity_brush) {
+                    BrushSpace bs = { st->e.brush_xf, st->e.brush_unit, st->e.brush_dpix, st->e.brush_dpiy };
+                    visible = setup_opacity(st->e.opacity_brush, p, &bs);
+                }
+                if (visible && clip_info(ci, false)) {
+                    void *samp = dev->sampler(false, 0, 0);
+                    blend = st->e.blend;
+                    set_srv_own(layer_tex);
+                    if (st->e.has_mask && st->e.mask) draw_mask(p, layer_tex->srv, samp, ci, *st->e.mask);
+                    else draw_quad(p, layer_tex->srv, samp, ci, ci.sc);
+                }
+                blend = st->saved_blend;
+                opacity = false;
+                st->restore_state = false;
+            }
+            st_u.end();
+            layer_unwind_cleanup(st);
+            self_u.end();
+            self_r->Release();
         }
-        if (visible && clip_info(ci, false)) {
-            void *samp = dev->sampler(false, 0, 0);
-            blend = st->e.blend;
-            set_srv_own(layer_tex);
-            if (st->e.has_mask && st->e.mask) draw_mask(p, layer_tex->srv, samp, ci, *st->e.mask);
-            else draw_quad(p, layer_tex->srv, samp, ci, ci.sc);
-        }
-        blend = st->saved_blend;
-        opacity = false;
-        st->restore_state = false;
-        st_u.end();
-        layer_unwind_cleanup(st);
         return;
     }
     ID2D1Brush *ob = e.opacity_brush; e.opacity_brush = nullptr;
@@ -1881,12 +1896,13 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
     rs->dev = dev; dev->AddRef();
     rs->tgt = target; target->AddRef();
     rs->stg = staging; staging = nullptr;
-    tt::UnwindUndo rsu(rs, readback_state_cleanup);
     void *keep_stg = nullptr;
-    tt::UnwindUndo keep_u(nullptr, d3d::rel_unwind);
     HRESULT hr = S_OK;
     {
-        FUnlock unl(factory);
+        FUnlock unl(factory, /*defer_drain=*/true);
+        tt::UnwindUndo keep_u(nullptr, d3d::rel_unwind);
+        tt::UnwindUndo rsu(rs, readback_state_cleanup);
+        unl.drain();
         if (!rs->stg) {
             d3d::TEX2D_DESC td = { w, h, 1, 1, fmt, 1, 0, d3d::USAGE_STAGING, 0, d3d::CPU_READ, 0 };
             hr = d3d::create_tex2d(rs->dev->dev, &td, nullptr, &rs->stg);
@@ -1913,13 +1929,16 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
         if (SUCCEEDED(hr)) { keep_stg = rs->stg; rs->stg = nullptr; keep_u.held(keep_stg); }
         rsu.end();
         readback_state_cleanup(rs);
+        keep_u.end();
     }
     if (keep_stg) {
         if (!staging && target == tgt_ptr && width() == w && height() == h && target->pf.format == fmt) {
             staging = keep_stg;
-            keep_u.end();
         } else {
-            keep_u.end();
+            FUnlock unl(factory, /*defer_drain=*/true);
+            tt::UnwindUndo ku(keep_stg, d3d::rel_unwind);
+            unl.drain();
+            ku.end();
             d3d::release(keep_stg);
         }
     }
@@ -1957,10 +1976,14 @@ void WINAPI __attribute__((noinline, cold)) RT::begin_draw_dc_wic()
         BYTE *bptr = bits;
         UINT32 bw = dib_w;
         tgt->AddRef();
-        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
-        { FUnlock unl(factory); OwnCtxLock cl(dev); d3d::update(dev->ctx, tgt->tex, nullptr, bptr, bw * 4); }
-        tgt_u.end();
-        tgt->Release();
+        {
+            FUnlock unl(factory, /*defer_drain=*/true);
+            tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+            unl.drain();
+            { OwnCtxLock cl(dev); d3d::update(dev->ctx, tgt->tex, nullptr, bptr, bw * 4); }
+            tgt_u.end();
+            tgt->Release();
+        }
     } else if (kind == RT_WIC) {
         if (wic_lock) {
             IWICBitmapLock_ *old = wic_lock;
@@ -1975,14 +1998,18 @@ void WINAPI __attribute__((noinline, cold)) RT::begin_draw_dc_wic()
             UINT stride = 0, size = 0;
             BYTE *data = nullptr;
             HRESULT hr = E_INVALIDARG;
-            tt::UnwindUndo lk_u(nullptr, [](void *p) {
-                if (p && !tt_unwind_ending) {
-                    FUnlock u(t_flock_factory.get());
-                    if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); }
-                }
-            });
+            tt::IUnknown *self_r = self;
+            self_r->AddRef();
             {
-                FUnlock u(factory);
+                FUnlock unl(factory, /*defer_drain=*/true);
+                tt::UnwindUndo self_u(self_r, pin_release_v);
+                tt::UnwindUndo lk_u(nullptr, [](void *p) {
+                    if (p && !tt_unwind_ending) {
+                        FUnlock u(t_flock_factory.get());
+                        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); }
+                    }
+                });
+                unl.drain();
                 if (tt_probe_com_iface(wb, 11, true)) {
                     tt::CallRefs refs;
                     { tt::AppCall ac; wb->AddRef(); }
@@ -2004,65 +2031,69 @@ void WINAPI __attribute__((noinline, cold)) RT::begin_draw_dc_wic()
                         lk = nullptr;
                     }
                 }
-            }
-            if (SUCCEEDED(hr) && lk) {
-                if (wic_lock) {
-                    IWICBitmapLock_ *old = wic_lock;
-                    wic_lock = nullptr;
-                    FUnlock u(factory);
-                    if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
-                }
-                if (!drawing || !target || !target->wic_target || (INT)width() != r.Width || (INT)height() != r.Height) {
-                    lk_u.end();
-                    FUnlock u(factory);
-                    if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
-                    return;
-                }
-                hr = wic_lock_fits(width(), height(), stride, size, data);
-                if (SUCCEEDED(hr) && target->tex) {
-                    if (!tt_mem_readable(data, size)) set_error(E_INVALIDARG);
-                    else {
-                        Bitmap *tgt = target;
-                        tgt->AddRef();
-                        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
-                        {
-                            FUnlock unl(factory);
-                            OwnCtxLock cl(dev);
-                            d3d::update(dev->ctx, tgt->tex, nullptr, data, stride);
+                if (SUCCEEDED(hr) && lk) {
+                    bool keep_lk = false;
+                    {
+                        FLock rl(factory);
+                        if (wic_lock) {
+                            IWICBitmapLock_ *old = wic_lock;
+                            wic_lock = nullptr;
+                            FUnlock u(factory);
+                            if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
                         }
-                        tgt_u.end();
-                        tgt->Release();
+                        if (drawing && target && target->wic_target && (INT)width() == r.Width && (INT)height() == r.Height) {
+                            hr = wic_lock_fits(width(), height(), stride, size, data);
+                            if (SUCCEEDED(hr) && target->tex) {
+                                if (!tt_mem_readable(data, size)) set_error(E_INVALIDARG);
+                                else {
+                                    Bitmap *tgt = target;
+                                    tgt->AddRef();
+                                    {
+                                        FUnlock unl2(factory, /*defer_drain=*/true);
+                                        tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+                                        unl2.drain();
+                                        { OwnCtxLock cl(dev); d3d::update(dev->ctx, tgt->tex, nullptr, data, stride); }
+                                        tgt_u.end();
+                                        tgt->Release();
+                                    }
+                                }
+                            } else if (FAILED(hr)) set_error(hr);
+                            if (wic_lock) {
+                                IWICBitmapLock_ *old = wic_lock;
+                                wic_lock = nullptr;
+                                FUnlock u(factory);
+                                if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
+                            }
+                            if (drawing && target && target->wic_target && (INT)width() == r.Width && (INT)height() == r.Height) {
+                                wic_lock = lk;
+                                lk_u.held(nullptr);
+                                keep_lk = true;
+                            }
+                        }
                     }
+                    if (!keep_lk) {
+                        lk_u.end();
+                        if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
+                    }
+                } else {
+                    FLock rl(factory);
+                    set_error(FAILED(hr) ? hr : E_FAIL);
                 }
-                else if (FAILED(hr)) set_error(hr);
-                if (wic_lock) {
-                    IWICBitmapLock_ *old = wic_lock;
-                    wic_lock = nullptr;
-                    FUnlock u(factory);
-                    if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
-                }
-                if (!drawing || !target || !target->wic_target || (INT)width() != r.Width || (INT)height() != r.Height) {
-                    lk_u.end();
-                    FUnlock u(factory);
-                    if (tt_probe_com_iface(lk, 3, true)) { tt::AppCall ac; lk->Release(); }
-                    return;
-                }
-                wic_lock = lk;
                 lk_u.end();
-            } else {
-                set_error(FAILED(hr) ? hr : E_FAIL);
+                self_u.end();
+                self_r->Release();
             }
         }
     }
 }
-HRESULT WINAPI TT_NOSP __attribute__((noipa)) RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
+HRESULT WINAPI TT_NOSP __attribute__((noipa)) RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2, tt::UnwindUndo &draw_u, tt::UnwindUndo &draw_end_u)
 {
     if (t1) *t1 = 0;
     if (t2) *t2 = 0;
     if (!drawing) return D2DERR_WRONG_STATE;
-    return end_draw_active(t1, t2);
+    return end_draw_active(t1, t2, draw_u, draw_end_u);
 }
-HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_TAG *t2)
+HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_TAG *t2, tt::UnwindUndo &draw_u, tt::UnwindUndo &draw_end_u)
 {
     if (gdi_dc) { gdi_free(); set_error(D2DERR_WRONG_STATE); }
     if (kind == RT_DC && !hdc) { if (error == S_OK) error = D2DERR_WRONG_STATE; }
@@ -2080,18 +2111,12 @@ HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_
     set_srv_own(nullptr);
     set_op_own(nullptr);
     /* Keep drawing = true across off-FLock present/readback/flush so concurrent BeginDraw()/BindDC()
-     * cannot race with frame teardown; draw_u clears under FLock on SEH, draw_end_u clears atomically at_end. */
-    tt::UnwindUndo draw_u(this, [](void *p) {
-        if (!p || tt_unwind_ending) return;
-        auto *rt = static_cast<RT *>(p);
-        FLock l(rt->factory);
-        __atomic_store_n(&rt->drawing, false, __ATOMIC_RELEASE);
-    });
-    tt::UnwindUndo draw_end_u(this, [](void *p) {
-        if (!p || !tt_unwind_ending) return;
-        auto *rt = static_cast<RT *>(p);
-        __atomic_store_n(&rt->drawing, false, __ATOMIC_RELEASE);
-    }, /*at_end=*/true);
+     * cannot race with frame teardown; caller-hoisted draw_u/draw_end_u clear drawing on SEH / thread end. */
+    {
+        tt::NoStop ns;
+        draw_end_u.held(this);
+        draw_u.held(this);
+    }
     effects_end_frame();
     HRESULT frame_err = error;
     D2D1_TAG et1 = etag1, et2 = etag2;
@@ -2108,10 +2133,11 @@ HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_
             UINT sync = present & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1;
             Bitmap *tgt = target;
             tgt->AddRef();
-            tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
             HRESULT hr = S_OK;
             {
-                FUnlock u(factory);
+                FUnlock u(factory, /*defer_drain=*/true);
+                tt::UnwindUndo tgt_u(static_cast<ID2D1Bitmap1 *>(tgt), [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Bitmap1 *>(p)->Release(); });
+                u.drain();
                 void *back = nullptr;
                 GUID iid_tex = IID_ID3D11Texture2D_;
                 hr = d3d::sc_buffer(sc, iid_tex, &back);
@@ -2122,9 +2148,9 @@ HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_
                     d3d::release(back);
                     hr = d3d::sc_present(sc, sync, 0);
                 }
+                tgt_u.end();
+                tgt->Release();
             }
-            tgt_u.end();
-            tgt->Release();
             occluded = hr == d3d::DXGI_STATUS_OCCLUDED;
             if (hr == d3d::DXGI_ERROR_DEVICE_REMOVED || hr == d3d::DXGI_ERROR_DEVICE_RESET || hr == d3d::DXGI_ERROR_DEVICE_HUNG) note_err(D2DERR_RECREATE_TARGET);
             else if (FAILED(hr)) note_err(hr);
@@ -2142,23 +2168,30 @@ HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_
             BYTE *data = nullptr;
             bool want_readback = target && target->wic_target;
             {
-                tt::CallRefs refs;
-                refs.hold(old, [](void *p) {
-                    FUnlock u(t_flock_factory.get());
-                    if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; ((IWICBitmapLock_ *)p)->Release(); }
+                FUnlock u(factory, /*defer_drain=*/true);
+                tt::UnwindUndo old_u(old, [](void *p) {
+                    if (p && !tt_unwind_ending) {
+                        FUnlock fu(t_flock_factory.get());
+                        if (tt_probe_com_iface(p, 3, true)) { tt::AppCall ac; static_cast<IWICBitmapLock_ *>(p)->Release(); }
+                    }
                 });
+                u.drain();
                 if (want_readback) {
                     {
-                        FUnlock u(factory);
                         tt::AppCall ac;
                         hr = old->GetStride(&stride);
                         if (SUCCEEDED(hr)) hr = old->GetDataPointer(&size, &data);
                     }
-                    if (SUCCEEDED(hr) && target && target->wic_target) {
-                        hr = wic_lock_fits(width(), height(), stride, size, data);
-                        if (SUCCEEDED(hr)) hr = readback(data, stride);
+                    if (SUCCEEDED(hr)) {
+                        FLock rl(factory);
+                        if (target && target->wic_target) {
+                            hr = wic_lock_fits(width(), height(), stride, size, data);
+                            if (SUCCEEDED(hr)) hr = readback(data, stride);
+                        }
                     }
                 }
+                old_u.end();
+                if (tt_probe_com_iface(old, 3, true)) { tt::AppCall ac; old->Release(); }
             }
             if (FAILED(hr)) note_err(hr);
         }
@@ -2167,8 +2200,8 @@ HRESULT WINAPI __attribute__((noinline)) RT::end_draw_active(D2D1_TAG *t1, D2D1_
     { FUnlock u(factory); rem_hr = d3d::removed_reason(dev->dev); }
     {
         tt::NoStop ns;
-        draw_end_u.end();
-        draw_u.end();
+        draw_end_u.held(nullptr);
+        draw_u.held(nullptr);
         __atomic_store_n(&drawing, false, __ATOMIC_RELEASE);
     }
     if (rem_hr != S_OK) { frame_err = D2DERR_RECREATE_TARGET; et1 = tag1; et2 = tag2; }
@@ -3028,25 +3061,24 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_pop_clip(RT *r)
 template <class T> static inline __attribute__((always_inline)) bool rt_probe_opt(const T *p, T &v, const T *&out_p)
 {
     if (!p) { out_p = nullptr; return true; }
-    if (!tt_mem_readable(p, sizeof(T))) return false;
-    memcpy(&v, p, sizeof(T));
+    if (!tt_peek_copy(&v, p, sizeof(T))) return false;
     out_p = &v;
     return true;
 }
 
 static void WINAPI TT_NOSP __attribute__((noinline)) rt_get_factory(RT *r, ID2D1Factory **f)
 {
-    if (!f || !tt_mem_writable(f, sizeof *f)) return;
-    *f = r->factory;
-    r->factory->AddRef();
+    if (!f) return;
+    ID2D1Factory *fac = r->factory;
+    fac->AddRef();
+    if (!tt_poke(f, fac)) fac->Release();
 }
 
 static HRESULT WINAPI __attribute__((noinline)) rt_create_bitmap_pub(RT *r, D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!props || !tt_mem_readable(props, sizeof(*props))) return E_INVALIDARG;
-    D2D1_BITMAP_PROPERTIES p = *props;
+    if (!out || !tt_poke(out, (ID2D1Bitmap *)nullptr)) return E_POINTER;
+    D2D1_BITMAP_PROPERTIES p;
+    if (!props || !tt_peek_copy(&p, props, sizeof(p))) return E_INVALIDARG;
     if (p.pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && p.pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
         return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     float dx, dy;
@@ -3544,16 +3576,32 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_begin_draw(RT *r)
     r->begin_draw();
 }
 
+static void rt_draw_unwind(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *rt = static_cast<RT *>(p);
+    FLock l(rt->factory);
+    __atomic_store_n(&rt->drawing, false, __ATOMIC_RELEASE);
+}
+static void rt_draw_end_unwind(void *p)
+{
+    if (!p || !tt_unwind_ending) return;
+    auto *rt = static_cast<RT *>(p);
+    __atomic_store_n(&rt->drawing, false, __ATOMIC_RELEASE);
+}
+
 static HRESULT WINAPI TT_NOSP __attribute__((noinline)) rt_end_draw(RT *r, D2D1_TAG *t1, D2D1_TAG *t2)
 {
     if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
+    tt::UnwindUndo draw_end_u(nullptr, rt_draw_end_unwind, /*at_end=*/true);
     ComPin pin(r->self);
     d2d_drain_retired_batches();
+    tt::UnwindUndo draw_u(nullptr, rt_draw_unwind);
     D2D1_TAG a = 0, b = 0;
     HRESULT hr;
-    { RTL; hr = r->end_draw(&a, &b); }
-    if (t1) *t1 = a;
-    if (t2) *t2 = b;
+    { RTL; hr = r->end_draw(&a, &b, draw_u, draw_end_u); }
+    if (t1 && !tt_poke_copy(t1, &a, sizeof a)) return E_POINTER;
+    if (t2 && !tt_poke_copy(t2, &b, sizeof b)) return E_POINTER;
     return hr;
 }
 

@@ -1570,11 +1570,12 @@ public:
         refs.hold(nb, unpin_com_box_q_undo);
         ComBoxQ *old = nullptr;
         bool changed = false;
+        tt::BoxVec<FilterBox *> snap;
         {
             tt::UnwindLock l(lock_);   /* calls the program's filters */
             if (state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; }   /* Win11 26100 */
             else {
-                hr = set_clock_locked(nb, &old, refs, &changed);
+                hr = set_clock_locked(nb, &old, refs, snap, &changed);
                 if (hr >= 0) refs.give(nb);
             }
         }
@@ -1582,11 +1583,10 @@ public:
         if (changed) post(EC_CLOCK_CHANGED, 0, 0);
         return hr;
     }
-    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, tt::CallRefs &refs, bool *changed_out = nullptr)
+    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out, tt::CallRefs &refs, tt::BoxVec<FilterBox *> &snap, bool *changed_out = nullptr)
     {
         IReferenceClock_ *c = nb ? static_cast<IReferenceClock_ *>(nb->p) : nullptr;
         bool changed = (clock_ ? clock_->p : nullptr) != (nb ? nb->p : nullptr);
-        tt::BoxVec<FilterBox *> snap;
         if (!snap.v || !tt::try_vec_grow(*snap.v, filters_.size())) return E_OUTOFMEMORY;
         for (auto &e : filters_) {
             if (e.box) {
@@ -3776,12 +3776,13 @@ HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
     ComBoxQ *old = nullptr;
     HRESULT hr = S_OK;
     bool changed = false;
+    tt::BoxVec<FilterBox *> snap;
     {
         tt::UnwindLock l(g->lock_);   /* calls the program's filters */
         IReferenceClock_ *cur = g->clock_ ? static_cast<IReferenceClock_ *>(g->clock_->p) : nullptr;
         if (g->state_ != State_Stopped) { hr = clock && clock == cur ? S_OK : VFW_E_NOT_STOPPED; }   /* the same clock: S_OK (Win11 26100) */
         else {
-            hr = g->set_clock_locked(nb, &old, refs, &changed);
+            hr = g->set_clock_locked(nb, &old, refs, snap, &changed);
             if (hr >= 0 && nb) refs.give(nb);
         }
     }

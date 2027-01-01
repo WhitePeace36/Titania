@@ -427,11 +427,28 @@ bool dup_medium_dnd(WORD cf, const STGMEDIUM_ &src, STGMEDIUM_ &dst)
 
 class OfferData final : public IDataObject_ {
     LONG refs_ = 1;
+    struct StoredMed {
+        LONG refs = 1;
+        STGMEDIUM_ med = {};
+        explicit StoredMed(const STGMEDIUM_ &m) : med(m) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                STGMEDIUM_ m = med;
+                delete this;
+                if (!tt_unwind_ending && m.tymed) {
+                    if (auto rel = API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))) rel(&m);
+                }
+            }
+        }
+        static void unpin_cb(void *p) { if (p) static_cast<StoredMed *>(p)->unpin(); }
+    };
     struct StoredEntry {
         FORMATETC_ fe;
         bool has_bytes = false;
         std::vector<uint8_t> bytes;
-        STGMEDIUM_ med = {};
+        StoredMed *med = nullptr;
     };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     uint64_t id_;
@@ -484,24 +501,21 @@ public:
         if (!self) return;
         if (!tt_unwind_ending) {
             tt::UnwindUndo cont(self, destroy_cb);
-            auto rel = API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *));
             for (;;) {
-                STGMEDIUM_ m = {};
-                bool have = false;
+                StoredMed *m = nullptr;
                 {
                     tt::ScopedLock l(self->lock_);
                     while (!self->stored_.empty()) {
                         StoredEntry e = std::move(self->stored_.back());
                         self->stored_.pop_back();
-                        if (!e.has_bytes && e.med.tymed) {
+                        if (!e.has_bytes && e.med) {
                             m = e.med;
-                            have = true;
                             break;
                         }
                     }
                 }
-                if (!have) break;
-                if (rel) rel(&m);
+                if (!m) break;
+                m->unpin();
             }
             cont.end();
         }
@@ -534,7 +548,7 @@ public:
             tt::ScopedLock l(lock_);
             int idx = find_stored_locked(fe);
             if (idx >= 0) {
-                DWORD avail = stored_[idx].has_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : stored_[idx].med.tymed;
+                DWORD avail = stored_[idx].has_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : (stored_[idx].med ? stored_[idx].med->med.tymed : 0);
                 return (avail & fe.tymed) ? S_OK : DV_E_TYMED;
             }
         }
@@ -548,6 +562,8 @@ public:
         {
             bool found_stored = false, tymed_ok = false, is_bytes = false;
             DWORD stored_tymed = 0;
+            WORD snap_cf = 0;
+            StoredMed *snap_med = nullptr;
             std::vector<uint8_t> snap_bytes;
             STGMEDIUM_ dup = {};
             bool dup_ok = false;
@@ -558,7 +574,7 @@ public:
                     found_stored = true;
                     is_bytes = stored_[idx].has_bytes;
                     stored_tymed = stored_[idx].fe.tymed;
-                    DWORD avail = is_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : stored_[idx].med.tymed;
+                    DWORD avail = is_bytes ? (TYMED_HGLOBAL | TYMED_ISTREAM) : (stored_[idx].med ? stored_[idx].med->med.tymed : 0);
                     tymed_ok = (avail & fe.tymed) != 0;
                     if (tymed_ok) {
                         if (is_bytes) {
@@ -566,14 +582,22 @@ public:
                                 snap_bytes.assign(stored_[idx].bytes.begin(), stored_[idx].bytes.end());
                                 dup_ok = true;
                             }
-                        } else {
-                            dup_ok = dup_medium_dnd(stored_[idx].fe.cfFormat, stored_[idx].med, dup);
+                        } else if (stored_[idx].med) {
+                            snap_cf = stored_[idx].fe.cfFormat;
+                            snap_med = stored_[idx].med;
+                            snap_med->pin();
                         }
                     }
                 }
             }
             if (found_stored) {
                 if (!tymed_ok) return DV_E_TYMED;
+                if (!is_bytes && snap_med) {
+                    tt::UnwindUndo sm_u(snap_med, StoredMed::unpin_cb);
+                    dup_ok = dup_medium_dnd(snap_cf, snap_med->med, dup);
+                    sm_u.end();
+                    snap_med->unpin();
+                }
                 if (!dup_ok) return E_OUTOFMEMORY;
                 if (is_bytes && !make_medium_from_bytes(fe.tymed, stored_tymed, snap_bytes.data(), snap_bytes.size(), dup))
                     return E_OUTOFMEMORY;
@@ -728,30 +752,31 @@ public:
                 if (!ok) return E_OUTOFMEMORY;
             }
         } else {
-            if (!dup_medium_dnd(fe.cfFormat, lm, entry.med)) return E_OUTOFMEMORY;
+            STGMEDIUM_ dup_m = {};
+            if (!dup_medium_dnd(fe.cfFormat, lm, dup_m)) return E_OUTOFMEMORY;
+            entry.med = new (std::nothrow) StoredMed(dup_m);
+            if (!entry.med) {
+                if (auto rel = API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))) rel(&dup_m);
+                return E_OUTOFMEMORY;
+            }
         }
-        STGMEDIUM_ old_med = {};
-        bool have_old = false;
+        StoredMed *old_med = nullptr;
         {
             tt::ScopedLock l(lock_);
             int idx = find_stored_locked(fe);
             if (idx >= 0) {
-                if (!stored_[idx].has_bytes && stored_[idx].med.tymed) {
-                    old_med = stored_[idx].med;
-                    have_old = true;
-                }
+                if (!stored_[idx].has_bytes && stored_[idx].med) old_med = stored_[idx].med;
                 stored_[idx] = std::move(entry);
             } else {
                 if (!tt::try_vec_grow(stored_, stored_.size() + 1)) {
                     l.unlock();
-                    if (!entry.has_bytes && entry.med.tymed)
-                        API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&entry.med);
+                    if (entry.med) entry.med->unpin();
                     return E_OUTOFMEMORY;
                 }
                 stored_.push_back(std::move(entry));
             }
         }
-        if (have_old) API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(&old_med);
+        if (old_med) old_med->unpin();
         if (release) API_FN("ole32", "ReleaseStgMedium", void (WINAPI *)(STGMEDIUM_ *))(tt_mem_writable(m, sizeof *m) ? m : &lm);
         return S_OK;
     }

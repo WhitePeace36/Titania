@@ -6608,14 +6608,13 @@ public:
  * from the endpoint list (MMDevices is shared by both registry views since Windows 10 2004); an unchanged value is not
  * rewritten (each process start would grow the registry log otherwise). Refreshed on startup and via notification-thread
  * jobs posted from be_device_update / be_device_removed on hotplug and state changes. */
-void sync_endpoint_registry(bool only_if_dirty)
+void sync_endpoint_registry_with_undo(bool only_if_dirty, tt::UnwindUndo &busy_u)
 {
     if (g_reg_sync_busy) return;
-    tt::UnwindUndo busy_u(nullptr, [](void *p) { if (p) g_reg_sync_busy = false; }, false);
     tt::UnwindLock reg_lk(g_reg_sync_mu);
     if (only_if_dirty && !__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST)) return;
     __atomic_store_n(&g_reg_sync_dirty, false, __ATOMIC_SEQ_CST);
-    struct BusyGuard { ~BusyGuard() { g_reg_sync_busy = false; } } bg;
+    struct BusyGuard { tt::UnwindUndo &u; ~BusyGuard() { g_reg_sync_busy = false; u.held(nullptr); } } bg{ busy_u };
     busy_u.held((void *)1);
     g_reg_sync_busy = true;
     tt_reg_system reg_sys_;   /* the Audio Endpoint Builder's own store, also for a filtered token (titania.h) */
@@ -6746,6 +6745,12 @@ void sync_endpoint_registry(bool only_if_dirty)
             { "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},4", sz(e.guid) },                    /* PKEY_AudioEndpoint_GUID */
         });
     }
+}
+void sync_endpoint_registry(bool only_if_dirty)
+{
+    if (g_reg_sync_busy) return;
+    tt::UnwindUndo busy_u(nullptr, [](void *p) { if (p) g_reg_sync_busy = false; }, false);
+    sync_endpoint_registry_with_undo(only_if_dirty, busy_u);
 }
 
 class DeviceEnumerator final : public tt::Com<DeviceEnumerator, IMMDeviceEnumerator> {
@@ -6921,8 +6926,8 @@ bool tt_audio_ensure_mmdevices_registry()
             g_reg_sync_busy = true;
             backend_init();
             g_reg_sync_busy = false;
-            busy_u.end();
-            sync_endpoint_registry(false);
+            busy_u.held(nullptr);
+            sync_endpoint_registry_with_undo(false, busy_u);
             __atomic_store_n(&done, true, __ATOMIC_RELEASE);
         }
     }

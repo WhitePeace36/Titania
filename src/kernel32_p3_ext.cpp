@@ -36,6 +36,7 @@ extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread u
 #include "util/stdcall_takes.h"
 #include "util/ascii.h"
 #include "util/byte_lock.h"
+#include "util/unflocked_mmap.h"
 #include "util/code_ptr.h"
 #include "util/handle_rights.h"
 #include "util/unwind_lock.h"
@@ -3861,7 +3862,7 @@ tt_object *tt_mailslot_import(int fd, const char *path, uint32_t flags, DWORD ac
     if (io_fd < 0) io_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
     if (io_fd < 0) { close(fd); return nullptr; }
 
-    void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, io_fd, 0);
+    void *m = tt::mmap_unflocked(io_fd, 4096, PROT_READ | PROT_WRITE);
     if (m == MAP_FAILED) { close(io_fd); close(fd); return nullptr; }
     auto *hdr = (mailslot_shm_hdr *)m;
     if (hdr->magic != MAILSLOT_SHM_MAGIC) { munmap(m, 4096); close(io_fd); close(fd); return nullptr; }
@@ -3979,7 +3980,7 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
             close(io_fd); io_fd = -1;
             break;
         }
-        void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, io_fd, 0);
+        void *m = tt::mmap_unflocked(io_fd, 4096, PROT_READ | PROT_WRITE);
         if (m == MAP_FAILED) {
             init_errno = errno ? errno : ENOMEM;
             unlink(shm_path.c_str());
@@ -4255,7 +4256,7 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     mailslot_shm_hdr *hdr = nullptr;
     std::vector<BYTE> sd;
     if (ok) {
-        void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void *m = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE);
         if (m == MAP_FAILED) {
             ok = false;
         } else {

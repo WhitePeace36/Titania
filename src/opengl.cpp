@@ -4163,10 +4163,9 @@ static void gl_destroy_waiter_undo(void *p)
     tt::PlainLock lk(gl_lock);
     if (s->destroy_waiters > 0) s->destroy_waiters--;
 }
-static void wait_in_swap_locked(glsurf *s)
+static void wait_in_swap_locked(glsurf *s, tt::UnwindUndo &dw_undo)
 {
     if (s->in_swap <= 0) return;
-    tt::UnwindUndo dw_undo(nullptr, gl_destroy_waiter_undo, /*at_end=*/true);
     {
         tt::NoStop ns;
         s->destroy_waiters++;
@@ -4179,7 +4178,7 @@ static void wait_in_swap_locked(glsurf *s)
         if (pthread_cond_clockwait(&gl_cond, &gl_lock, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
     {
         tt::NoStop ns;
-        dw_undo.end();
+        dw_undo.held(nullptr);
         if (s->destroy_waiters > 0) s->destroy_waiters--;
     }
 }
@@ -4193,6 +4192,7 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
     EGLContext rebind_ctx = EGL_NO_CONTEXT;
     EGLenum rebind_api = EGL_NONE;
     glsurf *rebind_pin = nullptr, *rebind_old = nullptr;
+    tt::UnwindUndo dw_undo(nullptr, gl_destroy_waiter_undo, /*at_end=*/true);
     pthread_mutex_lock(&gl_lock);
     if (auto it = keep_format ? win_format_dc.end() : win_format_dc.find(hwnd); it != win_format_dc.end()) {
         HDC dc = it->second;
@@ -4212,7 +4212,7 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
              * swap outlives the wait, unlink role ownership from ww now (so tt_wl_destroy never touches
              * wl_surface/subsurface) and tear down those role objects once --s->in_swap == 0. */
             glsurf_ref_locked(s);
-            wait_in_swap_locked(s);
+            wait_in_swap_locked(s, dw_undo);
             if (s->in_swap > 0) defer_detach_wayland_locked(s);
             else detach_wayland_locked(s);
             s->frame_pending = false;
@@ -4228,7 +4228,7 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
         syscall(SYS_futex, &s->frame_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
         /* Wait briefly for any actively running h_eglSwapBuffers() to return before tearing down
          * wl_subsurface / wl_surface, so a concurrent subsurface commit never races compositor destroy. */
-        wait_in_swap_locked(s);
+        wait_in_swap_locked(s, dw_undo);
         if (cur_draw != s && cur_read == s && cur_draw && cur_ctx) {
             /* Read window destroyed while draw window is still alive: keep draw surface bound. */
             rebind_old = cur_read;

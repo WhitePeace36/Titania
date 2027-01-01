@@ -4406,6 +4406,8 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
     bool old_hic_begun = false;
     HANDLE old_pal = nullptr;
     BOOL result = FALSE;
+    tt::BoxVec<uint8_t> in_hdr_box, out_hdr_box;   /* copies: the codec can call DrawDibBegin or DrawDibEnd with the same handle */
+    tt::CallRefs draw_refs;
 
     {
         tt::UnwindLock op(ref.ptr->op_mtx);   /* (a codec of the program can fail in it, or at the program's picture) */
@@ -4448,7 +4450,6 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
         if (!hdc && (wFlags & DDF_SAME_HDC_)) hdc = dd->hdc;
 
         bool need_begin = false;
-        tt::BoxVec<uint8_t> in_hdr_box, out_hdr_box;   /* copies: the codec can call DrawDibBegin or DrawDibEnd with the same handle */
         if (!in_hdr_box.v || !out_hdr_box.v) return FALSE;
         std::vector<uint8_t> &in_hdr = *in_hdr_box.v, &out_hdr = *out_hdr_box.v;
         BITMAPINFOHEADER_ *eff_bi = !bi_snap.empty() ? (BITMAPINFOHEADER_ *)bi_snap.data() : nullptr;
@@ -4499,7 +4500,6 @@ static WINAPI BOOL tt_DrawDibDraw(HANDLE hdd, HDC hdc, int xDst, int yDst, int d
             size_t out_img_bytes = 0;
             if (!dib_image_bytes(out_bi, &out_img_bytes)) break;
 
-            tt::CallRefs draw_refs;
             uint8_t *frame_raw = (uint8_t *)tt_heap_alloc(out_img_bytes, true);
             if (!frame_raw) break;
             draw_refs.hold(frame_raw, [](void *p) { tt_heap_free(p); });

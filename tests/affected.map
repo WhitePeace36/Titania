@@ -30368,3 +30368,17 @@ src/amd_adl.cpp                        ^test_h83_p0_wsi2_1440\b
 src/amd_ags.cpp                        ^test_h83_p0_wsi2_1440\b
 src/amd_gpu.cpp                        ^test_h83_p0_wsi2_1440\b
 tests/test_h83_p0_wsi2_1440.c          ^test_h83_p0_wsi2_1440\b
+src/oledrag.cpp                        ^test_h83_p0_dlk1_1440\b
+src/mmio.cpp                           ^test_h83_p0_dlk1_1440\b
+src/opengl.cpp                         ^test_h83_p0_dlk1_1440\b
+src/winmm_mci.cpp                      ^test_h83_p0_dlk1_1440\b
+src/msvfw32.cpp                        ^test_h83_p0_dlk1_1440\b
+src/d2d1_target.cpp                    ^test_h83_p0_dlk1_1440\b
+src/d2d1_effect_render.cpp             ^test_h83_p0_dlk1_1440\b
+src/quartz.cpp                         ^test_h83_p0_dlk1_1440\b
+src/dshow_base.cpp                     ^test_h83_p0_dlk1_1440\b
+src/dshow_classes.cpp                  ^test_h83_p0_dlk1_1440\b
+src/audio.cpp                          ^test_h83_p0_dlk1_1440\b
+src/kernel32_p3_ext.cpp                ^test_h83_p0_dlk1_1440\b
+src/pipe.cpp                           ^test_h83_p0_dlk1_1440\b
+tests/test_h83_p0_dlk1_1440.c          ^test_h83_p0_dlk1_1440\b

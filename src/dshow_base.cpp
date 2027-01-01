@@ -1800,6 +1800,7 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
     DShowRef drop, failed;
     AM_MEDIA_TYPE old_mt = {};
     HRESULT hr = S_OK;
+    tt::CallEntry u(connect_unwound);
     {
         tt::UnwindLock l(filter_->lock_);
         if (peer_) hr = VFW_E_ALREADY_CONNECTED;
@@ -1809,7 +1810,6 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
             if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
             else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
             else {
-                tt::CallEntry u(connect_unwound);
                 {
                     tt::NoStop ns;
                     refs.give(connector);
@@ -1821,20 +1821,19 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
                 }
                 delete mt_local;
                 hr = on_connect(connector);
-                if (hr < 0) {
+                {
                     tt::NoStop ns;
-                    if (peer_ == connector) {
+                    if (hr < 0 && peer_ == connector) {
                         peer_ = nullptr;
                         failed = slot_take(&peer_);
                         old_mt = mt_; memset(&mt_, 0, sizeof mt_);
                     }
-                    u.pop();
-                } else {
-                    u.pop();
+                    u.held(nullptr);
                 }
             }
         }
     }
+    u.pop();
     if (old_mt.pUnk) weak_drain(&mt_);
     mt_free(&old_mt);
     failed.reset();
@@ -2014,35 +2013,40 @@ HRESULT BaseFilter::Stop()
     cond_broadcast();
     return hr;
 }
+static HRESULT base_filter_pause_locked(BaseFilter *self, tt::CallRefs &refs)
+{
+    if (self->state_ == State_Paused) return self->intermediate() == S_OK ? S_OK : S_FALSE;
+    bool from_stop = self->state_ == State_Stopped;
+    if (from_stop)
+        for (BasePin *p : self->pins_) {
+            if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, true, refs);
+        }
+    HRESULT hr = self->on_pause();
+    if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
+        if (from_stop)
+            for (BasePin *p : self->pins_) {
+                if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, false, refs);
+            }
+        return hr;
+    }
+    self->state_ = State_Paused;
+    self->cond_broadcast();
+    return hr;
+}
 HRESULT BaseFilter::Pause()
 {
     FilterPin self_pin(this);
     tt::CallRefs refs;
     tt::UnwindLock l(lock_);
-    if (state_ == State_Paused) return intermediate() == S_OK ? S_OK : S_FALSE;
-    bool from_stop = state_ == State_Stopped;
-    if (from_stop)
-        for (BasePin *p : pins_) {
-            if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, true, refs);
-        }
-    HRESULT hr = on_pause();
-    if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
-        if (from_stop)
-            for (BasePin *p : pins_) {
-                if (p->dir_ == PINDIR_OUTPUT) pin_and_call_alloc(((OutputPin *)p)->alloc_, false, refs);
-            }
-        return hr;
-    }
-    state_ = State_Paused;
-    cond_broadcast();
-    return hr;
+    return base_filter_pause_locked(this, refs);
 }
 HRESULT BaseFilter::Run(REFERENCE_TIME start)
 {
     FilterPin self_pin(this);
+    tt::CallRefs refs;
     tt::UnwindLock l(lock_);
     HRESULT hr = S_OK;
-    if (state_ == State_Stopped) { hr = Pause(); if (hr < 0) return hr; }
+    if (state_ == State_Stopped) { hr = base_filter_pause_locked(this, refs); if (hr < 0) return hr; }
     start_ = start;
     if (state_ == State_Running) return S_OK;
     hr = on_run();

@@ -9318,7 +9318,7 @@ void tt_pipe_enum(void (*cb)(const char *name, uint32_t cur_inst, uint32_t max_i
             struct stat st;
             uint32_t magic = 0;   /* read, not mapped: a file of a killed maker may have no pages */
             if (!fstat(fd, &st) && st.st_size >= 0 && (uint64_t)st.st_size >= (uint64_t)sizeof(ns_page) && tt_pread_all(fd, &magic, sizeof magic, 0) && magic == NS_MAGIC) {
-                void *m = mmap(NULL, sizeof(ns_page), PROT_READ, MAP_SHARED, fd, 0);
+                void *m = tt::mmap_unflocked(fd, sizeof(ns_page), PROT_READ);
                 if (m != MAP_FAILED) {
                     const ns_page *pg = (const ns_page *)m;
                     if (pg->name[0] != '\0' && strncmp(pg->name, "<unnamed>\\", 10) != 0) {
