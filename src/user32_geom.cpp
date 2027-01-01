@@ -2145,7 +2145,8 @@ static HWND bg_focus_swap_queue(DWORD tid, HWND nh)
             if (!nh) bg_focus_map.erase(it);
             else it->second = nh;
         } else if (nh) {
-            bg_focus_map[t] = nh;
+            if (tt::try_hash_insert_probe(bg_focus_map))
+                bg_focus_map[t] = nh;
         }
     }
     __atomic_store_n(&bg_focus_nonempty, bg_focus_map.empty() ? 0 : 1, __ATOMIC_RELEASE);

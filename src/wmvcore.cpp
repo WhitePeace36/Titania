@@ -788,10 +788,11 @@ static HRESULT setting_access_hr(signed char code, bool async)
 struct AllocBox {
     IWMReaderAllocatorEx_ *p;
     LONG refs;
+    AllocBox *drop_next = nullptr;
     static AllocBox *make(IWMReaderAllocatorEx_ *a)
     {
         if (!a || !tt::com_addref_safe(a)) return nullptr;
-        AllocBox *b = new (std::nothrow) AllocBox{ a, 1 };
+        AllocBox *b = new (std::nothrow) AllocBox{ a, 1, nullptr };
         if (!b) tt::com_release_safe(a);
         return b;
     }
@@ -2046,7 +2047,11 @@ public:
         asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
         std::vector<WORD> snap;
-        { tt::ScopedLock l(lock_); snap = streams_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
+            snap.assign(streams_.begin(), streams_.end());
+        }
         if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
         *count = (WORD)snap.size();
         if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WORD));
@@ -2056,7 +2061,10 @@ public:
     {
         if (!num || num > 63) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
-        if (std::find(streams_.begin(), streams_.end(), num) == streams_.end()) streams_.push_back(num);
+        if (std::find(streams_.begin(), streams_.end(), num) == streams_.end()) {
+            if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
+            streams_.push_back(num);
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveStream(WORD num) override
@@ -2099,7 +2107,11 @@ public:
         asm volatile("" : "+r"(cap));
         if (arr && cap && !tt_mem_writable(arr, (size_t)cap * sizeof(WORD))) return E_POINTER;
         std::vector<WORD> snap;
-        { tt::ScopedLock l(lock_); snap = streams_; }
+        {
+            tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(snap, streams_.size())) return E_OUTOFMEMORY;
+            snap.assign(streams_.begin(), streams_.end());
+        }
         if (arr && cap < snap.size()) { *count = (WORD)snap.size(); return ASF_E_BUFFERTOOSMALL; }
         *count = (WORD)snap.size();
         if (arr && !snap.empty()) memcpy(arr, snap.data(), snap.size() * sizeof(WORD));
@@ -2109,7 +2121,10 @@ public:
     {
         if (!num || num > 63) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
-        if (std::find(streams_.begin(), streams_.end(), num) == streams_.end()) streams_.push_back(num);
+        if (std::find(streams_.begin(), streams_.end(), num) == streams_.end()) {
+            if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) return E_OUTOFMEMORY;
+            streams_.push_back(num);
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveStream(WORD num) override
@@ -2318,7 +2333,11 @@ public:
         DWORD core_idx = 0;
         if (c_) {
             std::vector<WORD> rem;
-            { tt::ScopedLock l(plock_); rem = removed_core_streams_; }
+            {
+                tt::ScopedLock l(plock_);
+                if (!tt::try_vec_grow(rem, removed_core_streams_.size())) return E_OUTOFMEMORY;
+                rem.assign(removed_core_streams_.begin(), removed_core_streams_.end());
+            }
             StreamConfig *sc = nullptr;
             bool matched = false;
             {
@@ -2437,6 +2456,7 @@ public:
             if (found) {
                 tt::ScopedLock l(plock_);
                 if (std::find(removed_core_streams_.begin(), removed_core_streams_.end(), n) == removed_core_streams_.end()) {
+                    if (!tt::try_vec_grow(removed_core_streams_, removed_core_streams_.size() + 1u)) return E_OUTOFMEMORY;
                     removed_core_streams_.push_back(n);
                     return S_OK;
                 }
@@ -2461,8 +2481,15 @@ public:
         self_pin.hold(self_);
         auto *box = tt::ComBoxNode<IWMStreamConfig_>::retain(cfg);
         if (!box) return E_OUTOFMEMORY;
-        tt::ScopedLock l(plock_);
-        extra_streams_.push_back(box);
+        bool ok = false;
+        {
+            tt::ScopedLock l(plock_);
+            if (tt::try_vec_grow(extra_streams_, extra_streams_.size() + 1u)) {
+                extra_streams_.push_back(box);
+                ok = true;
+            }
+        }
+        if (!ok) { box->unpin(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT reconfig_stream(IWMStreamConfig_ *cfg)
@@ -2510,7 +2537,15 @@ public:
         self_pin.hold(self_);
         auto *b = tt::ComBoxNode<tt::IUnknown>::retain(me);
         if (!b) return E_OUTOFMEMORY;
-        tt::ScopedLock l(plock_); mutexes_.push_back(b);
+        bool ok = false;
+        {
+            tt::ScopedLock l(plock_);
+            if (tt::try_vec_grow(mutexes_, mutexes_.size() + 1u)) {
+                mutexes_.push_back(b);
+                ok = true;
+            }
+        }
+        if (!ok) { b->unpin(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT remove_mutex(tt::IUnknown *me)
@@ -2558,7 +2593,15 @@ public:
         self_pin.hold(self_);
         auto *b = tt::ComBoxNode<tt::IUnknown>::retain(bs);
         if (!b) return E_OUTOFMEMORY;
-        tt::ScopedLock l(plock_); bw_shares_.push_back(b);
+        bool ok = false;
+        {
+            tt::ScopedLock l(plock_);
+            if (tt::try_vec_grow(bw_shares_, bw_shares_.size() + 1u)) {
+                bw_shares_.push_back(b);
+                ok = true;
+            }
+        }
+        if (!ok) { b->unpin(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT remove_bw(tt::IUnknown *bs)
@@ -3032,23 +3075,51 @@ public:
         if (desc && dcap && !tt_mem_writable(desc, (size_t)dcap * sizeof(WCHAR))) return E_POINTER;
         if (info && icap && !tt_mem_writable(info, icap)) return E_POINTER;
         CodecInfo ci;
+        bool from_stream = false;
+        bool s_video = false;
+        DWORD s_w = 0, s_h = 0, s_br = 0, s_rate = 0, s_ch = 0;
         {
             tt::UnwindLock l(c_->lock);
             if (!open_ok()) return NS_E_INVALID_REQUEST;
             if (index >= c_->streams.size()) {
                 size_t ei = index - c_->streams.size();
                 if (ei >= c_->extra_codecs.size()) return E_INVALIDARG;
-                ci = c_->extra_codecs[ei];
+                const CodecInfo &src = c_->extra_codecs[ei];
+                if (!tt::try_str_reserve(ci.name, src.name.size()) ||
+                    !tt::try_str_reserve(ci.desc, src.desc.size()) ||
+                    !tt::try_vec_grow(ci.info, src.info.size()))
+                    return E_OUTOFMEMORY;
+                ci.name.assign(src.name);
+                ci.desc.assign(src.desc);
+                ci.type = src.type;
+                ci.info.assign(src.info.begin(), src.info.end());
             } else {
                 const WmStream &s = c_->streams[index];
-                ci.name = s.codec_name.empty() ? std::string("Unknown") : s.codec_name;
-                ci.desc = s.video ? std::to_string(s.width) + "x" + std::to_string(s.height)
-                                  : std::to_string(s.bitrate / 1000) + " kbps, " + std::to_string(s.rate / 1000) + " kHz, " +
-                                    (s.channels == 1 ? "mono" : s.channels == 2 ? "stereo" : std::to_string(s.channels) + " channels");
-                ci.type = s.video ? 1 /* WMT_CODECINFO_VIDEO */ : 0 /* WMT_CODECINFO_AUDIO */;
+                const char *cname = s.codec_name.empty() ? "Unknown" : s.codec_name.c_str();
+                size_t clen = s.codec_name.empty() ? 7u : s.codec_name.size();
                 WORD n = s.video ? 4 : 2;
+                if (!tt::try_str_reserve(ci.name, clen) || !tt::try_vec_grow(ci.info, n))
+                    return E_OUTOFMEMORY;
+                ci.name.assign(cname, clen);
+                ci.type = s.video ? 1 /* WMT_CODECINFO_VIDEO */ : 0 /* WMT_CODECINFO_AUDIO */;
                 DWORD id = s.video ? s.native.format<VIDEOINFOHEADER_>()->bmiHeader.biCompression : s.native.format<WAVEFORMATEX_>()->wFormatTag;
                 ci.info.assign((const BYTE *)&id, (const BYTE *)&id + n);
+                from_stream = true;
+                s_video = s.video;
+                s_w = s.width; s_h = s.height; s_br = s.bitrate; s_rate = s.rate; s_ch = s.channels;
+            }
+        }
+        if (from_stream) {
+            char dbuf[128];
+            int dn = s_video
+                ? snprintf(dbuf, sizeof dbuf, "%ux%u", (unsigned)s_w, (unsigned)s_h)
+                : (s_ch == 1 ? snprintf(dbuf, sizeof dbuf, "%u kbps, %u kHz, mono", (unsigned)(s_br / 1000), (unsigned)(s_rate / 1000))
+                   : s_ch == 2 ? snprintf(dbuf, sizeof dbuf, "%u kbps, %u kHz, stereo", (unsigned)(s_br / 1000), (unsigned)(s_rate / 1000))
+                               : snprintf(dbuf, sizeof dbuf, "%u kbps, %u kHz, %u channels", (unsigned)(s_br / 1000), (unsigned)(s_rate / 1000), (unsigned)s_ch));
+            if (dn > 0) {
+                size_t dlen = (size_t)dn < sizeof(dbuf) ? (size_t)dn : sizeof(dbuf) - 1u;
+                if (!tt::try_str_reserve(ci.desc, dlen)) return E_OUTOFMEMORY;
+                ci.desc.assign(dbuf, dlen);
             }
         }
         HRESULT hr = copy_wstr(ci.name, name, &ncap);
@@ -3087,8 +3158,10 @@ public:
             WORD sidx = 0;
             for (size_t i = 0; i < c_->attrs.size(); i++) {
                 if (c_->attrs[i].stream != stream) continue;
-                if ((!name || c_->attrs[i].name == n) && (!lang || c_->attrs[i].lang == lang_val))
+                if ((!name || c_->attrs[i].name == n) && (!lang || c_->attrs[i].lang == lang_val)) {
+                    if (!tt::try_vec_grow(found, found.size() + 1u)) return E_OUTOFMEMORY;
                     found.push_back(sidx);
+                }
                 sidx++;
             }
         }
@@ -3606,9 +3679,14 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
                     }
                     LONGLONG now = now_100ns();
                     LONGLONG earliest = INT64_MAX;
+                    bool fire_oom = false;
                     for (size_t i = 0; i < st->items.size(); ) {
                         RefClockState::Advise &a = st->items[i];
                         if (a.due <= now) {
+                            if (!tt::try_vec_grow(fire, fire.size() + 1u)) {
+                                fire_oom = true;
+                                break;
+                            }
                             fire.push_back({ a.h, a.periodic });
                             if (a.periodic) {
                                 if (a.period > 0) {
@@ -3636,7 +3714,8 @@ class RefClockStub final : public TearOff<IReferenceClock_> {
                         st->signaling = true;
                         break;
                     }
-                    int64_t dl_ns = (earliest <= 0) ? 0
+                    int64_t dl_ns = fire_oom ? (now < INT64_MAX / 100LL - 10000LL ? (now * 100LL + 1000000LL) : -1)
+                        : (earliest <= 0) ? 0
                         : (earliest >= INT64_MAX / 100LL) ? -1
                         : (earliest * 100LL);
                     tt_cond_wait_look(&st->cv, &st->lock, dl_ns);
@@ -4222,19 +4301,19 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        std::vector<AllocBox *> old_allocs;
+        AllocBox *old_allocs = nullptr;
         IMFSourceReader_ *old_mf = nullptr;
         {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return NS_E_INVALID_REQUEST;
             for (auto &s : core_.streams) {
-                if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
-                if (s.alloc_output) { old_allocs.push_back(s.alloc_output); s.alloc_output = nullptr; }
+                if (s.alloc_stream) { s.alloc_stream->drop_next = old_allocs; old_allocs = s.alloc_stream; s.alloc_stream = nullptr; }
+                if (s.alloc_output) { s.alloc_output->drop_next = old_allocs; old_allocs = s.alloc_output; s.alloc_output = nullptr; }
             }
             old_mf = core_.close_detach();
         }
         if (old_mf) tt::com_release_safe(old_mf);
-        for (AllocBox *b : old_allocs) b->release();
+        while (old_allocs) { AllocBox *b = old_allocs; old_allocs = b->drop_next; b->drop_next = nullptr; b->release(); }
         return S_OK;
     }
     HRESULT WINAPI SetRange(QWORD start, LONGLONG duration) override
@@ -5458,7 +5537,12 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
             if (!tt_peek_guest_wstr(path, pw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
             if (pw.empty()) return E_INVALIDARG;
             std::string src_path;
-            { tt::ScopedLock l(s_->lock); if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST; src_path = s_->open_path; }
+            {
+                tt::ScopedLock l(s_->lock);
+                if (!s_->thread || s_->closing) return NS_E_INVALID_REQUEST;
+                if (!tt::try_str_reserve(src_path, s_->open_path.size())) return E_OUTOFMEMORY;
+                src_path.assign(s_->open_path);
+            }
             if (src_path.empty()) return NS_E_INVALID_REQUEST;
             char *dst_path = tt_mf_unix_url((const WCHAR *)pw.c_str());
             if (!dst_path) return E_INVALIDARG;
@@ -6684,18 +6768,18 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        std::vector<AllocBox *> old_allocs;
+        AllocBox *old_allocs = nullptr;
         {
             tt::UnwindLock l(core_.lock);
             if (!core_.is_open()) return S_OK;
             for (auto &s : core_.streams) {
-                if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
-                if (s.alloc_output) { old_allocs.push_back(s.alloc_output); s.alloc_output = nullptr; }
+                if (s.alloc_stream) { s.alloc_stream->drop_next = old_allocs; old_allocs = s.alloc_stream; s.alloc_stream = nullptr; }
+                if (s.alloc_output) { s.alloc_output->drop_next = old_allocs; old_allocs = s.alloc_output; s.alloc_output = nullptr; }
             }
             core_.close();
             edit_path_.clear();
         }
-        for (AllocBox *b : old_allocs) b->release();
+        while (old_allocs) { AllocBox *b = old_allocs; old_allocs = b->drop_next; b->drop_next = nullptr; b->release(); }
         return S_OK;
     }
     HRESULT WINAPI Flush() override
@@ -6905,6 +6989,11 @@ class Writer final : public IWMWriter_ {
             st->codecpar->bits_per_coded_sample = wfx.wBitsPerSample;
             st->codecpar->block_align = wfx.nBlockAlign;
             st->codecpar->bit_rate = bitrate ? (int64_t)bitrate : (int64_t)wfx.nAvgBytesPerSec * 8;
+        }
+        if (!tt::try_vec_grow(mux_streams_, mux_streams_.size() + 1u)) {
+            if (ms.sws) av.sws_freeContext(ms.sws);
+            if (ms.enc) av.avcodec_free_context(&ms.enc);
+            return E_OUTOFMEMORY;
         }
         mux_streams_.push_back(ms);
         return S_OK;
@@ -7536,7 +7625,10 @@ public:
         MediaType mt;
         if (!safe_copy_media_type(*(const WM_MEDIA_TYPE_ *)raw.p, mt)) return E_INVALIDARG;
         tt::UnwindLock l(core_.lock);
-        if (input_types_.size() <= idx) input_types_.resize(idx + 1);
+        if (input_types_.size() <= idx) {
+            if (!tt::try_vec_grow(input_types_, (size_t)idx + 1u)) return E_OUTOFMEMORY;
+            input_types_.resize(idx + 1);
+        }
         input_types_[idx] = std::move(mt);
         return S_OK;
     }
@@ -7579,12 +7671,19 @@ public:
             tt::NoStop ns;
             tt::UnwindLock l(core_.lock);
             if (writing_ || starting_) return NS_E_INVALID_REQUEST;
+            if (!tt::try_str_reserve(ctx->out_path, output_path_.size()) ||
+                !tt::try_vec_grow(ctx->overrides, input_types_.size()))
+                return E_OUTOFMEMORY;
+            for (const auto &src_mt : input_types_) {
+                MediaType cp = src_mt;
+                if (!src_mt.fmt.empty() && cp.fmt.empty()) return E_OUTOFMEMORY;
+                ctx->overrides.push_back(std::move(cp));
+            }
+            ctx->out_path.assign(output_path_);
             starting_ = true;
             start_guard.held(this);
-            ctx->out_path = output_path_;
             prof = profile_;
             if (prof) { prof->pin(); prof_guard.held(prof); }
-            ctx->overrides = input_types_;
         }
         auto cancel_start = [&] { tt::NoStop ns; tt::UnwindLock l(core_.lock); start_guard.end(); starting_ = false; };
         if (prof) {
@@ -7644,12 +7743,17 @@ public:
                     mux_fmt_->pb = mux_io_;
                     mux_fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
                     if (ctx->descs.empty()) {
-                        StreamDesc def{};
-                        def.mt.mt.majortype = MFMediaType_Audio;
-                        def.snum = 1;
-                        ctx->descs.push_back(std::move(def));
+                        if (!tt::try_vec_grow(ctx->descs, 1u)) {
+                            free_mux_locked(false, nullptr);
+                            mhr = E_OUTOFMEMORY;
+                        } else {
+                            StreamDesc def{};
+                            def.mt.mt.majortype = MFMediaType_Audio;
+                            def.snum = 1;
+                            ctx->descs.push_back(std::move(def));
+                        }
                     }
-                    for (const auto &sd : ctx->descs) {
+                    if (mhr == S_OK) for (const auto &sd : ctx->descs) {
                         HRESULT shr = add_mux_stream_locked(sd.mt, sd.bitrate, sd.snum);
                         if (shr < 0) { free_mux_locked(false, nullptr); mhr = shr; break; }
                     }

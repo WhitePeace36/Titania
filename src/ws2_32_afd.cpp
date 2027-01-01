@@ -107,6 +107,7 @@ struct tt_ws2::afd_poll {
     bool timer_detached;
     afd_poll *owner_next, *owner_prev;
     afd_poll *issuer_next, *issuer_prev;
+    afd_poll *done_next;
     size_t heap_idx;                       /* index in timed_heap, SIZE_MAX if untimed/unlinked */
     afd_ent inline_ent;                    /* inline entry when n == 1 (avoids 2nd heap alloc) */
 };
@@ -331,12 +332,14 @@ static void heap_sift_down(size_t i)
         i = sm;
     }
 }
-static void timed_push_locked(afd_poll *p)
+static bool timed_push_locked(afd_poll *p)
 {
+    if (!tt::try_vec_grow(timed_heap, timed_heap.size() + 1u)) return false;
     p->heap_idx = timed_heap.size();
     timed_heap.push_back(p);
     heap_sift_up(p->heap_idx);
     __atomic_store_n(&afd_next, timed_heap[0]->deadline, __ATOMIC_RELEASE);
+    return true;
 }
 static void timed_erase_locked(afd_poll *p)
 {
@@ -460,6 +463,19 @@ static void complete(afd_poll *p, bool sync)
     tt_overlapped_complete(p->owner, p->ov, p->status, len, sync);
     poll_release(p);
 }
+static void afd_finish_list(afd_poll *head)
+{
+    while (head) {
+        afd_poll *p = head;
+        head = p->done_next;
+        p->done_next = nullptr;
+        detach_poll(p);
+        bool coe = p->cancel_on_exit;
+        complete(p, false);
+        if (coe) __atomic_sub_fetch(&afd_exit_watch, 1, __ATOMIC_RELEASE);
+        finishing_end();
+    }
+}
 void tt_ws2::afd_finish(std::vector<afd_poll *> &v)
 {
     if (v.empty()) return;
@@ -482,6 +498,7 @@ static void afd_ready_flags(tt_sock *s, int f, int status, int rev, uint32_t ev,
             nx = e->next;
             if (!(f & e->mask)) continue;
             afd_poll *p = e->p;
+            if (!tt::try_vec_grow(out, out.size() + 1u)) break;
             if (!claim_poll(p)) continue;
             e->flags = f & e->mask; e->status = status;
             p->status = 0;
@@ -547,7 +564,9 @@ int64_t tt_ws2::afd_timeouts_ns(std::vector<afd_poll *> &out)
         return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
     }
     tt::ScopedLock l(timer_lock);
+    bool oom = false;
     while (!timed_heap.empty() && timed_heap[0]->deadline <= now) {
+        if (!tt::try_vec_grow(out, out.size() + 1u)) { oom = true; break; }
         afd_poll *p = timed_heap[0];
         bool won = claim_poll(p);
         timed_erase_locked(p);
@@ -557,6 +576,7 @@ int64_t tt_ws2::afd_timeouts_ns(std::vector<afd_poll *> &out)
             out.push_back(p);
         }
     }
+    if (oom && out.empty()) return 1000000;
     uint64_t t = timed_heap.empty() ? 0 : timed_heap[0]->deadline;
     if (!t) return -1;
     if (t <= now) return 0;
@@ -572,7 +592,7 @@ void tt_afd_thread_exit(uint64_t issuer_serial)
         wait_reactor_finishing();
         return;
     }
-    std::vector<afd_poll *> out;
+    afd_poll *out_head = nullptr;
     {
         tt::ScopedLock l(sh.m);
         size_t b = issuer_bucket_idx(issuer_serial);
@@ -582,14 +602,15 @@ void tt_afd_thread_exit(uint64_t issuer_serial)
                 issuer_unlink_locked(sh, p);
                 p->issuer_detached = true;
                 p->status = S_CANCELLED;
-                out.push_back(p);
+                p->done_next = out_head;
+                out_head = p;
             }
         }
     }
-    afd_finish(out);
+    afd_finish_list(out_head);
     wait_reactor_finishing();
 }
-static void afd_cancel_owner(tt_object *o, void *ov, tt_thread *only, std::vector<afd_poll *> &out)
+static void afd_cancel_owner(tt_object *o, void *ov, tt_thread *only, afd_poll *&out_head)
 {
     afd_owner_shard &sh = owner_shards[owner_shard_idx(o)];
     if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return;
@@ -601,17 +622,18 @@ static void afd_cancel_owner(tt_object *o, void *ov, tt_thread *only, std::vecto
             owner_unlink_locked(sh, p);
             p->owner_detached = true;
             p->status = S_CANCELLED;
-            out.push_back(p);
+            p->done_next = out_head;
+            out_head = p;
         }
     }
 }
 /* the polls issued on a handle (CancelIo(Ex), or its last close: all) */
 bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)
 {
-    std::vector<afd_poll *> out;
-    afd_cancel_owner(o, ov, only, out);
-    bool any = !out.empty();
-    afd_finish(out);
+    afd_poll *out_head = nullptr;
+    afd_cancel_owner(o, ov, only, out_head);
+    bool any = out_head != nullptr;
+    afd_finish_list(out_head);
     return any;
 }
 /* s->m held: arming the socket failed: the polls watching it end with the error */
@@ -620,6 +642,7 @@ void tt_ws2::afd_failed(tt_sock *s, DWORD status, std::vector<afd_poll *> &out)
     for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
         nx = e->next;
         afd_poll *p = e->p;
+        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         bool won = claim_poll(p);
         if (won) {
             e->detached = true;
@@ -635,6 +658,7 @@ void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
     for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
         nx = e->next;
         afd_poll *p = e->p;
+        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         bool won = claim_poll(p);
         if (won) {
             e->detached = true;
@@ -814,6 +838,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         int f_hit = 0;
         afd_poll *p = nullptr;
         std::vector<afd_poll *> done;
+        afd_poll *done_head = nullptr;
         bool wake = false;
         {
             tt::NoSuspend ns;
@@ -834,7 +859,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                     return (NTSTATUS)0xC000009A;
                 }
                 *p = { &r->ov, o, issuer, out, h, 0, 1, nullptr, 0, 2, cancel_on_exit, 0, 0,
-                       false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
+                       false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
                 p->e = &p->inline_ent;
                 __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                 __atomic_add_fetch(&so->refs, 1, __ATOMIC_ACQ_REL);
@@ -871,8 +896,14 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                     tt::ScopedLock l(timer_lock);
                     if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
                         uint64_t prev_next = afd_next;
-                        timed_push_locked(p);
-                        if (!prev_next || p->deadline < prev_next) wake = true;
+                        if (timed_push_locked(p)) {
+                            if (!prev_next || p->deadline < prev_next) wake = true;
+                        } else if (claim_poll(p)) {
+                            p->timer_detached = true;
+                            p->status = 0xC0000017u /* STATUS_NO_MEMORY */;
+                            p->done_next = done_head;
+                            done_head = p;
+                        }
                     }
                 }
                 if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
@@ -884,7 +915,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                                 if (e->p == old) { e->detached = true; unlink_ent_locked(s, e); }
                             }
                             old->status = 0;
-                            done.push_back(old);
+                            old->done_next = done_head;
+                            done_head = old;
                         } else {
                             s->afd_main = nullptr;
                         }
@@ -900,7 +932,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                     pthread_mutex_unlock(&s->m);
                 }
                 if (o->u.file.sock && !o->u.file.sock->type && __atomic_load_n(&o->u.file.sock->closed, __ATOMIC_SEQ_CST))
-                    afd_cancel_owner(o, nullptr, nullptr, done);
+                    afd_cancel_owner(o, nullptr, nullptr, done_head);
                 poll_release(p);
                 if (wake) {
                     uint64_t one = 1;
@@ -908,6 +940,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                     do { w = write(ep_wake, &one, 8); } while (w < 0 && errno == EINTR);
                     (void)w;
                 }
+                afd_finish_list(done_head);
                 afd_finish(done);
                 *err = 997;
                 return 0x103;
@@ -1026,7 +1059,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     afd_poll *p = afd_poll_alloc();
     if (!p) return (NTSTATUS)0xC000009A;
     *p = { &r->ov, o, issuer, out, h, 0, h.count, nullptr, 0, 2, cancel_on_exit, 0, 0,
-           false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
+           false, false, false, false, false, nullptr, nullptr, nullptr, nullptr, nullptr, SIZE_MAX, {} };
     if (h.count == 1) {
         p->e = &p->inline_ent;
     } else {
@@ -1044,6 +1077,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         p->deadline = mono_ns() + capped * 100;
     }
     std::vector<afd_poll *> done;
+    afd_poll *done_head = nullptr;
     bool wake = false;
     __atomic_store_n(&r->ov.Internal, (ULONG_PTR)0x103 /* STATUS_PENDING */, __ATOMIC_RELEASE);
     if (p->cancel_on_exit) __atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL);
@@ -1073,8 +1107,14 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         tt::ScopedLock l(timer_lock);
         if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
             uint64_t prev_next = afd_next;
-            timed_push_locked(p);
-            if (!prev_next || p->deadline < prev_next) wake = true;
+            if (timed_push_locked(p)) {
+                if (!prev_next || p->deadline < prev_next) wake = true;
+            } else if (claim_poll(p)) {
+                p->timer_detached = true;
+                p->status = 0xC0000017u /* STATUS_NO_MEMORY */;
+                p->done_next = done_head;
+                done_head = p;
+            }
         }
     }
     /* (level-triggered from here: link each socket under its own s->m, re-check readiness, and arm) */
@@ -1095,7 +1135,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                     p->e[i].flags = P_CLOSE;
                     p->status = 0;
                 }
-                done.push_back(p);
+                p->done_next = done_head;
+                done_head = p;
             }
             pthread_mutex_unlock(&s->m);
         } else {
@@ -1108,7 +1149,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                         if (e->p == old) { e->detached = true; unlink_ent_locked(s, e); }
                     }
                     old->status = 0;
-                    done.push_back(old);
+                    old->done_next = done_head;
+                    done_head = old;
                 } else {
                     s->afd_main = nullptr;
                 }
@@ -1130,7 +1172,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     }
     /* if \Device\Afd's last handle closed concurrently while linking, cancel the poll now */
     if (o->u.file.sock && !o->u.file.sock->type && __atomic_load_n(&o->u.file.sock->closed, __ATOMIC_SEQ_CST))
-        afd_cancel_owner(o, nullptr, nullptr, done);
+        afd_cancel_owner(o, nullptr, nullptr, done_head);
     poll_release(p);
     if (wake) {
         uint64_t one = 1;
@@ -1138,6 +1180,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         do { w = write(ep_wake, &one, 8); } while (w < 0 && errno == EINTR);
         (void)w;
     }
+    afd_finish_list(done_head);
     afd_finish(done);
     *err = 997;
     return 0x103;

@@ -22,6 +22,7 @@
 #include "util/unwind_lock.h"
 #include "util/fiber_tls.h"
 #include "util/win_id.h"
+#include "util/try_alloc.h"
 #include "proclist.h"
 #include <deque>
 #include <new>
@@ -582,27 +583,45 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
     if (ll_self || (mask != HOOK_LL_BUSY && (tt_thread_has_teb() || in_send_input))) return false;
     bool remote = ((mask & HOOK_BIT(WH_KEYBOARD_LL_)) && tt_shm_watch_has_other(2)) ||
                   ((mask & HOOK_BIT(WH_MOUSE_LL_)) && tt_shm_watch_has_other(3));
-    tt::ScopedLock l(ll_lock);
-    if (!(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & mask) && !remote) return false;
-    if (!ll_queue) {
-        std::deque<ll_event> *q = new (std::nothrow) std::deque<ll_event>;
-        if (!q) return false;
-        pthread_t t;
-        ll_queue = q;
-        if (pthread_create(&t, nullptr, ll_thread, nullptr)) { ll_queue = nullptr; delete q; return false; }
-        pthread_detach(t);
+    std::deque<ll_event> *new_q = nullptr;
+    if (!__atomic_load_n(&ll_queue, __ATOMIC_ACQUIRE) &&
+        tt::try_alloc_probe(sizeof(std::deque<ll_event>) + (sizeof(ll_event) > 512u ? sizeof(ll_event) : 512u) + 512u)) {
+        new_q = new (std::nothrow) std::deque<ll_event>;
     }
-    ll_event *last = ll_queue->empty() ? nullptr : &ll_queue->back();
-    if (merge != LL_KEEP && last && last->run == e.run && last->w == e.w && last->epoch == e.epoch && last->a == e.a) {
-        if (merge == LL_REPEAT) return true;
-        last->x = merge == LL_ADD ? last->x + e.x : e.x;
-        last->y = merge == LL_ADD ? last->y + e.y : e.y;
-        return true;
+    bool pushed = false;
+    {
+        tt::ScopedLock l(ll_lock);
+        if ((__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & mask) || remote) {
+            if (!ll_queue) {
+                if (!new_q) return false;
+                pthread_t t;
+                __atomic_store_n(&ll_queue, new_q, __ATOMIC_RELEASE);
+                if (pthread_create(&t, nullptr, ll_thread, nullptr)) {
+                    __atomic_store_n(&ll_queue, (std::deque<ll_event> *)nullptr, __ATOMIC_RELEASE);
+                    l.unlock();
+                    delete new_q;
+                    return false;
+                }
+                pthread_detach(t);
+                new_q = nullptr;
+            }
+            ll_event *last = ll_queue->empty() ? nullptr : &ll_queue->back();
+            if (merge != LL_KEEP && last && last->run == e.run && last->w == e.w && last->epoch == e.epoch && last->a == e.a) {
+                if (merge != LL_REPEAT) {
+                    last->x = merge == LL_ADD ? last->x + e.x : e.x;
+                    last->y = merge == LL_ADD ? last->y + e.y : e.y;
+                }
+                pushed = true;
+            } else if (tt::try_deque_push_ok(*ll_queue)) {
+                ll_queue->push_back(e);
+                __atomic_or_fetch(&hook_mask, HOOK_LL_BUSY, __ATOMIC_RELEASE);
+                pthread_cond_signal(&ll_cond);
+                pushed = true;
+            }
+        }
     }
-    ll_queue->push_back(e);
-    __atomic_or_fetch(&hook_mask, HOOK_LL_BUSY, __ATOMIC_RELEASE);
-    pthread_cond_signal(&ll_cond);
-    return true;
+    delete new_q;
+    return pushed;
 }
 
 /* ------------------------------------------------------------------ installing */

@@ -230,180 +230,209 @@ static void add_id_qual(prop &p, LONG id)
     LONG fl = WBEM_FLAVOR_FLAG_PROPAGATE_TO_INSTANCE | WBEM_FLAVOR_NOT_OVERRIDABLE | WBEM_FLAVOR_ORIGIN_PROPAGATED;
     p.quals.emplace_back("ID", v, fl);
 }
-static bool build_method_sigs(const std::string &cls, const std::string &method,
-                              object &in_obj, bool &has_in, object &out_obj, bool &has_out)
+static bool try_add_null(object &o, const char *n, int cim = CIM_STRING) noexcept
+{
+    size_t len = strlen(n);
+    std::string nm;
+    if (!tt::try_str_reserve(nm, len) || !tt::try_vec_grow(o.props, o.props.size() + 1u)) return false;
+    nm.assign(n, len);
+    o.props.push_back({ std::move(nm), cim, "", 0, true, 0.0, {}, 0, false, {}, {}, {} });
+    return true;
+}
+static bool try_add_id_qual(prop &p, LONG id) noexcept
+{
+    if (!tt::try_vec_grow(p.quals, p.quals.size() + 1u)) return false;
+    VARIANT v;
+    tt_VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = id;
+    LONG fl = WBEM_FLAVOR_FLAG_PROPAGATE_TO_INSTANCE | WBEM_FLAVOR_NOT_OVERRIDABLE | WBEM_FLAVOR_ORIGIN_PROPAGATED;
+    p.quals.emplace_back("ID", v, fl);
+    return true;
+}
+static bool try_init_params_obj(object &o) noexcept
+{
+    o = object{};
+    if (!tt::try_str_reserve(o.cls, 12u)) return false;
+    o.cls.assign("__PARAMETERS", 12u);
+    o.genus = WBEM_GENUS_CLASS;
+    return true;
+}
+static bool try_add_param(object &o, const char *n, int cim, LONG id = -1) noexcept
+{
+    if (!try_add_null(o, n, cim)) return false;
+    if (id >= 0 && !try_add_id_qual(o.props.back(), id)) return false;
+    return true;
+}
+static inline bool ieq_c(const char *a, const char *b) noexcept { return strcasecmp(a, b) == 0; }
+/* Returns 1 on match, 0 on unknown method, -1 on OOM. */
+static int build_method_sigs(const std::string &cls, const char *method,
+                             object &in_obj, bool &has_in, object &out_obj, bool &has_out) noexcept
 {
     has_in = false;
     has_out = false;
     if (ieq(cls, "Win32_Service")) {
-        out_obj = object{};
-        out_obj.cls = "__PARAMETERS";
-        out_obj.genus = WBEM_GENUS_CLASS;
-        if (ieq(method, "StartService") || ieq(method, "StopService") ||
-            ieq(method, "PauseService") || ieq(method, "ResumeService")) {
-            add_null(out_obj, "ReturnValue", CIM_UINT32);
+        if (ieq_c(method, "StartService") || ieq_c(method, "StopService") ||
+            ieq_c(method, "PauseService") || ieq_c(method, "ResumeService")) {
+            if (!try_init_params_obj(out_obj) || !try_add_param(out_obj, "ReturnValue", CIM_UINT32)) return -1;
             has_out = true;
-            return true;
+            return 1;
         }
-        if (ieq(method, "ChangeStartMode")) {
-            in_obj = object{};
-            in_obj.cls = "__PARAMETERS";
-            in_obj.genus = WBEM_GENUS_CLASS;
-            add_null(in_obj, "StartMode", CIM_STRING); add_id_qual(in_obj.props.back(), 0);
+        if (ieq_c(method, "ChangeStartMode")) {
+            if (!try_init_params_obj(in_obj) || !try_add_param(in_obj, "StartMode", CIM_STRING, 0) ||
+                !try_init_params_obj(out_obj) || !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+                return -1;
             has_in = true;
-            add_null(out_obj, "ReturnValue", CIM_UINT32);
             has_out = true;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     if (ieq(cls, "StdRegProv")) {
-        out_obj = object{};
-        out_obj.cls = "__PARAMETERS";
-        out_obj.genus = WBEM_GENUS_CLASS;
-        if (ieq(method, "CreateKey") || ieq(method, "DeleteKey") ||
-            ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue") ||
-            ieq(method, "GetDWORDValue") || ieq(method, "GetQWORDValue") ||
-            ieq(method, "GetBinaryValue") || ieq(method, "GetMultiStringValue") ||
-            ieq(method, "SetStringValue") || ieq(method, "SetExpandedStringValue") ||
-            ieq(method, "SetDWORDValue") || ieq(method, "SetQWORDValue") ||
-            ieq(method, "SetBinaryValue") || ieq(method, "SetMultiStringValue") ||
-            ieq(method, "DeleteValue") || ieq(method, "CheckAccess") ||
-            ieq(method, "EnumKey") || ieq(method, "EnumValues")) {
-            in_obj = object{};
-            in_obj.cls = "__PARAMETERS";
-            in_obj.genus = WBEM_GENUS_CLASS;
-            add_null(in_obj, "hDefKey", CIM_UINT32); add_id_qual(in_obj.props.back(), 0);
-            add_null(in_obj, "sSubKeyName", CIM_STRING); add_id_qual(in_obj.props.back(), 1);
-            if (ieq(method, "CheckAccess")) {
-                add_null(in_obj, "uRequired", CIM_UINT32); add_id_qual(in_obj.props.back(), 2);
-            } else if (!ieq(method, "CreateKey") && !ieq(method, "DeleteKey") &&
-                       !ieq(method, "EnumKey") && !ieq(method, "EnumValues")) {
-                add_null(in_obj, "sValueName", CIM_STRING); add_id_qual(in_obj.props.back(), 2);
-                if (ieq(method, "SetStringValue") || ieq(method, "SetExpandedStringValue")) {
-                    add_null(in_obj, "sValue", CIM_STRING); add_id_qual(in_obj.props.back(), 3);
-                } else if (ieq(method, "SetDWORDValue")) {
-                    add_null(in_obj, "uValue", CIM_UINT32); add_id_qual(in_obj.props.back(), 3);
-                } else if (ieq(method, "SetQWORDValue")) {
-                    add_null(in_obj, "uValue", CIM_UINT64); add_id_qual(in_obj.props.back(), 3);
-                } else if (ieq(method, "SetBinaryValue")) {
-                    add_null(in_obj, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY); add_id_qual(in_obj.props.back(), 3);
-                } else if (ieq(method, "SetMultiStringValue")) {
-                    add_null(in_obj, "sValue", CIM_STRING | CIM_FLAG_ARRAY); add_id_qual(in_obj.props.back(), 3);
+        if (ieq_c(method, "CreateKey") || ieq_c(method, "DeleteKey") ||
+            ieq_c(method, "GetStringValue") || ieq_c(method, "GetExpandedStringValue") ||
+            ieq_c(method, "GetDWORDValue") || ieq_c(method, "GetQWORDValue") ||
+            ieq_c(method, "GetBinaryValue") || ieq_c(method, "GetMultiStringValue") ||
+            ieq_c(method, "SetStringValue") || ieq_c(method, "SetExpandedStringValue") ||
+            ieq_c(method, "SetDWORDValue") || ieq_c(method, "SetQWORDValue") ||
+            ieq_c(method, "SetBinaryValue") || ieq_c(method, "SetMultiStringValue") ||
+            ieq_c(method, "DeleteValue") || ieq_c(method, "CheckAccess") ||
+            ieq_c(method, "EnumKey") || ieq_c(method, "EnumValues")) {
+            if (!try_init_params_obj(out_obj) || !try_init_params_obj(in_obj) ||
+                !try_add_param(in_obj, "hDefKey", CIM_UINT32, 0) ||
+                !try_add_param(in_obj, "sSubKeyName", CIM_STRING, 1))
+                return -1;
+            if (ieq_c(method, "CheckAccess")) {
+                if (!try_add_param(in_obj, "uRequired", CIM_UINT32, 2)) return -1;
+            } else if (!ieq_c(method, "CreateKey") && !ieq_c(method, "DeleteKey") &&
+                       !ieq_c(method, "EnumKey") && !ieq_c(method, "EnumValues")) {
+                if (!try_add_param(in_obj, "sValueName", CIM_STRING, 2)) return -1;
+                if (ieq_c(method, "SetStringValue") || ieq_c(method, "SetExpandedStringValue")) {
+                    if (!try_add_param(in_obj, "sValue", CIM_STRING, 3)) return -1;
+                } else if (ieq_c(method, "SetDWORDValue")) {
+                    if (!try_add_param(in_obj, "uValue", CIM_UINT32, 3)) return -1;
+                } else if (ieq_c(method, "SetQWORDValue")) {
+                    if (!try_add_param(in_obj, "uValue", CIM_UINT64, 3)) return -1;
+                } else if (ieq_c(method, "SetBinaryValue")) {
+                    if (!try_add_param(in_obj, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY, 3)) return -1;
+                } else if (ieq_c(method, "SetMultiStringValue")) {
+                    if (!try_add_param(in_obj, "sValue", CIM_STRING | CIM_FLAG_ARRAY, 3)) return -1;
                 }
             }
             has_in = true;
-            if (ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue"))
-                add_null(out_obj, "sValue", CIM_STRING);
-            else if (ieq(method, "GetDWORDValue"))
-                add_null(out_obj, "uValue", CIM_UINT32);
-            else if (ieq(method, "GetQWORDValue"))
-                add_null(out_obj, "uValue", CIM_UINT64);
-            else if (ieq(method, "GetBinaryValue"))
-                add_null(out_obj, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY);
-            else if (ieq(method, "GetMultiStringValue"))
-                add_null(out_obj, "sValue", CIM_STRING | CIM_FLAG_ARRAY);
-            else if (ieq(method, "EnumKey"))
-                add_null(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
-            else if (ieq(method, "EnumValues")) {
-                add_null(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
-                add_null(out_obj, "Types", CIM_SINT32 | CIM_FLAG_ARRAY);
-            } else if (ieq(method, "CheckAccess")) {
-                add_null(out_obj, "bGranted", CIM_BOOLEAN);
+            if (ieq_c(method, "GetStringValue") || ieq_c(method, "GetExpandedStringValue")) {
+                if (!try_add_param(out_obj, "sValue", CIM_STRING)) return -1;
+            } else if (ieq_c(method, "GetDWORDValue")) {
+                if (!try_add_param(out_obj, "uValue", CIM_UINT32)) return -1;
+            } else if (ieq_c(method, "GetQWORDValue")) {
+                if (!try_add_param(out_obj, "uValue", CIM_UINT64)) return -1;
+            } else if (ieq_c(method, "GetBinaryValue")) {
+                if (!try_add_param(out_obj, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY)) return -1;
+            } else if (ieq_c(method, "GetMultiStringValue")) {
+                if (!try_add_param(out_obj, "sValue", CIM_STRING | CIM_FLAG_ARRAY)) return -1;
+            } else if (ieq_c(method, "EnumKey")) {
+                if (!try_add_param(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY)) return -1;
+            } else if (ieq_c(method, "EnumValues")) {
+                if (!try_add_param(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY) ||
+                    !try_add_param(out_obj, "Types", CIM_SINT32 | CIM_FLAG_ARRAY))
+                    return -1;
+            } else if (ieq_c(method, "CheckAccess")) {
+                if (!try_add_param(out_obj, "bGranted", CIM_BOOLEAN)) return -1;
             }
-            add_null(out_obj, "ReturnValue", CIM_UINT32);
+            if (!try_add_param(out_obj, "ReturnValue", CIM_UINT32)) return -1;
             has_out = true;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     if (ieq(cls, "__SystemSecurity")) {
-        if (ieq(method, "GetSD")) {
-            out_obj = object{};
-            out_obj.cls = "__PARAMETERS";
-            out_obj.genus = WBEM_GENUS_CLASS;
-            add_null(out_obj, "SD", CIM_UINT8 | CIM_FLAG_ARRAY); add_id_qual(out_obj.props.back(), 0);
-            add_null(out_obj, "ReturnValue", CIM_UINT32);
+        if (ieq_c(method, "GetSD")) {
+            if (!try_init_params_obj(out_obj) ||
+                !try_add_param(out_obj, "SD", CIM_UINT8 | CIM_FLAG_ARRAY, 0) ||
+                !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+                return -1;
             has_out = true;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
     if (ieq(cls, "SystemRestore")) {
-        if (ieq(method, "Enable") || ieq(method, "Disable")) {
-            in_obj = object{};
-            in_obj.cls = "__PARAMETERS";
-            in_obj.genus = WBEM_GENUS_CLASS;
-            add_null(in_obj, "Drive", CIM_STRING); add_id_qual(in_obj.props.back(), 0);
+        if (ieq_c(method, "Enable") || ieq_c(method, "Disable")) {
+            if (!try_init_params_obj(in_obj) || !try_add_param(in_obj, "Drive", CIM_STRING, 0) ||
+                !try_init_params_obj(out_obj) || !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+                return -1;
             has_in = true;
-            out_obj = object{};
-            out_obj.cls = "__PARAMETERS";
-            out_obj.genus = WBEM_GENUS_CLASS;
-            add_null(out_obj, "ReturnValue", CIM_UINT32);
             has_out = true;
-            return true;
+            return 1;
         }
-        return false;
+        return 0;
     }
-    if (!ieq(cls, "Win32_Process")) return false;
-    out_obj = object{};
-    out_obj.cls = "__PARAMETERS";
-    out_obj.genus = WBEM_GENUS_CLASS;
-    if (ieq(method, "Create")) {
-        in_obj = object{};
-        in_obj.cls = "__PARAMETERS";
-        in_obj.genus = WBEM_GENUS_CLASS;
-        add_null(in_obj, "CommandLine", CIM_STRING); add_id_qual(in_obj.props.back(), 0);
-        add_null(in_obj, "CurrentDirectory", CIM_STRING); add_id_qual(in_obj.props.back(), 1);
-        add_null(in_obj, "ProcessStartupInformation", CIM_OBJECT); add_id_qual(in_obj.props.back(), 2);
+    if (!ieq(cls, "Win32_Process")) return 0;
+    if (ieq_c(method, "Create")) {
+        if (!try_init_params_obj(out_obj) || !try_init_params_obj(in_obj) ||
+            !try_add_param(in_obj, "CommandLine", CIM_STRING, 0) ||
+            !try_add_param(in_obj, "CurrentDirectory", CIM_STRING, 1) ||
+            !try_add_param(in_obj, "ProcessStartupInformation", CIM_OBJECT, 2) ||
+            !try_add_param(out_obj, "ProcessId", CIM_UINT32, 3) ||
+            !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+            return -1;
         has_in = true;
-        add_null(out_obj, "ProcessId", CIM_UINT32); add_id_qual(out_obj.props.back(), 3);
-        add_null(out_obj, "ReturnValue", CIM_UINT32);
         has_out = true;
-        return true;
+        return 1;
     }
-    if (ieq(method, "GetOwner")) {
-        add_null(out_obj, "User", CIM_STRING); add_id_qual(out_obj.props.back(), 0);
-        add_null(out_obj, "Domain", CIM_STRING); add_id_qual(out_obj.props.back(), 1);
-        add_null(out_obj, "ReturnValue", CIM_UINT32);
+    if (ieq_c(method, "GetOwner")) {
+        if (!try_init_params_obj(out_obj) ||
+            !try_add_param(out_obj, "User", CIM_STRING, 0) ||
+            !try_add_param(out_obj, "Domain", CIM_STRING, 1) ||
+            !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+            return -1;
         has_out = true;
-        return true;
+        return 1;
     }
-    if (ieq(method, "GetOwnerSid")) {
-        add_null(out_obj, "Sid", CIM_STRING); add_id_qual(out_obj.props.back(), 0);
-        add_null(out_obj, "ReturnValue", CIM_UINT32);
+    if (ieq_c(method, "GetOwnerSid")) {
+        if (!try_init_params_obj(out_obj) ||
+            !try_add_param(out_obj, "Sid", CIM_STRING, 0) ||
+            !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+            return -1;
         has_out = true;
-        return true;
+        return 1;
     }
-    if (ieq(method, "Terminate")) {
-        in_obj = object{};
-        in_obj.cls = "__PARAMETERS";
-        in_obj.genus = WBEM_GENUS_CLASS;
-        add_null(in_obj, "Reason", CIM_UINT32); add_id_qual(in_obj.props.back(), 0);
+    if (ieq_c(method, "Terminate")) {
+        if (!try_init_params_obj(out_obj) || !try_init_params_obj(in_obj) ||
+            !try_add_param(in_obj, "Reason", CIM_UINT32, 0) ||
+            !try_add_param(out_obj, "ReturnValue", CIM_UINT32))
+            return -1;
         has_in = true;
-        add_null(out_obj, "ReturnValue", CIM_UINT32);
         has_out = true;
-        return true;
+        return 1;
     }
-    return false;
+    return 0;
 }
-static std::vector<const char *> builtin_method_names(const std::string &cls)
+struct MethodNameSpan {
+    const char *const *p;
+    size_t n;
+    const char *const *begin() const noexcept { return p; }
+    const char *const *end() const noexcept { return p + n; }
+};
+static MethodNameSpan builtin_method_names(const std::string &cls) noexcept
 {
-    if (ieq(cls, "Win32_Process"))
-        return { "Create", "Terminate", "GetOwner", "GetOwnerSid" };
-    if (ieq(cls, "Win32_Service"))
-        return { "StartService", "StopService", "PauseService", "ResumeService", "ChangeStartMode" };
-    if (ieq(cls, "StdRegProv"))
-        return { "CreateKey", "DeleteKey", "GetStringValue", "GetExpandedStringValue",
-                 "GetDWORDValue", "GetQWORDValue", "GetBinaryValue", "GetMultiStringValue",
-                 "SetStringValue", "SetExpandedStringValue", "SetDWORDValue", "SetQWORDValue",
-                 "SetBinaryValue", "SetMultiStringValue", "DeleteValue", "CheckAccess",
-                 "EnumKey", "EnumValues" };
-    if (ieq(cls, "__SystemSecurity"))
-        return { "GetSD" };
-    if (ieq(cls, "SystemRestore"))
-        return { "Enable", "Disable" };
-    return {};
+    static constexpr const char *const kProc[] = { "Create", "Terminate", "GetOwner", "GetOwnerSid" };
+    static constexpr const char *const kSvc[]  = { "StartService", "StopService", "PauseService", "ResumeService", "ChangeStartMode" };
+    static constexpr const char *const kReg[]  = {
+        "CreateKey", "DeleteKey", "GetStringValue", "GetExpandedStringValue",
+        "GetDWORDValue", "GetQWORDValue", "GetBinaryValue", "GetMultiStringValue",
+        "SetStringValue", "SetExpandedStringValue", "SetDWORDValue", "SetQWORDValue",
+        "SetBinaryValue", "SetMultiStringValue", "DeleteValue", "CheckAccess",
+        "EnumKey", "EnumValues"
+    };
+    static constexpr const char *const kSec[]  = { "GetSD" };
+    static constexpr const char *const kRest[] = { "Enable", "Disable" };
+    if (ieq(cls, "Win32_Process"))    return { kProc, sizeof(kProc) / sizeof(kProc[0]) };
+    if (ieq(cls, "Win32_Service"))    return { kSvc,  sizeof(kSvc)  / sizeof(kSvc[0]) };
+    if (ieq(cls, "StdRegProv"))       return { kReg,  sizeof(kReg)  / sizeof(kReg[0]) };
+    if (ieq(cls, "__SystemSecurity")) return { kSec,  sizeof(kSec)  / sizeof(kSec[0]) };
+    if (ieq(cls, "SystemRestore"))    return { kRest, sizeof(kRest) / sizeof(kRest[0]) };
+    return { nullptr, 0 };
 }
 static const prop *find_prop(const object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
 static prop *find_prop_mut(object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
@@ -4063,38 +4092,68 @@ public:
     {
         (void)flags;
         if (!text || !tt_mem_writable(text, sizeof(*text))) return WBEM_E_INVALID_PARAMETER;
-        std::string s;
+        tt::TryBuf sb;
+        auto put = [&](const char *p, size_t n) noexcept -> bool { return sb.append(p, n); };
+        auto put_lit = [&](const char *p) noexcept -> bool { return sb.append(p, strlen(p)); };
+        auto put_str = [&](const std::string &v) noexcept -> bool { return sb.append(v.data(), v.size()); };
+        auto put_esc = [&](const std::string &v) noexcept -> bool {
+            if (!put_lit("\"")) return false;
+            for (char c : v) {
+                if ((c == '\\' || c == '"') && !put("\\", 1)) return false;
+                if (!put(&c, 1)) return false;
+            }
+            return put_lit("\"");
+        };
+        auto put_num = [&](auto v) noexcept -> bool {
+            char b[32];
+            int n = std::is_signed_v<decltype(v)>
+                ? snprintf(b, sizeof b, "%lld", (long long)v)
+                : snprintf(b, sizeof b, "%llu", (unsigned long long)v);
+            return n > 0 && put(b, (size_t)n);
+        };
         {
             ObjLock ol(this);
-            s = (o_.genus == WBEM_GENUS_CLASS ? "\nclass " : "\ninstance of ") + o_.cls + "\n{\n";
-            for (const auto &p : o_.props) {
+            bool ok = put_lit(o_.genus == WBEM_GENUS_CLASS ? "\nclass " : "\ninstance of ") &&
+                      put_str(o_.cls) && put_lit("\n{\n");
+            for (size_t pi = 0; ok && pi < o_.props.size(); pi++) {
+                const auto &p = o_.props[pi];
                 if (p.null) continue;
-                s += "\t" + p.name + " = ";
+                ok = put_lit("\t") && put_str(p.name) && put_lit(" = ");
+                if (!ok) break;
                 if (p.cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
-                    s += "{";
-                    for (size_t i = 0; i < p.bytes.size(); i++) { if (i) s += ", "; s += std::to_string((unsigned)p.bytes[i]); }
-                    s += "}";
+                    ok = put_lit("{");
+                    for (size_t i = 0; ok && i < p.bytes.size(); i++)
+                        ok = (!i || put_lit(", ")) && put_num((unsigned)p.bytes[i]);
+                    ok = ok && put_lit("}");
                 } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY) || p.cim == (CIM_SINT32 | CIM_FLAG_ARRAY)) {
-                    s += "{";
-                    for (size_t i = 0; i < p.i32s.size(); i++) { if (i) s += ", "; s += std::to_string(p.i32s[i]); }
-                    s += "}";
+                    ok = put_lit("{");
+                    for (size_t i = 0; ok && i < p.i32s.size(); i++)
+                        ok = (!i || put_lit(", ")) && put_num(p.i32s[i]);
+                    ok = ok && put_lit("}");
                 } else if (p.cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
-                    s += "{";
-                    for (size_t i = 0; i < p.strs.size(); i++) { if (i) s += ", "; s += "\"" + escape_wmi_str(p.strs[i]) + "\""; }
-                    s += "}";
-                } else if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
-                    s += "\"" + escape_wmi_str(p.s) + "\"";
-                else if (p.cim == CIM_BOOLEAN) s += p.n ? "TRUE" : "FALSE";
-                else if (p.cim == CIM_REAL32 || p.cim == CIM_REAL64) {
+                    ok = put_lit("{");
+                    for (size_t i = 0; ok && i < p.strs.size(); i++)
+                        ok = (!i || put_lit(", ")) && put_esc(p.strs[i]);
+                    ok = ok && put_lit("}");
+                } else if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64) {
+                    ok = put_esc(p.s);
+                } else if (p.cim == CIM_BOOLEAN) {
+                    ok = put_lit(p.n ? "TRUE" : "FALSE");
+                } else if (p.cim == CIM_REAL32 || p.cim == CIM_REAL64) {
                     char buf[64];
                     wmi_c_snprintf(buf, sizeof buf, "%.15g", p.cim == CIM_REAL32 ? (double)(float)p.d : p.d);
-                    s += buf;
+                    ok = put_lit(buf);
+                } else {
+                    ok = put_num(p.n);
                 }
-                else s += std::to_string(p.n);
-                s += ";\n";
+                ok = ok && put_lit(";\n");
             }
-            s += "};\n";
+            ok = ok && put_lit("};\n");
+            if (!ok) return WBEM_E_OUT_OF_MEMORY;
         }
+        std::string s;
+        if (!tt::try_str_reserve(s, sb.size())) return WBEM_E_OUT_OF_MEMORY;
+        s.assign(sb.data(), sb.size());
         BSTR b = bstr_u8(s);
         if (!b) return WBEM_E_OUT_OF_MEMORY;
         if (!tt_poke(text, b)) { tt_SysFreeString(b); return WBEM_E_INVALID_PARAMETER; }
@@ -4397,20 +4456,32 @@ public:
     void ensure_methods_locked()
     {
         if (o_.methods_init) return;
-        o_.methods_init = true;
+        std::vector<method_def> built;
         for (const char *mn : builtin_method_names(o_.cls)) {
             object in_obj, out_obj;
             bool has_in = false, has_out = false;
-            if (!build_method_sigs(o_.cls, mn, in_obj, has_in, out_obj, has_out)) continue;
+            int sig_r = build_method_sigs(o_.cls, mn, in_obj, has_in, out_obj, has_out);
+            if (sig_r < 0) return;
+            if (sig_r == 0) continue;
             method_def md;
-            md.name = mn;
-            md.origin = o_.cls;
+            size_t mn_len = strlen(mn);
+            if (!tt::try_str_reserve(md.name, mn_len) ||
+                !tt::try_str_reserve(md.origin, o_.cls.size()) ||
+                !tt::try_vec_grow(built, built.size() + 1u))
+                return;
+            md.name.assign(mn, mn_len);
+            md.origin.assign(o_.cls);
             md.has_in = has_in;
             md.has_out = has_out;
             if (has_in) md.in_props = std::move(in_obj.props);
             if (has_out) md.out_props = std::move(out_obj.props);
-            o_.methods.push_back(std::move(md));
+            built.push_back(std::move(md));
         }
+        size_t need = 0;
+        if (!tt::checked_add(o_.methods.size(), built.size(), &need) || !tt::try_vec_grow(o_.methods, need))
+            return;
+        for (auto &md : built) o_.methods.push_back(std::move(md));
+        o_.methods_init = true;
     }
     struct SigScratch {
         BSTR pname = nullptr;

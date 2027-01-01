@@ -1346,6 +1346,61 @@ public:
     }
 };
 
+static inline bool wr_try_copy_u16(std::u16string &dst, const std::u16string &src) noexcept
+{
+    if (!tt::try_str_reserve(dst, src.size())) return false;
+    dst.assign(src);
+    return true;
+}
+
+static inline bool wr_locked_copy_u16(pthread_mutex_t &mu, const std::u16string &src, std::u16string &dst) noexcept
+{
+    tt::ScopedLock l(mu);
+    return wr_try_copy_u16(dst, src);
+}
+
+static inline bool wr_try_copy_u16_vec(std::vector<std::u16string> &dst, const std::vector<std::u16string> &src,
+                                       size_t start = 0, size_t count = SIZE_MAX) noexcept
+{
+    size_t avail = start < src.size() ? src.size() - start : 0;
+    size_t n = count < avail ? count : avail;
+    dst.clear();
+    if (!n) return true;
+    if (!tt::try_vec_grow(dst, n)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        std::u16string s;
+        if (!wr_try_copy_u16(s, src[start + i])) { dst.clear(); return false; }
+        dst.push_back(std::move(s));
+    }
+    return true;
+}
+
+static inline bool wr_try_append_u16(std::u16string &dst, const char16_t *p, size_t n) noexcept
+{
+    if (!n) return true;
+    size_t need = 0;
+    if (!tt::checked_add(dst.size(), n, &need) || !tt::try_str_reserve(dst, need)) return false;
+    dst.append(p, n);
+    return true;
+}
+
+static inline bool wr_try_append_u16(std::u16string &dst, const std::u16string &s) noexcept
+{
+    return wr_try_append_u16(dst, s.data(), s.size());
+}
+
+static inline bool wr_try_append_u16_lit(std::u16string &dst, const char16_t *lit) noexcept
+{
+    size_t n = 0;
+    while (lit[n]) n++;
+    return wr_try_append_u16(dst, lit, n);
+}
+
+static inline bool wr_try_append_xml_escaped(std::u16string &dst, const std::u16string &s, bool attr = false) noexcept
+{
+    return tt_xml_escape_append_u16(dst, s, (attr ? TT_XML_ESC_ATTR : TT_XML_ESC_TEXT) | TT_XML_ESC_STRIP_CTRL);
+}
+
 /* Mutable thread-safe IVector<HSTRING> + IIterable<HSTRING> (C2: 18-slot vtable) */
 class StringVectorImpl final : public IVector_<HSTRING> {
     LONG refs_ = 1;
@@ -1363,7 +1418,10 @@ class StringVectorImpl final : public IVector_<HSTRING> {
         {
             if (!tt_probe_out_ptr((void **)first)) return E_POINTER;
             std::vector<std::u16string> snap;
-            { tt::ScopedLock l(outer->mu_); snap = outer->items_; }
+            {
+                tt::ScopedLock l(outer->mu_);
+                if (!wr_try_copy_u16_vec(snap, outer->items_)) return E_OUTOFMEMORY;
+            }
             auto *it = new (std::nothrow) StringIterator(std::move(snap));
             if (!it) return E_OUTOFMEMORY;
             *first = it;
@@ -1400,7 +1458,7 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (index >= items_.size()) return E_BOUNDS;
-            copy = items_[index];
+            if (!wr_try_copy_u16(copy, items_[index])) return E_OUTOFMEMORY;
         }
         return make_hstring_u16_out(copy, value);
     }
@@ -1416,7 +1474,10 @@ public:
     {
         if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         std::vector<std::u16string> snap;
-        { tt::ScopedLock l(mu_); snap = items_; }
+        {
+            tt::ScopedLock l(mu_);
+            if (!wr_try_copy_u16_vec(snap, items_)) return E_OUTOFMEMORY;
+        }
         return wr_publish(value, new (std::nothrow) StringVectorView(std::move(snap)));
     }
     HRESULT WINAPI IndexOf(HSTRING value, uint32_t *index, uint8_t *found) override
@@ -1497,7 +1558,7 @@ public:
             if (startIndex >= items_.size()) return S_OK;
             uint32_t avail = (uint32_t)(items_.size() - startIndex);
             uint32_t take = cap < avail ? cap : avail;
-            snap.assign(items_.begin() + startIndex, items_.begin() + startIndex + take);
+            if (!wr_try_copy_u16_vec(snap, items_, startIndex, take)) return E_OUTOFMEMORY;
         }
         uint32_t n = 0;
         for (; n < snap.size(); ++n) {
@@ -4149,7 +4210,7 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
         HRESULT WINAPI get_PrimaryLanguageOverride(HSTRING *value) override
         {
             std::u16string copy;
-            { tt::ScopedLock l(g_app_lang_mu); copy = g_app_lang_override; }
+            if (!wr_locked_copy_u16(g_app_lang_mu, g_app_lang_override, copy)) return E_OUTOFMEMORY;
             return make_hstring_u16_out(copy, value);
         }
         HRESULT WINAPI put_PrimaryLanguageOverride(HSTRING value) override
@@ -4164,11 +4225,11 @@ class ApplicationLanguagesFactory final : public tt::IActivationFactory {
         HRESULT WINAPI get_Languages(IVectorView_<HSTRING> **value) override
         {
             if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
+            std::u16string ov;
+            if (!wr_locked_copy_u16(g_app_lang_mu, g_app_lang_override, ov)) return E_OUTOFMEMORY;
             std::vector<std::u16string> langs;
-            {
-                tt::ScopedLock l(g_app_lang_mu);
-                if (!g_app_lang_override.empty()) langs.push_back(g_app_lang_override);
-            }
+            if (!tt::try_vec_grow(langs, 2u)) return E_OUTOFMEMORY;
+            if (!ov.empty()) langs.push_back(std::move(ov));
             if (langs.empty() || langs[0] != u"en-US") langs.push_back(u"en-US");
             return wr_publish(value, new (std::nothrow) StringVectorView(std::move(langs)));
         }
@@ -8971,15 +9032,22 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
                 pthread_cond_broadcast(&core_->cv);
             }
             join_worker_handle(h, h_obj, core_);
-            std::vector<HandlerBox *> to_drop;
+            decltype(core_->added) d_added;
+            decltype(core_->updated) d_updated;
+            decltype(core_->removed) d_removed;
+            decltype(core_->enum_done) d_enum_done;
+            decltype(core_->stopped) d_stopped;
             {
                 tt::ScopedLock l(core_->mu);
-                for (auto *v : { &core_->added, &core_->updated, &core_->removed, &core_->enum_done, &core_->stopped }) {
-                    for (auto &e : *v) if (e.box) to_drop.push_back(e.box);
-                    v->clear();
-                }
+                d_added.swap(core_->added);
+                d_updated.swap(core_->updated);
+                d_removed.swap(core_->removed);
+                d_enum_done.swap(core_->enum_done);
+                d_stopped.swap(core_->stopped);
             }
-            for (auto *b : to_drop) b->drop();
+            for (auto *v : { &d_added, &d_updated, &d_removed, &d_enum_done, &d_stopped }) {
+                for (auto &e : *v) if (e.box) e.box->drop();
+            }
             core_->release();
             core_ = nullptr;
         }
@@ -10022,8 +10090,9 @@ public:
         std::vector<StoppedSlot *> snap;
         {
             tt::ScopedLock l(mu_);
-            snap.reserve(stopped_handlers_.size());
-            for (auto *s : stopped_handlers_) { s->retain(); snap.push_back(s); }
+            if (tt::try_vec_grow(snap, stopped_handlers_.size())) {
+                for (auto *s : stopped_handlers_) { s->retain(); snap.push_back(s); }
+            }
         }
         if (!snap.empty()) {
             tt::CallRefs refs;
@@ -10741,7 +10810,18 @@ public:
         SelfPin self_pin(static_cast<IGraphicsCaptureItem_ *>(this));
         int64_t tok = next_event_token();
         { tt::AppCall app; h->AddRef(); }
-        { tt::ScopedLock l(mu_); closed_handlers_.push_back({ tok, h }); }
+        bool ok = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (tt::try_vec_grow(closed_handlers_, closed_handlers_.size() + 1u)) {
+                closed_handlers_.push_back({ tok, h });
+                ok = true;
+            }
+        }
+        if (!ok) {
+            { tt::AppCall app; h->Release(); }
+            return E_OUTOFMEMORY;
+        }
         EventRegistrationToken out_tok = { tok };
         if (!tt_probe_poke_copy(t, &out_tok, sizeof(out_tok))) {
             tt::IUnknown *drop = nullptr;
@@ -12733,7 +12813,7 @@ static HRESULT pm_rename_item_impl(pthread_mutex_t &mu, std::u16string &path_ref
     if (!desiredName || !read_hstring_u16(desiredName, desired) || !tt_is_safe_win_child_name(desired))
         return E_INVALIDARG;
     std::u16string old_path;
-    { tt::ScopedLock l(mu); old_path = path_ref; }
+    if (!wr_locked_copy_u16(mu, path_ref, old_path)) return E_OUTOFMEMORY;
     size_t sep = old_path.find_last_of(u"\\/");
     std::u16string parent = (sep == std::u16string::npos) ? std::u16string() : old_path.substr(0, sep);
     std::u16string new_path = (option == 0)
@@ -12846,7 +12926,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
             if (opt < 0 || opt > 1) return E_INVALIDARG;
             std::u16string p;
-            { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *), "kernel32", "DeleteFileW">();
             HRESULT hr = (df && df((const WCHAR *)p.c_str())) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             return wr_publish(op, new (std::nothrow) CompletedAsyncAction(hr));
@@ -12854,15 +12934,15 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         HRESULT WINAPI GetBasicPropertiesAsync(tt::IInspectable **op) override
         {
             std::u16string p;
-            { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             return pm_basic_props_async(p, op);
         }
-        HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(outer->mu_); s = outer->name_; } return make_hstring_u16_out(s, v); }
-        HRESULT WINAPI get_Path(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(outer->mu_); s = outer->path_; } return make_hstring_u16_out(s, v); }
+        HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string s; if (!wr_locked_copy_u16(outer->mu_, outer->name_, s)) return E_OUTOFMEMORY; return make_hstring_u16_out(s, v); }
+        HRESULT WINAPI get_Path(HSTRING *v) override { std::u16string s; if (!wr_locked_copy_u16(outer->mu_, outer->path_, s)) return E_OUTOFMEMORY; return make_hstring_u16_out(s, v); }
         HRESULT WINAPI get_Attributes(uint32_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            std::u16string p; { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            std::u16string p; if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             PmFileAttrData_ fad = {};
             *v = pm_stat_path(p, &fad) ? (fad.attrs & 0x37u) : 0u;
             return S_OK;
@@ -12870,7 +12950,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         HRESULT WINAPI get_DateCreated(int64_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            std::u16string p; { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            std::u16string p; if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             PmFileAttrData_ fad = {};
             *v = pm_stat_path(p, &fad) ? (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo) : 0;
             return S_OK;
@@ -12907,7 +12987,10 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         }
         tt_hstring_delete(dp);
         std::u16string src_path, desired;
-        { tt::ScopedLock l(mu_); src_path = path_; desired = name_; }
+        {
+            tt::ScopedLock l(mu_);
+            if (!wr_try_copy_u16(src_path, path_) || !wr_try_copy_u16(desired, name_)) return E_OUTOFMEMORY;
+        }
         if (newName) {
             if (!read_hstring_u16(newName, desired) || !tt_is_safe_win_child_name(desired)) return E_INVALIDARG;
         }
@@ -12920,7 +13003,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
             if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), option == 1 ? 1u : 0u)) {
                 size_t sep = dst_path.find_last_of(u"\\/");
                 std::u16string nn = (sep == std::u16string::npos) ? dst_path : dst_path.substr(sep + 1);
-                { tt::ScopedLock l(mu_); path_ = dst_path; name_ = nn; }
+                { tt::ScopedLock l(mu_); path_ = std::move(dst_path); name_ = std::move(nn); }
                 hr = S_OK;
             } else {
                 DWORD e = tt_get_last_error();
@@ -12969,7 +13052,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_FileType(HSTRING *v) override
     {
-        std::u16string n; { tt::ScopedLock l(mu_); n = name_; }
+        std::u16string n; if (!wr_locked_copy_u16(mu_, name_, n)) return E_OUTOFMEMORY;
         size_t dot = n.find_last_of(u'.');
         return make_hstring_u16_out(dot != std::u16string::npos ? n.substr(dot) : std::u16string(), v);
     }
@@ -12978,7 +13061,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         if (accessMode < 0 || accessMode > 1) return E_INVALIDARG;
-        std::u16string p; { tt::ScopedLock l(mu_); p = path_; }
+        std::u16string p; if (!wr_locked_copy_u16(mu_, path_, p)) return E_OUTOFMEMORY;
         static constexpr GUID kRasIid = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda } };
         static constexpr GUID kAsyncOpRas = { 0x430ecece, 0x1418, 0x5d19, { 0x81,0xb2,0x5d,0xdb,0x38,0x16,0x03,0xcc } };
         auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **), "shcore", "CreateRandomAccessStreamOnFile">();
@@ -12991,7 +13074,7 @@ public:
     HRESULT WINAPI OpenTransactedWriteAsync(tt::IInspectable **op) override
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-        std::u16string p; { tt::ScopedLock l(mu_); p = path_; }
+        std::u16string p; if (!wr_locked_copy_u16(mu_, path_, p)) return E_OUTOFMEMORY;
         static constexpr GUID kRasIid = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda } };
         auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **), "shcore", "CreateRandomAccessStreamOnFile">();
         tt::IInspectable *ras = nullptr;
@@ -13033,7 +13116,7 @@ public:
         std::u16string dst_path, src_path;
         if (hr < 0 || !dp || !read_hstring_u16(dp, dst_path) || dst_path.empty()) { if (dp) tt_hstring_delete(dp); return E_INVALIDARG; }
         tt_hstring_delete(dp);
-        { tt::ScopedLock l(mu_); src_path = path_; }
+        if (!wr_locked_copy_u16(mu_, path_, src_path)) return E_OUTOFMEMORY;
         auto cp = tt_copy_file_over;
         hr = (cp && cp((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), FALSE)) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
         auto *res = new (std::nothrow) CompletedAsyncAction(hr);
@@ -13069,7 +13152,7 @@ public:
         std::u16string dst_path, src_path;
         if (hr < 0 || !dp || !read_hstring_u16(dp, dst_path) || dst_path.empty()) { if (dp) tt_hstring_delete(dp); return E_INVALIDARG; }
         tt_hstring_delete(dp);
-        { tt::ScopedLock l(mu_); src_path = path_; }
+        if (!wr_locked_copy_u16(mu_, path_, src_path)) return E_OUTOFMEMORY;
         auto mv = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD), "kernel32", "MoveFileExW">();
         if (mv && mv((const WCHAR *)src_path.c_str(), (const WCHAR *)dst_path.c_str(), 1u)) {
             size_t sep = dst_path.find_last_of(u"\\/");
@@ -13107,22 +13190,22 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
             if (opt < 0 || opt > 1) return E_INVALIDARG;
-            std::u16string p; { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            std::u16string p; if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             HRESULT hr = tt_win_delete_dir_tree(p) ? S_OK : pm_hr_from_win32(tt_get_last_error() ? tt_get_last_error() : 2);
             return wr_publish(op, new (std::nothrow) CompletedAsyncAction(hr));
         }
         HRESULT WINAPI GetBasicPropertiesAsync(tt::IInspectable **op) override
         {
-            std::u16string p; { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            std::u16string p; if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             return pm_basic_props_async(p, op);
         }
-        HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(outer->mu_); s = outer->name_; } return make_hstring_u16_out(s, v); }
-        HRESULT WINAPI get_Path(HSTRING *v) override { std::u16string s; { tt::ScopedLock l(outer->mu_); s = outer->path_; } return make_hstring_u16_out(s, v); }
+        HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string s; if (!wr_locked_copy_u16(outer->mu_, outer->name_, s)) return E_OUTOFMEMORY; return make_hstring_u16_out(s, v); }
+        HRESULT WINAPI get_Path(HSTRING *v) override { std::u16string s; if (!wr_locked_copy_u16(outer->mu_, outer->path_, s)) return E_OUTOFMEMORY; return make_hstring_u16_out(s, v); }
         HRESULT WINAPI get_Attributes(uint32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0x10 /* Directory */; return S_OK; }
         HRESULT WINAPI get_DateCreated(int64_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
-            std::u16string p; { tt::ScopedLock l(outer->mu_); p = outer->path_; }
+            std::u16string p; if (!wr_locked_copy_u16(outer->mu_, outer->path_, p)) return E_OUTOFMEMORY;
             PmFileAttrData_ fad = {};
             *v = pm_stat_path(p, &fad) ? (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo) : 0;
             return S_OK;
@@ -13136,7 +13219,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string dir;
-        { tt::ScopedLock l(mu_); dir = path_; }
+        if (!wr_locked_copy_u16(mu_, path_, dir)) return E_OUTOFMEMORY;
         struct FindData_ {
             DWORD attrs, ctLo, ctHi, atLo, atHi, wtLo, wtHi, szHi, szLo, r0, r1;
             WCHAR fileName[260];
@@ -13188,7 +13271,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
         std::u16string child;
         if (!name || !read_hstring_u16(name, child) || !tt_win_is_safe_rel_path(child)) return E_INVALIDARG;
         std::u16string dir;
-        { tt::ScopedLock l(mu_); dir = path_; }
+        if (!wr_locked_copy_u16(mu_, path_, dir)) return E_OUTOFMEMORY;
         std::u16string full = pm_join_path(dir, child);
         const GUID &op_iid = (want_kind == 1) ? IID_IAsyncOp_StorageFile_pm_ : (want_kind == 2) ? IID_IAsyncOp_StorageFolder_pm_ : IID_IAsyncOp_StorageItem_pm_;
         PmFileAttrData_ fad = {};
@@ -13242,7 +13325,7 @@ public:
         std::u16string child;
         if (!name || !read_hstring_u16(name, child) || !tt_is_safe_win_child_name(child)) return E_INVALIDARG;
         std::u16string dir;
-        { tt::ScopedLock l(mu_); dir = path_; }
+        if (!wr_locked_copy_u16(mu_, path_, dir)) return E_OUTOFMEMORY;
         std::u16string full = (opt == 0 /* GenerateUniqueName */) ? tt_win_unique_sibling_path(dir, child, false) : pm_join_path(dir, child);
         DWORD disp = (opt == 1 /* ReplaceExisting */) ? 2u /* CREATE_ALWAYS */
                    : (opt == 3 /* OpenIfExists */)    ? 4u /* OPEN_ALWAYS */
@@ -13272,7 +13355,7 @@ public:
         std::u16string child;
         if (!name || !read_hstring_u16(name, child) || !tt_is_safe_win_child_name(child)) return E_INVALIDARG;
         std::u16string dir;
-        { tt::ScopedLock l(mu_); dir = path_; }
+        if (!wr_locked_copy_u16(mu_, path_, dir)) return E_OUTOFMEMORY;
         std::u16string full = (opt == 0) ? tt_win_unique_sibling_path(dir, child, true) : pm_join_path(dir, child);
         if (opt == 1 /* ReplaceExisting */) tt_win_delete_dir_tree(full);
         auto cd = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *), "kernel32", "CreateDirectoryW">();
@@ -13944,16 +14027,20 @@ public:
                             tt::ScopedLock l(g_reg_pkgs_mu);
                             auto &v = reg_pkgs();
                             bool replaced = false;
+                            bool oom = false;
                             for (auto &e : v) {
                                 if (tt_u16_ieq(e.name, info.name) && tt_u16_ieq(e.publisher, info.publisher)) {
-                                    e = info;
+                                    e = std::move(info);
                                     replaced = true;
                                     break;
                                 }
                             }
-                            if (!replaced) v.push_back(std::move(info));
+                            if (!replaced) {
+                                if (!tt::try_vec_grow(v, v.size() + 1u)) oom = true;
+                                else v.push_back(std::move(info));
+                            }
+                            ext_hr = oom ? E_OUTOFMEMORY : S_OK;
                         }
-                        ext_hr = S_OK;
                     } else if (ok && !rs.empty()) {
                         std::u16string win_path;
                         if (tt_file_url_to_win_path(rs, &win_path) && !win_path.empty()) {
@@ -14027,16 +14114,20 @@ public:
                             tt::ScopedLock l(g_reg_pkgs_mu);
                             auto &v = reg_pkgs();
                             bool replaced = false;
+                            bool oom = false;
                             for (auto &e : v) {
                                 if (tt_u16_ieq(e.name, info.name) && tt_u16_ieq(e.publisher, info.publisher)) {
-                                    e = info;
+                                    e = std::move(info);
                                     replaced = true;
                                     break;
                                 }
                             }
-                            if (!replaced) v.push_back(std::move(info));
+                            if (!replaced) {
+                                if (!tt::try_vec_grow(v, v.size() + 1u)) oom = true;
+                                else v.push_back(std::move(info));
+                            }
+                            ext_hr = oom ? E_OUTOFMEMORY : S_OK;
                         }
-                        ext_hr = S_OK;
                     }
                 }
             }
@@ -15527,7 +15618,7 @@ class SpeechRecListConstraintImpl final : public ISpeechRecognitionListConstrain
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
         HRESULT WINAPI get_IsEnabled(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; uint8_t en = 0; { tt::ScopedLock l(outer->mu_); en = outer->enabled_; } *v = en; return S_OK; }
         HRESULT WINAPI put_IsEnabled(uint8_t v) override { tt::ScopedLock l(outer->mu_); outer->enabled_ = v ? 1 : 0; return S_OK; }
-        HRESULT WINAPI get_Tag(HSTRING *v) override { std::u16string copy; { tt::ScopedLock l(outer->mu_); copy = outer->tag_; } return make_hstring_u16_out(copy, v); }
+        HRESULT WINAPI get_Tag(HSTRING *v) override { std::u16string copy; if (!wr_locked_copy_u16(outer->mu_, outer->tag_, copy)) return E_OUTOFMEMORY; return make_hstring_u16_out(copy, v); }
         HRESULT WINAPI put_Tag(HSTRING v) override
         {
             std::u16string s;
@@ -15798,7 +15889,13 @@ class ConstraintVectorImpl final : public IVector_<tt::IInspectable *> {
     std::vector<tt::IInspectable *> retired_;
     ~ConstraintVectorImpl() { pthread_mutex_destroy(&mu_); }
     /* under mu_: true if p was retired (the caller must not release it) */
-    bool retire_locked(tt::IInspectable *p) { if (!p || !readers_) return false; retired_.push_back(p); return true; }
+    bool retire_locked(tt::IInspectable *p)
+    {
+        if (!p || !readers_) return false;
+        if (!tt::try_vec_grow(retired_, retired_.size() + 1u)) return false;
+        retired_.push_back(p);
+        return true;
+    }
     static void drain_inspectables(std::vector<tt::IInspectable *> *v)
     {
         while (!v->empty()) {
@@ -15969,13 +16066,14 @@ public:
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
         tt::IInspectable *old = nullptr;
-        bool oob = false;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(mu_);
-            if (idx >= items_.size()) oob = true;
+            if (idx >= items_.size()) hr = E_BOUNDS;
+            else if (items_[idx] && readers_ && !tt::try_vec_grow(retired_, retired_.size() + 1u)) hr = E_OUTOFMEMORY;
             else { old = items_[idx]; items_[idx] = item; if (retire_locked(old)) old = nullptr; }
         }
-        if (oob) { if (item) { tt::AppCall app; item->Release(); } return E_BOUNDS; }
+        if (hr < 0) { if (item) { tt::AppCall app; item->Release(); } return hr; }
         if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
@@ -15984,25 +16082,27 @@ public:
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
-        bool oob = false;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(mu_);
-            if (idx > items_.size()) oob = true;
+            if (idx > items_.size()) hr = E_BOUNDS;
+            else if (!tt::try_vec_grow(items_, items_.size() + 1u)) hr = E_OUTOFMEMORY;
             else items_.insert(items_.begin() + idx, item);
         }
-        if (oob) { if (item) { tt::AppCall app; item->Release(); } return E_BOUNDS; }
+        if (hr < 0) { if (item) { tt::AppCall app; item->Release(); } return hr; }
         return S_OK;
     }
     HRESULT WINAPI RemoveAt(uint32_t idx) override
     {
         tt::IInspectable *old = nullptr;
-        bool oob = false;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(mu_);
-            if (idx >= items_.size()) oob = true;
+            if (idx >= items_.size()) hr = E_BOUNDS;
+            else if (items_[idx] && readers_ && !tt::try_vec_grow(retired_, retired_.size() + 1u)) hr = E_OUTOFMEMORY;
             else { old = items_[idx]; items_.erase(items_.begin() + idx); if (retire_locked(old)) old = nullptr; }
         }
-        if (oob) return E_BOUNDS;
+        if (hr < 0) return hr;
         if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
@@ -16011,10 +16111,15 @@ public:
         if (item && !tt_probe_com_iface(item, 3, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IVector_<tt::IInspectable *> *>(this));
         if (item) { tt::AppCall app; item->AddRef(); }
+        bool ok = false;
         {
             tt::ScopedLock l(mu_);
-            items_.push_back(item);
+            if (tt::try_vec_grow(items_, items_.size() + 1u)) {
+                items_.push_back(item);
+                ok = true;
+            }
         }
+        if (!ok) { if (item) { tt::AppCall app; item->Release(); } return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI RemoveAtEnd() override
@@ -16023,6 +16128,7 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (items_.empty()) return E_BOUNDS;
+            if (items_.back() && readers_ && !tt::try_vec_grow(retired_, retired_.size() + 1u)) return E_OUTOFMEMORY;
             old = items_.back();
             items_.pop_back();
             if (retire_locked(old)) old = nullptr;
@@ -19921,8 +20027,14 @@ public:
                     return E_POINTER;
                 }
             }
+            std::u16string kcopy;
+            if (!wr_try_copy_u16(kcopy, *k)) {
+                Traits::drop_stored(st);
+                return E_OUTOFMEMORY;
+            }
             Stored old{};
             bool had_old = false;
+            bool oom = false;
             {
                 tt::ScopedLock l(mu_);
                 auto it = items_.find(*k);
@@ -19931,10 +20043,17 @@ public:
                     old = std::move(it->second);
                     had_old = true;
                     it->second = std::move(st);
+                    __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+                } else if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, Stored>) + 64u)) {
+                    oom = true;
                 } else {
-                    items_.emplace(*k, std::move(st));
+                    items_.emplace(std::move(kcopy), std::move(st));
+                    __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
                 }
-                __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+            }
+            if (oom) {
+                Traits::drop_stored(st);
+                return E_OUTOFMEMORY;
             }
             if (had_old) Traits::drop_stored(old);
         }
@@ -19965,25 +20084,23 @@ public:
     }
     HRESULT WINAPI Clear() override
     {
-        std::vector<Stored> drops;
+        std::map<std::u16string, Stored> drops;
         {
             tt::ScopedLock l(mu_);
             if (items_.empty()) return S_OK;
-            drops.reserve(items_.size());
-            for (auto &kv : items_) drops.push_back(std::move(kv.second));
-            items_.clear();
+            drops.swap(items_);
             __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
         }
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
         if constexpr (Traits::is_property_set) {
-            for (auto *d : drops) {
-                if (d) refs.hold(d, [](void *p) { static_cast<ComRefBox<tt::IInspectable> *>(p)->drop(); });
+            for (auto &kv : drops) {
+                if (kv.second) refs.hold(kv.second, [](void *p) { static_cast<ComRefBox<tt::IInspectable> *>(p)->drop(); });
             }
-            for (auto *d : drops) if (d) refs.undo(d);
+            for (auto &kv : drops) if (kv.second) refs.undo(kv.second);
         } else {
-            for (auto &d : drops) Traits::drop_stored(d);
+            for (auto &kv : drops) Traits::drop_stored(kv.second);
         }
         fire_changed(0 /* Reset */, std::u16string());
         return S_OK;
@@ -20294,13 +20411,15 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string out;
+        tt::TryBuf utf8_raw;
+        bool is_utf8 = false;
         {
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
             if (unicode_encoding_ == 1 || unicode_encoding_ == 2) {
                 size_t nb = 0;
                 if (!tt::checked_mul((size_t)cu, (size_t)2, &nb) || buf_.size() - pos_ < nb) return E_BOUNDS;
-                out.reserve(cu);
+                if (!tt::try_str_reserve(out, cu)) return E_OUTOFMEMORY;
                 const auto *bp = reinterpret_cast<const uint8_t *>(buf_.data());
                 for (uint32_t i = 0; i < cu; i++) {
                     uint8_t b0 = bp[pos_ + i * 2], b1 = bp[pos_ + i * 2 + 1];
@@ -20310,12 +20429,14 @@ public:
                 pos_ += nb;
             } else {
                 if (buf_.size() - pos_ < cu) return E_BOUNDS;
-                std::string s(buf_.data() + pos_, cu);
+                if (cu > 0 && !utf8_raw.assign(buf_.data() + pos_, cu)) return E_OUTOFMEMORY;
                 pos_ += cu;
-                out = tt_utf8_to_u16((const uint8_t *)s.data(), s.size());
+                is_utf8 = true;
             }
             if (pos_ == buf_.size()) { buf_ = tt::TryBuf{}; pos_ = 0; }
         }
+        if (is_utf8 && !utf8_raw.empty())
+            out = tt_utf8_to_u16(utf8_raw.bytes(), utf8_raw.size());
         return make_hstring_u16_out(out, v);
     }
     HRESULT WINAPI ReadDateTime(WinRtDateTime *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; return ReadInt64(&v->UniversalTime); }
@@ -20985,11 +21106,6 @@ static bool xml_unbox_opt_string(tt::IInspectable *v, std::u16string &out)
     return ok;
 }
 
-static std::u16string xml_escape_text(const std::u16string &s, bool attr = false)
-{
-    return tt_xml_escape_u16(s, (attr ? TT_XML_ESC_ATTR : TT_XML_ESC_TEXT) | TT_XML_ESC_STRIP_CTRL);
-}
-
 class XmlDomNodeImpl;
 static pthread_mutex_t g_xml_live_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_rwlock_t g_xml_lock_rw = PTHREAD_RWLOCK_INITIALIZER;
@@ -21163,8 +21279,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     std::vector<XmlDomNodeImpl *> attrs_;
     std::vector<XmlDomNodeImpl *> children_;
     XmlDomNodeImpl *parent_ = nullptr;
+    XmlDomNodeImpl *destroy_next_ = nullptr;
     XmlDomLock *dom_lock_ = nullptr;
     bool registered_ = false;
+    bool init_ok_ = true;
 
     static XmlDomLock *pin_node_lock(XmlDomNodeImpl *n)
     {
@@ -21255,6 +21373,19 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         /* Caller already holds root->dom_lock_->mu and target->mu: collect the subtree and
          * pre-grow old_locks BEFORE acquiring g_xml_lock_rw so zero allocations occur under it. */
         std::vector<XmlDomNodeImpl *> nodes;
+        if (!tt::try_vec_grow(nodes, 1u)) {
+            XmlDomLock *old = nullptr;
+            {
+                tt::ScopedWrLock wl(g_xml_lock_rw);
+                if (root->dom_lock_ != target) {
+                    target->addref();
+                    old = root->dom_lock_;
+                    __atomic_store_n(&root->dom_lock_, target, __ATOMIC_RELEASE);
+                }
+            }
+            if (old) old->release();
+            return;
+        }
         nodes.push_back(root);
         for (size_t i = 0; i < nodes.size(); ++i) {
             XmlDomNodeImpl *cur = nodes[i];
@@ -21320,7 +21451,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 outer->type_ == XMLNT_DocumentFragment || outer->type_ == XMLNT_EntityReference)
                 return S_OK;
             std::u16string val;
-            { LockGuard l(outer); val = outer->value_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(val, outer->value_)) return E_OUTOFMEMORY; }
             return xml_box_string(val, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI put_NodeValue(tt::IInspectable *v) override
@@ -21339,7 +21470,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_NodeName(HSTRING *v) override
         {
             std::u16string n;
-            { LockGuard l(outer); n = outer->name_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(n, outer->name_)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(n, v);
         }
         HRESULT WINAPI get_ParentNode(IXmlNode_dom_ **v) override
@@ -21356,7 +21487,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             std::vector<IXmlNode_dom_ *> snap;
             {
                 LockGuard l(outer);
-                snap.reserve(outer->children_.size());
+                if (!tt::try_vec_grow(snap, outer->children_.size())) return E_OUTOFMEMORY;
                 for (auto *c : outer->children_) { c->retain(); snap.push_back(&c->node_); }
             }
             auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(snap));
@@ -21502,13 +21633,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI CloneNode(uint8_t deep, IXmlNode_dom_ **o) override
         {
             if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
-            std::vector<XmlDomNodeImpl *> to_rel;
+            XmlDomNodeImpl *to_rel = nullptr;
             XmlDomNodeImpl *cl = nullptr;
             {
                 LockGuard l(outer);
                 cl = outer->clone_impl_locked(deep != 0, 0, to_rel, outer->dom_lock_);
             }
-            for (auto *p : to_rel) p->Release();
+            XmlDomNodeImpl::release_node_list(to_rel);
             if (!cl) return E_OUTOFMEMORY;
             *o = &cl->node_;
             return S_OK;
@@ -21517,7 +21648,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string ns;
-            { LockGuard l(outer); ns = outer->ns_uri_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(ns, outer->ns_uri_)) return E_OUTOFMEMORY; }
             if (ns.empty()) return S_OK;
             return xml_box_string(ns, v) ? S_OK : E_OUTOFMEMORY;
         }
@@ -21525,15 +21656,17 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (outer->type_ != XMLNT_Element && outer->type_ != XMLNT_Attribute) return S_OK;
+            std::u16string name_copy;
+            { LockGuard l(outer); if (!wr_try_copy_u16(name_copy, outer->name_)) return E_OUTOFMEMORY; }
             std::u16string pfx, loc;
-            { LockGuard l(outer); split_qname(outer->name_, pfx, loc); }
+            split_qname(name_copy, pfx, loc);
             return xml_box_string(loc, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI get_Prefix(tt::IInspectable **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::u16string pfx;
-            { LockGuard l(outer); pfx = outer->prefix_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(pfx, outer->prefix_)) return E_OUTOFMEMORY; }
             if (pfx.empty()) return S_OK;
             return xml_box_string(pfx, v) ? S_OK : E_OUTOFMEMORY;
         }
@@ -21545,11 +21678,22 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             tt::Box<std::u16string> pfx;
             if (!pfx) return E_OUTOFMEMORY;
             if (!xml_unbox_opt_string(v, *pfx)) return E_INVALIDARG;
-            std::u16string old_p, loc;
             LockGuard l(outer);
-            split_qname(outer->name_, old_p, loc);
-            outer->prefix_ = *pfx;
-            outer->name_ = pfx->empty() ? loc : (*pfx + u":" + loc);
+            size_t colon = outer->name_.find(u':');
+            size_t loc_off = (colon != std::u16string::npos) ? (colon + 1u) : 0u;
+            size_t loc_len = outer->name_.size() - loc_off;
+            size_t new_len = loc_len;
+            if (!pfx->empty()) {
+                if (!tt::checked_add(pfx->size(), (size_t)1u, &new_len) ||
+                    !tt::checked_add(new_len, loc_len, &new_len))
+                    return E_OUTOFMEMORY;
+            }
+            std::u16string new_name;
+            if (!tt::try_str_reserve(new_name, new_len)) return E_OUTOFMEMORY;
+            if (!pfx->empty()) { new_name.append(*pfx); new_name.push_back(u':'); }
+            new_name.append(outer->name_, loc_off, loc_len);
+            outer->prefix_ = std::move(*pfx);
+            outer->name_ = std::move(new_name);
             return S_OK;
         }
     } node_;
@@ -21565,13 +21709,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetXml(HSTRING *outer_xml) override
         {
             std::u16string xml;
-            { LockGuard l(outer); xml = outer->serialize_xml_locked(); }
+            { LockGuard l(outer); if (!outer->serialize_xml_into_locked(xml, 0)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(xml, outer_xml);
         }
         HRESULT WINAPI get_InnerText(HSTRING *value) override
         {
             std::u16string txt;
-            { LockGuard l(outer); txt = outer->collect_inner_text_locked(); }
+            { LockGuard l(outer); if (!outer->collect_inner_text_into_locked(txt, 0)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(txt, value);
         }
         HRESULT WINAPI put_InnerText(HSTRING value) override
@@ -21580,6 +21724,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
             if (outer->type_ == XMLNT_Element || outer->type_ == XMLNT_DocumentFragment) {
                 std::vector<XmlDomNodeImpl *> to_rel;
+                XmlDomNodeImpl *drop_tn = nullptr;
                 {
                     LockGuard l(outer);
                     XmlDomNodeImpl *tn = nullptr;
@@ -21587,10 +21732,22 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                         tn = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s), {}, outer->dom_lock_);
                         if (!tn) return E_OUTOFMEMORY;
                     }
-                    to_rel.swap(outer->children_);
-                    for (auto *c : to_rel) c->parent_ = nullptr;
-                    if (tn) outer->add_child_locked(tn);
+                    std::vector<XmlDomNodeImpl *> next_children;
+                    if (tn) {
+                        if (!tt::try_vec_grow(next_children, 1u)) {
+                            drop_tn = tn;
+                        } else {
+                            tn->parent_ = outer;
+                            next_children.push_back(tn);
+                        }
+                    }
+                    if (!drop_tn) {
+                        to_rel.swap(outer->children_);
+                        for (auto *c : to_rel) c->parent_ = nullptr;
+                        outer->children_.swap(next_children);
+                    }
                 }
+                if (drop_tn) { drop_tn->Release(); return E_OUTOFMEMORY; }
                 for (auto *c : to_rel) c->Release();
                 return S_OK;
             }
@@ -21610,14 +21767,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Name(HSTRING *v) override
         {
             std::u16string n;
-            { LockGuard l(outer); n = outer->name_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(n, outer->name_)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(n, v);
         }
         HRESULT WINAPI get_Specified(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
         HRESULT WINAPI get_Value(HSTRING *v) override
         {
             std::u16string s;
-            { LockGuard l(outer); s = outer->value_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(s, outer->value_)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(s, v);
         }
         HRESULT WINAPI put_Value(HSTRING v) override
@@ -21640,7 +21797,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Data(HSTRING *v) override
         {
             std::u16string s;
-            { LockGuard l(outer); s = outer->value_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(s, outer->value_)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(s, v);
         }
         HRESULT WINAPI put_Data(HSTRING v) override
@@ -21665,7 +21822,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             {
                 LockGuard l(outer);
                 if (off > outer->value_.size()) return E_INVALIDARG;
-                sub = outer->value_.substr(off, cnt);
+                size_t avail = outer->value_.size() - off;
+                size_t take = cnt < avail ? cnt : avail;
+                if (!tt::try_str_reserve(sub, take)) return E_OUTOFMEMORY;
+                sub.assign(outer->value_, off, take);
             }
             return make_hstring_u16_out(sub, v);
         }
@@ -21673,7 +21833,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         {
             std::u16string s;
             if (!read_hstring_u16(d, s)) return E_INVALIDARG;
-            { LockGuard l(outer); outer->value_ += s; }
+            {
+                LockGuard l(outer);
+                if (!wr_try_append_u16(outer->value_, s)) return E_OUTOFMEMORY;
+            }
             return S_OK;
         }
         HRESULT WINAPI InsertData(uint32_t off, HSTRING d) override
@@ -21682,6 +21845,9 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!read_hstring_u16(d, s)) return E_INVALIDARG;
             LockGuard l(outer);
             if (off > outer->value_.size()) return E_INVALIDARG;
+            size_t need = 0;
+            if (!tt::checked_add(outer->value_.size(), s.size(), &need) || !tt::try_str_reserve(outer->value_, need))
+                return E_OUTOFMEMORY;
             outer->value_.insert(off, s);
             return S_OK;
         }
@@ -21698,6 +21864,10 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!read_hstring_u16(d, s)) return E_INVALIDARG;
             LockGuard l(outer);
             if (off > outer->value_.size()) return E_INVALIDARG;
+            size_t del = cnt < (outer->value_.size() - off) ? cnt : (outer->value_.size() - off);
+            size_t need = 0;
+            if (!tt::checked_add(outer->value_.size() - del, s.size(), &need) || !tt::try_str_reserve(outer->value_, need))
+                return E_OUTOFMEMORY;
             outer->value_.replace(off, cnt, s);
             return S_OK;
         }
@@ -21718,8 +21888,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             {
                 LockGuard l(outer);
                 if (off > outer->value_.size()) return E_INVALIDARG;
-                std::u16string tail = outer->value_.substr(off);
-                nt = XmlDomNodeImpl::make(outer->type_, outer->name_, std::move(tail), {}, outer->dom_lock_);
+                if (outer->parent_ && !tt::try_vec_grow(outer->parent_->children_, outer->parent_->children_.size() + 1u))
+                    return E_OUTOFMEMORY;
+                std::u16string tail, nm_copy;
+                size_t tail_len = outer->value_.size() - off;
+                if (!tt::try_str_reserve(tail, tail_len) || !wr_try_copy_u16(nm_copy, outer->name_))
+                    return E_OUTOFMEMORY;
+                tail.assign(outer->value_, off, tail_len);
+                nt = XmlDomNodeImpl::make(outer->type_, std::move(nm_copy), std::move(tail), {}, outer->dom_lock_);
                 if (!nt) return E_OUTOFMEMORY;
                 outer->value_.resize(off);
                 if (outer->parent_) {
@@ -21745,13 +21921,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_Target(HSTRING *v) override
         {
             std::u16string n;
-            { LockGuard l(outer); n = outer->name_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(n, outer->name_)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(n, v);
         }
         HRESULT WINAPI get_Data(HSTRING *v) override
         {
             std::u16string s;
-            { LockGuard l(outer); s = outer->value_; }
+            { LockGuard l(outer); if (!wr_try_copy_u16(s, outer->value_)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(s, v);
         }
         HRESULT WINAPI put_Data(HSTRING v) override
@@ -21773,19 +21949,29 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
     } marker_;
 
-    void register_live()
+    bool register_live()
     {
         tt::ScopedLock l(g_xml_live_mu);
         auto &m = xml_live_map();
-        m[static_cast<const void *>(static_cast<IXmlElement_dom_ *>(this))] = this;
-        m[static_cast<const void *>(&node_)] = this;
-        m[static_cast<const void *>(&ser_)] = this;
-        m[static_cast<const void *>(&attr_)] = this;
-        m[static_cast<const void *>(&cdata_)] = this;
-        m[static_cast<const void *>(&text_)] = this;
-        m[static_cast<const void *>(&pi_)] = this;
-        m[static_cast<const void *>(&marker_)] = this;
+        const void *keys[8] = {
+            static_cast<const void *>(static_cast<IXmlElement_dom_ *>(this)),
+            static_cast<const void *>(&node_),
+            static_cast<const void *>(&ser_),
+            static_cast<const void *>(&attr_),
+            static_cast<const void *>(&cdata_),
+            static_cast<const void *>(&text_),
+            static_cast<const void *>(&pi_),
+            static_cast<const void *>(&marker_),
+        };
+        for (size_t i = 0; i < 8; ++i) {
+            if (!tt::try_hash_insert_probe(m)) {
+                for (size_t j = 0; j < i; ++j) m.erase(keys[j]);
+                return false;
+            }
+            m[keys[i]] = this;
+        }
         registered_ = true;
+        return true;
     }
     void unregister_live()
     {
@@ -21814,28 +22000,51 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     ~XmlDomNodeImpl()
     {
         unregister_live();
-        std::vector<XmlDomNodeImpl *> stack;
+        XmlDomNodeImpl *stack_head = nullptr;
         {
             LockGuard l(this);
-            for (auto *a : attrs_) { a->parent_ = nullptr; stack.push_back(a); }
+            for (auto *a : attrs_) {
+                a->parent_ = nullptr;
+                if (__atomic_sub_fetch(&a->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                    a->destroy_next_ = stack_head;
+                    stack_head = a;
+                }
+            }
             attrs_.clear();
-            for (auto *c : children_) { c->parent_ = nullptr; stack.push_back(c); }
+            for (auto *c : children_) {
+                c->parent_ = nullptr;
+                if (__atomic_sub_fetch(&c->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                    c->destroy_next_ = stack_head;
+                    stack_head = c;
+                }
+            }
             children_.clear();
         }
-        while (!stack.empty()) {
-            XmlDomNodeImpl *cur = stack.back();
-            stack.pop_back();
-            if (__atomic_sub_fetch(&cur->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-                cur->unregister_live();
-                {
-                    LockGuard l(cur);
-                    for (auto *a : cur->attrs_) { a->parent_ = nullptr; stack.push_back(a); }
-                    cur->attrs_.clear();
-                    for (auto *c : cur->children_) { c->parent_ = nullptr; stack.push_back(c); }
-                    cur->children_.clear();
+        while (stack_head) {
+            XmlDomNodeImpl *cur = stack_head;
+            stack_head = cur->destroy_next_;
+            cur->destroy_next_ = nullptr;
+            cur->unregister_live();
+            {
+                LockGuard l(cur);
+                for (auto *a : cur->attrs_) {
+                    a->parent_ = nullptr;
+                    if (__atomic_sub_fetch(&a->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                        a->destroy_next_ = stack_head;
+                        stack_head = a;
+                    }
                 }
-                delete cur;
+                cur->attrs_.clear();
+                for (auto *c : cur->children_) {
+                    c->parent_ = nullptr;
+                    if (__atomic_sub_fetch(&c->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                        c->destroy_next_ = stack_head;
+                        stack_head = c;
+                    }
+                }
+                cur->children_.clear();
             }
+            delete cur;
         }
         if (dom_lock_) dom_lock_->release();
     }
@@ -21845,8 +22054,11 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         if (lk) { lk->addref(); dom_lock_ = lk; }
         else dom_lock_ = XmlDomLock::create();
         if (t == XMLNT_Element || t == XMLNT_Attribute) {
-            std::u16string loc;
-            split_qname(name_, prefix_, loc);
+            size_t c = name_.find(u':');
+            if (c != std::u16string::npos) {
+                if (!tt::try_str_reserve(prefix_, c)) init_ok_ = false;
+                else prefix_.assign(name_, 0, c);
+            }
         }
         node_.outer = this; ser_.outer = this; attr_.outer = this;
         cdata_.outer = this; text_.outer = this; pi_.outer = this; marker_.outer = this;
@@ -21893,6 +22105,8 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 !tt::try_vec_grow(children_, need))
                 return E_OUTOFMEMORY;
         }
+        if (nc->parent_ && !tt::try_vec_grow(to_rel, to_rel.size() + 1u))
+            return E_OUTOFMEMORY;
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         adopt_subtree_lock_locked(nc, dom_lock_, old_locks);
         if (rc) pos = std::find(children_.begin(), children_.end(), rc);
@@ -21919,6 +22133,8 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 !tt::try_vec_grow(children_, need))
                 return E_OUTOFMEMORY;
         }
+        if (nc->parent_ && !tt::try_vec_grow(to_rel, to_rel.size() + 1u))
+            return E_OUTOFMEMORY;
         if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         pos = std::find(children_.begin(), children_.end(), oc);
         oc->parent_ = nullptr; /* transfer container ref to *o */
@@ -21964,8 +22180,21 @@ public:
     static XmlDomNodeImpl *make(int32_t t, std::u16string name, std::u16string value = {}, std::u16string ns = {}, XmlDomLock *lk = nullptr)
     {
         auto *n = new (std::nothrow) XmlDomNodeImpl(t, std::move(name), std::move(value), std::move(ns), lk);
-        if (n) n->register_live();
+        if (n && (!n->init_ok_ || !n->register_live())) {
+            if (n->dom_lock_) { n->dom_lock_->release(); n->dom_lock_ = nullptr; }
+            delete n;
+            return nullptr;
+        }
         return n;
+    }
+    static void release_node_list(XmlDomNodeImpl *head)
+    {
+        while (head) {
+            XmlDomNodeImpl *p = head;
+            head = p->destroy_next_;
+            p->destroy_next_ = nullptr;
+            p->Release();
+        }
     }
     static XmlDomNodeImpl *acquire_iface(const void *p)
     {
@@ -21986,22 +22215,39 @@ public:
         parent_ = nullptr;
         return nullptr;
     }
-    XmlDomNodeImpl *clone_impl_locked(bool deep, int depth, std::vector<XmlDomNodeImpl *> &to_rel, XmlDomLock *target_lock = nullptr) const
+    XmlDomNodeImpl *clone_impl_locked(bool deep, int depth, XmlDomNodeImpl *&to_rel_head, XmlDomLock *target_lock = nullptr) const
     {
         if (tt_stack_ends(32768)) return nullptr;
         XmlDomLock *lk = target_lock ? target_lock : dom_lock_;
-        auto *c = make(type_, name_, value_, ns_uri_, lk);
+        std::u16string nm, val, ns;
+        if (!wr_try_copy_u16(nm, name_) || !wr_try_copy_u16(val, value_) || !wr_try_copy_u16(ns, ns_uri_))
+            return nullptr;
+        auto *c = make(type_, std::move(nm), std::move(val), std::move(ns), lk);
         if (!c) return nullptr;
-        c->prefix_ = prefix_;
+        if (!wr_try_copy_u16(c->prefix_, prefix_) ||
+            !tt::try_vec_grow(c->attrs_, attrs_.size()) ||
+            (deep && !tt::try_vec_grow(c->children_, children_.size()))) {
+            c->destroy_next_ = to_rel_head;
+            to_rel_head = c;
+            return nullptr;
+        }
         for (auto *a : attrs_) {
-            auto *ac = a->clone_impl_locked(true, depth + 1, to_rel, lk);
-            if (!ac) { to_rel.push_back(c); return nullptr; }
+            auto *ac = a->clone_impl_locked(true, depth + 1, to_rel_head, lk);
+            if (!ac) {
+                c->destroy_next_ = to_rel_head;
+                to_rel_head = c;
+                return nullptr;
+            }
             c->attrs_.push_back(ac);
         }
         if (deep) {
             for (auto *ch : children_) {
-                auto *cc = ch->clone_impl_locked(true, depth + 1, to_rel, lk);
-                if (!cc) { to_rel.push_back(c); return nullptr; }
+                auto *cc = ch->clone_impl_locked(true, depth + 1, to_rel_head, lk);
+                if (!cc) {
+                    c->destroy_next_ = to_rel_head;
+                    to_rel_head = c;
+                    return nullptr;
+                }
                 c->add_child_locked(cc);
             }
         }
@@ -22017,38 +22263,65 @@ public:
     IXmlProcessingInstruction_dom_ *as_pi() { return &pi_; }
     tt::IInspectable *as_marker() { return &marker_; }
     void retain() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    void append_text_locked(const std::u16string &t)
+    bool append_text_locked(const std::u16string &t)
     {
-        if (t.empty()) return;
+        if (t.empty()) return true;
         if (!children_.empty() && children_.back()->type_ == XMLNT_Text) {
-            children_.back()->value_ += t;
-        } else {
-            auto *tn = make(XMLNT_Text, u"#text", t, {}, dom_lock_);
-            if (tn) add_child_locked(tn);
+            return wr_try_append_u16(children_.back()->value_, t);
         }
+        if (!tt::try_vec_grow(children_, children_.size() + 1u)) return false;
+        std::u16string tc;
+        if (!wr_try_copy_u16(tc, t)) return false;
+        auto *tn = make(XMLNT_Text, u"#text", std::move(tc), {}, dom_lock_);
+        if (!tn) return false;
+        return add_child_locked(tn);
     }
-    void set_attr_locked(std::u16string k, std::u16string v, std::u16string ns = {})
+    bool set_attr_locked(std::u16string k, std::u16string v, std::u16string ns = {})
     {
+        size_t kc = k.find(u':');
+        size_t ko = (kc != std::u16string::npos) ? (kc + 1u) : 0u;
+        size_t kl = k.size() - ko;
         for (auto *a : attrs_) {
-            if (ns.empty() ? (a->name_ == k) : (a->ns_uri_ == ns && a->local_name() == [&]{ std::u16string p, l; split_qname(k, p, l); return l; }())) {
+            bool match = false;
+            if (ns.empty()) {
+                match = (a->name_ == k);
+            } else if (a->ns_uri_ == ns) {
+                size_t ac = a->name_.find(u':');
+                size_t ao = (ac != std::u16string::npos) ? (ac + 1u) : 0u;
+                match = (a->name_.size() - ao == kl) && (a->name_.compare(ao, kl, k, ko, kl) == 0);
+            }
+            if (match) {
                 a->name_ = std::move(k);
                 a->value_ = std::move(v);
-                return;
+                return true;
             }
         }
+        if (!tt::try_vec_grow(attrs_, attrs_.size() + 1u)) return false;
         auto *a = make(XMLNT_Attribute, std::move(k), std::move(v), std::move(ns), dom_lock_);
-        if (a) attrs_.push_back(a);
+        if (!a) return false;
+        attrs_.push_back(a);
+        return true;
     }
-    void add_child_locked(XmlDomNodeImpl *c) { c->parent_ = this; children_.push_back(c); }
-    void collect_by_tag_locked(const std::u16string &tag, std::vector<IXmlNode_dom_ *> &out, bool include_self, int depth = 0) const
+    bool add_child_locked(XmlDomNodeImpl *c)
     {
-        if (tt_stack_ends(32768)) return;
+        if (!tt::try_vec_grow(children_, children_.size() + 1u)) return false;
+        c->parent_ = this;
+        children_.push_back(c);
+        return true;
+    }
+    bool collect_by_tag_locked(const std::u16string &tag, std::vector<IXmlNode_dom_ *> &out, bool include_self, int depth = 0) const
+    {
+        if (tt_stack_ends(32768)) return true;
         if (include_self && type_ == XMLNT_Element && (tag == u"*" || name_ == tag)) {
+            if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
             auto *m = const_cast<XmlDomNodeImpl *>(this);
             m->retain();
             out.push_back(&m->node_);
         }
-        for (auto *c : children_) c->collect_by_tag_locked(tag, out, true, depth + 1);
+        for (auto *c : children_) {
+            if (!c->collect_by_tag_locked(tag, out, true, depth + 1)) return false;
+        }
+        return true;
     }
     XmlDomNodeImpl *find_by_id_locked(const std::u16string &id, int depth = 0) const
     {
@@ -22063,59 +22336,49 @@ public:
         }
         return nullptr;
     }
-    void collect_inner_text_into_locked(std::u16string &out, int depth = 0) const
+    bool collect_inner_text_into_locked(std::u16string &out, int depth = 0) const
     {
-        if (tt_stack_ends(32768)) return;
+        if (tt_stack_ends(32768)) return true;
         if (type_ == XMLNT_Text || type_ == XMLNT_DataSection || type_ == XMLNT_Comment ||
             type_ == XMLNT_ProcessingInstruction || type_ == XMLNT_Attribute) {
-            out += value_;
-            return;
+            return wr_try_append_u16(out, value_);
         }
         for (auto *c : children_) {
-            if (c->type_ == XMLNT_Text || c->type_ == XMLNT_DataSection || c->type_ == XMLNT_Element || c->type_ == XMLNT_DocumentFragment)
-                c->collect_inner_text_into_locked(out, depth + 1);
-        }
-    }
-    std::u16string collect_inner_text_locked() const
-    {
-        std::u16string out;
-        collect_inner_text_into_locked(out, 0);
-        return out;
-    }
-    void serialize_xml_into_locked(std::u16string &out, int depth = 0) const
-    {
-        if (tt_stack_ends(32768)) return;
-        switch (type_) {
-        case XMLNT_Text: out += xml_escape_text(value_); return;
-        case XMLNT_DataSection: out += u"<![CDATA["; out += value_; out += u"]]>"; return;
-        case XMLNT_Comment: out += u"<!--"; out += value_; out += u"-->"; return;
-        case XMLNT_ProcessingInstruction:
-            out += u"<?"; out += name_;
-            if (!value_.empty()) { out += u' '; out += value_; }
-            out += u"?>";
-            return;
-        case XMLNT_EntityReference: out += u'&'; out += name_; out += u';'; return;
-        case XMLNT_Attribute: out += name_; out += u"=\""; out += xml_escape_text(value_, true); out += u'"'; return;
-        case XMLNT_DocumentFragment:
-            for (auto *c : children_) c->serialize_xml_into_locked(out, depth + 1);
-            return;
-        default:
-            out += u'<'; out += name_;
-            for (auto *a : attrs_) {
-                out += u' '; out += a->name_; out += u"=\""; out += xml_escape_text(a->value_, true); out += u'"';
+            if (c->type_ == XMLNT_Text || c->type_ == XMLNT_DataSection || c->type_ == XMLNT_Element || c->type_ == XMLNT_DocumentFragment) {
+                if (!c->collect_inner_text_into_locked(out, depth + 1)) return false;
             }
-            if (children_.empty()) { out += u" />"; return; }
-            out += u'>';
-            for (auto *c : children_) c->serialize_xml_into_locked(out, depth + 1);
-            out += u"</"; out += name_; out += u'>';
-            return;
         }
+        return true;
     }
-    std::u16string serialize_xml_locked() const
+    bool serialize_xml_into_locked(std::u16string &out, int depth = 0) const
     {
-        std::u16string out;
-        serialize_xml_into_locked(out, 0);
-        return out;
+        if (tt_stack_ends(32768)) return true;
+        switch (type_) {
+        case XMLNT_Text: return wr_try_append_xml_escaped(out, value_);
+        case XMLNT_DataSection: return wr_try_append_u16_lit(out, u"<![CDATA[") && wr_try_append_u16(out, value_) && wr_try_append_u16_lit(out, u"]]>");
+        case XMLNT_Comment: return wr_try_append_u16_lit(out, u"<!--") && wr_try_append_u16(out, value_) && wr_try_append_u16_lit(out, u"-->");
+        case XMLNT_ProcessingInstruction:
+            if (!wr_try_append_u16_lit(out, u"<?") || !wr_try_append_u16(out, name_)) return false;
+            if (!value_.empty() && (!wr_try_append_u16_lit(out, u" ") || !wr_try_append_u16(out, value_))) return false;
+            return wr_try_append_u16_lit(out, u"?>");
+        case XMLNT_EntityReference: return wr_try_append_u16_lit(out, u"&") && wr_try_append_u16(out, name_) && wr_try_append_u16_lit(out, u";");
+        case XMLNT_Attribute: return wr_try_append_u16(out, name_) && wr_try_append_u16_lit(out, u"=\"") && wr_try_append_xml_escaped(out, value_, true) && wr_try_append_u16_lit(out, u"\"");
+        case XMLNT_DocumentFragment:
+            for (auto *c : children_) if (!c->serialize_xml_into_locked(out, depth + 1)) return false;
+            return true;
+        default:
+            if (!wr_try_append_u16_lit(out, u"<") || !wr_try_append_u16(out, name_)) return false;
+            for (auto *a : attrs_) {
+                if (!wr_try_append_u16_lit(out, u" ") || !wr_try_append_u16(out, a->name_) ||
+                    !wr_try_append_u16_lit(out, u"=\"") || !wr_try_append_xml_escaped(out, a->value_, true) ||
+                    !wr_try_append_u16_lit(out, u"\""))
+                    return false;
+            }
+            if (children_.empty()) return wr_try_append_u16_lit(out, u" />");
+            if (!wr_try_append_u16_lit(out, u">")) return false;
+            for (auto *c : children_) if (!c->serialize_xml_into_locked(out, depth + 1)) return false;
+            return wr_try_append_u16_lit(out, u"</") && wr_try_append_u16(out, name_) && wr_try_append_u16_lit(out, u">");
+        }
     }
     const std::vector<XmlDomNodeImpl *> &attr_vec() const { return attrs_; }
     std::vector<XmlDomNodeImpl *> &attr_vec() { return attrs_; }
@@ -22124,10 +22387,21 @@ public:
         *prev_out = nullptr;
         if (!na || na->type_ != XMLNT_Attribute) return E_INVALIDARG;
         adopt_subtree_lock_locked(na, dom_lock_, old_locks);
-        std::u16string loc = na->local_name();
+        size_t na_colon = na->name_.find(u':');
+        size_t na_off = (na_colon != std::u16string::npos) ? (na_colon + 1u) : 0u;
+        size_t na_len = na->name_.size() - na_off;
         for (size_t i = 0; i < attrs_.size(); ++i) {
-            bool match = by_ns ? (attrs_[i]->ns_uri_ == na->ns_uri_ && attrs_[i]->local_name() == loc)
-                               : (attrs_[i]->name_ == na->name_);
+            bool match = false;
+            if (by_ns) {
+                if (attrs_[i]->ns_uri_ == na->ns_uri_) {
+                    size_t c = attrs_[i]->name_.find(u':');
+                    size_t o = (c != std::u16string::npos) ? (c + 1u) : 0u;
+                    match = (attrs_[i]->name_.size() - o == na_len) &&
+                            (attrs_[i]->name_.compare(o, na_len, na->name_, na_off, na_len) == 0);
+                }
+            } else {
+                match = (attrs_[i]->name_ == na->name_);
+            }
             if (match) {
                 if (attrs_[i] == na) { na->retain(); *prev_out = na; return S_OK; }
                 *prev_out = attrs_[i]; /* transfer container ref */
@@ -22136,6 +22410,7 @@ public:
                 return S_OK;
             }
         }
+        if (!tt::try_vec_grow(attrs_, attrs_.size() + 1u)) return E_OUTOFMEMORY;
         na->retain();
         attrs_.push_back(na);
         return S_OK;
@@ -22237,7 +22512,10 @@ public:
     {
         std::u16string k, v;
         if (!name || !read_hstring_u16(name, k) || k.empty() || !read_hstring_u16(val, v)) return E_INVALIDARG;
-        { LockGuard l(this); set_attr_locked(std::move(k), std::move(v)); }
+        {
+            LockGuard l(this);
+            if (!set_attr_locked(std::move(k), std::move(v))) return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveAttribute(HSTRING name) override
@@ -22318,7 +22596,10 @@ public:
         std::u16string k, v;
         if (!qname || !read_hstring_u16(qname, k) || k.empty() || !read_hstring_u16(val, v))
             return E_INVALIDARG;
-        { LockGuard l(this); set_attr_locked(std::move(k), std::move(v), std::move(*ns_s)); }
+        {
+            LockGuard l(this);
+            if (!set_attr_locked(std::move(k), std::move(v), std::move(*ns_s))) return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetAttributeNS(tt::IInspectable *ns, HSTRING loc, HSTRING *o) override
@@ -22671,7 +22952,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             }
             tt_hstring_delete(hp);
             std::u16string xml;
-            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_ && !outer->root_->serialize_xml_into_locked(xml, 0)) return E_OUTOFMEMORY; }
             std::string utf8 = tt_u16_to_utf8(xml);
             const DWORD err = tt_save_file((const WCHAR *)path.c_str(), utf8.data(), utf8.size(), 1 /* FILE_SHARE_READ */);
             const HRESULT res_hr = err ? pm_hr_from_win32(err) : S_OK;
@@ -22692,13 +22973,13 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI GetXml(HSTRING *outer_xml) override
         {
             std::u16string xml;
-            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_ && !outer->root_->serialize_xml_into_locked(xml, 0)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(xml, outer_xml);
         }
         HRESULT WINAPI get_InnerText(HSTRING *v) override
         {
             std::u16string txt;
-            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_) txt = outer->root_->collect_inner_text_locked(); }
+            { XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_); if (outer->root_ && !outer->root_->collect_inner_text_into_locked(txt, 0)) return E_OUTOFMEMORY; }
             return make_hstring_u16_out(txt, v);
         }
         HRESULT WINAPI put_InnerText(HSTRING) override { return E_FAIL; }
@@ -22863,12 +23144,17 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             auto *doc = new (std::nothrow) XmlDocumentImpl();
             if (!doc) return E_OUTOFMEMORY;
             if (deep) {
-                std::vector<XmlDomNodeImpl *> to_rel;
+                XmlDomNodeImpl *to_rel = nullptr;
+                bool had_root = false;
                 {
                     XmlDomNodeImpl::DomLockGuard l(outer->dom_lock_);
-                    if (outer->root_) doc->root_ = outer->root_->clone_impl_locked(true, 0, to_rel, doc->dom_lock_);
+                    if (outer->root_) {
+                        had_root = true;
+                        doc->root_ = outer->root_->clone_impl_locked(true, 0, to_rel, doc->dom_lock_);
+                    }
                 }
-                for (auto *p : to_rel) p->Release();
+                XmlDomNodeImpl::release_node_list(to_rel);
+                if (had_root && !doc->root_) { doc->Release(); return E_OUTOFMEMORY; }
             }
             *o = &doc->doc_node_;
             return S_OK;
@@ -23101,13 +23387,13 @@ public:
         if (!node) return E_INVALIDARG;
         XmlDomNodeImpl *src = XmlDomNodeImpl::acquire_iface(node);
         if (!src) return E_INVALIDARG;
-        std::vector<XmlDomNodeImpl *> to_rel;
+        XmlDomNodeImpl *to_rel = nullptr;
         XmlDomNodeImpl *cl = nullptr;
         {
             XmlDomNodeImpl::DomLockGuard l(src);
             cl = src->clone_impl_locked(deep != 0, 0, to_rel, dom_lock_);
         }
-        for (auto *p : to_rel) p->Release();
+        XmlDomNodeImpl::release_node_list(to_rel);
         src->Release();
         if (!cl) return E_OUTOFMEMORY;
         *v = cl->as_node();
@@ -23879,7 +24165,7 @@ public:
     HRESULT WINAPI get_ThemeKey(HSTRING *value) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(mu_); copy = theme_key_; }
+        if (!wr_locked_copy_u16(mu_, theme_key_, copy)) return E_OUTOFMEMORY;
         return make_hstring_u16_out(copy, value);
     }
     HRESULT WINAPI put_ThemeKey(HSTRING value) override
@@ -23893,7 +24179,7 @@ public:
     HRESULT WINAPI get_ThemeResourcesXaml(HSTRING *value) override
     {
         std::u16string copy;
-        { tt::ScopedLock l(mu_); copy = theme_xaml_; }
+        if (!wr_locked_copy_u16(mu_, theme_xaml_, copy)) return E_OUTOFMEMORY;
         return make_hstring_u16_out(copy, value);
     }
     HRESULT WINAPI put_ThemeResourcesXaml(HSTRING value) override
@@ -24242,12 +24528,16 @@ static bool read_wstr_array(const WCHAR *const *arr, uint32_t count, std::vector
     return true;
 }
 
-static void add_unique_ci(std::vector<std::u16string> &vec, const std::u16string &val)
+static bool add_unique_ci(std::vector<std::u16string> &vec, const std::u16string &val)
 {
     for (const auto &e : vec) {
-        if (tt_u16_ieq(e, val)) return;
+        if (tt_u16_ieq(e, val)) return true;
     }
-    vec.push_back(val);
+    std::u16string cp;
+    if (!tt::try_str_reserve(cp, val.size()) || !tt::try_vec_grow(vec, vec.size() + 1u)) return false;
+    cp.assign(val);
+    vec.push_back(std::move(cp));
+    return true;
 }
 
 static bool is_non_reparse_dir(DWORD (WINAPI *attrs)(const WCHAR *), const std::u16string &p)
@@ -24884,8 +25174,14 @@ static WINAPI HRESULT tt_appx_ClientGetAllPackagesToBeInstalledForUser(const WCH
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             for (const auto &kv : tt_winrt_ext::g_appx_state->packages) {
-                if (kv.second.staged && !kv.second.registered)
-                    pending.push_back(kv.second.full_name);
+                if (kv.second.staged && !kv.second.registered) {
+                    std::u16string fn;
+                    if (!tt::try_str_reserve(fn, kv.second.full_name.size()) ||
+                        !tt::try_vec_grow(pending, pending.size() + 1u))
+                        return E_OUTOFMEMORY;
+                    fn.assign(kv.second.full_name);
+                    pending.push_back(std::move(fn));
+                }
             }
         }
     }
@@ -24953,13 +25249,20 @@ static WINAPI HRESULT tt_appx_AppxStagePackage(
     if (!tt_winrt_ext::read_wstr_array(depUris, depCount, deps)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(volumeKey, vol, 256, true)) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(uri);
+    std::u16string fam = tt_winrt_ext::extract_family_name(uri);
+    std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + uri;
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
-    auto &rec = st->packages[key];
-    rec.full_name = uri;
-    rec.family_name = tt_winrt_ext::extract_family_name(uri);
-    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + uri;
+    auto pit = st->packages.find(key);
+    if (pit == st->packages.end()) {
+        if (!tt::try_hash_insert_probe(st->packages)) return E_OUTOFMEMORY;
+        pit = st->packages.emplace(std::move(key), tt_winrt_ext::AppxPackageRecord{}).first;
+    }
+    auto &rec = pit->second;
+    rec.full_name = std::move(uri);
+    rec.family_name = std::move(fam);
+    if (rec.install_location.empty()) rec.install_location = std::move(def_loc);
     rec.staged = true;
     return S_OK;
 }
@@ -24974,16 +25277,34 @@ static WINAPI HRESULT tt_appx_AppxRegisterPackage(
     if (!tt_winrt_ext::read_wstr_array(depPaths, depCount, deps)) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(path);
     std::u16string fam = tt_winrt_ext::extract_family_name(path);
+    std::u16string fam_key = u"|" + tt_u16_ascii_lower(fam);
+    std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + path;
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
-    auto &rec = st->packages[key];
-    rec.full_name = path;
-    rec.family_name = fam;
-    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + path;
+    auto pit = st->packages.find(key);
+    bool inserted_pkg = false;
+    if (pit == st->packages.end()) {
+        if (!tt::try_hash_insert_probe(st->packages)) return E_OUTOFMEMORY;
+        pit = st->packages.emplace(std::move(key), tt_winrt_ext::AppxPackageRecord{}).first;
+        inserted_pkg = true;
+    }
+    auto fit = st->registered_families.find(fam_key);
+    if (fit == st->registered_families.end()) {
+        if (!tt::try_hash_insert_probe(st->registered_families)) {
+            if (inserted_pkg) st->packages.erase(pit);
+            return E_OUTOFMEMORY;
+        }
+        st->registered_families.emplace(std::move(fam_key), true);
+    } else {
+        fit->second = true;
+    }
+    auto &rec = pit->second;
+    rec.full_name = std::move(path);
+    rec.family_name = std::move(fam);
+    if (rec.install_location.empty()) rec.install_location = std::move(def_loc);
     rec.staged = true;
     rec.registered = true;
-    st->registered_families[u"|" + tt_u16_ascii_lower(fam)] = true;
     return S_OK;
 }
 
@@ -24994,17 +25315,38 @@ static WINAPI HRESULT tt_appx_AppxPreRegisterPackage(const WCHAR *packageFullNam
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(full);
     std::u16string fam = tt_winrt_ext::extract_family_name(full);
+    std::u16string fam_key = tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam);
+    std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + full;
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
-    auto &rec = st->packages[key];
-    rec.full_name = full;
-    rec.family_name = fam;
-    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + full;
+    auto pit = st->packages.find(key);
+    bool inserted_pkg = false;
+    if (pit == st->packages.end()) {
+        if (!tt::try_hash_insert_probe(st->packages)) return E_OUTOFMEMORY;
+        pit = st->packages.emplace(std::move(key), tt_winrt_ext::AppxPackageRecord{}).first;
+        inserted_pkg = true;
+    }
+    auto &rec = pit->second;
+    if (!sid.empty() && !tt_winrt_ext::add_unique_ci(rec.users, sid)) {
+        if (inserted_pkg) st->packages.erase(pit);
+        return E_OUTOFMEMORY;
+    }
+    auto fit = st->registered_families.find(fam_key);
+    if (fit == st->registered_families.end()) {
+        if (!tt::try_hash_insert_probe(st->registered_families)) {
+            if (inserted_pkg) st->packages.erase(pit);
+            return E_OUTOFMEMORY;
+        }
+        st->registered_families.emplace(std::move(fam_key), true);
+    } else {
+        fit->second = true;
+    }
+    rec.full_name = std::move(full);
+    rec.family_name = std::move(fam);
+    if (rec.install_location.empty()) rec.install_location = std::move(def_loc);
     rec.staged = true;
     rec.registered = true;
-    if (!sid.empty()) tt_winrt_ext::add_unique_ci(rec.users, sid);
-    st->registered_families[tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam)] = true;
     return S_OK;
 }
 
@@ -25084,13 +25426,20 @@ static WINAPI HRESULT tt_appx_AppxAddPackageToAllUserStoreForPbr(const WCHAR *pa
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(full);
+    std::u16string fam = tt_winrt_ext::extract_family_name(full);
+    std::u16string def_loc = u"C:\\Program Files\\WindowsApps\\" + full;
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
-    auto &rec = st->packages[key];
-    rec.full_name = full;
-    rec.family_name = tt_winrt_ext::extract_family_name(full);
-    if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + full;
+    auto pit = st->packages.find(key);
+    if (pit == st->packages.end()) {
+        if (!tt::try_hash_insert_probe(st->packages)) return E_OUTOFMEMORY;
+        pit = st->packages.emplace(std::move(key), tt_winrt_ext::AppxPackageRecord{}).first;
+    }
+    auto &rec = pit->second;
+    rec.full_name = std::move(full);
+    rec.family_name = std::move(fam);
+    if (rec.install_location.empty()) rec.install_location = std::move(def_loc);
     rec.staged = true;
     rec.all_users_pbr = true;
     return S_OK;
@@ -25130,14 +25479,21 @@ static WINAPI HRESULT tt_appx_EnsurePackageFamilyIsRegisteredBeforeActivation(co
     std::u16string fam, sid;
     if (!tt_read_guest_wstr(packageFamilyName, fam, 256, false) || fam.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    std::u16string fam_key = tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam);
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
             for (auto &kv : tt_winrt_ext::g_appx_state->packages) {
                 if ((kv.second.staged || kv.second.registered) && tt_u16_ieq(kv.second.family_name, fam)) {
+                    if (!sid.empty() && !tt_winrt_ext::add_unique_ci(kv.second.users, sid)) return E_OUTOFMEMORY;
+                    auto fit = tt_winrt_ext::g_appx_state->registered_families.find(fam_key);
+                    if (fit == tt_winrt_ext::g_appx_state->registered_families.end()) {
+                        if (!tt::try_hash_insert_probe(tt_winrt_ext::g_appx_state->registered_families)) return E_OUTOFMEMORY;
+                        tt_winrt_ext::g_appx_state->registered_families.emplace(std::move(fam_key), true);
+                    } else {
+                        fit->second = true;
+                    }
                     kv.second.registered = true;
-                    if (!sid.empty()) tt_winrt_ext::add_unique_ci(kv.second.users, sid);
-                    tt_winrt_ext::g_appx_state->registered_families[tt_u16_ascii_lower(sid) + u"|" + tt_u16_ascii_lower(fam)] = true;
                     return S_OK;
                 }
             }
@@ -25154,19 +25510,49 @@ static WINAPI HRESULT tt_appx_PreRegisterPackagesInContainer(const WCHAR *contai
     std::vector<std::u16string> names;
     if (!tt_read_guest_wstr(containerId, cid, 256, false) || cid.empty()) return E_INVALIDARG;
     if (!tt_winrt_ext::read_wstr_array(packageFullNames, count, names)) return E_INVALIDARG;
+    struct PrepPkg { std::u16string key, full, fam, fam_key, def_loc; };
+    std::vector<PrepPkg> prep;
+    if (!tt::try_vec_grow(prep, names.size())) return E_OUTOFMEMORY;
+    for (auto &full : names) {
+        PrepPkg pp;
+        pp.key = tt_u16_ascii_lower(full);
+        pp.fam = tt_winrt_ext::extract_family_name(full);
+        pp.fam_key = u"|" + tt_u16_ascii_lower(pp.fam);
+        pp.def_loc = u"C:\\Program Files\\WindowsApps\\" + full;
+        pp.full = std::move(full);
+        prep.push_back(std::move(pp));
+    }
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     auto *st = tt_winrt_ext::ensure_appx_state_locked();
     if (!st) return E_OUTOFMEMORY;
-    for (const auto &full : names) {
-        std::u16string fam = tt_winrt_ext::extract_family_name(full);
-        auto &rec = st->packages[tt_u16_ascii_lower(full)];
-        rec.full_name = full;
-        rec.family_name = fam;
-        if (rec.install_location.empty()) rec.install_location = u"C:\\Program Files\\WindowsApps\\" + full;
+    for (auto &pp : prep) {
+        auto pit = st->packages.find(pp.key);
+        bool inserted_pkg = false;
+        if (pit == st->packages.end()) {
+            if (!tt::try_hash_insert_probe(st->packages)) return E_OUTOFMEMORY;
+            pit = st->packages.emplace(std::move(pp.key), tt_winrt_ext::AppxPackageRecord{}).first;
+            inserted_pkg = true;
+        }
+        auto &rec = pit->second;
+        if (!tt_winrt_ext::add_unique_ci(rec.containers, cid)) {
+            if (inserted_pkg) st->packages.erase(pit);
+            return E_OUTOFMEMORY;
+        }
+        auto fit = st->registered_families.find(pp.fam_key);
+        if (fit == st->registered_families.end()) {
+            if (!tt::try_hash_insert_probe(st->registered_families)) {
+                if (inserted_pkg) st->packages.erase(pit);
+                return E_OUTOFMEMORY;
+            }
+            st->registered_families.emplace(std::move(pp.fam_key), true);
+        } else {
+            fit->second = true;
+        }
+        rec.full_name = std::move(pp.full);
+        rec.family_name = std::move(pp.fam);
+        if (rec.install_location.empty()) rec.install_location = std::move(pp.def_loc);
         rec.staged = true;
         rec.registered = true;
-        tt_winrt_ext::add_unique_ci(rec.containers, cid);
-        st->registered_families[u"|" + tt_u16_ascii_lower(fam)] = true;
     }
     return S_OK;
 }
@@ -25215,10 +25601,17 @@ static WINAPI HRESULT tt_appx_AppxCreateSharedLocalFolderForFamilyName(const WCH
     if (!tt_winrt_ext::create_shared_local_dir(fam, &has_local, &err))
         return tt_winrt_ext::hr_from_win32_ext(err ? err : 5u);
     if (!has_local) {
+        std::u16string fam_key = tt_u16_ascii_lower(fam);
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         auto *st = tt_winrt_ext::ensure_appx_state_locked();
         if (!st) return E_OUTOFMEMORY;
-        st->shared_local_folders[tt_u16_ascii_lower(fam)] = true;
+        auto it = st->shared_local_folders.find(fam_key);
+        if (it == st->shared_local_folders.end()) {
+            if (!tt::try_hash_insert_probe(st->shared_local_folders)) return E_OUTOFMEMORY;
+            st->shared_local_folders.emplace(std::move(fam_key), true);
+        } else {
+            it->second = true;
+        }
     }
     return S_OK;
 }

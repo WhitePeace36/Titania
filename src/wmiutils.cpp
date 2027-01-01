@@ -96,27 +96,59 @@ static bool parse_numeric_key(const std::u16string &v, path_key &k)
     return true;
 }
 
-static std::u16string format_keys(const std::vector<path_key> &keys, bool singleton)
+static bool try_append_u16(std::u16string &out, const char16_t *p, size_t n) noexcept
 {
-    if (singleton) return u"=@";
-    if (keys.empty()) return u"";
-    std::u16string out;
+    if (!n) return true;
+    size_t need = 0;
+    if (!tt::checked_add(out.size(), n, &need) || !tt::try_str_reserve(out, need)) return false;
+    out.append(p, n);
+    return true;
+}
+
+static bool try_append_u16(std::u16string &out, const std::u16string &s) noexcept
+{
+    return try_append_u16(out, s.data(), s.size());
+}
+
+static bool try_append_u16_lit(std::u16string &out, const char16_t *lit) noexcept
+{
+    size_t n = 0;
+    while (lit[n]) n++;
+    return try_append_u16(out, lit, n);
+}
+
+static bool try_append_keys(std::u16string &out, const std::vector<path_key> &keys, bool singleton) noexcept
+{
+    if (singleton) return try_append_u16_lit(out, u"=@");
+    if (keys.empty()) return true;
     for (size_t i = 0; i < keys.size(); i++) {
         const path_key &k = keys[i];
-        if (i == 0) out += k.name.empty() ? u"=" : u".";
-        else out += u",";
-        if (!k.name.empty()) { out += k.name; out += u"="; }
+        if (!try_append_u16_lit(out, i == 0 ? (k.name.empty() ? u"=" : u".") : u",")) return false;
+        if (!k.name.empty()) {
+            if (!try_append_u16(out, k.name) || !try_append_u16_lit(out, u"=")) return false;
+        }
         if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {
-            out += u"\""; out += escape_key_str(k.str_val); out += u"\"";
+            if (!try_append_u16_lit(out, u"\"")) return false;
+            for (char16_t c : k.str_val) {
+                if ((c == u'\\' || c == u'"') && !try_append_u16_lit(out, u"\\")) return false;
+                if (!try_append_u16(out, &c, 1)) return false;
+            }
+            if (!try_append_u16_lit(out, u"\"")) return false;
         } else if (k.cim == CIM_BOOLEAN) {
-            out += k.num_val ? u"TRUE" : u"FALSE";
-        } else if (is_signed_cim(k.cim)) {
-            out += u16(std::to_string((LONGLONG)k.num_val));
+            if (!try_append_u16_lit(out, k.num_val ? u"TRUE" : u"FALSE")) return false;
         } else {
-            out += u16(std::to_string(k.num_val));
+            char buf[32];
+            int n = is_signed_cim(k.cim)
+                ? snprintf(buf, sizeof buf, "%lld", (long long)(LONGLONG)k.num_val)
+                : snprintf(buf, sizeof buf, "%llu", (unsigned long long)k.num_val);
+            if (n < 0) return false;
+            char16_t wbuf[32];
+            size_t wn = (size_t)n < 32 ? (size_t)n : 31;
+            for (size_t j = 0; j < wn; j++) wbuf[j] = (char16_t)(unsigned char)buf[j];
+            if (!try_append_u16(out, wbuf, wn)) return false;
         }
     }
-    return out;
+    return true;
 }
 
 static bool is_wmi_ident_first(char16_t c)
@@ -282,25 +314,26 @@ class WbemDefPath final : public tt::Com<WbemDefPath, IWbemPath> {
         namespaces_.clear(); scopes_.clear(); cls_.clear(); keys_.clear(); singleton_ = false;
     }
 
-    std::u16string ns_text_locked() const
+    bool ns_text_locked(std::u16string &out) const noexcept
     {
-        std::u16string out;
         for (size_t i = 0; i < namespaces_.size(); i++) {
-            if (i) out += u"\\";
-            out += namespaces_[i];
+            if (i && !try_append_u16_lit(out, u"\\")) return false;
+            if (!try_append_u16(out, namespaces_[i])) return false;
         }
-        return out;
+        return true;
     }
 
-    std::u16string rel_text_locked() const
+    bool rel_text_locked(std::u16string &out) const noexcept
     {
-        std::u16string out;
         for (const auto &sc : scopes_) {
-            out += sc.cls + format_keys(sc.keys, sc.singleton) + u":";
+            if (!try_append_u16(out, sc.cls) ||
+                !try_append_keys(out, sc.keys, sc.singleton) ||
+                !try_append_u16_lit(out, u":"))
+                return false;
         }
-        out += cls_;
-        if (!cls_.empty()) out += format_keys(keys_, singleton_);
-        return out;
+        if (!try_append_u16(out, cls_)) return false;
+        if (!cls_.empty() && !try_append_keys(out, keys_, singleton_)) return false;
+        return true;
     }
 
 public:
@@ -451,39 +484,51 @@ public:
         if (*len > 0 && !text) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         std::u16string out;
+        bool ok = true;
         if (flags == WBEMPATH_GET_ORIGINAL) {
-            out = orig_;
+            ok = try_append_u16(out, orig_);
         } else if (flags == WBEMPATH_GET_RELATIVE_ONLY) {
-            out = rel_text_locked();
+            ok = rel_text_locked(out);
         } else if (flags == WBEMPATH_GET_NAMESPACE_ONLY) {
-            out = ns_text_locked();
+            ok = ns_text_locked(out);
         } else if (flags == WBEMPATH_GET_SERVER_AND_NAMESPACE_ONLY) {
-            std::u16string ns = ns_text_locked();
-            if (has_server_ || !ns.empty()) {
-                out = u"\\\\" + (server_.empty() ? std::u16string(u".") : server_);
-                if (!ns.empty()) out += u"\\" + ns;
+            std::u16string ns;
+            ok = ns_text_locked(ns);
+            if (ok && (has_server_ || !ns.empty())) {
+                ok = try_append_u16_lit(out, u"\\\\") &&
+                     (server_.empty() ? try_append_u16_lit(out, u".") : try_append_u16(out, server_)) &&
+                     (ns.empty() || (try_append_u16_lit(out, u"\\") && try_append_u16(out, ns)));
             }
         } else if (flags == WBEMPATH_GET_SERVER_TOO) {
-            std::u16string ns = ns_text_locked();
-            std::u16string rel = rel_text_locked();
-            if (has_server_ || !ns.empty() || !rel.empty()) {
+            std::u16string ns, rel;
+            ok = ns_text_locked(ns) && rel_text_locked(rel);
+            if (ok && (has_server_ || !ns.empty() || !rel.empty())) {
                 if (has_server_ || !ns.empty()) {
-                    out = u"\\\\" + (server_.empty() ? std::u16string(u".") : server_);
-                    if (!ns.empty()) out += u"\\" + ns;
-                    if (!rel.empty()) out += u":" + rel;
+                    ok = try_append_u16_lit(out, u"\\\\") &&
+                         (server_.empty() ? try_append_u16_lit(out, u".") : try_append_u16(out, server_)) &&
+                         (ns.empty() || (try_append_u16_lit(out, u"\\") && try_append_u16(out, ns))) &&
+                         (rel.empty() || (try_append_u16_lit(out, u":") && try_append_u16(out, rel)));
                 } else {
-                    out = rel;
+                    out = std::move(rel);
                 }
             }
         } else {
             /* 0 or WBEMPATH_COMPRESSED */
-            std::u16string ns = ns_text_locked();
-            std::u16string rel = rel_text_locked();
-            if (!ns.empty() && !rel.empty()) out = ns + u":" + rel;
-            else if (!ns.empty()) out = ns;
-            else out = rel;
+            std::u16string ns, rel;
+            ok = ns_text_locked(ns) && rel_text_locked(rel);
+            if (ok) {
+                if (!ns.empty() && !rel.empty()) {
+                    out = std::move(ns);
+                    ok = try_append_u16_lit(out, u":") && try_append_u16(out, rel);
+                } else if (!ns.empty()) {
+                    out = std::move(ns);
+                } else {
+                    out = std::move(rel);
+                }
+            }
         }
         pthread_mutex_unlock(&lock_);
+        if (!ok) return WBEM_E_OUT_OF_MEMORY;
         return copy_out_u16(out, len, text);
     }
 
@@ -556,6 +601,7 @@ public:
         if (!name || !read_wstr_unbounded(name, s) || s.empty()) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx > namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        if (!tt::try_vec_grow(namespaces_, namespaces_.size() + 1u)) { pthread_mutex_unlock(&lock_); return WBEM_E_OUT_OF_MEMORY; }
         if (idx == namespaces_.size()) namespaces_.push_back(std::move(s));
         else namespaces_.insert(namespaces_.begin() + (ptrdiff_t)idx, std::move(s));
         pthread_mutex_unlock(&lock_);
@@ -567,8 +613,10 @@ public:
         if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx >= namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
-        std::u16string s = namespaces_[idx];
+        std::u16string s;
+        bool ok = try_append_u16(s, namespaces_[idx]);
         pthread_mutex_unlock(&lock_);
+        if (!ok) return WBEM_E_OUT_OF_MEMORY;
         return copy_out_u16(s, len, name);
     }
 
@@ -606,8 +654,12 @@ public:
         pthread_mutex_lock(&lock_);
         if (idx > scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
         path_scope sc; sc.cls = std::move(s);
-        if (idx == scopes_.size()) scopes_.push_back(std::move(sc));
-        else scopes_[idx] = std::move(sc);
+        if (idx == scopes_.size()) {
+            if (!tt::try_vec_grow(scopes_, scopes_.size() + 1u)) { pthread_mutex_unlock(&lock_); return WBEM_E_OUT_OF_MEMORY; }
+            scopes_.push_back(std::move(sc));
+        } else {
+            scopes_[idx] = std::move(sc);
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -628,8 +680,12 @@ public:
         }
         pthread_mutex_lock(&lock_);
         if (idx > scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
-        if (idx == scopes_.size()) scopes_.push_back(std::move(sc));
-        else scopes_[idx] = std::move(sc);
+        if (idx == scopes_.size()) {
+            if (!tt::try_vec_grow(scopes_, scopes_.size() + 1u)) { pthread_mutex_unlock(&lock_); return WBEM_E_OUT_OF_MEMORY; }
+            scopes_.push_back(std::move(sc));
+        } else {
+            scopes_[idx] = std::move(sc);
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -640,8 +696,10 @@ public:
         if (keys && !tt_mem_writable(keys, sizeof(*keys))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
-        std::u16string sc = scopes_[idx].cls;
+        std::u16string sc;
+        bool ok = try_append_u16(sc, scopes_[idx].cls);
         pthread_mutex_unlock(&lock_);
+        if (!ok) return WBEM_E_OUT_OF_MEMORY;
         if (cls_len) {
             HRESULT hr = copy_out_u16(sc, cls_len, cls);
             if (FAILED(hr)) return hr;
@@ -659,8 +717,10 @@ public:
         if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
-        std::u16string s = scopes_[idx].cls + format_keys(scopes_[idx].keys, scopes_[idx].singleton);
+        std::u16string s;
+        bool ok = try_append_u16(s, scopes_[idx].cls) && try_append_keys(s, scopes_[idx].keys, scopes_[idx].singleton);
         pthread_mutex_unlock(&lock_);
+        if (!ok) return WBEM_E_OUT_OF_MEMORY;
         return copy_out_u16(s, len, text);
     }
 
@@ -750,8 +810,8 @@ public:
             if (!machine || !ieq_u16(server_, mach_s)) ok = false;
         }
         if (ok && !namespaces_.empty()) {
-            std::u16string mine = ns_text_locked();
-            if (!ieq_u16(mine, ns_s)) ok = false;
+            std::u16string mine;
+            if (!ns_text_locked(mine) || !ieq_u16(mine, ns_s)) ok = false;
         }
         pthread_mutex_unlock(&lock_);
         return ok ? TRUE : FALSE;
@@ -770,10 +830,15 @@ public:
             if (!machine || !ieq_u16(server_, mach_s)) ok = false;
         }
         if (ok && !namespaces_.empty()) {
-            std::u16string mine = ns_text_locked();
-            if (ns_s.empty()) ok = false;
+            std::u16string mine;
+            if (ns_s.empty() || !ns_text_locked(mine)) ok = false;
             else if (!ieq_u16(mine, ns_s)) {
-                if (mine.size() <= ns_s.size() || mine[ns_s.size()] != u'\\' || !ieq_u16(mine.substr(0, ns_s.size()), ns_s))
+                if (mine.size() <= ns_s.size() || mine[ns_s.size()] != u'\\' ||
+                    !std::equal(ns_s.begin(), ns_s.end(), mine.begin(), [](char16_t a, char16_t b) {
+                        if (a >= u'A' && a <= u'Z') a = (char16_t)(a + 32);
+                        if (b >= u'A' && b <= u'Z') b = (char16_t)(b + 32);
+                        return a == b;
+                    }))
                     ok = false;
             }
         }

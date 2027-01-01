@@ -3133,12 +3133,25 @@ static CDECL int tt_pcap_remoteact_list(char *hostlist, char sep, int size, char
         return PCAP_ERROR;
     }
     std::string joined;
+    bool oom = false;
     {
         tt::ScopedLock l(g_pcap_lock);
+        size_t total = 0;
         for (size_t i = 0; i < g_remoteact_hosts.size(); i++) {
-            if (i > 0) joined.push_back(sep ? sep : ',');
-            joined += g_remoteact_hosts[i];
+            size_t add = g_remoteact_hosts[i].size() + (i > 0 ? 1u : 0u);
+            if (__builtin_add_overflow(total, add, &total)) { oom = true; break; }
         }
+        if (!oom && total && !tt::try_str_reserve(joined, total)) oom = true;
+        if (!oom) {
+            for (size_t i = 0; i < g_remoteact_hosts.size(); i++) {
+                if (i > 0) joined.push_back(sep ? sep : ',');
+                joined += g_remoteact_hosts[i];
+            }
+        }
+    }
+    if (oom) {
+        set_err(errbuf, "out of memory");
+        return PCAP_ERROR;
     }
     if (joined.size() + 1 > (size_t)size) {
         set_err(errbuf, "hostlist buffer too small");

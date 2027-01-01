@@ -686,11 +686,7 @@ static disp_shm_mon *disp_shm_slot_locked(int mon)
     }
     if (idx >= disp_local.size()) {
         size_t need = idx + 1;
-        size_t bytes = 0;
-        if (!tt::checked_mul(need, sizeof(disp_shm_mon), &bytes)) return nullptr;
-        auto probe = tt::try_make_unique<disp_shm_mon[]>(need);
-        if (!probe) return nullptr;
-        probe.reset();
+        if (!tt::try_vec_grow(disp_local, need)) return nullptr;
         disp_local.resize(need);
     }
     return &disp_local[idx];
@@ -1943,8 +1939,12 @@ static void notify_children_dpi_msg(tt_window *parent, UINT msg)
     if (!kids.v) return;
     {
         tt::ScopedLock l(win_lock);
-        for (tt_window *c = parent->first_child; c; c = c->next_sib)
-            if (!c->destroyed) kids.v->push_back(c->hwnd);
+        for (tt_window *c = parent->first_child; c; c = c->next_sib) {
+            if (!c->destroyed) {
+                if (!tt::try_vec_grow(*kids.v, kids.v->size() + 1u)) break;
+                kids.v->push_back(c->hwnd);
+            }
+        }
     }
     for (HWND ch : *kids.v) {
         tt_window *cw = tt_window_get(ch);

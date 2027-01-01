@@ -1566,11 +1566,13 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
 {
     DWORD st = errno_status(err);
     for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq }) {
-        for (sock_op *op : *q) out.push_back({ op, st });
-        q->clear();
+        while (!q->empty() && tt::try_vec_grow(out, out.size() + 1u)) {
+            out.push_back({ q->front(), st });
+            q->pop_front();
+        }
     }
-    qlen_store_wake(s, &s->rq_len, &s->rq_waiting, 0u);
-    qlen_store_wake(s, &s->wq_len, &s->wq_waiting, 0u);
+    qlen_store_wake(s, &s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
+    qlen_store_wake(s, &s->wq_len, &s->wq_waiting, (uint32_t)s->wq.size());
     if (s->afd_polls) afd_failed(s, st, pout);
 }
 /* s->m held: arm, unlock, and end what arming failed for */
@@ -1934,6 +1936,7 @@ void tt_ws2::retire_fd_locked(tt_sock *s, int fd)
 {
     if (fd < 0) return;
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) { close_sock_fd(fd, false); return; }
+    if (!tt::try_vec_grow(s->retired, s->retired.size() + 1u)) { close_sock_fd(fd, false); return; }
     s->retired.push_back(fd);
     __atomic_store_n(&s->nretired, (int)s->retired.size(), __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);   /* the last sref dropped meanwhile */
@@ -4067,8 +4070,10 @@ tt_sock *tt_ws2::adopt(tt_object *o)
         if (!getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &optv, &l) && optv)
             __atomic_store_n(&s->oob_inline, true, __ATOMIC_RELAXED);
         struct linger lg{}; l = sizeof lg;
-        if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff)
+        if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff) {
+            if (!tt::try_vec_grow(s->emu, s->emu.size() + 1u)) { delete s; return nullptr; }
             s->emu.push_back({ ((uint32_t)0xFFFFu << 16) ^ 0x0080u, (int)lg.l_onoff });
+        }
         if (family == AF_INET) {
             optv = 0; l = sizeof optv;
             if (!getsockopt(fd, IPPROTO_IP, IP_RECVTOS, &optv, &l) && optv) s->rcv_opts |= 1;

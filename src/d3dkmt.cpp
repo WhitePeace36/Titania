@@ -3188,7 +3188,8 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         if (it == st->devices.end()) return KMT_STATUS_INVALID_PARAMETER;
         if (it->second.alive) {
             __atomic_store_n(it->second.alive.get(), false, __ATOMIC_SEQ_CST);
-            dead_alives.push_back(std::move(it->second.alive));
+            if (tt::try_vec_grow(dead_alives, dead_alives.size() + 1u))
+                dead_alives.push_back(std::move(it->second.alive));
         }
         st->devices.erase(it);
         kmt_fast_devices_rebuild_locked(st);
@@ -3197,10 +3198,14 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         std::vector<std::shared_ptr<kmt_resource_obj>> drop_res;
         std::vector<std::shared_ptr<kmt_sync_obj>> drop_sync;
         std::vector<UINT> res_ghs, sync_ghs;
+        bool res_ghs_oom = false, sync_ghs_oom = false;
         for (auto rit = st->resources.begin(); rit != st->resources.end(); ) {
             if (rit->second.device == hDevice) {
-                if (rit->second.obj && rit->second.obj->global_handle) res_ghs.push_back(rit->second.obj->global_handle);
-                drop_res.push_back(std::move(rit->second.obj));
+                if (rit->second.obj && rit->second.obj->global_handle && !res_ghs_oom) {
+                    if (tt::try_vec_grow(res_ghs, res_ghs.size() + 1u)) res_ghs.push_back(rit->second.obj->global_handle);
+                    else res_ghs_oom = true;
+                }
+                if (tt::try_vec_grow(drop_res, drop_res.size() + 1u)) drop_res.push_back(std::move(rit->second.obj));
                 rit = st->resources.erase(rit);
             } else ++rit;
         }
@@ -3213,15 +3218,22 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         for (auto sit = st->syncs.begin(); sit != st->syncs.end(); ) {
             if (sit->second.device == hDevice) {
                 UINT sh = sit->first;
-                if (sit->second.obj && sit->second.obj->global_handle) sync_ghs.push_back(sit->second.obj->global_handle);
+                if (sit->second.obj && sit->second.obj->global_handle && !sync_ghs_oom) {
+                    if (tt::try_vec_grow(sync_ghs, sync_ghs.size() + 1u)) sync_ghs.push_back(sit->second.obj->global_handle);
+                    else sync_ghs_oom = true;
+                }
                 if (sit->second.alive) {
                     __atomic_store_n(sit->second.alive.get(), false, __ATOMIC_SEQ_CST);
-                    dead_alives.push_back(std::move(sit->second.alive));
+                    if (tt::try_vec_grow(dead_alives, dead_alives.size() + 1u))
+                        dead_alives.push_back(std::move(sit->second.alive));
                 }
                 if (sit->second.obj && ((__atomic_load_n(sit->second.obj->wake_seq_ptr(), __ATOMIC_SEQ_CST) & 1u) ||
-                                        __atomic_load_n(&sit->second.obj->multi_waiters, __ATOMIC_SEQ_CST) != 0))
-                    dead_objs.push_back(sit->second.obj);
-                drop_sync.push_back(std::move(sit->second.obj));
+                                        __atomic_load_n(&sit->second.obj->multi_waiters, __ATOMIC_SEQ_CST) != 0)) {
+                    if (tt::try_vec_grow(dead_objs, dead_objs.size() + 1u))
+                        dead_objs.push_back(sit->second.obj);
+                }
+                if (tt::try_vec_grow(drop_sync, drop_sync.size() + 1u))
+                    drop_sync.push_back(std::move(sit->second.obj));
                 sit = st->syncs.erase(sit);
                 if (!erased_syncs_oom) {
                     if (tt::try_vec_grow(erased_syncs, erased_syncs.size() + 1u)) erased_syncs.push_back(sh);
@@ -3229,8 +3241,10 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
                 }
             } else {
                 if (sit->second.obj && ((__atomic_load_n(sit->second.obj->wake_seq_ptr(), __ATOMIC_SEQ_CST) & 1u) ||
-                                        __atomic_load_n(&sit->second.obj->multi_waiters, __ATOMIC_SEQ_CST) != 0))
-                    dead_objs.push_back(sit->second.obj);
+                                        __atomic_load_n(&sit->second.obj->multi_waiters, __ATOMIC_SEQ_CST) != 0)) {
+                    if (tt::try_vec_grow(dead_objs, dead_objs.size() + 1u))
+                        dead_objs.push_back(sit->second.obj);
+                }
                 ++sit;
             }
         }
@@ -3239,15 +3253,25 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         l.unlock();
         drop_res.clear();
         drop_sync.clear();
-        if (!res_ghs.empty() || !sync_ghs.empty()) {
+        if (!res_ghs.empty() || !sync_ghs.empty() || res_ghs_oom || sync_ghs_oom) {
             tt::ScopedWrLock l2(st->lock);
-            for (UINT gh : res_ghs) {
-                auto git = st->global_resources.find(gh);
-                if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
+            if (res_ghs_oom) {
+                for (auto git = st->global_resources.begin(); git != st->global_resources.end(); )
+                    git = git->second.expired() ? st->global_resources.erase(git) : std::next(git);
+            } else {
+                for (UINT gh : res_ghs) {
+                    auto git = st->global_resources.find(gh);
+                    if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
+                }
             }
-            for (UINT gh : sync_ghs) {
-                auto git = st->global_syncs.find(gh);
-                if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
+            if (sync_ghs_oom) {
+                for (auto git = st->global_syncs.begin(); git != st->global_syncs.end(); )
+                    git = git->second.expired() ? st->global_syncs.erase(git) : std::next(git);
+            } else {
+                for (UINT gh : sync_ghs) {
+                    auto git = st->global_syncs.find(gh);
+                    if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
+                }
             }
         }
     }

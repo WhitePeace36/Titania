@@ -4266,13 +4266,19 @@ static LRESULT WINAPI shell_tray_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (!to_min.v) return 0;
             pthread_mutex_lock(&win_lock);
             for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
-                if (!c->destroyed && c->visible && !c->minimized && !c->message_only && !tt_is_child(c))
+                if (!c->destroyed && c->visible && !c->minimized && !c->message_only && !tt_is_child(c)) {
+                    if (!tt::try_vec_grow(*to_min.v, to_min.v->size() + 1u)) break;
                     to_min.v->push_back(c->hwnd);
+                }
             }
             pthread_mutex_unlock(&win_lock);
             {
+                std::vector<HWND> saved;
+                bool saved_ok = tt::try_vec_grow(saved, to_min.v->size());
+                if (saved_ok) saved = *to_min.v;
                 tt::ScopedLock tl(g_tray_lock);
-                g_tray_minimized = *to_min.v;
+                if (saved_ok) g_tray_minimized = std::move(saved);
+                else g_tray_minimized.clear();
             }
             for (HWND th : *to_min.v) tt_ShowWindow(th, SW_MINIMIZE);
             return 0;
@@ -4494,7 +4500,13 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
         std::vector<HWND> all;
         pthread_mutex_lock(&win_lock);
         sorted_children(NULL, all); sorted_children(NULL, all, true);
-        for (HWND h : all) { tt_window *w = tt_window_get(h); if (w && w->thread && (DWORD)w->thread->tid == tid) list.v->push_back(h); }
+        for (HWND h : all) {
+            tt_window *w = tt_window_get(h);
+            if (w && w->thread && (DWORD)w->thread->tid == tid) {
+                if (!tt::try_vec_grow(*list.v, list.v->size() + 1u)) break;
+                list.v->push_back(h);
+            }
+        }
         pthread_mutex_unlock(&win_lock);
     }
     size_t local = list.v->size();

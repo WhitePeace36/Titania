@@ -2275,6 +2275,11 @@ static WINAPI int tt_WSAAdvertiseProvider(const WS_GUID *id, const void *routine
     for (const auto &e : *g_nspv2_list) {
         if (memcmp(&e.id, &gid, sizeof gid) == 0) { pthread_mutex_unlock(&g_nspv2_mu); set_wsa(WSAEALREADY); return SOCKET_ERROR; }
     }
+    if (!tt::try_vec_grow(*g_nspv2_list, g_nspv2_list->size() + 1u)) {
+        pthread_mutex_unlock(&g_nspv2_mu);
+        set_wsa(ERROR_NOT_ENOUGH_MEMORY);
+        return SOCKET_ERROR;
+    }
     g_nspv2_list->push_back({ gid, (void *)routine });
     pthread_mutex_unlock(&g_nspv2_mu);
     return 0;
@@ -2589,6 +2594,11 @@ int wsh_open_socket2(int *af, int *type, int *proto, DWORD group, DWORD flags, W
     pthread_mutex_lock(&g_wsh_ctx_mu);
     if (!g_wsh_ctxs) g_wsh_ctxs = new (std::nothrow) std::vector<WshOpenCtx *>;
     if (!g_wsh_ctxs) { pthread_mutex_unlock(&g_wsh_ctx_mu); delete c; return WSAENOBUFS; }
+    if (!tt::try_vec_grow(*g_wsh_ctxs, g_wsh_ctxs->size() + 1u)) {
+        pthread_mutex_unlock(&g_wsh_ctx_mu);
+        delete c;
+        return WSAENOBUFS;
+    }
     g_wsh_ctxs->push_back(c);
     pthread_mutex_unlock(&g_wsh_ctx_mu);
     static const char16_t d_tcp4[] = u"\\Device\\Tcp", d_udp4[] = u"\\Device\\Udp";

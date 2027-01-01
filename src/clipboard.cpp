@@ -3201,7 +3201,14 @@ static BOOL close_clipboard_for(DWORD owner_tid, bool set_err)
                 __atomic_store_n(&clip_owner_thread, ot, __ATOMIC_RELEASE);
                 tt_thread_pin(ot);
                 prepare_exports();
-                for (export_item &x : exports) mimes.push_back(x.mime);
+                if (tt::try_vec_grow(mimes, exports.size())) {
+                    for (export_item &x : exports) {
+                        std::string ms;
+                        if (!tt::try_str_reserve(ms, x.mime.size())) break;
+                        ms.assign(x.mime);
+                        mimes.push_back(std::move(ms));
+                    }
+                }
                 if (foreign_text_hash) queued_foreign_hash = foreign_text_hash;
                 foreign_text_hash = 0; resend_gen++; set_resend_locked(false);   /* ours is newer than any repeated selection */
                 applied_foreign_id = 0; applied_foreign_mimes.clear(); clear_foreign_cache_locked();

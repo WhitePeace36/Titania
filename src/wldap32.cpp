@@ -2039,7 +2039,11 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     if (!cst) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
     struct CstOwner { ConnectState *p; ~CstOwner() { delete p; } } cst_owner{ cst };
 
-    cst->host_str = s->host;
+    if (!tt::try_str_reserve(cst->host_str, s->host.size())) {
+        set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+        return LDAP_NO_MEMORY;
+    }
+    cst->host_str.assign(s->host);
     ULONG port = s->port;
     ULONG version = s->pub.ld_version;
     bool use_ssl = s->use_ssl || s->need_tls;
@@ -2048,19 +2052,44 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
     void *client_cert_cb = s->client_cert_cb;
     /* (a bind of the program itself is for all of the list) */
     const bool is_bind = op == Op::Bind || op == Op::BindSimple || op == Op::BindSasl;
-    if (!use_ssl && s->lost_bind && !is_bind) cst->only_server = s->stored_bind.clear_only_at();
+    if (!use_ssl && s->lost_bind && !is_bind) {
+        const std::string &os = s->stored_bind.clear_only_at();
+        if (!tt::try_str_reserve(cst->only_server, os.size())) {
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return LDAP_NO_MEMORY;
+        }
+        cst->only_server.assign(os);
+    }
+
+    pthread_mutex_unlock(&s->lock);
 
     size_t i = 0;
     while (i < cst->host_str.size()) {
         while (i < cst->host_str.size() && isspace((unsigned char)cst->host_str[i])) i++;
         size_t j = i;
         while (j < cst->host_str.size() && !isspace((unsigned char)cst->host_str[j])) j++;
-        if (j > i) cst->tokens.push_back(cst->host_str.substr(i, j - i));
+        if (j > i) {
+            std::string tok;
+            if (!tt::try_str_reserve(tok, j - i) || !tt::try_vec_grow(cst->tokens, cst->tokens.size() + 1u)) {
+                pthread_mutex_lock(&s->lock);
+                set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+                return LDAP_NO_MEMORY;
+            }
+            tok.assign(cst->host_str, i, j - i);
+            cst->tokens.push_back(std::move(tok));
+        }
         i = j;
     }
-    if (cst->tokens.empty()) cst->tokens.push_back("localhost");
-
-    pthread_mutex_unlock(&s->lock);
+    if (cst->tokens.empty()) {
+        std::string lh;
+        if (!tt::try_str_reserve(lh, 9u) || !tt::try_vec_grow(cst->tokens, 1u)) {
+            pthread_mutex_lock(&s->lock);
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return LDAP_NO_MEMORY;
+        }
+        lh.assign("localhost", 9u);
+        cst->tokens.push_back(std::move(lh));
+    }
 
     int conn_fd = -1;
     SSL_CTX *conn_ctx = nullptr;
@@ -2673,6 +2702,7 @@ static ULONG session_dispatch_locked(LdapSession *s, ULONG msgid)
             raw.swap(s->in);
             s->in.clear();
         } else {
+            if (!tt::try_vec_grow(raw, need)) { rc = LDAP_NO_MEMORY; break; }
             raw.assign(s->in.begin() + (ptrdiff_t)s->in_pos, s->in.begin() + (ptrdiff_t)(s->in_pos + need));
             s->in_pos += need;
             if (s->use_udp) { s->in.clear(); s->in_pos = 0; }
@@ -2706,6 +2736,11 @@ static ULONG session_dispatch_locked(LdapSession *s, ULONG msgid)
         }
         if (to != s->waiting.end() && !to->second.done) {
             LdapWaiter &w = to->second;
+            if (!tt::try_deque_push_ok(w.got)) {
+                delete md;
+                rc = LDAP_NO_MEMORY;
+                break;
+            }
             others |= to->first != msgid;
             w.done = !w.search || is_search_result(md);
             w.got.push_back(md);
@@ -4353,6 +4388,7 @@ static CDECL WCHAR *tt_ldap_err2stringW(ULONG err)
     WCHAR *w = (WCHAR *)tt_heap_alloc((n + 1) * sizeof(WCHAR), false);
     if (!w) return nullptr;
     for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)(unsigned char)s[i];
+    if (!tt::try_hash_insert_probe(cache)) { tt_heap_free(w); return nullptr; }
     cache.emplace(s, w);
     return w;
 }
@@ -7151,6 +7187,40 @@ static CDECL void *tt_ldap_search_init_pageW(LDAP_ *ld, WCHAR *base, ULONG scope
     return st;
 }
 
+static bool snapshot_paged_search_locked(const LdapSearchState &st, std::string &base, std::string &filter,
+                                         ULONG &scope, ULONG &attrs_only, ULONG &tlim, ULONG &slim,
+                                         std::vector<std::string> &attrs, std::vector<ParsedControl> &ctrls,
+                                         std::vector<uint8_t> &cookie)
+{
+    if (!tt::try_str_reserve(base, st.base.size()) || !tt::try_str_reserve(filter, st.filter.size()) ||
+        !tt::try_vec_grow(attrs, st.attrs.size()) || !tt::try_vec_grow(ctrls, st.server_ctrls.size() + 1u) ||
+        !tt::try_vec_grow(cookie, st.cookie.size()))
+        return false;
+    base.assign(st.base);
+    filter.assign(st.filter);
+    scope = st.scope;
+    attrs_only = st.attrs_only;
+    tlim = st.time_limit;
+    slim = st.size_limit;
+    for (const auto &a : st.attrs) {
+        std::string ac;
+        if (!tt::try_str_reserve(ac, a.size())) return false;
+        ac.assign(a);
+        attrs.push_back(std::move(ac));
+    }
+    for (const auto &c : st.server_ctrls) {
+        ParsedControl pc;
+        if (!tt::try_str_reserve(pc.oid, c.oid.size()) || !tt::try_vec_grow(pc.value, c.value.size()))
+            return false;
+        pc.oid.assign(c.oid);
+        pc.critical = c.critical;
+        pc.value.assign(c.value.begin(), c.value.end());
+        ctrls.push_back(std::move(pc));
+    }
+    cookie.assign(st.cookie.begin(), st.cookie.end());
+    return true;
+}
+
 static CDECL ULONG tt_ldap_get_next_page(LDAP_ *ld, void *search_block, ULONG page_size, ULONG *msgid)
 {
     SessionRef s = session_acquire(ld);
@@ -7161,17 +7231,25 @@ static CDECL ULONG tt_ldap_get_next_page(LDAP_ *ld, void *search_block, ULONG pa
     ULONG scope = 0, attrs_only = 0, tlim = 0, slim = 0;
     std::vector<std::string> attrs;
     std::vector<ParsedControl> ctrls;
+    std::vector<uint8_t> cookie;
     {
         tt::ScopedLock l(st->lock);
         if (st->done) { set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED); return LDAP_NO_RESULTS_RETURNED; }
-        base = st->base; filter = st->filter; scope = st->scope;
-        attrs_only = st->attrs_only; tlim = st->time_limit; slim = st->size_limit;
-        attrs = st->attrs; ctrls = st->server_ctrls;
-        BERVAL_ ck = { (ULONG)st->cookie.size(), st->cookie.empty() ? nullptr : (char *)st->cookie.data() };
-        std::vector<uint8_t> pval;
-        if (!encode_page_control_val(page_size, &ck, pval)) return LDAP_ENCODING_ERROR;
-        ctrls.push_back({ OID_PAGED_RESULT, true, std::move(pval) });
+        if (!snapshot_paged_search_locked(*st.st, base, filter, scope, attrs_only, tlim, slim, attrs, ctrls, cookie)) {
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return LDAP_NO_MEMORY;
+        }
     }
+    BERVAL_ ck = { (ULONG)cookie.size(), cookie.empty() ? nullptr : (char *)cookie.data() };
+    std::vector<uint8_t> pval;
+    if (!encode_page_control_val(page_size, &ck, pval)) return LDAP_ENCODING_ERROR;
+    std::string poid;
+    if (!tt::try_str_reserve(poid, strlen(OID_PAGED_RESULT)) || !tt::try_vec_grow(ctrls, ctrls.size() + 1u)) {
+        set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+        return LDAP_NO_MEMORY;
+    }
+    poid.assign(OID_PAGED_RESULT);
+    ctrls.push_back({ std::move(poid), true, std::move(pval) });
     LDAP_TIMEVAL_ tv = { (LONG)tlim, 0 };
     return do_search(ld, base, scope, filter, attrs, attrs_only, ctrls, tlim ? &tv : nullptr, slim, false, msgid, nullptr);
 }
@@ -7199,9 +7277,18 @@ static CDECL ULONG tt_ldap_get_paged_count(LDAP_ *ld, void *search_block, ULONG 
                 BERVAL_ *ck = nullptr;
                 ULONG cnt = 0;
                 if (parse_page_control_val(c.value.data(), c.value.size(), &cnt, &ck) == LDAP_SUCCESS) {
+                    if (ck && ck->bv_len) {
+                        if (!tt::try_vec_grow(st->cookie, ck->bv_len)) {
+                            tt_ber_bvfree(ck);
+                            set_ldap_err(s ? &s->pub : nullptr, LDAP_NO_MEMORY);
+                            return LDAP_NO_MEMORY;
+                        }
+                        st->cookie.assign((const uint8_t *)ck->bv_val, (const uint8_t *)ck->bv_val + ck->bv_len);
+                    } else {
+                        st->cookie.clear();
+                        st->done = true;
+                    }
                     st->total_count = cnt;
-                    if (ck && ck->bv_len) st->cookie.assign((const uint8_t *)ck->bv_val, (const uint8_t *)ck->bv_val + ck->bv_len);
-                    else { st->cookie.clear(); st->done = true; }
                     tt_ber_bvfree(ck);
                     out_count = cnt;
                     matched = true;
@@ -7231,20 +7318,28 @@ static CDECL ULONG tt_ldap_get_next_page_s(LDAP_ *ld, void *search_block, LDAP_T
     SearchRef st = search_acquire(search_block);
     if (!st || !s) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::string base, filter;
-    ULONG scope = 0, attrs_only = 0, slim = 0;
+    ULONG scope = 0, attrs_only = 0, tlim = 0, slim = 0;
     std::vector<std::string> attrs;
     std::vector<ParsedControl> ctrls;
+    std::vector<uint8_t> cookie;
     {
         tt::ScopedLock l(st->lock);
         if (st->done) { set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED); return LDAP_NO_RESULTS_RETURNED; }
-        base = st->base; filter = st->filter; scope = st->scope;
-        attrs_only = st->attrs_only; slim = st->size_limit;
-        attrs = st->attrs; ctrls = st->server_ctrls;
-        BERVAL_ ck = { (ULONG)st->cookie.size(), st->cookie.empty() ? nullptr : (char *)st->cookie.data() };
-        std::vector<uint8_t> pval;
-        if (!encode_page_control_val(page_size, &ck, pval)) return LDAP_ENCODING_ERROR;
-        ctrls.push_back({ OID_PAGED_RESULT, true, std::move(pval) });
+        if (!snapshot_paged_search_locked(*st.st, base, filter, scope, attrs_only, tlim, slim, attrs, ctrls, cookie)) {
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return LDAP_NO_MEMORY;
+        }
     }
+    BERVAL_ ck = { (ULONG)cookie.size(), cookie.empty() ? nullptr : (char *)cookie.data() };
+    std::vector<uint8_t> pval;
+    if (!encode_page_control_val(page_size, &ck, pval)) return LDAP_ENCODING_ERROR;
+    std::string poid;
+    if (!tt::try_str_reserve(poid, strlen(OID_PAGED_RESULT)) || !tt::try_vec_grow(ctrls, ctrls.size() + 1u)) {
+        set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+        return LDAP_NO_MEMORY;
+    }
+    poid.assign(OID_PAGED_RESULT);
+    ctrls.push_back({ std::move(poid), true, std::move(pval) });
     LDAPMessage_ *res = nullptr;
     ULONG rc = do_search(ld, base, scope, filter, attrs, attrs_only, ctrls, tv, slim, true, nullptr, &res);
     if (rc == LDAP_SUCCESS && res) tt_ldap_get_paged_count(ld, search_block, total_count, res);

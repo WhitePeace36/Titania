@@ -499,6 +499,7 @@ static void addr_changed(void *p)
         pthread_mutex_lock(&s->m);
         for (auto it = s->notes.begin(); it != s->notes.end(); ) {
             if ((*it)->xflags == 0x2000747A /* SIO_IDEAL_SEND_BACKLOG_CHANGE */) { ++it; continue; }
+            if (!tt::try_vec_grow(c, c.size() + 1u)) break;
             c.push_back(*it); it = s->notes.erase(it);
         }
         s->note_armed = false;
