@@ -2335,7 +2335,7 @@ struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline 
 /* what a satisfied wait took from its object, to give back when nobody gets the callback */
 enum give_back : uint8_t { GB_NONE, GB_EVENT, GB_SEMAPHORE, GB_MUTEX, GB_TIMER };
 constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
-struct waiter { HANDLE wake = nullptr; tt_object *wake_obj = nullptr; int n = 0; bool registered = false, started = false;   /* started (wq_lock): its thread is there or being made */
+struct waiter { HANDLE wake = nullptr; tt_object *wake_obj = nullptr; int n = 0; bool registered = false, started = false, spawning = false;   /* started (wq_lock): its thread is there or being made; spawning: waiter_start in flight */
                 wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale; stale_handle *stale_head = nullptr;
                 /* its wait now (wq_lock): from the snapshot of ents (arm ids up to snap) until what it took is given out or back */
                 bool waiting = false; uint64_t round = 0, snap = 0; int fences = 0; tt_thread *thread = nullptr;
@@ -2382,7 +2382,7 @@ typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
 waiter *waiter_unstarted(void)
 {
     tt::ScopedLock l(wq_lock);
-    if (waiters) for (waiter *t : *waiters) if (!t->started && (t->n || !t->stale.empty() || t->stale_head)) { t->started = true; return t; }
+    if (waiters) for (waiter *t : *waiters) if (!t->started && !t->spawning && (t->n || !t->stale.empty() || t->stale_head)) { t->started = true; return t; }
     return nullptr;
 }
 /* Move w's disarmed duplicate handle onto t's stale list under wq_lock without risking -fno-exceptions OOM abort. */
@@ -2551,7 +2551,7 @@ DWORD WINAPI waiter_main(void *arg)
         /* alertable: APCs queued to a wait thread run (Vista and later; WAIT_IO_COMPLETION fires nothing) */
         DWORD r = wmo_ex((DWORD)(cnt + 1), hs, FALSE, ms, TRUE);
         pthread_mutex_lock(&wq_lock);
-        if (r == WAIT_TIMEOUT && empty && !t->n && t->registered && !t->fences) {   /* idle: leave (arms find waiters only in the list) */
+        if (r == WAIT_TIMEOUT && empty && !t->n && t->registered && !t->fences && !t->spawning) {   /* idle: leave (arms find waiters only in the list) */
             for (auto it = waiters->begin(); it != waiters->end(); ++it) if (*it == t) { waiters->erase(it); break; }
             sn_list = t->stale_head; t->stale_head = nullptr;
             pthread_mutex_unlock(&wq_lock);
@@ -2647,6 +2647,7 @@ static void waiter_start_unwind(void *arg)
     {
         tt::PlainLock l(wq_lock);
         t->started = false;
+        t->spawning = false;
     }
     __atomic_store_n(&tt_tp_starved, true, __ATOMIC_RELEASE);
 }
@@ -2796,7 +2797,7 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
     }
     if (!t) {
         auto usable = [](waiter *x) {
-            return x->n < WAITER_MAX && !(x->thread && __atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE));
+            return !x->spawning && x->n < WAITER_MAX && !(x->thread && __atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE));
         };
         for (waiter *x : *waiters) if (usable(x)) { t = x; break; }
         if (!t) {
@@ -2870,17 +2871,22 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
                     tt::NoStop ns;
                     nt->registered = true;
                     nt->started = true;
+                    nt->spawning = true;
                     waiters->push_back(nt);
                     nt_undo.end();
-                    spawn_flag_undo.end();
-                    waiter_spawning = false;
                     start_u.held(nt);
-                    tt_nosuspend_leave();
                 }
-                if (wq_spawn_waiters) pthread_cond_broadcast(&wq_spawn_cv);
                 pthread_mutex_unlock(&wq_lock);
                 waiter_start(nt, &start_u);
                 pthread_mutex_lock(&wq_lock);
+                {
+                    tt::NoStop ns;
+                    nt->spawning = false;
+                    spawn_flag_undo.end();
+                    waiter_spawning = false;
+                    tt_nosuspend_leave();
+                }
+                if (wq_spawn_waiters) pthread_cond_broadcast(&wq_spawn_cv);
                 if (w->dead || tt_process_only_exiter()) break;
                 continue;
             }
