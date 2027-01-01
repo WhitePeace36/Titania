@@ -2973,12 +2973,13 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
     IMFSinkWriter_ *zero = nullptr;
     if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
     if (!url && !bs) return E_INVALIDARG;
-    std::u16string url_w;
+    tt::Box<std::u16string> url_w;
     const WCHAR *surl = nullptr;
     if (url) {
+        if (!url_w) return E_OUTOFMEMORY;
         bool oom = false;
-        if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-        surl = reinterpret_cast<const WCHAR *>(url_w.c_str());
+        if (!tt_peek_guest_wstr(url, *url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        surl = reinterpret_cast<const WCHAR *>(url_w->c_str());
     }
     if (bs && !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;

@@ -3966,6 +3966,16 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
         }
     }
     auto *acts_p = hold_comrefs(refs, matches);
+    const WCHAR *gurl = nullptr;
+    if (acts_p && !acts_p->empty() && url) {
+        size_t n = 0;
+        if (!tt::checked_mul(tt_wcslen(url) + 1u, sizeof(WCHAR), &n)) return E_OUTOFMEMORY;
+        WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(n, false));
+        if (!g) return E_OUTOFMEMORY;
+        memcpy(g, url, n);
+        refs.hold(g, [](void *p) { tt_heap_free(p); });
+        gurl = g;
+    }
 
     QWORD start_pos = 0;
     bool have_pos = false;
@@ -3991,7 +4001,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
                     refs.hold(cb);
                     tt::IUnknown *cancel = nullptr;
                     HRESULT bhr;
-                    { tt::AppCall app; bhr = h->BeginCreateObject(bs, url, flags, props, &cancel, cb, nullptr); }
+                    { tt::AppCall app; bhr = h->BeginCreateObject(bs, gurl, flags, props, &cancel, cb, nullptr); }
                     if (cancel) refs.hold(cancel, rel_com);
                     if (bhr >= 0) {
                         IMFAsyncResult_ *res = cb->wait();
@@ -4045,6 +4055,16 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
         }
     }
     auto *acts_p = hold_comrefs(refs, matches);
+    const WCHAR *gurl = nullptr;
+    if (acts_p && !acts_p->empty() && url) {
+        size_t n = 0;
+        if (!tt::checked_mul(tt_wcslen(url) + 1u, sizeof(WCHAR), &n)) return E_OUTOFMEMORY;
+        WCHAR *g = static_cast<WCHAR *>(tt_heap_alloc(n, false));
+        if (!g) return E_OUTOFMEMORY;
+        memcpy(g, url, n);
+        refs.hold(g, [](void *p) { tt_heap_free(p); });
+        gurl = g;
+    }
 
     auto rel_com = [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); };
     HRESULT hr = MF_E_UNSUPPORTED_SCHEME;
@@ -4066,7 +4086,7 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
                     refs.hold(cb);
                     tt::IUnknown *cancel = nullptr;
                     HRESULT bhr;
-                    { tt::AppCall app; bhr = sh->BeginCreateObject(url, flags, props, &cancel, cb, nullptr); }
+                    { tt::AppCall app; bhr = sh->BeginCreateObject(gurl, flags, props, &cancel, cb, nullptr); }
                     if (cancel) refs.hold(cancel, rel_com);
                     if (bhr >= 0) {
                         IMFAsyncResult_ *res = cb->wait();
@@ -4591,24 +4611,22 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
-        std::u16string url_w;
-        if (url) {
-            bool oom = false;
-            if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
-        }
-        tt::CallRefs refs;
-        ResolverResult *res = ResolverResult::create();
-        if (!res) return E_OUTOFMEMORY;
-        refs.hold(res);
         WCHAR *copy = nullptr;
         if (url) {
+            std::u16string url_w;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
             size_t n = 0;
             if (!tt::checked_mul(url_w.size() + 1u, sizeof(WCHAR), &n)) return E_OUTOFMEMORY;
             copy = (WCHAR *)malloc(n);
             if (!copy) return E_OUTOFMEMORY;
-            refs.hold(copy, free);
             memcpy(copy, url_w.c_str(), n);
         }
+        tt::CallRefs refs;
+        if (copy) refs.hold(copy, free);
+        ResolverResult *res = ResolverResult::create();
+        if (!res) return E_OUTOFMEMORY;
+        refs.hold(res);
         Job *j = new (std::nothrow) Job{ this, copy, bs, props, flags, res, cb, state };
         if (!j) return E_OUTOFMEMORY;
         refs.hold(j, [](void *p) { delete static_cast<Job *>(p); });
@@ -4676,12 +4694,13 @@ public:
         if (!url || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (!tt_poke(out, (tt::IUnknown *)nullptr) || !tt_poke(type, (DWORD)OBJ_INVALID)) return E_POINTER;
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
-        std::u16string url_w;
+        tt::Box<std::u16string> url_w;
+        if (!url_w) return E_OUTOFMEMORY;
         bool oom = false;
-        if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt_peek_guest_wstr(url, *url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         DWORD ltype = OBJ_INVALID;
         tt::IUnknown *lobj = nullptr;
-        HRESULT hr = resolve_url(reinterpret_cast<const WCHAR *>(url_w.c_str()), flags, props, &ltype, &lobj);
+        HRESULT hr = resolve_url(reinterpret_cast<const WCHAR *>(url_w->c_str()), flags, props, &ltype, &lobj);
         if (hr >= 0 && (!tt_poke(type, ltype) || !tt_poke(out, lobj))) {
             if (lobj) tt::com_release_safe(lobj);
             return E_POINTER;
@@ -4693,12 +4712,13 @@ public:
         if (!bs || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (!tt_poke(out, (tt::IUnknown *)nullptr) || !tt_poke(type, (DWORD)OBJ_INVALID)) return E_POINTER;
         if (!tt_probe_com_iface(bs, 18, true) || (props && !tt_probe_com_iface(props, 3, true))) return E_INVALIDARG;
-        std::u16string url_w;
+        tt::Box<std::u16string> url_w;
         const WCHAR *surl = nullptr;
         if (url) {
+            if (!url_w) return E_OUTOFMEMORY;
             bool oom = false;
-            if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
-            surl = reinterpret_cast<const WCHAR *>(url_w.c_str());
+            if (!tt_peek_guest_wstr(url, *url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+            surl = reinterpret_cast<const WCHAR *>(url_w->c_str());
         }
         DWORD ltype = OBJ_INVALID;
         tt::IUnknown *lobj = nullptr;

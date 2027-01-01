@@ -2555,11 +2555,12 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
     if (!url) return E_INVALIDARG;
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
-    std::u16string url_w;
+    tt::Box<std::u16string> url_w;
+    if (!url_w) return E_OUTOFMEMORY;
     bool oom = false;
-    if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-    if (url_w.empty()) return E_INVALIDARG;
-    const WCHAR *surl = reinterpret_cast<const WCHAR *>(url_w.c_str());
+    if (!tt_peek_guest_wstr(url, *url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (url_w->empty()) return E_INVALIDARG;
+    const WCHAR *surl = reinterpret_cast<const WCHAR *>(url_w->c_str());
     char *u = tt_mf_unix_url(surl);
     if (!u) return E_OUTOFMEMORY;
     if (!*u) { free(u); return E_INVALIDARG; }

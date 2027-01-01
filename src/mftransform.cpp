@@ -28,7 +28,6 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
-#include "util/peek_len.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -5958,7 +5957,9 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
     if ((nin && (!in || !tt::checked_mul((size_t)nin, sizeof(*in), &in_bytes) || !tt_mem_readable(in, in_bytes))) ||
         (nout && (!out || !tt::checked_mul((size_t)nout, sizeof(*out), &out_bytes) || !tt_mem_readable(out, out_bytes))))
         return E_INVALIDARG;
-    Candidate c;
+    tt::Box<Candidate> c_box;
+    if (!c_box) return E_OUTOFMEMORY;
+    Candidate &c = *c_box;
     c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
     if (name) {
         std::u16string name_w;
