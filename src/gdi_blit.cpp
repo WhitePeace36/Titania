@@ -11,13 +11,21 @@ static __attribute__((noinline, cold)) void blit_test_pause_slow(int ms)
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, nullptr);
 }
+static int g_blit_test_pause_ms = -1;
+static pthread_once_t g_blit_test_pause_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) int blit_test_pause_ms_slow(void)
+{
+    pthread_once(&g_blit_test_pause_once, [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_BLIT_PAUSE_MS");
+        int ms = (h && strcmp(h, "1") == 0 && e) ? atoi(e) : 0;
+        __atomic_store_n(&g_blit_test_pause_ms, ms > 0 ? ms : 0, __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&g_blit_test_pause_ms, __ATOMIC_ACQUIRE);
+}
 static inline int blit_test_pause_ms(void)
 {
-    static const int ms = []() __attribute__((noinline, cold)) {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_GDI_BLIT_PAUSE_MS");
-        return (h && strcmp(h, "1") == 0 && e) ? atoi(e) : 0;
-    }();
-    return ms;
+    int v = __atomic_load_n(&g_blit_test_pause_ms, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v >= 0, 1) ? v : blit_test_pause_ms_slow();
 }
 
 static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p, bool allow_unlock = false)

@@ -1238,7 +1238,7 @@ static WINAPI MMRESULT tt_waveOutBreakLoop(HANDLE h)
     if (w->loop_start != (size_t)-1) w->break_loop = true;
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
+static WINAPI TT_NOSP MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
     if (!t) return MMSYSERR_INVALPARAM;
     WaveOutUse u(h);

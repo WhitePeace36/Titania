@@ -7007,34 +7007,38 @@ extern "C" WINAPI TT_NOSP void *tt_GlobalFree(void *h) { return tt_LocalFree(h);
 /* GlobalReAlloc: LocalReAlloc, except that a locked block cannot be discarded or made
  * discardable (NULL, no error set), and GMEM_MODIFY | GMEM_MOVEABLE turns a fixed block into a
  * moveable one (a new handle for the same memory) */
-extern "C" WINAPI void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
+static WINAPI __attribute__((noinline, cold)) bool global_realloc_refuse_locked(void *h)
 {
-    if (!(f & LMEM_MODIFY_) && mem_handle_shaped(h)) {
-        bool refuse;
-        {
-            tt::ScopedFastRdLock lk(mem_handle_lock);
-            mem_entry *m = mem_from_handle(h);
-            refuse = m && __atomic_load_n(&m->lock, __ATOMIC_RELAXED) && (!n || (f & GMEM_DISCARDABLE_));
-        }
-        if (refuse) return NULL;
+    tt::ScopedFastRdLock lk(mem_handle_lock);
+    mem_entry *m = mem_from_handle(h);
+    return m && __atomic_load_n(&m->lock, __ATOMIC_RELAXED) != 0;
+}
+static WINAPI __attribute__((noinline, cold)) void *global_realloc_make_moveable(void *h, UINT f)
+{
+    size_t old_sz = tt_heap_size(h);
+    void *nb = heap_alloc_moveable_backing(old_sz, false);
+    if (!nb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (old_sz) memcpy(nb, h, old_sz);
+    mem_entry *m;
+    {
+        tt::ScopedFastWrLock lk(mem_handle_lock);
+        m = mem_entry_new();
+        if (m) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; mem_set_ptr(m, nb); }
     }
+    if (!m) { tt_heap_free(nb); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    heap_user_info_moved(h, nb);
+    tt_heap_free(h);
+    return mem_handle_of(m);
+}
+extern "C" WINAPI TT_NOSP void *tt_GlobalReAlloc(void *h, SIZE_T n, UINT f)
+{
+    if (__builtin_expect(!(f & LMEM_MODIFY_) && (!n || (f & GMEM_DISCARDABLE_)) && mem_handle_shaped(h), 0) &&
+        global_realloc_refuse_locked(h))
+        return NULL;
+    if (__builtin_expect((f & (LMEM_MOVEABLE_ | LMEM_MODIFY_)) != (LMEM_MOVEABLE_ | LMEM_MODIFY_), 1))
+        return tt_LocalReAlloc(h, n, f);
     if (!(h = tt_LocalReAlloc(h, n, f))) return NULL;
-    if ((f & (LMEM_MOVEABLE_ | LMEM_MODIFY_)) == (LMEM_MOVEABLE_ | LMEM_MODIFY_) && !mem_handle_shaped(h)) {
-        size_t old_sz = tt_heap_size(h);
-        void *nb = heap_alloc_moveable_backing(old_sz, false);
-        if (!nb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        if (old_sz) memcpy(nb, h, old_sz);
-        mem_entry *m;
-        {
-            tt::ScopedFastWrLock lk(mem_handle_lock);
-            m = mem_entry_new();
-            if (m) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; mem_set_ptr(m, nb); }
-        }
-        if (!m) { tt_heap_free(nb); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        heap_user_info_moved(h, nb);
-        tt_heap_free(h);
-        h = mem_handle_of(m);
-    }
+    if (!mem_handle_shaped(h)) return global_realloc_make_moveable(h, f);
     return h;
 }
 extern "C" WINAPI SIZE_T tt_GlobalSize(void *h) { return tt_LocalSize(h); }

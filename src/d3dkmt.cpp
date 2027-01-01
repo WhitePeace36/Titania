@@ -3393,7 +3393,7 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCheckOcclusion(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTSetQueuedLimit(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSetQueuedLimit(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     KMT_SETQUEUEDLIMIT d;
@@ -6427,7 +6427,7 @@ static WINAPI NTSTATUS kmt_destroy_mutex_handle(UINT hKeyedMutex)
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     KMT_DESTROYKEYEDMUTEX d;
@@ -9435,16 +9435,20 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTGetContextSchedulingPriority(void *p)
     if (!tt_poke_copy(p, &a, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_set_ctx_prio_ms(std::unordered_map<uint32_t, int> &m, uint32_t hContext, int prio)
+{
+    tt::ScopedLock l(g_kmt_ext_lock);
+    if (!m.count(hContext) && !tt::try_hash_insert_probe(m))
+        return KMT_STATUS_NO_MEMORY;
+    m[hContext] = prio;
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
     ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
-    tt::ScopedLock l(g_kmt_ext_lock);
-    if (!g_kmt_ctx_prio.count(a.hContext) && !tt::try_hash_insert_probe(g_kmt_ctx_prio))
-        return KMT_STATUS_NO_MEMORY;
-    g_kmt_ctx_prio[a.hContext] = a.Priority;
-    return KMT_STATUS_SUCCESS;
+    return kmt_set_ctx_prio_ms(g_kmt_ctx_prio, a.hContext, a.Priority);
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTGetContextInProcessSchedulingPriority(void *p)
 {
@@ -9459,16 +9463,12 @@ static WINAPI TT_NOSP NTSTATUS tt_D3DKMTGetContextInProcessSchedulingPriority(vo
     if (!tt_poke_copy(p, &a, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTSetContextInProcessSchedulingPriority(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTSetContextInProcessSchedulingPriority(void *p)
 {
     struct ARG_ { uint32_t hContext; int Priority; };
     if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
     ARG_ a{}; if (!tt_peek_copy(&a, p, sizeof a)) return KMT_STATUS_INVALID_PARAMETER;
-    tt::ScopedLock l(g_kmt_ext_lock);
-    if (!g_kmt_ctx_inproc_prio.count(a.hContext) && !tt::try_hash_insert_probe(g_kmt_ctx_inproc_prio))
-        return KMT_STATUS_NO_MEMORY;
-    g_kmt_ctx_inproc_prio[a.hContext] = a.Priority;
-    return KMT_STATUS_SUCCESS;
+    return kmt_set_ctx_prio_ms(g_kmt_ctx_inproc_prio, a.hContext, a.Priority);
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTGetMemoryBudgetTarget(void *p)
 {
@@ -9650,26 +9650,22 @@ static WINAPI NTSTATUS tt_D3DKMTCreateHwQueue(void *p)
     return KMT_STATUS_SUCCESS;
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyHwQueue(void *p) { return tt_D3DKMTDestroyContext(p); }
-static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
+struct KMT_CREATE_PQ_ {
+    uint32_t hDevice;
+    uint32_t Priority;
+    uint32_t hPagingQueue;
+    uint32_t hSyncObject;
+    void    *FenceValueCPUVirtualAddress;
+    uint32_t PhysicalAdapterIndex;
+};
+static_assert(offsetof(KMT_CREATE_PQ_, hPagingQueue) == 8);
+static_assert(offsetof(KMT_CREATE_PQ_, hSyncObject) == 12);
+static_assert(offsetof(KMT_CREATE_PQ_, FenceValueCPUVirtualAddress) == 16);
+static_assert(offsetof(KMT_CREATE_PQ_, PhysicalAdapterIndex) == (TT_64 ? 24 : 20));
+static_assert(sizeof(KMT_CREATE_PQ_) == (TT_64 ? 32 : 24));
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_create_paging_queue_ms(void *p, KMT_CREATE_PQ_ *dp)
 {
-    struct KMT_CREATE_PQ_ {
-        uint32_t hDevice;
-        uint32_t Priority;
-        uint32_t hPagingQueue;
-        uint32_t hSyncObject;
-        void    *FenceValueCPUVirtualAddress;
-        uint32_t PhysicalAdapterIndex;
-    };
-    static_assert(offsetof(KMT_CREATE_PQ_, hPagingQueue) == 8);
-    static_assert(offsetof(KMT_CREATE_PQ_, hSyncObject) == 12);
-    static_assert(offsetof(KMT_CREATE_PQ_, FenceValueCPUVirtualAddress) == 16);
-    static_assert(offsetof(KMT_CREATE_PQ_, PhysicalAdapterIndex) == (TT_64 ? 24 : 20));
-    static_assert(sizeof(KMT_CREATE_PQ_) == (TT_64 ? 32 : 24));
-    if (!p) return KMT_STATUS_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (!kmt_probe_write(p, sizeof(KMT_CREATE_PQ_), &pst)) return pst;
-    KMT_CREATE_PQ_ d;
-    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
+    KMT_CREATE_PQ_ d = *dp;
     KMT_CREATESYNCHRONIZATIONOBJECT2 sd = {};
     sd.hDevice = d.hDevice;
     sd.Info.Type = KMT_SYNC_MONITORED_FENCE;
@@ -9698,10 +9694,17 @@ static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
     }
     return KMT_STATUS_SUCCESS;
 }
-static WINAPI NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
 {
-    uint32_t h = 0;
-    if (!p || !tt_peek_copy(&h, p, sizeof h)) return KMT_STATUS_INVALID_PARAMETER;
+    if (!p) return KMT_STATUS_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!kmt_probe_write(p, sizeof(KMT_CREATE_PQ_), &pst)) return pst;
+    KMT_CREATE_PQ_ d;
+    if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
+    return kmt_create_paging_queue_ms(p, &d);
+}
+static WINAPI __attribute__((noinline)) NTSTATUS kmt_destroy_paging_queue_ms(uint32_t h)
+{
     uint32_t hSync = 0;
     {
         tt::ScopedLock l(g_kmt_ext_lock);
@@ -9713,6 +9716,12 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p)
     }
     if (hSync) kmt_destroy_sync_handle_sysv(hSync);
     return KMT_STATUS_SUCCESS;
+}
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p)
+{
+    uint32_t h = 0;
+    if (!p || !tt_peek_copy(&h, p, sizeof h)) return KMT_STATUS_INVALID_PARAMETER;
+    return kmt_destroy_paging_queue_ms(h);
 }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCreateOverlay(void *p) { return kmt_probe_unsup(p, 16); }
 static WINAPI TT_NOSP NTSTATUS tt_D3DKMTDestroyOverlay(void *p) { return kmt_probe_unsup(p, 8); }
@@ -9812,7 +9821,7 @@ KMT_OK_1(D3DKMTPresentMultiPlaneOverlay)
 KMT_OK_1(D3DKMTPresentMultiPlaneOverlay2)
 KMT_OK_1(D3DKMTPresentMultiPlaneOverlay3)
 KMT_OK_1(D3DKMTPresentRedirected)
-static WINAPI NTSTATUS tt_D3DKMTQueryAllocationResidency(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryAllocationResidency(void *p)
 {
     struct KMT_QUERYALLOCATIONRESIDENCY {
         UINT hDevice;

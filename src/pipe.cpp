@@ -1220,7 +1220,7 @@ static bool anon_pipe(tt_object *o)
 /* a pipe FSCTL on a handle that is no named pipe: a disk file or another device rejects it (STATUS_INVALID_DEVICE_REQUEST,
  * ERROR_INVALID_FUNCTION, Win11); only a bad handle is ERROR_INVALID_HANDLE */
 static DWORD not_pipe_error(const tt::Ref &ref) { return ref && !anon_pipe(ref.get()) ? 1 /* ERROR_INVALID_FUNCTION */ : ERROR_INVALID_HANDLE; }
-ns_slot *slot_of(tt_pipe *p)
+static inline ns_slot *slot_of(tt_pipe *p)
 {
     if (!p->n || p->slot < 0) return NULL;
     if (p->slot < NSLOTS) return &p->n->pg->slots[p->slot];
@@ -1279,7 +1279,7 @@ static inline void slot_ext_reset(ns *n, int slot)
 }
 uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) : (uint32_t)S_CONNECTED; }
 /* the client end whose connection DisconnectNamedPipe ended */
-bool client_dropped(tt_pipe *p)
+static inline bool client_dropped(tt_pipe *p)
 {
     if (p->server) return false;
     ns_slot *s = slot_of(p);

@@ -2641,19 +2641,27 @@ static WINAPI TT_NOSP NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return tt
 static WINAPI TT_NOSP NTSTATUS tt_NtClearEvent(HANDLE h) { return tt_nt_event_op(h, 1, NULL); }
 static WINAPI TT_NOSP NTSTATUS tt_NtPulseEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 2, prev); }
 static WINAPI TT_NOSP NTSTATUS tt_NtSetEventBoostPriority(HANDLE h) { return tt_nt_event_op(h, 0, NULL); }
+static WINAPI __attribute__((noinline, cold)) void sock_ev_flush_ms(tt_object *o) { tt_sock_ev_flush(o); }
+static WINAPI __attribute__((noinline, cold)) void query_event_shared_ms(tt_object *o, LONG out[2])
+{
+    tt_obj_lock(o); tt_shobj_lock(o);
+    out[0] = tt_evs(o)->manual ? 0 : 1;
+    out[1] = (LONG)tt_evs(o)->signaled;
+    tt_shobj_unlock(o); tt_obj_unlock(o);
+}
 /* EventBasicInformation: { EVENT_TYPE EventType; LONG EventState; } */
-static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
     NTSTATUS pst = 0;
     if (buf && !tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
-    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_EVENT, r, &rights);
+    DWORD rights; tt::Ref r; NTSTATUS st = nt_ref_rights_ms(h, TT_OBJ_EVENT, r, &rights);
     if (st) return st;
     if (rights && !(rights & 0x1 /* EVENT_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
-    if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) tt_sock_ev_flush(r.get());
+    if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) sock_ev_flush_ms(r.get());
     LONG out[2];
     bool got_local = false;
     if (__builtin_expect(!__atomic_load_n(&r->sh, __ATOMIC_ACQUIRE), 1)) {
@@ -2665,12 +2673,7 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
             got_local = true;
         }
     }
-    if (!got_local) {
-        tt_obj_lock(r.get()); tt_shobj_lock(r.get());
-        out[0] = tt_evs(r)->manual ? 0 : 1;
-        out[1] = (LONG)tt_evs(r)->signaled;
-        tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
-    }
+    if (__builtin_expect(!got_local, 0)) query_event_shared_ms(r.get(), out);
     if (!tt_poke_copy(buf, out, sizeof out)) return ST_ACCESS_VIOLATION;
     if (ret) { ULONG sz = 8; if (!tt_poke_copy(ret, &sz, sizeof sz)) return ST_ACCESS_VIOLATION; }
     return ST_SUCCESS;
@@ -2708,7 +2711,7 @@ static WINAPI TT_NOSP NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, 
     return tt_wow64_out(st, out, oa);
 }
 /* MUTANT_BASIC_INFORMATION.CurrentCount: 1 free, 0 owned once, -(n-1) owned n times */
-static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
+static WINAPI __attribute__((noinline, cold)) void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
 {
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_mutex_state *m = tt_mxs(o);
@@ -2717,8 +2720,16 @@ static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
     *abandoned = m->abandoned;
     tt_shobj_unlock(o); tt_obj_unlock(o);
 }
+static WINAPI __attribute__((noinline, cold)) pid_t query_mutant_owner_shared_ms(tt_object *o)
+{
+    tt_obj_lock(o); tt_shobj_lock(o);
+    pid_t own = tt_mxs(o)->owner;
+    tt_shobj_unlock(o); tt_obj_unlock(o);
+    return own;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD query_mutant_win_pid_ms(void) { return tt_win_id(getpid()); }
 static WINAPI TT_NOSP NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev) { return tt_nt_release_mutant(h, prev); }
-static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     if (cls != 0 && cls != 1) return ST_INVALID_INFO_CLASS;
     ULONG need = cls == 0 ? 8u : (ULONG)(2 * sizeof(void *));   /* MutantBasicInformation (8) / MutantOwnerInformation (CLIENT_ID) */
@@ -2731,7 +2742,7 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (buf && !tt_probe_write_aligned(buf, need, 4, &pst)) return pst;
-    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_MUTEX, r, &rights);
+    DWORD rights; tt::Ref r; NTSTATUS st = nt_ref_rights_ms(h, TT_OBJ_MUTEX, r, &rights);
     if (st) return st;
     if (rights && !(rights & 0x1 /* MUTANT_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
@@ -2743,13 +2754,9 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
             own = __atomic_load_n(&r->u.mutex.owner, __ATOMIC_ACQUIRE);
             got_local = !__atomic_load_n(&r->sh, __ATOMIC_ACQUIRE);
         }
-        if (!got_local) {
-            tt_obj_lock(r.get()); tt_shobj_lock(r.get());
-            own = tt_mxs(r.get())->owner;
-            tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
-        }
+        if (__builtin_expect(!got_local, 0)) own = query_mutant_owner_shared_ms(r.get());
         if (own) {
-            cid[0] = tt_win_id(getpid());
+            cid[0] = query_mutant_win_pid_ms();
             cid[1] = tt_win_id(own);
         }
         if (!tt_poke_copy(buf, cid, sizeof cid)) return ST_ACCESS_VIOLATION;
@@ -2773,7 +2780,7 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
             }
         }
     }
-    if (!got_local) mutant_state(r.get(), &count, &mine, &ab);
+    if (__builtin_expect(!got_local, 0)) mutant_state(r.get(), &count, &mine, &ab);
     /* Write only the 3 fields of MUTANT_BASIC_INFORMATION, leaving the 2 trailing padding bytes untouched (Win11). */
     BYTE out6[6];
     memcpy(out6, &count, sizeof count);
@@ -2928,22 +2935,29 @@ static WINAPI TT_NOSP NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     if (state && !tt_poke_copy(state, &b, sizeof b)) return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
+static WINAPI __attribute__((noinline, cold)) void timer_look_ms(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); }
+static WINAPI __attribute__((noinline, cold)) void query_timer_shared_ms(tt_object *o, bool *armed, bool *sig, int64_t *due)
+{
+    tt_obj_lock(o); tt_shobj_lock(o);
+    tt_timer_state *ts = tt_tms(o);
+    *armed = ts->armed; *sig = ts->signaled; *due = ts->due;
+    tt_shobj_unlock(o); tt_obj_unlock(o);
+}
 /* TimerBasicInformation: { LARGE_INTEGER RemainingTime; BOOLEAN TimerState; } (16 bytes) */
-static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 16) return ST_INFO_LENGTH_MISMATCH;
     NTSTATUS pst = 0;
     if (buf && !tt_probe_write_aligned(buf, 16, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
-    DWORD rights; tt::Ref r; NTSTATUS st = tt_nt_ref_rights(h, TT_OBJ_TIMER, r, &rights);
+    DWORD rights; tt::Ref r; NTSTATUS st = nt_ref_rights_ms(h, TT_OBJ_TIMER, r, &rights);
     if (st) return st;
     if (r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
     if (!buf) return ST_ACCESS_VIOLATION;
-    extern void tt_timer_look(tt_object *o);   /* sync.cpp */
     if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0))
-        tt_timer_look(r.get());
+        timer_look_ms(r.get());
     bool armed = false, sig = false;
     int64_t due = 0;
     bool got_local = false;
@@ -2955,13 +2969,7 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
             armed = false; sig = s0; due = 0; got_local = true;
         }
     }
-    if (!got_local) {
-        tt_obj_lock(r.get()); tt_shobj_lock(r.get());
-        tt_timer_state *ts = tt_tms(r.get());
-        armed = ts->armed; sig = ts->signaled;
-        due = ts->due;
-        tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
-    }
+    if (__builtin_expect(!got_local, 0)) query_timer_shared_ms(r.get(), &armed, &sig, &due);
     /* due time minus interrupt time; the due time of a timer that does not run (never set, expired, cancelled) is 0 (Windows 11
      * 26100, q1440.timer.*: "minus_the_uptime"; bug: 0 after it had expired or was cancelled) */
     int64_t now = mono_ns(), left = (due - now) / 100;

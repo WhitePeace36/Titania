@@ -47,6 +47,9 @@
 #include "util/try_alloc.h"
 #include "util/fiber_tls.h"
 #include "util/unwind_undo.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 extern __thread bool tt_unwind_ending;
 #include "util/url_pct.h"
 #include "util/win_id.h"
@@ -3634,15 +3637,19 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 }
 static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_seq; }
 static WINAPI HWND tt_GetClipboardOwner(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_owner; }
-static WINAPI HWND tt_GetOpenClipboardWindow(void)
+static WINAPI __attribute__((noinline, cold)) HWND get_open_clipboard_window_shm(void)
+{
+    ShmClipHdr shdr{};
+    if (shm_read_hdr(&shdr) && (shdr.flags & CLIP_SHM_F_OPEN)) return hwnd_from32(shdr.open_hwnd);
+    return nullptr;
+}
+static WINAPI TT_NOSP HWND tt_GetOpenClipboardWindow(void)
 {
     {
         tt::ScopedLock l(clip_lock);
         if (clip_open_tid) return clip_open_wnd;
     }
-    ShmClipHdr shdr{};
-    if (shm_read_hdr(&shdr) && (shdr.flags & CLIP_SHM_F_OPEN)) return hwnd_from32(shdr.open_hwnd);
-    return nullptr;
+    return get_open_clipboard_window_shm();
 }
 static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
 {
@@ -3707,18 +3714,22 @@ static WINAPI HWND tt_SetClipboardViewer(HWND h)
     draw_clipboard(h, owner);
     return prev;
 }
-static WINAPI HWND tt_GetClipboardViewer(void)
+static WINAPI __attribute__((noinline, cold)) HWND get_clipboard_viewer_shm(void)
 {
-    {
-        tt::ScopedLock l(clip_lock);
-        if (clip_viewer) return clip_viewer;
-    }
     ShmClipHdr shdr{};
     if (shm_read_hdr(&shdr) && shdr.viewer_hwnd) {
         HWND v = hwnd_from32(shdr.viewer_hwnd);
         if (is_valid_wnd(v)) return v;
     }
     return nullptr;
+}
+static WINAPI TT_NOSP HWND tt_GetClipboardViewer(void)
+{
+    {
+        tt::ScopedLock l(clip_lock);
+        if (clip_viewer) return clip_viewer;
+    }
+    return get_clipboard_viewer_shm();
 }
 static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
 {

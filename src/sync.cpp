@@ -36,6 +36,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/try_alloc.h"
 #include "util/retire_drain.h"
 #include "util/keep_errno.h"
+#include "util/io_closed.h"
 #include "util/counting_bloom.h"
 #include <stddef.h>
 #include <sys/stat.h>
@@ -3353,7 +3354,6 @@ bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR 
     if (r && self) run_special_now(t);
     return r != 0;
 }
-void tt_test_io_pause(int when);   /* iocp.cpp */
 struct tt_apc *tt_apc_hold_raw(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
     tt_nosuspend_enter();
@@ -3364,7 +3364,7 @@ struct tt_apc *tt_apc_hold_raw(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG
 void tt_apc_let_go(tt_thread *t, struct tt_apc *a)
 {
     if (!a) return;
-    tt_test_io_pause(11);
+    tt_test_io_pause_if_on(11);
     const uint32_t was = __atomic_exchange_n(&a->held, 0u, __ATOMIC_ACQ_REL);   /* (from here on it is the thread's, which frees it) */
     if (was == APC_DROPPED) { a->drop(a->arg); apc_free(a); }
     else {

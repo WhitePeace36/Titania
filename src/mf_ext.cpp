@@ -4501,7 +4501,7 @@ public:
         ar->Release();
         return ahr;
     }
-    HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *wr) override { return EndRead(r, wr); }
+    HRESULT WINAPI TT_NOSP EndWrite(IMFAsyncResult_ *r, ULONG *wr) override { return EndRead(r, wr); }
     HRESULT WINAPI TT_NOSP Seek(int origin, LONGLONG offset, DWORD, QWORD *pos) override
     {
         if (pos && !tt_mem_writable(pos, sizeof *pos)) return E_POINTER;

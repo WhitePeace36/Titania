@@ -34,6 +34,7 @@
 #include "util/guest_copy.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
+#include "util/io_closed.h"
 #include <errno.h>
 #include <linux/futex.h>
 #include <linux/io_uring.h>
@@ -49,12 +50,10 @@
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 constexpr DWORD ST_PENDING = 0x103, ST_CANCELLED = 0xC0000120, ST_END_OF_FILE = 0xC0000011, ST_PIPE_BROKEN = 0xC000014B;
-constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
 
 void *tt_uring_reaper(void *);
 void tt_cancel_finishing(bool begin);   /* iocp.cpp */
 void tt_cancel_wake(void);
-void tt_test_io_pause(int when);
 extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* kernel32_vm.cpp */
 void tt_complete_io_apc(tt_thread *th, completion_t apc, void *ov, DWORD nt_status, DWORD bytes);   /* iocp.cpp */
 
@@ -600,13 +599,13 @@ void *tt_uring_reaper(void *arg)
                     turn = erase_pending_locked(R, x);
                     if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);
                 }
-                tt_test_io_pause(0);
+                tt_test_io_pause_if_on(0);
                 finish(x, status, bytes);
                 __atomic_store_n(&R.fin_events, (short)0, __ATOMIC_RELEASE);
                 if (x->done) x->done(x->ctx);
                 if (cancelled) tt_cancel_finishing(false);   /* (iocp.cpp's cancel_wait) */
                 uring_inflight_end(x);
-                tt_test_io_pause(1);
+                tt_test_io_pause_if_on(1);
                 tt_object_release(x->o);
                 op_free(R, x);
                 if ((x = turn)) {
@@ -681,11 +680,11 @@ void *tt_uring_reaper(void *arg)
             else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
             else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
-            tt_test_io_pause(0);
+            tt_test_io_pause_if_on(0);
             finish(x, status, bytes);
             if (cancelled) tt_cancel_finishing(false);
             uring_inflight_end(x);
-            tt_test_io_pause(1);
+            tt_test_io_pause_if_on(1);
             tt_object_release(x->o);
             op_free(R, x);
         }
@@ -849,7 +848,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         }
     }
     if (!closed) {
-        tt_test_io_pause(2);
+        tt_test_io_pause_if_on(2);
         {
             tt::ScopedLock l(R->sq_lock);
             sr = submit_locked(*R, write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),

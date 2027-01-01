@@ -4685,10 +4685,21 @@ DWORD tt_test_vm_away(uintptr_t which)
 }
 /* TITANIA_VM_TEST (tests). 1: pause before the pages are freed, 2: refuse, as before Linux 5.7, 4: late: a move is counted late,
  * and an allocation that failed looks at the moves when they are over, 6: cowfull: cow_close_locked cannot protect pages again */
-static int vm_away_test(void)
+static int8_t g_vm_away_test = -1;
+static pthread_once_t g_vm_away_test_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) int vm_away_test_slow(void)
 {
-    static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "late") ? 5 : !strcmp(m, "cowfull") ? 6 : 0; }();
-    return v;
+    pthread_once(&g_vm_away_test_once, [] {
+        const char *m = getenv("TITANIA_VM_TEST");
+        int8_t v = !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "late") ? 5 : !strcmp(m, "cowfull") ? 6 : 0;
+        __atomic_store_n(&g_vm_away_test, v, __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&g_vm_away_test, __ATOMIC_ACQUIRE);
+}
+static inline int vm_away_test(void)
+{
+    int8_t v = __atomic_load_n(&g_vm_away_test, __ATOMIC_ACQUIRE);
+    return __builtin_expect(v >= 0, 1) ? (int)v : vm_away_test_slow();
 }
 static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep(&ts, NULL); }
 /* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while;

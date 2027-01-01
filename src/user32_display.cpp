@@ -1248,13 +1248,22 @@ bool qdc_flags_ok(UINT f)
     if (base != QDC_ALL_PATHS && base != QDC_ONLY_ACTIVE_PATHS && base != QDC_DATABASE_CURRENT) return false;
     return !(f & ~(7u | 0x10 | 0x20 | 0x40));
 }
+static int8_t g_qdc_pr_ready = 0;
+static uint64_t g_qdc_pr_val = 0;
+static pthread_once_t g_qdc_pr_once = PTHREAD_ONCE_INIT;
+static __attribute__((noinline, cold)) uint64_t qdc_test_pixelrate_slow(void)
+{
+    pthread_once(&g_qdc_pr_once, [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_QDC_PIXELRATE");
+        g_qdc_pr_val = (h && !strcmp(h, "1") && e && *e) ? strtoull(e, NULL, 10) : 0ull;
+        __atomic_store_n(&g_qdc_pr_ready, (int8_t)1, __ATOMIC_RELEASE);
+    });
+    return g_qdc_pr_val;
+}
 static inline uint64_t qdc_test_pixelrate(void)
 {
-    static const uint64_t v = []() __attribute__((noinline, cold)) -> uint64_t {
-        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_QDC_PIXELRATE");
-        return (h && !strcmp(h, "1") && e && *e) ? strtoull(e, NULL, 10) : 0ull;
-    }();
-    return v;
+    return __builtin_expect(__atomic_load_n(&g_qdc_pr_ready, __ATOMIC_ACQUIRE) != 0, 1)
+        ? g_qdc_pr_val : qdc_test_pixelrate_slow();
 }
 /* the signal of monitor i's current (physical) mode; EDID timings when it runs the preferred mode */
 DC_SIGNAL signal_of(int i, int w, int h)

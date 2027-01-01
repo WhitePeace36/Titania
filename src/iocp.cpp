@@ -220,7 +220,6 @@ static inline bool fd_is_socket(tt_object *o, int fd)
 
 extern int wait_spin;   /* sync.cpp */
 extern WINAPI void tt_count_lock_acquire_slow(uint32_t *l, int max_spin);   /* sync.cpp */
-extern void tt_test_io_pause(int when);
 namespace {
 struct packet { ULONG_PTR key; void *ov; DWORD status; uint32_t wcp_pid; ULONG_PTR bytes; uint64_t wcp_tag; void *deferred_iosb; };
 /* A thread blocked on a port: an entry on the port's waiter stack (on its own stack). A post hands
@@ -502,10 +501,9 @@ TT_AI void publish_count(port *p)
         if (p->obj) (void)__atomic_exchange_n(&p->obj->u.iocp.queued, sig, __ATOMIC_SEQ_CST);
     }
 }
-static const bool test_pauses = getenv("TITANIA_TEST_IO_PAUSE") != nullptr;   /* asked first where every completion passes */
 static __attribute__((noinline, cold)) void wake_sleeper_sysv(tt_thread *t)
 {
-    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(12);
+    tt_test_io_pause_if_on(12);
     tt_futex_wake(&t->wake_seq, 1);
 }
 WINAPI __attribute__((noinline, cold)) void ms_wake_sleeper(tt_thread *t) { wake_sleeper_sysv(t); }
@@ -1715,7 +1713,7 @@ void tt_iocp_announce(tt_object *o)
 }
 void tt_iocp_post_announced(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
 {
-    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(11);
+    tt_test_io_pause_if_on(11);
     port *p = port_of(o);
     if (!p) return;
     if (p->unbind) { iocp_post_wcp_ms(o, key, ov, status, bytes, 0); return; }
@@ -2641,24 +2639,36 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * 12: a thread that has handed a packet to one that sleeps in the port, or closed the port, before it wakes it;
  * 13: a read or write that found an older one waiting, before it is listed behind it;
  * 14: pipe.cpp: a read for which the rest of a message is there, once it has found an older one waiting */
-static int test_io_pause_ms(int when)
+static int test_io_pause_table[15];
+static pthread_once_t test_io_pause_once = PTHREAD_ONCE_INIT;
+static void test_io_pause_init(void)
 {
-    struct pause { int ms[15]; };
-    static const pause p = [] {
-        pause r = {};
-        const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
-                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10], &r.ms[11], &r.ms[12], &r.ms[13], &r.ms[14]);
-        return r;
-    }();
-    return p.ms[when];
+    const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
+    if (hooks && !strcmp(hooks, "1") && e)
+        sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+               &test_io_pause_table[0], &test_io_pause_table[1], &test_io_pause_table[2], &test_io_pause_table[3], &test_io_pause_table[4],
+               &test_io_pause_table[5], &test_io_pause_table[6], &test_io_pause_table[7], &test_io_pause_table[8], &test_io_pause_table[9],
+               &test_io_pause_table[10], &test_io_pause_table[11], &test_io_pause_table[12], &test_io_pause_table[13], &test_io_pause_table[14]);
 }
-void tt_test_io_pause(int when)
+bool tt_test_io_pauses_on = [] {
+    const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
+    return hooks && !strcmp(hooks, "1") && e != nullptr;
+}();
+static __attribute__((noinline, cold)) int test_io_pause_ms(int when)
+{
+    pthread_once(&test_io_pause_once, test_io_pause_init);
+    return test_io_pause_table[when];
+}
+__attribute__((noinline, cold)) void tt_test_io_pause_slow(int when)
 {
     int ms = test_io_pause_ms(when);
     if (__builtin_expect(ms > 0, 0)) { tt::KeepErrno ke; usleep((useconds_t)ms * 1000u); }
 }
-void tt_test_until_closed(const tt_object *o)
+void tt_test_io_pause(int when)
+{
+    tt_test_io_pause_if_on(when);
+}
+__attribute__((noinline, cold)) void tt_test_until_closed_slow(const tt_object *o)
 {
     int ms = test_io_pause_ms(10);
     if (__builtin_expect(ms <= 0, 1)) return;
@@ -2914,7 +2924,7 @@ pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState n
         __atomic_add_fetch(&S.finishing, 1u, __ATOMIC_SEQ_CST);
     }
     if (next_cancel_fd >= 0) iocp_drain_eventfd(next_cancel_fd);
-    tt_test_io_pause(0);
+    tt_test_io_pause_if_on(0);
     complete_pending(p, status, bytes);
     clear_busy(p);
     if (p->listen_fd >= 0) {
@@ -2926,7 +2936,7 @@ pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState n
     }
     release_pending_fd(p);
     inflight_end(p);
-    tt_test_io_pause(1);
+    tt_test_io_pause_if_on(1);
     tt_object *rel_o = p->o;
     pending *next = nullptr;
     {
@@ -3738,7 +3748,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (__builtin_expect(behind, 0)) {
         try_now = false;
         probe.untried = true;
-        tt_test_io_pause(13);
+        tt_test_io_pause_if_on(13);
     } else if (!try_now) {
         tt::KeepErrno ke;
         struct pollfd pf = { fd, (short)(write ? POLLOUT : POLLIN), 0 };
@@ -3975,7 +3985,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         set_err(997 /* ERROR_IO_PENDING */);
         return -1;
     }
-    tt_test_io_pause(2);
+    tt_test_io_pause_if_on(2);
     if (assigned == PS_REACTOR) reactor_submit(p);
     else pool_submit(p);
     tt_nosuspend_leave();
@@ -4067,7 +4077,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         tt_nosuspend_leave();
         return true;
     }
-    tt_test_io_pause(2);
+    tt_test_io_pause_if_on(2);
     if (assigned == PS_REACTOR) reactor_submit(p);
     else pool_submit(p);
     tt_nosuspend_leave();
@@ -4323,7 +4333,7 @@ void tt_io_last_close(tt_object *o)
     if (__builtin_expect(__atomic_load_n(&tt_wah_notify_waiter_count, __ATOMIC_SEQ_CST), 0)) tt_wah_notify_cancel(o, NULL, NULL);
     if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_last_close(o);
     tt_flocks_cancel(o, NULL, NULL);
-    tt_test_io_pause(2);
+    tt_test_io_pause_if_on(2);
     tt_file_last_close(o);
 }
 /* LOCK-18 / H49-DLK-02: object reference retired via lock-free tt_retire_obj_at_end on TerminateThread / SEH unwind,

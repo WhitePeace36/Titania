@@ -1963,37 +1963,41 @@ struct callback_env {
     DWORD CallbackPriority;   /* v3 only */
     DWORD Size;               /* v3 only */
 };
-static WINAPI bool env_valid_priority(const callback_env *env)
+static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
+static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
+struct env_snap { callback_env e; uint8_t level; };
+static WINAPI __attribute__((noinline, cold)) void env_snapshot_partial(const callback_env *env, env_snap *out)
 {
-    if (!env || !tt_mem_readable(env, sizeof(DWORD))) return true;
-    DWORD ver = 0;
-    memcpy(&ver, &env->Version, sizeof ver);
-    if (ver != 1u && ver != 3u) return false;
-    if (tt_mem_readable(env, offsetof(callback_env, ActivationContext))) {
-        if (env->CancelCallback && !tt_code_callable(env->CancelCallback)) return false;
-    }
-    if (tt_mem_readable(env, offsetof(callback_env, FinalizationCallback) + sizeof(void *))) {
-        if (env->FinalizationCallback && !tt_code_callable(env->FinalizationCallback)) return false;
-    }
-    if (ver == 3u && tt_mem_readable(env, sizeof(callback_env))) {
-        DWORD prio = 0;
-        memcpy(&prio, &env->CallbackPriority, sizeof prio);
-        if (prio > 2u /* TP_CALLBACK_PRIORITY_LOW */) return false;
-    }
+    if (tt_peek_copy(&out->e, env, ENV_V1_FIN)) { out->level = 3; return; }
+    if (tt_peek_copy(&out->e, env, ENV_V1_CORE)) { out->level = 2; return; }
+    if (tt_peek_copy(&out->e, env, sizeof(DWORD))) { out->level = 1; return; }
+    out->level = 0;
+}
+static inline void env_snapshot(const callback_env *env, env_snap *out)
+{
+    if (!env) { out->level = 0; return; }
+    if (__builtin_expect(tt_peek_copy(&out->e, env, sizeof(callback_env)), 1)) { out->level = 4; return; }
+    env_snapshot_partial(env, out);
+}
+static WINAPI bool env_snap_valid(const env_snap &s)
+{
+    if (s.level == 0) return true;
+    if (s.e.Version != 1u && s.e.Version != 3u) return false;
+    if (s.level >= 2 && s.e.CancelCallback && !tt_code_callable(s.e.CancelCallback)) return false;
+    if (s.level >= 3 && s.e.FinalizationCallback && !tt_code_callable(s.e.FinalizationCallback)) return false;
+    if (s.e.Version == 3u && s.level >= 4 && s.e.CallbackPriority > 2u /* TP_CALLBACK_PRIORITY_LOW */) return false;
     return true;
 }
-void apply_env(item_owner *o, const callback_env *env)
+void apply_env(item_owner *o, const env_snap &s)
 {
-    static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
-    static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
     void *actctx = nullptr;
     cleanup_group *grp = nullptr;
-    if (env && tt_mem_readable(env, ENV_V1_CORE)) {
-        if (env->Pool) o->pool = tp_pin_pool(env->Pool);
-        if (env->CleanupGroup) grp = tp_pin_group(env->CleanupGroup);
-        o->cancel_cb = env->CancelCallback;
-        o->race_dll = env->RaceDll;   /* (no module, or one that goes right now: not called, as recorded) */
-        if (tt_mem_readable(env, ENV_V1_FIN)) { o->finalization_cb = env->FinalizationCallback; actctx = env->ActivationContext; }
+    if (s.level >= 2) {
+        if (s.e.Pool) o->pool = tp_pin_pool(s.e.Pool);
+        if (s.e.CleanupGroup) grp = tp_pin_group(s.e.CleanupGroup);
+        o->cancel_cb = s.e.CancelCallback;
+        o->race_dll = s.e.RaceDll;   /* (no module, or one that goes right now: not called, as recorded) */
+        if (s.level >= 3) { o->finalization_cb = s.e.FinalizationCallback; actctx = s.e.ActivationContext; }
     }
     /* sweep413 where.*, sweep423 which.*, environment.*: NULL: the one that is active now; -1 (TpSetCallbackNoActivationContext): none */
     o->actctx = tt_actctx_hold(actctx);
@@ -3018,21 +3022,27 @@ __attribute__((noinline)) WINAPI void raise_status(NTSTATUS st)
 }
 } // namespace
 static WINAPI void raise_invalid_parameter() { raise_status((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */); }
-static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI __attribute__((noinline)) item_owner *create_work_snap(TP_WORK_CALLBACK cb, void *ctx, const env_snap *s)
 {
     tp_drain_retired();
+    item_owner *o = new (std::nothrow) item_owner();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work; o->free_mem = free_work;
+    tp_reg(o, TP_KIND_WORK);
+    apply_env(o, *s);
+    return o;
+}
+static WINAPI TT_NOSP item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
+{
     if (!cb) {
         raise_invalid_parameter();
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (!tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    item_owner *o = new (std::nothrow) item_owner();
-    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work; o->free_mem = free_work;
-    tp_reg(o, TP_KIND_WORK);
-    apply_env(o, env);
-    return o;
+    if (!tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return create_work_snap(cb, ctx, &s);
 }
 static WINAPI __attribute__((noinline)) void submit_work_counted_ms(item_owner *o, tp_pool *p)
 {
@@ -3250,20 +3260,18 @@ static void run_simple_owned(item_owner *o, instance *in, void *)
 static void free_simple_owned(item_owner *o) { delete o; }
 static WINAPI void destroy_simple_owned(item_owner *o, bool plain) { destroy_common(o, plain); owner_unref(o, plain); }
 
-static WINAPI __attribute__((noinline)) BOOL try_submit_cb_slow_ms(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI __attribute__((noinline)) BOOL try_submit_cb_snap(TP_SIMPLE_CALLBACK cb, void *ctx, const env_snap *sp)
 {
-    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    static constexpr size_t ENV_V1_CORE = offsetof(callback_env, ActivationContext);
-    static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallback) + sizeof(void *);
+    const env_snap &s = *sp;
     bool need_owned = false;
     tp_pool *pool_hint = nullptr;
     void *env_actctx = nullptr;
-    if (env && tt_mem_readable(env, ENV_V1_CORE)) {
-        pool_hint = env->Pool;
-        if ((env->CleanupGroup && tp_valid(env->CleanupGroup, TP_KIND_GROUP)) || env->RaceDll) need_owned = true;
-        if (!need_owned && tt_mem_readable(env, ENV_V1_FIN)) {
-            if (env->FinalizationCallback) need_owned = true;
-            else env_actctx = env->ActivationContext;
+    if (s.level >= 2) {
+        pool_hint = s.e.Pool;
+        if ((s.e.CleanupGroup && tp_valid(s.e.CleanupGroup, TP_KIND_GROUP)) || s.e.RaceDll) need_owned = true;
+        if (!need_owned && s.level >= 3) {
+            if (s.e.FinalizationCallback) need_owned = true;
+            else env_actctx = s.e.ActivationContext;
         }
     }
     if (need_owned) {
@@ -3272,7 +3280,7 @@ static WINAPI __attribute__((noinline)) BOOL try_submit_cb_slow_ms(TP_SIMPLE_CAL
         o->kind = 'P'; o->auto_close = true; o->cb = (void *)cb; o->ctx = ctx;
         o->run = run_simple_owned; o->destroy = destroy_simple_owned; o->free_mem = free_simple_owned;
         o->state = ST_Q_ONE;
-        apply_env(o, env);
+        apply_env(o, s);
         submit(o, nullptr, nullptr, true);
         return TRUE;
     }
@@ -3298,6 +3306,13 @@ static WINAPI __attribute__((noinline)) BOOL try_submit_cb_slow_ms(TP_SIMPLE_CAL
     }
     submit(&simple_owner, p, nullptr);
     return TRUE;
+}
+static WINAPI __attribute__((noinline)) TT_NOSP BOOL try_submit_cb_slow_ms(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!cb || !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return try_submit_cb_snap(cb, ctx, &s);
 }
 static WINAPI __attribute__((no_stack_protector)) BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
@@ -3451,16 +3466,22 @@ static WINAPI void destroy_timer(item_owner *o, bool plain)
     destroy_common(o, plain);
     owner_unref(o, plain);
 }
-static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI __attribute__((noinline)) tp_timer *create_timer_snap(TP_TIMER_CALLBACK cb, void *ctx, const env_snap *s)
 {
-    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tp_timer *t = timer_thread_start() ? new (std::nothrow) tp_timer() : nullptr;
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer; t->owner.destroy = destroy_timer; t->owner.free_mem = free_timer;
     t->entry.owner = &t->owner;
     tp_reg(t, TP_KIND_TIMER);
-    apply_env(&t->owner, env);
+    apply_env(&t->owner, *s);
     return t;
+}
+static WINAPI TT_NOSP tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!cb || !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return create_timer_snap(cb, ctx, &s);
 }
 static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t);
 static WINAPI __attribute__((noinline)) BOOL set_timer_ex_pinned_ms(tp_timer *t, bool has_due, bool due_ok, int64_t at, DWORD period)
@@ -3561,15 +3582,21 @@ static WINAPI void destroy_wait(item_owner *o, bool plain)
     destroy_common(o, plain);   /* disarmed for good (wait_shutdown): its waiter does not know it */
     owner_unref(o, plain);
 }
-static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI __attribute__((noinline)) wait_state *create_wait_snap(TP_WAIT_CALLBACK cb, void *ctx, const env_snap *s)
 {
-    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     wait_state *w = new (std::nothrow) wait_state();
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait; w->owner.destroy = destroy_wait; w->owner.free_mem = free_wait;
     tp_reg(w, TP_KIND_WAIT);
-    apply_env(&w->owner, env);
+    apply_env(&w->owner, *s);
     return w;
+}
+static WINAPI TT_NOSP wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!cb || !tt_code_callable((const void *)cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return create_wait_snap(cb, ctx, &s);
 }
 /* h null: disarm. Returns whether it was armed, or WAIT_REFUSED (disarmed, too) for a handle that is closed, lacks
  * SYNCHRONIZE or is a registry key or a mutex: the caller raises for it, as Windows does (sweep118 nosync.*, sweep145
@@ -3960,7 +3987,8 @@ static WINAPI void destroy_io(item_owner *o, bool plain)
 /* the TP_IO of h, or null with the Win32 error in *err (no SetLastError: ntdll's TpAllocIoCompletion shares it) */
 static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callback_env *env, DWORD *err)
 {
-    if (!cb || !tt_code_callable(cb) || !env_valid_priority(env)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
+    env_snap s; env_snapshot(env, &s);
+    if (!cb || !tt_code_callable(cb) || !env_snap_valid(s)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
     void *mem = tt_heap_alloc(sizeof(tp_io), true);
     if (!mem) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     tp_io *io = new (mem) tp_io();
@@ -3969,7 +3997,7 @@ static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callbac
     io->owner.destroy = destroy_io; io->owner.free_mem = free_io;
     if ((*err = io_bind(h, { io, nullptr }, &io->id))) { io->~tp_io(); tt_heap_free(io); return nullptr; }
     tp_reg(io, TP_KIND_IO);
-    apply_env(&io->owner, env);
+    apply_env(&io->owner, s);
     return io;
 }
 static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ctx, const callback_env *env)
@@ -4496,29 +4524,35 @@ static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
     if (!tt_poke_copy(out, &p, sizeof p)) { tt_CloseThreadpool(p); return STATUS_ACCESS_VIOLATION; }
     return 0;
 }
-static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI TT_NOSP NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    item_owner *w = tt_CreateThreadpoolWork(cb, ctx, env);
+    item_owner *w = create_work_snap(cb, ctx, &s);
     if (!w) return STATUS_NO_MEMORY;
     if (!tt_poke_copy(out, &w, sizeof w)) { tt_CloseThreadpoolWork(w); return STATUS_ACCESS_VIOLATION; }
     return 0;
 }
-static WINAPI NTSTATUS tt_TpAllocTimer(tp_timer **out, TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI TT_NOSP NTSTATUS tt_TpAllocTimer(tp_timer **out, TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    tp_timer *t = tt_CreateThreadpoolTimer(cb, ctx, env);
+    tp_timer *t = create_timer_snap(cb, ctx, &s);
     if (!t) return STATUS_NO_MEMORY;
     if (!tt_poke_copy(out, &t, sizeof t)) { tt_CloseThreadpoolTimer(t); return STATUS_ACCESS_VIOLATION; }
     return 0;
 }
-static WINAPI NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI TT_NOSP NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out)) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!out || !cb || !tt_code_callable((const void *)cb) || !tt_mem_writable(out, sizeof(*out))) return STATUS_INVALID_PARAMETER;
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    wait_state *w = tt_CreateThreadpoolWait(cb, ctx, env);
+    wait_state *w = create_wait_snap(cb, ctx, &s);
     if (!w) return STATUS_NO_MEMORY;
     if (!tt_poke_copy(out, &w, sizeof w)) { tt_CloseThreadpoolWait(w); return STATUS_ACCESS_VIOLATION; }
     return 0;
@@ -4543,11 +4577,13 @@ static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_I
     if (!tt_poke_copy(out, &io, sizeof io)) { tt_CloseThreadpoolIo(io); return STATUS_ACCESS_VIOLATION; }
     return 0;
 }
-static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
+static WINAPI TT_NOSP NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb || !tt_code_callable((const void *)cb) || !env_valid_priority(env)) return STATUS_INVALID_PARAMETER;
+    if (!cb || !tt_code_callable((const void *)cb)) return STATUS_INVALID_PARAMETER;
+    env_snap s; env_snapshot(env, &s);
+    if (!env_snap_valid(s)) return STATUS_INVALID_PARAMETER;
     keep_last_error kle;
-    return tt_TrySubmitThreadpoolCallback(cb, ctx, env) ? 0 : STATUS_NO_MEMORY;
+    return try_submit_cb_snap(cb, ctx, &s) ? 0 : STATUS_NO_MEMORY;
 }
 static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in)
 {
