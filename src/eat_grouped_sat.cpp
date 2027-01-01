@@ -3935,9 +3935,9 @@ static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **i
 {
     (void)a3;
     std::u16string s;
-    if (!read_wstr(name, 256, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)))
+    if (!read_wstr(name, 256, s) || s.empty() || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)) ||
+        !tt_poke(info_out, (void *)nullptr))
         return ERR_INVALID_PARAM_;
-    *info_out = nullptr;
     return ERR_NOT_FOUND_;
 }
 

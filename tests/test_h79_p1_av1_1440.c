@@ -231,7 +231,14 @@ static void test_eat_grouped_sat(void *ro_page, void *na_page)
             (void *)GetProcAddress(hsec, "EnumerateIdentityProviders");
         DWORD (WINAPI *pRel)(void *) =
             (void *)GetProcAddress(hsec, "ReleaseIdentityProviderEnumContext");
-        CHECK(pEnum && pRel, "sechost IdP exports");
+        DWORD (WINAPI *pByName)(const WCHAR *, void **, void *) =
+            (void *)GetProcAddress(hsec, "GetIdentityProviderInfoByName");
+        CHECK(pEnum && pRel && pByName, "sechost IdP exports");
+        if (pByName) {
+            void *info = (void *)0x1;
+            CHECK(pByName(L"test-idp", &info, NULL) == ERROR_NOT_FOUND && info == NULL, "GetIdPByName valid");
+            CHECK(pByName(L"test-idp", (void **)ro_page, NULL) == ERROR_INVALID_PARAMETER, "GetIdPByName ro_page");
+        }
         if (pEnum && pRel) {
             void *info = (void *)0x1;
             void *ctx = NULL;

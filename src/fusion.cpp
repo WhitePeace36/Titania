@@ -612,10 +612,11 @@ static std::string get_clr_version_utf8()
                     WCHAR *ver_ptr = buf->ver;
                     DWORD ver_cap = 128;
                     WCHAR *dyn = nullptr;
-                    size_t dyn_bytes = 0;
+                    size_t dyn_chars = 0, dyn_bytes = 0;
                     if (hr == (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */ &&
                         buf->len > 128 &&
-                        tt::checked_mul((size_t)buf->len + 1u, sizeof(WCHAR), &dyn_bytes)) {
+                        tt::checked_add((size_t)buf->len, (size_t)1u, &dyn_chars) &&
+                        tt::checked_mul(dyn_chars, sizeof(WCHAR), &dyn_bytes)) {
                         dyn = (WCHAR *)tt_heap_alloc(dyn_bytes, true);
                         if (dyn) {
                             tt::UnwindUndo dyn_undo(dyn, [](void *p) { tt_heap_free(p); });
