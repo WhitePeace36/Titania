@@ -43,9 +43,6 @@
  *    TITANIA_TEST_SUSPEND_OFFSET_MS=N simulates N ms of suspend before the process started, N@T one that
  *    ends T ms after the start, -N a CLOCK_BOOTTIME N ms behind CLOCK_MONOTONIC (a time namespace); TITANIA_TEST_SLOW_CLOCK_US=N makes the bias' clock reads take N us;
  *    TITANIA_TEST_NO_TICK_UPDATER=1 starts no updater thread (tests only).
- *  - The updater must not starve behind the game's threads: it asks for the shortest EEVDF slice
- *    (0.1 ms: an early deadline at each wake-up, it runs for microseconds). Best effort, needs no
- *    privilege. Host nice values are left untouched for the host scheduler / ananicy-cpp / scx_elara.
  *  - KSYSTEM_TIME values are written High2Time first, then LowPart and High1Time (one 64-bit
  *    store); readers retry until High1Time == High2Time, and a native 64-bit load of the first
  *    two fields is never torn.
@@ -581,21 +578,6 @@ WINAPI __attribute__((noinline, cold)) void tt_kuser_reach(int64_t ft)
     }
 }
 
-/* ---- the updater's scheduling. It is a plain SCHED_OTHER thread that runs for microseconds per tick.
- * It asks for the shortest EEVDF slice (sched_setattr's sched_runtime, Linux 6.12+) without privilege so
- * waking ticks get an early virtual deadline; host nice values are left untouched. */
-struct sched_attr_ { uint32_t size, policy; uint64_t flags; int32_t nice; uint32_t priority; uint64_t runtime, deadline, period; };
-static void updater_set_slice(void)
-{
-    pid_t tid = (pid_t)syscall(SYS_gettid);
-    sched_attr_ a = {};
-    if (syscall(SYS_sched_getattr, tid, &a, sizeof a, 0)) return;
-    if (a.policy != 0 /* SCHED_OTHER */ && a.policy != 3 /* SCHED_BATCH */ && a.policy != 5 /* SCHED_IDLE */) return;   /* inherited realtime: nothing to gain */
-    a.size = sizeof a; a.runtime = 100000;   /* 0.1 ms, the shortest slice; policy and nice stay untouched */
-    a.flags |= 1 /* SCHED_FLAG_RESET_ON_FORK */;   /* not for the threads tt_tp_tick starts */
-    syscall(SYS_sched_setattr, tid, &a, 0);
-}
-
 /* each thread of the program is in a wait that calls tt_kuser_woke when it ends, or has ended (one that TerminateThread
  * stopped stays in the list, unmarked. Bug: the clock never slowed down again) */
 static bool all_wait(void)
@@ -650,7 +632,6 @@ static void *updater(void *)
         pthread_setname_np(pthread_self(), "tt-kuser");
         prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);   /* 1 us: ticks land on time */
     }
-    updater_set_slice();
     syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0);   /* (refused: the clock never slows down) */
     const uint64_t LOOK = (uint64_t)TICK_US * 1000;
     uint64_t look = tt_monotonic_100ns() * 100 + LOOK;   /* when to ask next whether the program pauses */

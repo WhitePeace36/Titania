@@ -304,14 +304,23 @@ constexpr DWORD MEDIASINK_FIXED_STREAMS_ = 1, MEDIASINK_RATELESS_ = 4;
 /* little-endian builder */
 struct Out {
     std::vector<uint8_t> v;
-    void bytes(const void *p, size_t n) { if (n) v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n); }
-    void u8(uint8_t x) { v.push_back(x); }
-    void u16(uint16_t x) { bytes(&x, 2); }
-    void u32(uint32_t x) { bytes(&x, 4); }
-    void u64(uint64_t x) { bytes(&x, 8); }
-    void guid(const GUID &g) { bytes(&g, 16); }
+    bool ok = true;
+    bool bytes(const void *p, size_t n)
+    {
+        if (!ok) return false;
+        if (!n) return true;
+        size_t need = 0;
+        if (!tt::checked_add(v.size(), n, &need) || !tt::try_vec_grow(v, need)) { ok = false; return false; }
+        v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n);
+        return true;
+    }
+    bool u8(uint8_t x) { return bytes(&x, 1); }
+    bool u16(uint16_t x) { return bytes(&x, 2); }
+    bool u32(uint32_t x) { return bytes(&x, 4); }
+    bool u64(uint64_t x) { return bytes(&x, 8); }
+    bool guid(const GUID &g) { return bytes(&g, 16); }
     size_t begin_object(const GUID &g) { size_t at = v.size(); guid(g); u64(0); return at; }
-    void end_object(size_t at) { uint64_t size = v.size() - at; memcpy(v.data() + at + 16, &size, 8); }
+    void end_object(size_t at) { if (!ok) return; uint64_t size = v.size() - at; memcpy(v.data() + at + 16, &size, 8); }
 };
 bool read_guid(tt::ByteReader &r, GUID *g) { return r.read_bytes(g, sizeof *g); }
 /* a variable-size field of the packet layout (length type 0..3: absent, BYTE, WORD, DWORD) */
@@ -1287,6 +1296,7 @@ HRESULT type_specific_from_media_type(IMFMediaType_ *t, GUID *stream_type, std::
         HRESULT hr = to_wfx(t, &wfx, &size, 0);
         if (hr < 0) return hr;
         if (!wfx || size < 18 || size > 0xFFFF) { if (wfx) tt_CoTaskMemFree(wfx); return MF_E_INVALIDMEDIATYPE; }
+        if (!tt::try_vec_grow(*data, size)) { tt_CoTaskMemFree(wfx); return E_OUTOFMEMORY; }
         data->assign((uint8_t *)wfx, (uint8_t *)wfx + size);
         tt_CoTaskMemFree(wfx);
         *stream_type = ASF_Audio_Media;
@@ -1296,6 +1306,7 @@ HRESULT type_specific_from_media_type(IMFMediaType_ *t, GUID *stream_type, std::
     std::vector<uint8_t> extra;
     if (t->GetBlobSize(MF_MT_USER_DATA, &extra_size) >= 0 && extra_size) {
         if (extra_size > 0xFFFF - 40) return MF_E_INVALIDMEDIATYPE;
+        if (!tt::try_vec_grow(extra, extra_size)) return E_OUTOFMEMORY;
         extra.resize(extra_size);
         if (t->GetBlob(MF_MT_USER_DATA, extra.data(), extra_size, &extra_size) < 0) return MF_E_INVALIDMEDIATYPE;
         extra.resize(extra_size);
@@ -1330,6 +1341,7 @@ HRESULT type_specific_from_media_type(IMFMediaType_ *t, GUID *stream_type, std::
         o.u32((uint32_t)extra.size()); o.bytes(extra.data(), extra.size());
         *stream_type = ASF_Binary_Media;
     }
+    if (!o.ok) return E_OUTOFMEMORY;
     *data = std::move(o.v);
     return S_OK;
 }
@@ -1574,10 +1586,13 @@ public:
                 ext.u32(0); ext.u32(0); ext.u16(num); ext.u16(0); ext.u64(0); ext.u16(0); ext.u16((uint16_t)exts.size());
                 for (const PayloadExt &e : exts) { ext.guid(e.id); ext.u16(e.data_size); ext.u32((uint32_t)e.info.size()); ext.bytes(e.info.data(), e.info.size()); }
                 ext.end_object(espo);
+                if (!ext.ok) { hr = E_OUTOFMEMORY; break; }
             }
+            if (!o.ok) { hr = E_OUTOFMEMORY; break; }
         }
         release_all(streams);
         if (hr < 0) return hr;
+        if (!o.ok) return E_OUTOFMEMORY;
         uint32_t br32 = bitrate > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)bitrate;
         memcpy(o.v.data() + bitrate_at, &br32, 4);
         size_t hext = o.begin_object(ASF_Header_Extension_Object);
@@ -1585,6 +1600,7 @@ public:
         o.end_object(hext);
         objects++;
         o.end_object(header);
+        if (!o.ok) return E_OUTOFMEMORY;
         memcpy(o.v.data() + header + 24, &objects, 4);
         size_t header_object = o.v.size();
         /* the Data Object header: size covers the packets when their number is known */
@@ -1596,6 +1612,7 @@ public:
                 return MF_E_ASF_INVALIDDATA_;
         }
         o.guid(ASF_Data_Object); o.u64(data_size); o.guid(fp.file_id); o.u64(fp.packets); o.u16(0x0101);
+        if (!o.ok) return E_OUTOFMEMORY;
         memcpy(o.v.data() + file_size_at, &file_size, 8);
         {
             tt::ScopedLock l(lock_);
@@ -1741,8 +1758,10 @@ public:
             uint32_t info_len;
             if (!read_guid(r, &e.id) || !r.read_u16(&e.data_size) || !r.read_u32(&info_len) || !r.has(info_len))
                 return MF_E_ASF_INVALIDDATA_;
+            if (info_len && !tt::try_vec_grow(e.info, info_len)) return E_OUTOFMEMORY;
             e.info.assign(r.cur(), r.cur() + info_len);
             r.skip(info_len);
+            if (!tt::try_vec_grow(exts, exts.size() + 1u)) return E_OUTOFMEMORY;
             exts.push_back(std::move(e));
         }
         IMFASFStreamConfig_ *existing = nullptr;
@@ -1939,6 +1958,7 @@ HRESULT make_pd(Profile *prof, const FileProps *fp, QWORD header_size, IMFPresen
     if (!tt_poke_copy(out, &null_pd, sizeof(null_pd))) return E_POINTER;
     std::vector<StreamConfig *> streams = prof->streams();
     std::vector<IMFStreamDescriptor_ *> sds;
+    if (!tt::try_vec_grow(sds, streams.size())) { release_all(streams); return E_OUTOFMEMORY; }
     HRESULT hr = S_OK;
     for (StreamConfig *s : streams) {
         WORD num; IMFMediaType_ *t = nullptr, *copy = nullptr;
@@ -2081,6 +2101,7 @@ bool parse_packet(const uint8_t *p, size_t size, std::vector<Payload> *out, uint
                 s.data = sub.cur();
                 s.len = sl;
                 sub.skip(sl);
+                if (!tt::try_vec_grow(*out, out->size() + 1u)) return false;
                 out->push_back(s);
             }
             continue;
@@ -2097,6 +2118,7 @@ bool parse_packet(const uint8_t *p, size_t size, std::vector<Payload> *out, uint
         pl.len = len;
         body.skip(len);
         if (rep < 8) { pl.object_size = len; pl.offset = 0; pl.pres_ms = send; }   /* no object description: the payload is the object */
+        if (!tt::try_vec_grow(*out, out->size() + 1u)) return false;
         out->push_back(pl);
     }
     *send_ms = send;
@@ -2248,6 +2270,7 @@ public:
         psize = ci->packet_size();
         preroll_ms = ci->props().preroll;
         streams.clear();
+        if (!tt::try_vec_grow(streams, ss.size())) { release_all(ss); return E_OUTOFMEMORY; }
         HRESULT hr = S_OK;
         for (StreamConfig *s : ss) {
             Stream st = {};
@@ -2730,10 +2753,10 @@ class Indexer final : public tt::Com<Indexer, IMFASFIndexer_> {
 
     Index *find(WORD n) { for (Index &i : idx_) if (i.stream == n) return &i; return nullptr; }
     bool known(WORD n) const { for (WORD w : streams_) if (w == n) return true; return false; }
-    static HRESULT check_id(const ASF_INDEX_IDENTIFIER_ *id)
+    static HRESULT check_id(const ASF_INDEX_IDENTIFIER_ *id, ASF_INDEX_IDENTIFIER_ *out)
     {
         if (!id) return E_POINTER;
-        if (!tt_mem_readable(id, sizeof *id) || !guid_eq(id->guidIndexType, GUID_NULL_)) return E_INVALIDARG;   /* time indexes only */
+        if (!tt_peek_copy(out, id, sizeof *out) || !guid_eq(out->guidIndexType, GUID_NULL_)) return E_INVALIDARG;   /* time indexes only */
         return S_OK;
     }
 public:
@@ -2751,8 +2774,7 @@ public:
         if (!flags) return E_POINTER;
         DWORD fl;
         { AsfGuard l(lock_); fl = flags_; }
-        *flags = fl;
-        return S_OK;
+        return tt_poke(flags, fl) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Initialize(IMFASFContentInfo_ *ci) override
     {
@@ -2767,6 +2789,10 @@ public:
         std::vector<StreamConfig *> ss = p->streams();
         p->Release();
         std::vector<WORD> nums, video;
+        if (!tt::try_vec_grow(nums, ss.size()) || !tt::try_vec_grow(video, ss.size())) {
+            release_all(ss);
+            return E_OUTOFMEMORY;
+        }
         for (StreamConfig *s : ss) {
             WORD n; IMFMediaType_ *t = nullptr;
             s->snapshot(&n, &t, nullptr);
@@ -2776,13 +2802,14 @@ public:
             if (guid_eq(major, MFMediaType_Video)) video.push_back(n);
         }
         release_all(ss);
+        if (video.empty()) video = nums;
         AsfGuard l(lock_);
         init_ = true;
         psize_ = psize; preroll_ = fp.preroll; header_size_ = hsize; packets_ = fp.packets; file_id_ = fp.file_id;
         QWORD pr100 = ms_to_100ns_u(fp.preroll);
         play_ = fp.play_duration > pr100 ? fp.play_duration - pr100 : 0;
-        streams_ = nums;
-        video_ = video.empty() ? nums : video;
+        streams_ = std::move(nums);
+        video_ = std::move(video);
         idx_.clear(); completed_.clear(); seen_ = 0;
         return S_OK;
     }
@@ -2798,14 +2825,13 @@ public:
         uint64_t data_bytes = 0, pos = 0;
         if (!tt::checked_mul(packets, (uint64_t)psize, &data_bytes) || !tt::checked_add(h, data_bytes, &pos))
             return MF_E_ASF_INVALIDDATA_;
-        *offset = pos;
-        return S_OK;
+        return tt_poke_copy(offset, &pos, sizeof pos) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SetIndexByteStreams(IMFByteStream_ **bss, DWORD n) override
     {
         if (!bss) return E_POINTER;
-        if (n != 1 || !tt_mem_readable(bss, sizeof *bss) || !bss[0]) return E_INVALIDARG;
-        IMFByteStream_ *bs = bss[0];
+        IMFByteStream_ *bs = nullptr;
+        if (n != 1 || !tt_peek_copy(&bs, bss, sizeof bs) || !bs) return E_INVALIDARG;
         {
             AsfGuard l(lock_);
             if (!init_) return MF_E_NOT_INITIALIZED;
@@ -2844,15 +2870,20 @@ public:
             }
             Index ix;
             ix.interval = interval;
+            if (count && !tt::try_vec_grow(ix.entries, count)) return E_OUTOFMEMORY;
             for (uint32_t i = 0; i < count; i++) {
                 uint32_t pkt = 0; uint16_t cnt = 0;
                 body.read_u32(&pkt); body.read_u16(&cnt);
                 ix.entries.emplace_back(pkt, cnt);
             }
+            if (!tt::try_vec_grow(found, found.size() + 1u)) return E_OUTOFMEMORY;
             found.push_back(std::move(ix));
         }
         {
             AsfGuard l(lock_);
+            size_t add = 0;
+            for (size_t i = 0; i < found.size() && i < video_.size(); i++) if (!find(video_[i])) add++;
+            if (add && !tt::try_vec_grow(idx_, idx_.size() + add)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < found.size() && i < video_.size(); i++) {   /* simple indexes follow the video streams */
                 found[i].stream = video_[i];
                 Index *have = find(video_[i]);
@@ -2861,13 +2892,13 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetIndexByteStreamCount(DWORD *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetIndexByteStreamCount(DWORD *n) override { return n && tt_poke(n, (DWORD)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetIndexStatus(ASF_INDEX_IDENTIFIER_ *id, BOOL *indexed, BYTE *desc, DWORD *cb) override
     {
-        HRESULT hr = check_id(id);
+        ASF_INDEX_IDENTIFIER_ id_copy = {};
+        HRESULT hr = check_id(id, &id_copy);
         if (hr < 0) return hr;
         if (!indexed) return E_POINTER;
-        ASF_INDEX_IDENTIFIER_ id_copy = *id;
         BOOL is_indexed = FALSE;
         uint64_t interval = 10000000;
         {
@@ -2878,48 +2909,56 @@ public:
             is_indexed = (ix && (!ix->entries.empty() || ix->generate)) ? TRUE : FALSE;
             if (ix) interval = ix->interval;
         }
-        *indexed = is_indexed;
+        if (!tt_poke(indexed, is_indexed)) return E_POINTER;
         if (!cb) return S_OK;
-        if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
-        if (!desc || *cb < sizeof(ASF_INDEX_DESCRIPTOR_)) { DWORD had = *cb; *cb = sizeof(ASF_INDEX_DESCRIPTOR_); return desc || had ? MF_E_BUFFERTOOSMALL : S_OK; }
-        if (!tt_mem_writable(desc, sizeof(ASF_INDEX_DESCRIPTOR_))) return E_INVALIDARG;
+        DWORD had = 0;
+        if (!tt_mem_writable(cb, sizeof *cb) || !tt_peek_copy(&had, cb, sizeof had)) return E_INVALIDARG;
+        if (!desc || had < sizeof(ASF_INDEX_DESCRIPTOR_)) {
+            if (!tt_poke(cb, (DWORD)sizeof(ASF_INDEX_DESCRIPTOR_))) return E_INVALIDARG;
+            return desc || had ? MF_E_BUFFERTOOSMALL : S_OK;
+        }
         ASF_INDEX_DESCRIPTOR_ d = {};
         d.Identifier = id_copy;
         d.cPerEntryBytes = 6;
         d.dwInterval = (DWORD)(interval / 10000);
-        memcpy(desc, &d, sizeof d);
-        *cb = sizeof d;
+        if (!tt_poke_copy(desc, &d, sizeof d) || !tt_poke(cb, (DWORD)sizeof d)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI SetIndexStatus(BYTE *desc, DWORD cb, BOOL generate) override
     {
         if (!desc) return E_POINTER;
-        if (cb < sizeof(ASF_INDEX_DESCRIPTOR_) || !tt_mem_readable(desc, sizeof(ASF_INDEX_DESCRIPTOR_))) return E_INVALIDARG;
         ASF_INDEX_DESCRIPTOR_ d;
-        memcpy(&d, desc, sizeof d);
-        HRESULT hr = check_id(&d.Identifier);
+        if (cb < sizeof(ASF_INDEX_DESCRIPTOR_) || !tt_peek_copy(&d, desc, sizeof d)) return E_INVALIDARG;
+        ASF_INDEX_IDENTIFIER_ id_copy = {};
+        HRESULT hr = check_id(&d.Identifier, &id_copy);
         if (hr < 0) return hr;
         AsfGuard l(lock_);
         if (!init_) return MF_E_NOT_INITIALIZED;
-        if (!known(d.Identifier.wStreamNumber)) return MF_E_INVALIDSTREAMNUMBER;
-        Index *ix = find(d.Identifier.wStreamNumber);
+        if (!known(id_copy.wStreamNumber)) return MF_E_INVALIDSTREAMNUMBER;
+        Index *ix = find(id_copy.wStreamNumber);
         if (!generate) {
             if (ix) ix->generate = false;
             return S_OK;
         }
-        if (!ix) { idx_.push_back(Index{ d.Identifier.wStreamNumber }); ix = &idx_.back(); }
+        if (!ix) {
+            if (!tt::try_vec_grow(idx_, idx_.size() + 1u)) return E_OUTOFMEMORY;
+            idx_.push_back(Index{ id_copy.wStreamNumber });
+            ix = &idx_.back();
+        }
         ix->generate = true;
         ix->interval = (QWORD)(d.dwInterval ? d.dwInterval : 1000) * 10000;
         return S_OK;
     }
     HRESULT WINAPI GetSeekPositionForValue(const PROPVARIANT *value, ASF_INDEX_IDENTIFIER_ *id, QWORD *offset, LONGLONG *approx, DWORD *payload) override
     {
-        HRESULT hr = check_id(id);
+        ASF_INDEX_IDENTIFIER_ id_copy = {};
+        HRESULT hr = check_id(id, &id_copy);
         if (hr < 0) return hr;
         if (!value || !offset) return E_POINTER;
-        if (!tt_mem_readable(value, sizeof *value) || value->vt != VT_I8 || value->hVal < 0) return E_INVALIDARG;
-        WORD snum = id->wStreamNumber;
-        QWORD tval = (QWORD)value->hVal;
+        PROPVARIANT val_copy = {};
+        if (!tt_peek_copy(&val_copy, value, sizeof val_copy) || val_copy.vt != VT_I8 || val_copy.hVal < 0) return E_INVALIDARG;
+        WORD snum = id_copy.wStreamNumber;
+        QWORD tval = (QWORD)val_copy.hVal;
         QWORD out_off = 0;
         LONGLONG out_approx = 0;
         {
@@ -2933,9 +2972,9 @@ public:
             out_off = (QWORD)ix->entries[(size_t)i].first * psize_;
             out_approx = (LONGLONG)(i * ix->interval);
         }
-        *offset = out_off;
-        if (approx) *approx = out_approx;
-        if (payload) *payload = 0;
+        if (!tt_poke_copy(offset, &out_off, sizeof out_off)) return E_POINTER;
+        if (approx && !tt_poke_copy(approx, &out_approx, sizeof out_approx)) return E_POINTER;
+        if (payload && !tt_poke(payload, (DWORD)0)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GenerateIndexEntries(IMFSample_ *packet) override
@@ -2960,6 +2999,7 @@ public:
             if (!ix || !ix->generate || !p.key || p.offset) continue;
             QWORD t = p.pres_ms > preroll_ ? ms_to_100ns_u(p.pres_ms - preroll_) : 0;
             if (seen_ > 0xFFFFFFFFu) continue;
+            if (!tt::try_vec_grow(ix->keys, ix->keys.size() + 1u)) return E_OUTOFMEMORY;
             ix->keys.push_back({ t, (uint32_t)seen_ });
         }
         seen_++;
@@ -3011,6 +3051,7 @@ public:
             for (auto &e : ix.entries) { o.u32(e.first); o.u16(e.second); }
             o.end_object(at);
         }
+        if (!o.ok) return E_OUTOFMEMORY;
         completed_ = std::move(o.v);
         return S_OK;
     }
@@ -3023,8 +3064,7 @@ public:
             if (!init_) return MF_E_NOT_INITIALIZED;
             sz = completed_.size();
         }
-        *cb = sz;
-        return S_OK;
+        return tt_poke_copy(cb, &sz, sizeof sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetCompletedIndex(IMFMediaBuffer_ *buf, QWORD offset) override
     {

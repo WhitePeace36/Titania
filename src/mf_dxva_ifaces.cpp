@@ -122,25 +122,12 @@ static __attribute__((noinline)) HRESULT bstr_dup_u16(const std::u16string &s, B
     return S_OK;
 }
 
-static std::string u16_to_lower_ascii(const std::u16string &s)
-{
-    std::string r;
-    r.reserve(s.size());
-    for (char16_t c : s) {
-        if (c < 128) r.push_back((char)tolower((unsigned char)c));
-        else r.push_back('?');
-    }
-    return r;
-}
-
 static bool mime_is_supported(const std::u16string &mime)
 {
-    std::string lo = u16_to_lower_ascii(mime);
-    /* trim leading whitespace */
     size_t start = 0;
-    while (start < lo.size() && (lo[start] == ' ' || lo[start] == '\t')) start++;
-    lo = lo.substr(start);
-    if (lo.empty()) return false;
+    while (start < mime.size() && (mime[start] == u' ' || mime[start] == u'\t')) start++;
+    const size_t rem = mime.size() - start;
+    if (!rem) return false;
     static const char *const kPrefixes[] = {
         "video/mp4", "audio/mp4", "video/webm", "audio/webm",
         "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav",
@@ -150,8 +137,14 @@ static bool mime_is_supported(const std::u16string &mime)
     };
     for (const char *pfx : kPrefixes) {
         size_t n = strlen(pfx);
-        if (lo.compare(0, n, pfx) == 0 &&
-            (lo.size() == n || lo[n] == ';' || lo[n] == ' ' || lo[n] == '\t'))
+        if (rem < n) continue;
+        bool match = true;
+        for (size_t i = 0; i < n; i++) {
+            char16_t c = mime[start + i];
+            if (c >= u'A' && c <= u'Z') c = (char16_t)(c + (u'a' - u'A'));
+            if (c != (unsigned char)pfx[i]) { match = false; break; }
+        }
+        if (match && (rem == n || mime[start + n] == u';' || mime[start + n] == u' ' || mime[start + n] == u'\t'))
             return true;
     }
     return false;

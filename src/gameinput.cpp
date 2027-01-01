@@ -16,6 +16,7 @@
 #include "titania.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include <atomic>
 #include <sys/stat.h>
 
@@ -74,14 +75,11 @@ static WINAPI HRESULT tt_GameInputCreate(void **out)
     DWORD err = 0;
     auto f = (HRESULT (WINAPI *)(void **))target("GameInputCreate", &err);
     if (!f) {
-        if (out) {
-            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt_poke(out, (void *)nullptr)) return E_POINTER;
         return hr_win32(err);
     }
     if (!tt_code_callable((const void *)f)) {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        if (out) tt_poke(out, (void *)nullptr);
         return E_FAIL;
     }
     tt::AppCall ac;
@@ -94,14 +92,11 @@ static WINAPI HRESULT tt_GameInputInitialize(const GUID *iid, void **out)
     DWORD err = 0;
     auto f = (HRESULT (WINAPI *)(const GUID *, void **))target("GameInputInitialize", &err);
     if (!f) {
-        if (out) {
-            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt_poke(out, (void *)nullptr)) return E_POINTER;
         return hr_win32(err);
     }
     if (!tt_code_callable((const void *)f)) {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        if (out) tt_poke(out, (void *)nullptr);
         return E_FAIL;
     }
     tt::AppCall ac;

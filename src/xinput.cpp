@@ -1023,10 +1023,12 @@ void publish_filter_meta_locked()   /* xi.lock held */
     __atomic_store_n(&xi_filter_env, env, __ATOMIC_RELEASE);
     __atomic_store_n(&xi_filter_ver, ver, __ATOMIC_RELEASE);
     __atomic_store_n(&xi_filter_active, (env && !xi.pads.empty()) ? 1 : 0, __ATOMIC_RELEASE);
-    std::string f = xi.filter ? xi.filter->file : std::string();
-    __atomic_store_n(&xi_filter_has_file, !f.empty() ? 1 : 0, __ATOMIC_RELEASE);
-    if (f != xi.filter_watch_file) {
-        xi.filter_watch_file = std::move(f);
+    const char *want_s = xi.filter ? xi.filter->file.data() : "";
+    const size_t want_n = xi.filter ? xi.filter->file.size() : 0;
+    __atomic_store_n(&xi_filter_has_file, want_n ? 1 : 0, __ATOMIC_RELEASE);
+    if (xi.filter_watch_file.size() != want_n || (want_n && memcmp(xi.filter_watch_file.data(), want_s, want_n) != 0)) {
+        if (!tt::try_str_reserve(xi.filter_watch_file, want_n)) return;
+        xi.filter_watch_file.assign(want_s, want_n);
         xi.filter_watch_gen++;
         __atomic_store_n(&xi_filter_want_gen, xi.filter_watch_gen, __ATOMIC_RELEASE);
         wake_signal(xi.wake);

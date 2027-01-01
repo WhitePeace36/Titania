@@ -13,9 +13,9 @@
  *
  * A timer holds a timeBeginPeriod reference of its resolution (at least 1 ms, at most its delay)
  * while it exists, as Windows raises the clock resolution for it: the KUSER_SHARED_DATA clocks then
- * tick that finely even under TITANIA_TICK_MS=15.625. The thread runs with the MMCSS "Audio"
- * scheduling (tt_mmcss_scope: realtime where rtkit or RLIMIT_RTPRIO allow it, a negative nice value
- * otherwise; a callback that runs past RLIMIT_RTTIME only loses the boost, see avrt.cpp).
+ * tick that finely even under TITANIA_TICK_MS=15.625. The thread registers the MMCSS "Audio"
+ * task (tt_mmcss_scope: Windows MMCSS bookkeeping only, without altering host Linux scheduling,
+ * see avrt.cpp).
  * During process shutdown (RtlDllShutdownInProgress) other threads are frozen, possibly inside a
  * callback: timeSetEvent/timeKillEvent never block then (try-lock, no TIME_KILL_SYNCHRONOUS wait).
  */

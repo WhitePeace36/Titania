@@ -960,7 +960,7 @@ static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
     std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy;
     if (!tt::try_vec_grow(copy, configurationCount)) return E_OUTOFMEMORY;
     copy.resize(configurationCount);
-    memcpy(copy.data(), configuration, bytes);
+    if (!tt_peek_copy(copy.data(), configuration, bytes)) return E_POINTER_;
 
     for (UINT32 i = 0; i < configurationCount; ++i) {
         if (copy[i].interactionId == INTERACTION_ID_NONE_ ||
@@ -995,7 +995,7 @@ static WINAPI HRESULT tt_GetInteractionConfigurationInteractionContext(
     std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy;
     if (!tt::try_vec_grow(copy, configurationCount)) return E_OUTOFMEMORY;
     copy.resize(configurationCount);
-    memcpy(copy.data(), configuration, bytes);
+    if (!tt_peek_copy(copy.data(), configuration, bytes)) return E_POINTER_;
 
     for (UINT32 i = 0; i < configurationCount; ++i) {
         if (copy[i].interactionId == INTERACTION_ID_NONE_ ||
@@ -1011,9 +1011,9 @@ static WINAPI HRESULT tt_GetInteractionConfigurationInteractionContext(
         copy[i].enable = ctx->config_flags[copy[i].interactionId - 1];
     pthread_mutex_unlock(&ctx->lock);
 
-    memcpy(configuration, copy.data(), bytes);
+    bool ok = tt_poke_copy(configuration, copy.data(), bytes);
     ctx->release();
-    return S_OK_;
+    return ok ? S_OK_ : E_POINTER_;
 }
 
 static WINAPI HRESULT tt_SetPropertyInteractionContext(
@@ -1063,9 +1063,9 @@ static WINAPI HRESULT tt_GetPropertyInteractionContext(
     }
     pthread_mutex_unlock(&ctx->lock);
 
-    memcpy(value, &out, sizeof out);
+    bool ok = tt_poke(value, out);
     ctx->release();
-    return S_OK_;
+    return ok ? S_OK_ : E_POINTER_;
 }
 
 static WINAPI HRESULT tt_SetInertiaParameterInteractionContext(
@@ -1145,9 +1145,9 @@ static WINAPI HRESULT tt_GetInertiaParameterInteractionContext(
         return E_ILLEGAL_METHOD_CALL_;
     }
 
-    memcpy(value, &out, sizeof out);
+    bool ok = tt_poke_copy(value, &out, sizeof out);
     ctx->release();
-    return S_OK_;
+    return ok ? S_OK_ : E_POINTER_;
 }
 
 static WINAPI HRESULT tt_SetCrossSlideParametersInteractionContext(
@@ -1165,7 +1165,7 @@ static WINAPI HRESULT tt_SetCrossSlideParametersInteractionContext(
     if (!tt_mem_readable(crossSlideParameters, bytes)) { ctx->release(); return E_POINTER_; }
 
     CROSS_SLIDE_PARAMETER_ params[4] = {};
-    memcpy(params, crossSlideParameters, bytes);
+    if (!tt_peek_copy(params, crossSlideParameters, bytes)) { ctx->release(); return E_POINTER_; }
 
     bool seen[4] = {};
     for (UINT32 i = 0; i < parameterCount; ++i) {
@@ -1219,9 +1219,9 @@ static WINAPI HRESULT tt_GetCrossSlideParameterInteractionContext(
         return E_ILLEGAL_METHOD_CALL_;
     }
 
-    memcpy(distance, &out, sizeof out);
+    bool ok = tt_poke_copy(distance, &out, sizeof out);
     ctx->release();
-    return S_OK_;
+    return ok ? S_OK_ : E_POINTER_;
 }
 
 static WINAPI HRESULT tt_SetMouseWheelParameterInteractionContext(
@@ -1260,9 +1260,9 @@ static WINAPI HRESULT tt_GetMouseWheelParameterInteractionContext(
     float out = ctx->wheel_params[parameter - 1];
     pthread_mutex_unlock(&ctx->lock);
 
-    memcpy(value, &out, sizeof out);
+    bool ok = tt_poke_copy(value, &out, sizeof out);
     ctx->release();
-    return S_OK_;
+    return ok ? S_OK_ : E_POINTER_;
 }
 
 static WINAPI HRESULT tt_SetPivotInteractionContext(
@@ -1301,9 +1301,9 @@ static WINAPI HRESULT tt_GetStateInteractionContext(
     UINT32 st = ctx->state;
     pthread_mutex_unlock(&ctx->lock);
 
-    memcpy(state, &st, sizeof st);
+    bool ok = tt_poke(state, st);
     ctx->release();
-    return S_OK_;
+    return ok ? S_OK_ : E_POINTER_;
 }
 
 static WINAPI HRESULT tt_AddPointerInteractionContext(HANDLE interactionContext, UINT32 pointerId)
