@@ -3669,27 +3669,27 @@ static WINAPI DWORD tt_ConvertGuidToStringW(const IP_GUID *g, WCHAR *s, DWORD le
 static WINAPI DWORD tt_ConvertStringToGuidA(const char *s, IP_GUID *g)
 {
     if (!s || !g || !tt_mem_writable(g, sizeof *g)) return ERR_INVALID_PARAMETER;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 64, &len)) return ERR_INVALID_PARAMETER;
+    std::string snap;
+    if (tt_peek_cstr_u8(s, snap, 64, false) != TT_PROBE_STR_OK) return ERR_INVALID_PARAMETER;
     IP_GUID tmp;
-    if (!parse_guid_ascii(s, len, &tmp)) return ERR_INVALID_PARAMETER;
-    memcpy(g, &tmp, sizeof tmp);
+    if (!parse_guid_ascii(snap.c_str(), snap.size(), &tmp)) return ERR_INVALID_PARAMETER;
+    if (!tt_poke_copy(g, &tmp, sizeof tmp)) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertStringToGuidW(const WCHAR *s, IP_GUID *g)
 {
     if (!s || !g || !tt_mem_writable(g, sizeof *g)) return ERR_INVALID_PARAMETER;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 64, &len) || len != 38) return ERR_INVALID_PARAMETER;
+    std::u16string snap;
+    if (tt_peek_cstr_u16(s, snap, 64, false) != TT_PROBE_STR_OK || snap.size() != 38) return ERR_INVALID_PARAMETER;
     char asc[39];
     for (size_t i = 0; i < 38; i++) {
-        if (s[i] > 0x7F) return ERR_INVALID_PARAMETER;
-        asc[i] = (char)s[i];
+        if (snap[i] > 0x7F) return ERR_INVALID_PARAMETER;
+        asc[i] = (char)snap[i];
     }
     asc[38] = '\0';
     IP_GUID tmp;
     if (!parse_guid_ascii(asc, 38, &tmp)) return ERR_INVALID_PARAMETER;
-    memcpy(g, &tmp, sizeof tmp);
+    if (!tt_poke_copy(g, &tmp, sizeof tmp)) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 /* ParseNetworkString: an IPv4/IPv6 address, service (with port), network (with prefix) or DNS name */
@@ -6152,8 +6152,9 @@ static WINAPI DWORD tt_ConvertRemoteInterfaceLuidToIndex(const WCHAR *server, co
 static WINAPI TT_NOSP DWORD tt_ConvertStringToInterfacePhysicalAddress(const char *str, BYTE *addr)
 {
     if (!str || !addr || !tt_mem_writable(addr, 6)) return ERR_INVALID_PARAMETER;
-    size_t slen = 0;
-    if (!tt_safe_strnlen(str, 1, 64, &slen) || slen == 0) return ERR_INVALID_PARAMETER;
+    std::string snap;
+    if (tt_peek_cstr_u8(str, snap, 64, false) != TT_PROBE_STR_OK || snap.empty()) return ERR_INVALID_PARAMETER;
+    size_t slen = snap.size();
     auto hval = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
@@ -6165,14 +6166,14 @@ static WINAPI TT_NOSP DWORD tt_ConvertStringToInterfacePhysicalAddress(const cha
     size_t i = 0;
     while (i < slen && bi < 6) {
         if (i + 1 >= slen) return ERR_INVALID_PARAMETER;
-        int hi = hval(str[i]), lo = hval(str[i + 1]);
+        int hi = hval(snap[i]), lo = hval(snap[i + 1]);
         if (hi < 0 || lo < 0) return ERR_INVALID_PARAMETER;
         out[bi++] = (BYTE)((hi << 4) | lo);
         i += 2;
-        if (bi < 6 && i < slen && (str[i] == '-' || str[i] == ':')) i++;
+        if (bi < 6 && i < slen && (snap[i] == '-' || snap[i] == ':')) i++;
     }
     if (bi != 6 || i != slen) return ERR_INVALID_PARAMETER;
-    memcpy(addr, out, 6);
+    if (!tt_poke_copy(addr, out, 6)) return ERR_INVALID_PARAMETER;
     return NO_ERROR_;
 }
 

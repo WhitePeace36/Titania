@@ -8730,8 +8730,12 @@ public:
         BYTE *mem = (BYTE *)tt_CoTaskMemAlloc(blob.empty() ? 1 : blob.size());
         if (!mem) return E_OUTOFMEMORY;
         if (!blob.empty()) memcpy(mem, blob.data(), blob.size());
-        *prgbFilterData = mem;
-        *pcb = (ULONG)blob.size();
+        ULONG out_cb = (ULONG)blob.size();
+        if (!tt_poke_copy(pcb, &out_cb, sizeof(out_cb)) ||
+            !tt_poke_copy(prgbFilterData, &mem, sizeof(mem))) {
+            tt_CoTaskMemFree(mem);
+            return E_POINTER;
+        }
         return S_OK;
     }
 };
@@ -20410,7 +20414,10 @@ public:
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = clsid_;
         ta->typekind = 5; /* TKIND_COCLASS */
-        *pp = ta;
+        if (!tt_poke_copy(pp, &ta, sizeof(ta))) {
+            tt_heap_free(ta);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **pp) override

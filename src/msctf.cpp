@@ -8804,8 +8804,12 @@ public:
         LANGID *arr = (LANGID *)tt_CoTaskMemAlloc(langs.size() * sizeof(LANGID));
         if (!arr) { *ppLangId = nullptr; *pulCount = 0; return E_OUTOFMEMORY; }
         memcpy(arr, langs.data(), langs.size() * sizeof(LANGID));
-        *ppLangId = arr;
-        *pulCount = (ULONG)langs.size();
+        ULONG out_cnt = (ULONG)langs.size();
+        if (!tt_poke_copy(pulCount, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(ppLangId, &arr, sizeof(arr))) {
+            tt_CoTaskMemFree(arr);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -10013,16 +10017,24 @@ public:
             DWORD *arr = (DWORD *)tt_CoTaskMemAlloc(sizeof(DWORD));
             if (!arr) return E_OUTOFMEMORY;
             arr[0] = 0; /* IS_DEFAULT */
-            *pprgInputScopes = arr;
-            *pcCount = 1;
+            UINT one = 1;
+            if (!tt_poke_copy(pcCount, &one, sizeof(one)) ||
+                !tt_poke_copy(pprgInputScopes, &arr, sizeof(arr))) {
+                tt_CoTaskMemFree(arr);
+                return E_POINTER;
+            }
             return S_OK;
         }
         size_t bytes = cnt * sizeof(DWORD);
         DWORD *arr = (DWORD *)tt_CoTaskMemAlloc(bytes);
         if (!arr) return E_OUTOFMEMORY;
         memcpy(arr, sc.data(), bytes);
-        *pprgInputScopes = arr;
-        *pcCount = (UINT)cnt;
+        UINT out_cnt = (UINT)cnt;
+        if (!tt_poke_copy(pcCount, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(pprgInputScopes, &arr, sizeof(arr))) {
+            tt_CoTaskMemFree(arr);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -10047,8 +10059,13 @@ public:
                 return E_OUTOFMEMORY;
             }
         }
-        *ppbstrPhrases = arr;
-        *pcCount = (UINT)phrases.size();
+        UINT out_cnt = (UINT)phrases.size();
+        if (!tt_poke_copy(pcCount, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(ppbstrPhrases, &arr, sizeof(arr))) {
+            for (size_t j = 0; j < phrases.size(); j++) tt_SysFreeString(arr[j]);
+            tt_CoTaskMemFree(arr);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -10057,8 +10074,13 @@ public:
         if (!pbstrRegExp || !tt_mem_writable(pbstrRegExp, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrRegExp = nullptr;
         if (!d().has_regexp) return S_FALSE;
-        *pbstrRegExp = tt_alloc_bstr(d().regexp);
-        return *pbstrRegExp ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_alloc_bstr(d().regexp);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(pbstrRegExp, &b, sizeof(b))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI GetSRGS(BSTR *pbstrSRGS) override

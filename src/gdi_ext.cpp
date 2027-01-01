@@ -391,12 +391,14 @@ typedef int (WINAPI *ICMENUMPROCA_)(LPSTR, LPARAM);
 
 static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
 {
-    size_t len = 0;
-    if (!lpFileName || !tt_safe_cwcsnlen(lpFileName, 0x10000, &len) || len == 0 || len == 0x10000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::u16string name;
-    if (!tt::try_str_reserve(name, len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    name.assign((const char16_t *)lpFileName, len);
+    bool oom = false;
+    if (!lpFileName || !tt_peek_guest_wstr(lpFileName, name, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (name.empty() || name.size() >= (size_t)UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(gdi_ext_lock);
     HDC key = norm_dc(hdc);
     auto it = dc_icm_profile.find(key);
@@ -412,10 +414,14 @@ static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
 
 static WINAPI BOOL tt_SetICMProfileA(HDC hdc, LPSTR lpFileName)
 {
-    size_t len = 0;
-    if (!lpFileName || !tt_safe_cstrnlen(lpFileName, 0x10000, &len) || len == 0 || len == 0x10000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string s;
+    bool oom = false;
+    if (!lpFileName || !tt_peek_guest_astr(lpFileName, s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (s.empty() || s.size() >= (size_t)UINT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    std::string s(lpFileName, len);
     std::u16string w = acp_to_u16(s.c_str());
     return tt_SetICMProfileW(hdc, (LPWSTR)w.c_str());
 }

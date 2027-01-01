@@ -268,7 +268,7 @@ public:
             if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
             n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;
             n->nBlockAlign = (WORD)(4 * ch); n->nAvgBytesPerSec = rate * 4 * ch;
-            *supported = n;
+            if (!tt_poke_copy(supported, &n, sizeof(n))) { tt_CoTaskMemFree(n); return E_POINTER; }
         }
         return XAPO_E_FORMAT_UNSUPPORTED;
     }

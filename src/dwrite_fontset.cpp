@@ -2063,10 +2063,14 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder2> {
     }
     HRESULT WINAPI AddFontFile(const WCHAR *filepath) override
     {
-        size_t flen = 0;
-        if (!filepath || !tt_safe_cwcsnlen(filepath, 32768, &flen) || flen == 0 || flen >= 32768) return E_INVALIDARG;
-        char *u = tt_w2u(filepath, (int)flen);
-        char *x = u ? tt_win_to_unix(u) : nullptr;
+        std::u16string fp;
+        bool oom = false;
+        if (!filepath || !tt_peek_guest_wstr(filepath, fp, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (fp.empty() || fp.size() > (size_t)INT_MAX) return E_INVALIDARG;
+        char *u = tt_w2u((const WCHAR *)fp.c_str(), (int)fp.size());
+        if (!u) return E_OUTOFMEMORY;
+        char *x = tt_win_to_unix(u);
         free(u);
         std::string up = x ? x : "";
         free(x);

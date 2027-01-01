@@ -583,9 +583,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                             HRESULT url_hr = E_FAIL;
                             { tt::AppCall app; url_hr = ((get_url_t)url_fn)(doc2, &u); }
                             if (url_hr >= 0 && u) {
-                                size_t ulen = 0;
-                                if (tt_safe_cwcsnlen(u, SIZE_MAX, &ulen)) {
-                                    std::string du = utf8(u);
+                                std::u16string us;
+                                if (tt_peek_guest_wstr(u, us) && !us.empty()) {
+                                    std::string du = utf8((const WCHAR *)us.c_str());
                                     if (!du.empty()) {
                                         tt::ScopedLock l(owner->mu);
                                         if (owner->site == probe) owner->site_url = std::move(du);

@@ -530,8 +530,8 @@ static bool setup_buf(mmio *m, const MMIOINFO_ *in, DWORD flags, LONG init_off =
     m->info.lBufOffset = m->info.lDiskOffset = init_off;
     return true;
 }
-/* name: the caller's string (WCHAR for mmioOpenW, char for mmioOpenA) */
-static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in, DWORD flags)
+/* name/aname: host snapshots for safe reads; guest_wname/guest_aname: caller buffers for MMIO_PARSE writeback & custom MMIOPROC */
+static HANDLE open_impl(const WCHAR *name, WCHAR *guest_wname, const char *aname, char *guest_aname, bool wide_call, MMIOINFO_ *in, DWORD flags)
 {
     MMIOINFO_ in_copy = {};
     const MMIOINFO_ *in_p = nullptr;
@@ -582,21 +582,21 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
                     if (full != dbuf.data()) len = 0;
                 }
                 if (!len || len >= 128) {
-                    if (len >= 128 && name && tt_mem_writable(name, 128 * sizeof(WCHAR))) {
-                        memcpy(name, full, 127 * sizeof(WCHAR)); name[127] = 0;
+                    if (len >= 128 && guest_wname) {
+                        WCHAR z = 0;
+                        if (tt_poke_copy(guest_wname, full, 127 * sizeof(WCHAR)))
+                            tt_poke_copy(guest_wname + 127, &z, sizeof(z));
                     }
                     return fail(MMIOERR_OUTOFMEMORY);
                 }
-                if (!tt_mem_writable(name, (len + 1) * sizeof(WCHAR))) return fail(MMSYSERR_INVALPARAM);
-                memcpy(name, full, (len + 1) * sizeof(WCHAR));
+                if (!guest_wname || !tt_poke_copy(guest_wname, full, (len + 1) * sizeof(WCHAR))) return fail(MMSYSERR_INVALPARAM);
                 return (HANDLE)(uintptr_t)1;
             } else {
                 auto gfpA = (DWORD (WINAPI *)(const char *, DWORD, char *, char **))tt_cached_builtin(&k32_GetFullPathNameA, "kernel32", "GetFullPathNameA");
                 char sbuf[1024];
                 DWORD len = gfpA(aname, 1024, sbuf, nullptr);
                 if (!len || len >= 128) return fail(MMIOERR_OUTOFMEMORY);
-                if (!tt_mem_writable(aname, len + 1)) return fail(MMSYSERR_INVALPARAM);
-                memcpy(aname, sbuf, len + 1);
+                if (!guest_aname || !tt_poke_copy(guest_aname, sbuf, len + 1)) return fail(MMSYSERR_INVALPARAM);
                 return (HANDLE)(uintptr_t)1;
             }
         }
@@ -711,7 +711,7 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
         m->info.hmmio = (HANDLE)m;
         void *conv = nullptr;
         LPARAM nm;
-        if (wide == wide_call) nm = wide ? (LPARAM)name : (LPARAM)aname;
+        if (wide == wide_call) nm = wide ? (LPARAM)guest_wname : (LPARAM)guest_aname;
         else if (wide) nm = (LPARAM)(conv = aname ? guest_acp2w(aname) : nullptr);
         else nm = (LPARAM)(conv = name ? guest_w2acp(name) : nullptr);
         tt::UnwindUndo m_undo(m, [](void *p) { mmio_free((mmio *)p); }, false);
@@ -743,21 +743,21 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
 }
 static WINAPI HANDLE tt_mmioOpenW(WCHAR *name, MMIOINFO_ *in, DWORD flags)
 {
+    std::u16string snap;
     if (name) {
-        std::u16string snap;
         bool oom = false;
         if (!tt_peek_guest_wstr(name, snap, false, &oom)) {
             if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
             return nullptr;
         }
     }
-    return open_impl(name, nullptr, true, in, flags);
+    return open_impl(name ? (const WCHAR *)snap.c_str() : nullptr, name, nullptr, nullptr, true, in, flags);
 }
 static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
 {
     WCHAR *w = nullptr;
+    std::string snap;
     if (name) {
-        std::string snap;
         bool oom = false;
         if (!tt_peek_guest_astr(name, snap, false, &oom)) {
             if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
@@ -774,7 +774,7 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
         }
     }
     tt::UnwindUndo w_undo(w, free);
-    HANDLE h = open_impl(w, name, false, in, flags);
+    HANDLE h = open_impl(w, nullptr, name ? snap.c_str() : nullptr, name, false, in, flags);
     w_undo.end();
     free(w);
     return h;
@@ -1171,19 +1171,25 @@ static WINAPI UINT tt_mmioCreateChunk(HANDLE h, MMCKINFO_ *ck, UINT flags)
 static WINAPI FOURCC tt_mmioStringToFOURCCA(const char *s, UINT flags)
 {
     if (!s) return 0;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 4, &len)) return 0;
     char c[4] = { ' ', ' ', ' ', ' ' };
-    for (size_t i = 0; i < len && i < 4; i++) c[i] = (flags & 0x10 /* MMIO_TOUPPER */) ? (char)toupper((unsigned char)s[i]) : s[i];
+    for (size_t i = 0; i < 4; i++) {
+        char ch = 0;
+        if (!tt_peek_copy(&ch, s + i, 1)) return 0;
+        if (!ch) break;
+        c[i] = (flags & 0x10 /* MMIO_TOUPPER */) ? (char)toupper((unsigned char)ch) : ch;
+    }
     return FCC(c[0], c[1], c[2], c[3]);
 }
 static WINAPI FOURCC tt_mmioStringToFOURCCW(const WCHAR *s, UINT flags)
 {
     if (!s) return 0;
-    size_t len = 0;
-    if (!tt_safe_strnlen(s, 2, 4, &len)) return 0;
     char c[5] = { 0 };
-    for (size_t i = 0; i < len && i < 4; i++) c[i] = (char)s[i];
+    for (size_t i = 0; i < 4; i++) {
+        WCHAR wc = 0;
+        if (!tt_peek_copy(&wc, s + i, sizeof(WCHAR))) return 0;
+        if (!wc) break;
+        c[i] = (char)wc;
+    }
     return tt_mmioStringToFOURCCA(c, flags);
 }
 /* MMIO_INSTALLPROC returns the procedure, MMIO_REMOVEPROC the removed one (the most recent with that FOURCC, or that

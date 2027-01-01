@@ -4466,15 +4466,13 @@ public:
     }
     HRESULT WINAPI GetTypeInfo(const WCHAR *type, DIJOYTYPEINFO_ *info, DWORD flags) override
     {
-        if (!type || !info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER_;
-        size_t tlen = 0;
-        if (!tt_safe_wcsnlen(type, 256, &tlen)) return E_POINTER_;
-        WCHAR tbuf[256];
-        size_t cpy = tlen < 255 ? tlen : 255;
-        memcpy(tbuf, type, cpy * sizeof(WCHAR));
-        tbuf[cpy] = 0;
+        if (!type || !info) return E_POINTER_;
+        std::u16string tstr;
+        tt_probe_str_status tst = tt_peek_cstr_u16(type, tstr, 256, false);
+        if (tst == TT_PROBE_STR_OOM) return DIERR_OUTOFMEMORY;
+        if (tst != TT_PROBE_STR_OK && tst != TT_PROBE_STR_TOO_LONG) return E_POINTER_;
         DWORD sz = 0;
-        memcpy(&sz, &info->dwSize, sizeof sz);
+        if (!tt_peek_copy(&sz, &info->dwSize, sizeof sz)) return E_POINTER_;
         DWORD ok = DITC_REGHWSETTINGS | DITC_CLSIDCONFIG | DITC_DISPLAYNAME | DITC_CALLOUT;
         if (sz == JOYTYPEINFO_DX6) ok |= DITC_HARDWAREID | DITC_FLAGS1;
         else if (sz == sizeof(DIJOYTYPEINFO_)) ok |= DITC_HARDWAREID | DITC_FLAGS1 | DITC_FLAGS2 | DITC_MAPFILE;
@@ -4483,7 +4481,7 @@ public:
         if (!tt_mem_writable(info, sz)) return E_POINTER_;
         std::unique_ptr<tt_joy_info> jp(new (std::nothrow) tt_joy_info{});
         if (!jp) return DIERR_OUTOFMEMORY;
-        if (tlen >= 256 || !joy_of_type(tbuf, jp.get())) return DIERR_NOTFOUND;
+        if (tst == TT_PROBE_STR_TOO_LONG || !joy_of_type((const WCHAR *)tstr.c_str(), jp.get())) return DIERR_NOTFOUND;
         const tt_joy_info &j = *jp;
         if (flags & DITC_REGHWSETTINGS) joy_hw_settings(j, &info->hws_flags, &info->hws_buttons);
         if (flags & DITC_CLSIDCONFIG) info->clsidConfig = GUID{};

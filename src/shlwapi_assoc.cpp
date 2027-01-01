@@ -11,6 +11,7 @@
  */
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/sized_read.h"
 #include <new>
@@ -836,7 +837,10 @@ static WINAPI HRESULT tt_AssocGetPerceivedType(const WCHAR *ext, int *type, int 
         WCHAR *p = (WCHAR *)tt_CoTaskMemAlloc((n.size() + 1) * sizeof(WCHAR));
         if (!p) return E_OUTOFMEMORY;
         put(p, n.c_str(), n.size(), n.size() + 1);
-        *name = p;
+        if (!tt_poke_copy(name, &p, sizeof(p))) {
+            tt_CoTaskMemFree(p);
+            return E_POINTER;
+        }
     }
     return S_OK;
 }

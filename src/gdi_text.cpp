@@ -1205,6 +1205,7 @@ const raster_strike *find_raster_strike(const WCHAR *face, LONG lf_height, LONG 
     if (out_scale_y) *out_scale_y = 1;
     if (!face || !face[0]) return nullptr;
     tt::U8 u(face);
+    if (!u.c_str()) return nullptr;
     std::string l = lower(u.c_str());
     const raster_strike *first = nullptr, *last = nullptr;
     for (const raster_strike &s : kRasterStrikes) {

@@ -1505,8 +1505,13 @@ static WINAPI NTSTATUS tt_CredMarshalTargetInfo(void *in_info, USHORT **buf_out,
             pos += cb;
         }
     }
-    *buf_out = (USHORT *)blob;
-    *buf_size_out = (ULONG)payload;
+    USHORT *blob_p = (USHORT *)blob;
+    ULONG out_sz = (ULONG)payload;
+    if (!tt_poke_copy(buf_size_out, &out_sz, sizeof(out_sz)) ||
+        !tt_poke_copy(buf_out, &blob_p, sizeof(blob_p))) {
+        tt_LocalFree(blob);
+        return ST_INVALID_PARAM_;
+    }
     return ST_OK_;
 }
 
@@ -1738,7 +1743,11 @@ static WINAPI LONG tt_SspiCopyAuthIdentity(void *auth_data, void **auth_copy)
         }
         /* Stamp validated header back to prevent TOCTOU header mutation between validate and copy */
         memcpy(copy, &h, sizeof(h));
-        *auth_copy = copy;
+        void *copy_p = copy;
+        if (!tt_poke_copy(auth_copy, &copy_p, sizeof(copy_p))) {
+            tt_LocalFree(copy);
+            return SEC_INVALID_PARAM_;
+        }
         return SEC_OK_;
     }
     auto marshal = SAT_API("secur32", SspiMarshalAuthIdentity, LONG, void *, ULONG *, char **);
@@ -2011,8 +2020,13 @@ static WINAPI BOOLEAN tt_AuditEnumerateCategories(sat_guid **pp_cats, ULONG *p_c
     auto *arr = (sat_guid *)tt_heap_alloc(n * sizeof(sat_guid), false);
     if (!arr) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     for (ULONG i = 0; i < n; i++) arr[i] = kAuditCats[i].guid;
-    *pp_cats = arr;
-    *p_count = n;
+    ULONG out_n = n;
+    if (!tt_poke_copy(p_count, &out_n, sizeof(out_n)) ||
+        !tt_poke_copy(pp_cats, &arr, sizeof(arr))) {
+        tt_heap_free(arr);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2048,8 +2062,13 @@ static WINAPI BOOLEAN tt_AuditEnumerateSubCategories(const sat_guid *cat_guid, B
     auto *arr = (sat_guid *)tt_heap_alloc(matches.size() * sizeof(sat_guid), false);
     if (!arr) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     memcpy(arr, matches.data(), matches.size() * sizeof(sat_guid));
-    *pp_subs = arr;
-    *p_count = (ULONG)matches.size();
+    ULONG out_n = (ULONG)matches.size();
+    if (!tt_poke_copy(p_count, &out_n, sizeof(out_n)) ||
+        !tt_poke_copy(pp_subs, &arr, sizeof(arr))) {
+        tt_heap_free(arr);
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2069,7 +2088,7 @@ static WINAPI BOOLEAN tt_AuditLookupCategoryNameW(const sat_guid *cat_guid, WCHA
         if (guid_eq(c.guid, cg)) {
             WCHAR *p = heap_dup_wstr(c.name);
             if (!p) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
-            *ppsz_name = p;
+            if (!tt_poke_copy(ppsz_name, &p, sizeof(p))) { tt_heap_free(p); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
             tt_set_last_error(0);
             return TRUE;
         }
@@ -2093,7 +2112,7 @@ static WINAPI BOOLEAN tt_AuditLookupSubCategoryNameW(const sat_guid *sub_guid, W
         if (guid_eq(s.guid, sg)) {
             WCHAR *p = heap_dup_wstr(s.name);
             if (!p) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
-            *ppsz_name = p;
+            if (!tt_poke_copy(ppsz_name, &p, sizeof(p))) { tt_heap_free(p); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
             tt_set_last_error(0);
             return TRUE;
         }
@@ -2141,7 +2160,8 @@ static WINAPI BOOLEAN tt_AuditEnumeratePerUserPolicy(void **pp_sid_array)
     struct policy_audit_sid_array { ULONG UsersCount; void **UserSidArray; };
     auto *arr = (policy_audit_sid_array *)tt_heap_alloc(sizeof(policy_audit_sid_array), true);
     if (!arr) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
-    *pp_sid_array = arr;
+    void *arr_p = arr;
+    if (!tt_poke_copy(pp_sid_array, &arr_p, sizeof(arr_p))) { tt_heap_free(arr); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2166,7 +2186,7 @@ static WINAPI BOOLEAN tt_AuditQueryPerUserPolicy(const void *sid, const sat_guid
         out[i].AuditingInformation = 0;
         tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
-    *pp_policy = out;
+    if (!tt_poke_copy(pp_policy, &out, sizeof(out))) { tt_heap_free(out); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2204,7 +2224,7 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyBySid(const void *sid, const
         out[i].AuditingInformation = tt_audit_sys_policy_get(&out[i].SubCategoryGuid);
         tt_audit_lookup_category_for_sub(&out[i].SubCategoryGuid, &out[i].CategoryGuid);
     }
-    *pp_policy = out;
+    if (!tt_poke_copy(pp_policy, &out, sizeof(out))) { tt_heap_free(out); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2247,7 +2267,8 @@ static WINAPI BOOLEAN tt_AuditQuerySecurity(DWORD sec_info, void **pp_sd)
     sd[0] = 1; /* Revision */
     uint16_t ctrl = 0x8000u; /* SE_SELF_RELATIVE */
     memcpy(sd + 2, &ctrl, 2);
-    *pp_sd = sd;
+    void *sd_p = sd;
+    if (!tt_poke_copy(pp_sd, &sd_p, sizeof(sd_p))) { tt_heap_free(sd); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -3494,7 +3515,8 @@ static WINAPI BOOL tt_QueryServiceDynamicInformation(HANDLE h_status, DWORD info
     DWORD *val = (DWORD *)tt_local_alloc(sizeof(DWORD), false);
     if (!val) { tt_set_last_error(ERR_OUTOFMEMORY_); return FALSE; }
     *val = 1 /* SERVICE_START_REASON_DEMAND */;
-    *pp_info = val;
+    void *val_p = val;
+    if (!tt_poke_copy(pp_info, &val_p, sizeof(val_p))) { tt_LocalFree(val); tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     return TRUE;
 }
 
@@ -4849,7 +4871,7 @@ static WINAPI HRESULT tt_URLQualifyA(const char *url, DWORD flags, char **out_ur
     char *copy = (char *)tt_local_alloc(s.size() + 1, false);
     if (!copy) return E_OUTOFMEMORY;
     memcpy(copy, s.c_str(), s.size() + 1);
-    *out_url = copy;
+    if (!tt_poke_copy(out_url, &copy, sizeof(copy))) { tt_LocalFree(copy); return E_POINTER; }
     return S_OK;
 }
 
@@ -4866,7 +4888,7 @@ static WINAPI HRESULT tt_URLQualifyW(const WCHAR *url, DWORD flags, WCHAR **out_
     }
     WCHAR *copy = local_dup_wstr(s);
     if (!copy) return E_OUTOFMEMORY;
-    *out_url = copy;
+    if (!tt_poke_copy(out_url, &copy, sizeof(copy))) { tt_LocalFree(copy); return E_POINTER; }
     return S_OK;
 }
 

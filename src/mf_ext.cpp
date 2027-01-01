@@ -4568,8 +4568,12 @@ public:
         BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(sizeof id_);
         if (!buf) return E_OUTOFMEMORY;
         memcpy(buf, id_, sizeof id_);
-        *size = (UINT32)sizeof id_;
-        *data = buf;
+        UINT32 out_sz = (UINT32)sizeof id_;
+        if (!tt_poke_copy(size, &out_sz, sizeof(out_sz)) ||
+            !tt_poke_copy(data, &buf, sizeof(buf))) {
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetSize(UINT32 *size) override
@@ -6005,7 +6009,10 @@ static WINAPI HRESULT tt_MFGetLocalId(const BYTE *pbVerifier, DWORD cbVerifier, 
     for (int i = 0; i < 16; i++) out[i] = (WCHAR)hex[(h1 >> (60 - i * 4)) & 0xFu];
     for (int i = 0; i < 16; i++) out[16 + i] = (WCHAR)hex[(h2 >> (60 - i * 4)) & 0xFu];
     out[32] = 0;
-    *ppwszId = out;
+    if (!tt_poke_copy(ppwszId, &out, sizeof(out))) {
+        tt_CoTaskMemFree(out);
+        return E_POINTER;
+    }
     return S_OK;
 }
 static WINAPI HRESULT tt_MFGetSystemId(void **ppSystemId)

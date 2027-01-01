@@ -857,14 +857,23 @@ static WINAPI NTSTATUS tt_SamEnumerateDomainsInSamServer(HANDLE ServerHandle, UL
             return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0010u /* SAM_SERVER_ENUMERATE_DOMAINS */))
             return ST_ACCESS_DENIED;
-        for (const auto &d : st.domains) doms.push_back({ d.index, d.name });
+        if (!tt::try_vec_grow(doms, st.domains.size())) return ST_NO_MEMORY;
+        for (const auto &d : st.domains) {
+            std::u16string nm;
+            if (!tt::try_str_reserve(nm, d.name.size())) return ST_NO_MEMORY;
+            nm = d.name;
+            doms.emplace_back(d.index, std::move(nm));
+        }
     }
     void *out_buf = nullptr;
     ULONG out_cnt = 0;
     NTSTATUS status = build_rid_enum(doms, &ctx, &out_buf, &out_cnt);
-    *EnumerationContext = ctx;
-    *Buffer = out_buf;
-    *CountReturned = out_cnt;
+    if (!tt_poke_copy(EnumerationContext, &ctx, sizeof(ctx)) ||
+        !tt_poke_copy(CountReturned, &out_cnt, sizeof(out_cnt)) ||
+        !tt_poke_copy(Buffer, &out_buf, sizeof(out_buf))) {
+        sam_free_internal(out_buf);
+        return ST_INVALID_PARAMETER;
+    }
     return status;
 }
 
@@ -1356,8 +1365,10 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
 
     if (DisplayInformation < 1 || DisplayInformation > 5) return ST_INVALID_INFO_CLASS;
 
-    std::vector<SamUser> users;
-    std::vector<SamGroup> groups;
+    struct DispUser { ULONG rid; ULONG account_control; std::u16string name, admin_comment, full_name; };
+    struct DispGroup { ULONG rid; ULONG attributes; std::u16string name, admin_comment; };
+    std::vector<DispUser> users;
+    std::vector<DispGroup> groups;
     {
         auto &st = sam_state();
         tt::ScopedLock lk(st.mu);
@@ -1366,17 +1377,38 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
             return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
-        for (const auto &kv : d.users) {
-            if (DisplayInformation == 2 && !(kv.second.account_control & 0x80u)) continue; /* WORKSTATION_TRUST_ACCOUNT */
-            users.push_back(kv.second);
+        if (DisplayInformation == 1 || DisplayInformation == 2 || DisplayInformation == 4) {
+            if (!tt::try_vec_grow(users, d.users.size())) return ST_NO_MEMORY;
+            for (const auto &kv : d.users) {
+                if (DisplayInformation == 2 && !(kv.second.account_control & 0x80u)) continue; /* WORKSTATION_TRUST_ACCOUNT */
+                DispUser du{ kv.second.rid, kv.second.account_control, {}, {}, {} };
+                if (!tt::try_str_reserve(du.name, kv.second.name.size()) ||
+                    !tt::try_str_reserve(du.admin_comment, kv.second.admin_comment.size()) ||
+                    !tt::try_str_reserve(du.full_name, kv.second.full_name.size()))
+                    return ST_NO_MEMORY;
+                du.name = kv.second.name;
+                du.admin_comment = kv.second.admin_comment;
+                du.full_name = kv.second.full_name;
+                users.push_back(std::move(du));
+            }
+        } else {
+            if (!tt::try_vec_grow(groups, d.groups.size())) return ST_NO_MEMORY;
+            for (const auto &kv : d.groups) {
+                DispGroup dg{ kv.second.rid, kv.second.attributes, {}, {} };
+                if (!tt::try_str_reserve(dg.name, kv.second.name.size()) ||
+                    !tt::try_str_reserve(dg.admin_comment, kv.second.admin_comment.size()))
+                    return ST_NO_MEMORY;
+                dg.name = kv.second.name;
+                dg.admin_comment = kv.second.admin_comment;
+                groups.push_back(std::move(dg));
+            }
         }
-        for (const auto &kv : d.groups) groups.push_back(kv.second);
     }
 
-    std::sort(users.begin(), users.end(), [](const SamUser &a, const SamUser &b) {
+    std::sort(users.begin(), users.end(), [](const DispUser &a, const DispUser &b) {
         return u16_icmp(a.name, b.name) < 0;
     });
-    std::sort(groups.begin(), groups.end(), [](const SamGroup &a, const SamGroup &b) {
+    std::sort(groups.begin(), groups.end(), [](const DispGroup &a, const DispGroup &b) {
         return u16_icmp(a.name, b.name) < 0;
     });
 
@@ -1384,6 +1416,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
         if (Index >= users.size()) return ST_SUCCESS;
         size_t cnt = users.size() - Index;
         if (EntryCount > 0 && cnt > EntryCount) cnt = EntryCount;
+        BYTE *mem = nullptr;
         if (DisplayInformation == 1) {
             size_t arr_sz = cnt * sizeof(DOMAIN_DISPLAY_USER_);
             SamBufBuilder bb(arr_sz);
@@ -1393,7 +1426,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 bb.add_u16(base_off + offsetof(DOMAIN_DISPLAY_USER_, AdminComment), users[Index + i].admin_comment);
                 bb.add_u16(base_off + offsetof(DOMAIN_DISPLAY_USER_, FullName), users[Index + i].full_name);
             }
-            BYTE *mem = bb.build();
+            mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
             auto *arr = (DOMAIN_DISPLAY_USER_ *)mem;
             for (size_t i = 0; i < cnt; i++) {
@@ -1401,7 +1434,6 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 arr[i].Rid = users[Index + i].rid;
                 arr[i].AccountControl = users[Index + i].account_control;
             }
-            *SortedBuffer = mem;
         } else if (DisplayInformation == 2) {
             size_t arr_sz = cnt * sizeof(DOMAIN_DISPLAY_MACHINE_);
             SamBufBuilder bb(arr_sz);
@@ -1410,7 +1442,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 bb.add_u16(base_off + offsetof(DOMAIN_DISPLAY_MACHINE_, Machine), users[Index + i].name);
                 bb.add_u16(base_off + offsetof(DOMAIN_DISPLAY_MACHINE_, Comment), users[Index + i].admin_comment);
             }
-            BYTE *mem = bb.build();
+            mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
             auto *arr = (DOMAIN_DISPLAY_MACHINE_ *)mem;
             for (size_t i = 0; i < cnt; i++) {
@@ -1418,7 +1450,6 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 arr[i].Rid = users[Index + i].rid;
                 arr[i].AccountControl = users[Index + i].account_control;
             }
-            *SortedBuffer = mem;
         } else {
             size_t arr_sz = cnt * sizeof(DOMAIN_DISPLAY_OEM_USER_);
             SamBufBuilder bb(arr_sz);
@@ -1426,20 +1457,28 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 size_t base_off = i * sizeof(DOMAIN_DISPLAY_OEM_USER_);
                 bb.add_oem(base_off + offsetof(DOMAIN_DISPLAY_OEM_USER_, OemUser), tt_u16_to_ascii(users[Index + i].name));
             }
-            BYTE *mem = bb.build();
+            mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
             auto *arr = (DOMAIN_DISPLAY_OEM_USER_ *)mem;
             for (size_t i = 0; i < cnt; i++) arr[i].Index = Index + (ULONG)i;
-            *SortedBuffer = mem;
         }
-        *ReturnedEntryCount = (ULONG)cnt;
-        *TotalAvailable = (ULONG)(users.size() * 64u);
-        *TotalReturned = (ULONG)(cnt * 64u);
+        void *mem_p = mem;
+        ULONG out_cnt = (ULONG)cnt;
+        ULONG tot_avail = (ULONG)(users.size() * 64u);
+        ULONG tot_ret = (ULONG)(cnt * 64u);
+        if (!tt_poke_copy(ReturnedEntryCount, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(TotalAvailable, &tot_avail, sizeof(tot_avail)) ||
+            !tt_poke_copy(TotalReturned, &tot_ret, sizeof(tot_ret)) ||
+            !tt_poke_copy(SortedBuffer, &mem_p, sizeof(mem_p))) {
+            sam_free_internal(mem);
+            return ST_INVALID_PARAMETER;
+        }
         return (Index + cnt < users.size()) ? (NTSTATUS)0x00000105 /* STATUS_MORE_ENTRIES */ : ST_SUCCESS;
     } else {
         if (Index >= groups.size()) return ST_SUCCESS;
         size_t cnt = groups.size() - Index;
         if (EntryCount > 0 && cnt > EntryCount) cnt = EntryCount;
+        BYTE *mem = nullptr;
         if (DisplayInformation == 3) {
             size_t arr_sz = cnt * sizeof(DOMAIN_DISPLAY_GROUP_);
             SamBufBuilder bb(arr_sz);
@@ -1448,7 +1487,7 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 bb.add_u16(base_off + offsetof(DOMAIN_DISPLAY_GROUP_, Group), groups[Index + i].name);
                 bb.add_u16(base_off + offsetof(DOMAIN_DISPLAY_GROUP_, Comment), groups[Index + i].admin_comment);
             }
-            BYTE *mem = bb.build();
+            mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
             auto *arr = (DOMAIN_DISPLAY_GROUP_ *)mem;
             for (size_t i = 0; i < cnt; i++) {
@@ -1456,7 +1495,6 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 arr[i].Rid = groups[Index + i].rid;
                 arr[i].Attributes = groups[Index + i].attributes;
             }
-            *SortedBuffer = mem;
         } else {
             size_t arr_sz = cnt * sizeof(DOMAIN_DISPLAY_OEM_GROUP_);
             SamBufBuilder bb(arr_sz);
@@ -1464,15 +1502,22 @@ static WINAPI NTSTATUS tt_SamQueryDisplayInformation(HANDLE DomainHandle, ULONG 
                 size_t base_off = i * sizeof(DOMAIN_DISPLAY_OEM_GROUP_);
                 bb.add_oem(base_off + offsetof(DOMAIN_DISPLAY_OEM_GROUP_, OemGroup), tt_u16_to_ascii(groups[Index + i].name));
             }
-            BYTE *mem = bb.build();
+            mem = bb.build();
             if (!mem) return ST_NO_MEMORY;
             auto *arr = (DOMAIN_DISPLAY_OEM_GROUP_ *)mem;
             for (size_t i = 0; i < cnt; i++) arr[i].Index = Index + (ULONG)i;
-            *SortedBuffer = mem;
         }
-        *ReturnedEntryCount = (ULONG)cnt;
-        *TotalAvailable = (ULONG)(groups.size() * 64u);
-        *TotalReturned = (ULONG)(cnt * 64u);
+        void *mem_p = mem;
+        ULONG out_cnt = (ULONG)cnt;
+        ULONG tot_avail = (ULONG)(groups.size() * 64u);
+        ULONG tot_ret = (ULONG)(cnt * 64u);
+        if (!tt_poke_copy(ReturnedEntryCount, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(TotalAvailable, &tot_avail, sizeof(tot_avail)) ||
+            !tt_poke_copy(TotalReturned, &tot_ret, sizeof(tot_ret)) ||
+            !tt_poke_copy(SortedBuffer, &mem_p, sizeof(mem_p))) {
+            sam_free_internal(mem);
+            return ST_INVALID_PARAMETER;
+        }
         return (Index + cnt < groups.size()) ? (NTSTATUS)0x00000105 : ST_SUCCESS;
     }
 }
@@ -1496,12 +1541,22 @@ static WINAPI NTSTATUS tt_SamGetDisplayEnumerationIndex(HANDLE DomainHandle, ULO
         if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
         const auto &d = st.domains[e.domain_idx];
         if (DisplayInformation == 1 || DisplayInformation == 2 || DisplayInformation == 4) {
+            if (!tt::try_vec_grow(names, d.users.size())) return ST_NO_MEMORY;
             for (const auto &kv : d.users) {
                 if (DisplayInformation == 2 && !(kv.second.account_control & 0x80u)) continue;
-                names.push_back(kv.second.name);
+                std::u16string nm;
+                if (!tt::try_str_reserve(nm, kv.second.name.size())) return ST_NO_MEMORY;
+                nm = kv.second.name;
+                names.push_back(std::move(nm));
             }
         } else {
-            for (const auto &kv : d.groups) names.push_back(kv.second.name);
+            if (!tt::try_vec_grow(names, d.groups.size())) return ST_NO_MEMORY;
+            for (const auto &kv : d.groups) {
+                std::u16string nm;
+                if (!tt::try_str_reserve(nm, kv.second.name.size())) return ST_NO_MEMORY;
+                nm = kv.second.name;
+                names.push_back(std::move(nm));
+            }
         }
     }
     std::sort(names.begin(), names.end(), [](const std::u16string &a, const std::u16string &b) {
@@ -1651,17 +1706,25 @@ static WINAPI NTSTATUS tt_SamEnumerateUsersInDomain(HANDLE DomainHandle, ULONG *
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
-        for (const auto &kv : st.domains[e.domain_idx].users) {
+        const auto &um = st.domains[e.domain_idx].users;
+        if (!tt::try_vec_grow(items, um.size())) return ST_NO_MEMORY;
+        for (const auto &kv : um) {
             if (UserAccountControl != 0 && (kv.second.account_control & UserAccountControl) == 0) continue;
-            items.push_back({ kv.first, kv.second.name });
+            std::u16string nm;
+            if (!tt::try_str_reserve(nm, kv.second.name.size())) return ST_NO_MEMORY;
+            nm = kv.second.name;
+            items.emplace_back(kv.first, std::move(nm));
         }
     }
     void *out_buf = nullptr;
     ULONG out_cnt = 0;
     NTSTATUS status = build_rid_enum(items, &ctx, &out_buf, &out_cnt);
-    *EnumerationContext = ctx;
-    *Buffer = out_buf;
-    *CountReturned = out_cnt;
+    if (!tt_poke_copy(EnumerationContext, &ctx, sizeof(ctx)) ||
+        !tt_poke_copy(CountReturned, &out_cnt, sizeof(out_cnt)) ||
+        !tt_poke_copy(Buffer, &out_buf, sizeof(out_buf))) {
+        sam_free_internal(out_buf);
+        return ST_INVALID_PARAMETER;
+    }
     return status;
 }
 
@@ -2025,14 +2088,24 @@ static WINAPI NTSTATUS tt_SamEnumerateGroupsInDomain(HANDLE DomainHandle, ULONG 
         if (!lookup_handle_locked(st, DomainHandle, e) || e.kind != SAM_OBJ_DOMAIN || e.domain_idx >= st.domains.size())
             return ST_INVALID_HANDLE;
         if (!sam_has_access(e, 0x0100u /* DOMAIN_LIST_ACCOUNTS */)) return ST_ACCESS_DENIED;
-        for (const auto &kv : st.domains[e.domain_idx].groups) items.push_back({ kv.first, kv.second.name });
+        const auto &gm = st.domains[e.domain_idx].groups;
+        if (!tt::try_vec_grow(items, gm.size())) return ST_NO_MEMORY;
+        for (const auto &kv : gm) {
+            std::u16string nm;
+            if (!tt::try_str_reserve(nm, kv.second.name.size())) return ST_NO_MEMORY;
+            nm = kv.second.name;
+            items.emplace_back(kv.first, std::move(nm));
+        }
     }
     void *out_buf = nullptr;
     ULONG out_cnt = 0;
     NTSTATUS status = build_rid_enum(items, &ctx, &out_buf, &out_cnt);
-    *EnumerationContext = ctx;
-    *Buffer = out_buf;
-    *CountReturned = out_cnt;
+    if (!tt_poke_copy(EnumerationContext, &ctx, sizeof(ctx)) ||
+        !tt_poke_copy(CountReturned, &out_cnt, sizeof(out_cnt)) ||
+        !tt_poke_copy(Buffer, &out_buf, sizeof(out_buf))) {
+        sam_free_internal(out_buf);
+        return ST_INVALID_PARAMETER;
+    }
     return status;
 }
 
@@ -2191,6 +2264,7 @@ static WINAPI NTSTATUS tt_SamGetMembersInGroup(HANDLE GroupHandle, ULONG **Membe
         const auto &d = st.domains[e.domain_idx];
         auto it = d.groups.find(e.rid);
         if (it == d.groups.end()) return ST_NO_SUCH_GROUP;
+        if (!tt::try_vec_grow(mems, it->second.members.size())) return ST_NO_MEMORY;
         for (const auto &kv : it->second.members) mems.push_back(kv);
     }
     if (mems.empty()) return ST_SUCCESS;
@@ -2206,9 +2280,18 @@ static WINAPI NTSTATUS tt_SamGetMembersInGroup(HANDLE GroupHandle, ULONG **Membe
         ids[i] = mems[i].first;
         at[i] = mems[i].second;
     }
-    *MemberIds = ids;
-    *Attributes = at;
-    *MemberCount = (ULONG)mems.size();
+    ULONG out_cnt = (ULONG)mems.size();
+    if (!tt_poke_copy(MemberCount, &out_cnt, sizeof(out_cnt)) ||
+        !tt_poke_copy(MemberIds, &ids, sizeof(ids)) ||
+        !tt_poke_copy(Attributes, &at, sizeof(at))) {
+        ULONG *nul = nullptr;
+        ULONG z = 0;
+        tt_poke_copy(MemberIds, &nul, sizeof(nul));
+        tt_poke_copy(MemberCount, &z, sizeof(z));
+        sam_free_internal(ids);
+        sam_free_internal(at);
+        return ST_INVALID_PARAMETER;
+    }
     return ST_SUCCESS;
 }
 

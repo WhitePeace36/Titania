@@ -3273,8 +3273,15 @@ public:
                 return hr;
             }
         }
-        *sz = hstr_count_;
-        *v = dst;
+        uint32_t out_cnt = hstr_count_;
+        if (!tt_poke_copy(sz, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(v, &dst, sizeof(dst))) {
+            uint32_t z = 0;
+            tt_poke_copy(sz, &z, sizeof(z));
+            for (uint32_t j = 0; j < hstr_count_; ++j) tt_hstring_delete(dst[j]);
+            tt_CoTaskMemFree(dst);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetInspectableArray(uint32_t *sz, tt::IInspectable ***v) override
@@ -25722,8 +25729,16 @@ static WINAPI HRESULT tt_appx_GetApplicability5(
     if (!info->packageUri) { tt_CoTaskMemFree(info); return E_OUTOFMEMORY; }
     info->applicability = tt_winrt_ext::eval_pkg_applicability(uri);
     info->flags = flags;
-    *applicabilityInfo = info;
-    *infoCount = 1u;
+    void *info_p = info;
+    uint32_t one = 1u;
+    if (!tt_poke_copy(infoCount, &one, sizeof(one)) ||
+        !tt_poke_copy(applicabilityInfo, &info_p, sizeof(info_p))) {
+        uint32_t z = 0;
+        tt_poke_copy(infoCount, &z, sizeof(z));
+        tt_CoTaskMemFree(info->packageUri);
+        tt_CoTaskMemFree(info);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

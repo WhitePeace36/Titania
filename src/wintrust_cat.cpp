@@ -2459,7 +2459,18 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
             }
         }
         if (!ok) { tt_heap_free(arr); return fail(14 /* ERROR_OUTOFMEMORY */); }
-        *usages = arr;
+        if (!tt_poke_copy(usages, &arr, sizeof(arr))) {
+            {
+                tt::ScopedLock l(known_usages_lock);
+                if (g_known_usage_allocs) {
+                    for (auto it = g_known_usage_allocs->begin(); it != g_known_usage_allocs->end(); ++it) {
+                        if (*it == (void *)arr) { g_known_usage_allocs->erase(it); break; }
+                    }
+                }
+            }
+            tt_heap_free(arr);
+            return fail(ERROR_INVALID_PARAMETER);
+        }
         return TRUE;
     }
     if (action == 2) {

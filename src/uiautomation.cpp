@@ -6499,8 +6499,12 @@ public:
             buf[i].bottom = clamp_coord_long(d[i * 4 + 1] + d[i * 4 + 3]);
         }
         sa_unaccess(sa);
-        *arr = buf;
-        *cnt = (int)rcnt;
+        int out_cnt = (int)rcnt;
+        if (!tt_poke_copy(cnt, &out_cnt, sizeof(out_cnt)) ||
+            !tt_poke_copy(arr, &buf, sizeof(buf))) {
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI CreateProxyFactoryEntry(IUnknown *factory, IUnknown **out) override
@@ -8335,8 +8339,16 @@ static WINAPI HRESULT tt_UiaEventAddWindow(void *huiaevent, HWND hwnd)
     auto it = g_events.find(key);
     if (it != g_events.end()) {
         auto &w = it->second->windows;
-        if (std::find(w.begin(), w.end(), hwnd) == w.end()) w.push_back(hwnd);
-        hr = S_OK;
+        if (std::find(w.begin(), w.end(), hwnd) == w.end()) {
+            if (!tt::try_vec_grow(w, w.size() + 1)) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                w.push_back(hwnd);
+                hr = S_OK;
+            }
+        } else {
+            hr = S_OK;
+        }
     }
     pthread_mutex_unlock(&g_uia_lock);
     return hr;

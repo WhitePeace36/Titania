@@ -383,11 +383,12 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
 
     std::u16string combined((const char16_t *)base_w, blen);
     if (subdir) {
-        size_t slen = 0;
-        if (!tt_safe_wcsnlen(subdir, MAX_PATH + 4, &slen)) return E_INVALIDARG;
-        if (slen == MAX_PATH + 4) return (LONG)0x800700CEu;
-        if (slen > 0) {
-            std::u16string sub((const char16_t *)subdir, slen);
+        std::u16string sub;
+        tt_probe_str_status st = tt_peek_cstr_u16(subdir, sub, MAX_PATH + 4, false);
+        if (st == TT_PROBE_STR_TOO_LONG) return (LONG)0x800700CEu;
+        if (st == TT_PROBE_STR_OOM) return (LONG)0x8007000Eu;
+        if (st != TT_PROBE_STR_OK) return E_INVALIDARG;
+        if (!sub.empty()) {
             for (auto &ch : sub) {
                 if (ch == u'/') ch = u'\\';
                 if (ch == u':' || ch == u'*' || ch == u'?' || ch == u'"' || ch == u'<' || ch == u'>' || ch == u'|')
@@ -419,6 +420,7 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
     if (csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) return S_OK;
 
     tt::U8 full_u8((const WCHAR *)combined.c_str());
+    if (!full_u8.c_str()) return (LONG)0x8007000Eu;
     char *unix_p = tt_win_to_unix(full_u8.c_str());
     struct stat st = {};
     if (unix_p && stat(unix_p, &st) == 0) {
@@ -445,11 +447,12 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, D
     std::u16string sub_w;
     const WCHAR *sub_ptr = nullptr;
     if (subdir) {
-        size_t slen = 0;
-        if (!tt_safe_strnlen(subdir, 1, MAX_PATH + 4, &slen)) return E_INVALIDARG;
-        if (slen == MAX_PATH + 4) return (LONG)0x800700CEu;
-        if (slen > 0) {
-            std::string tmp(subdir, slen);
+        std::string tmp;
+        tt_probe_str_status st = tt_peek_cstr_u8(subdir, tmp, MAX_PATH + 4, false);
+        if (st == TT_PROBE_STR_TOO_LONG) return (LONG)0x800700CEu;
+        if (st == TT_PROBE_STR_OOM) return (LONG)0x8007000Eu;
+        if (st != TT_PROBE_STR_OK) return E_INVALIDARG;
+        if (!tmp.empty()) {
             WCHAR *w = tt_acp2w(tmp.c_str(), -1);
             if (!w) return (LONG)0x8007000Eu;
             sub_w = (const char16_t *)w;

@@ -1529,8 +1529,11 @@ static WINAPI DWORD tt_NetGetJoinInformation(LPCWSTR server, LPWSTR *name, int *
     if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
     if (!jname.empty()) memcpy(buf, jname.data(), jname.size() * sizeof(WCHAR));
     buf[jname.size()] = 0;
-    *name = buf;
-    *status = jstatus;
+    if (!tt_poke_copy(status, &jstatus, sizeof(jstatus)) ||
+        !tt_poke_copy(name, &buf, sizeof(buf))) {
+        tt_heap_free(buf);
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 
@@ -1549,7 +1552,7 @@ static WINAPI DWORD tt_NetWkstaGetInfo(LPCWSTR servername, DWORD level, LPBYTE *
     if (level == 502) {   /* WKSTA_INFO_502: 35 DWORD tunables, all defaults (0) */
         BYTE *z = (BYTE *)tt_heap_alloc(35 * sizeof(DWORD), true);
         if (!z) return ERROR_NOT_ENOUGH_MEMORY;
-        *bufptr = z;
+        if (!tt_poke_copy(bufptr, &z, sizeof(z))) { tt_heap_free(z); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
 
@@ -2049,14 +2052,20 @@ static WINAPI DWORD tt_NetServerDiskEnum(LPCWSTR servername, DWORD level, LPBYTE
         out[i * 3 + 2] = 0;
     }
     out[take * 3] = 0;
-    *bufptr = (BYTE *)out;
-    *entriesread = take;
-    *totalentries = rem;
-    if (take < rem) {
-        if (resumehandle) *resumehandle = net_resume_save(NET_RESUME_DISK_, prev_rh, start + take, key_of(drives[start + take - 1]));
-        return ERROR_MORE_DATA;
+    BYTE *out_p = (BYTE *)out;
+    DWORD new_rh = 0;
+    if (take < rem && resumehandle)
+        new_rh = net_resume_save(NET_RESUME_DISK_, prev_rh, start + take, key_of(drives[start + take - 1]));
+    if (!tt_poke_copy(entriesread, &take, sizeof(take)) ||
+        !tt_poke_copy(totalentries, &rem, sizeof(rem)) ||
+        (resumehandle && !tt_poke_copy(resumehandle, &new_rh, sizeof(new_rh))) ||
+        !tt_poke_copy(bufptr, &out_p, sizeof(out_p))) {
+        if (take < rem && resumehandle) net_resume_drop(NET_RESUME_DISK_, new_rh);
+        tt_heap_free(out);
+        return ERROR_NOACCESS;
     }
-    if (resumehandle) { net_resume_drop(NET_RESUME_DISK_, prev_rh); *resumehandle = 0; }
+    if (take < rem) return ERROR_MORE_DATA;
+    if (resumehandle) net_resume_drop(NET_RESUME_DISK_, prev_rh);
     return NERR_Success_;
 }
 
@@ -2192,7 +2201,8 @@ static WINAPI DWORD tt_NetRemoteTOD(LPCWSTR servername, LPBYTE *bufptr)
     tod->tod_month     = (DWORD)mon;
     tod->tod_year      = (DWORD)year;
     tod->tod_weekday   = (DWORD)wday;
-    *bufptr = (BYTE *)tod;
+    BYTE *tod_p = (BYTE *)tod;
+    if (!tt_poke_copy(bufptr, &tod_p, sizeof(tod_p))) { tt_heap_free(tod); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -2737,14 +2747,16 @@ static WINAPI DWORD tt_NetStatisticsGet(LPCWSTR server, LPCWSTR service, DWORD l
         if (!st) return ERROR_NOT_ENOUGH_MEMORY;
         /* Windows FILETIME = 100ns intervals since 1601-01-01 */
         st->StatisticsStartTime = static_cast<LONGLONG>(boot_ft);
-        *bufptr = (BYTE *)st;
+        BYTE *st_p = (BYTE *)st;
+        if (!tt_poke_copy(bufptr, &st_p, sizeof(st_p))) { tt_heap_free(st); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     if (is_srv) {
         auto *st = (STAT_SERVER_0_ *)tt_heap_alloc(sizeof(STAT_SERVER_0_), true);
         if (!st) return ERROR_NOT_ENOUGH_MEMORY;
         st->sts0_start = (DWORD)boot_unix;
-        *bufptr = (BYTE *)st;
+        BYTE *st_p = (BYTE *)st;
+        if (!tt_poke_copy(bufptr, &st_p, sizeof(st_p))) { tt_heap_free(st); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     return NERR_ServiceNotInstalled_;
@@ -3357,7 +3369,8 @@ static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE 
         m->usrmod0_min_passwd_age    = min_age;
         m->usrmod0_force_logoff      = force_logoff;
         m->usrmod0_password_hist_len = hist_len;
-        *bufptr = (BYTE *)m;
+        BYTE *mp = (BYTE *)m;
+        if (!tt_poke_copy(bufptr, &mp, sizeof(mp))) { tt_heap_free(m); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     if (level == 1) {
@@ -3376,7 +3389,7 @@ static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE 
         auto *m = (USER_MODALS_INFO_1_ *)fb.take_bytes(sizeof(USER_MODALS_INFO_1_), 8);
         m->usrmod1_role    = role;
         m->usrmod1_primary = fb.put_str(primary);
-        *bufptr = fb.base;
+        if (!tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) { tt_heap_free(fb.base); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     if (level == 2) {
@@ -3396,7 +3409,7 @@ static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE 
         auto *m = (USER_MODALS_INFO_2_ *)fb.take_bytes(sizeof(USER_MODALS_INFO_2_), 8);
         m->usrmod2_domain_name = fb.put_str(comp);
         m->usrmod2_domain_id   = fb.put_blob(dsid.b, slen);
-        *bufptr = fb.base;
+        if (!tt_poke_copy(bufptr, &fb.base, sizeof(fb.base))) { tt_heap_free(fb.base); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     if (level == 3) {
@@ -3413,7 +3426,8 @@ static WINAPI DWORD tt_NetUserModalsGet(LPCWSTR servername, DWORD level, LPBYTE 
         m->usrmod3_lockout_duration           = dur;
         m->usrmod3_lockout_observation_window = obs;
         m->usrmod3_lockout_threshold          = thresh;
-        *bufptr = (BYTE *)m;
+        BYTE *mp = (BYTE *)m;
+        if (!tt_poke_copy(bufptr, &mp, sizeof(mp))) { tt_heap_free(m); return ERROR_NOACCESS; }
         return NERR_Success_;
     }
     return ERR_INVALID_LEVEL_;
@@ -3739,7 +3753,8 @@ static WINAPI DWORD tt_NetValidatePasswordPolicy(LPCWSTR servername, LPVOID qual
     auto *out = (NET_VALIDATE_OUTPUT_ARG_ *)tt_heap_alloc(sizeof(NET_VALIDATE_OUTPUT_ARG_), true);
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     out->ValidationStatus = NERR_Success_;
-    *output_arg = out;
+    LPVOID out_p = out;
+    if (!tt_poke_copy(output_arg, &out_p, sizeof(out_p))) { tt_heap_free(out); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 
@@ -5707,7 +5722,7 @@ static WINAPI DWORD tt_NetpGetComputerName(LPWSTR *buffer)
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
     memcpy(p, comp.data(), comp.size() * sizeof(WCHAR));
     p[comp.size()] = 0;
-    *buffer = p;
+    if (!tt_poke_copy(buffer, &p, sizeof(p))) { tt_heap_free(p); return ERROR_NOACCESS; }
     return NERR_Success_;
 }
 

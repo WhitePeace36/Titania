@@ -3140,17 +3140,22 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextConfiguration(ULONG table, const WC
     }
     ULONG need = (ULONG)sizeof(CRYPT_CONTEXT_CONFIG_);
     CRYPT_CONTEXT_CONFIG_ *dst = *buffer;
+    bool own = false;
     if (dst) {
         if (*buflen < need) { *buflen = need; return ST_BUFFER_TOO_SMALL; }
         if (!tt_mem_writable(dst, need)) return ST_INVALID_PARAMETER;
     } else {
         dst = (CRYPT_CONTEXT_CONFIG_ *)tt_heap_alloc(need, true);
         if (!dst) return ST_NO_MEMORY;
+        own = true;
     }
     dst->dwFlags = flags;
     dst->dwReserved = 0;
-    *buflen = need;
-    *buffer = dst;
+    if (!tt_poke_copy(buflen, &need, sizeof(need)) ||
+        !tt_poke_copy(buffer, &dst, sizeof(dst))) {
+        if (own) tt_heap_free(dst);
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 
@@ -3212,17 +3217,22 @@ static WINAPI NTSTATUS_ tt_BCryptQueryContextFunctionConfiguration(ULONG table, 
     }
     ULONG need = (ULONG)sizeof(CRYPT_CONTEXT_FUNCTION_CONFIG_);
     CRYPT_CONTEXT_FUNCTION_CONFIG_ *dst = *buffer;
+    bool own = false;
     if (dst) {
         if (*buflen < need) { *buflen = need; return ST_BUFFER_TOO_SMALL; }
         if (!tt_mem_writable(dst, need)) return ST_INVALID_PARAMETER;
     } else {
         dst = (CRYPT_CONTEXT_FUNCTION_CONFIG_ *)tt_heap_alloc(need, true);
         if (!dst) return ST_NO_MEMORY;
+        own = true;
     }
     dst->dwFlags = flags;
     dst->dwReserved = 0;
-    *buflen = need;
-    *buffer = dst;
+    if (!tt_poke_copy(buflen, &need, sizeof(need)) ||
+        !tt_poke_copy(buffer, &dst, sizeof(dst))) {
+        if (own) tt_heap_free(dst);
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 
@@ -3446,6 +3456,7 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
     }
     if (total > 0x7FFFFFFFu) return ST_NO_MEMORY;
     CRYPT_PROVIDER_REFS_ *dst = *buffer;
+    bool own = false;
     if (dst) {
         if (*buflen < (ULONG)total) { *buflen = (ULONG)total; return ST_BUFFER_TOO_SMALL; }
         if (!tt_mem_writable(dst, total)) return ST_INVALID_PARAMETER;
@@ -3453,6 +3464,7 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
     } else {
         dst = (CRYPT_PROVIDER_REFS_ *)tt_heap_alloc(total, true);
         if (!dst) return ST_NO_MEMORY;
+        own = true;
     }
     BYTE *base = (BYTE *)dst;
     CRYPT_PROVIDER_REF_ **ptrs = (CRYPT_PROVIDER_REF_ **)(base + off_ptrs);
@@ -3476,8 +3488,12 @@ static WINAPI NTSTATUS_ tt_BCryptResolveProviders(const WCHAR *ctx, ULONG iface,
         memcpy(strp, w_im[i].data(), w_im[i].size() * sizeof(WCHAR)); strp += w_im[i].size();
         imgs[i].dwFlags = 0;
     }
-    *buflen = (ULONG)total;
-    *buffer = dst;
+    ULONG out_len = (ULONG)total;
+    if (!tt_poke_copy(buflen, &out_len, sizeof(out_len)) ||
+        !tt_poke_copy(buffer, &dst, sizeof(dst))) {
+        if (own) tt_heap_free(dst);
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 

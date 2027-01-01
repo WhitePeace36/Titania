@@ -2691,7 +2691,10 @@ static WINAPI LONG tt_LsaLookupPrivilegeName(HANDLE pol, LUID_ *luid, LSA_US_ **
     us->Buffer = wp;
     us->Length = (WORD)(len * sizeof(WCHAR));
     us->MaximumLength = (WORD)((len + 1) * sizeof(WCHAR));
-    *name_out = us;
+    if (!tt_poke_copy(name_out, &us, sizeof(us))) {
+        tt_heap_free(us);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -2707,6 +2710,7 @@ static WINAPI LONG tt_LsaLookupPrivilegeDisplayName(HANDLE pol, LSA_US_ *name, L
     std::u16string nm;
     if (!read_lsa_us(name, nm, false, &st)) return st;
     tt::U8 u8((const WCHAR *)nm.c_str());
+    if (!u8.c_str()) return ST_NO_MEMORY_;
     const char *d = find_priv_display(u8.c_str());
     if (!d) return ST_NO_SUCH_PRIVILEGE_;
     size_t len = strlen(d);
@@ -2717,8 +2721,12 @@ static WINAPI LONG tt_LsaLookupPrivilegeDisplayName(HANDLE pol, LSA_US_ *name, L
     us->Buffer = wp;
     us->Length = (WORD)(len * sizeof(WCHAR));
     us->MaximumLength = (WORD)((len + 1) * sizeof(WCHAR));
-    *disp_out = us;
-    *lang_out = 0x0409;
+    SHORT lang = 0x0409;
+    if (!tt_poke_copy(lang_out, &lang, sizeof(lang)) ||
+        !tt_poke_copy(disp_out, &us, sizeof(us))) {
+        tt_heap_free(us);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 
@@ -3196,8 +3204,13 @@ static LONG pack_lsa_enum_sids(const std::vector<sid_buf> &sids, void **buf_out,
         arr[i] = sp;
         sp += (sl + 7u) & ~7u;
     }
-    *buf_out = blk;
-    *count_out = (ULONG)sids.size();
+    ULONG cnt = (ULONG)sids.size();
+    void *blk_p = blk;
+    if (!tt_poke_copy(count_out, &cnt, sizeof(cnt)) ||
+        !tt_poke_copy(buf_out, &blk_p, sizeof(blk_p))) {
+        tt_heap_free(blk);
+        return ST_INVALID_PARAMETER_;
+    }
     return ST_SUCCESS_;
 }
 

@@ -479,20 +479,22 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
      * on its directory: POSIX symlinks are untyped); SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: links need no
      * privilege here. Win11 26100 ignores unknown high flag bits (S131-WO-10). */
     if (!link || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
-    size_t link_n = 0, target_n = 0;
-    if (!tt_safe_cwcsnlen(link, 32768, &link_n) || !tt_safe_cwcsnlen(target, 32768, &target_n)) {
-        tt_set_last_error(ERROR_NOACCESS);
+    std::u16string link_snap, target_snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(link, link_snap, false, &oom) || !tt_peek_guest_wstr(target, target_snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
         return FALSE;
     }
+    size_t link_n = link_snap.size(), target_n = target_snap.size();
     if (!target_n || !link_n) { tt_set_last_error(!link_n ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     bool is_dir_link = (flags & 1u) != 0;
-    if (w_has_trailing_sep(link) && !is_dir_link) { tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
-    std::u16string link_clean((const char16_t *)link);
+    if (w_has_trailing_sep((const WCHAR *)link_snap.c_str()) && !is_dir_link) { tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
+    std::u16string link_clean = link_snap;
     if (is_dir_link) {
         while (link_clean.size() > 1 && (link_clean.back() == u'\\' || link_clean.back() == u'/'))
             link_clean.pop_back();
     }
-    char *lu = tt_w2u((const WCHAR *)link_clean.c_str(), -1), *tu = tt_w2u(target, -1), *l = nullptr, *t = nullptr;
+    char *lu = tt_w2u((const WCHAR *)link_clean.c_str(), -1), *tu = tt_w2u((const WCHAR *)target_snap.c_str(), -1), *l = nullptr, *t = nullptr;
     /* ("D\NUL\" is a folder's name, no device) */
     DWORD lerr = link_clean.size() == link_n ? tt_device_error(lu, TT_DEV_SYMLINK) : 0;
     if (!lerr) lerr = lu ? tt_new_name_resolve_unix(lu, &l) : ERROR_PATH_NOT_FOUND;
@@ -500,14 +502,15 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     if (lerr || !l) { free(l); free(tu); tt_set_last_error(lerr ? lerr : ERROR_PATH_NOT_FOUND); return FALSE; }
     if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::string orig_t(tu);
-    bool rooted = (target[0] == '\\' || target[0] == '/') && target[1] != '\\' && target[1] != '/';
+    bool rooted = (target_snap[0] == u'\\' || target_snap[0] == u'/') && (target_snap.size() < 2 || (target_snap[1] != u'\\' && target_snap[1] != u'/'));
     bool q_prefix = !strncmp(tu, "\\\\?\\", 4) || !strncmp(tu, "\\??\\", 4);
     bool save_rt = false;
     uint32_t rt_flags = 0;
     std::string rt_sub, rt_print;
     if (rooted) {   /* "\x": on the volume that holds the link (Windows, Go's os.Symlink), not the current drive; never the raw "\" (the host's /) */
         size_t fo;
-        const WCHAR *ln = link[0] == '\\' && link[1] == '?' && link[2] == '?' && link[3] == '\\' ? link + 4 : link;   /* NT "\??\D:\x" */
+        const WCHAR *l_raw = (const WCHAR *)link_snap.c_str();
+        const WCHAR *ln = (link_snap.size() >= 4 && l_raw[0] == '\\' && l_raw[1] == '?' && l_raw[2] == '?' && l_raw[3] == '\\') ? l_raw + 4 : l_raw;   /* NT "\??\D:\x" */
         WCHAR *full = tt_rtl_full_alloc(ln, &fo, nullptr), *f = full;
         if (f && f[0] == '\\' && f[1] == '\\' && (f[2] == '?' || f[2] == '.') && f[3] == '\\') f += 4;   /* "\\?\D:\x" */
         bool drive = f && (unsigned)((f[0] | 0x20) - 'a') < 26u && f[1] == ':' && f[2] == '\\';
@@ -902,16 +905,14 @@ static pthread_mutex_t set_dll_dir_lock = PTHREAD_MUTEX_INITIALIZER;   /* taken 
 /* one directory: a list (';') or one exceeding UNICODE_STRING max (32767) is ERROR_INVALID_PARAMETER, and the previous one stays (Windows) */
 static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
 {
-    size_t n = 0;
-    if (dir) {
-        if (!tt_safe_cwcsnlen(dir, 32768, &n) || n >= 32768) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    }
     std::u16string text;
-    if (n) {
-        text.assign((const char16_t *)dir, n);
-        for (size_t i = 0; i < n; i++) if (text[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (dir) {
+        tt_probe_str_status st = tt_peek_cstr_u16(dir, text, 32768, false);
+        if (st == TT_PROBE_STR_OOM) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        if (st != TT_PROBE_STR_OK) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        for (char16_t ch : text) if (ch == u';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     }
-    char *u = n ? w2unix((const WCHAR *)text.c_str()) : nullptr;
+    char *u = !text.empty() ? w2unix((const WCHAR *)text.c_str()) : nullptr;
     {   /* one step (bug: GetDllDirectory in another thread gave a mixture of two folders, two setters left the loader with another one) */
         tt::LoaderScopedLock both;
         tt::ScopedLock l(set_dll_dir_lock);
@@ -7788,7 +7789,7 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
 {
     if (!name || !sid || !tt_mem_writable(sid, sizeof(*sid))) return (LONG)0x80070057;
     size_t n = 0;
-    if (!tt_safe_cwcsnlen(name, 65, &n) || !n) return (LONG)0x80070057;
+    if (!tt_safe_cwcsnlen(name, 65, &n) || !n || n > 64) return (LONG)0x80070057;
     WCHAR lower[64];
     if (!tt_probe_peek_copy(lower, name, n * sizeof(WCHAR))) return (LONG)0x80070057;
     for (size_t i = 0; i < n; i++) if (lower[i] >= 0x41 && lower[i] <= 0x5A) lower[i] = (WCHAR)(lower[i] + 32);   /* app container names are ASCII */

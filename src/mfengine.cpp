@@ -1983,6 +1983,7 @@ public:
         if (!tt_peek_guest_wstr(type, type_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         if (type_s.empty()) return S_OK;
         tt::U8 m((const WCHAR *)type_s.c_str());
+        if (!m.c_str()) return E_OUTOFMEMORY;
         *answer = can_play(m);
         return S_OK;
     }
@@ -3264,6 +3265,7 @@ public:
             if (!tt_peek_guest_wstr(system, sys_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
             if (!sys_s.empty()) {
                 tt::U8 ks((const WCHAR *)sys_s.c_str());
+                if (!ks.c_str()) return E_OUTOFMEMORY;
                 if (strcasecmp(ks, "org.w3.clearkey") != 0) return S_OK;
             }
         }
@@ -3272,6 +3274,7 @@ public:
         bool oom = false;
         if (!tt_peek_guest_wstr(type, type_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         tt::U8 m((const WCHAR *)type_s.c_str());
+        if (!m.c_str()) return E_OUTOFMEMORY;
         *supported = Engine::can_play(m) != 0;
         return S_OK;
     }

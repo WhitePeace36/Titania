@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "shell32_ns.h"
 #include "nls.h"
+#include <climits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -368,9 +369,8 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         it.system = !loc.fs_path(p);
         it.path = (const char16_t *)p.c_str();
     } else {
-        size_t plen = 0;
-        if (!tt_safe_wcsnlen(path, 32768, &plen)) return 0;
-        if (plen == 0) {
+        if (!tt_peek_guest_wstr(path, it.path)) return 0;
+        if (it.path.empty()) {
             empty_str = true;
             if (flags & SHGFI_USEFILEATTRIBUTES) {
                 it.drive = true;
@@ -380,9 +380,6 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
                 it.name = u"Desktop";
             }
             tt_set_last_error(0);
-        } else {
-            if (!tt::try_str_reset_resize(it.path, plen) || !tt_probe_peek_copy(&it.path[0], path, plen * sizeof(WCHAR)))
-                return 0;
         }
     }
     size_t slash = it.path.find_last_of(u"\\/");
@@ -499,11 +496,10 @@ static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT ind
 {
     (void)inst;
     if (!file) return nullptr;
-    size_t flen = 0;
-    if (!tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     ustr f;
-    if (!tt::try_str_reset_resize(f, flen) || !tt_probe_peek_copy(&f[0], file, flen * sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(file, f, false, &oom) || f.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     LoadedMod mod;
@@ -514,9 +510,13 @@ static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT ind
 static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT index)
 {
     if (!file) return nullptr;
-    size_t flen = 0;
-    if (!tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    WCHAR *w = tt_acp2w(file, (int)flen);
+    std::string fs;
+    bool oom = false;
+    if (!tt_peek_guest_astr(file, fs, false, &oom) || fs.empty() || fs.size() > (size_t)INT_MAX) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    WCHAR *w = tt_acp2w(fs.c_str(), (int)fs.size());
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HANDLE r = tt_ExtractIconW(inst, w, index);
     free(w);
@@ -525,11 +525,10 @@ static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT inde
 static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
     if (!file) return 0;
-    size_t flen = 0;
-    if (!tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
     ustr f;
-    if (!tt::try_str_reset_resize(f, flen) || !tt_probe_peek_copy(&f[0], file, flen * sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(file, f, false, &oom) || f.empty()) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return 0xFFFFFFFFu;
     }
     LoadedMod mod;
@@ -577,9 +576,13 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
 static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
     if (!file) return 0;
-    size_t flen = 0;
-    if (!tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
-    WCHAR *w = tt_acp2w(file, (int)flen);
+    std::string fs;
+    bool oom = false;
+    if (!tt_peek_guest_astr(file, fs, false, &oom) || fs.empty() || fs.size() > (size_t)INT_MAX) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return 0xFFFFFFFFu;
+    }
+    WCHAR *w = tt_acp2w(fs.c_str(), (int)fs.size());
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFFu; }
     UINT r = tt_ExtractIconExW(w, index, large, small, n);
     free(w);
@@ -589,11 +592,9 @@ static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large,
 static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int cy, HANDLE *icons, UINT *ids, UINT count, UINT flags)
 {
     (void)flags;
-    size_t flen = 0;
-    if (!file || !tt_safe_wcsnlen(file, 32768, &flen)) return 0;
-    if (flen == 0) return 0xFFFFFFFFu;
     ustr f;
-    if (!tt::try_str_reset_resize(f, flen) || !tt_probe_peek_copy(&f[0], file, flen * sizeof(WCHAR))) return 0;
+    if (!file || !tt_peek_guest_wstr(file, f)) return 0;
+    if (f.empty()) return 0xFFFFFFFFu;
     LoadedMod mod;
     UINT total = icon_count_mod(f, &mod);
     if (!icons) {

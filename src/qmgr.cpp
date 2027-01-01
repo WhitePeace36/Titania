@@ -1220,7 +1220,7 @@ public:
             tt::ScopedLock l(mu_);
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             size_t take = std::min<size_t>(celt, avail);
-            batch.reserve(take);
+            if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < take; i++) batch.push_back(items_[pos_++]);
         }
         ULONG fetched = 0;
@@ -1837,8 +1837,11 @@ public:
             got_tot += chunk;
         }
         QMGR_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
-        *pBuffer = buf;
-        *pLength = got_tot;
+        if (!tt_poke_copy(pLength, &got_tot, sizeof(got_tot)) ||
+            !tt_poke_copy(pBuffer, &buf, sizeof(buf))) {
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetReplyFileName(LPCWSTR filename) override
@@ -3297,7 +3300,7 @@ public:
             tt::ScopedLock l(mu_);
             size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
             size_t take = std::min<size_t>(celt, avail);
-            batch.reserve(take);
+            if (take && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < take; i++) batch.push_back(items_[pos_++]);
         }
         ULONG fetched = 0;
@@ -3451,7 +3454,10 @@ static std::vector<std::shared_ptr<JobData>> snapshot_all_jobs()
                     tt::ScopedLock l(g_jobs_lock);
                     bool dup = false;
                     for (const auto &j : g_jobs) if (j->id == id) { target = j; dup = true; break; }
-                    if (!dup) g_jobs.push_back(jd);
+                    if (!dup) {
+                        if (tt::try_vec_grow(g_jobs, g_jobs.size() + 1)) g_jobs.push_back(jd);
+                        else want_adopt = false;
+                    }
                 }
                 if (want_adopt) adopt_candidates.push_back({ id, target });
             }

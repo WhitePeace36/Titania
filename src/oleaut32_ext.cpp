@@ -1707,11 +1707,9 @@ struct OleFontImpl final : IFont_ {
         HRESULT hr;
         { tt::AppCall app; hr = other->get_Name(&oname); }
         if (hr < 0) return S_FALSE;
-        std::basic_string<WCHAR> oname_str;
+        std::u16string oname_u16;
         if (oname) {
-            size_t olen = 0;
-            bool ok_name = tt_safe_cwcsnlen(oname, 32768, &olen);
-            if (ok_name) oname_str.assign(oname, olen);
+            bool ok_name = tt_peek_guest_wstr(oname, oname_u16);
             if ((uintptr_t)oname >= 4 && tt_mem_readable((const uint8_t *)oname - 4, 4))
                 tt_SysFreeString(oname);
             if (!ok_name) return S_FALSE;
@@ -1726,7 +1724,8 @@ struct OleFontImpl final : IFont_ {
         tt::ScopedLock l(lock);
         bool eq = (osz.int64 == size.int64 && ow == weight && oc == charset &&
                    (!!oi) == (!!italic) && (!!ou) == (!!underline) && (!!os) == (!!strikethrough) &&
-                   oname_str == name);
+                   oname_u16.size() == name.size() &&
+                   (!name.size() || !memcmp(oname_u16.data(), name.data(), name.size() * sizeof(WCHAR))));
         return eq ? S_OK : S_FALSE;
     }
     HRESULT WINAPI SetRatio(LONG cyL, LONG cyH) override
@@ -1860,7 +1859,14 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     DWORD ck = 0;
     {
         tt::ScopedLock l(o->lock);
-        ck = ++next;
+        DWORD cand = next + 1;
+        if (sinks.find(cand) == sinks.end() &&
+            !tt::try_alloc_probe(sizeof(std::pair<const DWORD, SinkRef>) + 64u)) {
+            l.unlock();
+            box.reset();
+            return E_OUTOFMEMORY;
+        }
+        ck = next = cand;
         sinks[ck] = std::move(box);
     }
     if (!tt_poke(cookie, ck)) {

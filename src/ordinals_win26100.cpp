@@ -238,11 +238,32 @@ static WINAPI int ord_s32_LargeIntegerToString(const LONGLONG *v, WCHAR *out, UI
 static int s32_ole_copy(WCHAR *out, int cchOut, const WCHAR *in, int cchIn)
 {
     if (!out || !in || cchOut <= 0) return 0;
-    size_t n = 0, max = (size_t)cchOut - 1;
+    size_t max = (size_t)cchOut - 1;
     if (cchIn >= 0 && (size_t)cchIn < max) max = (size_t)cchIn;
-    if (!tt_safe_wcsnlen(in, max, &n) || !tt_mem_writable(out, (n + 1) * sizeof(WCHAR))) return 0;
-    memmove(out, in, n * sizeof(WCHAR));
-    out[n] = 0;
+    std::u16string snap;
+    size_t n = 0;
+    WCHAR chunk_buf[256];
+    while (n < max) {
+        size_t rem_bytes = 4096u - ((uintptr_t)(in + n) & 4095u);
+        size_t take = max - n;
+        if (take > 256u) take = 256u;
+        size_t page_chars = rem_bytes / sizeof(WCHAR);
+        if (page_chars == 0) page_chars = 1u;
+        if (take > page_chars) take = page_chars;
+        if (!tt_peek_copy(chunk_buf, in + n, take * sizeof(WCHAR))) return 0;
+        size_t stop = take;
+        for (size_t i = 0; i < take; i++) if (!chunk_buf[i]) { stop = i; break; }
+        if (stop) {
+            if (!tt::try_str_reserve(snap, snap.size() + stop)) return 0;
+            snap.append((const char16_t *)chunk_buf, stop);
+        }
+        n += stop;
+        if (stop < take) break;
+    }
+    if (!tt_mem_writable(out, (n + 1) * sizeof(WCHAR))) return 0;
+    WCHAR nul = 0;
+    if ((n && !tt_poke_copy(out, snap.data(), n * sizeof(WCHAR))) ||
+        !tt_poke_copy(out + n, &nul, sizeof(nul))) return 0;
     return (int)n;
 }
 static WINAPI int ord_s32_OleStrToStrN(WCHAR *out, int cchOut, const WCHAR *in, int cchIn) { return s32_ole_copy(out, cchOut, in, cchIn); }

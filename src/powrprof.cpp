@@ -2287,7 +2287,10 @@ static WINAPI DWORD tt_PowerReadSecurityDescriptor(DWORD access_flags, const GUI
     if (!out) { free(w); return ERROR_NOT_ENOUGH_MEMORY; }
     memcpy(out, w, nb);
     free(w);
-    *sddl_out = out;
+    if (!tt_poke_copy(sddl_out, &out, sizeof(out))) {
+        tt_LocalFree(out);
+        return ERROR_INVALID_PARAMETER;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_PowerWriteSecurityDescriptor(DWORD access_flags, const GUID *power_guid, const WCHAR *sddl)

@@ -714,7 +714,11 @@ static WINAPI NTSTATUS_ tt_BCryptEnumAlgorithms(ULONG ops, ULONG *count, void **
         for (const char *c = d.name; *c; c++) *s++ = (WCHAR)*c;
         *s++ = 0;
     }
-    *count = n; *list = buf;
+    void *buf_p = buf;
+    if (!tt_poke_copy(count, &n, sizeof(n)) || !tt_poke_copy(list, &buf_p, sizeof(buf_p))) {
+        tt_heap_free(buf);
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 static WINAPI void tt_BCryptFreeBuffer(void *p) { if (p) tt_heap_free(p); }

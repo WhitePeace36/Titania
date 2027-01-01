@@ -668,16 +668,25 @@ static WINAPI LONG tt_SslGetProviderProperty(ULONG_PTR h_prov, const WCHAR *prop
         BYTE *b = (BYTE *)tt_local_alloc(nb, true);
         if (!b) return NTE_NO_MEMORY__;
         memcpy(b, w.data(), nb);
-        *ppb_out = b;
-        *pcb_out = (DWORD)nb;
+        DWORD out_cb = (DWORD)nb;
+        if (!tt_poke_copy(pcb_out, &out_cb, sizeof(out_cb)) ||
+            !tt_poke_copy(ppb_out, &b, sizeof(b))) {
+            tt_heap_free(b);
+            return NTE_INVALID_PARAMETER__;
+        }
         return 0;
     }
     if (cng_upper(ps) == "VERSION") {
         DWORD *v = (DWORD *)tt_local_alloc(sizeof(DWORD), true);
         if (!v) return NTE_NO_MEMORY__;
         *v = 0x00010000u;
-        *ppb_out = (BYTE *)v;
-        *pcb_out = sizeof(DWORD);
+        BYTE *vp = (BYTE *)v;
+        DWORD out_cb = sizeof(DWORD);
+        if (!tt_poke_copy(pcb_out, &out_cb, sizeof(out_cb)) ||
+            !tt_poke_copy(ppb_out, &vp, sizeof(vp))) {
+            tt_heap_free(v);
+            return NTE_INVALID_PARAMETER__;
+        }
         return 0;
     }
     return NTE_NOT_SUPPORTED__;
@@ -706,14 +715,31 @@ static WINAPI LONG tt_SslGetKeyProperty(ULONG_PTR h_key, const WCHAR *prop, BYTE
         }
         DWORD *v = (DWORD *)tt_local_alloc(sizeof(DWORD), true);
         if (!v) rc = NTE_NO_MEMORY__;
-        else { *v = bits; *ppb_out = (BYTE *)v; *pcb_out = sizeof(DWORD); rc = 0; }
+        else {
+            *v = bits;
+            BYTE *vp = (BYTE *)v;
+            DWORD out_cb = sizeof(DWORD);
+            if (!tt_poke_copy(pcb_out, &out_cb, sizeof(out_cb)) ||
+                !tt_poke_copy(ppb_out, &vp, sizeof(vp))) {
+                tt_heap_free(v);
+                rc = NTE_INVALID_PARAMETER__;
+            } else rc = 0;
+        }
     } else if (pu == "ALGORITHM NAME") {
         const char *alg = k->pkey ? (EVP_PKEY_get_base_id(k->pkey) == EVP_PKEY_RSA ? "RSA" : "ECDH") : "AES";
         std::vector<WCHAR> w = cr::u2w(alg);
         size_t nb = w.size() * sizeof(WCHAR);
         BYTE *b = (BYTE *)tt_local_alloc(nb, true);
         if (!b) rc = NTE_NO_MEMORY__;
-        else { memcpy(b, w.data(), nb); *ppb_out = b; *pcb_out = (DWORD)nb; rc = 0; }
+        else {
+            memcpy(b, w.data(), nb);
+            DWORD out_cb = (DWORD)nb;
+            if (!tt_poke_copy(pcb_out, &out_cb, sizeof(out_cb)) ||
+                !tt_poke_copy(ppb_out, &b, sizeof(b))) {
+                tt_heap_free(b);
+                rc = NTE_INVALID_PARAMETER__;
+            } else rc = 0;
+        }
     }
     ssl_put(k);
     return rc;

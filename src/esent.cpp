@@ -1012,7 +1012,7 @@ std::string wstr_to_utf8(const WCHAR *w)
 {
     if (!w) return {};
     tt::U8 u(w);
-    return std::string(u.c_str());
+    return u.c_str() ? std::string(u.c_str()) : std::string();
 }
 
 bool read_jet_wstr(const WCHAR *w, std::string &out, size_t = 0)

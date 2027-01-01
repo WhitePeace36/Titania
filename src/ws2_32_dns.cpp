@@ -978,9 +978,12 @@ static WINAPI int tt_InetPtonW(int af, LPCWSTR src, void *dst)
 {
     if (!src || !dst) { set_wsa(WSAEFAULT); return -1; }
     if (af != AF_INET && af != WS_AF_INET6) { set_wsa(WSAEAFNOSUPPORT); return -1; }
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(src, 256, &n) || !user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
-    tt::U8 s(src);
+    std::u16string sw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(src, sw, false, &oom)) { set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT); return -1; }
+    if (!user_writable(dst, af == AF_INET ? 4 : 16)) { set_wsa(WSAEFAULT); return -1; }
+    tt::U8 s((const WCHAR *)sw.c_str());
+    if (!s.c_str()) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return -1; }
     int r = tt_inet_pton(af, s.c_str(), dst);
     if (!r) set_wsa(WSAEINVAL);   /* the W form says why, inet_pton does not */
     return r;

@@ -345,23 +345,23 @@ static bool is_display_prefix(LPCWSTR s)
 {
     if (!s) return false;
     tt::U8 n(s);
-    return !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11);
+    return n.c_str() && !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11);
 }
 static bool display_name(LPCWSTR s)
 {
     if (!s) return false;
     tt::U8 n(s);
-    return !strcasecmp(n.c_str(), "DISPLAY") || !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11);
+    return n.c_str() && (!strcasecmp(n.c_str(), "DISPLAY") || !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11));
 }
 /* "\\.\DISPLAYn": that monitor (-1 when there is no such display), anything else the primary */
 static int display_monitor(LPCWSTR s)
 {
     if (!s) return 0;
     tt::U8 n(s);
-    if (strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11)) return 0;
+    if (!n.c_str() || strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11)) return 0;
     for (int i = 0; i < tt_wl_monitor_count(); i++) {
         tt::U8 d(tt_wl_monitor(i)->device);
-        if (!strcasecmp(d.c_str(), n.c_str())) return i;
+        if (d.c_str() && !strcasecmp(d.c_str(), n.c_str())) return i;
     }
     return -1;
 }

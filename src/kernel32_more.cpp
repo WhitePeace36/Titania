@@ -191,6 +191,7 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
     if (!tt_peek_guest_wstr(vol, vol_w)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (vol_w.size() == 1 && vol_w[0] == u'\\') { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U8 v((const WCHAR *)vol_w.c_str());
+    if (!v.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     char drive = 0;
     bool valid_guid_fmt = false;
     size_t vl = strlen(v.c_str());
@@ -291,11 +292,13 @@ static bool query_dos_device_u16(const WCHAR *name, std::u16string &w_out)
     std::string list;
     extern bool tt_query_custom_dos_devices(const char *name, std::vector<std::string> &out);
     if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
-        if (!nlen) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
-        for (size_t i = 0; i < nlen; i++) if (name[i] == '\\') { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
-        tt::U8 u(name);
+        std::u16string nw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, nw, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_); return false; }
+        if (nw.empty()) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
+        for (char16_t ch : nw) if (ch == u'\\') { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
+        tt::U8 u((const WCHAR *)nw.c_str());
+        if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
         std::vector<std::string> custom;
         if (tt_query_custom_dos_devices(u.c_str(), custom)) {
             for (const auto &t : custom) { list += t; list.push_back(0); }
@@ -608,15 +611,24 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
     if (!tt_debug && !pass) return 0;   /* no reader: nothing formatted */
     size_t n = 0;
     if (!pass) {   /* TITANIA_DEBUG: Windows formats no filtered message, so neither does this log */
-        size_t fl;
-        if (fmt && tt_safe_strnlen(fmt, 1, (size_t)-1, &fl)) tt_log("DbgPrintEx (filtered, %u/%u), not formatted: %s%s", component, level, fmt, fl && fmt[fl - 1] == '\n' ? "" : "\n");
+        std::string fs;
+        if (fmt && tt_peek_guest_astr(fmt, fs)) tt_log("DbgPrintEx (filtered, %u/%u), not formatted: %s%s", component, level, fs.c_str(), !fs.empty() && fs.back() == '\n' ? "" : "\n");
         return 0;
     }
     /* Windows (vDbgPrintExWithPrefixInternal): 512 bytes; the prefix and _vsnprintf in a __try whose code is the
      * result; a cut message ends in '\n' at 511, 512 long; buf[512] keeps the length + 1 read in bounds */
     char buf[513];
-    if (prefix && !tt_safe_strnlen(prefix, 1, 512, &n)) return (NTSTATUS)0xC0000005;
-    if (n) memcpy(buf, prefix, n);
+    if (prefix) {
+        while (n < 512) {
+            size_t page_rem = 4096u - ((uintptr_t)(prefix + n) & 4095u);
+            size_t chunk = 512u - n;
+            if (chunk > page_rem) chunk = page_rem;
+            if (!tt_peek_copy(buf + n, prefix + n, chunk)) return (NTSTATUS)0xC0000005;
+            const void *z = memchr(buf + n, 0, chunk);
+            if (z) { n = (size_t)((const char *)z - buf); break; }
+            n += chunk;
+        }
+    }
     int r = fmt ? tt_dbg_vsnprintf(buf + n, 512 - n, fmt, args) : 0;
     if (r == -3) return (NTSTATUS)0xC0000005;
     if (r == -1) { buf[511] = '\n'; n = 512; }
@@ -1173,16 +1185,15 @@ static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *l
 {
     if (!f) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
     if (flags || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
-    size_t flen = 0;
-    if (!tt_safe_strnlen(f, sizeof(WCHAR), 32768, &flen) || !tt_mem_writable(len, sizeof *len)) {
-        tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE;
+    std::u16string fstr;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(f, fstr, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY_ : ERROR_NOACCESS_); return INVALID_HANDLE_VALUE;
     }
-    if (!flen) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
-    if (flen >= 32768) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
-    std::vector<WCHAR> fbuf(flen + 1);
-    memcpy(fbuf.data(), f, flen * sizeof(WCHAR));
-    fbuf[flen] = 0;
-    char *u = tt_win_to_unix(tt::U8(fbuf.data()));
+    if (!tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
+    if (fstr.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
+    tt::U8 fu((const WCHAR *)fstr.c_str());
+    char *u = fu.c_str() ? tt_win_to_unix(fu.c_str()) : nullptr;
     struct stat st;
     if (u && tt_is_stream(u) && !stat(u, &st)) { char *sl = strrchr(u, '/'); *strchr(sl ? sl : u, ':') = 0; }   /* the names are those of the file, a stream has none (bug: "\\dir\\old:x") */
     if (!u || stat(u, &st)) { DWORD e = u ? tt_path_error(u, errno) : ERROR_NOT_ENOUGH_MEMORY_; free(u); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }

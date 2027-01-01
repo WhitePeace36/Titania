@@ -3378,12 +3378,14 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
         *written = 0;
     }
     if (flags || !name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t slen = 0;
-    if (ns && (!tt_safe_wcsnlen(ns, 32768, &slen) || slen >= 32768)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!tt_safe_wcsnlen(name, 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    std::u16string ns_w, name_w;
+    bool oom = false;
+    if (ns && !tt_peek_guest_wstr(ns, ns_w, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_peek_guest_wstr(name, name_w, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */); return FALSE; }
     const char *nsu = known[0];
     if (ns) {
-        tt::U8 n8(ns);
+        tt::U8 n8((const WCHAR *)ns_w.c_str());
+        if (!n8.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         nsu = nullptr;
         for (const char *k : known) if (!strcmp(n8.c_str(), k)) nsu = k;   /* case-sensitive, as XML namespaces are */
         if (!nsu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -3396,7 +3398,8 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
         if (!held) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         xml = held->manifest; len = held->manifest_len;
     }
-    tt::U8 name8(name);
+    tt::U8 name8((const WCHAR *)name_w.c_str());
+    if (!name8.c_str()) { ctx_release(held); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     char *v = manifest_setting(xml, len, nsu, name8.c_str());
     ctx_release(held);
     if (!v) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }

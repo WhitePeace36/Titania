@@ -7,6 +7,7 @@
  * (shreg.c, ordinal.c).
  */
 #include "shlwapi_int.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
@@ -415,8 +416,11 @@ static WINAPI HRESULT tt_SKAllocValueW(DWORD flags, const WCHAR *sub, const WCHA
     });
     if (!buf) return E_OUTOFMEMORY;
     if (r) { tt_LocalFree(buf); return hr_from(r); }
-    *d = buf;
-    if (n) *n = size;
+    if ((n && !tt_poke_copy(n, &size, sizeof(size))) ||
+        !tt_poke_copy(d, &buf, sizeof(buf))) {
+        tt_LocalFree(buf);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

@@ -250,7 +250,7 @@ std::string temp_prop_key(const wstr &path)
 {
     wstr n = norm_path_cmp(path.empty() ? desktop_dir_w() : path);
     tt::U8 u(n.c_str());
-    return std::string(u.c_str());
+    return u.c_str() ? std::string(u.c_str()) : std::string();
 }
 
 TempPropBox *acquire_temp_prop_box(const wstr &path, bool create, std::string *out_key = nullptr)

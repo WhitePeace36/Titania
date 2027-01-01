@@ -6592,23 +6592,27 @@ static WINAPI void *tt_DnsNameCopyAllocate(const void *pchString, DWORD cchStrin
 }
 static WINAPI DWORD tt_DnsDowncaseDnsNameLabel(char *pchResult, DWORD cchResult, const char *pchLabel, DWORD cchLabel)
 {
-    if (!pchResult || !pchLabel) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!pchResult || !pchLabel || cchLabel > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    char tmp[1025];
+    size_t max_in = cchLabel ? (size_t)cchLabel : 1024u;
     size_t len = 0;
-    if (cchLabel == 0) {
-        if (!tt_safe_strnlen(pchLabel, 1, 1024, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (len >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return 0; }
-    } else {
-        if (cchLabel > 1024 || !tt_safe_strnlen(pchLabel, 1, cchLabel, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    while (len < max_in) {
+        size_t rem = 4096u - ((uintptr_t)(pchLabel + len) & 4095u);
+        size_t chunk = max_in - len;
+        if (chunk > rem) chunk = rem;
+        if (!tt_peek_copy(tmp + len, pchLabel + len, chunk)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        const void *z = memchr(tmp + len, 0, chunk);
+        if (z) { len = (size_t)((const char *)z - tmp); break; }
+        len += chunk;
     }
+    if (cchLabel == 0 && len >= 1024) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return 0; }
     if (cchResult < len + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!tt_mem_writable(pchResult, len + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    char tmp[1024];
     for (size_t i = 0; i < len; i++) {
-        unsigned char ch = (unsigned char)pchLabel[i];
-        tmp[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : (char)ch;
+        unsigned char ch = (unsigned char)tmp[i];
+        if (ch >= 'A' && ch <= 'Z') tmp[i] = (char)(ch + ('a' - 'A'));
     }
-    if (len) memcpy(pchResult, tmp, len);
-    pchResult[len] = '\0';
+    tmp[len] = '\0';
+    if (!tt_poke_copy(pchResult, tmp, len + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     tt_set_last_error(0);
     return (DWORD)len;
 }
@@ -6646,21 +6650,18 @@ static WINAPI char *tt_DnsIpv6AddressToString(char *pchString, const BYTE *pIp6A
 static WINAPI BOOL tt_DnsIpv6StringToAddress(BYTE *pIp6Addr, const char *pchString, DWORD dwStringLength)
 {
     if (!pIp6Addr || !pchString || !tt_mem_writable(pIp6Addr, 16)) return FALSE;
-    size_t len = 0;
-    if (dwStringLength == 0) {
-        if (!tt_safe_strnlen(pchString, 1, 128, &len)) return FALSE;
-    } else {
-        if (dwStringLength >= 128 || !tt_mem_readable(pchString, dwStringLength)) return FALSE;
-        len = dwStringLength;
-    }
-    if (len == 0 || len >= 128) return FALSE;
     char tmp[128];
-    memcpy(tmp, pchString, len);
-    tmp[len] = '\0';
+    if (dwStringLength == 0) {
+        std::string snap;
+        if (tt_peek_cstr_u8(pchString, snap, 128, false) != TT_PROBE_STR_OK || snap.empty()) return FALSE;
+        memcpy(tmp, snap.data(), snap.size() + 1);
+    } else {
+        if (dwStringLength >= 128 || !tt_peek_copy(tmp, pchString, dwStringLength)) return FALSE;
+        tmp[dwStringLength] = '\0';
+    }
     in6_addr a6 = {};
     if (inet_pton(AF_INET6, tmp, &a6) != 1) return FALSE;
-    memcpy(pIp6Addr, &a6, 16);
-    return TRUE;
+    return tt_poke_copy(pIp6Addr, &a6, 16) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_DnsIsAMailboxType(WORD wType)
 {
@@ -6783,17 +6784,18 @@ static WINAPI const char *tt_DnsRecordStringForWritableType(WORD wType)
 static WINAPI WORD tt_DnsRecordTypeForName(const char *pszName, DWORD cchName)
 {
     if (!pszName) return 0;
+    char buf[64];
     size_t len = 0;
     if (cchName == 0) {
-        if (!tt_safe_strnlen(pszName, 1, 64, &len)) return 0;
+        std::string snap;
+        if (tt_peek_cstr_u8(pszName, snap, 64, false) != TT_PROBE_STR_OK || snap.empty()) return 0;
+        len = snap.size();
+        memcpy(buf, snap.data(), len + 1);
     } else {
-        if (cchName >= 64 || !tt_mem_readable(pszName, cchName)) return 0;
+        if (cchName >= 64 || !tt_peek_copy(buf, pszName, cchName)) return 0;
         len = cchName;
+        buf[len] = '\0';
     }
-    if (len == 0 || len >= 64) return 0;
-    char buf[64];
-    memcpy(buf, pszName, len);
-    buf[len] = '\0';
     for (const dns_type_entry &e : g_dns_types)
         if (!strcasecmp(buf, e.name)) return e.type;
     if (!strcasecmp(buf, "ALL") || !strcmp(buf, "*")) return T_ANY_;
@@ -6813,17 +6815,15 @@ static WINAPI WORD tt_DnsRecordTypeForName(const char *pszName, DWORD cchName)
 static WINAPI DWORD tt_DnsWinsRecordFlagForString(const char *pchName, DWORD cchName)
 {
     if (!pchName) return 0;
-    size_t len = 0;
-    if (cchName == 0) {
-        if (!tt_safe_strnlen(pchName, 1, 64, &len)) return 0;
-    } else {
-        if (cchName >= 64 || !tt_mem_readable(pchName, cchName)) return 0;
-        len = cchName;
-    }
-    if (len == 0 || len >= 64) return 0;
     char buf[64];
-    memcpy(buf, pchName, len);
-    buf[len] = '\0';
+    if (cchName == 0) {
+        std::string snap;
+        if (tt_peek_cstr_u8(pchName, snap, 64, false) != TT_PROBE_STR_OK || snap.empty()) return 0;
+        memcpy(buf, snap.data(), snap.size() + 1);
+    } else {
+        if (cchName >= 64 || !tt_peek_copy(buf, pchName, cchName)) return 0;
+        buf[cchName] = '\0';
+    }
     if (!strcasecmp(buf, "LOCAL")) return 0x00010000u;
     if (!strcasecmp(buf, "SCOPE")) return 0x80000000u;
     return 0;
