@@ -686,13 +686,14 @@ static bool load_stack_if_enabled(int s)
     int st = __atomic_load_n(&g_stacks[s].state, __ATOMIC_ACQUIRE);
     if (st != 0) return st > 0;
 
+    std::string path = native_so_path(s);
+
     tt::ScopedLock lk(g_native_lock);
     st = __atomic_load_n(&g_stacks[s].state, __ATOMIC_RELAXED);
     if (st != 0) return st > 0;
 
     const char *tag = (s == STACK_VKD3D) ? "vkd3d-proton" : "dxvk";
     const char *init_sym = (s == STACK_VKD3D) ? "tt_vkd3d_init" : "tt_dxvk_init";
-    std::string path = native_so_path(s);
     if (path.empty() || access(path.c_str(), R_OK) != 0) {
         TT_TRACE("d3d_native: %s native .so not found (%s), falling back to PE\n", tag, path.empty() ? "disabled" : path.c_str());
         __atomic_store_n(&g_stacks[s].state, -1, __ATOMIC_RELEASE);

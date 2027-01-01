@@ -69,7 +69,16 @@ struct Biquad {
 struct Delay {
     std::vector<float> buf;
     unsigned len = 1, pos = 0, ch = 1;
-    void init(unsigned frames, unsigned c) { len = frames < 2 ? 2 : frames; ch = c; buf.assign((size_t)len * ch, 0.0f); pos = 0; }
+    bool init(unsigned frames, unsigned c)
+    {
+        unsigned nlen = frames < 2 ? 2 : frames;
+        size_t n = 0;
+        if (!tt::checked_mul((size_t)nlen, (size_t)c, &n) || !tt::try_vec_grow(buf, n)) return false;
+        len = nlen; ch = c;
+        buf.assign(n, 0.0f);
+        pos = 0;
+        return true;
+    }
     inline float tap(float d, unsigned c) const   /* d samples back (fractional), linear interpolation */
     {
         if (d < 1) d = 1;
@@ -87,13 +96,14 @@ struct GargleCore final : FxCore {
     DSFXGargle p = { 20, 0 };
     double phase = 0;
     static bool valid(const DSFXGargle &q) { return q.dwRateHz >= 1 && q.dwRateHz <= 1000 && q.dwWaveShape <= 1; }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; phase = 0; }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override { rate = r; ch = c; phase = 0; return true; }
+    bool flush(unsigned r, unsigned c)
     {
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         configure(r, c);
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update() {}
     void process(float *buf, UINT32 frames) override
@@ -118,16 +128,24 @@ template <bool Flanger> struct ModCore final : FxCore {
         return in(q.fWetDryMix, 0, 100) && in(q.fDepth, 0, 100) && in(q.fFeedback, -99, 99) && in(q.fFrequency, 0, 10) &&
                q.lWaveform >= 0 && q.lWaveform <= 1 && in(q.fDelay, 0, Flanger ? 4 : 20) && q.lPhase >= 0 && q.lPhase <= 4;
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; phase = 0; d.init((unsigned)((uint64_t)r * (Flanger ? 10 : 45) / 1000 + 4), c); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override
     {
         Delay fresh;
-        fresh.init((unsigned)((uint64_t)r * (Flanger ? 10 : 45) / 1000 + 4), c);
+        if (!fresh.init((unsigned)((uint64_t)r * (Flanger ? 10 : 45) / 1000 + 4), c)) return false;
+        rate = r; ch = c; phase = 0;
+        std::swap(d, fresh);
+        return true;
+    }
+    bool flush(unsigned r, unsigned c)
+    {
+        Delay fresh;
+        if (!fresh.init((unsigned)((uint64_t)r * (Flanger ? 10 : 45) / 1000 + 4), c)) return false;
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         rate = r; ch = c; phase = 0;
         std::swap(d, fresh);
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update() {}
     static inline void fast_sincos(double x, double &s, double &c)
@@ -213,16 +231,24 @@ struct EchoCore final : FxCore {
         return in(q.fWetDryMix, 0, 100) && in(q.fFeedback, 0, 100) && in(q.fLeftDelay, 1, 2000) && in(q.fRightDelay, 1, 2000) &&
                q.lPanDelay >= 0 && q.lPanDelay <= 1;
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; d.init((unsigned)((uint64_t)r * 2 + 4), c); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override
     {
         Delay fresh;
-        fresh.init((unsigned)((uint64_t)r * 2 + 4), c);
+        if (!fresh.init((unsigned)((uint64_t)r * 2 + 4), c)) return false;
+        rate = r; ch = c;
+        std::swap(d, fresh);
+        return true;
+    }
+    bool flush(unsigned r, unsigned c)
+    {
+        Delay fresh;
+        if (!fresh.init((unsigned)((uint64_t)r * 2 + 4), c)) return false;
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         rate = r; ch = c;
         std::swap(d, fresh);
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update() {}
     void process(float *buf, UINT32 frames) override
@@ -253,13 +279,14 @@ struct DistortionCore final : FxCore {
         return in(q.fGain, -60, 0) && in(q.fEdge, 0, 100) && in(q.fPostEQCenterFrequency, 100, 8000) && in(q.fPostEQBandwidth, 100, 8000) &&
                in(q.fPreLowpassCutoff, 100, 8000);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; memset(lp, 0, sizeof lp); memset(post.z1, 0, sizeof post.z1); memset(post.z2, 0, sizeof post.z2); update(); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override { rate = r; ch = c; memset(lp, 0, sizeof lp); memset(post.z1, 0, sizeof post.z1); memset(post.z2, 0, sizeof post.z2); update(); return true; }
+    bool flush(unsigned r, unsigned c)
     {
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         configure(r, c);
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     /* Padé [7/6] rational tanh on [-4.9717869, 4.9717869], clamped to +-1 outside (max err < 1e-4, zero libm calls). */
     static inline float fast_tanhf(float x)
@@ -302,17 +329,26 @@ struct CompressorCore final : FxCore {
         return in(q.fGain, -60, 60) && in(q.fAttack, 0.01f, 500) && in(q.fRelease, 50, 3000) && in(q.fThreshold, -60, 0) &&
                in(q.fRatio, 1, 100) && in(q.fPredelay, 0, 4);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; env = 0; pre.init((unsigned)((uint64_t)r * 5 / 1000 + 4), c); update(); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override
     {
         Delay fresh;
-        fresh.init((unsigned)((uint64_t)r * 5 / 1000 + 4), c);
+        if (!fresh.init((unsigned)((uint64_t)r * 5 / 1000 + 4), c)) return false;
+        rate = r; ch = c; env = 0;
+        std::swap(pre, fresh);
+        update();
+        return true;
+    }
+    bool flush(unsigned r, unsigned c)
+    {
+        Delay fresh;
+        if (!fresh.init((unsigned)((uint64_t)r * 5 / 1000 + 4), c)) return false;
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         rate = r; ch = c; env = 0;
         std::swap(pre, fresh);
         update();
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update()
     {
@@ -372,13 +408,14 @@ struct ParamEqCore final : FxCore {
     DSFXParamEq p = { 8000, 12, 0 };
     Biquad bq;
     static bool valid(const DSFXParamEq &q) { return in(q.fCenter, 80, 16000) && in(q.fBandwidth, 1, 36) && in(q.fGain, -15, 15); }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; memset(bq.z1, 0, sizeof bq.z1); memset(bq.z2, 0, sizeof bq.z2); update(); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override { rate = r; ch = c; memset(bq.z1, 0, sizeof bq.z1); memset(bq.z2, 0, sizeof bq.z2); update(); return true; }
+    bool flush(unsigned r, unsigned c)
     {
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         configure(r, c);
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update()
     {
@@ -399,13 +436,22 @@ struct ReverbTank {
     Delay comb[NC], ap[NA];
     float g[NC] = {}, damp = 0, apg = 0.5f, lpz[NC][MAX_CH] = {};
     unsigned clen[NC] = {}, alen[NA] = {}, ch = 1;
-    void init(unsigned rate, unsigned c, float density)
+    bool init(unsigned rate, unsigned c, float density)
     {
         static const unsigned cbase[NC] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 }, abase[NA] = { 556, 441, 341, 225 };
-        ch = c;
         double sc = (double)rate / 44100.0 * (0.6 + 0.4 * density);
-        for (unsigned i = 0; i < NC; i++) { uint64_t cl = (uint64_t)(cbase[i] * sc) + 1; clen[i] = (unsigned)cl; comb[i].init((unsigned)(cl + 32), c); }
-        for (unsigned i = 0; i < NA; i++) { uint64_t al = (uint64_t)abase[i] * rate / 44100 + 1; alen[i] = (unsigned)al; ap[i].init((unsigned)(al + 32), c); }
+        for (unsigned i = 0; i < NC; i++) {
+            uint64_t cl = (uint64_t)(cbase[i] * sc) + 1;
+            if (cl > UINT32_MAX - 32u || !comb[i].init((unsigned)(cl + 32), c)) return false;
+            clen[i] = (unsigned)cl;
+        }
+        for (unsigned i = 0; i < NA; i++) {
+            uint64_t al = (uint64_t)abase[i] * rate / 44100 + 1;
+            if (al > UINT32_MAX - 32u || !ap[i].init((unsigned)(al + 32), c)) return false;
+            alen[i] = (unsigned)al;
+        }
+        ch = c;
+        return true;
     }
     void set(unsigned rate, float rt_s, float hf_ratio, float diffusion)
     {
@@ -444,17 +490,26 @@ struct WavesCore final : FxCore {
     {
         return in(q.fInGain, -96, 0) && in(q.fReverbMix, -96, 0) && in(q.fReverbTime, 0.001f, 3000) && in(q.fHighFreqRTRatio, 0.001f, 0.999f);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; t.init(r, c, 1); update(); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override
     {
         ReverbTank fresh;
-        fresh.init(r, c, 1);
+        if (!fresh.init(r, c, 1)) return false;
+        rate = r; ch = c;
+        std::swap(t, fresh);
+        update();
+        return true;
+    }
+    bool flush(unsigned r, unsigned c)
+    {
+        ReverbTank fresh;
+        if (!fresh.init(r, c, 1)) return false;
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         rate = r; ch = c;
         std::swap(t, fresh);
         update();
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update() { t.set(rate, p.fReverbTime / 1000, p.fHighFreqRTRatio, 1); ing = db_gain(p.fInGain); mix = db_gain(p.fReverbMix); }
     void process(float *buf, UINT32 frames) override
@@ -517,8 +572,19 @@ struct I3DL2Core final : FxCore {
                in(q.flReflectionsDelay, 0, 0.3f) && q.lReverb >= -10000 && q.lReverb <= 2000 && in(q.flReverbDelay, 0, 0.1f) &&
                in(q.flDiffusion, 0, 100) && in(q.flDensity, 0, 100) && in(q.flHFReference, 20, 20000);
     }
-    void configure(unsigned r, unsigned c) override { rate = r; ch = c; t.init(r, c, p.flDensity / 100); pre.init((unsigned)((uint64_t)r * 57 / 100 + 16), c); memset(hfz, 0, sizeof hfz); /* the last early reflection: 0.3 s * 1.89 */ update(); }
-    void flush(unsigned r, unsigned c)
+    bool configure(unsigned r, unsigned c) override
+    {
+        ReverbTank fresh_t;
+        Delay fresh_pre;
+        if (!fresh_t.init(r, c, p.flDensity / 100) || !fresh_pre.init((unsigned)((uint64_t)r * 57 / 100 + 16), c)) return false;
+        rate = r; ch = c;
+        std::swap(t, fresh_t);
+        std::swap(pre, fresh_pre);
+        memset(hfz, 0, sizeof hfz);   /* the last early reflection: 0.3 s * 1.89 */
+        update();
+        return true;
+    }
+    bool flush(unsigned r, unsigned c)
     {
         float dens;
         {
@@ -528,9 +594,9 @@ struct I3DL2Core final : FxCore {
             if (dl) pthread_mutex_unlock(dl);
         }
         ReverbTank fresh_t;
-        fresh_t.init(r, c, dens / 100);
+        if (!fresh_t.init(r, c, dens / 100)) return false;
         Delay fresh_pre;
-        fresh_pre.init((unsigned)((uint64_t)r * 57 / 100 + 16), c);
+        if (!fresh_pre.init((unsigned)((uint64_t)r * 57 / 100 + 16), c)) return false;
         pthread_mutex_t *dl = dev_lock();
         if (dl) pthread_mutex_lock(dl);
         rate = r; ch = c;
@@ -539,6 +605,7 @@ struct I3DL2Core final : FxCore {
         memset(hfz, 0, sizeof hfz);
         update();
         if (dl) pthread_mutex_unlock(dl);
+        return true;
     }
     void update()
     {
@@ -686,7 +753,7 @@ struct DmoState {
     tt::IUnknown *inner = nullptr;                                                  /* host non-delegating inner_unknown() for unwind-safe SelfPin */
     void (WINAPI *get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure (caller holds pm) */
     HRESULT (WINAPI *set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters (caller holds pm) */
-    void (*flush)(FxCore *core, unsigned rate, unsigned ch) = nullptr;      /* allocates delay lines off dev->dsp_lock, swaps under it */
+    bool (*flush)(FxCore *core, unsigned rate, unsigned ch) = nullptr;      /* allocates delay lines off dev->dsp_lock, swaps under it */
     tt::CallMutex m;   /* fiber-keyed recursive: the effect runs on the program's buffers under it, see UnwindLock */
     WAVEFORMATEX in = {}, out = {};
     bool in_set = false, out_set = false;
@@ -942,10 +1009,10 @@ public:
             tt::UnwindLock l(st->m);
             if (st->attached) return memcmp(&f, &st->in, sizeof f) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;   /* only the buffer's format */
             if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
+            if (!st->flush(st->core, f.nSamplesPerSec, f.nChannels)) return E_OUTOFMEMORY;
             old_held = st->drop_held_locked();
             if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
             st->in = f; st->in_float = (f.wFormatTag == 3); st->in_set = true;
-            st->flush(st->core, f.nSamplesPerSec, f.nChannels);
         }
         if (old_held) { tt::AppCall a; old_held->Release(); }
         return S_OK;
@@ -1031,11 +1098,11 @@ public:
         IMediaBuffer *old_held = nullptr;
         {
             tt::UnwindLock l(st->m);
-            old_held = st->drop_held_locked();
             if (st->in_set) {   /* drops the effect's tail without allocating under dev->dsp_lock */
                 unsigned r = st->attached && st->mix_rate ? st->mix_rate : st->in.nSamplesPerSec;
-                st->flush(st->core, r, st->in.nChannels);
+                if (!st->flush(st->core, r, st->in.nChannels)) return E_OUTOFMEMORY;
             }
+            old_held = st->drop_held_locked();
         }
         if (old_held) { tt::AppCall a; old_held->Release(); }
         return S_OK;
@@ -1223,9 +1290,14 @@ public:
                 o->Release();
                 return E_OUTOFMEMORY;
             }
-            mo->SetInputType(0, &mt, 0);
-            if (out_set) mo->SetOutputType(0, &mt, 0);
+            HRESULT hr_t = mo->SetInputType(0, &mt, 0);
+            if (hr_t == S_OK && out_set) hr_t = mo->SetOutputType(0, &mt, 0);
             tt_CoTaskMemFree(mt.pbFormat);
+            if (hr_t != S_OK) {
+                mo->Release();
+                o->Release();
+                return hr_t;
+            }
         }
         if (mo) mo->Release();
         IMediaObjectInPlace *cloned = nullptr;
@@ -1290,25 +1362,31 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
     ULONG WINAPI Release() override { return st->owner->Release(); }
-    HRESULT WINAPI GetParamCount(DWORD *n) override { if (!n) return E_POINTER; *n = st->nparams; return S_OK; }
+    HRESULT WINAPI GetParamCount(DWORD *n) override
+    {
+        if (!n) return E_POINTER;
+        DWORD count = st->nparams;
+        if (!tt_poke_copy(n, &count, sizeof count)) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetParamInfo(DWORD i, MP_PARAMINFO_ *info) override
     {
         if (!info) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
         const ParamDesc &d = st->params[i];
-        memset(info, 0, sizeof *info);
-        info->mpType = d.type;
-        info->mopCaps = 1;   /* MP_CAPS_CURVE_JUMP */
-        info->mpdMinValue = d.min; info->mpdMaxValue = d.max; info->mpdNeutralValue = d.def;
-        for (int k = 0; d.unit[k] && k < 31; k++) info->szUnitText[k] = (WCHAR)d.unit[k];
-        for (int k = 0; d.label[k] && k < 31; k++) info->szLabel[k] = (WCHAR)d.label[k];
+        MP_PARAMINFO_ out = {};
+        out.mpType = d.type;
+        out.mopCaps = 1;   /* MP_CAPS_CURVE_JUMP */
+        out.mpdMinValue = d.min; out.mpdMaxValue = d.max; out.mpdNeutralValue = d.def;
+        for (int k = 0; d.unit[k] && k < 31; k++) out.szUnitText[k] = (WCHAR)d.unit[k];
+        for (int k = 0; d.label[k] && k < 31; k++) out.szLabel[k] = (WCHAR)d.label[k];
+        if (!tt_poke_copy(info, &out, sizeof out)) return E_POINTER;
         return S_OK;
     }
     /* "label\0unit\0" (plus the names of enumerated values), CoTaskMemAlloc'd */
     HRESULT WINAPI GetParamText(DWORD i, WCHAR **text) override
     {
-        if (!text) return E_POINTER;
-        *text = nullptr;
+        if (!tt_probe_out_ptr((void **)text)) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
         const ParamDesc &d = st->params[i];
         size_t ll = strlen(d.label), ul = strlen(d.unit);
@@ -1318,21 +1396,31 @@ public:
         memset(t, 0, sz);
         for (size_t k = 0; k < ll; k++) t[k] = (WCHAR)d.label[k];
         for (size_t k = 0; k < ul; k++) t[ll + 1 + k] = (WCHAR)d.unit[k];
-        *text = t;
+        if (!tt_poke_copy(text, &t, sizeof t)) {
+            tt_CoTaskMemFree(t);
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT WINAPI GetNumTimeFormats(DWORD *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetNumTimeFormats(DWORD *n) override
+    {
+        DWORD one = 1;
+        if (!n || !tt_poke_copy(n, &one, sizeof one)) return E_POINTER;
+        return S_OK;
+    }
     HRESULT WINAPI GetSupportedTimeFormat(DWORD i, GUID *fmt) override
     {
         if (!fmt) return E_POINTER;
         if (i) return E_INVALIDARG;
-        *fmt = GUID_TIME_REFERENCE_;
+        if (!tt_poke_copy(fmt, &GUID_TIME_REFERENCE_, sizeof(GUID))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetCurrentTimeFormat(GUID *fmt, DWORD *unit) override
     {
         if (!fmt || !unit) return E_POINTER;
-        *fmt = GUID_TIME_REFERENCE_; *unit = 0;
+        DWORD z = 0;
+        if (!tt_mem_writable(fmt, sizeof(GUID)) || !tt_mem_writable(unit, sizeof(DWORD))) return E_POINTER;
+        if (!tt_poke_copy(fmt, &GUID_TIME_REFERENCE_, sizeof(GUID)) || !tt_poke_copy(unit, &z, sizeof z)) return E_POINTER;
         return S_OK;
     }
 };
@@ -1448,7 +1536,7 @@ public:
             memcpy(&p, w, sizeof p);
             return self->apply(&p);   /* caller holds dmo.st.pm */
         };
-        dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) { static_cast<Core *>(c)->flush(r, ch); };
+        dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) -> bool { return static_cast<Core *>(c)->flush(r, ch); };
         dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
             FxCore *c;
@@ -1530,7 +1618,7 @@ public:
             memcpy(&p, w, sizeof p);
             return static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->apply(&p);   /* under dmo.st.pm */
         };
-        dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) { static_cast<I3DL2Core *>(c)->flush(r, ch); };
+        dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) -> bool { return static_cast<I3DL2Core *>(c)->flush(r, ch); };
         dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
             auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));
             auto *n = new (std::nothrow) I3DL2Obj();

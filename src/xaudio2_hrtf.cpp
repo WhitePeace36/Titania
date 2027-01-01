@@ -5,6 +5,7 @@
 #include "xaudio2_internal.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include <new>
 
 #ifndef TT_NOSP
@@ -289,8 +290,11 @@ public:
         UINT32 in_rate = 0, out_rate = 0;
         if (!mono_float(in_s.pFormat, 1, &in_rate) || !mono_float(out_s.pFormat, 2, &out_rate) || in_rate != out_rate)
             return XAPO_E_FORMAT_UNSUPPORTED;
+        size_t need = (size_t)(16.7f * 3.0f * (float)in_rate / 1000.0f) + 2u;   /* the Large room */
+        for (int i = 0; i < COMBS; i++)
+            if (!tt::try_vec_grow(comb_[i], need)) return E_OUTOFMEMORY;
         rate_ = in_rate;
-        for (int i = 0; i < COMBS; i++) comb_[i].assign((size_t)(16.7f * 3.0f * (float)rate_ / 1000.0f) + 2, 0.0f);   /* the Large room */
+        for (int i = 0; i < COMBS; i++) comb_[i].assign(need, 0.0f);
         {   /* not real time: the current parameters and the room for this rate, before the first Process */
             HrtfGuard l(lock_);
             cur_ = pending_;

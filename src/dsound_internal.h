@@ -351,7 +351,7 @@ struct FxCore {
     void set_lock(pthread_mutex_t *l) { __atomic_store_n(&lock, l, __ATOMIC_RELEASE); }
     DmoState *dmo = nullptr;           /* the effect's DMO side (effects-as-DMOs below) */
     unsigned rate = 48000, ch = 2;
-    virtual void configure(unsigned r, unsigned c) = 0;   /* sizes the state; never called from the mix path */
+    virtual bool configure(unsigned r, unsigned c) = 0;   /* sizes the state; never called from the mix path */
     virtual void process(float *buf, UINT32 frames) = 0;
     virtual ~FxCore() { if (pin) fx_unpin(pin); }
 };

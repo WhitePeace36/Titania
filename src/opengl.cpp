@@ -3061,7 +3061,25 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
         *err = ERROR_INVALID_PIXEL_FORMAT;
         return nullptr;
     }
-    if (it == surfaces.end()) surfaces[hwnd] = s;
+    if (it == surfaces.end()) {
+        if (!tt::try_hash_insert_probe(surfaces)) {
+            EGLDisplay sdpy = s->edpy != EGL_NO_DISPLAY ? s->edpy : dpy;
+            h_eglDestroySurface(sdpy, s->surf);
+            s->surf = EGL_NO_SURFACE;
+            if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
+            if (s->wl_child) { tt_wl_child_destroy(s->wl_child); s->wl_child = nullptr; }
+            else if (s->wls && s->ww) {
+                void *d = tt_wl_detach_content_surface(s->ww, s->wls);
+                s->wls = nullptr;
+                if (d) tt_wl_destroy_detached_surface(d);
+            }
+            pthread_mutex_destroy(&s->swap_bind_lock);
+            delete s;
+            *err = ERROR_NOT_ENOUGH_MEMORY;
+            return nullptr;
+        }
+        surfaces[hwnd] = s;
+    }
     return s;
 }
 /* gl_lock held: sync a child GL subsurface's parent (reparenting), position, and visibility.
@@ -4307,8 +4325,19 @@ static WINAPI BOOL tt_wglSetPixelFormat(HDC dc, int i, const PFD *p)
         if (!fmts[i - 1].bitmap) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
         pthread_mutex_lock(&dc_fmt_lock);
         auto it = dc_format.find(dc);
+        DWORD err = 0;
         BOOL ok = it == dc_format.end() || it->second == i;
-        if (ok) { dc_format[dc] = i; __atomic_store_n(&dc_format_live, 1u, __ATOMIC_RELEASE); }
+        if (!ok) {
+            err = ERROR_INVALID_PIXEL_FORMAT;
+        } else if (it == dc_format.end()) {
+            if (!tt::try_hash_insert_probe(dc_format)) {
+                ok = FALSE;
+                err = ERROR_NOT_ENOUGH_MEMORY;
+            } else {
+                dc_format[dc] = i;
+                __atomic_store_n(&dc_format_live, 1u, __ATOMIC_RELEASE);
+            }
+        }
         pthread_mutex_unlock(&dc_fmt_lock);
         if (ok && __atomic_load_n(&gone_dcs_live, __ATOMIC_ACQUIRE)) {
             pthread_mutex_lock(&gl_lock);
@@ -4316,18 +4345,36 @@ static WINAPI BOOL tt_wglSetPixelFormat(HDC dc, int i, const PFD *p)
             __atomic_store_n(&gone_dcs_live, gone_dcs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&gl_lock);
         }
-        if (!ok) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+        if (!ok) tt_set_last_error(err);
         return ok;
     }
     pthread_mutex_lock(&gl_lock);
     auto it = win_format.find(w);
+    DWORD err = 0;
     BOOL ok = it == win_format.end() || it->second == i;   /* a window's pixel format is set once */
-    if (ok) {
-        win_format[w] = i; win_format_dc[w] = dc;
-        if (gone_dcs.erase(dc)) __atomic_store_n(&gone_dcs_live, gone_dcs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+    if (!ok) {
+        err = ERROR_INVALID_PIXEL_FORMAT;
+    } else {
+        auto dit = win_format_dc.find(w);
+        bool need_wf = (it == win_format.end());
+        bool need_dc = (dit == win_format_dc.end());
+        size_t b1 = 0, b2 = 0, need = 0;
+        bool probe_ok = (!need_wf || tt::hash_insert_probe_bytes(win_format, &b1)) &&
+                        (!need_dc || tt::hash_insert_probe_bytes(win_format_dc, &b2)) &&
+                        !__builtin_add_overflow(b1, b2, &need) &&
+                        (!need || tt::try_alloc_probe(need));
+        if (!probe_ok) {
+            ok = FALSE;
+            err = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
+            if (need_wf) win_format[w] = i;
+            if (need_dc) win_format_dc[w] = dc;
+            else dit->second = dc;
+            if (gone_dcs.erase(dc)) __atomic_store_n(&gone_dcs_live, gone_dcs.empty() ? 0u : 1u, __ATOMIC_RELEASE);
+        }
     }
     pthread_mutex_unlock(&gl_lock);
-    if (!ok) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+    if (!ok) tt_set_last_error(err);
     return ok;
 }
 static WINAPI int tt_wglGetPixelFormat(HDC dc)
@@ -4568,11 +4615,18 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
         return nullptr;
     }
     glctx *c = new (std::nothrow) glctx();
-    if (!c) { h_eglDestroyContext(edpy, e); return nullptr; }
+    if (!c) { h_eglDestroyContext(edpy, e); if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     c->magic = CTX_MAGIC; c->edpy = edpy; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->fmt = fmt; c->share = share;
     c->group = std::move(group);
     c->dbg_id = alloc_dbg_id();
     pthread_mutex_lock(&gl_lock);
+    if (!tt::try_hash_insert_probe(contexts)) {
+        pthread_mutex_unlock(&gl_lock);
+        h_eglDestroyContext(edpy, e);
+        delete c;
+        if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        return nullptr;
+    }
     contexts[c] = c;
     pthread_mutex_unlock(&gl_lock);
     if (!share) gl_save_skipped(true);
@@ -4652,7 +4706,7 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
         c = create_ctx(share_h, build_attrs(3, 2, true), api, fmt, &err, bi.is_bmp);
         used_compat_31 = (c != nullptr);
     }
-    if (!c && err != ERROR_INVALID_OPERATION_)
+    if (!c && err != ERROR_INVALID_OPERATION_ && err != ERROR_NOT_ENOUGH_MEMORY)
         c = create_ctx(share_h, build_attrs(major, minor, false), api, fmt, &err, bi.is_bmp);
     if (!c) { tt_set_last_error(err); return nullptr; }
     if (bi.is_bmp) { c->is_bitmap = true; c->bmp_w = bi.w; c->bmp_h = bi.h; c->bmp_bpp = bi.bpp; }
@@ -4680,8 +4734,9 @@ static WINAPI void *tt_wglCreateContext(HDC dc)
     /* a DC without a pixel format (SetPixelFormat first), as on Windows */
     if (!fmt) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     bmp_dc_info bi = query_bmp_dc(dc);
-    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, nullptr, bi.is_bmp);
-    if (!c) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
+    DWORD err = ERROR_INVALID_PIXEL_FORMAT;
+    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, &err, bi.is_bmp);
+    if (!c) { tt_set_last_error(err); return nullptr; }
     if (bi.is_bmp) { c->is_bitmap = true; c->bmp_w = bi.w; c->bmp_h = bi.h; c->bmp_bpp = bi.bpp; }
     return c;
 }
@@ -4992,6 +5047,32 @@ static WINAPI BOOL tt_wglCopyContext(void *ha, void *hb, UINT mask)
         src = ita->second;
         dst = itb->second;
     }
+    if (src != dst && mask != 0) {
+        pthread_mutex_lock(&dbg_lock);
+        auto sit = dbg_slots.find(src->dbg_id);
+        if (sit != dbg_slots.end()) {
+            gl_dbg_slot src_copy = sit->second;
+            auto dit = dbg_slots.find(dst->dbg_id);
+            if (dit == dbg_slots.end() && !tt::try_hash_insert_probe(dbg_slots)) {
+                pthread_mutex_unlock(&dbg_lock);
+                pthread_mutex_unlock(&gl_lock);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            gl_dbg_slot &ds = (dit != dbg_slots.end()) ? dit->second : dbg_slots[dst->dbg_id];
+            ds.dbg = src_copy.dbg;
+            ds.dbg_user = src_copy.dbg_user;
+            ds.dbg_amd = src_copy.dbg_amd;
+            ds.dbg_amd_user = src_copy.dbg_amd_user;
+        } else {
+            auto dit = dbg_slots.find(dst->dbg_id);
+            if (dit != dbg_slots.end()) {
+                dit->second.dbg = nullptr; dit->second.dbg_user = nullptr;
+                dit->second.dbg_amd = nullptr; dit->second.dbg_amd_user = nullptr;
+            }
+        }
+        pthread_mutex_unlock(&dbg_lock);
+    }
     if (have_st) {
         if (dst->has_pending_state) {
             /* Merge requested mask bits into dst->pending_state */
@@ -5012,25 +5093,6 @@ static WINAPI BOOL tt_wglCopyContext(void *ha, void *hb, UINT mask)
             dst->pending_state = st;
             dst->has_pending_state = true;
         }
-    }
-    if (src != dst && mask != 0) {
-        pthread_mutex_lock(&dbg_lock);
-        auto sit = dbg_slots.find(src->dbg_id);
-        if (sit != dbg_slots.end()) {
-            gl_dbg_slot src_copy = sit->second;
-            gl_dbg_slot &ds = dbg_slots[dst->dbg_id];
-            ds.dbg = src_copy.dbg;
-            ds.dbg_user = src_copy.dbg_user;
-            ds.dbg_amd = src_copy.dbg_amd;
-            ds.dbg_amd_user = src_copy.dbg_amd_user;
-        } else {
-            auto dit = dbg_slots.find(dst->dbg_id);
-            if (dit != dbg_slots.end()) {
-                dit->second.dbg = nullptr; dit->second.dbg_user = nullptr;
-                dit->second.dbg_amd = nullptr; dit->second.dbg_amd_user = nullptr;
-            }
-        }
-        pthread_mutex_unlock(&dbg_lock);
     }
     pthread_mutex_unlock(&gl_lock);
     return TRUE;
@@ -5120,8 +5182,16 @@ static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user)
     if (cb && !tt_code_callable((const void *)cb)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     uintptr_t id = cur_ctx->dbg_id;
     pthread_mutex_lock(&dbg_lock);
-    gl_dbg_slot &s = dbg_slots[id];
-    s.dbg = (app_debugproc)cb; s.dbg_user = user; s.core_set = cb != nullptr;
+    auto it = dbg_slots.find(id);
+    if (it != dbg_slots.end() || cb) {
+        if (it == dbg_slots.end() && !tt::try_hash_insert_probe(dbg_slots)) {
+            pthread_mutex_unlock(&dbg_lock);
+            gl_set_pending_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        gl_dbg_slot &s = (it != dbg_slots.end()) ? it->second : dbg_slots[id];
+        s.dbg = (app_debugproc)cb; s.dbg_user = user; s.core_set = cb != nullptr;
+    }
     pthread_mutex_unlock(&dbg_lock);
     { tt::NoSuspend ns; p_glDebugMessageCallback(cb ? host_debug : nullptr, cb ? (void *)id : nullptr); }
 }
@@ -5131,8 +5201,16 @@ static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *u
     if (cb && !tt_code_callable((const void *)cb)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     uintptr_t id = cur_ctx->dbg_id;
     pthread_mutex_lock(&dbg_lock);
-    gl_dbg_slot &s = dbg_slots[id];
-    s.dbg = (app_debugproc)cb; s.dbg_user = user; s.arb_set = cb != nullptr;
+    auto it = dbg_slots.find(id);
+    if (it != dbg_slots.end() || cb) {
+        if (it == dbg_slots.end() && !tt::try_hash_insert_probe(dbg_slots)) {
+            pthread_mutex_unlock(&dbg_lock);
+            gl_set_pending_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        gl_dbg_slot &s = (it != dbg_slots.end()) ? it->second : dbg_slots[id];
+        s.dbg = (app_debugproc)cb; s.dbg_user = user; s.arb_set = cb != nullptr;
+    }
     pthread_mutex_unlock(&dbg_lock);
     { tt::NoSuspend ns; p_glDebugMessageCallbackARB(cb ? host_debug : nullptr, cb ? (void *)id : nullptr); }
 }
@@ -5142,8 +5220,16 @@ static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user)
     if (cb && !tt_code_callable((const void *)cb)) { gl_set_pending_error(GL_INVALID_VALUE); return; }
     uintptr_t id = cur_ctx->dbg_id;
     pthread_mutex_lock(&dbg_lock);
-    gl_dbg_slot &s = dbg_slots[id];
-    s.dbg_amd = (app_debugproc_amd)cb; s.dbg_amd_user = user; s.amd_set = cb != nullptr;
+    auto it = dbg_slots.find(id);
+    if (it != dbg_slots.end() || cb) {
+        if (it == dbg_slots.end() && !tt::try_hash_insert_probe(dbg_slots)) {
+            pthread_mutex_unlock(&dbg_lock);
+            gl_set_pending_error(GL_OUT_OF_MEMORY);
+            return;
+        }
+        gl_dbg_slot &s = (it != dbg_slots.end()) ? it->second : dbg_slots[id];
+        s.dbg_amd = (app_debugproc_amd)cb; s.dbg_amd_user = user; s.amd_set = cb != nullptr;
+    }
     pthread_mutex_unlock(&dbg_lock);
     { tt::NoSuspend ns; p_glDebugMessageCallbackAMD(cb ? host_debug_amd : nullptr, cb ? (void *)id : nullptr); }
 }

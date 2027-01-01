@@ -6,16 +6,20 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
     using Obj::Obj;
     void destroy() override { delete this; }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation }); }
-    WINAPI __attribute__((noinline, cold)) Curve *edit_cow()
+    WINAPI __attribute__((noinline, cold)) Curve *edit_cow(size_t extra)
     {
-        auto nc = tt::try_make_shared<Curve>(*c);
-        if (!nc) return nullptr;
+        auto nc = tt::try_make_shared<Curve>();
+        size_t need = 0;
+        if (!nc || __builtin_add_overflow(c->segs.size(), extra, &need) || !tt::try_vec_grow(nc->segs, need))
+            return nullptr;
+        nc->segs.assign(c->segs.begin(), c->segs.end());
+        nc->begin = c->begin;
         c = std::move(nc);
         return c.get();
     }
-    inline __attribute__((always_inline)) Curve *edit()   /* under the lock */
+    inline __attribute__((always_inline)) Curve *edit(size_t extra = 0)   /* under the lock */
     {
-        if (__builtin_expect(c.use_count() > 1, 0)) return edit_cow();
+        if (__builtin_expect(c.use_count() > 1, 0)) return edit_cow(extra);
         return c.get();
     }
     HRESULT WINAPI add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
@@ -26,8 +30,10 @@ struct Animation final : Obj<IDCompAnimation, DCompKind::Animation> {
          * repeat needs something before it to repeat */
         if (!c->segs.empty() && (at < c->segs.back().at || (at == c->segs.back().at && kind != Curve::END) || c->segs.back().kind == Curve::END)) return E_INVALIDARG;
         if (kind == Curve::REPEAT && (c->segs.empty() || a <= 0 || a > at)) return E_INVALIDARG;
-        Curve *cv = edit();
+        Curve *cv = edit(1);
         if (!cv) return E_OUTOFMEMORY;
+        if (cv->segs.size() == cv->segs.capacity() && !tt::try_vec_grow(cv->segs, cv->segs.size() + 1u))
+            return E_OUTOFMEMORY;
         cv->segs.push_back({ at, kind, { a, b, d, e } });
         return S_OK;
     }

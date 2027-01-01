@@ -4575,6 +4575,73 @@ int tt_wl_test_sj_wsi(tt_window *win_in)
         bool lb_ok = (tmp.vk_x == 160 && tmp.vk_y == 0 && tmp.vk_w == 960 && tmp.vk_h == 720);
         if (snap_115 && snap_145 && lb_ok) bits |= 0x010;
 
+        /* Bit 7 (H71-WSI-01): DPI-unaware fullscreen runs resize_for_scale on fscale_preferred + dpi_cb_after
+         * AND on output_scale_changed_locked (surf_enter) without resizing non-fullscreen windows. */
+        {
+            bool sv_gdi_def = tmp.gdi_deferred;
+            struct wl_buffer *sv_att = tmp.attached_buf;
+            tmp.viewport = wp_viewporter_get_viewport(vp_mgr, s_top);
+            tmp.cfg_fullscreen = true;
+            tmp.app_w = 1920; tmp.app_h = 1080;
+            tmp.surf_w = 1670; tmp.surf_h = 939;
+            tmp.attached_surf_w = 1670; tmp.attached_surf_h = 939;
+            tmp.scale = 1.0; tmp.scale120 = 120;
+            update_vk_viewport(&tmp);
+            bool pre_bar = (tmp.vk_w == 1669 && tmp.vk_h == 939 && !content_covers_parent_opaque(&tmp));
+            test_fscale_preferred(&tmp, 138);
+            tt_wl_unlock();
+            dpi_cb_after();
+            tt_wl_lock();
+            bool post_fscale = (tmp.vk_x == 0 && tmp.vk_y == 0 && tmp.vk_w == 1670 && tmp.vk_h == 939 &&
+                                content_covers_parent_opaque(&tmp));
+
+            /* Output move (surf_enter -> output_scale_changed_locked) onto 145% monitor */
+            tt_monitor m_b = {};
+            m_b.id = 99;
+            m_b.output = (struct wl_output *)(uintptr_t)0xBEEFu;
+            m_b.scale = 1.45;
+            m_b.scale120 = 174;
+            bool post_enter = false;
+            if (tt::try_vec_grow(wl.monitors, wl.monitors.size() + 1)) {
+                wl.monitors.push_back(&m_b);
+                wl.nmonitors = (int)wl.monitors.size();
+                tmp.out_last = (struct wl_output *)(uintptr_t)0xAAAAu;
+                test_fscale_preferred(&tmp, 120);
+                tt_wl_unlock();
+                dpi_cb_after();
+                tt_wl_lock();
+                tmp.app_w = 2560; tmp.app_h = 1440;
+                tmp.surf_w = 1766; tmp.surf_h = 993;
+                tmp.attached_surf_w = 1766; tmp.attached_surf_h = 993;
+                update_vk_viewport(&tmp);
+                bool enter_pre = (tmp.vk_w == 1765 && tmp.vk_h == 993 && !content_covers_parent_opaque(&tmp));
+                surface_listener.enter(&tmp, tmp.surface, (struct wl_output *)m_b.output);
+                post_enter = enter_pre && tmp.vk_x == 0 && tmp.vk_y == 0 && tmp.vk_w == 1766 && tmp.vk_h == 993 &&
+                             content_covers_parent_opaque(&tmp);
+                wl.monitors.pop_back();
+                wl.nmonitors = (int)wl.monitors.size();
+                tmp.out_last = NULL;
+                tmp.nouts = 0;
+            }
+
+            /* DPI-unaware non-fullscreen must NOT resize surf_w on preferred_scale */
+            tmp.cfg_fullscreen = false;
+            tmp.app_w = 800; tmp.app_h = 600;
+            tmp.surf_w = 800; tmp.surf_h = 600;
+            tmp.scale = 1.0; tmp.scale120 = 120;
+            test_fscale_preferred(&tmp, 180);
+            tt_wl_unlock();
+            dpi_cb_after();
+            tt_wl_lock();
+            bool win_unchanged = (tmp.surf_w == 800 && tmp.surf_h == 600);
+            tmp.scale = 1.0; tmp.scale120 = 0;
+            if (tmp.viewport) { wp_viewport_destroy(tmp.viewport); tmp.viewport = NULL; }
+            tmp.gdi[0].busy = 0;
+            tmp.gdi_deferred = sv_gdi_def;
+            tmp.attached_buf = sv_att;
+            if (pre_bar && post_fscale && post_enter && win_unchanged) bits |= 0x080;
+        }
+
         /* Bit 5 (SJ-WSI-02 detach): detaching GL content surface resets opaque/presented and flushes deferred GDI */
         tmp.app_w = tmp.surf_w = tmp.attached_surf_w = tmp.vk_w = 1920;
         tmp.app_h = tmp.surf_h = tmp.attached_surf_h = tmp.vk_h = 1080;

@@ -442,7 +442,7 @@ static void attach_background_buf(struct tt_wl_window *ww, bool allow_unlock)
         __atomic_store_n(&ww->attached_buf, ww->bg->b, __ATOMIC_RELEASE);
         ww->attached_surf_w = ww->surf_w;
         ww->attached_surf_h = ww->surf_h;
-        wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+        if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
     } else {
         int bw = ww->surf_w, bh = ww->surf_h;
         if (ww->bg && ww->attached_buf == ww->bg->b && ww->bg_fill == fill &&
@@ -3164,7 +3164,7 @@ void tt_wl::dpi_cb_after(void)
     resizes.swap(pending_scale_resizes);
     __atomic_store_n(&pending_dpi_count, 0, __ATOMIC_RELEASE);
     for (struct tt_wl_window *ww : resizes) {
-        if (!ww->win || ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) continue;
+        if (!ww->win || ww->is_popup || ww->is_layer || (!tt_user32::proc_dpi_aware() && !ww->cfg_fullscreen)) continue;
         double ds = dpi_scale_locked(ww);
         pending_cfg_note cfg = {};
         if (resize_for_scale_impl(ww, ds, true, &cfg)) {
@@ -3193,13 +3193,14 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
             ww->scale120 = scale120;
             ww->scale = s;
             if (wl.pointer_focus == ww) cursor_scale_changed();
-            if (!ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
+            bool dpi_aware = tt_user32::proc_dpi_aware();
+            if (!ww->is_popup && !ww->is_layer && (dpi_aware || ww->cfg_fullscreen)) {
                 if ((pending_scale_resizes.empty() || pending_scale_resizes.back() != ww) &&
                     tt::try_vec_grow(pending_scale_resizes, pending_scale_resizes.size() + 1)) {
                     pending_scale_resizes.push_back(ww);
                     __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
                 }
-                if (ww->win && ww->shown && ww->out_last) {
+                if (dpi_aware && ww->win && ww->shown && ww->out_last) {
                     uint32_t dpi = (scale120 * 4u + 2u) / 5u;
                     if (tt::try_vec_grow(pending_dpi_notes, pending_dpi_notes.size() + 1)) {
                         pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });

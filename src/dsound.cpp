@@ -1824,12 +1824,12 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
             r = DSERR_OUTOFMEMORY;
         }
         if (r == S_OK && (st->descs[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { release_fx_ref(box); r = DSERR_FXUNAVAILABLE; }
+        if (r == S_OK && core && !core->configure(dev->rate, fmt.ch)) { release_fx_ref(box); r = DSERR_OUTOFMEMORY; }
         if (r != S_OK) {
             if (hr == DS_OK_) hr = r;
             st->res_buf[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
             continue;
         }
-        if (core) core->configure(dev->rate, fmt.ch);
         st->res_buf[i] = DSFXR_LOCSOFTWARE;
         st->slots.push_back(FxSlot{ st->descs[i].guidDSFXClass, std::move(box) });
     }

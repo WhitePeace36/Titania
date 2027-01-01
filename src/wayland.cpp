@@ -1065,10 +1065,11 @@ extern void tt_user_on_window_monitor(HWND h, int mon_id);
 namespace tt_wl { bool resize_for_scale_locked(struct tt_wl_window *ww, double ds); }
 static void output_scale_changed_locked(struct tt_wl_window *ww, int oi, bool *need_flush, tt_window **notify_win, uint32_t *notify_dpi)
 {
-    if (ww->is_popup || ww->is_layer || !tt_user32::proc_dpi_aware()) return;
+    bool dpi_aware = tt_user32::proc_dpi_aware();
+    if (ww->is_popup || ww->is_layer || (!dpi_aware && !ww->cfg_fullscreen)) return;
     double ds = dpi_scale_locked(ww);
     if (resize_for_scale_locked(ww, ds)) *need_flush = true;
-    if (ww->win && ww->shown) {
+    if (dpi_aware && ww->win && ww->shown) {
         tt_monitor *m = wl.monitors[oi];
         uint32_t s120 = (m && m->scale120) ? m->scale120 : ww->scale120;
         double ms = (m && m->scale > 0.0) ? m->scale : ds;
