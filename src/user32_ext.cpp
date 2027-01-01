@@ -76,9 +76,13 @@ static WINAPI int tt_LoadStringW(HINSTANCE inst, UINT id, LPWSTR buf, int n)
         return 0;
     }
     if (len > n - 1) len = n - 1;
-    if (!tt_mem_writable(buf, ((size_t)len + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memcpy(buf, s, (size_t)len * 2);
-    buf[len] = 0;
+    WCHAR nul = 0;
+    if (!tt_mem_writable(buf, ((size_t)len + 1) * sizeof(WCHAR)) ||
+        (len && !tt_poke_copy(buf, s, (size_t)len * 2)) ||
+        !tt_poke_copy(buf + len, &nul, sizeof(nul))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return len;
 }
 static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
@@ -101,9 +105,13 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
     int r = tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, tmp.data(), (int)cap);
     if (r <= 0) tmp[cap - 1] = 0;
     size_t out_len = strnlen(tmp.data(), cap - 1);
-    if (!tt_mem_writable(buf, out_len + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (out_len) memcpy(buf, tmp.data(), out_len);
-    buf[out_len] = 0;
+    char nul = 0;
+    if (!tt_mem_writable(buf, out_len + 1) ||
+        (out_len && !tt_poke_copy(buf, tmp.data(), out_len)) ||
+        !tt_poke_copy(buf + out_len, &nul, 1)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return (int)out_len;
 }
 
@@ -221,8 +229,11 @@ static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
         }
     }
     if (!e.empty()) {
-        if (!tt_probe_write_array(out, e.size(), sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-        memcpy(out, e.data(), e.size() * sizeof(ACCEL_));   /* (outside the lock: out is the caller's memory) */
+        if (!tt_probe_write_array(out, e.size(), sizeof(ACCEL_)) ||
+            !tt_poke_copy(out, e.data(), e.size() * sizeof(ACCEL_))) {   /* (outside the lock: out is the caller's memory) */
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
     }
     return (int)e.size();
 }

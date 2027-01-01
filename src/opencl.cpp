@@ -202,9 +202,7 @@ typedef void (*host_cl_svm_free_fn)(cl_command_queue, cl_uint, void *[], void *)
 static inline bool set_err_safe(cl_int *errcode_ret, cl_int err)
 {
     if (!errcode_ret) return true;
-    if (!tt_mem_writable(errcode_ret, sizeof(cl_int))) return false;
-    memcpy(errcode_ret, &err, sizeof(cl_int));
-    return true;
+    return tt_poke_copy(errcode_ret, &err, sizeof(cl_int));
 }
 
 static inline bool probe_out_err(cl_int *errcode_ret)
@@ -235,8 +233,7 @@ static inline bool probe_wait_list(cl_uint num_events, const cl_event *wait_list
         if (!tt_probe_read_array(wait_list, num_events, sizeof(cl_event))) return false;
         for (cl_uint i = 0; i < num_events; i++) {
             cl_event ev = nullptr;
-            memcpy(&ev, wait_list + i, sizeof(ev));
-            if (!valid_cl_obj(ev)) return false;
+            if (!tt_peek_copy(&ev, wait_list + i, sizeof(ev)) || !valid_cl_obj(ev)) return false;
         }
     }
     if (out_event && !tt_mem_writable(out_event, sizeof(cl_event))) return false;
@@ -250,8 +247,7 @@ static bool probe_obj_array(const T *arr, cl_uint count)
     if (!tt_probe_read_array(arr, count, sizeof(T))) return false;
     for (cl_uint i = 0; i < count; i++) {
         T obj = nullptr;
-        memcpy(&obj, arr + i, sizeof(obj));
-        if (!valid_cl_obj(obj)) return false;
+        if (!tt_peek_copy(&obj, arr + i, sizeof(obj)) || !valid_cl_obj(obj)) return false;
     }
     return true;
 }
@@ -473,11 +469,10 @@ static cl_int filter_extension_string(const char *host_exts, size_t param_value_
         p = end;
     }
     size_t need = out.size() + 1;
-    if (param_value_size_ret) memcpy(param_value_size_ret, &need, sizeof(need));
+    if (param_value_size_ret && !tt_poke_copy(param_value_size_ret, &need, sizeof(need))) return CL_INVALID_VALUE;
     if (!param_value) return CL_SUCCESS;
     if (param_value_size < need) return CL_INVALID_VALUE;
-    memcpy(param_value, out.c_str(), need);
-    return CL_SUCCESS;
+    return tt_poke_copy(param_value, out.c_str(), need) ? CL_SUCCESS : CL_INVALID_VALUE;
 }
 
 static cl_int filter_extensions_with_version(const cl_name_version *raw, size_t count,
@@ -495,10 +490,10 @@ static cl_int filter_extensions_with_version(const cl_name_version *raw, size_t 
     size_t need = 0;
     if (__builtin_mul_overflow(kept.size(), sizeof(cl_name_version), &need))
         return CL_OUT_OF_HOST_MEMORY;
-    if (param_value_size_ret) memcpy(param_value_size_ret, &need, sizeof(need));
+    if (param_value_size_ret && !tt_poke_copy(param_value_size_ret, &need, sizeof(need))) return CL_INVALID_VALUE;
     if (!param_value) return CL_SUCCESS;
     if (param_value_size < need) return CL_INVALID_VALUE;
-    if (need > 0) memcpy(param_value, kept.data(), need);
+    if (need > 0 && !tt_poke_copy(param_value, kept.data(), need)) return CL_INVALID_VALUE;
     return CL_SUCCESS;
 }
 
@@ -1048,7 +1043,7 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
     if (!host_clGetPlatformIDs) {
         if (num_platforms) {
             cl_uint zero = 0;
-            memcpy(num_platforms, &zero, sizeof(zero));
+            (void)tt_poke_copy(num_platforms, &zero, sizeof(zero));
         }
         return CL_PLATFORM_NOT_FOUND_KHR;
     }
@@ -1058,7 +1053,7 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
     if (r == CL_PLATFORM_NOT_FOUND_KHR) {
         if (num_platforms) {
             cl_uint zero = 0;
-            memcpy(num_platforms, &zero, sizeof(zero));
+            (void)tt_poke_copy(num_platforms, &zero, sizeof(zero));
         }
         return r;
     }
@@ -1074,10 +1069,10 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
     static std::atomic<bool> icds_refreshed{false};
     if (!icds_refreshed.exchange(true, std::memory_order_acq_rel))
         tt_nostop_refresh();
-    if (num_platforms) memcpy(num_platforms, &n, sizeof(n));
+    if (num_platforms && !tt_poke_copy(num_platforms, &n, sizeof(n))) return CL_INVALID_VALUE;
     cl_uint copy_n = n < cap ? n : cap;
-    if (platforms && copy_n > 0)
-        memcpy(platforms, tmp.get(), (size_t)copy_n * sizeof(cl_platform_id));
+    if (platforms && copy_n > 0 && !tt_poke_copy(platforms, tmp.get(), (size_t)copy_n * sizeof(cl_platform_id)))
+        return CL_INVALID_VALUE;
     return CL_SUCCESS;
 }
 
@@ -1122,7 +1117,7 @@ static WINAPI cl_int tt_clGetPlatformInfo(cl_platform_id platform, cl_platform_i
     cl_int r = host_clGetPlatformInfo(platform, param_name, param_value_size, param_value,
                                       param_value_size_ret ? &sz_ret : nullptr);
     if (r == CL_SUCCESS && param_value_size_ret)
-        memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+        (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1153,10 +1148,10 @@ static WINAPI cl_int tt_clGetDeviceIDs(cl_platform_id platform, cl_device_type d
         r = host_clGetDeviceIDs(platform, device_type, cap, tmp.get(), &n);
         if (r != CL_SUCCESS) return r;
     }
-    if (num_devices) memcpy(num_devices, &n, sizeof(n));
+    if (num_devices && !tt_poke_copy(num_devices, &n, sizeof(n))) return CL_INVALID_VALUE;
     cl_uint copy_n = n < cap ? n : cap;
-    if (devices && copy_n > 0)
-        memcpy(devices, tmp.get(), (size_t)copy_n * sizeof(cl_device_id));
+    if (devices && copy_n > 0 && !tt_poke_copy(devices, tmp.get(), (size_t)copy_n * sizeof(cl_device_id)))
+        return CL_INVALID_VALUE;
     return CL_SUCCESS;
 }
 
@@ -1201,7 +1196,7 @@ static WINAPI cl_int tt_clGetDeviceInfo(cl_device_id device, cl_device_info para
     cl_int r = host_clGetDeviceInfo(device, param_name, param_value_size, param_value,
                                     param_value_size_ret ? &sz_ret : nullptr);
     if (r == CL_SUCCESS && param_value_size_ret)
-        memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+        (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1215,7 +1210,7 @@ static WINAPI cl_int tt_clCreateSubDevices(cl_device_id in_device, const cl_devi
     if (!host_clCreateSubDevices || !valid_cl_obj(in_device)) return CL_INVALID_DEVICE;
     cl_uint n = 0;
     cl_int r = host_clCreateSubDevices(in_device, properties, num_devices, out_devices, num_devices_ret ? &n : nullptr);
-    if (r == CL_SUCCESS && num_devices_ret) memcpy(num_devices_ret, &n, sizeof(n));
+    if (r == CL_SUCCESS && num_devices_ret) (void)tt_poke_copy(num_devices_ret, &n, sizeof(n));
     return r;
 }
 
@@ -1253,8 +1248,8 @@ static WINAPI cl_int tt_clGetDeviceAndHostTimer(cl_device_id device, cl_ulong *d
     cl_ulong dt = 0, ht = 0;
     cl_int r = host_clGetDeviceAndHostTimer(device, &dt, &ht);
     if (r == CL_SUCCESS) {
-        memcpy(device_timestamp, &dt, sizeof(dt));
-        memcpy(host_timestamp, &ht, sizeof(ht));
+        (void)tt_poke_copy(device_timestamp, &dt, sizeof(dt));
+        (void)tt_poke_copy(host_timestamp, &ht, sizeof(ht));
     }
     return r;
 }
@@ -1266,7 +1261,7 @@ static WINAPI cl_int tt_clGetHostTimer(cl_device_id device, cl_ulong *host_times
     if (!host_clGetHostTimer || !valid_cl_obj(device)) return CL_INVALID_DEVICE;
     cl_ulong ht = 0;
     cl_int r = host_clGetHostTimer(device, &ht);
-    if (r == CL_SUCCESS) memcpy(host_timestamp, &ht, sizeof(ht));
+    if (r == CL_SUCCESS) (void)tt_poke_copy(host_timestamp, &ht, sizeof(ht));
     return r;
 }
 
@@ -1294,8 +1289,7 @@ static WINAPI cl_context tt_clCreateContext(const cl_context_properties *propert
     }
     for (cl_uint i = 0; i < num_devices; i++) {
         cl_device_id d = nullptr;
-        memcpy(&d, devices + i, sizeof(d));
-        if (!valid_cl_obj(d)) {
+        if (!tt_peek_copy(&d, devices + i, sizeof(d)) || !valid_cl_obj(d)) {
             set_err_safe(errcode_ret, CL_INVALID_DEVICE);
             return nullptr;
         }
@@ -1433,7 +1427,7 @@ static WINAPI cl_int tt_clGetContextInfo(cl_context context, cl_context_info par
     size_t sz_ret = 0;
     cl_int r = host_clGetContextInfo(context, param_name, param_value_size, param_value,
                                      param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1509,7 +1503,7 @@ static WINAPI cl_int tt_clGetCommandQueueInfo(cl_command_queue command_queue, cl
     size_t sz_ret = 0;
     cl_int r = host_clGetCommandQueueInfo(command_queue, param_name, param_value_size, param_value,
                                           param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1523,7 +1517,7 @@ static WINAPI cl_int tt_clSetCommandQueueProperty(cl_command_queue command_queue
     if (!host_clSetCommandQueueProperty) return CL_INVALID_QUEUE_PROPERTIES;
     cl_command_queue_properties old_p = 0;
     cl_int r = host_clSetCommandQueueProperty(command_queue, properties, enable, old_properties ? &old_p : nullptr);
-    if (r == CL_SUCCESS && old_properties) memcpy(old_properties, &old_p, sizeof(old_p));
+    if (r == CL_SUCCESS && old_properties) (void)tt_poke_copy(old_properties, &old_p, sizeof(old_p));
     return r;
 }
 
@@ -1802,7 +1796,7 @@ static WINAPI cl_mem tt_clCreatePipe(cl_context context, cl_mem_flags flags, cl_
     if (properties) {
         if (!probe_zero_term_pairs(properties)) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
         cl_pipe_properties first = 0;
-        memcpy(&first, properties, sizeof(first));
+        if (!tt_peek_copy(&first, properties, sizeof(first))) { set_err_safe(errcode_ret, CL_INVALID_PROPERTY); return nullptr; }
         /* Per OpenCL 2.0-3.0 spec, no pipe properties are defined; non-empty list is invalid. */
         if (first != 0) { set_err_safe(errcode_ret, CL_INVALID_VALUE); return nullptr; }
     }
@@ -1841,7 +1835,7 @@ static WINAPI cl_int tt_clGetSupportedImageFormats(cl_context context, cl_mem_fl
     cl_uint n = 0;
     cl_int r = host_clGetSupportedImageFormats(context, flags, image_type, num_entries, image_formats,
                                                num_image_formats ? &n : nullptr);
-    if (r == CL_SUCCESS && num_image_formats) memcpy(num_image_formats, &n, sizeof(n));
+    if (r == CL_SUCCESS && num_image_formats) (void)tt_poke_copy(num_image_formats, &n, sizeof(n));
     return r;
 }
 
@@ -1854,7 +1848,7 @@ static WINAPI cl_int tt_clGetMemObjectInfo(cl_mem memobj, cl_mem_info param_name
     size_t sz_ret = 0;
     cl_int r = host_clGetMemObjectInfo(memobj, param_name, param_value_size, param_value,
                                        param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1867,7 +1861,7 @@ static WINAPI cl_int tt_clGetImageInfo(cl_mem image, cl_image_info param_name,
     size_t sz_ret = 0;
     cl_int r = host_clGetImageInfo(image, param_name, param_value_size, param_value,
                                    param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1880,7 +1874,7 @@ static WINAPI cl_int tt_clGetPipeInfo(cl_mem pipe, cl_pipe_info param_name,
     size_t sz_ret = 0;
     cl_int r = host_clGetPipeInfo(pipe, param_name, param_value_size, param_value,
                                   param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1966,7 +1960,7 @@ static WINAPI cl_int tt_clGetSamplerInfo(cl_sampler sampler, cl_sampler_info par
     size_t sz_ret = 0;
     cl_int r = host_clGetSamplerInfo(sampler, param_name, param_value_size, param_value,
                                      param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -1985,10 +1979,9 @@ static WINAPI cl_program tt_clCreateProgramWithSource(cl_context context, cl_uin
     }
     for (cl_uint i = 0; i < count; i++) {
         const char *s = nullptr;
-        memcpy(&s, strings + i, sizeof(s));
         size_t slen = 0;
-        if (lengths) memcpy(&slen, lengths + i, sizeof(slen));
-        if (!s) {
+        if (!tt_peek_copy(&s, strings + i, sizeof(s)) ||
+            (lengths && !tt_peek_copy(&slen, lengths + i, sizeof(slen))) || !s) {
             set_err_safe(errcode_ret, CL_INVALID_VALUE);
             return nullptr;
         }
@@ -2034,9 +2027,9 @@ static WINAPI cl_program tt_clCreateProgramWithBinary(cl_context context, cl_uin
     for (cl_uint i = 0; i < num_devices; i++) {
         size_t blen = 0;
         const unsigned char *bptr = nullptr;
-        memcpy(&blen, lengths + i, sizeof(blen));
-        memcpy(&bptr, binaries + i, sizeof(bptr));
-        if (blen == 0 || !bptr || !tt_mem_readable(bptr, blen)) {
+        if (!tt_peek_copy(&blen, lengths + i, sizeof(blen)) ||
+            !tt_peek_copy(&bptr, binaries + i, sizeof(bptr)) ||
+            blen == 0 || !bptr || !tt_mem_readable(bptr, blen)) {
             set_err_safe(errcode_ret, CL_INVALID_VALUE);
             return nullptr;
         }
@@ -2149,8 +2142,8 @@ static WINAPI cl_int tt_clCompileProgram(cl_program program, cl_uint num_devices
         if (!probe_obj_array(input_headers, num_input_headers)) return CL_INVALID_PROGRAM;
         for (cl_uint i = 0; i < num_input_headers; i++) {
             const char *hname = nullptr;
-            memcpy(&hname, header_include_names + i, sizeof(hname));
-            if (!probe_cstr(hname)) return CL_INVALID_VALUE;
+            if (!tt_peek_copy(&hname, header_include_names + i, sizeof(hname)) || !probe_cstr(hname))
+                return CL_INVALID_VALUE;
         }
     }
     cl_ensure_host();
@@ -2261,7 +2254,7 @@ static WINAPI cl_int tt_clGetProgramInfo(cl_program program, cl_program_info par
     size_t sz_ret = 0;
     cl_int r = host_clGetProgramInfo(program, param_name, param_value_size, param_value,
                                      param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2277,7 +2270,7 @@ static WINAPI cl_int tt_clGetProgramBuildInfo(cl_program program, cl_device_id d
     size_t sz_ret = 0;
     cl_int r = host_clGetProgramBuildInfo(program, device, param_name, param_value_size, param_value,
                                           param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2307,7 +2300,7 @@ static WINAPI cl_int tt_clCreateKernelsInProgram(cl_program program, cl_uint num
     if (!host_clCreateKernelsInProgram || !valid_cl_obj(program)) return CL_INVALID_PROGRAM;
     cl_uint n = 0;
     cl_int r = host_clCreateKernelsInProgram(program, num_kernels, kernels, num_kernels_ret ? &n : nullptr);
-    if (r == CL_SUCCESS && num_kernels_ret) memcpy(num_kernels_ret, &n, sizeof(n));
+    if (r == CL_SUCCESS && num_kernels_ret) (void)tt_poke_copy(num_kernels_ret, &n, sizeof(n));
     return r;
 }
 
@@ -2372,7 +2365,7 @@ static WINAPI cl_int tt_clGetKernelInfo(cl_kernel kernel, cl_kernel_info param_n
     size_t sz_ret = 0;
     cl_int r = host_clGetKernelInfo(kernel, param_name, param_value_size, param_value,
                                     param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2385,7 +2378,7 @@ static WINAPI cl_int tt_clGetKernelArgInfo(cl_kernel kernel, cl_uint arg_indx, c
     size_t sz_ret = 0;
     cl_int r = host_clGetKernelArgInfo(kernel, arg_indx, param_name, param_value_size, param_value,
                                        param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2401,7 +2394,7 @@ static WINAPI cl_int tt_clGetKernelWorkGroupInfo(cl_kernel kernel, cl_device_id 
     size_t sz_ret = 0;
     cl_int r = host_clGetKernelWorkGroupInfo(kernel, device, param_name, param_value_size, param_value,
                                              param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2419,7 +2412,7 @@ static WINAPI cl_int tt_clGetKernelSubGroupInfo(cl_kernel kernel, cl_device_id d
     size_t sz_ret = 0;
     cl_int r = host_clGetKernelSubGroupInfo(kernel, device, param_name, input_value_size, input_value,
                                             param_value_size, param_value, param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2435,8 +2428,7 @@ static WINAPI cl_int tt_clWaitForEvents(cl_uint num_events, const cl_event *even
     if (!host_clWaitForEvents) return CL_INVALID_EVENT;
     for (cl_uint i = 0; i < num_events; i++) {
         cl_event ev = nullptr;
-        memcpy(&ev, event_list + i, sizeof(ev));
-        if (!valid_cl_obj(ev)) return CL_INVALID_EVENT;
+        if (!tt_peek_copy(&ev, event_list + i, sizeof(ev)) || !valid_cl_obj(ev)) return CL_INVALID_EVENT;
     }
     return host_clWaitForEvents(num_events, event_list);
 }
@@ -2450,7 +2442,7 @@ static WINAPI cl_int tt_clGetEventInfo(cl_event event, cl_event_info param_name,
     size_t sz_ret = 0;
     cl_int r = host_clGetEventInfo(event, param_name, param_value_size, param_value,
                                    param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2510,7 +2502,7 @@ static WINAPI cl_int tt_clGetEventProfilingInfo(cl_event event, cl_profiling_inf
     size_t sz_ret = 0;
     cl_int r = host_clGetEventProfilingInfo(event, param_name, param_value_size, param_value,
                                             param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -2544,7 +2536,7 @@ static WINAPI cl_int tt_clEnqueueReadBuffer(cl_command_queue command_queue, cl_m
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueReadBuffer(command_queue, buffer, blocking_read, offset, size, ptr,
                                         num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2636,9 +2628,10 @@ static WINAPI cl_int tt_clEnqueueReadBufferRect(cl_command_queue command_queue, 
         !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     size_t boff[3], hoff[3], reg[3];
-    memcpy(boff, buffer_offset, sizeof(boff));
-    memcpy(hoff, host_offset, sizeof(hoff));
-    memcpy(reg, region, sizeof(reg));
+    if (!tt_peek_copy(boff, buffer_offset, sizeof(boff)) ||
+        !tt_peek_copy(hoff, host_offset, sizeof(hoff)) ||
+        !tt_peek_copy(reg, region, sizeof(reg)))
+        return CL_INVALID_VALUE;
     if (!probe_rect_host_ptr(ptr, hoff, reg, host_row_pitch, host_slice_pitch, true))
         return CL_INVALID_VALUE;
     cl_ensure_host();
@@ -2648,7 +2641,7 @@ static WINAPI cl_int tt_clEnqueueReadBufferRect(cl_command_queue command_queue, 
     cl_int r = host_clEnqueueReadBufferRect(command_queue, buffer, blocking_read, boff, hoff, reg,
                                             buffer_row_pitch, buffer_slice_pitch, host_row_pitch, host_slice_pitch,
                                             ptr, num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2665,7 +2658,7 @@ static WINAPI cl_int tt_clEnqueueWriteBuffer(cl_command_queue command_queue, cl_
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueWriteBuffer(command_queue, buffer, blocking_write, offset, size, ptr,
                                          num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2684,9 +2677,10 @@ static WINAPI cl_int tt_clEnqueueWriteBufferRect(cl_command_queue command_queue,
         !tt_probe_read_array(region, 3, sizeof(size_t)))
         return CL_INVALID_VALUE;
     size_t boff[3], hoff[3], reg[3];
-    memcpy(boff, buffer_offset, sizeof(boff));
-    memcpy(hoff, host_offset, sizeof(hoff));
-    memcpy(reg, region, sizeof(reg));
+    if (!tt_peek_copy(boff, buffer_offset, sizeof(boff)) ||
+        !tt_peek_copy(hoff, host_offset, sizeof(hoff)) ||
+        !tt_peek_copy(reg, region, sizeof(reg)))
+        return CL_INVALID_VALUE;
     if (!probe_rect_host_ptr(ptr, hoff, reg, host_row_pitch, host_slice_pitch, false))
         return CL_INVALID_VALUE;
     cl_ensure_host();
@@ -2696,7 +2690,7 @@ static WINAPI cl_int tt_clEnqueueWriteBufferRect(cl_command_queue command_queue,
     cl_int r = host_clEnqueueWriteBufferRect(command_queue, buffer, blocking_write, boff, hoff, reg,
                                              buffer_row_pitch, buffer_slice_pitch, host_row_pitch, host_slice_pitch,
                                              ptr, num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2713,7 +2707,7 @@ static WINAPI cl_int tt_clEnqueueFillBuffer(cl_command_queue command_queue, cl_m
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueFillBuffer(command_queue, buffer, pattern, pattern_size, offset, size,
                                         num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2729,7 +2723,7 @@ static WINAPI cl_int tt_clEnqueueCopyBuffer(cl_command_queue command_queue, cl_m
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueCopyBuffer(command_queue, src_buffer, dst_buffer, src_offset, dst_offset, size,
                                         num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2753,7 +2747,7 @@ static WINAPI cl_int tt_clEnqueueCopyBufferRect(cl_command_queue command_queue, 
     cl_int r = host_clEnqueueCopyBufferRect(command_queue, src_buffer, dst_buffer, src_origin, dst_origin, region,
                                             src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
                                             num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2769,8 +2763,8 @@ static WINAPI cl_int tt_clEnqueueReadImage(cl_command_queue command_queue, cl_me
         !tt_mem_writable(ptr, 1))
         return CL_INVALID_VALUE;
     size_t org[3], reg[3];
-    memcpy(org, origin, sizeof(org));
-    memcpy(reg, region, sizeof(reg));
+    if (!tt_peek_copy(org, origin, sizeof(org)) || !tt_peek_copy(reg, region, sizeof(reg)))
+        return CL_INVALID_VALUE;
     if (reg[0] == 0 || reg[1] == 0 || reg[2] == 0) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueReadImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2779,7 +2773,7 @@ static WINAPI cl_int tt_clEnqueueReadImage(cl_command_queue command_queue, cl_me
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueReadImage(command_queue, image, blocking_read, org, reg, row_pitch, slice_pitch,
                                        ptr, num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2796,8 +2790,8 @@ static WINAPI cl_int tt_clEnqueueWriteImage(cl_command_queue command_queue, cl_m
         !tt_mem_readable(ptr, 1))
         return CL_INVALID_VALUE;
     size_t org[3], reg[3];
-    memcpy(org, origin, sizeof(org));
-    memcpy(reg, region, sizeof(reg));
+    if (!tt_peek_copy(org, origin, sizeof(org)) || !tt_peek_copy(reg, region, sizeof(reg)))
+        return CL_INVALID_VALUE;
     if (reg[0] == 0 || reg[1] == 0 || reg[2] == 0) return CL_INVALID_VALUE;
     cl_ensure_host();
     if (!host_clEnqueueWriteImage || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
@@ -2807,7 +2801,7 @@ static WINAPI cl_int tt_clEnqueueWriteImage(cl_command_queue command_queue, cl_m
     cl_int r = host_clEnqueueWriteImage(command_queue, image, blocking_write, org, reg, input_row_pitch,
                                         input_slice_pitch, ptr, num_events_in_wait_list, event_wait_list,
                                         event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2828,7 +2822,7 @@ static WINAPI cl_int tt_clEnqueueFillImage(cl_command_queue command_queue, cl_me
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueFillImage(command_queue, image, fill_color, origin, region,
                                        num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2849,7 +2843,7 @@ static WINAPI cl_int tt_clEnqueueCopyImage(cl_command_queue command_queue, cl_me
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueCopyImage(command_queue, src_image, dst_image, src_origin, dst_origin, region,
                                        num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2869,7 +2863,7 @@ static WINAPI cl_int tt_clEnqueueCopyImageToBuffer(cl_command_queue command_queu
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueCopyImageToBuffer(command_queue, src_image, dst_buffer, src_origin, region, dst_offset,
                                                num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2889,7 +2883,7 @@ static WINAPI cl_int tt_clEnqueueCopyBufferToImage(cl_command_queue command_queu
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueCopyBufferToImage(command_queue, src_buffer, dst_image, src_offset, dst_origin, region,
                                                num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2911,7 +2905,7 @@ static WINAPI void *tt_clEnqueueMapBuffer(cl_command_queue command_queue, cl_mem
     cl_int err = CL_SUCCESS;
     void *p = host_clEnqueueMapBuffer(command_queue, buffer, blocking_map, map_flags, offset, size,
                                       num_events_in_wait_list, event_wait_list, event ? &ev : nullptr, &err);
-    if (err == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (err == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     set_err_safe(errcode_ret, err);
     return p;
 }
@@ -2946,9 +2940,9 @@ static WINAPI void *tt_clEnqueueMapImage(cl_command_queue command_queue, cl_mem 
                                      &rp, image_slice_pitch ? &sp : nullptr,
                                      num_events_in_wait_list, event_wait_list, event ? &ev : nullptr, &err);
     if (err == CL_SUCCESS) {
-        memcpy(image_row_pitch, &rp, sizeof(rp));
-        if (image_slice_pitch) memcpy(image_slice_pitch, &sp, sizeof(sp));
-        if (event) memcpy(event, &ev, sizeof(ev));
+        (void)tt_poke_copy(image_row_pitch, &rp, sizeof(rp));
+        if (image_slice_pitch) (void)tt_poke_copy(image_slice_pitch, &sp, sizeof(sp));
+        if (event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     }
     set_err_safe(errcode_ret, err);
     return p;
@@ -2965,7 +2959,7 @@ static WINAPI cl_int tt_clEnqueueUnmapMemObject(cl_command_queue command_queue, 
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueUnmapMemObject(command_queue, memobj, mapped_ptr,
                                             num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -2984,7 +2978,7 @@ static WINAPI cl_int tt_clEnqueueMigrateMemObjects(cl_command_queue command_queu
     cl_event ev = nullptr;
     cl_int r = fn(command_queue, num_mem_objects, mem_objects, flags,
                   num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3006,7 +3000,7 @@ static WINAPI cl_int tt_clEnqueueNDRangeKernel(cl_command_queue command_queue, c
     cl_int r = host_clEnqueueNDRangeKernel(command_queue, kernel, work_dim, global_work_offset, global_work_size,
                                            local_work_size, num_events_in_wait_list, event_wait_list,
                                            event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3021,7 +3015,7 @@ static WINAPI cl_int tt_clEnqueueTask(cl_command_queue command_queue, cl_kernel 
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueTask(command_queue, kernel, num_events_in_wait_list, event_wait_list,
                                   event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3095,7 +3089,7 @@ static WINAPI cl_int tt_clEnqueueNativeKernel(cl_command_queue command_queue, wi
     if (r != CL_SUCCESS) {
         cancel_oneshot_cb(cb_id);
     } else if (event) {
-        memcpy(event, &ev, sizeof(ev));
+        (void)tt_poke_copy(event, &ev, sizeof(ev));
     }
     return r;
 }
@@ -3107,7 +3101,7 @@ static WINAPI cl_int tt_clEnqueueMarker(cl_command_queue command_queue, cl_event
     if (!host_clEnqueueMarker || !valid_cl_obj(command_queue)) return CL_INVALID_COMMAND_QUEUE;
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueMarker(command_queue, &ev);
-    if (r == CL_SUCCESS) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3120,7 +3114,7 @@ static WINAPI cl_int tt_clEnqueueMarkerWithWaitList(cl_command_queue command_que
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueMarkerWithWaitList(command_queue, num_events_in_wait_list, event_wait_list,
                                                 event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3151,7 +3145,7 @@ static WINAPI cl_int tt_clEnqueueBarrierWithWaitList(cl_command_queue command_qu
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueBarrierWithWaitList(command_queue, num_events_in_wait_list, event_wait_list,
                                                  event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3178,7 +3172,7 @@ static WINAPI cl_int tt_clEnqueueSVMFree(cl_command_queue command_queue, cl_uint
                                      pfn_free_func ? (void *)id : nullptr,
                                      num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
     if (r != CL_SUCCESS && id) cancel_oneshot_cb(id);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3194,7 +3188,7 @@ static WINAPI cl_int tt_clEnqueueSVMMemcpy(cl_command_queue command_queue, cl_bo
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueSVMMemcpy(command_queue, blocking_copy, dst_ptr, src_ptr, size,
                                        num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3210,7 +3204,7 @@ static WINAPI cl_int tt_clEnqueueSVMMemFill(cl_command_queue command_queue, void
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueSVMMemFill(command_queue, svm_ptr, pattern, pattern_size, size,
                                         num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3226,7 +3220,7 @@ static WINAPI cl_int tt_clEnqueueSVMMap(cl_command_queue command_queue, cl_bool 
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueSVMMap(command_queue, blocking_map, flags, svm_ptr, size,
                                     num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3242,7 +3236,7 @@ static WINAPI cl_int tt_clEnqueueSVMUnmap(cl_command_queue command_queue, void *
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueSVMUnmap(command_queue, svm_ptr, num_events_in_wait_list, event_wait_list,
                                       event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3262,7 +3256,7 @@ static WINAPI cl_int tt_clEnqueueSVMMigrateMem(cl_command_queue command_queue, c
     cl_event ev = nullptr;
     cl_int r = host_clEnqueueSVMMigrateMem(command_queue, num_svm_pointers, svm_pointers, sizes, flags,
                                            num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3346,8 +3340,8 @@ static WINAPI cl_int tt_clGetGLObjectInfo(cl_mem memobj, cl_gl_object_type *gl_o
     cl_GLuint n = 0;
     cl_int r = host_clGetGLObjectInfo(memobj, gl_object_type ? &t : nullptr, gl_object_name ? &n : nullptr);
     if (r == CL_SUCCESS) {
-        if (gl_object_type) memcpy(gl_object_type, &t, sizeof(t));
-        if (gl_object_name) memcpy(gl_object_name, &n, sizeof(n));
+        if (gl_object_type) (void)tt_poke_copy(gl_object_type, &t, sizeof(t));
+        if (gl_object_name) (void)tt_poke_copy(gl_object_name, &n, sizeof(n));
     }
     return r;
 }
@@ -3362,7 +3356,7 @@ static WINAPI cl_int tt_clGetGLTextureInfo(cl_mem memobj, cl_gl_texture_info par
     size_t sz_ret = 0;
     cl_int r = host_clGetGLTextureInfo(memobj, param_name, param_value_size, param_value,
                                        param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 
@@ -3381,7 +3375,7 @@ static WINAPI cl_int tt_clEnqueueAcquireGLObjects(cl_command_queue command_queue
     cl_event ev = nullptr;
     cl_int r = fn(command_queue, num_objects, mem_objects,
                   num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3400,7 +3394,7 @@ static WINAPI cl_int tt_clEnqueueReleaseGLObjects(cl_command_queue command_queue
     cl_event ev = nullptr;
     cl_int r = fn(command_queue, num_objects, mem_objects,
                   num_events_in_wait_list, event_wait_list, event ? &ev : nullptr);
-    if (r == CL_SUCCESS && event) memcpy(event, &ev, sizeof(ev));
+    if (r == CL_SUCCESS && event) (void)tt_poke_copy(event, &ev, sizeof(ev));
     return r;
 }
 
@@ -3508,7 +3502,7 @@ static WINAPI cl_int tt_ext_clCreateSubDevicesEXT(cl_device_id in_device, const 
     if (!fn) return CL_INVALID_OPERATION;
     cl_uint n = 0;
     cl_int r = fn(in_device, props, num_entries, out_devices, num_devices ? &n : nullptr);
-    if (r == CL_SUCCESS && num_devices) memcpy(num_devices, &n, sizeof(n));
+    if (r == CL_SUCCESS && num_devices) (void)tt_poke_copy(num_devices, &n, sizeof(n));
     return r;
 }
 
@@ -3572,7 +3566,7 @@ static WINAPI cl_int tt_ext_clGetKernelSubGroupInfoKHR(cl_kernel kernel, cl_devi
     size_t sz_ret = 0;
     cl_int r = fn(kernel, device, param_name, input_value_size, input_value,
                   param_value_size, param_value, param_value_size_ret ? &sz_ret : nullptr);
-    if (r == CL_SUCCESS && param_value_size_ret) memcpy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
+    if (r == CL_SUCCESS && param_value_size_ret) (void)tt_poke_copy(param_value_size_ret, &sz_ret, sizeof(sz_ret));
     return r;
 }
 

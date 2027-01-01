@@ -586,9 +586,8 @@ public:
     {
         GUID g = {};
         if (!tt_probe_guid_ref(guid_ref, &g)) return E_POINTER;
-        if (!tt_probe_write_obj(dataSize)) return E_POINTER;
         UINT32 cap = 0;
-        memcpy(&cap, dataSize, sizeof(cap));
+        if (!tt_probe_write_obj(dataSize) || !tt_peek_copy(&cap, dataSize, sizeof(cap))) return E_POINTER;
 
         bool found = false;
         bool is_iface = false;
@@ -878,9 +877,8 @@ struct OperatorSpec {
 static bool parse_scale_bias(const DML_SCALE_BIAS *sb, OperatorSpec *spec)
 {
     if (!sb) return true;
-    if (!tt_probe_read_obj(sb)) return false;
     DML_SCALE_BIAS v = {};
-    memcpy(&v, sb, sizeof(v));
+    if (!tt_peek_copy(&v, sb, sizeof(v))) return false;
     spec->has_scale_bias = true;
     spec->scale = v.Scale;
     spec->bias = v.Bias;
@@ -889,19 +887,16 @@ static bool parse_scale_bias(const DML_SCALE_BIAS *sb, OperatorSpec *spec)
 
 static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spec)
 {
-    if (!desc || !tt_probe_read_obj(desc)) return false;
     DML_OPERATOR_DESC hdr = {};
-    memcpy(&hdr, desc, sizeof(hdr));
+    if (!desc || !tt_peek_copy(&hdr, desc, sizeof(hdr))) return false;
     if (!hdr.Desc) return false;
     spec->op_type = hdr.Type;
 
     switch (hdr.Type) {
     case DML_OP_ELEMENT_WISE_IDENTITY:
     case DML_OP_ELEMENT_WISE_ABS: {
-        auto *d = static_cast<const DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
         if (in.sizes != out.sizes) return false;
@@ -916,10 +911,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
     case DML_OP_ELEMENT_WISE_DIVIDE:
     case DML_OP_ELEMENT_WISE_MAX:
     case DML_OP_ELEMENT_WISE_MIN: {
-        auto *d = static_cast<const DML_ELEMENT_WISE_BINARY_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_ELEMENT_WISE_BINARY_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo a, b, out;
         if (!parse_tensor_desc(c.ATensor, &a) || !parse_tensor_desc(c.BTensor, &b) ||
             !parse_tensor_desc(c.OutputTensor, &out)) return false;
@@ -930,10 +923,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_ELEMENT_WISE_CLIP: {
-        auto *d = static_cast<const DML_ELEMENT_WISE_CLIP_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_ELEMENT_WISE_CLIP_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         if (c.Min > c.Max) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
@@ -949,10 +940,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
     case DML_OP_ACTIVATION_SIGMOID:
     case DML_OP_ACTIVATION_TANH:
     case DML_OP_ACTIVATION_IDENTITY: {
-        auto *d = static_cast<const DML_ACTIVATION_SIMPLE_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_ACTIVATION_SIMPLE_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
         if (in.sizes != out.sizes) return false;
@@ -961,10 +950,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_ACTIVATION_LINEAR: {
-        auto *d = static_cast<const DML_ACTIVATION_LINEAR_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_ACTIVATION_LINEAR_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
         if (in.sizes != out.sizes) return false;
@@ -975,10 +962,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_ACTIVATION_LEAKY_RELU: {
-        auto *d = static_cast<const DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
         if (in.sizes != out.sizes) return false;
@@ -988,10 +973,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_GEMM: {
-        auto *d = static_cast<const DML_GEMM_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_GEMM_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         if (c.TransA > DML_MATRIX_TRANSFORM_TRANSPOSE || c.TransB > DML_MATRIX_TRANSFORM_TRANSPOSE) return false;
         TensorInfo a, b, ct, out;
         if (!parse_tensor_desc(c.ATensor, &a) || !parse_tensor_desc(c.BTensor, &b) ||
@@ -1015,9 +998,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
             }
         }
         if (c.FusedActivation) {
-            if (!tt_probe_read_obj(c.FusedActivation)) return false;
             DML_OPERATOR_DESC fa = {};
-            memcpy(&fa, c.FusedActivation, sizeof(fa));
+            if (!tt_peek_copy(&fa, c.FusedActivation, sizeof(fa))) return false;
             spec->fused_act_type = fa.Type;
             switch (fa.Type) {
             case DML_OP_ACTIVATION_RELU:
@@ -1028,19 +1010,15 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
                     return false;
                 break;
             case DML_OP_ACTIVATION_LINEAR: {
-                if (!fa.Desc || !tt_probe_read_obj(static_cast<const DML_ACTIVATION_LINEAR_OPERATOR_DESC *>(fa.Desc)))
-                    return false;
                 DML_ACTIVATION_LINEAR_OPERATOR_DESC la = {};
-                memcpy(&la, fa.Desc, sizeof(la));
+                if (!fa.Desc || !tt_peek_copy(&la, fa.Desc, sizeof(la))) return false;
                 spec->fused_alpha = la.Alpha;
                 spec->fused_beta = la.Beta;
                 break;
             }
             case DML_OP_ACTIVATION_LEAKY_RELU: {
-                if (!fa.Desc || !tt_probe_read_obj(static_cast<const DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC *>(fa.Desc)))
-                    return false;
                 DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC lr = {};
-                memcpy(&lr, fa.Desc, sizeof(lr));
+                if (!fa.Desc || !tt_peek_copy(&lr, fa.Desc, sizeof(lr))) return false;
                 spec->fused_alpha = lr.Alpha;
                 break;
             }
@@ -1059,10 +1037,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_REDUCE: {
-        auto *d = static_cast<const DML_REDUCE_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_REDUCE_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         if (c.AxisCount == 0 || c.AxisCount > 8 || !c.Axes ||
             !tt_probe_read_array(c.Axes, c.AxisCount, sizeof(UINT32))) return false;
         TensorInfo in, out;
@@ -1070,7 +1046,7 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         if (out.sizes.size() != in.sizes.size()) return false;
         spec->reduce_fn = c.Function;
         spec->reduce_axes.resize(c.AxisCount);
-        memcpy(spec->reduce_axes.data(), c.Axes, c.AxisCount * sizeof(UINT32));
+        if (!tt_peek_copy(spec->reduce_axes.data(), c.Axes, c.AxisCount * sizeof(UINT32))) return false;
         std::vector<bool> reduced(in.sizes.size(), false);
         for (UINT32 ax : spec->reduce_axes) {
             if (ax >= in.sizes.size()) return false;
@@ -1085,10 +1061,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_CAST: {
-        auto *d = static_cast<const DML_CAST_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_CAST_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
         if (in.elem_count != out.elem_count) return false;
@@ -1097,10 +1071,8 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         return true;
     }
     case DML_OP_VALUE_SCALE_2D: {
-        auto *d = static_cast<const DML_VALUE_SCALE_2D_OPERATOR_DESC *>(hdr.Desc);
-        if (!tt_probe_read_obj(d)) return false;
         DML_VALUE_SCALE_2D_OPERATOR_DESC c = {};
-        memcpy(&c, d, sizeof(c));
+        if (!tt_peek_copy(&c, hdr.Desc, sizeof(c))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
         if (c.ChannelCount > (in.sizes.size() >= 2 ? in.sizes[1] : 0u)) return false;
@@ -1971,7 +1943,7 @@ public:
                 : (UINT32)(spec_.inputs.size() + spec_.outputs.size() + 1);
             props.TemporaryResourceSize   = 0;
             props.PersistentResourceSize  = 0;
-            memcpy(ret, &props, sizeof(props));
+            (void)tt_poke_copy(ret, &props, sizeof(props));
         }
         return ret;
     }
@@ -2010,7 +1982,7 @@ public:
             props.RequiredDescriptorCount = count + 1;
             props.TemporaryResourceSize   = 0;
             props.PersistentResourceSize  = 0;
-            memcpy(ret, &props, sizeof(props));
+            (void)tt_poke_copy(ret, &props, sizeof(props));
         }
         return ret;
     }
@@ -2509,11 +2481,10 @@ public:
                 featureSupportDataSize != sizeof(DML_FEATURE_DATA_TENSOR_DATA_TYPE_SUPPORT))
                 return E_INVALIDARG;
             DML_FEATURE_QUERY_TENSOR_DATA_TYPE_SUPPORT q = {};
-            memcpy(&q, featureQueryData, sizeof(q));
+            if (!tt_peek_copy(&q, featureQueryData, sizeof(q))) return E_INVALIDARG;
             DML_FEATURE_DATA_TENSOR_DATA_TYPE_SUPPORT out = {};
             out.IsSupported = dtype_bytes(q.DataType) != 0 ? TRUE : FALSE;
-            memcpy(featureSupportData, &out, sizeof(out));
-            return S_OK;
+            return tt_poke_copy(featureSupportData, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
         }
 
         if (feature == DML_FEATURE_FEATURE_LEVELS) {
@@ -2522,21 +2493,20 @@ public:
                 featureSupportDataSize != sizeof(DML_FEATURE_DATA_FEATURE_LEVELS))
                 return E_INVALIDARG;
             DML_FEATURE_QUERY_FEATURE_LEVELS q = {};
-            memcpy(&q, featureQueryData, sizeof(q));
+            if (!tt_peek_copy(&q, featureQueryData, sizeof(q))) return E_INVALIDARG;
             if (q.RequestedFeatureLevelCount == 0 || !q.RequestedFeatureLevels ||
                 !tt_probe_read_array(q.RequestedFeatureLevels, q.RequestedFeatureLevelCount, sizeof(UINT32)))
                 return E_INVALIDARG;
             UINT32 best = 0;
             for (UINT32 i = 0; i < q.RequestedFeatureLevelCount; ++i) {
                 UINT32 fl = 0;
-                memcpy(&fl, q.RequestedFeatureLevels + i, sizeof(fl));
+                if (!tt_peek_copy(&fl, q.RequestedFeatureLevels + i, sizeof(fl))) return E_INVALIDARG;
                 if (fl >= DML_FEATURE_LEVEL_1_0 && fl <= DML_MAX_FEATURE_LEVEL && fl > best)
                     best = fl;
             }
             if (best == 0) return DXGI_ERROR_UNSUPPORTED_;
             DML_FEATURE_DATA_FEATURE_LEVELS out = { best };
-            memcpy(featureSupportData, &out, sizeof(out));
-            return S_OK;
+            return tt_poke_copy(featureSupportData, &out, sizeof(out)) ? S_OK : E_INVALIDARG;
         }
 
         return E_INVALIDARG;
@@ -2633,7 +2603,7 @@ public:
             return E_INVALIDARG;
         for (UINT32 i = 0; i < count; ++i) {
             IDMLPageable *p = nullptr;
-            memcpy(&p, ppObjects + i, sizeof(p));
+            if (!tt_peek_copy(&p, ppObjects + i, sizeof(p))) return E_INVALIDARG;
             if (!p || (!DmlCompiledOperator::acquire(p) && !DmlOperatorInitializer::acquire(p)))
                 return E_INVALIDARG;
         }
@@ -2670,9 +2640,8 @@ public:
         GUID iid = {};
         if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         if (flags & ~DML_EXECUTION_FLAG_VALID_MASK) return E_INVALIDARG;
-        if (!desc || !tt_probe_read_obj(desc)) return E_INVALIDARG;
         DML_GRAPH_DESC gd = {};
-        memcpy(&gd, desc, sizeof(gd));
+        if (!desc || !tt_peek_copy(&gd, desc, sizeof(gd))) return E_INVALIDARG;
         if (gd.NodeCount == 0 || !gd.Nodes || !tt_probe_read_array(gd.Nodes, gd.NodeCount, sizeof(DML_GRAPH_NODE_DESC)))
             return E_INVALIDARG;
         if (gd.InputEdgeCount > 0 && (!gd.InputEdges || !tt_probe_read_array(gd.InputEdges, gd.InputEdgeCount, sizeof(DML_GRAPH_EDGE_DESC))))
@@ -2685,11 +2654,9 @@ public:
         /* Single-node operator graph with zero edges preserves legacy fast path */
         if (gd.NodeCount == 1 && gd.InputEdgeCount == 0 && gd.OutputEdgeCount == 0 && gd.IntermediateEdgeCount == 0) {
             DML_GRAPH_NODE_DESC nd = {};
-            memcpy(&nd, gd.Nodes, sizeof(nd));
-            if (nd.Type == DML_GRAPH_NODE_TYPE_OPERATOR && nd.Desc &&
-                tt_probe_read_obj(static_cast<const DML_OPERATOR_GRAPH_NODE_DESC *>(nd.Desc))) {
-                DML_OPERATOR_GRAPH_NODE_DESC opnd = {};
-                memcpy(&opnd, nd.Desc, sizeof(opnd));
+            if (!tt_peek_copy(&nd, gd.Nodes, sizeof(nd))) return E_INVALIDARG;
+            DML_OPERATOR_GRAPH_NODE_DESC opnd = {};
+            if (nd.Type == DML_GRAPH_NODE_TYPE_OPERATOR && nd.Desc && tt_peek_copy(&opnd, nd.Desc, sizeof(opnd))) {
                 return CompileOperator(opnd.Operator, flags, iid, ppv);
             }
             return E_INVALIDARG;
@@ -2734,19 +2701,17 @@ public:
             DML_GRAPH_NODE_DESC nd = {};
             if (!tt_probe_peek_copy(&nd, gd.Nodes + i, sizeof(nd))) return E_INVALIDARG;
             if (nd.Type == DML_GRAPH_NODE_TYPE_OPERATOR) {
-                if (!nd.Desc || !tt_probe_read_obj(static_cast<const DML_OPERATOR_GRAPH_NODE_DESC *>(nd.Desc)))
-                    return E_INVALIDARG;
                 DML_OPERATOR_GRAPH_NODE_DESC opnd = {};
-                memcpy(&opnd, nd.Desc, sizeof(opnd));
+                if (!nd.Desc || !tt_peek_copy(&opnd, nd.Desc, sizeof(opnd)))
+                    return E_INVALIDARG;
                 auto live_op = DmlOperator::acquire(opnd.Operator);
                 if (!live_op || live_op->device() != this) return E_INVALIDARG;
                 plan.nodes[i].is_constant = false;
                 plan.nodes[i].spec = live_op->spec();
             } else if (nd.Type == DML_GRAPH_NODE_TYPE_CONSTANT) {
-                if (!nd.Desc || !tt_probe_read_obj(static_cast<const DML_CONSTANT_DATA_GRAPH_NODE_DESC *>(nd.Desc)))
-                    return E_INVALIDARG;
                 DML_CONSTANT_DATA_GRAPH_NODE_DESC cnd = {};
-                memcpy(&cnd, nd.Desc, sizeof(cnd));
+                if (!nd.Desc || !tt_peek_copy(&cnd, nd.Desc, sizeof(cnd)))
+                    return E_INVALIDARG;
                 if (cnd.DataSize > 0 && (!cnd.Data || !tt_mem_readable(cnd.Data, cnd.DataSize)))
                     return E_INVALIDARG;
                 plan.nodes[i].is_constant = true;
@@ -2797,11 +2762,9 @@ public:
         for (UINT32 i = 0; i < gd.InputEdgeCount; ++i) {
             DML_GRAPH_EDGE_DESC ed = {};
             if (!tt_probe_peek_copy(&ed, gd.InputEdges + i, sizeof(ed))) return E_INVALIDARG;
-            if (ed.Type != DML_GRAPH_EDGE_TYPE_INPUT || !ed.Desc ||
-                !tt_probe_read_obj(static_cast<const DML_INPUT_GRAPH_EDGE_DESC *>(ed.Desc)))
-                return E_INVALIDARG;
             DML_INPUT_GRAPH_EDGE_DESC ie = {};
-            memcpy(&ie, ed.Desc, sizeof(ie));
+            if (ed.Type != DML_GRAPH_EDGE_TYPE_INPUT || !ed.Desc || !tt_peek_copy(&ie, ed.Desc, sizeof(ie)))
+                return E_INVALIDARG;
             if (ie.GraphInputIndex >= gd.InputCount || ie.ToNodeIndex >= gd.NodeCount) return E_INVALIDARG;
             if (plan.nodes[ie.ToNodeIndex].is_constant) return E_INVALIDARG;
             if (ie.ToNodeInputIndex >= node_in_src[ie.ToNodeIndex].size()) return E_INVALIDARG;
@@ -2815,11 +2778,9 @@ public:
         for (UINT32 i = 0; i < gd.IntermediateEdgeCount; ++i) {
             DML_GRAPH_EDGE_DESC ed = {};
             if (!tt_probe_peek_copy(&ed, gd.IntermediateEdges + i, sizeof(ed))) return E_INVALIDARG;
-            if (ed.Type != DML_GRAPH_EDGE_TYPE_INTERMEDIATE || !ed.Desc ||
-                !tt_probe_read_obj(static_cast<const DML_INTERMEDIATE_GRAPH_EDGE_DESC *>(ed.Desc)))
-                return E_INVALIDARG;
             DML_INTERMEDIATE_GRAPH_EDGE_DESC me = {};
-            memcpy(&me, ed.Desc, sizeof(me));
+            if (ed.Type != DML_GRAPH_EDGE_TYPE_INTERMEDIATE || !ed.Desc || !tt_peek_copy(&me, ed.Desc, sizeof(me)))
+                return E_INVALIDARG;
             if (me.FromNodeIndex >= gd.NodeCount || me.ToNodeIndex >= gd.NodeCount || me.FromNodeIndex == me.ToNodeIndex)
                 return E_INVALIDARG;
             if (plan.nodes[me.ToNodeIndex].is_constant) return E_INVALIDARG;
@@ -2854,11 +2815,9 @@ public:
         for (UINT32 i = 0; i < gd.OutputEdgeCount; ++i) {
             DML_GRAPH_EDGE_DESC ed = {};
             if (!tt_probe_peek_copy(&ed, gd.OutputEdges + i, sizeof(ed))) return E_INVALIDARG;
-            if (ed.Type != DML_GRAPH_EDGE_TYPE_OUTPUT || !ed.Desc ||
-                !tt_probe_read_obj(static_cast<const DML_OUTPUT_GRAPH_EDGE_DESC *>(ed.Desc)))
-                return E_INVALIDARG;
             DML_OUTPUT_GRAPH_EDGE_DESC oe = {};
-            memcpy(&oe, ed.Desc, sizeof(oe));
+            if (ed.Type != DML_GRAPH_EDGE_TYPE_OUTPUT || !ed.Desc || !tt_peek_copy(&oe, ed.Desc, sizeof(oe)))
+                return E_INVALIDARG;
             if (oe.GraphOutputIndex >= gd.OutputCount || oe.FromNodeIndex >= gd.NodeCount) return E_INVALIDARG;
             if (gout_used[oe.GraphOutputIndex]) return E_INVALIDARG;
             gout_used[oe.GraphOutputIndex] = 1;

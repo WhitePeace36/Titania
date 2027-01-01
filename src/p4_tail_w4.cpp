@@ -124,8 +124,8 @@ static bool w4_copy_out_a(const std::string &src, LPSTR dst, size_t cch_max)
 {
     if (!dst || cch_max == 0 || !tt_mem_writable(dst, cch_max)) return false;
     size_t n = src.size() < cch_max - 1u ? src.size() : cch_max - 1u;
-    if (n > 0) memcpy(dst, src.data(), n);
-    dst[n] = 0;
+    char nul = 0;
+    if ((n > 0 && !tt_poke_copy(dst, src.data(), n)) || !tt_poke_copy(dst + n, &nul, 1)) return false;
     return true;
 }
 
@@ -136,8 +136,8 @@ static bool w4_copy_out_w(const std::u16string &src, LPWSTR dst, size_t cch_max)
         !tt_mem_writable(dst, bytes))
         return false;
     size_t n = src.size() < cch_max - 1u ? src.size() : cch_max - 1u;
-    if (n > 0) memcpy(dst, src.data(), n * sizeof(WCHAR));
-    dst[n] = 0;
+    WCHAR nul = 0;
+    if ((n > 0 && !tt_poke_copy(dst, src.data(), n * sizeof(WCHAR))) || !tt_poke_copy(dst + n, &nul, sizeof(nul))) return false;
     return true;
 }
 
@@ -911,7 +911,7 @@ static bool wia_snap_specs(const WIA_PROPSPEC_ *ps, size_t count, std::vector<Wi
     if (!tt::try_vec_grow(out, count)) return false;
     for (size_t i = 0; i < count; i++) {
         WIA_PROPSPEC_ raw{};
-        memcpy(&raw, &ps[i], sizeof(raw));
+        if (!tt_peek_copy(&raw, &ps[i], sizeof(raw))) return false;
         WiaSnapSpec_ s;
         s.ulKind = raw.ulKind;
         if (raw.ulKind == WIA_PRSPEC_PROPID_) {
@@ -935,7 +935,7 @@ static bool wia_snap_pvs(const WIA_PROPVARIANT_ *pv, size_t count, std::vector<W
     if (!tt::try_vec_grow(out, count)) return false;
     for (size_t i = 0; i < count; i++) {
         WIA_PROPVARIANT_ raw{};
-        memcpy(&raw, &pv[i], sizeof(raw));
+        if (!tt_peek_copy(&raw, &pv[i], sizeof(raw))) return false;
         WiaSnapPv_ s;
         s.vt = raw.vt;
         if (raw.vt == 3 || raw.vt == 19 || raw.vt == 22) {
@@ -943,15 +943,15 @@ static bool wia_snap_pvs(const WIA_PROPVARIANT_ *pv, size_t count, std::vector<W
         } else if (raw.vt == 4) {
             s.fval = raw.fltVal;
         } else if (raw.vt == 72) {
-            if (!raw.puuid || !tt_mem_readable(raw.puuid, sizeof(GUID))) return false;
-            memcpy(&s.gval, raw.puuid, sizeof(GUID));
+            if (!raw.puuid || !tt_peek_copy(&s.gval, raw.puuid, sizeof(GUID))) return false;
         } else if (raw.vt == 8 || raw.vt == 31) {
             if (raw.bstrVal && !w4_read_wstr(raw.bstrVal, s.sval)) return false;
         } else if (raw.vt == (0x1000u | 17u)) {
             if (raw.caub.cElems > 0) {
                 if (!raw.caub.pElems || !tt_mem_readable(raw.caub.pElems, raw.caub.cElems)) return false;
                 if (!tt::try_vec_grow(s.bval, raw.caub.cElems)) return false;
-                s.bval.assign(raw.caub.pElems, raw.caub.pElems + raw.caub.cElems);
+                s.bval.resize(raw.caub.cElems);
+                if (!tt_peek_copy(s.bval.data(), raw.caub.pElems, raw.caub.cElems)) return false;
             }
         }
         out.push_back(std::move(s));
@@ -1047,17 +1047,20 @@ static void wia_prop_ctx_lookup(const WIA_PROPERTY_CONTEXT_ *pCtx, ULONG propid,
 {
     *found = false;
     *changed = FALSE;
-    if (!pCtx || !tt_mem_readable(pCtx, sizeof(*pCtx))) return;
     WIA_PROPERTY_CONTEXT_ snap{};
-    memcpy(&snap, pCtx, sizeof(snap));
+    if (!pCtx || !tt_peek_copy(&snap, pCtx, sizeof(snap))) return;
     if (snap.cProps == 0 || !snap.pProps || !snap.pChanged) return;
     if (!tt_probe_read_array(snap.pProps, snap.cProps, sizeof(ULONG)) ||
         !tt_probe_read_array(snap.pChanged, snap.cProps, sizeof(BOOL)))
         return;
     for (ULONG i = 0; i < snap.cProps; i++) {
-        if (snap.pProps[i] == propid) {
+        ULONG id = 0;
+        if (!tt_peek_copy(&id, snap.pProps + i, sizeof(id))) return;
+        if (id == propid) {
+            BOOL c = FALSE;
+            if (!tt_peek_copy(&c, snap.pChanged + i, sizeof(c))) return;
             *found = true;
-            *changed = snap.pChanged[i] ? TRUE : FALSE;
+            *changed = c ? TRUE : FALSE;
             return;
         }
     }
@@ -1683,8 +1686,7 @@ static WINAPI HRESULT tt_wiasCreatePropContext(ULONG cPropSpec, const WIA_PROPSP
                                                ULONG cProps, const ULONG *pPropIdMap,
                                                WIA_PROPERTY_CONTEXT_ *pContext)
 {
-    if (!tt_probe_write_obj(pContext)) return E_POINTER;
-    memset(pContext, 0, sizeof(*pContext));
+    if (!tt_probe_write_obj(pContext) || !tt_poke_zero(pContext, sizeof(*pContext))) return E_POINTER;
     if (cProps > 0 && (!pPropIdMap || !tt_probe_read_array(pPropIdMap, cProps, sizeof(ULONG)))) return E_INVALIDARG;
     if (cPropSpec > 0 && (!pPropSpec || !tt_probe_read_array(pPropSpec, cPropSpec, sizeof(WIA_PROPSPEC_))))
         return E_INVALIDARG;
@@ -1700,29 +1702,42 @@ static WINAPI HRESULT tt_wiasCreatePropContext(ULONG cPropSpec, const WIA_PROPSP
         return E_OUTOFMEMORY;
     }
     if (cProps) {
-        memcpy(props, pPropIdMap, cProps * sizeof(ULONG));
-        memset(changed, 0, cProps * sizeof(BOOL));
+        if (!tt_peek_copy(props, pPropIdMap, props_bytes)) {
+            tt_CoTaskMemFree(props);
+            tt_CoTaskMemFree(changed);
+            return E_INVALIDARG;
+        }
+        memset(changed, 0, chg_bytes);
         for (ULONG i = 0; i < cPropSpec; i++) {
-            if (pPropSpec[i].ulKind == WIA_PRSPEC_PROPID_) {
+            WIA_PROPSPEC_ ps{};
+            if (!tt_peek_copy(&ps, pPropSpec + i, sizeof(ps))) {
+                tt_CoTaskMemFree(props);
+                tt_CoTaskMemFree(changed);
+                return E_INVALIDARG;
+            }
+            if (ps.ulKind == WIA_PRSPEC_PROPID_) {
                 for (ULONG j = 0; j < cProps; j++) {
-                    if (props[j] == pPropSpec[i].propid) changed[j] = TRUE;
+                    if (props[j] == ps.propid) changed[j] = TRUE;
                 }
             }
         }
     }
-    pContext->cProps = cProps;
-    pContext->pProps = props;
-    pContext->pChanged = changed;
+    WIA_PROPERTY_CONTEXT_ out{ cProps, props, changed };
+    if (!tt_poke_copy(pContext, &out, sizeof(out))) {
+        if (props) tt_CoTaskMemFree(props);
+        if (changed) tt_CoTaskMemFree(changed);
+        return E_POINTER;
+    }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_wiasFreePropContext(WIA_PROPERTY_CONTEXT_ *pContext)
 {
-    if (!tt_probe_write_obj(pContext)) return E_INVALIDARG;
-    if (pContext->pProps) tt_CoTaskMemFree(pContext->pProps);
-    if (pContext->pChanged) tt_CoTaskMemFree(pContext->pChanged);
-    memset(pContext, 0, sizeof(*pContext));
-    return S_OK;
+    WIA_PROPERTY_CONTEXT_ snap{};
+    if (!tt_probe_write_obj(pContext) || !tt_peek_copy(&snap, pContext, sizeof(snap))) return E_INVALIDARG;
+    if (snap.pProps) tt_CoTaskMemFree(snap.pProps);
+    if (snap.pChanged) tt_CoTaskMemFree(snap.pChanged);
+    return tt_poke_zero(pContext, sizeof(*pContext)) ? S_OK : E_INVALIDARG;
 }
 
 static CDECL void tt_wiasDebugError(HINSTANCE hInstance, LPCSTR pszFormat, ...)
@@ -1808,9 +1823,8 @@ static WINAPI void tt_wiasPrintDebugHResult(HINSTANCE hInstance, HRESULT hr)
 static WINAPI HRESULT tt_wiasDownSampleBuffer(LONG lFlags, WIA_DOWNSAMPLE_INFO_ *pInfo)
 {
     (void)lFlags;
-    if (!tt_probe_write_obj(pInfo)) return E_INVALIDARG;
     WIA_DOWNSAMPLE_INFO_ info{};
-    memcpy(&info, pInfo, sizeof(info));
+    if (!tt_probe_write_obj(pInfo) || !tt_peek_copy(&info, pInfo, sizeof(info))) return E_INVALIDARG;
     if (info.ulOriginalWidth == 0 || info.ulOriginalHeight == 0 ||
         info.ulDownSampledWidth == 0 || info.ulDownSampledHeight == 0 ||
         (info.ulBitsPerPixel != 8u && info.ulBitsPerPixel != 24u && info.ulBitsPerPixel != 32u))
@@ -1861,13 +1875,14 @@ static WINAPI HRESULT tt_wiasGetChangedValueFloat(BYTE *pWiasContext, WIA_PROPER
         auto it = ctx->props.find(propID);
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
-    memset(pInfo, 0, sizeof(*pInfo));
-    pInfo->bChanged = chg;
-    pInfo->vt = 4 /* VT_R4 */;
+    WIA_CHANGED_VAL_INFO_ out{};
+    out.bChanged = chg;
+    out.vt = 4 /* VT_R4 */;
     if (have) {
-        pInfo->Current.fltVal = snap.fval;
-        pInfo->Old.fltVal = snap.has_old ? snap.old_fval : snap.fval;
+        out.Current.fltVal = snap.fval;
+        out.Old.fltVal = snap.has_old ? snap.old_fval : snap.fval;
     }
+    if (!tt_poke_copy(pInfo, &out, sizeof(out))) return E_POINTER;
     return have ? S_OK : S_FALSE;
 }
 
@@ -1888,13 +1903,14 @@ static WINAPI HRESULT tt_wiasGetChangedValueGuid(BYTE *pWiasContext, WIA_PROPERT
         auto it = ctx->props.find(propID);
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
-    memset(pInfo, 0, sizeof(*pInfo));
-    pInfo->bChanged = chg;
-    pInfo->vt = 72 /* VT_CLSID */;
+    WIA_CHANGED_VAL_INFO_ out{};
+    out.bChanged = chg;
+    out.vt = 72 /* VT_CLSID */;
     if (have) {
-        pInfo->Current.guidVal = snap.gval;
-        pInfo->Old.guidVal = snap.has_old ? snap.old_gval : snap.gval;
+        out.Current.guidVal = snap.gval;
+        out.Old.guidVal = snap.has_old ? snap.old_gval : snap.gval;
     }
+    if (!tt_poke_copy(pInfo, &out, sizeof(out))) return E_POINTER;
     return have ? S_OK : S_FALSE;
 }
 
@@ -1915,13 +1931,14 @@ static WINAPI HRESULT tt_wiasGetChangedValueLong(BYTE *pWiasContext, WIA_PROPERT
         auto it = ctx->props.find(propID);
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
-    memset(pInfo, 0, sizeof(*pInfo));
-    pInfo->bChanged = chg;
-    pInfo->vt = 3 /* VT_I4 */;
+    WIA_CHANGED_VAL_INFO_ out{};
+    out.bChanged = chg;
+    out.vt = 3 /* VT_I4 */;
     if (have) {
-        pInfo->Current.lVal = snap.lval;
-        pInfo->Old.lVal = snap.has_old ? snap.old_lval : snap.lval;
+        out.Current.lVal = snap.lval;
+        out.Old.lVal = snap.has_old ? snap.old_lval : snap.lval;
     }
+    if (!tt_poke_copy(pInfo, &out, sizeof(out))) return E_POINTER;
     return have ? S_OK : S_FALSE;
 }
 
@@ -1942,17 +1959,22 @@ static WINAPI HRESULT tt_wiasGetChangedValueStr(BYTE *pWiasContext, WIA_PROPERTY
         auto it = ctx->props.find(propID);
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
-    memset(pInfo, 0, sizeof(*pInfo));
-    pInfo->bChanged = chg;
-    pInfo->vt = 8 /* VT_BSTR */;
+    WIA_CHANGED_VAL_INFO_ out{};
+    out.bChanged = chg;
+    out.vt = 8 /* VT_BSTR */;
     if (have) {
         BSTR cur = tt_alloc_bstr(snap.sval);
         if (!cur) return E_OUTOFMEMORY;
         const auto &os = snap.has_old ? snap.old_sval : snap.sval;
         BSTR old = tt_alloc_bstr(os);
         if (!old) { tt_SysFreeString(cur); return E_OUTOFMEMORY; }
-        pInfo->Current.bstrVal = cur;
-        pInfo->Old.bstrVal = old;
+        out.Current.bstrVal = cur;
+        out.Old.bstrVal = old;
+    }
+    if (!tt_poke_copy(pInfo, &out, sizeof(out))) {
+        if (out.Current.bstrVal) tt_SysFreeString(out.Current.bstrVal);
+        if (out.Old.bstrVal) tt_SysFreeString(out.Old.bstrVal);
+        return E_POINTER;
     }
     return have ? S_OK : S_FALSE;
 }
@@ -2181,9 +2203,8 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
 {
     (void)lFlags;
     if (pOutputString && !tt_probe_out_ptr((void **)pOutputString)) return E_POINTER;
-    if (!tt_probe_read_obj(pInfo)) return E_INVALIDARG;
     WIA_ENDORSER_INFO_ ei{};
-    memcpy(&ei, pInfo, sizeof(ei));
+    if (!pInfo || !tt_peek_copy(&ei, pInfo, sizeof(ei))) return E_INVALIDARG;
     std::vector<std::pair<std::string, std::string>> custom;
     if (ei.ulNumEndorserValues > 0) {
         if (ei.ulNumEndorserValues > 256u || !ei.pEndorserValues ||
@@ -2412,12 +2433,14 @@ static WINAPI HRESULT tt_wiasReadPropGuid(BYTE *pWiasContext, ULONG propid, GUID
         if (it != ctx->props.end()) { snap = it->second; have = true; }
     }
     if (!have) {
-        memset(pguidVal, 0, sizeof(GUID));
-        if (pguidValOld) memset(pguidValOld, 0, sizeof(GUID));
+        if (!tt_poke_zero(pguidVal, sizeof(GUID)) || (pguidValOld && !tt_poke_zero(pguidValOld, sizeof(GUID))))
+            return E_POINTER;
         return bMustExist ? E_FAIL : S_FALSE;
     }
-    *pguidVal = snap.gval;
-    if (pguidValOld) *pguidValOld = snap.has_old ? snap.old_gval : snap.gval;
+    GUID old_g = snap.has_old ? snap.old_gval : snap.gval;
+    if (!tt_poke_copy(pguidVal, &snap.gval, sizeof(GUID)) ||
+        (pguidValOld && !tt_poke_copy(pguidValOld, &old_g, sizeof(GUID))))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -2487,7 +2510,7 @@ static WINAPI HRESULT tt_wiasSendEndOfPage(BYTE *pWiasContext, LONG lPageCount, 
         if (!wia_lookup_locked(pWiasContext)) return E_INVALIDARG;
     }
     MINIDRV_TRANSFER_CONTEXT_ tc{};
-    memcpy(&tc, pmdtc, sizeof(tc));
+    if (!tt_peek_copy(&tc, pmdtc, sizeof(tc))) return E_INVALIDARG;
     if (tc.pIWiaMiniDrvCallBack) {
         if (!tt_probe_com_slots(tc.pIWiaMiniDrvCallBack, {3}, false)) return E_INVALIDARG;
         tt::AppCall app;
@@ -2579,17 +2602,18 @@ static WINAPI HRESULT tt_wiasSetItemPropNames(BYTE *pWiasContext, LONG cItemProp
 
 static WINAPI HRESULT tt_wiasSetPropChanged(ULONG propid, WIA_PROPERTY_CONTEXT_ *pContext, BOOL bChanged)
 {
-    if (!tt_probe_read_obj(pContext)) return E_INVALIDARG;
     WIA_PROPERTY_CONTEXT_ snap{};
-    memcpy(&snap, pContext, sizeof(snap));
+    if (!pContext || !tt_peek_copy(&snap, pContext, sizeof(snap))) return E_INVALIDARG;
     if (snap.cProps == 0 || !snap.pProps || !snap.pChanged) return E_INVALIDARG;
     if (!tt_probe_read_array(snap.pProps, snap.cProps, sizeof(ULONG)) ||
         !tt_probe_write_array(snap.pChanged, snap.cProps, sizeof(BOOL)))
         return E_INVALIDARG;
     for (ULONG i = 0; i < snap.cProps; i++) {
-        if (snap.pProps[i] == propid) {
-            snap.pChanged[i] = bChanged ? TRUE : FALSE;
-            return S_OK;
+        ULONG id = 0;
+        if (!tt_peek_copy(&id, snap.pProps + i, sizeof(id))) return E_INVALIDARG;
+        if (id == propid) {
+            BOOL v = bChanged ? TRUE : FALSE;
+            return tt_poke_copy(snap.pChanged + i, &v, sizeof(v)) ? S_OK : E_INVALIDARG;
         }
     }
     return S_FALSE;
@@ -2861,9 +2885,8 @@ static WINAPI HRESULT tt_wiasValidateItemProperties(BYTE *pWiasContext, ULONG nP
 
 static HRESULT wia_write_mdtc_file_impl(MINIDRV_TRANSFER_CONTEXT_ *pmdtc)
 {
-    if (!tt_probe_read_obj(pmdtc)) return E_INVALIDARG;
     MINIDRV_TRANSFER_CONTEXT_ tc{};
-    memcpy(&tc, pmdtc, sizeof(tc));
+    if (!pmdtc || !tt_peek_copy(&tc, pmdtc, sizeof(tc))) return E_INVALIDARG;
     if (!tc.hFile || (HANDLE)tc.hFile == INVALID_HANDLE_VALUE) return E_INVALIDARG;
     if (tc.lItemSize < 0) return E_INVALIDARG;
     if (tc.lItemSize == 0) return S_OK;
@@ -2914,9 +2937,8 @@ static WINAPI HRESULT tt_wiasWritePageBufToFile(MINIDRV_TRANSFER_CONTEXT_ *pmdtc
 
 static WINAPI HRESULT tt_wiasWritePageBufToStream(MINIDRV_TRANSFER_CONTEXT_ *pmdtc, IStream_w4 *pStream)
 {
-    if (!tt_probe_read_obj(pmdtc) || !tt_probe_com_slots(pStream, {4}, false)) return E_INVALIDARG;
     MINIDRV_TRANSFER_CONTEXT_ tc{};
-    memcpy(&tc, pmdtc, sizeof(tc));
+    if (!pmdtc || !tt_peek_copy(&tc, pmdtc, sizeof(tc)) || !tt_probe_com_slots(pStream, {4}, false)) return E_INVALIDARG;
     if (tc.lItemSize < 0) return E_INVALIDARG;
     if (tc.lItemSize == 0) return S_OK;
     if (!tc.pTransferBuffer || !tt_mem_readable(tc.pTransferBuffer, (size_t)tc.lItemSize)) return E_INVALIDARG;
@@ -3696,11 +3718,10 @@ static WINAPI int tt_ATMGetFontBBox(HDC hDC, int32_t *lpBBox)
 
 static WINAPI int tt_ATMGetFontInfoA(HDC hDC, void *lpFontInfo, int nSize)
 {
-    if (!hDC || !lpFontInfo || nSize <= 0 || !tt_mem_writable(lpFontInfo, (size_t)nSize)) return ATM_BADPARM_;
-    memset(lpFontInfo, 0, (size_t)nSize);
+    if (!hDC || !lpFontInfo || nSize <= 0 || !tt_poke_zero(lpFontInfo, (size_t)nSize)) return ATM_BADPARM_;
     if ((size_t)nSize >= sizeof(DWORD)) {
         DWORD sz = (DWORD)nSize;
-        memcpy(lpFontInfo, &sz, sizeof(DWORD));
+        if (!tt_poke_copy(lpFontInfo, &sz, sizeof(DWORD))) return ATM_BADPARM_;
     }
     return ATM_NOERR_;
 }
@@ -3836,8 +3857,7 @@ static WINAPI int tt_ATMGetMenuNameW(HDC hDC, LPWSTR lpMenuName, int nBufSize)
 
 static WINAPI int tt_ATMGetNtmFieldsA(HDC hDC, void *lpNtm, int nSize)
 {
-    if (!hDC || !lpNtm || nSize <= 0 || !tt_mem_writable(lpNtm, (size_t)nSize)) return ATM_BADPARM_;
-    memset(lpNtm, 0, (size_t)nSize);
+    if (!hDC || !lpNtm || nSize <= 0 || !tt_poke_zero(lpNtm, (size_t)nSize)) return ATM_BADPARM_;
     typedef BOOL (WINAPI *gtm_t)(HDC, void *);
     auto gtm = W4_API("gdi32", "GetTextMetricsA", gtm_t);
     if (gtm && nSize >= 56) gtm(hDC, lpNtm);
@@ -3851,8 +3871,7 @@ static WINAPI int tt_ATMGetNtmFields(HDC hDC, void *lpNtm, int nSize)
 
 static WINAPI int tt_ATMGetNtmFieldsW(HDC hDC, void *lpNtm, int nSize)
 {
-    if (!hDC || !lpNtm || nSize <= 0 || !tt_mem_writable(lpNtm, (size_t)nSize)) return ATM_BADPARM_;
-    memset(lpNtm, 0, (size_t)nSize);
+    if (!hDC || !lpNtm || nSize <= 0 || !tt_poke_zero(lpNtm, (size_t)nSize)) return ATM_BADPARM_;
     typedef BOOL (WINAPI *gtm_t)(HDC, void *);
     auto gtm = W4_API("gdi32", "GetTextMetricsW", gtm_t);
     if (gtm && nSize >= 60) gtm(hDC, lpNtm);
@@ -5328,8 +5347,14 @@ static BOOL ess_encode_impl(BYTE tag_id, const void *pvStructInfo, DWORD dwFlags
     }
     BYTE payload[16];
     memset(payload, 0, sizeof(payload));
-    size_t copy_n = tt_mem_readable(pvStructInfo, sizeof(payload)) ? sizeof(payload) : sizeof(DWORD);
-    memcpy(payload, pvStructInfo, copy_n);
+    size_t copy_n = sizeof(payload);
+    if (!tt_peek_copy(payload, pvStructInfo, sizeof(payload))) {
+        copy_n = sizeof(DWORD);
+        if (!tt_peek_copy(payload, pvStructInfo, sizeof(DWORD))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
     /* DER SEQUENCE { [0] tag_id, OCTET STRING payload } */
     BYTE der[24];
     der[0] = 0x30;
@@ -5347,8 +5372,7 @@ static BOOL ess_encode_impl(BYTE tag_id, const void *pvStructInfo, DWORD dwFlags
         void *buf = nullptr;
         CRYPT_ENCODE_PARA_W4_ para{};
         bool custom_alloc = false;
-        if (pPara && tt_mem_readable(pPara, sizeof(para))) {
-            memcpy(&para, pPara, sizeof(para));
+        if (pPara && tt_peek_copy(&para, pPara, sizeof(para))) {
             if (para.pfnAlloc) {
                 if (!tt_code_callable((const void *)para.pfnAlloc)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5389,7 +5413,10 @@ static BOOL ess_encode_impl(BYTE tag_id, const void *pvStructInfo, DWORD dwFlags
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(pvEncoded, der, total);
+    if (!tt_poke_copy(pvEncoded, der, total)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5412,7 +5439,10 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         return FALSE;
     }
     BYTE payload[256];
-    memcpy(payload, pbEncoded + 7, plen);
+    if (!tt_peek_copy(payload, pbEncoded + 7, plen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (dwFlags & 0x00008000u /* CRYPT_DECODE_ALLOC_FLAG */) {
         if (!tt_probe_out_ptr((void **)pvStructInfo)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5421,8 +5451,7 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         void *buf = nullptr;
         CRYPT_ENCODE_PARA_W4_ para{};
         bool custom_alloc = false;
-        if (pPara && tt_mem_readable(pPara, sizeof(para))) {
-            memcpy(&para, pPara, sizeof(para));
+        if (pPara && tt_peek_copy(&para, pPara, sizeof(para))) {
             if (para.pfnAlloc) {
                 if (!tt_code_callable((const void *)para.pfnAlloc)) {
                     tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -5463,7 +5492,10 @@ static BOOL ess_decode_impl(BYTE expected_tag, const BYTE *pbEncoded, DWORD cbEn
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(pvStructInfo, payload, plen);
+    if (!tt_poke_copy(pvStructInfo, payload, plen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -5593,20 +5625,20 @@ static WINAPI HRESULT tt_MimeOleGetCodePageInfo(HANDLE hCharset, CODEPAGEINFO_W4
     INETCSETINFO_W4_ ci{};
     HRESULT hr = gci(hCharset, &ci);
     if (FAILED(hr)) return hr;
-    memset(pCodePageInfo, 0, sizeof(*pCodePageInfo));
-    pCodePageInfo->dwMask = 0x3Fu;
-    pCodePageInfo->cpiCodePage = ci.cpiInternet ? ci.cpiInternet : ci.cpiWindows;
-    pCodePageInfo->fIsValidCodePage = TRUE;
-    pCodePageInfo->ulMaxCharSize = (ci.cpiInternet == 65001u) ? 4u : 1u;
-    pCodePageInfo->fInternetCP = TRUE;
-    pCodePageInfo->cpiFamily = ci.cpiWindows;
-    snprintf(pCodePageInfo->szName, sizeof(pCodePageInfo->szName), "%s", ci.szName);
-    snprintf(pCodePageInfo->szBodyCset, sizeof(pCodePageInfo->szBodyCset), "%s", ci.szName);
-    snprintf(pCodePageInfo->szHeaderCset, sizeof(pCodePageInfo->szHeaderCset), "%s", ci.szName);
-    snprintf(pCodePageInfo->szWebCset, sizeof(pCodePageInfo->szWebCset), "%s", ci.szName);
-    snprintf(pCodePageInfo->szFixedFont, sizeof(pCodePageInfo->szFixedFont), "Courier New");
-    snprintf(pCodePageInfo->szVariableFont, sizeof(pCodePageInfo->szVariableFont), "Arial");
-    return S_OK;
+    CODEPAGEINFO_W4_ out{};
+    out.dwMask = 0x3Fu;
+    out.cpiCodePage = ci.cpiInternet ? ci.cpiInternet : ci.cpiWindows;
+    out.fIsValidCodePage = TRUE;
+    out.ulMaxCharSize = (ci.cpiInternet == 65001u) ? 4u : 1u;
+    out.fInternetCP = TRUE;
+    out.cpiFamily = ci.cpiWindows;
+    snprintf(out.szName, sizeof(out.szName), "%s", ci.szName);
+    snprintf(out.szBodyCset, sizeof(out.szBodyCset), "%s", ci.szName);
+    snprintf(out.szHeaderCset, sizeof(out.szHeaderCset), "%s", ci.szName);
+    snprintf(out.szWebCset, sizeof(out.szWebCset), "%s", ci.szName);
+    snprintf(out.szFixedFont, sizeof(out.szFixedFont), "Courier New");
+    snprintf(out.szVariableFont, sizeof(out.szVariableFont), "Arial");
+    return tt_poke_copy(pCodePageInfo, &out, sizeof(out)) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_MimeOleDecodeHeader(HANDLE hCharset, LPCSTR pszData, MIME_PV_W4_ *pDecoded,
@@ -5637,10 +5669,9 @@ static WINAPI HRESULT tt_MimeOleDecodeHeader(HANDLE hCharset, LPCSTR pszData, MI
 static WINAPI HRESULT tt_MimeOleEncodeHeader(HANDLE hCharset, const MIME_PV_W4_ *pData,
                                              LPSTR *ppszEncoded, RFC1522INFO_W4_ *pRfc1522Info)
 {
-    if (!tt_probe_read_obj(pData) || !tt_probe_out_ptr((void **)ppszEncoded)) return E_POINTER;
-    if (pRfc1522Info && !tt_probe_write_obj(pRfc1522Info)) return E_POINTER;
     MIME_PV_W4_ pv{};
-    memcpy(&pv, pData, sizeof(pv));
+    if (!pData || !tt_peek_copy(&pv, pData, sizeof(pv)) || !tt_probe_out_ptr((void **)ppszEncoded)) return E_POINTER;
+    if (pRfc1522Info && !tt_probe_write_obj(pRfc1522Info)) return E_POINTER;
     std::string utf8;
     if (pv.vt == 30 /* VT_LPSTR */) {
         std::string raw_a;
@@ -6009,8 +6040,7 @@ static WINAPI HRESULT tt_MimeOleFileTimeToInetDate(const FILETIME_W4_ *pft, LPST
                      kDow[dow], (unsigned)st.wDay, kMon[mon], (unsigned)st.wYear,
                      (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
     if (n < 0 || (ULONG)(n + 1) > cchMax) return MIME_E_BUFFER_SMALL_W4;
-    memcpy(pszDate, tmp, (size_t)n + 1u);
-    return S_OK;
+    return tt_poke_copy(pszDate, tmp, (size_t)n + 1u) ? S_OK : E_INVALIDARG;
 }
 
 static bool mime_parse_month(const char *tok, size_t len, int *mon_out)
@@ -6194,8 +6224,7 @@ static HRESULT mime_gen_id_impl(LPSTR pszOut, ULONG cchMax, BYTE fBind, const ch
     int n = snprintf(tmp, sizeof(tmp), "%s%s%08x.%08x@titania.local%s",
                      fBind ? "<" : "", pfx, (unsigned)seq, (unsigned)time(nullptr), fBind ? ">" : "");
     if (n < 0 || (ULONG)(n + 1) > cchMax) return MIME_E_BUFFER_SMALL_W4;
-    memcpy(pszOut, tmp, (size_t)n + 1u);
-    return S_OK;
+    return tt_poke_copy(pszOut, tmp, (size_t)n + 1u) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_MimeOleGenerateCID(LPSTR pszCID, ULONG cchMax, BYTE fBind)
@@ -6272,11 +6301,10 @@ static WINAPI HRESULT tt_MimeOleGetFileExtension(LPCSTR pszFilePath, LPSTR pszEx
     size_t sl = path.find_last_of("\\/");
     std::string base = (sl == std::string::npos) ? path : path.substr(sl + 1u);
     size_t dot = base.find_last_of('.');
-    if (dot == std::string::npos) { pszExt[0] = 0; return S_FALSE; }
+    if (dot == std::string::npos) { char z = 0; return tt_poke_copy(pszExt, &z, 1) ? S_FALSE : E_INVALIDARG; }
     std::string ext = base.substr(dot);
     if (ext.size() + 1u > cchMax) return MIME_E_BUFFER_SMALL_W4;
-    memcpy(pszExt, ext.c_str(), ext.size() + 1u);
-    return S_OK;
+    return tt_poke_copy(pszExt, ext.c_str(), ext.size() + 1u) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_MimeOleGetFileInfo(LPSTR pszFilePath, LPSTR *ppszCntType, LPSTR *ppszSubType,
@@ -6521,8 +6549,7 @@ static HRESULT smime_get_best_alg(void *pvSmimeCap, bool want_hash, BYTE *pbAlg,
     DWORD cap = *pcbAlg;
     *pcbAlg = need;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
-    if (!tt_mem_writable(pbAlg, need)) return E_INVALIDARG;
-    memcpy(pbAlg, best_oid.data(), need);
+    if (!tt_poke_copy(pbAlg, best_oid.data(), need)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -6570,8 +6597,7 @@ static WINAPI HRESULT tt_MimeOleSMimeCapsFull(void *pvSmimeCap, BOOL fFull, BOOL
     DWORD cap = *pcbOut;
     *pcbOut = need;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
-    if (need > 0 && !tt_mem_writable(pbOut, need)) return E_INVALIDARG;
-    if (need > 0) memcpy(pbOut, blob.data(), need);
+    if (need > 0 && !tt_poke_copy(pbOut, blob.data(), need)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -6595,8 +6621,7 @@ static WINAPI HRESULT tt_MimeOleSMimeCapsFromDlg(HWND hwndDlg, DWORD idEnc, DWOR
     DWORD cap = *pcbOut;
     *pcbOut = need;
     if (cap < need) return MIME_E_BUFFER_SMALL_W4;
-    if (!tt_mem_writable(pbOut, need)) return E_INVALIDARG;
-    memcpy(pbOut, kOidAes256, need);
+    if (!tt_poke_copy(pbOut, kOidAes256, need)) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -6610,7 +6635,7 @@ static WINAPI HRESULT tt_MimeOleGetCertsFromThumbprints(void *rgThumbprint, void
     if (cCertStore > 0 && (!rghCertStore || !tt_probe_read_array(rghCertStore, cCertStore, sizeof(void *))))
         return E_INVALIDARG;
     CertRes_ res{};
-    memcpy(&res, pResults, sizeof(res));
+    if (!tt_peek_copy(&res, pResults, sizeof(res))) return E_INVALIDARG;
     if (res.cEntries > 0) {
         if (!tt_probe_read_array(rgThumbprint, res.cEntries, sizeof(ThumbBlob_))) return E_INVALIDARG;
         if (res.rgcs && !tt_probe_write_array(res.rgcs, res.cEntries, sizeof(DWORD))) return E_INVALIDARG;
@@ -6622,16 +6647,18 @@ static WINAPI HRESULT tt_MimeOleGetCertsFromThumbprints(void *rgThumbprint, void
         for (DWORD i = 0; i < res.cEntries; i++) {
             const void *found = nullptr;
             ThumbBlob_ tb{};
-            memcpy(&tb, &tbs[i], sizeof(tb));
+            if (!tt_peek_copy(&tb, &tbs[i], sizeof(tb))) return E_INVALIDARG;
             if (find_cert && tb.cbSize > 0 && tb.pBlobData &&
                 tt_mem_readable(tb.pBlobData, tb.cbSize)) {
                 for (DWORD s = 0; s < cCertStore && !found; s++) {
-                    const void *store = stores[s];
+                    const void *store = nullptr;
+                    if (!tt_peek_copy(&store, stores + s, sizeof(store))) return E_INVALIDARG;
                     if (store) found = find_cert((void *)store, 0x00010001u, 0, 0x00010000u /* CERT_FIND_SHA1_HASH */, &tb, nullptr);
                 }
             }
-            if (res.rgpCert) res.rgpCert[i] = found;
-            if (res.rgcs) res.rgcs[i] = found ? 0u : 1u;
+            DWORD st_val = found ? 0u : 1u;
+            if (res.rgpCert && !tt_poke_copy(res.rgpCert + i, &found, sizeof(found))) return E_INVALIDARG;
+            if (res.rgcs && !tt_poke_copy(res.rgcs + i, &st_val, sizeof(st_val))) return E_INVALIDARG;
         }
     }
     return S_OK;
@@ -6756,9 +6783,8 @@ static WINAPI HRESULT tt_MimeEditViewSource(HWND hwnd, tt::IUnknown *pMsg)
 
 static WINAPI HRESULT tt_HrAthGetFileName(void *pOfn, BOOL fOpen)
 {
-    if (!pOfn || !tt_mem_readable(pOfn, sizeof(DWORD))) return E_INVALIDARG;
     DWORD cb = 0;
-    memcpy(&cb, pOfn, sizeof(DWORD));
+    if (!pOfn || !tt_peek_copy(&cb, pOfn, sizeof(DWORD))) return E_INVALIDARG;
     if (cb < 40u || !tt_mem_writable(pOfn, cb)) return E_INVALIDARG;
     typedef BOOL (WINAPI *ofn_t)(void *);
     auto fn = fOpen ? W4_API("comdlg32", "GetOpenFileNameA", ofn_t) : W4_API("comdlg32", "GetSaveFileNameA", ofn_t);
@@ -6768,9 +6794,8 @@ static WINAPI HRESULT tt_HrAthGetFileName(void *pOfn, BOOL fOpen)
 
 static WINAPI HRESULT tt_HrAthGetFileNameW(void *pOfn, BOOL fOpen)
 {
-    if (!pOfn || !tt_mem_readable(pOfn, sizeof(DWORD))) return E_INVALIDARG;
     DWORD cb = 0;
-    memcpy(&cb, pOfn, sizeof(DWORD));
+    if (!pOfn || !tt_peek_copy(&cb, pOfn, sizeof(DWORD))) return E_INVALIDARG;
     if (cb < 40u || !tt_mem_writable(pOfn, cb)) return E_INVALIDARG;
     typedef BOOL (WINAPI *ofn_t)(void *);
     auto fn = fOpen ? W4_API("comdlg32", "GetOpenFileNameW", ofn_t) : W4_API("comdlg32", "GetSaveFileNameW", ofn_t);

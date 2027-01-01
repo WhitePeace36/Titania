@@ -96,37 +96,52 @@ bool str_value_at(HANDLE k, const char *sub, const WCHAR *name, wstr &out)
 /* the string out-convention: no buffer -> S_FALSE and the size with the NUL; too small -> E_POINTER
  * and the size (ASSOCF_NOTRUNCATE: nothing written; else the string truncated, NUL-terminated);
  * success -> S_OK and the size with the NUL */
+static bool poke_str_w(WCHAR *out, const WCHAR *src, size_t n, size_t cap)
+{
+    if (!cap) return true;
+    size_t copy = n < cap ? n : cap - 1;
+    WCHAR nul = 0;
+    return (!copy || tt_poke_copy(out, src, copy * sizeof(WCHAR))) &&
+           tt_poke_copy(out + copy, &nul, sizeof(nul));
+}
+static bool poke_str_a(char *out, const char *src, size_t n, size_t cap)
+{
+    if (!cap) return true;
+    size_t copy = n < cap ? n : cap - 1;
+    char nul = 0;
+    return (!copy || tt_poke_copy(out, src, copy)) &&
+           tt_poke_copy(out + copy, &nul, 1);
+}
 HRESULT return_string(DWORD flags, const wstr &s, WCHAR *out, DWORD *len, DWORD cap)
 {
     DWORD need = (DWORD)s.size() + 1;
-    if (!out) { *len = need; return S_FALSE; }
-    if (cap == 0) { *len = need; return E_INVALIDARG; }
+    if (!out) { return tt_poke_copy(len, &need, sizeof(need)) ? S_FALSE : E_POINTER; }
+    if (cap == 0) { return tt_poke_copy(len, &need, sizeof(need)) ? E_INVALIDARG : E_POINTER; }
     if (cap < need) {
         if (flags & ASSOCF_NOTRUNCATE) {
-            if (!tt_mem_writable(out, sizeof(WCHAR))) return E_POINTER;
-            out[0] = 0;
+            WCHAR nul = 0;
+            if (!tt_poke_copy(out, &nul, sizeof(nul))) return E_POINTER;
         } else {
-            if (!tt_probe_write_array(out, cap, sizeof(WCHAR))) return E_POINTER;
-            put(out, s.c_str(), s.size(), cap);
+            if (!tt_probe_write_array(out, cap, sizeof(WCHAR)) || !poke_str_w(out, s.c_str(), s.size(), cap))
+                return E_POINTER;
         }
-        *len = need;
+        if (!tt_poke_copy(len, &need, sizeof(need))) return E_POINTER;
         return (flags & ASSOCF_NOTRUNCATE) ? E_POINTER : (HRESULT)0x8007007A /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
     }
-    if (!tt_probe_write_array(out, need, sizeof(WCHAR))) return E_POINTER;
-    put(out, s.c_str(), s.size(), need);
-    *len = need;
+    if (!tt_probe_write_array(out, need, sizeof(WCHAR)) || !poke_str_w(out, s.c_str(), s.size(), need) ||
+        !tt_poke_copy(len, &need, sizeof(need)))
+        return E_POINTER;
     return S_OK;
 }
 HRESULT return_data(const std::vector<BYTE> &d, void *out, DWORD *len)
 {
-    if (!len || !tt_mem_writable(len, sizeof(*len))) return E_POINTER;
-    DWORD cap = *len;
-    if (!out) { *len = (DWORD)d.size(); return S_FALSE; }
-    if (cap < d.size()) { *len = (DWORD)d.size(); return E_POINTER; }
-    if (!d.empty() && !tt_mem_writable(out, d.size())) return E_POINTER;
-    if (!d.empty()) memcpy(out, d.data(), d.size());
-    *len = (DWORD)d.size();
-    return S_OK;
+    DWORD cap = 0;
+    if (!len || !tt_mem_writable(len, sizeof(*len)) || !tt_peek_copy(&cap, len, sizeof(cap))) return E_POINTER;
+    DWORD need = (DWORD)d.size();
+    if (!out) { return tt_poke_copy(len, &need, sizeof(need)) ? S_FALSE : E_POINTER; }
+    if (cap < d.size()) { (void)tt_poke_copy(len, &need, sizeof(need)); return E_POINTER; }
+    if (!d.empty() && !tt_poke_copy(out, d.data(), d.size())) return E_POINTER;
+    return tt_poke_copy(len, &need, sizeof(need)) ? S_OK : E_POINTER;
 }
 
 } // namespace
@@ -743,22 +758,21 @@ static HRESULT string_a(HRESULT hr, const wstr &w, char *out, DWORD *len, DWORD 
     if (FAILED(hr)) return hr;
     std::string a = to_a(w.c_str());
     DWORD need = (DWORD)a.size() + 1;
-    if (!out) { *len = need; return S_FALSE; }
-    if (cap == 0) { *len = need; return E_INVALIDARG; }
+    if (!out) { return tt_poke_copy(len, &need, sizeof(need)) ? S_FALSE : E_POINTER; }
+    if (cap == 0) { return tt_poke_copy(len, &need, sizeof(need)) ? E_INVALIDARG : E_POINTER; }
     if (cap < need) {
         if (flags & ASSOCF_NOTRUNCATE) {
-            if (!tt_mem_writable(out, 1)) return E_POINTER;
-            out[0] = 0;
+            char nul = 0;
+            if (!tt_poke_copy(out, &nul, 1)) return E_POINTER;
         } else {
-            if (!tt_mem_writable(out, cap)) return E_POINTER;
-            put(out, a.c_str(), a.size(), cap);
+            if (!tt_mem_writable(out, cap) || !poke_str_a(out, a.c_str(), a.size(), cap)) return E_POINTER;
         }
-        *len = need;
+        (void)tt_poke_copy(len, &need, sizeof(need));
         return E_POINTER;
     }
-    if (!tt_mem_writable(out, need)) return E_POINTER;
-    put(out, a.c_str(), a.size(), need);
-    *len = need;
+    if (!tt_mem_writable(out, need) || !poke_str_a(out, a.c_str(), a.size(), need) ||
+        !tt_poke_copy(len, &need, sizeof(need)))
+        return E_POINTER;
     return S_OK;
 }
 static HRESULT query_a(DWORD flags, int str, const wstr *assoc, HANDLE key, const char *extra, char *out, DWORD *len)

@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/reg_internal.h"
@@ -118,7 +119,7 @@ bool full_name_of(const PACKAGE_ID_ *id, std::u16string &out, bool family)
 {
     if (!tt_probe_read_obj(id)) return false;
     PACKAGE_ID_ local{};
-    memcpy(&local, id, sizeof local);
+    if (!tt_peek_copy(&local, id, sizeof local)) return false;
     std::u16string name, pub, rid, pid_in;
     if (!tt_read_guest_wstr(local.name, name, PKG_NAME_MAX + 1) || !valid_pkg_name_u16(name)) return false;
     char16_t pid[PUBLISHERID_LEN + 1];
@@ -154,13 +155,15 @@ bool full_name_of(const PACKAGE_ID_ *id, std::u16string &out, bool family)
 LONG give(const std::u16string &s, UINT32 *len, WCHAR *buf)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    UINT32 need = (UINT32)s.size() + 1, have = *len;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    UINT32 need = (UINT32)s.size() + 1;
     if (!buf && have) return ERROR_INVALID_PARAMETER;
-    *len = need;
+    if (!tt_poke(len, need)) return ERROR_NOACCESS;
     if (!buf || have < need) return ERROR_INSUFFICIENT_BUFFER;
-    if (!tt_probe_write_array(buf, need, sizeof(WCHAR))) return ERROR_NOACCESS;
-    memcpy(buf, s.c_str(), need * sizeof(WCHAR));
+    if (!tt_probe_write_array(buf, need, sizeof(WCHAR)) ||
+        !tt_poke_copy(buf, s.c_str(), (size_t)need * sizeof(WCHAR)))
+        return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
@@ -196,8 +199,9 @@ bool valid_full_name(const WCHAR *s)
 static WINAPI LONG tt_PackageFullNameFromId(const PACKAGE_ID_ *id, UINT32 *len, WCHAR *buf)
 {
     if (!id || !len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!buf && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!buf && have) return ERROR_INVALID_PARAMETER;
     std::u16string s;
     if (!full_name_of(id, s, false)) return ERROR_INVALID_PARAMETER;
     return give(s, len, buf);
@@ -205,8 +209,9 @@ static WINAPI LONG tt_PackageFullNameFromId(const PACKAGE_ID_ *id, UINT32 *len, 
 static WINAPI LONG tt_PackageFamilyNameFromId(const PACKAGE_ID_ *id, UINT32 *len, WCHAR *buf)
 {
     if (!id || !len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!buf && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!buf && have) return ERROR_INVALID_PARAMETER;
     std::u16string s;
     if (!full_name_of(id, s, true)) return ERROR_INVALID_PARAMETER;
     return give(s, len, buf);
@@ -216,8 +221,9 @@ static WINAPI LONG tt_PackageIdFromFullName(const WCHAR *full, UINT32 flags, UIN
 {
     (void)flags;   /* PACKAGE_INFORMATION_BASIC/FULL: the publisher name is not recoverable either way */
     if (!full || !len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!buf && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!buf && have) return ERROR_INVALID_PARAMETER;
     std::u16string full_u16;
     if (!tt_read_guest_wstr(full, full_u16, FULL_NAME_MAX + 1)) return ERROR_INVALID_PARAMETER;
     if (!valid_full_name((const WCHAR *)full_u16.c_str())) return ERROR_INVALID_PARAMETER;
@@ -244,26 +250,31 @@ static WINAPI LONG tt_PackageIdFromFullName(const WCHAR *full, UINT32 flags, UIN
         if (part != 4) return ERROR_INVALID_PARAMETER;
     }
     UINT32 need = (UINT32)(sizeof(PACKAGE_ID_) + (fl[0] + 1 + fl[3] + 1 + fl[4] + 1) * sizeof(WCHAR));
-    UINT32 have = *len;
-    *len = need;
+    if (!tt_peek_u32(len, &have) || !tt_poke(len, need)) return ERROR_NOACCESS;
     if (!buf || have < need) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_mem_writable(buf, need)) return ERROR_NOACCESS;
     PACKAGE_ID_ id = {};
     id.processorArchitecture = arch;
     id.version = { (USHORT)ver[3], (USHORT)ver[2], (USHORT)ver[1], (USHORT)ver[0] };
     WCHAR *w = (WCHAR *)(buf + sizeof(PACKAGE_ID_));
-    auto put = [&](int i) { WCHAR *s = w; memcpy(w, f[i], fl[i] * sizeof(WCHAR)); w[fl[i]] = 0; w += fl[i] + 1; return s; };
-    id.name = put(0);
-    id.resourceId = put(3);
-    id.publisherId = put(4);
-    memcpy(buf, &id, sizeof id);
+    auto put = [&](const std::u16string &src, WCHAR **dst) -> bool {
+        WCHAR *s = w;
+        if (!tt_poke_copy(w, src.c_str(), (src.size() + 1) * sizeof(WCHAR))) return false;
+        w += src.size() + 1;
+        *dst = s;
+        return true;
+    };
+    if (!put(name_s, &id.name) || !put(res_s, &id.resourceId) || !put(pid_s, &id.publisherId) ||
+        !tt_poke_copy(buf, &id, sizeof id))
+        return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_GetPackagePathByFullName(const WCHAR *full, UINT32 *len, WCHAR *path)
 {
     if (!full || !len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!path && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!path && have) return ERROR_INVALID_PARAMETER;
     std::u16string full_u16;
     if (!tt_read_guest_wstr(full, full_u16, FULL_NAME_MAX + 1) || !valid_full_name((const WCHAR *)full_u16.c_str()))
         return ERROR_INVALID_PARAMETER;
@@ -274,8 +285,9 @@ static WINAPI LONG tt_GetPackagePathByFullName(const WCHAR *full, UINT32 *len, W
 static WINAPI LONG tt_GetPackagePath(const PACKAGE_ID_ *id, UINT32 reserved, UINT32 *len, WCHAR *path)
 {
     if (!id || reserved || !len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!path && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!path && have) return ERROR_INVALID_PARAMETER;
     std::u16string full, p;
     if (!full_name_of(id, full, false)) return ERROR_INVALID_PARAMETER;
     if (!installed_path(full, p)) return ERROR_NOT_FOUND_;
@@ -285,8 +297,11 @@ static WINAPI LONG tt_GetPackagePath(const PACKAGE_ID_ *id, UINT32 reserved, UIN
 static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *count, WCHAR **names, UINT32 *buflen, WCHAR *buf)
 {
     if (!family || !count || !buflen) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(buflen, sizeof(*buflen))) return ERROR_NOACCESS;
-    if ((!names && *count) || (!buf && *buflen)) return ERROR_INVALID_PARAMETER;
+    UINT32 have_count = 0, have_chars = 0;
+    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(buflen, sizeof(*buflen)) ||
+        !tt_peek_u32(count, &have_count) || !tt_peek_u32(buflen, &have_chars))
+        return ERROR_NOACCESS;
+    if ((!names && have_count) || (!buf && have_chars)) return ERROR_INVALID_PARAMETER;
     std::u16string fam_u16;
     if (!tt_read_guest_wstr(family, fam_u16, 128)) return ERROR_INVALID_PARAMETER;
     const WCHAR *fam = (const WCHAR *)fam_u16.c_str();
@@ -314,17 +329,17 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
     }
     UINT32 chars = 0;
     for (auto &s : found) chars += (UINT32)s.size() + 1;
-    UINT32 have_count = *count, have_chars = *buflen;
-    *count = (UINT32)found.size();
-    *buflen = chars;
+    if (!tt_peek_u32(count, &have_count) || !tt_peek_u32(buflen, &have_chars) ||
+        !tt_poke(count, (UINT32)found.size()) || !tt_poke(buflen, chars))
+        return ERROR_NOACCESS;
     if (found.empty()) return ERROR_SUCCESS;
     if (have_count < found.size() || have_chars < chars || !names || !buf) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_probe_write_array(names, found.size(), sizeof(WCHAR *)) || !tt_probe_write_array(buf, chars, sizeof(WCHAR)))
         return ERROR_NOACCESS;
     WCHAR *w = buf;
     for (size_t i = 0; i < found.size(); i++) {
-        names[i] = w;
-        memcpy(w, found[i].c_str(), (found[i].size() + 1) * sizeof(WCHAR));
+        if (!tt_poke(names + i, w) || !tt_poke_copy(w, found[i].c_str(), (found[i].size() + 1) * sizeof(WCHAR)))
+            return ERROR_NOACCESS;
         w += found[i].size() + 1;
     }
     return ERROR_SUCCESS;
@@ -333,8 +348,9 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
 static LONG current_no_pkg_check(UINT32 *len, const void *b, LONG no_pkg_err)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!b && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!b && have) return ERROR_INVALID_PARAMETER;
     return no_pkg_err;
 }
 
@@ -364,15 +380,17 @@ static LONG check_process_handle(HANDLE h)
 static WINAPI LONG tt_GetPackageFullName(HANDLE process, UINT32 *len, WCHAR *b)
 {
     if (!process || !len) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_NOACCESS;
-    if (!b && *len) return ERROR_INVALID_PARAMETER;
+    UINT32 have = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &have)) return ERROR_NOACCESS;
+    if (!b && have) return ERROR_INVALID_PARAMETER;
     if (LONG err = check_process_handle(process)) return err;
     return APPMODEL_ERROR_NO_PACKAGE;
 }
 static WINAPI LONG tt_GetPackageFamilyName(HANDLE process, UINT32 *len, WCHAR *b) { return tt_GetPackageFullName(process, len, b); }
 static WINAPI HMODULE tt_LoadPackagedLibrary(const WCHAR *name, DWORD reserved)
 {
-    tt_set_last_error(!name || reserved || !tt_mem_readable(name, sizeof(WCHAR)) || !*name ? ERROR_INVALID_PARAMETER : (DWORD)APPMODEL_ERROR_NO_PACKAGE);
+    uint16_t ch = 0;
+    tt_set_last_error(!name || reserved || !tt_peek_u16(name, &ch) || !ch ? ERROR_INVALID_PARAMETER : (DWORD)APPMODEL_ERROR_NO_PACKAGE);
     return nullptr;
 }
 

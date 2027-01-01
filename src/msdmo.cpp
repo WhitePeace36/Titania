@@ -383,12 +383,16 @@ static WINAPI HRESULT tt_MoInitMediaType(DMO_MEDIA_TYPE_ *pmt, DWORD cbFormat)
 {
     if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
     if (cbFormat > 0 && !tt::can_alloc_hw(cbFormat)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return E_OUTOFMEMORY; }
-    memset(pmt, 0, sizeof(*pmt));
+    DMO_MEDIA_TYPE_ init{};
     if (cbFormat > 0) {
         BYTE *buf = (BYTE *)tt_CoTaskMemAlloc(cbFormat);
         if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return E_OUTOFMEMORY; }
-        pmt->pbFormat = buf;
-        pmt->cbFormat = cbFormat;
+        init.pbFormat = buf;
+        init.cbFormat = cbFormat;
+    }
+    if (!tt_poke_copy(pmt, &init, sizeof(init))) {
+        if (init.pbFormat) tt_CoTaskMemFree(init.pbFormat);
+        return E_POINTER;
     }
     return S_OK;
 }
@@ -472,12 +476,14 @@ static WINAPI HRESULT tt_MoDeleteMediaType(DMO_MEDIA_TYPE_ *pmt)
 
 static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MEDIA_TYPE_ *pmtSrc)
 {
-    if (!pmtDest || !pmtSrc || !tt_mem_writable(pmtDest, sizeof(*pmtDest)) || !tt_mem_readable(pmtSrc, sizeof(*pmtSrc)))
+    DMO_MEDIA_TYPE_ src{};
+    if (!pmtDest || !pmtSrc || !tt_mem_writable(pmtDest, sizeof(*pmtDest)) || !tt_peek_copy(&src, pmtSrc, sizeof(src)))
         return E_POINTER;
-    DMO_MEDIA_TYPE_ src;
-    memcpy(&src, pmtSrc, sizeof(src));
     if (pmtDest == pmtSrc) {
-        if (src.cbFormat > 0 && !src.pbFormat) pmtDest->cbFormat = 0;
+        if (src.cbFormat > 0 && !src.pbFormat) {
+            ULONG zero = 0;
+            if (!tt_poke_copy(&pmtDest->cbFormat, &zero, sizeof(zero))) return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -487,21 +493,31 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
         if (!tt_mem_readable(src.pbFormat, src.cbFormat)) return E_POINTER;
         fmt = (BYTE *)tt_CoTaskMemAlloc(src.cbFormat);
         if (!fmt) return E_OUTOFMEMORY;
-        memcpy(fmt, src.pbFormat, src.cbFormat);
+        if (!tt_peek_copy(fmt, src.pbFormat, src.cbFormat)) {
+            tt_CoTaskMemFree(fmt);
+            return E_POINTER;
+        }
         fmt_size = src.cbFormat;
     }
 
     tt::IUnknown *unk = src.pUnk;
-    *pmtDest = src;
-    pmtDest->pbFormat = fmt;
-    pmtDest->cbFormat = fmt_size;
-    pmtDest->pUnk = nullptr;
+    DMO_MEDIA_TYPE_ dst = src;
+    dst.pbFormat = fmt;
+    dst.cbFormat = fmt_size;
+    dst.pUnk = nullptr;
+    if (!tt_poke_copy(pmtDest, &dst, sizeof(dst))) {
+        if (fmt) tt_CoTaskMemFree(fmt);
+        return E_POINTER;
+    }
     if (mo_valid_unk(unk)) {
         tt::AppCall app;
         unk->AddRef();
-        pmtDest->pUnk = unk;
+        if (!tt_poke_copy(&pmtDest->pUnk, &unk, sizeof(unk))) {
+            unk->Release();
+            return E_POINTER;
+        }
     } else {
-        pmtDest->pUnk = unk;
+        if (!tt_poke_copy(&pmtDest->pUnk, &unk, sizeof(unk))) return E_POINTER;
     }
     return S_OK;
 }
@@ -801,8 +817,10 @@ static WINAPI HRESULT tt_DMOGetName(const GUID *clsidDMO, WCHAR *szName)
         size_t len = 0;
         while (bi->name[len] && len < DMO_GETNAME_CAP - 1) len++;
         if (!tt_probe_write_array(szName, len + 1, sizeof(WCHAR))) return E_POINTER;
-        if (len) memcpy(szName, bi->name, len * sizeof(WCHAR));
-        szName[len] = 0;
+        WCHAR nul = 0;
+        if ((len && !tt_poke_copy(szName, bi->name, len * sizeof(WCHAR))) ||
+            !tt_poke_copy(szName + len, &nul, sizeof(nul)))
+            return E_POINTER;
         return S_OK;
     }
 
@@ -810,15 +828,17 @@ static WINAPI HRESULT tt_DMOGetName(const GUID *clsidDMO, WCHAR *szName)
 
     std::u16string name;
     if (!read_reg_default_string(dmo_key.h, name)) {
-        if (!tt_mem_writable(szName, sizeof(WCHAR))) return E_POINTER;
-        szName[0] = 0;
+        WCHAR nul = 0;
+        if (!tt_poke_copy(szName, &nul, sizeof(nul))) return E_POINTER;
         return S_FALSE;
     }
 
     size_t copy = std::min<size_t>(name.size(), DMO_GETNAME_CAP - 1);
     if (!tt_probe_write_array(szName, copy + 1, sizeof(WCHAR))) return E_POINTER;
-    if (copy > 0) memcpy(szName, name.data(), copy * sizeof(WCHAR));
-    szName[copy] = 0;
+    WCHAR nul = 0;
+    if ((copy > 0 && !tt_poke_copy(szName, name.data(), copy * sizeof(WCHAR))) ||
+        !tt_poke_copy(szName + copy, &nul, sizeof(nul)))
+        return E_POINTER;
     return S_OK;
 }
 
@@ -976,25 +996,25 @@ static WINAPI HRESULT tt_DMOEnum(
 static WINAPI HRESULT tt_DMOGuidToStrW(WCHAR *szStr, const GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
-    if (!tt_mem_writable(szStr, 37 * sizeof(WCHAR)) || !tt_mem_readable(pguid, sizeof(GUID)))
-        return E_POINTER;
     GUID g{};
-    memcpy(&g, pguid, sizeof(GUID));
-    format_dmo_guid(g, szStr);
-    return S_OK;
+    if (!tt_mem_writable(szStr, 37 * sizeof(WCHAR)) || !tt_peek_copy(&g, pguid, sizeof(GUID)))
+        return E_POINTER;
+    WCHAR w[37];
+    format_dmo_guid(g, w);
+    return tt_poke_copy(szStr, w, sizeof(w)) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_DMOGuidToStrA(char *szStr, const GUID *pguid)
 {
     if (!szStr || !pguid) return E_POINTER;
-    if (!tt_mem_writable(szStr, 37) || !tt_mem_readable(pguid, sizeof(GUID)))
-        return E_POINTER;
     GUID g{};
-    memcpy(&g, pguid, sizeof(GUID));
+    if (!tt_mem_writable(szStr, 37) || !tt_peek_copy(&g, pguid, sizeof(GUID)))
+        return E_POINTER;
     WCHAR w[37];
     format_dmo_guid(g, w);
-    for (int i = 0; i < 37; i++) szStr[i] = (char)w[i];
-    return S_OK;
+    char a[37];
+    for (int i = 0; i < 37; i++) a[i] = (char)w[i];
+    return tt_poke_copy(szStr, a, sizeof(a)) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_DMOStrToGuidW(const WCHAR *szStr, GUID *pguid)

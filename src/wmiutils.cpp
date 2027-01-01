@@ -32,17 +32,16 @@ static bool read_wstr_unbounded(const WCHAR *p, std::u16string &out)
 
 static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)
 {
-    if (!len || !tt_mem_writable(len, sizeof(ULONG))) return WBEM_E_INVALID_PARAMETER;
-    ULONG cap = *len;
+    ULONG cap = 0;
+    if (!len || !tt_mem_writable(len, sizeof(ULONG)) || !tt_peek_u32(len, &cap)) return WBEM_E_INVALID_PARAMETER;
     if (cap > 0 && !buf) return WBEM_E_INVALID_PARAMETER;
     if (s.size() >= UINT32_MAX) return WBEM_E_OUT_OF_MEMORY;
     ULONG need = (ULONG)s.size() + 1;
-    if (!buf && cap == 0) { *len = need; return S_OK; }
-    if (cap < need) { *len = need; return WBEM_E_BUFFER_TOO_SMALL; }
-    if (!tt_probe_write_array(buf, need, sizeof(WCHAR))) return WBEM_E_INVALID_PARAMETER;
-    memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
-    *len = need;
-    return S_OK;
+    if (!buf && cap == 0) { return tt_poke(len, need) ? S_OK : WBEM_E_INVALID_PARAMETER; }
+    if (cap < need) { return tt_poke(len, need) ? WBEM_E_BUFFER_TOO_SMALL : WBEM_E_INVALID_PARAMETER; }
+    if (!tt_probe_write_array(buf, need, sizeof(WCHAR)) || !tt_poke_copy(buf, s.c_str(), (size_t)need * sizeof(WCHAR)))
+        return WBEM_E_INVALID_PARAMETER;
+    return tt_poke(len, need) ? S_OK : WBEM_E_INVALID_PARAMETER;
 }
 
 struct path_key {
@@ -907,50 +906,50 @@ HRESULT WINAPI PathKeyList::SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, vo
         k.quoted = true;
         break;
     case CIM_BOOLEAN: {
-        if (!tt_mem_readable(val, 2)) return WBEM_E_INVALID_PARAMETER;
-        USHORT b; memcpy(&b, val, 2);
+        USHORT b = 0;
+        if (!tt_peek_copy(&b, val, 2)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = b ? 1 : 0;
         break;
     }
     case CIM_UINT8: {
-        if (!tt_mem_readable(val, 1)) return WBEM_E_INVALID_PARAMETER;
-        BYTE b; memcpy(&b, val, 1);
+        BYTE b = 0;
+        if (!tt_peek_copy(&b, val, 1)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = b;
         break;
     }
     case CIM_SINT8: {
-        if (!tt_mem_readable(val, 1)) return WBEM_E_INVALID_PARAMETER;
-        int8_t b; memcpy(&b, val, 1);
+        int8_t b = 0;
+        if (!tt_peek_copy(&b, val, 1)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = (ULONGLONG)(LONGLONG)b;
         break;
     }
     case CIM_UINT16: {
-        if (!tt_mem_readable(val, 2)) return WBEM_E_INVALID_PARAMETER;
-        USHORT v; memcpy(&v, val, 2);
+        USHORT v = 0;
+        if (!tt_peek_copy(&v, val, 2)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = v;
         break;
     }
     case CIM_SINT16: {
-        if (!tt_mem_readable(val, 2)) return WBEM_E_INVALID_PARAMETER;
-        int16_t v; memcpy(&v, val, 2);
+        int16_t v = 0;
+        if (!tt_peek_copy(&v, val, 2)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
     }
     case CIM_UINT32: {
-        if (!tt_mem_readable(val, 4)) return WBEM_E_INVALID_PARAMETER;
-        DWORD v; memcpy(&v, val, 4);
+        DWORD v = 0;
+        if (!tt_peek_copy(&v, val, 4)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = v;
         break;
     }
     case CIM_SINT32: {
-        if (!tt_mem_readable(val, 4)) return WBEM_E_INVALID_PARAMETER;
-        int32_t v; memcpy(&v, val, 4);
+        int32_t v = 0;
+        if (!tt_peek_copy(&v, val, 4)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = (ULONGLONG)(LONGLONG)v;
         break;
     }
     case CIM_UINT64: case CIM_SINT64: {
-        if (!tt_mem_readable(val, 8)) return WBEM_E_INVALID_PARAMETER;
-        ULONGLONG v; memcpy(&v, val, 8);
+        ULONGLONG v = 0;
+        if (!tt_peek_copy(&v, val, 8)) return WBEM_E_INVALID_PARAMETER;
         k.num_val = v;
         break;
     }
@@ -996,9 +995,7 @@ HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, V
     bool byref = (snap.vt & VT_BYREF) != 0;
     if (byref && !snap.byref) return WBEM_E_INVALID_PARAMETER;
     auto read_byref = [&](auto *dst) -> bool {
-        if (!tt_mem_readable(snap.byref, sizeof(*dst))) return false;
-        memcpy(dst, snap.byref, sizeof(*dst));
-        return true;
+        return tt_peek_copy(dst, snap.byref, sizeof(*dst));
     };
     switch (base_vt) {
     case VT_BSTR: {
@@ -1109,11 +1106,9 @@ HRESULT WINAPI PathKeyList::GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWS
         ULONG vcap = *val_len;
         if (vcap > 0 && !val) return WBEM_E_INVALID_PARAMETER;
         auto write_val = [&](const void *src, ULONG need) -> HRESULT {
-            if (!val && vcap == 0) { *val_len = need; return S_OK; }
-            if (vcap < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
-            if (!tt_mem_writable(val, need)) return WBEM_E_INVALID_PARAMETER;
-            memcpy(val, src, need);
-            *val_len = need;
+            if (!val && vcap == 0) { return tt_poke_copy(val_len, &need, sizeof(need)) ? S_OK : WBEM_E_INVALID_PARAMETER; }
+            if (vcap < need) { return tt_poke_copy(val_len, &need, sizeof(need)) ? WBEM_E_BUFFER_TOO_SMALL : WBEM_E_INVALID_PARAMETER; }
+            if (!tt_poke_copy(val, src, need) || !tt_poke_copy(val_len, &need, sizeof(need))) return WBEM_E_INVALID_PARAMETER;
             return S_OK;
         };
         if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {

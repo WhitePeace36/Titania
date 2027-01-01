@@ -507,9 +507,8 @@ static WINAPI HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, vo
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!cls || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     GUID giid{};
-    memcpy(&giid, iid, sizeof giid);
+    if (!cls || !iid || !tt_peek_copy(&giid, iid, sizeof giid)) return E_INVALIDARG;
     uint32_t cls_len = 0;
     const WCHAR *cls_buf = tt_hstring_buffer(cls, &cls_len);
     if (!cls_buf || !cls_len) return E_INVALIDARG;
@@ -820,7 +819,7 @@ struct RestrictedError final : IErrorInfo_ {
         if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI GetGUID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return E_INVALIDARG; memset(g, 0, sizeof *g); return S_OK; }
+    HRESULT WINAPI GetGUID(GUID *g) override { return (g && tt_poke_zero(g, sizeof *g)) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof *s)) return E_INVALIDARG; *s = source.empty() ? nullptr : bstr(source); return S_OK; }
     HRESULT WINAPI GetDescription(BSTR_ *d) override
     {
@@ -1438,8 +1437,8 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     if (!tt_mem_writable(iid, sizeof *iid)) return E_POINTER;
     if (extra && !tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
     if (!n || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
-    memset(iid, 0, sizeof *iid);   /* bad arguments leave both outputs alone */
-    if (extra) *extra = nullptr;
+    if (!tt_poke_zero(iid, sizeof *iid)) return E_POINTER;   /* bad arguments leave both outputs alone */
+    if (extra && !tt_poke(extra, (HANDLE)nullptr)) return E_POINTER;
     auto *top = new (std::nothrow) RoTopState();
     if (!top) return E_OUTOFMEMORY;
     if (!tt::try_vec_grow(top->el, (size_t)n)) {
@@ -1447,7 +1446,10 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
         return E_OUTOFMEMORY;
     }
     top->el.resize(n);
-    memcpy(top->el.data(), el, (size_t)n * sizeof(const WCHAR *));
+    if (!tt_peek_copy(top->el.data(), el, (size_t)n * sizeof(const WCHAR *))) {
+        delete top;
+        return E_INVALIDARG;
+    }
     HRESULT hr;
     {
         tt::UnwindUndo top_undo(top, [](void *p) { delete static_cast<RoTopState *>(p); });

@@ -617,9 +617,9 @@ static WINAPI GpStatus tt_GdipGetPropertyItem(GpImage *img, UINT id, UINT size, 
     if (!p) return PropertyNotFound;
     if (size != sizeof(PropertyItem_) + p->v.size()) return GenericError;
     if (!tt_mem_writable(item, size)) return InvalidParameter;
-    item->id = p->id; item->length = (ULONG)p->v.size(); item->type = p->type;
-    item->value = item + 1;
-    if (!p->v.empty()) memcpy(item + 1, p->v.data(), p->v.size());
+    PropertyItem_ hdr{ p->id, (ULONG)p->v.size(), p->type, item + 1 };
+    if (!tt_poke_copy(item, &hdr, sizeof(hdr))) return InvalidParameter;
+    if (!p->v.empty() && !tt_poke_copy(item + 1, p->v.data(), p->v.size())) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPropertySize(GpImage *img, UINT *size, UINT *n)
@@ -639,17 +639,17 @@ static WINAPI GpStatus tt_GdipGetAllPropertyItems(GpImage *img, UINT size, UINT 
     BYTE *val = (BYTE *)(items + n);
     for (UINT i = 0; i < n; i++) {
         const GpProp &p = img->props[i];
-        items[i].id = p.id; items[i].length = (ULONG)p.v.size(); items[i].type = p.type; items[i].value = val;
-        if (!p.v.empty()) memcpy(val, p.v.data(), p.v.size());
+        PropertyItem_ hdr{ p.id, (ULONG)p.v.size(), p.type, val };
+        if (!tt_poke_copy(items + i, &hdr, sizeof(hdr))) return InvalidParameter;
+        if (!p.v.empty() && !tt_poke_copy(val, p.v.data(), p.v.size())) return InvalidParameter;
         val += p.v.size();
     }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ *item)
 {
-    if (!img || !item || !tt_mem_readable(item, sizeof(*item))) return InvalidParameter;
     PropertyItem_ snap;
-    memcpy(&snap, item, sizeof(snap));
+    if (!img || !item || !tt_peek_copy(&snap, item, sizeof(snap))) return InvalidParameter;
     if (snap.length && !snap.value) return InvalidParameter;
     if (snap.length > UINT32_MAX - (UINT)sizeof(PropertyItem_)) return OutOfMemory;
     if (snap.length && !tt_mem_readable(snap.value, snap.length)) return InvalidParameter;
@@ -853,31 +853,42 @@ static WINAPI GpStatus tt_GdipGetEncoderParameterList(GpImage *img, const GUID *
     UINT n = enc_param_count(*c);
     if (!n) return NotImplemented;
     if (size != enc_param_size(n) || !tt_mem_writable(out, size)) return InvalidParameter;
-    memset(out, 0, size);
-    out->Count = n;
-    out->Parameter[n - 1] = EncParam{ EncoderImageItems, 0, EncoderParameterValueTypePointer, nullptr };
+    if (!tt_poke_zero(out, size)) return InvalidParameter;
+    if (!tt_poke_copy(&out->Count, &n, sizeof(n))) return InvalidParameter;
+    EncParam last{ EncoderImageItems, 0, EncoderParameterValueTypePointer, nullptr };
+    if (!tt_poke_copy(&out->Parameter[n - 1], &last, sizeof(last))) return InvalidParameter;
     if (n == 1) return Ok;
     ULONG *vals = (ULONG *)&out->Parameter[n];
     if (n == 2) {
-        memcpy(vals, gif_save_flags, sizeof gif_save_flags);
-        out->Parameter[0] = EncParam{ EncoderSaveFlag, 1, EncoderParameterValueTypeLong, vals };
+        EncParam p0{ EncoderSaveFlag, 1, EncoderParameterValueTypeLong, vals };
+        if (!tt_poke_copy(vals, gif_save_flags, sizeof gif_save_flags) ||
+            !tt_poke_copy(&out->Parameter[0], &p0, sizeof(p0)))
+            return InvalidParameter;
         return Ok;
     }
     if (n == 4) {
-        memcpy(vals, tiff_compressions, sizeof tiff_compressions);
-        memcpy(vals + 5, tiff_color_depths, sizeof tiff_color_depths);
-        memcpy(vals + 10, tiff_save_flags, sizeof tiff_save_flags);
-        out->Parameter[0] = EncParam{ EncoderCompression_, 5, EncoderParameterValueTypeLong, vals };
-        out->Parameter[1] = EncParam{ EncoderColorDepth_, 5, EncoderParameterValueTypeLong, vals + 5 };
-        out->Parameter[2] = EncParam{ EncoderSaveFlag, 2, EncoderParameterValueTypeLong, vals + 10 };
+        EncParam ps[3] = {
+            { EncoderCompression_, 5, EncoderParameterValueTypeLong, vals },
+            { EncoderColorDepth_, 5, EncoderParameterValueTypeLong, vals + 5 },
+            { EncoderSaveFlag, 2, EncoderParameterValueTypeLong, vals + 10 },
+        };
+        if (!tt_poke_copy(vals, tiff_compressions, sizeof tiff_compressions) ||
+            !tt_poke_copy(vals + 5, tiff_color_depths, sizeof tiff_color_depths) ||
+            !tt_poke_copy(vals + 10, tiff_save_flags, sizeof tiff_save_flags) ||
+            !tt_poke_copy(&out->Parameter[0], ps, sizeof(ps)))
+            return InvalidParameter;
         return Ok;
     }
-    memcpy(vals, jpeg_transforms, sizeof jpeg_transforms);
-    memcpy(vals + 5, jpeg_quality, sizeof jpeg_quality);
-    out->Parameter[0] = EncParam{ EncoderTransformation, 5, EncoderParameterValueTypeLong, vals };
-    out->Parameter[1] = EncParam{ EncoderQuality_, 1, EncoderParameterValueTypeLongRange, vals + 5 };
-    out->Parameter[2] = EncParam{ EncoderLuminanceTable, 0, EncoderParameterValueTypeShort, nullptr };
-    out->Parameter[3] = EncParam{ EncoderChrominanceTable, 0, EncoderParameterValueTypeShort, nullptr };
+    EncParam ps[4] = {
+        { EncoderTransformation, 5, EncoderParameterValueTypeLong, vals },
+        { EncoderQuality_, 1, EncoderParameterValueTypeLongRange, vals + 5 },
+        { EncoderLuminanceTable, 0, EncoderParameterValueTypeShort, nullptr },
+        { EncoderChrominanceTable, 0, EncoderParameterValueTypeShort, nullptr },
+    };
+    if (!tt_poke_copy(vals, jpeg_transforms, sizeof jpeg_transforms) ||
+        !tt_poke_copy(vals + 5, jpeg_quality, sizeof jpeg_quality) ||
+        !tt_poke_copy(&out->Parameter[0], ps, sizeof(ps)))
+        return InvalidParameter;
     return Ok;
 }
 
@@ -889,11 +900,9 @@ struct BV4_ { BIH_ h; DWORD r, g, b, a; };
 static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bits, GpBitmap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return InvalidParameter;
-    *out = nullptr;
-    if (!info || !bits || !tt_mem_readable(info, sizeof(BIH_))) return InvalidParameter;
+    if (!out || !tt_poke(out, (GpBitmap *)nullptr)) return InvalidParameter;
     BIH_ bi;
-    memcpy(&bi, info, sizeof bi);
+    if (!info || !bits || !tt_peek_copy(&bi, info, sizeof bi)) return InvalidParameter;
     if (bi.biSize < sizeof(BIH_) || !tt_mem_readable(info, bi.biSize)) return InvalidParameter;
     if (bi.biWidth <= 0 || !bi.biHeight || bi.biHeight == INT_MIN) return InvalidParameter;
     UINT h = (UINT)(bi.biHeight < 0 ? -bi.biHeight : bi.biHeight);
@@ -908,9 +917,8 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
             const BYTE *mp = bi.biSize >= sizeof(BV4_)
                 ? (const BYTE *)info + offsetof(BV4_, r)
                 : (const BYTE *)info + sizeof(BIH_);
-            if (!tt_mem_readable(mp, 3 * sizeof(DWORD))) return InvalidParameter;
             DWORD m[3];
-            memcpy(m, mp, sizeof m);
+            if (!tt_peek_copy(m, mp, sizeof m)) return InvalidParameter;
             if (m[0] == 0x7c00 && m[1] == 0x3e0 && m[2] == 0x1f) fmt = PF_16bppRGB555;
             else if (m[0] == 0xf800 && m[1] == 0x7e0 && m[2] == 0x1f) fmt = PF_16bppRGB565;
             else return InvalidParameter;
@@ -1164,8 +1172,10 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
             if (c.size() > cap) hr = E_FAIL;
             else if (!tt_probe_write_array(pal, 2 + c.size(), sizeof(UINT))) hr = E_INVALIDARG;
             else {
-                pal[0] = 0; pal[1] = (UINT)c.size();
-                if (!c.empty()) memcpy(pal + 2, c.data(), c.size() * 4);
+                UINT hdr[2] = { 0, (UINT)c.size() };
+                if (!tt_poke_copy(pal, hdr, sizeof(hdr)) ||
+                    (!c.empty() && !tt_poke_copy(pal + 2, c.data(), c.size() * 4)))
+                    hr = E_INVALIDARG;
             }
         }
         if (p) p->Release();
@@ -1185,10 +1195,12 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
         if (cap < total) return GenericError;
         if (!tt_probe_write_array(pal, 2 + total, sizeof(UINT))) return InvalidParameter;
         /* Windows (Wine's test_GdipInitializePalette): the palette type in the flags' second byte */
-        pal[0] = (UINT)type << 8;
-        pal[1] = (UINT)total;
-        memcpy(pal + 2, c.data(), c.size() * 4);
-        if (transparent) pal[2 + c.size()] = 0;
+        UINT hdr[2] = { (UINT)type << 8, (UINT)total };
+        UINT zero = 0;
+        if (!tt_poke_copy(pal, hdr, sizeof(hdr)) ||
+            (!c.empty() && !tt_poke_copy(pal + 2, c.data(), c.size() * 4)) ||
+            (transparent && !tt_poke_copy(pal + 2 + c.size(), &zero, sizeof(zero))))
+            return InvalidParameter;
         return Ok;
     }
     }
@@ -1221,7 +1233,7 @@ static WINAPI GpStatus tt_GdipBitmapGetHistogram(GpBitmap *b, INT format, UINT n
     for (int i = 0; i < need; i++) if (!tt_mem_writable(ch[i], 256 * sizeof(UINT))) return InvalidParameter;
     wic_buf row;   /* malloc + INT stride cap: a wide 1 bpp bitmap's 32 bpp row is OutOfMemory, not a wrapped size */
     if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) return OutOfMemory;
-    for (int i = 0; i < need; i++) memset(ch[i], 0, 256 * sizeof(UINT));
+    UINT hist[4][256] = {};
     const wic_pf *pf = wic_pf_find(format == HistogramFormatPARGB ? GUID_WICPixelFormat32bppPBGRA : GUID_WICPixelFormat32bppBGRA);
     for (UINT y = 0; y < b->h; y++) {
         GpStatus st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, pf, row.p, (INT)row.n);
@@ -1229,16 +1241,17 @@ static WINAPI GpStatus tt_GdipBitmapGetHistogram(GpBitmap *b, INT format, UINT n
         for (UINT x = 0; x < b->w; x++) {
             const BYTE *p = &row.p[(size_t)x * 4];   /* B G R A */
             switch (format) {
-            case HistogramFormatARGB: case HistogramFormatPARGB: c0[p[3]]++; c1[p[2]]++; c2[p[1]]++; c3[p[0]]++; break;
-            case HistogramFormatRGB: c0[p[2]]++; c1[p[1]]++; c2[p[0]]++; break;
-            case HistogramFormatGray: c0[(76 * p[2] + 150 * p[1] + 30 * p[0]) / 256]++; break;
-            case HistogramFormatB: c0[p[0]]++; break;
-            case HistogramFormatG: c0[p[1]]++; break;
-            case HistogramFormatR: c0[p[2]]++; break;
-            default: c0[p[3]]++; break;
+            case HistogramFormatARGB: case HistogramFormatPARGB: hist[0][p[3]]++; hist[1][p[2]]++; hist[2][p[1]]++; hist[3][p[0]]++; break;
+            case HistogramFormatRGB: hist[0][p[2]]++; hist[1][p[1]]++; hist[2][p[0]]++; break;
+            case HistogramFormatGray: hist[0][(76 * p[2] + 150 * p[1] + 30 * p[0]) / 256]++; break;
+            case HistogramFormatB: hist[0][p[0]]++; break;
+            case HistogramFormatG: hist[0][p[1]]++; break;
+            case HistogramFormatR: hist[0][p[2]]++; break;
+            default: hist[0][p[3]]++; break;
             }
         }
     }
+    for (int i = 0; i < need; i++) if (!tt_poke_copy(ch[i], hist[i], sizeof(hist[i]))) return InvalidParameter;
     return Ok;
 }
 
@@ -1661,32 +1674,35 @@ static WINAPI GpStatus tt_GdipGetEffectParameters(Effect *e, UINT *size, void *p
     if (!e || !size || !params || !tt_mem_writable(size, sizeof(*size))) return InvalidParameter;
     UINT n = effect_size(e->type);
     UINT cap = 0;
-    tt_read_once(cap, size);
+    if (!tt_peek_u32(size, &cap)) return InvalidParameter;
     if (cap < n || !tt_mem_writable(params, n)) return InvalidParameter;
-    *size = n;
-    memcpy(params, e->params, n);
+    if (!tt_poke(size, n) || !tt_poke_copy(params, e->params, n)) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetEffectParameters(Effect *e, const void *params, UINT size)
 {
     if (!e || !params) return InvalidParameter;
-    if (size != effect_size(e->type) || !tt_mem_readable(params, size)) return InvalidParameter;
+    if (size != effect_size(e->type) || size > sizeof(e->params)) return InvalidParameter;
+    BYTE pcopy[sizeof(e->params)];
+    if (!tt_peek_copy(pcopy, params, size)) return InvalidParameter;
     if (e->type == EfRedEye) {   /* RedEyeCorrectionParams: numberOfAreas, then the RECT pointer (aligned) */
-        UINT n = *(const UINT *)params;
-        const INT *a = *(const INT *const *)((const BYTE *)params + sizeof(void *));
+        UINT n = 0;
+        const INT *a = nullptr;
+        memcpy(&n, pcopy, sizeof(n));
+        memcpy(&a, pcopy + sizeof(void *), sizeof(a));
         size_t bytes;
         INT *copy = nullptr;
         if (n && a) {
             if (!wic_alloc_size(n, 16, 1, &bytes)) return OutOfMemory;
             if (!tt_mem_readable(a, bytes)) return InvalidParameter;
             if (!(copy = (INT *)malloc(bytes))) return OutOfMemory;
-            memcpy(copy, a, bytes);
+            if (!tt_peek_copy(copy, a, bytes)) { free(copy); return InvalidParameter; }
         }
         free(e->areas);
         e->areas = copy;
         e->nareas = copy ? n : 0;
     }
-    memcpy(e->params, params, size);
+    memcpy(e->params, pcopy, size);
     e->set = true;
     return Ok;
 }

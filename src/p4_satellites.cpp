@@ -446,13 +446,12 @@ struct VirtualStreamImpl final : IStream_sat {
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_SAT *st, DWORD) override {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
-        memset(st, 0, sizeof(*st));
-        st->type = 2;
+        STATSTG_SAT out{};
+        out.type = 2;
         tt::ScopedLock lk2(mu_);
-        ULONGLONG sz = buf_.size();
+        out.cbSize = buf_.size();
         lk2.unlock();
-        st->cbSize = sz;
-        return S_OK;
+        return tt_poke_copy(st, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Clone(IStream_sat **ppstm) override {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
@@ -722,7 +721,7 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
                 return E_POINTER;
             for (ULONG i = 0; i < cParams; i++) {
                 MIMEPARAMINFO_ item{};
-                memcpy(&item, prgParam + i, sizeof(item));
+                if (!tt_peek_copy(&item, prgParam + i, sizeof(item))) return E_POINTER;
                 if (item.pszName) tt_CoTaskMemFree(item.pszName);
                 if (item.pszData) tt_CoTaskMemFree(item.pszData);
             }
@@ -741,7 +740,7 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
                 if (!tt::checked_mul((size_t)cObjects, sizeof(tt::IUnknown *), &bytes)) return E_OUTOFMEMORY;
                 auto **snap = static_cast<tt::IUnknown **>(malloc(bytes));
                 if (!snap) return E_OUTOFMEMORY;
-                memcpy(snap, prgpUnknown, bytes);
+                if (!tt_peek_copy(snap, prgpUnknown, bytes)) { free(snap); return E_POINTER; }
                 {
                     tt::UnwindUndo snap_undo(snap, free);
                     for (ULONG i = 0; i < cObjects; i++) tt::com_release_safe(snap[i]);
@@ -864,9 +863,8 @@ static HRESULT mime_set_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
                                DWORD oid, const void *pValue)
 {
     if (!mime_valid_option_id(oid)) return MIME_E_INVALID_OPTION_ID_;
-    if (!pValue || !tt_mem_readable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
     MIME_PROPVARIANT_ pv{};
-    memcpy(&pv, pValue, sizeof(pv));
+    if (!pValue || !tt_peek_copy(&pv, pValue, sizeof(pv))) return E_INVALIDARG;
     if (pv.vt != (WORD)(oid & 0xFFFFu)) return S_OK;
     MimeOptionVal val;
     val.pv = pv;
@@ -919,7 +917,11 @@ static HRESULT mime_get_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
         p[val.wstr.size()] = 0;
         val.pv.pwszVal = p;
     }
-    memcpy(pValue, &val.pv, sizeof(val.pv));
+    if (!tt_poke_copy(pValue, &val.pv, sizeof(val.pv))) {
+        if (val.pv.vt == 30 && val.has_str && val.pv.pszVal) tt_CoTaskMemFree(val.pv.pszVal);
+        else if (val.pv.vt == 31 && val.has_str && val.pv.pwszVal) tt_CoTaskMemFree(val.pv.pwszVal);
+        return E_INVALIDARG;
+    }
     return S_OK;
 }
 
@@ -1115,9 +1117,9 @@ struct MimeSubStreamImpl final : IStream_sat {
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_SAT *st, DWORD) override {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
-        memset(st, 0, sizeof(*st));
-        st->type = 2; st->cbSize = size_;
-        return S_OK;
+        STATSTG_SAT out{};
+        out.type = 2; out.cbSize = size_;
+        return tt_poke_copy(st, &out, sizeof(out)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI Clone(IStream_sat **ppstm) override {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
@@ -1264,12 +1266,12 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (!pCsetInfo || !tt_mem_writable(pCsetInfo, sizeof(INETCSETINFO_))) return E_INVALIDARG;
         const CharsetEntry *c = find_charset_by_handle(hCharset);
         if (!c) return E_INVALIDARG;
-        memset(pCsetInfo, 0, sizeof(*pCsetInfo));
-        snprintf(pCsetInfo->szName, sizeof(pCsetInfo->szName), "%s", c->name);
-        pCsetInfo->hCharset = hCharset;
-        pCsetInfo->cpiWindows = c->cpiWin;
-        pCsetInfo->cpiInternet = c->cpiInet;
-        return S_OK;
+        INETCSETINFO_ info{};
+        snprintf(info.szName, sizeof(info.szName), "%s", c->name);
+        info.hCharset = hCharset;
+        info.cpiWindows = c->cpiWin;
+        info.cpiInternet = c->cpiInet;
+        return tt_poke_copy(pCsetInfo, &info, sizeof(info)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetCodePageInfo(UINT cpiCodePage, void *pCodePageInfo) override {
         if (!pCodePageInfo || !tt_mem_writable(pCodePageInfo, sizeof(CODEPAGEINFO_))) return E_INVALIDARG;
@@ -1288,8 +1290,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         snprintf(info.szBodyCset, sizeof(info.szBodyCset), "%s", c->name);
         snprintf(info.szHeaderCset, sizeof(info.szHeaderCset), "%s", c->name);
         snprintf(info.szWebCset, sizeof(info.szWebCset), "%s", c->name);
-        memcpy(pCodePageInfo, &info, sizeof(info));
-        return S_OK;
+        return tt_poke_copy(pCodePageInfo, &info, sizeof(info)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI CanConvertCodePages(UINT, UINT) override { return S_OK; }
     HRESULT WINAPI DecodeHeader(HANDLE hCharset, LPCSTR pszData, void *pDecoded, void *pRfc1522Info) override {
@@ -1302,7 +1303,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         const CharsetEntry *cs = !cs_name.empty() ? find_charset_by_name(cs_name.c_str()) : find_charset_by_handle(hCharset);
         UINT src_cp = cs ? cs->cpiInet : 65001u;
         MIME_PROPVARIANT_ req{};
-        memcpy(&req, pDecoded, sizeof(req));
+        if (!tt_peek_copy(&req, pDecoded, sizeof(req))) return E_INVALIDARG;
         MIME_PROPVARIANT_ out{};
         if (req.vt == 31 /* VT_LPWSTR */) {
             std::vector<BYTE> wb;
@@ -1333,7 +1334,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (pRfc1522Info && !tt_mem_writable(pRfc1522Info, sizeof(RFC1522INFO_))) return E_INVALIDARG;
         *ppszEncoded = nullptr;
         MIME_PROPVARIANT_ pv{};
-        memcpy(&pv, pData, sizeof(pv));
+        if (!tt_peek_copy(&pv, pData, sizeof(pv))) return E_INVALIDARG;
         const CharsetEntry *cs = find_charset_by_handle(hCharset);
         if (!cs) cs = find_charset_by_handle((HANDLE)(uintptr_t)g_default_charset_handle.load());
         UINT dst_cp = cs ? cs->cpiInet : 65001u;
@@ -1378,7 +1379,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (!tt_mem_readable(pIn, sizeof(MIME_BLOB_)) || !tt_mem_writable(pOut, sizeof(MIME_BLOB_)) ||
             !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_INVALIDARG;
         MIME_BLOB_ in{};
-        memcpy(&in, pIn, sizeof(in));
+        if (!tt_peek_copy(&in, pIn, sizeof(in))) return E_INVALIDARG;
         if (in.cbSize > 0 && (!in.pBlobData || !tt_mem_readable(in.pBlobData, in.cbSize))) return E_INVALIDARG;
         std::vector<BYTE> out;
         if (!mime_convert_bytes(cpiSource, cpiDest, in.pBlobData, in.cbSize, out)) return E_FAIL;
@@ -1386,8 +1387,10 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (!buf) return E_OUTOFMEMORY;
         if (!out.empty()) memcpy(buf, out.data(), out.size());
         MIME_BLOB_ res{ (ULONG)out.size(), buf };
-        memcpy(pOut, &res, sizeof(res));
-        *pcbRead = in.cbSize;
+        if (!tt_poke_copy(pOut, &res, sizeof(res)) || !tt_poke_copy(pcbRead, &in.cbSize, sizeof(in.cbSize))) {
+            tt_CoTaskMemFree(buf);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI ConvertString(UINT cpiSource, UINT cpiDest, void *pIn, void *pOut) override {
@@ -1395,7 +1398,7 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (!tt_mem_readable(pIn, sizeof(MIME_PROPVARIANT_)) || !tt_mem_writable(pOut, sizeof(MIME_PROPVARIANT_)))
             return E_INVALIDARG;
         MIME_PROPVARIANT_ in{};
-        memcpy(&in, pIn, sizeof(in));
+        if (!tt_peek_copy(&in, pIn, sizeof(in))) return E_INVALIDARG;
         MIME_PROPVARIANT_ res{};
         std::vector<BYTE> out;
         if (in.vt == 31 /* VT_LPWSTR */) {
@@ -1428,7 +1431,11 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
             if (!out.empty()) memcpy(ap, out.data(), out.size());
             res.vt = 30; res.pszVal = ap;
         }
-        memcpy(pOut, &res, sizeof(res));
+        if (!tt_poke_copy(pOut, &res, sizeof(res))) {
+            if (res.vt == 31 && res.pwszVal) tt_CoTaskMemFree(res.pwszVal);
+            else if (res.vt == 30 && res.pszVal) tt_CoTaskMemFree(res.pszVal);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI MLANG_ConvertInetReset() override { return S_OK; }
@@ -1460,9 +1467,11 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         }
         if (!tt_mem_writable(pDestination, (size_t)cap)) return E_INVALIDARG;
         size_t copy = std::min<size_t>(out.size(), (size_t)cap);
-        if (copy > 0) memcpy(pDestination, out.data(), copy);
-        *pnDstSize = (int)copy;
-        if (pnSizeOfSource) *pnSizeOfSource = (int)slen;
+        int dst_out = (int)copy, src_out = (int)slen;
+        if ((copy > 0 && !tt_poke_copy(pDestination, out.data(), copy)) ||
+            !tt_poke_copy(pnDstSize, &dst_out, sizeof(dst_out)) ||
+            (pnSizeOfSource && !tt_poke_copy(pnSizeOfSource, &src_out, sizeof(src_out))))
+            return E_INVALIDARG;
         return copy < out.size() ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Rfc1522Decode(LPCSTR pszValue, LPSTR pszCharset, ULONG cchmax, LPSTR *ppszDecoded) override {
@@ -1618,7 +1627,7 @@ struct MimeSecurityImpl final : IMimeSecurity_sat {
         MIME_PROPVARIANT_ pv{};
         pv.vt = 30; /* VT_LPSTR */
         pv.pszVal = name;
-        memcpy(pValue, &pv, sizeof(pv));
+        if (!tt_poke_copy(pValue, &pv, sizeof(pv))) { tt_CoTaskMemFree(name); return E_INVALIDARG; }
         return S_OK;
     }
 };
@@ -2017,7 +2026,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         lk2.unlock();
         if (!found) return MIME_E_NOT_FOUND_;
         MIMEPROPINFO_ info{};
-        memcpy(&info, pInfo, sizeof(info));
+        if (!tt_peek_copy(&info, pInfo, sizeof(info))) return E_INVALIDARG;
         DWORD mask = info.dwMask;
         if (mask & 0x01 /* PIM_CHARSET */)      info.hCharset = cs;
         if (mask & 0x02 /* PIM_ENCODINGTYPE */) info.ietEncoding = 0;
@@ -2037,7 +2046,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         HRESULT err = E_INVALIDARG;
         if (!mime_resolve_prop_name(pszName, req, &pid, &err)) return err;
         MIMEPROPINFO_ info{};
-        memcpy(&info, pInfo, sizeof(info));
+        if (!tt_peek_copy(&info, pInfo, sizeof(info))) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_);
         bool found = false;
         for (const auto &kv : headers_) {
@@ -2058,7 +2067,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         HRESULT err = E_INVALIDARG;
         if (!mime_resolve_prop_name(pszName, req, &pid, &err)) return err;
         MIME_PROPVARIANT_ req_pv{};
-        memcpy(&req_pv, pValue, sizeof(req_pv));
+        if (!tt_peek_copy(&req_pv, pValue, sizeof(req_pv))) return E_INVALIDARG;
         std::string found;
         bool ok = false;
         tt::ScopedLock lk2(mu_);
@@ -2182,7 +2191,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
                 if (!tt::try_vec_grow(req, cNames)) return E_OUTOFMEMORY;
                 for (ULONG i = 0; i < cNames; i++) {
                     LPCSTR raw = nullptr;
-                    memcpy(&raw, prgszName + i, sizeof(raw));
+                    if (!tt_peek_copy(&raw, prgszName + i, sizeof(raw))) return E_INVALIDARG;
                     std::string name;
                     DWORD pid = 0;
                     HRESULT err = E_INVALIDARG;
@@ -2304,7 +2313,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!tt::try_vec_grow(keep, cNames)) return E_OUTOFMEMORY;
             for (ULONG i = 0; i < cNames; i++) {
                 LPCSTR raw = nullptr;
-                memcpy(&raw, prgszName + i, sizeof(raw));
+                if (!tt_peek_copy(&raw, prgszName + i, sizeof(raw))) return E_INVALIDARG;
                 std::string name;
                 DWORD pid = 0;
                 HRESULT err = E_INVALIDARG;
@@ -2542,9 +2551,8 @@ struct MimeBodyImpl final : IMimeBody_sat {
         bool ok = has_offsets_;
         BODYOFFSETS_ off = offsets_;
         lk2.unlock();
-        if (!ok) { memset(pOffsets, 0, sizeof(*pOffsets)); return MIME_E_NO_DATA_; }
-        *pOffsets = off;
-        return S_OK;
+        if (!ok) { (void)tt_poke_zero(pOffsets, sizeof(*pOffsets)); return MIME_E_NO_DATA_; }
+        return tt_poke_copy(pOffsets, &off, sizeof(off)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI GetCurrentEncoding(DWORD *piet) override {
         if (!piet || !tt_mem_writable(piet, sizeof(DWORD))) return E_INVALIDARG;
@@ -2727,8 +2735,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         ti.hCharset = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
         ti.ietCurrent = encoding_;
         lk2.unlock();
-        memcpy(pTransmitInfo, &ti, sizeof(ti));
-        return S_OK;
+        return tt_poke_copy(pTransmitInfo, &ti, sizeof(ti)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI SaveToFile(DWORD ietEncoding, LPCSTR pszFilePath) override {
         if (!pszFilePath) return E_INVALIDARG;
@@ -3170,7 +3177,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT)) || !tt_mem_writable(p, sizeof(ADDRESSPROPS_SAT)))
             return E_INVALIDARG;
         DWORD want = 0;
-        memcpy(&want, &p->dwProps, sizeof(want));
+        if (!tt_peek_copy(&want, &p->dwProps, sizeof(want))) return E_INVALIDARG;
         MimeAddressEntry found;
         bool ok = false;
         tt::ScopedLock lk2(mu_);
@@ -3186,14 +3193,14 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         ADDRESSPROPS_SAT out{};
         HRESULT hr = mime_fill_addr_props(found, want, &out);
         if (FAILED(hr)) return hr;
-        memcpy(p, &out, sizeof(out));
+        if (!tt_poke_copy(p, &out, sizeof(out))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetSender(ADDRESSPROPS_SAT *p) override {
         if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT)) || !tt_mem_writable(p, sizeof(ADDRESSPROPS_SAT)))
             return E_INVALIDARG;
         DWORD want = 0;
-        memcpy(&want, &p->dwProps, sizeof(want));
+        if (!tt_peek_copy(&want, &p->dwProps, sizeof(want))) return E_INVALIDARG;
         MimeAddressEntry found;
         bool ok = false;
         tt::ScopedLock lk2(mu_);
@@ -3209,7 +3216,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         ADDRESSPROPS_SAT out{};
         HRESULT hr = mime_fill_addr_props(found, want, &out);
         if (FAILED(hr)) return hr;
-        memcpy(p, &out, sizeof(out));
+        if (!tt_poke_copy(p, &out, sizeof(out))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI CountTypes(DWORD addrtype, ULONG *count) override {
@@ -4174,19 +4181,21 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI FindFirst(void *pFind, HANDLE *ph) override {
         if (!pFind || !ph || !tt_mem_readable(pFind, sizeof(MIME_FINDBODY_)) || !tt_mem_writable(ph, sizeof(HANDLE)))
             return E_INVALIDARG;
-        *ph = nullptr;
+        HANDLE nul_h = nullptr;
+        if (!tt_poke_copy(ph, &nul_h, sizeof(nul_h))) return E_INVALIDARG;
         MIME_FINDBODY_ fb{};
-        memcpy(&fb, pFind, sizeof(fb));
+        if (!tt_peek_copy(&fb, pFind, sizeof(fb))) return E_INVALIDARG;
         fb.dwReserved = 0;
-        memcpy(pFind, &fb, sizeof(fb));
+        if (!tt_poke_copy(pFind, &fb, sizeof(fb))) return E_INVALIDARG;
         return FindNext(pFind, ph);
     }
     HRESULT WINAPI FindNext(void *pFind, HANDLE *ph) override {
         if (!pFind || !ph || !tt_mem_writable(pFind, sizeof(MIME_FINDBODY_)) || !tt_mem_writable(ph, sizeof(HANDLE)))
             return E_INVALIDARG;
-        *ph = nullptr;
+        HANDLE nul_h = nullptr;
+        if (!tt_poke_copy(ph, &nul_h, sizeof(nul_h))) return E_INVALIDARG;
         MIME_FINDBODY_ fb{};
-        memcpy(&fb, pFind, sizeof(fb));
+        if (!tt_peek_copy(&fb, pFind, sizeof(fb))) return E_INVALIDARG;
         std::vector<BodyHold> snap;
         {
             tt::ScopedLock lk2(mu_);
@@ -4198,9 +4207,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         HRESULT hr = MIME_E_NOT_FOUND_;
         for (size_t j = 0; j < snap.size(); j++) {
             if (snap[j]->IsContentType(fb.pszPriType, fb.pszSubType) == S_OK) {
-                *ph = snap[j]->handle_;
+                HANDLE h_out = snap[j]->handle_;
                 fb.dwReserved += (DWORD)(j + 1);
-                memcpy(pFind, &fb, sizeof(fb));
+                if (!tt_poke_copy(ph, &h_out, sizeof(h_out)) || !tt_poke_copy(pFind, &fb, sizeof(fb)))
+                    return E_INVALIDARG;
                 hr = S_OK;
                 break;
             }
@@ -4242,7 +4252,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         tt::ScopedLock lk2(mu_);
         b = find_body_locked(hBody);
         lk2.unlock();
-        if (!b) { memset(p, 0, sizeof(*p)); return MIME_E_NO_DATA_; }
+        if (!b) { (void)tt_poke_zero(p, sizeof(*p)); return MIME_E_NO_DATA_; }
         return b->GetOffsets(p);
     }
     HRESULT WINAPI GetCharset(HANDLE *ph) override {
@@ -5878,10 +5888,16 @@ static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, 
     if (key_len && (!key || !tt_mem_readable(key, key_len))) return STATUS_INVALID_PARAMETER;
     uint8_t k0[64] = {};
     if (key_len > 64) {
+        std::vector<uint8_t> kbuf;
+        if (!tt::try_vec_grow(kbuf, key_len)) return (NTSTATUS)0xC0000017;
+        kbuf.resize(key_len);
+        if (!tt_peek_copy(kbuf.data(), key, key_len)) return STATUS_INVALID_PARAMETER;
         unsigned int hlen = 20;
-        if (EVP_Digest(key, key_len, k0, &hlen, EVP_sha1(), nullptr) != 1) return (NTSTATUS)0xC0000001;
+        int ok = EVP_Digest(kbuf.data(), key_len, k0, &hlen, EVP_sha1(), nullptr);
+        OPENSSL_cleanse(kbuf.data(), kbuf.size());
+        if (ok != 1) return (NTSTATUS)0xC0000001;
     } else if (key_len > 0) {
-        memcpy(k0, key, key_len);
+        if (!tt_peek_copy(k0, key, key_len)) return STATUS_INVALID_PARAMETER;
     }
     KrbCtxPtr c(new (std::nothrow) KrbCtx(KRB_CTX_HMAC));
     if (!c) { OPENSSL_cleanse(k0, sizeof(k0)); return (NTSTATUS)0xC0000017; }
@@ -6804,12 +6820,12 @@ static WINAPI HRESULT tt_MimeOleGetCharsetInfo(HANDLE hCharset, INETCSETINFO_ *p
     if (!pCsetInfo || !tt_mem_writable(pCsetInfo, sizeof(INETCSETINFO_))) return E_INVALIDARG;
     const CharsetEntry *c = find_charset_by_handle(hCharset);
     if (!c) return E_INVALIDARG;
-    memset(pCsetInfo, 0, sizeof(*pCsetInfo));
-    snprintf(pCsetInfo->szName, sizeof(pCsetInfo->szName), "%s", c->name);
-    pCsetInfo->hCharset = hCharset;
-    pCsetInfo->cpiWindows = c->cpiWin;
-    pCsetInfo->cpiInternet = c->cpiInet;
-    return S_OK;
+    INETCSETINFO_ info{};
+    snprintf(info.szName, sizeof(info.szName), "%s", c->name);
+    info.hCharset = hCharset;
+    info.cpiWindows = c->cpiWin;
+    info.cpiInternet = c->cpiInet;
+    return tt_poke_copy(pCsetInfo, &info, sizeof(info)) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_MimeGetAddressFormatW(void *pAdrTable, void *hAddress, DWORD addrtype, DWORD format, LPWSTR *ppszFormat)
@@ -6829,10 +6845,10 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
     }
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
     *ppvObject = nullptr;
-    if (!pmkOriginal || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!sat_stream_vtable_ok(pmkOriginal, 20)) return E_INVALIDARG;
+    if (!pmkOriginal || !riid) return E_INVALIDARG;
     GUID iid{};
-    memcpy(&iid, riid, sizeof(iid));
+    if (!tt_peek_copy(&iid, riid, sizeof(iid))) return E_INVALIDARG;
+    if (!sat_stream_vtable_ok(pmkOriginal, 20)) return E_INVALIDARG;
 
     WCHAR *disp = nullptr;
     HRESULT hr;
@@ -6989,15 +7005,14 @@ static WINAPI DWORD tt_CAPI_GET_SERIAL_NUMBER(char *szBuffer)
 
 static WINAPI DWORD tt_CAPI_GET_PROFILE(void *szBuffer, DWORD ctrlNr)
 {
-    if (!szBuffer || !tt_mem_writable(szBuffer, 64)) return CAPI_ERR_NOT_INST;
-    memset(szBuffer, 0, 64);
+    if (!szBuffer || !tt_poke_zero(szBuffer, 64)) return CAPI_ERR_NOT_INST;
     return ctrlNr == 0 ? CAPI_NO_ERROR : CAPI_ERR_NOT_INST;
 }
 
 static WINAPI DWORD tt_CAPI_MANUFACTURER(DWORD Class, DWORD Function, DWORD Cnum, void *Params, DWORD ParamsLen)
 {
     (void)Class; (void)Function; (void)Cnum;
-    if (Params && ParamsLen && tt_mem_writable(Params, ParamsLen)) memset(Params, 0, ParamsLen);
+    if (Params && ParamsLen) (void)tt_poke_zero(Params, ParamsLen);
     return CAPI_ERR_NOT_INST;
 }
 
@@ -7070,9 +7085,10 @@ static constexpr DWORD ERROR_BADKEY_SAT = 1010;
 
 static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD *lpdwSize)
 {
-    if (!lpszDevice || !lpCC || !lpdwSize || !tt_mem_writable(lpdwSize, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD in_sz = 0;
-    memcpy(&in_sz, lpdwSize, sizeof(in_sz));
+    if (!lpszDevice || !lpCC || !lpdwSize || !tt_mem_writable(lpdwSize, sizeof(DWORD)) ||
+        !tt_peek_copy(&in_sz, lpdwSize, sizeof(in_sz)))
+        return ERROR_INVALID_PARAMETER;
     std::string key = lower_str(w2a(lpszDevice));
     std::vector<uint8_t> snap;
     bool has_saved = false;
@@ -7088,18 +7104,19 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     }
     DWORD need = has_saved ? (DWORD)snap.size() : (DWORD)sizeof(COMMCONFIG_SAT);
     if (in_sz < need) {
-        memcpy(lpdwSize, &need, sizeof(need));
+        if (!tt_poke_copy(lpdwSize, &need, sizeof(need))) return ERROR_INVALID_PARAMETER;
         return ERROR_INSUFFICIENT_BUFFER;
     }
     if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
     if (!tt_mem_writable(lpCC, need)) return ERROR_INVALID_PARAMETER;
-    if (has_saved) memcpy(lpCC, snap.data(), need);
-    else {
+    if (has_saved) {
+        if (!tt_poke_copy(lpCC, snap.data(), need)) return ERROR_INVALID_PARAMETER;
+    } else {
         COMMCONFIG_SAT def;
         fill_default_commconfig(&def);
-        memcpy(lpCC, &def, sizeof(def));
+        if (!tt_poke_copy(lpCC, &def, sizeof(def))) return ERROR_INVALID_PARAMETER;
     }
-    memcpy(lpdwSize, &need, sizeof(need));
+    if (!tt_poke_copy(lpdwSize, &need, sizeof(need))) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -7119,7 +7136,7 @@ static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     std::vector<uint8_t> data;
     if (!tt::try_vec_grow(data, dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
     data.resize(dwSize);
-    memcpy(data.data(), lpCC, dwSize);
+    if (!tt_peek_copy(data.data(), lpCC, dwSize)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk2(g_misc_mu);
     auto it = g_serial_cfg.find(key);
     if (it != g_serial_cfg.end()) {
@@ -7145,9 +7162,8 @@ static WINAPI DWORD tt_drvSetDefaultCommConfigA(LPCSTR lpszDevice, COMMCONFIG_SA
 static WINAPI DWORD tt_drvCommConfigDialogW(LPCWSTR lpszDevice, HWND hWnd, COMMCONFIG_SAT *lpCC)
 {
     (void)hWnd;
-    if (!lpszDevice || !lpCC || !tt_mem_readable(lpCC, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD sz = 0;
-    memcpy(&sz, &lpCC->dwSize, sizeof(sz));
+    if (!lpszDevice || !lpCC || !tt_peek_copy(&sz, &lpCC->dwSize, sizeof(sz))) return ERROR_INVALID_PARAMETER;
     if (sz < sizeof(COMMCONFIG_SAT)) return ERROR_INSUFFICIENT_BUFFER;
     std::string key = lower_str(w2a(lpszDevice));
     if (!is_valid_serial_port_name(key)) return ERROR_BADKEY_SAT;
@@ -7715,10 +7731,9 @@ static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
         return (NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */;
     }
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_mem_writable(pEtypes, bytes))
+    if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_poke_copy(pEtypes, types.data(), bytes) ||
+        !tt_poke_copy(pCount, &needed, sizeof(needed)))
         return STATUS_INVALID_PARAMETER;
-    memcpy(pEtypes, types.data(), bytes);
-    *pCount = needed;
     return STATUS_SUCCESS;
 }
 
@@ -7748,10 +7763,9 @@ static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
         return (NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */;
     }
     size_t bytes = 0;
-    if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_mem_writable(pCheckSums, bytes))
+    if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_poke_copy(pCheckSums, types.data(), bytes) ||
+        !tt_poke_copy(pCount, &needed, sizeof(needed)))
         return STATUS_INVALID_PARAMETER;
-    memcpy(pCheckSums, types.data(), bytes);
-    *pCount = needed;
     return STATUS_SUCCESS;
 }
 
@@ -7902,7 +7916,7 @@ static WINAPI BOOL tt_IMP32GetIME(HWND hWnd, IMEPROA_ *lpImePro)
         else winnls32_fill_default_profile(hWnd, &tmp);
     }
     tmp.hWnd = hWnd;
-    memcpy(lpImePro, &tmp, sizeof(tmp));
+    if (!tt_poke_copy(lpImePro, &tmp, sizeof(tmp))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 
@@ -7918,18 +7932,17 @@ static WINAPI BOOL tt_IMP32QueryIME(IMEPROA_ *lpImePro)
         if (g_ime_profile_set) tmp = g_ime_profile;
         else winnls32_fill_default_profile(nullptr, &tmp);
     }
-    memcpy(lpImePro, &tmp, sizeof(tmp));
+    if (!tt_poke_copy(lpImePro, &tmp, sizeof(tmp))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 
 static WINAPI BOOL tt_IMP32SetIME(HWND hWnd, const IMEPROA_ *lpImePro)
 {
-    if (!lpImePro || !tt_mem_readable(lpImePro, sizeof(IMEPROA_))) {
+    IMEPROA_ copy;
+    if (!lpImePro || !tt_peek_copy(&copy, lpImePro, sizeof(copy))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    IMEPROA_ copy;
-    memcpy(&copy, lpImePro, sizeof(copy));
     copy.hWnd = hWnd;
     tt::ScopedLock lk(g_misc_mu);
     g_ime_profile = copy;
@@ -7950,8 +7963,7 @@ static WINAPI LRESULT tt_IME32SendIMEMessageEx(HWND hWnd, LPARAM lParam)
         memcpy(&st, p, sizeof(st));
         from_global = true;
         tt_GlobalUnlock(hMem);
-    } else if (tt_mem_readable((void *)lParam, sizeof(IMESTRUCT_))) {
-        memcpy(&st, (void *)lParam, sizeof(st));
+    } else if (lParam && tt_peek_copy(&st, (void *)lParam, sizeof(st))) {
     } else {
         return 0;
     }

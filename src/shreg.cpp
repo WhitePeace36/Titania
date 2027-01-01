@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "com.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/reg_list.h"
@@ -162,31 +163,23 @@ void narrow_strings(DWORD type, std::vector<BYTE> &d)
 LONG copy_out(const std::vector<BYTE> &d, void *data, DWORD *len)
 {
     if (!len) return data ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
-    DWORD cap = *len;
+    DWORD cap = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &cap)) return ERROR_INVALID_PARAMETER;
     DWORD need = (DWORD)d.size();
-    if (data && cap < need) { *len = need; return ERROR_MORE_DATA; }
-    if (data && need) {
-        if (!tt_mem_writable(data, need)) return ERROR_INVALID_PARAMETER;
-        memcpy(data, d.data(), need);
-    }
-    *len = need;
-    return ERROR_SUCCESS;
+    if (data && cap < need) { return tt_poke(len, need) ? ERROR_MORE_DATA : ERROR_INVALID_PARAMETER; }
+    if (data && need && !tt_poke_copy(data, d.data(), need)) return ERROR_INVALID_PARAMETER;
+    return tt_poke(len, need) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 /* the default data for a value that is not there: only whole (Win11 26100), else the lookup's error */
 LONG use_default(LONG r, const void *def, DWORD deflen, void *data, DWORD *len)
 {
     if (!def || !deflen || !len) return r;
-    if (!tt_mem_writable(len, sizeof(*len))) return ERROR_INVALID_PARAMETER;
-    DWORD cap = *len;
+    DWORD cap = 0;
+    if (!tt_mem_writable(len, sizeof(*len)) || !tt_peek_u32(len, &cap)) return ERROR_INVALID_PARAMETER;
     if (deflen > cap) return r;
     if (!tt_mem_readable(def, deflen)) return ERROR_INVALID_PARAMETER;
-    if (data) {
-        if (!tt_mem_writable(data, deflen)) return ERROR_INVALID_PARAMETER;
-        memmove(data, def, deflen);
-    }
-    *len = deflen;
-    return ERROR_SUCCESS;
+    if (data && !tt_copy_guest(data, def, deflen)) return ERROR_INVALID_PARAMETER;
+    return tt_poke(len, deflen) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 }
 
@@ -592,14 +585,13 @@ static LONG enum_us_key_w(void *h, DWORD i, WCHAR *name, DWORD *len, int flags, 
     if (flags == ENUM_BOTH && uk) {
         HANDLE k; std::u16string n;
         if (!both_entry(uk.k, i, true, &k, &n, rebuild_zero)) return ERROR_NO_MORE_ITEMS_;
-        DWORD cap = *len;
+        DWORD cap = 0;
+        if (!tt_peek_u32(len, &cap)) return ERROR_INVALID_PARAMETER;
         if (cap <= n.size()) return ERROR_MORE_DATA;
-        if (name) {
-            if (!tt_probe_write_array(name, n.size() + 1, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
-            memcpy(name, n.c_str(), (n.size() + 1) * 2);
-        }
-        *len = (DWORD)n.size();
-        return ERROR_SUCCESS;
+        if (name && (!tt_probe_write_array(name, n.size() + 1, sizeof(WCHAR)) ||
+                     !tt_poke_copy(name, n.c_str(), (n.size() + 1) * 2)))
+            return ERROR_INVALID_PARAMETER;
+        return tt_poke(len, (DWORD)n.size()) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
     }
     if (flags != ENUM_DEFAULT && flags != ENUM_HKCU && flags != ENUM_HKLM && flags != ENUM_BOTH) return ERROR_INVALID_FUNCTION_;
     HANDLE k = enum_side(uk.k, h, flags);
@@ -627,12 +619,9 @@ static WINAPI LONG tt_SHRegEnumUSKeyA(void *h, DWORD i, char *name, DWORD *len, 
     if (!u) return ERROR_NOT_ENOUGH_MEMORY;
     DWORD l = (DWORD)strlen(u);
     if (cap <= l) { free(u); return ERROR_MORE_DATA; }
-    if (name) {
-        if (!tt_mem_writable(name, (size_t)l + 1)) { free(u); return ERROR_INVALID_PARAMETER; }
-        memcpy(name, u, l + 1);
-    }
-    *len = l; free(u);
-    return ERROR_SUCCESS;
+    if (name && !tt_poke_copy(name, u, (size_t)l + 1)) { free(u); return ERROR_INVALID_PARAMETER; }
+    free(u);
+    return tt_poke(len, l) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 static LONG enum_us_value_w(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags, bool rebuild_zero)
 {
@@ -643,14 +632,14 @@ static LONG enum_us_value_w(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *t
     if (flags == ENUM_BOTH && uk) {
         HANDLE k; std::u16string n;
         if (!both_entry(uk.k, i, false, &k, &n, rebuild_zero)) return ERROR_NO_MORE_ITEMS_;
-        DWORD cap = *nlen;
+        DWORD cap = 0;
+        if (!tt_peek_u32(nlen, &cap)) return ERROR_INVALID_PARAMETER;
         if (cap <= n.size()) return ERROR_MORE_DATA;
         if (name && !tt_probe_write_array(name, n.size() + 1, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
         LONG r = reg_query()(k, (const WCHAR *)n.c_str(), nullptr, type, (BYTE *)data, dlen);
         if (r) return r;
-        if (name) memcpy(name, n.c_str(), (n.size() + 1) * 2);
-        *nlen = (DWORD)n.size();
-        return ERROR_SUCCESS;
+        if (name && !tt_poke_copy(name, n.c_str(), (n.size() + 1) * 2)) return ERROR_INVALID_PARAMETER;
+        return tt_poke(nlen, (DWORD)n.size()) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
     }
     if (flags != ENUM_DEFAULT && flags != ENUM_HKCU && flags != ENUM_HKLM) return ERROR_INVALID_FUNCTION_;
     HANDLE k = enum_side(uk.k, h, flags);
@@ -691,12 +680,10 @@ static WINAPI LONG tt_SHRegEnumUSValueA(void *h, DWORD i, char *name, DWORD *nle
     if (!u) return ERROR_NOT_ENOUGH_MEMORY;
     DWORD l = (DWORD)strlen(u);
     if (ncap <= l) { free(u); return ERROR_MORE_DATA; }
-    if (name) {
-        if (!tt_mem_writable(name, (size_t)l + 1)) { free(u); return ERROR_INVALID_PARAMETER; }
-        memcpy(name, u, l + 1);
-    }
-    *nlen = l; free(u);
-    if (type) *type = t;
+    if (name && !tt_poke_copy(name, u, (size_t)l + 1)) { free(u); return ERROR_INVALID_PARAMETER; }
+    free(u);
+    if (!tt_poke(nlen, l)) return ERROR_INVALID_PARAMETER;
+    if (type && !tt_poke(type, t)) return ERROR_INVALID_PARAMETER;
     return (data || dlen) ? copy_out(d, data, dlen) : ERROR_SUCCESS;
 }
 static WINAPI LONG tt_SHRegQueryInfoUSKeyW(void *h, DWORD *subs, DWORD *maxsub, DWORD *vals, DWORD *maxval, int flags)
@@ -815,7 +802,7 @@ static WINAPI LONG tt_SHRegGetCLSIDKeyW(const GUID *g, const WCHAR *value, BOOL 
     if (value && !tt_peek_guest_wstr(value, val_s, false, &oom))
         return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     GUID gs{};
-    memcpy(&gs, g, sizeof(gs));
+    if (!tt_peek_copy(&gs, g, sizeof(gs))) return ERROR_INVALID_PARAMETER;
     char gbuf[40], s[96];
     tt_guid_format_a(gs, gbuf, sizeof gbuf, true, true);
     snprintf(s, sizeof s, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\%s", gbuf);

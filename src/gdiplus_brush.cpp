@@ -61,9 +61,10 @@ GpStatus get_blend(const GpBrush *b, REAL *f, REAL *p, INT n)
     if (!tt_probe_write_array(f, b->blend_f.size(), sizeof(REAL)) ||
         (b->blend_f.size() > 1 && !tt_probe_write_array(p, b->blend_p.size(), sizeof(REAL))))
         return InvalidParameter;
-    memcpy(f, b->blend_f.data(), b->blend_f.size() * sizeof(REAL));
-    if (b->blend_f.size() > 1)
-        memcpy(p, b->blend_p.data(), b->blend_p.size() * sizeof(REAL));
+    if (!tt_poke_copy(f, b->blend_f.data(), b->blend_f.size() * sizeof(REAL)))
+        return InvalidParameter;
+    if (b->blend_f.size() > 1 && !tt_poke_copy(p, b->blend_p.data(), b->blend_p.size() * sizeof(REAL)))
+        return InvalidParameter;
     return Ok;
 }
 /* a bell curve of 33 points peaking at focus (Windows' SetSigmaBellShape) */
@@ -123,8 +124,9 @@ GpStatus get_preset(const GpBrush *b, ARGB *c, REAL *p, INT n)
     if (!tt_probe_write_array(c, b->preset_c.size(), sizeof(ARGB)) ||
         !tt_probe_write_array(p, b->preset_p.size(), sizeof(REAL)))
         return InvalidParameter;
-    memcpy(c, b->preset_c.data(), b->preset_c.size() * sizeof(ARGB));
-    memcpy(p, b->preset_p.data(), b->preset_p.size() * sizeof(REAL));
+    if (!tt_poke_copy(c, b->preset_c.data(), b->preset_c.size() * sizeof(ARGB)) ||
+        !tt_poke_copy(p, b->preset_p.data(), b->preset_p.size() * sizeof(REAL)))
+        return InvalidParameter;
     return Ok;
 }
 GpStatus xform_op(GpMatrix &m, const GpMatrix &op, INT order)
@@ -139,16 +141,15 @@ GpStatus xform_op(GpMatrix &m, const GpMatrix &op, INT order)
 static WINAPI TT_NOSP GpStatus tt_GdipGetLineRect(GpBrush *b, GpRectF *r)
 {
     if (!b || !r) return InvalidParameter;
-    if (!is_line(b) || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
-    *r = b->rect;
+    if (!is_line(b) || !tt_poke_copy(r, &b->rect, sizeof(*r))) return InvalidParameter;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetLineRectI(GpBrush *b, GpRect *r)
 {
     if (!b || !r) return InvalidParameter;
-    if (!is_line(b) || !tt_mem_writable(r, sizeof(*r))) return InvalidParameter;
-    *r = GpRect{ round_i(b->rect.X), round_i(b->rect.Y), round_i(b->rect.Width), round_i(b->rect.Height) };
-    return Ok;
+    if (!is_line(b)) return InvalidParameter;
+    GpRect rc{ round_i(b->rect.X), round_i(b->rect.Y), round_i(b->rect.Width), round_i(b->rect.Height) };
+    return tt_poke_copy(r, &rc, sizeof(rc)) ? Ok : InvalidParameter;
 }
 static WINAPI TT_NOSP GpStatus tt_GdipSetLineBlend(GpBrush *b, const REAL *f, const REAL *p, INT n)
 {
@@ -605,7 +606,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT
 {
     if (!p || !a) return InvalidParameter;
     if (!gp_valid(p, GP_KIND_PEN) || (n > 0 && ((size_t)n > p->compound.size() || !tt_probe_write_array(a, (size_t)n, sizeof(REAL))))) return InvalidParameter;
-    if (n > 0) memcpy(a, p->compound.data(), (size_t)n * sizeof(REAL));
+    if (n > 0 && !tt_poke_copy(a, p->compound.data(), (size_t)n * sizeof(REAL))) return InvalidParameter;
     return Ok;
 }
 /* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */
