@@ -755,6 +755,16 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     Factory *prev_flock = nullptr;
     std::vector<std::pair<uint32_t, Factory *>> nested_prev;
     std::vector<tt::IUnknown *> dropped_faces;
+    uint32_t self_drop_refs = 0;   /* zero-alloc deferred self-Release() count drained after unlocking FLock */
+    bool try_release_nonlast()
+    {
+        LONG cur = __atomic_load_n(&own_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&own_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     explicit Factory(bool multi) : mt(multi) {}
     ~Factory();
     [[gnu::noinline, gnu::cold]] static void destroy(void *p);
@@ -848,12 +858,12 @@ struct FUnlock {
     Factory *prev_f = nullptr;
     Factory *saved_prev_flock = nullptr;
     std::vector<std::pair<uint32_t, Factory *>> saved_nested;
+    std::vector<tt::IUnknown *> pending_drop_;
     uint32_t saved_depth = 0;
     uint32_t mask = 0;
-    explicit FUnlock(Factory *f_) : f(f_ && f_->mt && t_flock_factory.get() == f_ ? f_ : nullptr)
+    explicit FUnlock(Factory *f_, bool defer_drain = false) : f(f_ && f_->mt && t_flock_factory.get() == f_ ? f_ : nullptr)
     {
         if (!f) return;
-        std::vector<tt::IUnknown *> v;
         {
             tt::NoStop ns;
             static_assert(sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e <= 32);
@@ -868,14 +878,19 @@ struct FUnlock {
             saved_depth = f->flock_depth;
             f->flock_depth = 0;
             t_flock_factory.set(nullptr);
-            if (saved_depth && !f->dropped_faces.empty()) v.swap(f->dropped_faces);
+            if (saved_depth && !f->dropped_faces.empty()) pending_drop_.swap(f->dropped_faces);
             for (uint32_t k = 0; k < saved_depth; k++) f->lock.unlock();
         }
-        if (__builtin_expect(!v.empty(), 0)) release_dropped_faces(v);
+        if (!defer_drain) drain();
+    }
+    void drain()
+    {
+        if (__builtin_expect(!pending_drop_.empty(), 0)) release_dropped_faces(pending_drop_);
     }
     ~FUnlock()
     {
         if (!f) return;
+        drain();
         auto finish = [&]() {
             for (uint32_t k = 1; k < saved_depth; k++) f->lock.try_lock();
             f->flock_depth = saved_depth;
@@ -914,9 +929,20 @@ inline ULONG d3d::release(void *p)
             f->dropped_faces.push_back(static_cast<tt::IUnknown *>(p));
             return 1;
         }
-        FUnlock u(f);
-        tt::AppCall app;
-        return static_cast<tt::IUnknown *>(p)->Release();
+        f->AddRef();
+        ULONG r;
+        {
+            FUnlock u(f, /*defer_drain=*/true);
+            tt::UnwindUndo f_u(f, [](void *q) { if (q && !tt_unwind_ending) static_cast<Factory *>(q)->Release(); });
+            tt::UnwindUndo p_u(p, d3d::rel_unwind);
+            u.drain();
+            p_u.end();
+            tt::AppCall app;
+            r = static_cast<tt::IUnknown *>(p)->Release();
+            f_u.end();
+        }
+        if (!f->try_release_nonlast()) f->self_drop_refs++;
+        return r;
     }
     tt::AppCall app;
     return static_cast<tt::IUnknown *>(p)->Release();

@@ -86,9 +86,10 @@ void CommandList::destroy(void *p)
     Factory *f = t_flock_factory.get();
     if (f) f->AddRef();
     {
-        FUnlock u(f);
+        FUnlock u(f, /*defer_drain=*/true);
         tt::UnwindUndo f_u(f, [](void *q) { if (q && !tt_unwind_ending) static_cast<Factory *>(q)->Release(); });
         tt::UnwindUndo retry(self, destroy);
+        u.drain();
         cmdlist_drain(self);
         retry.end();
         f_u.end();

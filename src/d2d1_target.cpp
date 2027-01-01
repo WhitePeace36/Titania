@@ -931,28 +931,30 @@ struct RT {
             polys.clear();
             polys.shrink_to_fit();
             if (!slot.empty) {
-                tt::BoxVec<uint8_t> mkb;
-                if (!mkb.v) return false;
-                mkb.v->swap(mk.a);
                 d3d::TEX2D_DESC td = { (UINT)mk.w, (UINT)mk.h, 1, 1, DXGI_FORMAT_R8_UNORM_, 1, 0, d3d::USAGE_DEFAULT, d3d::BIND_SHADER_RESOURCE, 0, 0 };
-                d3d::SUBRESOURCE_DATA init = { mkb.v->data(), (UINT)mk.w, 0 };
                 Device *d = dev;
                 d->AddRef();
                 bool ok = false;
                 {
-                    FUnlock unl(factory);
+                    FUnlock unl(factory, /*defer_drain=*/true);
                     tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d),
                                          [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
+                    tt::BoxVec<uint8_t> mkb;
+                    if (mkb.v) mkb.v->swap(mk.a);
                     tt::UnwindUndo tex_u(nullptr, d3d::rel_unwind);
-                    if (SUCCEEDED(d3d::create_tex2d(d->dev, &td, &init, &slot.tex)) && slot.tex) {
-                        tex_u.held(slot.tex);
-                        if (SUCCEEDED(d3d::create_srv(d->dev, slot.tex, &slot.srv)) && slot.srv) {
-                            tex_u.end();
-                            ok = true;
-                        } else {
-                            tex_u.end();
-                            d3d::release(slot.tex);
-                            slot.tex = slot.srv = nullptr;
+                    unl.drain();
+                    if (mkb.v) {
+                        d3d::SUBRESOURCE_DATA init = { mkb.v->data(), (UINT)mk.w, 0 };
+                        if (SUCCEEDED(d3d::create_tex2d(d->dev, &td, &init, &slot.tex)) && slot.tex) {
+                            tex_u.held(slot.tex);
+                            if (SUCCEEDED(d3d::create_srv(d->dev, slot.tex, &slot.srv)) && slot.srv) {
+                                tex_u.end();
+                                ok = true;
+                            } else {
+                                tex_u.end();
+                                d3d::release(slot.tex);
+                                slot.tex = slot.srv = nullptr;
+                            }
                         }
                     }
                     dev_u.end();
@@ -973,10 +975,12 @@ struct RT {
                         } else {
                             d->AddRef();
                             {
-                                FUnlock unl(fl);
+                                FUnlock unl(fl, /*defer_drain=*/true);
                                 tt::UnwindUndo dev_ru(static_cast<ID2D1Device7 *>(d),
                                                       [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
-                                tt::UnwindUndo tex_ru(slot.tex, d3d::rel_unwind);
+                                tt::UnwindUndo srv_ru(slot.srv, d3d::rel_unwind), tex_ru(slot.tex, d3d::rel_unwind);
+                                unl.drain();
+                                srv_ru.end();
                                 d3d::release(slot.srv);
                                 tex_ru.end();
                                 d3d::release(slot.tex);
