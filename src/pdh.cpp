@@ -5121,8 +5121,15 @@ static WINAPI PDH_STATUS tt_PdhPlaEnumCollectionsA(const char *machine, DWORD *p
     std::vector<std::string> names;
     {
         tt::ScopedLock l(pdh_lock);
-        names.reserve(g_pla_collections.size());
-        for (const auto &kv : g_pla_collections) names.push_back(kv.second.name);
+        if (!tt::try_vec_grow(names, g_pla_collections.size()))
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+        for (const auto &kv : g_pla_collections) {
+            std::string copy;
+            if (!tt::try_str_reserve(copy, kv.second.name.size()))
+                return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+            copy = kv.second.name;
+            names.push_back(std::move(copy));
+        }
     }
     std::sort(names.begin(), names.end());
     return copy_multistr_out_a(names, buf, pcch);
@@ -5135,8 +5142,15 @@ static WINAPI PDH_STATUS tt_PdhPlaEnumCollectionsW(const WCHAR *machine, DWORD *
     std::vector<std::string> names;
     {
         tt::ScopedLock l(pdh_lock);
-        names.reserve(g_pla_collections.size());
-        for (const auto &kv : g_pla_collections) names.push_back(kv.second.name);
+        if (!tt::try_vec_grow(names, g_pla_collections.size()))
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+        for (const auto &kv : g_pla_collections) {
+            std::string copy;
+            if (!tt::try_str_reserve(copy, kv.second.name.size()))
+                return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+            copy = kv.second.name;
+            names.push_back(std::move(copy));
+        }
     }
     std::sort(names.begin(), names.end());
     return copy_multistr_out_w(names, buf, pcch);

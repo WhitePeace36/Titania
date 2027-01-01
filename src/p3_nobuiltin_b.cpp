@@ -786,7 +786,8 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
     std::shared_ptr<ScContainer> created_cont;
     {
         tt::ScopedLock lk(g_sc_lock);
-        if (!tt::try_hash_insert_probe(g_sc_provs)) return sc_fail(ERROR_OUTOFMEMORY_);
+        std::shared_ptr<ScContainer> new_cont;
+        std::string kcopy;
         if (is_verify) {
             prov->ephemeral_cont = tt::try_make_shared<ScContainer>();
             if (!prov->ephemeral_cont) return sc_fail(ERROR_OUTOFMEMORY_);
@@ -794,28 +795,27 @@ static BOOL sc_acquire_common(const ScProvSpec *spec, ULONG_PTR *phProv,
             auto it = g_sc_containers.find(key);
             if (is_new) {
                 if (it != g_sc_containers.end()) return sc_fail(SC_NTE_EXISTS);
-                auto c = tt::try_make_shared<ScContainer>();
-                if (!c) return sc_fail(ERROR_OUTOFMEMORY_);
-                std::string kcopy;
-                if (!tt::try_str_reserve(kcopy, key.size()) ||
-                    !tt::try_alloc_probe(sizeof(decltype(g_sc_containers)::value_type) + sizeof(void *) * 4u + 64u))
-                    return sc_fail(ERROR_OUTOFMEMORY_);
-                kcopy = key;
-                g_sc_containers.emplace(std::move(kcopy), c);
-                created_cont = c;
+                new_cont = tt::try_make_shared<ScContainer>();
             } else if (it == g_sc_containers.end()) {
                 if (cont_opt && !cont_opt->empty())
                     return sc_fail(SC_NTE_BAD_KEYSET);
-                auto c = tt::try_make_shared<ScContainer>();
-                if (!c) return sc_fail(ERROR_OUTOFMEMORY_);
-                std::string kcopy;
-                if (!tt::try_str_reserve(kcopy, key.size()) ||
-                    !tt::try_alloc_probe(sizeof(decltype(g_sc_containers)::value_type) + sizeof(void *) * 4u + 64u))
+                new_cont = tt::try_make_shared<ScContainer>();
+            }
+            if (is_new || it == g_sc_containers.end()) {
+                if (!new_cont || !tt::try_str_reserve(kcopy, key.size()))
                     return sc_fail(ERROR_OUTOFMEMORY_);
                 kcopy = key;
-                g_sc_containers.emplace(std::move(kcopy), c);
-                created_cont = c;
             }
+        }
+        size_t total = 0;
+        const size_t cont_node = new_cont
+            ? (sizeof(decltype(g_sc_containers)::value_type) + sizeof(void *) * 4u + 64u) : 0u;
+        if (!tt::hash_insert_probe_bytes(g_sc_provs, &total, cont_node) ||
+            !tt::try_alloc_probe(total))
+            return sc_fail(ERROR_OUTOFMEMORY_);
+        if (new_cont) {
+            g_sc_containers.emplace(std::move(kcopy), new_cont);
+            created_cont = new_cont;
         }
         out_h = g_sc_next_handle++;
         g_sc_provs[out_h] = prov;

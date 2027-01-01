@@ -5335,7 +5335,13 @@ public:
         for (auto &c : zones_[dwZone].custom) {
             if (c.key == k) { c.data = std::move(data); updated = true; break; }
         }
-        if (!updated) zones_[dwZone].custom.push_back({ k, std::move(data) });
+        if (!updated) {
+            if (!tt::try_vec_grow(zones_[dwZone].custom, zones_[dwZone].custom.size() + 1u)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY_;
+            }
+            zones_[dwZone].custom.push_back({ k, std::move(data) });
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }

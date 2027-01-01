@@ -1558,13 +1558,9 @@ static WINAPI HRESULT tt_wiasCreateChildAppItem(BYTE *pParentWiasContext, LONG l
     child->full_name = std::move(full);
     {
         tt::ScopedLock lk(g_wia_mu);
-        if (!tt::try_hash_insert_probe(g_wia_items)) {
-            lk.unlock();
-            delete child;
-            return E_OUTOFMEMORY;
-        }
+        WiaItemCtx_ *parent = nullptr;
         if (pParentWiasContext) {
-            WiaItemCtx_ *parent = wia_lookup_locked(pParentWiasContext);
+            parent = wia_lookup_locked(pParentWiasContext);
             if (!parent) { lk.unlock(); delete child; return E_INVALIDARG; }
             size_t want = 0;
             if (!tt::checked_add(parent->children.size(), (size_t)1u, &want) ||
@@ -1573,6 +1569,13 @@ static WINAPI HRESULT tt_wiasCreateChildAppItem(BYTE *pParentWiasContext, LONG l
                 delete child;
                 return E_OUTOFMEMORY;
             }
+        }
+        if (!tt::try_hash_insert_probe(g_wia_items)) {
+            lk.unlock();
+            delete child;
+            return E_OUTOFMEMORY;
+        }
+        if (parent) {
             child->parent = parent;
             parent->children.push_back(child);
         }

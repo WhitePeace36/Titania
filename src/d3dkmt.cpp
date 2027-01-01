@@ -10663,8 +10663,11 @@ extern "C" int32_t tt_d3dkmt_host_share_fd_ex(int fd, uint32_t kind, const void 
             bool inserted = false;
             {
                 tt::ScopedWrLock l(st->lock);
-                if (tt::try_hash_insert_probe(st->global_resources) &&
-                    tt::try_hash_insert_probe(st->vk_kmt_resources)) {
+                size_t n1 = 0, n2 = 0, total = 0;
+                if (tt::hash_insert_probe_bytes(st->global_resources, &n1) &&
+                    tt::hash_insert_probe_bytes(st->vk_kmt_resources, &n2) &&
+                    !__builtin_add_overflow(n1, n2, &total) &&
+                    tt::try_alloc_probe(total)) {
                     res->global_handle = h_global;
                     st->global_resources[h_global] = res;
                     st->vk_kmt_resources[h_global] = std::move(res);

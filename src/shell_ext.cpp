@@ -3332,8 +3332,11 @@ HANDLE ux_open_theme(HWND h, LPCWSTR classes, DWORD flags, UINT dpi)
     {
         tt::ScopedLock l(ux_theme_lock);
         bool need_win_slot = (w != nullptr && ux_win_themes.find(h) == ux_win_themes.end());
-        if (!tt::try_hash_insert_probe(ux_live_themes) ||
-            (need_win_slot && !tt::try_hash_insert_probe(ux_win_themes))) {
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(ux_live_themes, &n1) ||
+            (need_win_slot && !tt::hash_insert_probe_bytes(ux_win_themes, &n2)) ||
+            __builtin_add_overflow(n1, n2, &total) ||
+            !tt::try_alloc_probe(total)) {
             l.unlock();
             delete t;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

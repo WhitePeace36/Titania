@@ -1128,13 +1128,13 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
-        if (it == g_keyids.end() && !try_keyid_map_probe(k)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         HANDLE hk = nullptr;
         LONG rc = api<rc_t>("advapi32", "RegCreateKeyExW")(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
         if (rc) return fail((DWORD)rc);
         rc = api<rd_t>("advapi32", "RegDeleteValueW")(hk, wval.data());
         rclose(hk);
         if (rc && rc != ERROR_FILE_NOT_FOUND) return fail((DWORD)rc);
+        if (it == g_keyids.end() && !try_keyid_map_probe(k)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         auto &props = g_keyids[k];
         for (size_t i = 0; i < props.size(); i++)
             if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }
@@ -1250,6 +1250,10 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         auto &props = it->second;
         for (size_t i = 0; i < props.size(); i++)
             if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }   /* a replaced value moves to the end */
+        if (props.size() == props.capacity() && !tt::try_vec_grow(props, props.size() + 1u)) {
+            if (!local) reg.undo();
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
         props.push_back({ prop_id, std::move(payload) });
     }
     return TRUE;

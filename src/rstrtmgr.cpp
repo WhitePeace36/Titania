@@ -696,8 +696,11 @@ static WINAPI DWORD tt_RmStartSession(DWORD *pSessionHandle, DWORD dwSessionFlag
             return RM_ERR_MAX_SESSIONS_REACHED;
         handle = alloc_handle_locked();
         if (handle == 0) return RM_ERR_NOT_ENOUGH_MEMORY;
-        if (!tt::try_hash_insert_probe(rm_handles) ||
-            !tt::try_hash_insert_probe(rm_sessions_by_key))
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(rm_handles, &n1) ||
+            !tt::hash_insert_probe_bytes(rm_sessions_by_key, &n2) ||
+            __builtin_add_overflow(n1, n2, &total) ||
+            !tt::try_alloc_probe(total))
             return RM_ERR_NOT_ENOUGH_MEMORY;
         gen = ++rm_handle_gen;
         rm_handles.emplace(handle, RmHandleEntry{ sess, true, gen });

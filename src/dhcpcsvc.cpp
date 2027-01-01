@@ -2461,6 +2461,7 @@ static WINAPI DWORD tt_McastRequestAddress(
             memcpy(first, addrs.data(), 16);
         }
 
+        if (!tt::try_vec_grow(g_mcast_leases, g_mcast_leases.size() + 1u)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
         uint64_t my_id = ++g_mcast_lease_seq;
         active_mcast_lease rec = {};
         rec.id = my_id;

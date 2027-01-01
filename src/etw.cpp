@@ -1961,6 +1961,7 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
                 }
             }
             if (!found) {
+                if (!tt::try_vec_grow(s->enables, s->enables.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
                 ProviderEnable pe = {};
                 pe.provider_guid = *provider;
                 pe.source_id = source_id;
@@ -1979,6 +1980,7 @@ static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG co
 
         for (ULONG i = 0; i < providers_hwm; i++) {
             if (providers[i].tag && providers[i].guid == *provider && providers[i].callback) {
+                if (!tt::try_vec_grow(cbs, cbs.size() + 1u)) break;
                 PendingCallback pc = {};
                 pc.slot_idx = i;
                 pc.slot_tag = providers[i].tag;
@@ -2068,6 +2070,10 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         if (slot == consumers.size()) {
             if (consumers.size() >= UINT32_MAX - 1u) {
                 tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
+                return INVALID_PROCESSTRACE;
+            }
+            if (!tt::try_deque_push_ok(consumers)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return INVALID_PROCESSTRACE;
             }
             consumers.emplace_back();
@@ -2191,6 +2197,11 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         if (consumers.size() >= UINT32_MAX - 1u) {
             close(fd);
             tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
+            return INVALID_PROCESSTRACE;
+        }
+        if (!tt::try_deque_push_ok(consumers)) {
+            close(fd);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return INVALID_PROCESSTRACE;
         }
         consumers.emplace_back();
@@ -4084,6 +4095,7 @@ static WINAPI ULONG tt_SetTraceCallback(const GUID *guid, void *cb)
     for (auto &e : trace_cbs) {
         if (e.guid == g) { e.cb = cb; return ERROR_SUCCESS; }
     }
+    if (!tt::try_vec_grow(trace_cbs, trace_cbs.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
     trace_cbs.push_back({ g, cb });
     return ERROR_SUCCESS;
 }

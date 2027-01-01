@@ -2288,16 +2288,27 @@ static WINAPI NTSTATUS tt_NtRegisterProtocolAddressInformation(HANDLE rm_handle,
     {
         auto &reg = tt_ktm::ktm_reg();
         tt::ScopedLock lk(reg.mu);
-        auto &plist = rm_protos()[r.operator->()];
-        for (auto &e : plist) {
-            if (tt_ktm::guid_eq(e.id, pid)) {
-                old_blob = std::move(e.info);
-                e.info = std::move(blob);
-                e.opts = create_opts;
-                return ST_OK;
+        auto &pmap = rm_protos();
+        auto pit = pmap.find(r.operator->());
+        if (pit != pmap.end()) {
+            for (auto &e : pit->second) {
+                if (tt_ktm::guid_eq(e.id, pid)) {
+                    old_blob = std::move(e.info);
+                    e.info = std::move(blob);
+                    e.opts = create_opts;
+                    return ST_OK;
+                }
             }
+            if (!tt::try_vec_grow(pit->second, pit->second.size() + 1u))
+                return ST_NO_MEMORY;
+            pit->second.push_back({ pid, std::move(blob), create_opts });
+        } else {
+            std::vector<KtmProtoBlob> fresh;
+            if (!tt::try_vec_grow(fresh, 1u) || !tt::try_hash_insert_probe(pmap))
+                return ST_NO_MEMORY;
+            fresh.push_back({ pid, std::move(blob), create_opts });
+            pmap.emplace(r.operator->(), std::move(fresh));
         }
-        plist.push_back({ pid, std::move(blob), create_opts });
     }
     return ST_OK;
 }

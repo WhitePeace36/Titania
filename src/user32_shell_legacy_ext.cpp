@@ -1029,12 +1029,16 @@ static WINAPI BOOL tt_RegisterGhostWindow(HWND hwndHung, HWND hwndGhost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (wGhost &&
-        (!tt::try_hash_insert_probe(g_hung_to_ghost) ||
-         !tt::try_hash_insert_probe(g_ghost_to_hung))) {
-        pthread_mutex_unlock(&g_u32_sh_lock);
-        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
-        return FALSE;
+    if (wGhost) {
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(g_hung_to_ghost, &n1) ||
+            !tt::hash_insert_probe_bytes(g_ghost_to_hung, &n2) ||
+            __builtin_add_overflow(n1, n2, &total) ||
+            !tt::try_alloc_probe(total)) {
+            pthread_mutex_unlock(&g_u32_sh_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
     }
     /* Evict any existing hung or ghost role for wHung (and wGhost if non-NULL) */
     evict_bijection_window_locked(g_hung_to_ghost, g_ghost_to_hung, wHung);
@@ -1121,12 +1125,16 @@ static WINAPI BOOL tt_RegisterFrostWindow(HWND hwndCrashed, HWND hwndFrost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (wFrost &&
-        (!tt::try_hash_insert_probe(g_crashed_to_frost) ||
-         !tt::try_hash_insert_probe(g_frost_to_crashed))) {
-        pthread_mutex_unlock(&g_u32_sh_lock);
-        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
-        return FALSE;
+    if (wFrost) {
+        size_t n1 = 0, n2 = 0, total = 0;
+        if (!tt::hash_insert_probe_bytes(g_crashed_to_frost, &n1) ||
+            !tt::hash_insert_probe_bytes(g_frost_to_crashed, &n2) ||
+            __builtin_add_overflow(n1, n2, &total) ||
+            !tt::try_alloc_probe(total)) {
+            pthread_mutex_unlock(&g_u32_sh_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
     }
     evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wCrashed);
     if (wFrost) {

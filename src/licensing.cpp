@@ -1078,8 +1078,11 @@ static WINAPI HRESULT sl_install_pkey_impl(HSLC hSLC, const SLID *pApplicationId
     pthread_mutex_lock(&sl_lock);
     auto pit = sl_pkeys.find(pkid);
     auto cit = sl_current_pkey.find(sku_id);
-    if ((pit == sl_pkeys.end() && !tt::try_hash_insert_probe(sl_pkeys)) ||
-        (cit == sl_current_pkey.end() && !tt::try_hash_insert_probe(sl_current_pkey))) {
+    size_t n1 = 0, n2 = 0, total = 0;
+    if ((pit == sl_pkeys.end() && !tt::hash_insert_probe_bytes(sl_pkeys, &n1)) ||
+        (cit == sl_current_pkey.end() && !tt::hash_insert_probe_bytes(sl_current_pkey, &n2)) ||
+        __builtin_add_overflow(n1, n2, &total) ||
+        (total && !tt::try_alloc_probe(total))) {
         pthread_mutex_unlock(&sl_lock);
         return E_OUTOFMEMORY;
     }
@@ -1578,8 +1581,11 @@ static WINAPI HRESULT tt_SLDepositOfflineConfirmationIdEx(HSLC hSLC, const SLID 
     auto cit = sl_offline_cids.find(sku_id);
     bool need_i = (iit == sl_offline_iids.end());
     bool need_c = (cit == sl_offline_cids.end());
-    if ((!need_i || tt::try_hash_insert_probe(sl_offline_iids)) &&
-        (!need_c || tt::try_hash_insert_probe(sl_offline_cids))) {
+    size_t n1 = 0, n2 = 0, total = 0;
+    if ((!need_i || tt::hash_insert_probe_bytes(sl_offline_iids, &n1)) &&
+        (!need_c || tt::hash_insert_probe_bytes(sl_offline_cids, &n2)) &&
+        !__builtin_add_overflow(n1, n2, &total) &&
+        (!total || tt::try_alloc_probe(total))) {
         if (need_i) sl_offline_iids.emplace(sku_id, std::move(iid));
         else { old_iid = std::move(iit->second); iit->second = std::move(iid); }
         if (need_c) sl_offline_cids.emplace(sku_id, std::move(cid));

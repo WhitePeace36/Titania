@@ -1032,7 +1032,14 @@ private:
             if (!hw && msg_hwnd_) { hw = msg_hwnd_; msg_hwnd_ = nullptr; }
             tid = owner_tid_;
             is_dedicated = dedicated_;
-            for (auto *t : timers_) { if (t->try_addref()) active_timers.push_back(t); }
+            if (tt::try_vec_grow(active_timers, timers_.size())) {
+                for (auto *t : timers_) { if (t->try_addref()) active_timers.push_back(t); }
+            } else {
+                for (auto *t : timers_) {
+                    if (!tt::try_vec_grow(active_timers, active_timers.size() + 1u)) break;
+                    if (t->try_addref()) active_timers.push_back(t);
+                }
+            }
             actions.swap(shutdown_actions_);
         }
         while (!active_timers.empty()) {

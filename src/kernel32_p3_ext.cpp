@@ -2362,6 +2362,7 @@ static BOOL tx_move_file_owned(std::unique_ptr<MovePaths_> paths, LPPROGRESS_ROU
                 std::string old_dst_stage;
                 bool tx_inactive = false, stale = false;
                 uint8_t own_delete = 0;
+                bool oom = false;
                 {
                     auto &reg = tt_ktm::ktm_reg();
                     tt::ScopedLock lk(reg.mu);
@@ -2372,31 +2373,81 @@ static BOOL tx_move_file_owned(std::unique_ptr<MovePaths_> paths, LPPROGRESS_ROU
                         if (src_is_staged) {
                             if (sit == t->staged_files.end() || sit->second.deleted || sit->second.stage_unix != src_stage)
                                 stale = true;
-                            else if (linked) {   /* an open handle follows a rename, not a link: its DELETE_ON_CLOSE deletes the moved file */
-                                (void)unlink(new_stage_unix.c_str());
-                                if (rename(src_stage.c_str(), new_stage_unix.c_str())) stale = true;   /* gone meanwhile */
-                                else own_delete = sit->second.own_delete;
-                            }
                         } else if (sit != t->staged_files.end()) {
                             stale = true;
                         }
                         if (!stale) {
                             auto dit = t->staged_files.find(dst_key);
-                            const bool fresh = dit != t->staged_files.end() ? dit->second.fresh : !same && !dst_exists;
-                            if (dit != t->staged_files.end() && dit->second.stage_unix != src_stage)
-                                old_dst_stage = std::move(dit->second.stage_unix);
-                            if (!same) {
-                                sit = t->staged_files.try_emplace(src_key).first;
-                                sit->second.target_unix = src_unix;
-                                if (!sit->second.fresh) tt_ktm::tx_hold_name(src_key, sit->second);
-                                tt_ktm::tx_file_gone(t.ptr, sit);
+                            const bool need_src_ins = !same && (sit == t->staged_files.end());
+                            const bool need_dst_ins = (dit == t->staged_files.end());
+                            std::string src_key_c, src_unix_c, dst_key_c, dst_unix_c, stage_unix_c, dst_name_c;
+                            std::u16string stage_win_c;
+                            if ((need_src_ins && !tt::try_str_reserve(src_key_c, src_key.size())) ||
+                                (!same && !tt::try_str_reserve(src_unix_c, src_unix.size())) ||
+                                (need_dst_ins && !tt::try_str_reserve(dst_key_c, dst_key.size())) ||
+                                !tt::try_str_reserve(dst_unix_c, dst_unix.size()) ||
+                                !tt::try_str_reserve(stage_unix_c, new_stage_unix.size()) ||
+                                !tt::try_str_reserve(stage_win_c, new_stage_win.size()) ||
+                                !tt::try_str_reserve(dst_name_c, dst_name.size())) {
+                                oom = true;
+                            } else {
+                                if (need_src_ins) src_key_c = src_key;
+                                if (!same) src_unix_c = src_unix;
+                                if (need_dst_ins) dst_key_c = dst_key;
+                                dst_unix_c = dst_unix;
+                                stage_unix_c = new_stage_unix;
+                                stage_win_c = new_stage_win;
+                                dst_name_c = dst_name;
+                                size_t map_need = 0;
+                                if (need_src_ins || need_dst_ins) {
+                                    size_t extra = 0;
+                                    if (need_src_ins && need_dst_ins) {
+                                        extra = sizeof(decltype(t->staged_files)::value_type) + 64u;
+                                        if (t->staged_files.size() + 2u >= t->staged_files.bucket_count()) {
+                                            size_t bc = t->staged_files.bucket_count() < 16u ? 16u : t->staged_files.bucket_count();
+                                            size_t rb = 0;
+                                            if (!tt::checked_mul(bc, (size_t)(3u * sizeof(void *)), &rb) ||
+                                                !tt::checked_add(extra, rb, &extra))
+                                                oom = true;
+                                        }
+                                    }
+                                    if (!oom && (!tt::hash_insert_probe_bytes(t->staged_files, &map_need, extra) ||
+                                                 !tt::try_alloc_probe(map_need)))
+                                        oom = true;
+                                }
                             }
-                            bool noreplace = same ? src_noreplace : (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
-                            auto &ent = t->staged_files[dst_key];
-                            ent = { dst_unix, new_stage_unix, new_stage_win, false, noreplace, own_delete, dst_name, false, fresh, ent.held };
-                            if (fresh && !same) tt_ktm::tx_hold_name(dst_key, ent);
+                            if (!oom && src_is_staged && linked) {   /* an open handle follows a rename, not a link: its DELETE_ON_CLOSE deletes the moved file */
+                                (void)unlink(new_stage_unix.c_str());
+                                if (rename(src_stage.c_str(), new_stage_unix.c_str())) stale = true;   /* gone meanwhile */
+                                else own_delete = sit->second.own_delete;
+                            }
+                            if (!stale && !oom) {
+                                const bool fresh = dit != t->staged_files.end() ? dit->second.fresh : !same && !dst_exists;
+                                if (dit != t->staged_files.end() && dit->second.stage_unix != src_stage)
+                                    old_dst_stage = std::move(dit->second.stage_unix);
+                                if (!same) {
+                                    if (need_src_ins) sit = t->staged_files.try_emplace(std::move(src_key_c)).first;
+                                    sit->second.target_unix = std::move(src_unix_c);
+                                    if (!sit->second.fresh) tt_ktm::tx_hold_name(src_key, sit->second);
+                                    tt_ktm::tx_file_gone(t.ptr, sit);
+                                }
+                                bool noreplace = same ? src_noreplace : (!dst_deleted && !(flags & 0x1u /* MOVEFILE_REPLACE_EXISTING */));
+                                if (need_dst_ins) {
+                                    dit = t->staged_files.try_emplace(std::move(dst_key_c)).first;
+                                } else {
+                                    dit = t->staged_files.find(dst_key);
+                                }
+                                auto &ent = dit->second;
+                                ent = { std::move(dst_unix_c), std::move(stage_unix_c), std::move(stage_win_c), false, noreplace, own_delete, std::move(dst_name_c), false, fresh, ent.held };
+                                if (fresh && !same) tt_ktm::tx_hold_name(dst_key, ent);
+                            }
                         }
                     }
+                }
+                if (oom) {
+                    (void)unlink(new_stage_unix.c_str());
+                    tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+                    return FALSE;
                 }
                 if (tx_inactive) {
                     (void)unlink(new_stage_unix.c_str());
@@ -6743,15 +6794,22 @@ static WINAPI DWORD tt_LoadModule(const char *module_name, void *param_block)
 {
     if (!module_name) return ERROR_FILE_NOT_FOUND;
     std::string mod;
-    if (!tt_probe_copy_astr(module_name, mod, 32768)) return ERROR_INVALID_PARAMETER;
+    DWORD perr = 0;
+    if (!tt_probe_copy_astr_err(module_name, mod, SIZE_MAX, &perr))
+        return perr == ERROR_NOT_ENOUGH_MEMORY ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     LOADPARMS32_K32 lp{};
     if (!param_block || !tt_probe_read_val((const LOADPARMS32_K32 *)param_block, &lp)) return ERROR_INVALID_PARAMETER;
-    std::string cmd = mod;
+    std::string cmd;
+    if (!tt::try_str_reserve(cmd, mod.size())) return ERROR_NOT_ENOUGH_MEMORY;
+    cmd = mod;
     if (lp.lpCmdLine) {
         uint8_t clen = 0;
         if (tt_probe_read_val((const uint8_t *)lp.lpCmdLine, &clen) && clen) {
             char cbuf[256];
             if (tt_probe_read(lp.lpCmdLine + 1, clen) && tt_peek_copy(cbuf, lp.lpCmdLine + 1, clen)) {
+                size_t want = 0;
+                if (!tt::checked_add(cmd.size(), (size_t)clen + 1u, &want) || !tt::try_str_reserve(cmd, want))
+                    return ERROR_NOT_ENOUGH_MEMORY;
                 cmd.push_back(' ');
                 cmd.append(cbuf, clen);
             }
@@ -6767,7 +6825,11 @@ static WINAPI DWORD tt_LoadModule(const char *module_name, void *param_block)
         }
     }
     struct { HANDLE hp, ht; DWORD pid, tid; } pi{};
-    std::vector<char> cmd_mut(cmd.begin(), cmd.end());
+    std::vector<char> cmd_mut;
+    size_t cmd_sz = 0;
+    if (!tt::checked_add(cmd.size(), (size_t)1u, &cmd_sz) || !tt::try_vec_grow(cmd_mut, cmd_sz))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    cmd_mut.assign(cmd.begin(), cmd.end());
     cmd_mut.push_back(0);
     static void *s_cpa;
     auto pCPA = k32_fn<BOOL (WINAPI *)(const char *, char *, void *, void *, BOOL, DWORD, void *, const char *, void *, void *)>(&s_cpa, "CreateProcessA");

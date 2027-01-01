@@ -863,8 +863,12 @@ struct VoiceList {
     bool try_push_back(Voice *x)
     {
         if (!tt::try_vec_grow(v, v.size() + 1)) return false;
-        if (idx.find(x) == idx.end() && !tt::try_hash_insert_probe(idx)) return false;
-        if (x->iface && by_iface.find(x->iface) == by_iface.end() && !tt::try_hash_insert_probe(by_iface)) return false;
+        size_t n1 = 0, n2 = 0, total = 0;
+        if ((idx.find(x) == idx.end() && !tt::hash_insert_probe_bytes(idx, &n1)) ||
+            (x->iface && by_iface.find(x->iface) == by_iface.end() && !tt::hash_insert_probe_bytes(by_iface, &n2)) ||
+            __builtin_add_overflow(n1, n2, &total) ||
+            (total && !tt::try_alloc_probe(total)))
+            return false;
         idx[x] = v.size();
         if (x->iface) by_iface[x->iface] = x;
         v.push_back(x);

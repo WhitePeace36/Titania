@@ -484,7 +484,14 @@ bool add_missing(std::vector<prop> &to, const std::vector<prop> &from)
     for (auto &p : from) {
         bool have = false;
         for (auto &q : to) if (q.id == p.id) have = true;
-        if (!have) to.push_back({ p.id, p.v });   /* (saved with the element, whatever it was there) */
+        if (!have) {
+            std::vector<BYTE> vcopy;
+            if (!tt::try_vec_grow(vcopy, p.v.size()) ||
+                !tt::try_vec_grow(to, to.size() + 1u))
+                break;
+            vcopy.assign(p.v.begin(), p.v.end());
+            to.push_back({ p.id, std::move(vcopy) });   /* (saved with the element, whatever it was there) */
+        }
     }
     return to.size() != n;
 }
@@ -549,8 +556,12 @@ store *add_target(store *s)
     std::vector<store *> cand;
     {
         tt::ScopedLock l(s->lock);
-        for (auto &sb : s->sibs)
-            if (sb.flags & 1 /* CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG */) { store_addref(sb.s); cand.push_back(sb.s); }
+        size_t n = 0;
+        for (auto &sb : s->sibs) if (sb.flags & 1 /* CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG */) n++;
+        if (tt::try_vec_grow(cand, n)) {
+            for (auto &sb : s->sibs)
+                if (sb.flags & 1 /* CERT_PHYSICAL_STORE_ADD_ENABLE_FLAG */) { store_addref(sb.s); cand.push_back(sb.s); }
+        }
     }
     store *found = nullptr;
     for (store *sub : cand) {
@@ -710,7 +721,10 @@ void cert_idx_reindex_props(cprops *p)
         tt::ScopedLock pl(p->lock);
         for (context *x : p->idx_owners) {
             store_ref sr = as_store(x->st);
-            if (sr) owners.emplace_back(std::move(sr), ctx_addref(x));
+            if (sr) {
+                if (!tt::try_vec_grow(owners, owners.size() + 1u)) break;
+                owners.emplace_back(std::move(sr), ctx_addref(x));
+            }
         }
     }
     for (auto &o : owners) {
@@ -1007,13 +1021,28 @@ std::vector<context *> all_of(store *s, ctype t)
     if (s->kind != SK_COLLECTION) {
         tt::ScopedLock l(s->lock);
         /* enumeration order (newest first, see enum_next): a saved and reloaded store comes back reversed */
-        for (auto it = s->items.rbegin(); it != s->items.rend(); ++it) if ((*it)->d->type == t) v.push_back(ctx_addref(*it));
+        size_t n = 0;
+        for (auto it = s->items.rbegin(); it != s->items.rend(); ++it) if ((*it)->d->type == t) n++;
+        if (tt::try_vec_grow(v, n)) {
+            for (auto it = s->items.rbegin(); it != s->items.rend(); ++it) if ((*it)->d->type == t) v.push_back(ctx_addref(*it));
+        }
         return v;
     }
     std::vector<sibling> sibs;
-    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    {
+        tt::ScopedLock l(s->lock);
+        if (tt::try_vec_grow(sibs, s->sibs.size())) {
+            sibs.assign(s->sibs.begin(), s->sibs.end());
+            for (auto &x : sibs) store_addref(x.s);
+        }
+    }
     for (auto &x : sibs) {
-        for (context *c : all_of(x.s, t)) if (context *w = coll_wrap(s, c)) v.push_back(w);
+        for (context *c : all_of(x.s, t)) {
+            if (context *w = coll_wrap(s, c)) {
+                if (tt::try_vec_grow(v, v.size() + 1u)) v.push_back(w);
+                else ctx_release(w);
+            }
+        }
         store_release(x.s);
     }
     return v;
@@ -1241,9 +1270,18 @@ bool take_props(cprops *p, const std::vector<prop> &saved)
     bool changed = std::erase_if(p->list, [&](const prop &x) { return !x.local && !is_hash_prop(x.id) && in(saved, x.id) == saved.end(); }) != 0;
     for (const prop &x : saved) {
         auto it = in(p->list, x.id);
-        if (it == p->list.end()) p->list.push_back(x);
-        else if (!it->local && it->v != x.v) p->list[(size_t)(it - p->list.begin())].v = x.v;
-        else continue;
+        if (it == p->list.end()) {
+            std::vector<BYTE> vcopy;
+            if (!tt::try_vec_grow(vcopy, x.v.size()) ||
+                !tt::try_vec_grow(p->list, p->list.size() + 1u))
+                continue;
+            vcopy.assign(x.v.begin(), x.v.end());
+            p->list.push_back({ x.id, std::move(vcopy), x.local });
+        } else if (!it->local && it->v != x.v) {
+            auto &dst = p->list[(size_t)(it - p->list.begin())].v;
+            if (!tt::try_vec_grow(dst, x.v.size())) continue;
+            dst.assign(x.v.begin(), x.v.end());
+        } else continue;
         changed = true;
     }
     if (changed) p->sync_archived();

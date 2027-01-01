@@ -2053,7 +2053,21 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms, DWORD flag
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
         }
-        auto &rec = slot->repo->active_locks[slot->name_key];
+        auto ait = slot->repo->active_locks.find(slot->name_key);
+        if (ait == slot->repo->active_locks.end()) {
+            std::u16string kcopy;
+            if (!tt::try_str_reserve(kcopy, slot->name_key.size()) ||
+                !tt::try_hash_insert_probe(slot->repo->active_locks)) {
+                wait_undo.end();
+                lk.unlock();
+                delete wait_ctx;
+                tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+                return FALSE;
+            }
+            kcopy = slot->name_key;
+            ait = slot->repo->active_locks.emplace(std::move(kcopy), StateLockRecord{}).first;
+        }
+        auto &rec = ait->second;
         rec.owner_serial = me;
         rec.owner_tid = my_tid;
         rec.recursion++;
@@ -3141,7 +3155,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage(const WCHAR *pkg_full_name, ULONG
     if (!tt_probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
     std::u16string pfn;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, 256, &err) || pfn.empty())
+    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, SIZE_MAX, &err) || pfn.empty())
         return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
     BOOL no = FALSE;
     memcpy(enabled, &no, sizeof(no));
@@ -3158,11 +3172,11 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage2(HANDLE user_token, const WCHAR *
     if (!tt_probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
     std::u16string pfn;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, 256, &err) || pfn.empty())
+    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, SIZE_MAX, &err) || pfn.empty())
         return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
     if (app_name) {
         std::u16string an;
-        if (!tt_probe_copy_wstr_err(app_name, an, 256, &err)) return (LONG)err;
+        if (!tt_probe_copy_wstr_err(app_name, an, SIZE_MAX, &err)) return (LONG)err;
     }
     BOOL no = FALSE;
     memcpy(enabled, &no, sizeof(no));
@@ -3178,7 +3192,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage3(HANDLE user_token, const WCHAR *
     if (!tt_probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
     std::u16string pfn;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, 256, &err) || pfn.empty())
+    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, SIZE_MAX, &err) || pfn.empty())
         return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
     BOOL no = FALSE;
     memcpy(enabled, &no, sizeof(no));
@@ -3194,7 +3208,7 @@ static WINAPI LONG tt_QuirkIsEnabledForPackage4(HANDLE user_token, const WCHAR *
     if (!tt_probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
     std::u16string pfn;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, 256, &err) || pfn.empty())
+    if (!tt_probe_copy_wstr_err(pkg_full_name, pfn, SIZE_MAX, &err) || pfn.empty())
         return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
     if (quirk_info && !tt_probe_read(quirk_info, sizeof(DWORD)))
         return (LONG)ERR_NOACCESS_KB3;
@@ -3388,16 +3402,16 @@ static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
     std::u16string key = u"MACHINE";
     if (user_sid) {
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(user_sid, key, 256, &err)) return err;
+        if (!tt_probe_copy_wstr_err(user_sid, key, SIZE_MAX, &err)) return err;
         if (key.empty()) key = u"MACHINE";
-        else key = fold_ascii_lower(key);
+        else for (char16_t &c : key) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     }
     tt::ScopedLock lk(g_gp_mu);
     auto it = g_gp_force_sync.find(key);
     if (it != g_gp_force_sync.end()) {
         it->second = true;
     } else {
-        if (!tt::try_hash_insert_probe(g_gp_force_sync, (key.size() + 1u) * sizeof(char16_t)))
+        if (!tt::try_hash_insert_probe(g_gp_force_sync))
             return ERROR_NOT_ENOUGH_MEMORY;
         g_gp_force_sync.emplace(std::move(key), true);
     }
@@ -3456,7 +3470,7 @@ static WINAPI DWORD tt_GenerateGPNotificationInternal(BOOL machine, const WCHAR 
     if (mgmt_product) {
         std::u16string mp;
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(mgmt_product, mp, 256, &err)) return err;
+        if (!tt_probe_copy_wstr_err(mgmt_product, mp, SIZE_MAX, &err)) return err;
     }
     signal_gp_events(machine != FALSE);
     return ERROR_SUCCESS;
@@ -3475,7 +3489,7 @@ static WINAPI DWORD tt_GetAppliedGPOListInternalA(DWORD flags, const char *machi
     if (machine_name) {
         std::string mn;
         DWORD err = 0;
-        if (!tt_probe_copy_astr_err(machine_name, mn, 260, &err)) return err;
+        if (!tt_probe_copy_astr_err(machine_name, mn, SIZE_MAX, &err)) return err;
     }
     if (sid_user) {
         std::u16string sid_str;
@@ -3500,7 +3514,7 @@ static WINAPI DWORD tt_GetAppliedGPOListInternalW(DWORD flags, const WCHAR *mach
     if (machine_name) {
         std::u16string mn;
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(machine_name, mn, 260, &err)) return err;
+        if (!tt_probe_copy_wstr_err(machine_name, mn, SIZE_MAX, &err)) return err;
     }
     if (sid_user) {
         std::u16string sid_str;
@@ -3528,15 +3542,15 @@ static WINAPI BOOL tt_GetGPOListInternalA(HANDLE token, const char *name, const 
     memset(gpo_list, 0, sizeof(void *));
     DWORD err = 0;
     std::string tmp;
-    if (name && !tt_probe_copy_astr_err(name, tmp, 260, &err)) {
+    if (name && !tt_probe_copy_astr_err(name, tmp, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
-    if (host_name && !tt_probe_copy_astr_err(host_name, tmp, 260, &err)) {
+    if (host_name && !tt_probe_copy_astr_err(host_name, tmp, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
-    if (computer_name && !tt_probe_copy_astr_err(computer_name, tmp, 260, &err)) {
+    if (computer_name && !tt_probe_copy_astr_err(computer_name, tmp, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -3561,15 +3575,15 @@ static WINAPI BOOL tt_GetGPOListInternalW(HANDLE token, const WCHAR *name, const
     memset(gpo_list, 0, sizeof(void *));
     DWORD err = 0;
     std::u16string tmp;
-    if (name && !tt_probe_copy_wstr_err(name, tmp, 260, &err)) {
+    if (name && !tt_probe_copy_wstr_err(name, tmp, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
-    if (host_name && !tt_probe_copy_wstr_err(host_name, tmp, 260, &err)) {
+    if (host_name && !tt_probe_copy_wstr_err(host_name, tmp, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
-    if (computer_name && !tt_probe_copy_wstr_err(computer_name, tmp, 260, &err)) {
+    if (computer_name && !tt_probe_copy_wstr_err(computer_name, tmp, SIZE_MAX, &err)) {
         tt_set_last_error(err);
         return FALSE;
     }
@@ -3586,9 +3600,9 @@ static WINAPI DWORD tt_GetNextFgPolicyRefreshInfoInternal(const WCHAR *user_sid,
     std::u16string key = u"MACHINE";
     if (user_sid) {
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(user_sid, key, 256, &err)) return err;
+        if (!tt_probe_copy_wstr_err(user_sid, key, SIZE_MAX, &err)) return err;
         if (key.empty()) key = u"MACHINE";
-        else key = fold_ascii_lower(key);
+        else for (char16_t &c : key) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
     }
     bool forced = false;
     {
@@ -3611,7 +3625,7 @@ static WINAPI DWORD tt_GetPreviousFgPolicyRefreshInfoInternal(const WCHAR *user_
     if (user_sid) {
         std::u16string tmp;
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(user_sid, tmp, 256, &err)) return err;
+        if (!tt_probe_copy_wstr_err(user_sid, tmp, SIZE_MAX, &err)) return err;
     }
     POLICY_REFRESH_INFO_KB3 out = { 0u, 0u };
     memcpy(info, &out, sizeof(out));
@@ -3630,7 +3644,7 @@ static WINAPI DWORD tt_HasPolicyForegroundProcessingCompletedInternal(BOOL machi
     if (user_sid) {
         std::u16string tmp;
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(user_sid, tmp, 256, &err)) return err;
+        if (!tt_probe_copy_wstr_err(user_sid, tmp, SIZE_MAX, &err)) return err;
     }
     BOOL yes = TRUE;
     memcpy(completed, &yes, sizeof(yes));

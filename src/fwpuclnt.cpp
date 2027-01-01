@@ -3272,19 +3272,26 @@ DWORD generic_subscriptions_get(HANDLE engineHandle, SubKind kind, OutSub ***ent
     *entries = nullptr;
     *numEntries = 0;
 
-    std::vector<SubscriptionRec> snap;
+    std::vector<FwpSubPtr> snap;
     {
         FwpEngine &eng = engine();
         tt::ScopedLock g(eng.lock);
         if (!eng.find_session_locked(engineHandle)) return FwpEngine::invalid_engine_err(engineHandle);
+        size_t n = 0;
+        for (const auto &kv : eng.subs) {
+            if (!kv.second->unsubscribed && kv.second->kind == kind) n++;
+        }
+        if (!tt::try_vec_grow(snap, n)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         for (const auto &kv : eng.subs) {
             if (!kv.second->unsubscribed && kv.second->kind == kind)
-                snap.push_back(*kv.second);
+                snap.push_back(kv.second);
         }
     }
     if (snap.empty()) return 0;
     OutSub **arr = nullptr;
-    if (DWORD err = marshal_enum_batch(snap, 0, snap.size(), &arr, writer)) return err;
+    if (DWORD err = marshal_enum_batch(snap, 0, snap.size(), &arr,
+            [&](ArenaWriter &aw, const FwpSubPtr &sp, OutSub *out) { writer(aw, *sp, out); }))
+        return err;
     *entries = arr;
     *numEntries = (UINT32)snap.size();
     return 0;
@@ -3395,10 +3402,14 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
 
         /* Remove and drain any subscriptions owned by this session */
         std::vector<FwpSubPtr> closing_subs;
+        size_t n_closing = 0;
+        for (const auto &kv : eng.subs) if (kv.second->engine == engineHandle) n_closing++;
+        (void)tt::try_vec_grow(closing_subs, n_closing);
         for (auto sbit = eng.subs.begin(); sbit != eng.subs.end(); ) {
             if (sbit->second->engine == engineHandle) {
                 sbit->second->unsubscribed = true;
-                closing_subs.push_back(sbit->second);
+                if (tt::try_vec_grow(closing_subs, closing_subs.size() + 1u))
+                    closing_subs.push_back(sbit->second);
                 sbit = eng.subs.erase(sbit);
             } else {
                 ++sbit;
@@ -3667,6 +3678,7 @@ static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         for (const auto &sl : db.sublayers) if (sl.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        if (!tt::try_vec_grow(db.sublayers, db.sublayers.size() + 1u)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         PendingChange ch = make_sublayer_change(FWPM_CHANGE_ADD_, rec);
         db.sublayers.push_back(std::move(rec));
         eng.record_change_locked(engineHandle, ch, notifs);
@@ -3807,6 +3819,7 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         for (const auto &c : db.callouts) if (c.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        if (!tt::try_vec_grow(db.callouts, db.callouts.size() + 1u)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         rec.callout_id = eng.next_callout_id++;
         assigned = rec.callout_id;
         PendingChange ch = make_callout_change(FWPM_CHANGE_ADD_, rec);
@@ -4107,6 +4120,7 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
             ((rec.action_type == FWP_ACTION_CALLOUT_TERMINATING_ || rec.action_type == FWP_ACTION_CALLOUT_UNKNOWN_) &&
              !(rec.flags & FWPM_FILTER_FLAG_PERMIT_IF_CALLOUT_UNREGISTERED_)))
             return ERROR_NOT_SUPPORTED;
+        if (!tt::try_vec_grow(db.filters, db.filters.size() + 1u)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         rec.filter_id = eng.next_filter_id++;
         assigned = rec.filter_id;
         PendingChange ch = make_filter_change(FWPM_CHANGE_ADD_, rec);
@@ -4821,6 +4835,7 @@ static WINAPI DWORD tt_FwpmProviderContextAdd0(HANDLE engineHandle, const FWPM_P
         }
         if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
         if (find_provider_context(db, rec.key)) return FWP_E_ALREADY_EXISTS_;
+        if (!tt::try_vec_grow(db.provider_contexts, db.provider_contexts.size() + 1u)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
         rec.provider_context_id = eng.next_provider_context_id++;
         assigned = rec.provider_context_id;
         PendingChange ch = make_pc_change(FWPM_CHANGE_ADD_, rec);

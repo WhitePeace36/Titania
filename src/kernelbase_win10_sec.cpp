@@ -268,7 +268,7 @@ static WINAPI BOOL tt_LoadEnclaveImageW(void *lpEnclaveAddress, const WCHAR *lpI
     }
     std::u16string path;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(lpImageName, path, 32768u, &perr)) {
+    if (!tt_probe_copy_wstr_err(lpImageName, path, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -283,7 +283,7 @@ static WINAPI BOOL tt_LoadEnclaveImageA(void *lpEnclaveAddress, const char *lpIm
     }
     std::string apath;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(lpImageName, apath, 32768u, &perr)) {
+    if (!tt_probe_copy_astr_err(lpImageName, apath, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -299,7 +299,13 @@ static WINAPI BOOL tt_LoadEnclaveImageA(void *lpEnclaveAddress, const char *lpIm
     /* Copy converted host string without passing a host pointer into guest tt_probe_read_range (M3). */
     size_t wlen = 0;
     while (wpath[wlen]) wlen++;
-    std::u16string path((const char16_t *)wpath, wlen);
+    std::u16string path;
+    if (!tt::try_str_reserve(path, wlen)) {
+        free(wpath);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    path.assign((const char16_t *)wpath, wlen);
     free(wpath);
     return load_enclave_image_w_impl(lpEnclaveAddress, path);
 }
@@ -1338,7 +1344,7 @@ static __attribute__((noinline)) WINAPI void *tt_GetProcAddressForCaller(HMODULE
     if (((uintptr_t)lpProcName >> 16) != 0) {
         std::string pname;
         DWORD perr = 0;
-        if (!tt_probe_copy_astr_err(lpProcName, pname, 4096u, &perr)) {
+        if (!tt_probe_copy_astr_err(lpProcName, pname, SIZE_MAX, &perr)) {
             tt_set_last_error(perr);
             return nullptr;
         }
@@ -1385,7 +1391,7 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
         if (!np || !tt_probe_read_val((const uint32_t *)np, &nrva, &pst) || !nrva) continue;
         const BYTE *sp = rva_ptr64(base, nrva);
         std::string nm;
-        if (!sp || !tt_probe_copy_astr_err((const char *)sp, nm, 4096u, nullptr)) continue;
+        if (!sp || !tt_probe_copy_astr_err((const char *)sp, nm, SIZE_MAX, nullptr)) continue;
         if (nm == ord_or_name) {
             const BYTE *op = rva_ptr64(base, (uint64_t)addr_ords + (uint64_t)i * 2ull);
             uint16_t oi = 0;
@@ -1407,7 +1413,7 @@ static __attribute__((noinline)) WINAPI BOOL tt_QueryOptionalDelayLoadedAPI(HMOD
     }
     std::string dll_name;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(lpDllName, dll_name, 512u, &perr)) {
+    if (!tt_probe_copy_astr_err(lpDllName, dll_name, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1418,7 +1424,7 @@ static __attribute__((noinline)) WINAPI BOOL tt_QueryOptionalDelayLoadedAPI(HMOD
     std::string proc_name;
     bool by_ord = (((uintptr_t)lpProcName >> 16) == 0);
     if (!by_ord) {
-        if (!tt_probe_copy_astr_err(lpProcName, proc_name, 4096u, &perr)) {
+        if (!tt_probe_copy_astr_err(lpProcName, proc_name, SIZE_MAX, &perr)) {
             tt_set_last_error(perr);
             return FALSE;
         }
@@ -1519,16 +1525,17 @@ static_assert(sizeof(DELAY_DESC_KB1_) == 32, "IMAGE_DELAYLOAD_DESCRIPTOR size");
 static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char *TargetDllName, ULONG Flags)
 {
     if (Flags != 0 || !ParentBase || !TargetDllName) return ST_INVALID_PARAM_KB1;
-    char target[513];
+    std::string target;
     {
-        std::string s;
         DWORD perr = 0;
-        if (!tt_probe_copy_astr_err(TargetDllName, s, 512u, &perr))
-            return perr == ERROR_NOACCESS ? ST_ACCESS_VIOLATION_KB1 : ST_INVALID_PARAM_KB1;
-        if (s.empty() || s.size() >= sizeof target) return ST_INVALID_PARAM_KB1;
-        memcpy(target, s.c_str(), s.size() + 1);
+        if (!tt_probe_copy_astr_err(TargetDllName, target, SIZE_MAX, &perr)) {
+            if (perr == ERROR_NOACCESS) return ST_ACCESS_VIOLATION_KB1;
+            if (perr == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS)0xC0000017u;
+            return ST_INVALID_PARAM_KB1;
+        }
+        if (target.empty()) return ST_INVALID_PARAM_KB1;
     }
-    bool wildcard = (target[0] == '*' && target[1] == '\0');
+    bool wildcard = (target == "*");
 
     SaveLastError guard;
     const BYTE *base = (const BYTE *)ParentBase;
@@ -1582,14 +1589,13 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
         if (!d.DllNameRVA && !d.ImportAddressTableRVA && !d.ImportNameTableRVA) break;
         if (!(d.Attributes & 1u) || !d.DllNameRVA || !d.ImportAddressTableRVA || !d.ImportNameTableRVA) continue;
         const BYTE *dn_p = rva_ptr64(base, d.DllNameRVA);
-        char dname[513];
+        std::string dname;
         {
-            std::string s;
-            if (!dn_p || !tt_probe_copy_astr_err((const char *)dn_p, s, 512u, nullptr) || s.size() >= sizeof dname)
-                return ST_ACCESS_VIOLATION_KB1;
-            memcpy(dname, s.c_str(), s.size() + 1);
+            DWORD perr = 0;
+            if (!dn_p || !tt_probe_copy_astr_err((const char *)dn_p, dname, SIZE_MAX, &perr))
+                return perr == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017u : ST_ACCESS_VIOLATION_KB1;
         }
-        if (!wildcard && strcasecmp(dname, target) != 0) continue;
+        if (!wildcard && strcasecmp(dname.c_str(), target.c_str()) != 0) continue;
 
         /* C1: probe ModuleHandleRVA slot writable before ResolveDelayLoadedAPI touches it. */
         const BYTE *slot_p = nullptr;
@@ -1613,8 +1619,9 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
             if (!(entry & ORD_BIT)) {
                 const BYTE *name_p = rva_ptr64(base, (uint64_t)(DWORD)entry + 2ull);
                 std::string sym_name;
-                if (!name_p || !tt_probe_copy_astr_err((const char *)name_p, sym_name, 4096u, nullptr))
-                    return ST_ACCESS_VIOLATION_KB1;
+                DWORD perr = 0;
+                if (!name_p || !tt_probe_copy_astr_err((const char *)name_p, sym_name, SIZE_MAX, &perr))
+                    return perr == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017u : ST_ACCESS_VIOLATION_KB1;
             }
             pRDLA(ParentBase, dp, nullptr, nullptr, iat + j, 0);
         }
@@ -1622,7 +1629,7 @@ static WINAPI NTSTATUS tt_ResolveDelayLoadsFromDll(void *ParentBase, const char 
         HMODULE loaded_mod = nullptr;
         if (slot_p && !tt_peek_copy(&loaded_mod, slot_p, sizeof loaded_mod))
             return ST_ACCESS_VIOLATION_KB1;
-        if (!loaded_mod && pGMH) loaded_mod = pGMH(dname);
+        if (!loaded_mod && pGMH) loaded_mod = pGMH(dname.c_str());
         if (!loaded_mod) any_failed = true;
     }
     return any_failed ? ST_DLL_NOT_FOUND_KB1 : ST_OK_KB1;
@@ -1633,11 +1640,11 @@ static WINAPI void *tt_DelayLoadFailureHookLookup(const char *pszDllName, const 
     (void)pReserved;
     if (!pszDllName || !pszProcName) return nullptr;
     std::string dll;
-    if (!tt_probe_copy_astr_err(pszDllName, dll, 512u, nullptr) || dll.empty()) return nullptr;
+    if (!tt_probe_copy_astr_err(pszDllName, dll, SIZE_MAX, nullptr) || dll.empty()) return nullptr;
     bool by_ord = (((uintptr_t)pszProcName >> 16) == 0);
     std::string proc;
     if (!by_ord) {
-        if (!tt_probe_copy_astr_err(pszProcName, proc, 4096u, nullptr) || proc.empty()) return nullptr;
+        if (!tt_probe_copy_astr_err(pszProcName, proc, SIZE_MAX, nullptr) || proc.empty()) return nullptr;
     }
     typedef void *(WINAPI *dlfh_t)(const char *, const char *);
     static void *s_dlfh = nullptr;

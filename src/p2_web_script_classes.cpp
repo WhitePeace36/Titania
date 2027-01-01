@@ -3640,9 +3640,30 @@ static std::u16string fso_full_path(const std::u16string &p)
     if (p.empty()) return p;
     auto gfp = reinterpret_cast<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>(SC_API("kernel32", "GetFullPathNameW"));
     if (!gfp) return p;
-    WCHAR buf[1024];
-    DWORD n = gfp(reinterpret_cast<const WCHAR *>(p.c_str()), 1024, buf, nullptr);
-    if (n > 0 && n < 1024) return std::u16string(reinterpret_cast<const char16_t *>(buf), n);
+    WCHAR sbuf[1024];
+    DWORD n = gfp(reinterpret_cast<const WCHAR *>(p.c_str()), 1024, sbuf, nullptr);
+    if (n == 0) return p;
+    if (n < 1024) {
+        std::u16string out;
+        if (!tt::try_str_reserve(out, n)) return p;
+        out.assign(reinterpret_cast<const char16_t *>(sbuf), n);
+        return out;
+    }
+    std::vector<WCHAR> vbuf;
+    for (int tries = 0; tries < 4 && n > 0; tries++) {
+        size_t cap = (size_t)n + 1u;
+        if (cap > UINT32_MAX || !tt::try_vec_grow(vbuf, cap)) return p;
+        vbuf.resize(cap);
+        DWORD n2 = gfp(reinterpret_cast<const WCHAR *>(p.c_str()), (DWORD)cap, vbuf.data(), nullptr);
+        if (n2 == 0) return p;
+        if (n2 < cap) {
+            std::u16string out;
+            if (!tt::try_str_reserve(out, n2)) return p;
+            out.assign(reinterpret_cast<const char16_t *>(vbuf.data()), n2);
+            return out;
+        }
+        n = n2;
+    }
     return p;
 }
 

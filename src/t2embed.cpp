@@ -266,7 +266,10 @@ static LONG tt_is_embedding_enabled_facename_impl(LPCSTR facename, BOOL *enabled
     NTSTATUS st = 0;
     std::string face_snap;
     if (probe_face) {
-        if (!tt_probe_copy_astr(facename, face_snap, 256) || face_snap.empty()) return T2_E_FACENAMEINVALID;
+        DWORD perr = 0;
+        if (!tt_probe_copy_astr_err(facename, face_snap, SIZE_MAX, &perr))
+            return perr == 8u ? T2_E_NOFREEMEMORY : T2_E_FACENAMEINVALID;
+        if (face_snap.empty()) return T2_E_FACENAMEINVALID;
     } else {
         if (!facename || !*facename) return T2_E_FACENAMEINVALID;
         face_snap = facename;
@@ -290,7 +293,10 @@ static WINAPI LONG tt_TTIsEmbeddingEnabledForFacename(LPCSTR facename, BOOL *ena
 static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
 {
     std::string face_snap;
-    if (!tt_probe_copy_astr(facename, face_snap, 256) || face_snap.empty()) return T2_E_FACENAMEINVALID;
+    DWORD perr = 0;
+    if (!tt_probe_copy_astr_err(facename, face_snap, SIZE_MAX, &perr))
+        return perr == 8u ? T2_E_NOFREEMEMORY : T2_E_FACENAMEINVALID;
+    if (face_snap.empty()) return T2_E_FACENAMEINVALID;
     std::string key = ascii_lower(face_snap.c_str());
     tt::ScopedLock g(t2_mu);
     if (enable) t2_disabled_faces.erase(key);
@@ -565,16 +571,21 @@ static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHOR
     HANDLE hf = nullptr;
     {
         std::string fname;
-        if (!tt_probe_copy_astr(szFontFileName, fname, 32768) || fname.empty()) return T2_E_INVALIDPARAM;
+        DWORD perr = 0;
+        if (!tt_probe_copy_astr_err(szFontFileName, fname, SIZE_MAX, &perr))
+            return perr == 8u ? T2_E_NOFREEMEMORY : T2_E_INVALIDPARAM;
+        if (fname.empty()) return T2_E_INVALIDPARAM;
         if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
         if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
         if (!t2_code_ptr_ok(lpfnWriteToStream)) return T2_E_WRITETOSTREAMFAILED;
 
         UI("kernel32", CreateFileA, HANDLE (WINAPI *)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
         if (!CreateFileA_) return T2_E_ERRORACCESSINGFONTDATA;
-        char *gfname = (char *)tt_heap_alloc(fname.size() + 1, false);
+        size_t alloc_sz = 0;
+        if (!tt::checked_add(fname.size(), (size_t)1u, &alloc_sz)) return T2_E_NOFREEMEMORY;
+        char *gfname = (char *)tt_heap_alloc(alloc_sz, false);
         if (!gfname) return T2_E_NOFREEMEMORY;
-        memcpy(gfname, fname.c_str(), fname.size() + 1);
+        memcpy(gfname, fname.c_str(), alloc_sz);
         hf = CreateFileA_(gfname, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         tt_heap_free(gfname);
     }

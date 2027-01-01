@@ -3000,7 +3000,8 @@ struct failure_watch {
                 status c; c.pid = tt_linux_id(pi.pid); c.start = tt_proc_start((pid_t)c.pid); c.has_start = true;
                 tt::ScopedLock lk(g_fail_lock);
                 std::erase_if(g_fail_commands, [](const status &x) { return !alive(x); });
-                g_fail_commands.push_back(c);
+                if (tt::try_vec_grow(g_fail_commands, g_fail_commands.size() + 1u))
+                    g_fail_commands.push_back(c);
             }
             for (HANDLE h : { pi.p, pi.t }) if (h) SVC_K32("CloseHandle", BOOL (WINAPI *)(HANDLE))(h);
         } else if (j->type == JOB_TRIGGER_STOP) {

@@ -6226,9 +6226,13 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
                 }
             }
         }
-        if (((pSrc || pDst) && !tt::try_hash_insert_probe(st.entities, ent_extra)) ||
-            (pCtx && !tt::try_hash_insert_probe(st.contexts)) ||
-            (pPdu && !tt::try_hash_insert_probe(st.pdus))) {
+        size_t n_ent = 0, n_ctx = 0, n_pdu = 0, total = 0;
+        if (((pSrc || pDst) && !tt::hash_insert_probe_bytes(st.entities, &n_ent, ent_extra)) ||
+            (pCtx && !tt::hash_insert_probe_bytes(st.contexts, &n_ctx)) ||
+            (pPdu && !tt::hash_insert_probe_bytes(st.pdus, &n_pdu)) ||
+            __builtin_add_overflow(n_ent, n_ctx, &total) ||
+            __builtin_add_overflow(total, n_pdu, &total) ||
+            (total && !tt::try_alloc_probe(total))) {
             wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return SNMPAPI_FAILURE_;
         }
@@ -9249,13 +9253,28 @@ static WINAPI LONG tt_ClusterRegCreateKey(HANDLE hKey, const WCHAR *subKey, DWOR
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         existed = it->second.subkeys.count(sk) > 0;
-        if ((!existed && !tt::try_hash_insert_probe(it->second.subkeys)) ||
-            !tt::try_hash_insert_probe(st.regkeys))
+        std::u16string sk_copy, full_path;
+        size_t plen = 0;
+        if (!tt::checked_add(it->second.path.size(), (size_t)1u, &plen) ||
+            !tt::checked_add(plen, sk.size(), &plen) ||
+            (!existed && !tt::try_str_reserve(sk_copy, sk.size())) ||
+            !tt::try_str_reserve(full_path, plen))
             return (LONG)ERROR_NOT_ENOUGH_MEMORY;
-        it->second.subkeys.insert(sk);
+        if (!existed) sk_copy = sk;
+        full_path = it->second.path;
+        full_path.push_back(u'\\');
+        full_path.append(sk);
+        size_t n1 = 0, n2 = 0, total = 0;
+        if ((!existed && !tt::hash_insert_probe_bytes(it->second.subkeys, &n1)) ||
+            !tt::hash_insert_probe_bytes(st.regkeys, &n2) ||
+            __builtin_add_overflow(n1, n2, &total) ||
+            !tt::try_alloc_probe(total))
+            return (LONG)ERROR_NOT_ENOUGH_MEMORY;
+        if (!existed) it->second.subkeys.insert(std::move(sk_copy));
         it->second.sub_cur.valid = false;
+        HANDLE clus = it->second.cluster;
         nh = (HANDLE)(st.next_h++);
-        st.regkeys[nh] = ClusRegKey{ it->second.cluster, it->second.path + u"\\" + sk, {}, {}, {}, {}, {} };
+        st.regkeys.emplace(nh, ClusRegKey{ clus, std::move(full_path), {}, {}, {}, {}, {} });
     }
     DWORD disp = existed ? 2u /* REG_OPENED_EXISTING_KEY */ : 1u /* REG_CREATED_NEW_KEY */;
     if (!tt_probe_poke_copy(phResult, &nh, sizeof nh) ||

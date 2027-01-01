@@ -156,7 +156,7 @@ static bool read_bstr_u8(BSTR b, std::string &out)
     out.clear();
     if (!b) return true;
     std::u16string u16;
-    if (!tt_probe_copy_wstr((const WCHAR *)b, u16, 2048)) return false;
+    if (!tt_probe_copy_wstr((const WCHAR *)b, u16, SIZE_MAX)) return false;
     out = tt_u16_to_utf8(u16);
     return true;
 }

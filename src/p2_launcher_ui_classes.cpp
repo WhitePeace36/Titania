@@ -3315,6 +3315,11 @@ public:
         tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(eventHandler);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(handlers_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            guest_release(eventHandler);
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         handlers_[c] = eventHandler;
         pthread_mutex_unlock(&mu_);
@@ -3418,6 +3423,11 @@ public:
         tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(handler);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(cbs_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            guest_release(handler);
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         cbs_[c] = handler;
         pthread_mutex_unlock(&mu_);
@@ -4469,9 +4479,24 @@ class AccPropServicesImpl final : public IAccPropServices_ {
         VARIANT old_val;
         tt_VariantInit(&old_val);
         tt::IUnknown *old_srv = nullptr;
+        Key k;
+        if (!tt::try_str_reserve(k.id_str, id_str.size())) {
+            { tt::AppCall app; tt_VariantClear(&copy); }
+            return E_OUTOFMEMORY;
+        }
+        k.id_str = id_str;
+        k.prop = GuidKey{ idProp };
         pthread_mutex_lock(&mu_);
-        Key k{ id_str, GuidKey{ idProp } };
-        auto &e = props_[k];
+        auto it = props_.find(k);
+        if (it == props_.end()) {
+            if (!tt::try_alloc_probe(sizeof(decltype(props_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                { tt::AppCall app; tt_VariantClear(&copy); }
+                return E_OUTOFMEMORY;
+            }
+            it = props_.emplace(std::move(k), PropEntry{}).first;
+        }
+        auto &e = it->second;
         old_val = e.val;
         old_srv = e.server;
         e.val = copy;
@@ -4510,11 +4535,39 @@ class AccPropServicesImpl final : public IAccPropServices_ {
                 delete gids;
                 return E_OUTOFMEMORY;
             }
+            std::vector<Key> keys;
+            if (!tt::try_vec_grow(keys, gids->size())) {
+                gids_undo.end();
+                delete gids;
+                return E_OUTOFMEMORY;
+            }
+            for (const GUID &g : *gids) {
+                Key k;
+                if (!tt::try_str_reserve(k.id_str, id_str.size())) {
+                    gids_undo.end();
+                    delete gids;
+                    return E_OUTOFMEMORY;
+                }
+                k.id_str = id_str;
+                k.prop = GuidKey{ g };
+                keys.push_back(std::move(k));
+            }
             {
                 tt::ScopedLock lk(mu_);
-                for (const GUID &g : *gids) {
-                    Key k{ id_str, GuidKey{ g } };
-                    auto &e = props_[k];
+                size_t n_new = 0;
+                for (const Key &k : keys) if (props_.find(k) == props_.end()) n_new++;
+                size_t total = 0;
+                const size_t node_bytes = sizeof(decltype(props_)::value_type) + sizeof(void *) * 4u + 64u;
+                if (n_new && (!tt::checked_mul(n_new, node_bytes, &total) || !tt::try_alloc_probe(total))) {
+                    lk.unlock();
+                    gids_undo.end();
+                    delete gids;
+                    return E_OUTOFMEMORY;
+                }
+                for (Key &k : keys) {
+                    auto it = props_.find(k);
+                    if (it == props_.end()) it = props_.emplace(std::move(k), PropEntry{}).first;
+                    auto &e = it->second;
                     old_vals.push_back(e.val);
                     if (e.server) old_srvs.push_back(e.server);
                     tt_VariantInit(&e.val);
@@ -7304,7 +7357,16 @@ public:
     {
         if (!psi) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        item_custom_[(uintptr_t)psi] = iState & 0xF;
+        auto it = item_custom_.find((uintptr_t)psi);
+        if (it != item_custom_.end()) {
+            it->second = iState & 0xF;
+        } else {
+            if (!tt::try_hash_insert_probe(item_custom_)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            item_custom_.emplace((uintptr_t)psi, iState & 0xF);
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -7694,8 +7756,20 @@ public:
         WTS_THUMBNAILID_ tid = hash_key(path, cxyRequestedThumbSize);
         UINT dim = cxyRequestedThumbSize ? (cxyRequestedThumbSize > 1024u ? 1024u : cxyRequestedThumbSize) : 32u;
 
+        std::string key;
+        if (!tt::try_str_reserve(key, 16u)) return E_OUTOFMEMORY;
+        key.assign((const char *)tid.rgbKey, 16u);
         pthread_mutex_lock(&mu_);
-        cache_[std::string((const char *)tid.rgbKey, 16)] = dim;
+        auto it = cache_.find(key);
+        if (it != cache_.end()) {
+            it->second = dim;
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(cache_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            cache_.emplace(std::move(key), dim);
+        }
         pthread_mutex_unlock(&mu_);
 
         if (pThumbnailID && !tt_probe_poke_copy(pThumbnailID, &tid, sizeof(tid))) return E_POINTER;
@@ -8297,8 +8371,19 @@ public:
         VariantBox *old = nullptr;
         pthread_mutex_lock(&mu_);
         auto it = props_.find(*kp);
-        if (it != props_.end()) { old = it->second; it->second = nb; }
-        else props_[std::move(*kp)] = nb;
+        if (it != props_.end()) {
+            old = it->second;
+            it->second = nb;
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(props_)::value_type) + sizeof(void *) * 4u + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                kp_undo.end();
+                delete kp;
+                nb->unpin();
+                return E_OUTOFMEMORY;
+            }
+            props_.emplace(std::move(*kp), nb);
+        }
         pthread_mutex_unlock(&mu_);
         kp_undo.end();
         delete kp;
@@ -11043,6 +11128,11 @@ public:
         ComBox *box = new (std::nothrow) ComBox(psbe);
         if (!box) { guest_release(psbe); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(sinks_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            box->unpin();
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         sinks_[c] = box;
         pthread_mutex_unlock(&mu_);
@@ -11728,6 +11818,11 @@ public:
         ComBox *box = new (std::nothrow) ComBox(s);
         if (!box) { guest_release(s); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(sinks_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            box->unpin();
+            return E_OUTOFMEMORY;
+        }
         DWORD c = next_cookie_++;
         sinks_[c] = box;
         pthread_mutex_unlock(&mu_);
@@ -13431,7 +13526,16 @@ public:
         entry.parsing_name = std::move(pn);
         entry.attrs = pKFD->dwAttributes;
         pthread_mutex_lock(&g_kf_mu);
-        g_custom_kfs[GuidKey{ id }] = std::move(entry);
+        auto it = g_custom_kfs.find(GuidKey{ id });
+        if (it != g_custom_kfs.end()) {
+            it->second = std::move(entry);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_custom_kfs)::value_type) + sizeof(void *) * 4u + 64u)) {
+                pthread_mutex_unlock(&g_kf_mu);
+                return E_OUTOFMEMORY;
+            }
+            g_custom_kfs.emplace(GuidKey{ id }, std::move(entry));
+        }
         pthread_mutex_unlock(&g_kf_mu);
         return S_OK;
     }
@@ -16625,6 +16729,11 @@ public:
         tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(h);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(handlers_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            guest_release(h);
+            return E_OUTOFMEMORY;
+        }
         int64_t t = next_tok_++;
         handlers_[t] = h;
         pthread_mutex_unlock(&mu_);
@@ -16757,6 +16866,11 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(h);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(handlers_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            guest_release(h);
+            return E_OUTOFMEMORY;
+        }
         int64_t t = next_tok_++;
         handlers_[t] = h;
         pthread_mutex_unlock(&mu_);
@@ -16836,6 +16950,11 @@ class DataTransferManagerImpl final : public IDataTransferManager_ {
         tt::SelfPin<tt::IUnknown> self_pin(this);
         guest_addref(h);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_alloc_probe(sizeof(decltype(handlers_)::value_type) + sizeof(void *) * 4u + 64u)) {
+            pthread_mutex_unlock(&mu_);
+            guest_release(h);
+            return E_OUTOFMEMORY;
+        }
         int64_t t = next_tok_++;
         handlers_[t] = h;
         pthread_mutex_unlock(&mu_);

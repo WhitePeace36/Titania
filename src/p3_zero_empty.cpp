@@ -2782,10 +2782,25 @@ static WINAPI DWORD tt_svr_NetShareEnum(const char *pszServer, short sLevel, cha
         return ERR_INVALID_PARAM_;
     if (cbBuffer && (!pbBuffer || !tt_mem_writable(pbBuffer, cbBuffer))) return ERR_INVALID_PARAM_;
 
-    pthread_mutex_lock(&g_svrapi.mu);
     std::vector<SvrShareRec> list;
-    for (const auto &kv : g_svrapi.shares) list.push_back(kv.second);
-    pthread_mutex_unlock(&g_svrapi.mu);
+    {
+        tt::ScopedLock lk(g_svrapi.mu);
+        if (!tt::try_vec_grow(list, g_svrapi.shares.size())) return ERR_NOT_ENOUGH_MEM_;
+        for (const auto &kv : g_svrapi.shares) {
+            const SvrShareRec &s = kv.second;
+            SvrShareRec c;
+            if (!tt::try_str_reserve(c.netname, s.netname.size()) ||
+                !tt::try_str_reserve(c.remark, s.remark.size()) ||
+                !tt::try_str_reserve(c.path, s.path.size()) ||
+                !tt::try_str_reserve(c.rw_pass, s.rw_pass.size()) ||
+                !tt::try_str_reserve(c.ro_pass, s.ro_pass.size()))
+                return ERR_NOT_ENOUGH_MEM_;
+            c.netname = s.netname; c.type = s.type; c.flags = s.flags;
+            c.perms = s.perms; c.max_uses = s.max_uses; c.current_uses = s.current_uses;
+            c.remark = s.remark; c.path = s.path; c.rw_pass = s.rw_pass; c.ro_pass = s.ro_pass;
+            list.push_back(std::move(c));
+        }
+    }
 
     *pcTotalAvail = (unsigned short)list.size();
     *pcEntriesRead = 0;
@@ -3040,13 +3055,33 @@ static WINAPI DWORD tt_svr_NetAccessEnum(const char *pszServer, char *pszBasePat
     if (pszBasePath) read_cstr(pszBasePath, base, 512);
     std::string base_lo = str_lower(base);
 
-    pthread_mutex_lock(&g_svrapi.mu);
     std::vector<SvrAccessRec> list;
-    for (const auto &kv : g_svrapi.access) {
-        if (!base_lo.empty() && kv.first.compare(0, base_lo.size(), base_lo) != 0) continue;
-        list.push_back(kv.second);
+    {
+        tt::ScopedLock lk(g_svrapi.mu);
+        size_t n = 0;
+        for (const auto &kv : g_svrapi.access) {
+            if (!base_lo.empty() && kv.first.compare(0, base_lo.size(), base_lo) != 0) continue;
+            n++;
+        }
+        if (!tt::try_vec_grow(list, n)) return ERR_NOT_ENOUGH_MEM_;
+        for (const auto &kv : g_svrapi.access) {
+            if (!base_lo.empty() && kv.first.compare(0, base_lo.size(), base_lo) != 0) continue;
+            const SvrAccessRec &s = kv.second;
+            SvrAccessRec c;
+            c.attr = s.attr;
+            if (!tt::try_str_reserve(c.resource, s.resource.size()) ||
+                !tt::try_vec_grow(c.acls, s.acls.size()))
+                return ERR_NOT_ENOUGH_MEM_;
+            c.resource = s.resource;
+            for (const auto &ae : s.acls) {
+                std::string an;
+                if (!tt::try_str_reserve(an, ae.first.size())) return ERR_NOT_ENOUGH_MEM_;
+                an = ae.first;
+                c.acls.emplace_back(std::move(an), ae.second);
+            }
+            list.push_back(std::move(c));
+        }
     }
-    pthread_mutex_unlock(&g_svrapi.mu);
 
     *pcTotalAvail = (unsigned short)list.size();
     *pcEntriesRead = 0;

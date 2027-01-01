@@ -1310,8 +1310,18 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz, bool flush, 
             more = !w->held.empty();
             if (!lister && (int64_t)(w->held_pos - goal) >= 0) more = false;   /* later events: the watcher's (held_pos: wrapped while some of found is left) */
             idle = !lost && w->held.empty() && w->to_watch.empty() && w->to_list.empty();
-            if (idle) w->behind = false; else wroot = w->at;
-            if (lost && w->subtree) for (const auto &kv : w->wds) if (kv.second.empty()) scan.push_back({ "", 0, kv.first });
+            if (idle) w->behind = false;
+            else if (tt::try_str_reserve(wroot, w->at.size())) wroot = w->at;
+            else { w->behind = true; idle = true; lost = false; more = false; }
+            if (lost && w->subtree) {
+                size_t n_scan = 0;
+                for (const auto &kv : w->wds) if (kv.second.empty()) n_scan++;
+                if (tt::try_vec_grow(scan, n_scan)) {
+                    for (const auto &kv : w->wds) if (kv.second.empty()) scan.push_back({ "", 0, kv.first });
+                } else {
+                    w->behind = true;
+                }
+            }
         }
         if (!comps.empty()) dw_completing.begin();
         pthread_mutex_unlock(&dw_lock);
@@ -1949,6 +1959,22 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     }
     pthread_mutex_lock(&dw_lock);
     tt_dirwatch *w = o->u.file.watch;
+    if (!tt::try_deque_push_ok(w->reqs)) {
+        pthread_mutex_unlock(&dw_lock);
+        if (discard) watch_discard(discard);
+        if (sw) {
+            {
+                tt::NoStop ns;
+                tt_wait_q_pop(&wait_hook);
+                sio_on.reset();
+                sw_undo.end();
+            }
+            delete sw;
+            sw = nullptr;
+        }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     dw_req r;
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.ov = ov; r.issuer = tt_issuer();
     if (!ov) {
@@ -2086,6 +2112,21 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         } else {
             discard = nw;
         }
+    }
+    if (!tt::try_deque_push_ok(w->reqs)) {
+        pthread_mutex_unlock(&dw_lock);
+        if (discard) watch_discard(discard);
+        if (sw) {
+            {
+                tt::NoStop ns;
+                tt_wait_q_pop(&wait_hook);
+                sio_on.reset();
+                sw_undo.end();
+            }
+            delete sw;
+            sw = nullptr;
+        }
+        return (NTSTATUS)0xC0000017;
     }
     dw_req r;
     r.buf = buf; r.len = len; r.zero_buf = (len == 0); r.issuer = tt_issuer();
