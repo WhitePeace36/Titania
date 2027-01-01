@@ -1013,29 +1013,45 @@ static std::string prefix_real_src, prefix_real_val, prefix_trimmed;
 static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
 {
     if (!tt_prefix || !*tt_prefix) return false;
-    tt::ScopedLock l(prefix_real_lock);
-    if (prefix_real_src != tt_prefix) {
-        tt::Malloc<char> pp(realpath(tt_prefix, nullptr));
-        if (!pp) return false;
-        size_t pplen = strlen(pp.get());
-        while (pplen > 1 && pp.get()[pplen - 1] == '/') pplen--;
+    std::string src;
+    {
+        tt::ScopedLock l(prefix_real_lock);
+        if (!tt_prefix || !*tt_prefix) return false;
+        if (prefix_real_src == tt_prefix && !prefix_real_val.empty()) {
+            if (!tt::try_str_reserve(pp_out, prefix_real_val.size()) ||
+                !tt::try_str_reserve(trim_out, prefix_trimmed.size()))
+                return false;
+            pp_out.assign(prefix_real_val);
+            trim_out.assign(prefix_trimmed);
+            return true;
+        }
         size_t srclen = strlen(tt_prefix);
-        size_t trimlen = srclen;
-        while (trimlen > 1 && tt_prefix[trimlen - 1] == '/') trimlen--;
-        if (!tt::try_str_reserve(prefix_real_src, srclen) ||
-            !tt::try_str_reserve(prefix_real_val, pplen) ||
-            !tt::try_str_reserve(prefix_trimmed, trimlen))
-            return false;
-        prefix_real_src.assign(tt_prefix, srclen);
-        prefix_real_val.assign(pp.get(), pplen);
-        prefix_trimmed.assign(tt_prefix, trimlen);
+        if (!tt::try_str_reserve(src, srclen)) return false;
+        src.assign(tt_prefix, srclen);
     }
-    if (prefix_real_val.empty()) return false;
-    if (!tt::try_str_reserve(pp_out, prefix_real_val.size()) ||
-        !tt::try_str_reserve(trim_out, prefix_trimmed.size()))
+    /* Resolve realpath() off prefix_real_lock so VFS walks never hold tt_nosuspend == 1. */
+    tt::Malloc<char> pp(realpath(src.c_str(), nullptr));
+    if (!pp) return false;
+    size_t pplen = strlen(pp.get());
+    while (pplen > 1 && pp.get()[pplen - 1] == '/') pplen--;
+    size_t trimlen = src.size();
+    while (trimlen > 1 && src[trimlen - 1] == '/') trimlen--;
+    if (!tt::try_str_reserve(pp_out, pplen) ||
+        !tt::try_str_reserve(trim_out, trimlen))
         return false;
-    pp_out.assign(prefix_real_val);
-    trim_out.assign(prefix_trimmed);
+    pp_out.assign(pp.get(), pplen);
+    trim_out.assign(src.data(), trimlen);
+    {
+        tt::ScopedLock l(prefix_real_lock);
+        if (tt_prefix && src == tt_prefix && (prefix_real_src != src || prefix_real_val.empty()) &&
+            tt::try_str_reserve(prefix_real_src, src.size()) &&
+            tt::try_str_reserve(prefix_real_val, pplen) &&
+            tt::try_str_reserve(prefix_trimmed, trimlen)) {
+            prefix_real_src.assign(src);
+            prefix_real_val.assign(pp_out);
+            prefix_trimmed.assign(trim_out);
+        }
+    }
     return true;
 }
 

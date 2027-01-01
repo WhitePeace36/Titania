@@ -447,6 +447,7 @@ struct Package : Obj {
     std::vector<File> files;
     std::map<ustr, size_t> file_index;
     bool cost_initialized = false, costed = false, install_validated = false, dirs_resolved = false, script_mode = false, in_deferred = false, rollback_mode = false, commit_mode = false;
+    uint64_t dir_gen = 0;
     std::vector<std::function<UINT()>> script, commit_script;
     std::map<ustr, ustr> deferred_props;     /* CustomActionData, ProductCode, UserSID while a deferred action runs */
     ustr package_path;                       /* Windows path of the database file */
@@ -478,18 +479,17 @@ struct Package : Obj {
 
     ustr prop(const ustr &n);
     ustr prop_locked(const ustr &n) const;
+    const ustr *prop_ptr_locked(const ustr &n) const;
     void set_prop(const ustr &n, const ustr &v);
     ustr format(const ustr &s);
     int eval_condition(const ustr &cond);    /* MSICONDITION: 0 false, 1 true, 2 none, 3 error */
     int eval_condition_locked(const ustr &cond);
     UINT do_action(const ustr &action);
     UINT sequence(const ustr &table);
-    void resolve_dirs();
-    void resolve_dirs_locked();
+    bool resolve_dirs();
+    bool refresh_file_targets(uint64_t *req_bytes_out = nullptr);
     ustr target_path(const ustr &dir);
-    ustr target_path_locked(const ustr &dir);
     ustr source_path(const ustr &dir);
-    ustr source_path_locked(const ustr &dir);
     UINT costing();
     void log(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
     int message(int type, Record *rec);      /* MsiProcessMessage */

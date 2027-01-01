@@ -28570,3 +28570,7 @@ src/anticheat.cpp                      ^test_bodycam_p28_1440\b
 src/loader.cpp                         ^test_bodycam_p28_1440\b
 tests/anticheat_unix.c                 ^test_bodycam_p28_1440\b
 tests/test_bodycam_p28_1440.c          ^test_bodycam_p28_1440\b
+src/file.cpp                           ^test_ph1_p3_tail_1440\b
+src/msi.h                              ^test_ph1_p3_tail_1440\b
+src/msi_package.cpp                    ^test_ph1_p3_tail_1440\b
+tests/test_ph1_p3_tail_1440.c          ^test_ph1_p3_tail_1440\b
