@@ -23,7 +23,6 @@
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
 #include "util/plain_lock.h"
-#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -2920,7 +2919,17 @@ class DsQueue final : public IDStorageQueue2 {
     }
 
 public:
-    static void drain_retired_queues();
+    static inline bool has_retired_queues()
+    {
+        return __builtin_expect(
+            __atomic_load_n(&g_retired_close_states_, __ATOMIC_ACQUIRE) != nullptr ||
+            __atomic_load_n(&g_retired_queues_, __ATOMIC_ACQUIRE) != nullptr, 0);
+    }
+    [[gnu::noinline]] static void WINAPI drain_retired_queues();
+    static inline void drain_retired_if_needed()
+    {
+        if (has_retired_queues()) drain_retired_queues();
+    }
     DsQueue(const DSTORAGE_QUEUE_DESC &desc, std::string name, DsCustomDecompQueue *cq, tt::IUnknown *factory_ref)
         : desc_(desc), name_copy_(std::move(name)), custom_q_(cq), factory_ref_(factory_ref)
     {
@@ -3008,6 +3017,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&com_refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) release_zero_slow();
+        drain_retired_if_needed();
         return (ULONG)r;
     }
 
@@ -3025,6 +3035,7 @@ public:
 
     void WINAPI TT_NOSP EnqueueRequest(const DSTORAGE_REQUEST *request) override
     {
+        drain_retired_if_needed();
         Cmd c;
         c.type = DS_CMD_REQUEST;
         if (__builtin_expect(!request || !tt_probe_peek_copy(&c.req, request, sizeof c.req), 0)) return;
@@ -3070,6 +3081,7 @@ public:
 
     void WINAPI TT_NOSP EnqueueStatus(IDStorageStatusArray *statusArray, UINT32 index) override
     {
+        drain_retired_if_needed();
         tt::ComPtr<DsStatusArray> sa = DsStatusArray::acquire(statusArray);
         if (__builtin_expect(!sa || index >= sa->capacity(), 0)) return;
 
@@ -3094,6 +3106,7 @@ public:
 
     void WINAPI TT_NOSP EnqueueSignal(tt::IUnknown *fence, UINT64 value) override
     {
+        drain_retired_if_needed();
         if (__builtin_expect(!fence || !tt_probe_com_iface(fence, 11, true), 0)) return;
         tt::CallRefs self;
         AddRef();
@@ -3116,6 +3129,7 @@ public:
 
     void WINAPI TT_NOSP EnqueueSetEvent(HANDLE handle) override
     {
+        drain_retired_if_needed();
         tt_object *ev = tt_handle_get_ms(handle, TT_OBJ_EVENT, nullptr);
         if (__builtin_expect(!ev, 0)) return;
 
@@ -3150,6 +3164,7 @@ public:
 
     void WINAPI TT_NOSP Submit() override
     {
+        drain_retired_if_needed();
         if (__builtin_expect(__atomic_load_n(&closed_, __ATOMIC_ACQUIRE) ||
                              __atomic_load_n(&staged_count_, __ATOMIC_ACQUIRE) == 0, 0))
             return;
@@ -3171,6 +3186,7 @@ public:
 
     void WINAPI TT_NOSP CancelRequestsWithTag(UINT64 mask, UINT64 value) override
     {
+        drain_retired_if_needed();
         if (__builtin_expect(__atomic_load_n(&queued_reqs_, __ATOMIC_ACQUIRE) == 0, 0))
             return;
         cancel_slow(mask, value);
@@ -3377,6 +3393,7 @@ public:
 
     void WINAPI TT_NOSP Close() override
     {
+        drain_retired_if_needed();
         close_impl(true);
     }
 
@@ -3391,6 +3408,7 @@ public:
 
     HANDLE WINAPI TT_NOSP GetErrorEvent() override
     {
+        drain_retired_if_needed();
         if (!err_ev_handle_) return nullptr;
         return get_error_event_slow();
     }
@@ -3408,15 +3426,11 @@ public:
     }
 };
 
-static void ds_drain_retired_queues_cb();
-TT_RETIRE_DRAIN_HOOK(g_ds_queue_drain_hook, ds_drain_retired_queues_cb)
-
 void DsQueue::retire_queue_host(DsQueue *q)
 {
     DsQueue *h = __atomic_load_n(&g_retired_queues_, __ATOMIC_RELAXED);
     do { q->next_retired_ = h; }
     while (!__atomic_compare_exchange_n(&g_retired_queues_, &h, q, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ds_queue_drain_hook);
 }
 
 void DsQueue::close_state_retire_at_end(void *p)
@@ -3430,18 +3444,16 @@ void DsQueue::close_state_retire_at_end(void *p)
     CloseState *h = __atomic_load_n(&g_retired_close_states_, __ATOMIC_RELAXED);
     do { cs->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_close_states_, &h, cs, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ds_queue_drain_hook);
 }
 
-void DsQueue::drain_retired_queues()
+/* Drained strictly from unlocked DirectStorage entry points (never inside TT_RETIRE_DRAIN_HOOK, as close_state_drain / ~DsQueue invoke guest D3D12 COM and wfso). */
+[[gnu::noinline]] void WINAPI DsQueue::drain_retired_queues()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_close_states_, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_retired_queues_, __ATOMIC_ACQUIRE), 1))
         return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_ds_queue_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo rest_cs(nullptr, [](void *p) {
         auto *rem = static_cast<CloseState *>(p);
         if (!rem) return;
@@ -3450,7 +3462,6 @@ void DsQueue::drain_retired_queues()
         CloseState *h = __atomic_load_n(&g_retired_close_states_, __ATOMIC_RELAXED);
         do { tail->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_close_states_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_ds_queue_drain_hook);
     }, /*at_end=*/true);
     tt::UnwindUndo rest_u(nullptr, [](void *p) {
         auto *rem = static_cast<DsQueue *>(p);
@@ -3460,7 +3471,6 @@ void DsQueue::drain_retired_queues()
         DsQueue *h = __atomic_load_n(&g_retired_queues_, __ATOMIC_RELAXED);
         do { tail->next_retired_ = h; }
         while (!__atomic_compare_exchange_n(&g_retired_queues_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_ds_queue_drain_hook);
     }, /*at_end=*/true);
     CloseState *cs_list = nullptr;
     DsQueue *list = nullptr;
@@ -3495,8 +3505,6 @@ void DsQueue::drain_retired_queues()
     rest_u.end();
 }
 
-static void ds_drain_retired_queues_cb() { DsQueue::drain_retired_queues(); }
-
 /* ---- IDStorageFactory ---- */
 
 class DsFactory final : public tt::Com<DsFactory, IDStorageFactory> {
@@ -3509,6 +3517,7 @@ public:
 
     HRESULT WINAPI CreateQueue(const DSTORAGE_QUEUE_DESC *desc, const GUID &riid, void **ppv) override
     {
+        DsQueue::drain_retired_if_needed();
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(riid);
         GUID iid = {};
@@ -3542,6 +3551,7 @@ public:
 
     HRESULT WINAPI OpenFile(const WCHAR *path, const GUID &riid, void **ppv) override
     {
+        DsQueue::drain_retired_if_needed();
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(riid);
         GUID iid = {};
@@ -3589,6 +3599,7 @@ public:
 
     HRESULT WINAPI CreateStatusArray(UINT32 capacity, const char *name, const GUID &riid, void **ppv) override
     {
+        DsQueue::drain_retired_if_needed();
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(riid);
         GUID iid = {};
@@ -3608,11 +3619,13 @@ public:
 
     void WINAPI TT_NOSP SetDebugFlags(UINT32 flags) override
     {
+        DsQueue::drain_retired_if_needed();
         __atomic_store_n(&gstate().debug_flags, flags, __ATOMIC_RELEASE);
     }
 
     HRESULT WINAPI SetStagingBufferSize(UINT32 size) override
     {
+        DsQueue::drain_retired_if_needed();
         tt::ScopedLock l(gstate().lock);
         if (gstate().active_queues > 0) return E_DS_STAGING_BUFFER_LOCKED;
         if (size == 0) return E_DS_INVALID_STAGING_BUFFER_SZ;
@@ -3864,6 +3877,7 @@ HRESULT WINAPI TT_NOSP DsQueue::QueryInterface(const GUID &riid, void **ppv)
 
 void WINAPI TT_NOSP DsQueue::RetrieveErrorRecord(DSTORAGE_ERROR_RECORD *record)
 {
+    drain_retired_if_needed();
     if (!record) return;
     if (__builtin_expect(__atomic_load_n(&err_rec_.FailureCount, __ATOMIC_ACQUIRE) == 0, 1)) {
         (void)tt_poke_zero(record, sizeof *record);
@@ -3874,6 +3888,7 @@ void WINAPI TT_NOSP DsQueue::RetrieveErrorRecord(DSTORAGE_ERROR_RECORD *record)
 
 void WINAPI TT_NOSP DsQueue::Query(DSTORAGE_QUEUE_INFO *info)
 {
+    drain_retired_if_needed();
     if (!info) return;
     DSTORAGE_QUEUE_INFO qi = {};
     qi.Desc = desc_;
@@ -3929,6 +3944,7 @@ static inline DsFactory *singleton_factory()
 
 static WINAPI TT_NOSP HRESULT tt_DStorageGetFactory(const GUID *riid, void **ppv)
 {
+    tt_ds::DsQueue::drain_retired_if_needed();
     if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
     GUID iid;
     if (!riid || !tt_peek_copy(&iid, riid, sizeof iid)) return E_POINTER;
@@ -3939,6 +3955,7 @@ static WINAPI TT_NOSP HRESULT tt_DStorageGetFactory(const GUID *riid, void **ppv
 
 static WINAPI HRESULT tt_DStorageSetConfiguration(const tt_ds::DSTORAGE_CONFIGURATION *configuration)
 {
+    tt_ds::DsQueue::drain_retired_if_needed();
     tt_ds::DSTORAGE_CONFIGURATION1 cfg1 = {};
     if (configuration) {
         if (!tt_probe_read_obj(configuration) || !tt_probe_peek_copy(&cfg1, configuration, sizeof(*configuration)))
@@ -3954,6 +3971,7 @@ static WINAPI HRESULT tt_DStorageSetConfiguration(const tt_ds::DSTORAGE_CONFIGUR
 
 static WINAPI HRESULT tt_DStorageSetConfiguration1(const tt_ds::DSTORAGE_CONFIGURATION1 *configuration)
 {
+    tt_ds::DsQueue::drain_retired_if_needed();
     tt_ds::DSTORAGE_CONFIGURATION1 cfg1 = {};
     if (configuration) {
         if (!tt_probe_read_obj(configuration) || !tt_probe_peek_copy(&cfg1, configuration, sizeof(cfg1)))
@@ -3970,6 +3988,7 @@ static WINAPI HRESULT tt_DStorageSetConfiguration1(const tt_ds::DSTORAGE_CONFIGU
 
 static WINAPI HRESULT tt_DStorageCreateCompressionCodec(UINT8 format, UINT32 numThreads, const GUID *riid, void **ppv)
 {
+    tt_ds::DsQueue::drain_retired_if_needed();
     if (!tt_probe_out_ptr(ppv)) return E_POINTER;
     GUID iid = {};
     if (!tt_probe_read_guid(riid, &iid)) return E_POINTER;

@@ -30,7 +30,6 @@
 #include "util/guest_copy.h"
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
-#include "util/retire_drain.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -773,9 +772,13 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
     delete b;
 }
 static void submit_batch_cleanup(void *p) { submit_batch_cleanup_handoff(static_cast<SubmitBatch *>(p), nullptr, nullptr); }
-static SubmitBatch *g_d2d_retired_batches = nullptr;
-static void d2d_drain_retired_batches();
-TT_RETIRE_DRAIN_HOOK(g_d2d_batch_drain_hook, d2d_drain_retired_batches)
+SubmitBatch *g_d2d_retired_batches = nullptr;
+[[gnu::noinline]] void WINAPI d2d_drain_retired_batches_slow();
+static inline void d2d_drain_retired_batches()
+{
+    if (__builtin_expect(__atomic_load_n(&g_d2d_retired_batches, __ATOMIC_ACQUIRE) != nullptr, 0))
+        d2d_drain_retired_batches_slow();
+}
 static void submit_batch_retire_at_end(void *p)
 {
     if (!tt_unwind_ending || !p) return;
@@ -790,15 +793,13 @@ static void submit_batch_retire_at_end(void *p)
     SubmitBatch *h = __atomic_load_n(&g_d2d_retired_batches, __ATOMIC_RELAXED);
     do { b->next = h; }
     while (!__atomic_compare_exchange_n(&g_d2d_retired_batches, &h, b, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_d2d_batch_drain_hook);
 }
-static void d2d_drain_retired_batches()
+/* Drained strictly from unlocked D2D1 entry points (never inside TT_RETIRE_DRAIN_HOOK, as submit_batch_cleanup acquires OwnCtxLock and invokes D3D11/COM). */
+[[gnu::noinline]] void WINAPI d2d_drain_retired_batches_slow()
 {
     if (__builtin_expect(!__atomic_load_n(&g_d2d_retired_batches, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_d2d_batch_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || t_flock_factory.get() != nullptr, 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, [](void *p) {
         auto *rem = static_cast<SubmitBatch *>(p);
         if (!rem) return;
@@ -807,7 +808,6 @@ static void d2d_drain_retired_batches()
         SubmitBatch *h = __atomic_load_n(&g_d2d_retired_batches, __ATOMIC_RELAXED);
         do { tail->next = h; }
         while (!__atomic_compare_exchange_n(&g_d2d_retired_batches, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_d2d_batch_drain_hook);
     }, /*at_end=*/true);
     SubmitBatch *list = nullptr;
     {
@@ -842,6 +842,7 @@ void d2d_drop_submit_queue(SubmitBatch *head)
 {
     auto *self = static_cast<Device *>(p);
     if (!self || tt_unwind_ending) return;
+    d2d_drain_retired_batches();
     tt::UnwindUndo retry(self, destroy, false, true);
     while (!self->loaded_shaders.empty()) {
         void *ps = self->loaded_shaders.back().ps;
@@ -982,10 +983,14 @@ void Device::submit()
             need_drain = (submit_head != nullptr || active_submits > 0);
         }
     }
-    if (!need_drain) return;
+    if (!need_drain) {
+        d2d_drain_retired_batches();
+        return;
+    }
     tt::SelfPin<ID2D1Device7> dev_pin(static_cast<ID2D1Device7 *>(this));
     {
         FUnlock unl(factory);
+        d2d_drain_retired_batches();
         for (;;) {
             SubmitBatch *b = nullptr;
             tt::UnwindUndo bu(nullptr, submit_batch_cleanup);
@@ -2469,6 +2474,7 @@ using namespace d2d;
 static WINAPI HRESULT tt_D2D1CreateFactory(UINT32 type, const GUID *iid, const D2D1_FACTORY_OPTIONS *opts, void **out)
 {
     (void)opts;
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_INVALIDARG;
     GUID giid;
     if (!iid || type > D2D1_FACTORY_TYPE_MULTI_THREADED || !tt_peek_copy(&giid, iid, sizeof giid)) return E_INVALIDARG;
@@ -2480,6 +2486,7 @@ static WINAPI HRESULT tt_D2D1CreateFactory(UINT32 type, const GUID *iid, const D
 }
 static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_CREATION_PROPERTIES *props, ID2D1Device **out)
 {
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1Device *>(nullptr))) return E_INVALIDARG;
     if (!dxgi_device) return E_INVALIDARG;
     D2D1_CREATION_PROPERTIES pv = {};
@@ -2495,6 +2502,7 @@ static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_
 }
 static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2D1_CREATION_PROPERTIES *props, ID2D1DeviceContext **out)
 {
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<ID2D1DeviceContext *>(nullptr))) return E_INVALIDARG;
     if (!surface || !tt_probe_com_iface(surface, 8, true)) return E_INVALIDARG;
     D2D1_CREATION_PROPERTIES pv = {};

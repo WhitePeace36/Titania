@@ -28721,3 +28721,8 @@ src/coremessaging.cpp                  ^test_h70_dlk_fiber_1440\b
 src/wmvcore.cpp                        ^test_h70_dlk_fiber_1440\b
 src/file_lock.cpp                      ^test_h70_dlk_fiber_1440\b
 tests/test_h70_dlk_fiber_1440.c        ^test_h70_dlk_fiber_1440\b
+src/dstorage.cpp                       ^test_h70_p1_dlk_retire1_1440\b
+src/d2d1.cpp                           ^test_h70_p1_dlk_retire1_1440\b
+src/d2d1_target.cpp                    ^test_h70_p1_dlk_retire1_1440\b
+src/d3dkmt.cpp                         ^test_h70_p1_dlk_retire1_1440\b
+tests/test_h70_p1_dlk_retire1_1440.c   ^test_h70_p1_dlk_retire1_1440\b

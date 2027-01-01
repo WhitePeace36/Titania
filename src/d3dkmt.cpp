@@ -6107,13 +6107,13 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
         struct WaitEnterGuard : tt_unwind_entry {
             uint32_t *cnt;
             static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_RELEASE); }
-            explicit WaitEnterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
+            __attribute__((always_inline)) explicit WaitEnterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
                 tt_nosuspend_enter();
                 __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
                 if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = cnt;
                 tt_nosuspend_leave();
             }
-            ~WaitEnterGuard() {
+            __attribute__((always_inline)) ~WaitEnterGuard() {
                 tt_nosuspend_enter();
                 if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) tt_unwind_locks.e[at].obj = nullptr;
                 __atomic_sub_fetch(cnt, 1u, __ATOMIC_RELEASE);
@@ -6167,7 +6167,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
         struct ShmWaiterGuard : tt_unwind_entry {
             uint32_t *cnt;
             static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_SEQ_CST); }
-            explicit ShmWaiterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
+            __attribute__((always_inline)) explicit ShmWaiterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
                 if (cnt) {
                     tt_nosuspend_enter();
                     __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
@@ -6175,7 +6175,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_wait_sync_slow(const 
                     tt_nosuspend_leave();
                 }
             }
-            ~ShmWaiterGuard() {
+            __attribute__((always_inline)) ~ShmWaiterGuard() {
                 if (cnt) {
                     tt_nosuspend_enter();
                     if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
@@ -8760,7 +8760,7 @@ int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t 
         struct ShmWaiterGuard : tt_unwind_entry {
             uint32_t *cnt;
             static void drop(void *p) { if (p) __atomic_sub_fetch((uint32_t *)p, 1u, __ATOMIC_SEQ_CST); }
-            explicit ShmWaiterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
+            __attribute__((always_inline)) explicit ShmWaiterGuard(uint32_t *c) : tt_unwind_entry(nullptr, drop), cnt(c) {
                 if (cnt) {
                     tt_nosuspend_enter();
                     __atomic_add_fetch(cnt, 1u, __ATOMIC_SEQ_CST);
@@ -8768,7 +8768,7 @@ int tt_kmt_sync_wait(const std::shared_ptr<kmt_sync_obj> *syncs, const uint64_t 
                     tt_nosuspend_leave();
                 }
             }
-            ~ShmWaiterGuard() {
+            __attribute__((always_inline)) ~ShmWaiterGuard() {
                 if (cnt) {
                     tt_nosuspend_enter();
                     if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;

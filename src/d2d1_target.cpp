@@ -3384,10 +3384,19 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_pop_layer(RT *r)
     r->pop_layer();
 }
 
+extern SubmitBatch *g_d2d_retired_batches;
+[[gnu::noinline]] void WINAPI d2d_drain_retired_batches_slow();
+static inline void d2d_drain_retired_batches()
+{
+    if (__builtin_expect(__atomic_load_n(&g_d2d_retired_batches, __ATOMIC_ACQUIRE) != nullptr, 0))
+        d2d_drain_retired_batches_slow();
+}
+
 static HRESULT WINAPI TT_NOSP __attribute__((noinline)) rt_flush(RT *r, D2D1_TAG *t1, D2D1_TAG *t2)
 {
     if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
     ComPin pin(r->self);
+    d2d_drain_retired_batches();
     D2D1_TAG a = 0, b = 0;
     HRESULT hr;
     { RTL; hr = r->flush(&a, &b); }
@@ -3460,6 +3469,7 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_clear(RT *r, const D2D1_
 static void WINAPI TT_NOSP __attribute__((noinline)) rt_begin_draw(RT *r)
 {
     ComPin pin(r->self);
+    d2d_drain_retired_batches();
     RTL;
     r->begin_draw();
 }
@@ -3468,6 +3478,7 @@ static HRESULT WINAPI TT_NOSP __attribute__((noinline)) rt_end_draw(RT *r, D2D1_
 {
     if ((t1 && !tt_mem_writable(t1, sizeof *t1)) || (t2 && !tt_mem_writable(t2, sizeof *t2))) return E_POINTER;
     ComPin pin(r->self);
+    d2d_drain_retired_batches();
     D2D1_TAG a = 0, b = 0;
     HRESULT hr;
     { RTL; hr = r->end_draw(&a, &b); }
@@ -3809,6 +3820,7 @@ void d2d_drain_retired_bounds_states();
 
 HRESULT WINAPI DCFront::CreateCommandList(ID2D1CommandList **out)
 {
+    d2d_drain_retired_batches();
     d2d_drain_retired_play_states();
     d2d_drain_retired_bounds_states();
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
@@ -3847,6 +3859,7 @@ HRESULT DCFront::image_bounds(CommandList *l, const Mat &world, D2D1_RECT_F *out
 }
 HRESULT WINAPI DCFront::GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *out)
 {
+    d2d_drain_retired_batches();
     d2d_drain_retired_play_states();
     d2d_drain_retired_bounds_states();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
@@ -4042,6 +4055,7 @@ void WINAPI DCFront::DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN 
 }
 void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
 {
+    d2d_drain_retired_batches();
     d2d_drain_retired_play_states();
     d2d_drain_retired_bounds_states();
     tt::CallRefs self_ref;
@@ -6419,6 +6433,7 @@ static UINT32 rt_gdi(const D2D1_RENDER_TARGET_PROPERTIES *p)
 
 HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!safe_com_vtable(surface) || !p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
@@ -6491,6 +6506,7 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
 }
 HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, const D2D1_HWND_RENDER_TARGET_PROPERTIES *hp, ID2D1HwndRenderTarget **out)
 {
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!p || !hp || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_readable(hp, sizeof(*hp))) return E_INVALIDARG;
@@ -6584,6 +6600,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
 }
 HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1DCRenderTarget **out)
 {
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
@@ -6626,6 +6643,7 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     }
     if (!tt_probe_com_iface(bmp, 11, true)) return E_INVALIDARG;
     if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
+    d2d_drain_retired_batches();
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     D2D1_RENDER_TARGET_PROPERTIES rp;
     memcpy(&rp, p, sizeof rp);
@@ -6688,6 +6706,7 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
 }
 HRESULT WINAPI Device::CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out)
 {
+    d2d_drain_retired_batches();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (options > 1) return E_INVALIDARG;
@@ -6712,6 +6731,7 @@ HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **
     }
     /* the device is the program's object: no factory lock around its calls (shared_device makes devices unlocked too) */
     if (!safe_com_vtable(dxgi_device)) return E_INVALIDARG;
+    d2d_drain_retired_batches();
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
     void *d = nullptr;
     GUID iid_d11 = IID_ID3D11Device_;
