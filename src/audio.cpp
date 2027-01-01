@@ -2127,15 +2127,13 @@ public:
     } adjust_{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { (void)tt_poke(out, (void *)nullptr); return E_POINTER; }
-        if (*piid == IID_IAudioClockAdjustment) {
-            if (!tt_poke(out, static_cast<void *>(static_cast<IAudioClockAdjustment *>(&adjust_)))) return E_POINTER;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (g == IID_IAudioClockAdjustment) {
             AddRef();
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IAudioClockAdjustment *>(&adjust_), static_cast<IAudioClient3 *>(this));
         }
-        return qi(*piid, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 });
+        return qi(g, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 });
     }
 
     HRESULT WINAPI Initialize(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session) override
@@ -2150,8 +2148,7 @@ public:
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             sz = bufsize_;
         }
-        *frames = sz;
-        return S_OK;
+        return tt_poke(frames, sz) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *lat) override
     {
@@ -2162,8 +2159,7 @@ public:
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
             v = latency_;   /* bug: recomputed on every call, it changed once the stream ran; Windows reports one value */
         }
-        *lat = v;
-        return S_OK;
+        return tt_poke_copy(lat, &v, sizeof(v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI TT_NOSP GetCurrentPadding(UINT32 *frames) override
     {
@@ -2177,12 +2173,11 @@ public:
             if (__builtin_expect(capture_, 0) && period_frames_)
                 h = h < period_frames_ ? 0 : h - h % period_frames_;
         }
-        *frames = h;
-        return S_OK;
+        return __builtin_expect(tt_poke(frames, h), 1) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *wf, WAVEFORMATEX **closest) override
     {
-        if (closest) *closest = nullptr;   /* bug: left untouched on E_POINTER */
+        if (closest && !tt_poke(closest, (WAVEFORMATEX *)nullptr)) return E_POINTER;   /* bug: left untouched on E_POINTER */
         if (!wf || (mode == AUDCLNT_SHAREMODE_SHARED && !closest)) return E_POINTER;
         if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;
         WAVEFORMATEXTENSIBLE wx = {};
@@ -2203,7 +2198,7 @@ public:
         if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != m.rate || f.channels != m.channels)) {
             WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
             if (!wf) return E_OUTOFMEMORY;
-            *closest = &wf->Format;
+            if (!tt_poke(closest, &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
             return S_FALSE;
         }
         return S_OK;
@@ -2243,8 +2238,9 @@ public:
     HRESULT WINAPI GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
     {
         if (!def && !min) return E_POINTER;
-        if (def) *def = DEF_PERIOD;
-        if (min) *min = MIN_PERIOD;
+        if ((def && !tt_mem_writable(def, sizeof(*def))) || (min && !tt_mem_writable(min, sizeof(*min)))) return E_POINTER;
+        REFERENCE_TIME d = DEF_PERIOD, m = MIN_PERIOD;
+        if ((def && !tt_poke_copy(def, &d, sizeof(d))) || (min && !tt_poke_copy(min, &m, sizeof(m)))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Start() override
@@ -2322,7 +2318,7 @@ public:
     }
     HRESULT WINAPI GetService(const GUID &iid, void **out) override;
 
-    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override { if (!capable) return E_INVALIDARG; *capable = FALSE; return S_OK; }
+    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override { if (!capable) return E_INVALIDARG; return tt_poke(capable, (BOOL)FALSE) ? S_OK : E_POINTER; }
     /* AudioClientProperties: cbSize 12 (Windows 8) or 16 (8.1: Options); no offload endpoints */
     HRESULT WINAPI TT_NOSP SetClientProperties(const void *props) override
     {
@@ -2341,8 +2337,9 @@ public:
     }
     HRESULT WINAPI GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
     {
-        if (!min || !max) return E_POINTER;
-        *min = MIN_PERIOD; *max = 20000000;
+        if (!min || !max || !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
+        REFERENCE_TIME lo = MIN_PERIOD, hi = 20000000;
+        if (!tt_poke_copy(min, &lo, sizeof(lo)) || !tt_poke_copy(max, &hi, sizeof(hi))) return E_POINTER;
         return S_OK;
     }
     static bool snap_waveformat(const WAVEFORMATEX *wf, WAVEFORMATEXTENSIBLE *out)
@@ -2395,7 +2392,7 @@ public:
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
     {
         if (!wf || !period || !tt_mem_writable(wf, sizeof(*wf)) || !tt_mem_writable(period, sizeof(*period))) return E_POINTER;
-        *wf = nullptr;
+        if (!tt_poke(wf, (WAVEFORMATEX *)nullptr)) return E_POINTER;
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *x = make_float_format(m.rate, m.channels, m.mask);
         if (!x) return E_OUTOFMEMORY;
@@ -2407,8 +2404,7 @@ public:
                     : (UINT32)(((UINT64)period_frames_ * m.rate + fmt_.rate - 1) / fmt_.rate);
             }
         }
-        *wf = &x->Format;
-        *period = cur_p;
+        if (!tt_poke(period, cur_p) || !tt_poke(wf, &x->Format)) { tt_CoTaskMemFree(x); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *wf, const GUID *session) override

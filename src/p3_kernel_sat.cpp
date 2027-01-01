@@ -16,6 +16,7 @@
 #include "com.h"
 #include "util/com_alloc.h"
 #include "util/oleaut_decl.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/read_once.h"
@@ -5182,7 +5183,14 @@ static WINAPI BOOLEAN tt_CfReferenceProtectedHandle(HANDLE protected_handle)
 {
     if (!cf_valid_handle(protected_handle)) return FALSE;
     tt::ScopedLock lk(g_cf_lock);
-    g_cf_prot_refs[protected_handle]++;
+    auto it = g_cf_prot_refs.find(protected_handle);
+    if (it != g_cf_prot_refs.end()) {
+        it->second++;
+        return TRUE;
+    }
+    constexpr size_t kCfNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const HANDLE, LONG>);
+    if (!tt::try_alloc_probe(kCfNodeBytes)) return FALSE;
+    g_cf_prot_refs.emplace(protected_handle, 1L);
     return TRUE;
 }
 
@@ -6232,15 +6240,23 @@ static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provid
     meta.provider = provider;
     if (!tt::try_vec_grow(meta.info, copy_len)) return E_OUTOFMEMORY;
     meta.info.resize(copy_len);
-    memcpy(meta.info.data(), ext_info, copy_len);
+    if (!tt_peek_copy(meta.info.data(), ext_info, copy_len)) return E_INVALIDARG;
     std::vector<BYTE> raw;
     if (!tt::try_vec_grow(raw, raw_sz)) return E_OUTOFMEMORY;
     raw.resize(raw_sz);
     tt_wr32_le(raw.data(), provider);
     memcpy(raw.data() + 4, meta.info.data(), copy_len);
     (void)fsetxattr(ref->u.file.fd, "user.titania.wof", raw.data(), raw.size(), 0);
+    const std::pair<dev_t, ino_t> key{ st.st_dev, st.st_ino };
     tt::ScopedLock lk(g_wof_lock);
-    g_wof_files[{ st.st_dev, st.st_ino }] = std::move(meta);
+    auto it = g_wof_files.find(key);
+    if (it != g_wof_files.end()) {
+        it->second = std::move(meta);
+    } else {
+        constexpr size_t kWofNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::pair<dev_t, ino_t>, WofFileMeta>);
+        if (!tt::try_alloc_probe(kWofNodeBytes)) return E_OUTOFMEMORY;
+        g_wof_files.emplace(key, std::move(meta));
+    }
     return S_OK;
 }
 

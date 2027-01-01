@@ -1273,17 +1273,21 @@ public:
             tt::ScopedLock l(lock_);
             ensure_event_locked();
             for (size_t i = 0; i < count; i++) {
+                Job *j = acquire_job_locked();
+                if (!j) {
+                    items[i].hr = E_OUTOFMEMORY;
+                    jobs[i] = nullptr;
+                    continue;
+                }
                 size_t map_need = 0, deq_need = 0, total_need = 0;
                 if (!tt::hash_insert_probe_bytes(inflight_, &map_need) ||
                     !tt::deque_push_probe_bytes(pending_, 1u, &deq_need) ||
                     !tt::checked_add(map_need, deq_need, &total_need) ||
                     !tt::try_alloc_probe(total_need)) {
-                    items[i].hr = E_OUTOFMEMORY;
-                    jobs[i] = nullptr;
-                    continue;
-                }
-                Job *j = acquire_job_locked();
-                if (!j) {
+                    if (!destroying_ && job_pool_.size() < kMaxPooledJobs && job_pool_.size() < job_pool_.capacity())
+                        job_pool_.push_back(j);
+                    else
+                        delete j;
                     items[i].hr = E_OUTOFMEMORY;
                     jobs[i] = nullptr;
                     continue;

@@ -870,14 +870,19 @@ static WINAPI TT_NOSP BOOL tt_IsThemePartDefined(HANDLE hTheme, int iPartId, int
 static WINAPI HRESULT tt_SetWindowThemeAttribute(HWND hwnd, DWORD eAttribute, void *pvAttribute, DWORD cbAttribute)
 {
     if (eAttribute != 1 /* WTA_NONCLIENT */) return UX_E_INVALIDARG;
-    if (!pvAttribute || cbAttribute != sizeof(WTA_OPTIONS_) || !tt_mem_readable(pvAttribute, sizeof(WTA_OPTIONS_)))
+    WTA_OPTIONS_ opt{};
+    if (!pvAttribute || cbAttribute != sizeof(WTA_OPTIONS_) || !tt_peek_copy(&opt, pvAttribute, sizeof(opt)))
         return UX_E_INVALIDARG;
     if (!hwnd) return UX_S_OK; /* Win11 26100 (S142-RP-02): NULL HWND is a no-op returning S_OK */
     if (!tt_window_get(hwnd)) return UX_E_BAD_HWND;
-    const WTA_OPTIONS_ *opt = (const WTA_OPTIONS_ *)pvAttribute;
     tt::ScopedLock l(g_ux_ext_lock);
-    DWORD &cur = g_wta_nc_flags[hwnd];
-    cur = (cur & ~opt->dwMask) | (opt->dwFlags & opt->dwMask);
+    auto it = g_wta_nc_flags.find(hwnd);
+    if (it != g_wta_nc_flags.end()) {
+        it->second = (it->second & ~opt.dwMask) | (opt.dwFlags & opt.dwMask);
+    } else {
+        if (!tt::try_hash_insert_probe(g_wta_nc_flags)) return E_OUTOFMEMORY;
+        g_wta_nc_flags.emplace(hwnd, opt.dwFlags & opt.dwMask);
+    }
     __atomic_store_n(&g_wta_nc_live, 1u, __ATOMIC_RELEASE);
     return UX_S_OK;
 }

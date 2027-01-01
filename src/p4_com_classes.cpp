@@ -2146,14 +2146,18 @@ class GameExplorerObj final : public tt::Com<GameExplorerObj, IGameExplorer_> {
             bool found = false;
             for (auto &rec : g_installed_games) {
                 if (ascii_ieq(rec.gdf_path, gdf)) {
-                    rec.install_dir = dir;
+                    rec.install_dir = std::move(dir);
                     rec.scope = installScope;
                     found = true;
                     break;
                 }
             }
             if (!found) {
-                g_installed_games.push_back(InstalledGameRec{ make_unique_guid(), gdf, dir, installScope });
+                if (!tt::try_vec_grow(g_installed_games, g_installed_games.size() + 1u)) {
+                    pthread_mutex_unlock(&g_gameux_mu);
+                    return E_OUTOFMEMORY;
+                }
+                g_installed_games.push_back(InstalledGameRec{ make_unique_guid(), std::move(gdf), std::move(dir), installScope });
             }
             pthread_mutex_unlock(&g_gameux_mu);
             return S_OK;
@@ -2216,14 +2220,20 @@ public:
         bool updated = false;
         for (auto &rec : g_installed_games) {
             if (rec.instance_id == id) {
-                rec.gdf_path = gdf;
-                rec.install_dir = dir;
+                rec.gdf_path = std::move(gdf);
+                rec.install_dir = std::move(dir);
                 rec.scope = installScope;
                 updated = true;
                 break;
             }
         }
-        if (!updated) g_installed_games.push_back(InstalledGameRec{ id, gdf, dir, installScope });
+        if (!updated) {
+            if (!tt::try_vec_grow(g_installed_games, g_installed_games.size() + 1u)) {
+                pthread_mutex_unlock(&g_gameux_mu);
+                return E_OUTOFMEMORY;
+            }
+            g_installed_games.push_back(InstalledGameRec{ id, std::move(gdf), std::move(dir), installScope });
+        }
         pthread_mutex_unlock(&g_gameux_mu);
         return S_OK;
     }
@@ -6283,11 +6293,12 @@ class ADORowsetWrapperObj final : public tt::Com<ADORowsetWrapperObj, IRowsetExa
             refs.undo(a);
             if (hr >= 0 && ph && c == 1 && use_b) {
                 ULONG_PTR acc_h = 0;
-                if (tt_mem_readable(ph, sizeof(acc_h))) memcpy(&acc_h, ph, sizeof(acc_h));
-                if (acc_h) {
+                if (tt_peek_copy(&acc_h, ph, sizeof(acc_h)) && acc_h) {
                     DBBINDING_ bind0 = use_b[0];
                     pthread_mutex_lock(&w_->mu_);
-                    w_->acc_bindings_[acc_h] = bind0;
+                    auto bit = w_->acc_bindings_.find(acc_h);
+                    if (bit != w_->acc_bindings_.end()) bit->second = bind0;
+                    else if (tt::try_hash_insert_probe(w_->acc_bindings_)) w_->acc_bindings_.emplace(acc_h, bind0);
                     pthread_mutex_unlock(&w_->mu_);
                 }
             }
@@ -6925,8 +6936,10 @@ class ADORecordsetObj final : public _Recordset_ {
         ULONG_PTR drop = 0;
         pthread_mutex_lock(&mu_);
         auto ex = read_accs_.find(ord);
-        if (ex == read_accs_.end()) read_accs_[ord] = hacc;
-        else { drop = hacc; hacc = ex->second; }
+        if (ex == read_accs_.end()) {
+            if (tt::try_hash_insert_probe(read_accs_)) read_accs_.emplace(ord, hacc);
+            else { drop = hacc; hacc = 0; }
+        } else { drop = hacc; hacc = ex->second; }
         pthread_mutex_unlock(&mu_);
         if (drop) release_one_accessor(raw, drop);
         return hacc;
@@ -6961,8 +6974,10 @@ class ADORecordsetObj final : public _Recordset_ {
         ULONG_PTR drop = 0;
         pthread_mutex_lock(&mu_);
         auto ex = write_accs_.find(ord);
-        if (ex == write_accs_.end()) write_accs_[ord] = hacc;
-        else { drop = hacc; hacc = ex->second; }
+        if (ex == write_accs_.end()) {
+            if (tt::try_hash_insert_probe(write_accs_)) write_accs_.emplace(ord, hacc);
+            else { drop = hacc; hacc = 0; }
+        } else { drop = hacc; hacc = ex->second; }
         pthread_mutex_unlock(&mu_);
         if (drop) release_one_accessor(raw, drop);
         return hacc;
@@ -22061,8 +22076,8 @@ class SpVoiceObj final : public ISpVoice_ {
             *t = nullptr;
             auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
             if (!cat) return E_OUTOFMEMORY;
-            std::u16string voices_cat = tt_utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices");
-            HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(voices_cat.c_str()), FALSE);
+            static constexpr char16_t kVoicesCat[] = u"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices";
+            HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(kVoicesCat), FALSE);
             if (hr < 0) { cat->Release(); return hr; }
             IEnumSpObjectTokens_ *en = nullptr;
             hr = cat->EnumTokens(req, opt, &en);
@@ -22081,8 +22096,8 @@ class SpVoiceObj final : public ISpVoice_ {
             *t = nullptr;
             auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
             if (!cat) return E_OUTOFMEMORY;
-            std::u16string cat_id = tt_utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput");
-            HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(cat_id.c_str()), FALSE);
+            static constexpr char16_t kAudioOutCat[] = u"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput";
+            HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(kAudioOutCat), FALSE);
             IEnumSpObjectTokens_ *en = nullptr;
             if (hr >= 0) hr = cat->EnumTokens(req, opt, &en);
             cat->Release();
@@ -22315,11 +22330,15 @@ public:
     HRESULT WINAPI GetVoice(ISpObjectToken_ **tok) override
     {
         SelfPin pin(this);
-        if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *))) return E_POINTER;
+        if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *)) || !tt_poke_zero(tok, sizeof(*tok))) return E_POINTER;
         ComBox<ISpObjectToken_> b;
         { tt::ScopedLock lk(mu_); b = voice_tok_; }
         if (!b || !b->ptr) {
-            std::u16string voices_cat = tt_utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices");
+            static constexpr char16_t kVoicesCatU16[] = u"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices";
+            std::u16string voices_cat;
+            if (!tt::try_str_reserve(voices_cat, sizeof(kVoicesCatU16) / sizeof(char16_t) - 1))
+                return E_OUTOFMEMORY;
+            voices_cat.assign(kVoicesCatU16, sizeof(kVoicesCatU16) / sizeof(char16_t) - 1);
             std::u16string def_id = sp_default_voice_id();
             auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
             if (cat) {

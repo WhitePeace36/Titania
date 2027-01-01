@@ -3323,12 +3323,18 @@ bool wstr_ieq(const WCHAR *a, size_t alen, const WCHAR *b, size_t blen)
     for (size_t i = 0; i < alen; i++) if (w_lower(a[i]) != w_lower(b[i])) return false;
     return true;
 }
-std::vector<WCHAR> copy_wvec(const WCHAR *s, bool strip_trailing_colon)
+bool copy_wvec(const WCHAR *s, bool strip_trailing_colon, bool allow_null, std::vector<WCHAR> &out, bool *oom)
 {
-    if (!s) return {};
-    size_t n = tt_wcslen(s);
-    if (strip_trailing_colon && n > 0 && s[n - 1] == ':') n--;
-    return std::vector<WCHAR>(s, s + n);
+    out.clear();
+    if (oom) *oom = false;
+    std::u16string ws;
+    if (!tt_peek_guest_wstr(s, ws, allow_null, oom)) return false;
+    if (strip_trailing_colon && !ws.empty() && ws.back() == u':') ws.pop_back();
+    if (!ws.empty()) {
+        if (!tt::try_vec_grow(out, ws.size())) { if (oom) *oom = true; return false; }
+        out.assign(ws.begin(), ws.end());
+    }
+    return true;
 }
 
 class SyncResolveCallback final : public tt::Com<SyncResolveCallback, IMFAsyncCallback_> {
@@ -4254,24 +4260,29 @@ public:
 
 static WINAPI HRESULT tt_MFRegisterLocalSchemeHandler(const WCHAR *scheme, IMFActivate_ *activate)
 {
-    if (!scheme || !*scheme || !probe_activate(activate)) return E_INVALIDARG;
-    std::vector<WCHAR> norm = copy_wvec(scheme, true);
-    if (norm.empty()) return E_INVALIDARG;
+    std::vector<WCHAR> norm;
+    bool oom = false;
+    if (!scheme || !copy_wvec(scheme, true, false, norm, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (norm.empty() || !probe_activate(activate)) return E_INVALIDARG;
     tt::ComBox<IMFActivate_> act;
     if (!tt::ComBox<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
     tt::ScopedLock l(local_handlers_lock);
+    if (!tt::try_vec_grow(local_scheme_handlers, local_scheme_handlers.size() + 1u)) return E_OUTOFMEMORY;
     local_scheme_handlers.push_back({ std::move(norm), std::move(act) });
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension, const WCHAR *mime, IMFActivate_ *activate)
 {
-    if (((!extension || !*extension) && (!mime || !*mime)) || !probe_activate(activate)) return E_INVALIDARG;
-    std::vector<WCHAR> e = copy_wvec(extension, false);
-    std::vector<WCHAR> m = copy_wvec(mime, false);
+    std::vector<WCHAR> e, m;
+    bool oom = false;
+    if (!copy_wvec(extension, false, true, e, &oom) || !copy_wvec(mime, false, true, m, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if ((e.empty() && m.empty()) || !probe_activate(activate)) return E_INVALIDARG;
     tt::ComBox<IMFActivate_> act;
     if (!tt::ComBox<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
     tt::ScopedLock l(local_handlers_lock);
+    if (!tt::try_vec_grow(local_bytestream_handlers, local_bytestream_handlers.size() + 1u)) return E_OUTOFMEMORY;
     local_bytestream_handlers.push_back({ std::move(e), std::move(m), std::move(act) });
     return S_OK;
 }

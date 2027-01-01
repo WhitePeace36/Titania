@@ -520,8 +520,7 @@ HelpWinState *find_or_create_win_locked(const std::string &key, const std::strin
     HelpWinState *st = new (std::nothrow) HelpWinState;
     if (!st) return nullptr;
     std::string map_key;
-    constexpr size_t kWinNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, HelpWinState *>);
-    if (!try_copy_str(st->key, key) || !try_copy_str(map_key, key) || !tt::try_alloc_probe(kWinNodeBytes)) {
+    if (!try_copy_str(st->key, key) || !try_copy_str(map_key, key)) {
         delete st;
         return nullptr;
     }
@@ -532,6 +531,11 @@ HelpWinState *find_or_create_win_locked(const std::string &key, const std::strin
             delete st;
             return nullptr;
         }
+    }
+    constexpr size_t kWinNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, HelpWinState *>);
+    if (!tt::try_alloc_probe(kWinNodeBytes)) {
+        delete st;
+        return nullptr;
     }
     g_hh_wins->emplace(std::move(map_key), st);
     return st;

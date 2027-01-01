@@ -95,23 +95,21 @@ namespace tt_p4_sat {
  * ================================================================== */
 static std::string w2a(LPCWSTR ws)
 {
+    std::u16string w;
+    if (!ws || !tt_peek_guest_wstr(ws, w)) return {};
     std::string out;
-    if (!ws) return out;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(ws, (size_t)INT_MAX, &len)) return out;
-    if (!tt::try_str_reset_resize(out, len)) return {};
-    for (size_t i = 0; i < len; i++) out[i] = ws[i] < 128 ? (char)ws[i] : '?';
+    if (!tt::try_str_reset_resize(out, w.size())) return {};
+    for (size_t i = 0; i < w.size(); i++) out[i] = w[i] < 128 ? (char)w[i] : '?';
     return out;
 }
 
 static std::u16string a2w(LPCSTR s)
 {
+    std::string a;
+    if (!s || !tt_peek_guest_astr(s, a)) return {};
     std::u16string out;
-    if (!s) return out;
-    size_t len = 0;
-    if (!tt_safe_cstrnlen(s, (size_t)INT_MAX, &len)) return out;
-    if (!tt::try_str_reset_resize(out, len)) return {};
-    for (size_t i = 0; i < len; i++) out[i] = (char16_t)(unsigned char)s[i];
+    if (!tt::try_str_reset_resize(out, a.size())) return {};
+    for (size_t i = 0; i < a.size(); i++) out[i] = (char16_t)(unsigned char)a[i];
     return out;
 }
 
@@ -572,18 +570,20 @@ static DWORD mime_name_to_pid(const char *name)
 
 static bool mime_resolve_prop_name(LPCSTR pszName, std::string &nameOut, DWORD *pidOut, HRESULT *errOut)
 {
-    if (!pszName) { *errOut = E_INVALIDARG; return false; }
+    if (!pszName) { if (errOut) *errOut = E_INVALIDARG; return false; }
     uintptr_t id = (uintptr_t)pszName;
     if (id < 0x10000) {
         const char *n = mime_pid_to_name((DWORD)id);
-        if (!n) { *errOut = MIME_E_NOT_FOUND_; return false; }
+        if (!n) { if (errOut) *errOut = MIME_E_NOT_FOUND_; return false; }
         nameOut = n;
         if (pidOut) *pidOut = (DWORD)id;
         return true;
     }
-    size_t len = 0;
-    if (!tt_safe_strnlen(pszName, 1, 256, &len) || len == 0) { *errOut = E_INVALIDARG; return false; }
-    nameOut.assign(pszName, len);
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszName, nameOut, false, &oom) || nameOut.empty()) {
+        if (errOut) *errOut = oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        return false;
+    }
     if (pidOut) *pidOut = mime_name_to_pid(nameOut.c_str());
     return true;
 }
@@ -1252,9 +1252,9 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
     HRESULT WINAPI FindCharset(LPCSTR pszCharset, HANDLE *phCharset) override {
         if (!pszCharset || !phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
         *phCharset = nullptr;
-        size_t slen = 0;
-        if (!tt_safe_strnlen(pszCharset, 1, 128, &slen)) return E_INVALIDARG;
-        std::string cs(pszCharset, slen);
+        std::string cs;
+        bool oom = false;
+        if (!tt_peek_guest_astr(pszCharset, cs, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         const CharsetEntry *c = find_charset_by_name(cs.c_str());
         if (!c) return MIME_E_NOT_FOUND_;
         *phCharset = (HANDLE)(uintptr_t)c->handle;
@@ -2098,26 +2098,26 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return S_OK;
     }
     HRESULT WINAPI SetProp(LPCSTR pszName, DWORD, const void *pValue) override {
-        if (!pszName || !pValue || !tt_mem_readable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
+        MIME_PROPVARIANT_ pv{};
+        if (!pszName || !pValue || !tt_peek_copy(&pv, pValue, sizeof(pv))) return E_INVALIDARG;
         std::string name;
         DWORD pid = 0;
         HRESULT err = E_INVALIDARG;
         if (!mime_resolve_prop_name(pszName, name, &pid, &err)) return err;
-        MIME_PROPVARIANT_ pv{};
-        memcpy(&pv, pValue, sizeof(pv));
         std::string val;
         if (pv.vt == 30 && pv.pszVal) {
-            size_t vlen = 0;
-            if (!tt_safe_strnlen(pv.pszVal, 1, 4096, &vlen)) return E_INVALIDARG;
-            val.assign(pv.pszVal, vlen);
+            bool oom = false;
+            if (!tt_peek_guest_astr(pv.pszVal, val, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         } else if (pv.vt == 31 && pv.pwszVal) {
-            size_t wlen = 0;
-            if (!tt_safe_wcsnlen(pv.pwszVal, 4096, &wlen)) return E_INVALIDARG;
-            if (wlen > 0) {
+            std::u16string wv;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(pv.pwszVal, wv, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!wv.empty()) {
                 std::vector<BYTE> ab;
-                if (!mime_convert_bytes(1200, tt_acp, (const BYTE *)pv.pwszVal, wlen * 2, ab))
+                if (!mime_convert_bytes(1200, tt_acp, reinterpret_cast<const BYTE *>(wv.data()), wv.size() * 2, ab))
                     return E_FAIL;
-                val.assign((const char *)ab.data(), ab.size());
+                if (!tt::try_str_reserve(val, ab.size())) return E_OUTOFMEMORY;
+                val.assign(reinterpret_cast<const char *>(ab.data()), ab.size());
             }
         }
         tt::ScopedLock lk2(mu_);
@@ -2351,9 +2351,9 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (pcParams) *pcParams = 0;
         if (pprgParam) *pprgParam = nullptr;
         if (!pszName) return E_INVALIDARG;
-        size_t nlen = 0;
-        if (!tt_safe_strnlen(pszName, 1, 256, &nlen)) return E_INVALIDARG;
-        std::string name(pszName, nlen);
+        std::string name;
+        bool oom = false;
+        if (!tt_peek_guest_astr(pszName, name, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         std::string hdr_val;
         bool found = false;
         tt::ScopedLock lk2(mu_);
@@ -2403,16 +2403,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI IsContentType(LPCSTR pszPriType, LPCSTR pszSubType) override {
         std::string req_pri, req_sub;
-        if (pszPriType) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszPriType, 1, 256, &len)) return E_INVALIDARG;
-            req_pri.assign(pszPriType, len);
-        }
-        if (pszSubType) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszSubType, 1, 256, &len)) return E_INVALIDARG;
-            req_sub.assign(pszSubType, len);
-        }
+        bool oom = false;
+        if (pszPriType && !tt_peek_guest_astr(pszPriType, req_pri, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (pszSubType && !tt_peek_guest_astr(pszSubType, req_sub, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         std::string pri, sub;
         {
             tt::ScopedLock lk2(mu_);
@@ -2640,16 +2635,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
         auto *args = new (std::nothrow) SetDataArgs();
         if (!args) return E_OUTOFMEMORY;
         refs.hold(args, [](void *p) { delete static_cast<SetDataArgs *>(p); });
-        if (pszPriType) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszPriType, 1, 256, &len)) return E_INVALIDARG;
-            args->pri.assign(pszPriType, len);
-        }
-        if (pszSubType) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszSubType, 1, 256, &len)) return E_INVALIDARG;
-            args->sub.assign(pszSubType, len);
-        }
+        bool oom = false;
+        if (pszPriType && !tt_peek_guest_astr(pszPriType, args->pri, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (pszSubType && !tt_peek_guest_astr(pszSubType, args->sub, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (!(*piid == IID_IStream_)) return E_NOINTERFACE;
         auto *s = static_cast<IStream_sat *>(pvObject);
         if (!tt_probe_com_slots(s, {3, 5, 12}, true)) return E_INVALIDARG; /* Read, Seek, Stat */
@@ -3105,31 +3095,28 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
     HRESULT WINAPI Append(DWORD addrtype, DWORD encoding, LPCSTR friendly, LPCSTR email, HANDLE *address) override {
         if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
         std::string sf, se;
-        if (friendly) { size_t l = 0; if (!tt_safe_strnlen(friendly, 1, 1024, &l)) return E_INVALIDARG; sf.assign(friendly, l); }
-        if (email) { size_t l = 0; if (!tt_safe_strnlen(email, 1, 1024, &l)) return E_INVALIDARG; se.assign(email, l); }
+        bool oom = false;
+        if (friendly && !tt_peek_guest_astr(friendly, sf, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (email && !tt_peek_guest_astr(email, se, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (sf.empty() && se.empty()) return E_INVALIDARG;
         tt::ScopedLock lk2(mu_);
         if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) { lk2.unlock(); return E_OUTOFMEMORY; }
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, addrtype, encoding, std::move(sf), std::move(se) });
         lk2.unlock();
-        if (address) *address = h;
+        if (address) (void)tt_probe_poke_copy(address, &h, sizeof(h));
         return S_OK;
     }
     HRESULT WINAPI Insert(ADDRESSPROPS_SAT *p, HANDLE *address) override {
-        if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT))) return E_INVALIDARG;
-        if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
         ADDRESSPROPS_SAT in{};
-        memcpy(&in, p, sizeof(in));
+        if (!p || !tt_peek_copy(&in, p, sizeof(in))) return E_INVALIDARG;
+        if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
         std::string sf, se;
-        if ((in.dwProps & 0x08u) && in.pszFriendly) {
-            size_t l = 0; if (!tt_safe_strnlen(in.pszFriendly, 1, 1024, &l)) return E_INVALIDARG;
-            sf.assign(in.pszFriendly, l);
-        }
-        if ((in.dwProps & 0x20u) && in.pszEmail) {
-            size_t l = 0; if (!tt_safe_strnlen(in.pszEmail, 1, 1024, &l)) return E_INVALIDARG;
-            se.assign(in.pszEmail, l);
-        }
+        bool oom = false;
+        if ((in.dwProps & 0x08u) && in.pszFriendly && !tt_peek_guest_astr(in.pszFriendly, sf, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if ((in.dwProps & 0x20u) && in.pszEmail && !tt_peek_guest_astr(in.pszEmail, se, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         DWORD at = (in.dwProps & 0x04u) ? in.dwAdrType : 1u;
         DWORD enc = (in.dwProps & 0x800u) ? in.ietFriendly : 4u;
         tt::ScopedLock lk2(mu_);
@@ -3137,24 +3124,20 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, at, enc, std::move(sf), std::move(se) });
         lk2.unlock();
-        if (address) *address = h;
+        if (address) (void)tt_probe_poke_copy(address, &h, sizeof(h));
         return S_OK;
     }
     HRESULT WINAPI SetProps(HANDLE h, ADDRESSPROPS_SAT *p) override {
-        if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT))) return E_INVALIDARG;
         ADDRESSPROPS_SAT in{};
-        memcpy(&in, p, sizeof(in));
+        if (!p || !tt_peek_copy(&in, p, sizeof(in))) return E_INVALIDARG;
         std::string sf, se;
         bool set_f = (in.dwProps & 0x08u) != 0;
         bool set_e = (in.dwProps & 0x20u) != 0;
-        if (set_f && in.pszFriendly) {
-            size_t l = 0; if (!tt_safe_strnlen(in.pszFriendly, 1, 1024, &l)) return E_INVALIDARG;
-            sf.assign(in.pszFriendly, l);
-        }
-        if (set_e && in.pszEmail) {
-            size_t l = 0; if (!tt_safe_strnlen(in.pszEmail, 1, 1024, &l)) return E_INVALIDARG;
-            se.assign(in.pszEmail, l);
-        }
+        bool oom = false;
+        if (set_f && in.pszFriendly && !tt_peek_guest_astr(in.pszFriendly, sf, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (set_e && in.pszEmail && !tt_peek_guest_astr(in.pszEmail, se, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         tt::ScopedLock lk2(mu_);
         bool ok = false;
         for (auto &e : entries_) {
@@ -3335,22 +3318,24 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         return S_OK;
     }
     HRESULT WINAPI AppendRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr) override {
-        if (!rfcaddr) return E_INVALIDARG;
-        size_t l = 0;
-        if (!tt_safe_strnlen(rfcaddr, 1, 4096, &l) || l == 0) return E_INVALIDARG;
+        std::string raw;
+        bool oom = false;
+        if (!rfcaddr || !tt_peek_guest_astr(rfcaddr, raw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (raw.empty()) return E_INVALIDARG;
         std::string friendly, email;
-        mime_parse_rfc822_str(std::string(rfcaddr, l), friendly, email);
+        mime_parse_rfc822_str(raw, friendly, email);
         return Append(addrtype, encoding, friendly.empty() ? nullptr : friendly.c_str(), email.c_str(), nullptr);
     }
     HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, ADDRESSLIST_SAT *list) override {
         if (!list || !tt_mem_writable(list, sizeof(ADDRESSLIST_SAT))) return E_INVALIDARG;
         list->cAdrs = 0;
         list->prgAdr = nullptr;
-        if (!rfcaddr) return E_INVALIDARG;
-        size_t l = 0;
-        if (!tt_safe_strnlen(rfcaddr, 1, 4096, &l) || l == 0) return E_INVALIDARG;
+        std::string raw;
+        bool oom = false;
+        if (!rfcaddr || !tt_peek_guest_astr(rfcaddr, raw, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (raw.empty()) return E_INVALIDARG;
         std::string friendly, email;
-        mime_parse_rfc822_str(std::string(rfcaddr, l), friendly, email);
+        mime_parse_rfc822_str(raw, friendly, email);
         if (friendly.empty() && email.empty()) return E_INVALIDARG;
         MimeAddressEntry e{ nullptr, addrtype, encoding, std::move(friendly), std::move(email) };
         auto *arr = static_cast<ADDRESSPROPS_SAT *>(tt_CoTaskMemAlloc(sizeof(ADDRESSPROPS_SAT)));
@@ -4218,9 +4203,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (ph) *ph = nullptr;
         std::string sub = "mixed";
         if (pszSubType) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszSubType, 1, 128, &len)) return E_INVALIDARG;
-            if (len > 0) sub.assign(pszSubType, len);
+            std::string tmp;
+            bool oom = false;
+            if (!tt_peek_guest_astr(pszSubType, tmp, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!tmp.empty()) sub = std::move(tmp);
         }
         BodyHold b;
         tt::ScopedLock lk2(mu_);
@@ -4361,11 +4347,9 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
         if (ph) *ph = nullptr;
         std::string fpath;
-        if (pszFilePath) {
-            size_t len = 0;
-            if (!tt_safe_strnlen(pszFilePath, 1, 4096, &len)) return E_INVALIDARG;
-            fpath.assign(pszFilePath, len);
-        }
+        bool oom = false;
+        if (pszFilePath && !tt_peek_guest_astr(pszFilePath, fpath, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         IStream_sat *use_stm = pstmFile;
         VirtualStreamImpl *owned = nullptr;
         if (!use_stm) {
@@ -4421,10 +4405,10 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
         if (pc) *pc = nullptr;
         if (ph) *ph = nullptr;
-        if (!pszURL) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_strnlen(pszURL, 1, 4096, &len) || len == 0) return E_INVALIDARG;
-        std::string url(pszURL, len);
+        std::string url;
+        bool oom = false;
+        if (!pszURL || !tt_peek_guest_astr(pszURL, url, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (url.empty()) return E_INVALIDARG;
         HANDLE bh = nullptr;
         HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
         if (FAILED(hr)) return hr;
@@ -6506,7 +6490,7 @@ static WINAPI WORD tt_Ctl3dSetStyle(HANDLE hinst, LPSTR lpszName, WORD grbit)
 {
     if (lpszName && ((uintptr_t)lpszName > 0xFFFFu)) {
         size_t n = 0;
-        if (!tt_safe_cstrnlen(lpszName, 256, &n)) return 0;
+        if (!tt_safe_cstrnlen(lpszName, SIZE_MAX, &n)) return 0;
     }
     tt::ScopedLock lk(g_ctl3d_mu);
     uintptr_t k = (uintptr_t)hinst;
@@ -6777,9 +6761,9 @@ static WINAPI HRESULT tt_MimeOleFindCharset(LPCSTR pszCharset, HANDLE *phCharset
 {
     if (!pszCharset || !phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
     *phCharset = nullptr;
-    size_t slen = 0;
-    if (!tt_safe_strnlen(pszCharset, 1, 128, &slen)) return E_INVALIDARG;
-    std::string cs(pszCharset, slen);
+    std::string cs;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszCharset, cs, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     const CharsetEntry *c = find_charset_by_name(cs.c_str());
     if (!c) return MIME_E_NOT_FOUND_;
     *phCharset = (HANDLE)(uintptr_t)c->handle;
@@ -7368,7 +7352,7 @@ static WINAPI HRESULT tt_CryptExtAddPFXW(HWND hwnd, HINSTANCE hinst, LPCWSTR psz
     (void)hwnd; (void)hinst; (void)nCmdShow;
     if (!pszFile) return E_INVALIDARG;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(pszFile, 32768, &len) || len == 0) return E_INVALIDARG;
+    if (!tt_safe_cwcsnlen(pszFile, SIZE_MAX / sizeof(WCHAR), &len) || len == 0) return E_INVALIDARG;
     return S_OK;
 }
 
@@ -7384,7 +7368,7 @@ static WINAPI void tt_CryptExtOpenCERW(HWND hwnd, HINSTANCE hinst, LPCWSTR pszFi
     (void)hwnd; (void)hinst; (void)nCmdShow;
     if (!pszFile) return;
     size_t len = 0;
-    (void)tt_safe_wcsnlen(pszFile, 32768, &len);
+    (void)tt_safe_cwcsnlen(pszFile, SIZE_MAX / sizeof(WCHAR), &len);
 }
 
 static WINAPI void tt_CryptExtOpenCER(HWND hwnd, HINSTANCE hinst, LPCSTR pszFile, int nCmdShow)
@@ -8056,7 +8040,7 @@ static WINAPI DWORD tt_TraceDeregisterExA(DWORD dwTraceID, DWORD dwFlags)
 static WINAPI DWORD tt_TracePutsExW(DWORD dwTraceID, DWORD dwTracingFlags, LPCWSTR lpszString)
 {
     (void)dwTracingFlags;
-    if (lpszString && !tt_safe_cwcsnlen(lpszString, 65536, NULL)) return ERROR_INVALID_PARAMETER;
+    if (lpszString && !tt_safe_cwcsnlen(lpszString, SIZE_MAX / sizeof(WCHAR), NULL)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk2(g_misc_mu);
     bool ok = g_trace_clients.count(dwTraceID) != 0;
     lk2.unlock();
@@ -8066,7 +8050,7 @@ static WINAPI DWORD tt_TracePutsExW(DWORD dwTraceID, DWORD dwTracingFlags, LPCWS
 static WINAPI DWORD tt_TracePutsExA(DWORD dwTraceID, DWORD dwTracingFlags, LPCSTR lpszString)
 {
     (void)dwTracingFlags;
-    if (lpszString && !tt_safe_cstrnlen(lpszString, 65536, NULL)) return ERROR_INVALID_PARAMETER;
+    if (lpszString && !tt_safe_cstrnlen(lpszString, SIZE_MAX, NULL)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock lk2(g_misc_mu);
     bool ok = g_trace_clients.count(dwTraceID) != 0;
     lk2.unlock();
@@ -8194,7 +8178,7 @@ static WINAPI int tt_PIDGenSimpA(LPCSTR key, int p1, int p2, int p3, int p4, int
     (void)p1; (void)p2; (void)p3; (void)p4; (void)p5; (void)p6; (void)p7; (void)p8;
     if (!key) return 1; /* pgeProductKeyInvalid */
     size_t len = 0;
-    if (!tt_safe_strnlen(key, 1, 64, &len) || len == 0) return 1;
+    if (!tt_safe_cstrnlen(key, SIZE_MAX, &len) || len == 0) return 1;
     return 0; /* pgeSuccess */
 }
 
@@ -8999,7 +8983,7 @@ static WINAPI HANDLE tt_DevObjCreateDeviceInfoList(const GUID *ClassGuid, HWND h
     }
     if (MachineName) {
         size_t len = 0;
-        if (!tt_safe_cwcsnlen(MachineName, 256, &len)) {
+        if (!tt_safe_cwcsnlen(MachineName, SIZE_MAX / sizeof(WCHAR), &len)) {
             tt_set_last_error(87);
             return INVALID_HANDLE_VALUE;
         }

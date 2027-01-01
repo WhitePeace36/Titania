@@ -1076,22 +1076,28 @@ DWORD do_dhcp4_renew_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info,
 {
     (void)adapter_ip;
     (void)opt_list;
-    if (!lease_info || !tt_mem_writable(lease_info, sizeof *lease_info))
+    DHCP_LEASE_INFO_ li{};
+    if (!lease_info || !tt_mem_writable(lease_info, sizeof *lease_info) ||
+        !tt_peek_copy(&li, lease_info, sizeof li))
         return DHCP_ERR_INVALID_PARAMETER;
     if (opt_out) {
         if (!tt_mem_writable(opt_out, sizeof *opt_out) ||
             !tt_poke(opt_out, (DHCP_OPTION_INFO_ *)nullptr))
             return DHCP_ERR_INVALID_PARAMETER;
     }
-    DWORD uid_len = lease_info->ClientUID.ClientUIDLength;
-    BYTE *uid_ptr = lease_info->ClientUID.ClientUID;
-    if (uid_len == 0 || uid_len > 256 || !uid_ptr || !tt_mem_readable(uid_ptr, uid_len))
+    DWORD uid_len = li.ClientUID.ClientUIDLength;
+    BYTE *uid_ptr = li.ClientUID.ClientUID;
+    if (uid_len == 0 || uid_len > 256 || !uid_ptr)
         return DHCP_ERR_INVALID_PARAMETER;
-    std::vector<BYTE> uid(uid_ptr, uid_ptr + uid_len);
-    DWORD ip_addr = lease_info->IpAddress;
+    std::vector<BYTE> uid;
+    if (!tt::try_vec_grow(uid, uid_len)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    uid.resize(uid_len);
+    if (!tt_peek_copy(uid.data(), uid_ptr, uid_len))
+        return DHCP_ERR_INVALID_PARAMETER;
+    DWORD ip_addr = li.IpAddress;
 
     DWORD now = (DWORD)time(nullptr);
-    DWORD dur = lease_info->Lease ? lease_info->Lease : 86400u;
+    DWORD dur = li.Lease ? li.Lease : 86400u;
     DWORD t1_off = dur / 2u;
     DWORD t2_off = (DWORD)(((uint64_t)dur * 7u) / 8u);
     {
@@ -1111,24 +1117,30 @@ DWORD do_dhcp4_renew_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info,
         }
         if (!found) return DHCP_ERR_NOT_FOUND;
     }
-    lease_info->LeaseObtained = now;
-    lease_info->T1Time = now + t1_off;
-    lease_info->T2Time = now + t2_off;
-    lease_info->LeaseExpires = now + dur;
+    if (!tt_poke(&lease_info->LeaseObtained, now) ||
+        !tt_poke(&lease_info->T1Time, now + t1_off) ||
+        !tt_poke(&lease_info->T2Time, now + t2_off) ||
+        !tt_poke(&lease_info->LeaseExpires, now + dur))
+        return DHCP_ERR_INVALID_PARAMETER;
     return DHCP_ERR_SUCCESS;
 }
 
 DWORD do_dhcp4_release_lease(DWORD adapter_ip, DHCP_LEASE_INFO_ *lease_info)
 {
     (void)adapter_ip;
-    if (!lease_info || !tt_mem_readable(lease_info, sizeof *lease_info))
+    DHCP_LEASE_INFO_ li{};
+    if (!lease_info || !tt_peek_copy(&li, lease_info, sizeof li))
         return DHCP_ERR_INVALID_PARAMETER;
-    DWORD uid_len = lease_info->ClientUID.ClientUIDLength;
-    BYTE *uid_ptr = lease_info->ClientUID.ClientUID;
-    if (uid_len == 0 || uid_len > 256 || !uid_ptr || !tt_mem_readable(uid_ptr, uid_len))
+    DWORD uid_len = li.ClientUID.ClientUIDLength;
+    BYTE *uid_ptr = li.ClientUID.ClientUID;
+    if (uid_len == 0 || uid_len > 256 || !uid_ptr)
         return DHCP_ERR_INVALID_PARAMETER;
-    std::vector<BYTE> uid(uid_ptr, uid_ptr + uid_len);
-    DWORD ip_addr = lease_info->IpAddress;
+    std::vector<BYTE> uid;
+    if (!tt::try_vec_grow(uid, uid_len)) return DHCP_ERR_NOT_ENOUGH_MEMORY;
+    uid.resize(uid_len);
+    if (!tt_peek_copy(uid.data(), uid_ptr, uid_len))
+        return DHCP_ERR_INVALID_PARAMETER;
+    DWORD ip_addr = li.IpAddress;
 
     tt::ScopedLock l(g_state_lock);
     for (auto it = g_ip4_leases.begin(); it != g_ip4_leases.end(); ++it) {

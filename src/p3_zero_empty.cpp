@@ -17,6 +17,7 @@
 #include "util/ascii.h"
 #include "util/crc32.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
@@ -2687,7 +2688,12 @@ static WINAPI DWORD tt_svr_NetShareAdd(const char *pszServer, short sLevel, cons
         pthread_mutex_unlock(&g_svrapi.mu);
         return NERR_DuplicateShare_;
     }
-    g_svrapi.shares[key] = std::move(rec);
+    constexpr size_t kShareNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, SvrShareRec>);
+    if (!tt::try_alloc_probe(kShareNodeBytes)) {
+        pthread_mutex_unlock(&g_svrapi.mu);
+        return ERR_NOT_ENOUGH_MEM_;
+    }
+    g_svrapi.shares.emplace(std::move(key), std::move(rec));
     pthread_mutex_unlock(&g_svrapi.mu);
     return NERR_Success_;
 }
@@ -2697,8 +2703,9 @@ static WINAPI DWORD tt_svr_NetShareDel(const char *pszServer, const char *pszNet
     (void)pszServer; (void)usReserved;
     std::string name;
     if (!read_cstr(pszNetName, name, 256) || name.empty()) return ERR_INVALID_PARAM_;
+    std::string key = str_lower(name);
     pthread_mutex_lock(&g_svrapi.mu);
-    size_t erased = g_svrapi.shares.erase(str_lower(name));
+    size_t erased = g_svrapi.shares.erase(key);
     pthread_mutex_unlock(&g_svrapi.mu);
     return erased ? NERR_Success_ : NERR_NetNameNotFound_;
 }
@@ -2810,13 +2817,23 @@ static WINAPI DWORD tt_svr_NetShareGetInfo(const char *pszServer, const char *ps
     if (!read_cstr(pszNetName, name, 256) || name.empty()) return ERR_INVALID_PARAM_;
     if (!pcbTotalAvail || !tt_mem_writable(pcbTotalAvail, sizeof(unsigned short))) return ERR_INVALID_PARAM_;
 
+    std::string key = str_lower(name);
     pthread_mutex_lock(&g_svrapi.mu);
-    auto it = g_svrapi.shares.find(str_lower(name));
+    auto it = g_svrapi.shares.find(key);
     if (it == g_svrapi.shares.end()) {
         pthread_mutex_unlock(&g_svrapi.mu);
         return NERR_NetNameNotFound_;
     }
-    SvrShareRec rec = it->second;
+    SvrShareRec rec;
+    if (!tt::try_str_reserve(rec.netname, it->second.netname.size()) ||
+        !tt::try_str_reserve(rec.remark, it->second.remark.size()) ||
+        !tt::try_str_reserve(rec.path, it->second.path.size()) ||
+        !tt::try_str_reserve(rec.rw_pass, it->second.rw_pass.size()) ||
+        !tt::try_str_reserve(rec.ro_pass, it->second.ro_pass.size())) {
+        pthread_mutex_unlock(&g_svrapi.mu);
+        return ERR_NOT_ENOUGH_MEM_;
+    }
+    rec = it->second;
     pthread_mutex_unlock(&g_svrapi.mu);
 
     size_t need = share_record_size(sLevel, rec);
@@ -2855,8 +2872,9 @@ static WINAPI DWORD tt_svr_NetShareSetInfo(const char *pszServer, const char *ps
     } else {
         return ERR_INVALID_LEVEL_;
     }
+    std::string key = str_lower(name);
     pthread_mutex_lock(&g_svrapi.mu);
-    auto it = g_svrapi.shares.find(str_lower(name));
+    auto it = g_svrapi.shares.find(key);
     if (it == g_svrapi.shares.end()) {
         pthread_mutex_unlock(&g_svrapi.mu);
         return NERR_NetNameNotFound_;
@@ -2888,8 +2906,19 @@ static WINAPI DWORD tt_svr_NetAccessAdd(const char *pszServer, short sLevel, cha
         std::string ug(al[i].acl_ugname, strnlen(al[i].acl_ugname, sizeof(al[i].acl_ugname)));
         rec.acls.emplace_back(ug, al[i].acl_access);
     }
+    std::string key = str_lower(res);
     pthread_mutex_lock(&g_svrapi.mu);
-    g_svrapi.access[str_lower(res)] = std::move(rec);
+    auto it = g_svrapi.access.find(key);
+    if (it != g_svrapi.access.end()) {
+        it->second = std::move(rec);
+    } else {
+        constexpr size_t kAccessNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, SvrAccessRec>);
+        if (!tt::try_alloc_probe(kAccessNodeBytes)) {
+            pthread_mutex_unlock(&g_svrapi.mu);
+            return ERR_NOT_ENOUGH_MEM_;
+        }
+        g_svrapi.access.emplace(std::move(key), std::move(rec));
+    }
     pthread_mutex_unlock(&g_svrapi.mu);
     return NERR_Success_;
 }
@@ -2899,8 +2928,9 @@ static WINAPI DWORD tt_svr_NetAccessDel(const char *pszServer, char *pszResource
     (void)pszServer;
     std::string res;
     if (!read_cstr(pszResource, res, 512) || res.empty()) return ERR_INVALID_PARAM_;
+    std::string key = str_lower(res);
     pthread_mutex_lock(&g_svrapi.mu);
-    size_t erased = g_svrapi.access.erase(str_lower(res));
+    size_t erased = g_svrapi.access.erase(key);
     pthread_mutex_unlock(&g_svrapi.mu);
     return erased ? NERR_Success_ : NERR_ResourceNotFound_;
 }
@@ -2914,8 +2944,9 @@ static WINAPI DWORD tt_svr_NetAccessGetInfo(const char *pszServer, char *pszReso
     if (!read_cstr(pszResource, res, 512) || res.empty() ||
         !pcbTotalAvail || !tt_mem_writable(pcbTotalAvail, sizeof(unsigned short)))
         return ERR_INVALID_PARAM_;
+    std::string key = str_lower(res);
     pthread_mutex_lock(&g_svrapi.mu);
-    auto it = g_svrapi.access.find(str_lower(res));
+    auto it = g_svrapi.access.find(key);
     if (it == g_svrapi.access.end()) {
         pthread_mutex_unlock(&g_svrapi.mu);
         return NERR_ResourceNotFound_;
@@ -2966,8 +2997,9 @@ static WINAPI DWORD tt_svr_NetAccessSetInfo(const char *pszServer, char *pszReso
         std::string ug(al[i].acl_ugname, strnlen(al[i].acl_ugname, sizeof(al[i].acl_ugname)));
         new_acls.emplace_back(std::move(ug), al[i].acl_access);
     }
+    std::string key = str_lower(res);
     pthread_mutex_lock(&g_svrapi.mu);
-    auto it = g_svrapi.access.find(str_lower(res));
+    auto it = g_svrapi.access.find(key);
     if (it == g_svrapi.access.end()) {
         pthread_mutex_unlock(&g_svrapi.mu);
         return NERR_ResourceNotFound_;
@@ -3334,23 +3366,30 @@ struct OLE_OBJECTDESCRIPTOR_ {
 
 static WINAPI HRESULT tt_ConvertObjDescriptor(const OLE_OBJECTDESCRIPTOR_ *pSrc, OLE_OBJECTDESCRIPTOR_ **ppDst)
 {
-    if (!pSrc || !tt_mem_readable(pSrc, sizeof(OLE_OBJECTDESCRIPTOR_))) {
+    ULONG cb = 0;
+    if (!pSrc || !tt_mem_readable(pSrc, sizeof(OLE_OBJECTDESCRIPTOR_)) ||
+        !tt_peek_copy(&cb, &pSrc->cbSize, sizeof(cb))) {
         p3_raise_av(0, pSrc);
         return E_POINTER_;
     }
-    if (!ppDst || !tt_mem_writable(ppDst, sizeof(*ppDst))) {
+    if (!ppDst || !tt_mem_writable(ppDst, sizeof(*ppDst)) ||
+        !tt_poke(ppDst, (OLE_OBJECTDESCRIPTOR_ *)nullptr)) {
         p3_raise_av(1, ppDst);
         return E_POINTER_;
     }
-    *ppDst = nullptr;
-    ULONG cb = pSrc->cbSize;
     if (cb < sizeof(OLE_OBJECTDESCRIPTOR_) || !tt_mem_readable(pSrc, cb))
         return E_INVALIDARG_;
     if (!tt::try_alloc_probe(cb)) return E_OUTOFMEMORY_;
     void *dst = tt_CoTaskMemAlloc(cb);
     if (!dst) return E_OUTOFMEMORY_;
-    memcpy(dst, pSrc, cb);
-    *ppDst = (OLE_OBJECTDESCRIPTOR_ *)dst;
+    if (!tt_peek_copy(dst, pSrc, cb)) {
+        tt_CoTaskMemFree(dst);
+        return E_INVALIDARG_;
+    }
+    if (!tt_poke(ppDst, (OLE_OBJECTDESCRIPTOR_ *)dst)) {
+        tt_CoTaskMemFree(dst);
+        return E_POINTER_;
+    }
     return S_OK_;
 }
 
@@ -3773,6 +3812,10 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         pthread_mutex_lock(&mu_);
         std::vector<CifRefPtr<CifCompData>> v;
+        if (!tt::try_vec_grow(v, comps_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY_;
+        }
         for (const auto &kv : comps_) v.push_back(kv.second);
         pthread_mutex_unlock(&mu_);
         IEnumCifComponents_ *en = new (std::nothrow) EnumCifComponentsObj(std::move(v));
@@ -3785,8 +3828,9 @@ public:
         *p = nullptr;
         std::string s;
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
+        std::string key = str_lower(s);
         pthread_mutex_lock(&mu_);
-        auto it = comps_.find(str_lower(s));
+        auto it = comps_.find(key);
         CifRefPtr<CifCompData> sp = (it != comps_.end()) ? it->second : CifRefPtr<CifCompData>();
         pthread_mutex_unlock(&mu_);
         if (!sp) return E_FAIL_;
@@ -3836,8 +3880,19 @@ public:
         CifRefPtr<CifCompData> c(new (std::nothrow) CifCompData());
         if (!c) return E_OUTOFMEMORY_;
         c->id = s;
+        std::string key = str_lower(s);
         pthread_mutex_lock(&mu_);
-        comps_[str_lower(s)] = c;
+        auto it = comps_.find(key);
+        if (it != comps_.end()) {
+            it->second = c;
+        } else {
+            constexpr size_t kCompNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, CifRefPtr<CifCompData>>);
+            if (!tt::try_alloc_probe(kCompNodeBytes)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY_;
+            }
+            comps_.emplace(std::move(key), c);
+        }
         pthread_mutex_unlock(&mu_);
         ICifComponent_ *comp = new (std::nothrow) CifComponentObj(std::move(c));
         if (!comp) return E_OUTOFMEMORY_;
@@ -3857,8 +3912,9 @@ public:
     HRESULT WINAPI DeleteComponent(const char *id) override {
         std::string s;
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
+        std::string key = str_lower(s);
         pthread_mutex_lock(&mu_);
-        size_t e = comps_.erase(str_lower(s));
+        size_t e = comps_.erase(key);
         pthread_mutex_unlock(&mu_);
         return e ? S_OK_ : E_FAIL_;
     }
@@ -4081,7 +4137,17 @@ public:
         std::string s;
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
         pthread_mutex_lock(&mu_);
-        actions_[s] = action;
+        auto it = actions_.find(s);
+        if (it != actions_.end()) {
+            it->second = action;
+        } else {
+            constexpr size_t kActNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, DWORD>);
+            if (!tt::try_alloc_probe(kActNodeBytes)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY_;
+            }
+            actions_.emplace(std::move(s), action);
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK_;
     }

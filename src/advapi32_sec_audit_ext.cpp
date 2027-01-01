@@ -120,6 +120,7 @@ constexpr ULONG ACTRL_ACCESS_PROTECTED_     = 0x00000001u;
 constexpr ULONG TRUSTEE_ACCESS_ALLOWED_     = 0x00000001u;
 constexpr ULONG TRUSTEE_ACCESS_EXPLICIT_    = 0x00000001u;
 
+extern "C" WINAPI void *tt_LocalFree(void *h);
 using SaveLastError = tt::KeepLastError;
 
 template <typename Fn>
@@ -1688,18 +1689,22 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
                                        void **pp_sd)
 {
     SaveLastError sle;
-    if (!pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd))) return ERR_INVALID_PARAMETER_;
-    *pp_sd = nullptr;
+    void *nul = nullptr;
+    if (!pp_sd || !tt_mem_writable(pp_sd, sizeof(*pp_sd)) || !tt_probe_poke_copy(pp_sd, &nul, sizeof(nul)))
+        return ERR_INVALID_PARAMETER_;
 
     sid_buf osid = {}, gsid = {};
     bool has_owner = false, has_group = false;
     if (owner_name) {
         std::u16string ow;
+        bool oom = false;
         if constexpr (std::is_same_v<C, WCHAR>) {
-            if (!safe_read_wstr(owner_name, 256, ow)) return ERR_INVALID_PARAMETER_;
+            if (!tt_peek_guest_wstr(owner_name, ow, false, &oom))
+                return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
         } else {
             std::string oa;
-            if (!safe_read_astr(owner_name, 256, oa)) return ERR_INVALID_PARAMETER_;
+            if (!tt_peek_guest_astr(owner_name, oa, false, &oom))
+                return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
             ow = tt_acp_to_u16(oa);
         }
         if (!ow.empty()) {
@@ -1709,11 +1714,14 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
     }
     if (group_name) {
         std::u16string gr;
+        bool oom = false;
         if constexpr (std::is_same_v<C, WCHAR>) {
-            if (!safe_read_wstr(group_name, 256, gr)) return ERR_INVALID_PARAMETER_;
+            if (!tt_peek_guest_wstr(group_name, gr, false, &oom))
+                return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
         } else {
             std::string ga;
-            if (!safe_read_astr(group_name, 256, ga)) return ERR_INVALID_PARAMETER_;
+            if (!tt_peek_guest_astr(group_name, ga, false, &oom))
+                return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
             gr = tt_acp_to_u16(ga);
         }
         if (!gr.empty()) {
@@ -1751,7 +1759,10 @@ static DWORD convert_access_to_sd_impl(const ACTRL_ALIST_S_<C, T> *acc_list,
     void *out = tt_local_alloc(blob.size(), false);
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
     memcpy(out, blob.data(), blob.size());
-    *pp_sd = out;
+    if (!tt_probe_poke_copy(pp_sd, &out, sizeof(out))) {
+        tt_LocalFree(out);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -1945,11 +1956,17 @@ static DWORD get_access_perms_impl(const C *obj_name, int obj_type, const C *pro
         arr[i].lpAccessPermissionName = dst;
         sp += ((len + 1) * sizeof(C) + 7u) & ~7u;
     }
-    *pc_entries = (ULONG)count;
-    *pp_info = arr;
-    *pc_ctrl = 0;
-    *pp_ctrl = nullptr;
-    *pf_flags = 0 /* ACTRL_ACCESS_NO_OPTIONS */;
+    ULONG cnt = (ULONG)count, z_ctrl = 0;
+    ACTRL_CONTROL_INFO_S_<C> *z_pctrl = nullptr;
+    DWORD z_flags = 0 /* ACTRL_ACCESS_NO_OPTIONS */;
+    if (!tt_probe_poke_copy(pc_entries, &cnt, sizeof(cnt)) ||
+        !tt_probe_poke_copy(pc_ctrl, &z_ctrl, sizeof(z_ctrl)) ||
+        !tt_probe_poke_copy(pp_ctrl, &z_pctrl, sizeof(z_pctrl)) ||
+        !tt_probe_poke_copy(pf_flags, &z_flags, sizeof(z_flags)) ||
+        !tt_probe_poke_copy(pp_info, &arr, sizeof(arr))) {
+        tt_LocalFree(blk);
+        return ERR_INVALID_PARAMETER_;
+    }
     return ERR_SUCCESS_;
 }
 

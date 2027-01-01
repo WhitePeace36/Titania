@@ -17,6 +17,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_raise.h"
 #include "util/guid.h"
 #include "util/guid_hash.h"
 #include "util/io_threads.h"
@@ -1831,18 +1832,30 @@ static WINAPI LONG tt_RpcMgmtSetCancelTimeout(LONG timeout)
 
 static WINAPI LONG tt_RpcNetworkIsProtseqValidA(const char *ps)
 {
-    if (!ps || !*ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    std::string l = rpc_lower(ps);
+    if (!ps) return RPC_S_INVALID_RPC_PROTSEQ;
+    std::string s;
+    bool oom = false;
+    if (!tt_peek_guest_astr(ps, s, false, &oom))
+        return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_RPC_PROTSEQ;
+    if (s.empty()) return RPC_S_INVALID_RPC_PROTSEQ;
+    std::string l = rpc_lower(s.c_str());
     /* Win11 26100 knows ncacn_http; ncadg_ip_udp (gone) and anything else is RPC_S_INVALID_RPC_PROTSEQ */
     if (l == "ncalrpc" || l == "ncacn_np" || l == "ncacn_ip_tcp" || l == "ncacn_http") return RPC_S_OK_LOCAL;
     return RPC_S_INVALID_RPC_PROTSEQ;
 }
 static WINAPI LONG tt_RpcNetworkIsProtseqValidW(const WCHAR *ps)
 {
-    /* Win11 26100 reads the string unchecked: NULL faults */
+    /* Win11 26100 reads the string unchecked: NULL or unmapped faults */
     if (!ps) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return RPC_S_INVALID_RPC_PROTSEQ; }
-    if (!*ps) return RPC_S_INVALID_RPC_PROTSEQ;
-    return tt_RpcNetworkIsProtseqValidA(rpc_from_w(ps).c_str());
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(ps, ws, false, &oom)) {
+        if (oom) return RPC_S_OUT_OF_MEMORY_;
+        tt_raise_guest_fault(false);
+        return RPC_S_INVALID_RPC_PROTSEQ;
+    }
+    if (ws.empty()) return RPC_S_INVALID_RPC_PROTSEQ;
+    return tt_RpcNetworkIsProtseqValidA(rpc_from_w(reinterpret_cast<const WCHAR *>(ws.c_str())).c_str());
 }
 static WINAPI LONG tt_RpcNetworkInqProtseqsA(RPC_PROTSEQ_VECTORA_ **out)
 {

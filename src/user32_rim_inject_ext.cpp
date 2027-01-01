@@ -1519,7 +1519,16 @@ static WINAPI NTSTATUS tt_RIMSetExtendedDeviceProperty(HANDLE hDevice, const voi
 
     pthread_mutex_lock(&g_rim_lock);
     ExtPropKey key{ (uintptr_t)hDevice, prop_id };
-    g_ext_dev_props[key] = std::move(blob);
+    auto it = g_ext_dev_props.find(key);
+    if (it != g_ext_dev_props.end()) {
+        it->second = std::move(blob);
+    } else {
+        if (!tt::try_hash_insert_probe(g_ext_dev_props)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            return RIM_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        g_ext_dev_props.emplace(key, std::move(blob));
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return RIM_STATUS_SUCCESS;
 }
@@ -2413,7 +2422,17 @@ static WINAPI BOOL tt_ReportInertia(
 
     pthread_mutex_lock(&g_rim_lock);
     prune_dead_windows_locked();
-    g_window_inertia[w] = std::move(st);
+    auto it = g_window_inertia.find(w);
+    if (it != g_window_inertia.end()) {
+        it->second = std::move(st);
+    } else {
+        if (!tt::try_hash_insert_probe(g_window_inertia)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_window_inertia.emplace(w, std::move(st));
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2435,7 +2454,17 @@ static WINAPI BOOL tt_ReportPointerDeviceInertia(
     st.timestamp_100ns = tt_qpc_fast_100ns();
 
     pthread_mutex_lock(&g_rim_lock);
-    g_dev_inertia[(uintptr_t)hDevice] = std::move(st);
+    auto it = g_dev_inertia.find((uintptr_t)hDevice);
+    if (it != g_dev_inertia.end()) {
+        it->second = std::move(st);
+    } else {
+        if (!tt::try_hash_insert_probe(g_dev_inertia)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_dev_inertia.emplace((uintptr_t)hDevice, std::move(st));
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2447,7 +2476,17 @@ static WINAPI BOOL tt_SetCursorContents(HCURSOR hCurDst, HCURSOR hCurSrc)
         return FALSE;
     }
     pthread_mutex_lock(&g_rim_lock);
-    g_cursor_contents[(uintptr_t)hCurDst] = hCurSrc;
+    auto it = g_cursor_contents.find((uintptr_t)hCurDst);
+    if (it != g_cursor_contents.end()) {
+        it->second = hCurSrc;
+    } else {
+        if (!tt::try_hash_insert_probe(g_cursor_contents)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_cursor_contents.emplace((uintptr_t)hCurDst, hCurSrc);
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }
@@ -2609,16 +2648,25 @@ static WINAPI BOOL tt_UpdateWindowInputSinkHints(HWND hwnd, const void *pHints)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(pHints, sizeof(WINDOW_INPUT_SINK_HINTS_))) {
+    WINDOW_INPUT_SINK_HINTS_ hints = {};
+    if (!tt_probe_peek_copy(&hints, pHints, sizeof hints)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    WINDOW_INPUT_SINK_HINTS_ hints = {};
-    memcpy(&hints, pHints, sizeof hints);
 
     pthread_mutex_lock(&g_rim_lock);
     prune_dead_windows_locked();
-    g_window_input_sink_hints[w] = hints;
+    auto it = g_window_input_sink_hints.find(w);
+    if (it != g_window_input_sink_hints.end()) {
+        it->second = hints;
+    } else {
+        if (!tt::try_hash_insert_probe(g_window_input_sink_hints)) {
+            pthread_mutex_unlock(&g_rim_lock);
+            tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_window_input_sink_hints.emplace(w, hints);
+    }
     pthread_mutex_unlock(&g_rim_lock);
     return TRUE;
 }

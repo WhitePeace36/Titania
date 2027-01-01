@@ -16,6 +16,7 @@
 #define TT_AUDIO_KEEP_H
 
 #include "../wasapi_com.h"
+#include "guest_copy.h"
 #include "titania.h"
 #include <unistd.h>
 #include <algorithm>
@@ -231,7 +232,12 @@ public:
         return true;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { *out = nullptr; return E_NOINTERFACE; }
+    HRESULT WINAPI QueryInterface(const GUID &, void **out) override
+    {
+        void *nul = nullptr;
+        if (!out || !tt_poke_copy(out, &nul, sizeof(nul))) return E_POINTER;
+        return E_NOINTERFACE;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
@@ -239,13 +245,21 @@ public:
         if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI GetBufferSize(UINT32 *frames) override { *frames = size_; return S_OK; }
+    HRESULT WINAPI GetBufferSize(UINT32 *frames) override
+    {
+        UINT32 sz = size_;
+        return (frames && tt_poke_copy(frames, &sz, sizeof(sz))) ? S_OK : E_POINTER;
+    }
     HRESULT WINAPI __attribute__((no_stack_protector)) GetCurrentPadding(UINT32 *frames) override
     {
-        StandInGuard l(lock_);
-        advance();
-        *frames = (UINT32)held_;
-        return S_OK;
+        if (!frames) return E_POINTER;
+        UINT32 h = 0;
+        {
+            StandInGuard l(lock_);
+            advance();
+            h = (UINT32)held_;
+        }
+        return tt_poke_copy(frames, &h, sizeof(h)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI __attribute__((no_stack_protector)) Start() override
     {

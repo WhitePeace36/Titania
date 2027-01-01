@@ -491,9 +491,9 @@ static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c
 }
 static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, LPWSTR *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = NULL;
-    if (!id || !tt_mem_readable(id, sizeof(GUID))) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (LPWSTR)NULL)) return E_INVALIDARG;
+    GUID gid{};
+    if (!id || !tt_peek_copy(&gid, id, sizeof(gid))) return E_INVALIDARG;
     if ((f & 0x200u /* KF_FLAG_NOT_PARENT_RELATIVE */) && !(f & 0x400u /* KF_FLAG_DEFAULT_PATH */)) return E_INVALIDARG;
     if (f & 0x80000000u /* KF_FLAG_ALIAS_ONLY */) return E_INVALIDARG;   /* Win11: rejected for every folder */
     if (!valid_shell_tok(tok)) { tt_set_last_error(0); return (LONG)0x80070006u; } /* E_HANDLE */
@@ -562,7 +562,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     bool dont_verify = (f & 0x4000u /* KF_FLAG_DONT_VERIFY */) != 0;
     bool def_path = (f & 0x0400u /* KF_FLAG_DEFAULT_PATH */) != 0;
     for (const auto &k : kf) {
-        if (memcmp(&k.id, id, sizeof(GUID)) != 0) continue;
+        if (memcmp(&k.id, &gid, sizeof(GUID)) != 0) continue;
         /* Win11 26100 (shell32:shellpath:1990,2001): the X64 program folders are not supported for 32-bit
          * programs on 64-bit Windows: return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND). */
         if (sizeof(void *) == 4 && k.x64_only) return (LONG)0x80070002u;
@@ -583,8 +583,8 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     }
     if (!found) {
         HRESULT chr = E_FAIL;
-        if (tt_custom_kf_get_path(id, f, out, &chr)) return chr;
-        if (tt_shell_known_is_virtual(id)) return E_FAIL;
+        if (tt_custom_kf_get_path(&gid, f, out, &chr)) return chr;
+        if (tt_shell_known_is_virtual(&gid)) return E_FAIL;
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     }
     WCHAR *w = tt_u2w(p, -1);
@@ -593,21 +593,29 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     LPWSTR res = (LPWSTR)tt_CoTaskMemAlloc(l);
     if (!res) { free(w); return E_OUTOFMEMORY; }
     memcpy(res, w, l); free(w);
-    *out = res;
+    if (!tt_poke(out, res)) { tt_CoTaskMemFree(res); return E_INVALIDARG; }
     return S_OK;
 }
 static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, const void *sa)
 {
     (void)h;
-    if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
-    bool qualified = ((p[0] && p[1] == u':' && p[2] == u'\\') ||
-                      (p[0] == u'\\' && p[1] == u'\\'));
+    if (!p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    std::u16string wp;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, wp, false, &oom)) {
+        DWORD err = oom ? 8u : 998u /* ERROR_NOACCESS */;
+        tt_set_last_error(err);
+        return (LONG)err;
+    }
+    if (wp.empty()) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    bool qualified = ((wp.size() >= 3 && wp[0] && wp[1] == u':' && wp[2] == u'\\') ||
+                      (wp.size() >= 2 && wp[0] == u'\\' && wp[1] == u'\\'));
     if (!qualified) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
-    for (LPCWSTR q = p; *q; ++q)
-        if (*q == u'/') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return ERROR_PATH_NOT_FOUND; }
+    for (char16_t ch : wp)
+        if (ch == u'/') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return ERROR_PATH_NOT_FOUND; }
     tt_sa_copy own;   /* one copy for every folder of the way */
     if (DWORD bad = own.check(sa)) { tt_set_last_error(bad); return (LONG)bad; }
-    char *a = tt_w2u(p, -1);
+    char *a = tt_w2u(reinterpret_cast<const WCHAR *>(wp.c_str()), -1);
     if (!a) { tt_set_last_error(8); return 8; }
     /* "C:\dir\NUL": the folders above it, never a folder NUL, and success, as CreateDirectory */
     char dev[8];
@@ -630,8 +638,16 @@ static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)
 }   /* shell32 #165 */
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa)
 {
-    if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
-    WCHAR *w = tt_acp2w(p, -1);
+    if (!p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    std::string ap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(p, ap, false, &oom)) {
+        DWORD err = oom ? 8u : 998u /* ERROR_NOACCESS */;
+        tt_set_last_error(err);
+        return (LONG)err;
+    }
+    if (ap.empty()) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
+    WCHAR *w = tt_acp2w(ap.c_str(), -1);
     if (!w) { tt_set_last_error(8); return 8; }
     LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r;
 }

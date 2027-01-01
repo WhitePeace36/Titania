@@ -27,6 +27,7 @@
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/guest_probe.h"
 #include "cab.h"
 #include "com_server.h"
 #include "oaidl.h"
@@ -6720,12 +6721,18 @@ static int evaluate(DWORD h, const ustr &c)
 static WINAPI int tt_MsiEvaluateConditionW(DWORD h, const WCHAR *c)
 {
     if (!remote_of(h, O_PACKAGE) && !pkg(h)) return 3;
-    return c ? evaluate(h, wz(c)) : 2;
+    if (!c) return 2;
+    ustr cw;
+    if (!tt_peek_guest_wstr(c, cw)) return 3;
+    return evaluate(h, cw);
 }
 static WINAPI int tt_MsiEvaluateConditionA(DWORD h, const char *c)
 {
     if (!remote_of(h, O_PACKAGE) && !pkg(h)) return 3;
-    return c ? evaluate(h, ansi_to_u16(c)) : 2;
+    if (!c) return 2;
+    std::string ca;
+    if (!tt_peek_guest_astr(c, ca)) return 3;
+    return evaluate(h, ansi_to_u16(ca.c_str()));
 }
 
 static UINT do_action(DWORD h, const ustr &a)
@@ -6743,23 +6750,42 @@ static WINAPI UINT tt_MsiDoActionW(DWORD h, const WCHAR *a)
 {
     if (!a) return ERROR_INVALID_PARAMETER;
     if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
-    return do_action(h, wz(a));
+    ustr aw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(a, aw, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    return do_action(h, aw);
 }
 static WINAPI UINT tt_MsiDoActionA(DWORD h, const char *a)
 {
     if (!a) return ERROR_INVALID_PARAMETER;
     if (!remote_of(h, O_PACKAGE) && !pkg(h)) return ERROR_INVALID_HANDLE;
-    return do_action(h, ansi_to_u16(a));
+    std::string aa;
+    bool oom = false;
+    if (!tt_peek_guest_astr(a, aa, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    return do_action(h, ansi_to_u16(aa.c_str()));
 }
 static WINAPI UINT tt_MsiSequenceW(DWORD h, const WCHAR *t, int mode)
 {
-    if (!t || !*t || mode != 0) return ERROR_INVALID_PARAMETER;
-    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_sequence(rh, wz(t), mode);
+    if (!t || mode != 0) return ERROR_INVALID_PARAMETER;
+    ustr tw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(t, tw, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (tw.empty()) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_sequence(rh, tw, mode);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    return p->sequence(wz(t));
+    return p->sequence(tw);
 }
-static WINAPI UINT tt_MsiSequenceA(DWORD h, const char *t, int mode) { if (!t || !*t || mode != 0) return ERROR_INVALID_PARAMETER; ustr w = ansi_to_u16(t); return tt_MsiSequenceW(h, wc(w), mode); }
+static WINAPI UINT tt_MsiSequenceA(DWORD h, const char *t, int mode)
+{
+    if (!t || mode != 0) return ERROR_INVALID_PARAMETER;
+    std::string ta;
+    bool oom = false;
+    if (!tt_peek_guest_astr(t, ta, false, &oom)) return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (ta.empty()) return ERROR_INVALID_PARAMETER;
+    ustr w = ansi_to_u16(ta.c_str());
+    return tt_MsiSequenceW(h, wc(w), mode);
+}
 
 static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
 {

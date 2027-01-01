@@ -8,6 +8,8 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/win_path.h"
 #include <vector>
 
@@ -406,24 +408,39 @@ static WINAPI HRESULT tt_PathCchRenameExtension(WCHAR *path, size_t cch, const W
 
 static WINAPI BOOL tt_PathCchIsRoot(const WCHAR *path)
 {
-    return tt_win_path_is_root<WCHAR, true>(path) ? TRUE : FALSE;
+    std::u16string wp;
+    if (!path || !tt_peek_guest_wstr(path, wp)) return FALSE;
+    return tt_win_path_is_root<WCHAR, true>(reinterpret_cast<const WCHAR *>(wp.c_str())) ? TRUE : FALSE;
 }
 static WINAPI HRESULT tt_PathCchSkipRoot(const WCHAR *path, const WCHAR **end)
 {
-    if (!path || !*path || !end) return E_INVALIDARG;
-    ptrdiff_t r = tt_win_path_root_len<WCHAR, true>(path);
+    if (!path || !end || !tt_mem_writable(end, sizeof(*end))) return E_INVALIDARG;
+    std::u16string wp;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, wp, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (wp.empty()) return E_INVALIDARG;
+    ptrdiff_t r = tt_win_path_root_len<WCHAR, true>(reinterpret_cast<const WCHAR *>(wp.c_str()), wp.size());
     if (r < 0) return E_INVALIDARG;
-    *end = path + r;
+    if (!tt_poke(end, path + r)) return E_INVALIDARG;
     return S_OK;
 }
 static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
-    if (!path[0]) { path[0] = 0; return E_INVALIDARG; }         /* any failure empties the buffer (Win11) */
-    ptrdiff_t r = tt_win_path_strip_root_len<WCHAR, true>(path, cch);
-    if (r < 0 || (size_t)r >= cch) { path[0] = 0; return E_INVALIDARG; }
-    if (!path[r]) return S_FALSE;
-    path[r] = 0;
+    std::u16string wp;
+    tt_probe_str_status st = tt_peek_cstr_u16(path, wp, cch, false);
+    if (st == TT_PROBE_STR_OOM) return E_OUTOFMEMORY;
+    if (st == TT_PROBE_STR_FAULT || st == TT_PROBE_STR_NULL) return E_INVALIDARG;
+    if (st == TT_PROBE_STR_TOO_LONG) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr_n(path, cch, wp, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    }
+    WCHAR nul = 0;
+    if (wp.empty()) { (void)tt_poke_copy(path, &nul, sizeof(nul)); return E_INVALIDARG; }         /* any failure empties the buffer (Win11) */
+    ptrdiff_t r = tt_win_path_strip_root_len<WCHAR, true>(reinterpret_cast<const WCHAR *>(wp.c_str()), wp.size());
+    if (r < 0 || (size_t)r >= cch) { (void)tt_poke_copy(path, &nul, sizeof(nul)); return E_INVALIDARG; }
+    if ((size_t)r == wp.size()) return S_FALSE;
+    if (!tt_poke_copy(path + r, &nul, sizeof(nul))) return E_INVALIDARG;
     return S_OK;
 }
 static WINAPI HRESULT tt_PathCchStripPrefix(WCHAR *path, size_t cch)

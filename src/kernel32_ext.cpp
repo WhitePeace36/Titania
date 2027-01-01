@@ -250,9 +250,15 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNum
     if (__builtin_expect(!tt_probe_write_range(p, sizeof *p, &pst), 0))
         if (!proc_num_fault_ms(p, pst)) return;
     DWORD cpu = tt_current_cpu_rdtscp_ms();
-    p->Group = 0;
-    p->Number = (BYTE)cpu;
-    p->Reserved = 0;
+    static_assert(sizeof(PROCESSOR_NUMBER_) == 4 &&
+                  offsetof(PROCESSOR_NUMBER_, Group) == 0 &&
+                  offsetof(PROCESSOR_NUMBER_, Number) == 2 &&
+                  offsetof(PROCESSOR_NUMBER_, Reserved) == 3, "PROCESSOR_NUMBER layout");
+    uint32_t val = (uint32_t)(uint8_t)cpu << 16;
+    while (__builtin_expect(!tt_poke(reinterpret_cast<uint32_t *>(p), val), 0)) {
+        pst = (NTSTATUS)0xC0000005;
+        if (!tt_probe_write_range(p, sizeof *p, &pst) && !proc_num_fault_ms(p, pst)) return;
+    }
 }
 
 /* ProcThreadAttributeList: Win11 ABI layout (shared with spawn.cpp CreateProcess). */
