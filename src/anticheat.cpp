@@ -952,11 +952,33 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         std::string udir;
         sigset_t mask;
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
-        ULONG_PTR saved_stack_base = 0, saved_stack_limit = 0, saved_dealloc_stack = 0;
+        uint64_t saved_pthread_id = 0;
         DWORD saved_gdi_tid = 0;
         uint8_t *seeded_frame = nullptr;
         uint8_t saved_frame[0x100] = {};
         alignas(16) uint64_t dummy_ret_frame[16] = {};
+        uint64_t *win_ret_frame = nullptr;
+        uint64_t saved_win_ret_frame[16] = {};
+        struct EosSdt1Guard {
+            uint8_t *slot = nullptr;
+            uint8_t saved[32] = {};
+            void hide(void *sdt) {
+                if (!sdt) return;
+                uint8_t *s1 = (uint8_t *)sdt + 0x20u;
+                uintptr_t lim = 0;
+                memcpy(&lim, s1 + 0x10u, sizeof lim);
+                if (!lim) return;
+                memcpy(saved, s1, sizeof saved);
+                memset(s1, 0, sizeof saved);
+                slot = s1;
+            }
+            void restore() {
+                if (!slot) return;
+                memcpy(slot, saved, sizeof saved);
+                slot = nullptr;
+            }
+            ~EosSdt1Guard() { restore(); }
+        } eos_sdt1_guard;
         extern void tt_ldr_eos_begin(void);     /* loader.cpp */
         extern void tt_ldr_eos_restore(void);   /* loader.cpp */
         struct EosLdrGuard { ~EosLdrGuard() { tt_ldr_eos_restore(); } } eos_ldr_guard;
@@ -981,21 +1003,18 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 saved_tid = *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR));
                 saved_real_tid = *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR));
                 saved_gdi_tid = *(DWORD *)(teb + 0x7F4);
-                saved_stack_base = *(ULONG_PTR *)(teb + TEB_StackBase);
-                saved_stack_limit = *(ULONG_PTR *)(teb + TEB_StackLimit);
-                saved_dealloc_stack = *(ULONG_PTR *)(teb + TEB_DeallocationStack);
-                uintptr_t sp = (uintptr_t)&saved_tid;
-                ULONG_PTR lim = (ULONG_PTR)((sp - 0x40000ULL) & ~0xFFFULL);
-                *(ULONG_PTR *)(teb + TEB_StackBase) = (ULONG_PTR)((sp + 0x10000ULL) & ~0xFFFULL);
-                *(ULONG_PTR *)(teb + TEB_StackLimit) = lim;
-                *(ULONG_PTR *)(teb + TEB_DeallocationStack) = lim;
+                saved_pthread_id = *(uint64_t *)(teb + 0x3A0);
+                /* Keep main_thread's real low Windows user stack in TEB.StackBase/StackLimit/DeallocationStack. */
                 *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
                 *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = (ULONG_PTR)orig_tid;
                 *(DWORD *)(teb + 0x7F4) = orig_tid;
+                *(uint64_t *)(teb + 0x3A0) = (uint64_t)pthread_self();
                 extern void tt_unixlib_preload_shim();
                 tt_unixlib_preload_shim();
                 extern void *tt_wine_syscall_table(void);
-                *(void **)(teb + 0x370) = tt_wine_syscall_table();
+                void *sdt = tt_wine_syscall_table();
+                *(void **)(teb + 0x370) = sdt;
+                eos_sdt1_guard.hide(sdt);
                 tt_ldr_eos_begin();
                 replay_main_exe_via_ntdll();
             } else {
@@ -1067,15 +1086,24 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 uint64_t rip = stubs ? (uint64_t)(uintptr_t)(stubs + 32u * (unsigned)mv_ssn + 0x14u) : 0ull;
                 void *call5 = __atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE);
                 uint64_t ldr_ret = call5 ? (uint64_t)((uintptr_t)call5 + 48u) : rip;
-                /* dummy_ret_frame lives on this thread's stack inside [StackLimit, StackBase); slot [1] has
-                 * (rsp & 0xF) == 8 (Win64 ABI on syscall entry) with [rsp] = real post-call PC in ntdll.dll .text. */
-                uintptr_t sp_live = (uintptr_t)&dummy_ret_frame[1];
-                dummy_ret_frame[1] = ldr_ret;
-                dummy_ret_frame[8] = 0ull;
-                dummy_ret_frame[9] = 0ull;
+                /* Seed return frame inside parked main_thread's real low Windows user stack [StackLimit, StackBase)
+                 * (slot [1] has (rsp & 0xF) == 8, [rsp] = real post-call PC in ntdll.dll .text); restored after k32/kb. */
+                ULONG_PTR win_sb = *(ULONG_PTR *)(teb + TEB_StackBase);
+                ULONG_PTR win_sl = *(ULONG_PTR *)(teb + TEB_StackLimit);
+                uint64_t *rf = dummy_ret_frame;
+                if (win_sb > win_sl && win_sb - win_sl >= 0x200u) {
+                    win_ret_frame = (uint64_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
+                    memcpy(saved_win_ret_frame, win_ret_frame, sizeof saved_win_ret_frame);
+                    memset(win_ret_frame, 0, sizeof saved_win_ret_frame);
+                    rf = win_ret_frame;
+                }
+                uintptr_t sp_live = (uintptr_t)&rf[1];
+                rf[1] = ldr_ret;
+                rf[8] = 0ull;
+                rf[9] = 0ull;
                 uint64_t rax = (uint64_t)(unsigned)mv_ssn, rcx = rip, rdx = ~0ull, r10 = 0x40ull;
                 uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull;
-                uint64_t rbp = (uint64_t)(uintptr_t)&dummy_ret_frame[8];
+                uint64_t rbp = (uint64_t)(uintptr_t)&rf[8];
                 uint32_t scid = (uint32_t)mv_ssn, rflags = 0u, mxcsr = 0x1f80u;
                 memcpy(frame + 0x00, &rax, 8);
                 memcpy(frame + 0x10, &rcx, 8);
@@ -1105,6 +1133,10 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             tt_eos_call_on_stack((void *)((uintptr_t)(seeded_frame - 0x40u) & ~(uintptr_t)15u), +run_fb, &pctx);
             memcpy(seeded_frame, saved_frame, sizeof saved_frame);
             seeded_frame = nullptr;
+            if (win_ret_frame) {
+                memcpy(win_ret_frame, saved_win_ret_frame, sizeof saved_win_ret_frame);
+                win_ret_frame = nullptr;
+            }
         } else {
             if (gs_borrowed && tt_debug) {
                 extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
@@ -1112,17 +1144,16 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             }
             tt_builtin_file_back_dlls_cb(k32_kb, 2, gs_borrowed ? +after_core_dll : nullptr, &actx);
         }
-        /* Phase 3: restore full LDR + file-back GUI DLLs on initial Linux stack with TEB+0x378 unseeded. */
+        /* Phase 3: restore full LDR + SDT[1] + file-back GUI DLLs on initial Linux stack with TEB+0x378 unseeded. */
         tt_ldr_eos_restore();
+        eos_sdt1_guard.restore();
         tt_builtin_file_back_dlls_cb(gui_dlls, 3, nullptr, nullptr);
         if (gs_borrowed) {
             uint8_t *teb = (uint8_t *)game_main_teb;
             *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
             *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;
-            *(ULONG_PTR *)(teb + TEB_StackBase) = saved_stack_base;
-            *(ULONG_PTR *)(teb + TEB_StackLimit) = saved_stack_limit;
-            *(ULONG_PTR *)(teb + TEB_DeallocationStack) = saved_dealloc_stack;
+            *(uint64_t *)(teb + 0x3A0) = saved_pthread_id;
             /* Keep GS = game_main_teb on parked host-only TID==PID (Proton never zeroes GS on orig thread;
              * bound_thread == NULL and tt_sud_sp == NULL keep TID==PID host-only). */
             if (!sigs_unblocked) eos_sigprocmask(SIG_SETMASK, &mask, NULL);

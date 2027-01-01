@@ -1897,10 +1897,24 @@ static inline thread_teb_host *thread_teb_host_of(tt_thread *t) { return (thread
 
 #if TT_64
 extern bool tt_eos_teb_arena_reserved;   /* kernel32_vm.cpp: [0x7FDE0000, 0x7FFE0000) PROT_NONE */
-static constexpr uintptr_t EOS_TEB_ARENA_LO = 0x7FDE0000u;
-static constexpr uintptr_t EOS_TEB_SLOTS_HI = 0x7FFDE000u;   /* 1 guard page [0x7FFDE000, 0x7FFDF000) below PEB at 0x7FFDF000 */
-static constexpr unsigned  EOS_TEB_SLOTS    = (unsigned)((EOS_TEB_SLOTS_HI - EOS_TEB_ARENA_LO) / TEB_SIZE);   /* 255 slots */
+static constexpr uintptr_t EOS_TEB_ARENA_LO  = 0x7FDE0000u;
+static constexpr uintptr_t EOS_TEB_SLOTS_HI  = 0x7FFDE000u;   /* 1 guard page [0x7FFDE000, 0x7FFDF000) below PEB at 0x7FFDF000 */
+static constexpr uintptr_t EOS_TEB_MAIN_ADDR = 0x7FFC0000u;   /* 64 KiB-aligned main TEB (matching Proton) */
+static constexpr unsigned  EOS_TEB_SLOTS     = (unsigned)((EOS_TEB_SLOTS_HI - EOS_TEB_ARENA_LO) / TEB_SIZE);   /* 255 slots */
+static constexpr unsigned  EOS_TEB_LO_SLOTS  = (unsigned)((EOS_TEB_MAIN_ADDR - EOS_TEB_ARENA_LO) / TEB_SIZE) + 1u;   /* 241 slots: [0x7FDE0000..0x7FFC0000] */
 static_assert(EOS_TEB_SLOTS == 255u && EOS_TEB_ARENA_LO + (uintptr_t)EOS_TEB_SLOTS * TEB_SIZE == EOS_TEB_SLOTS_HI);
+static_assert((EOS_TEB_MAIN_ADDR & 0xFFFFu) == 0u && EOS_TEB_LO_SLOTS == 241u);
+static inline uintptr_t eos_teb_slot_addr(unsigned si)
+{
+    return si < EOS_TEB_LO_SLOTS ? (EOS_TEB_MAIN_ADDR - (uintptr_t)si * TEB_SIZE)
+                                 : (EOS_TEB_MAIN_ADDR + (uintptr_t)(si - EOS_TEB_LO_SLOTS + 1u) * TEB_SIZE);
+}
+static inline int eos_teb_addr_slot(uintptr_t a)
+{
+    if (a < EOS_TEB_ARENA_LO || a >= EOS_TEB_SLOTS_HI || (a & (TEB_SIZE - 1u)) != 0u) return -1;
+    return a <= EOS_TEB_MAIN_ADDR ? (int)((EOS_TEB_MAIN_ADDR - a) / TEB_SIZE)
+                                  : (int)(EOS_TEB_LO_SLOTS + (a - EOS_TEB_MAIN_ADDR) / TEB_SIZE - 1u);
+}
 static pthread_mutex_t eos_teb_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t eos_teb_used[4];
 static uint64_t eos_teb_dirty[4];
@@ -1930,7 +1944,7 @@ static uint8_t *eos_teb_slot_alloc(void)
     pthread_mutex_unlock(&eos_teb_lock);
     tt_nosuspend_leave();
     if (si >= 0) {
-        uint8_t *teb = (uint8_t *)(EOS_TEB_SLOTS_HI - (uintptr_t)(si + 1) * TEB_SIZE);
+        uint8_t *teb = (uint8_t *)eos_teb_slot_addr((unsigned)si);
         if (tt_eos_mprotect(teb, TEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
             if (__builtin_expect(need_zero, 0)) memset(teb, 0, TEB_SIZE);
             extern void tt_vm_gen_bump(void);
@@ -1960,8 +1974,9 @@ static void eos_teb_slot_free(uint8_t *teb)
     }
     extern void tt_vm_gen_bump(void);
     uintptr_t a = (uintptr_t)teb;
-    if (a >= EOS_TEB_ARENA_LO && a < EOS_TEB_SLOTS_HI && ((EOS_TEB_SLOTS_HI - a) % TEB_SIZE) == 0) {
-        unsigned si = (unsigned)((EOS_TEB_SLOTS_HI - a) / TEB_SIZE) - 1u;
+    int slot = eos_teb_addr_slot(a);
+    if (slot >= 0) {
+        unsigned si = (unsigned)slot;
         if (si < EOS_TEB_SLOTS) {
             bool cleared = (madvise(teb, TEB_SIZE, MADV_DONTNEED) == 0);
             if (tt_eos_mprotect(teb, TEB_SIZE, PROT_NONE) != 0) cleared = false;
@@ -2203,20 +2218,23 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + (TT_64 ? 0x1260 : 0xBFC)) = t->teb + (TT_64 ? 0x1268 : 0xC00);
     *(tt_thread **)(t->teb + 0x1FF8) = t;
 #if TT_64
-    /* Wine/Proton ntdll_thread_data/amd64_thread_data fields: TEB+0x33c (mxcsr = 0x1f80),
-     * TEB+0x340 (syscall_dispatch_selector = 1 BLOCK), TEB+0x370 (syscall_table),
-     * TEB+0x378 (64-byte aligned syscall_frame on SYSSTACK). */
+    /* Wine/Proton ntdll_thread_data/amd64_thread_data fields: TEB+0x328 (frame_size),
+     * TEB+0x33c (mxcsr = 0x1f80), TEB+0x340 (syscall_dispatch_selector = 1 BLOCK),
+     * TEB+0x370 (syscall_table), TEB+0x378 (64-byte aligned syscall_frame on SYSSTACK),
+     * TEB+0x3A0 (pthread_id, set in thread_bind), TEB+0x3A8 (kernel_stack base). */
     extern void *tt_wine_syscall_table(void);
+    *(uint32_t *)(t->teb + 0x328) = (tt_xstate_flags() & TT_XS_AVX) ? 0x400u : 0x300u;
     *(uint32_t *)(t->teb + 0x33c) = 0x1f80u;
     *(uint8_t *)(t->teb + 0x340) = 1u;
     *(void **)(t->teb + 0x370) = tt_wine_syscall_table();
     uint8_t *wframe = blk + SYSSTACK_TOTAL - 0x400;
-    memset(wframe, 0, 0x300);
+    memset(wframe, 0, 0x400);
     *(uint64_t *)(wframe + 0x78) = 0x33ull;
     *(uint64_t *)(wframe + 0x80) = 0x202ull;
     *(uint64_t *)(wframe + 0x90) = 0x2bull;
     *(uint32_t *)(wframe + 0xd8) = 0x1f80u;
     *(void **)(t->teb + 0x378) = wframe;
+    *(void **)(t->teb + 0x3A8) = blk + SYSSTACK_GUARD;
 #endif
 #if !TT_64
     /* WoW64 TEB64 companion immediately below TEB32 (teb64 + 0x2000 == teb32). */
@@ -2458,6 +2476,9 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb, bool already_listed = f
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
 #endif
     t->pthread = pthread_self();
+#if TT_64
+    *(uint64_t *)(t->teb + 0x3A0) = (uint64_t)t->pthread;
+#endif
     const pid_t tid = (pid_t)syscall(SYS_gettid);
     teb_ids_fill(t, tt_win_id(getpid()), tt_win_id(tid));
     thread_bind_stack(t, prog_sb);

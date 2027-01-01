@@ -25,6 +25,7 @@
 int fake_eac_client(void) { return 77; }
 #elif ROLE == 4 || ROLE == 5
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -728,7 +729,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
-                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29")) && hdr_ok && orig && p3 && gs_ok) {
+                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29") || getenv("TT_V19_LOG_P30")) && hdr_ok && orig && p3 && gs_ok) {
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
                     unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0, rbp = 0, rax = 0, rcx = 0, rdx = 0, r10 = 0;
                     unsigned int scid = 0;
@@ -963,9 +964,14 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     if (getenv("TT_V19_LOG_P29")) {
                         uintptr_t live_sp = (uintptr_t)&line;
                         uintptr_t wf_addr = (uintptr_t)wf;
-                        unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
-                        unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
-                        int on_init_stk = (slim && sbase > slim && live_sp >= slim && live_sp < sbase) ? 1 : 0;
+                        int on_init_stk = 0;
+                        pthread_attr_t pa;
+                        if (pthread_getattr_np(pthread_self(), &pa) == 0) {
+                            void *slo = NULL; size_t ssz = 0;
+                            if (pthread_attr_getstack(&pa, &slo, &ssz) == 0 && slo && ssz)
+                                on_init_stk = (live_sp >= (uintptr_t)slo && live_sp < (uintptr_t)slo + ssz) ? 1 : 0;
+                            pthread_attr_destroy(&pa);
+                        }
                         int on_sys_stk  = (wf_addr && live_sp < wf_addr && (wf_addr - live_sp) < 0x40000u && !on_init_stk) ? 1 : 0;
                         int frame_seeded = (wf && rip != 0ull && scid == 0x28u) ? 1 : 0;
                         int sdt_dlsym_ok = 0, ucall14_ok = 0, no_prot_none = 1;
@@ -1017,6 +1023,52 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                         }
                         snprintf(line, sizeof line, "V19_P29 %s on_init_stk=%d on_sys_stk=%d frame_seeded=%d rip_ok=%d rsp_ok=%d sdt_dlsym_ok=%d ucall14_ok=%d no_prot_none=%d\n",
                                  dll, on_init_stk, on_sys_stk, frame_seeded, rip_ok, rsp_ok, sdt_dlsym_ok, ucall14_ok, no_prot_none);
+                        v19_log_line(logp, line);
+                    }
+                    if (getenv("TT_V19_LOG_P30") && (!strcmp(dll, "kernel32.dll") || !strcmp(dll, "kernelbase.dll"))) {
+                        uintptr_t live_sp = (uintptr_t)&line;
+                        uintptr_t wf_addr = (uintptr_t)wf;
+                        uint32_t frame_sz = *(const uint32_t *)(gs + 0x328);
+                        uint64_t teb_pt = *(const uint64_t *)(gs + 0x3A0);
+                        uintptr_t kstack = *(const uintptr_t *)(gs + 0x3A8);
+                        unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
+                        unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
+                        int teb_64k_ok = (gs == 0x7FFC0000ul && (gs & 0xFFFFul) == 0) ? 1 : 0;
+                        int teb328_ok  = (frame_sz >= 0x300u && (frame_sz & 63u) == 0) ? 1 : 0;
+                        int teb3a0_ok  = (teb_pt == (uint64_t)pthread_self()) ? 1 : 0;
+                        int teb3a8_ok  = (kstack != 0 && wf_addr > kstack && live_sp >= kstack && live_sp <= wf_addr) ? 1 : 0;
+                        int win_stk_ok = (slim && sbase > slim && sbase < 0x700000000000ull &&
+                                          rsp >= slim && rsp + 8ull <= sbase && (rsp & 0xFu) == 8u &&
+                                          !(live_sp >= slim && live_sp < sbase)) ? 1 : 0;
+                        int sdt1_empty_ok = 0, arg_mul8_ok = 0, kued_wine_ok = 0;
+                        uint8_t *teb370 = *(uint8_t **)(gs + 0x370);
+                        if (teb370) {
+                            void *st1 = *(void **)(teb370 + 0x20);
+                            uintptr_t lim1 = *(const uintptr_t *)(teb370 + 0x30);
+                            void *at1 = *(void **)(teb370 + 0x38);
+                            sdt1_empty_ok = (!st1 && lim1 == 0 && !at1) ? 1 : 0;
+                            uintptr_t lim0 = *(const uintptr_t *)(teb370 + 0x10);
+                            const uint8_t *at0 = *(const uint8_t *const *)(teb370 + 0x18);
+                            if (at0 && lim0 > 0x28u && at0[0x0f] == 8u && at0[0x18] == 48u && at0[0x28] == 80u)
+                                arg_mul8_ok = 1;
+                        }
+                        uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
+                        uint8_t *kued = nt ? find_export_named(nt, "KiUserExceptionDispatcher") : NULL;
+                        if (kued) {
+                            static const uint8_t want_wine_mid[] = {
+                                0x48, 0x85, 0xC0, 0x74, 0x0D,
+                                0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00,
+                                0x48, 0x89, 0xE2, 0xFF, 0xD0,
+                                0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00,
+                                0x48, 0x89, 0xE2,
+                            };
+                            if (kued[0] == 0xFC && kued[1] == 0x48 && kued[2] == 0x8B && kued[3] == 0x05 &&
+                                memcmp(kued + 8, want_wine_mid, sizeof want_wine_mid) == 0 &&
+                                kued[0x25] == 0xE8 && kued[0x2A] == 0xCC)
+                                kued_wine_ok = 1;
+                        }
+                        snprintf(line, sizeof line, "V19_P30 %s teb_64k_ok=%d teb328_ok=%d teb3a0_ok=%d teb3a8_ok=%d win_stk_ok=%d sdt1_empty_ok=%d arg_mul8_ok=%d kued_wine_ok=%d\n",
+                                 dll, teb_64k_ok, teb328_ok, teb3a0_ok, teb3a8_ok, win_stk_ok, sdt1_empty_ok, arg_mul8_ok, kued_wine_ok);
                         v19_log_line(logp, line);
                     }
                 }
@@ -1106,15 +1158,20 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     uintptr_t live_sp = (uintptr_t)&gline;
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
                     uintptr_t wf_addr = (uintptr_t)wf;
-                    unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
-                    unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
                     unsigned long long rip = 0;
                     unsigned int scid = 0;
                     if (wf) {
                         memcpy(&rip, wf + 0x70, 8);
                         memcpy(&scid, wf + 0xb0, 4);
                     }
-                    int on_init_stk = (slim && sbase > slim && live_sp >= slim && live_sp < sbase) ? 1 : 0;
+                    int on_init_stk = 0;
+                    pthread_attr_t pa;
+                    if (pthread_getattr_np(pthread_self(), &pa) == 0) {
+                        void *slo = NULL; size_t ssz = 0;
+                        if (pthread_attr_getstack(&pa, &slo, &ssz) == 0 && slo && ssz)
+                            on_init_stk = (live_sp >= (uintptr_t)slo && live_sp < (uintptr_t)slo + ssz) ? 1 : 0;
+                        pthread_attr_destroy(&pa);
+                    }
                     int on_sys_stk  = (wf_addr && live_sp < wf_addr && (wf_addr - live_sp) < 0x40000u && !on_init_stk) ? 1 : 0;
                     int frame_seeded = (wf && rip != 0ull && scid == 0x28u) ? 1 : 0;
                     snprintf(gline, sizeof gline, "V19_P29_GUI %s on_init_stk=%d on_sys_stk=%d frame_seeded=%d\n",

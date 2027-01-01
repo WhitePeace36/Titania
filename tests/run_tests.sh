@@ -9914,20 +9914,19 @@ run "test_h50_p1_uni3_c_com9_1440 (Bug Hunt 50 H50-UNI-03 batch C tt::SelfPin<T>
 run "test_h50_p1_uni8_hash_a_1440 (Bug Hunt 50 H50-UNI-08 hash probe unification onto tt::try_hash_insert_probe across 18 subsystems)" "TEST_H50_P1_UNI8_HASH_A_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_uni8_hash_a_1440.exe
 run "test_h50_p1_d3d10_rem_1440 (Bug Hunt 50 P1 d3d10/wpcap/devenum/dwrite_text/mf_ext/mfplat/mfsource/wmvcore/mshtml_xhr/winrt/registry/mshtml_dom)" "TEST_H50_P1_D3D10_REM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_d3d10_rem_1440.exe
 run "test_h50_p1_abi5_tail_1440 (Bug Hunt 50 H50-ABI-01/05, H50-UNI-03/04/08, H48-PRF-07 tail across 14 modules)" "TEST_H50_P1_ABI5_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h50_p1_abi5_tail_1440.exe
-run "test_p0_bodycam_eac_p11_1440 (BODYCAM-EAC-P11: ntdll.so BIND_NOW/no-PLT + 14 Wine 11 exports + __wine_syscall_dispatcher, e_lfanew=0x80 + preserved ImageBase=0x180000000, call [0x7FFE1000] syscall stubs, dlopen(kernel32.so) ordering)" "TEST_P0_BODYCAM_EAC_P11_1440 OK" python3 -I -c '
+run "test_p0_bodycam_eac_p11_1440 (BODYCAM-EAC-P11: ntdll.so SYMBOLIC + lazy PLT/GOT + 14 Wine 11 exports + __wine_syscall_dispatcher, e_lfanew=0x80 + preserved ImageBase=0x180000000, call [0x7FFE1000] syscall stubs, dlopen(kernel32.so) ordering)" "TEST_P0_BODYCAM_EAC_P11_1440 OK" python3 -I -c '
 import os, shutil, struct, subprocess, sys, tempfile
 x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
 def fail(m): print("FAIL: " + m); sys.exit(1)
 ntso = os.path.abspath("../ntdll.so")
 dyn = subprocess.check_output(["readelf", "-d", ntso], text=True)
-if "BIND_NOW" not in dyn or "SYMBOLIC" not in dyn or "Flags: NOW" not in dyn:
-    fail("ntdll.so missing SYMBOLIC/BIND_NOW/NOW: " + dyn)
-if "JMPREL" in dyn or "PLTRELSZ" in dyn:
-    fail("ntdll.so still has PLT/JMPREL: " + dyn)
+if "SYMBOLIC" not in dyn or "PLTGOT" not in dyn or "JMPREL" not in dyn or "PLTRELSZ" not in dyn:
+    fail("ntdll.so missing SYMBOLIC/PLTGOT/JMPREL/PLTRELSZ: " + dyn)
+if "BIND_NOW" in dyn or "Flags: NOW" in dyn:
+    fail("ntdll.so unexpectedly has BIND_NOW: " + dyn)
 secs = subprocess.check_output(["readelf", "-SW", ntso], text=True)
-for line in secs.splitlines():
-    if " .plt " in line or " .plt.got " in line or " .plt.sec " in line:
-        fail("ntdll.so has .plt section: " + line)
+if not any(" .plt " in line or " .plt.sec " in line for line in secs.splitlines()):
+    fail("ntdll.so missing .plt section")
 syms = set(line.split()[-1] for line in subprocess.check_output(["nm", "-D", "--defined-only", ntso], text=True).splitlines() if line.strip())
 need_syms = (
     "RtlGetCurrentPeb", "wine_server_alloc_object_attributes",
@@ -11012,7 +11011,10 @@ relro_idx = sec_idx[".data.rel.ro"]
 if sym_sec.get("__wine_unix_call_funcs") != relro_idx:
     fail("__wine_unix_call_funcs not in .data.rel.ro: got %r want %r" % (sym_sec.get("__wine_unix_call_funcs"), relro_idx))
 if x64:
-    for nm in ("__tt_wine_sdt", "nt_service_table", "w32_service_table"):
+    data_idx = sec_idx.get(".data")
+    if not data_idx or sym_sec.get("__tt_wine_sdt") != data_idx:
+        fail("__tt_wine_sdt not in RW .data: got %r want %r" % (sym_sec.get("__tt_wine_sdt"), data_idx))
+    for nm in ("nt_service_table", "w32_service_table"):
         if sym_sec.get(nm) != relro_idx:
             fail("%s not in .data.rel.ro: got %r want %r" % (nm, sym_sec.get(nm), relro_idx))
     rel_out = subprocess.check_output(["readelf", "-rW", ntso], text=True)
@@ -11058,6 +11060,73 @@ try:
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P29_1440 OK")
+'
+run "test_bodycam_p30_1440 (Bodycam Pass 30: ArgumentTable=nargs*8, RW .data __tt_wine_sdt + dynamic win32u SDT[1], ntdll.so lazy PLT/GOT, TEB 64KiB 0x7FFC0000 + +0x328/+0x3A0/+0x3A8, real Win user stack f_rsp, Proton 11 KUED)" "TEST_BODYCAM_P30_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+ntso = os.path.abspath("../ntdll.so")
+dyn = subprocess.check_output(["readelf", "-dW", ntso], text=True)
+for need in ("SYMBOLIC", "PLTGOT", "JMPREL", "PLTRELSZ"):
+    if need not in dyn: fail("ntdll.so missing %s in PT_DYNAMIC" % need)
+if "BIND_NOW" in dyn or "Flags: NOW" in dyn:
+    fail("ntdll.so must not be BIND_NOW: " + dyn)
+sec_out = subprocess.check_output(["readelf", "-SW", ntso], text=True)
+sec_idx = {}
+for line in sec_out.splitlines():
+    m = re.match(r"\s*\[\s*(\d+)\]\s+(\S+)", line)
+    if m: sec_idx[m.group(2)] = m.group(1)
+if ".plt" not in sec_idx and ".plt.sec" not in sec_idx:
+    fail("ntdll.so missing .plt/.plt.sec section")
+if ".data.rel.ro" not in sec_idx or ".data" not in sec_idx:
+    fail("ntdll.so missing .data.rel.ro or .data")
+sym_out = subprocess.check_output(["readelf", "-sW", ntso], text=True)
+sym_sec = {}
+for line in sym_out.splitlines():
+    parts = line.split()
+    if len(parts) >= 8 and parts[0].endswith(":"):
+        sym_sec[parts[7]] = parts[6]
+if sym_sec.get("__wine_unix_call_funcs") != sec_idx[".data.rel.ro"]:
+    fail("__wine_unix_call_funcs not in .data.rel.ro")
+if x64:
+    if sym_sec.get("__tt_wine_sdt") != sec_idx[".data"]:
+        fail("__tt_wine_sdt not in RW .data: got %r want %r" % (sym_sec.get("__tt_wine_sdt"), sec_idx[".data"]))
+    for nm in ("nt_service_table", "w32_service_table"):
+        if sym_sec.get(nm) != sec_idx[".data.rel.ro"]:
+            fail("%s not in .data.rel.ro" % nm)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p30_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p30"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p30 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_BODYCAM_P30_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p30-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    ep30 = base_env.copy()
+    ep30.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_LOG_P30": "1"})
+    rp30 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p30"],
+                          env=ep30, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp30.returncode != 0:
+        fail("--eos-p30 failed rc=%d out=%r err=%r log=%r" % (rp30.returncode, rp30.stdout, rp30.stderr, ltxt))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        want = "V19_P30 %s teb_64k_ok=1 teb328_ok=1 teb3a0_ok=1 teb3a8_ok=1 win_stk_ok=1 sdt1_empty_ok=1 arg_mul8_ok=1 kued_wine_ok=1" % dll
+        if want not in ltxt:
+            fail("%s P30 invariant failed (expected %r): %r" % (dll, want, ltxt))
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P30_1440 OK")
 '
 par_flush
 par_flush_serial

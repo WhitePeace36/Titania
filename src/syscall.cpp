@@ -386,6 +386,10 @@ __attribute__((constructor)) static void w32_export_tab_register(void) { tt_regi
 static pthread_mutex_t w32_init_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool w32_ready;
 #ifdef __x86_64__
+static bool w32_sdt_registered;
+bool tt_win32u_sdt_registered(void) { return __atomic_load_n(&w32_sdt_registered, __ATOMIC_ACQUIRE); }
+#endif
+#ifdef __x86_64__
 static void w32_fill_table_pages(void);
 #endif
 void tt_win32u_init(void)
@@ -586,14 +590,14 @@ static constexpr auto make_wine_arg_table(const T (&list)[N])
 {
     struct { uint8_t b[N]; } r{};
     for (size_t i = 0; i < N; i++)
-        r.b[i] = list[i].nargs > 4 ? (uint8_t)((list[i].nargs - 4) * 8) : 0u;
+        r.b[i] = list[i].nargs > 0 ? (uint8_t)(list[i].nargs * 8) : 0u;
     return r;
 }
 static constexpr auto nt_wine_args_init = make_wine_arg_table(sc_list);
 static constexpr auto w32_wine_args_init = make_wine_arg_table(w32_list);
 static wine_service_table wine_sdt[4] = {
     { tt_nt_dispatch_table, nullptr, NSYS, nt_wine_args_init.b },
-    { tt_w32_dispatch_table, nullptr, NW32, w32_wine_args_init.b },
+    { nullptr, nullptr, 0, nullptr },
     { nullptr, nullptr, 0, nullptr },
     { nullptr, nullptr, 0, nullptr },
 };
@@ -863,6 +867,16 @@ static void w32_fill_table_pages(void)
         w32_table_filled = true;
     }
     pthread_mutex_unlock(&table_lock);
+}
+void tt_win32u_register_sdt(void)
+{
+    wine_sdt[1].service_table = tt_w32_dispatch_table;
+    wine_sdt[1].arg_table = w32_wine_args_init.b;
+    __atomic_store_n(&wine_sdt[1].service_limit, (uintptr_t)NW32, __ATOMIC_RELEASE);
+    __atomic_store_n(&w32_sdt_registered, true, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    extern void tt_unixlib_register_win32u_sdt(void);
+    tt_unixlib_register_win32u_sdt();
 }
 /* ProcessInstrumentationCallback (instrcb.cpp): while a callback is set every system call stub (ntdll and win32u)
  * goes through tt_instr_nt_entry; the stubs of exports that are no system calls on Windows keep their builtin.

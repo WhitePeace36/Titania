@@ -149,14 +149,14 @@ typedef struct {
 #define TT_64 1
 #endif
 __attribute__((used, visibility("hidden"))) const uint8_t __tt_nt_arg_table[] = {
-#define TT_SYSCALL(n, name, a) ((a) > 4 ? (uint8_t)(((a) - 4) * 8) : 0u),
-#define TT_SYSCALL_NOSTUB(n, name, a) ((a) > 4 ? (uint8_t)(((a) - 4) * 8) : 0u),
+#define TT_SYSCALL(n, name, a) ((a) > 0 ? (uint8_t)((a) * 8) : 0u),
+#define TT_SYSCALL_NOSTUB(n, name, a) ((a) > 0 ? (uint8_t)((a) * 8) : 0u),
 #include "syscall_table.inc"
 #undef TT_SYSCALL
 #undef TT_SYSCALL_NOSTUB
 };
 __attribute__((used, visibility("hidden"))) const uint8_t __tt_w32_arg_table[] = {
-#define TT_WIN32U(name, a) ((a) > 4 ? (uint8_t)(((a) - 4) * 8) : 0u),
+#define TT_WIN32U(name, a) ((a) > 0 ? (uint8_t)((a) * 8) : 0u),
 #include "win32u_table.inc"
 #undef TT_WIN32U
 };
@@ -231,9 +231,11 @@ static void *const w32_service_table[TT_W32_NW32] = {
 #include "win32u_table.inc"
 #undef TT_WIN32U
 };
-static const tt_wine_sdt_t __tt_wine_sdt[4] = {
+/* KeServiceDescriptorTable lives in RW .data (matching Proton 11.0); SDT[0] is statically relocated before
+ * _dl_debug_state, while SDT[1] starts empty and is registered via KeAddSystemServiceTable when win32u loads. */
+__attribute__((used, section(".data"))) static tt_wine_sdt_t __tt_wine_sdt[4] = {
     { nt_service_table, NULL, TT_NT_NSYS, __tt_nt_arg_table },
-    { w32_service_table, NULL, TT_W32_NW32, __tt_w32_arg_table },
+    { NULL, NULL, 0, NULL },
     { NULL, NULL, 0, NULL },
     { NULL, NULL, 0, NULL },
 };
@@ -253,6 +255,11 @@ __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_syscall_d
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_unix_call_disp_hits;
 extern char __tt_ucall_call_site[], __tt_ucall_call_ret[], __tt_ucall_fallback[];
 void *__tt_get_syscall_table(void) { return (void *)__tt_wine_sdt; }
+unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx);
+void __tt_register_win32u_sdt(void)
+{
+    KeAddSystemServiceTable((void *)w32_service_table, NULL, TT_W32_NW32, (void *)__tt_w32_arg_table, 1u);
+}
 void __tt_init_syscall_tables(void *const *host_nt, uint32_t nt_cnt, void *const *host_w32, uint32_t w32_cnt,
                               void *instr_fn, void *const *raw_nt, void *const *raw_w32, void *ensure_fn)
 {
@@ -335,7 +342,10 @@ __asm__(
     "    jae .Lsc_bad\n"
     "    movq 0x18(%r11), %rbx\n"
     "    movzbl (%rbx,%rax), %ebx\n"
-    "    movq 0x00(%r11), %r11\n"
+    "    subl $0x20, %ebx\n"
+    "    ja 0f\n"
+    "    xorl %ebx, %ebx\n"
+    "0:  movq 0x00(%r11), %r11\n"
     "    movq (%r11,%rax,8), %r11\n"
     "    testq %r11, %r11\n"
     "    jz .Lsc_bad\n"
@@ -554,7 +564,10 @@ __asm__(
     "    popq %rdx\n"
     "    popq %rsi\n"
     "    popq %rdi\n"
-    "1:  leal 0x2f(%rax), %r10d\n"
+    "1:  subl $0x20, %eax\n"
+    "    ja 10f\n"
+    "    xorl %eax, %eax\n"
+    "10: leal 0x2f(%rax), %r10d\n"
     "    andl $-16, %r10d\n"
     "    subq %r10, %rsp\n"
     "    cmpl $8, %eax\n"
@@ -894,7 +907,23 @@ unsigned int wine_server_fd_to_handle(int fd, unsigned int acc, unsigned int att
 int wine_server_handle_to_fd(void *h, unsigned int acc, int *fd, unsigned int *opts) { (void)h; (void)acc; if (fd) *fd = -1; if (opts) *opts = 0; return (int)0xC0000002u; }
 int wine_server_send_fd(int fd) { (void)fd; return -1; }
 NTSTATUS ntdll_unmount_device(void *h) { (void)h; return 0xC0000002u; }
-unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx) { (void)f; (void)c; (void)lim; (void)a; (void)idx; return 0; }
+unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx)
+{
+#ifdef __x86_64__
+    if (idx >= 4u || !f || !lim) return 0u;
+    void *const *expected = NULL;
+    if (!__atomic_compare_exchange_n(&__tt_wine_sdt[idx].service_table, &expected, (void *const *)f,
+                                     0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 0u;
+    __tt_wine_sdt[idx].counter_table = c;
+    __tt_wine_sdt[idx].arg_table = (const uint8_t *)a;
+    __atomic_store_n(&__tt_wine_sdt[idx].service_limit, (uintptr_t)lim, __ATOMIC_RELEASE);
+    return 1u;
+#else
+    (void)f; (void)c; (void)lim; (void)a; (void)idx;
+    return 0u;
+#endif
+}
 void ntdll_add_syscall_debug_info(unsigned int idx, const char *mod, const char *name) { (void)idx; (void)mod; (void)name; }
 const char *ntdll_get_build_dir(void) { return NULL; }
 const char *ntdll_get_data_dir(void) { return NULL; }

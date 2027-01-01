@@ -190,6 +190,7 @@ static void check_x64_p29(HMODULE nt, int is_eos)
     const struct wine_sdt_entry *sdt = *(const struct wine_sdt_entry *const *)(teb + 0x370);
     CHECK(sdt != NULL && sdt[0].service_table != NULL && sdt[0].service_limit >= 0x1E9u && sdt[0].arg_table != NULL,
           "TEB+0x370 wine_sdt[0] invalid");
+    CHECK(LoadLibraryA("win32u.dll") != NULL, "LoadLibraryA(win32u.dll) failed");
     CHECK(sdt != NULL && sdt[1].service_table != NULL && sdt[1].service_limit >= 1000u && sdt[1].arg_table != NULL,
           "TEB+0x370 wine_sdt[1] invalid");
     if (!sdt || !sdt[0].service_table) return;

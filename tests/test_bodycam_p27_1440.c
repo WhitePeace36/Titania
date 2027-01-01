@@ -47,10 +47,11 @@ static int check_teb370_sdt(void)
     if (*(const uint32_t *)(teb + 0x33c) != 0x1F80u) return 0;
     const struct wine_sdt_entry *sdt = *(const struct wine_sdt_entry *const *)(teb + 0x370);
     if (!sdt) return 0;
-    /* Entry 0: ntdll service table; Entry 1: win32u service table */
+    /* Entry 0: ntdll service table; Entry 1: win32u service table (populated on win32u.dll load) */
     if (!sdt[0].service_table || sdt[0].service_limit < 0x1D0u || !sdt[0].arg_table) return 0;
+    (void)LoadLibraryA("win32u.dll");
     if (!sdt[1].service_table || sdt[1].service_limit == 0 || !sdt[1].arg_table) return 0;
-    /* Verify Wine x64 ArgumentTable encoding: stack-arg bytes (nargs > 4 ? (nargs - 4) * 8 : 0) */
+    /* Verify Wine 11 x64 ArgumentTable encoding: total arg bytes (nargs * 8) */
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     const uint8_t *pClose = nt ? (const uint8_t *)(void *)GetProcAddress(nt, "NtClose") : NULL;
     const uint8_t *pMap   = nt ? (const uint8_t *)(void *)GetProcAddress(nt, "NtMapViewOfSection") : NULL;
@@ -58,8 +59,8 @@ static int check_teb370_sdt(void)
         uint32_t ssn_c = 0, ssn_m = 0;
         memcpy(&ssn_c, pClose + 4, 4);
         memcpy(&ssn_m, pMap + 4, 4);
-        if (ssn_c >= sdt[0].service_limit || sdt[0].arg_table[ssn_c] != 0u) return 0;
-        if (ssn_m >= sdt[0].service_limit || sdt[0].arg_table[ssn_m] != 48u) return 0; /* (10 - 4) * 8 */
+        if (ssn_c >= sdt[0].service_limit || sdt[0].arg_table[ssn_c] != 8u) return 0;  /* 1 * 8 */
+        if (ssn_m >= sdt[0].service_limit || sdt[0].arg_table[ssn_m] != 80u) return 0; /* 10 * 8 */
     }
     /* TEB+0x378 syscall_frame must be non-null & 64B-aligned */
     uint8_t *wf = *(uint8_t **)(teb + 0x378);

@@ -234,6 +234,7 @@ extern "C" char tt_syscall_fast_dispatch[];
 extern void tt_syscall_update_dispatcher(void *fn);
 extern void tt_syscall_get_dispatch_tables(void *const **, uint32_t *, void *const **, uint32_t *, void **, void *const **, void *const **);
 extern void tt_syscall_set_wine_sdt(void *sdt);
+extern bool tt_win32u_sdt_registered(void);
 #endif
 #ifdef __x86_64__
 static const uint8_t ntdll_unixlib_sentinel = 0;
@@ -271,6 +272,8 @@ ntdll_get_counters_fn shim_get_counters_fn; /* __tt_ntdll_get_counters resolved 
 void *shim_sig_trampolines[8];       /* 0:sys 1:fault 2:trap 3:int 4:usr1 5:quit 6:fpe 7:abrt inside ntdll.so */
 void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.so */
 #ifdef __x86_64__
+using ntdll_reg_w32_sdt_fn = void (*)(void);
+ntdll_reg_w32_sdt_fn shim_reg_w32_sdt_fn; /* __tt_register_win32u_sdt inside ntdll.so */
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
 void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
 void *shim_ucall_sites[3];           /* 0:call_site 1:call_ret 2:fallback inside ntdll.so */
@@ -325,6 +328,10 @@ void record_shim(void *h)
         if (void *sdt = get_sdt())
             tt_syscall_set_wine_sdt(sdt);
     }
+    auto reg_w32 = (ntdll_reg_w32_sdt_fn)dlsym(h, "__tt_register_win32u_sdt");
+    __atomic_store_n(&shim_reg_w32_sdt_fn, reg_w32, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (reg_w32 && tt_win32u_sdt_registered()) reg_w32();
     if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
         set_disp((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
@@ -431,6 +438,12 @@ void *tt_unixlib_syscall_dispatcher(void)
 {
     return __atomic_load_n(&shim_syscall_dispatcher, __ATOMIC_ACQUIRE);
 }
+#ifdef __x86_64__
+void tt_unixlib_register_win32u_sdt(void)
+{
+    if (auto fn = __atomic_load_n(&shim_reg_w32_sdt_fn, __ATOMIC_ACQUIRE)) fn();
+}
+#endif
 #ifdef __x86_64__
 /* Async-signal-safe fallback for seh.cpp when a non-TEB host thread (GS_BASE==0), zeroed TEB+0x378,
  * or invalid/NULL/NX unixcall table/slot faults inside ntdll.so's straight-line dispatchers. */

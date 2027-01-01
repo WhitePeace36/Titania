@@ -2525,8 +2525,10 @@ enum : uint32_t {
     SH_IMP_DESC_OFF     = 0x20u,  /* IMAGE_IMPORT_DESCRIPTOR[2] (DIR_IMPORT) */
     SH_IMP_DLL_OFF      = 0x48u,  /* "user32.dll\0" */
     SH_IMP_BYNAME_OFF   = 0x54u,  /* IMAGE_IMPORT_BY_NAME: hint(2) + "WaitForInputIdle\0" */
-    NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
-    NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
+    NT_KUED_CALL_OFF      = 0x29, /* x64 KiUserExceptionDispatcher E8 rel32 call offset (Windows 10/11) */
+    NT_KUED_LEN           = 0x30, /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
+    NT_KUED_WINE_CALL_OFF = 0x25, /* x64 KiUserExceptionDispatcher E8 rel32 call offset (Proton 11 wine_sig) */
+    NT_KUED_WINE_LEN      = 0x2B, /* x64 KiUserExceptionDispatcher Proton 11 total bytes (<= NT_KUED_LEN) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
     NT_DATA_WOW64_EXC_OFF = 0x20, /* x64 ntdll!Wow64PrepareForException pointer in .data page (NULL) */
     NT_DATA_UNIXCALL_OFF = 0x30,  /* ntdll!__wine_unix_call_dispatcher pointer in .data page */
@@ -5515,7 +5517,7 @@ static constexpr uint8_t nt_ldr_head[NT_BODY_JMP] = {
     0xFC,                                     /* 22: cld */
     0x90,                                     /* 23: nop (24B straight-line) */
 };
-static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
+static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva, bool wine_sig = false)
 {
     memset(at, 0xCC, 0x1000);
     auto emit = [&](uint32_t off, uint32_t slot_off) {
@@ -5553,29 +5555,50 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     {
         static_assert(NT_DATA_WOW64_EXC_OFF + 8 <= NT_DATA_FLTUSED_OFF, "Wow64PrepareForException fits before _fltused");
         static_assert(NT_KUED_LEN <= NT_BODY_KUAD_OFF - NT_BODY_KUED_OFF, "KiUserExceptionDispatcher fits its slot");
+        static_assert(NT_KUED_WINE_LEN <= NT_KUED_LEN, "Proton KiUserExceptionDispatcher fits KUED pdata span");
         uint8_t *k = at + NT_BODY_KUED_OFF;
         uint32_t wow_rva = ptr_rva - NT_DATA_PTRS_OFF + NT_DATA_WOW64_EXC_OFF;
         int32_t wow_disp = (int32_t)((int64_t)wow_rva - ((int64_t)code_rva + NT_BODY_KUED_OFF + 8));
-        int32_t call_rel = (int32_t)((int64_t)NT_BODY_RTLDISP_OFF - ((int64_t)NT_BODY_KUED_OFF + NT_KUED_CALL_OFF + 5));
-        static const uint8_t mid[] = {
-            0x48, 0x85, 0xC0,                               /* +08: test rax, rax */
-            0x74, 0x0F,                                     /* +0B: jz +15 -> +1C */
-            0x48, 0x8B, 0xCC,                               /* +0D: mov rcx, rsp (Windows encoding) */
-            0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,       /* +10: add rcx, 0x4f0 (ExceptionRecord) */
-            0x48, 0x8B, 0xD4,                               /* +17: mov rdx, rsp (Context, Windows encoding) */
-            0xFF, 0xD0,                                     /* +1A: call rax */
-            0x48, 0x8B, 0xCC,                               /* +1C: mov rcx, rsp (Windows encoding) */
-            0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,       /* +1F: add rcx, 0x4f0 (ExceptionRecord) */
-            0x48, 0x8B, 0xD4,                               /* +26: mov rdx, rsp (Context, Windows encoding) */
-        };
-        static_assert(8 + sizeof mid == NT_KUED_CALL_OFF, "KiUserExceptionDispatcher call offset");
-        static_assert(NT_KUED_CALL_OFF + 7 == NT_KUED_LEN, "KiUserExceptionDispatcher length");
         k[0] = 0xFC; k[1] = 0x48; k[2] = 0x8B; k[3] = 0x05;
         memcpy(k + 4, &wow_disp, 4);
-        memcpy(k + 8, mid, sizeof mid);
-        k[NT_KUED_CALL_OFF] = 0xE8;
-        memcpy(k + NT_KUED_CALL_OFF + 1, &call_rel, 4);
-        k[NT_KUED_CALL_OFF + 5] = 0x0F; k[NT_KUED_CALL_OFF + 6] = 0x0B; /* ud2 */
+        if (wine_sig) {
+            /* Proton 11 sequence: lea rcx, [rsp+0x4f0]; mov rdx, rsp; ...; call RtlDispatchException; int3 */
+            static const uint8_t mid_wine[] = {
+                0x48, 0x85, 0xC0,                               /* +08: test rax, rax */
+                0x74, 0x0D,                                     /* +0B: jz +13 -> +1A */
+                0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, /* +0D: lea rcx, [rsp+0x4f0] */
+                0x48, 0x89, 0xE2,                               /* +15: mov rdx, rsp */
+                0xFF, 0xD0,                                     /* +18: call rax */
+                0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, /* +1A: lea rcx, [rsp+0x4f0] */
+                0x48, 0x89, 0xE2,                               /* +22: mov rdx, rsp */
+            };
+            static_assert(8 + sizeof mid_wine == NT_KUED_WINE_CALL_OFF, "Proton KUED call offset");
+            static_assert(NT_KUED_WINE_CALL_OFF + 6 == NT_KUED_WINE_LEN, "Proton KUED length");
+            int32_t call_rel = (int32_t)((int64_t)NT_BODY_RTLDISP_OFF - ((int64_t)NT_BODY_KUED_OFF + NT_KUED_WINE_CALL_OFF + 5));
+            memcpy(k + 8, mid_wine, sizeof mid_wine);
+            k[NT_KUED_WINE_CALL_OFF] = 0xE8;
+            memcpy(k + NT_KUED_WINE_CALL_OFF + 1, &call_rel, 4);
+            k[NT_KUED_WINE_CALL_OFF + 5] = 0xCC; /* int3 */
+        } else {
+            static const uint8_t mid[] = {
+                0x48, 0x85, 0xC0,                               /* +08: test rax, rax */
+                0x74, 0x0F,                                     /* +0B: jz +15 -> +1C */
+                0x48, 0x8B, 0xCC,                               /* +0D: mov rcx, rsp (Windows encoding) */
+                0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,       /* +10: add rcx, 0x4f0 (ExceptionRecord) */
+                0x48, 0x8B, 0xD4,                               /* +17: mov rdx, rsp (Context, Windows encoding) */
+                0xFF, 0xD0,                                     /* +1A: call rax */
+                0x48, 0x8B, 0xCC,                               /* +1C: mov rcx, rsp (Windows encoding) */
+                0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,       /* +1F: add rcx, 0x4f0 (ExceptionRecord) */
+                0x48, 0x8B, 0xD4,                               /* +26: mov rdx, rsp (Context, Windows encoding) */
+            };
+            static_assert(8 + sizeof mid == NT_KUED_CALL_OFF, "KiUserExceptionDispatcher call offset");
+            static_assert(NT_KUED_CALL_OFF + 7 == NT_KUED_LEN, "KiUserExceptionDispatcher length");
+            int32_t call_rel = (int32_t)((int64_t)NT_BODY_RTLDISP_OFF - ((int64_t)NT_BODY_KUED_OFF + NT_KUED_CALL_OFF + 5));
+            memcpy(k + 8, mid, sizeof mid);
+            k[NT_KUED_CALL_OFF] = 0xE8;
+            memcpy(k + NT_KUED_CALL_OFF + 1, &call_rel, 4);
+            k[NT_KUED_CALL_OFF + 5] = 0x0F; k[NT_KUED_CALL_OFF + 6] = 0x0B; /* ud2 */
+        }
     }
     /* KiUserApcDispatcher (x64): Proton 11 22-byte prologue + cld; nop; jmp [rip + nt_body_ptrs[0x20]] at +24. */
     {
@@ -5885,16 +5908,19 @@ static const void *thunk_target_once(const void *p)
         const uint8_t *b = (const uint8_t *)p;
 #ifdef __x86_64__
         if (a == (uintptr_t)nb + NT_BODY_KUED_OFF &&
-            b[0] == 0xFC && b[1] == 0x48 && b[2] == 0x8B && b[3] == 0x05 &&
-            b[NT_KUED_CALL_OFF] == 0xE8) {
-            int32_t rel;
-            memcpy(&rel, b + NT_KUED_CALL_OFF + 1, 4);
-            uintptr_t callee = a + NT_KUED_CALL_OFF + 5 + (intptr_t)rel;
-            uint8_t *ptrs = __atomic_load_n(&nt_body_ptrs, __ATOMIC_RELAXED);
-            if (ptrs && callee == (uintptr_t)nb + NT_BODY_RTLDISP_OFF) {
-                const void *target = nullptr;
-                memcpy(&target, ptrs + 0x18u, sizeof target);
-                return target ? unwrap_relay(target) : p;
+            b[0] == 0xFC && b[1] == 0x48 && b[2] == 0x8B && b[3] == 0x05) {
+            uint32_t coff = b[NT_KUED_CALL_OFF] == 0xE8 ? NT_KUED_CALL_OFF
+                          : b[NT_KUED_WINE_CALL_OFF] == 0xE8 ? NT_KUED_WINE_CALL_OFF : 0u;
+            if (coff) {
+                int32_t rel;
+                memcpy(&rel, b + coff + 1, 4);
+                uintptr_t callee = a + coff + 5 + (intptr_t)rel;
+                uint8_t *ptrs = __atomic_load_n(&nt_body_ptrs, __ATOMIC_RELAXED);
+                if (ptrs && callee == (uintptr_t)nb + NT_BODY_RTLDISP_OFF) {
+                    const void *target = nullptr;
+                    memcpy(&target, ptrs + 0x18u, sizeof target);
+                    return target ? unwrap_relay(target) : p;
+                }
             }
             return p;
         }
@@ -6211,7 +6237,7 @@ static bool builtin_image_file_ex(const char *lname, std::vector<uint8_t> &out, 
          * KiUserExceptionDispatcher, KiUserApcDispatcher, LdrInitializeThunk / kernel32's GetProcAddress,
          * plus deterministic on-disk _fltused = 1 and LdrSystemDllInitBlock.Size = 0xF0. */
         if (L.nt_body) {
-            nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF);
+            nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF, wine_sig);
             for (uint32_t off = 0; off <= 0x40; off += 8) memcpy(b + L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             int32_t flt = 1;
             memcpy(b + L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
@@ -6742,7 +6768,8 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
         if (__atomic_compare_exchange_n(&d.state, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             memcpy(hdr, d.base, sizeof hdr);
             std::vector<saved_text_page> saved_text;
-            bool read_ok = !published || save_prebuilt_text_pages(d.base, fd, L, saved_text);
+            const bool kued_diff = L.nt_body && !tt_anticheat_eos_game();
+            bool read_ok = (!published && !kued_diff) || save_prebuilt_text_pages(d.base, fd, L, saved_text);
             if (!read_ok) log_file_back_skip(n, path, "failed to read disk image");
             bool ok = read_ok && tt_eos_mprotect(d.table, L.table_span, PROT_READ | PROT_WRITE) == 0;
             if (ok) {
@@ -6816,10 +6843,21 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
         if (eat_name_rva < L.dir_rva || eat_name_rva > L.dir_end || eat_name_len > (size_t)(L.dir_end - eat_name_rva)) eat_name_len = 0;
     }
     bool same = true;
+    bool restore_nt_kued = false;
+    const uint32_t kued_lo = (L.nt_body && !tt_anticheat_eos_game()) ? (L.nt_body_rva + NT_BODY_KUED_OFF) : 0u;
+    const uint32_t kued_hi = kued_lo ? (kued_lo + NT_KUED_LEN) : 0u;
     static uint8_t buf[0x10000];   /* main PE thread only, once per process */
     for (size_t at = LAZY_TEXT_AT; proof <= 0 && same && at < map_len; at += sizeof buf) {
         size_t len = std::min(sizeof buf, map_len - at);
         if (pread_eintr(fd, buf, len, (off_t)at) != (ssize_t)len) { same = false; break; }
+        if (kued_lo && at <= kued_lo && at + len >= kued_hi) {
+            uint8_t *kp = buf + (kued_lo - at);
+            if (kp[0] == 0xFC && kp[1] == 0x48 && kp[2] == 0x8B && kp[3] == 0x05 &&
+                kp[NT_KUED_WINE_CALL_OFF] == 0xE8 && kp[NT_KUED_WINE_CALL_OFF + 5] == 0xCC) {
+                memcpy(kp, d.base + kued_lo, NT_KUED_LEN);
+                restore_nt_kued = true;
+            }
+        }
         if (eat_name_len && at < eat_name_rva + eat_name_len && at + len > eat_name_rva) {
             size_t lo = std::max(at, (size_t)eat_name_rva);
             size_t hi = std::min(at + len, (size_t)(eat_name_rva + eat_name_len));
@@ -6851,7 +6889,8 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
     /* When proof==1 skipped the full memcmp and the DLL was already published, preserve any patched
      * .text pages (e.g. early inline hooks) across MAP_FIXED so they stay intact and file-backed. */
     std::vector<saved_text_page> saved_text;
-    if (proof == 1 && published) {
+    const bool kued_diff = L.nt_body && !tt_anticheat_eos_game();
+    if (proof == 1 && (published || kued_diff)) {
         bool read_ok = (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2 && L.text_end <= map_len)
                        ? save_modified_text_pages(d.base, fd, LAZY_TEXT_AT, L.text_end, saved_text)
                        : save_prebuilt_text_pages(d.base, fd, L, saved_text);
@@ -6860,6 +6899,11 @@ static void file_back_one_dll(lazy_dir &d, const char *mod_name, size_t mod_size
             close(fd);
             return;
         }
+    } else if (restore_nt_kued) {
+        saved_text_page sp{};
+        sp.rva = L.nt_body_rva;
+        memcpy(sp.bytes, d.base + L.nt_body_rva, sizeof sp.bytes);
+        saved_text.push_back(sp);
     }
     memcpy(hdr, d.base, sizeof hdr);
     int e = 0;
@@ -7838,7 +7882,13 @@ static void chain_built(uint32_t todo, uint32_t active)
  * served from the registry. */
 static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true, const char *spelling = nullptr)
 {
-    if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
+    if (!strcmp(lname_noext, "win32u")) {
+        tt_win32u_init();
+#ifdef __x86_64__
+        extern void tt_win32u_register_sdt(void);
+        tt_win32u_register_sdt();
+#endif
+    }
     if (!strcmp(lname_noext, "winsqlite3")) { extern void tt_winsqlite3_init(void); tt_winsqlite3_init(); }
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
     const char *mod_stem = eat_dll_stem(lname_noext);
@@ -7982,7 +8032,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             void *fn_kucb = tt_builtin_lookup("ntdll", "KiUserCallbackDispatcher");
             tt_eos_mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
             tt_eos_mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
-            nt_body_code(at, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF);
+            nt_body_code(at, L.nt_body_rva, L.data_rva + NT_DATA_PTRS_OFF, wine_sig);
             pe_sum_at(disk_sum, L.nt_body_rva, at, 0x1000);
             for (uint32_t off = 0; off <= 0x40; off += 8) pe_sum_at(disk_sum, L.data_rva + NT_DATA_PTRS_OFF + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
             pe_sum_at(disk_sum, L.data_rva + NT_DATA_FLTUSED_OFF, &flt, sizeof flt);
