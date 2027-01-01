@@ -427,14 +427,16 @@ static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
 /* a stable sort, as Windows' merge sort */
 static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
 {
-    if (!d || !cmp || !tt_code_callable((const void *)cmp) || !tt_mem_writable(d, sizeof(*d)) || d->count < 0) return FALSE;
+    if (!d || !cmp || !tt_code_callable((const void *)cmp) || !tt_mem_writable(d, sizeof(*d))) return FALSE;
     DpaPin pin(d);
     if (pin.destroyed()) return FALSE;
-    int cnt = d->count;
+    DPA hdr{};
+    if (!tt_peek_copy(&hdr, d, sizeof hdr) || hdr.count < 0) return FALSE;
+    int cnt = hdr.count;
     if (cnt <= 1) return TRUE;
-    void **src_ptrs = d->ptrs;
+    void **src_ptrs = hdr.ptrs;
     size_t bytes = 0;
-    if (!src_ptrs || !tt::checked_mul((size_t)cnt, sizeof(void *), &bytes)) return FALSE;
+    if (!src_ptrs || !tt::checked_mul((size_t)cnt, sizeof(void *), &bytes) || !tt_mem_readable(src_ptrs, bytes)) return FALSE;
     void **tmp = (void **)malloc(bytes);
     if (!tmp) return FALSE;
     tt::Malloc<void *> tmp_guard(tmp);

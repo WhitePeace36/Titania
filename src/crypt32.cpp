@@ -433,7 +433,13 @@ bool parse_element(const BYTE *d, size_t n, size_t *used, ctype *t, cdata **data
             if (used) *used = o;
             return *data != nullptr;
         }
-        props.push_back({ h.id, std::vector<BYTE>(v, v + h.cb) });
+        std::vector<BYTE> pv;
+        if (h.cb) {
+            if (!tt::try_vec_grow(pv, h.cb)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+            pv.assign(v, v + h.cb);
+        }
+        if (!tt::try_vec_grow(props, props.size() + 1u)) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        props.push_back({ h.id, std::move(pv) });
     }
     *err = ERROR_INVALID_DATA;
     return false;
@@ -797,6 +803,24 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
 constexpr DWORD ADD_NEW = 1, ADD_USE_EXISTING = 2, ADD_REPLACE = 3, ADD_ALWAYS = 4, ADD_REPLACE_INHERIT = 5, ADD_NEWER = 6, ADD_NEWER_INHERIT = 7;
 /* add data (with these properties) to s under the disposition; *out gets the stored context (referenced).
  * -1: another thread changed the store in between, decide again */
+bool copy_props_list(cprops *src, std::vector<prop> &dst)
+{
+    std::vector<prop> tmp;
+    {
+        tt::ScopedLock l(src->lock);
+        if (!tt::try_vec_grow(tmp, src->list.size())) return false;
+        for (const prop &x : src->list) {
+            std::vector<BYTE> bv;
+            if (!x.v.empty()) {
+                if (!tt::try_vec_grow(bv, x.v.size())) return false;
+                bv.assign(x.v.begin(), x.v.end());
+            }
+            tmp.push_back({ x.id, std::move(bv) });
+        }
+    }
+    dst = std::move(tmp);
+    return true;
+}
 int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD disp, context **out, bool loading)
 {
     if (out) *out = nullptr;
@@ -806,7 +830,10 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
         if (out) {
             cprops *p = new (std::nothrow) cprops();
             if (!p) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            if (src_props) { tt::ScopedLock l(src_props->lock); p->list = src_props->list; p->sync_archived(); }
+            if (src_props) {
+                if (!copy_props_list(src_props, p->list)) { props_release(p); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+                p->sync_archived();
+            }
             __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
             context *c = ctx_new(d, p, world());
             if (!c) { props_release(p); data_release(d); return fail(ERROR_NOT_ENOUGH_MEMORY); }
@@ -868,7 +895,9 @@ int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWOR
     else {
         c->p = new (std::nothrow) cprops();
         if (!c->p) { delete c; if (existing) ctx_release(existing); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        if (src_props) for (const prop &x : props_of(src_props)) c->p->list.push_back({ x.id, x.v });
+        if (src_props && !copy_props_list(src_props, c->p->list)) {
+            props_release(c->p); delete c; if (existing) ctx_release(existing); return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
         if (existing && (disp == ADD_REPLACE_INHERIT || disp == ADD_NEWER_INHERIT)) copy_missing_props(c->p, existing->p);
         c->p->sync_archived();
     }

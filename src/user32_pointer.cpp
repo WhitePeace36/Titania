@@ -761,7 +761,9 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     int64_t disp_h = (int64_t)disp_r.bottom - (int64_t)disp_r.top; if (disp_h <= 0) disp_h = 1080;
 
     /* Hit-test target windows BEFORE acquiring pointer_lock (never call window_from_point under pointer_lock). */
-    std::vector<HWND> targets(count, nullptr);
+    std::vector<HWND> targets;
+    if (!tt::try_vec_grow(targets, count)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    targets.assign(count, nullptr);
     for (UINT32 i = 0; i < count; i++) {
         POINTER_INFO_ &pi = items[i].type == PT_PEN_ ? items[i].penInfo.pointerInfo : items[i].touchInfo.pointerInfo;
         if (pi.hwndTarget && tt_window_get(pi.hwndTarget)) {
@@ -1394,8 +1396,11 @@ void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count)
     struct PendingTouchMsg { HWND hwnd; UINT count; HANDLE hTouch; };
     std::vector<PendingPtrMsg> ptr_msgs;
     std::vector<PendingTouchMsg> touch_msgs;
-    std::vector<HWND> targets(count, nullptr);
-    std::vector<POINT> pts(count);
+    std::vector<HWND> targets;
+    std::vector<POINT> pts;
+    if (!tt::try_vec_grow(targets, count) || !tt::try_vec_grow(pts, count)) return;
+    targets.assign(count, nullptr);
+    pts.resize(count);
     for (size_t i = 0; i < count; i++) {
         if (!contacts[i].win) continue;
         RECT sr = {};

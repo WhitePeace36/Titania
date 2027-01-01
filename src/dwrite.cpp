@@ -33,6 +33,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/read_once.h"
@@ -249,7 +250,7 @@ FaceData::~FaceData()
 
 namespace {
 typedef std::u16string ws;
-ws W(const char *s) { WCHAR *w = tt_u2w(s ? s : "", -1); ws r((const char16_t *)w); free(w); return r; }
+ws W(const char *s) { return tt_utf8_to_u16(s); }
 std::u16string_view WV(const WCHAR *s) { return s ? std::u16string_view(reinterpret_cast<const char16_t *>(s)) : std::u16string_view(); }
 bool ieq(std::u16string_view a, std::u16string_view b) { return tt_u16_ieq(a, b); }
 HRESULT WINAPI TT_NOSP copy_out(const ws &s, WCHAR *buf, UINT32 size)

@@ -3732,6 +3732,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */
     tt::U8 u(wname(n));
+    if (!n.empty() && !u.c_str()) return ST_NO_MEMORY;
     DWORD err = 0;
     char *cn = u ? tt_pns_translate(u, &err) : NULL;   /* the key every named object has (shobj.cpp) */
     if (err) return ST_OBJECT_PATH_NOT_FOUND;
@@ -3746,6 +3747,7 @@ static NTSTATUS nt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA 
     DWORD rights = keyed_rights(access) | (access & 0x01000000u);
     if (name) {
         o->name = cn ? cn : strdup(name);
+        if (!o->name) { tt_object_release(o); return ST_NO_MEMORY; }
         tt_object *ex = (refused || !priv_sec) ? tt_named_open(name) : tt_named_insert(o);
         if ((refused || !priv_sec) && !ex) {
             tt_object_release(o);
@@ -3782,6 +3784,7 @@ static NTSTATUS nt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, const OA *o
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
     tt::U8 u(wname(n));
+    if (!n.empty() && !u.c_str()) return ST_NO_MEMORY;
     DWORD err = 0;
     char *cn = tt_pns_translate(u, &err);
     if (err) return ST_OBJECT_PATH_NOT_FOUND;

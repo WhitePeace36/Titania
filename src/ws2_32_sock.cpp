@@ -24,6 +24,7 @@
 #include <memory>
 #include <new>
 #include <sys/un.h>
+#include <tuple>
 #include <unordered_map>
 
 #ifndef SO_MAX_PACING_RATE
@@ -474,7 +475,7 @@ bool deferred_push(tt_sock *s, int fd)
     if (it == g_deferred_q.end()) {
         if (!tt::try_hash_insert_probe(g_deferred_q, 1024u))
             return false;
-        it = g_deferred_q.emplace(s->serial, std::deque<int>{}).first;
+        it = g_deferred_q.emplace(std::piecewise_construct, std::forward_as_tuple(s->serial), std::tuple<>()).first;
     } else if (!tt::try_deque_push_ok(it->second)) {
         return false;
     }

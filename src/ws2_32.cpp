@@ -661,16 +661,34 @@ uint32_t tt_ws2::link_local_zone(const in6_addr &a, uint32_t want)
  * shortcut: a name another process bound, or a peer's /proc/self/fd one, comes back as its host path; tt_unix_to_win when a program needs it */
 static pthread_mutex_t un_lock = PTHREAD_MUTEX_INITIALIZER;
 struct UnBound { std::string host, win; };
-static std::unordered_map<int, UnBound> &un_fd_names()
+using UnFdMap = std::unordered_map<int, UnBound>;
+using UnHostMap = std::unordered_map<std::string, std::string>;
+alignas(UnFdMap) static unsigned char g_un_fd_storage[sizeof(UnFdMap)];
+alignas(UnHostMap) static unsigned char g_un_host_storage[sizeof(UnHostMap)];
+static UnFdMap *g_un_fd_map = nullptr;
+static UnHostMap *g_un_host_map = nullptr;
+static pthread_once_t g_un_maps_once = PTHREAD_ONCE_INIT;
+static void un_maps_init(void)
 {
-    alignas(std::unordered_map<int, UnBound>) static unsigned char storage[sizeof(std::unordered_map<int, UnBound>)];
-    static auto *m = new (storage) std::unordered_map<int, UnBound>();
+    UnFdMap *fm = new (g_un_fd_storage) UnFdMap();
+    UnHostMap *hm = new (g_un_host_storage) UnHostMap();
+    __atomic_store_n(&g_un_host_map, hm, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_un_fd_map, fm, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static void un_maps_init_slow(void)
+{
+    pthread_once(&g_un_maps_once, un_maps_init);
+}
+static inline UnFdMap &un_fd_names()
+{
+    UnFdMap *m = __atomic_load_n(&g_un_fd_map, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!m, 0)) { un_maps_init_slow(); m = g_un_fd_map; }
     return *m;
 }   /* (un_lock) */
-static std::unordered_map<std::string, std::string> &un_host_names()
+static inline UnHostMap &un_host_names()
 {
-    alignas(std::unordered_map<std::string, std::string>) static unsigned char storage[sizeof(std::unordered_map<std::string, std::string>)];
-    static auto *m = new (storage) std::unordered_map<std::string, std::string>();
+    UnHostMap *m = __atomic_load_n(&g_un_host_map, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!m, 0)) { un_maps_init_slow(); m = g_un_host_map; }
     return *m;
 }   /* (un_lock) */
 static uint32_t g_un_fd_count = 0;
@@ -935,13 +953,15 @@ static WINAPI int tt_WSAStartup(WORD ver, WS_WSADATA *d)
 {
     BYTE major = (BYTE)ver, minor = (BYTE)(ver >> 8);
     WORD agreed = major == 1 ? (minor ? 0x0101 : 0x0001) : major == 2 && minor <= 2 ? ver : 0x0202;
-    if (d && !tt_mem_writable(d, sizeof *d)) return WSAEFAULT;
     if (d) {
-        d->wVersion = agreed;
-        d->wHighVersion = 0x0202;
-        d->iMaxSockets = major == 1 ? 32767 : 0; d->iMaxUdpDg = major == 1 ? 65467 : 0;   /* Winsock 1.1 fields, 0 for 2.x callers */
-        memcpy(d->szDescription, "WinSock 2.0", sizeof "WinSock 2.0");   /* the rest of both stays as it was (Win11) */
-        memcpy(d->szSystemStatus, "Running", sizeof "Running");
+        if (!tt_mem_writable(d, sizeof *d)) return WSAEFAULT;
+        const WORD vers[2] = { agreed, 0x0202 };
+        const USHORT lims[2] = { (USHORT)(major == 1 ? 32767 : 0), (USHORT)(major == 1 ? 65467 : 0) };   /* Winsock 1.1 fields, 0 for 2.x callers */
+        if (!tt_poke_copy(&d->wVersion, vers, sizeof vers) ||
+            !tt_poke_copy(&d->iMaxSockets, lims, sizeof lims) ||
+            !tt_poke_copy(d->szDescription, "WinSock 2.0", sizeof "WinSock 2.0") ||   /* the rest of both stays as it was (Win11) */
+            !tt_poke_copy(d->szSystemStatus, "Running", sizeof "Running"))
+            return WSAEFAULT;
     }
     if (!major) return WSAVERNOTSUPPORTED;   /* below 1.0 */
     if (!d) return WSAEFAULT;

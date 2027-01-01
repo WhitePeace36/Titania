@@ -2279,14 +2279,12 @@ static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
 {
     if ((unsigned char)mode > 2u) return (char)-1 /* PHCM_ERROR_INVALID_PARAMETER */;
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-    if (peb && tt_mem_writable(peb + PEB_PHCM_OFF, 1)) {
-        volatile char *p = (volatile char *)(peb + PEB_PHCM_OFF);
-        char prev = *p;
-        *p = mode;
+    uint8_t prev_u8 = 0;
+    if (peb && tt_peek_u8(peb + PEB_PHCM_OFF, &prev_u8) && tt_poke_copy(peb + PEB_PHCM_OFF, &mode, 1)) {
 #if !TT_64
         if (peb == tt_peb) tt_peb64_store_u8(PEB64_PlaceholderCompatibilityMode, (uint8_t)mode);
 #endif
-        return prev;
+        return (char)prev_u8;
     }
     tt::ScopedLock l(g_proc_rtl_ext_mu);
     char prev = g_proc_placeholder_mode;

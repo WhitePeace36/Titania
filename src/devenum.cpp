@@ -2516,23 +2516,29 @@ bool tt_devenum_ensure_pnp_registry()
         auto put_missing_sz = [&](HANDLE k, const char *name, const std::string &val) {
             if (val.empty()) return;
             tt::U16 wn(name);
+            if (!wn.c_str()) return;
             if (rq(k, wn, NULL, NULL, NULL, NULL) == 0) return;
             DWORD n = put_w(val, NULL, 0);
-            std::vector<WCHAR> w(n);
+            std::vector<WCHAR> w;
+            if (!tt::try_vec_grow(w, n)) return;
+            w.resize(n);
             put_w(val, w.data(), n);
             rs(k, wn, 0, 1 /* REG_SZ */, (const BYTE *)w.data(), n * 2);
         };
         auto put_missing_multi = [&](HANDLE k, const char *name, const std::vector<std::string> &vals) {
             if (vals.empty()) return;
             tt::U16 wn(name);
+            if (!wn.c_str()) return;
             if (rq(k, wn, NULL, NULL, NULL, NULL) == 0) return;
             std::vector<WCHAR> w;
             for (const auto &s : vals) {
                 DWORD n = put_w(s, NULL, 0);
-                size_t off = w.size();
-                w.resize(off + n);
+                size_t off = w.size(), next = 0;
+                if (!tt::checked_add(off, (size_t)n, &next) || !tt::try_vec_grow(w, next)) return;
+                w.resize(next);
                 put_w(s, w.data() + off, n);
             }
+            if (!tt::try_vec_grow(w, w.size() + 1u)) return;
             w.push_back(0);
             rs(k, wn, 0, 7 /* REG_MULTI_SZ */, (const BYTE *)w.data(), (DWORD)(w.size() * 2));
         };

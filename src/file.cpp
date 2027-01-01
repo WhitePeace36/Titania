@@ -4316,7 +4316,7 @@ static __attribute__((noinline)) WINAPI BOOL set_fp_via_nt(HANDLE h, LONGLONG di
         NTSTATUS st = tt_hooked_nt(sif, h, &sc->io, &sc->pos, sizeof(LONGLONG), 14 /* FilePositionInformation */);
         if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
     }
-    if (newpos) *newpos = target;
+    if (newpos && !file_poke_i64(newpos, target)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32 = false)
@@ -4328,8 +4328,12 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
     if (!o || (fd < 0 && !o->u.file.pipe)) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (method > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (newpos && !tt_mem_writable(newpos, sizeof *newpos)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    auto put_pos = [&](LONGLONG v) -> BOOL {
+        if (newpos && !file_poke_i64(newpos, v)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
+    };
     if (o->u.file.pipe) {
-        if (method == 1 && dist == 0) { if (newpos) *newpos = 0; return TRUE; }
+        if (method == 1 && dist == 0) return put_pos(0);
         tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
     }
     if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
@@ -4342,8 +4346,7 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (newpos) *newpos = np;
-        return TRUE;
+        return put_pos(np);
     }
     /* W19-187 (RUN25 HQ.1): SetFilePointer without high-part refuses resulting positions >= 4 GB with 87, leaving pos unchanged. */
     if (limit32 && method != 0) {
@@ -4352,18 +4355,17 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
             if (cur < 0) {
                 if (dist == 0 && errno == ESPIPE) {
                     struct stat pst;
-                    if (!fstat(fd, &pst) && S_ISFIFO(pst.st_mode)) { if (newpos) *newpos = 0; return TRUE; }
+                    if (!fstat(fd, &pst) && S_ISFIFO(pst.st_mode)) return put_pos(0);
                 }
                 tt_set_last_error(tt_errno_to_win(errno)); return FALSE;
             }
             int64_t tgt;
             if (__builtin_add_overflow((int64_t)cur, (int64_t)dist, &tgt) || tgt < 0) { tt_set_last_error(131 /* ERROR_NEGATIVE_SEEK */); return FALSE; }
             if ((uint64_t)tgt > 0xFFFFFFFFULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            if (dist == 0) { if (newpos) *newpos = cur; return TRUE; }
+            if (dist == 0) return put_pos((LONGLONG)cur);
             off_t r = lseek(fd, (off_t)tgt, SEEK_SET);
             if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
-            if (newpos) *newpos = r;
-            return TRUE;
+            return put_pos((LONGLONG)r);
         }
         struct stat st;
         if (!fstat(fd, &st) && S_ISREG(st.st_mode)) {
@@ -4372,26 +4374,23 @@ static BOOL file_set_pointer_ex(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD
             if ((uint64_t)tgt > 0xFFFFFFFFULL) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             off_t r = lseek(fd, (off_t)tgt, SEEK_SET);
             if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
-            if (newpos) *newpos = r;
-            return TRUE;
+            return put_pos((LONGLONG)r);
         }
         off_t old = lseek(fd, 0, SEEK_CUR);
         off_t r = lseek(fd, dist, SEEK_END);
         if (r < 0) { tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE; }
         if ((uint64_t)r > 0xFFFFFFFFULL) { if (old >= 0) lseek(fd, old, SEEK_SET); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (newpos) *newpos = r;
-        return TRUE;
+        return put_pos((LONGLONG)r);
     }
     off_t r = lseek(fd, dist, method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END);
     if (r < 0) {
         if (method == 1 && dist == 0 && errno == ESPIPE) {
             struct stat pst;
-            if (!fstat(fd, &pst) && S_ISFIFO(pst.st_mode)) { if (newpos) *newpos = 0; return TRUE; }
+            if (!fstat(fd, &pst) && S_ISFIFO(pst.st_mode)) return put_pos(0);
         }
         tt_set_last_error(errno == EINVAL ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(errno)); return FALSE;
     }
-    if (newpos) *newpos = r;
-    return TRUE;
+    return put_pos((LONGLONG)r);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL file_set_pointer_ex_slow_ms(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32)
 {
@@ -4409,7 +4408,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL file_lseek_err_ms(int fd, LON
     tt_set_last_error((einval_neg && err == EINVAL) ? 131 /* ERROR_NEGATIVE_SEEK */ : tt_errno_to_win(err));
     return FALSE;
 }
-static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_set_pointer_ex_ms(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32)
+static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_set_pointer_ex_ms(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method, bool limit32, bool trusted_newpos)
 {
     if (__builtin_expect(__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) != 0, 0))
         return file_set_pointer_ex_slow_ms(h, dist, newpos, method, limit32);
@@ -4425,9 +4424,12 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_set_pointer_ex_ms(HAND
     if (__builtin_expect(fd < 0 || o->u.file.pipe || (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir), 0))
         return file_set_pointer_ex_slow_ms(h, dist, newpos, method, limit32);
     if (__builtin_expect(method > 2, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (newpos && __builtin_expect(!tt_mem_writable(newpos, sizeof *newpos), 0)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
+    if (!trusted_newpos && newpos) {
+        NTSTATUS pst = 0;
+        if (__builtin_expect(!tt_probe_write_range(newpos, sizeof *newpos, &pst), 0)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
     }
     if (!limit32 || method == 0) {
         int whence = method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : SEEK_END;
@@ -4493,7 +4495,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_set_pointer_ex_ms(HAND
 }
 static WINAPI TT_NOSP BOOL tt_SetFilePointerEx(HANDLE h, LONGLONG dist, LONGLONG *newpos, DWORD method)
 {
-    return file_set_pointer_ex_ms(h, dist, newpos, method, false);
+    return file_set_pointer_ex_ms(h, dist, newpos, method, false, false);
 }
 static WINAPI TT_NOSP DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
 {
@@ -4510,7 +4512,7 @@ static WINAPI TT_NOSP DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD
         d = ((LONGLONG)(LONG)hi_u << 32) | (DWORD)lo;
     }
     LONGLONG np = 0;
-    if (!file_set_pointer_ex_ms(h, d, &np, method, !hi)) return 0xFFFFFFFF;
+    if (!file_set_pointer_ex_ms(h, d, &np, method, !hi, true)) return 0xFFFFFFFF;
     if (hi && __builtin_expect(!tt_poke(hi, (LONG)(np >> 32)), 0)) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0xFFFFFFFF;
@@ -4527,7 +4529,7 @@ static __attribute__((noinline)) WINAPI BOOL get_fsize_via_nt(void *fn, HANDLE h
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     NTSTATUS st = tt_hooked_nt(fn, h, &sc->io, &sc->stdi, sizeof(stdi_t), 5 /* FileStandardInformation */);
     if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
-    *sz = sc->stdi.EndOfFile;
+    if (!file_poke_i64(sz, sc->stdi.EndOfFile)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static BOOL file_get_size_ex(HANDLE h, LONGLONG *sz)
@@ -4540,13 +4542,11 @@ static BOOL file_get_size_ex(HANDLE h, LONGLONG *sz)
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct stat st; int r = fstat(fd, &st);
     if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir) {
-        extern LONGLONG tt_reparse_link_size(tt_object *o);
-        *sz = tt_reparse_link_size(o.get());
-    } else {
-        *sz = o->u.file.link == TT_FILE_LINK ? 0 : st.st_size;   /* a directory link opened as itself: no data */
-    }
+    if (!sz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    LONGLONG val = (o->u.file.link == TT_FILE_LINK && !o->u.file.is_dir)
+        ? (({ extern LONGLONG tt_reparse_link_size(tt_object *o); tt_reparse_link_size(o.get()); }))
+        : (o->u.file.link == TT_FILE_LINK ? 0 : (LONGLONG)st.st_size);   /* a directory link opened as itself: no data */
+    if (!file_poke_i64(sz, val)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI __attribute__((noinline, cold)) BOOL file_get_size_ex_slow_ms(HANDLE h, LONGLONG *sz)
@@ -4576,7 +4576,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP BOOL file_get_size_ex_ms(HANDLE 
     struct stat st;
     long r = file_host_fstat_ms(fd, &st);
     if (__builtin_expect(r < 0, 0)) return file_set_errno_ms((int)-r);
-    if (__builtin_expect(!sz || !tt_mem_writable(sz, sizeof(*sz)) || !file_poke_i64(sz, (LONGLONG)st.st_size), 0)) {
+    if (__builtin_expect(!sz || !file_poke_i64(sz, (LONGLONG)st.st_size), 0)) {
         tt_set_last_error(sz ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -5471,7 +5471,7 @@ extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path
 }
 
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;
-static __attribute__((noinline)) WINAPI TT_NOSP BOOL get_finfo_via_nt(void *fn, HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
+static __attribute__((noinline)) WINAPI BOOL get_finfo_via_nt(void *fn, HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)
 {
     if (!fi || !tt_mem_writable(fi, sizeof(*fi))) { tt_set_last_error(fi ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     struct sc_t { IO_STATUS_BLOCK_ io; uint8_t all[128]; uint8_t vol[64]; };
@@ -5491,14 +5491,16 @@ static __attribute__((noinline)) WINAPI TT_NOSP BOOL get_finfo_via_nt(void *fn, 
         NTSTATUS vst = tt_hooked_nt(qvi, h, &sc->io, sc->vol, sizeof(sc->vol), 1 /* FileFsVolumeInformation */);
         if (vst >= 0 || vst == (NTSTATUS)0x80000005) memcpy(&serial, sc->vol + 8, 4);
     }
-    fi->dwFileAttributes = attrs;
-    fi->ftCreationTime = { (DWORD)cr, (DWORD)(cr >> 32) };
-    fi->ftLastAccessTime = { (DWORD)la, (DWORD)(la >> 32) };
-    fi->ftLastWriteTime = { (DWORD)lw, (DWORD)(lw >> 32) };
-    fi->dwVolumeSerialNumber = serial;
-    fi->nFileSizeHigh = (DWORD)(eof >> 32); fi->nFileSizeLow = (DWORD)eof;
-    fi->nNumberOfLinks = links;
-    fi->nFileIndexHigh = (DWORD)(ino >> 32); fi->nFileIndexLow = (DWORD)ino;
+    BY_HANDLE_FILE_INFORMATION out = {};
+    out.dwFileAttributes = attrs;
+    out.ftCreationTime = { (DWORD)cr, (DWORD)(cr >> 32) };
+    out.ftLastAccessTime = { (DWORD)la, (DWORD)(la >> 32) };
+    out.ftLastWriteTime = { (DWORD)lw, (DWORD)(lw >> 32) };
+    out.dwVolumeSerialNumber = serial;
+    out.nFileSizeHigh = (DWORD)(eof >> 32); out.nFileSizeLow = (DWORD)eof;
+    out.nNumberOfLinks = links;
+    out.nFileIndexHigh = (DWORD)(ino >> 32); out.nFileIndexLow = (DWORD)ino;
+    if (!tt_poke_copy(fi, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORMATION *fi)

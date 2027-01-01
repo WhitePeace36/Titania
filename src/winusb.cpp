@@ -429,7 +429,8 @@ BOOL submit_sync_interrupt(void *iface, UCHAR pipe_id, bool is_in, UCHAR *buf, U
         tt_set_last_error(ERR_GEN_FAILURE);
         return FALSE;
     }
-    if (buf_len > (ULONG)INT_MAX) {
+    if (buf_len > (ULONG)INT_MAX ||
+        (buf_len > 0 && (!buf || (is_in ? !tt_mem_writable(buf, buf_len) : !tt_mem_readable(buf, buf_len))))) {
         tt_object_release(pin);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -548,6 +549,11 @@ BOOL submit_async(void *iface, UCHAR pipe_id, bool is_in, bool is_ctrl, const WI
         if (buf_len > 0xFFFFu) { tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         xfer_len = std::min<ULONG>(pkt->Length, buf_len);
     } else if (xfer_len > (ULONG)INT_MAX) {
+        tt_object_release(pin);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (xfer_len > 0 && (!buf || (is_in ? !tt_mem_writable(buf, xfer_len) : !tt_mem_readable(buf, xfer_len)))) {
         tt_object_release(pin);
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

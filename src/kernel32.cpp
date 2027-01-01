@@ -999,11 +999,17 @@ static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {
     if (!tz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     if (!tt_mem_writable(tz, sizeof *tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+    TIME_ZONE_INFORMATION local = {};
     tt_zone_look();
-    if (tt_get_tz_override(tz)) return tt_tz_id_now();
-    const char *tz_env = host_zone_look();
-    int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
-    return zone_for_year(tm.tm_year + 1900, tz, nullptr, &now, &tm.tm_gmtoff, tz_env);
+    DWORD res;
+    if (tt_get_tz_override(&local)) res = tt_tz_id_now();
+    else {
+        const char *tz_env = host_zone_look();
+        int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
+        res = zone_for_year(tm.tm_year + 1900, &local, nullptr, &now, &tm.tm_gmtoff, tz_env);
+    }
+    if (!tt_poke_copy(tz, &local, sizeof local)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (DWORD)-1; }
+    return res;
 }
 static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATION *dtz)
 {
@@ -1028,26 +1034,36 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
 static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZONE_INFORMATION *dtz, TIME_ZONE_INFORMATION *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(out, sizeof *out) || (dtz && !tt_mem_readable(dtz, sizeof *dtz))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    DYNAMIC_TIME_ZONE_INFORMATION dtz_snap = {};
+    const DYNAMIC_TIME_ZONE_INFORMATION *pdtz = nullptr;
+    if (dtz) {
+        if (!tt_peek_copy(&dtz_snap, dtz, sizeof dtz_snap)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        dtz_snap.TimeZoneKeyName[127] = 0;
+        pdtz = &dtz_snap;
+    }
     WCHAR key[128] = {};
     TIME_ZONE_INFORMATION tz; DYNAMIC_TIME_ZONE_INFORMATION set;
     tt_zone_look();
-    if (!dtz && tt_get_dtz_override(&set)) dtz = &set;
-    else if (!dtz && tt_get_tz_override(&tz)) { *out = tz; return TRUE; }
-    zone_for_year(year, &tz, key);
-    if (dtz && (dtz == &set || dtz->TimeZoneKeyName[0]) && !wcs_eq(dtz->TimeZoneKeyName, key)) {
-        uint8_t tzi[44];
-        if (tt_tz_registry_year(dtz->TimeZoneKeyName, year, tzi, tz.StandardName, tz.DaylightName)) {
-            memcpy(&tz.Bias, tzi, 4); memcpy(&tz.StandardBias, tzi + 4, 4); memcpy(&tz.DaylightBias, tzi + 8, 4);
-            memcpy(&tz.StandardDate, tzi + 12, 16); memcpy(&tz.DaylightDate, tzi + 28, 16);
-            *out = tz;
-            return TRUE;
-        }
-        if (dtz != &set && (dtz->DynamicDaylightTimeDisabled || !dtz->tz.StandardName[0])) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-        *out = dtz->tz;
+    if (!pdtz && tt_get_dtz_override(&set)) pdtz = &set;
+    else if (!pdtz && tt_get_tz_override(&tz)) {
+        if (!tt_poke_copy(out, &tz, sizeof tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         return TRUE;
     }
-    *out = tz;
+    zone_for_year(year, &tz, key);
+    if (pdtz && (pdtz == &set || pdtz->TimeZoneKeyName[0]) && !wcs_eq(pdtz->TimeZoneKeyName, key)) {
+        uint8_t tzi[44];
+        if (tt_tz_registry_year(pdtz->TimeZoneKeyName, year, tzi, tz.StandardName, tz.DaylightName)) {
+            memcpy(&tz.Bias, tzi, 4); memcpy(&tz.StandardBias, tzi + 4, 4); memcpy(&tz.DaylightBias, tzi + 8, 4);
+            memcpy(&tz.StandardDate, tzi + 12, 16); memcpy(&tz.DaylightDate, tzi + 28, 16);
+            if (!tt_poke_copy(out, &tz, sizeof tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            return TRUE;
+        }
+        if (pdtz != &set && (pdtz->DynamicDaylightTimeDisabled || !pdtz->tz.StandardName[0])) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        if (!tt_poke_copy(out, &pdtz->tz, sizeof pdtz->tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        return TRUE;
+    }
+    if (!tt_poke_copy(out, &tz, sizeof tz)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 /* the zone key's Dynamic DST years (FirstEntry..LastEntry); ERROR_FILE_NOT_FOUND for a zone without (one whose
@@ -1055,8 +1071,15 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
 static WINAPI DWORD tt_GetDynamicTimeZoneInformationEffectiveYears(const DYNAMIC_TIME_ZONE_INFORMATION *dtz, DWORD *first, DWORD *last)
 {
     if (!dtz || !first || !last) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(dtz, sizeof *dtz) || !tt_mem_writable(first, sizeof *first) || !tt_mem_writable(last, sizeof *last)) return 998 /* ERROR_NOACCESS */;
-    return tt_tz_registry_years(dtz->TimeZoneKeyName, first, last);
+    DYNAMIC_TIME_ZONE_INFORMATION dtz_snap = {};
+    if (!tt_peek_copy(&dtz_snap, dtz, sizeof dtz_snap) || !tt_mem_writable(first, sizeof *first) || !tt_mem_writable(last, sizeof *last))
+        return 998 /* ERROR_NOACCESS */;
+    dtz_snap.TimeZoneKeyName[127] = 0;
+    DWORD f = 0, l = 0;
+    DWORD err = tt_tz_registry_years(dtz_snap.TimeZoneKeyName, &f, &l);
+    if (err) return err;
+    if (!tt_poke(first, f) || !tt_poke(last, l)) return 998 /* ERROR_NOACCESS */;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ NLS / strings */

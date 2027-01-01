@@ -4018,6 +4018,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!tt_mem_writable(fd, sizeof *fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
     tt::AU u8pat(pat_s.c_str(), tt_file_cp());
+    if (!u8pat.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool dev;
     if (find_device(u8pat, name, sizeof name, &dev)) {
@@ -4071,13 +4072,29 @@ static __attribute__((noinline, cold)) void log_fff_match(const char *pat, const
 static WINAPI HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const void *caller)
 {
     tt::KeepErrno ke;
-    if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    std::u16string pat_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pat, pat_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (pat_s.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    tt::U8 u8pat(pat);
+    if (!tt_mem_writable(fd, sizeof *fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+    tt::U8 u8pat((const WCHAR *)pat_s.c_str());
+    if (!u8pat.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool dev;
-    if (find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); fill_find_w(fd, name, &st, fm); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
-        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return FIND_DEVICE_HANDLE; }
+    if (find_device(u8pat, name, sizeof name, &dev)) {
+        WIN32_FIND_DATAW local_fd;
+        memset(&st, 0, sizeof st);
+        fill_find_w(&local_fd, name, &st, fm);
+        local_fd.dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&local_fd.ftCreationTime, 0, 3 * sizeof(FILETIME));
+        if (!tt_poke_copy(fd, &local_fd, sizeof local_fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return INVALID_HANDLE_VALUE; }
+        return FIND_DEVICE_HANDLE;
+    }
     if (dev) return INVALID_HANDLE_VALUE;
     tt::Ref o(find_open(u8pat));
     if (!o) {
@@ -4109,7 +4126,12 @@ static WINAPI HANDLE find_first_file_w(LPCWSTR pat, WIN32_FIND_DATAW *fd, const 
         if (__atomic_fetch_add(&fff_ok, 1, __ATOMIC_RELAXED) < 64u)
             log_fff_match(u8pat.c_str(), name, caller);
     }
-    fill_find_w(fd, name, &st, fm);
+    WIN32_FIND_DATAW local_fd;
+    fill_find_w(&local_fd, name, &st, fm);
+    if (!tt_poke_copy(fd, &local_fd, sizeof local_fd)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return INVALID_HANDLE_VALUE;
+    }
     return find_handle(o.release());
 }
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
@@ -4136,10 +4158,14 @@ static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
     if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(fd, sizeof *fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool ok = find_next(o.get(), name, sizeof name, &st, fm);
     if (!ok) { tt_set_last_error(fm.err ? fm.err : ERROR_NO_MORE_FILES); return FALSE; }
-    fill_find_a(fd, name, &st, fm);
+    WIN32_FIND_DATAA local_fd;
+    fill_find_a(&local_fd, name, &st, fm);
+    if (!tt_poke_copy(fd, &local_fd, sizeof local_fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
@@ -4148,10 +4174,14 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
     if (h == FIND_DEVICE_HANDLE) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(fd, sizeof *fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     char name[NAME_MAX + 1]; struct stat st; find_meta fm;
     bool ok = find_next(o.get(), name, sizeof name, &st, fm);
     if (!ok) { tt_set_last_error(fm.err ? fm.err : ERROR_NO_MORE_FILES); return FALSE; }
-    fill_find_w(fd, name, &st, fm);
+    WIN32_FIND_DATAW local_fd;
+    fill_find_w(&local_fd, name, &st, fm);
+    if (!tt_poke_copy(fd, &local_fd, sizeof local_fd)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 extern WINAPI tt_object *tt_handle_get_ms(HANDLE h, int type, DWORD *access_out);   /* sync.cpp */

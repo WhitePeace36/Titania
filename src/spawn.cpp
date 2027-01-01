@@ -2491,19 +2491,67 @@ ws env_block_of_parent()
     b += u'\0';
     return b;
 }
-ws env_block_from(const void *env, bool unicode)
+bool env_block_from(const void *env, bool unicode, ws &b, DWORD *err_out)
 {
-    ws b;
+    b.clear();
     if (unicode) {
-        const char16_t *p = (const char16_t *)env;
-        while (*p) { size_t n = std::char_traits<char16_t>::length(p); b.append(p, n + 1); p += n + 1; }
+        const WCHAR *p = (const WCHAR *)env;
+        for (;;) {
+            ws entry;
+            tt_probe_str_status st = tt_peek_cstr_u16(p, entry, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) {
+                if (err_out) *err_out = st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS;
+                b.clear();
+                return false;
+            }
+            if (entry.empty()) break;
+            size_t next_sz = 0;
+            if (!tt::checked_add(b.size(), entry.size() + 1u, &next_sz) || !tt::try_str_reserve(b, next_sz)) {
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                b.clear();
+                return false;
+            }
+            b.append(entry);
+            b.push_back(u'\0');
+            p += entry.size() + 1u;
+        }
     } else {
         const char *p = (const char *)env;
-        while (*p) { size_t n = strlen(p); WCHAR *w = tt_acp2w(p, (int)n); b += (const char16_t *)w; free(w); b += u'\0'; p += n + 1; }   /* an ANSI block: the ANSI code page */
+        for (;;) {
+            std::string entry;
+            tt_probe_str_status st = tt_peek_cstr_u8(p, entry, SIZE_MAX, false);
+            if (st != TT_PROBE_STR_OK) {
+                if (err_out) *err_out = st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS;
+                b.clear();
+                return false;
+            }
+            if (entry.empty()) break;
+            ws w;
+            if (!tt_acp_to_u16(entry, w)) {   /* an ANSI block: the ANSI code page */
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                b.clear();
+                return false;
+            }
+            size_t next_sz = 0;
+            if (!tt::checked_add(b.size(), w.size() + 1u, &next_sz) || !tt::try_str_reserve(b, next_sz)) {
+                if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+                b.clear();
+                return false;
+            }
+            b.append(w);
+            b.push_back(u'\0');
+            p += entry.size() + 1u;
+        }
     }
-    if (b.empty()) b += u'\0';
-    b += u'\0';
-    return b;
+    size_t extra = b.empty() ? 2u : 1u, final_sz = 0;
+    if (!tt::checked_add(b.size(), extra, &final_sz) || !tt::try_str_reserve(b, final_sz)) {
+        if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        b.clear();
+        return false;
+    }
+    if (b.empty()) b.push_back(u'\0');
+    b.push_back(u'\0');
+    return true;
 }
 std::vector<tt_object *> children;   /* for tt_spawn_ctrl_signal */
 pthread_mutex_t children_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3670,21 +3718,48 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return FALSE;
     }
+    ws app_s, cmd_s, dir_s;
+    bool oom = false;
+    if (app && !tt_peek_guest_wstr(app, app_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (cmdline && !tt_peek_guest_wstr(cmdline, cmd_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (dir && !tt_peek_guest_wstr(dir, dir_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return FALSE;
+    }
     if (app) {
-        if (!app[0]) { tt_set_last_nt_error((NTSTATUS)0xC000003A); return FALSE; }
+        if (app_s.empty()) { tt_set_last_nt_error((NTSTATUS)0xC000003A); return FALSE; }
     } else {
-        if (!cmdline[0] || cmdline[0] == u' ' || cmdline[0] == u'\t') { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
-        if (cmdline[0] == u'"') {
-            const WCHAR *p = cmdline + 1;
-            while (*p == u' ') p++;
-            if (!*p || *p == u'"') { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+        if (cmd_s.empty() || cmd_s[0] == u' ' || cmd_s[0] == u'\t') { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+        if (cmd_s[0] == u'"') {
+            size_t i = 1;
+            while (i < cmd_s.size() && cmd_s[i] == u' ') i++;
+            if (i >= cmd_s.size() || cmd_s[i] == u'"') { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
         }
     }
     spawn_opts opt;
-    opt.cmd = cmdline ? W(cmdline) : u"\"" + W(app) + u"\"";
+    if (cmdline) {
+        opt.cmd = std::move(cmd_s);
+    } else {
+        size_t need = 0;
+        if (!tt::checked_add(app_s.size(), (size_t)2u, &need) || !tt::try_str_reserve(opt.cmd, need)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        opt.cmd.push_back(u'"');
+        opt.cmd.append(app_s);
+        opt.cmd.push_back(u'"');
+    }
     if (tt_debug) {
-        char *a = app ? tt_w2u(app, -1) : NULL, *c = tt_w2u((const WCHAR *)opt.cmd.c_str(), -1), *d = dir ? tt_w2u(dir, -1) : NULL;
-        tt_log("CreateProcess(app=%s, cmd=%s, dir=%s, flags=%#x)\n", a ? a : "(null)", c, d ? d : "(null)", flags);
+        char *a = app ? tt_w2u((const WCHAR *)app_s.c_str(), (int)app_s.size()) : NULL;
+        char *c = tt_w2u((const WCHAR *)opt.cmd.c_str(), (int)opt.cmd.size());
+        char *d = dir ? tt_w2u((const WCHAR *)dir_s.c_str(), (int)dir_s.size()) : NULL;
+        tt_log("CreateProcess(app=%s, cmd=%s, dir=%s, flags=%#x)\n", a ? a : "(null)", c ? c : "(null)", d ? d : "(null)", flags);
         free(a); free(c); free(d);
     }
     /* every failure from here on, whichever return it takes */
@@ -3701,14 +3776,16 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         }
     } trace{ opt };
     if (dir) {
-        char *u = tt_w2u(dir, -1), *x = tt_win_to_unix(u); free(u);
+        char *u = tt_w2u((const WCHAR *)dir_s.c_str(), (int)dir_s.size());
+        if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        char *x = tt_win_to_unix(u); free(u);
         struct stat st;
         if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_nt_error((NTSTATUS)0xC0000103 /* STATUS_NOT_A_DIRECTORY */); return FALSE; }
         opt.cwd = x; free(x);
     }
     bool path_missing = false, is_dir = false;
     DWORD find_err = 0;
-    if (app ? !find_exe(W(app), opt.exe, &path_missing, &is_dir, &find_err) : !program_from_cmdline(opt.cmd, opt.exe, &is_dir, &find_err)) {
+    if (app ? !find_exe(app_s, opt.exe, &path_missing, &is_dir, &find_err) : !program_from_cmdline(opt.cmd, opt.exe, &is_dir, &find_err)) {
         if (is_dir) tt_set_last_nt_error((NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */);
         else if (find_err == ERROR_ACCESS_DENIED) tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
         else if (find_err == 206 /* ERROR_FILENAME_EXCED_RANGE */) tt_set_last_nt_error((NTSTATUS)0xC0000106 /* STATUS_NAME_TOO_LONG */);
@@ -3729,20 +3806,26 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (DWORD e = program_error(opt.exe, &opt.subsys)) { tt_set_last_error(e); return FALSE; }
     if (tt_spawn_token_is_impersonation()) { tt_set_last_error(1349 /* ERROR_BAD_TOKEN_TYPE */); return FALSE; }
     if (DWORD me = opt.batch ? 0 : tt_manifest_start_error(opt.exe.c_str())) { tt_set_last_error(me); return FALSE; }
-    opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
-    opt.env_explicit = env != nullptr;
-    opt.inherit = inherit != 0;
-    tt::TryBuf job_list;
-    if (flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) {
-        if (!si || !tt_mem_readable(si, sizeof(STARTUPINFOW_)) || si->cb != sizeof(STARTUPINFOW_) + sizeof(void *) ||
-            !tt_mem_readable((const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *))) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (env) {
+        DWORD env_err = 0;
+        if (!env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0, opt.envb, &env_err)) {
+            tt_set_last_error(env_err);
             return FALSE;
         }
+    } else {
+        opt.envb = env_block_of_parent();
+    }
+    opt.env_explicit = env != nullptr;
+    opt.inherit = inherit != 0;
+    STARTUPINFOW_ si_snap = {};
+    bool have_si = si && tt_peek_copy(&si_snap, si, sizeof si_snap);
+    tt::TryBuf job_list;
+    if (flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) {
         struct attr_entry_ { DWORD_PTR attr; SIZE_T size; void *value; };
         struct attr_list_ { DWORD mask, size, count, pad; DWORD_PTR unk; attr_entry_ a[1]; };
         const attr_list_ *al = nullptr;
-        if (!tt_peek_copy(&al, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof al)) {
+        if (!have_si || si_snap.cb != sizeof(STARTUPINFOW_) + sizeof(void *) ||
+            !tt_peek_copy(&al, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof al)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
@@ -3843,22 +3926,19 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.detached = (flags & 0x8 /* DETACHED_PROCESS */) != 0;
     opt.ctrl_console = !(flags & (0x8 /* DETACHED_PROCESS */ | 0x10 /* CREATE_NEW_CONSOLE */));
     opt.debug_flags = flags & 3;
-    if (si && tt_mem_readable(si, sizeof *si)) {
+    if (have_si) {
         opt.has_startup = true;
-        opt.si_x = si->dwX; opt.si_y = si->dwY;
-        opt.si_xsize = si->dwXSize; opt.si_ysize = si->dwYSize;
-        opt.si_xchars = si->dwXCountChars; opt.si_ychars = si->dwYCountChars;
-        opt.si_fill = si->dwFillAttribute; opt.si_flags = si->dwFlags;
-        opt.si_show = si->wShowWindow;
+        opt.si_x = si_snap.dwX; opt.si_y = si_snap.dwY;
+        opt.si_xsize = si_snap.dwXSize; opt.si_ysize = si_snap.dwYSize;
+        opt.si_xchars = si_snap.dwXCountChars; opt.si_ychars = si_snap.dwYCountChars;
+        opt.si_fill = si_snap.dwFillAttribute; opt.si_flags = si_snap.dwFlags;
+        opt.si_show = si_snap.wShowWindow;
         auto read_opt_wstr = [](const WCHAR *p, ws &out, bool &has) {
             if (!p) return;
-            size_t len = 0;
-            if (tt_safe_cwcsnlen(p, 32767, &len)) {
-                out.assign((const char16_t *)p, len);
+            if (tt_peek_cstr_u16(p, out, 32767, false) == TT_PROBE_STR_OK)
                 has = true;
-            }
         };
-        read_opt_wstr(si->lpDesktop, opt.si_desktop, opt.has_desktop);
+        read_opt_wstr(si_snap.lpDesktop, opt.si_desktop, opt.has_desktop);
         if (!opt.has_desktop) {
             uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
             void *peb_v = nullptr;
@@ -3868,8 +3948,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                 UNICODE_STRING di{};
                 if (tt_peek_copy(&di, &((RTL_USER_PROCESS_PARAMETERS *)pp_v)->DesktopInfo, sizeof di) && di.Buffer) {
                     size_t chars = di.Length / 2u;
-                    if (chars <= 32767u) {
-                        opt.si_desktop.resize(chars);
+                    if (chars <= 32767u && tt::try_str_reset_resize(opt.si_desktop, chars)) {
                         if (!chars || tt_peek_copy(opt.si_desktop.data(), di.Buffer, chars * 2u))
                             opt.has_desktop = true;
                         else
@@ -3878,19 +3957,19 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                 }
             }
         }
-        read_opt_wstr(si->lpTitle, opt.si_title, opt.has_title);
-        read_opt_wstr(si->lpReserved, opt.si_reserved, opt.has_reserved);
-        if (si->dwFlags & 0x100 /* STARTF_USESTDHANDLES */) {
+        read_opt_wstr(si_snap.lpTitle, opt.si_title, opt.has_title);
+        read_opt_wstr(si_snap.lpReserved, opt.si_reserved, opt.has_reserved);
+        if (si_snap.dwFlags & 0x100 /* STARTF_USESTDHANDLES */) {
             opt.use_std_handles = true;
-            opt.std_handles[0] = si->hStdInput;
-            opt.std_handles[1] = si->hStdOutput;
-            opt.std_handles[2] = si->hStdError;
+            opt.std_handles[0] = si_snap.hStdInput;
+            opt.std_handles[1] = si_snap.hStdOutput;
+            opt.std_handles[2] = si_snap.hStdError;
         }
-        if (si->cbReserved2 && si->lpReserved2) {
+        if (si_snap.cbReserved2 && si_snap.lpReserved2) {
             /* copied into the child's shared page mid-spawn: a bad pointer must fail here, before fds and the memfd exist */
-            if (!tt_mem_readable(si->lpReserved2, si->cbReserved2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-            opt.reserved2 = si->lpReserved2;
-            opt.reserved2_size = si->cbReserved2;
+            if (!tt_mem_readable(si_snap.lpReserved2, si_snap.cbReserved2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            opt.reserved2 = si_snap.lpReserved2;
+            opt.reserved2_size = si_snap.cbReserved2;
         }
     }
     opt.proc_sa = proc_sa;
@@ -3933,9 +4012,29 @@ bool tt_ansi_cmdline_refused(const char *cmdline, const WCHAR *c)
 static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const char *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
-    WCHAR *c = cmdline ? tt_acp2w(cmdline, -1) : NULL;
-    if (tt_ansi_cmdline_refused(cmdline, c)) { free(c); return FALSE; }
-    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
+    auto peek_acp = [](const char *p, std::string &a_out, ws &w_out) -> bool {
+        bool oom = false;
+        if (!tt_peek_guest_astr(p, a_out, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+            return false;
+        }
+        if (!tt_acp_to_u16(a_out, w_out)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return false;
+        }
+        return true;
+    };
+    std::string cmd_a, app_a, dir_a;
+    ws cmd_w, app_w, dir_w;
+    if (cmdline) {
+        if (!peek_acp(cmdline, cmd_a, cmd_w)) return FALSE;
+        if (cmd_w.size() > 32766) {
+            tt_set_last_error(cmd_a.size() < 0xFFFF ? ERROR_INVALID_PARAMETER : 206 /* ERROR_FILENAME_EXCED_RANGE */);
+            return FALSE;
+        }
+    }
+    if (app && !peek_acp(app, app_a, app_w)) return FALSE;
+    if (dir && !peek_acp(dir, dir_a, dir_w)) return FALSE;
     struct STARTUPINFOEXW_local { STARTUPINFOW_ si; void *attr_list; };
     static_assert(offsetof(STARTUPINFOEXW_local, attr_list) == sizeof(STARTUPINFOW_), "STARTUPINFOEX layout");
     STARTUPINFOEXW_local siw_ex = {};
@@ -3978,7 +4077,6 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
         si_title = conv_a((const char *)siw_ex.si.lpTitle);
         if (si_oom) {
             free(si_res); free(si_desk); free(si_title);
-            free(a); free(c); free(d);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
@@ -3987,9 +4085,11 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
         siw_ex.si.lpTitle = si_title;
         siw = &siw_ex.si;
     }
-    BOOL r = tt_CreateProcessW(a, c, pattr, tattr, inherit, flags, env, d, siw, pi);
+    BOOL r = tt_CreateProcessW(app ? (const WCHAR *)app_w.c_str() : NULL,
+                               cmdline ? (WCHAR *)cmd_w.data() : NULL,
+                               pattr, tattr, inherit, flags, env,
+                               dir ? (const WCHAR *)dir_w.c_str() : NULL, siw, pi);
     free(si_res); free(si_desk); free(si_title);
-    free(a); free(c); free(d);
     return r;
 }
 
@@ -5783,6 +5883,11 @@ NTSTATUS job_create(HANDLE *out, const char *name, const void *sa, bool inherit,
     } else if (!init_sd.empty()) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
     if (name) {
         o->name = cn ? cn : strdup(name);
+        if (!o->name) {
+            making.unlock();
+            tt_object_release(o);
+            return J_NO_MEMORY;
+        }
         const bool made = shm && !cross_existed;
         if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
             making.unlock();
@@ -5852,6 +5957,10 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
         }
         no->name = cn ? cn : strdup(key);
         cn = NULL;
+        if (!no->name) {
+            tt_object_release(no);
+            return J_NO_MEMORY;
+        }
         if (tt_object *ex = tt_named_insert(no)) {
             tt_object_release(no);
             o = ex;

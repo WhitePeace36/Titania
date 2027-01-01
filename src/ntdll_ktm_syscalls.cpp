@@ -503,6 +503,7 @@ NTSTATUS publish_object_reg(tt_object *o, int want_kind, const std::u16string &c
     if (!sd.empty()) tt_object_sd_set_raw(o, sd.data(), sd.size());
     if (!canon_name.empty()) {
         tt::U8 u8((const WCHAR *)canon_name.c_str(), (int)canon_name.size());
+        if (!u8.c_str()) { tt_object_release(o); return ST_NO_MEMORY; }
         char *cn = nullptr;
         if (!u16_istarts_with(canon_name, "KTM\\")) {
             DWORD err = 0;

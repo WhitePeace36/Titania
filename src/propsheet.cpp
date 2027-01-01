@@ -785,6 +785,7 @@ HWND create_page_window(sheet *s, int i)
     *style &= ~(0x80000000u /* WS_POPUP */ | 0x00C00000u /* WS_CAPTION */ | 0x00080000u /* WS_SYSMENU */ | 0x10000000u /* WS_VISIBLE */ |
                 0x08000000u /* WS_DISABLED */ | 0x00040000u /* WS_THICKFRAME */ | 0x80u /* DS_MODALFRAME */ | 0x800u /* DS_CENTER */);
     *style |= 0x40000000u /* WS_CHILD */ | 0x400u /* DS_CONTROL */ | 0x4u /* DS_3DLOOK */ | 0x04000000u /* WS_CLIPSIBLINGS */;
+    if (!tt::try_vec_grow(s->creating, s->creating.size() + 1u)) return nullptr;
     tt::UnwindUndo u_creating(s, undo_creating);   /* s outlives this: sheet_proc frames keep it (busy) */
     s->creating.push_back(pg);
     struct pop_creating {

@@ -35,6 +35,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
+#include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "nls.h"
 #include <dirent.h>
@@ -97,7 +98,6 @@ struct cred_rec {
 };
 
 wstr wcopy(const WCHAR *s) { wstr r; if (s) r.assign(s, s + tt_wcslen(s)); return r; }
-ostr ocopy(const WCHAR *s) { ostr o; if (s) { o.set = true; o.s = wcopy(s); } return o; }
 
 locale_t utf8_locale()
 {
@@ -1131,33 +1131,64 @@ template <class C> CREDENTIAL_<C> *out_fill(const cred_rec &r, char *base)
 
 /* A input -> the record (UTF-16 strings; A strings are in the ANSI code page) */
 wstr from_a(const char *s) { wstr r; if (!s) return r; int n = tt_acp_to_utf16(s, -1, NULL, 0); if (n > 0) { r.resize((size_t)n); tt_acp_to_utf16(s, -1, r.data(), n); while (!r.empty() && !r.back()) r.pop_back(); } return r; }
-ostr ofrom_a(const char *s) { ostr o; if (s) { o.set = true; o.s = from_a(s); } return o; }
 wstr in_str(const WCHAR *s) { return wcopy(s); }
 wstr in_str(const char *s) { return from_a(s); }
-ostr in_ostr(const WCHAR *s) { return ocopy(s); }
-ostr in_ostr(const char *s) { return ofrom_a(s); }
 
 bool cred_str_readable(const char *s) { size_t n = 0; return tt_safe_cstrnlen(s, 131072, &n); }
 bool cred_str_readable(const WCHAR *s) { size_t n = 0; return tt_safe_cwcsnlen(s, 131072, &n); }
 
+bool cred_peek_str(const WCHAR *s, wstr &out, bool *oom)
+{
+    out.clear();
+    std::u16string tmp;
+    if (!tt_peek_guest_wstr(s, tmp, false, oom)) return false;
+    if (!tmp.empty()) {
+        if (!tt::try_vec_grow(out, tmp.size())) { if (oom) *oom = true; return false; }
+        out.assign((const WCHAR *)tmp.data(), (const WCHAR *)tmp.data() + tmp.size());
+    }
+    return true;
+}
+bool cred_peek_str(const char *s, wstr &out, bool *oom)
+{
+    out.clear();
+    std::string a;
+    if (!tt_peek_guest_astr(s, a, false, oom)) return false;
+    if (!a.empty()) {
+        std::u16string w;
+        if (!tt_acp_to_u16(a, w)) { if (oom) *oom = true; return false; }
+        if (!w.empty()) {
+            if (!tt::try_vec_grow(out, w.size())) { if (oom) *oom = true; return false; }
+            out.assign((const WCHAR *)w.data(), (const WCHAR *)w.data() + w.size());
+        }
+    }
+    return true;
+}
+template <class C> bool cred_peek_ostr(const C *s, ostr &out, bool *oom)
+{
+    out.set = false;
+    out.s.clear();
+    if (!s) return true;
+    if (!cred_peek_str(s, out.s, oom)) return false;
+    out.set = true;
+    return true;
+}
+
 template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
 {
     if (!in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(in, sizeof(*in))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     CREDENTIAL_<C> snap = {};
-    memcpy(&snap, in, sizeof snap);
-    asm volatile("" : "+m"(snap));
+    if (!tt_peek_copy(&snap, in, sizeof snap)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!snap.TargetName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!cred_str_readable(snap.TargetName) ||
-        (snap.Comment && !cred_str_readable(snap.Comment)) ||
-        (snap.TargetAlias && !cred_str_readable(snap.TargetAlias)) ||
-        (snap.UserName && !cred_str_readable(snap.UserName))) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
-        return FALSE;
-    }
     cred_rec r;
     r.flags = snap.Flags; r.type = snap.Type; r.persist = snap.Persist;
-    r.target = in_str(snap.TargetName); r.comment = in_ostr(snap.Comment); r.alias = in_ostr(snap.TargetAlias); r.user = in_ostr(snap.UserName);
+    bool oom = false;
+    if (!cred_peek_str(snap.TargetName, r.target, &oom) ||
+        !cred_peek_ostr(snap.Comment, r.comment, &oom) ||
+        !cred_peek_ostr(snap.TargetAlias, r.alias, &oom) ||
+        !cred_peek_ostr(snap.UserName, r.user, &oom)) {
+        tt_set_last_error(oom ? ERROR_OUTOFMEMORY_ : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (snap.CredentialBlobSize && !snap.CredentialBlob) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* the size bound is in the RPC interface to LSA: its stub rejects a bigger blob */
     if (snap.CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE) { tt_set_last_error(1783 /* RPC_X_BAD_STUB_DATA */); return FALSE; }
@@ -1172,20 +1203,46 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
     }
     for (DWORD i = 0; i < snap.AttributeCount; i++) {
         CRED_ATTRIBUTE_<C> a = {};
-        memcpy(&a, &snap.Attributes[i], sizeof a);
-        asm volatile("" : "+m"(a));
-        if (!a.Keyword || a.ValueSize > CRED_MAX_VALUE_SIZE || (a.ValueSize && !a.Value)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!cred_str_readable(a.Keyword) || (a.ValueSize && !tt_mem_readable(a.Value, a.ValueSize))) {
+        if (!tt_peek_copy(&a, &snap.Attributes[i], sizeof a)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
             return FALSE;
         }
-        cred_attr x; x.keyword = in_str(a.Keyword); x.flags = a.Flags;
-        if (a.ValueSize) x.value.assign((const char *)a.Value, a.ValueSize);
-        r.attrs.push_back(x);
+        if (!a.Keyword || a.ValueSize > CRED_MAX_VALUE_SIZE || (a.ValueSize && !a.Value)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        cred_attr x;
+        x.flags = a.Flags;
+        if (!cred_peek_str(a.Keyword, x.keyword, &oom)) {
+            tt_set_last_error(oom ? ERROR_OUTOFMEMORY_ : 998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (a.ValueSize) {
+            if (!tt::try_str_reset_resize(x.value, a.ValueSize)) {
+                tt_set_last_error(ERROR_OUTOFMEMORY_);
+                return FALSE;
+            }
+            if (!tt_peek_copy(&x.value[0], a.Value, a.ValueSize)) {
+                tt_set_last_error(998 /* ERROR_NOACCESS */);
+                return FALSE;
+            }
+        }
+        if (!tt::try_vec_grow(r.attrs, r.attrs.size() + 1u)) {
+            tt_set_last_error(ERROR_OUTOFMEMORY_);
+            return FALSE;
+        }
+        r.attrs.push_back(std::move(x));
     }
     if (DWORD e = validate(r, flags)) { tt_set_last_error(e); return FALSE; }
     /* the secret only past every check: each path from here cleanses it */
-    if (snap.CredentialBlobSize) r.blob.assign((const char *)snap.CredentialBlob, snap.CredentialBlobSize);
+    if (snap.CredentialBlobSize) {
+        if (!tt::try_str_reset_resize(r.blob, snap.CredentialBlobSize)) {
+            tt_set_last_error(ERROR_OUTOFMEMORY_);
+            return FALSE;
+        }
+        if (!tt_peek_copy(&r.blob[0], snap.CredentialBlob, snap.CredentialBlobSize)) {
+            OPENSSL_cleanse(r.blob.data(), r.blob.size());
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+    }
     r.written = now_ft();
     std::string key;
     if ((flags & CRED_PRESERVE_CREDENTIAL_BLOB) && !key_of(r.type, r.target, &key)) {
@@ -1363,7 +1420,18 @@ static WINAPI BOOL tt_CredGetSessionTypes(DWORD n, DWORD *persist)
     if (n > CRED_TYPE_MAXIMUM + 1000u) { tt_set_last_error(1783u /* RPC_X_BAD_STUB_DATA */); return FALSE; }
     if (!persist) { tt_set_last_error(n ? ERROR_INVALID_PARAMETER : 1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     if (n && !tt_mem_writable(persist, (size_t)n * sizeof(DWORD))) { tt_set_last_error(998u /* ERROR_NOACCESS */); return FALSE; }
-    for (DWORD i = 0; i < n; i++) persist[i] = i < CRED_TYPE_MAXIMUM ? max[i] : (DWORD)CRED_PERSIST_NONE;
+    DWORD chunk[64];
+    for (DWORD off = 0; off < n; ) {
+        DWORD cnt = n - off;
+        if (cnt > 64u) cnt = 64u;
+        for (DWORD i = 0; i < cnt; i++)
+            chunk[i] = (off + i) < CRED_TYPE_MAXIMUM ? max[off + i] : (DWORD)CRED_PERSIST_NONE;
+        if (!tt_poke_copy(persist + off, chunk, (size_t)cnt * sizeof(DWORD))) {
+            tt_set_last_error(998u /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        off += cnt;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
