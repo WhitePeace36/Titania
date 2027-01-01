@@ -6314,15 +6314,17 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name
     if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h;
 }
-static WINAPI __attribute__((noinline)) bool release_mutex_shared_locked_ms(tt_object *o, tt_thread *me, LONG *prev_out, bool *freed_last_out)
+/* Returns 0 on not-owned, else (1ULL << 32) | (uint32_t)prev_count (register-only return: no &local canary in callers). */
+static WINAPI __attribute__((noinline)) uint64_t release_mutex_shared_locked_ms(tt_object *o, tt_thread *me)
 {
     tt_shobj_lock(o);
     tt_mutex_state *m = tt_mxs(o);
-    bool ok = true, freed = false, notify = false;
+    bool ok = true, freed = false, notify = false, freed_last = false;
+    LONG prev = 0;
     if (__builtin_expect(m->owner != me->tid, 0)) {
         ok = false;
     } else {
-        if (prev_out) *prev_out = 1 - (LONG)m->recursion;
+        prev = 1 - (LONG)m->recursion;
         DWORD next_rec = m->recursion - 1;
         __atomic_store_n(&m->recursion, next_rec, __ATOMIC_RELAXED);
         if (next_rec == 0) {
@@ -6332,21 +6334,22 @@ static WINAPI __attribute__((noinline)) bool release_mutex_shared_locked_ms(tt_o
             notify = true;
         }
     }
-    if (freed) *freed_last_out = (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0);
+    if (freed) freed_last = (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0);
     tt_shobj_unlock(o);
     ounlock(o);
     if (notify) tt_shobj_notify(o);
-    return ok;
+    if (__builtin_expect(freed_last, 0)) object_destroy(o);
+    return ok ? ((1ULL << 32) | (uint32_t)prev) : 0ULL;
 }
 static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
 {
     tt_object *o = href(h, TT_OBJ_MUTEX);
     if (!o) return ms_bool_fail_nt((NTSTATUS)0xC0000008);
     tt_thread *me = tt_current();
-    bool ok = true, freed = false, freed_last = false;
+    bool ok = true, freed = false;
     olock(o);
     if (__builtin_expect(o->sh != nullptr, 0)) {
-        ok = release_mutex_shared_locked_ms(o, me, nullptr, &freed_last);
+        ok = release_mutex_shared_locked_ms(o, me) != 0;
     } else {
         tt_mutex_state *m = &o->u.mutex;
         if (m->owner != me->tid) ok = false;
@@ -6361,7 +6364,6 @@ static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
         }
         ounlock(o);
     }
-    if (__builtin_expect(freed_last, 0)) ms_object_destroy(o);
     if (freed) oref_drop(o);   /* the owned list's reference */
     oref_drop(o);
     if (!ok) return ms_bool_fail_nt((NTSTATUS)0xC0000046 /* STATUS_MUTANT_NOT_OWNED */);
@@ -6469,11 +6471,12 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD 
     TRACE_OBJA("CreateMutexExA", name, access, h, true);
     return h;
 }
-static WINAPI __attribute__((noinline)) bool release_sem_shared_locked_ms(tt_object *o, LONG n, LONG *old_out)
+/* Returns -1 on limit exceeded, else old count >= 0 (register-only return: no &local canary in callers). */
+static WINAPI __attribute__((noinline)) int64_t release_sem_shared_locked_ms(tt_object *o, LONG n)
 {
     tt_shobj_lock(o);
     tt_sem_state *s = tt_sms(o);
-    *old_out = s->count;
+    LONG old = s->count;
     bool ok = (LONGLONG)s->count + n <= s->max;
     if (ok) {
         __atomic_store_n(&s->count, s->count + n, __ATOMIC_RELAXED);
@@ -6482,7 +6485,7 @@ static WINAPI __attribute__((noinline)) bool release_sem_shared_locked_ms(tt_obj
     tt_shobj_unlock(o);
     ounlock(o);
     if (ok) tt_shobj_notify(o);
-    return ok;
+    return ok ? (int64_t)old : -1LL;
 }
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
@@ -6496,7 +6499,9 @@ static TT_AI BOOL tt_ReleaseSemaphore_any(HANDLE h, LONG n, LONG *prev)
     LONG old = 0;
     olock(o);
     if (__builtin_expect(o->sh != nullptr, 0)) {
-        ok = release_sem_shared_locked_ms(o, n, &old);
+        int64_t r = release_sem_shared_locked_ms(o, n);
+        ok = r >= 0;
+        old = (LONG)r;
     } else {
         tt_sem_state *s = &o->u.sem;
         old = s->count;
@@ -6570,7 +6575,9 @@ static TT_AI NTSTATUS tt_nt_release_mutant_any(HANDLE h, LONG *prev)
     LONG prev_count = 0;
     olock(o);
     if (__builtin_expect(o->sh != nullptr, 0)) {
-        ok = release_mutex_shared_locked_ms(o, me, &prev_count, &freed_last);
+        uint64_t r = release_mutex_shared_locked_ms(o, me);
+        ok = r != 0;
+        prev_count = (LONG)(uint32_t)r;
     } else {
         tt_mutex_state *m = &o->u.mutex;
         if (__builtin_expect(m->owner != me->tid, 0)) {
@@ -6609,7 +6616,9 @@ static TT_AI NTSTATUS tt_nt_release_semaphore_any(HANDLE h, LONG n, LONG *prev)
     LONG old = 0;
     olock(o);
     if (__builtin_expect(o->sh != nullptr, 0)) {
-        ok = release_sem_shared_locked_ms(o, n, &old);
+        int64_t r = release_sem_shared_locked_ms(o, n);
+        ok = r >= 0;
+        old = (LONG)r;
     } else {
         tt_sem_state *s = &o->u.sem;
         old = s->count;

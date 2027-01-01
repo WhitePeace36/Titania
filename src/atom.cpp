@@ -1538,7 +1538,7 @@ UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
 
 /* shlwapi's wrappers (#489, #132, #133) */
 static WINAPI TT_NOSP ATOM_ tt_GlobalAddAtomWrapW(const WCHAR *s) { return tt_GlobalAddAtomW(s); }
-static WINAPI TT_NOSP UINT tt_RegisterClipboardFormatWrapW(const WCHAR *s)
+static WINAPI UINT tt_RegisterClipboardFormatWrapW(const WCHAR *s)
 {
     if (!s) { tt_set_last_error(87); return 0; }
     if ((uintptr_t)s >= 0x10000) {

@@ -3816,14 +3816,15 @@ static TT_AI DWORD lfh_free_to(xheap *h, void *p, unsigned ci, bool is_process)
     return ms_slow ? lfh_free_slow_ms(tc, h, p, ci, true) : lfh_free_slow_sysv(tc, h, p, ci, true);
 }
 static WINAPI __attribute__((noinline)) DWORD lfh_free_private(xheap *h, void *p, unsigned ci) { return lfh_free_to<true>(h, p, ci, false); }
+template <bool ms_slow = false>
 static TT_AI DWORD lfh_free(void *p, lfh_slab *s)
 {
     xheap *h = s->heap;
     unsigned ci = s->cls;
     if (__builtin_expect(!h->is_process, 0)) return lfh_free_private(h, p, ci);
     if (__builtin_expect(!__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE), 1))
-        return lfh_free_to(h, p, ci, true);
-    return lfh_free_slow_sysv(NULL, h, p, ci, false);
+        return lfh_free_to<ms_slow>(h, p, ci, true);
+    return ms_slow ? lfh_free_slow_ms(NULL, h, p, ci, false) : lfh_free_slow_sysv(NULL, h, p, ci, false);
 }
 
 static bool lfh_check(xheap *h)
@@ -4471,7 +4472,7 @@ template <bool FAR = false> static TT_AI DWORD heap_free_status(void *p)   /* (F
     if (__builtin_expect((uintptr_t)p < 2 * sizeof(size_t) || !peek_inline((const size_t *)p - 1, &w), 0)) return heap_free_other(p, HEAP_NOACCESS);
     if (__builtin_expect(w == heap_magic(p), 1)) {
         lfh_slab *s = NULL;
-        if (__builtin_expect(lfh_valid_slot(p, &s), 1)) return lfh_free(p, s);
+        if (__builtin_expect(lfh_valid_slot(p, &s), 1)) return lfh_free<!FAR>(p, s);
         return heap_free_other(p, HEAP_BAD);
     }
     return FAR ? heap_free_fallback(p, w) : ms_heap_free_fallback(p, w);
@@ -4484,7 +4485,7 @@ static TT_AI lfh_slab *lfh_live_slab(void *&p)
     __asm__("" : "+r"(p));   /* GCC keeps no value made from p over all of this: HeapFree has no register for them, and a stack frame costs more than the two instructions */
     return s;
 }
-bool tt_heap_free_checked(void *p) { return !heap_free_status(p); }
+bool tt_heap_free_checked(void *p) { return !heap_free_status<true>(p); }
 static TT_FAR_FN uintptr_t ms_heap_free_full(uintptr_t p, uintptr_t claimed)
 {
     if (__builtin_expect(claimed != 0, 0)) {
@@ -4512,7 +4513,7 @@ static TT_AI void heap_free_ms_body(void *p)
 }
 WINAPI TT_NOSP void tt_heap_free_ms(void *p) { heap_free_ms_body(p); }
 CDECL TT_NOSP void tt_heap_free_cdecl(void *p) { heap_free_ms_body(p); }
-void (tt_heap_free)(void *p) { heap_free_status(p); }
+void (tt_heap_free)(void *p) { heap_free_status<true>(p); }
 /* the block's size; (size_t)-1 for a pointer that is no block */
 size_t tt_heap_size(const void *p)
 {

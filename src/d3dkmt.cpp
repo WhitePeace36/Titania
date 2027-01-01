@@ -4243,7 +4243,7 @@ struct kmt_stats_ad {
     char sysfs_dev[256];
 };
 
-static WINAPI __attribute__((noinline)) bool kmt_stats_lookup_ms(DWORD lo, LONG hi, kmt_stats_ad *out)
+static __attribute__((noinline)) bool kmt_stats_lookup(DWORD lo, LONG hi, kmt_stats_ad *out)
 {
     tt_display_adapter ad;
     if (tt_display_adapter_by_luid(lo, hi, &ad, false) < 0) return false;
@@ -4255,7 +4255,7 @@ static WINAPI __attribute__((noinline)) bool kmt_stats_lookup_ms(DWORD lo, LONG 
     return true;
 }
 
-static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTSTATUS tt_D3DKMTQueryStatistics(void *p)
+static WINAPI __attribute__((optimize("no-tree-loop-distribute-patterns"))) NTSTATUS tt_D3DKMTQueryStatistics(void *p)
 {
     if (__builtin_expect(!p, 0))
         return KMT_STATUS_INVALID_PARAMETER;
@@ -4270,12 +4270,12 @@ static WINAPI TT_NOSP __attribute__((optimize("no-tree-loop-distribute-patterns"
     memcpy(&hProcess, hdr + offsetof(KMT_QUERYSTATISTICS, hProcess), sizeof hProcess);
 
     kmt_stats_ad ad;
-    if (__builtin_expect(!kmt_stats_lookup_ms(luid.LowPart, luid.HighPart, &ad), 0))
+    if (__builtin_expect(!kmt_stats_lookup(luid.LowPart, luid.HighPart, &ad), 0))
         return KMT_STATUS_INVALID_PARAMETER;
 
     bool need_proc = (type == 1 || type == 2 || type == 4 || type == 6 || type == 8);
     if (need_proc && hProcess != nullptr && hProcess != (HANDLE)(LONG_PTR)-1) {
-        if (NTSTATUS st = kmt_validate_process_ms(hProcess, true)) return st;
+        if (NTSTATUS st = kmt_validate_process(hProcess, true)) return st;
     }
 
     ULONG sub_id = 0;
@@ -10384,7 +10384,7 @@ static WINAPI NTSTATUS tt_D3DKMTGetDisplayModeList(void *p)
     d.ModeCount = (UINT)nmodes;
     return tt_probe_poke_copy(p, &d, sizeof d) ? KMT_STATUS_SUCCESS : KMT_STATUS_ACCESS_VIOLATION;
 }
-static WINAPI __attribute__((no_stack_protector)) NTSTATUS tt_D3DKMTGetMultisampleMethodList(void *p)
+static WINAPI NTSTATUS tt_D3DKMTGetMultisampleMethodList(void *p)
 {
     struct KMT_MULTISAMPLEMETHOD { UINT NumSamples; UINT NumQualityLevels; UINT Reserved; };
     struct KMT_GETMULTISAMPLEMETHODLIST {
