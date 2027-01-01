@@ -1100,8 +1100,7 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                     extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
                     tt_eos_log_pre_k32(game_main_teb);
                 }
-                static const char *const k32_kb_inner[] = { "kernel32", "kernelbase" };
-                tt_builtin_file_back_dlls_cb(k32_kb_inner, 2, c->after, c->ctx);
+                tt_builtin_file_back_dlls_cb(k32_kb, 2, c->after, c->ctx);
             };
             tt_eos_call_on_stack((void *)((uintptr_t)(seeded_frame - 0x40u) & ~(uintptr_t)15u), +run_fb, &pctx);
             memcpy(seeded_frame, saved_frame, sizeof saved_frame);
@@ -1118,7 +1117,6 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         tt_builtin_file_back_dlls_cb(gui_dlls, 3, nullptr, nullptr);
         if (gs_borrowed) {
             uint8_t *teb = (uint8_t *)game_main_teb;
-            if (seeded_frame) memcpy(seeded_frame, saved_frame, sizeof saved_frame);
             *(ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR)) = saved_tid;
             *(ULONG_PTR *)(teb + 0x7D8 + sizeof(ULONG_PTR)) = saved_real_tid;
             *(DWORD *)(teb + 0x7F4) = saved_gdi_tid;

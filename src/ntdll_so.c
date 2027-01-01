@@ -148,20 +148,20 @@ typedef struct {
 #ifndef TT_64
 #define TT_64 1
 #endif
-static const uint8_t nt_arg_table[] = {
+__attribute__((used, visibility("hidden"))) const uint8_t __tt_nt_arg_table[] = {
 #define TT_SYSCALL(n, name, a) ((a) > 4 ? (uint8_t)(((a) - 4) * 8) : 0u),
 #define TT_SYSCALL_NOSTUB(n, name, a) ((a) > 4 ? (uint8_t)(((a) - 4) * 8) : 0u),
 #include "syscall_table.inc"
 #undef TT_SYSCALL
 #undef TT_SYSCALL_NOSTUB
 };
-static const uint8_t w32_arg_table[] = {
+__attribute__((used, visibility("hidden"))) const uint8_t __tt_w32_arg_table[] = {
 #define TT_WIN32U(name, a) ((a) > 4 ? (uint8_t)(((a) - 4) * 8) : 0u),
 #include "win32u_table.inc"
 #undef TT_WIN32U
 };
-#define TT_NT_NSYS  ((unsigned)(sizeof(nt_arg_table) / sizeof(nt_arg_table[0])))
-#define TT_W32_NW32 ((unsigned)(sizeof(w32_arg_table) / sizeof(w32_arg_table[0])))
+#define TT_NT_NSYS  ((unsigned)(sizeof(__tt_nt_arg_table) / sizeof(__tt_nt_arg_table[0])))
+#define TT_W32_NW32 ((unsigned)(sizeof(__tt_w32_arg_table) / sizeof(__tt_w32_arg_table[0])))
 enum {
 #define TT_SYSCALL(n, name, a) TT_SSN_##name = (n),
 #define TT_SYSCALL_NOSTUB(n, name, a) TT_SSN_##name = (n),
@@ -232,16 +232,19 @@ static void *const w32_service_table[TT_W32_NW32] = {
 #undef TT_WIN32U
 };
 static const tt_wine_sdt_t __tt_wine_sdt[4] = {
-    { nt_service_table, NULL, TT_NT_NSYS, nt_arg_table },
-    { w32_service_table, NULL, TT_W32_NW32, w32_arg_table },
+    { nt_service_table, NULL, TT_NT_NSYS, __tt_nt_arg_table },
+    { w32_service_table, NULL, TT_W32_NW32, __tt_w32_arg_table },
     { NULL, NULL, 0, NULL },
     { NULL, NULL, 0, NULL },
 };
 __attribute__((used, visibility("hidden"))) void *const *__tt_host_nt_table;
 __attribute__((used, visibility("hidden"))) void *const *__tt_host_w32_table;
+__attribute__((used, visibility("hidden"))) void *const *__tt_host_raw_nt_table;
+__attribute__((used, visibility("hidden"))) void *const *__tt_host_raw_w32_table;
 __attribute__((used, visibility("hidden"))) uint32_t __tt_host_nt_count;
 __attribute__((used, visibility("hidden"))) uint32_t __tt_host_w32_count;
 __attribute__((used, visibility("hidden"))) void *__tt_host_instr_fn;
+__attribute__((used, visibility("hidden"))) void *__tt_host_ensure_fn;
 static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
 __attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
 __attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
@@ -250,11 +253,15 @@ __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_syscall_d
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_unix_call_disp_hits;
 extern char __tt_ucall_call_site[], __tt_ucall_call_ret[], __tt_ucall_fallback[];
 void *__tt_get_syscall_table(void) { return (void *)__tt_wine_sdt; }
-void __tt_init_syscall_tables(void *const *host_nt, uint32_t nt_cnt, void *const *host_w32, uint32_t w32_cnt, void *instr_fn)
+void __tt_init_syscall_tables(void *const *host_nt, uint32_t nt_cnt, void *const *host_w32, uint32_t w32_cnt,
+                              void *instr_fn, void *const *raw_nt, void *const *raw_w32, void *ensure_fn)
 {
     __atomic_store_n(&__tt_host_nt_count, nt_cnt < TT_NT_NSYS ? nt_cnt : TT_NT_NSYS, __ATOMIC_RELEASE);
     __atomic_store_n(&__tt_host_w32_count, w32_cnt < TT_W32_NW32 ? w32_cnt : TT_W32_NW32, __ATOMIC_RELEASE);
     __atomic_store_n(&__tt_host_instr_fn, instr_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&__tt_host_ensure_fn, ensure_fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&__tt_host_raw_nt_table, raw_nt, __ATOMIC_RELEASE);
+    __atomic_store_n(&__tt_host_raw_w32_table, raw_w32, __ATOMIC_RELEASE);
     __atomic_store_n(&__tt_host_nt_table, host_nt, __ATOMIC_RELEASE);
     __atomic_store_n(&__tt_host_w32_table, host_w32, __ATOMIC_RELEASE);
 }
@@ -488,30 +495,90 @@ __asm__(
     "    jmpq *%r11\n"
     ".Lsvc_direct:\n"
     "    cmpl __tt_host_nt_count(%rip), %eax\n"
-    "    jae .Lsvc_bad\n"
-    "    movq __tt_host_nt_table(%rip), %r11\n"
+    "    jae .Lsvc_unimpl\n"
+    "    movq __tt_host_raw_nt_table(%rip), %r11\n"
     "    testq %r11, %r11\n"
-    "    jz .Lsvc_bad\n"
+    "    jz .Lsvc_unimpl\n"
     "    movq (%r11,%rax,8), %r11\n"
     "    testq %r11, %r11\n"
-    "    jz .Lsvc_bad\n"
-    "    jmpq *%r11\n"
+    "    jz .Lsvc_unimpl\n"
+    "    leaq __tt_nt_arg_table(%rip), %r10\n"
+    "    movzbl (%r10,%rax), %eax\n"
+    "    jmp __tt_nt_svc_sysv\n"
     ".Lsvc_w32_direct:\n"
     "    cmpl __tt_host_w32_count(%rip), %eax\n"
-    "    jae .Lsvc_bad\n"
-    "    movq __tt_host_w32_table(%rip), %r11\n"
+    "    jae .Lsvc_unimpl\n"
+    "    movq __tt_host_raw_w32_table(%rip), %r11\n"
     "    testq %r11, %r11\n"
-    "    jz .Lsvc_bad\n"
+    "    jz .Lsvc_unimpl\n"
     "    movq (%r11,%rax,8), %r11\n"
     "    testq %r11, %r11\n"
-    "    jz .Lsvc_bad\n"
-    "    orl $0x1000, %eax\n"
-    "    jmpq *%r11\n"
+    "    jz .Lsvc_unimpl\n"
+    "    leaq __tt_w32_arg_table(%rip), %r10\n"
+    "    movzbl (%r10,%rax), %eax\n"
+    "    jmp __tt_nt_svc_sysv\n"
+    ".Lsvc_unimpl:\n"
+    "    movl $0xC0000002, %eax\n"
+    "    ret\n"
     ".Lsvc_bad:\n"
     "    movl $0xC000001C, %eax\n"
     "    ret\n"
     "    .cfi_endproc\n"
     ".size __tt_nt_svc_common, . - __tt_nt_svc_common\n"
+    ".p2align 4\n"
+    ".globl __tt_nt_svc_sysv\n.hidden __tt_nt_svc_sysv\n.type __tt_nt_svc_sysv,@function\n"
+    "__tt_nt_svc_sysv:\n"
+    "    .cfi_startproc\n"
+    "    pushq %rbp\n"
+    "    .cfi_def_cfa_offset 16\n"
+    "    .cfi_offset %rbp, -16\n"
+    "    movq %rsp, %rbp\n"
+    "    .cfi_def_cfa_register %rbp\n"
+    "    movq __tt_host_ensure_fn(%rip), %r10\n"
+    "    testq %r10, %r10\n"
+    "    jz 1f\n"
+    "    pushq %rdi\n"
+    "    pushq %rsi\n"
+    "    pushq %rdx\n"
+    "    pushq %rcx\n"
+    "    pushq %r8\n"
+    "    pushq %r9\n"
+    "    pushq %r11\n"
+    "    pushq %rax\n"
+    "    callq *%r10\n"
+    "    popq %rax\n"
+    "    popq %r11\n"
+    "    popq %r9\n"
+    "    popq %r8\n"
+    "    popq %rcx\n"
+    "    popq %rdx\n"
+    "    popq %rsi\n"
+    "    popq %rdi\n"
+    "1:  leal 0x2f(%rax), %r10d\n"
+    "    andl $-16, %r10d\n"
+    "    subq %r10, %rsp\n"
+    "    cmpl $8, %eax\n"
+    "    jb 3f\n"
+    "    movq %r8, 0x20(%rsp)\n"
+    "    cmpl $16, %eax\n"
+    "    jb 3f\n"
+    "    movq %r9, 0x28(%rsp)\n"
+    "    subl $16, %eax\n"
+    "    jz 3f\n"
+    "2:  subl $8, %eax\n"
+    "    movq 16(%rbp,%rax), %r10\n"
+    "    movq %r10, 0x30(%rsp,%rax)\n"
+    "    jnz 2b\n"
+    "3:  movq %rcx, %r9\n"
+    "    movq %rdx, %r8\n"
+    "    movq %rsi, %rdx\n"
+    "    movq %rdi, %rcx\n"
+    "    callq *%r11\n"
+    "    leave\n"
+    "    .cfi_def_cfa %rsp, 8\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size __tt_nt_svc_sysv, . - __tt_nt_svc_sysv\n"
     ".popsection\n"
 );
 void __tt_set_unix_call_dispatcher(void *fn)

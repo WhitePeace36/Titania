@@ -29607,6 +29607,7 @@ src/ntdll_so.c                         ^test_bodycam_p29_1440\b
 src/anticheat.cpp                      ^test_bodycam_p29_1440\b
 src/loader.cpp                         ^test_bodycam_p29_1440\b
 src/unixlib.cpp                        ^test_bodycam_p29_1440\b
+src/syscall.cpp                        ^test_bodycam_p29_1440\b
 src/fiber.cpp                          ^test_bodycam_p29_1440\b
 src/seh.cpp                            ^test_bodycam_p29_1440\b
 tests/anticheat_unix.c                 ^test_bodycam_p29_1440\b

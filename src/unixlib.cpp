@@ -232,7 +232,7 @@ const char *tt_runtime_binary_path(void)
 #ifdef __x86_64__
 extern "C" char tt_syscall_fast_dispatch[];
 extern void tt_syscall_update_dispatcher(void *fn);
-extern void tt_syscall_get_dispatch_tables(void *const **, uint32_t *, void *const **, uint32_t *, void **);
+extern void tt_syscall_get_dispatch_tables(void *const **, uint32_t *, void *const **, uint32_t *, void **, void *const **, void *const **);
 extern void tt_syscall_set_wine_sdt(void *sdt);
 #endif
 #ifdef __x86_64__
@@ -274,6 +274,12 @@ void *shim_syscall_dispatcher;       /* __wine_syscall_dispatcher inside ntdll.s
 void *shim_unix_call_dispatcher;     /* __wine_unix_call_dispatcher inside ntdll.so */
 void *shim_unix_call_funcs;          /* __wine_unix_call_funcs inside ntdll.so */
 void *shim_ucall_sites[3];           /* 0:call_site 1:call_ret 2:fallback inside ntdll.so */
+static void unixlib_ensure_teb(void)
+{
+    if (__builtin_expect(!tt_thread_has_teb(), 0)) {
+        if (!tt_anticheat_eos_game() || gettid() != getpid()) tt_ensure_thread();
+    }
+}
 #endif
 uint64_t g_ucall_disp_0xd_hits;
 void record_shim(void *h)
@@ -308,12 +314,12 @@ void record_shim(void *h)
     };
     for (int i = 0; i < 8; i++)
         __atomic_store_n(&shim_sig_trampolines[i], dlsym(h, tramp_names[i]), __ATOMIC_RELEASE);
-    if (auto init_sc = (void (*)(void *const *, uint32_t, void *const *, uint32_t, void *))dlsym(h, "__tt_init_syscall_tables")) {
-        void *const *nt_tbl = nullptr, *const *w32_tbl = nullptr;
+    if (auto init_sc = (void (*)(void *const *, uint32_t, void *const *, uint32_t, void *, void *const *, void *const *, void *))dlsym(h, "__tt_init_syscall_tables")) {
+        void *const *nt_tbl = nullptr, *const *w32_tbl = nullptr, *const *raw_nt = nullptr, *const *raw_w32 = nullptr;
         uint32_t nt_cnt = 0, w32_cnt = 0;
         void *instr_fn = nullptr;
-        tt_syscall_get_dispatch_tables(&nt_tbl, &nt_cnt, &w32_tbl, &w32_cnt, &instr_fn);
-        init_sc(nt_tbl, nt_cnt, w32_tbl, w32_cnt, instr_fn);
+        tt_syscall_get_dispatch_tables(&nt_tbl, &nt_cnt, &w32_tbl, &w32_cnt, &instr_fn, &raw_nt, &raw_w32);
+        init_sc(nt_tbl, nt_cnt, w32_tbl, w32_cnt, instr_fn, raw_nt, raw_w32, (void *)unixlib_ensure_teb);
     }
     if (auto get_sdt = (void *(*)(void))dlsym(h, "__tt_get_syscall_table")) {
         if (void *sdt = get_sdt())

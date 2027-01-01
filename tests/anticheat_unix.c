@@ -979,9 +979,14 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                 void *d_cl = dlsym(nh, "NtClose");
                                 void *d_av = dlsym(nh, "NtAllocateVirtualMemory");
                                 void *d_pv = dlsym(nh, "NtProtectVirtualMemory");
+                                void *d_sb = dlsym(nh, "NtSerializeBoot");
                                 if (d_mv && d_mv == st0[0x28] && d_cl && d_cl == st0[0x0f] &&
-                                    d_av && d_av == st0[0x18] && d_pv && d_pv == st0[0x50])
-                                    sdt_dlsym_ok = 1;
+                                    d_av && d_av == st0[0x18] && d_pv && d_pv == st0[0x50] && d_sb) {
+                                    unsigned int cl_st = ((unsigned int (*)(void *))d_cl)((void *)(uintptr_t)0xdead0u);
+                                    unsigned int sb_st = ((unsigned int (*)(void))d_sb)();
+                                    if (cl_st == 0xC0000008u && sb_st == 0xC0000061u)
+                                        sdt_dlsym_ok = 1;
+                                }
                             }
                             void *const *uf = (void *const *)dlsym(nh, "__wine_unix_call_funcs");
                             if (uf) {

@@ -610,13 +610,16 @@ void tt_syscall_set_wine_sdt(void *sdt)
     extern void tt_process_update_wine_sdt(void *sdt);   /* process.cpp */
     tt_process_update_wine_sdt(sdt);
 }
-void tt_syscall_get_dispatch_tables(void *const **nt_out, uint32_t *nt_cnt, void *const **w32_out, uint32_t *w32_cnt, void **instr_out)
+void tt_syscall_get_dispatch_tables(void *const **nt_out, uint32_t *nt_cnt, void *const **w32_out, uint32_t *w32_cnt,
+                                    void **instr_out, void *const **raw_nt_out, void *const **raw_w32_out)
 {
     if (nt_out) *nt_out = tt_nt_dispatch_table;
     if (nt_cnt) *nt_cnt = NSYS;
     if (w32_out) *w32_out = tt_w32_dispatch_table;
     if (w32_cnt) *w32_cnt = NW32;
     if (instr_out) *instr_out = (void *)tt_instr_nt_entry;
+    if (raw_nt_out) *raw_nt_out = tt_nt_syscall_fn;
+    if (raw_w32_out) *raw_w32_out = tt_w32_syscall_fn;
 }
 __asm__(".pushsection .text\n"
         ".globl tt_syscall_fast_dispatch\n.hidden tt_syscall_fast_dispatch\n.type tt_syscall_fast_dispatch,@function\n"
