@@ -1623,15 +1623,20 @@ DWORD tt_console_input_mode(void)
     tt_console_input_mode_io(&m, nullptr);
     return m;
 }
-static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
+static WINAPI __attribute__((noinline, cold)) BOOL get_console_mode_attached_ms(HANDLE h, DWORD *m)
 {
-    int k = console_kind(h);
+    int k = console_kind_ref_attached(h, nullptr);
     if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
     DWORD v = 0;
     if (!(k == 'o' ? tt_console_buffer_mode(h, &v, nullptr) : tt_console_input_mode_io(&v, nullptr)))
         v = k == 'i' ? console_input_mode : console_output_mode;
     return tt_console_report(m, v, TRUE);   /* (sweep119: GetConsoleMode.null raises) */
+}
+static WINAPI TT_K32_NOSP BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)
+{
+    if (!tt_console_attached()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return get_console_mode_attached_ms(h, m);
 }
 static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
 {

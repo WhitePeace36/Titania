@@ -104,7 +104,7 @@ constexpr UINT HDR_MIN = offsetof(MIDIHDR_, dwOffset);   /* the pre-stream MIDIH
 static_assert(sizeof(MIDIHDR_) == (sizeof(void *) == 8 ? 112 : 64));
 static_assert(sizeof(MIDIINCAPSW_) == 76 && sizeof(MIDIINCAPSA_) == 44);
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define MIDI_API(F, dll, name) ({ static void *midi_slot_ = nullptr; (F)tt_cached_builtin(&midi_slot_, "" dll, "" name); })
 using set_event_t = BOOL (WINAPI *)(HANDLE);
 void *g_set_event_slot = nullptr;
 static inline set_event_t cached_set_event()
@@ -401,7 +401,7 @@ HRESULT open_session(Session &ss, bool first)
 
 DWORD WINAPI render_thread(void *)
 {
-    api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0);
+    MIDI_API(HRESULT (WINAPI *)(void *, DWORD), "ole32", "CoInitializeEx")(nullptr, 0);
     Session ss;
     HRESULT hr = open_session(ss, true);
     if (hr == S_OK) {
@@ -579,7 +579,7 @@ DWORD WINAPI render_thread(void *)
         last_discard = now;
     };
     double last_target = 0;
-    auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+    auto wait = MIDI_API(DWORD (WINAPI *)(HANDLE, DWORD), "kernel32", "WaitForSingleObject");
     tt_own_thread own;
     ss.client->Start();
     while (!g.quit.load(std::memory_order_acquire)) {
@@ -708,7 +708,7 @@ void synth_stop()
     pthread_mutex_unlock(&g.life);
     if (ev) { if (auto fn = cached_set_event()) fn(ev); }
     bool exiting = tt_process_only_exiter();
-    if (th && !exiting) api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
+    if (th && !exiting) MIDI_API(DWORD (WINAPI *)(HANDLE, DWORD), "kernel32", "WaitForSingleObject")(th, 0xFFFFFFFF);   /* no timeout: never free under it */
     pthread_mutex_lock(&g.life);
     {
         tt::ScopedLock gl(g.lock);
@@ -721,7 +721,7 @@ void synth_stop()
     pthread_cond_broadcast(&g.cv);
     pthread_mutex_unlock(&g.life);
     if (!exiting) {
-        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        auto close_h = MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle");
         if (th) close_h(th);
         if (ev) close_h(ev);
     }
@@ -748,7 +748,7 @@ MMRESULT synth_acquire()
     if (first) {
         g.quit = false; g.ready = false; g.idle = false;
         (void)cached_set_event();   /* prime cached SetEvent before publishing g.event under g.lock */
-        HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        HANDLE ev = MIDI_API(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         { tt::ScopedLock gl(g.lock); g.event = ev; }
         DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
         g.thread = ev ? tt_thread_create_native((void *)render_thread, nullptr, &err) : nullptr;
@@ -842,7 +842,7 @@ std::vector<MidiPort> in_ports;
 bool virtual_midi_enabled()
 {
     if (const char *e = getenv("TITANIA_VIRTUAL_MIDI")) return strcmp(e, "1") == 0;
-    auto gev = api<DWORD (WINAPI *)(const char *, char *, DWORD)>("kernel32", "GetEnvironmentVariableA");
+    auto gev = MIDI_API(DWORD (WINAPI *)(const char *, char *, DWORD), "kernel32", "GetEnvironmentVariableA");
     if (gev) {
         char buf[8] = {};
         if (gev("TITANIA_VIRTUAL_MIDI", buf, sizeof(buf)) == 1 && buf[0] == '1') return true;
@@ -1019,11 +1019,17 @@ void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1, DWORD_PTR p2 = 0)
             ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, p2);
         }
         break;
-    case CALLBACK_WINDOW:   /* a null window gets nothing (Windows; Wine's midi tests) */
-        if (c.cb) api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)c.cb, msg, (WPARAM)c.h, (LPARAM)p1);
+    case CALLBACK_WINDOW: {   /* a null window gets nothing (Windows; Wine's midi tests) */
+        static void *pm_slot = nullptr;
+        if (c.cb) ((BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM))tt_cached_builtin(&pm_slot, "user32", "PostMessageW"))((HANDLE)c.cb, msg, (WPARAM)c.h, (LPARAM)p1);
         break;
-    case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
-    case CALLBACK_EVENT: api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)c.cb); break;
+    }
+    case CALLBACK_THREAD: {
+        static void *ptm_slot = nullptr;
+        ((BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM))tt_cached_builtin(&ptm_slot, "user32", "PostThreadMessageW"))((DWORD)c.cb, msg, (WPARAM)c.h, (LPARAM)p1);
+        break;
+    }
+    case CALLBACK_EVENT: cached_set_event()((HANDLE)c.cb); break;
     }
 }
 void callback(MidiOut *o, UINT msg, DWORD_PTR p1)
@@ -1185,7 +1191,7 @@ MMRESULT send_long_unlocked(MidiOut *o, const BYTE *p, DWORD n, uint64_t when = 
 
 bool check_callback(DWORD_PTR cb, DWORD flags)
 {
-    return (flags & CALLBACK_TYPEMASK) != CALLBACK_WINDOW || !cb || api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb);
+    return (flags & CALLBACK_TYPEMASK) != CALLBACK_WINDOW || !cb || MIDI_API(BOOL (WINAPI *)(HANDLE), "user32", "IsWindow")((HANDLE)cb);
 }
 
 /* the device a handle or device ID stands for; false: neither */
@@ -1367,7 +1373,7 @@ DWORD WINAPI player(void *arg)
         }
     }
     if (self) {
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
+        MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle")(s->thread);
         delete s;
         if (o->kind == PORT_SYNTH) release_owned_unlocked(o);
         if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
@@ -1529,8 +1535,8 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
             pthread_cond_broadcast(&s->cv);
             exiting = exiting || tt_process_only_exiter();
             if (!exiting) {
-                api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
+                MIDI_API(DWORD (WINAPI *)(HANDLE, DWORD), "kernel32", "WaitForSingleObject")(s->thread, 0xFFFFFFFF);
+                MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle")(s->thread);
                 delete s;
             }
         }
@@ -1635,7 +1641,7 @@ WINAPI __attribute__((noinline)) MMRESULT close_handle(HANDLE h, bool is_stream 
         }
         exiting = exiting || tt_process_only_exiter();
         if (done && !exiting) {
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
+            MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle")(s->thread);
             delete s;
         }
     }
@@ -2137,7 +2143,7 @@ DWORD WINAPI alsa_in_thread(void *arg)
         }
     }
     if (self) {
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+        MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle")(m->thread);
         if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
         if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
         if (m->alsa_seq) alsa.p_snd_seq_close(m->alsa_seq);
@@ -2597,8 +2603,8 @@ static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_P
             }
             exiting = exiting || tt_process_only_exiter();
             if (!exiting) {
-                api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+                MIDI_API(DWORD (WINAPI *)(HANDLE, DWORD), "kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
+                MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle")(m->thread);
             }
         }
         if (!exiting) {
@@ -2672,7 +2678,7 @@ static WINAPI MMRESULT tt_midiInClose(HANDLE h)
         }
         exiting = exiting || tt_process_only_exiter();
         if (done && !exiting) {
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+            MIDI_API(BOOL (WINAPI *)(HANDLE), "kernel32", "CloseHandle")(m->thread);
         }
     }
     CbInfo cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };

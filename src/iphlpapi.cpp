@@ -196,6 +196,7 @@ bool ifc_watch()
     return true;
 }
 }
+static const std::vector<ifc> g_empty_ifc_list;
 static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
 {
     tt::KeepErrno keep_errno;
@@ -218,11 +219,10 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
     }
     auto fresh = std::shared_ptr<std::vector<ifc>>(new (std::nothrow) std::vector<ifc>());
     if (!fresh) {
-        static const std::shared_ptr<const std::vector<ifc>> empty_list(new std::vector<ifc>());
         tt::ScopedLock l(ifc_cache_lock);
         ifc_refreshing = false;
         pthread_cond_broadcast(&ifc_cache_cv);
-        return ifc_cache_list ? ifc_cache_list : empty_list;
+        return ifc_cache_list ? ifc_cache_list : std::shared_ptr<const std::vector<ifc>>(std::shared_ptr<void>{}, &g_empty_ifc_list);
     }
     std::vector<ifc> &list = *fresh;
     struct if_nameindex *ni = if_nameindex();
@@ -651,8 +651,7 @@ static WINAPI DWORD tt_GetAdaptersInfo(ADAPTER_INFO *buf, ULONG *size)
     if (!tt_peek_copy(&avail, size, sizeof avail)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     auto all_p = interfaces_shared();
-    static const std::vector<ifc> empty_list;
-    const std::vector<ifc> &all = all_p ? *all_p : empty_list;
+    const std::vector<ifc> &all = all_p ? *all_p : g_empty_ifc_list;
     std::vector<const ifc *> list;
     list.reserve(all.size());
     for (const ifc &i : all) if (i.iftype != 24) list.push_back(&i);
@@ -759,8 +758,7 @@ static WINAPI DWORD tt_GetIfTable2(void **table)
     }
     if (!tt_mem_writable(table, sizeof *table)) return ERR_INVALID_PARAMETER;
     auto list_p = interfaces_shared();
-    static const std::vector<ifc> empty_list;
-    const std::vector<ifc> &list = list_p ? *list_p : empty_list;
+    const std::vector<ifc> &list = list_p ? *list_p : g_empty_ifc_list;
     size_t rows_bytes = 0, need = 0;
     if (!tt::checked_mul(list.size(), sizeof(IF_ROW2), &rows_bytes) ||
         !tt::checked_add((size_t)8, rows_bytes, &need))
@@ -799,8 +797,7 @@ static WINAPI DWORD tt_GetIfEntry2(IF_ROW2 *row)
     tt_set_last_error(0);
     if (!luid && !index) return ERR_INVALID_PARAMETER;
     auto list_p = interfaces_shared();
-    static const std::vector<ifc> empty_list;
-    const std::vector<ifc> &list = list_p ? *list_p : empty_list;
+    const std::vector<ifc> &list = list_p ? *list_p : g_empty_ifc_list;
     const ifc *i;
     if (!find_if(list, luid, index, &i)) return ERR_FILE_NOT_FOUND;
     IF_ROW2 out;
@@ -829,8 +826,7 @@ static WINAPI DWORD tt_GetInterfaceInfo(void *buf, ULONG *size)
     if (!tt_peek_copy(&avail, size, sizeof avail)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     auto all_p = interfaces_shared();
-    static const std::vector<ifc> empty_list;
-    const std::vector<ifc> &all = all_p ? *all_p : empty_list;
+    const std::vector<ifc> &all = all_p ? *all_p : g_empty_ifc_list;
     std::vector<const ifc *> list;
     list.reserve(all.size());
     for (const ifc &i : all) if (i.iftype != 24) list.push_back(&i);
@@ -859,8 +855,7 @@ static WINAPI DWORD tt_GetIpAddrTable(void *buf, ULONG *size, BOOL order)
     if (!tt_peek_copy(&avail, size, sizeof avail)) return ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     auto list_p = interfaces_shared();
-    static const std::vector<ifc> empty_list;
-    const std::vector<ifc> &list = list_p ? *list_p : empty_list;
+    const std::vector<ifc> &list = list_p ? *list_p : g_empty_ifc_list;
     std::vector<IPADDR_ROW> rows;
     for (const ifc &i : list)
         for (const uaddr &u : i.v4) {

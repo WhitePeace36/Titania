@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #include <sched.h>
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
+extern bool tt_process_is_shutting_down(void);
 #include <sys/prctl.h>
 #include <sys/sysinfo.h>
 #include <errno.h>
@@ -704,13 +705,17 @@ int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &
 std::vector<tp_pool *> *live_pools;   /* private pools (pools_lock): the injector scans them and the default pool */
 tp_pool *default_pool_get(void)
 {
-    alignas(tp_pool) static unsigned char buf[sizeof(tp_pool)];
-    static tp_pool *d = [] {
+    static tp_pool *cached = nullptr;
+    tp_pool *d = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(d != nullptr, 1)) return d;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+        alignas(tp_pool) static unsigned char buf[sizeof(tp_pool)];
         tp_pool *p = new (buf) tp_pool();
         p->is_default = true;   /* max: 512, as a new pool's */
-        return p;
-    }();
-    return d;
+        __atomic_store_n(&cached, p, __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
 }
 static inline void pool_ref(tp_pool *p, int n = 1)
 {
@@ -770,9 +775,14 @@ DWORD burst_cap(const tp_pool *p)
  * update, the window of review 140's stale idle count */
 int tp_wake_delay_ms(void)
 {
-    static int ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_TP_WAKE_MS");
-                         return h && h[0] == '1' && v ? atoi(v) : 0; }();
-    return ms;
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (__builtin_expect(v >= 0, 1)) return v;
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *s = getenv("TITANIA_TEST_TP_WAKE_MS");
+    v = (h && h[0] == '1' && s) ? atoi(s) : 0;
+    if (v < 0) v = 0;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+    return v;
 }
 
 void run_instance_actions(instance &in)
@@ -2146,9 +2156,54 @@ int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
  * object: closing the handle does not end the wait), which only the waiter closes, after its wait returned. */
 struct waiter;
 struct stale_handle { HANDLE h; stale_handle *next; };
+static constexpr unsigned STALE_HANDLE_POOL_CAP = 64;
+static stale_handle *g_stale_handle_pool[STALE_HANDLE_POOL_CAP];
+static int32_t g_stale_handle_pool_n = 0;
+static uint32_t g_stale_handle_pool_hint = 0;
+static stale_handle *stale_handle_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_stale_handle_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_stale_handle_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < STALE_HANDLE_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (STALE_HANDLE_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_stale_handle_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (stale_handle *s = __atomic_exchange_n(&g_stale_handle_pool[idx], (stale_handle *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_stale_handle_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_stale_handle_pool_hint, idx, __ATOMIC_RELAXED);
+            return s;
+        }
+    }
+    return nullptr;
+}
+static bool stale_handle_pool_try_push(stale_handle *s)
+{
+    if (!s || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_stale_handle_pool_n, __ATOMIC_RELAXED) >= (int32_t)STALE_HANDLE_POOL_CAP) return false;
+    s->h = nullptr;
+    s->next = nullptr;
+    unsigned start = __atomic_load_n(&g_stale_handle_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < STALE_HANDLE_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (STALE_HANDLE_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_stale_handle_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        stale_handle *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_stale_handle_pool[idx], &exp, s, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_stale_handle_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_stale_handle_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static void stale_handle_recycle(stale_handle *s)
+{
+    if (!s) return;
+    if (!stale_handle_pool_try_push(s)) delete s;
+}
 static void tp_free_stale(stale_handle *s)
 {
-    while (s) { auto *n = s->next; delete s; s = n; }
+    while (s) { auto *n = s->next; stale_handle_recycle(s); s = n; }
 }
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX, due_ft = 0;   /* wq_lock; due_ft: an absolute timeout */
                     uint64_t id = 0; waiter *wt = nullptr; tt_io_threads arming; uint32_t arming_waiters = 0; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
@@ -2366,7 +2421,7 @@ DWORD WINAPI waiter_main(void *arg)
         pthread_mutex_unlock(&wq_lock);
         for (HANDLE h : stale) ch(h);   /* handles of disarmed waits: no wait of this thread uses them now */
         stale.clear();
-        while (sn_list) { stale_handle *nx = sn_list->next; ch(sn_list->h); delete sn_list; sn_list = nx; }
+        while (sn_list) { stale_handle *nx = sn_list->next; ch(sn_list->h); stale_handle_recycle(sn_list); sn_list = nx; }
         DWORD ms = 0xFFFFFFFF;
         if (empty) ms = 30000;
         else if (next != INT64_MAX) { int64_t left = next - mono_ns(); ms = left <= 0 ? 0 : left >= 0xFFFFFFFELL * 1000000 ? 0xFFFFFFFE : (DWORD)((left + 999999) / 1000000); }
@@ -2378,7 +2433,7 @@ DWORD WINAPI waiter_main(void *arg)
             sn_list = t->stale_head; t->stale_head = nullptr;
             pthread_mutex_unlock(&wq_lock);
             for (HANDLE h : t->stale) ch(h);
-            while (sn_list) { stale_handle *nx = sn_list->next; ch(sn_list->h); delete sn_list; sn_list = nx; }
+            while (sn_list) { stale_handle *nx = sn_list->next; ch(sn_list->h); stale_handle_recycle(sn_list); sn_list = nx; }
             if (t->wake_obj) tt_object_release(t->wake_obj);
             tp_in_waiter.set(nullptr);
             ch(t->wake); tt_thread_unref(t->thread); delete t;
@@ -2516,21 +2571,38 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
     keep_last_error kle;
     tt_retire_obj_drain();
     tp_drain_retired();
-    stale_handle *sn = (arm && h) ? new (std::nothrow) stale_handle{ nullptr, nullptr } : nullptr;
-    tt::UnwindUndo sn_undo(sn, [](void *p) {
+    tt::UnwindUndo sn_undo((void *)nullptr, [](void *p) {
         if (auto *s = (stale_handle *)p) {
             stale_handle *cur = __atomic_load_n(&retired_stales, __ATOMIC_RELAXED);
             do { s->next = cur; }
             while (!__atomic_compare_exchange_n(&retired_stales, &cur, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
     }, /*at_end=*/true);
+    stale_handle *sn = nullptr;
+    if (arm && h) {
+        tt::NoStop ns;
+        sn = stale_handle_pool_try_pop();
+        if (!sn) sn = new (std::nothrow) stale_handle{ nullptr, nullptr };
+        if (sn) {
+            sn->h = nullptr;
+            sn->next = nullptr;
+            sn_undo.held(sn);
+        }
+    }
     tt::UnwindUndo fence_undo(nullptr, waiter_fence_undo, /*at_end=*/true);
     auto ce = (CreateEventW_fn)K32_FN("CreateEventW");
     auto se = (Handle_fn)K32_FN("SetEvent");
     auto drop_local = [&]() {
-        sn_undo.end();
-        delete sn;
+        stale_handle *s = sn;
         sn = nullptr;
+        if (!s) { sn_undo.end(); return; }
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            sn_undo.end();
+            pushed = stale_handle_pool_try_push(s);
+        }
+        if (!pushed) delete s;
     };
     pthread_mutex_lock(&wq_lock);
     bool was = w->wt != nullptr;
@@ -2703,7 +2775,12 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
             if (w->wt) fence = waiter_remove_locked(w);
         }
     }
-    if (sn && !w->stale_node) { w->stale_node = sn; sn = nullptr; sn_undo.end(); }
+    if (sn && !w->stale_node) {
+        tt::NoStop ns;
+        w->stale_node = sn;
+        sn = nullptr;
+        sn_undo.end();
+    }
     w->handle = h;
     if (h_guard) h_guard->clear_handle_under_lock();
     if (handed_out) *handed_out = true;
@@ -2713,8 +2790,7 @@ WINAPI bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadli
     const bool kick = !t->started;
     waiter_fence_locked(fence, fence_undo);
     pthread_mutex_unlock(&wq_lock);
-    sn_undo.end();
-    delete sn;
+    drop_local();
     if (__builtin_expect(kick, 0)) injector_kick();
     return was;
 }
@@ -3340,7 +3416,7 @@ static void run_wait(item_owner *o, instance *in, void *arg)
 static void free_wait(item_owner *o)
 {
     wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
-    delete w->stale_node;
+    stale_handle_recycle(w->stale_node);
     delete w;
 }
 static WINAPI void destroy_wait(item_owner *o, bool plain)
@@ -4377,18 +4453,24 @@ TT_EXPORTS("ntdll", threadpool_ntdll,
  * flag was ignored, callbacks written without a lock ran on several threads at once) */
 static tp_pool *timer_thread_pool(void)
 {
-    alignas(tp_pool) static unsigned char buf[sizeof(tp_pool)];
-    static tp_pool *d = [] {
+    static tp_pool *cached = nullptr;
+    tp_pool *d = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(d != nullptr, 1)) return d;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] {
+        alignas(tp_pool) static unsigned char buf[sizeof(tp_pool)];
         tp_pool *p = new (buf) tp_pool();
         p->is_default = true;   /* never freed, keeps its thread */
         p->max = 1;
         tp_reg(p, TP_KIND_POOL);
-        tt::ScopedLock l(pools_lock);
-        if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
-        if (live_pools && tt::try_vec_grow(*live_pools, live_pools->size() + 1u)) live_pools->push_back(p);
-        return p;
-    }();
-    return d;
+        {
+            tt::ScopedLock l(pools_lock);
+            if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
+            if (live_pools && tt::try_vec_grow(*live_pools, live_pools->size() + 1u)) live_pools->push_back(p);
+        }
+        __atomic_store_n(&cached, p, __ATOMIC_RELEASE);
+    });
+    return __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
 }
 
 typedef void (WINAPI *WAITORTIMER)(void *, BOOLEAN);

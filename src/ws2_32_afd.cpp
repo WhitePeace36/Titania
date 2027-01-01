@@ -29,6 +29,7 @@
 #include "nt_io.h"
 #include <poll.h>
 
+extern bool tt_process_is_shutting_down(void);
 
 namespace {
 enum { P_READ = 1, P_OOB = 2, P_WRITE = 4, P_HUP = 8, P_RESET = 0x10, P_CLOSE = 0x20, P_CONNECT = 0x40, P_ACCEPT = 0x80, P_CONNECT_ERR = 0x100 };
@@ -39,6 +40,46 @@ struct poll_params { int64_t timeout; ULONG count; BYTE exclusive, pad[3]; };
 static_assert(sizeof(poll_params) == 16 && sizeof(poll_sock) == sizeof(ULONG_PTR) + 8);
 constexpr NTSTATUS STATUS_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
 struct afd_nt_req_retire { tt_nt_req *q; afd_nt_req_retire *next; };
+constexpr unsigned AFD_NT_REQ_POOL_CAP = 64;
+afd_nt_req_retire *g_afd_nt_req_pool[AFD_NT_REQ_POOL_CAP];
+int32_t g_afd_nt_req_pool_n = 0;
+uint32_t g_afd_nt_req_pool_hint = 0;
+afd_nt_req_retire *afd_nt_req_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_afd_nt_req_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_afd_nt_req_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < AFD_NT_REQ_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (AFD_NT_REQ_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_afd_nt_req_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (afd_nt_req_retire *n = __atomic_exchange_n(&g_afd_nt_req_pool[idx], (afd_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_afd_nt_req_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_afd_nt_req_pool_hint, idx, __ATOMIC_RELAXED);
+            return n;
+        }
+    }
+    return nullptr;
+}
+bool afd_nt_req_pool_try_push(afd_nt_req_retire *n)
+{
+    if (!n || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_afd_nt_req_pool_n, __ATOMIC_RELAXED) >= (int32_t)AFD_NT_REQ_POOL_CAP) return false;
+    n->q = nullptr;
+    n->next = nullptr;
+    unsigned start = __atomic_load_n(&g_afd_nt_req_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < AFD_NT_REQ_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (AFD_NT_REQ_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_afd_nt_req_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        afd_nt_req_retire *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_afd_nt_req_pool[idx], &exp, n, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_afd_nt_req_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_afd_nt_req_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
 afd_nt_req_retire *g_afd_nt_req_retired = nullptr;
 void afd_nt_req_drain(void);
 TT_RETIRE_DRAIN_HOOK(g_afd_nt_req_drain_hook, afd_nt_req_drain)
@@ -76,7 +117,7 @@ void afd_nt_req_drain(void)
             cur->next = nullptr;
         }
         tt_nt_req_unpin(cur->q);
-        delete cur;
+        if (!afd_nt_req_pool_try_push(cur)) delete cur;
     }
     repush.end();
 }
@@ -1422,10 +1463,16 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
     if (sync_handle && err == 997) {
         afd_nt_req_drain();
         tt::UnwindUndo q_undo((void *)nullptr, afd_nt_req_at_end, /*at_end=*/true);
-        afd_nt_req_retire *qn = new (std::nothrow) afd_nt_req_retire{ q, nullptr };
-        if (qn) {
+        afd_nt_req_retire *qn = nullptr;
+        {
             tt::NoStop ns;
-            q_undo.held(qn);
+            qn = afd_nt_req_pool_try_pop();
+            if (!qn) qn = new (std::nothrow) afd_nt_req_retire{ q, nullptr };
+            if (qn) {
+                qn->q = q;
+                qn->next = nullptr;
+                q_undo.held(qn);
+            }
         }
         tt_ov_wait_sync(&q->ov);
         /* Ensure tt_nt_req_complete has finished signaling ev/APC/IOCP before returning synchronously. */

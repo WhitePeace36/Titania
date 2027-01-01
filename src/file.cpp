@@ -3780,7 +3780,48 @@ static inline bool file_pseudo_handle(HANDLE h)
     LONG_PTR v = (LONG_PTR)h;
     return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
 }
+extern bool tt_process_is_shutting_down(void);
 struct file_nt_req_retire { tt_nt_req *q; file_nt_req_retire *next; };
+static constexpr unsigned FILE_NT_REQ_POOL_CAP = 64;
+static file_nt_req_retire *g_file_nt_req_pool[FILE_NT_REQ_POOL_CAP];
+static int32_t g_file_nt_req_pool_n = 0;
+static uint32_t g_file_nt_req_pool_hint = 0;
+static file_nt_req_retire *file_nt_req_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_file_nt_req_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_file_nt_req_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < FILE_NT_REQ_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (FILE_NT_REQ_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_file_nt_req_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (file_nt_req_retire *n = __atomic_exchange_n(&g_file_nt_req_pool[idx], (file_nt_req_retire *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_file_nt_req_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_file_nt_req_pool_hint, idx, __ATOMIC_RELAXED);
+            return n;
+        }
+    }
+    return nullptr;
+}
+static bool file_nt_req_pool_try_push(file_nt_req_retire *n)
+{
+    if (!n || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_file_nt_req_pool_n, __ATOMIC_RELAXED) >= (int32_t)FILE_NT_REQ_POOL_CAP) return false;
+    n->q = nullptr;
+    n->next = nullptr;
+    unsigned start = __atomic_load_n(&g_file_nt_req_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < FILE_NT_REQ_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (FILE_NT_REQ_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_file_nt_req_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        file_nt_req_retire *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_file_nt_req_pool[idx], &exp, n, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_file_nt_req_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_file_nt_req_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
 static file_nt_req_retire *g_file_nt_req_retired = nullptr;
 static void file_nt_req_drain(void);
 TT_RETIRE_DRAIN_HOOK(g_file_nt_req_drain_hook, file_nt_req_drain)
@@ -3818,7 +3859,7 @@ static void file_nt_req_drain(void)
             cur->next = nullptr;
         }
         tt_nt_req_unpin(cur->q);
-        delete cur;
+        if (!file_nt_req_pool_try_push(cur)) delete cur;
     }
     repush.end();
 }
@@ -3914,10 +3955,15 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     tt::UnwindUndo q_undo((void *)nullptr, file_nt_req_at_end, /*at_end=*/true);
     file_nt_req_retire *qn = nullptr;
     if (!ok && e == 997 && reg && !o->u.file.unbuffered && !ev && !apc && !(o->port && ctx)) {
-        qn = new (std::nothrow) file_nt_req_retire{ q, nullptr };
-        if (qn) {
+        {
             tt::NoStop ns;
-            q_undo.held(qn);
+            qn = file_nt_req_pool_try_pop();
+            if (!qn) qn = new (std::nothrow) file_nt_req_retire{ q, nullptr };
+            if (qn) {
+                qn->q = q;
+                qn->next = nullptr;
+                q_undo.held(qn);
+            }
         }
         tt_ov_wait_sync(&q->ov);
         NTSTATUS cst = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
@@ -3929,12 +3975,14 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
     }
     /* the few devices that do not know OVERLAPPED (/dev/null): done */
     if (ok && !__atomic_load_n(&q->completed, __ATOMIC_ACQUIRE)) tt_nt_req_complete(o, q, 0, done, true);
+    bool free_qn = false;
     {
         tt::NoStop ns;
         q_undo.end();
         st = tt_nt_req_end(q, ok, e, st);
+        if (qn) free_qn = !file_nt_req_pool_try_push(qn);
     }
-    delete qn;
+    if (free_qn) delete qn;
     tt_set_last_error(saved);
     return st;
 }

@@ -918,7 +918,8 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_create_file_impl(HANDLE *ou
                 return io->Status = (NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */;
         }
         typedef HANDLE (WINAPI *ofbi_t)(HANDLE, const void *, DWORD, DWORD, void *, DWORD);
-        static ofbi_t ofbi = (ofbi_t)tt_builtin_lookup("kernel32", "OpenFileById");
+        static void *ofbi_slot = nullptr;
+        auto ofbi = (ofbi_t)tt_cached_builtin(&ofbi_slot, "kernel32", "OpenFileById");
         if (!ofbi) return io->Status = (NTSTATUS_)0xC00000BB;
         struct { DWORD sz, type; ULONGLONG id, pad; } desc = { 24, 0, 0, 0 };
         memcpy(&desc.id, oac.name.data(), 8);
@@ -3908,8 +3909,19 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_sysinfo(int cls, void
             NTSTATUS pst = 0;
             if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
         }
-        static const long clk_tck = [] { long v = sysconf(_SC_CLK_TCK); return v > 0 ? v : 100L; }();
-        static const long pg_sz = [] { long v = sysconf(_SC_PAGESIZE); return v > 0 ? v : 4096L; }();
+        static long g_clk_tck = 0, g_pg_sz = 0;
+        long clk_tck = __atomic_load_n(&g_clk_tck, __ATOMIC_RELAXED);
+        if (__builtin_expect(clk_tck <= 0, 0)) {
+            long v = sysconf(_SC_CLK_TCK);
+            clk_tck = v > 0 ? v : 100L;
+            __atomic_store_n(&g_clk_tck, clk_tck, __ATOMIC_RELAXED);
+        }
+        long pg_sz = __atomic_load_n(&g_pg_sz, __ATOMIC_RELAXED);
+        if (__builtin_expect(pg_sz <= 0, 0)) {
+            long v = sysconf(_SC_PAGESIZE);
+            pg_sz = v > 0 ? v : 4096L;
+            __atomic_store_n(&g_pg_sz, pg_sz, __ATOMIC_RELAXED);
+        }
         auto clamp_sz = [](uint64_t v) -> SIZE_T { return v > ~(SIZE_T)0 ? ~(SIZE_T)0 : (SIZE_T)v; };
         struct ProcFdGuard {
             int fd = -1;
@@ -4524,7 +4536,13 @@ static bool read_proc_stat_times(DWORD pid, uint64_t *utime, uint64_t *stime, ui
         if (end == p) return false;
         p = end;
     }
-    static const uint64_t hz = [] { long v = sysconf(_SC_CLK_TCK); return v > 0 ? (uint64_t)v : 100ull; }();
+    static uint64_t g_hz = 0;
+    uint64_t hz = __atomic_load_n(&g_hz, __ATOMIC_RELAXED);
+    if (__builtin_expect(hz == 0, 0)) {
+        long v = sysconf(_SC_CLK_TCK);
+        hz = v > 0 ? (uint64_t)v : 100ull;
+        __atomic_store_n(&g_hz, hz, __ATOMIC_RELAXED);
+    }
     auto to100 = [&](unsigned long long t) { return (t / hz) * 10000000ull + (t % hz) * 10000000ull / hz; };
     if (utime) *utime = to100(v[14]);
     if (stime) *stime = to100(v[15]);

@@ -28634,3 +28634,16 @@ src/oleaut32.cpp                       ^test_h70_p1_perf1_1440\b
 src/dcomp.cpp                          ^test_h70_p1_perf1_1440\b
 src/dcomp_xform.inc                    ^test_h70_p1_perf1_1440\b
 tests/test_h70_p1_perf1_1440.c         ^test_h70_p1_perf1_1440\b
+src/threadpool.cpp                     ^test_h70_p2_perf2_1440\b
+src/orpc.cpp                           ^test_h70_p2_perf2_1440\b
+src/ws2_32_afd.cpp                     ^test_h70_p2_perf2_1440\b
+src/file.cpp                           ^test_h70_p2_perf2_1440\b
+src/proton_ntdll.cpp                   ^test_h70_p2_perf2_1440\b
+src/winmm_midi.cpp                     ^test_h70_p2_perf2_1440\b
+src/ntdll_syscalls_ext.cpp             ^test_h70_p2_perf2_1440\b
+src/kernel32.cpp                       ^test_h70_p2_perf2_1440\b
+src/vulkan.cpp                         ^test_h70_p2_perf2_1440\b
+src/ntdll.cpp                          ^test_h70_p2_perf2_1440\b
+src/iphlpapi.cpp                       ^test_h70_p2_perf2_1440\b
+src/rtworkq.cpp                        ^test_h70_p2_perf2_1440\b
+tests/test_h70_p2_perf2_1440.c         ^test_h70_p2_perf2_1440\b

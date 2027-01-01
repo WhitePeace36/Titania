@@ -6395,6 +6395,7 @@ struct km_queue {
     bool stop = false;
     VkResult lost = VK_SUCCESS;   /* a wait failed: the answer of the later submits */
 };
+extern bool tt_process_is_shutting_down(void);
 struct KmFlushTok {
     static constexpr size_t kInline = 16;
     km_queue *inline_qs[kInline];
@@ -6404,6 +6405,56 @@ struct KmFlushTok {
     KmFlushTok *next_retired = nullptr;
     ~KmFlushTok() { if (qs != inline_qs) free(qs); }
 };
+static constexpr unsigned KM_TOK_POOL_CAP = 32;
+static KmFlushTok *g_km_tok_pool[KM_TOK_POOL_CAP];
+static int32_t g_km_tok_pool_n = 0;
+static uint32_t g_km_tok_pool_hint = 0;
+static KmFlushTok *km_tok_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_km_tok_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_km_tok_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < KM_TOK_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (KM_TOK_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_km_tok_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (KmFlushTok *t = __atomic_exchange_n(&g_km_tok_pool[idx], (KmFlushTok *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_km_tok_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_km_tok_pool_hint, idx, __ATOMIC_RELAXED);
+            return t;
+        }
+    }
+    return nullptr;
+}
+static bool km_tok_pool_try_push(KmFlushTok *t)
+{
+    if (!t || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_km_tok_pool_n, __ATOMIC_RELAXED) >= (int32_t)KM_TOK_POOL_CAP) return false;
+    t->n = 0;
+    t->cur = 0;
+    t->next_retired = nullptr;
+    unsigned start = __atomic_load_n(&g_km_tok_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < KM_TOK_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (KM_TOK_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_km_tok_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        KmFlushTok *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_km_tok_pool[idx], &exp, t, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_km_tok_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_km_tok_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static void km_tok_recycle(KmFlushTok *t)
+{
+    if (!t) return;
+    if (t->qs != t->inline_qs) {
+        free(t->qs);
+        t->qs = t->inline_qs;
+    }
+    if (!km_tok_pool_try_push(t)) delete t;
+}
 static km_queue *g_km_queue_retired_head = nullptr;
 static KmFlushTok *g_km_tok_retired_head = nullptr;
 static void km_drain_retired(void);
@@ -6468,7 +6519,7 @@ static void km_drain_retired(void)
             repush_t.held(tlist);
             cur->next_retired = nullptr;
         }
-        delete cur;
+        km_tok_recycle(cur);
     }
     repush_t.end();
 }
@@ -6493,18 +6544,20 @@ static void km_flush_undo(void *p)
     auto *tok = static_cast<KmFlushTok *>(p);
     if (!tok) return;
     size_t start = tok->cur, n = tok->n;
-    {
-        tt::PlainLock l(km_lock);
-        bool bcast = false;
-        for (size_t i = start; i < n; i++) {
-            if (--tok->qs[i]->flushers == 0) bcast = true;
+    if (start < n) {
+        {
+            tt::PlainLock l(km_lock);
+            bool bcast = false;
+            for (size_t i = start; i < n; i++) {
+                if (--tok->qs[i]->flushers == 0) bcast = true;
+            }
+            if (bcast) pthread_cond_broadcast(&km_done_cv);
         }
-        if (bcast) pthread_cond_broadcast(&km_done_cv);
-    }
-    for (size_t i = start; i < n; i++) {
-        km_queue *k = tok->qs[i];
-        if (__atomic_sub_fetch(&k->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
-            km_queue_retire(k);
+        for (size_t i = start; i < n; i++) {
+            km_queue *k = tok->qs[i];
+            if (__atomic_sub_fetch(&k->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+                km_queue_retire(k);
+        }
     }
     km_tok_retire(tok);
 }
@@ -6560,14 +6613,31 @@ void tt_vk_km_flush(void)
         }
     }
     if (!need) return;
-    KmFlushTok *tok = new (std::nothrow) KmFlushTok();
+    km_drain_retired();
+    tt::UnwindUndo flush_undo((void *)nullptr, km_flush_undo, /*at_end=*/true);
+    KmFlushTok *tok = nullptr;
+    {
+        tt::NoStop ns;
+        tok = km_tok_pool_try_pop();
+        if (!tok) tok = new (std::nothrow) KmFlushTok();
+        if (tok) {
+            tok->qs = tok->inline_qs;
+            tok->n = 0;
+            tok->cur = 0;
+            tok->next_retired = nullptr;
+            flush_undo.held(tok);
+        }
+    }
     if (!tok) return;
     size_t cap = KmFlushTok::kInline;
     if (need > cap) {
         auto *ext = (km_queue **)malloc(need * sizeof(km_queue *));
-        if (ext) { tok->qs = ext; cap = need; }
+        if (ext) {
+            tt::NoStop ns;
+            tok->qs = ext;
+            cap = need;
+        }
     }
-    tt::UnwindUndo flush_undo((void *)nullptr, km_flush_undo, /*at_end=*/true);
     for (;;) {
         size_t qn = 0;
         {
@@ -6595,7 +6665,6 @@ void tt_vk_km_flush(void)
                 }
                 tok->n = idx;
                 tok->cur = 0;
-                if (idx) flush_undo.held(tok);
                 break;
             }
         }
@@ -6617,14 +6686,33 @@ void tt_vk_km_flush(void)
             }
             tok->n = idx;
             tok->cur = 0;
-            if (idx) flush_undo.held(tok);
             break;
         }
-        if (tok->qs != tok->inline_qs) free(tok->qs);
-        tok->qs = ext;
-        cap = qn;
+        km_queue **old_qs = nullptr;
+        {
+            tt::NoStop ns;
+            if (tok->qs != tok->inline_qs) old_qs = tok->qs;
+            tok->qs = ext;
+            cap = qn;
+        }
+        if (old_qs) free(old_qs);
     }
-    if (!tok->n) { delete tok; km_drain_retired(); return; }
+    auto release_tok = [&]() {
+        km_queue **old_qs = nullptr;
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            flush_undo.end();
+            if (tok->qs != tok->inline_qs) {
+                old_qs = tok->qs;
+                tok->qs = tok->inline_qs;
+            }
+            pushed = km_tok_pool_try_push(tok);
+        }
+        if (old_qs) free(old_qs);
+        if (!pushed) delete tok;
+    };
+    if (!tok->n) { release_tok(); return; }
     constexpr size_t kFStack = 16;
     VkFence f_sbo[kFStack];
     std::vector<VkFence> f_dyn;
@@ -6671,12 +6759,11 @@ void tt_vk_km_flush(void)
             }
             if (--k->flushers == 0) pthread_cond_broadcast(&km_done_cv);
             tok->cur = qi + 1u;
-            if (qi + 1u == tok->n) flush_undo.end();
             free_k = (__atomic_sub_fetch(&k->alive_refs, 1u, __ATOMIC_ACQ_REL) == 0u);
         }
         if (free_k) delete k;
     }
-    delete tok;
+    release_tok();
     km_drain_retired();
 }
 static VkResult km_queue_lost(VkQueue q)

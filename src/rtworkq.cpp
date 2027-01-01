@@ -1383,6 +1383,50 @@ void serial_done(UserQueue *sq, uintptr_t run_id, QueueRunTok *tok, tt::UnwindUn
     if (next.r) (void)dispatch_serial_item(sq, next.r, next.priority, true);
 }
 
+/* Bounded lock-free raw-block pool for SerialStepCallback (fallback to ::operator new/delete). */
+static constexpr unsigned SERIAL_STEP_POOL_CAP = 64;
+static void *g_serial_step_pool[SERIAL_STEP_POOL_CAP];
+static int32_t g_serial_step_pool_n = 0;
+static uint32_t g_serial_step_pool_hint = 0;
+static void *serial_step_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_serial_step_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_serial_step_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < SERIAL_STEP_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (SERIAL_STEP_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_serial_step_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (void *p = __atomic_exchange_n(&g_serial_step_pool[idx], (void *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_serial_step_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_serial_step_pool_hint, idx, __ATOMIC_RELAXED);
+            return p;
+        }
+    }
+    return nullptr;
+}
+static bool serial_step_pool_try_push(void *p)
+{
+    if (!p || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_serial_step_pool_n, __ATOMIC_RELAXED) >= (int32_t)SERIAL_STEP_POOL_CAP) return false;
+    unsigned start = __atomic_load_n(&g_serial_step_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < SERIAL_STEP_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (SERIAL_STEP_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_serial_step_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        void *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_serial_step_pool[idx], &exp, p, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_serial_step_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_serial_step_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static void serial_step_pool_drain(void)
+{
+    while (void *p = serial_step_pool_try_pop()) ::operator delete(p);
+}
+
 /* Serial-queue bridge: executes one serial item on the serial queue's target queue, then
  * advances to the next queued item in priority-then-FIFO order. Holds a reference on `sq` and
  * owns `inner` until invoked or dropped. */
@@ -1390,6 +1434,28 @@ class SerialStepCallback final : public tt::Com<SerialStepCallback, IMFAsyncCall
     UserQueue *sq_;
     IMFAsyncResult_ *inner_;
 public:
+    static void *operator new(size_t n, const std::nothrow_t &) noexcept
+    {
+        if (n == sizeof(SerialStepCallback)) {
+            if (void *p = serial_step_pool_try_pop()) return p;
+        }
+        return ::operator new(n, std::nothrow);
+    }
+    static void operator delete(void *p) noexcept
+    {
+        if (!p) return;
+        if (!serial_step_pool_try_push(p)) ::operator delete(p);
+    }
+    static void operator delete(void *p, size_t n) noexcept
+    {
+        if (!p) return;
+        if (n == sizeof(SerialStepCallback) && serial_step_pool_try_push(p)) return;
+        ::operator delete(p);
+    }
+    static void operator delete(void *p, const std::nothrow_t &) noexcept
+    {
+        operator delete(p);
+    }
     SerialStepCallback(UserQueue *sq, IMFAsyncResult_ *inner) : sq_(sq), inner_(inner) {}
     void detach_inner() { inner_ = nullptr; }
     ~SerialStepCallback()
@@ -1685,16 +1751,72 @@ constexpr ULONGLONG KEY_SCHEDULED = 1ull << 32, KEY_WAITING = 2ull << 32, KEY_PE
 constexpr int PERIODIC_STOPPED = 1 << 30;
 
 struct TimedItem {
-    ULONGLONG key;
-    IMFAsyncResult_ *r;      /* one-shot items */
-    void *tp;                /* PTP_TIMER or PTP_WAIT (nullable for wait with hEvent == NULL) */
-    void *cb;                /* periodic callback pointer */
-    tt::IUnknown *ctx;
-    int refs;                /* periodic items: atomic table + active callbacks (bit 30 = PERIODIC_STOPPED) */
-    LONG priority;           /* waiting work item priority */
-    int mem_refs;            /* periodic items: atomic 1 for payload + 1 for timer teardown */
+    ULONGLONG key = 0;
+    IMFAsyncResult_ *r = nullptr;      /* one-shot items */
+    void *tp = nullptr;                /* PTP_TIMER or PTP_WAIT (nullable for wait with hEvent == NULL) */
+    void *cb = nullptr;                /* periodic callback pointer */
+    tt::IUnknown *ctx = nullptr;
+    int refs = 0;                      /* periodic items: atomic table + active callbacks (bit 30 = PERIODIC_STOPPED) */
+    LONG priority = 0;                 /* waiting work item priority */
+    int mem_refs = 0;                  /* periodic items: atomic 1 for payload + 1 for timer teardown */
     TimedItem *next_retired = nullptr;
 };
+
+static constexpr unsigned TIMED_ITEM_POOL_CAP = 64;
+static TimedItem *g_timed_item_pool[TIMED_ITEM_POOL_CAP];
+static int32_t g_timed_item_pool_n = 0;
+static uint32_t g_timed_item_pool_hint = 0;
+static TimedItem *timed_item_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_timed_item_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_timed_item_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < TIMED_ITEM_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (TIMED_ITEM_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_timed_item_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (TimedItem *it = __atomic_exchange_n(&g_timed_item_pool[idx], (TimedItem *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_timed_item_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_timed_item_pool_hint, idx, __ATOMIC_RELAXED);
+            return it;
+        }
+    }
+    return nullptr;
+}
+static bool timed_item_pool_try_push(TimedItem *it)
+{
+    if (!it || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_timed_item_pool_n, __ATOMIC_RELAXED) >= (int32_t)TIMED_ITEM_POOL_CAP) return false;
+    *it = {};
+    unsigned start = __atomic_load_n(&g_timed_item_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < TIMED_ITEM_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (TIMED_ITEM_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_timed_item_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        TimedItem *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_timed_item_pool[idx], &exp, it, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_timed_item_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_timed_item_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static TimedItem *timed_item_alloc(ULONGLONG key, IMFAsyncResult_ *r, void *cb, tt::IUnknown *ctx, int refs, LONG prio, int mem_refs)
+{
+    TimedItem *it = timed_item_pool_try_pop();
+    if (!it) it = new (std::nothrow) TimedItem();
+    if (it) *it = { key, r, nullptr, cb, ctx, refs, prio, mem_refs, nullptr };
+    return it;
+}
+static void timed_item_recycle(TimedItem *it)
+{
+    if (!it) return;
+    if (!timed_item_pool_try_push(it)) delete it;
+}
+static void timed_item_pool_drain(void)
+{
+    while (TimedItem *it = timed_item_pool_try_pop()) delete it;
+}
 
 pthread_mutex_t timed_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t periodic_idle = PTHREAD_COND_INITIALIZER;
@@ -1765,7 +1887,7 @@ void free_item(TimedItem *it)
 {
     IMFAsyncResult_ *r = it->r;
     tt::IUnknown *ctx = it->ctx;
-    delete it;
+    timed_item_recycle(it);
     auto rel_com = [](void *q) { if (q && tt_probe_com_slots(q, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(q)->Release(); } };
     tt::UnwindUndo ctx_u(ctx, rel_com);
     rel_com(r);
@@ -1811,7 +1933,7 @@ void drain_retired_periodic(void)
             repush.held(list);
             cur->next_retired = nullptr;
         }
-        delete cur;
+        timed_item_recycle(cur);
     }
     repush.end();
 }
@@ -1825,7 +1947,7 @@ void periodic_mem_unref(TimedItem *it)
             while (!__atomic_compare_exchange_n(&retired_periodic_head, &head, it, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
             tt_retire_drain_mark(&g_rtworkq_periodic_drain_hook);
         } else {
-            delete it;
+            timed_item_recycle(it);
             drain_retired_periodic();
         }
     }
@@ -2342,6 +2464,9 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
             mt_item_pool.drain();
             drain_retired_run_toks();
             run_tok_pool.drain();
+            serial_step_pool_drain();
+            drain_retired_periodic();
+            timed_item_pool_drain();
         }
         if (listeners) {
             for (size_t i = 0; i < listeners->size(); i++) {
@@ -2607,7 +2732,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_schedule_work_item(IMFAsyncResu
     tt::CallRefs r_ref;
     { tt::AppCall app; result->AddRef(); }
     r_ref.hold(result, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
-    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, 0, 0 };
+    TimedItem *it = timed_item_alloc(k, result, nullptr, nullptr, 1, 0, 0);
     if (!it) return E_OUTOFMEMORY;
     r_ref.give(result);
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
@@ -2660,7 +2785,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_put_waiting_work_item(HANDLE ev
     tt::CallRefs r_ref;
     { tt::AppCall app; result->AddRef(); }
     r_ref.hold(result, [](void *p) { tt::com_release_safe(static_cast<IMFAsyncResult_ *>(p)); });
-    TimedItem *it = new (std::nothrow) TimedItem{ k, result, nullptr, nullptr, nullptr, 1, priority, 0 };
+    TimedItem *it = timed_item_alloc(k, result, nullptr, nullptr, 1, priority, 0);
     if (!it) return E_OUTOFMEMORY;
     r_ref.give(result);
     if (event) {
@@ -2705,7 +2830,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_add_periodic_callback(RTWQPERIO
         { tt::AppCall app; ctx->AddRef(); }
         c_ref.hold(ctx, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     }
-    TimedItem *it = new (std::nothrow) TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0, 2 };
+    TimedItem *it = timed_item_alloc(KEY_PERIODIC | seq, nullptr, (void *)cb, ctx, 1, 0, 2);
     if (!it) return E_OUTOFMEMORY;
     if (ctx) c_ref.give(ctx);
     it->tp = tp().create_timer((void *)periodic_cb, it, nullptr);

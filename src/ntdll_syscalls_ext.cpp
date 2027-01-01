@@ -2901,7 +2901,7 @@ inline __attribute__((always_inline)) void init_nls_defaults()
 
 } // namespace
 
-static WINAPI NTSTATUS tt_NtQueryDefaultLocale(BOOLEAN user, DWORD *lcid)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryDefaultLocale(BOOLEAN user, DWORD *lcid)
 {
     NTSTATUS st = 0;
     if (!probe_wr(lcid, sizeof *lcid, &st)) return st;
@@ -2911,7 +2911,7 @@ static WINAPI NTSTATUS tt_NtQueryDefaultLocale(BOOLEAN user, DWORD *lcid)
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtSetDefaultLocale(BOOLEAN user, DWORD lcid)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetDefaultLocale(BOOLEAN user, DWORD lcid)
 {
     init_nls_defaults();
     if (!lcid) return ST_INVALID_PARAMETER;
@@ -2919,7 +2919,7 @@ static WINAPI NTSTATUS tt_NtSetDefaultLocale(BOOLEAN user, DWORD lcid)
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtQueryDefaultUILanguage(WORD *lang)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryDefaultUILanguage(WORD *lang)
 {
     NTSTATUS st = 0;
     if (!probe_wr(lang, sizeof *lang, &st)) return st;
@@ -2929,14 +2929,14 @@ static WINAPI NTSTATUS tt_NtQueryDefaultUILanguage(WORD *lang)
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtSetDefaultUILanguage(WORD lang)
+static WINAPI TT_NOSP NTSTATUS tt_NtSetDefaultUILanguage(WORD lang)
 {
     init_nls_defaults();
     if (lang) __atomic_store_n(&g_user_ui, lang, __ATOMIC_RELEASE);
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
+static WINAPI TT_NOSP NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
 {
     NTSTATUS st = 0;
     if (!probe_wr(lang, sizeof *lang, &st)) return st;

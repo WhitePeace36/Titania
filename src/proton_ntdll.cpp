@@ -47,7 +47,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_SOME_NOT_MAPPED = 0x00000107, ST_BUFFER_TO
 struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
 
-template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define PNT_API(F, dll, name) ({ static void *pnt_slot_ = nullptr; (F)tt_cached_builtin(&pnt_slot_, "" dll, "" name); })
 using tt::KeepLastError;
 
 /* ---- UTF-8 with Windows' exact rules (matching kernel32 utf8_decode / Win11 RtlUTF8ToUnicodeN) ---- */
@@ -425,7 +425,7 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
             if (!try_narrow((const WCHAR *)dpath.data(), dpath.size(), dp)) return ST_NO_MEMORY;
             if (!join_prefix(dp, dp != "\\")) return ST_NO_MEMORY;
         } else {
-            auto get_final = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW");
+            auto get_final = PNT_API(DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD), "kernel32", "GetFinalPathNameByHandleW");
             WCHAR dir_s[512];
             DWORD n = get_final(oa.RootDirectory, dir_s, 512, 0);
             if (!n) return ST_INVALID_HANDLE;
@@ -575,7 +575,7 @@ static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
             return nullptr;
         }
     } else {
-        auto get_full = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+        auto get_full = PNT_API(DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **), "kernel32", "GetFullPathNameW");
         WCHAR full_s[512];
         DWORD n = get_full((const WCHAR *)wdos.c_str(), 512, full_s, nullptr);
         if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -733,12 +733,14 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
         if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         return ST_INFO_LENGTH_MISMATCH;
     }
-    auto gti = api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
     auto emit_zero = [&](ULONG need) -> NTSTATUS {
         if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
         if (len < need) return ST_BUFFER_TOO_SMALL;
         if (!tt_poke_zero(info, need)) return (NTSTATUS)0xC0000005u;
         return ST_SUCCESS;
+    };
+    auto get_gti = []() {
+        return PNT_API(BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *), "advapi32", "GetTokenInformation");
     };
     switch (cls) {
     case 15: /* TokenSandBoxInert */
@@ -764,7 +766,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     }
     case 21: { /* TokenHasRestrictions: 1-byte BOOLEAN in NtQueryInformationToken */
         DWORD saved = tt_get_last_error(), val = 0, r = 0;
-        BOOL ok = gti(token, 21, &val, sizeof val, &r);
+        BOOL ok = get_gti()(token, 21, &val, sizeof val, &r);
         tt_set_last_error(saved);
         if (!ok) return ST_INVALID_PARAMETER;
         ULONG need = 1;
@@ -776,7 +778,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     }
     case 40: { /* TokenIsRestricted (x64; WoW64 rejected above) */
         DWORD saved = tt_get_last_error(), r = 0;
-        gti(token, 11 /* TokenRestrictedSids */, nullptr, 0, &r);
+        get_gti()(token, 11 /* TokenRestrictedSids */, nullptr, 0, &r);
         tt_set_last_error(saved);
         ULONG need = 4;
         if (!tt_poke_copy(ret, &need, sizeof need)) return (NTSTATUS)0xC0000005u;
@@ -792,7 +794,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     }
     DWORD saved = tt_get_last_error();
     DWORD r = 0;
-    BOOL ok = gti(token, cls, info, len, &r);
+    BOOL ok = get_gti()(token, cls, info, len, &r);
     DWORD e = tt_get_last_error();
     tt_set_last_error(saved);
     if (ok) {
@@ -903,7 +905,7 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         else if (owner != tt_linux_id((DWORD)pid)) return ST_INVALID_CID;
     }
     DWORD saved = tt_get_last_error();
-    auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
+    auto op = PNT_API(HANDLE (WINAPI *)(DWORD, BOOL, DWORD), "kernel32", "OpenProcess");
     HANDLE h = op(access, (oa_attrs & 0x2 /* OBJ_INHERIT */) != 0, pid);
     DWORD e = tt_get_last_error();
     tt_set_last_error(saved);

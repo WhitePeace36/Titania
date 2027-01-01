@@ -242,6 +242,9 @@ const char *tt_prefix_run_dir(void)
 }
 
 namespace {
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 /* ------------------------------------------------------------------ paths */
@@ -712,7 +715,7 @@ void efd_drain(int fd) { if (fd < 0) return; uint64_t v; ssize_t r; do { r = rea
  * up to and including its own. Each call is a posted message as on Windows, in order with the thread's
  * other posted messages (bug: a WM_ORPC ran every job queued meanwhile, so a call that came after a message
  * the callee had posted ran before that message) */
-void drain(Apt *a, bool all, WPARAM upto = 0)
+WINAPI void drain(Apt *a, bool all, WPARAM upto = 0)
 {
     if (all) efd_drain(a->efd);
     tt::UnwindUndo waits_undo(nullptr, [](void *p) {
@@ -769,10 +772,12 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
     }
     if (do_free) apt_free(a);
 }
-LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+LRESULT WINAPI TT_NOSP apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == WM_ORPC) { if (my_apt) drain(my_apt, false, wp); return 0; }
-    return fn<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
+    static void *dwp_slot = nullptr;
+    auto dwp = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_cached_builtin(&dwp_slot, "user32", "DefWindowProcW");
+    return dwp(h, msg, wp, lp);
 }
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("ole32", wndproc_apt, (void *)apt_wndproc)
@@ -974,7 +979,74 @@ static bool orpc_hash_insert_oom_ok(const C &c) noexcept
 {
     return tt::try_hash_insert_probe(c);
 }
-struct ExpPinTok { Export *e; uintptr_t fiber_id; ExpPinTok *next_retired = nullptr; };
+struct ExpPinTok { Export *e; uintptr_t fiber_id; bool pinned = false; ExpPinTok *next_retired = nullptr; };
+static constexpr unsigned EXP_PIN_POOL_CAP = 64;
+static ExpPinTok *g_exp_pin_pool[EXP_PIN_POOL_CAP];
+static int32_t g_exp_pin_pool_n = 0;
+static uint32_t g_exp_pin_pool_hint = 0;
+static ExpPinTok *exp_pin_pool_try_pop(void)
+{
+    if (__atomic_load_n(&g_exp_pin_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_exp_pin_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < EXP_PIN_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (EXP_PIN_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_exp_pin_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (ExpPinTok *t = __atomic_exchange_n(&g_exp_pin_pool[idx], (ExpPinTok *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_exp_pin_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_exp_pin_pool_hint, idx, __ATOMIC_RELAXED);
+            return t;
+        }
+    }
+    return nullptr;
+}
+static bool exp_pin_pool_try_push(ExpPinTok *t)
+{
+    if (!t || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_exp_pin_pool_n, __ATOMIC_RELAXED) >= (int32_t)EXP_PIN_POOL_CAP) return false;
+    t->e = nullptr;
+    t->fiber_id = 0;
+    t->pinned = false;
+    t->next_retired = nullptr;
+    unsigned start = __atomic_load_n(&g_exp_pin_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < EXP_PIN_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (EXP_PIN_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_exp_pin_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        ExpPinTok *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_exp_pin_pool[idx], &exp, t, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_exp_pin_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_exp_pin_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+static ExpPinTok *exp_pin_acquire(Export *e, uintptr_t fiber_id, tt::UnwindUndo &undo)
+{
+    tt::NoStop ns;
+    ExpPinTok *t = exp_pin_pool_try_pop();
+    if (!t) t = new (std::nothrow) ExpPinTok{ e, fiber_id, false, nullptr };
+    if (t) {
+        t->e = e;
+        t->fiber_id = fiber_id;
+        t->pinned = false;
+        t->next_retired = nullptr;
+        undo.held(t);
+    }
+    return t;
+}
+static void exp_pin_release(ExpPinTok *t, tt::UnwindUndo &undo)
+{
+    if (!t) return;
+    bool pushed = false;
+    {
+        tt::NoStop ns;
+        undo.end();
+        pushed = exp_pin_pool_try_push(t);
+    }
+    if (!pushed) delete t;
+}
 static ExpPinTok *g_exp_pin_retired = nullptr;
 static void drain_retired_exp_pins(void);
 TT_RETIRE_DRAIN_HOOK(g_orpc_exp_pin_drain_hook, drain_retired_exp_pins)
@@ -1011,7 +1083,7 @@ static void drain_retired_exp_pins(void)
             repush.held(list);
             cur->next_retired = nullptr;
         }
-        delete cur;
+        if (!exp_pin_pool_try_push(cur)) delete cur;
     }
     repush.end();
 }
@@ -1044,7 +1116,7 @@ static void unpin_export_unwind(void *p)
 {
     auto *tok = static_cast<ExpPinTok *>(p);
     if (!tok) return;
-    {
+    if (tok->pinned) {
         tt::PlainLock l(exp_lock);
         for (size_t i = 0; i < exp_pinners.size(); i++) {
             if (exp_pinners[i].e == tok->e && exp_pinners[i].fiber_id == tok->fiber_id) {
@@ -1170,9 +1242,9 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
     bool upgrade_ec = false, already_ok = false, oom = false;
     uintptr_t self = exp_owner_id();
     if (!self) { *hr = E_OUTOFMEMORY; return false; }
-    ExpPinTok *pin_tok = new (std::nothrow) ExpPinTok{ e, self, nullptr };
-    if (!pin_tok) { *hr = E_OUTOFMEMORY; return false; }
     tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
+    ExpPinTok *pin_tok = exp_pin_acquire(e, self, pin_undo);
+    if (!pin_tok) { *hr = E_OUTOFMEMORY; return false; }
     {
         tt::ScopedLock l(exp_lock);
         for (ExportItf *x : e->itfs) {
@@ -1181,7 +1253,7 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
                 if (e->disconnected || !e->identity) break;
                 if (!pin_export_locked(e, self)) { oom = true; break; }
                 id = e->identity;
-                pin_undo.held(pin_tok);
+                pin_tok->pinned = true;
                 upgrade_ec = true;
                 break;
             }
@@ -1189,14 +1261,14 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
         if (!already_ok && !upgrade_ec && !oom && !e->disconnected && e->identity) {
             if (pin_export_locked(e, self)) {
                 id = e->identity;   /* pinned against apartment_ended releasing it while AddRef runs unlocked */
-                pin_undo.held(pin_tok);
+                pin_tok->pinned = true;
             } else {
                 oom = true;
             }
         }
     }
     if (!id) {
-        delete pin_tok;
+        exp_pin_release(pin_tok, pin_undo);
         if (already_ok) return true;
         *hr = oom ? E_OUTOFMEMORY : RPC_E_DISCONNECTED_;
         return false;
@@ -1205,9 +1277,9 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
     {
         tt::ScopedLock l(exp_lock);
         unpin_export_locked(e, self);
-        pin_undo.end();
+        pin_tok->pinned = false;
     }
-    delete pin_tok;
+    exp_pin_release(pin_tok, pin_undo);
     drain_retired_exp_pins();
     tt::UnwindUndo id_undo(id, [](void *p) { safe_release(static_cast<tt::IUnknown *>(p)); });
     if (upgrade_ec) {
@@ -2103,10 +2175,8 @@ ProxyMgr *acquire_live_proxy(const void *ptr)
     return mgr_try_addref(it->second) ? it->second : nullptr;
 }
 ULONG mgr_addref(ProxyMgr *m) { return (ULONG)__atomic_add_fetch(&m->refs, 1, __ATOMIC_ACQ_REL); }
-ULONG mgr_release(ProxyMgr *m)
+WINAPI __attribute__((noinline, cold, noipa)) ULONG mgr_release_slow(ProxyMgr *m)
 {
-    LONG n = __atomic_load_n(&m->refs, __ATOMIC_ACQUIRE);
-    while (n > 1) if (__atomic_compare_exchange_n(&m->refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return (ULONG)(n - 1);
     {
         tt::ScopedLock l(prox_lock);   /* the last reference: no import may find it meanwhile */
         if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL)) return (ULONG)m->refs;
@@ -2134,6 +2204,12 @@ ULONG mgr_release(ProxyMgr *m)
     delete m;
     return 0;
 }
+inline __attribute__((always_inline)) ULONG mgr_release(ProxyMgr *m)
+{
+    LONG n = __atomic_load_n(&m->refs, __ATOMIC_ACQUIRE);
+    while (n > 1) if (__atomic_compare_exchange_n(&m->refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return (ULONG)(n - 1);
+    return mgr_release_slow(m);
+}
 HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out);
 HRESULT ndr_proxy(ProxyMgr *m, const Iface *d, const GUID &iid, void **out);
 }
@@ -2142,10 +2218,10 @@ namespace {
 
 HRESULT WINAPI pitf_qi(ProxyItf *p, const GUID &iid, void **out) { return mgr_qi(p->mgr, iid, out); }
 ULONG WINAPI pitf_addref(ProxyItf *p) { return mgr_addref(p->mgr); }
-ULONG WINAPI pitf_release(ProxyItf *p) { return mgr_release(p->mgr); }
+ULONG WINAPI TT_NOSP pitf_release(ProxyItf *p) { return mgr_release(p->mgr); }
 HRESULT WINAPI ident_qi(ProxyMgr *m, const GUID &iid, void **out) { return mgr_qi(m, iid, out); }
 ULONG WINAPI ident_addref(ProxyMgr *m) { return mgr_addref(m); }
-ULONG WINAPI ident_release(ProxyMgr *m) { return mgr_release(m); }
+ULONG WINAPI TT_NOSP ident_release(ProxyMgr *m) { return mgr_release(m); }
 void *ident_vtbl[3] = { (void *)ident_qi, (void *)ident_addref, (void *)ident_release };
 }
 
@@ -2559,29 +2635,29 @@ void exec_call(void *arg)
     tt::IUnknown *call_itf = nullptr;
     uintptr_t self_thr = exp_owner_id();
     if (!self_thr) { j.st = E_OUTOFMEMORY; return; }
-    ExpPinTok *pin_tok = new (std::nothrow) ExpPinTok{ j.e, self_thr, nullptr };
+    tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
+    ExpPinTok *pin_tok = exp_pin_acquire(j.e, self_thr, pin_undo);
     if (!pin_tok) { j.st = E_OUTOFMEMORY; return; }
     bool pin_oom = false;
-    tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(exp_lock);
         if (!j.e->disconnected && j.x->itf) {
             if (pin_export_locked(j.e, self_thr)) {
                 call_itf = j.x->itf;
-                pin_undo.held(pin_tok);
+                pin_tok->pinned = true;
             } else {
                 pin_oom = true;
             }
         }
     }
-    if (!call_itf) { delete pin_tok; j.st = pin_oom ? E_OUTOFMEMORY : RPC_E_DISCONNECTED_; return; }
+    if (!call_itf) { exp_pin_release(pin_tok, pin_undo); j.st = pin_oom ? E_OUTOFMEMORY : RPC_E_DISCONNECTED_; return; }
     if (!tt_probe_com_slots(call_itf, { 1, 2, j.idx }, false)) {
         {
             tt::ScopedLock l(exp_lock);
             unpin_export_locked(j.e, self_thr);
-            pin_undo.end();
+            pin_tok->pinned = false;
         }
-        delete pin_tok;
+        exp_pin_release(pin_tok, pin_undo);
         j.st = RPC_E_DISCONNECTED_;
         return;
     }
@@ -2589,9 +2665,9 @@ void exec_call(void *arg)
     {
         tt::ScopedLock l(exp_lock);
         unpin_export_locked(j.e, self_thr);
-        pin_undo.end();
+        pin_tok->pinned = false;
     }
-    delete pin_tok;
+    exp_pin_release(pin_tok, pin_undo);
     drain_retired_exp_pins();
     const Method &m = d->m[j.idx];
     size_t fsize = ((size_t)m.stack + 15) & ~(size_t)7;
@@ -2736,7 +2812,7 @@ namespace {
 TT_GUID(IID_IRpcChannelBuffer_, 0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 constexpr HRESULT RPC_E_FAULT_ = (HRESULT)0x80010104, RPC_E_INVALID_DATA_ = (HRESULT)0x8001000F;
 constexpr uint32_t AUX_NDR = 1;
-void *ndr_buffer(size_t n) { if (n > 0x7FFFFFF0u || n > SIZE_MAX - 8) return nullptr; return tt_heap_alloc(n + 8, true); }
+inline void *ndr_buffer(size_t n) { if (n > 0x7FFFFFF0u || n > SIZE_MAX - 8) return nullptr; return tt_heap_alloc(n + 8, true); }
 
 /* Copy guest bytes into w via tt_peek_copy (no TOCTOU host SIGSEGV and no artificial size cap). */
 bool put_guest_bytes(Wr &w, const void *src, size_t len)
@@ -2762,9 +2838,10 @@ bool put_guest_bytes(Wr &w, const void *src, size_t len)
 }
 
 /* Pre-check full RPCOLEMESSAGE writability and write Buffer last so a partial RW->RO fault never leaves a freed pointer. */
-bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen, ULONG drep)
+WINAPI TT_NOSP bool poke_msg_out(RPCOLEMESSAGE_ *msg, void *b, const ULONG *blen, ULONG drep)
 {
-    if (!tt_mem_writable(msg, sizeof(*msg))) return false;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(msg, sizeof(*msg), &pst)) return false;
     if (!tt_poke_copy(&msg->DataRepresentation, &drep, sizeof drep)) return false;
     if (blen && !tt_poke_copy(&msg->BufferLength, blen, sizeof *blen)) return false;
     if (!tt_poke_copy(&msg->Buffer, &b, sizeof b)) {
@@ -2788,10 +2865,11 @@ struct ChannelBase : IRpcChannelBuffer_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    HRESULT WINAPI GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
+    HRESULT WINAPI TT_NOSP GetBuffer(RPCOLEMESSAGE_ *msg, const GUID &) override
     {
+        NTSTATUS pst = 0;
         ULONG blen = 0;
-        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&blen, &msg->BufferLength, sizeof blen))
+        if (!msg || !tt_probe_write_range(msg, sizeof(*msg), &pst) || !tt_peek_copy(&blen, &msg->BufferLength, sizeof blen))
             return E_INVALIDARG;
         void *b = ndr_buffer(blen);
         if (!b) return E_OUTOFMEMORY;
@@ -2801,19 +2879,21 @@ struct ChannelBase : IRpcChannelBuffer_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI FreeBuffer(RPCOLEMESSAGE_ *msg) override
+    HRESULT WINAPI TT_NOSP FreeBuffer(RPCOLEMESSAGE_ *msg) override
     {
+        NTSTATUS pst = 0;
         void *b = nullptr;
-        if (!msg || !tt_mem_writable(msg, sizeof(*msg)) || !tt_peek_copy(&b, &msg->Buffer, sizeof b))
+        if (!msg || !tt_probe_write_range(msg, sizeof(*msg), &pst) || !tt_peek_copy(&b, &msg->Buffer, sizeof b))
             return E_INVALIDARG;
         void *z = nullptr;
         if (!tt_poke_copy(&msg->Buffer, &z, sizeof z)) return E_POINTER;
         if (b) tt_heap_free(b);
         return S_OK;
     }
-    HRESULT WINAPI GetDestCtx(DWORD *ctx, void **pv) override
+    HRESULT WINAPI TT_NOSP GetDestCtx(DWORD *ctx, void **pv) override
     {
-        if ((pv && !tt_mem_writable(pv, sizeof(*pv))) || (ctx && !tt_mem_writable(ctx, sizeof(*ctx))))
+        NTSTATUS pst = 0;
+        if ((pv && !tt_probe_write_range(pv, sizeof(*pv), &pst)) || (ctx && !tt_probe_write_range(ctx, sizeof(*ctx), &pst)))
             return E_POINTER;
         if (pv && !tt_poke_zero(pv, sizeof(*pv)))
             return E_POINTER;
@@ -3031,17 +3111,17 @@ void exec_ndr(CallJob &j)
     uintptr_t self = exp_owner_id();
     if (!self) { j.st = E_OUTOFMEMORY; return; }
     {
-        ExpPinTok *pin_tok = new (std::nothrow) ExpPinTok{ j.e, self, nullptr };
+        tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
+        ExpPinTok *pin_tok = exp_pin_acquire(j.e, self, pin_undo);
         if (!pin_tok) { j.st = E_OUTOFMEMORY; return; }
         bool pin_oom = false;
-        tt::UnwindUndo pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(exp_lock);
             stub = x->stub;
             itf = stub ? nullptr : x->itf;
             if (stub || itf) {
                 if (pin_export_locked(j.e, self)) {
-                    pin_undo.held(pin_tok);
+                    pin_tok->pinned = true;
                 } else {
                     stub = nullptr;
                     itf = nullptr;
@@ -3049,27 +3129,27 @@ void exec_ndr(CallJob &j)
                 }
             }
         }
-        if (pin_oom) { delete pin_tok; j.st = E_OUTOFMEMORY; return; }
+        if (pin_oom) { exp_pin_release(pin_tok, pin_undo); j.st = E_OUTOFMEMORY; return; }
         if (stub) {
             if (!tt_probe_com_slots(stub, { 1, 2, 5 }, false)) {
-                { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_undo.end(); }
-                delete pin_tok;
+                { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
+                exp_pin_release(pin_tok, pin_undo);
                 j.st = (HRESULT)0x80010108;
                 return;
             }
             { tt::AppCall app; stub->AddRef(); }
-            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_undo.end(); }
+            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
         } else if (itf) {
             if (!tt_probe_com_slots(itf, { 1, 2 }, false)) {
-                { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_undo.end(); }
-                delete pin_tok;
+                { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
+                exp_pin_release(pin_tok, pin_undo);
                 j.st = (HRESULT)0x80010108;
                 return;
             }
             { tt::AppCall app; itf->AddRef(); }
-            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_undo.end(); }
+            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); pin_tok->pinned = false; }
         }
-        delete pin_tok;
+        exp_pin_release(pin_tok, pin_undo);
     }
     if (!stub) {
         if (!itf) { j.st = (HRESULT)0x80010108; return; }   /* RPC_E_DISCONNECTED */
@@ -3102,10 +3182,10 @@ void exec_ndr(CallJob &j)
         }
         tt::IUnknown *existing = nullptr;
         bool release_extra = false;
-        ExpPinTok *ex_tok = new (std::nothrow) ExpPinTok{ j.e, self, nullptr };
+        tt::UnwindUndo ex_pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
+        ExpPinTok *ex_tok = exp_pin_acquire(j.e, self, ex_pin_undo);
         if (!ex_tok) { safe_release(s); safe_disconnect(s); safe_release(s); j.st = E_OUTOFMEMORY; return; }
         bool ex_oom = false;
-        tt::UnwindUndo ex_pin_undo((void *)nullptr, unpin_export_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(exp_lock);
             if (!x->stub && x->itf && !j.e->disconnected) {
@@ -3113,7 +3193,7 @@ void exec_ndr(CallJob &j)
             } else if (x->stub) {
                 if (pin_export_locked(j.e, self)) {
                     existing = x->stub;
-                    ex_pin_undo.held(ex_tok);
+                    ex_tok->pinned = true;
                 } else {
                     ex_oom = true;
                 }
@@ -3122,7 +3202,7 @@ void exec_ndr(CallJob &j)
             }
         }
         if (ex_oom) {
-            delete ex_tok;
+            exp_pin_release(ex_tok, ex_pin_undo);
             safe_release(s); safe_disconnect(s); safe_release(s);
             j.st = E_OUTOFMEMORY;
             return;
@@ -3138,8 +3218,8 @@ void exec_ndr(CallJob &j)
             } else {
                 existing = nullptr;
             }
-            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); ex_pin_undo.end(); }
-            delete ex_tok;
+            { tt::ScopedLock l(exp_lock); unpin_export_locked(j.e, self); ex_tok->pinned = false; }
+            exp_pin_release(ex_tok, ex_pin_undo);
             drain_retired_exp_pins();
             crefs.undo(s);
             crefs.undo(s);
@@ -3148,7 +3228,7 @@ void exec_ndr(CallJob &j)
             crefs.give(existing);
             stub = existing;
         } else {
-            delete ex_tok;
+            exp_pin_release(ex_tok, ex_pin_undo);
             if (release_extra) { safe_release(s); disconnect_stub = true; }
             stub = s;
         }
