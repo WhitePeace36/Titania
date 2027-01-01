@@ -4790,28 +4790,26 @@ private:
         HRESULT hr;
         { tt::AppCall app; hr = ch->GetBuffer(&msg, giid); }
         if (hr < 0) return hr;
-        struct BufGuard {
-            IRpcChannelBuffer_oa *ch;
-            RPCOLEMESSAGE_oa *msg;
-            bool active = true;
-            ~BufGuard() { if (active && ch && msg->Buffer) { tt::AppCall app; ch->FreeBuffer(msg); } }
-        } bg{ ch, &msg };
+        auto finish = [&](HRESULT res) -> HRESULT {
+            if (ch && msg.Buffer) { tt::AppCall app; ch->FreeBuffer(&msg); }
+            return res;
+        };
         if (req.buf.size()) {
-            if (!msg.Buffer || !tt_poke_copy(msg.Buffer, req.buf.data(), req.buf.size())) return E_OUTOFMEMORY;
+            if (!msg.Buffer || !tt_poke_copy(msg.Buffer, req.buf.data(), req.buf.size())) return finish(E_OUTOFMEMORY);
         }
         ULONG status = 0;
         { tt::AppCall app; hr = ch->SendReceive(&msg, &status); }
-        if (hr < 0) return hr;
+        if (hr < 0) return finish(hr);
         if (msg.cbBuffer) {
-            if (!msg.Buffer || !tt_mem_readable(msg.Buffer, msg.cbBuffer)) return E_UNEXPECTED_OA;
+            if (!msg.Buffer || !tt_mem_readable(msg.Buffer, msg.cbBuffer)) return finish(E_UNEXPECTED_OA);
             size_t old_sz = rep.size(), new_sz = 0;
-            if (__builtin_add_overflow(old_sz, (size_t)msg.cbBuffer, &new_sz) || !rep.resize(new_sz)) return E_OUTOFMEMORY;
+            if (__builtin_add_overflow(old_sz, (size_t)msg.cbBuffer, &new_sz) || !rep.resize(new_sz)) return finish(E_OUTOFMEMORY);
             if (!tt_peek_copy(rep.data() + old_sz, msg.Buffer, msg.cbBuffer)) {
                 rep.resize(old_sz);
-                return E_UNEXPECTED_OA;
+                return finish(E_UNEXPECTED_OA);
             }
         }
-        return S_OK;
+        return finish(S_OK);
     }
 
     HRESULT invoke_dispatch(uint32_t slot, uint8_t *args, uint32_t *pop)

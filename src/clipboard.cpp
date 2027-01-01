@@ -27,6 +27,7 @@
  *    types and text are those of the foreign selection we have (check_resend): a window-less process's copy since stays.
  */
 #include "user.h"
+#include "util/nested_suspend.h"
 #include "gdi.h"
 #include "xwindow.h"
 #include "util/dib.h"
@@ -1005,7 +1006,7 @@ bool lock_clip_shm(int fd, short type)
     for (;;) {
         int r;
         if (type != F_UNLCK) {
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             r = fcntl(fd, cmd, &fl);
             int err = errno;
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();

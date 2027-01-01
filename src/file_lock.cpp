@@ -1,5 +1,6 @@
 /* file_lock.cpp: byte-range locks (LockFile/LockFileEx, NtLockFile), the session hint page (split from file.cpp) */
 #include "file_internal.h"
+#include "util/nested_suspend.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -345,6 +346,7 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
             tt_nosuspend_leave(); tt_nosuspend_enter();
             continue;
         }
+        tt_promote_nested_suspend();
         { tt_known_wait known; e = fcntl(fd, F_OFD_SETLKW, &busy) ? errno : 0; }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);

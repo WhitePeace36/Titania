@@ -4000,16 +4000,22 @@ struct InstallCbRef {
     std::atomic<uint32_t> refs{1};
     void *cb = nullptr;
     explicit InstallCbRef(void *p) : cb(p) {}
-    ~InstallCbRef() {
-        if (!tt_unwind_ending && cb && tt_mem_readable(cb, sizeof(void *))) {
+    ~InstallCbRef() = default;
+    void addref() { refs.fetch_add(1, std::memory_order_relaxed); }
+    static void release_ref(InstallCbRef *r) {
+        if (!r || r->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        void *p = r->cb;
+        r->cb = nullptr;
+        delete r;
+        if (!tt_unwind_ending && p && tt_mem_readable(p, sizeof(void *))) {
             void *vt = nullptr;
-            memcpy(&vt, cb, sizeof(vt));
+            memcpy(&vt, p, sizeof(vt));
             if (vt && tt_mem_readable(vt, 3 * sizeof(void *))) {
                 void *fn = nullptr;
                 memcpy(&fn, (const uint8_t *)vt + 2 * sizeof(void *), sizeof(fn));
                 if (tt_code_callable(fn)) {
                     tt::AppCall app;
-                    ((ULONG (WINAPI *)(void *))fn)(cb);
+                    ((ULONG (WINAPI *)(void *))fn)(p);
                 }
             }
         }
@@ -4024,7 +4030,7 @@ class InstallEngineObj final : public IInstallEngine2_ {
     char install_drive_ = 'C';
     DWORD options_ = 0;
     HWND hwnd_ = nullptr;
-    CifRefPtr<InstallCbRef> cb_ref_;
+    InstallCbRef *cb_ref_ = nullptr;
     CifFileObj *cif_ = nullptr;
     std::map<std::string, DWORD> actions_;
     static void destroy(void *p) {
@@ -4037,10 +4043,10 @@ class InstallEngineObj final : public IInstallEngine2_ {
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 c->Release();
             }
-            if (self->cb_ref_) {
-                CifRefPtr<InstallCbRef> cb = std::move(self->cb_ref_);
+            if (InstallCbRef *cb = self->cb_ref_) {
+                self->cb_ref_ = nullptr;
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                cb.reset();
+                InstallCbRef::release_ref(cb);
             }
             retry.end();
         }
@@ -4085,17 +4091,17 @@ public:
     HRESULT WINAPI InstallComponents(DWORD) override {
         struct InstallGuard {
             InstallEngineObj *self;
-            CifRefPtr<InstallCbRef> holder;
+            InstallCbRef *holder;
         };
         auto finish_install = [](void *p) {
             auto *g = static_cast<InstallGuard *>(p);
             InstallEngineObj *self = g->self;
-            CifRefPtr<InstallCbRef> holder = std::move(g->holder);
+            InstallCbRef *holder = g->holder;
             delete g;
             pthread_mutex_lock(&self->mu_);
             self->status_ = 1 /* ENGINESTATUS_READY */;
             pthread_mutex_unlock(&self->mu_);
-            holder.reset();
+            InstallCbRef::release_ref(holder);
             self->Release();
         };
         auto *ig = new (std::nothrow) InstallGuard{ this, nullptr };
@@ -4104,6 +4110,7 @@ public:
         pthread_mutex_lock(&mu_);
         status_ = 2 /* ENGINESTATUS_INSTALLING */;
         ig->holder = cb_ref_;
+        if (ig->holder) ig->holder->addref();
         pthread_mutex_unlock(&mu_);
         tt::UnwindUndo undo(ig, finish_install);
         void *cb = ig->holder ? ig->holder->cb : nullptr;
@@ -4175,21 +4182,21 @@ public:
             ((ULONG (WINAPI *)(void *))fn_rel)(cb);
             return E_OUTOFMEMORY_;
         }
-        CifRefPtr<InstallCbRef> nref(raw);
-        CifRefPtr<InstallCbRef> old;
+        InstallCbRef *old = nullptr;
         pthread_mutex_lock(&mu_);
-        old = std::move(cb_ref_);
-        cb_ref_ = std::move(nref);
+        old = cb_ref_;
+        cb_ref_ = raw;
         pthread_mutex_unlock(&mu_);
-        old.reset();
+        InstallCbRef::release_ref(old);
         return S_OK_;
     }
     HRESULT WINAPI UnregisterInstallEngineCallback() override {
-        CifRefPtr<InstallCbRef> old;
+        InstallCbRef *old = nullptr;
         pthread_mutex_lock(&mu_);
-        old = std::move(cb_ref_);
+        old = cb_ref_;
+        cb_ref_ = nullptr;
         pthread_mutex_unlock(&mu_);
-        old.reset();
+        InstallCbRef::release_ref(old);
         return S_OK_;
     }
     HRESULT WINAPI SetAction(const char *id, DWORD action, DWORD) override {

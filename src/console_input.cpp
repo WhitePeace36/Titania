@@ -11,6 +11,7 @@
  * when the console is in line mode, as on Windows; WriteConsoleInput injects records.
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "console_session.h"
 #include "kbdlayout.h"
 #include "nt_io.h"
@@ -142,7 +143,7 @@ public:
                 v |= WAITERS;
             }
             const struct timespec wait = { 0, 20000000 }; /* 20 ms dead-owner recheck */
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             syscall(SYS_futex, &q->lock, FUTEX_WAIT, v, &wait, nullptr, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }

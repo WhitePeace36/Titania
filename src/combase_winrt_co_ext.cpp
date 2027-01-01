@@ -2436,7 +2436,7 @@ static tt::FiberObj<SdFiberCleanup> tl_sd_fiber_cleanup;
 static void sd_host_drain_hook()
 {
     if (__builtin_expect(!__atomic_load_n(&g_sd_retired_pending, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_combase_sd_drain_hook);
         return;
     }
@@ -2480,8 +2480,14 @@ static void sd_host_drain_hook()
         }
         delete cur;
     }
-    if (ulist) sd_undo_repush_list(ulist);
-    repush_u.end();
+    {
+        tt::NoStop ns;
+        ServiceDomainUndo *rem = ulist;
+        ulist = nullptr;
+        repush_u.held(nullptr);
+        repush_u.end();
+        if (rem) sd_undo_repush_list(rem);
+    }
     while (klist) {
         RetiredSdKey *cur = klist;
         {
@@ -2516,8 +2522,14 @@ static void sd_host_drain_hook()
         }
         delete cur;
     }
-    if (klist) sd_key_repush_list(klist);
-    repush_k.end();
+    {
+        tt::NoStop ns;
+        RetiredSdKey *rem = klist;
+        klist = nullptr;
+        repush_k.held(nullptr);
+        repush_k.end();
+        if (rem) sd_key_repush_list(rem);
+    }
 }
 
 /* Drains deferred guest COM Release() calls one-by-one strictly from ServiceDomain entry points / SEH drain. */

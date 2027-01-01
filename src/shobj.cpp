@@ -21,6 +21,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "util/handle_rights.h"
 #include "security_internal.h"
 #include "util/sa_copy.h"
@@ -847,7 +848,7 @@ static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_
 #else
             long nr = SYS_futex;
 #endif
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             long fr = syscall(nr, w, FUTEX_WAIT_BITSET, v, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
             int ferr = errno;
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();

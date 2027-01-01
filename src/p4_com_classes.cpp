@@ -20440,8 +20440,26 @@ public:
     {
         auto *self = static_cast<SpMMAudioObj *>(p);
         if (!self || tt_unwind_ending) return;
-        if (self->token_ || self->evq_.has_com()) {
+        {
             tt::UnwindUndo retry(self, destroy);
+            bool joined = false;
+            HANDLE ev = nullptr;
+            pthread_t th{};
+            {
+                tt::ScopedLock lk(self->mu_);
+                self->closing_ = true;
+                if (self->timer_started_) {
+                    self->timer_started_ = false;
+                    th = self->timer_th_;
+                    joined = true;
+                }
+                ev = self->event_;
+                self->event_ = nullptr;
+                pthread_cond_signal(&self->cv_);
+            }
+            if (joined) pthread_join(th, nullptr);
+            if (ev && self->event_obj_) tt_handle_close_if(ev, self->event_obj_.get());
+            self->event_obj_ = tt::Ref();
             if (auto *tn = self->token_.detach()) {
                 __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 tn->release();
@@ -20460,16 +20478,6 @@ public:
     }
     ~SpMMAudioObj()
     {
-        pthread_mutex_lock(&mu_);
-        closing_ = true;
-        bool joined = timer_started_;
-        HANDLE ev = event_;
-        event_ = nullptr;
-        pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mu_);
-        if (joined) pthread_join(timer_th_, nullptr);
-        if (ev && event_obj_) tt_handle_close_if(ev, event_obj_.get());
-        event_obj_ = tt::Ref();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
     }

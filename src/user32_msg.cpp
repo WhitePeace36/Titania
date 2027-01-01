@@ -1899,7 +1899,7 @@ static void msg_wait_repush(void *p)
 static void msg_wait_drain_retired(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_msg_wait_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_msg_wait_drain_hook);
         return;
     }
@@ -1912,18 +1912,20 @@ static void msg_wait_drain_retired(void)
     }
     while (list) {
         MsgWaitOwner *cur = list;
-        tt_thread *t = nullptr;
+        if (tt_thread *t = cur->t) {
+            cur->t = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_thread_unref(t);
+        }
         bool recycled = false;
         {
             tt::NoStop ns;
             list = cur->next;
-            repush.held(list);
-            t = cur->t;
             cur->next = nullptr;
+            repush.held(list);
             recycled = msg_wait_pool_try_push(cur);
         }
         if (!recycled) delete cur;
-        if (t) tt_thread_unref(t);
     }
     repush.end();
 }

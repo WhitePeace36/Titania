@@ -272,30 +272,34 @@ void drain_retired_classes()
 {
     if (__builtin_expect(__atomic_load_n(&classes_retired_pending, __ATOMIC_ACQUIRE) == 0, 1))
         return;
-    std::vector<tt::IUnknown *> drop;
-    {
-        tt::ScopedWrLock l(classes_lock);
-        __atomic_store_n(&classes_retired_pending, 0, __ATOMIC_SEQ_CST);
-        bool any_revoked_left = false;
-        for (auto it = classes.begin(); it != classes.end(); ) {
-            if (it->second.revoked) {
-                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0 &&
-                    tt::try_vec_grow(drop, drop.size() + 1u)) {
-                    drop.push_back(it->second.obj);
-                    auto cur = it++;
-                    classes_erase_locked(cur);
-                } else {
-                    any_revoked_left = true;
-                    ++it;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
+        return;
+    for (;;) {
+        tt::IUnknown *drop = nullptr;
+        bool more = false;
+        {
+            tt::ScopedWrLock l(classes_lock);
+            __atomic_store_n(&classes_retired_pending, 0, __ATOMIC_SEQ_CST);
+            for (auto it = classes.begin(); it != classes.end(); ++it) {
+                if (!it->second.revoked) continue;
+                if (!drop && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                    drop = it->second.obj;
+                    classes_erase_locked(it);
+                    /* check if any other revoked entries remain */
+                    for (auto jt = classes.begin(); jt != classes.end(); ++jt) {
+                        if (jt->second.revoked) { more = true; break; }
+                    }
+                    break;
                 }
-            } else {
-                ++it;
+                more = true;
             }
+            if (more)
+                __atomic_store_n(&classes_retired_pending, 1, __ATOMIC_RELEASE);
         }
-        if (any_revoked_left)
-            __atomic_store_n(&classes_retired_pending, 1, __ATOMIC_RELEASE);
+        if (!drop) break;
+        disconnect_and_release(drop);
+        if (!more) break;
     }
-    for (tt::IUnknown *o : drop) disconnect_and_release(o);
 }
 void unpin_class_unwind(void *p)
 {
@@ -2169,33 +2173,33 @@ void drain_retired_rot()
     drain_retired_rot_pin_vecs();
     if (__builtin_expect(__atomic_load_n(&rot_retired_pending, __ATOMIC_ACQUIRE) == 0, 1))
         return;
-    std::vector<rot_entry> dead;
-    {
-        tt::ScopedWrLock l(rot_lock);
-        __atomic_store_n(&rot_retired_pending, 0, __ATOMIC_SEQ_CST);
-        bool any_revoked_left = false;
-        for (auto it = rot.begin(); it != rot.end(); ) {
-            if (it->second.revoked) {
-                if (__atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
-                    if (tt::try_vec_grow(dead, dead.size() + 1)) {
-                        auto cur = it++;
-                        dead.push_back(rot_take_and_erase_locked(cur));
-                        continue;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
+        return;
+    for (;;) {
+        rot_entry dead{};
+        bool have = false, more = false;
+        {
+            tt::ScopedWrLock l(rot_lock);
+            __atomic_store_n(&rot_retired_pending, 0, __ATOMIC_SEQ_CST);
+            for (auto it = rot.begin(); it != rot.end(); ++it) {
+                if (!it->second.revoked) continue;
+                if (!have && __atomic_load_n(&it->second.in_use, __ATOMIC_SEQ_CST) == 0) {
+                    dead = rot_take_and_erase_locked(it);
+                    have = true;
+                    for (auto jt = rot.begin(); jt != rot.end(); ++jt) {
+                        if (jt->second.revoked) { more = true; break; }
                     }
-                    any_revoked_left = true;
-                    ++it;
-                } else {
-                    any_revoked_left = true;
-                    ++it;
+                    break;
                 }
-            } else {
-                ++it;
+                more = true;
             }
+            if (more)
+                __atomic_store_n(&rot_retired_pending, 1, __ATOMIC_RELEASE);
         }
-        if (any_revoked_left)
-            __atomic_store_n(&rot_retired_pending, 1, __ATOMIC_RELEASE);
+        if (!have) break;
+        rot_destroy_unlocked(dead);
+        if (!more) break;
     }
-    for (rot_entry &e : dead) rot_destroy_unlocked(e);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */
 void rot_unpin(const std::vector<DWORD> &cookies, tt::UnwindUndo *u = nullptr)

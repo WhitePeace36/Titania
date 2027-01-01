@@ -27,6 +27,7 @@
  *  - each request holds a reference on the file object until it completes
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "util/nosuspend.h"
 #include "nt_io.h"
 #include "async_behind.h"
@@ -435,6 +436,7 @@ inline void submit_backoff_sleep(void)
     tt::KeepErrno keep_errno;
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     usleep(50);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     tt_nosuspend_leave();

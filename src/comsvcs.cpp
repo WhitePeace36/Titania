@@ -205,7 +205,7 @@ static void sd_repush_plain_frames(void *p)
 static void sd_drain_retired_slots(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_sd_retired_slots, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_sd_tls_drain_hook);
         return;
     }
@@ -235,7 +235,7 @@ static void sd_tls_drain_hook(void)
     sd_drain_retired_slots();
     if (__builtin_expect(!__atomic_load_n(&g_sd_tls_head, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_sd_plain_frames, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_sd_tls_drain_hook);
         return;
     }

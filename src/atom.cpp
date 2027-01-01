@@ -22,6 +22,7 @@
  *     User-table atoms are pinned (never deleted), as on Windows.
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
@@ -595,7 +596,7 @@ struct shared_lock {
             }
             want = me | WORD_WAITERS;
             struct timespec ts = { 0, 20000000 };   /* recheck the owner now and then */
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             syscall(SYS_futex, &f->lock, FUTEX_WAIT, cur, &ts, NULL, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }

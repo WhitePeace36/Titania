@@ -755,16 +755,40 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         pthread_cond_broadcast(&sink_cv);
     }
+    static void sink_pin_repush(void *p)
+    {
+        auto *list = static_cast<SinkPinRec *>(p);
+        if (!list) return;
+        HttpRequest *req = list->req;
+        SinkPinRec *tail = list;
+        while (tail->next_retired) tail = tail->next_retired;
+        tt::PlainLock l(req->mu);
+        tail->next_retired = req->retired_sink_pins;
+        __atomic_store_n(&req->retired_sink_pins, list, __ATOMIC_RELEASE);
+    }
     void drain_retired_sink_pins()
     {
         if (__builtin_expect(!__atomic_load_n(&retired_sink_pins, __ATOMIC_ACQUIRE), 1)) return;
-        SinkPinRec *list;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+        tt::UnwindUndo repush(nullptr, sink_pin_repush, /*at_end=*/true);
+        SinkPinRec *list = nullptr;
         {
             tt::ScopedLock l(mu);
             list = retired_sink_pins;
             __atomic_store_n(&retired_sink_pins, nullptr, __ATOMIC_RELAXED);
+            repush.held(list);
         }
-        while (list) { SinkPinRec *n = list->next_retired; delete list; list = n; }
+        while (list) {
+            SinkPinRec *cur = list;
+            {
+                tt::NoStop ns;
+                list = cur->next_retired;
+                cur->next_retired = nullptr;
+                repush.held(list);
+            }
+            delete cur;
+        }
+        repush.end();
     }
     static void sink_pin_undo(void *p)
     {

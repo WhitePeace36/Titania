@@ -2,6 +2,9 @@
 #include "user32_internal.h"
 #include "util/guest_copy.h"
 #include "util/nosuspend.h"
+#include "util/plain_lock.h"
+#include "util/unwind_lock.h"
+#include "util/unwind_undo.h"
 #include "util/steam_input_filter.h"
 #include "util/tls_pointer.h"
 #include "util/try_alloc.h"
@@ -638,23 +641,48 @@ static void free_queue(struct tt_msgq *q)
     free(q);
     __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
 }
+static void repush_retired_q(void *p)
+{
+    auto *list = static_cast<struct retired_q *>(p);
+    if (!list) return;
+    struct retired_q *tail = list;
+    while (tail->next) tail = tail->next;
+    tt::PlainLock l(retired_lock);
+    tail->next = retired;
+    __atomic_store_n(&retired, list, __ATOMIC_RELEASE);
+}
 static void reap_retired(void)
 {
-    if (!__atomic_load_n(&retired, __ATOMIC_ACQUIRE)) return;
+    if (__builtin_expect(!__atomic_load_n(&retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    tt::UnwindUndo repush(nullptr, repush_retired_q, /*at_end=*/true);
     struct retired_q *gone = nullptr;
-    pthread_mutex_lock(&retired_lock);
-    /* no lookup in progress: whoever loaded a retired queue's pointer counts in its users */
-    if (__atomic_load_n(&q_lookups, __ATOMIC_SEQ_CST) == 0)
-        for (struct retired_q **pp = &retired; *pp; ) {
-            if (__atomic_load_n(&(*pp)->q->users, __ATOMIC_ACQUIRE) == 0) {
-                struct retired_q *r = *pp;
-                if (pp == &retired) __atomic_store_n(&retired, r->next, __ATOMIC_RELEASE);
-                else *pp = r->next;
-                r->next = gone; gone = r;
-            } else pp = &(*pp)->next;
+    {
+        tt::ScopedLock l(retired_lock);
+        /* no lookup in progress: whoever loaded a retired queue's pointer counts in its users */
+        if (__atomic_load_n(&q_lookups, __ATOMIC_SEQ_CST) == 0)
+            for (struct retired_q **pp = &retired; *pp; ) {
+                if (__atomic_load_n(&(*pp)->q->users, __ATOMIC_ACQUIRE) == 0) {
+                    struct retired_q *r = *pp;
+                    if (pp == &retired) __atomic_store_n(&retired, r->next, __ATOMIC_RELEASE);
+                    else *pp = r->next;
+                    r->next = gone; gone = r;
+                } else pp = &(*pp)->next;
+            }
+        repush.held(gone);
+    }
+    while (gone) {
+        struct retired_q *r = gone;
+        {
+            tt::NoStop ns;
+            gone = r->next;
+            r->next = nullptr;
+            repush.held(gone);
         }
-    pthread_mutex_unlock(&retired_lock);
-    while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
+        free_queue(r->q);
+        free(r);
+    }
+    repush.end();
 }
 static DWORD tt_block_input_owner_tid = 0;
 struct tt_msgq *tt_user_thread_msgq_peek(tt_thread *t)

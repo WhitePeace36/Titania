@@ -3188,7 +3188,7 @@ static void mailslot_repush_sw(void *p)
 static void mailslot_drain_retired_sw(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_mailslot_retired_sw, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_mailslot_sw_drain_hook);
         return;
     }
@@ -3202,17 +3202,18 @@ static void mailslot_drain_retired_sw(void)
     }
     while (list) {
         mailslot_sync_wait *cur = list;
-        mailslot_core *drop = nullptr;
+        if (mailslot_core *drop = cur->core) {
+            cur->core = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            mailslot_core_release(drop);
+        }
         {
             tt::NoStop ns;
             list = cur->next_retired;
             cur->next_retired = nullptr;
-            drop = cur->core;
-            cur->core = nullptr;
             repush_u.held(list);
         }
         delete cur;
-        if (drop) mailslot_core_release(drop);
     }
     repush_u.end();
 }
@@ -6197,7 +6198,7 @@ static void ums_list_repush_unwind(void *p)
     {
         tt::PlainLock lk(g_ums_lock);
         tail->retired_next = g_retired_ums_lists;
-        g_retired_ums_lists = rem;
+        __atomic_store_n(&g_retired_ums_lists, rem, __ATOMIC_RELEASE);
     }
     tt_retire_drain_mark(&g_ums_list_drain_hook);
 }
@@ -6205,9 +6206,8 @@ static void ums_list_repush_unwind(void *p)
 static void ums_list_drain_retired(void)
 {
     if (tt_nosuspend || tt_unwind_ending || !tt_thread_has_teb()) {
-        bool has = false;
-        { tt::PlainLock lk(g_ums_lock); has = (g_retired_ums_lists != nullptr); }
-        if (has) tt_retire_drain_mark(&g_ums_list_drain_hook);
+        if (__atomic_load_n(&g_retired_ums_lists, __ATOMIC_ACQUIRE) != nullptr)
+            tt_retire_drain_mark(&g_ums_list_drain_hook);
         return;
     }
     tt::UnwindUndo repush(nullptr, ums_list_repush_unwind, true);
@@ -6215,7 +6215,7 @@ static void ums_list_drain_retired(void)
     {
         tt::ScopedLock lk(g_ums_lock);
         list = g_retired_ums_lists;
-        g_retired_ums_lists = nullptr;
+        __atomic_store_n(&g_retired_ums_lists, (UmsCompletionList *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
     }
     while (list) {
@@ -6598,7 +6598,7 @@ static void undo_ums_list(void *p)
         tt::PlainLock lk(g_ums_lock);
         if (lst->refs > 0 && --lst->refs == 0) {
             lst->retired_next = g_retired_ums_lists;
-            g_retired_ums_lists = lst;
+            __atomic_store_n(&g_retired_ums_lists, lst, __ATOMIC_RELEASE);
             retired = true;
         }
     }

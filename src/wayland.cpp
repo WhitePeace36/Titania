@@ -18,6 +18,7 @@
 #include "monitor_list.h"
 #include "util/keep_errno.h"
 #include "util/try_alloc.h"
+#include "util/unwind_lock.h"
 #include <deque>
 #include <sys/socket.h>
 struct tt_wl_state tt_wl::wl;
@@ -45,13 +46,24 @@ void tt_wl_defer_delete(void (*fn)(void *), void *p)
 static void drain_deferred(void)
 {
     if (!__atomic_load_n(&deferred_count, __ATOMIC_ACQUIRE)) return;
-    std::vector<std::pair<void (*)(void *), void *>> todo;
-    tt_wl_lock();
-    todo.swap(deferred_deletes);
-    __atomic_store_n(&deferred_count, 0, __ATOMIC_RELEASE);
-    tt_wl_unlock();
-    for (auto &d : todo) d.first(d.second);
-    if (!todo.empty()) wl_mark_flush();
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    bool did_any = false;
+    for (;;) {
+        std::pair<void (*)(void *), void *> item{ nullptr, nullptr };
+        tt_wl_lock();
+        if (deferred_deletes.empty()) {
+            __atomic_store_n(&deferred_count, 0, __ATOMIC_RELEASE);
+            tt_wl_unlock();
+            break;
+        }
+        item = deferred_deletes.front();
+        deferred_deletes.erase(deferred_deletes.begin());
+        __atomic_sub_fetch(&deferred_count, 1, __ATOMIC_RELEASE);
+        tt_wl_unlock();
+        if (item.first) item.first(item.second);
+        did_any = true;
+    }
+    if (did_any) wl_mark_flush();
 }
 
 /* ------------------------------------------------------------------ outputs */

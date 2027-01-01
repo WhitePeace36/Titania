@@ -2,6 +2,7 @@
 /* One byte of a file as a lock that the kernel drops with the process (F_OFD_SETLK / F_OFD_SETLKW: it belongs
  * to the open file, so a second open() of the same process conflicts with the first). */
 #include "titania.h"
+#include "nested_suspend.h"
 #include <errno.h>
 #include <fcntl.h>
 
@@ -25,6 +26,7 @@ static inline bool tt_byte_lock_wait(int fd, off_t at, short type)
     tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     do r = fcntl(fd, F_OFD_SETLKW, &f); while (r < 0 && errno == EINTR);
     int saved = errno;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);

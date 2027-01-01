@@ -41,6 +41,7 @@
 #include "audio_be.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/nested_suspend.h"
 #include "util/io_threads.h"
 #include "util/leaf.h"
 extern void tt_com_mta_retire_drop(bool drain_now);
@@ -1258,7 +1259,7 @@ public:
         }
         th_ok_ = !pthread_create(&th_, nullptr, [](void *p) -> void * { ((MockAudioStream *)p)->rt_loop(); return nullptr; }, this);
     }
-    ~MockAudioStream()
+    void close() override
     {
         if (th_ok_) {
             {
@@ -1266,8 +1267,12 @@ public:
                 quit_ = true;
                 pthread_cond_signal(&cv_);
             }
+            th_ok_ = false;
             pthread_join(th_, nullptr);
         }
+    }
+    ~MockAudioStream()
+    {
         if (virt_) mock_audio.virt_stream = nullptr;
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
@@ -2028,18 +2033,7 @@ struct ClientLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
-            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
-                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
-                tt_thread *t = tt_current();
-                uint32_t two = 2u;
-                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
-                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
-                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
-                    while ((int32_t)(ack - req) < 0 &&
-                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
-                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
-                }
-            }
+            tt_promote_nested_suspend();
             tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_ns_blocked--;
@@ -2094,31 +2088,55 @@ public:
         if (tt::try_vec_grow(g_clients, g_clients.size() + 1))
             g_clients.push_back(this);
     }
-    ~AudioClient()
+    LONG ac_refs_ = 1;
+    bool try_addref()
     {
+        LONG cur = __atomic_load_n(&ac_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&ac_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&ac_refs_, 1, __ATOMIC_ACQ_REL); }
+    static TT_COLD_FN uintptr_t release_cold(uintptr_t self_ptr, uintptr_t)
+    {
+        auto *self = reinterpret_cast<AudioClient *>(self_ptr);
         {
             tt::ScopedLock cl(g_clients_lock);
             for (size_t i = 0; i < g_clients.size(); i++)
-                if (g_clients[i] == this) { g_clients[i] = g_clients.back(); g_clients.pop_back(); break; }
+                if (g_clients[i] == self) { g_clients[i] = g_clients.back(); g_clients.pop_back(); break; }
         }
-        if (thread_started_) {
-            lock_.lock();
-            quit_ = true;
-            cond_signal();
-            if (stream_) stream_->wake();
-            lock_.unlock();
-            pthread_join(thread_, nullptr);
+        if (self->thread_started_) {
+            self->lock_.lock();
+            self->quit_ = true;
+            self->cond_signal();
+            if (self->stream_) self->stream_->wake();
+            self->lock_.unlock();
+            self->thread_started_ = false;
+            pthread_join(self->thread_, nullptr);
         }
-        session_release(run_sess_);
-        run_sess_ = nullptr;
-        set_session_running(false, true);
-        delete late_;
-        tt_audio_be::Stream *st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
-        delete st;
-        free(ring_);
-        tt_object *ev = __atomic_exchange_n(&event_, nullptr, __ATOMIC_ACQ_REL);
+        session_release(self->run_sess_);
+        self->run_sess_ = nullptr;
+        self->set_session_running(false, true);
+        delete self->late_;
+        self->late_ = nullptr;
+        tt_audio_be::Stream *st = __atomic_exchange_n(&self->stream_, nullptr, __ATOMIC_ACQ_REL);
+        if (st) { st->close(); delete st; }
+        free(self->ring_);
+        self->ring_ = nullptr;
+        tt_object *ev = __atomic_exchange_n(&self->event_, nullptr, __ATOMIC_ACQ_REL);
         if (ev) tt_object_release(ev);
+        delete self;
+        return 0;
     }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&ac_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
+    }
+    ~AudioClient() = default;
     Device *device() const { return __atomic_load_n(&dev_, __ATOMIC_ACQUIRE); }
     int flow() const { return flow_; }
     bool follow_default() const { return __atomic_load_n(&follow_default_, __ATOMIC_ACQUIRE); }
@@ -2751,7 +2769,7 @@ private:
                 tt::ScopedLock cl(g_clients_lock);
                 st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
             }
-            delete st;
+            if (st) { st->close(); delete st; }
             return fail(E_OUTOFMEMORY, "session");
         }
         thread_started_ = !test_thread_fails() && !pthread_create(&thread_, nullptr, [](void *p) -> void * { ((AudioClient *)p)->run(); return nullptr; }, this);
@@ -2772,7 +2790,7 @@ private:
                 tt::ScopedLock cl(g_clients_lock);
                 st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
             }
-            delete st;
+            if (st) { st->close(); delete st; }
             return fail(E_OUTOFMEMORY, "stream thread");
         }
         {   /* GetStreamLatency: fixed for the stream's life, like Windows */

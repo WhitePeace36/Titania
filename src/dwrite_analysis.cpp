@@ -314,7 +314,8 @@ struct FaceTable : Bytes {
         if (FAILED(hr)) exists = FALSE;
         if (exists && data && tt_mem_readable(data, size)) { p = (const uint8_t *)data; n = size; }
     }
-    ~FaceTable() { if (exists) { tt::CallOut app; face->ReleaseFontTable(ctx); } }
+    void release() { if (exists) { exists = FALSE; tt::CallOut app; face->ReleaseFontTable(ctx); } }
+    ~FaceTable() = default;
     FaceTable(const FaceTable &) = delete;
     FaceTable &operator=(const FaceTable &) = delete;
 };
@@ -511,46 +512,50 @@ struct Layout : FaceTable {
 bool base_value(IDWriteFontFace *face, int baseline, bool vertical, const ScriptInfo *si, const UINT32 *lt, unsigned nl, INT32 *out)
 {
     FaceTable base(face, "BASE");
-    size_t axis = base.n >= 8 && base.u16(0) == 1 ? base.at(0, vertical ? 6 : 4) : 0;
-    if (!axis) return false;
-    size_t tags = base.at(axis, axis), scripts = base.at(axis, axis + 2);
-    if (!scripts) return false;
-    UINT32 st[5];
-    unsigned ns = script_tags(si, st);
-    size_t script = 0;
-    for (unsigned s = 0; s < ns && !script; s++)
-        for (uint32_t i = 0, c = base.u16(scripts); i < c && !script; i++)
-            if (base.u32(scripts + 2 + 6 * (size_t)i) == st[s]) script = base.at(scripts, scripts + 6 + 6 * (size_t)i);
-    if (!script) return false;
-    auto coord = [&](size_t bc, INT32 *v) { if (!bc || base.u16(bc) < 1 || base.u16(bc) > 3) return false; *v = (INT16)base.u16(bc + 2); return true; };
-    INT32 v = 0;
-    if (baseline == 7 /* MINIMUM */ || baseline == 8 /* MAXIMUM */) {
-        /* the locale's language system's extents, else the script's default ones */
-        auto minmax = [&]() -> size_t {
-            for (unsigned l = 0; l < nl; l++)
-                for (uint32_t i = 0, c = base.u16(script + 4); i < c; i++)
-                    if (base.u32(script + 6 + 6 * (size_t)i) == lt[l]) return base.at(script, script + 10 + 6 * (size_t)i);
-            return base.at(script, script + 2);
-        };
-        size_t mm = minmax();
-        if (!mm || !coord(base.at(mm, mm + (baseline == 7 ? 0 : 2)), &v)) return false;
-    } else {
-        size_t values = base.at(script, script);
-        if (!tags || !values) return false;
-        auto find = [&](const char *t, INT32 *val) {
-            for (uint32_t i = 0, c = std::min(base.u16(tags), base.u16(values + 2)); i < c; i++)
-                if (base.u32(tags + 2 + 4 * (size_t)i) == ot_tag(t)) return coord(base.at(values, values + 4 + 2 * (size_t)i), val);
-            return false;
-        };
-        static const char *const names[] = { "", "romn", "", "math", "hang", "ideo", "idtp" };
-        if (baseline == 2 /* CENTRAL: the middle of the ideographic em box */) {
-            INT32 lo, hi;
-            if (!find("ideo", &lo) || !find("idtp", &hi)) return false;
-            v = (lo + hi) / 2;
-        } else if (!find(names[baseline], &v)) return false;
-    }
-    *out = vertical ? v : -v;
-    return true;
+    bool ok = [&]() -> bool {
+        size_t axis = base.n >= 8 && base.u16(0) == 1 ? base.at(0, vertical ? 6 : 4) : 0;
+        if (!axis) return false;
+        size_t tags = base.at(axis, axis), scripts = base.at(axis, axis + 2);
+        if (!scripts) return false;
+        UINT32 st[5];
+        unsigned ns = script_tags(si, st);
+        size_t script = 0;
+        for (unsigned s = 0; s < ns && !script; s++)
+            for (uint32_t i = 0, c = base.u16(scripts); i < c && !script; i++)
+                if (base.u32(scripts + 2 + 6 * (size_t)i) == st[s]) script = base.at(scripts, scripts + 6 + 6 * (size_t)i);
+        if (!script) return false;
+        auto coord = [&](size_t bc, INT32 *v) { if (!bc || base.u16(bc) < 1 || base.u16(bc) > 3) return false; *v = (INT16)base.u16(bc + 2); return true; };
+        INT32 v = 0;
+        if (baseline == 7 /* MINIMUM */ || baseline == 8 /* MAXIMUM */) {
+            /* the locale's language system's extents, else the script's default ones */
+            auto minmax = [&]() -> size_t {
+                for (unsigned l = 0; l < nl; l++)
+                    for (uint32_t i = 0, c = base.u16(script + 4); i < c; i++)
+                        if (base.u32(script + 6 + 6 * (size_t)i) == lt[l]) return base.at(script, script + 10 + 6 * (size_t)i);
+                return base.at(script, script + 2);
+            };
+            size_t mm = minmax();
+            if (!mm || !coord(base.at(mm, mm + (baseline == 7 ? 0 : 2)), &v)) return false;
+        } else {
+            size_t values = base.at(script, script);
+            if (!tags || !values) return false;
+            auto find = [&](const char *t, INT32 *val) {
+                for (uint32_t i = 0, c = std::min(base.u16(tags), base.u16(values + 2)); i < c; i++)
+                    if (base.u32(tags + 2 + 4 * (size_t)i) == ot_tag(t)) return coord(base.at(values, values + 4 + 2 * (size_t)i), val);
+                return false;
+            };
+            static const char *const names[] = { "", "romn", "", "math", "hang", "ideo", "idtp" };
+            if (baseline == 2 /* CENTRAL: the middle of the ideographic em box */) {
+                INT32 lo, hi;
+                if (!find("ideo", &lo) || !find("idtp", &hi)) return false;
+                v = (lo + hi) / 2;
+            } else if (!find(names[baseline], &v)) return false;
+        }
+        *out = vertical ? v : -v;
+        return true;
+    }();
+    base.release();
+    return ok;
 }
 
 /* ================================================================== justification */
@@ -1080,6 +1085,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetTypographicFeatures(IDWriteFontFace *face
     for (const char *name : { "GSUB", "GPOS" }) {
         Layout t(face, name);
         t.features(t.langsys(st, ns, lt, nl), [&](uint32_t index) { if (UINT32 tag = t.feature_tag(index)) found->push_back(tag); });
+        t.release();
     }
     std::sort(found->begin(), found->end());
     found->erase(std::unique(found->begin(), found->end()), found->end());
@@ -1156,6 +1162,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::CheckTypographicFeature(IDWriteFontFace *fac
                 });
             }
         });
+        t.release();
     }
     if (!budget) TT_TRACE("dwrite: CheckTypographicFeature: work limit reached, %zu glyphs unchecked\n", pending_n);
     if (!tt_poke_copy(applies, cfs->applies.get(), glyph_count)) return E_INVALIDARG;

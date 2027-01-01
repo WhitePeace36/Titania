@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "util/nested_suspend.h"
 #include "amd_gpu.h"
 #include "crt_o.h"
 #include "util/ascii.h"
@@ -4849,6 +4850,7 @@ static void lazy_dir_ensure(lazy_dir &d, bool relay)
                 tt_ns_blocked--; tt_nosuspend_leave();
                 continue;
             }
+            tt_promote_nested_suspend();
             syscall(SYS_futex, &d.state, FUTEX_WAIT_PRIVATE, st, NULL, NULL, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         }

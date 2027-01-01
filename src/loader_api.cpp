@@ -1,5 +1,6 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
+#include "util/nested_suspend.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -1440,6 +1441,7 @@ int tt_module_hold(HMODULE h, int d)
                     tt_nosuspend_enter();
                     tt_ns_blocked++;
                     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_promote_nested_suspend();
                     tt_futex_wait(&collecting_state, 2u, nullptr);
                     __atomic_signal_fence(__ATOMIC_SEQ_CST);
                     tt_ns_blocked--;

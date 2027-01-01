@@ -40,13 +40,18 @@ struct WicSrcHold {
     ~WicSrcHold()
     {
         if (!src) return;
+        tt::IUnknown *u = src;
+        src = nullptr;
         if (Factory *f = t_flock_factory.get(); f && f->mt && f->flock_depth) {
             if (tt::try_vec_grow(f->dropped_faces, f->dropped_faces.size() + 1)) {
-                f->dropped_faces.push_back(src);
+                f->dropped_faces.push_back(u);
                 return;
             }
+            FUnlock unl(f);
+            if (tt_probe_com_iface(u, 3, true)) { tt::AppCall ac; u->Release(); }
+            return;
         }
-        if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->Release(); }
+        if (tt_probe_com_iface(u, 3, true)) { tt::AppCall ac; u->Release(); }
     }
     WicSrcHold(const WicSrcHold &) = delete;
     WicSrcHold &operator=(const WicSrcHold &) = delete;
@@ -557,10 +562,12 @@ Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.des
         Bitmap *bm = ext_bitmap_source_pin(o);
         if (bm) {
             bool inserted = false;
+            BitmapSourceSlot old_slot;
             {
                 tt::ScopedLock l(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
                 if (it != g_bmpsrc_map.end()) {
+                    old_slot = std::move(it->second);
                     it->second = { nullptr, bm };
                     inserted = true;
                 } else if (tt::try_hash_insert_probe(g_bmpsrc_map)) {
@@ -568,6 +575,7 @@ Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.des
                     inserted = true;
                 }
             }
+            if (old_slot.bmp) old_slot.bmp->Release();
             if (!inserted) bm->Release();
         }
         if (!entries.empty()) entries[0].color = nullptr;

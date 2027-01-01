@@ -7,6 +7,7 @@
  * - tt_flock_lock_ns_for(): tt_flock_lock_ns() that gives up after a time (a lock whose holder may be a stopped process).
  * - tt::ScopedFlockFd: RAII owning fd + flock + tt_nosuspend guard. */
 #include "titania.h"
+#include "nested_suspend.h"
 #include <errno.h>
 #include <sys/file.h>
 #include <time.h>
@@ -22,6 +23,7 @@ static inline int tt_flock_eintr_blocked(int fd, int op)
     tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     do r = flock(fd, op); while (r < 0 && errno == EINTR);
     int saved = errno;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);

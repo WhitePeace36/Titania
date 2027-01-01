@@ -36,6 +36,7 @@
  * at once, open handles keep working and report DeletePending.
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "nls.h"
 #include "loader_internal.h"
 #include "util/rwlock.h"
@@ -363,6 +364,7 @@ void init_lock_dir(void)
                     auto *h = (share_hint *)m;
                     tt_nosuspend_enter();
                     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_promote_nested_suspend();
                     lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
                     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
                     __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -449,7 +451,7 @@ int lock_file(dev_t dev, ino_t ino)
 bool held(entry *e, int byte) { return e->cnt[byte] > 0 || others(e, bit(byte)); }
 void lock_wait(entry *e, int byte, short type)
 {
-    tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
     lk(e->fd, F_OFD_SETLKW, type, e->at + byte);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
 }

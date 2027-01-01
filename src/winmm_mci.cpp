@@ -268,9 +268,9 @@ auto k32_read = [](HANDLE f, uint64_t at, void *dst, DWORD n) -> DWORD {
 };
 /* the data chunk of a WAV file */
 struct WavSource : Source {
-    HANDLE f; uint64_t off, len, pos = 0;
-    WavSource(HANDLE h, uint64_t o, uint64_t l) : f(h), off(o), len(l) {}
-    ~WavSource() override { if (f) tt_handle_close(f); }
+    HANDLE f; tt::Ref f_obj; uint64_t off, len, pos = 0;
+    WavSource(HANDLE h, uint64_t o, uint64_t l) : f(h), f_obj(tt::handle(h, 0)), off(o), len(l) {}
+    ~WavSource() override { if (f && f_obj) tt_handle_close_if(f, f_obj.get()); }
     bool seek(uint64_t byte) override { pos = byte < len ? byte : len; return true; }
     uint32_t read(BYTE *dst, uint32_t n) override
     {
@@ -788,7 +788,7 @@ struct Device {
     HANDLE thread = nullptr;
     tt_object *thread_obj = nullptr;
     HANDLE out = nullptr, out_event = nullptr;   /* the waveOut/midiOut/waveIn handle, opened before the thread starts */
-    bool stop_req = false, stopping = false, running = false, recording = false, paused = false, repeat = false;
+    bool stop_req = false, stopping = false, starting = false, running = false, recording = false, paused = false, repeat = false;
     std::vector<BYTE> rec_buf;
     double rec_limit_ms = 0;
     double pos_ms = 0, from_ms = 0, to_ms = 0;
@@ -1671,22 +1671,46 @@ MCIERROR start_recorder(Device *d, double limit_ms)
     d->to_ms = limit_ms > 0.0 ? limit_ms : 1e15;
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
+    d->starting = true;
     d->waiters++;   /* pins d while recorder_thread is alive; released at thread exit / mci_run_unwind */
     pthread_cond_broadcast(&d->cv);
+    tt::UnwindUndo start_u(d, [](void *p) {
+        auto *dev = static_cast<Device *>(p);
+        if (!dev) return;
+        tt::PlainLock pl(dev->lock);
+        dev->starting = false;
+        if (!dev->thread) {
+            if (dev->waiters > 0) dev->waiters--;
+            dev->running = false;
+            dev->recording = false;
+        }
+        pthread_cond_broadcast(&dev->cv);
+    }, /*at_end=*/true);
+    l.unlock();
     DWORD err;
-    d->thread = tt_thread_create_native((void *)recorder_thread, st, &err);
-    if (!d->thread) {
-        d->waiters--;
-        d->running = false;
-        d->recording = false;
-        d->out = d->out_event = nullptr;
-        l.unlock();
-        delete st;
-        ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
-        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
-        return MCIERR_OUT_OF_MEMORY;
+    HANDLE th = tt_thread_create_native((void *)recorder_thread, st, &err);
+    tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
+    {
+        tt::ScopedLock l2(d->lock);
+        d->starting = false;
+        if (!th) {
+            d->waiters--;
+            d->running = false;
+            d->recording = false;
+            d->out = d->out_event = nullptr;
+            start_u.end();
+            pthread_cond_broadcast(&d->cv);
+            l2.unlock();
+            delete st;
+            ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
+            K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+            return MCIERR_OUT_OF_MEMORY;
+        }
+        d->thread = th;
+        d->thread_obj = th_obj;
+        start_u.end();
+        pthread_cond_broadcast(&d->cv);
     }
-    d->thread_obj = tt_handle_get(d->thread, TT_OBJ_THREAD);
     return 0;
 }
 
@@ -1771,12 +1795,12 @@ bool stop_player(Device *d, bool abort_notify = true, tt::UnwindLock<tt::CallMut
         {
             tt::ScopedLock l(d->lock);
             if (only_gen && d->play_gen != only_gen) return true;
-            if (d->stopping) {
+            if (d->stopping || d->starting) {
                 if (tt_process_only_exiter()) return false;
                 l.unlock();
                 CmdUnlock u(lk);
                 tt::ScopedLock l2(d->lock);
-                while (d->stopping && (!only_gen || d->play_gen == only_gen) && !tt_process_only_exiter())
+                while ((d->stopping || d->starting) && (!only_gen || d->play_gen == only_gen) && !tt_process_only_exiter())
                     tt_cond_wait_look(&d->cv, &d->lock);
                 continue;
             }
@@ -1855,27 +1879,50 @@ MCIERROR start_player(Device *d)
     d->running = true; d->paused = false; d->stop_req = false;
     d->started_at = tt_monotonic_100ns();
     d->play_gen++;
+    d->starting = true;
     d->waiters++;   /* pins d while player thread is alive; released at thread exit / mci_run_unwind */
     pthread_cond_broadcast(&d->cv);
-    DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
-    d->thread = tt_thread_create_native((void *)player, st, &err);
-    if (!d->thread) {
-        d->waiters--;
-        d->running = false;
-        bool is_pcm = d->pcm();
-        HANDLE out = d->out, out_ev = d->out_event;
-        d->out = d->out_event = nullptr;
-        l.unlock();
-        delete st;
-        if (is_pcm) {
-            if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
-            if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
-        } else {
-            if (out) ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(out);
+    tt::UnwindUndo start_u(d, [](void *p) {
+        auto *dev = static_cast<Device *>(p);
+        if (!dev) return;
+        tt::PlainLock pl(dev->lock);
+        dev->starting = false;
+        if (!dev->thread) {
+            if (dev->waiters > 0) dev->waiters--;
+            dev->running = false;
         }
-        return MCIERR_OUT_OF_MEMORY;
+        pthread_cond_broadcast(&dev->cv);
+    }, /*at_end=*/true);
+    l.unlock();
+    DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
+    HANDLE th = tt_thread_create_native((void *)player, st, &err);
+    tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
+    {
+        tt::ScopedLock l2(d->lock);
+        d->starting = false;
+        if (!th) {
+            d->waiters--;
+            d->running = false;
+            bool is_pcm = d->pcm();
+            HANDLE out = d->out, out_ev = d->out_event;
+            d->out = d->out_event = nullptr;
+            start_u.end();
+            pthread_cond_broadcast(&d->cv);
+            l2.unlock();
+            delete st;
+            if (is_pcm) {
+                if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
+                if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
+            } else {
+                if (out) ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(out);
+            }
+            return MCIERR_OUT_OF_MEMORY;
+        }
+        d->thread = th;
+        d->thread_obj = th_obj;
+        start_u.end();
+        pthread_cond_broadcast(&d->cv);
     }
-    d->thread_obj = tt_handle_get(d->thread, TT_OBJ_THREAD);
     return 0;
 }
 
@@ -1973,7 +2020,7 @@ static void repush_closed_orphans(void *p)
 void drain_closed_orphans(void)
 {
     if (__builtin_expect(!__atomic_load_n(&closed_orphans, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_mci_orphan_drain_hook);
         return;
     }
@@ -1987,28 +2034,24 @@ void drain_closed_orphans(void)
     }
     while (orphans) {
         Device *d = orphans;
-        {
-            tt::NoStop ns;
-            orphans = d->next_orphan;
-            repush.held(orphans);
-            d->next_orphan = nullptr;
-        }
-        HWND vh = d->video_hwnd, ch = d->child_hwnd;
-        d->video_hwnd = d->ext_hwnd = d->child_hwnd = nullptr;
-        HANDLE th = d->thread;
-        tt_object *th_obj = d->thread_obj;
-        d->thread = nullptr;
-        d->thread_obj = nullptr;
-        if (th) {
+        if (HANDLE th = d->thread) {
+            tt_object *th_obj = d->thread_obj;
+            d->thread = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
             if (th_obj) tt_handle_close_if(th, th_obj);
-            else tt_handle_close(th);
         }
-        if (th_obj) tt_object_release(th_obj);
-        delete d;
+        if (tt_object *th_obj = d->thread_obj) {
+            d->thread_obj = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_object_release(th_obj);
+        }
         /* TT_RETIRE_DRAIN_HOOK must stay 100% host-only: never invoke user32!DestroyWindow here. */
-        HWND hs[2] = { ch, vh };
-        for (HWND h : hs) {
+        HWND *hslots[2] = { &d->child_hwnd, &d->video_hwnd };
+        for (HWND *hp : hslots) {
+            HWND h = *hp;
             if (!h) continue;
+            *hp = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
 #ifdef TT_HAVE_FFMPEG
             { tt::ScopedLock l(g_vid_map_lock); g_vid_surfaces.erase(h); }
 #endif
@@ -2018,6 +2061,14 @@ void drain_closed_orphans(void)
                 __atomic_store_n(&pending_orphan_hwnds, ph, __ATOMIC_RELEASE);
             }
         }
+        d->ext_hwnd = nullptr;
+        {
+            tt::NoStop ns;
+            orphans = d->next_orphan;
+            d->next_orphan = nullptr;
+            repush.held(orphans);
+        }
+        delete d;
     }
     repush.end();
 }
@@ -2029,7 +2080,7 @@ void drain_closed_orphans_lk(tt::UnwindLock<tt::CallMutex> *lk)
     }
     drain_closed_orphans();
     if (__builtin_expect(!__atomic_load_n(&pending_orphan_hwnds, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
     for (;;) {
         PendingHwnd *ph = nullptr;
         {

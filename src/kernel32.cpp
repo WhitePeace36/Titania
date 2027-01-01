@@ -6,6 +6,7 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
+#include "util/nested_suspend.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
@@ -943,6 +944,7 @@ static bool zone_page_lock_for(int fd, unsigned ms)
         struct timespec ts = { 0, 1000000 };
         tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         nanosleep(&ts, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();

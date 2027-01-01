@@ -7778,7 +7778,7 @@ static void msg_disp_drain_hook(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_msg_disp_head, __ATOMIC_ACQUIRE) &&
                          !__atomic_load_n(&g_msg_disp_dead, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_ole32_msg_disp_drain_hook);
         return;
     }
@@ -7804,22 +7804,26 @@ static void msg_disp_drain_hook(void)
     }
     while (dead) {
         MsgDispSlot *cur = dead;
-        {
-            tt::NoStop ns;
-            dead = cur->next;
-            cur->next = nullptr;
-            repush_u.held(dead);
+        if (tt_thread *owner = cur->owner) {
+            cur->owner = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_thread_unref(owner);
         }
-        tt_thread *owner = cur->owner;
-        cur->owner = nullptr;
         if (cur->disp) {
             tt::ScopedLock l(g_msg_disp_lock);
+            dead = cur->next;
             cur->next = g_msg_disp_retired;
             __atomic_store_n(&g_msg_disp_retired, cur, __ATOMIC_RELEASE);
+            repush_u.held(dead);
         } else {
+            {
+                tt::NoStop ns;
+                dead = cur->next;
+                cur->next = nullptr;
+                repush_u.held(dead);
+            }
             delete cur;
         }
-        if (owner) tt_thread_unref(owner);
     }
     repush_u.end();
     if (any_live) tt_retire_drain_mark(&g_ole32_msg_disp_drain_hook);

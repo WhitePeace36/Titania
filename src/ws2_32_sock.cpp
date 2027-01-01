@@ -1,5 +1,6 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -1373,7 +1374,7 @@ static void sock_teardown(tt_object *o)
     tt_nosuspend_enter();
     wait_reactor_finishing();
     if (own) {
-        if (may_block) { tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); }
+        if (may_block) { tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend(); }
         close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
         if (may_block) { __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave(); }
     }

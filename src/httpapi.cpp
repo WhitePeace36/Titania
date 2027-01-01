@@ -19,6 +19,7 @@
  *     ports before returning.
  */
 #include "titania.h"
+#include "util/nested_suspend.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
 #include "util/handle_rights.h"
@@ -4708,6 +4709,7 @@ void maybe_stop_io_thread_locked(std::optional<tt::ScopedLock> &lk)
             tt_nosuspend_enter();
             tt_ns_blocked++;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_promote_nested_suspend();
             pthread_join(th, nullptr);
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
             tt_ns_blocked--;

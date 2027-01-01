@@ -13003,10 +13003,15 @@ int tt_xp_test(HWND hwnd, int what)
             r3b == VK_SUCCESS && mp2.memoryTypeBits == 0x7u && r4 == VK_SUCCESS && r5 == VK_SUCCESS &&
             r6 == VK_SUCCESS && r7 == VK_SUCCESS && h25_ns_hits == 9 && h25_ns_bad == 0 && tt_nosuspend == 0)
             bits |= 0x01;
-        if (hm) tt_handle_close(hm);
-        if (hnv) tt_handle_close(hnv);
-        if (hs) tt_handle_close(hs);
-        if (hf) tt_handle_close(hf);
+        auto close_if_any = [](HANDLE h) {
+            if (h) {
+                if (tt::Ref o = tt::handle(h, 0)) tt_handle_close_if(h, o.get());
+            }
+        };
+        close_if_any(hm);
+        close_if_any(hnv);
+        close_if_any(hs);
+        close_if_any(hf);
         ext_win32_device_destroyed(fdev);
         __atomic_store_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, sv_mp, __ATOMIC_RELEASE);
 

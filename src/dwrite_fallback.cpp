@@ -81,17 +81,13 @@ struct CollPtr {
     CollPtr &operator=(const CollPtr &) = delete;
     CollPtr(CollPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
     CollPtr &operator=(CollPtr &&o) noexcept { std::swap(p_, o.p_); return *this; }
-    ~CollPtr()
-    {
-        if (IDWriteFontCollection *p = p_) {
-            p_ = nullptr;
-            if (tt_probe_com_slots(p, { 2 }, false)) { tt::CallOut app; p->Release(); }
-        }
-    }
+    ~CollPtr() = default;
     IDWriteFontCollection *get() const { return p_; }
+    IDWriteFontCollection *detach() { return std::exchange(p_, nullptr); }
 };
 
 struct Mapping {
+    mutable LONG refs = 1;
     bool system = false;              /* the system fallback; the rest is unused then */
     std::unique_ptr<DWRITE_UNICODE_RANGE_[]> ranges;
     UINT32 range_count = 0;
@@ -100,6 +96,19 @@ struct Mapping {
     CollPtr coll;                     /* null: the system collection */
     U16Buf locale, base_family;       /* empty: any */
     FLOAT scale = 1;
+    void addref() const { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    static void release(const Mapping *m)
+    {
+        if (!m) return;
+        if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            IDWriteFontCollection *c = const_cast<Mapping *>(m)->coll.detach();
+            delete m;
+            if (c && !tt_unwind_ending && tt_probe_com_slots(c, { 2 }, false)) {
+                tt::CallOut app;
+                c->Release();
+            }
+        }
+    }
     bool covers(UINT32 cp) const
     {
         for (UINT32 i = 0; i < range_count; i++) if (cp >= ranges[i].first && cp <= ranges[i].last) return true;
@@ -107,7 +116,16 @@ struct Mapping {
     }
 };
 /* shared, so that copying the list under the builder's lock calls nothing of the program's collections */
-typedef std::vector<std::shared_ptr<const Mapping>> Mappings;
+typedef std::vector<const Mapping *> Mappings;
+
+static void release_mappings(Mappings &v)
+{
+    while (!v.empty()) {
+        const Mapping *m = v.back();
+        v.pop_back();
+        Mapping::release(m);
+    }
+}
 
 static void com_release_app(void *p) { tt::AppCall app; ((tt::IUnknown *)p)->Release(); }
 
@@ -250,11 +268,37 @@ struct Choice {
 };
 
 struct FontFallback final : tt::LiveCom<FontFallback, IDWriteFontFallback1> {
-    const Mappings maps;   /* never changes: no lock */
+    Mappings maps;   /* never changes after construction: no lock */
     tt::ComPtr<tt::IUnknown> owner_factory;
+    LONG fb_refs_ = 1;
     explicit FontFallback(Mappings m, tt::IUnknown *owner = nullptr) : maps(std::move(m))
     {
         if (owner) { owner->AddRef(); owner_factory = tt::ComPtr<tt::IUnknown>(owner); }
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&fb_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&fb_refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&fb_refs_, 1, __ATOMIC_ACQ_REL); }
+    static TT_COLD_FN uintptr_t release_cold(uintptr_t self_ptr, uintptr_t)
+    {
+        auto *self = reinterpret_cast<FontFallback *>(self_ptr);
+        self->unreg();
+        Mappings ms = std::move(self->maps);
+        delete self;
+        release_mappings(ms);
+        return 0;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&fb_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -676,9 +720,25 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     size_t total_ranges = 0;
     tt::ComPtr<tt::IUnknown> owner_factory;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    LONG b_refs_ = 1;
     explicit FallbackBuilder(tt::IUnknown *owner = nullptr)
     {
         if (owner) { owner->AddRef(); owner_factory = tt::ComPtr<tt::IUnknown>(owner); }
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&b_refs_, 1, __ATOMIC_ACQ_REL); }
+    static TT_COLD_FN uintptr_t release_cold(uintptr_t self_ptr, uintptr_t)
+    {
+        auto *self = reinterpret_cast<FallbackBuilder *>(self_ptr);
+        Mappings ms = std::move(self->maps);
+        delete self;
+        release_mappings(ms);
+        return 0;
+    }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&b_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(release_cold, this, 0);
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFallbackBuilder }); }
     HRESULT WINAPI AddMapping(const DWRITE_UNICODE_RANGE_ *ranges, UINT32 range_count, const WCHAR **families, UINT32 family_count,
@@ -730,18 +790,21 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             raw_undo.end();
             m.coll = CollPtr(coll);
         }
-        auto added = tt::try_wrap_shared<const Mapping>(guard.release());
-        if (!added) return E_OUTOFMEMORY;
+        const Mapping *added = guard.release();
         bool full = false;
         {
             tt::ScopedLock l(lock);
             if (range_count > MAX_RANGES - total_ranges || !tt::try_vec_grow(maps, maps.size() + 1)) full = true;
             else {
                 total_ranges += range_count;
-                maps.push_back(std::move(added));
+                maps.push_back(added);
             }
         }
-        return full ? E_OUTOFMEMORY : S_OK;
+        if (full) {
+            Mapping::release(added);
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
     }
     HRESULT WINAPI AddMappings(IDWriteFontFallback *fallback) override
     {
@@ -750,7 +813,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         if (!fb) return E_INVALIDARG;
         const Mappings &add = fb->maps;
         size_t add_ranges = 0;
-        for (const auto &mp : add) {
+        for (const Mapping *mp : add) {
             if (mp->range_count > MAX_RANGES - add_ranges) return E_OUTOFMEMORY;
             add_ranges += mp->range_count;
         }
@@ -761,7 +824,10 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
             !tt::try_vec_grow(maps, want))
             return E_OUTOFMEMORY;
         total_ranges += add_ranges;
-        maps.insert(maps.end(), add.begin(), add.end());
+        for (const Mapping *mp : add) {
+            mp->addref();
+            maps.push_back(mp);
+        }
         return S_OK;
     }
     HRESULT WINAPI CreateFontFallback(IDWriteFontFallback **fallback) override
@@ -772,10 +838,16 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         {
             tt::ScopedLock l(lock);
             if (!tt::try_vec_grow(copy, maps.size())) return E_OUTOFMEMORY;
-            copy.assign(maps.begin(), maps.end());
+            for (const Mapping *mp : maps) {
+                mp->addref();
+                copy.push_back(mp);
+            }
         }
         auto *res = new (std::nothrow) FontFallback(std::move(copy), owner_factory.get());
-        if (!res) return E_OUTOFMEMORY;
+        if (!res) {
+            release_mappings(copy);
+            return E_OUTOFMEMORY;
+        }
         res->publish();
         IDWriteFontFallback *pub = res;
         if (!tt_poke_copy(fallback, &pub, sizeof pub)) {
@@ -792,14 +864,14 @@ HRESULT dwrite_system_fallback(IDWriteFontFallback **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
     static tt_dwrite_fallback::FontFallback *system = []() -> tt_dwrite_fallback::FontFallback * {
-        auto m = tt::try_make_shared<tt_dwrite_fallback::Mapping>();
+        auto *m = new (std::nothrow) tt_dwrite_fallback::Mapping();
         if (!m) return nullptr;
         m->system = true;
         tt_dwrite_fallback::Mappings ms;
-        if (!tt::try_vec_grow(ms, ms.size() + 1)) return nullptr;
-        ms.push_back(std::move(m));
+        if (!tt::try_vec_grow(ms, ms.size() + 1)) { delete m; return nullptr; }
+        ms.push_back(m);
         auto *fb = new (std::nothrow) tt_dwrite_fallback::FontFallback(std::move(ms));
-        if (!fb) return nullptr;
+        if (!fb) { tt_dwrite_fallback::release_mappings(ms); return nullptr; }
         fb->publish();
         return fb;
     }();

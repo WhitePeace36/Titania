@@ -1248,13 +1248,20 @@ struct DecompPool {
 
     DecompPool() { tt_retire_drain_register(&g_retire_hook); }
 
-    static uint32_t hw_threads()
+    static inline std::atomic<uint32_t> g_hw_threads{ 0u };
+
+    static __attribute__((noinline, cold)) uint32_t hw_threads_slow()
     {
-        static const uint32_t n = []() -> uint32_t {
-            long c = sysconf(_SC_NPROCESSORS_ONLN);
-            return c > 1 ? (uint32_t)c : 1u;
-        }();
+        long c = sysconf(_SC_NPROCESSORS_ONLN);
+        uint32_t n = c > 1 ? (uint32_t)c : 1u;
+        g_hw_threads.store(n, std::memory_order_release);
         return n;
+    }
+
+    static inline uint32_t hw_threads()
+    {
+        uint32_t n = g_hw_threads.load(std::memory_order_acquire);
+        return __builtin_expect(n != 0u, 1) ? n : hw_threads_slow();
     }
 
     static void *worker_main(void *arg)
@@ -1285,7 +1292,7 @@ struct DecompPool {
         }
     }
 
-    ~DecompPool()
+    void shutdown()
     {
         DWORD opid = __atomic_load_n(&owner_pid, __ATOMIC_ACQUIRE);
         if (opid != 0 && opid != tt_self_pid()) return;
@@ -1321,6 +1328,9 @@ struct DecompPool {
             }
         }
     }
+
+    /* Host-only non-blocking destructor (process-lifetime singleton uses immortal storage; call shutdown() explicitly). */
+    ~DecompPool() = default;
 
     DecompScratch *acquire_scratch()
     {
@@ -1433,8 +1443,18 @@ inline void batch_destroy(DecompBatch *b)
 
 inline DecompPool &decomp_pool()
 {
-    static DecompPool pool;
-    return pool;
+    alignas(DecompPool) static unsigned char storage[sizeof(DecompPool)];
+    static std::atomic<DecompPool *> g_pool{ nullptr };
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    DecompPool *p = g_pool.load(std::memory_order_acquire);
+    if (__builtin_expect(!p, 0)) {
+        pthread_once(&once, []() {
+            DecompPool *inst = new (storage) DecompPool();
+            g_pool.store(inst, std::memory_order_release);
+        });
+        p = g_pool.load(std::memory_order_acquire);
+    }
+    return *p;
 }
 
 static inline bool decompress(const uint8_t *src, size_t src_size,

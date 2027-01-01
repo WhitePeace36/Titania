@@ -575,16 +575,34 @@ static void quartz_ui_drain_retired()
     }
     while (list) {
         QuartzUiInit *cur = list;
+        if (HANDLE th = cur->th) {
+            tt_object *th_obj = cur->th_obj;
+            cur->th = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_handle_close_if(th, th_obj);
+        }
+        if (tt_object *th_obj = cur->th_obj) {
+            cur->th_obj = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_object_release(th_obj);
+        }
+        if (HANDLE ready = cur->ready) {
+            tt_object *ready_obj = cur->ready_obj;
+            cur->ready = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_handle_close_if(ready, ready_obj);
+        }
+        if (tt_object *ready_obj = cur->ready_obj) {
+            cur->ready_obj = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_object_release(ready_obj);
+        }
         {
             tt::NoStop ns;
             list = cur->next_retired;
             cur->next_retired = nullptr;
             repush.held(list);
         }
-        if (cur->th) tt_handle_close_if(cur->th, cur->th_obj);
-        if (cur->th_obj) tt_object_release(cur->th_obj);
-        if (cur->ready) tt_handle_close_if(cur->ready, cur->ready_obj);
-        if (cur->ready_obj) tt_object_release(cur->ready_obj);
         delete cur;
     }
     repush.end();

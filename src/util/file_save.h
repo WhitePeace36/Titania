@@ -4,6 +4,7 @@
  * file plus rename would lose them; Titania's own files use tt_write_file_atomic). The old content is not cut before the
  * new one is written: a full disk leaves the old file, and a program killed meanwhile never leaves an empty one. */
 #include "titania.h"
+#include "nested_suspend.h"
 #include "close_error.h"
 #include "flock_ns.h"
 #include "host_io.h"
@@ -81,7 +82,7 @@ static inline DWORD tt_save_flock(int fd, int op, int ms, bool *locked)
         clock_gettime(CLOCK_MONOTONIC, &t);
         if (t.tv_sec * 1000000000ll + t.tv_nsec >= end) return 32;   /* ERROR_SHARING_VIOLATION (inferred) */
         struct timespec nap = { 0, ns };
-        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
         nanosleep(&nap, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
     }

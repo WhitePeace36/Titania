@@ -4,6 +4,7 @@
  * device directory, names from pci.ids.
  */
 #include "display.h"
+#include "util/nested_suspend.h"
 #include "user.h"
 #include "util/boot_id.h"
 #include "util/cache_file.h"
@@ -1155,13 +1156,13 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
             if (now_ns >= dl_ns) break;
             uint64_t rem_ms = (dl_ns - now_ns + 999999ull) / 1000000ull;
             int wait_ms = rem_ms > (uint64_t)INT_MAX ? INT_MAX : (int)rem_ms;
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             int pr = tt_poll_fd_eintr(fd[0], POLLIN, wait_ms);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (pr <= 0) break;
             uint8_t chunk[4096];
             ssize_t r;
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             do { r = read(fd[0], chunk, sizeof chunk); } while (r < 0 && errno == EINTR);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (r == 0) { eof = true; break; }
@@ -1169,7 +1170,7 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
             if (!buf.append(chunk, (size_t)r)) break;
         }
         if (!eof) kill(pid, SIGKILL);
-        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
         while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
         if (eof && buf.size() >= sizeof(vk_gpu_pipe_hdr)) {

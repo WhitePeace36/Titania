@@ -459,7 +459,7 @@ public:
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
                 mark_drain_hook();
                 return;
             }
@@ -490,7 +490,7 @@ public:
         static void drain_retired_host_only()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
                 mark_drain_hook();
                 return;
             }
@@ -4160,7 +4160,7 @@ public:
     static void drain_retired_archive_ffmpeg()
     {
         if (__builtin_expect(!__atomic_load_n(&g_archive_ffmpeg_retired, __ATOMIC_ACQUIRE), 1)) return;
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
             mark_drain_hook();
             return;
         }

@@ -1338,7 +1338,9 @@ bool export_itf_add(Export *e, const GUID &iid, HRESULT *hr, bool extconn = true
 int listen_fd = -1;
 int wake_fd = -1;
 bool server_started;
+bool server_starting;
 pthread_mutex_t server_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t server_cv = PTHREAD_COND_INITIALIZER;
 struct Watch { DWORD pid; int fd; };
 std::vector<Watch> watches;   /* under server_lock */
 
@@ -1404,7 +1406,9 @@ void orpc_server_atfork_child(void)
     if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
     if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
     __atomic_store_n(&server_started, false, __ATOMIC_RELAXED);
+    server_starting = false;
     server_lock = PTHREAD_MUTEX_INITIALIZER;
+    server_cv = PTHREAD_COND_INITIALIZER;
     disp_mu = PTHREAD_MUTEX_INITIALIZER;
     disp_cv = PTHREAD_COND_INITIALIZER;
     disp_head = disp_tail = disp_retired = nullptr;
@@ -1720,42 +1724,70 @@ DWORD WINAPI listener_thread(void *)
         if (!j || !orpc_disp_submit(j)) { close(fd); delete j; continue; }
     }
 }
+static void server_start_undo(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(server_lock);
+    if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
+    if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+    server_starting = false;
+    pthread_cond_broadcast(&server_cv);
+}
 bool ensure_server(void)
 {
     if (__atomic_load_n(&server_started, __ATOMIC_ACQUIRE)) return true;
     if (!com_ok()) return false;
     orpc_server_register_atfork();
-    tt::ScopedLock l(server_lock);
-    if (server_started) return true;
-    std::string path = sock_path((DWORD)getpid());
-    struct sockaddr_un sa;
-    if (!sock_addr((DWORD)getpid(), &sa)) { tt_log("COM: cannot reach %s\n", path.c_str()); return false; }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    unlink(path.c_str());   /* a dead process's socket with our (reused) pid */
-    bool bound = fd >= 0 && !bind(fd, (sockaddr *)&sa, sizeof sa);
-    if (!bound || listen(fd, 64)) {
-        int e = errno;
-        if (fd >= 0) close(fd);
-        if (bound) unlink(path.c_str());
-        tt_log("COM: cannot listen on %s: %s\n", path.c_str(), strerror(e));
-        return false;
+    std::string path;
+    int fd = -1;
+    tt::UnwindUndo start_u(nullptr, server_start_undo, /*at_end=*/true);
+    {
+        tt::ScopedLock l(server_lock);
+        while (server_starting && !server_started) tt_cond_wait_look(&server_cv, &server_lock);
+        if (server_started) return true;
+        path = sock_path((DWORD)getpid());
+        struct sockaddr_un sa;
+        if (!sock_addr((DWORD)getpid(), &sa)) { tt_log("COM: cannot reach %s\n", path.c_str()); return false; }
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        unlink(path.c_str());   /* a dead process's socket with our (reused) pid */
+        bool bound = fd >= 0 && !bind(fd, (sockaddr *)&sa, sizeof sa);
+        if (!bound || listen(fd, 64)) {
+            int e = errno;
+            if (fd >= 0) close(fd);
+            if (bound) unlink(path.c_str());
+            tt_log("COM: cannot listen on %s: %s\n", path.c_str(), strerror(e));
+            return false;
+        }
+        listen_fd = fd;
+        wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        server_starting = true;
+        start_u.held((void *)1);
     }
-    listen_fd = fd;
-    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    DWORD err;   /* unlocked: never spawn thread or close handles under server_lock */
     HANDLE t = tt_thread_create_internal(256 << 10, listener_thread, nullptr, 0, nullptr, &err);
     if (!t) {
-        if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
-        close(fd);
-        listen_fd = -1;
+        {
+            tt::ScopedLock l(server_lock);
+            start_u.end();
+            if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
+            if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+            server_starting = false;
+            pthread_cond_broadcast(&server_cv);
+        }
         unlink(path.c_str());
         return false;
+    }
+    {
+        tt::ScopedLock l(server_lock);
+        start_u.end();
+        server_starting = false;
+        __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&server_cv);
     }
     if (tt_object *tobj = tt_handle_get(t, TT_OBJ_THREAD)) {
         tt_handle_close_if(t, tobj);
         tt_object_release(tobj);
     }
-    __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
     return true;
 }
 

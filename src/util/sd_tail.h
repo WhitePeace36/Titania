@@ -90,6 +90,7 @@ struct tt_sd_tail_lock {
     {
         tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         bool r = set(F_OFD_SETLKW, type);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();
@@ -125,6 +126,7 @@ struct tt_sd_tail_lock {
                     st->readers[idx].waiters++;
                     tt_nosuspend_enter();
                     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_promote_nested_suspend();
                     pthread_cond_wait(&st->cv, &st->rd_mu);
                     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
                     tt_nosuspend_leave();
@@ -195,6 +197,7 @@ static inline ssize_t tt_sd_pread_some_ns(int fd, void *buf, size_t n, uint64_t 
 {
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     ssize_t r = tt_pread_some(fd, buf, n, off);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     tt_nosuspend_leave();
@@ -209,6 +212,7 @@ static inline bool tt_sd_pwrite_all_ns(int fd, const void *buf, size_t n, uint64
 {
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     bool r = tt_pwrite_all(fd, buf, n, off);
     __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
     tt_nosuspend_leave();

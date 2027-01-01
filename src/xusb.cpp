@@ -347,18 +347,20 @@ void drain_deferred_syncs()
     }
     while (list) {
         tt_xusbh::sync *cur = list;
-        tt_object *drop = nullptr;
+        if (tt_object *drop = cur->obj) {
+            cur->obj = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_object_release(drop);
+        }
         bool pushed = false;
         {
             tt::NoStop ns;
             list = cur->next_drop;
-            repush.held(list);
             cur->next_drop = nullptr;
-            drop = cur->obj;
+            repush.held(list);
             pushed = xusb_sync_pool_try_push(cur);
         }
         if (!pushed) delete cur;
-        if (drop) tt_object_release(drop);
     }
     repush.end();
 }

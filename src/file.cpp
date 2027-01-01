@@ -859,7 +859,7 @@ static WINAPI __attribute__((noinline, cold)) void retire_obj_drain_slow(void)
     };
     for (;;) {
         if (__builtin_expect(!__atomic_load_n(&g_retire_obj_head, __ATOMIC_ACQUIRE), 1)) break;
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb() || __atomic_load_n(&g_retire_obj_defer, __ATOMIC_ACQUIRE) != 0, 0)) return;
         tt::UnwindUndo repush((void *)nullptr, [](void *p) { if (p) retire_obj_push_list((tt_retire_obj_node *)p); }, /*at_end=*/true);
         tt_retire_obj_node *list = nullptr;
         {

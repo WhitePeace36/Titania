@@ -8631,12 +8631,19 @@ struct ScriptEnterGuard {
         }
     }
     static IActiveScriptSite_ *enter(IActiveScriptSite_ *s, bool fire) { if (fire) { tt::AppCall app; s->OnEnterScript(); } return s; }
-    ~ScriptEnterGuard() {
+    void leave() {
         on_unwind.end();   /* (bug: an exception out of OnLeaveScript took the depth down twice) */
-        if (site) {
-            if (bumped) g_script_enter_depth.dec();
-            if (fired && probe_com_vtable(site, 11)) { tt::AppCall app; site->OnLeaveScript(); }
+        IActiveScriptSite_ *s = site;
+        bool b = bumped, f = fired;
+        site = nullptr; bumped = false; fired = false;
+        if (s) {
+            if (b) g_script_enter_depth.dec();
+            if (f && probe_com_vtable(s, 11)) { tt::AppCall app; s->OnLeaveScript(); }
         }
+    }
+    ~ScriptEnterGuard() {
+        on_unwind.end();
+        if (bumped) { bumped = false; g_script_enter_depth.dec(); }
     }
 };
 struct ScriptEnterSuppress {
@@ -11531,6 +11538,7 @@ public:
                 exec_refs.undo(cfu);
             }
         }
+        eg.leave();
         exec_unwind.end();
         if (enter_script && state_) {
             pthread_mutex_lock(&state_->mu);
@@ -29432,6 +29440,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     }
                 }
             }
+            eg.leave();
         } else if (!room) {
             hr = script_out_of_stack(rt_);
             if (FAILED(hr) && !rt_->is_vbscript) {

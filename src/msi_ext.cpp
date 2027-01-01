@@ -1343,6 +1343,7 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         ev_ref = tt::handle(ev, TT_OBJ_EVENT);
         HANDLE internal_ev = dup_event_handle(ev);
         if (!internal_ev) {
+            l.unlock();
             if (ev_ref) tt_handle_close_if(ev, ev_ref.get());
             return E_CREATE_FAILED;
         }
@@ -1768,6 +1769,7 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
         nev_ref = tt::handle(nev, TT_OBJ_EVENT);
         ndup = dup_event_handle(nev);
         if (!ndup) {
+            l.unlock();
             if (nev_ref) tt_handle_close_if(nev, nev_ref.get());
             return E_CREATE_FAILED;
         }

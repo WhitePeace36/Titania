@@ -1,5 +1,6 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/far_call.h"
 #include "util/guest_copy.h"
@@ -1361,6 +1362,7 @@ retry:
         if (!(__atomic_load_n(&h->offlock, __ATOMIC_ACQUIRE) & XH_DYING)) {
             tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_promote_nested_suspend();
             syscall(SYS_futex, &xh_commit_gen, FUTEX_WAIT_PRIVATE, cg, NULL, NULL, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             tt_nosuspend_leave();

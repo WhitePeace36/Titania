@@ -1,5 +1,6 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include "util/nested_suspend.h"
 #define GDIRGN_CACHED_BUILTIN(dll, name) ({ static void *tt_cb_slot_ = nullptr; tt_cached_builtin(&tt_cb_slot_, "" dll, "" name); })
 #include "util/guest_array.h"
 #include "util/try_alloc.h"
@@ -1348,6 +1349,7 @@ WINAPI __attribute__((noinline, cold)) void tt_gdi::gdi_surface_draw_wait(gdi_bi
         if ((v & ~SURFACE_DRAW_WAITED) == 0u) break;
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         tt_futex_wait(fw, seq, nullptr);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;

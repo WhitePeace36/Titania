@@ -2096,11 +2096,12 @@ struct Transfer {
     void *session = nullptr, *connection = nullptr;
 
     Transfer(JobData &j, uint32_t r) : job(j), run(r) {}
-    ~Transfer()
+    void close()
     {
-        if (connection) winhttp().CloseHandle(connection);
-        if (session) winhttp().CloseHandle(session);
+        if (void *c = std::exchange(connection, nullptr)) winhttp().CloseHandle(c);
+        if (void *s = std::exchange(session, nullptr)) winhttp().CloseHandle(s);
     }
+    ~Transfer() = default;
     Transfer(const Transfer &) = delete;
     Transfer &operator=(const Transfer &) = delete;
 };
@@ -2108,12 +2109,16 @@ struct Request {   /* closed here, or by who stops the job meanwhile */
     JobData &job;
     void *h = nullptr;
     explicit Request(JobData &j) : job(j) {}
-    ~Request()
+    void close()
     {
         void *mine = nullptr;
-        if (h) { tt::ScopedLock l(job.mu); if (job.request == h) mine = std::exchange(job.request, nullptr); }
+        if (void *cur = std::exchange(h, nullptr)) {
+            tt::ScopedLock l(job.mu);
+            if (job.request == cur) mine = std::exchange(job.request, nullptr);
+        }
         if (mine) winhttp().CloseHandle(mine);
     }
+    ~Request() = default;
     Request(const Request &) = delete;
     Request &operator=(const Request &) = delete;
 };
@@ -2386,96 +2391,108 @@ static TransferError transfer_http(Transfer &t, FileData &f, const std::u16strin
                     (want.Length == BG_LENGTH_TO_EOF_ ? u"" : tt_utf8_to_u16(std::to_string(want.InitialOffset + want.Length - 1))) + u"\r\n";
         if (resume) extra += u"If-Range: " + (strong ? cur_etag : cur_date) + u"\r\n";
         Request r(t.job);
-        DWORD status = 0;
-        TransferError e = http_get(t, url, extra, r, &status);
-        if (e.code != S_OK) return e;
-        std::u16string etag = http_header(r.h, 54 /* WINHTTP_QUERY_ETAG */), date = http_header(r.h, 11 /* WINHTTP_QUERY_LAST_MODIFIED */);
-        uint64_t length = 0, first = 0, last = 0, total = BG_SIZE_UNKNOWN_;
-        if (status == 206 && (ranged || resume)) {
-            if (!content_range(r.h, &first, &last, &total)) return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
-            const bool other = etag != cur_etag || date != cur_date || (!ranged && total != cur_total);
-            if (resume && !ranged && (other || first != done || last != total - 1)) {
-                resume = false;
-                if (!set_done(0)) return local_error();
-                continue;
-            }
-            if (resume && ranged && (other || first != want.InitialOffset)) {
-                resume = false; i = 0; range_off = 0;
-                if (!set_done(0)) return local_error();
-                continue;
-            }
-            if (first != want.InitialOffset) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
-            uint64_t end = want.Length == BG_LENGTH_TO_EOF_ ? total == BG_SIZE_UNKNOWN_ ? last : total - 1 : first + want.Length - 1;
-            if (last != end) {
-                if (resume && ranged) {
+        bool restart_iter = false;
+        TransferError step_err = [&]() -> TransferError {
+            DWORD status = 0;
+            TransferError e = http_get(t, url, extra, r, &status);
+            if (e.code != S_OK) return e;
+            std::u16string etag = http_header(r.h, 54 /* WINHTTP_QUERY_ETAG */), date = http_header(r.h, 11 /* WINHTTP_QUERY_LAST_MODIFIED */);
+            uint64_t length = 0, first = 0, last = 0, total = BG_SIZE_UNKNOWN_;
+            if (status == 206 && (ranged || resume)) {
+                if (!content_range(r.h, &first, &last, &total)) return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
+                const bool other = etag != cur_etag || date != cur_date || (!ranged && total != cur_total);
+                if (resume && !ranged && (other || first != done || last != total - 1)) {
+                    resume = false;
+                    if (!set_done(0)) return local_error();
+                    restart_iter = true;
+                    return {};
+                }
+                if (resume && ranged && (other || first != want.InitialOffset)) {
                     resume = false; i = 0; range_off = 0;
                     if (!set_done(0)) return local_error();
-                    continue;
+                    restart_iter = true;
+                    return {};
                 }
-                return remote_error(last < end ? BG_E_INVALID_RANGE_ : BG_E_INVALID_SERVER_RESPONSE_);
+                if (first != want.InitialOffset) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+                uint64_t end = want.Length == BG_LENGTH_TO_EOF_ ? total == BG_SIZE_UNKNOWN_ ? last : total - 1 : first + want.Length - 1;
+                if (last != end) {
+                    if (resume && ranged) {
+                        resume = false; i = 0; range_off = 0;
+                        if (!set_done(0)) return local_error();
+                        restart_iter = true;
+                        return {};
+                    }
+                    return remote_error(last < end ? BG_E_INVALID_RANGE_ : BG_E_INVALID_SERVER_RESPONSE_);
+                }
+                length = last - first + 1;
+                if (ranged && i && !resume && (etag != cur_etag || date != cur_date)) return remote_error(BG_E_INVALID_SERVER_RESPONSE_, true);   /* a new version meanwhile: all again */
+            } else if (status == 416 && resume) {
+                resume = false; i = 0; range_off = 0;
+                if (!set_done(0)) return local_error();
+                restart_iter = true;
+                return {};
+            } else if (status == 416 && ranged) {
+                return remote_error(BG_E_INVALID_RANGE_);
+            } else if (status == 200 && ranged && resume) {
+                /* If-Range did not match (resource changed): restart ranged download from scratch */
+                resume = false; i = 0; range_off = 0;
+                if (!set_done(0)) return local_error();
+                restart_iter = true;
+                return {};
+            } else if (status == 200 && ranged) {
+                return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
+            } else if (status == 200) {
+                std::u16string h = http_header(r.h, 5 /* WINHTTP_QUERY_CONTENT_LENGTH */);
+                std::u16string_view s = h;
+                if (!take_number(s, &total) || !s.empty()) {
+                    if (!dynamic) return remote_error(BG_E_MISSING_FILE_SIZE_);
+                    total = BG_SIZE_UNKNOWN_;
+                }
+                length = total;
+                if (resume && !set_done(0)) return local_error();   /* another version: this answer is all of it */
+                resume = false;
+            } else {
+                return remote_error(BG_E_HTTP_ERROR_0_ + (HRESULT)(status & 0xFFFFu), status >= 500);
             }
-            length = last - first + 1;
-            if (ranged && i && !resume && (etag != cur_etag || date != cur_date)) return remote_error(BG_E_INVALID_SERVER_RESPONSE_, true);   /* a new version meanwhile: all again */
-        } else if (status == 416 && resume) {
-            resume = false; i = 0; range_off = 0;
-            if (!set_done(0)) return local_error();
-            continue;
-        } else if (status == 416 && ranged) {
-            return remote_error(BG_E_INVALID_RANGE_);
-        } else if (status == 200 && ranged && resume) {
-            /* If-Range did not match (resource changed): restart ranged download from scratch */
-            resume = false; i = 0; range_off = 0;
-            if (!set_done(0)) return local_error();
-            continue;
-        } else if (status == 200 && ranged) {
-            return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
-        } else if (status == 200) {
-            std::u16string h = http_header(r.h, 5 /* WINHTTP_QUERY_CONTENT_LENGTH */);
-            std::u16string_view s = h;
-            if (!take_number(s, &total) || !s.empty()) {
-                if (!dynamic) return remote_error(BG_E_MISSING_FILE_SIZE_);
-                total = BG_SIZE_UNKNOWN_;
+            cur_etag = etag;
+            cur_date = date;
+            {
+                tt::ScopedLock l(t.job.mu);
+                if (t.job.run != t.run) return { S_FALSE };
+                t.job.state = BG_JOB_STATE_TRANSFERRING_;
+                f.etag = cur_etag;
+                f.date = cur_date;
+                if (!ranged) {
+                    f.bytes_total = total;
+                    cur_total = total;
+                } else if (total != BG_SIZE_UNKNOWN_) {
+                    uint64_t sum = 0;
+                    for (const auto &x : ranges) {
+                        if (x.InitialOffset >= total || (x.Length != BG_LENGTH_TO_EOF_ && x.Length > total - x.InitialOffset)) return remote_error(BG_E_INVALID_RANGE_);
+                        sum += x.Length == BG_LENGTH_TO_EOF_ ? total - x.InitialOffset : x.Length;   /* (none overlaps: at most total) */
+                    }
+                    f.bytes_total = sum;
+                    cur_total = sum;
+                }
+                max_file_bytes = job_max_file_bytes_locked(t.job, f);
+                if (max_file_bytes != UINT64_MAX) {
+                    if ((cur_total != BG_SIZE_UNKNOWN_ && cur_total > max_file_bytes) ||
+                        done > max_file_bytes ||
+                        (length != BG_SIZE_UNKNOWN_ && length > max_file_bytes - done))
+                        return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
+                }
             }
-            length = total;
-            if (resume && !set_done(0)) return local_error();   /* another version: this answer is all of it */
+            bits_persist_job_data(t.job);
+            e = copy_body(t, f, file, r.h, length, &done, max_file_bytes);
+            if (e.code != S_OK) return e;
             resume = false;
-        } else {
-            return remote_error(BG_E_HTTP_ERROR_0_ + (HRESULT)(status & 0xFFFFu), status >= 500);
-        }
-        cur_etag = etag;
-        cur_date = date;
-        {
-            tt::ScopedLock l(t.job.mu);
-            if (t.job.run != t.run) return { S_FALSE };
-            t.job.state = BG_JOB_STATE_TRANSFERRING_;
-            f.etag = cur_etag;
-            f.date = cur_date;
-            if (!ranged) {
-                f.bytes_total = total;
-                cur_total = total;
-            } else if (total != BG_SIZE_UNKNOWN_) {
-                uint64_t sum = 0;
-                for (const auto &x : ranges) {
-                    if (x.InitialOffset >= total || (x.Length != BG_LENGTH_TO_EOF_ && x.Length > total - x.InitialOffset)) return remote_error(BG_E_INVALID_RANGE_);
-                    sum += x.Length == BG_LENGTH_TO_EOF_ ? total - x.InitialOffset : x.Length;   /* (none overlaps: at most total) */
-                }
-                f.bytes_total = sum;
-                cur_total = sum;
-            }
-            max_file_bytes = job_max_file_bytes_locked(t.job, f);
-            if (max_file_bytes != UINT64_MAX) {
-                if ((cur_total != BG_SIZE_UNKNOWN_ && cur_total > max_file_bytes) ||
-                    done > max_file_bytes ||
-                    (length != BG_SIZE_UNKNOWN_ && length > max_file_bytes - done))
-                    return remote_error(BG_E_MAX_DOWNLOAD_SIZE_LIMIT_REACHED_);
-            }
-        }
-        bits_persist_job_data(t.job);
-        e = copy_body(t, f, file, r.h, length, &done, max_file_bytes);
-        if (e.code != S_OK) return e;
-        resume = false;
-        range_off = 0;
-        i++;
+            range_off = 0;
+            i++;
+            return {};
+        }();
+        r.close();
+        if (step_err.code != S_OK) return step_err;
+        if (restart_iter) continue;
     }
     if (!QMGR_API("kernel32", "SetEndOfFile", BOOL (WINAPI *)(HANDLE))(file)) return local_error();   /* (a longer part of an older version) */
     if (DWORD e = tt_handle_close_error(file)) { tt_set_last_error(e); return local_error(); }
@@ -2577,6 +2594,7 @@ static TransferError receive_upload_reply(Transfer &t, const std::u16string &bas
             if (!take_number(sv, &cl) || !sv.empty()) cl = BG_SIZE_UNKNOWN_;
             e = copy_reply_from(rr.h, cl);
         }
+        rr.close();
     } else {
         uint64_t cl = 0;
         std::u16string cl_s = http_header(close_req, 5 /* WINHTTP_QUERY_CONTENT_LENGTH */);
@@ -2637,26 +2655,31 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
     /* Step 1: Create-Session */
     if (sid.empty()) {
         Request r(t.job);
-        DWORD st = 0;
-        std::u16string hdrs = u"BITS-Packet-Type: Create-Session\r\n"
-                              u"BITS-Supported-Protocols: {7df0354d-249b-430f-820d-3d2a9bef4931}\r\n";
-        TransferError e = http_request(t, u"BITS_POST", url, hdrs, nullptr, 0, r, &st);
-        if (e.code != S_OK) return e;
-        if (st != 200 && st != 201) return bits_upload_error(r.h, st);
-        std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
-        sid = http_custom_header(r.h, u"BITS-Session-Id");
-        if (!tt_u16_ascii_ieq(ptype, "Ack") || sid.empty())
-            return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
-        if (!bits_sid_valid(sid))
-            return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
-        {
-            tt::ScopedLock l(t.job.mu);
-            if (t.job.run != t.run) return { S_FALSE };
-            t.job.state = BG_JOB_STATE_TRANSFERRING_;
-            f.upload_session_id = sid;
-            f.bytes_transferred = 0;
-        }
-        bits_persist_job_data(t.job);
+        TransferError step_err = [&]() -> TransferError {
+            DWORD st = 0;
+            std::u16string hdrs = u"BITS-Packet-Type: Create-Session\r\n"
+                                  u"BITS-Supported-Protocols: {7df0354d-249b-430f-820d-3d2a9bef4931}\r\n";
+            TransferError e = http_request(t, u"BITS_POST", url, hdrs, nullptr, 0, r, &st);
+            if (e.code != S_OK) return e;
+            if (st != 200 && st != 201) return bits_upload_error(r.h, st);
+            std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
+            sid = http_custom_header(r.h, u"BITS-Session-Id");
+            if (!tt_u16_ascii_ieq(ptype, "Ack") || sid.empty())
+                return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
+            if (!bits_sid_valid(sid))
+                return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+            {
+                tt::ScopedLock l(t.job.mu);
+                if (t.job.run != t.run) return { S_FALSE };
+                t.job.state = BG_JOB_STATE_TRANSFERRING_;
+                f.upload_session_id = sid;
+                f.bytes_transferred = 0;
+            }
+            bits_persist_job_data(t.job);
+            return {};
+        }();
+        r.close();
+        if (step_err.code != S_OK) return step_err;
     }
 
     /* Step 2: Fragment loop */
@@ -2673,49 +2696,59 @@ static TransferError transfer_upload(Transfer &t, FileData &f, const std::u16str
                               tt_utf8_to_u16(std::to_string(sent + got - 1)) + u"/" +
                               tt_utf8_to_u16(std::to_string(total)) + u"\r\n";
         Request r(t.job);
-        DWORD st = 0;
-        TransferError e = http_request(t, u"BITS_POST", url, hdrs, buf.data(), got, r, &st);
-        if (e.code != S_OK) return e;
-        if (st != 200 && st != 201) return bits_upload_error(r.h, st);
-        std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
-        if (!tt_u16_ascii_ieq(ptype, "Ack")) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
-        uint64_t next_off = sent + got;
-        std::u16string rcr = http_custom_header(r.h, u"BITS-Received-Content-Range");
-        if (!rcr.empty()) {
-            std::u16string_view sv = rcr;
-            uint64_t parsed = 0;
-            if (take_number(sv, &parsed) && sv.empty() && parsed <= total) next_off = parsed;
-        }
-        if (next_off <= sent) {
-            if (++stalled >= 3) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
-        } else {
-            stalled = 0;
-        }
-        sent = next_off;
-        {
-            tt::ScopedLock l(t.job.mu);
-            t.job.state = BG_JOB_STATE_TRANSFERRING_;
-            f.bytes_transferred = sent;
-            t.job.stuck_since = 0;
-            if (t.job.run != t.run) return { S_FALSE };
-            if (t.end && tt_monotonic_100ns() >= t.end) return remote_error(BG_E_MAXDOWNLOAD_TIMEOUT_);
-        }
+        TransferError step_err = [&]() -> TransferError {
+            DWORD st = 0;
+            TransferError e = http_request(t, u"BITS_POST", url, hdrs, buf.data(), got, r, &st);
+            if (e.code != S_OK) return e;
+            if (st != 200 && st != 201) return bits_upload_error(r.h, st);
+            std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
+            if (!tt_u16_ascii_ieq(ptype, "Ack")) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+            uint64_t next_off = sent + got;
+            std::u16string rcr = http_custom_header(r.h, u"BITS-Received-Content-Range");
+            if (!rcr.empty()) {
+                std::u16string_view sv = rcr;
+                uint64_t parsed = 0;
+                if (take_number(sv, &parsed) && sv.empty() && parsed <= total) next_off = parsed;
+            }
+            if (next_off <= sent) {
+                if (++stalled >= 3) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+            } else {
+                stalled = 0;
+            }
+            sent = next_off;
+            {
+                tt::ScopedLock l(t.job.mu);
+                t.job.state = BG_JOB_STATE_TRANSFERRING_;
+                f.bytes_transferred = sent;
+                t.job.stuck_since = 0;
+                if (t.job.run != t.run) return { S_FALSE };
+                if (t.end && tt_monotonic_100ns() >= t.end) return remote_error(BG_E_MAXDOWNLOAD_TIMEOUT_);
+            }
+            return {};
+        }();
+        r.close();
+        if (step_err.code != S_OK) return step_err;
     }
 
     /* Step 3: Close-Session */
     {
         Request r(t.job);
-        DWORD st = 0;
-        std::u16string hdrs = u"BITS-Packet-Type: Close-Session\r\nBITS-Session-Id: " + sid + u"\r\n";
-        TransferError e = http_request(t, u"BITS_POST", url, hdrs, nullptr, 0, r, &st);
-        if (e.code != S_OK) return e;
-        if (st != 200 && st != 201) return bits_upload_error(r.h, st);
-        std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
-        if (!tt_u16_ascii_ieq(ptype, "Ack")) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
-        if (t.job.type == 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) {
-            e = receive_upload_reply(t, url, local, r.h);
+        TransferError step_err = [&]() -> TransferError {
+            DWORD st = 0;
+            std::u16string hdrs = u"BITS-Packet-Type: Close-Session\r\nBITS-Session-Id: " + sid + u"\r\n";
+            TransferError e = http_request(t, u"BITS_POST", url, hdrs, nullptr, 0, r, &st);
             if (e.code != S_OK) return e;
-        }
+            if (st != 200 && st != 201) return bits_upload_error(r.h, st);
+            std::u16string ptype = http_custom_header(r.h, u"BITS-Packet-Type");
+            if (!tt_u16_ascii_ieq(ptype, "Ack")) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+            if (t.job.type == 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) {
+                e = receive_upload_reply(t, url, local, r.h);
+                if (e.code != S_OK) return e;
+            }
+            return {};
+        }();
+        r.close();
+        if (step_err.code != S_OK) return step_err;
     }
     {
         tt::ScopedLock l(t.job.mu);
@@ -3190,6 +3223,7 @@ static void run_job(const std::shared_ptr<JobData> &job)
                 }
                 bits_persist_job_data(*job);
             }
+            t.close();
         }
         {
             tt::ScopedLock l(job->mu);

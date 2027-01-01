@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "util/nested_suspend.h"
 #include "console_session.h"
 #include "frame_trace.h"
 #include "stack_room.h"
@@ -2493,6 +2494,7 @@ DWORD tt_thread_id(tt_thread *t)
         struct timespec ts = { 0, 10000000 };
         tt_ns_blocked++;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         tt_futex_wait((uint32_t *)&t->tid, 0, &ts);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;

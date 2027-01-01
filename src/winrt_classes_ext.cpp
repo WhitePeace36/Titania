@@ -8840,7 +8840,7 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
                 tt_retire_drain_mark(&start_drain_hook_);
                 return;
             }
@@ -8853,14 +8853,23 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             }
             while (list) {
                 StartToken *cur = list;
+                if (HANDLE h = cur->h) {
+                    tt_object *h_obj = cur->h_obj;
+                    cur->h = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_handle_close_if(h, h_obj);
+                }
+                if (tt_object *h_obj = cur->h_obj) {
+                    cur->h_obj = nullptr;
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_object_release(h_obj);
+                }
                 {
                     tt::NoStop ns;
                     list = cur->next_retired;
                     cur->next_retired = nullptr;
                     rest_u.held(list);
                 }
-                if (cur->h) tt_handle_close_if(cur->h, cur->h_obj);
-                if (cur->h_obj) tt_object_release(cur->h_obj);
                 delete cur;
             }
             rest_u.end();

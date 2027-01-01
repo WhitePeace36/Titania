@@ -3738,27 +3738,29 @@ static bool save_shortcut(const ustr &lnk, const ustr &target, const ustr &args,
 {
     typedef LONG (WINAPI *cci_t)(const GUID_ *, void *, DWORD, const GUID_ *, void **);
     LONG co_hr = MSI_API("ole32", "CoInitializeEx", LONG (WINAPI *)(void *, DWORD))(nullptr, 2);
-    struct CoGuard {
-        bool init;
-        ~CoGuard() { if (init) MSI_API("ole32", "CoUninitialize", void (WINAPI *)(void))(); }
-    } co_guard{ co_hr >= 0 };
+    tt::UnwindUndo co_u(co_hr >= 0 ? (void *)1 : nullptr, [](void *p) {
+        if (p && !tt_unwind_ending) MSI_API("ole32", "CoUninitialize", void (WINAPI *)(void))();
+    });
     void *sl = nullptr, *pf = nullptr;
-    if (MSI_API("ole32", "CoCreateInstance", cci_t)(&CLSID_ShellLink_, nullptr, 1, &IID_IShellLinkW_, &sl) || !sl) return false;
-    /* IShellLinkW: 7 SetDescription 9 SetWorkingDirectory 11 SetArguments 13 SetHotkey 15 SetShowCmd 17 SetIconLocation 20 SetPath */
-    vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 20)(sl, wc(target));
-    if (!args.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 11)(sl, wc(args));
-    if (!desc.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 7)(sl, wc(desc));
-    if (!wkdir.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 9)(sl, wc(wkdir));
-    if (!icon.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *, int)>(sl, 17)(sl, wc(icon), icon_index);
-    if (show) vfn<LONG (WINAPI *)(void *, int)>(sl, 15)(sl, show);
-    if (hotkey) vfn<LONG (WINAPI *)(void *, WORD)>(sl, 13)(sl, hotkey);
     bool ok = false;
-    if (!vfn<LONG (WINAPI *)(void *, const GUID_ *, void **)>(sl, 0)(sl, &IID_IPersistFile_, &pf) && pf) {
-        /* IPersistFile: 6 Save */
-        ok = !vfn<LONG (WINAPI *)(void *, const WCHAR *, BOOL)>(pf, 6)(pf, wc(lnk), TRUE);
-        vfn<ULONG (WINAPI *)(void *)>(pf, 2)(pf);
+    if (!MSI_API("ole32", "CoCreateInstance", cci_t)(&CLSID_ShellLink_, nullptr, 1, &IID_IShellLinkW_, &sl) && sl) {
+        /* IShellLinkW: 7 SetDescription 9 SetWorkingDirectory 11 SetArguments 13 SetHotkey 15 SetShowCmd 17 SetIconLocation 20 SetPath */
+        vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 20)(sl, wc(target));
+        if (!args.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 11)(sl, wc(args));
+        if (!desc.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 7)(sl, wc(desc));
+        if (!wkdir.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *)>(sl, 9)(sl, wc(wkdir));
+        if (!icon.empty()) vfn<LONG (WINAPI *)(void *, const WCHAR *, int)>(sl, 17)(sl, wc(icon), icon_index);
+        if (show) vfn<LONG (WINAPI *)(void *, int)>(sl, 15)(sl, show);
+        if (hotkey) vfn<LONG (WINAPI *)(void *, WORD)>(sl, 13)(sl, hotkey);
+        if (!vfn<LONG (WINAPI *)(void *, const GUID_ *, void **)>(sl, 0)(sl, &IID_IPersistFile_, &pf) && pf) {
+            /* IPersistFile: 6 Save */
+            ok = !vfn<LONG (WINAPI *)(void *, const WCHAR *, BOOL)>(pf, 6)(pf, wc(lnk), TRUE);
+            vfn<ULONG (WINAPI *)(void *)>(pf, 2)(pf);
+        }
+        vfn<ULONG (WINAPI *)(void *)>(sl, 2)(sl);
     }
-    vfn<ULONG (WINAPI *)(void *)>(sl, 2)(sl);
+    co_u.end();
+    if (co_hr >= 0) MSI_API("ole32", "CoUninitialize", void (WINAPI *)(void))();
     return ok;
 }
 

@@ -2587,25 +2587,24 @@ struct ime_mod_guard {
     ~ime_mod_guard()
     {
         if (!active) return;
-        HINSTANCE to_free = nullptr;
-        DeferredFreeLib *fl_node = new (std::nothrow) DeferredFreeLib{ nullptr, nullptr };
-        tt::UnwindUndo fl_undo(nullptr, free_lib_node_unwind, /*at_end=*/true);
-        {
-            tt::ScopedLock l(imm_lock);
-            to_free = release_in_use_locked(kl);
-            if (to_free && fl_node) {
-                fl_node->mod = to_free;
-                fl_undo.held(fl_node);
+        active = false;
+        /* Host-only destructor: decrement in_use and defer UI detach / FreeLibrary to drain_deferred_imm(). */
+        tt::ScopedLock l(imm_lock);
+        auto it = installed_imes.find(kl);
+        if (it != installed_imes.end()) {
+            if (it->second.in_use > 0) it->second.in_use--;
+            if (it->second.in_use == 0) {
+                bool need_unload = it->second.mod &&
+                    (it->second.unload_pending || it->second.erase_on_unload ||
+                     (!it->second.pinned && (it->second.info.fdwProperty & IME_PROP_END_UNLOAD_)));
+                if (need_unload) it->second.unload_pending = true;
+                if (need_unload || it->second.erase_on_unload) {
+                    it->second.deferred_cleanup = true;
+                    has_deferred_imm.store(true, std::memory_order_release);
+                }
             }
-            undo.end();
         }
-        if (to_free) {
-            detach_ui_windows_for_hkl(kl);
-            unload_mod_guarded(to_free, &fl_undo, fl_node);
-        } else {
-            delete fl_node;
-        }
-        drain_deferred_imm();
+        undo.end();
     }
 };
 
@@ -2656,17 +2655,24 @@ void drain_retired_imm_host(void)
 static void drain_deferred_imm()
 {
     if (__builtin_expect(!has_deferred_imm.load(std::memory_order_acquire), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
     drain_retired_imm_host();
     auto fl = api<BOOL (WINAPI *)(HINSTANCE), "kernel32", "FreeLibrary">();
     for (;;) {
         DeferredFreeLib *n = nullptr;
+        tt::UnwindUndo fl_u(nullptr, ime_mod_guard::free_lib_node_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(imm_lock);
             n = deferred_free_libs_head;
-            if (n) deferred_free_libs_head = n->next;
+            if (n) {
+                deferred_free_libs_head = n->next;
+                n->next = nullptr;
+                fl_u.held(n);
+            }
         }
         if (!n) break;
         HINSTANCE m = n->mod;
+        { tt::NoStop ns; fl_u.end(); }
         delete n;
         if (fl && m) fl(m);
     }

@@ -19,6 +19,7 @@
  * Not the real driver's amdxc64.dll: that one assumes AMD's own ID3D12Device and crashes on VKD3D-Proton's.
  */
 #include "amd_gpu.h"
+#include "util/nested_suspend.h"
 #include "com.h"
 #include "display.h"
 #include "util/com_box.h"
@@ -426,19 +427,19 @@ bool tt_vk_has_device(void)
                 struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
                 int64_t rem = (int64_t)(dl.tv_sec - now.tv_sec) * 1000 + (dl.tv_nsec - now.tv_nsec) / 1000000;
                 if (rem <= 0) break;
-                tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
                 int pr = tt_poll_fd_eintr(fd[0], POLLIN, (int)rem);
                 __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
                 if (pr <= 0) break;
                 ssize_t r;
-                tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
                 do { r = read(fd[0], buf + n, sizeof buf - 1 - n); } while (r < 0 && errno == EINTR);
                 __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
                 if (r <= 0) { eof = true; break; }
                 n += (size_t)r;
             }
             if (!eof) kill(pid, SIGKILL);   /* our own child, hung (or more output than a number) */
-            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_promote_nested_suspend();
             while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}   /* ECHILD when a SIGCHLD handler reaped it: the output decides */
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
             if (eof && n && buf[0] >= '0' && buf[0] <= '9') {

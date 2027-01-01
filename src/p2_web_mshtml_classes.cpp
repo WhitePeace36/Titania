@@ -1205,7 +1205,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         }
         static WINAPI __attribute__((noinline, cold)) void drain_retired_slow()
         {
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
                 tt_retire_drain_mark(&rd_drain_hook_);
                 return;
             }

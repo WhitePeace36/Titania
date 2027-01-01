@@ -440,6 +440,7 @@ struct RegRwLock {
                 tt_nosuspend_leave();
                 continue;
             }
+            tt_promote_nested_suspend();
             long r = syscall(SYS_futex, &late_readers, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             tt_nosuspend_leave();
@@ -455,6 +456,7 @@ struct RegRwLock {
             tt_nosuspend_leave();
             return;
         }
+        tt_promote_nested_suspend();
         syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         tt_nosuspend_leave();
@@ -2271,6 +2273,7 @@ static int flock_until(int hive, int fd, int op, uint64_t limit)
      * outer lock held by a caller still defers stop in suspend_handler instead of freezing under it. */
     tt_nosuspend_enter();
     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     int err;
     const uint64_t start = tt_monotonic_100ns();
     for (unsigned us = 20;; us = std::min(us * 2, mine ? 100u : 1000u)) {
@@ -2315,6 +2318,7 @@ void hive_lock(int hive, bool exclusive)
                     tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                     if (drained) continue;
                 }
+                tt_promote_nested_suspend();
                 pthread_cond_wait(&h.compact_cv, &h.compact_mu);
             }
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
@@ -4647,6 +4651,7 @@ void ensure_loaded()
                 tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
                 if (drained) continue;
             }
+            tt_promote_nested_suspend();
             pthread_cond_wait(&reg.init_cv, &reg.init_mu);
         }
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

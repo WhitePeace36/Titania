@@ -143,6 +143,7 @@ struct Stream {
     virtual int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono)
     { (void)last_rt_seq; (void)expected_wseq; (void)abs_mono; return 0; }
     virtual void WINAPI wake() {}                               /* unblock a waiter in wait_event() (WINAPI for 0-spill ReleaseBuffer) */
+    virtual void close() {}                                     /* stop/join any backend worker thread before delete */
     virtual void rest(bool) {}                                  /* true: RT callbacks do not end wait_event(), nothing is to be done for them */
     virtual void now(struct timespec *t) const { clock_gettime(CLOCK_MONOTONIC, t); }   /* wait_event()'s clock (the test's mock has its own) */
     virtual uint64_t total_frames(uint64_t *time) = 0;          /* frames the server took (silence too) or recorded so far, and when it did that last; 0: not since the start */

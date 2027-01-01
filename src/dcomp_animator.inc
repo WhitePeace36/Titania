@@ -236,16 +236,23 @@ void animator_drain_retired_waits()
     }
     while (list) {
         AnimatorWaitHandle *cur = list;
+        if (HANDLE h = cur->h) {
+            tt_object *obj = cur->obj;
+            cur->h = NULL;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (obj) tt_handle_close_if(h, obj);
+        }
+        if (tt_object *obj = cur->obj) {
+            cur->obj = NULL;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_object_release(obj);
+        }
         {
             tt::NoStop ns;
             list = cur->next;
             cur->next = NULL;
             repush_u.held(list);
         }
-        if (cur->h && cur->obj) tt_handle_close_if(cur->h, cur->obj);
-        if (cur->obj) tt_object_release(cur->obj);
-        cur->h = NULL;
-        cur->obj = NULL;
         anim_wait_recycle(cur);
     }
     repush_u.end();

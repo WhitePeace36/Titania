@@ -1787,57 +1787,56 @@ void gai_repush_doomed(void *p)
     }
     tt_retire_drain_mark(&g_gai_drain_hook);
 }
+/* Strictly host-only retire-drain hook: frees retired gai_req nodes only (never spawns threads or waits). */
 void gai_drain_retired()
 {
-    if (__builtin_expect(!__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE) &&
-                         !__atomic_load_n(&gai_need_respawn, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(!__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_gai_drain_hook);
         return;
     }
-    if (__atomic_load_n(&gai_retired, __ATOMIC_ACQUIRE)) {
-        tt::UnwindUndo repush(nullptr, gai_repush_doomed, /*at_end=*/true);
-        gai_req *doomed = nullptr;
-        {
-            tt::ScopedLock l(gai_lock);
-            while (gai_req *q = gai_retired) {
-                __atomic_store_n(&gai_retired, q->next_retire, __ATOMIC_RELEASE);
-                q->next_retire = nullptr;
-                q->retire_queued = false;
-                int n = q->retired_refs;
-                q->retired_refs = 0;
-                if (n > 0 && !__atomic_sub_fetch(&q->refs, n, __ATOMIC_ACQ_REL)) {
-                    q->next_retire = doomed;
-                    doomed = q;
-                }
+    tt::UnwindUndo repush(nullptr, gai_repush_doomed, /*at_end=*/true);
+    gai_req *doomed = nullptr;
+    {
+        tt::ScopedLock l(gai_lock);
+        while (gai_req *q = gai_retired) {
+            __atomic_store_n(&gai_retired, q->next_retire, __ATOMIC_RELEASE);
+            q->next_retire = nullptr;
+            q->retire_queued = false;
+            int n = q->retired_refs;
+            q->retired_refs = 0;
+            if (n > 0 && !__atomic_sub_fetch(&q->refs, n, __ATOMIC_ACQ_REL)) {
+                q->next_retire = doomed;
+                doomed = q;
             }
+        }
+        repush.held(doomed);
+    }
+    while (doomed) {
+        gai_req *cur = doomed;
+        {
+            tt::NoStop ns;
+            doomed = cur->next_retire;
+            cur->next_retire = nullptr;
             repush.held(doomed);
         }
-        while (doomed) {
-            gai_req *cur = doomed;
-            {
-                tt::NoStop ns;
-                doomed = cur->next_retire;
-                cur->next_retire = nullptr;
-                repush.held(doomed);
-            }
-            delete cur;
-        }
-        repush.end();
+        delete cur;
     }
-    if (__atomic_load_n(&gai_need_respawn, __ATOMIC_ACQUIRE)) {
-        if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
-            tt_retire_drain_mark(&g_gai_drain_hook);
-            return;
+    repush.end();
+}
+/* Local unlocked DNS entry-point drain: frees retired nodes and respawns a completion worker if needed. */
+void gai_drain_and_respawn()
+{
+    gai_drain_retired();
+    if (__builtin_expect(!__atomic_load_n(&gai_need_respawn, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+    if (__atomic_exchange_n(&gai_need_respawn, false, __ATOMIC_ACQ_REL)) {
+        bool need = false;
+        {
+            tt::ScopedLock l(gai_lock);
+            need = !gai_pending.empty() && gai_win_started <= gai_win_in_cb && gai_win_spawning == 0;
         }
-        if (__atomic_exchange_n(&gai_need_respawn, false, __ATOMIC_ACQ_REL)) {
-            bool need = false;
-            {
-                tt::ScopedLock l(gai_lock);
-                need = !gai_pending.empty() && gai_win_started <= gai_win_in_cb && gai_win_spawning == 0;
-            }
-            if (need) (void)gai_win_ensure_worker();
-        }
+        if (need) (void)gai_win_ensure_worker();
     }
 }
 void gai_retire_locked(gai_req *q, int n)
@@ -1866,7 +1865,6 @@ void gai_win_worker_unwind(void *p)
     if (!gai_pending.empty() && gai_win_started <= gai_win_in_cb && gai_win_spawning == 0 &&
         !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) && !tt_process_is_terminating()) {
         __atomic_store_n(&gai_need_respawn, true, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_gai_drain_hook);
     }
     pthread_cond_broadcast(&gai_cv);
 }
@@ -2173,7 +2171,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (service) {
         if (int ce = dup_u16_wstr(serv_u16, &serv_snap)) { free(name_snap); *result = nullptr; set_wsa(ce); return ce; }
     }
-    gai_drain_retired();
+    gai_drain_and_respawn();
     /* Prime cached host/computer names on this Windows thread before publishing q so gai_lookup_task
      * (native pool thread, no TEB) never triggers first-time registry access / token_of(-6) -> tt_teb(). */
     (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name();
@@ -2245,7 +2243,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
 }
 static WINAPI int tt_GetAddrInfoExCancel(HANDLE *h)
 {
-    gai_drain_retired();
+    gai_drain_and_respawn();
     if (!h) return 6 /* WSA_INVALID_HANDLE */;
     HANDLE hv = nullptr;
     if (!tt_peek_copy(&hv, h, sizeof hv)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
@@ -2304,6 +2302,7 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
                                     ws_addrinfoexw **result, WS_GAI_TIMEVAL *timeout, WSAOV *ov, void *cb, HANDLE *cancel)
 {
     if (not_started()) return WSANOTINITIALISED;
+    gai_drain_and_respawn();
     (void)nsid;
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     if (!user_writable(result, sizeof *result)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
@@ -2349,6 +2348,7 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
 }
 static WINAPI int tt_GetAddrInfoExOverlappedResult(WSAOV *ov)
 {
+    gai_drain_and_respawn();
     if (!ov) return WSAEINVAL;
     if (!user_readable(ov, sizeof *ov)) return WSAEFAULT;
     return (int)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
