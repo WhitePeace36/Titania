@@ -430,6 +430,8 @@ void watcher_ended(void *)
     if (subs && !subs->empty() && !tt_process_is_terminating())
         need_handover = true;
     tt_mutex_unlock_plain(&sub_lock);
+    if (__atomic_load_n(&retired_subs, __ATOMIC_ACQUIRE))
+        tt_retire_drain_mark(&g_wnf_sub_drain_hook);
     if (need_handover && __atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) {
         tt_mutex_lock_plain(&ho_lock);
         ho_restart = true;
@@ -463,6 +465,7 @@ DWORD WINAPI watcher(void *)
             running = s;
             running_fid = my_fid;
             pthread_mutex_unlock(&sub_lock);
+            wnf_drain_retired_subs();
             if (tt_code_callable((const void *)s->cb)) {
                 tt::AppCall app;
                 s->cb(s->state, stamp, NULL, s->ctx, &pid, sizeof pid);

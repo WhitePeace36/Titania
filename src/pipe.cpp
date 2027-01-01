@@ -4943,7 +4943,6 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
     OVERLAPPED_ *wait_ov = nullptr;
     uint64_t wait_cur_d_seq = 0;
     bool completing = false;
-    bool first_pass = true;
     tt::UnwindUndo wait_undo(nullptr, [](void *arg) {
         if (!arg) return;
         tt_pipe *pp = (tt_pipe *)arg;
@@ -4969,34 +4968,31 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
         size_t bn = 0;
         {
             tt::ScopedLock l(p->fd_lock);
-            if (first_pass) {
-                first_pass = false;
-                xpw_op *op = p->xpw;
-                bool wake = false;
-                if (op) {
-                    if (op->ov && (!ovp || op->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->issuer == only_serial)) {
-                        uint32_t z = 0;
-                        if (__atomic_compare_exchange_n(&op->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                            wake = true;
-                            if (did_any) *did_any = true;
-                        }
-                        wait_op_seq = op->seq;
-                        wait_ov = op->ov;
+            xpw_op *op = p->xpw;
+            bool wake = false;
+            if (op) {
+                if (op->ov && (!ovp || op->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->issuer == only_serial)) {
+                    uint32_t z = 0;
+                    if (__atomic_compare_exchange_n(&op->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                        wake = true;
+                        if (did_any) *did_any = true;
                     }
-                    if (op->cur_d && op->cur_d->ov && (!ovp || op->cur_d->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->cur_d->issuer == only_serial)) {
-                        uint32_t z = 0;
-                        if (__atomic_compare_exchange_n(&op->cur_d->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                            wake = true;
-                            if (did_any) *did_any = true;
-                        }
-                        wait_op_seq = op->seq;
-                        wait_cur_d_seq = op->cur_d_seq;
+                    wait_op_seq = op->seq;
+                    wait_ov = op->ov;
+                }
+                if (op->cur_d && op->cur_d->ov && (!ovp || op->cur_d->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->cur_d->issuer == only_serial)) {
+                    uint32_t z = 0;
+                    if (__atomic_compare_exchange_n(&op->cur_d->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                        wake = true;
+                        if (did_any) *did_any = true;
                     }
+                    wait_op_seq = op->seq;
+                    wait_cur_d_seq = op->cur_d_seq;
                 }
-                if (wake && op) {
-                    __atomic_store_n(&op->woken, 1u, __ATOMIC_RELEASE);
-                    xpw_reactor_wake();
-                }
+            }
+            if (wake && op) {
+                __atomic_store_n(&op->woken, 1u, __ATOMIC_RELEASE);
+                xpw_reactor_wake();
             }
             for (auto it = p->xpw_q.begin(); it != p->xpw_q.end() && bn < 16; ) {
                 xpw_deferred *qd = *it;

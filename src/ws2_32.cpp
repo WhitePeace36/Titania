@@ -1103,18 +1103,15 @@ static constexpr uint32_t FINISHING_WAIT = 0x80000000u;
 static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
-static sock_op *g_oom_cancel_head = nullptr;
-static void oom_cancel_push(sock_op *op)
-{
-    sock_op *h = __atomic_load_n(&g_oom_cancel_head, __ATOMIC_RELAXED);
-    do { op->free_next = h; }
-    while (!__atomic_compare_exchange_n(&g_oom_cancel_head, &h, op, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-}
+/* Thread-local OOM overflow list for cancel_accepted_locked (sock_teardown runs on one thread,
+ * draining right before finishing_end() decrements finishing; zero global atomics, zero cross-thread steal). */
+static __thread sock_op *tls_oom_cancel_head = nullptr;
 void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomic_add_fetch(&finishing[reactor_slot].n, 1, __ATOMIC_SEQ_CST); }
 void tt_ws2::finishing_end()
 {
-    if (__builtin_expect(__atomic_load_n(&g_oom_cancel_head, __ATOMIC_ACQUIRE) != nullptr, 0)) {
-        sock_op *ovf = __atomic_exchange_n(&g_oom_cancel_head, (sock_op *)nullptr, __ATOMIC_ACQ_REL);
+    if (__builtin_expect(tls_oom_cancel_head != nullptr, 0)) {
+        sock_op *ovf = tls_oom_cancel_head;
+        tls_oom_cancel_head = nullptr;
         while (ovf) {
             sock_op *nx = ovf->free_next;
             ovf->free_next = nullptr;
@@ -3930,7 +3927,8 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     return qrc;
 }
 /* ls->m held: cancel AcceptEx ops that moved onto their accept socket's rq (lock order: ls->m -> as->m) */
-static void cancel_accepted_list_locked(tt_sock *ls, void *ov, tt_thread *only, sock_op *&head, sock_op *&tail, bool &fin)
+template <class Push>
+static void cancel_accepted_impl(tt_sock *ls, void *ov, tt_thread *only, bool &fin, Push &&push)
 {
     for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
         sock_op *op = *it;
@@ -3953,42 +3951,17 @@ static void cancel_accepted_list_locked(tt_sock *ls, void *ov, tt_thread *only, 
         }
         if (found) {
             op->tracked = false;
-            op->free_next = nullptr;
-            if (tail) tail->free_next = op;
-            else head = op;
-            tail = op;
+            push(op);
         }
         it = ls->accepted_ops.erase(it);
     }
 }
 void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin)
 {
-    for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
-        sock_op *op = *it;
-        if ((ov && op->ov != ov) || (only && (op->issuer & ~ISSUER_UNTRACKED) != only->serial)) { ++it; continue; }
-        tt_sock *as = op->acc ? op->acc->u.file.sock : nullptr;
-        bool found = false;
-        if (as) {
-            pthread_mutex_lock(&as->m);
-            for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
-                if (*ait == op) {
-                    as->rq.erase(ait);
-                    qlen_store_wake(as, &as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
-                    update_interest(as);
-                    found = true;
-                    if (!fin) { finishing_begin(); fin = true; }
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&as->m);
-        }
-        if (found) {
-            op->tracked = false;
-            if (tt::try_vec_grow(out, out.size() + 1)) out.push_back(op);
-            else oom_cancel_push(op);   /* drained before finishing_end() decrements finishing */
-        }
-        it = ls->accepted_ops.erase(it);
-    }
+    cancel_accepted_impl(ls, ov, only, fin, [&](sock_op *op) {
+        if (tt::try_vec_grow(out, out.size() + 1)) out.push_back(op);
+        else { op->free_next = tls_oom_cancel_head; tls_oom_cancel_head = op; }
+    });
 }
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
 {
@@ -4021,7 +3994,12 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
         }
     }
     if (c_head) { finishing_begin(); fin = true; }
-    cancel_accepted_list_locked(s, ov, only, c_head, c_tail, fin);
+    cancel_accepted_impl(s, ov, only, fin, [&](sock_op *op) {
+        op->free_next = nullptr;
+        if (c_tail) c_tail->free_next = op;
+        else c_head = op;
+        c_tail = op;
+    });
     if (c_head) update_interest(s);
     pthread_mutex_unlock(&s->m);
     bool any = c_head != nullptr;
