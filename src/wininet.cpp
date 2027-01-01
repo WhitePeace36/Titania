@@ -12,6 +12,7 @@
  */
 #include "http.h"
 #include "util/vm_probe.h"
+#include "util/guest_probe.h"
 void tt_http_set_upload_size(tt_http_req *r, uint64_t optlen, DWORD total, bool allow_ignore_ff);   /* src/http.cpp */
 DWORD tt_ws_send_sync(tt_ws_conn *c, DWORD type, const void *snap, DWORD len);                      /* src/http.cpp */
 DWORD tt_ws_recv_try_begin(tt_ws_conn *c);                                                          /* src/http.cpp */
@@ -1306,7 +1307,10 @@ bool post_job(inet *h, std::function<void()> f)
     {
         tt::ScopedLock lk(h->mu);
         if (h->closing_worker) return false;
-        if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
+        if (!h->worker) {
+            constexpr size_t hw_probe = sizeof(tt_http_worker) + (sizeof(std::function<void()>) > 512u ? sizeof(std::function<void()>) : 512u) + 32u * sizeof(void *);
+            h->worker = tt::try_alloc_probe(hw_probe) ? new (std::nothrow) tt_http_worker : nullptr;
+        }
         if (!h->worker) return false;
         ref(h);
         ok = h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); });
@@ -12932,23 +12936,19 @@ static BOOL export_cookie_file(const WCHAR *path, BOOL append)
 static bool cookie_path_w(const WCHAR *p, std::u16string &out)
 {
     if (!p) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(p, 32767, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (!n) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
-    if (!tt::try_str_reset_resize(out, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    if (!tt_peek_copy(&out[0], p, n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(p, out, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return false; }
+    if (out.empty()) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
     return true;
 }
 static bool cookie_path_a(const char *p, std::u16string &out)
 {
     if (!p) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(p, 32767, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (!n) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
     std::string snap;
-    if (!tt::try_str_reset_resize(snap, n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-    if (!tt_peek_copy(&snap[0], p, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    tt::A16 w(snap.c_str(), (int)n);
+    bool oom = false;
+    if (!tt_peek_guest_astr(p, snap, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER); return false; }
+    if (snap.empty()) { tt_set_last_error(3u /* ERROR_PATH_NOT_FOUND */); return false; }
+    tt::A16 w(snap.c_str(), snap.size() <= (size_t)INT_MAX ? (int)snap.size() : -1);
     if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     std::u16string_view sv((const char16_t *)w.c_str());
     if (!tt::try_str_reset_resize(out, sv.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }

@@ -1177,25 +1177,48 @@ void rm_last_close(void *p)
 {
     auto *r = (rm_state *)p;
     if (!r) return;
-    std::deque<KtmAsyncWaiter> cancelled;
+    std::vector<KtmAsyncWaiter> cancelled;
     tt::Ref old_iocp;
     ULONG_PTR iocp_key = 0;
+    bool any_cancelled = false;
     pthread_mutex_lock(&r->nq_mu);
     r->closed = true;
-    cancelled.swap(r->async_waiters);
     old_iocp = std::move(r->iocp_obj);
     iocp_key = r->iocp_key;
-    if (!cancelled.empty()) r->completing.begin();
+    any_cancelled = !r->async_waiters.empty();
+    if (any_cancelled) r->completing.begin();
+    while (!r->async_waiters.empty() && tt::try_vec_grow(cancelled, cancelled.size() + 1u)) {
+        cancelled.push_back(std::move(r->async_waiters.front()));
+        r->async_waiters.pop_front();
+    }
     pthread_cond_broadcast(&r->nq_cv);
     pthread_mutex_unlock(&r->nq_mu);
+    uint32_t total_cancelled = (uint32_t)cancelled.size();
     if (old_iocp) {
         for (const auto &w : cancelled)
             tt_iocp_post(old_iocp.get(), iocp_key, (void *)w.ctx, (DWORD)ST_HANDLES_CLOSED, 0);
     }
+    cancelled.clear();
+    for (;;) {
+        KtmAsyncWaiter w{};
+        bool got = false;
+        pthread_mutex_lock(&r->nq_mu);
+        if (!r->async_waiters.empty()) {
+            w = std::move(r->async_waiters.front());
+            r->async_waiters.pop_front();
+            got = true;
+        }
+        pthread_mutex_unlock(&r->nq_mu);
+        if (!got) break;
+        total_cancelled++;
+        if (old_iocp)
+            tt_iocp_post(old_iocp.get(), iocp_key, (void *)w.ctx, (DWORD)ST_HANDLES_CLOSED, 0);
+    }
     pthread_mutex_lock(&r->nq_mu);
-    if (!cancelled.empty()) {
+    if (any_cancelled) {
         r->completing.end(&r->nq_cv);
-        __atomic_fetch_sub(&g_ktm_async_active, (uint32_t)cancelled.size(), __ATOMIC_RELEASE);
+        if (total_cancelled)
+            __atomic_fetch_sub(&g_ktm_async_active, total_cancelled, __ATOMIC_RELEASE);
     }
     r->completing.wait(&r->nq_cv, &r->nq_mu);
     pthread_mutex_unlock(&r->nq_mu);
@@ -1933,7 +1956,11 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    auto *r = new (std::nothrow) tt_ktm::rm_state();
+    constexpr size_t rm_probe = sizeof(tt_ktm::rm_state) +
+        (sizeof(tt_ktm::KtmNotification) > 512u ? sizeof(tt_ktm::KtmNotification) : 512u) +
+        (sizeof(tt_ktm::KtmAsyncWaiter) > 512u ? sizeof(tt_ktm::KtmAsyncWaiter) : 512u) +
+        64u * sizeof(void *);
+    auto *r = tt::try_alloc_probe(rm_probe) ? new (std::nothrow) tt_ktm::rm_state() : nullptr;
     if (!r) { tt_object_release(o); return ST_NO_MEMORY; }
     r->id = id;
     r->tm_id = m->id;

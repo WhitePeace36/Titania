@@ -2175,31 +2175,46 @@ static bool is_local_system_name_u8(const char *s)
     std::string comp = tt_fp::computer_name();
     return !strcasecmp(p, comp.c_str());
 }
-static bool is_local_system_name_w(const WCHAR *sys, bool *bad)
+static bool is_local_system_name_w(const WCHAR *sys, bool *bad, bool *oom = nullptr)
 {
     *bad = false;
+    if (oom) *oom = false;
     if (!sys) return true;
     std::u16string wb;
-    if (!tt_peek_guest_wstr(sys, wb)) { *bad = true; return false; }
+    bool peek_oom = false;
+    if (!tt_peek_guest_wstr(sys, wb, false, &peek_oom)) {
+        if (peek_oom) { if (oom) *oom = true; }
+        else *bad = true;
+        return false;
+    }
     if (wb.empty()) return true;
     char *s = tt_w2u(reinterpret_cast<const WCHAR *>(wb.c_str()), -1);
-    bool ok = !s || is_local_system_name_u8(s);
+    if (!s) { if (oom) *oom = true; return false; }
+    bool ok = is_local_system_name_u8(s);
     free(s);
     return ok;
 }
-static bool is_local_system_name_a(const char *sys, bool *bad)
+static bool is_local_system_name_a(const char *sys, bool *bad, bool *oom = nullptr)
 {
     *bad = false;
+    if (oom) *oom = false;
     if (!sys) return true;
     std::string ab;
-    if (!tt_peek_guest_astr(sys, ab)) { *bad = true; return false; }
+    bool peek_oom = false;
+    if (!tt_peek_guest_astr(sys, ab, false, &peek_oom)) {
+        if (peek_oom) { if (oom) *oom = true; }
+        else *bad = true;
+        return false;
+    }
     if (ab.empty()) return true;
-    return is_local_system_name_u8(tt::AU(ab.c_str()));
+    tt::AU u(ab.c_str());
+    if (!u.c_str()) { if (oom) *oom = true; return false; }
+    return is_local_system_name_u8(u.c_str());
 }
 static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name, DWORD *luid)
 {
-    bool bad = false;
-    if (!is_local_system_name_w(sys, &bad)) { tt_set_last_error(bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    bool bad = false, sys_oom = false;
+    if (!is_local_system_name_w(sys, &bad, &sys_oom)) { tt_set_last_error(sys_oom ? ERROR_NOT_ENOUGH_MEMORY : bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!luid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(luid, 2 * sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     luid[0] = luid[1] = 0;   /* Windows clears the LUID on failure too */
@@ -2221,8 +2236,8 @@ static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name,
 }
 static WINAPI BOOL tt_LookupPrivilegeValueA(const char *sys, const char *name, DWORD *luid)
 {
-    bool bad = false;
-    if (!is_local_system_name_a(sys, &bad)) { tt_set_last_error(bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    bool bad = false, sys_oom = false;
+    if (!is_local_system_name_a(sys, &bad, &sys_oom)) { tt_set_last_error(sys_oom ? ERROR_NOT_ENOUGH_MEMORY : bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!luid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(luid, 2 * sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     luid[0] = luid[1] = 0;
@@ -2241,8 +2256,8 @@ static WINAPI BOOL tt_LookupPrivilegeValueA(const char *sys, const char *name, D
 }
 static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, WCHAR *name, DWORD *len)
 {
-    bool bad = false;
-    if (!is_local_system_name_w(sys, &bad)) { tt_set_last_error(bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    bool bad = false, sys_oom = false;
+    if (!is_local_system_name_w(sys, &bad, &sys_oom)) { tt_set_last_error(sys_oom ? ERROR_NOT_ENOUGH_MEMORY : bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (luid && !tt_mem_readable(luid, 2 * sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (len && !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     LUID_ lv = {};
@@ -2259,8 +2274,8 @@ static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, 
 }
 static WINAPI BOOL tt_LookupPrivilegeNameA(const char *sys, const DWORD *luid, char *name, DWORD *len)
 {
-    bool bad = false;
-    if (!is_local_system_name_a(sys, &bad)) { tt_set_last_error(bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    bool bad = false, sys_oom = false;
+    if (!is_local_system_name_a(sys, &bad, &sys_oom)) { tt_set_last_error(sys_oom ? ERROR_NOT_ENOUGH_MEMORY : bad ? 998 /* ERROR_NOACCESS */ : 1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (luid && !tt_mem_readable(luid, 2 * sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (len && !tt_mem_writable(len, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     LUID_ lv = {};

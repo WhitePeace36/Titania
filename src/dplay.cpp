@@ -5582,7 +5582,9 @@ static const void *const k_dp1_vtbl[] = {
 
 static DP4Obj *dp4_create_obj()
 {
-    auto *o = new (std::nothrow) DP4Obj();
+    using DpMsg = decltype(std::declval<DP4Obj>().inbox)::value_type;
+    constexpr size_t dp4_probe = sizeof(DP4Obj) + (sizeof(DpMsg) > 512u ? sizeof(DpMsg) : 512u) + 32u * sizeof(void *);
+    auto *o = tt::try_alloc_probe(dp4_probe) ? new (std::nothrow) DP4Obj() : nullptr;
     if (!o) return nullptr;
     o->vtbl = k_dp4_vtbl;
     o->iface_a = { k_dp4a_vtbl, o };

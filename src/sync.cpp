@@ -6045,21 +6045,33 @@ static HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name, D
     return create_named(o, name, TT_OBJ_EVENT, sa, event_rights(access), access);
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventW(void *sa, BOOL manual, BOOL initial, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, manual, initial, n, 0x001F0003u); free(n); TRACE_OBJ("CreateEventW", name, 0, h, true); return h; }
+{
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateEvent(sa, manual, initial, n, 0x001F0003u); free(n); TRACE_OBJ("CreateEventW", name, 0, h, true); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
 {
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, n, access); free(n);
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, n, access); free(n);
     TRACE_OBJ("CreateEventExW", name, access, h, true);
     return h;
 }
 /* the A functions: object names in the ANSI code page */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventA(void *sa, BOOL manual, BOOL initial, LPCSTR name)
-{ HANDLE h = u8_CreateEvent(sa, manual, initial, tt::AU(name), 0x001F0003u); TRACE_OBJA("CreateEventA", name, 0, h, true); return h; }
+{
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateEvent(sa, manual, initial, n, 0x001F0003u); TRACE_OBJA("CreateEventA", name, 0, h, true); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
 {
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name), access);
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, n, access);
     TRACE_OBJA("CreateEventExA", name, access, h, true);
     return h;
 }
@@ -6067,7 +6079,11 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCST
 static HANDLE u8_OpenEvent(DWORD access, BOOL inherit, LPCSTR name)
 { return open_named(name, TT_OBJ_EVENT, inherit, event_rights(access), access); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventW(DWORD access, BOOL inherit, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_OpenEvent(access, inherit, n); free(n); TRACE_OBJ("OpenEventW", name, access, h, false); return h; }
+{
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_OpenEvent(access, inherit, n); free(n); TRACE_OBJ("OpenEventW", name, access, h, false); return h;
+}
 
 static WINAPI __attribute__((noinline, cold)) BOOL ms_bool_fail_nt(NTSTATUS st)
 {
@@ -6149,24 +6165,36 @@ static HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name, DWORD access)
     return create_named(o, name, TT_OBJ_MUTEX, sa, mutex_rights(access), access);
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, owned, n, 0x001F0001u); free(n); TRACE_OBJ("CreateMutexW", name, 0, h, true); return h; }
+{
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateMutex(sa, owned, n, 0x001F0001u); free(n); TRACE_OBJ("CreateMutexW", name, 0, h, true); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
 {
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, flags & 1, n, access); free(n);
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateMutex(sa, flags & 1, n, access); free(n);
     TRACE_OBJ("CreateMutexExW", name, access, h, true);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenMutexW(DWORD a, BOOL i, LPCWSTR name)
 {
-    char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX, i, mutex_rights(a), a); free(n);
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = open_named(n, TT_OBJ_MUTEX, i, mutex_rights(a), a); free(n);
     TRACE_OBJ("OpenMutexW", name, a, h, false);
     return h;
 }
 static HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_MUTEX, i, mutex_rights(a), a); }
 static HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_SEMAPHORE, i, sem_rights(a), a); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h; }
+{
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h;
+}
 static TT_AI BOOL tt_ReleaseMutex_any(HANDLE h)
 {
     tt_object *o = href(h, TT_OBJ_MUTEX);
@@ -6234,28 +6262,56 @@ static HANDLE u8_CreateSemaphore(void *sa, LONG init, LONG max, LPCSTR name, DWO
     return create_named(o, name, TT_OBJ_SEMAPHORE, sa, sem_rights(access), access);
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreW(void *sa, LONG init, LONG max, LPCWSTR name)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n, 0x001F0003u); free(n); TRACE_OBJ("CreateSemaphoreW", name, 0, h, true); return h; }
+{
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateSemaphore(sa, init, max, n, 0x001F0003u); free(n); TRACE_OBJ("CreateSemaphoreW", name, 0, h, true); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name)
-{ HANDLE h = u8_OpenEvent(access, inherit, tt::AU(name)); TRACE_OBJA("OpenEventA", name, access, h, false); return h; }
+{
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_OpenEvent(access, inherit, n); TRACE_OBJA("OpenEventA", name, access, h, false); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexA(void *sa, BOOL owned, LPCSTR name)
-{ HANDLE h = u8_CreateMutex(sa, owned, tt::AU(name), 0x001F0001u); TRACE_OBJA("CreateMutexA", name, 0, h, true); return h; }
+{
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateMutex(sa, owned, n, 0x001F0001u); TRACE_OBJA("CreateMutexA", name, 0, h, true); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenMutexA(DWORD a, BOOL i, LPCSTR name)
-{ HANDLE h = u8_OpenMutex(a, i, tt::AU(name)); TRACE_OBJA("OpenMutexA", name, a, h, false); return h; }
+{
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_OpenMutex(a, i, n); TRACE_OBJA("OpenMutexA", name, a, h, false); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG max, LPCSTR name)
-{ HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name), 0x001F0003u); TRACE_OBJA("CreateSemaphoreA", name, 0, h, true); return h; }
+{
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateSemaphore(sa, init, max, n, 0x001F0003u); TRACE_OBJA("CreateSemaphoreA", name, 0, h, true); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name)
-{ HANDLE h = u8_OpenSemaphore(a, i, tt::AU(name)); TRACE_OBJA("OpenSemaphoreA", name, a, h, false); return h; }
+{
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_OpenSemaphore(a, i, n); TRACE_OBJA("OpenSemaphoreA", name, a, h, false); return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExW(void *sa, LONG init, LONG max, LPCWSTR name, DWORD f, DWORD a)
 {
     if (f != 0 || max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n, a); free(n);
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateSemaphore(sa, init, max, n, a); free(n);
     TRACE_OBJ("CreateSemaphoreExW", name, a, h, true);
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExA(void *sa, LONG init, LONG max, LPCSTR name, DWORD f, DWORD a)
 {
     if (f != 0 || max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name), a);
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateSemaphore(sa, init, max, n, a);
     TRACE_OBJA("CreateSemaphoreExA", name, a, h, true);
     return h;
 }
@@ -6263,7 +6319,9 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExA(void *sa, LONG init, LONG
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
 {
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    HANDLE h = u8_CreateMutex(sa, flags & 1, tt::AU(name), access);
+    tt::AU n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateMutex(sa, flags & 1, n, access);
     TRACE_OBJA("CreateMutexExA", name, access, h, true);
     return h;
 }
@@ -6921,10 +6979,11 @@ static void *timer_main(void *)
  * type holds fails with ERROR_INVALID_HANDLE, an existing timer is opened with ERROR_ALREADY_EXISTS */
 static HANDLE create_timer_w(void *sa, BOOL manual, LPCWSTR name, DWORD access)
 {
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
+    if (!o) { free(n); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.timer.st.manual = manual != 0;
-    char *n = tt_w2u(name, -1);
     HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa, timer_rights(access), access);
     free(n);
     return h;
@@ -6940,6 +6999,7 @@ static HANDLE open_timer(DWORD access, BOOL inherit, LPCWSTR name)
     if (!name) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL; }
     char *n = tt_w2u(name, -1);
+    if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = open_named(n, TT_OBJ_TIMER, inherit, timer_rights(access), access);
     free(n);
     return h;
@@ -6948,7 +7008,9 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerW(DWORD access, BOOL inheri
 { HANDLE h = open_timer(access, inherit, name); TRACE_OBJ("OpenWaitableTimerW", name, access, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inherit, LPCSTR name)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = open_timer(access, inherit, w); free(w);
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = open_timer(access, inherit, w); free(w);
     TRACE_OBJA("OpenWaitableTimerA", name, access, h, false);
     return h;
 }
@@ -6965,7 +7027,9 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExW(void *sa, LPCWSTR nam
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, LPCSTR name)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL; HANDLE h = create_timer_w(sa, manual, w, 0x001F0003u); free(w);
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = create_timer_w(sa, manual, w, 0x001F0003u); free(w);
     TRACE_OBJA("CreateWaitableTimerA", name, 0, h, true);
     return h;
 }
@@ -6973,6 +7037,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name
 {
     if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = (flags & 2u) ? timer2_create(sa, (flags & 1u) != 0, w, access, true) : create_timer_w(sa, flags & 1, w, access);
     free(w);
     TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
@@ -7125,12 +7190,13 @@ static WINAPI TT_NOSP BOOL tt_CancelWaitableTimer(HANDLE h)
 static HANDLE timer2_create(void *sa, bool manual, LPCWSTR name, DWORD access, bool high_res)
 {
     if (high_res && name && *name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *n = name ? tt_w2u(name, -1) : NULL;
+    if (name && !n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_TIMER);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
+    if (!o) { free(n); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* STATUS_NO_MEMORY */
     o->u.timer.st.manual = manual;
     o->u.timer.st.pad_ = high_res;   /* made with CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: tt_timer_no_nt */
     o->u.timer.is_ir_timer = true;
-    char *n = tt_w2u(name, -1);
     HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa, timer_rights(access), access);
     free(n);
     return h;

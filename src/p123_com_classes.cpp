@@ -6917,6 +6917,8 @@ public:
             return S_OK;
         }
         case ADS_SETTYPE_DN_: {
+            constexpr size_t dq_probe = 512u + 32u * sizeof(void *);
+            if (!tt::try_alloc_probe(dq_probe)) return E_OUTOFMEMORY;
             std::deque<std::u16string> new_elems;
             if (s.find(u'/') != std::u16string::npos && s.find(u',') == std::u16string::npos)
                 split_windows_dn(s, &new_elems);
@@ -6932,6 +6934,8 @@ public:
             std::u16string new_prov = s.substr(0, sep);
             std::u16string rest = s.substr(sep + 3);
             std::u16string new_srv;
+            constexpr size_t dq_probe = 512u + 32u * sizeof(void *);
+            if (!tt::try_alloc_probe(dq_probe)) return E_OUTOFMEMORY;
             std::deque<std::u16string> new_elems;
             if (!rest.empty()) {
                 size_t slash = rest.find(u'/');

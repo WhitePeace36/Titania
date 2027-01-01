@@ -522,6 +522,17 @@ DWORD list_canonicalize_impl(LPCWSTR list, LPCWSTR delimiters, LPWSTR outbuf, DW
     return NERR_Success_;
 }
 
+static bool safe_wcslen_unbounded(LPCWSTR p, size_t *out)
+{
+    size_t total = 0;
+    for (;;) {
+        size_t chunk = 0;
+        if (!tt_safe_wcsnlen(p + total, 4096, &chunk)) return false;
+        if (__builtin_add_overflow(total, chunk, &total)) return false;
+        if (chunk < 4096) { *out = total; return true; }
+    }
+}
+
 LPCWSTR list_traverse_impl(LPCWSTR *list_ptr, DWORD flags)
 {
     (void)flags;
@@ -529,7 +540,7 @@ LPCWSTR list_traverse_impl(LPCWSTR *list_ptr, DWORD flags)
     LPCWSTR cur = *list_ptr;
     if (!cur) return nullptr;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(cur, 32768, &len) || len >= 32768) return nullptr;
+    if (!safe_wcslen_unbounded(cur, &len)) return nullptr;
     if (len == 0) return nullptr;
     *list_ptr = cur + len + 1;
     return cur;
@@ -1020,8 +1031,8 @@ struct NetExtState {
     bool msg_init = false;
     std::vector<DfsEntryRec> dfs_entries;
     std::map<std::u16string, std::map<std::u16string, std::u16string>> config;
-    std::deque<std::shared_ptr<const AuditRec>> audits;
-    std::deque<std::shared_ptr<const ErrLogRec>> errlogs;
+    std::vector<std::shared_ptr<const AuditRec>> audits;
+    std::vector<std::shared_ptr<const ErrLogRec>> errlogs;
     std::vector<std::u16string> msg_names;
     DWORD next_cfg_handle = 1;
     std::map<uintptr_t, std::u16string> cfg_handles;
@@ -1701,7 +1712,7 @@ static WINAPI DWORD tt_NetAuditWrite(DWORD type, LPBYTE buf, DWORD numbytes, LPC
 
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    if (!netext_deque_push_probe(es.audits)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt::try_vec_grow(es.audits, es.audits.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
     es.audits.push_back(std::move(rec));
     return NERR_Success_;
 }
@@ -1856,7 +1867,7 @@ static WINAPI DWORD tt_NetErrorLogWrite(LPBYTE reserved1, DWORD code, LPCWSTR co
 
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
-    if (!netext_deque_push_probe(es.errlogs)) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!tt::try_vec_grow(es.errlogs, es.errlogs.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
     es.errlogs.push_back(std::move(rec));
     return NERR_Success_;
 }
@@ -3071,7 +3082,7 @@ static WINAPI BOOL tt_NetpPackString(LPWSTR *string_ptr, LPBYTE fixed_end, LPWST
     LPCWSTR s = *string_ptr;
     if (!s) return TRUE;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 32768, &len) || len >= 32768) return FALSE;
+    if (!safe_wcslen_unbounded(s, &len) || len > 0xFFFFFFFFu) return FALSE;
     return tt_NetpCopyStringToBuffer(s, (DWORD)len, fixed_end, end_of_var_data, string_ptr);
 }
 
@@ -3080,9 +3091,9 @@ static WINAPI DWORD tt_NetpTStrArrayEntryCount(LPCWSTR array)
     if (!array) return 0;
     DWORD count = 0;
     LPCWSTR cur = array;
-    while (count < 65536) {
+    while (count < 0xFFFFFFFFu) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(cur, 32768, &len) || len >= 32768) break;
+        if (!safe_wcslen_unbounded(cur, &len)) break;
         if (len == 0) break;
         count++;
         cur += len + 1;

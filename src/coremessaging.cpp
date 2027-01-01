@@ -2596,7 +2596,8 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
 
         HWND hwnd = create_dq_message_window();
         if (!hwnd) return E_FAIL;
-        DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(false);
+        constexpr size_t dq_probe = sizeof(DispatcherQueueImpl) + 3u * (512u + 32u * sizeof(void *));
+        DispatcherQueueImpl *q = tt::try_alloc_probe(dq_probe) ? new (std::nothrow) DispatcherQueueImpl(false) : nullptr;
         if (!q) { cm_destroy_window(hwnd); return E_OUTOFMEMORY; }
         if (!q->attach_thread(tid, hwnd)) {
             q->Release();
@@ -2623,7 +2624,8 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
     HANDLE ev = CM_API("kernel32", "CreateEventW", ce_t)(nullptr, TRUE, FALSE, nullptr);
     if (!ev) return E_OUTOFMEMORY;
 
-    DispatcherQueueImpl *q = new (std::nothrow) DispatcherQueueImpl(true);
+    constexpr size_t dq_probe = sizeof(DispatcherQueueImpl) + 3u * (512u + 32u * sizeof(void *));
+    DispatcherQueueImpl *q = tt::try_alloc_probe(dq_probe) ? new (std::nothrow) DispatcherQueueImpl(true) : nullptr;
     if (!q) { CM_API("kernel32", "CloseHandle", ch_t)(ev); return E_OUTOFMEMORY; }
     DedicatedStartCtx *ctx = new (std::nothrow) DedicatedStartCtx{ q, options.apartmentType, ev, E_FAIL, 2 };
     if (!ctx) {
@@ -3312,7 +3314,8 @@ static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...)
     void **out = va_arg(ap, void **);
     tt_va_end(ap);
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) { sess->Release(); return E_POINTER; }
-    auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, 0, true);
+    constexpr size_t ep_probe = sizeof(CoreUIEndpointImpl) + 512u + 32u * sizeof(void *);
+    auto *ep = tt::try_alloc_probe(ep_probe) ? new (std::nothrow) CoreUIEndpointImpl(sess, 0, true) : nullptr;
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
     if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
@@ -3333,7 +3336,8 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...)
     void **out = va_arg(ap, void **);
     tt_va_end(ap);
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) { sess->Release(); return E_POINTER; }
-    auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, 0, false);
+    constexpr size_t ep_probe = sizeof(CoreUIEndpointImpl) + 512u + 32u * sizeof(void *);
+    auto *ep = tt::try_alloc_probe(ep_probe) ? new (std::nothrow) CoreUIEndpointImpl(sess, 0, false) : nullptr;
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
     if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }
@@ -3355,7 +3359,8 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, .
     void **out = va_arg(ap, void **);
     tt_va_end(ap);
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) { sess->Release(); return E_POINTER; }
-    auto *ep = new (std::nothrow) CoreUIEndpointImpl(sess, prio, false);
+    constexpr size_t ep_probe = sizeof(CoreUIEndpointImpl) + 512u + 32u * sizeof(void *);
+    auto *ep = tt::try_alloc_probe(ep_probe) ? new (std::nothrow) CoreUIEndpointImpl(sess, prio, false) : nullptr;
     sess->Release();
     if (!ep) return E_OUTOFMEMORY;
     if (!ep->publish()) { ep->Release(); return E_OUTOFMEMORY; }

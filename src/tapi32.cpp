@@ -268,7 +268,7 @@ struct TapiState {
     DWORD current_location = 1u;
     DWORD country_id = 1u;
     DWORD country_code = 1u;
-    std::string location_name = "Default Location";
+    std::string location_name; /* empty => "Default Location" (zero heap alloc in placement-new ctor) */
     std::string city_code = "206";
     std::string toll_list;
     bool location_configured = false;
@@ -494,9 +494,15 @@ LONG line_get_translate_caps_impl(HLINEAPP_ app, DWORD api_ver, LINETRANSLATECAP
         loc_id = st.current_location;
         cid = st.country_id;
         ccode = st.country_code;
-        loc_name = st.location_name;
-        city = st.city_code;
-        toll = st.toll_list;
+        const char *loc_src = st.location_name.empty() ? "Default Location" : st.location_name.c_str();
+        size_t loc_len = st.location_name.empty() ? 16u : st.location_name.size();
+        if (!tt::try_str_reserve(loc_name, loc_len) ||
+            !tt::try_str_reserve(city, st.city_code.size()) ||
+            !tt::try_str_reserve(toll, st.toll_list.size()))
+            return LINEERR_NOMEM_;
+        loc_name.assign(loc_src, loc_len);
+        city.assign(st.city_code);
+        toll.assign(st.toll_list);
     }
     const std::string card_name = "None (Direct Dial)";
     const std::string empty_s;

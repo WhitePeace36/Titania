@@ -2181,14 +2181,21 @@ struct FwpEngine {
     {
         for (const auto &kv : subs) {
             const auto &sub = kv.second;
-            if (matches_subscription(*sub, ch)) out.push_back(DispatchedNotif{ sub, ch });
+            if (matches_subscription(*sub, ch)) {
+                if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+                out.push_back(DispatchedNotif{ sub, ch });
+            }
         }
     }
 
     void record_change_locked(HANDLE h, const PendingChange &ch, std::vector<DispatchedNotif> &out)
     {
-        if (active_write_txn && active_write_txn == h) txn_pending_changes.push_back(ch);
-        else collect_notifs_locked(ch, out);
+        if (active_write_txn && active_write_txn == h) {
+            if (tt::try_vec_grow(txn_pending_changes, txn_pending_changes.size() + 1u))
+                txn_pending_changes.push_back(ch);
+        } else {
+            collect_notifs_locked(ch, out);
+        }
     }
 };
 

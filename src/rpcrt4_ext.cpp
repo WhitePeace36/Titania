@@ -4317,7 +4317,14 @@ static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *
     if (ws.empty()) return RPC_S_INVALID_ARG;
     tt::U8 u8((const WCHAR *)ws.c_str());
     if (!u8.c_str()) return RPC_S_OUT_OF_MEMORY_;
-    std::string key = std::to_string(syntax) + ":" + u8.c_str();
+    char pfx[24];
+    int pn = snprintf(pfx, sizeof pfx, "%u:", (unsigned)syntax);
+    size_t ulen = strlen(u8.c_str()), klen = 0;
+    std::string key;
+    if (pn < 0 || !tt::checked_add((size_t)pn, ulen, &klen) || !tt::try_str_reserve(key, klen))
+        return RPC_S_OUT_OF_MEMORY_;
+    key.assign(pfx, (size_t)pn);
+    key.append(u8.c_str(), ulen);
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end()) {
@@ -4345,7 +4352,14 @@ static WINAPI LONG tt_I_RpcNsInterfaceUnexported(ULONG syntax, WCHAR *name, void
     if (ws.empty()) return RPC_S_INVALID_ARG;
     tt::U8 u8((const WCHAR *)ws.c_str());
     if (!u8.c_str()) return RPC_S_OUT_OF_MEMORY_;
-    std::string key = std::to_string(syntax) + ":" + u8.c_str();
+    char pfx[24];
+    int pn = snprintf(pfx, sizeof pfx, "%u:", (unsigned)syntax);
+    size_t ulen = strlen(u8.c_str()), klen = 0;
+    std::string key;
+    if (pn < 0 || !tt::checked_add((size_t)pn, ulen, &klen) || !tt::try_str_reserve(key, klen))
+        return RPC_S_OUT_OF_MEMORY_;
+    key.assign(pfx, (size_t)pn);
+    key.append(u8.c_str(), ulen);
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end() || !it->second.erase(if_spec))

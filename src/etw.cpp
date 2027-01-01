@@ -4467,12 +4467,20 @@ static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCH
     for (size_t i = 0; i < consumers.size(); i++) {
         if (!consumers[i].active && consumers[i].in_process == 0) { slot = i; break; }
     }
+    constexpr size_t ev_dq_bytes = (sizeof(BufferedEvent) > 512u ? sizeof(BufferedEvent) : 512u) + 32u * sizeof(void *);
     if (slot == consumers.size()) {
         if (consumers.size() >= UINT32_MAX - 1u) {
             tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
             return INVALID_PROCESSTRACE;
         }
+        if (!tt::try_deque_push_ok(consumers, 2u * ev_dq_bytes)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return INVALID_PROCESSTRACE;
+        }
         consumers.emplace_back();
+    } else if (!tt::try_alloc_probe(ev_dq_bytes)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_PROCESSTRACE;
     }
     uint32_t gen;
     do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);

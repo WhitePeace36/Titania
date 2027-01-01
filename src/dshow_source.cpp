@@ -1993,16 +1993,30 @@ void SplitOut::thread(void *p)
     Splitter *s = o->s_;
     tt::UnwindUndo undo(o, thread_undo, /*at_end=*/true);
     auto finish_q = [&]() {
-        std::deque<AVPacket *> drop;
+        std::vector<AVPacket *> drop;
         {
             tt::ScopedLock ql(s->q_lock_);
             o->cur_pkt_ = nullptr;
             o->eof_ = true;
-            drop.swap(o->q_);
+            while (!o->q_.empty() && tt::try_vec_grow(drop, drop.size() + 1u)) {
+                drop.push_back(o->q_.front());
+                o->q_.pop_front();
+            }
             pthread_cond_broadcast(&s->q_cond_);
             undo.end();
         }
         for (auto *pkt : drop) av.av_packet_free(&pkt);
+        drop.clear();
+        for (;;) {
+            AVPacket *pkt = nullptr;
+            {
+                tt::ScopedLock ql(s->q_lock_);
+                if (o->q_.empty()) break;
+                pkt = o->q_.front();
+                o->q_.pop_front();
+            }
+            av.av_packet_free(&pkt);
+        }
     };
     if (!o->dec_ && !o->raw_) { finish_q(); o->deliver_eos(); return; }   /* no decoder: nothing to stream */
     if (!o->frame_) o->frame_ = av.av_frame_alloc();

@@ -993,7 +993,9 @@ NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T 
     std::vector<BYTE> sd;
     if ((st = tt_sd_for_new(oa_copy.SecurityDescriptor, TT_OBJ_CUSTOM, KIND_PORT_CONN, &sd))) return st;
 
-    auto ch = tt::try_make_shared<PortChannel>();
+    constexpr size_t pc_probe = sizeof(PortChannel) + tt::detail::kTrySharedCtrlSize +
+        (sizeof(PortMsg) > 512u ? sizeof(PortMsg) : 512u) + 32u * sizeof(void *);
+    auto ch = tt::try_alloc_probe(pc_probe) ? tt::try_make_shared<PortChannel>() : std::shared_ptr<PortChannel>{};
     if (!ch) return ST_NO_MEMORY;
     ch->sd = std::move(sd);
     ch->is_alpc = is_alpc;
@@ -1092,7 +1094,9 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     PortWaitGuard wg;
     std::shared_ptr<PortChannel> srv;
     if ((st = lookup_named_port(name, srv))) { trace_port_fail(st); return st; }
-    auto client_ch = tt::try_make_shared<PortChannel>();
+    constexpr size_t pc_probe = sizeof(PortChannel) + tt::detail::kTrySharedCtrlSize +
+        (sizeof(PortMsg) > 512u ? sizeof(PortMsg) : 512u) + 32u * sizeof(void *);
+    auto client_ch = tt::try_alloc_probe(pc_probe) ? tt::try_make_shared<PortChannel>() : std::shared_ptr<PortChannel>{};
     if (!client_ch) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
     PortWaitState *ws = wg.arm_new();
     if (!ws) { trace_port_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
@@ -1312,7 +1316,9 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     PortWaitGuard wg;
     std::shared_ptr<PortChannel> srv;
     if ((st = lookup_named_port(name, srv))) { trace_lpc_fail(st); return st; }
-    auto client_ch = tt::try_make_shared<PortChannel>();
+    constexpr size_t pc_probe = sizeof(PortChannel) + tt::detail::kTrySharedCtrlSize +
+        (sizeof(PortMsg) > 512u ? sizeof(PortMsg) : 512u) + 32u * sizeof(void *);
+    auto client_ch = tt::try_alloc_probe(pc_probe) ? tt::try_make_shared<PortChannel>() : std::shared_ptr<PortChannel>{};
     if (!client_ch) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }
     PortWaitState *ws = wg.arm_new();
     if (!ws) { trace_lpc_fail(ST_NO_MEMORY); return ST_NO_MEMORY; }

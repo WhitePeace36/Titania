@@ -2044,7 +2044,8 @@ LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
 template <bool SERVER, int VER> HRESULT create(const GUID &iid, void **out)
 {
-    HttpRequest *r = new (std::nothrow) HttpRequest(SERVER, VER);
+    constexpr size_t hr_probe = sizeof(HttpRequest) + 512u + 32u * sizeof(void *);
+    HttpRequest *r = tt::try_alloc_probe(hr_probe) ? new (std::nothrow) HttpRequest(SERVER, VER) : nullptr;
     if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->QueryInterface(iid, out);
     r->Release();

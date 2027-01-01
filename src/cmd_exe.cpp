@@ -2910,15 +2910,20 @@ int exec_for(Node *n, IO io)
         if (n->sw == u"/r") {
             ws root = full_path(n->root.empty() ? cwd() : expand_delayed(n->root));
             if (root.back() != '\\') root += u'\\';
-            std::deque<ws> todo{ root };
+            std::vector<ws> todo;
+            if (tt::try_vec_grow(todo, 1u)) todo.push_back(std::move(root));
             while (!todo.empty()) {
                 if (interrupted()) return 0;
-                ws d = std::move(todo.front()); todo.pop_front();
+                ws d = std::move(todo.back()); todo.pop_back();
+                if (!tt::try_vec_grow(dirs, dirs.size() + 1u)) break;
                 dirs.push_back(d);
                 std::vector<ws> subs;
                 for (const FindData &f : find(d + u"*", &e)) if ((f.attr & 0x10) && !(f.attr & 0x400)) subs.push_back(d + ws((const char16_t *)f.name) + u"\\");
                 if (e && e != 5) broke = e;
-                for (auto it = subs.rbegin(); it != subs.rend(); ++it) todo.push_front(std::move(*it));
+                for (auto it = subs.rbegin(); it != subs.rend(); ++it) {
+                    if (!tt::try_vec_grow(todo, todo.size() + 1u)) break;
+                    todo.push_back(std::move(*it));
+                }
             }
         }
         for (const ws &el : elems) {

@@ -426,7 +426,17 @@ struct idle_worker { tt_thread *t; idle_worker *next; bool woken; };
 struct tp_pool {
     alignas(8) uint64_t magic = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::deque<job> jobs;
+    std::unique_ptr<std::deque<job>> jobs;
+    bool jobs_empty() const noexcept { return !jobs || jobs->empty(); }
+    size_t jobs_size() const noexcept { return jobs ? jobs->size() : 0u; }
+    bool ensure_jobs_locked() noexcept
+    {
+        if (jobs) return true;
+        constexpr size_t dq_probe = sizeof(std::deque<job>) + (sizeof(job) > 512u ? sizeof(job) : 512u) + 32u * sizeof(void *);
+        if (!tt::try_alloc_probe(dq_probe)) return false;
+        jobs.reset(new (std::nothrow) std::deque<job>());
+        return jobs != nullptr;
+    }
     int workers = 0, idle = 0;   /* idle: waiting workers no submit has claimed yet */
     int claimed = 0;             /* idle workers a submit took for its job that have not woken yet */
     int unwoken = 0;             /* the claimed ones not signalled yet (due_wakes_locked) */
@@ -1172,7 +1182,7 @@ constexpr int WAKES = 8;
 void claim_idle_locked(tp_pool *p) { p->idle--; p->claimed++; p->unwoken++; }
 int due_wakes_locked(tp_pool *p, tt_thread *(&out)[WAKES])
 {
-    while (p->unwoken && (size_t)p->claimed > p->jobs.size()) { p->unwoken--; p->claimed--; p->idle++; }
+    while (p->unwoken && (size_t)p->claimed > p->jobs_size()) { p->unwoken--; p->claimed--; p->idle++; }
     int n = 0;
     while (p->unwoken && p->claimed - p->unwoken < WAKES) { p->unwoken--; out[n++] = pop_idle_locked(p); }
     if (n) p->wake_ns = pool_now_ns();
@@ -1288,7 +1298,7 @@ DWORD WINAPI worker_main(void *arg)
     pthread_mutex_lock(&p->lock);
     for (;;) {
         bool leave = (DWORD)p->workers > p->max;   /* the maximum was lowered */
-        while (!leave && p->jobs.empty()) {
+        while (!leave && p->jobs_empty()) {
             /* closed, or the maximum lowered while waiting (bug: rechecked only after a callback, so surplus idle
              * workers stayed 30 s) */
             if (p->closed || (DWORD)p->workers > p->max) { leave = true; break; }
@@ -1301,7 +1311,7 @@ DWORD WINAPI worker_main(void *arg)
              * first callback: a deadlock when that callback waited for it) */
             if (woken && p->claimed > p->unwoken) p->claimed--;   /* (else the injector gave this one up) */
             DWORD keep = p->is_default && p->min < 1 ? 1 : p->min;
-            if (!woken && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
+            if (!woken && p->jobs_empty() && (DWORD)p->workers > keep) leave = true;
         }
         if (leave) {
             p->workers--; pthread_mutex_unlock(&p->lock); pool_unref(p);
@@ -1309,22 +1319,23 @@ DWORD WINAPI worker_main(void *arg)
             tp_worker_cb_leave(cb_slot, cb_slot_undo);
             return 0;
         }
-        job j = p->jobs.front();
-        if (last_owner && j.owner == last_owner && p->jobs.size() > 1 && p->jobs.back().owner != last_owner) {
+        auto &jq = *p->jobs;
+        job j = jq.front();
+        if (last_owner && j.owner == last_owner && jq.size() > 1 && jq.back().owner != last_owner) {
             /* Fair round-robin across work objects (Win11: one TP_WORK burst cannot starve another on 1-thread pool) */
-            size_t lim = p->jobs.size() < 64 ? p->jobs.size() : 64;
+            size_t lim = jq.size() < 64 ? jq.size() : 64;
             size_t pick = 0;
             for (size_t k = 1; k < lim; k++) {
-                if (p->jobs[k].owner != last_owner) { pick = k; break; }
+                if (jq[k].owner != last_owner) { pick = k; break; }
             }
             if (pick) {
-                j = p->jobs[pick];
-                p->jobs.erase(p->jobs.begin() + (ptrdiff_t)pick);
+                j = jq[pick];
+                jq.erase(jq.begin() + (ptrdiff_t)pick);
             } else {
-                p->jobs.pop_front();
+                jq.pop_front();
             }
         } else {
-            p->jobs.pop_front();
+            jq.pop_front();
         }
         last_owner = j.owner;
         int nwk = due_wakes_locked(p, wk);
@@ -1455,25 +1466,25 @@ bool inject_round(bool set_proc_comm = false)
     for (size_t i = 0; i <= np; i++) {
         tp_pool *p = i < np ? (*live_pools)[i] : default_pool_get();
         pthread_mutex_lock(&p->lock);
-        if (!p->jobs.empty() && (p->idle || p->unwoken)) {   /* the jobs count on workers signalled before */
+        if (!p->jobs_empty() && (p->idle || p->unwoken)) {   /* the jobs count on workers signalled before */
             backlog = true;
             tt_thread *wk[WAKES];
             int nwk = 0;
             if (now - p->wake_ns >= INJECT_NS) {   /* which do not come: given up, others instead */
                 p->claimed = p->unwoken;
-                while (p->idle && (size_t)p->claimed < p->jobs.size()) claim_idle_locked(p);
+                while (p->idle && (size_t)p->claimed < p->jobs_size()) claim_idle_locked(p);
                 nwk = due_wakes_locked(p, wk);
             }
             unlock_and_wake(p, wk, nwk);
             continue;
         }
-        if (p->jobs.empty() || (DWORD)p->workers >= p->max) {   /* (a closed one with jobs is alive through their objects) */
+        if (p->jobs_empty() || (DWORD)p->workers >= p->max) {   /* (a closed one with jobs is alive through their objects) */
             pthread_mutex_unlock(&p->lock);
             continue;
         }
         backlog = true;
-        if (!p->jobs.front().queued_ns) p->jobs.front().queued_ns = now;
-        if (ng < 16 && now - p->jobs.front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
+        if (!p->jobs->front().queued_ns) p->jobs->front().queued_ns = now;
+        if (ng < 16 && now - p->jobs->front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
             p->grown_ns = now; grow[ng++] = p;
         }
         pthread_mutex_unlock(&p->lock);
@@ -1532,7 +1543,7 @@ WINAPI void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool count
     /* a fire counted before a cancel (review 235 L3), or a simple callback on an already-closed pool (WNN-2): dropped here */
     if ((p->closed && (o->kind == 'S' || o->kind == 'P')) ||
         (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && fire_gen && __atomic_load_n(&o->due_gen, __ATOMIC_ACQUIRE) != fire_gen))) ||
-        !tt::try_deque_push_ok(p->jobs)) {
+        !p->ensure_jobs_locked() || !tt::try_deque_push_ok(*p->jobs)) {
         if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
         HMODULE last = race_of_job(o, arg);
         if (last) last = race_give(last);
@@ -1555,7 +1566,7 @@ WINAPI void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool count
         qns = pool_now_ns();   /* saturated: the injector grows it while this job waits */
         kick = true;
     }
-    p->jobs.push_back({ o, arg, qns, io ? *io : io_packet{}, fire_gen });
+    p->jobs->push_back({ o, arg, qns, io ? *io : io_packet{}, fire_gen });
     if (p->unwoken) { nwk = due_wakes_locked(p, wk); kick |= !nwk; }   /* (none signalled: the injector watches those on their way) */
     unlock_and_wake(p, wk, nwk, plain);
     if (spawn) start_workers(p, spawn, plain, spawn_tok);
@@ -1567,21 +1578,24 @@ int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr, ui
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
     pthread_mutex_lock(&p->lock);
-    const size_t n = p->jobs.size();
-    size_t dst = 0;
-    for (size_t i = 0; i < n; i++) {
-        job &j = p->jobs[i];
-        if (j.owner == o && (!max_fire_gen || j.fire_gen < max_fire_gen)) {
-            HMODULE held = race_of_job(o, j.arg);
-            if (held && race_give(held)) { *last = held; ++*nlast; }
-            if (o->free_arg) o->free_arg(j.arg);
-            removed++;
-        } else {
-            if (dst != i) p->jobs[dst] = j;
-            dst++;
+    if (p->jobs) {
+        auto &jq = *p->jobs;
+        const size_t n = jq.size();
+        size_t dst = 0;
+        for (size_t i = 0; i < n; i++) {
+            job &j = jq[i];
+            if (j.owner == o && (!max_fire_gen || j.fire_gen < max_fire_gen)) {
+                HMODULE held = race_of_job(o, j.arg);
+                if (held && race_give(held)) { *last = held; ++*nlast; }
+                if (o->free_arg) o->free_arg(j.arg);
+                removed++;
+            } else {
+                if (dst != i) jq[dst] = j;
+                dst++;
+            }
         }
+        if (dst != n) jq.resize(dst);
     }
-    if (dst != n) p->jobs.resize(dst);
     pthread_mutex_unlock(&p->lock);
     return removed;
 }
@@ -3248,7 +3262,7 @@ static WINAPI BOOL callback_may_run_long(instance *in, tp_pool *p)
     else if (in->long_undo) in->long_undo->held(p);
     bool ok = (DWORD)p->workers < p->max || (p->idle && (DWORD)p->workers == p->max);   /* workers above it are leaving */
     worker_spawn_tok *spawn_tok = nullptr;
-    int spawn = !p->idle && !p->jobs.empty() ? reserve_workers_guarded_locked(p, 1, false, &spawn_tok) : 0;
+    int spawn = !p->idle && !p->jobs_empty() ? reserve_workers_guarded_locked(p, 1, false, &spawn_tok) : 0;
     pthread_mutex_unlock(&p->lock);
     if (spawn) start_workers(p, spawn, false, spawn_tok);
     return ok;
@@ -3988,9 +4002,7 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
     if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
     SIZE_T reserve = 0, commit = 0;
     if (tt_program_stack_now(&reserve, &commit)) { tt_set_last_error(193); return nullptr; }   /* ERROR_BAD_EXE_FORMAT */
-    constexpr size_t tp_probe = sizeof(tp_pool) +
-        (sizeof(job) > 512u ? sizeof(job) : 512u) + 32u * sizeof(void *);
-    tp_pool *p = tt::try_alloc_probe(tp_probe) ? new (std::nothrow) tp_pool() : nullptr;
+    tp_pool *p = new (std::nothrow) tp_pool();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->stack_reserve = reserve; p->stack_commit = commit;   /* a new pool's workers get the program's stack sizes, as threads do */
     pthread_mutex_lock(&pools_lock);
@@ -4011,17 +4023,19 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); pool_unref(p); return; }
     p->closed = true;
-    for (auto it = p->jobs.begin(); it != p->jobs.end();) {
-        if (it->owner == &simple_owner) {
-            if (!tt::try_vec_grow(dropped_args, dropped_args.size() + 1)) break;
-            dropped_args.push_back(it->arg);
-            it = p->jobs.erase(it);
-        } else if (it->owner->kind == 'P') {
-            if (!tt::try_vec_grow(dropped_owned, dropped_owned.size() + 1)) break;
-            dropped_owned.push_back({ it->owner, it->arg });
-            it = p->jobs.erase(it);
-        } else {
-            ++it;
+    if (p->jobs) {
+        for (auto it = p->jobs->begin(); it != p->jobs->end();) {
+            if (it->owner == &simple_owner) {
+                if (!tt::try_vec_grow(dropped_args, dropped_args.size() + 1)) break;
+                dropped_args.push_back(it->arg);
+                it = p->jobs->erase(it);
+            } else if (it->owner->kind == 'P') {
+                if (!tt::try_vec_grow(dropped_owned, dropped_owned.size() + 1)) break;
+                dropped_owned.push_back({ it->owner, it->arg });
+                it = p->jobs->erase(it);
+            } else {
+                ++it;
+            }
         }
     }
     wake_all_idle_locked(p);
@@ -4058,8 +4072,8 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     int spawn = 0;
     worker_spawn_tok *spawn_tok = nullptr;
     bool kick = false;
-    if (!p->jobs.empty() && !p->idle) {
-        size_t backlog = p->jobs.size() > (size_t)p->claimed ? p->jobs.size() - (size_t)p->claimed : 0;
+    if (!p->jobs_empty() && !p->idle) {
+        size_t backlog = p->jobs_size() > (size_t)p->claimed ? p->jobs_size() - (size_t)p->claimed : 0;
         DWORD cap = burst_cap(p);
         if (backlog && (DWORD)p->workers < cap)
             spawn = reserve_workers_guarded_locked(p, (int)(backlog < cap - (DWORD)p->workers ? backlog : cap - (DWORD)p->workers), false, &spawn_tok);

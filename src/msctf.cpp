@@ -3255,7 +3255,8 @@ public:
             }
         }
 
-        ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this, std::move(acp_box), nullptr);
+        constexpr size_t ctx_probe = sizeof(ContextImpl) + 2u * (512u + 32u * sizeof(void *));
+        ContextImpl *ctx = tt::try_alloc_probe(ctx_probe) ? new (std::nothrow) ContextImpl(tidOwner, this, std::move(acp_box), nullptr) : nullptr;
         if (!ctx) return E_OUTOFMEMORY;
         ITfContext_ *out_c = ctx;
         TfEditCookie ec_out = punk ? 1 : 0;
@@ -7123,7 +7124,8 @@ DocumentMgrImpl::DocumentMgrImpl(ThreadMgrImpl *tm)
         tm_->add_doc_locked(this);
         pthread_mutex_unlock(&g_dm_ctx_lock);
     }
-    if (ContextImpl *ic = new (std::nothrow) ContextImpl(0, this))
+    constexpr size_t ctx_probe = sizeof(ContextImpl) + 2u * (512u + 32u * sizeof(void *));
+    if (ContextImpl *ic = tt::try_alloc_probe(ctx_probe) ? new (std::nothrow) ContextImpl(0, this) : nullptr)
         initial_ctx_ = adopt_com(static_cast<ITfContext_ *>(ic));
 }
 

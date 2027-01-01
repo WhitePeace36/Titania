@@ -6378,6 +6378,8 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     }
 
     /* Prepare entity chunks (memory + streamed 64 KiB file fds + fragment cache) BEFORE taking g_mu */
+    constexpr size_t tx_dq_probe = (sizeof(TxSegment) > 512u ? sizeof(TxSegment) : 512u) + 32u * sizeof(void *);
+    if (!tt::try_alloc_probe(tx_dq_probe)) return ERR_NOT_ENOUGH_MEMORY;
     std::deque<TxSegment> body_segs;
     uint64_t body_total = 0;
     ULONG ge = prepare_tx_chunks(queue_of(qobj.get()), resp.EntityChunkCount, resp.pEntityChunks, body_segs, body_total);
@@ -6589,6 +6591,8 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (bytes_sent && !tt_mem_writable(bytes_sent, sizeof *bytes_sent)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
+    constexpr size_t tx_dq_probe = (sizeof(TxSegment) > 512u ? sizeof(TxSegment) : 512u) + 32u * sizeof(void *);
+    if (!tt::try_alloc_probe(tx_dq_probe)) return ERR_NOT_ENOUGH_MEMORY;
     std::deque<TxSegment> body_segs;
     uint64_t body_total = 0;
     ULONG ge = prepare_tx_chunks(queue_of(qobj.get()), chunk_count, chunks_raw, body_segs, body_total);

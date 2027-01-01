@@ -8819,7 +8819,9 @@ public:
         }
         auto body = tt::try_make_shared<SpillBody>();
         if (!body) return nullptr;
-        auto *s = new (std::nothrow) NsBindSink(bsc_ref, bind, proto_ref, clsid, url, bindf, std::move(body), obj_mode, want_file);
+        using SinkTask = decltype(std::declval<NsBindSink>().q_)::value_type;
+        constexpr size_t ns_probe = sizeof(NsBindSink) + (sizeof(SinkTask) > 512u ? sizeof(SinkTask) : 512u) + 32u * sizeof(void *);
+        auto *s = tt::try_alloc_probe(ns_probe) ? new (std::nothrow) NsBindSink(bsc_ref, bind, proto_ref, clsid, url, bindf, std::move(body), obj_mode, want_file) : nullptr;
         if (!s) return nullptr;
         if (proto_ref) refs.give(proto_ref);
         if (bind) refs.give(bind);

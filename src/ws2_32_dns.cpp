@@ -702,6 +702,7 @@ static WINAPI int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addr
         }
     }
     tt::U8 n(node), s(service);
+    if ((node && !n.c_str()) || (service && !s.c_str())) return 8 /* WSA_NOT_ENOUGH_MEMORY */;
     ws_addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = hints->ai_flags; h.ai_family = hints->ai_family; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
     int r = getaddrinfo_core(n.c_str(), s.c_str(), hints ? &h : nullptr, &res);

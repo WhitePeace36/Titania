@@ -2742,15 +2742,20 @@ static void wsd_linked_free(void *ptr)
         tt::ScopedLock lk(pool.mu);
         if (!pool.nodes.count(ptr)) return;
         wsd_detach_locked(pool, ptr);
-        std::vector<void *> stack{ ptr };
+        std::vector<void *> stack;
+        if (tt::try_vec_grow(stack, 1u)) stack.push_back(ptr);
         while (!stack.empty()) {
             void *cur = stack.back();
             stack.pop_back();
             auto it = pool.nodes.find(cur);
             if (it == pool.nodes.end()) continue;
-            for (void *c : it->second.children) stack.push_back(c);
-            pool.nodes.erase(it);
-            to_free.push_back(cur);
+            for (void *c : it->second.children) {
+                if (tt::try_vec_grow(stack, stack.size() + 1u)) stack.push_back(c);
+            }
+            if (tt::try_vec_grow(to_free, to_free.size() + 1u)) {
+                pool.nodes.erase(it);
+                to_free.push_back(cur);
+            }
         }
     }
     for (void *p : to_free) tt_heap_free(p);
@@ -3699,7 +3704,8 @@ struct SnmpApiState {
     std::unordered_map<void *, size_t> allocs;
     DWORD log_level = 0;
     DWORD log_type = 0;
-    std::deque<SnmpTrapRecord> trap_queue;
+    std::vector<SnmpTrapRecord> trap_queue;
+    size_t trap_head = 0;
     DWORD reported_events = 0;
     std::string last_debug_line;
 };
@@ -4297,7 +4303,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
     }
     auto &st = snmp_state();
     tt::ScopedLock lk(st.mu);
-    if (!tt::try_deque_push_ok(st.trap_queue))
+    if (!tt::try_vec_grow(st.trap_queue, st.trap_queue.size() + 1u))
         return false;
     st.trap_queue.push_back(std::move(rec));
     return true;
@@ -4307,9 +4313,15 @@ static bool snmp_pop_trap(SnmpTrapRecord &out)
 {
     auto &st = snmp_state();
     tt::ScopedLock lk(st.mu);
-    if (st.trap_queue.empty()) return false;
-    out = std::move(st.trap_queue.front());
-    st.trap_queue.pop_front();
+    if (st.trap_head >= st.trap_queue.size()) return false;
+    out = std::move(st.trap_queue[st.trap_head++]);
+    if (st.trap_head >= st.trap_queue.size()) {
+        st.trap_queue.clear();
+        st.trap_head = 0;
+    } else if (st.trap_head >= 64u && st.trap_head * 2u >= st.trap_queue.size()) {
+        st.trap_queue.erase(st.trap_queue.begin(), st.trap_queue.begin() + (ptrdiff_t)st.trap_head);
+        st.trap_head = 0;
+    }
     return true;
 }
 
@@ -5105,7 +5117,8 @@ struct WinSnmpSession {
     void *cb = nullptr;
     void *cb_data = nullptr;
     DWORD last_error = 0;
-    std::deque<WinSnmpQueuedMsg> inbox;
+    std::vector<WinSnmpQueuedMsg> inbox;
+    size_t inbox_head = 0;
     std::vector<WinSnmpReg> regs;
 };
 
@@ -6296,7 +6309,8 @@ static WINAPI DWORD tt_SnmpSendMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE c
              tt::checked_add(extra, v.octets.size(), &extra) &&
              tt::checked_add(extra, vob, &extra);
     }
-    if (!ok || !tt::try_deque_push_ok(sit->second.inbox, extra)) {
+    if (!ok || (extra && !tt::try_alloc_probe(extra)) ||
+        !tt::try_vec_grow(sit->second.inbox, sit->second.inbox.size() + 1u)) {
         wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
         return SNMPAPI_FAILURE_;
     }
@@ -6322,7 +6336,7 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
         tt::ScopedLock lk(st.mu);
         auto sit = st.sessions.find(sess);
         if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
-        if (sit->second.inbox.empty()) {
+        if (sit->second.inbox_head >= sit->second.inbox.size()) {
             wsnmp_set_err_locked(st, sess, SNMPAPI_NOOP_);
             return SNMPAPI_FAILURE_;
         }
@@ -6365,8 +6379,14 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
             wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return SNMPAPI_FAILURE_;
         }
-        WinSnmpQueuedMsg qm = std::move(sit->second.inbox.front());
-        sit->second.inbox.pop_front();
+        WinSnmpQueuedMsg qm = std::move(sit->second.inbox[sit->second.inbox_head++]);
+        if (sit->second.inbox_head >= sit->second.inbox.size()) {
+            sit->second.inbox.clear();
+            sit->second.inbox_head = 0;
+        } else if (sit->second.inbox_head >= 64u && sit->second.inbox_head * 2u >= sit->second.inbox.size()) {
+            sit->second.inbox.erase(sit->second.inbox.begin(), sit->second.inbox.begin() + (ptrdiff_t)sit->second.inbox_head);
+            sit->second.inbox_head = 0;
+        }
         if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, std::move(qm.src_addr) }; }
         if (pDst) { odst = (HANDLE)(st.next_handle++); st.entities[odst] = WinSnmpEntity{ sess, std::move(qm.dst_addr) }; }
         if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::move(qm.context) }; }
@@ -6415,6 +6435,10 @@ static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE 
     if (ctx && !st.contexts.count(ctx)) { wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_); return SNMPAPI_FAILURE_; }
     auto &regs = sit->second.regs;
     if (state == 1u) {
+        if (!tt::try_vec_grow(regs, regs.size() + 1u)) {
+            wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            return SNMPAPI_FAILURE_;
+        }
         regs.push_back(WinSnmpReg{ src, dst, ctx, std::move(noid) });
     } else {
         regs.erase(std::remove_if(regs.begin(), regs.end(), [&](const WinSnmpReg &r) {
@@ -6432,8 +6456,9 @@ static WINAPI DWORD tt_SnmpCancelMsg(HANDLE sess, DWORD req)
     if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
     auto &inbox = sit->second.inbox;
     auto old_sz = inbox.size();
-    inbox.erase(std::remove_if(inbox.begin(), inbox.end(),
+    inbox.erase(std::remove_if(inbox.begin() + (ptrdiff_t)sit->second.inbox_head, inbox.end(),
         [req](const WinSnmpQueuedMsg &m) { return (DWORD)m.pdu.req_id == req; }), inbox.end());
+    if (sit->second.inbox_head >= inbox.size()) { inbox.clear(); sit->second.inbox_head = 0; }
     if (inbox.size() < old_sz) return SNMPAPI_SUCCESS_;
     wsnmp_set_err_locked(st, sess, SNMPAPI_NOOP_);
     return SNMPAPI_FAILURE_;
@@ -8463,7 +8488,8 @@ static WINAPI DWORD tt_GetClusterNodeId(HANDLE h, WCHAR *idBuf, DWORD *cch)
         auto &st = clus_state(); tt::ScopedLock lk(st.mu);
         auto it = st.nodes.find(h);
         if (it == st.nodes.end()) return ERROR_INVALID_HANDLE;
-        id = it->second.id;
+        if (!tt::try_str_reserve(id, it->second.id.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        id.assign(it->second.id);
     }
     return clus_write_wstr(id, idBuf, cch);
 }
@@ -8697,10 +8723,33 @@ static WINAPI HANDLE tt_ClusterGroupOpenEnum(HANDLE hGroup, DWORD dwType)
     auto it = st.groups.find(hGroup);
     if (it == st.groups.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Group, {} };
-    if (dwType & 1u) for (HANDLE rh : it->second.resources) if (st.resources.count(rh)) er.items.push_back({ 1u, st.resources[rh].name });
-    if (dwType & 2u) for (HANDLE nh : it->second.pref_nodes) if (st.nodes.count(nh)) er.items.push_back({ 2u, st.nodes[nh].name });
+    if (dwType & 1u) {
+        for (HANDLE rh : it->second.resources) {
+            auto rit = st.resources.find(rh);
+            if (rit == st.resources.end()) continue;
+            std::u16string rname;
+            if (!tt::try_str_reserve(rname, rit->second.name.size()) || !tt::try_vec_grow(er.items, er.items.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
+            rname.assign(rit->second.name);
+            er.items.push_back({ 1u, std::move(rname) });
+        }
+    }
+    if (dwType & 2u) {
+        for (HANDLE nh : it->second.pref_nodes) {
+            auto nit = st.nodes.find(nh);
+            if (nit == st.nodes.end()) continue;
+            std::u16string nname;
+            if (!tt::try_str_reserve(nname, nit->second.name.size()) || !tt::try_vec_grow(er.items, er.items.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
+            nname.assign(nit->second.name);
+            er.items.push_back({ 2u, std::move(nname) });
+        }
+    }
+    if (!tt::try_hash_insert_probe(st.enums)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HANDLE eh = (HANDLE)(st.next_h++);
-    st.enums[eh] = std::move(er);
+    st.enums.emplace(eh, std::move(er));
     return eh;
 }
 static WINAPI DWORD tt_ClusterGroupGetEnumCount(HANDLE h) { return clus_enum_count(h, ClusEnumKind::Group); }
@@ -8805,7 +8854,13 @@ static WINAPI DWORD tt_GetClusterResourceState(HANDLE h, WCHAR *nodeName, DWORD 
         if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFFu; }
         rstate = it->second.state;
         auto git = st.groups.find(it->second.group);
-        if (git != st.groups.end()) { owner = git->second.owner_node; gname = git->second.name; }
+        if (git != st.groups.end()) {
+            if (!tt::try_str_reserve(owner, git->second.owner_node.size()) ||
+                !tt::try_str_reserve(gname, git->second.name.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFFu;
+            }
+            owner.assign(git->second.owner_node); gname.assign(git->second.name);
+        }
     }
     if (cchNode) {
         DWORD wr = clus_write_wstr(owner, nodeName, cchNode);
@@ -8857,6 +8912,7 @@ static WINAPI DWORD tt_ChangeClusterResourceGroup(HANDLE hRes, HANDLE hGrp)
     auto rit = st.resources.find(hRes);
     auto git = st.groups.find(hGrp);
     if (rit == st.resources.end() || git == st.groups.end()) return ERROR_INVALID_HANDLE;
+    if (!tt::try_vec_grow(git->second.resources, git->second.resources.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
     if (st.groups.count(rit->second.group)) {
         auto &v = st.groups[rit->second.group].resources;
         v.erase(std::remove(v.begin(), v.end(), hRes), v.end());
@@ -8871,7 +8927,10 @@ static WINAPI DWORD tt_AddClusterResourceNode(HANDLE hRes, HANDLE hNode)
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end() || !st.nodes.count(hNode)) return ERROR_INVALID_HANDLE;
     auto &v = rit->second.possible_nodes;
-    if (std::find(v.begin(), v.end(), hNode) == v.end()) v.push_back(hNode);
+    if (std::find(v.begin(), v.end(), hNode) == v.end()) {
+        if (!tt::try_vec_grow(v, v.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+        v.push_back(hNode);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_RemoveClusterResourceNode(HANDLE hRes, HANDLE hNode)
@@ -8890,7 +8949,10 @@ static WINAPI DWORD tt_AddClusterResourceDependency(HANDLE hRes, HANDLE hDep)
     if (rit == st.resources.end() || !st.resources.count(hDep)) return ERROR_INVALID_HANDLE;
     if (hRes == hDep) return ERROR_INVALID_PARAMETER;
     auto &v = rit->second.deps;
-    if (std::find(v.begin(), v.end(), hDep) == v.end()) v.push_back(hDep);
+    if (std::find(v.begin(), v.end(), hDep) == v.end()) {
+        if (!tt::try_vec_grow(v, v.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+        v.push_back(hDep);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_RemoveClusterResourceDependency(HANDLE hRes, HANDLE hDep)
@@ -8919,7 +8981,8 @@ static WINAPI BOOL tt_GetClusterResourceNetworkName(HANDLE hRes, WCHAR *buf, DWO
         auto &st = clus_state(); tt::ScopedLock lk(st.mu);
         auto it = st.resources.find(hRes);
         if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        nn = it->second.net_name;
+        if (!tt::try_str_reserve(nn, it->second.net_name.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        nn.assign(it->second.net_name);
     }
     if (nn.empty()) { tt_set_last_error(ERR_NOT_FOUND_); return FALSE; }
     DWORD wr = clus_write_wstr(nn, buf, cch);
@@ -8933,10 +8996,33 @@ static WINAPI HANDLE tt_ClusterResourceOpenEnum(HANDLE hRes, DWORD dwType)
     auto it = st.resources.find(hRes);
     if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Resource, {} };
-    if (dwType & 1u) for (HANDLE dh : it->second.deps) if (st.resources.count(dh)) er.items.push_back({ 1u, st.resources[dh].name });
-    if (dwType & 4u) for (HANDLE nh : it->second.possible_nodes) if (st.nodes.count(nh)) er.items.push_back({ 4u, st.nodes[nh].name });
+    if (dwType & 1u) {
+        for (HANDLE dh : it->second.deps) {
+            auto dit = st.resources.find(dh);
+            if (dit == st.resources.end()) continue;
+            std::u16string dname;
+            if (!tt::try_str_reserve(dname, dit->second.name.size()) || !tt::try_vec_grow(er.items, er.items.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
+            dname.assign(dit->second.name);
+            er.items.push_back({ 1u, std::move(dname) });
+        }
+    }
+    if (dwType & 4u) {
+        for (HANDLE nh : it->second.possible_nodes) {
+            auto nit = st.nodes.find(nh);
+            if (nit == st.nodes.end()) continue;
+            std::u16string nname;
+            if (!tt::try_str_reserve(nname, nit->second.name.size()) || !tt::try_vec_grow(er.items, er.items.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
+            nname.assign(nit->second.name);
+            er.items.push_back({ 4u, std::move(nname) });
+        }
+    }
+    if (!tt::try_hash_insert_probe(st.enums)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HANDLE eh = (HANDLE)(st.next_h++);
-    st.enums[eh] = std::move(er);
+    st.enums.emplace(eh, std::move(er));
     return eh;
 }
 static WINAPI DWORD tt_ClusterResourceGetEnumCount(HANDLE h) { return clus_enum_count(h, ClusEnumKind::Resource); }
@@ -9069,7 +9155,8 @@ static WINAPI DWORD tt_GetClusterNetworkId(HANDLE h, WCHAR *buf, DWORD *cch)
         auto &st = clus_state(); tt::ScopedLock lk(st.mu);
         auto it = st.networks.find(h);
         if (it == st.networks.end()) return ERROR_INVALID_HANDLE;
-        id = it->second.id;
+        if (!tt::try_str_reserve(id, it->second.id.size())) return ERROR_NOT_ENOUGH_MEMORY;
+        id.assign(it->second.id);
     }
     return clus_write_wstr(id, buf, cch);
 }
@@ -9091,11 +9178,18 @@ static WINAPI HANDLE tt_ClusterNetworkOpenEnum(HANDLE hNet, DWORD dwType)
     if (it == st.networks.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Network, {} };
     for (const auto &kv : st.netifcs) {
-        if (kv.second.cluster == it->second.cluster && kv.second.net_name == it->second.name)
-            er.items.push_back({ 1u, kv.second.name });
+        if (kv.second.cluster == it->second.cluster && kv.second.net_name == it->second.name) {
+            std::u16string nname;
+            if (!tt::try_str_reserve(nname, kv.second.name.size()) || !tt::try_vec_grow(er.items, er.items.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr;
+            }
+            nname.assign(kv.second.name);
+            er.items.push_back({ 1u, std::move(nname) });
+        }
     }
+    if (!tt::try_hash_insert_probe(st.enums)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HANDLE eh = (HANDLE)(st.next_h++);
-    st.enums[eh] = std::move(er);
+    st.enums.emplace(eh, std::move(er));
     return eh;
 }
 static WINAPI DWORD tt_ClusterNetworkGetEnumCount(HANDLE h) { return clus_enum_count(h, ClusEnumKind::Network); }

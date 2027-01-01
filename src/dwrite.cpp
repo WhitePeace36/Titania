@@ -3224,10 +3224,13 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
         const char *fmt = FT_Get_Font_Format(d->face);
         f->type = d->face->num_faces > 1 ? 2 : fmt && !strcmp(fmt, "CFF") ? 0 : 1;
     }
-    if (req_axes && req_axis_count) f->ref_axis_values.assign(req_axes, req_axes + req_axis_count);
+    if (req_axes && req_axis_count) {
+        if (!tt::try_vec_grow(f->ref_axis_values, req_axis_count)) { f->Release(); return E_OUTOFMEMORY; }
+        f->ref_axis_values.assign(req_axes, req_axes + req_axis_count);
+    }
     std::vector<DWriteAxisInfo> info;
     dwrite_face_axes(d.get(), info, &f->has_variations);
-    f->axis_values.reserve(info.size());
+    if (!tt::try_vec_grow(f->axis_values, info.size())) { f->Release(); return E_OUTOFMEMORY; }
     for (const auto &a : info) {
         FLOAT val = a.def_val;
         if (a.tag == DWRITE_FONT_AXIS_TAG_WEIGHT_ && (sims & 1)) val = 700.0f;
@@ -4945,6 +4948,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                             e.style = d->face->style_flags & FT_STYLE_FLAG_ITALIC ? 2 : 0;
                             const char *ps = FT_Get_Postscript_Name(d->face);
                             e.postscript = W(ps ? ps : "");
+                            if (!tt::try_vec_grow(data->fonts, data->fonts.size() + 1u)) {
+                                fl.unlock();
+                                file_undo.end();
+                                dwrite_release_safe(file);
+                                en_undo.end();
+                                dwrite_release_safe(en);
+                                data_undo.end();
+                                delete data;
+                                return E_OUTOFMEMORY;
+                            }
                             data->fonts.push_back(std::move(e));
                         }
                         file_undo.end();
@@ -5989,6 +6002,7 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
         uint32_t id = 0;
         {
             tt::ScopedLock g(lock);
+            if (!tt::try_vec_grow(entries, entries.size() + 1u)) return E_OUTOFMEMORY;
             /* Win11 26100 assigns 0-based sequential keys and retains the entry even if factory registration fails. */
             id = (uint32_t)entries.size();
             entries.push_back(std::move(buf));

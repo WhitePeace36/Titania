@@ -3223,7 +3223,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     auto o = ioring_get(h);
     if (!o) return (HRESULT_W705)0x80070006;
 
-    std::deque<IoRingSqe> batch;
+    std::vector<IoRingSqe> batch;
     tt::Ref ev;
     size_t reserved = 0;
     pthread_mutex_lock(&o->mu);
@@ -3235,17 +3235,13 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
             return (HRESULT_W705)0x80460002; /* IORING_E_SUBMISSION_QUEUE_FULL */
         }
         size_t take = std::min<size_t>(o->sq.size(), room);
-        if (take == o->sq.size()) {
-            batch.swap(o->sq);
-        } else {
-            if (!tt::try_deque_push_n_ok(batch, take)) {
-                pthread_mutex_unlock(&o->mu);
-                return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
-            }
-            for (size_t i = 0; i < take; i++) {
-                batch.push_back(std::move(o->sq.front()));
-                o->sq.pop_front();
-            }
+        if (!tt::try_vec_grow(batch, take)) {
+            pthread_mutex_unlock(&o->mu);
+            return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
+        }
+        for (size_t i = 0; i < take; i++) {
+            batch.push_back(std::move(o->sq.front()));
+            o->sq.pop_front();
         }
         o->cq_reserved += take;
         reserved = take;

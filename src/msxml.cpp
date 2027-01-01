@@ -5546,10 +5546,12 @@ HRESULT WINAPI NodeListEnum::Clone(IEnumVARIANT_ **ppEnum)
 }
 IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc, bool is_selection)
 {
-    NodeList *l = new (std::nothrow) NodeList(doc, is_selection);
+    constexpr size_t nl_probe = sizeof(NodeList) + 512u + 32u * sizeof(void *);
+    NodeList *l = tt::try_alloc_probe(nl_probe) ? new (std::nothrow) NodeList(doc, is_selection) : nullptr;
     if (!l) return NULL;
     for (xmlNodePtr n : nodes) {
         if (!n) continue;
+        if (!tt::try_deque_push_ok(l->item_unks)) { l->Release(); return NULL; }
         if (n->type == XML_DOCUMENT_NODE) l->item_unks.push_back(nullptr);
         else {
             NodeUnk *u = get_or_create_node_unk(n, doc);
@@ -7169,7 +7171,8 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_childNodes(IXMLDOMNodeList **
     IXMLDOMNodeList *nl = nullptr;
     {
         LOCK;
-        nl = new (std::nothrow) NodeList(cur_doc(), node, unk);
+        constexpr size_t nl_probe = sizeof(NodeList) + 512u + 32u * sizeof(void *);
+        nl = tt::try_alloc_probe(nl_probe) ? new (std::nothrow) NodeList(cur_doc(), node, unk) : nullptr;
     }
     if (!nl) return E_OUTOFMEMORY;
     if (!tt_probe_poke_copy(out, &nl, sizeof(nl))) { nl->Release(); return E_INVALIDARG; }

@@ -10,13 +10,13 @@
 #include "nosuspend.h"
 #include "try_alloc.h"
 #include <atomic>
-#include <deque>
 #include <errno.h>
 #include <new>
 #include <pthread.h>
 #include <signal.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 extern bool tt_process_in_exit_process(void);
 
@@ -32,8 +32,11 @@ struct HostWorkerPool {
     size_t stack_bytes;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    std::deque<Task> q;
+    std::vector<Task> q;
+    size_t q_head = 0;
     int idle = 0, claimed = 0;
+
+    bool q_empty_locked() const noexcept { return q_head >= q.size(); }
 
     explicit HostWorkerPool(size_t stack_sz = 128u << 10) : stack_bytes(stack_sz) {}
 
@@ -45,7 +48,7 @@ struct HostWorkerPool {
             pthread_mutex_lock(&p->mu);
             struct timespec ts{};
             bool have_ts = false;
-            while (p->q.empty()) {
+            while (p->q_empty_locked()) {
                 if (p->idle >= MAX_IDLE || tt_process_in_exit_process()) {
                     pthread_mutex_unlock(&p->mu);
                     return nullptr;
@@ -58,13 +61,19 @@ struct HostWorkerPool {
                 p->idle++;
                 int rc = pthread_cond_clockwait(&p->cv, &p->mu, CLOCK_MONOTONIC, &ts);
                 if (p->claimed > 0) p->claimed--; else p->idle--;
-                if ((rc == ETIMEDOUT || tt_process_in_exit_process()) && p->q.empty()) {
+                if ((rc == ETIMEDOUT || tt_process_in_exit_process()) && p->q_empty_locked()) {
                     pthread_mutex_unlock(&p->mu);
                     return nullptr;
                 }
             }
-            t = p->q.front();
-            p->q.pop_front();
+            t = p->q[p->q_head++];
+            if (p->q_head >= p->q.size()) {
+                p->q.clear();
+                p->q_head = 0;
+            } else if (p->q_head >= 64u && p->q_head * 2u >= p->q.size()) {
+                p->q.erase(p->q.begin(), p->q.begin() + (ptrdiff_t)p->q_head);
+                p->q_head = 0;
+            }
             pthread_mutex_unlock(&p->mu);
             if (t.fn) t.fn(t.arg);
         }
@@ -76,7 +85,7 @@ struct HostWorkerPool {
         tt::NoStop ns;
         {
             tt::ScopedLock lk(mu);
-            if (!tt::try_deque_push_ok(q)) return false;
+            if (!tt::try_vec_grow(q, q.size() + 1u)) return false;
             q.push_back({ fn, arg });
             if (idle > 0) {
                 idle--;
@@ -108,9 +117,11 @@ struct HostWorkerPool {
         if (!e) return true;
 
         tt::ScopedLock lk(mu);
-        for (auto it = q.rbegin(); it != q.rend(); ++it) {
-            if (it->fn == fn && it->arg == arg) {
-                q.erase(std::next(it).base());
+        for (size_t i = q.size(); i > q_head; ) {
+            --i;
+            if (q[i].fn == fn && q[i].arg == arg) {
+                q.erase(q.begin() + (ptrdiff_t)i);
+                if (q_head >= q.size()) { q.clear(); q_head = 0; }
                 return false;
             }
         }

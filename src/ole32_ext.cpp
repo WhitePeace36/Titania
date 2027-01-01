@@ -3134,6 +3134,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             cur_clsid = clsid_;
+            if (!tt::try_vec_grow(sw->items, slots_.size())) return E_OUTOFMEMORY;
             for (const auto &s : slots_) {
                 if (s.box) s.box->add_ref();
                 sw->items.push_back({ s.conn, s.fmt, s.advf, s.extent, s.box });

@@ -742,10 +742,15 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, WCHAR *buf, DWORD n, 
     std::string p;
     if (!final_path(h, flags, &p)) return 0;
     WCHAR *w = tt_u2w(p.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
     DWORD l = (DWORD)tt_wcslen(w);
     if (l >= n || !buf) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return l + 1; }
-    if (!tt_mem_writable(buf, ((size_t)l + 1) * sizeof(WCHAR))) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
-    memcpy(buf, w, ((size_t)l + 1) * sizeof(WCHAR));
+    if (!tt_mem_writable(buf, ((size_t)l + 1) * sizeof(WCHAR)) ||
+        !tt_poke_copy(buf, w, ((size_t)l + 1) * sizeof(WCHAR))) {
+        free(w);
+        tt_set_last_error(ERROR_NOACCESS_);
+        return 0;
+    }
     free(w);
     if ((flags & 7) <= 1) tt_set_last_error(0);
     return l;
@@ -755,14 +760,21 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
     std::string p;
     if (!final_path(h, flags, &p)) return 0;
     WCHAR *w = tt_u2w(p.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     w2m_t w2m = K32M_API("kernel32", "WideCharToMultiByte", w2m_t);
     int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
     if (need <= 0) { free(w); return 0; }
     if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(0); return (DWORD)need - 1; }
     if (!tt_mem_writable(buf, (size_t)need)) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
-    w2m(0, 0, w, -1, buf, need, nullptr, nullptr);
+    char *tmp = (char *)malloc((size_t)need);
+    if (!tmp) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return 0; }
+    int got = w2m(0, 0, w, -1, tmp, need, nullptr, nullptr);
     free(w);
+    if (got <= 0) { free(tmp); return 0; }
+    bool ok = tt_poke_copy(buf, tmp, (size_t)got);
+    free(tmp);
+    if (!ok) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     if ((flags & 7) <= 1) tt_set_last_error(0);
     return (DWORD)need - 1;
 }
@@ -1041,15 +1053,25 @@ void find_inode(const std::string &start_dir, const std::string &limit_root, dev
             if (!stat("/", &rst) && rst.st_dev == dev && rst.st_ino == ino) out->push_back("/");
             break;
         }
-        std::deque<std::pair<std::string, bool>> q;
-        q.emplace_back(cur, true);
+        std::vector<std::pair<std::string, bool>> q;
+        size_t qi = 0;
+        {
+            std::string cur_copy;
+            if (!tt::try_str_reserve(cur_copy, cur.size()) || !tt::try_vec_grow(q, 1)) return;
+            cur_copy.assign(cur);
+            q.emplace_back(std::move(cur_copy), true);
+        }
         ino_t wave_root_ino = 0;
         bool wave_root_ok = false;
 
-        while (!q.empty() && out->size() < max) {
-            std::string d = std::move(q.front().first);
-            bool is_root = q.front().second;
-            q.pop_front();
+        while (qi < q.size() && out->size() < max) {
+            std::string d = std::move(q[qi].first);
+            bool is_root = q[qi].second;
+            qi++;
+            if (qi >= 256 && qi * 2 >= q.size()) {
+                q.erase(q.begin(), q.begin() + (ptrdiff_t)qi);
+                qi = 0;
+            }
 
             /* Allow symlinked roots at depth 0 (e.g. dosdevices/d:); never follow symlinks below. */
             int fd;
@@ -1079,11 +1101,24 @@ void find_inode(const std::string &start_dir, const std::string &limit_root, dev
                 struct stat st;
                 if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) || st.st_dev != dev) continue;   /* (another mount) */
                 if (st.st_ino == ino) {
-                    out->push_back(prefix + de->d_name);
+                    size_t dn = strlen(de->d_name), pn = 0;
+                    std::string full;
+                    if (!__builtin_add_overflow(prefix.size(), dn, &pn) && tt::try_str_reserve(full, pn) && tt::try_vec_grow(*out, out->size() + 1)) {
+                        full.assign(prefix);
+                        full.append(de->d_name, dn);
+                        out->push_back(std::move(full));
+                    }
                     if (out->size() >= max) break;
                 }
-                if (S_ISDIR(st.st_mode) && !visited.count((uint64_t)st.st_ino))
-                    q.emplace_back(prefix + de->d_name, false);
+                if (S_ISDIR(st.st_mode) && !visited.count((uint64_t)st.st_ino)) {
+                    size_t dn = strlen(de->d_name), pn = 0;
+                    std::string sub;
+                    if (!__builtin_add_overflow(prefix.size(), dn, &pn) && tt::try_str_reserve(sub, pn) && tt::try_vec_grow(q, q.size() + 1)) {
+                        sub.assign(prefix);
+                        sub.append(de->d_name, dn);
+                        q.emplace_back(std::move(sub), false);
+                    }
+                }
             }
             closedir(dir);
         }

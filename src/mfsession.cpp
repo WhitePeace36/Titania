@@ -3469,15 +3469,17 @@ void PresentationClock::reschedule_timers()
         for (auto it = timers_.begin(); it != timers_.end(); ) {
             ClockTimerKey *k = *it;
             if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
-                drops.push_back(k);
-                it = timers_.erase(it);
-                continue;
+                if (tt::try_vec_grow(drops, drops.size() + 1u)) {
+                    drops.push_back(k);
+                    it = timers_.erase(it);
+                    continue;
+                }
             }
             if (!k->relative) {
                 __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
                 ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
-                if (wk) cancel_wks.push_back(wk);
-                if (running && is_sys && (rate > 0.0f || rate < 0.0f)) { k->grab_ref(); snap.push_back(k); }
+                if (wk && tt::try_vec_grow(cancel_wks, cancel_wks.size() + 1u)) cancel_wks.push_back(wk);
+                if (running && is_sys && (rate > 0.0f || rate < 0.0f) && tt::try_vec_grow(snap, snap.size() + 1u)) { k->grab_ref(); snap.push_back(k); }
             }
             ++it;
         }
@@ -4047,7 +4049,11 @@ public:
                 size_t w = 0;
                 for (size_t i = 0; i < parked_.size(); i++) {
                     EventListener *p = parked_[i];
-                    if (p->dead) { drop.push_back(p); continue; }
+                    if (p->dead) {
+                        if (tt::try_vec_grow(drop, drop.size() + 1u)) { drop.push_back(p); continue; }
+                        parked_[w++] = p;
+                        continue;
+                    }
                     if (!reused && p->gen == g && p->kind == kind) {
                         p->stopped = false;
                         p->generation++;
@@ -4096,27 +4102,38 @@ public:
     void teardown()
     {
         std::vector<EventListener *> drop;
+        std::vector<EventListener *> extra_drop;
         {
             tt::ScopedLock lk(anchor_->lock);
             size_t w = 0;
             for (size_t i = 0; i < parked_.size(); i++) {
-                if (parked_[i]->dead) drop.push_back(parked_[i]);
+                if (parked_[i]->dead && tt::try_vec_grow(drop, drop.size() + 1u)) drop.push_back(parked_[i]);
                 else parked_[w++] = parked_[i];
             }
             parked_.resize(w);
+            size_t lw = 0;
             for (auto *l : listeners_) {
                 l->stopped = true;
                 l->generation++;
-                if ((l->kind == 0 || l->kind == 1 || l->kind == 2) && !l->dead) parked_.push_back(l);
-                else drop.push_back(l);
+                if ((l->kind == 0 || l->kind == 1 || l->kind == 2) && !l->dead && tt::try_vec_grow(parked_, parked_.size() + 1u)) {
+                    parked_.push_back(l);
+                } else if (tt::try_vec_grow(drop, drop.size() + 1u)) {
+                    drop.push_back(l);
+                } else {
+                    listeners_[lw++] = l;
+                }
             }
-            listeners_.clear();
+            listeners_.resize(lw);
+            if (lw) extra_drop.swap(listeners_);
         }
         {
             tt::CallRefs drop_refs;
             for (auto *l : drop) if (l) drop_refs.hold(l);
+            for (auto *l : extra_drop) if (l) drop_refs.hold(l);
             drop.clear();
             drop.shrink_to_fit();
+            extra_drop.clear();
+            extra_drop.shrink_to_fit();
         }
         while (!branches_.empty()) {
             Branch &b = branches_.back();
@@ -4330,7 +4347,7 @@ public:
                         tt::ComBox<IMFMediaSource_> sr;
                         if (tt::ComBox<IMFMediaSource_>::retain(branches_[tee_idx].source, sr)) {
                             tt::ScopedLock lk(lock_);
-                            sources_.push_back(std::move(sr));
+                            if (tt::try_vec_grow(sources_, sources_.size() + 1u)) sources_.push_back(std::move(sr));
                         }
                     }
                 }
@@ -4426,7 +4443,7 @@ public:
                 tt::ComBox<IMFMediaSource_> sr;
                 if (tt::ComBox<IMFMediaSource_>::retain(b.source, sr)) {
                     tt::ScopedLock lk(lock_);
-                    sources_.push_back(std::move(sr));
+                    if (tt::try_vec_grow(sources_, sources_.size() + 1u)) sources_.push_back(std::move(sr));
                 }
             }
         }
@@ -4438,11 +4455,15 @@ public:
                 tt::ComBox<IMFMediaSink_> sr;
                 if (tt::ComBox<IMFMediaSink_>::retain(b.media_sink, sr)) {
                     tt::ScopedLock lk(lock_);
-                    sinks_.push_back(std::move(sr));
+                    if (tt::try_vec_grow(sinks_, sinks_.size() + 1u)) sinks_.push_back(std::move(sr));
                 }
             }
         }
         for (auto *tr : b.transforms) { tt::AppCall app; tr->ProcessMessage(0x10000000 /* NOTIFY_BEGIN_STREAMING */, 0); }
+        if (!tt::try_vec_grow(branches_, branches_.size() + 1u)) {
+            cleanup_branch();
+            return -1;
+        }
         size_t idx = branches_.size();
         branches_.push_back(std::move(b));
         return (int)idx;
@@ -5213,13 +5234,19 @@ public:
                 finish_shutdown_unlocked();
                 tt::CallRefs drain_refs;
                 {
-                    std::deque<EventItem> leftover_ev;
-                    std::deque<Command> leftover_cmd;
+                    std::vector<EventItem> leftover_ev;
+                    std::vector<Command> leftover_cmd;
                     {
                         tt::ScopedLock lk(lock_);
                         shutdown_done_ = true;
-                        leftover_ev.swap(pending_events_);
-                        leftover_cmd.swap(commands_);
+                        while (!pending_events_.empty() && tt::try_vec_grow(leftover_ev, leftover_ev.size() + 1u)) {
+                            leftover_ev.push_back(std::move(pending_events_.front()));
+                            pending_events_.pop_front();
+                        }
+                        while (!commands_.empty() && tt::try_vec_grow(leftover_cmd, leftover_cmd.size() + 1u)) {
+                            leftover_cmd.push_back(std::move(commands_.front()));
+                            commands_.pop_front();
+                        }
                         draining_ = false;
                         drain_tid_set_ = false;
                         drain_undo.end();
@@ -5232,6 +5259,25 @@ public:
                     for (auto &x : leftover_cmd) {
                         if (x.topo) drain_refs.hold(x.topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
                         prop_clear(&x.pos);
+                    }
+                    leftover_ev.clear();
+                    leftover_cmd.clear();
+                    for (;;) {
+                        EventItem ev_rem{}; bool got_ev = false;
+                        Command cmd_rem{}; bool got_cmd = false;
+                        {
+                            tt::ScopedLock lk(lock_);
+                            if (!pending_events_.empty()) { ev_rem = std::move(pending_events_.front()); pending_events_.pop_front(); got_ev = true; }
+                            else if (!commands_.empty()) { cmd_rem = std::move(commands_.front()); commands_.pop_front(); got_cmd = true; }
+                        }
+                        if (!got_ev && !got_cmd) break;
+                        if (got_ev) {
+                            if (ev_rem.l) drain_refs.hold(ev_rem.l, [](void *p) { static_cast<EventListener *>(p)->Release(); });
+                            if (ev_rem.e) drain_refs.hold(ev_rem.e, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+                        } else {
+                            if (cmd_rem.topo) drain_refs.hold(cmd_rem.topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
+                            prop_clear(&cmd_rem.pos);
+                        }
                     }
                 }
                 return;
@@ -5464,22 +5510,22 @@ public:
                 }
             }
             for (auto &b : branches_) {
-                std::deque<IMFSample_ *> early;
-                early.swap(b.early);
+                std::vector<IMFSample_ *> early;
+                while (!b.early.empty()) {
+                    IMFSample_ *x = b.early.front();
+                    b.early.pop_front();
+                    if (tt::try_vec_grow(early, early.size() + 1u)) early.push_back(x);
+                    else tt::com_release_safe(x);
+                }
                 bool eos = b.early_eos;
                 b.early_eos = false;
                 if (seek_) b.reset();
                 b.trim_pos = start_pos_;
                 b.trim_active = b.has_markin && has_start_pos_ && start_pos_ > 0;
-                if (b.queued.empty()) {
-                    b.queued.swap(early);
-                    for (size_t k = 0; k < b.queued.size() && b.source_pending; k++) b.source_pending--;
-                } else {
-                    for (auto *x : early) {
-                        if (b.source_pending) b.source_pending--;
-                        if (tt::try_deque_push_ok(b.queued)) b.queued.push_back(x);
-                        else tt::com_release_safe(x);
-                    }
+                for (auto *x : early) {
+                    if (b.source_pending) b.source_pending--;
+                    if (tt::try_deque_push_ok(b.queued)) b.queued.push_back(x);
+                    else tt::com_release_safe(x);
                 }
                 if (eos) { b.source_eos = true; b.source_pending = 0; }
                 if (seek_ && b.sink) {
@@ -6001,13 +6047,19 @@ public:
             finish_shutdown_unlocked();
             tt::CallRefs drain_refs;
             {
-                std::deque<EventItem> leftover_ev;
-                std::deque<Command> leftover_cmd;
+                std::vector<EventItem> leftover_ev;
+                std::vector<Command> leftover_cmd;
                 {
                     tt::ScopedLock l(lock_);
                     shutdown_done_ = true;
-                    leftover_ev.swap(pending_events_);
-                    leftover_cmd.swap(commands_);
+                    while (!pending_events_.empty() && tt::try_vec_grow(leftover_ev, leftover_ev.size() + 1u)) {
+                        leftover_ev.push_back(std::move(pending_events_.front()));
+                        pending_events_.pop_front();
+                    }
+                    while (!commands_.empty() && tt::try_vec_grow(leftover_cmd, leftover_cmd.size() + 1u)) {
+                        leftover_cmd.push_back(std::move(commands_.front()));
+                        commands_.pop_front();
+                    }
                     draining_ = false;
                     drain_tid_set_ = false;
                     drain_undo.end();
@@ -6020,6 +6072,25 @@ public:
                 for (auto &x : leftover_cmd) {
                     if (x.topo) drain_refs.hold(x.topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
                     prop_clear(&x.pos);
+                }
+                leftover_ev.clear();
+                leftover_cmd.clear();
+                for (;;) {
+                    EventItem ev_rem{}; bool got_ev = false;
+                    Command cmd_rem{}; bool got_cmd = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (!pending_events_.empty()) { ev_rem = std::move(pending_events_.front()); pending_events_.pop_front(); got_ev = true; }
+                        else if (!commands_.empty()) { cmd_rem = std::move(commands_.front()); commands_.pop_front(); got_cmd = true; }
+                    }
+                    if (!got_ev && !got_cmd) break;
+                    if (got_ev) {
+                        if (ev_rem.l) drain_refs.hold(ev_rem.l, [](void *p) { static_cast<EventListener *>(p)->Release(); });
+                        if (ev_rem.e) drain_refs.hold(ev_rem.e, [](void *p) { tt::com_release_safe(static_cast<IMFMediaEvent_ *>(p)); });
+                    } else {
+                        if (cmd_rem.topo) drain_refs.hold(cmd_rem.topo, [](void *p) { tt::com_release_safe(static_cast<IMFTopology_ *>(p)); });
+                        prop_clear(&cmd_rem.pos);
+                    }
                 }
             }
         }
@@ -7897,10 +7968,14 @@ public:
             } else if (clock_ == clock) {
                 /* refs releases the extra AddRef */
             } else {
-                if (clock_) deferred_releases_.push_back(clock_);
-                clock_ = clock;
-                refs.give(clock);
-                need_sync = true;
+                if (clock_ && !tt::try_vec_grow(deferred_releases_, deferred_releases_.size() + 1u)) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    if (clock_) deferred_releases_.push_back(clock_);
+                    clock_ = clock;
+                    refs.give(clock);
+                    need_sync = true;
+                }
             }
         }
         if (need_sync) sync_clock_sink();
@@ -7925,6 +8000,7 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         IMFTopology_ *old_topo = nullptr;
+        IMFPresentationClock_ *old_clock = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return S_OK;
@@ -7932,11 +8008,15 @@ public:
             old_topo = topology_;
             topology_ = nullptr;
             if (clock_) {
-                deferred_releases_.push_back(clock_);
+                if (tt::try_vec_grow(deferred_releases_, deferred_releases_.size() + 1u))
+                    deferred_releases_.push_back(clock_);
+                else
+                    old_clock = clock_;
                 clock_ = nullptr;
             }
         }
         sync_clock_sink();
+        if (old_clock) { tt::AppCall app; old_clock->Release(); }
         if (old_topo) { tt::AppCall app; old_topo->Release(); }
         return S_OK;
     }
@@ -8660,9 +8740,13 @@ public:
                 }
             }
             if (hr >= 0) {
-                id = next_id_++;
-                if (tbox) refs.give(tbox);
-                segments_.push_back({ id, tt::ComBox<IMFTopology_>(tbox), flags, std::move(pd_ref) });
+                if (!tt::try_vec_grow(segments_, segments_.size() + 1u)) {
+                    hr = E_OUTOFMEMORY;
+                } else {
+                    id = next_id_++;
+                    if (tbox) refs.give(tbox);
+                    segments_.push_back({ id, tt::ComBox<IMFTopology_>(tbox), flags, std::move(pd_ref) });
+                }
             }
         }
         if (hr < 0) return hr;
@@ -8735,16 +8819,14 @@ public:
                     }
                 }
             }
-            if (!found_topo && snap) {
-                raw_snap.reserve(segments_.size());
+            if (!found_topo && snap && tt::try_vec_grow(raw_snap, segments_.size())) {
                 for (const auto &seg : segments_) {
                     if (seg.topo) raw_snap.push_back({ seg.id, seg.topo });
                 }
             }
         }
         IMFTopology_ *found_p = hold_comref(refs, std::move(found_topo));
-        if (snap) {
-            snap->reserve(raw_snap.size());
+        if (snap && tt::try_vec_grow(*snap, raw_snap.size())) {
             for (auto &item : raw_snap) {
                 IMFTopology_ *tp = hold_comref(refs, std::move(item.second));
                 if (tp) snap->push_back({ item.first, tp });
@@ -8938,6 +9020,7 @@ public:
             if (hr < 0) { delete nb; return hr; }
         }
         PropBox *old = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
             Entry *e = find_locked(key);
@@ -8949,10 +9032,13 @@ public:
             } else if (e) {
                 old = e->val;
                 e->val = nb;
+            } else if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) {
+                oom = true;
             } else {
                 entries_.push_back({ std::move(key), nb });
             }
         }
+        if (oom) { if (nb) nb->unpin(); return E_OUTOFMEMORY; }
         if (old) old->unpin();
         return S_OK;
     }

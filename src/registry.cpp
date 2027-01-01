@@ -8611,7 +8611,9 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
 {
     if (!newfile || !*newfile || !oldfile || !*oldfile) return ERROR_INVALID_PARAMETER;
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
-    if (DWORD e = tt_new_name_resolve_unix(tt::U8((const WCHAR *)oldfile).c_str(), nullptr)) return (LONG)e;   /* (bug: the hive became a stream) */
+    tt::U8 old_u8((const WCHAR *)oldfile);
+    if (!old_u8.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+    if (DWORD e = tt_new_name_resolve_unix(old_u8.c_str(), nullptr)) return (LONG)e;   /* (bug: the hive became a stream) */
     std::string np = host_path(newfile), op = host_path(oldfile);
     Key tree;
     LONG r = load_tree(np, &tree);

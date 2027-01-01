@@ -3640,7 +3640,8 @@ HRESULT WINAPI WsCreateChannel(WS_CHANNEL_TYPE channelType, WS_CHANNEL_BINDING c
     }
     if (!validPair) return E_INVALIDARG;
 
-    WS_CHANNEL *ch = new (std::nothrow) WS_CHANNEL();
+    constexpr size_t wsc_probe = sizeof(WS_CHANNEL) + 512u + 32u * sizeof(void *);
+    WS_CHANNEL *ch = tt::try_alloc_probe(wsc_probe) ? new (std::nothrow) WS_CHANNEL() : nullptr;
     if (!ch) return E_OUTOFMEMORY;
     ch->type = channelType;
     ch->binding = channelBinding;
@@ -3685,7 +3686,8 @@ HRESULT WINAPI WsCreateChannelForListener(WS_LISTENER *listener, const WS_CHANNE
     if (!listener) return E_INVALIDARG;
     ListenerRef lref(listener);
     if (!lref || !probe_write_t(channel) || !tt_poke(channel, (WS_CHANNEL *)nullptr)) return E_INVALIDARG;
-    WS_CHANNEL *ch = new (std::nothrow) WS_CHANNEL();
+    constexpr size_t wsc_probe = sizeof(WS_CHANNEL) + 512u + 32u * sizeof(void *);
+    WS_CHANNEL *ch = tt::try_alloc_probe(wsc_probe) ? new (std::nothrow) WS_CHANNEL() : nullptr;
     if (!ch) return E_OUTOFMEMORY;
     ch->type = listener->channelType;
     ch->binding = listener->channelBinding;
@@ -6699,12 +6701,26 @@ static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
             if (FAILED(nmf_io_read_exact(io, &mode, 1, deadline))) return WS_E_INVALID_FORMAT;
         } else if (rec == 0x02) { /* Via */
             uint32_t ulen = 0;
-            if (FAILED(nmf_io_read_mbint31(io, &ulen, deadline)) || ulen > 8192) return WS_E_INVALID_FORMAT;
-            std::string via(ulen, '\0');
-            if (FAILED(nmf_io_read_exact(io, (BYTE *)via.data(), ulen, deadline)))
-                return WS_E_INVALID_FORMAT;
-            ch->urlUtf8 = via;
+            if (FAILED(nmf_io_read_mbint31(io, &ulen, deadline))) return WS_E_INVALID_FORMAT;
+            std::string via;
+            uint32_t rem = ulen;
+            while (rem > 0) {
+                uint32_t step = rem > 4096u ? 4096u : rem;
+                size_t cur_sz = via.size(), next_sz = 0;
+                if (__builtin_add_overflow(cur_sz, (size_t)step, &next_sz) || !tt::try_str_reserve(via, next_sz))
+                    return E_OUTOFMEMORY;
+                via.resize(next_sz);
+                if (FAILED(nmf_io_read_exact(io, (BYTE *)via.data() + cur_sz, step, deadline)))
+                    return WS_E_INVALID_FORMAT;
+                rem -= step;
+            }
+            size_t u16_probe = 0;
+            if (__builtin_mul_overflow(via.size(), sizeof(char16_t), &u16_probe) ||
+                __builtin_add_overflow(u16_probe, (size_t)64u, &u16_probe) ||
+                !tt::try_alloc_probe(u16_probe))
+                return E_OUTOFMEMORY;
             std::u16string url = utf8_to_utf16(via.data(), via.size());
+            ch->urlUtf8.swap(via);
             tt::ScopedLock l(ch->lock);   /* (as in channel_parse_url) */
             ch->urlUtf16.swap(url);
         } else if (rec == 0x03) { /* KnownEncoding */

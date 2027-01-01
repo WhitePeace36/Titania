@@ -621,6 +621,7 @@ struct xpw_deferred {
     tt_thread *apc_thread = nullptr;
     uint32_t cancel_status = 0;   /* atomic: 0 = not cancelled */
     PipeIssuerTrack issuer_track;
+    xpw_deferred *orphan_next = nullptr;
     ~xpw_deferred() { free(data); }
 };
 struct xpw_op;
@@ -5049,19 +5050,25 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
         if (!xpw_reactor_submit(spawn_op)) {
             bool found_d = false;
             bool orphan_comp = false;
-            std::deque<xpw_deferred *> orphans;
+            xpw_deferred *orphans = nullptr, **otail = &orphans;
             {
                 tt::ScopedLock l(p->fd_lock);
-                orphans.swap(p->xpw_q);
-                for (xpw_deferred *qd : orphans) {
-                    if (qd != d && qd->ov) { orphan_comp = true; break; }
+                while (!p->xpw_q.empty()) {
+                    xpw_deferred *qd = p->xpw_q.front();
+                    p->xpw_q.pop_front();
+                    qd->orphan_next = nullptr;
+                    *otail = qd;
+                    otail = &qd->orphan_next;
+                    if (qd != d && qd->ov) orphan_comp = true;
                 }
                 if (orphan_comp) p->xpw_completing.begin();
                 if (p->xpw == spawn_op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
                 if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
             }
             delete spawn_op;
-            for (xpw_deferred *qd : orphans) {
+            for (xpw_deferred *qd = orphans, *qn; qd; qd = qn) {
+                qn = qd->orphan_next;
+                qd->orphan_next = nullptr;
                 if (qd == d) { found_d = true; continue; }
                 tt_object *qo = qd->o;
                 if (qd->ov) {
@@ -5432,7 +5439,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     if (!xpw_reactor_submit(op)) {
         bool already_read = false;
         bool orphan_comp = false;
-        std::deque<xpw_deferred *> orphans;
+        xpw_deferred *orphans = nullptr, **otail = &orphans;
         guard(p->n);
         if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == g) {
             if (__atomic_load_n(&sl->pw_off, __ATOMIC_ACQUIRE) == 0) {
@@ -5444,9 +5451,13 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         }
         {
             tt::ScopedLock l(p->fd_lock);
-            orphans.swap(p->xpw_q);
-            for (xpw_deferred *qd : orphans) {
-                if (qd->ov) { orphan_comp = true; break; }
+            while (!p->xpw_q.empty()) {
+                xpw_deferred *qd = p->xpw_q.front();
+                p->xpw_q.pop_front();
+                qd->orphan_next = nullptr;
+                *otail = qd;
+                otail = &qd->orphan_next;
+                if (qd->ov) orphan_comp = true;
             }
             if (orphan_comp) p->xpw_completing.begin();
             if (p->xpw == op) { p->xpw = nullptr; pthread_cond_broadcast(&p->xpw_cv); }
@@ -5456,7 +5467,9 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         bool skip_done = op->skip_done;
         op->fd = -1; close(fd); delete op;
         if (!skip_done) tt_pipe_transfer_done(o);
-        for (xpw_deferred *qd : orphans) {
+        for (xpw_deferred *qd = orphans, *qn; qd; qd = qn) {
+            qn = qd->orphan_next;
+            qd->orphan_next = nullptr;
             tt_object *qo = qd->o;
             if (qd->ov) {
                 bool skip = qd->skip_done;
@@ -9062,18 +9075,38 @@ bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
     *ok = TRUE;
     uint8_t *b = (uint8_t *)buf;
     ns_slot *s = slot_of(p);
-    if (cls == 0 && size >= 40) { memset(b, 0, 40); tt_wr32_le(b + 32, p->dir ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */); }
-    else if (cls == 1 && size >= 24) { memset(b, 0, 24); tt_wr64_le(b, p->dir ? 0ull : (uint64_t)(s ? s->in_size : 4096)); tt_wr32_le(b + 16, 1u); b[21] = p->dir ? 1 : 0; }
-    else if (cls == 2 && size >= 4) {
-        std::string n = "\\" + p->name;
-        WCHAR *w = tt_u2w(n.c_str(), -1); DWORD l = (DWORD)tt_wcslen(w) * 2;
-        tt_wr32_le(b, l);
+    if (cls == 0 && size >= 40) {
+        uint8_t tmp[40] = {};
+        tt_wr32_le(tmp + 32, p->dir ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */);
+        if (!tt_poke_copy(b, tmp, sizeof tmp)) { *ok = FALSE; tt_set_last_error(998 /* ERROR_NOACCESS */); }
+    } else if (cls == 1 && size >= 24) {
+        uint8_t tmp[24] = {};
+        tt_wr64_le(tmp, p->dir ? 0ull : (uint64_t)(s ? s->in_size : 4096));
+        tt_wr32_le(tmp + 16, 1u);
+        tmp[21] = p->dir ? 1 : 0;
+        if (!tt_poke_copy(b, tmp, sizeof tmp)) { *ok = FALSE; tt_set_last_error(998 /* ERROR_NOACCESS */); }
+    } else if (cls == 2 && size >= 4) {
+        std::string n;
+        size_t need = 0;
+        if (__builtin_add_overflow(p->name.size(), (size_t)1, &need) || !tt::try_str_reserve(n, need)) {
+            *ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return true;
+        }
+        n.push_back('\\');
+        n.append(p->name);
+        WCHAR *w = tt_u2w(n.c_str(), -1);
+        if (!w) { *ok = FALSE; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return true; }
+        DWORD l = (DWORD)tt_wcslen(w) * 2;
+        uint8_t hdr[4];
+        tt_wr32_le(hdr, l);
+        if (!tt_poke_copy(b, hdr, 4)) { free(w); *ok = FALSE; tt_set_last_error(998 /* ERROR_NOACCESS */); return true; }
         if (size < 4 + l) { *ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
-        else memcpy(b + 4, w, l);
+        else if (l && !tt_poke_copy(b + 4, w, l)) { *ok = FALSE; tt_set_last_error(998 /* ERROR_NOACCESS */); }
         free(w);
     } else if (cls == 16) { *ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
-    else if (cls == 17 && size >= 4) { tt_wr32_le(b, 0u); }
-    else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
+    else if (cls == 17 && size >= 4) {
+        uint8_t hdr[4] = {};
+        if (!tt_poke_copy(b, hdr, 4)) { *ok = FALSE; tt_set_last_error(998 /* ERROR_NOACCESS */); }
+    } else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
     return true;
 }
 

@@ -410,7 +410,10 @@ DWORD map_err(tt_http_err e)
     else tt_undo_left();   /* a strand that a jump out of an inline callback left claimed (bug: no job of the request ran any more) */
     pthread_mutex_lock(&h->mu);
     if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return false; }
-    if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
+    if (!h->worker) {
+        constexpr size_t hw_probe = sizeof(tt_http_worker) + (sizeof(std::function<void()>) > 512u ? sizeof(std::function<void()>) : 512u) + 32u * sizeof(void *);
+        h->worker = tt::try_alloc_probe(hw_probe) ? new (std::nothrow) tt_http_worker : nullptr;
+    }
     if (!h->worker) { pthread_mutex_unlock(&h->mu); return false; }
     ref(h);
     bool ok = h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); }, disarm_on_push);
@@ -1906,7 +1909,10 @@ struct WinHttpInlineStrand {
         {
             tt::ScopedLock hlk(h->mu);
             if (!h->closing_worker) {
-                if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
+                if (!h->worker) {
+                    constexpr size_t hw_probe = sizeof(tt_http_worker) + (sizeof(std::function<void()>) > 512u ? sizeof(std::function<void()>) : 512u) + 32u * sizeof(void *);
+                    h->worker = tt::try_alloc_probe(hw_probe) ? new (std::nothrow) tt_http_worker : nullptr;
+                }
                 if (h->worker) {
                     int rc = h->worker->try_enter_inline();
                     if (rc == 2) {
@@ -3201,7 +3207,10 @@ struct wsock {
 tt_http_worker *ws_sworker(wsock *w)
 {
     pthread_mutex_lock(&w->worker_mu);
-    if (!w->sworker) w->sworker = new (std::nothrow) tt_http_worker;
+    if (!w->sworker) {
+        constexpr size_t hw_probe = sizeof(tt_http_worker) + (sizeof(std::function<void()>) > 512u ? sizeof(std::function<void()>) : 512u) + 32u * sizeof(void *);
+        w->sworker = tt::try_alloc_probe(hw_probe) ? new (std::nothrow) tt_http_worker : nullptr;
+    }
     tt_http_worker *r = w->sworker;
     pthread_mutex_unlock(&w->worker_mu);
     return r;
@@ -3209,7 +3218,10 @@ tt_http_worker *ws_sworker(wsock *w)
 tt_http_worker *ws_rworker(wsock *w)
 {
     pthread_mutex_lock(&w->worker_mu);
-    if (!w->rworker) w->rworker = new (std::nothrow) tt_http_worker;
+    if (!w->rworker) {
+        constexpr size_t hw_probe = sizeof(tt_http_worker) + (sizeof(std::function<void()>) > 512u ? sizeof(std::function<void()>) : 512u) + 32u * sizeof(void *);
+        w->rworker = tt::try_alloc_probe(hw_probe) ? new (std::nothrow) tt_http_worker : nullptr;
+    }
     tt_http_worker *r = w->rworker;
     pthread_mutex_unlock(&w->worker_mu);
     return r;
@@ -3989,10 +4001,12 @@ static bool fetch_pac_url(const std::string &u, tt::TryBuf &body_out)
     if (obj.empty()) obj = "/";
 
     tt::U16 wagent("WinHttp-Autoproxy-Service/5.1");
+    if (!wagent.c_str()) return false;
     void *ses = tt_WinHttpOpen(wagent.c_str(), 1 /* NO_PROXY */, nullptr, nullptr, 0);
     if (!ses) return false;
     tt_WinHttpSetTimeouts(ses, 2000, 2000, 2000, 2000);
     tt::U16 whost(host.c_str()), wobj(obj.c_str());
+    if (!whost.c_str() || !wobj.c_str()) { tt_WinHttpCloseHandle(ses); return false; }
     void *con = tt_WinHttpConnect(ses, whost.c_str(), port, 0);
     if (!con) { tt_WinHttpCloseHandle(ses); return false; }
     static const WCHAR kGet[] = { 'G', 'E', 'T', 0 };

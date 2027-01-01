@@ -3700,10 +3700,27 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
         tt::UnwindUndo clear_out_undo((void *)nullptr, [](void *p) {
             if (!p) return;
             auto *self = (AsfSink *)p;
-            std::deque<std::vector<uint8_t>> drop;
+            std::vector<std::vector<uint8_t>> drop;
+            bool need_drain = false;
             {
                 tt::ScopedLock l(self->lock_);
-                if (self->write_hr_ < 0) drop.swap(self->out_);
+                if (self->write_hr_ < 0) {
+                    while (!self->out_.empty() && tt::try_vec_grow(drop, drop.size() + 1u)) {
+                        drop.push_back(std::move(self->out_.front()));
+                        self->out_.pop_front();
+                    }
+                    need_drain = !self->out_.empty();
+                }
+            }
+            drop.clear();
+            while (need_drain) {
+                std::vector<uint8_t> one;
+                {
+                    tt::ScopedLock l(self->lock_);
+                    if (self->out_.empty()) break;
+                    one = std::move(self->out_.front());
+                    self->out_.pop_front();
+                }
             }
         }, /*at_end=*/false);
         tt::UnwindUndo write_undo((void *)nullptr, unwind_writing, /*at_end=*/true);

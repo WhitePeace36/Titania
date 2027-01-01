@@ -1310,7 +1310,9 @@ NTSTATUS tt_alpc_cl_register_channel(void *chan, void *buf, ULONG size,
             g_alpc_cl_by_buf.count((uintptr_t)buf))
             return ST_CONFLICTING_ADDR_;
     }
-    auto *raw_cl = new (std::nothrow) AlpcCompletionListObj();
+    constexpr size_t cl_probe = sizeof(AlpcCompletionListObj) +
+        (sizeof(AlpcClSlot) > 512u ? sizeof(AlpcClSlot) : 512u) + 32u * sizeof(void *);
+    auto *raw_cl = tt::try_alloc_probe(cl_probe) ? new (std::nothrow) AlpcCompletionListObj() : nullptr;
     if (!raw_cl) return ST_NO_MEMORY;
     AlpcClRef cl(raw_cl);
     cl->chan = chan;

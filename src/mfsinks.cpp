@@ -686,7 +686,7 @@ public:
         stream_.event(MEStreamSinkMarker, status, &i.context);
         prop_clear(&i.context);
     }
-    void drop_items(std::deque<Item> &dropped, HRESULT marker_status, bool emit_markers = true)
+    void drop_items(std::vector<Item> &dropped, HRESULT marker_status, bool emit_markers = true)
     {
         for (auto &i : dropped) {
             if (i.sample) i.sample->Release();
@@ -1102,7 +1102,7 @@ public:
             tt::ComBox<IMFTimer_> t;
             tt::ComBox<tt::IUnknown> k;
             tt::ComBox<IMFMediaType_> old_cur;
-            std::deque<Item> dropped;
+            std::vector<Item> dropped;
             bool drop_stream_app = false;
             {
                 tt::UnwindLock l(lock_);
@@ -1111,7 +1111,10 @@ public:
                 drop_stream_app = stream_holds_app_;
                 stream_holds_app_ = false;
                 old_cur.swap(current_);
-                dropped = std::move(items_);
+                while (!items_.empty() && tt::try_vec_grow(dropped, dropped.size() + 1u)) {
+                    dropped.push_back(std::move(items_.front()));
+                    items_.pop_front();
+                }
                 clock.swap(clock_);
                 t.swap(timer_);
                 k.swap(timer_key_);
@@ -1161,6 +1164,18 @@ public:
                 if (i.sample) refs.hold(i.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
             for (auto &i : dropped)
                 if (!i.sample) marker_done(i, E_ABORT_);
+            dropped.clear();
+            for (;;) {
+                Item rem{};
+                bool got = false;
+                {
+                    tt::UnwindLock l(lock_);
+                    if (!items_.empty()) { rem = std::move(items_.front()); items_.pop_front(); got = true; }
+                }
+                if (!got) break;
+                if (rem.sample) refs.hold(rem.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+                else marker_done(rem, E_ABORT_);
+            }
         }
         if (t_box && k_box) { tt::AppCall app; t_box->ptr->CancelTimer(k_box->ptr); }
         RenderToken::drain_retired();
@@ -1656,14 +1671,28 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
 }
 HRESULT WINAPI StreamSink::Flush()
 {
-    std::deque<Item> dropped;
+    std::vector<Item> dropped;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-        dropped = std::move(sink->items_);
+        while (!sink->items_.empty() && tt::try_vec_grow(dropped, dropped.size() + 1u)) {
+            dropped.push_back(std::move(sink->items_.front()));
+            sink->items_.pop_front();
+        }
         sink->wake();
     }
     sink->drop_items(dropped, E_ABORT_);
+    for (;;) {
+        Item rem{};
+        bool got = false;
+        {
+            tt::UnwindLock l(sink->lock_);
+            if (!sink->items_.empty()) { rem = std::move(sink->items_.front()); sink->items_.pop_front(); got = true; }
+        }
+        if (!got) break;
+        if (rem.sample) rem.sample->Release();
+        else sink->marker_done(rem, E_ABORT_);
+    }
     return S_OK;
 }
 
@@ -1682,7 +1711,8 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
 {
     tt::ComBox<IMFTimer_> t;
     tt::ComBox<tt::IUnknown> k;
-    std::deque<Item> dropped;
+    std::vector<Item> dropped;
+    bool seek_draining = false;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
@@ -1699,7 +1729,11 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
         bool is_seek = (sink->state_ == Sink::RUNNING) ||
                        (sink->state_ == Sink::PAUSED && offset != (LONGLONG)0x7fffffffffffffffLL);
         if (is_seek) {
-            dropped = std::move(sink->items_);
+            while (!sink->items_.empty() && tt::try_vec_grow(dropped, dropped.size() + 1u)) {
+                dropped.push_back(std::move(sink->items_.front()));
+                sink->items_.pop_front();
+            }
+            seek_draining = !sink->items_.empty();
             if (sink->timer_active_) {
                 t = sink->timer_;
                 k.swap(sink->timer_key_);
@@ -1740,6 +1774,17 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
         else prop_clear(&i.context);
     }
     dropped.clear();
+    while (seek_draining) {
+        Item rem{};
+        bool got = false;
+        {
+            tt::UnwindLock l(sink->lock_);
+            if (!sink->items_.empty()) { rem = std::move(sink->items_.front()); sink->items_.pop_front(); got = true; }
+        }
+        if (!got) break;
+        if (rem.sample) refs.hold(rem.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+        else prop_clear(&rem.context);
+    }
     auto *tb = hold_comref(refs, t);
     auto *kb = hold_comref(refs, k);
     if (tb && kb) { tt::AppCall app; tb->ptr->CancelTimer(kb->ptr); }
@@ -1753,7 +1798,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
 {
     tt::ComBox<IMFTimer_> t;
     tt::ComBox<tt::IUnknown> k;
-    std::deque<Item> dropped;
+    std::vector<Item> dropped;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
@@ -1765,7 +1810,10 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         sink->preroll_has_dur_ = false;
         sink->eos_pending_ = false;
         sink->scrub_samples_ = 0;
-        dropped = std::move(sink->items_);
+        while (!sink->items_.empty() && tt::try_vec_grow(dropped, dropped.size() + 1u)) {
+            dropped.push_back(std::move(sink->items_.front()));
+            sink->items_.pop_front();
+        }
         sink->outstanding_ = 0;
         if (sink->timer_active_) {
             t = sink->timer_;
@@ -1783,6 +1831,17 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         else sink->marker_done(i, E_ABORT_);
     }
     dropped.clear();
+    for (;;) {
+        Item rem{};
+        bool got = false;
+        {
+            tt::UnwindLock l(sink->lock_);
+            if (!sink->items_.empty()) { rem = std::move(sink->items_.front()); sink->items_.pop_front(); got = true; }
+        }
+        if (!got) break;
+        if (rem.sample) refs.hold(rem.sample, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
+        else sink->marker_done(rem, E_ABORT_);
+    }
     auto *tb = hold_comref(refs, t);
     auto *kb = hold_comref(refs, k);
     if (tb && kb) { tt::AppCall app; tb->ptr->CancelTimer(kb->ptr); }
@@ -2393,7 +2452,8 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (b2) refs.give(b2);
     if (b1) refs.give(b1);
     refs.give(raw_t);
-    Sink *s = new (std::nothrow) Sink(g);
+    constexpr size_t sink_probe = sizeof(Sink) + (sizeof(Item) > 512u ? sizeof(Item) : 512u) + 32u * sizeof(void *);
+    Sink *s = tt::try_alloc_probe(sink_probe) ? new (std::nothrow) Sink(g) : nullptr;
     if (!s) { Grabber::destroy(g); return E_OUTOFMEMORY; }
     s->current_ = tt::ComBox<IMFMediaType_>(t_box);
     refs.give(t_box);
@@ -3388,7 +3448,8 @@ HRESULT create_audio_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->open(attrs);
     if (hr < 0) { delete r; return hr; }
-    Sink *s = new (std::nothrow) Sink(r);
+    constexpr size_t sink_probe = sizeof(Sink) + (sizeof(Item) > 512u ? sizeof(Item) : 512u) + 32u * sizeof(void *);
+    Sink *s = tt::try_alloc_probe(sink_probe) ? new (std::nothrow) Sink(r) : nullptr;
     if (!s) { delete r; return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IMFMediaSink_ *>(s))) { s->Release(); return E_POINTER; }
     return S_OK;
@@ -3709,7 +3770,8 @@ HRESULT create_video_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     if (attrs) attrs->GetUINT64(MF_ACTIVATE_VIDEO_WINDOW, &hwnd);
     VideoRenderer *vr = new (std::nothrow) VideoRenderer((HWND)(ULONG_PTR)hwnd);
     if (!vr) return E_OUTOFMEMORY;
-    Sink *s = new (std::nothrow) Sink(vr);
+    constexpr size_t sink_probe = sizeof(Sink) + (sizeof(Item) > 512u ? sizeof(Item) : 512u) + 32u * sizeof(void *);
+    Sink *s = tt::try_alloc_probe(sink_probe) ? new (std::nothrow) Sink(vr) : nullptr;
     if (!s) { delete vr; return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IMFMediaSink_ *>(s))) { s->Release(); return E_POINTER; }
     return S_OK;

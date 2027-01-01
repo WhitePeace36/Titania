@@ -817,7 +817,8 @@ HANDLE tt_comm_open(const char *wpath, DWORD access, DWORD flags)
     if (!ring_buf) { comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { free(ring_buf); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    tt_comm *c = new (std::nothrow) tt_comm();
+    constexpr size_t comm_probe = sizeof(tt_comm) + 2u * (512u + 32u * sizeof(void *));
+    tt_comm *c = tt::try_alloc_probe(comm_probe) ? new (std::nothrow) tt_comm() : nullptr;
     if (!c) { free(ring_buf); tt_object_release(o); comm_ioctl(fd, TIOCNXCL); close(fd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     c->fd = fd;
     pthread_cond_init(&c->c, NULL);

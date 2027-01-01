@@ -796,7 +796,8 @@ Apt *sta_here(void)
             __atomic_store_n(&ole32_loaded, true, __ATOMIC_RELEASE);
     }
     int efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    Apt *a = new (std::nothrow) Apt{ id, nullptr, efd, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
+    constexpr size_t apt_probe = sizeof(Apt) + 512u + 32u * sizeof(void *);
+    Apt *a = tt::try_alloc_probe(apt_probe) ? new (std::nothrow) Apt{ id, nullptr, efd, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 } : nullptr;
     if (!a) { if (efd >= 0) close(efd); return nullptr; }
     if (tt_thread *me = tt_current()) { tt_thread_ref(me); a->owner = me; }
     tt::UnwindUndo a_undo(a, [](void *p) {

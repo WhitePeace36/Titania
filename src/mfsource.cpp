@@ -783,9 +783,20 @@ static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, con
 /* (the name for a sink or a source resolver may be a file: URL, which MFCreateFile does not take) */
 static HRESULT create_file_url(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFByteStream_ **out)
 {
-    std::string win, raw;
-    bool is_file = false;
-    if (url && tt_file_url_to_win_path_u8(tt::U8(url).c_str(), &win, &raw, &is_file) && is_file) return tt_MFCreateFile(access, mode, flags, tt::U16(win.c_str()).c_str(), out);
+    if (url && out) {
+        tt::U8 u(url);
+        if (!u.c_str()) return E_OUTOFMEMORY;
+        size_t ulen = strlen(u.c_str());
+        std::string us, win, raw;
+        if (!tt::try_str_reserve(us, ulen)) return E_OUTOFMEMORY;
+        us.assign(u.c_str(), ulen);
+        bool is_file = false;
+        if (tt_file_url_to_win_path_u8(us, &win, &raw, &is_file) && is_file) {
+            tt::U16 w(win.c_str());
+            if (!w.c_str()) return E_OUTOFMEMORY;
+            return tt_MFCreateFile(access, mode, flags, w.c_str(), out);
+        }
+    }
     return tt_MFCreateFile(access, mode, flags, url, out);
 }
 HRESULT tt_mf_create_file(DWORD access, DWORD mode, const WCHAR *url, IMFByteStream_ **out) { return create_file_url(access, mode, 0, url, out); }
@@ -1731,15 +1742,20 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
         if (!tt_probe_poke_copy(cancel, &z, sizeof z)) return E_POINTER;
     }
     if (!url || !tt_probe_com_iface(cb, 5, true) || (state && !tt_probe_com_iface(state, 3, true))) return E_INVALIDARG;
-    size_t ulen = 0;
-    if (!tt_safe_wcsnlen(url, 32768, &ulen) || ulen >= 32768) return E_INVALIDARG;
+    std::u16string wurl;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, wurl, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
     IMFAsyncResult_ *r = nullptr;
     HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &r);
     if (hr < 0) return hr;
-    size_t n = ulen + 1;
-    WCHAR *path = (WCHAR *)malloc(n * 2);
+    size_t ulen = wurl.size(), bytes = 0;
+    if (__builtin_add_overflow(ulen, (size_t)1, &bytes) || __builtin_mul_overflow(bytes, sizeof(WCHAR), &bytes)) {
+        r->Release();
+        return E_OUTOFMEMORY;
+    }
+    WCHAR *path = (WCHAR *)malloc(bytes);
     if (!path) { r->Release(); return E_OUTOFMEMORY; }
-    if (ulen && !tt_probe_peek_copy(path, url, ulen * 2)) { free(path); r->Release(); return E_POINTER; }
+    if (ulen) memcpy(path, wurl.data(), ulen * sizeof(WCHAR));
     path[ulen] = 0;
     CreateFileJob *j = new (std::nothrow) CreateFileJob{ r, nullptr, access, mode, flags, path, false, false };
     if (!j) { free(path); r->Release(); return E_OUTOFMEMORY; }
@@ -2330,7 +2346,8 @@ public:
             AVCodecParameters *cp = st->codecpar;
             if (cp->codec_type != AVMEDIA_TYPE_VIDEO && cp->codec_type != AVMEDIA_TYPE_AUDIO) continue;
             if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
-            SourceStream *s = new (std::nothrow) SourceStream;
+            constexpr size_t ss_probe = sizeof(SourceStream) + 2u * (512u + 32u * sizeof(void *));
+            SourceStream *s = tt::try_alloc_probe(ss_probe) ? new (std::nothrow) SourceStream : nullptr;
             if (!s) return E_OUTOFMEMORY;
             s->owner = this;
             s->av_index = (int)i; s->st = st;

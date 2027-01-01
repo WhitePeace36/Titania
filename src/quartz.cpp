@@ -5174,7 +5174,9 @@ static HRESULT create_filter_graph_agg(tt::IUnknown *outer, const GUID &iid, voi
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    Graph *g = new (std::nothrow) Graph();
+    using GraphEv = decltype(std::declval<Graph>().events_)::value_type;
+    constexpr size_t g_probe = sizeof(Graph) + (sizeof(GraphEv) > 512u ? sizeof(GraphEv) : 512u) + 32u * sizeof(void *);
+    Graph *g = tt::try_alloc_probe(g_probe) ? new (std::nothrow) Graph() : nullptr;
     if (!g) return E_OUTOFMEMORY;
     g->mta_.emplace();
     g->threaded_ = true;
@@ -5191,7 +5193,9 @@ static HRESULT create_filter_graph_no_thread_agg(tt::IUnknown *outer, const GUID
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    return tt::finish_agg(new (std::nothrow) Graph(), outer, *piid, out);
+    using GraphEv = decltype(std::declval<Graph>().events_)::value_type;
+    constexpr size_t g_probe = sizeof(Graph) + (sizeof(GraphEv) > 512u ? sizeof(GraphEv) : 512u) + 32u * sizeof(void *);
+    return tt::finish_agg(tt::try_alloc_probe(g_probe) ? new (std::nothrow) Graph() : nullptr, outer, *piid, out);
 }
 
 } // namespace ds

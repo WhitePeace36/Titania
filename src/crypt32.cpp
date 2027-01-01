@@ -2543,12 +2543,17 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     }
 }
 static pthread_mutex_t coll_graph_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool coll_contains(store *root, store *target, std::vector<store *> &pinned)
+static bool coll_contains(store *root, store *target, std::vector<store *> &pinned, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
     if (!root || !target) return false;
     if (root == target) return true;
     std::vector<store *> stack;
     std::unordered_set<store *> visited;
+    if (!tt::try_vec_grow(stack, 1u) || !tt::try_hash_insert_probe(visited)) {
+        if (oom) *oom = true;
+        return false;
+    }
     stack.push_back(root);
     visited.insert(root);
     while (!stack.empty()) {
@@ -2556,22 +2561,41 @@ static bool coll_contains(store *root, store *target, std::vector<store *> &pinn
         stack.pop_back();
         if (cur->kind != SK_COLLECTION) continue;
         std::vector<store *> children;
+        bool step_oom = false;
         {
             tt::ScopedLock l(cur->lock);
-            children.reserve(cur->sibs.size());
-            for (const auto &sb : cur->sibs) {
-                store_addref(sb.s);
-                children.push_back(sb.s);
+            if (!tt::try_vec_grow(children, cur->sibs.size())) {
+                step_oom = true;
+            } else {
+                for (const auto &sb : cur->sibs) {
+                    store_addref(sb.s);
+                    children.push_back(sb.s);
+                }
             }
         }
+        if (step_oom) { if (oom) *oom = true; return false; }
         bool found = false;
+        size_t need_pin = 0;
+        if (__builtin_add_overflow(pinned.size(), children.size(), &need_pin) ||
+            !tt::try_vec_grow(pinned, need_pin)) {
+            for (store *ch : children) store_release(ch);
+            if (oom) *oom = true;
+            return false;
+        }
         for (store *ch : children) {
             pinned.push_back(ch);   /* keep alive across DFS; released after coll_graph_lock unlocks */
             if (ch == target) found = true;
-            if (!found && visited.insert(ch).second)
+            if (!found && !visited.count(ch)) {
+                if (!tt::try_hash_insert_probe(visited) || !tt::try_vec_grow(stack, stack.size() + 1u)) {
+                    step_oom = true;
+                    continue;
+                }
+                visited.insert(ch);
                 stack.push_back(ch);
+            }
         }
         if (found) return true;
+        if (step_oom) { if (oom) *oom = true; return false; }
     }
     return false;
 }
@@ -2583,13 +2607,14 @@ static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flag
     store_ref s = as_store(sib);
     if (!s) return fail(E_INVALIDARG_);
     std::vector<store *> pinned;
-    bool cyclic = false, added = true;
+    bool cyclic = false, added = true, oom = false;
     {
         tt::ScopedLock gl(coll_graph_lock);
-        cyclic = coll_contains(s.get(), c.get(), pinned);
-        if (!cyclic) added = coll_add(c.get(), s.get(), flags, prio);
+        cyclic = coll_contains(s.get(), c.get(), pinned, &oom);
+        if (!cyclic && !oom) added = coll_add(c.get(), s.get(), flags, prio);
     }
     for (store *p : pinned) store_release(p);
+    if (oom) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (cyclic) return fail(E_INVALIDARG_);
     if (!added) return fail(ERROR_NOT_ENOUGH_MEMORY);
     return TRUE;
@@ -3318,19 +3343,26 @@ DWORD enum_props(context *c, DWORD prev)
 {
     cprops *p = c->p;
     std::vector<DWORD> ids;
+    bool oom = false;
     {
         tt::ScopedLock l(p->lock);
-        /* Windows keeps properties in LIFO (newest-first) order */
-        for (auto it = p->list.rbegin(); it != p->list.rend(); ++it) ids.push_back(it->id);
-        if (p->has_key_ctx) {
-            auto add_unique = [&](DWORD id) {
-                for (DWORD x : ids) if (x == id) return;
-                ids.push_back(id);
-            };
-            add_unique(5);
-            add_unique(p->key_ncrypt ? 78 : 1);
+        size_t need = 0;
+        if (__builtin_add_overflow(p->list.size(), (size_t)2u, &need) || !tt::try_vec_grow(ids, need)) {
+            oom = true;
+        } else {
+            /* Windows keeps properties in LIFO (newest-first) order */
+            for (auto it = p->list.rbegin(); it != p->list.rend(); ++it) ids.push_back(it->id);
+            if (p->has_key_ctx) {
+                auto add_unique = [&](DWORD id) {
+                    for (DWORD x : ids) if (x == id) return;
+                    ids.push_back(id);
+                };
+                add_unique(5);
+                add_unique(p->key_ncrypt ? 78 : 1);
+            }
         }
     }
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (!prev) return ids.empty() ? 0 : ids[0];
     for (size_t i = 0; i + 1 < ids.size(); i++)
         if (ids[i] == prev) return ids[i + 1];

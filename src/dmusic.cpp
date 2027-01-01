@@ -6369,7 +6369,7 @@ private:
         std::vector<ComRef<DirectMusicSegmentStateObj>> pl;
         std::vector<ActivePlay> aplays;
         std::map<DWORD, PChannelMap> pcs;
-        std::deque<DMUS_NOTIFICATION_PMSG_ *> nq;
+        std::vector<DMUS_NOTIFICATION_PMSG_ *> nq;
         std::map<void *, PMsgSlot> pmsgs;
         {
             tt::ScopedLock l(mtx_);
@@ -6387,11 +6387,27 @@ private:
             pending_msgs_.clear();
             pcs.swap(pchannels_);
             notif_types_.clear();
-            nq.swap(notif_queue_);
-            for (DMUS_NOTIFICATION_PMSG_ *np : nq) live_pmsgs_.erase(np);
+            while (!notif_queue_.empty() && tt::try_vec_grow(nq, nq.size() + 1u)) {
+                DMUS_NOTIFICATION_PMSG_ *np = notif_queue_.front();
+                notif_queue_.pop_front();
+                live_pmsgs_.erase(np);
+                nq.push_back(np);
+            }
             if (free_guest_pmsgs) pmsgs.swap(live_pmsgs_);
         }
         for (DMUS_NOTIFICATION_PMSG_ *np : nq) free_pmsg_raw(np);
+        nq.clear();
+        for (;;) {
+            DMUS_NOTIFICATION_PMSG_ *np = nullptr;
+            {
+                tt::ScopedLock l(mtx_);
+                if (notif_queue_.empty()) break;
+                np = notif_queue_.front();
+                notif_queue_.pop_front();
+                live_pmsgs_.erase(np);
+            }
+            free_pmsg_raw(np);
+        }
         for (const auto &kv : pmsgs) free_pmsg_raw(kv.first);
         /* All ComRefs destroy here outside mtx_ */
     }
@@ -9474,7 +9490,10 @@ static HRESULT dm_create_object(const GUID &clsid, const GUID &iid, void **ppv)
     else if (tt_guid_eq(clsid, CLSID_DirectMusicCollection_)) obj = new (std::nothrow) DirectMusicCollectionObj();
 
     /* dmime (15) */
-    else if (tt_guid_eq(clsid, CLSID_DirectMusicPerformance_))      obj = new (std::nothrow) DirectMusicPerformanceObj();
+    else if (tt_guid_eq(clsid, CLSID_DirectMusicPerformance_)) {
+        constexpr size_t dmp_probe = sizeof(DirectMusicPerformanceObj) + 512u + 32u * sizeof(void *);
+        obj = tt::try_alloc_probe(dmp_probe) ? new (std::nothrow) DirectMusicPerformanceObj() : nullptr;
+    }
     else if (tt_guid_eq(clsid, CLSID_DirectMusicSegment_))          obj = new (std::nothrow) DirectMusicSegmentObj(CLSID_DirectMusicSegment_);
     else if (tt_guid_eq(clsid, CLSID_DirectMusicSegmentState_))     obj = new (std::nothrow) DirectMusicSegmentStateObj();
     else if (tt_guid_eq(clsid, CLSID_DirectMusicAudioPath_)) {
