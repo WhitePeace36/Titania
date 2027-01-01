@@ -8,6 +8,7 @@
 #include "user.h"
 #include "util/guest_copy.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/sa_copy.h"
 #include "util/clock_sync.h"
@@ -1727,6 +1728,18 @@ struct alignas(64) KmtFastRwLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
+                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
+                tt_thread *t = tt_current();
+                uint32_t two = 2u;
+                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
+                    while ((int32_t)(ack - req) < 0 &&
+                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
+                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
+                }
+            }
             syscall(SYS_futex, &w, FUTEX_WAIT_BITSET_PRIVATE, want, nullptr, nullptr, BITSET_RD);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -1794,6 +1807,18 @@ struct alignas(64) KmtFastRwLock {
             /* Nested tt_nosuspend_enter: wrlock() is called under st->lock (tt_nosuspend >= 1). */
             tt_nosuspend_enter();
             tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
+                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
+                tt_thread *t = tt_current();
+                uint32_t two = 2u;
+                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
+                    while ((int32_t)(ack - req) < 0 &&
+                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
+                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
+                }
+            }
             syscall(SYS_futex, &w, FUTEX_WAIT_BITSET_PRIVATE, want, nullptr, nullptr, BITSET_WR);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
             tt_nosuspend_leave();
@@ -7806,11 +7831,15 @@ static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string
             size_t d = 0;
             while (d < n && s[d] >= (WCHAR)'0' && s[d] <= (WCHAR)'9') d++;
             if (!d || d >= n || s[d] != (WCHAR)'\\') return false;
-            std::u16string sess((const char16_t *)s, d);
+            const WCHAR *sess = s;
             s += d; n -= d;
             if (!kmt_prefix_ci(s, n, "\\BaseNamedObjects\\", &plen)) return false;
             s += plen; n -= plen;
-            prefix = u"Session\\" + sess + u"\\";
+            size_t pneed = 0;
+            if (!tt::checked_add(d, (size_t)9u, &pneed) || !tt::try_str_reserve(prefix, pneed)) return false;
+            prefix.assign(u"Session\\");
+            prefix.append((const char16_t *)sess, d);
+            prefix.push_back(u'\\');
         } else {
             return false;
         }
@@ -7827,8 +7856,14 @@ static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string
         if (!s[i] || s[i] == 0xFFFF) extra++;
     }
 
-    std::u16string u16 = is_global ? u"Global\\" : prefix;
-    if (!tt::try_str_reserve(u16, u16.size() + n + extra)) return false;
+    std::u16string u16;
+    const char16_t *pfx_p = is_global ? u"Global\\" : prefix.data();
+    size_t pfx_n = is_global ? 7u : prefix.size();
+    size_t un = 0;
+    if (!tt::checked_add(pfx_n, n, &un) || !tt::checked_add(un, extra, &un) ||
+        un > (size_t)INT_MAX || !tt::try_str_reserve(u16, un))
+        return false;
+    u16.assign(pfx_p, pfx_n);
     if (!extra) {
         u16.append((const char16_t *)s, n);
     } else {
@@ -7844,21 +7879,22 @@ static bool kmt_canon_win32_name_buf(const WCHAR *wbuf, size_t wlen, std::string
     DWORD err = 0;
     char *cn = tt_pns_translate(utf8, &err);
     if (err) { free(cn); free(utf8); return false; }
-    *canon_out = cn ? cn : utf8;
+    const char *src_c = cn ? cn : utf8;
+    size_t clen = strlen(src_c);
+    bool ok = tt::try_str_reserve(*canon_out, clen);
+    if (ok) canon_out->assign(src_c, clen);
     free(cn);
     free(utf8);
-    return !canon_out->empty();
+    return ok && !canon_out->empty();
 }
 
 static bool kmt_canon_win32_name_guest(const WCHAR *name, std::string *canon_out)
 {
     canon_out->clear();
     if (!name) return false;
-    WCHAR wbuf[1025];
-    size_t wlen = 0;
-    if (kmt_read_wstr(name, wbuf, 1024, &wlen) != KMT_STATUS_SUCCESS || wlen == 0) return false;
-    wbuf[wlen] = 0;
-    return kmt_canon_win32_name_buf(wbuf, wlen, canon_out);
+    std::u16string wbuf;
+    if (tt_peek_cstr_u16(name, wbuf, SIZE_MAX, false) != TT_PROBE_STR_OK || wbuf.empty()) return false;
+    return kmt_canon_win32_name_buf((const WCHAR *)wbuf.data(), wbuf.size(), canon_out);
 }
 
 static bool kmt_canon_win32_name_host(const WCHAR *name, std::string *canon_out)
@@ -7866,8 +7902,8 @@ static bool kmt_canon_win32_name_host(const WCHAR *name, std::string *canon_out)
     canon_out->clear();
     if (!name) return false;
     size_t wlen = 0;
-    while (wlen < 1024 && name[wlen]) wlen++;
-    if (!wlen || name[wlen] != 0) return false;
+    while (name[wlen]) wlen++;
+    if (!wlen) return false;
     return kmt_canon_win32_name_buf(name, wlen, canon_out);
 }
 

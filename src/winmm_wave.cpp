@@ -505,20 +505,20 @@ MMRESULT fill_position(MMTIME_ *t, UINT size, uint64_t bytes, const WAVEFORMATEX
 }
 
 /* Snapshot guest WAVEFORMATEX (+ extensible/ACM extra bytes) once to prevent TOCTOU. */
-bool snapshot_fmt(const WAVEFORMATEX_ *f, std::vector<BYTE> &out)
+MMRESULT snapshot_fmt(const WAVEFORMATEX_ *f, std::vector<BYTE> &out)
 {
-    if (!f || !tt_mem_readable(f, 16)) return false;
-    WORD tag = 0;
-    memcpy(&tag, &f->wFormatTag, sizeof tag);
-    if (tag == 1) {
-        out.assign(sizeof(WAVEFORMATEX_), 0);
-        memcpy(out.data(), f, 16);
-        return true;
-    }
-    if (!tt_mem_readable(f, sizeof(WAVEFORMATEX_))) return false;
+    if (!f) return MMSYSERR_INVALPARAM;
     WAVEFORMATEX_ hdr{};
-    memcpy(&hdr, f, sizeof hdr);
-    tag = hdr.wFormatTag;
+    if (!tt_peek_copy(&hdr, f, 16)) return MMSYSERR_INVALPARAM;
+    if (hdr.wFormatTag == 1) {
+        out.clear();
+        if (!tt::try_vec_grow(out, sizeof(WAVEFORMATEX_))) return MMSYSERR_NOMEM;
+        out.assign(sizeof(WAVEFORMATEX_), 0);
+        memcpy(out.data(), &hdr, 16);
+        return MMSYSERR_NOERROR;
+    }
+    if (!tt_peek_copy(&hdr, f, sizeof hdr)) return MMSYSERR_INVALPARAM;
+    WORD tag = hdr.wFormatTag;
     WORD cb = hdr.cbSize;
     size_t need = sizeof(WAVEFORMATEX_);
     if (tag == 0xFFFE && cb >= 22) {
@@ -527,12 +527,19 @@ bool snapshot_fmt(const WAVEFORMATEX_ *f, std::vector<BYTE> &out)
                 tag == tt_acm::TAG_IMA || tag == tt_acm::TAG_MSADPCM) && cb) {
         need = sizeof(WAVEFORMATEX_) + (size_t)cb;
     }
-    if (need > sizeof(WAVEFORMATEX_) && !tt_mem_readable(f, need)) return false;
+    if (need > sizeof(WAVEFORMATEX_) && !tt_mem_readable(f, need)) return MMSYSERR_INVALPARAM;
+    out.clear();
+    if (!tt::try_vec_grow(out, need)) return MMSYSERR_NOMEM;
     out.resize(need);
-    memcpy(out.data(), f, need);
+    if (need > sizeof(WAVEFORMATEX_) &&
+        !tt_peek_copy(out.data() + sizeof(WAVEFORMATEX_), (const BYTE *)f + sizeof(WAVEFORMATEX_),
+                      need - sizeof(WAVEFORMATEX_))) {
+        out.clear();
+        return MMSYSERR_INVALPARAM;
+    }
     /* Preserve snapshotted header fields in case guest raced between probes */
     memcpy(out.data(), &hdr, sizeof hdr);
-    return true;
+    return MMSYSERR_NOERROR;
 }
 
 /* waveOutOpen/waveInOpen's verdict on a format, as Windows gives it (the validate_fmt of Wine's
@@ -634,6 +641,7 @@ void pump(wave_out *w, std::vector<WAVEHDR_ *> &done)
     uint64_t pad_bytes = (uint64_t)pad * w->ep_align;
     uint64_t played = w->copied_bytes > pad_bytes ? w->copied_bytes - pad_bytes : 0;
     while (!w->pending.empty() && w->pending.front().second <= played) {
+        if (!tt::try_vec_grow(done, done.size() + 1u)) break;
         WAVEHDR_ *h = w->pending.front().first;
         w->pending.pop_front();
         /* pending headers are copied and outside any running loop: they sit before w->cur */
@@ -943,7 +951,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (!fmt) return MMSYSERR_INVALPARAM;
     tt_guest_need(fmt, 16);
     std::vector<BYTE> fmt_buf;
-    if (!snapshot_fmt(fmt, fmt_buf)) return MMSYSERR_INVALPARAM;
+    if (MMRESULT sr = snapshot_fmt(fmt, fmt_buf)) return sr;
     const WAVEFORMATEX_ *sfmt = (const WAVEFORMATEX_ *)fmt_buf.data();
     if (id == WAVE_MAPPER ? !num_devs(eRender_) : id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;   /* no device: no mapper either */
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
@@ -1460,7 +1468,7 @@ void in_callback(wave_in *w, UINT msg, DWORD_PTR p1)
 void in_complete(WAVEHDR_ *h, std::vector<WAVEHDR_ *> &done)
 {
     hdr_done(h);
-    done.push_back(h);
+    if (tt::try_vec_grow(done, done.size() + 1u)) done.push_back(h);
 }
 /* moves recorded packets into the queued headers (lock held); data without a header is lost, like
  * on Windows, but still counts for the position */
@@ -1502,7 +1510,12 @@ void in_pump(wave_in *w, std::vector<WAVEHDR_ *> &done)
                 tt_poke(&q.hdr->dwBytesRecorded, q.rec);
                 /* full, or the program has freed its buffer: back with what it holds, the recording goes on in the next one
                  * (inferred, Windows not recorded) */
-                if (!ok || q.rec >= q.len) { WAVEHDR_ *h = q.hdr; w->queue.pop_front(); in_complete(h, done); }
+                if (!ok || q.rec >= q.len) {
+                    if (!tt::try_vec_grow(done, done.size() + 1u)) break;
+                    WAVEHDR_ *h = q.hdr;
+                    w->queue.pop_front();
+                    in_complete(h, done);
+                }
             }
         }
         w->capture->ReleaseBuffer(frames);
@@ -1665,7 +1678,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     UINT n = num_devs(eCapture_);
     std::vector<BYTE> fmt_buf;
-    if (!snapshot_fmt(fmt, fmt_buf)) return MMSYSERR_INVALPARAM;
+    if (MMRESULT sr = snapshot_fmt(fmt, fmt_buf)) return sr;
     const WAVEFORMATEX_ *sfmt = (const WAVEFORMATEX_ *)fmt_buf.data();
     if (id == WAVE_MAPPER ? !n : id >= n) return id == WAVE_MAPPER ? MMSYSERR_NODRIVER : MMSYSERR_BADDEVICEID;
     if (MMRESULT r = check_format(sfmt, flags & WAVE_FORMAT_DIRECT)) return r;
@@ -1920,6 +1933,9 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
             tt::ScopedLock l(w->lock);
             if (w->started) { in_pump(w, *done); w->started = false; need_stop = true; }
             cl = w->client;
+            size_t want = 0;
+            if (tt::checked_add(done->size(), w->queue.size(), &want))
+                (void)tt::try_vec_grow(*done, want);
             for (auto &q : w->queue) in_complete(q.hdr, *done);
             w->queue.clear();
             w->bytes = 0;

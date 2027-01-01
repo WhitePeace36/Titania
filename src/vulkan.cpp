@@ -22,6 +22,7 @@
 #include "util/handle_rights.h"
 #include "util/guest_copy.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/peek_len.h"
 #include "util/named_object.h"
@@ -2899,6 +2900,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                     free(exts);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
+                if (!tt::try_deque_push_ok(dbg_utils_copies)) {
+                    for (cb_wrap *pw : ci_wraps) free(pw);
+                    free(exts);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
                 dbg_utils_copies.push_back(du);
                 auto &d = dbg_utils_copies.back();
                 d.pNext = NULL;
@@ -2916,6 +2922,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             } else if (hdr.sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT) {
                 VkDebugReportCallbackCreateInfoEXT dr;
                 if (!vk_read_val((const VkDebugReportCallbackCreateInfoEXT *)s, &dr)) {
+                    for (cb_wrap *pw : ci_wraps) free(pw);
+                    free(exts);
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                if (!tt::try_deque_push_ok(dbg_report_copies)) {
                     for (cb_wrap *pw : ci_wraps) free(pw);
                     free(exts);
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -3720,16 +3731,14 @@ template <typename B> static bool ext_append_cloned_pnext(const VkBaseInStructur
     return true;
 }
 
-static void ext_copy_win32_name(LPCWSTR src, std::u16string *out)
+static bool ext_copy_win32_name(LPCWSTR src, std::u16string *out)
 {
     out->clear();
-    if (!src) return;
-    for (size_t i = 0; i < 1024; i++) {
-        WCHAR ch = 0;
-        if (!vk_read_val(src + i, &ch)) { out->clear(); return; }
-        if (!ch) break;
-        out->push_back((char16_t)ch);
-    }
+    if (!src) return true;
+    tt_probe_str_status st = tt_peek_cstr_u16(src, *out, SIZE_MAX, false);
+    if (st == TT_PROBE_STR_OK) return true;
+    out->clear();
+    return st != TT_PROBE_STR_OOM;
 }
 
 static void ext_copy_sa(const void *sa, bool *inherit, std::vector<BYTE> *sd_raw)
@@ -3802,6 +3811,7 @@ static VkResult ext_image_format_props2_impl(PFN_vkGetPhysicalDeviceImageFormatP
                 if (!vk_read_val((const VkPhysicalDeviceExternalImageFormatInfo *)s, &ext)) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 ext.pNext = NULL;
                 if (ext.handleType & WIN32_MEM_ALL_BITS) ext.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                if (!tt::try_deque_push_ok(ext_copies)) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 ext_copies.push_back(ext);
                 auto &e = ext_copies.back();
                 *tail = &e; tail = &e.pNext;
@@ -4121,6 +4131,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
             if (!vk_read_val((const VkExternalMemoryImageCreateInfo *)s, &e)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             e.pNext = NULL;
             e.handleTypes = mem_types_to_host(e.handleTypes);
+            if (!tt::try_deque_push_ok(ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             ext_copies.push_back(e);
             auto &stored = ext_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4131,6 +4142,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
                 VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL,
                 (nv.handleTypes & NV_MEM_ALL_BITS) ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
             };
+            if (!tt::try_deque_push_ok(ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             ext_copies.push_back(e);
             auto &stored = ext_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4205,6 +4217,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
             if (!vk_read_val((const VkExternalMemoryBufferCreateInfo *)s, &e)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             e.pNext = NULL;
             e.handleTypes = mem_types_to_host(e.handleTypes);
+            if (!tt::try_deque_push_ok(ext_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             ext_copies.push_back(e);
             auto &stored = ext_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4301,6 +4314,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
                 meta.export_types |= (orig_ht & WIN32_MEM_ALL_BITS);
             }
             e.handleTypes = mem_types_to_host(e.handleTypes);
+            if (!tt::try_deque_push_ok(exp_copies)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             exp_copies.push_back(e);
             auto &stored = exp_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4317,6 +4331,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
                 VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL,
                 has_nv ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
             };
+            if (!tt::try_deque_push_ok(exp_copies)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             exp_copies.push_back(e);
             auto &stored = exp_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4324,7 +4339,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             VkExportMemoryWin32HandleInfoKHR_ ew;
             if (!vk_read_val((const VkExportMemoryWin32HandleInfoKHR_ *)s, &ew)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             track_mem = true;
-            ext_copy_win32_name(ew.name, &meta.name);
+            if (!ext_copy_win32_name(ew.name, &meta.name)) { cleanup_imp(); zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             meta.access = ew.dwAccess;
             ext_copy_sa(ew.pAttributes, &meta.inherit, &meta.sd_raw);
             /* stripped from host pNext chain */
@@ -4550,6 +4565,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             uint32_t orig_ht = (uint32_t)e.handleTypes;
             if (orig_ht & WIN32_SEM_ALL_BITS) meta.export_types |= (orig_ht & WIN32_SEM_ALL_BITS);
             e.handleTypes = sem_types_to_host(e.handleTypes);
+            if (!tt::try_deque_push_ok(exp_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             exp_copies.push_back(e);
             auto &stored = exp_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4557,7 +4573,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             VkExportSemaphoreWin32HandleInfoKHR_ ew;
             if (!vk_read_val((const VkExportSemaphoreWin32HandleInfoKHR_ *)s, &ew)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             has_export_win32 = true;
-            ext_copy_win32_name(ew.name, &meta.name);
+            if (!ext_copy_win32_name(ew.name, &meta.name)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             meta.access = ew.dwAccess;
             ext_copy_sa(ew.pAttributes, &meta.inherit, &meta.sd_raw);
         } else {
@@ -4766,6 +4782,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             uint32_t orig_ht = (uint32_t)e.handleTypes;
             if (orig_ht & WIN32_FENCE_ALL_BITS) meta.export_types |= (orig_ht & WIN32_FENCE_ALL_BITS);
             e.handleTypes = fence_types_to_host(e.handleTypes);
+            if (!tt::try_deque_push_ok(exp_copies)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             exp_copies.push_back(e);
             auto &stored = exp_copies.back();
             *tail = &stored; tail = &stored.pNext;
@@ -4773,7 +4790,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             VkExportFenceWin32HandleInfoKHR_ ew;
             if (!vk_read_val((const VkExportFenceWin32HandleInfoKHR_ *)s, &ew)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             has_export_win32 = true;
-            ext_copy_win32_name(ew.name, &meta.name);
+            if (!ext_copy_win32_name(ew.name, &meta.name)) { zero_out(); return VK_ERROR_OUT_OF_HOST_MEMORY; }
             meta.access = ew.dwAccess;
             ext_copy_sa(ew.pAttributes, &meta.inherit, &meta.sd_raw);
         } else if (!ext_append_cloned_pnext(s, bufs, &tail)) {
@@ -5198,8 +5215,7 @@ static tt_object *ext_pin_imported_nt(HANDLE handle, const WCHAR *name)
     }
     if (!name) return nullptr;
     std::u16string wname;
-    ext_copy_win32_name(name, &wname);
-    if (wname.empty()) return nullptr;
+    if (!ext_copy_win32_name(name, &wname) || wname.empty()) return nullptr;
     const char16_t *s = wname.data();
     size_t n = wname.size();
     bool is_global = false;
@@ -5225,17 +5241,26 @@ static tt_object *ext_pin_imported_nt(HANDLE handle, const WCHAR *name)
             size_t d = 0;
             while (d < n && s[d] >= u'0' && s[d] <= u'9') d++;
             if (!d || d >= n || s[d] != u'\\') return nullptr;
-            std::u16string sess(s, d);
+            const char16_t *sess = s;
             s += d; n -= d;
             if (!has_pfx(s, n, "\\BaseNamedObjects\\", &plen)) return nullptr;
             s += plen; n -= plen;
-            prefix = u"Session\\" + sess + u"\\";
+            size_t pneed = 0;
+            if (!tt::checked_add(d, (size_t)9u, &pneed) || !tt::try_str_reserve(prefix, pneed)) return nullptr;
+            prefix.assign(u"Session\\");
+            prefix.append(sess, d);
+            prefix.push_back(u'\\');
         } else return nullptr;
     } else if (has_pfx(s, n, "Global\\", &plen)) { is_global = true; s += plen; n -= plen; }
     else if (has_pfx(s, n, "Local\\", &plen)) { s += plen; n -= plen; }
     if (!n) return nullptr;
     for (size_t i = 0; i < n; i++) if (s[i] == u'\\') return nullptr;
-    std::u16string u16 = is_global ? u"Global\\" : prefix;
+    std::u16string u16;
+    const char16_t *pfx_p = is_global ? u"Global\\" : prefix.data();
+    size_t pfx_n = is_global ? 7u : prefix.size();
+    size_t un = 0;
+    if (!tt::checked_add(pfx_n, n, &un) || un > (size_t)INT_MAX || !tt::try_str_reserve(u16, un)) return nullptr;
+    u16.assign(pfx_p, pfx_n);
     u16.append(s, n);
     char *utf8 = tt_w2u((const WCHAR *)u16.data(), (int)u16.size());
     if (!utf8) return nullptr;

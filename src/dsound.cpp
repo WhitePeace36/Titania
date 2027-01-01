@@ -333,30 +333,35 @@ std::vector<BYTE> copy_format(const WAVEFORMATEX *w)
  * 40 bytes (leaving cbSize intact for parse_format); other tags read 18 + cbSize only when allow_extra is true. */
 HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allow_extra)
 {
-    if (!w || !tt_mem_readable(w, sizeof(WAVEFORMATEX))) return DSERR_INVALIDPARAM;
+    if (!w) return DSERR_INVALIDPARAM;
     WAVEFORMATEX hdr = {};
-    memcpy(&hdr, w, sizeof(hdr));
-    asm volatile("" : "+m"(hdr));
+    if (!tt_peek_copy(&hdr, w, sizeof(hdr))) return DSERR_INVALIDPARAM;
     if (hdr.wFormatTag == 1 || hdr.wFormatTag == 3) {
         hdr.cbSize = 0;
+        out.clear();
+        if (!tt::try_vec_grow(out, sizeof(hdr))) return DSERR_OUTOFMEMORY;
         out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
         return DS_OK_;
     }
     if (hdr.wFormatTag == 0xFFFE) {
         if (hdr.cbSize < 22) {
+            out.clear();
+            if (!tt::try_vec_grow(out, sizeof(hdr))) return DSERR_OUTOFMEMORY;
             out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
             return DS_OK_;
         }
-        const BYTE *extra = (const BYTE *)w + sizeof(WAVEFORMATEX);
-        if (!tt_mem_readable(extra, 22)) return DSERR_INVALIDPARAM;
         WAVEFORMATEXTENSIBLE ext = {};
         ext.Format = hdr;
-        memcpy((BYTE *)&ext + sizeof(WAVEFORMATEX), extra, 22);
-        asm volatile("" : "+m"(ext));
+        if (!tt_peek_copy((BYTE *)&ext + sizeof(WAVEFORMATEX), (const BYTE *)w + sizeof(WAVEFORMATEX), 22))
+            return DSERR_INVALIDPARAM;
+        out.clear();
+        if (!tt::try_vec_grow(out, sizeof(ext))) return DSERR_OUTOFMEMORY;
         out.assign((const BYTE *)&ext, (const BYTE *)&ext + sizeof(ext));
         return DS_OK_;
     }
     if (!allow_extra || !hdr.cbSize) {
+        out.clear();
+        if (!tt::try_vec_grow(out, sizeof(hdr))) return DSERR_OUTOFMEMORY;
         out.assign((const BYTE *)&hdr, (const BYTE *)&hdr + sizeof(hdr));
         return DS_OK_;
     }
@@ -364,10 +369,13 @@ HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allo
     if (!tt_mem_readable(extra, hdr.cbSize)) return DSERR_INVALIDPARAM;
     size_t total = sizeof(WAVEFORMATEX) + (size_t)hdr.cbSize;
     out.clear();
-    if (total > out.capacity() && !tt::try_alloc_probe(total)) return DSERR_OUTOFMEMORY;
+    if (!tt::try_vec_grow(out, total)) return DSERR_OUTOFMEMORY;
     out.resize(total);
     memcpy(out.data(), &hdr, sizeof(hdr));
-    memcpy(out.data() + sizeof(WAVEFORMATEX), extra, hdr.cbSize);
+    if (!tt_peek_copy(out.data() + sizeof(WAVEFORMATEX), extra, hdr.cbSize)) {
+        out.clear();
+        return DSERR_INVALIDPARAM;
+    }
     return DS_OK_;
 }
 
@@ -541,8 +549,13 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
     if (hr == S_OK) hr = client->GetBufferSize(&bufsize);
     if (hr == S_OK) hr = client->GetService(IID_IAudioRenderClient_, (void **)&render);
     if (hr != S_OK) { tt_log("dsound: cannot open the WASAPI stream (0x%08x)\n", (unsigned)hr); return DSERR_NODRIVER; }
-    mix.assign((size_t)bufsize * ch, 0.0f);
-    tmp.assign((size_t)bufsize * MAX_CH, 0.0f);
+    size_t mix_n = 0, tmp_n = 0;
+    if (!tt::checked_mul((size_t)bufsize, (size_t)ch, &mix_n) ||
+        !tt::checked_mul((size_t)bufsize, (size_t)MAX_CH, &tmp_n) ||
+        !tt::try_vec_grow(mix, mix_n) || !tt::try_vec_grow(tmp, tmp_n))
+        return DSERR_OUTOFMEMORY;
+    mix.assign(mix_n, 0.0f);
+    tmp.assign(tmp_n, 0.0f);
     /* speaker layout */
     static const struct { DWORD bit; float deg; } spk[] = {
         { 0x1, -30 }, { 0x2, 30 }, { 0x4, 0 }, { 0x10, -110 }, { 0x20, 110 }, { 0x40, -15 }, { 0x80, 15 }, { 0x100, 180 },
@@ -560,7 +573,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
     if (!nspk) { spk_ch[0] = 0; spk_az[0] = 0; nspk = 1; }
     for (unsigned i = 1; i < nspk; i++)   /* sort by azimuth */
         for (unsigned j = i; j > 0 && spk_az[j - 1] > spk_az[j]; j--) { std::swap(spk_az[j - 1], spk_az[j]); std::swap(spk_ch[j - 1], spk_ch[j]); }
-    buffers.reserve(64);
+    (void)tt::try_vec_grow(buffers, buffers.size() + 64);
     (void)tt::try_vec_grow(pend, pend.size() + 64);
     (void)tt::try_vec_grow(recalc_jobs, recalc_jobs.size() + 64);
     client->Start();

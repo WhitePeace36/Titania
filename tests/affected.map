@@ -29017,3 +29017,15 @@ src/kernelbase_win10_sec.cpp           ^test_h72_p0_av_stl_1440\b
 src/t2embed.cpp                        ^test_h72_p0_av_stl_1440\b
 src/upnp.cpp                           ^test_h72_p0_av_stl_1440\b
 tests/test_h72_p0_av_stl_1440.c        ^test_h72_p0_av_stl_1440\b
+src/winmm_wave.cpp                     ^test_h73_p1_wsi_1440\b
+src/opengl.cpp                         ^test_h73_p1_wsi_1440\b
+src/vulkan.cpp                         ^test_h73_p1_wsi_1440\b
+src/d3dkmt.cpp                         ^test_h73_p1_wsi_1440\b
+src/dinput.cpp                         ^test_h73_p1_wsi_1440\b
+src/dsound_internal.h                  ^test_h73_p1_wsi_1440\b
+src/dsound.cpp                         ^test_h73_p1_wsi_1440\b
+src/dsound_ds.cpp                      ^test_h73_p1_wsi_1440\b
+src/dsound_capture.cpp                 ^test_h73_p1_wsi_1440\b
+src/audio.cpp                          ^test_h73_p1_wsi_1440\b
+src/xaudio2_hrtf.cpp                   ^test_h73_p1_wsi_1440\b
+tests/test_h73_p1_wsi_1440.c           ^test_h73_p1_wsi_1440\b

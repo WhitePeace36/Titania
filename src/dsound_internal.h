@@ -395,6 +395,18 @@ struct DsLock {
                 tt_nosuspend_leave(); tt_nosuspend_enter();
                 continue;
             }
+            if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_thread_has_teb()) {
+                /* Nested region (tt_nosuspend > 1): promote susp_in 2 -> 4 and ack monotonically. */
+                tt_thread *t = tt_current();
+                uint32_t two = 2u;
+                if (__atomic_compare_exchange_n(&t->susp_in, &two, 4u, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    uint32_t req = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+                    uint32_t ack = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE);
+                    while ((int32_t)(ack - req) < 0 &&
+                           !__atomic_compare_exchange_n(&t->susp_ack, &ack, req, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) { }
+                    tt_futex_wake(&t->susp_ack, 0x7FFFFFFF);
+                }
+            }
             if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 2u)
                 tt_futex_wait(lk, 2u, NULL);
             __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;

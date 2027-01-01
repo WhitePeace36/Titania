@@ -2635,17 +2635,17 @@ public:
                             if (!tt::checked_mul((size_t)pe.eff.cAxes, sizeof(DWORD), &ax_bytes) ||
                                 !tt::checked_mul((size_t)pe.eff.cAxes, sizeof(LONG), &dir_bytes) ||
                                 ax_bytes > csz - off) return false;
-                            if (ax_bytes && !tt::try_alloc_probe(ax_bytes)) { parse_oom = true; return false; }
+                            if (ax_bytes && !tt::try_vec_grow(pe.axes, pe.eff.cAxes)) { parse_oom = true; return false; }
                             pe.axes.resize(pe.eff.cAxes);
                             if (ax_bytes) memcpy(pe.axes.data(), p + pos + off, ax_bytes);
                             off += ax_bytes;
                             if (dir_bytes > csz - off) return false;
-                            if (dir_bytes && !tt::try_alloc_probe(dir_bytes)) { parse_oom = true; return false; }
+                            if (dir_bytes && !tt::try_vec_grow(pe.dirs, pe.eff.cAxes)) { parse_oom = true; return false; }
                             pe.dirs.resize(pe.eff.cAxes);
                             if (dir_bytes) memcpy(pe.dirs.data(), p + pos + off, dir_bytes);
                             off += dir_bytes;
                             if (pe.eff.cbTypeSpecificParams > csz - off) return false;
-                            if (pe.eff.cbTypeSpecificParams && !tt::try_alloc_probe(pe.eff.cbTypeSpecificParams)) { parse_oom = true; return false; }
+                            if (pe.eff.cbTypeSpecificParams && !tt::try_vec_grow(pe.spec, pe.eff.cbTypeSpecificParams)) { parse_oom = true; return false; }
                             pe.spec.resize(pe.eff.cbTypeSpecificParams);
                             if (pe.eff.cbTypeSpecificParams) memcpy(pe.spec.data(), p + pos + off, pe.eff.cbTypeSpecificParams);
                             has_data = true;
@@ -2779,7 +2779,7 @@ public:
                             !take_data(ax_bytes, &ap) || !take_data(dir_bytes, &dp)) {
                             ok_eff = false;
                         } else {
-                            if (!tt::try_alloc_probe(ax_bytes) || !tt::try_alloc_probe(dir_bytes)) {
+                            if (!tt::try_vec_grow(pe.axes, pe.eff.cAxes) || !tt::try_vec_grow(pe.dirs, pe.eff.cAxes)) {
                                 delete effects;
                                 return DIERR_OUTOFMEMORY;
                             }
@@ -2794,7 +2794,7 @@ public:
                         if (!take_data((size_t)pe.eff.cbTypeSpecificParams, &sp)) {
                             ok_eff = false;
                         } else {
-                            if (!tt::try_alloc_probe((size_t)pe.eff.cbTypeSpecificParams)) {
+                            if (!tt::try_vec_grow(pe.spec, pe.eff.cbTypeSpecificParams)) {
                                 delete effects;
                                 return DIERR_OUTOFMEMORY;
                             }

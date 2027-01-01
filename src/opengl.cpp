@@ -2041,7 +2041,13 @@ static void gl_record_fbos(GLsizei n, const GLuint *ids)
     tt::guest_array<GLuint, 16> copy((size_t)n);
     if (!copy.p || !copy.read(ids, (size_t)n)) return;
     if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API) gl_mark_group_obj(cur_ctx->group.get());
-    for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) cur_ctx->gen_fbos.insert(id);
+    for (GLsizei i = 0; i < n; i++) if (GLuint id = copy.p[i]) {
+        if (!cur_ctx->gen_fbos.count(id) && !tt::try_hash_insert_probe(cur_ctx->gen_fbos)) {
+            gl_set_pending_error(GL_OUT_OF_MEMORY);
+            break;
+        }
+        cur_ctx->gen_fbos.insert(id);
+    }
 }
 static bool gl_erase_fbos(GLsizei n, const GLuint *ids)
 {

@@ -582,9 +582,14 @@ std::vector<DsDevInfo> ds_devices()
                 if (endpoint_guid(d, &e.guid, &name) && d->GetId(&id) == S_OK) {
                     e.flow = flow; e.wave_id = i;   /* winmm numbers its devices in the same order */
                     const WCHAR *nm = name ? name : (const WCHAR *)u"";
-                    e.name.assign(nm, nm + tt_wcslen(nm) + 1);
-                    e.id.assign(id, id + tt_wcslen(id) + 1);
-                    out.push_back(std::move(e));
+                    size_t nlen = tt_wcslen(nm) + 1;
+                    size_t ilen = tt_wcslen(id) + 1;
+                    if (tt::try_vec_grow(e.name, nlen) && tt::try_vec_grow(e.id, ilen) &&
+                        tt::try_vec_grow(out, out.size() + 1u)) {
+                        e.name.assign(nm, nm + nlen);
+                        e.id.assign(id, id + ilen);
+                        out.push_back(std::move(e));
+                    }
                 }
                 tt_CoTaskMemFree(name);
                 tt_CoTaskMemFree(id);

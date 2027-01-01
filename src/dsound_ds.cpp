@@ -624,6 +624,17 @@ HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
         Dev e = {};
         if (c->Item(i, &d) != S_OK) continue;
         if (endpoint_guid(d, &e.guid, &e.name) && d->GetId(&e.id) == S_OK) {
+            if (!tt::try_vec_grow(st->list, st->list.size() + 1u)) {
+                tt_CoTaskMemFree(e.name);
+                tt_CoTaskMemFree(e.id);
+                d->Release();
+                if (def) def->Release();
+                c->Release();
+                en->Release();
+                st->drain_list();
+                delete st;
+                return DSERR_OUTOFMEMORY;
+            }
             if (have_def && e.guid == defguid) st->list.insert(st->list.begin(), e);   /* the default device comes first */
             else st->list.push_back(e);
         } else tt_CoTaskMemFree(e.name);
