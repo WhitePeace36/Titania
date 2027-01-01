@@ -7405,6 +7405,7 @@ class Writer final : public IWMWriter_ {
         {
             for (auto &p : w_->pre_states_) if (p.input == input) return &p;
             if (!create) return nullptr;
+            if (!tt::try_vec_grow(w_->pre_states_, w_->pre_states_.size() + 1u)) return nullptr;
             w_->pre_states_.push_back({ input, 0, false });
             return &w_->pre_states_.back();
         }
@@ -7415,7 +7416,9 @@ class Writer final : public IWMWriter_ {
         {
             if (passes > 1) return E_INVALIDARG;
             tt::UnwindLock l(w_->core_.lock);
-            find_pre(input, true)->passes = passes;
+            PreState *ps = find_pre(input, true);
+            if (!ps) return E_OUTOFMEMORY;
+            ps->passes = passes;
             return S_OK;
         }
         HRESULT WINAPI BeginPreprocessingPass(DWORD input, DWORD) override

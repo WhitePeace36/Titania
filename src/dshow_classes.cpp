@@ -3147,8 +3147,11 @@ static void collect_wasapi_audio_devices(int flow, const GUID &cat, std::vector<
                     dev->Release();
                     const size_t dot = name.find(u"}.");
                     if (dot == std::u16string::npos) continue;
-                    for (const char16_t *kind : { u"\\wave:", u"\\DirectSound:" })
-                        if (auto *m = moniker_of_name(u"@device:sw:" + guid_to_u16(cat) + kind + name.substr(dot + 2))) out.push_back(m);
+                    for (const char16_t *kind : { u"\\wave:", u"\\DirectSound:" }) {
+                        if (auto *m = moniker_of_name(u"@device:sw:" + guid_to_u16(cat) + kind + name.substr(dot + 2))) {
+                            if (!tt::try_vec_grow(out, out.size() + 1u)) m->Release(); else out.push_back(m);
+                        }
+                    }
                     continue;
                 }
                 tt_wasapi::IPropertyStore *ps = nullptr;
@@ -3165,15 +3168,32 @@ static void collect_wasapi_audio_devices(int flow, const GUID &cat, std::vector<
                     name = u"PipeWire Audio Input";
                 }
                 std::vector<PropEntry> extra;
-                extra.push_back({ u"WaveInID", VT_I4, {}, (LONG)i });
-                DeviceMonikerImpl *m = make_filter_moniker(cat, CLSID_AudioRecord, name, std::move(extra));
-                if (m) out.push_back(m);
+                if (tt::try_vec_grow(extra, 1u)) {
+                    extra.push_back({ u"WaveInID", VT_I4, {}, (LONG)i });
+                    if (DeviceMonikerImpl *m = make_filter_moniker(cat, CLSID_AudioRecord, name, std::move(extra))) {
+                        if (!tt::try_vec_grow(out, out.size() + 1u)) m->Release(); else out.push_back(m);
+                    }
+                }
                 dev->Release();
             }
         }
         coll->Release();
     }
     en->Release();
+}
+
+static bool try_push_moniker(std::vector<DeviceMonikerImpl *> &out, DeviceMonikerImpl *m)
+{
+    if (!m) return false;
+    if (!tt::try_vec_grow(out, out.size() + 1u)) { m->Release(); return false; }
+    out.push_back(m);
+    return true;
+}
+
+static void release_monikers(std::vector<DeviceMonikerImpl *> &out)
+{
+    for (auto *m : out) if (m) m->Release();
+    out.clear();
 }
 
 /* Enumerate installed VFW video compressors via msvfw32!ICInfo for CLSID_VideoCompressorCategory */
@@ -3229,11 +3249,13 @@ static void collect_vfw_video_compressors(const GUID &cat, std::vector<DeviceMon
         std::u16string disp = u"@device:cm:" + cat_s + u"\\" + fcc_s;
         std::u16string cls_s = guid_to_u16(CLSID_AVICo);
         std::vector<PropEntry> props;
-        props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
-        props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
-        props.push_back({ u"FccHandler", VT_BSTR, fcc_s, 0 });
-        if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, CLSID_AVICo, std::move(disp), std::move(props)))
-            out.push_back(m);
+        if (tt::try_vec_grow(props, 3u)) {
+            props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
+            props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
+            props.push_back({ u"FccHandler", VT_BSTR, fcc_s, 0 });
+            if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, CLSID_AVICo, std::move(disp), std::move(props)))
+                try_push_moniker(out, m);
+        }
     }
 }
 
@@ -3252,7 +3274,7 @@ static void collect_dmo_monikers(const GUID &dmo_cat, std::vector<DeviceMonikerI
         if (en->Next(1, &clsid, &name, &got) != S_OK || got == 0) break;
         std::u16string disp = u"@device:dmo:" + guid_to_u16(clsid) + cat_s;
         if (auto *m = new (std::nothrow) DeviceMonikerImpl(dmo_cat, clsid, std::move(disp), {}, true))
-            out.push_back(m);
+            try_push_moniker(out, m);
         if (name) tt_CoTaskMemFree(name);
     }
     en->Release();
@@ -3305,7 +3327,7 @@ static void collect_reg_sw_instances(const GUID &cat, std::vector<DeviceMonikerI
             GUID parsed = GUID_NULL_;
             if (sub_s.size() == 38) parse_guid_u16(sub_s, 0, &parsed);
             if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, parsed, std::move(disp), {}))
-                out.push_back(m);
+                try_push_moniker(out, m);
         }
     }
 }
@@ -3334,14 +3356,20 @@ public:
         memcpy(&cat, &clsidDeviceClass, sizeof(GUID));
 
         std::vector<DeviceMonikerImpl *> list;
+        auto push_or_oom = [&](DeviceMonikerImpl *m) -> bool {
+            if (!m) return true;
+            if (try_push_moniker(list, m)) return true;
+            release_monikers(list);
+            return false;
+        };
         if (cat == CLSID_AudioRendererCategory) {
             purge_auto_cm_keys_for_cat(cat);
-            if (auto *m = make_filter_moniker(cat, CLSID_DSoundRender, u"Default DirectSound Device",
-                                              { { u"WaveOutId", VT_I4, {}, -1 } }))
-                list.push_back(m);
-            if (auto *m = make_filter_moniker(cat, CLSID_AudioRender, u"Default WaveOut Device",
-                                              { { u"WaveOutId", VT_I4, {}, -1 } }))
-                list.push_back(m);
+            if (!push_or_oom(make_filter_moniker(cat, CLSID_DSoundRender, u"Default DirectSound Device",
+                                                 { { u"WaveOutId", VT_I4, {}, -1 } })))
+                return E_OUTOFMEMORY;
+            if (!push_or_oom(make_filter_moniker(cat, CLSID_AudioRender, u"Default WaveOut Device",
+                                                 { { u"WaveOutId", VT_I4, {}, -1 } })))
+                return E_OUTOFMEMORY;
             collect_wasapi_audio_devices(0 /* eRender */, cat, list);
             pthread_mutex_lock(&g_reg_lock);
             seed_builtin_filters_locked();
@@ -3351,21 +3379,24 @@ public:
                 if (e.category == cat && !try_push_filter_entry(snap, e)) { snap_oom = true; break; }
             }
             pthread_mutex_unlock(&g_reg_lock);
-            if (snap_oom) { for (auto *m : list) m->Release(); return E_OUTOFMEMORY; }
+            if (snap_oom) { release_monikers(list); return E_OUTOFMEMORY; }
             for (const auto &e : snap) {
                 std::vector<PropEntry> extra;
                 std::vector<BYTE> fdata = make_filter_data_for_entry(e);
-                if (!fdata.empty())
+                if (!fdata.empty()) {
+                    if (!tt::try_vec_grow(extra, 1u)) { release_monikers(list); return E_OUTOFMEMORY; }
                     extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size()) });
-                if (auto *m = make_filter_moniker(cat, e.clsid, e.name, std::move(extra), false)) list.push_back(m);
+                }
+                if (!push_or_oom(make_filter_moniker(cat, e.clsid, e.name, std::move(extra), false)))
+                    return E_OUTOFMEMORY;
             }
             collect_reg_sw_instances(cat, list);
         } else if (cat == CLSID_AudioInputDeviceCategory) {
             collect_wasapi_audio_devices(1 /* eCapture */, cat, list);
             if (list.empty()) {
-                if (auto *m = make_filter_moniker(cat, CLSID_AudioRecord, u"Default Audio Capture Device",
-                                                  { { u"WaveInID", VT_I4, {}, 0 } }))
-                    list.push_back(m);
+                if (!push_or_oom(make_filter_moniker(cat, CLSID_AudioRecord, u"Default Audio Capture Device",
+                                                     { { u"WaveInID", VT_I4, {}, 0 } })))
+                    return E_OUTOFMEMORY;
             }
         } else if (cat == CLSID_VideoInputDeviceCategory) {
             for (const auto &cam : tt_cam::enumerate()) {
@@ -3373,16 +3404,17 @@ public:
                 std::u16string sym_u16 = tt_utf8_to_u16(cam.symlink);
                 std::u16string dev_u16 = tt_utf8_to_u16(cam.dev_path);
                 std::vector<PropEntry> extra;
+                if (!tt::try_vec_grow(extra, 2u)) { release_monikers(list); return E_OUTOFMEMORY; }
                 extra.push_back({ u"DevicePath", VT_BSTR, sym_u16, 0 });
                 extra.push_back({ u"V4L2Path", VT_BSTR, dev_u16, 0 });
-                if (auto *m = make_filter_moniker(cat, CLSID_VfwCapture, name_u16, std::move(extra)))
-                    list.push_back(m);
+                if (!push_or_oom(make_filter_moniker(cat, CLSID_VfwCapture, name_u16, std::move(extra))))
+                    return E_OUTOFMEMORY;
             }
             collect_reg_sw_instances(cat, list);
         } else if (cat == CLSID_MidiRendererCategory) {
-            if (auto *m = make_filter_moniker(cat, CLSID_AudioRender, u"Default MidiOut Device",
-                                              { { u"MidiOutId", VT_I4, {}, 0 } }))
-                list.push_back(m);
+            if (!push_or_oom(make_filter_moniker(cat, CLSID_AudioRender, u"Default MidiOut Device",
+                                                 { { u"MidiOutId", VT_I4, {}, 0 } })))
+                return E_OUTOFMEMORY;
         } else if (cat == CLSID_ActiveMovieCategories) {
             struct CatInfo { const GUID *id; const char16_t *name; };
             static const CatInfo cats[] = {
@@ -3395,7 +3427,8 @@ public:
                 { &CLSID_MidiRendererCategory,     u"Midi Renderers" },
             };
             for (const auto &c : cats) {
-                if (auto *m = make_filter_moniker(cat, *c.id, c.name)) list.push_back(m);
+                if (!push_or_oom(make_filter_moniker(cat, *c.id, c.name)))
+                    return E_OUTOFMEMORY;
             }
         } else if (cat == CLSID_VideoCompressorCategory) {
             collect_vfw_video_compressors(cat, list);
@@ -3407,9 +3440,10 @@ public:
                 if (e.category == cat && !try_push_filter_entry(snap, e)) { snap_oom = true; break; }
             }
             pthread_mutex_unlock(&g_reg_lock);
-            if (snap_oom) { for (auto *m : list) m->Release(); return E_OUTOFMEMORY; }
+            if (snap_oom) { release_monikers(list); return E_OUTOFMEMORY; }
             for (const auto &e : snap) {
-                if (auto *m = make_filter_moniker(cat, e.clsid, e.name)) list.push_back(m);
+                if (!push_or_oom(make_filter_moniker(cat, e.clsid, e.name)))
+                    return E_OUTOFMEMORY;
             }
         } else {
             pthread_mutex_lock(&g_reg_lock);
@@ -3420,15 +3454,17 @@ public:
                 if (e.category == cat && !try_push_filter_entry(snap, e)) { snap_oom = true; break; }
             }
             pthread_mutex_unlock(&g_reg_lock);
-            if (snap_oom) { for (auto *m : list) m->Release(); return E_OUTOFMEMORY; }
+            if (snap_oom) { release_monikers(list); return E_OUTOFMEMORY; }
             for (const auto &e : snap) {
                 std::vector<PropEntry> extra;
                 std::vector<BYTE> fdata = make_filter_data_for_entry(e);
                 if (!fdata.empty()) {
+                    if (!tt::try_vec_grow(extra, 1u)) { release_monikers(list); return E_OUTOFMEMORY; }
                     extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size()) });
                 }
                 std::u16string friendly = e.legacy ? guid_to_u16(e.clsid) : e.name;
-                if (auto *m = make_filter_moniker(cat, e.clsid, friendly, std::move(extra), e.legacy)) list.push_back(m);
+                if (!push_or_oom(make_filter_moniker(cat, e.clsid, friendly, std::move(extra), e.legacy)))
+                    return E_OUTOFMEMORY;
             }
             if (cat == CLSID_LegacyAmFilterCategory) {
                 collect_dmo_monikers(DMOCATEGORY_AUDIO_DECODER_, list);
@@ -7915,6 +7951,7 @@ public:
             if (any_conn && !worker_) {
                 __atomic_store_n(&stop_worker_, false, __ATOMIC_RELEASE);
                 worker_ = ds::thread_start(stream_proc, this);
+                if (!worker_) return E_OUTOFMEMORY;
             }
         }
         return S_OK;
@@ -8140,14 +8177,17 @@ HRESULT WINAPI PullSplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG 
             for (auto *o : snap) if (o->connected_locked()) o->deliver_begin_flush();
             pin_->sf_->stop_streaming();
             for (auto *o : snap) if (o->connected_locked()) o->deliver_end_flush();
+            HRESULT thr_hr = S_OK;
             {
                 tt::UnwindLock l(pin_->sf_->lock_);
                 if (pin_->sf_->state_ != State_Stopped && !pin_->sf_->stopping_ && !pin_->sf_->worker_) {
                     __atomic_store_n(&pin_->sf_->stop_worker_, false, __ATOMIC_RELEASE);
                     pin_->sf_->worker_ = ds::thread_start(PullSplitterFilter::stream_proc, pin_->sf_);
+                    if (!pin_->sf_->worker_) thr_hr = E_OUTOFMEMORY;
                 }
             }
             pin_->sf_->inner_release();
+            if (thr_hr < 0) return thr_hr;
         }
     }
     return S_OK;
@@ -11016,6 +11056,15 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
     delete self;
     if (apc) { if (tt::Ref o = tt::handle(apc, 0)) tt_handle_close_if(apc, o.get()); }
 }
+static inline bool am_poke_time(STREAM_TIME_ *p, STREAM_TIME_ v)
+{
+#ifdef __x86_64__
+    return tt_poke(p, v);
+#else
+    uint64_t u = (uint64_t)v;
+    return tt_poke((uint32_t *)p, (uint32_t)u) && tt_poke((uint32_t *)p + 1, (uint32_t)(u >> 32));
+#endif
+}
 /* the sample times, and the stream time now (0: not running) */
 [[gnu::noinline]] static WINAPI HRESULT am_sample_times(AMQueuedSample *q, STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur)
 {
@@ -11026,8 +11075,8 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
         if (IMediaStreamFilter_ *f = q->qpin_->filter()) {
             f->GetCurrentStreamTime(cur);
             f->Release();
-        } else {
-            *cur = 0;
+        } else if (!am_poke_time(cur, 0)) {
+            return E_POINTER;
         }
     }
     STREAM_TIME_ s_val, e_val;
@@ -11036,8 +11085,8 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
         s_val = q->start_;
         e_val = q->end_;
     }
-    if ((st && !tt_probe_poke_copy(st, &s_val, sizeof(s_val))) ||
-        (en && !tt_probe_poke_copy(en, &e_val, sizeof(e_val))))
+    if ((st && !am_poke_time(st, s_val)) ||
+        (en && !am_poke_time(en, e_val)))
         return E_POINTER;
     return S_OK;
 }
@@ -11574,7 +11623,7 @@ public:
         { tt::AppCall app; uhr = surf_->Unlock(d.lpSurface); }
         return uhr;
     }
-    HRESULT WINAPI GetSurface(tt::IUnknown **ppSurf, RECT *pRect) override
+    HRESULT WINAPI TT_NOSP GetSurface(tt::IUnknown **ppSurf, RECT *pRect) override
     {
         if (ppSurf && !tt_mem_writable(ppSurf, sizeof(*ppSurf))) return E_POINTER;
         if (pRect && !tt_mem_writable(pRect, sizeof(RECT))) return E_POINTER;

@@ -2593,12 +2593,13 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
             r = rate_;
         }
-        *pflRate = r;
-        return S_OK;
+        return tt_poke(pflRate, r) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetSupportedRates(BOOL fForwardDirection, float *pflSlowestRate, float *pflFastestRate) override
     {
         if (!pflSlowestRate && !pflFastestRate) return E_POINTER;
+        if (pflSlowestRate && !tt_mem_writable(pflSlowestRate, sizeof *pflSlowestRate)) return E_POINTER;
+        if (pflFastestRate && !tt_mem_writable(pflFastestRate, sizeof *pflFastestRate)) return E_POINTER;
         tt::ComBox<IMFRateSupport_> rs;
         {
             tt::ScopedLock l(lock_);
@@ -2613,8 +2614,8 @@ public:
             if (hr >= 0 || hr != MF_E_REVERSE_UNSUPPORTED_) return hr;
         }
         if (!fForwardDirection) return MF_E_UNSUPPORTED_RATE;
-        if (pflSlowestRate) *pflSlowestRate = 0.0f;
-        if (pflFastestRate) *pflFastestRate = 8.0f;
+        if (pflSlowestRate && !tt_poke(pflSlowestRate, 0.0f)) return E_POINTER;
+        if (pflFastestRate && !tt_poke(pflFastestRate, 8.0f)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetState(DWORD *peState) override
@@ -2625,12 +2626,11 @@ public:
             tt::ScopedLock l(lock_);
             st = shutdown_ ? MFP_MEDIAPLAYER_STATE_SHUTDOWN_ : state_;
         }
-        *peState = st;
-        return S_OK;
+        return tt_poke(peState, st) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI CreateMediaItemFromURL(const WCHAR *pwszURL, BOOL fSync, DWORD_PTR dwUserData, IMFPMediaItem_ **ppMediaItem) override
     {
-        if (ppMediaItem) *ppMediaItem = nullptr;
+        if (ppMediaItem && !tt_poke(ppMediaItem, (IMFPMediaItem_ *)nullptr)) return E_POINTER;
         if (!pwszURL) return E_POINTER;
         {
             tt::ScopedLock l(lock_);
@@ -2639,21 +2639,28 @@ public:
         }
         if (fSync && !ppMediaItem) return E_POINTER;
         if (!fSync && ppMediaItem) return E_INVALIDARG;
+        std::u16string url_s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pwszURL, url_s, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_POINTER;
         if (fSync) {
             MediaItem *item = nullptr;
-            HRESULT hr = create_item_sync(pwszURL, nullptr, dwUserData, &item);
-            if (hr >= 0) *ppMediaItem = item;
+            HRESULT hr = create_item_sync((const WCHAR *)url_s.c_str(), nullptr, dwUserData, &item);
+            if (hr >= 0 && !tt_poke(ppMediaItem, static_cast<IMFPMediaItem_ *>(item))) {
+                item->Release();
+                return E_POINTER;
+            }
             return hr;
         }
         Cmd c;
         c.kind = C_CREATE_URL;
-        c.url.assign((const char16_t *)pwszURL);
+        c.url = std::move(url_s);
         c.user_data = dwUserData;
         return queue_cmd(std::move(c));
     }
     HRESULT WINAPI CreateMediaItemFromObject(tt::IUnknown *pIUnknownObj, BOOL fSync, DWORD_PTR dwUserData, IMFPMediaItem_ **ppMediaItem) override
     {
-        if (ppMediaItem) *ppMediaItem = nullptr;
+        if (ppMediaItem && !tt_poke(ppMediaItem, (IMFPMediaItem_ *)nullptr)) return E_POINTER;
         if (!pIUnknownObj) return E_POINTER;
         {
             tt::ScopedLock l(lock_);
@@ -2666,7 +2673,10 @@ public:
         if (fSync) {
             MediaItem *item = nullptr;
             HRESULT hr = create_item_sync(nullptr, pIUnknownObj, dwUserData, &item);
-            if (hr >= 0) *ppMediaItem = item;
+            if (hr >= 0 && !tt_poke(ppMediaItem, static_cast<IMFPMediaItem_ *>(item))) {
+                item->Release();
+                return E_POINTER;
+            }
             return hr;
         }
         Cmd c;

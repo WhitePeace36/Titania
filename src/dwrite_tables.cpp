@@ -17,6 +17,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include FT_TRUETYPE_TABLES_H
 #include FT_TRUETYPE_IDS_H
@@ -1880,26 +1881,31 @@ void dwrite_face_axes(FaceData *d, std::vector<DWriteAxisInfo> &axes, bool *has_
         FT_MM_Var *mm = nullptr;
         if (FT_HAS_MULTIPLE_MASTERS(d->face) && !FT_Get_MM_Var(d->face, &mm) && mm) {
             var = mm->num_axis > 0;
-            for (FT_UInt i = 0; i < mm->num_axis; i++) {
-                const FT_Var_Axis &a = mm->axis[i];
-                FT_UInt flags = 0;
-                FT_Get_Var_Axis_Flags(mm, i, &flags);
-                DWriteAxisInfo info;
-                info.tag = swap_tag(a.tag);
-                info.min_val = (FLOAT)(a.minimum / 65536.0);
-                info.def_val = (FLOAT)(a.def / 65536.0);
-                info.max_val = (FLOAT)(a.maximum / 65536.0);
-                int at = DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE_;
-                if (flags & FT_VAR_AXIS_FLAG_HIDDEN) at |= DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN_;
-                info.attrs = (DWRITE_FONT_AXIS_ATTRIBUTES_)at;
-                info.name_id = (UINT16)a.strid;
-                axes.push_back(info);
+            size_t need = 0;
+            if (!__builtin_add_overflow((size_t)mm->num_axis, (size_t)4u, &need) &&
+                tt::try_vec_grow(axes, need)) {
+                for (FT_UInt i = 0; i < mm->num_axis; i++) {
+                    const FT_Var_Axis &a = mm->axis[i];
+                    FT_UInt flags = 0;
+                    FT_Get_Var_Axis_Flags(mm, i, &flags);
+                    DWriteAxisInfo info;
+                    info.tag = swap_tag(a.tag);
+                    info.min_val = (FLOAT)(a.minimum / 65536.0);
+                    info.def_val = (FLOAT)(a.def / 65536.0);
+                    info.max_val = (FLOAT)(a.maximum / 65536.0);
+                    int at = DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE_;
+                    if (flags & FT_VAR_AXIS_FLAG_HIDDEN) at |= DWRITE_FONT_AXIS_ATTRIBUTES_HIDDEN_;
+                    info.attrs = (DWRITE_FONT_AXIS_ATTRIBUTES_)at;
+                    info.name_id = (UINT16)a.strid;
+                    axes.push_back(info);
+                }
             }
             FT_Done_MM_Var(d->lib, mm);
         }
     }
     auto ensure_axis = [&](UINT32 tag, FLOAT val) {
         for (const auto &a : axes) if (a.tag == tag) return;
+        if (!tt::try_vec_grow(axes, axes.size() + 1u)) return;
         axes.push_back({ tag, val, val, val, DWRITE_FONT_AXIS_ATTRIBUTES_NONE_, 0 });
     };
     ensure_axis(DWRITE_FONT_AXIS_TAG_WEIGHT_, (FLOAT)w);

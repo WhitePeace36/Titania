@@ -212,7 +212,7 @@ DWORD default_mask(unsigned ch)
 
 typedef tt_audio_be::StreamFormat Format;
 
-bool WINAPI parse_format(const WAVEFORMATEX *wf, Format *f)
+bool parse_format(const WAVEFORMATEX *wf, Format *f)
 {
     WORD tag = wf->wFormatTag, bits = wf->wBitsPerSample, valid = bits;
     DWORD mask = 0;
@@ -2024,7 +2024,7 @@ template <class F> void session_notify(Session *s, F f)
         AudioCbState<IAudioSessionEvents>::run_cleanup_handoff(st, &st_end, &st_undo);
     })) session_release(s);
 }
-[[gnu::noinline]] void WINAPI session_volume_changed(Session *s, const GUID *ctx)
+[[gnu::noinline]] void session_volume_changed(Session *s, const GUID *ctx)
 {
     GUID g = ctx ? *ctx : GUID_NULL_;
     float v; bool m;
@@ -4020,7 +4020,7 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
         tt::ScopedLock l(sess_lock);
         return ch_count_locked(s);
     }
-    [[gnu::noinline]] void WINAPI changed(Session *s, DWORD which, const GUID *ctx)
+    [[gnu::noinline]] void changed(Session *s, DWORD which, const GUID *ctx)
     {
         GUID g = ctx ? *ctx : GUID_NULL_;
         UINT32 n;
@@ -6038,44 +6038,7 @@ class SpatialAudioClient final : public tt::Com<SpatialAudioClient, ISpatialAudi
     /* Win11 Windows Sonic / Spatial Audio operates at 48 kHz (480 frames / 10 ms), never at 96/192 kHz
      * (1920 frames exceeds Wwise's 1024-sample frame buffer and triggers an open/close retry storm). */
     static constexpr unsigned SPATIAL_RATE = 48000;
-public:
-    SpatialAudioClient(Device *d, bool follow_default) : d_(d), flow_(d->flow), follow_default_(follow_default) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        return qi(iid, out, { &IID_ISpatialAudioClient, &IID_ISpatialAudioClient2 });
-    }
-    HRESULT WINAPI TT_NOSP GetStaticObjectPosition(UINT32 type, float *x, float *y, float *z) override
-    {
-        if (!x || !y || !z || !tt_mem_writable(x, sizeof(*x)) || !tt_mem_writable(y, sizeof(*y)) || !tt_mem_writable(z, sizeof(*z)))
-            return E_POINTER;
-        float px = 0, py = 0, pz = 0;
-        if (!spatial_static_pos(type, &px, &py, &pz)) return E_INVALIDARG;
-        *x = px; *y = py; *z = pz;
-        return S_OK;
-    }
-    HRESULT WINAPI GetNativeStaticObjectTypeMask(UINT32 *mask) override
-    {
-        if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
-        DWORD spk = 0x3;
-        { tt::ScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
-        *mask = spatial_native_mask(spk);
-        return S_OK;
-    }
-    HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) override
-    {
-        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
-        *value = SPATIAL_MAX_DYNAMIC_OBJECTS;
-        return S_OK;
-    }
-    HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) override
-    {
-        if (!enumerator || !tt_poke_zero(enumerator, sizeof(*enumerator))) return E_POINTER;
-        IAudioFormatEnumerator *e = new (std::nothrow) AudioFormatEnumerator(SPATIAL_RATE);
-        if (!e) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(enumerator, &e, sizeof e)) { e->Release(); return E_POINTER; }
-        return S_OK;
-    }
-    HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
+    static HRESULT check_spatial_format(const WAVEFORMATEX *wf)
     {
         WAVEFORMATEX h = {};
         if (!wf || !tt_peek_copy(&h, wf, sizeof(h))) return E_POINTER;
@@ -6091,13 +6054,51 @@ public:
         if (h.nSamplesPerSec != SPATIAL_RATE) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         return S_OK;
     }
+public:
+    SpatialAudioClient(Device *d, bool follow_default) : d_(d), flow_(d->flow), follow_default_(follow_default) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ISpatialAudioClient, &IID_ISpatialAudioClient2 });
+    }
+    HRESULT WINAPI TT_NOSP GetStaticObjectPosition(UINT32 type, float *x, float *y, float *z) override
+    {
+        if (!x || !y || !z || !tt_mem_writable(x, sizeof(*x)) || !tt_mem_writable(y, sizeof(*y)) || !tt_mem_writable(z, sizeof(*z)))
+            return E_POINTER;
+        float px = 0, py = 0, pz = 0;
+        if (!spatial_static_pos(type, &px, &py, &pz)) return E_INVALIDARG;
+        if (!tt_poke(x, px) || !tt_poke(y, py) || !tt_poke(z, pz)) return E_POINTER;
+        return S_OK;
+    }
+    HRESULT WINAPI GetNativeStaticObjectTypeMask(UINT32 *mask) override
+    {
+        if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
+        DWORD spk = 0x3;
+        { tt::ScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
+        return tt_poke(mask, spatial_native_mask(spk)) ? S_OK : E_POINTER;
+    }
+    HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) override
+    {
+        if (!value || !tt_poke(value, (UINT32)SPATIAL_MAX_DYNAMIC_OBJECTS)) return E_POINTER;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) override
+    {
+        if (!enumerator || !tt_poke_zero(enumerator, sizeof(*enumerator))) return E_POINTER;
+        IAudioFormatEnumerator *e = new (std::nothrow) AudioFormatEnumerator(SPATIAL_RATE);
+        if (!e) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(enumerator, &e, sizeof e)) { e->Release(); return E_POINTER; }
+        return S_OK;
+    }
+    HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
+    {
+        return check_spatial_format(wf);
+    }
     HRESULT WINAPI GetMaxFrameCount(const WAVEFORMATEX *wf, UINT32 *count) override
     {
         if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        HRESULT hr = IsAudioObjectFormatSupported(wf);
+        HRESULT hr = check_spatial_format(wf);
         if (hr != S_OK) return hr;
-        UINT32 max_frames = SPATIAL_RATE / 100;
-        if (!tt_poke_copy(count, &max_frames, sizeof(max_frames))) return E_POINTER;
+        if (!tt_poke(count, (UINT32)(SPATIAL_RATE / 100))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) override
@@ -6205,8 +6206,7 @@ public:
     }
     HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override
     {
-        BOOL val = FALSE;
-        if (!capable || !tt_poke_copy(capable, &val, sizeof(val))) return E_POINTER;
+        if (!capable || !tt_poke(capable, (BOOL)FALSE)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetMaxFrameCountForCategory(int, BOOL offload, const WAVEFORMATEX *wf, UINT32 *count) override
@@ -6571,11 +6571,12 @@ public:
 void sync_endpoint_registry(bool only_if_dirty)
 {
     if (g_reg_sync_busy) return;
+    tt::UnwindUndo busy_u(nullptr, [](void *p) { if (p) g_reg_sync_busy = false; }, false);
     tt::UnwindLock reg_lk(g_reg_sync_mu);
     if (only_if_dirty && !__atomic_load_n(&g_reg_sync_dirty, __ATOMIC_SEQ_CST)) return;
     __atomic_store_n(&g_reg_sync_dirty, false, __ATOMIC_SEQ_CST);
     struct BusyGuard { ~BusyGuard() { g_reg_sync_busy = false; } } bg;
-    tt::UnwindUndo busy_u((void *)1, [](void *p) { if (p) g_reg_sync_busy = false; }, false);
+    busy_u.held((void *)1);
     g_reg_sync_busy = true;
     tt_reg_system reg_sys_;   /* the Audio Endpoint Builder's own store, also for a filtered token (titania.h) */
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
@@ -6873,9 +6874,10 @@ bool tt_audio_ensure_mmdevices_registry()
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     if (g_reg_sync_busy) return false;
     if (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+        tt::UnwindUndo busy_u(nullptr, [](void *p) { if (p) g_reg_sync_busy = false; }, false);
         tt::UnwindLock lk(mu);
         if (!done) {
-            tt::UnwindUndo busy_u((void *)1, [](void *p) { if (p) g_reg_sync_busy = false; }, false);
+            busy_u.held((void *)1);
             g_reg_sync_busy = true;
             backend_init();
             g_reg_sync_busy = false;

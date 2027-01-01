@@ -3354,32 +3354,54 @@ class ProxyLocator final : public tt::Com<ProxyLocator, IMFNetProxyLocator_> {
     std::vector<std::u16string> list_;
     size_t current_ = 0;
     HRESULT last_result_ = S_OK;
-    std::u16string configured_proxy()
+    bool configured_proxy(std::u16string *out)
     {
+        out->clear();
         static const WCHAR *const key = (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
-        if (!reg_get_value()) return {};
+        if (!reg_get_value()) return true;
         DWORD enable = 0, cb = sizeof enable;
-        if (reg_get_value()(HKCU_, key, (const WCHAR *)u"ProxyEnable", RRF_RT_REG_DWORD_, nullptr, &enable, &cb) || !enable) return {};
+        if (reg_get_value()(HKCU_, key, (const WCHAR *)u"ProxyEnable", RRF_RT_REG_DWORD_, nullptr, &enable, &cb) || !enable) return true;
         WCHAR buf[1024];
         cb = sizeof buf;
-        if (reg_get_value()(HKCU_, key, (const WCHAR *)u"ProxyServer", RRF_RT_REG_SZ_, nullptr, buf, &cb)) return {};
+        if (reg_get_value()(HKCU_, key, (const WCHAR *)u"ProxyServer", RRF_RT_REG_SZ_, nullptr, buf, &cb)) return true;
         buf[1023] = 0;
-        std::u16string all((const char16_t *)buf), generic;
+        size_t len = 0;
+        while (len < 1023 && buf[len]) len++;
+        const char16_t *s = (const char16_t *)buf;
+        size_t gen_pos = 0, gen_len = 0;
+        bool has_gen = false;
         size_t pos = 0;
-        while (pos <= all.size()) {   /* "proto=host:port" entries separated by ';', or one generic proxy */
-            size_t end = all.find(u';', pos);
-            if (end == std::u16string::npos) end = all.size();
-            std::u16string item = all.substr(pos, end - pos);
-            size_t eq = item.find(u'=');
-            if (eq == std::u16string::npos) { if (generic.empty()) generic = item; }
-            else {
-                std::u16string proto = item.substr(0, eq);
-                for (char16_t &c : proto) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32);
-                if (proto == protocol_) return item.substr(eq + 1);
+        while (pos <= len) {   /* "proto=host:port" entries separated by ';', or one generic proxy */
+            size_t end = pos;
+            while (end < len && s[end] != u';') end++;
+            size_t eq = pos;
+            while (eq < end && s[eq] != u'=') eq++;
+            if (eq == end) {
+                if (!has_gen) { gen_pos = pos; gen_len = end - pos; has_gen = true; }
+            } else {
+                size_t plen = eq - pos;
+                if (plen == protocol_.size()) {
+                    bool match = true;
+                    for (size_t i = 0; i < plen; i++) {
+                        char16_t c = s[pos + i];
+                        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+                        if (c != protocol_[i]) { match = false; break; }
+                    }
+                    if (match) {
+                        size_t vlen = end - (eq + 1);
+                        if (!tt::try_str_reserve(*out, vlen)) return false;
+                        out->assign(s + eq + 1, vlen);
+                        return true;
+                    }
+                }
             }
             pos = end + 1;
         }
-        return generic;
+        if (has_gen) {
+            if (!tt::try_str_reserve(*out, gen_len)) return false;
+            out->assign(s + gen_pos, gen_len);
+        }
+        return true;
     }
 public:
     explicit ProxyLocator(std::u16string protocol) : protocol_(std::move(protocol)) {}
@@ -3389,12 +3411,19 @@ public:
     {
         (void)url;
         if (!host) return E_POINTER;
-        std::u16string proxy = configured_proxy();
-        tt::ScopedLock l(lock_);
-        list_.clear();
-        if (!proxy.empty()) list_.push_back(proxy);
-        list_.push_back(u"");
-        current_ = 0;
+        std::u16string proxy;
+        if (!configured_proxy(&proxy)) return E_OUTOFMEMORY;
+        std::vector<std::u16string> next;
+        if (!tt::try_vec_grow(next, proxy.empty() ? 1u : 2u)) return E_OUTOFMEMORY;
+        if (!proxy.empty()) next.push_back(std::move(proxy));
+        next.emplace_back();
+        std::vector<std::u16string> old;
+        {
+            tt::ScopedLock l(lock_);
+            list_.swap(next);
+            old.swap(next);
+            current_ = 0;
+        }
         return S_OK;
     }
     HRESULT WINAPI FindNextProxy() override

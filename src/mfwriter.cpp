@@ -2092,27 +2092,30 @@ public:
         }
         if (hr >= 0 && (new_mode == Stream::CONVERT || new_mode == Stream::ENCODE)) {
             std::vector<Stream::MftEntry> built;
-            if (new_mode == Stream::CONVERT) {
-                IMFTransform_ *m = nullptr;
-                const GUID &clsid = is_video ? CLSID_VideoProcessorMFT : CLSID_CResamplerMediaObject;
-                const GUID &cat = is_video ? MFT_CATEGORY_VIDEO_PROCESSOR : MFT_CATEGORY_AUDIO_EFFECT;
-                if (tt_com_create(clsid, IID_IMFTransform, (void **)&m) >= 0 && m) {
-                    auto *b = new (std::nothrow) MftBox(m);
-                    if (b) built.push_back({ cat, b }); else m->Release();
-                }
-            } else {
-                if (need_vp) {
-                    IMFTransform_ *vp = nullptr;
-                    if (tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
-                        auto *b = new (std::nothrow) MftBox(vp);
-                        if (b) built.push_back({ MFT_CATEGORY_VIDEO_PROCESSOR, b }); else vp->Release();
+            size_t want_mfts = (new_mode == Stream::CONVERT) ? 1u : (need_vp ? 2u : 1u);
+            if (tt::try_vec_grow(built, want_mfts)) {
+                if (new_mode == Stream::CONVERT) {
+                    IMFTransform_ *m = nullptr;
+                    const GUID &clsid = is_video ? CLSID_VideoProcessorMFT : CLSID_CResamplerMediaObject;
+                    const GUID &cat = is_video ? MFT_CATEGORY_VIDEO_PROCESSOR : MFT_CATEGORY_AUDIO_EFFECT;
+                    if (tt_com_create(clsid, IID_IMFTransform, (void **)&m) >= 0 && m) {
+                        auto *b = new (std::nothrow) MftBox(m);
+                        if (b) built.push_back({ cat, b }); else m->Release();
                     }
-                }
-                auto *enc = new (std::nothrow) SinkEncoderMft(snap_in, snap_target);
-                if (enc) {
-                    auto *b = new (std::nothrow) MftBox(enc);
-                    if (b) built.push_back({ is_video ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER, b });
-                    else enc->Release();
+                } else {
+                    if (need_vp) {
+                        IMFTransform_ *vp = nullptr;
+                        if (tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
+                            auto *b = new (std::nothrow) MftBox(vp);
+                            if (b) built.push_back({ MFT_CATEGORY_VIDEO_PROCESSOR, b }); else vp->Release();
+                        }
+                    }
+                    auto *enc = new (std::nothrow) SinkEncoderMft(snap_in, snap_target);
+                    if (enc) {
+                        auto *b = new (std::nothrow) MftBox(enc);
+                        if (b) built.push_back({ is_video ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER, b });
+                        else enc->Release();
+                    }
                 }
             }
             {

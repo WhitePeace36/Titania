@@ -1979,7 +1979,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         return true;
     }
     template <UINT32 CHUNK>
-    HRESULT WINAPI __attribute__((noinline)) get_design_glyph_metrics_chunked(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m)
+    HRESULT __attribute__((noinline)) get_design_glyph_metrics_chunked_sysv(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m)
     {
         if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(m, n, sizeof(DWRITE_GLYPH_METRICS_))) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm{};
@@ -2041,6 +2041,11 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             dwrite_guest_write(m + off, mout, (size_t)k * sizeof(DWRITE_GLYPH_METRICS_));
         }
         return S_OK;
+    }
+    template <UINT32 CHUNK>
+    HRESULT WINAPI __attribute__((noinline)) get_design_glyph_metrics_chunked(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m)
+    {
+        return get_design_glyph_metrics_chunked_sysv<CHUNK>(glyphs, n, m);
     }
     HRESULT WINAPI TT_NOSP GetDesignGlyphMetrics(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) override
     {
@@ -2277,7 +2282,9 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
     {
         GdiWidth gdi;   /* Win11: em 0 fails here (GetGdiCompatibleGlyphAdvances accepts it) */
         if (!(em > 0) || !gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
-        HRESULT hr = GetDesignGlyphMetrics(glyphs, n, m, sideways);
+        if (!glyphs || !m) return E_INVALIDARG;
+        if (!n) return S_OK;
+        HRESULT hr = n <= 16u ? get_design_glyph_metrics_chunked_sysv<16>(glyphs, n, m) : get_design_glyph_metrics_chunked_sysv<128>(glyphs, n, m);
         if (hr) return hr;
         for (UINT32 i = 0; i < n; i++) {   /* GetGdiCompatibleGlyphAdvances' advance; the black box keeps its size and place */
             UINT32 &advance = sideways ? m[i].advanceHeight : m[i].advanceWidth;
@@ -2310,7 +2317,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         return (BOOL)TT_COLD_CALL(face_is_monospaced_cold, data.get(), rcache.get());
     }
     template <UINT32 CHUNK>
-    HRESULT WINAPI __attribute__((noinline)) get_design_glyph_advances_chunked(UINT32 n, const UINT16 *glyphs, INT32 *advances, BOOL sideways)
+    HRESULT __attribute__((noinline)) get_design_glyph_advances_chunked_sysv(UINT32 n, const UINT16 *glyphs, INT32 *advances, BOOL sideways)
     {
         if (!dwrite_need_array(glyphs, n, sizeof(UINT16)) || !dwrite_touch_array(advances, n, sizeof(INT32))) return E_INVALIDARG;
         DWRITE_FONT_METRICS_ fm{};
@@ -2396,6 +2403,11 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         }
         return S_OK;
     }
+    template <UINT32 CHUNK>
+    HRESULT WINAPI __attribute__((noinline)) get_design_glyph_advances_chunked(UINT32 n, const UINT16 *glyphs, INT32 *advances, BOOL sideways)
+    {
+        return get_design_glyph_advances_chunked_sysv<CHUNK>(n, glyphs, advances, sideways);
+    }
     HRESULT WINAPI TT_NOSP GetDesignGlyphAdvances(UINT32 n, const UINT16 *glyphs, INT32 *advances, BOOL sideways) override
     {
         if (!n) return S_OK;
@@ -2410,7 +2422,8 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         while (__builtin_expect(!tt_poke_zero(advances, (size_t)n * sizeof(INT32)), 0)) tt_raise_guest_fault(true);
         GdiWidth gdi;
         if (!gdi.init(this, em, ppd, t, natural)) return E_INVALIDARG;
-        HRESULT hr = GetDesignGlyphAdvances(n, glyphs, advances, sideways);
+        HRESULT hr = n <= 16u ? get_design_glyph_advances_chunked_sysv<16>(n, glyphs, advances, sideways)
+                              : get_design_glyph_advances_chunked_sysv<256>(n, glyphs, advances, sideways);
         if (hr) return hr;
         INT32 buf[256];
         for (UINT32 off = 0; off < n; off += 256) {
@@ -3064,24 +3077,34 @@ struct OutlineOp {
     POINT2F p1, p2, p3;
 };
 /* sideways: the glyph turns a quarter left about its vertical origin (vx, vy, design units), which sits at (ox, oy) */
-struct OutlineCtx { std::vector<OutlineOp> *ops; FLOAT scale, ox, oy; bool open, has_pending; POINT2F last, pending; bool side; FLOAT vx, vy; };
+struct OutlineCtx { std::vector<OutlineOp> *ops; FLOAT scale, ox, oy; bool open, has_pending, oom; POINT2F last, pending; bool side; FLOAT vx, vy; };
 POINT2F pt_of(const OutlineCtx *c, const FT_Vector *v)
 {
     if (c->side) return { c->ox + (c->vy - v->y) * c->scale, c->oy - (v->x - c->vx) * c->scale };
     return { c->ox + v->x * c->scale, c->oy - v->y * c->scale };
 }
-void ol_commit_begin(OutlineCtx *c)
+bool ol_push(OutlineCtx *c, const OutlineOp &op)
+{
+    if (!tt::try_vec_grow(*c->ops, c->ops->size() + 1u)) { c->oom = true; return false; }
+    c->ops->push_back(op);
+    return true;
+}
+bool ol_commit_begin(OutlineCtx *c)
 {
     if (c->has_pending) {
-        c->ops->push_back({ OutlineOp::BEGIN, c->pending, {}, {} });
+        if (!ol_push(c, { OutlineOp::BEGIN, c->pending, {}, {} })) return false;
         c->open = true;
         c->has_pending = false;
     }
+    return true;
 }
 int ol_move(const FT_Vector *to, void *u)
 {
     OutlineCtx *c = (OutlineCtx *)u;
-    if (c->open) { c->ops->push_back({ OutlineOp::END, {}, {}, {} }); c->open = false; }
+    if (c->open) {
+        if (!ol_push(c, { OutlineOp::END, {}, {}, {} })) return 1;
+        c->open = false;
+    }
     c->last = c->pending = pt_of(c, to);
     c->has_pending = true;
     return 0;
@@ -3089,28 +3112,28 @@ int ol_move(const FT_Vector *to, void *u)
 int ol_line(const FT_Vector *to, void *u)
 {
     OutlineCtx *c = (OutlineCtx *)u;
-    ol_commit_begin(c);
+    if (!ol_commit_begin(c)) return 1;
     c->last = pt_of(c, to);
-    c->ops->push_back({ OutlineOp::LINE, c->last, {}, {} });
-    return 0;
+    return ol_push(c, { OutlineOp::LINE, c->last, {}, {} }) ? 0 : 1;
 }
 int ol_conic(const FT_Vector *ctl, const FT_Vector *to, void *u)
 {
     OutlineCtx *c = (OutlineCtx *)u;
-    ol_commit_begin(c);
+    if (!ol_commit_begin(c)) return 1;
     POINT2F q = pt_of(c, ctl), p = pt_of(c, to), s = c->last;
-    c->ops->push_back({ OutlineOp::BEZIER_OP,
+    if (!ol_push(c, { OutlineOp::BEZIER_OP,
         { s.x + 2.f / 3 * (q.x - s.x), s.y + 2.f / 3 * (q.y - s.y) },
-        { p.x + 2.f / 3 * (q.x - p.x), p.y + 2.f / 3 * (q.y - p.y) }, p });
+        { p.x + 2.f / 3 * (q.x - p.x), p.y + 2.f / 3 * (q.y - p.y) }, p }))
+        return 1;
     c->last = p;
     return 0;
 }
 int ol_cubic(const FT_Vector *c1, const FT_Vector *c2, const FT_Vector *to, void *u)
 {
     OutlineCtx *c = (OutlineCtx *)u;
-    ol_commit_begin(c);
+    if (!ol_commit_begin(c)) return 1;
     POINT2F p3 = pt_of(c, to);
-    c->ops->push_back({ OutlineOp::BEZIER_OP, pt_of(c, c1), pt_of(c, c2), p3 });
+    if (!ol_push(c, { OutlineOp::BEZIER_OP, pt_of(c, c1), pt_of(c, c2), p3 })) return 1;
     c->last = p3;
     return 0;
 }
@@ -3147,6 +3170,7 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
             gb_undo.end(); tt_heap_free(gb);
             return E_INVALIDARG;
         }
+        bool oom = false;
         {
             tt::ScopedLock l(data->lock);
             FT_Face f = data->face;
@@ -3160,13 +3184,18 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
                 if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE && f->glyph->outline.n_contours > 0 && f->glyph->outline.n_points > 1) {
                     if (sims & 1) FT_Outline_Embolden(&f->glyph->outline, f->units_per_EM / 24);   /* DWRITE_FONT_SIMULATIONS_BOLD */
                     if (sims & 2) { FT_Matrix sl = { 0x10000, DWRITE_OBLIQUE_SLANT, 0, 0x10000 }; FT_Outline_Transform(&f->glyph->outline, &sl); }   /* OBLIQUE: ~12 degrees */
-                    OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, false, { 0, 0 }, { 0, 0 },
+                    OutlineCtx c = { &ops, scale, pen + (offs ? oin[i].advanceOffset * (rtl ? -1.f : 1.f) : 0), offs ? -oin[i].ascenderOffset : 0, false, false, false, { 0, 0 }, { 0, 0 },
                                      sideways != 0, f->glyph->metrics.horiAdvance / 2.f, (FLOAT)v.vorg_y };
                     FT_Outline_Decompose(&f->glyph->outline, &fn, &c);
-                    if (c.open) ops.push_back({ OutlineOp::END, {}, {}, {} });
+                    if (c.oom || (c.open && !ol_push(&c, { OutlineOp::END, {}, {}, {} }))) { oom = true; break; }
                 }
                 if (!rtl) pen += advance;
             }
+        }
+        if (oom) {
+            gb_undo.end();
+            tt_heap_free(gb);
+            return E_OUTOFMEMORY;
         }
         for (const OutlineOp &op : ops) {
             tt::CallOut app;
@@ -4096,7 +4125,7 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
         return S_OK;
     }
 };
-HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
+HRESULT __attribute__((noinline)) build_analysis_sysv(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
 {
     if (!out || !tt_poke(out, (IDWriteGlyphRunAnalysis *)NULL)) return E_INVALIDARG;
     DWRITE_GLYPH_RUN_ own{};
@@ -4215,7 +4244,9 @@ HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ 
     DWRITE_GLYPH_METRICS_ gmet[CHUNK];
     for (UINT32 off = 0, k = 0; off < run->glyphCount && !oom; off += k) {
         k = std::min(CHUNK, run->glyphCount - off);
-        if (side && ff->GetDesignGlyphMetrics(gbuf + off, k, gmet, TRUE)) memset(gmet, 0, sizeof gmet);   /* before the face lock: it takes it */
+        if (side && (k <= 16u ? ff->get_design_glyph_metrics_chunked_sysv<16>(gbuf + off, k, gmet)
+                              : ff->get_design_glyph_metrics_chunked_sysv<128>(gbuf + off, k, gmet)))
+            memset(gmet, 0, sizeof gmet);   /* before the face lock: it takes it */
         tt::ScopedLock l(ff->data->lock);
         FT_Face f = ff->data->face;
         FT_Set_Char_Size(f, 0, char_sz, 72, 72);
@@ -4294,6 +4325,10 @@ HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ 
     if (oom) { a->Release(); return E_OUTOFMEMORY; }
     if (!tt_poke(out, static_cast<IDWriteGlyphRunAnalysis *>(a))) { a->Release(); return E_INVALIDARG; }
     return S_OK;
+}
+HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ *app_run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, bool grayscale, FLOAT ox, FLOAT oy, IDWriteGlyphRunAnalysis **out)
+{
+    return build_analysis_sysv(app_run, ppd, t, mode, measuring, grid_fit, grayscale, ox, oy, out);
 }
 
 /* ---- GDI interop ---- */
@@ -4423,7 +4458,7 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
         if (mode < 1 || mode > 5) mode = 4 /* DWRITE_RENDERING_MODE_NATURAL */;
         if (grid_fit < 0 || grid_fit > 2) grid_fit = 0;
         IDWriteGlyphRunAnalysis *analysis = nullptr;
-        HRESULT hr = build_analysis(run, ppd, &xform, mode, measuring, grid_fit, aa_mode == 1, x, y, &analysis);
+        HRESULT hr = build_analysis_sysv(run, ppd, &xform, mode, measuring, grid_fit, aa_mode == 1, x, y, &analysis);
         if (FAILED(hr)) return hr;
         tt::ComPtr<IDWriteGlyphRunAnalysis> analysis_own(analysis);
         auto *a = static_cast<GlyphRunAnalysis *>(analysis);

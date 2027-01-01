@@ -1031,21 +1031,25 @@ public:
             tt::com_release_safe(r);
         }
     }
-    static void open_unwind(void *p)
+    static void open_unwind_end(void *p)
     {
         auto *r = static_cast<RetiredAv *>(p);
-        if (!r) return;
+        if (!r || !tt_unwind_ending) return;
         Splitter *s = r->splitter;
         r->splitter = nullptr;
-        if (tt_unwind_ending) {
-            if (s) {
-                r->fmt = s->fmt_; s->fmt_ = nullptr;
-                r->io = s->io_; s->io_ = nullptr;
-                if (r->io) r->io->opaque = nullptr;
-            }
-            dshow_av_push_list(r);
-            return;
+        if (s) {
+            r->fmt = s->fmt_; s->fmt_ = nullptr;
+            r->io = s->io_; s->io_ = nullptr;
+            if (r->io) r->io->opaque = nullptr;
         }
+        dshow_av_push_list(r);
+    }
+    static void open_unwind_seh(void *p)
+    {
+        auto *r = static_cast<RetiredAv *>(p);
+        if (!r || tt_unwind_ending) return;
+        Splitter *s = r->splitter;
+        r->splitter = nullptr;
         delete r;
         if (s) s->close();
     }
@@ -1126,10 +1130,12 @@ public:
         rav->splitter = this;
         fmt_->pb = io_;
         fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
-        tt::UnwindUndo open_undo(rav, open_unwind, /*at_end=*/true);
-        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo.end(); delete rav; fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
-        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo.end(); delete rav; close(); return VFW_E_UNSUPPORTED_STREAM; }
-        open_undo.end();
+        tt::UnwindUndo open_undo_end(rav, open_unwind_end, /*at_end=*/true);
+        tt::UnwindUndo open_undo_seh(rav, open_unwind_seh, /*at_end=*/false);
+        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo_end.end(); open_undo_seh.end(); delete rav; fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
+        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo_end.end(); open_undo_seh.end(); delete rav; close(); return VFW_E_UNSUPPORTED_STREAM; }
+        open_undo_end.end();
+        open_undo_seh.end();
         delete rav;
         t0_ = fmt_->start_time != AV_NOPTS_VALUE ? fmt_->start_time * 10 : 0;
         duration_ = fmt_->duration != AV_NOPTS_VALUE ? fmt_->duration * 10 : 0;
@@ -1315,21 +1321,21 @@ public:
         }
     }
     /* starts delivering from start_ (state_lock_ held; lock_ dropped across downstream NewSegment; noinline: distinct i386 fs:0 frame) */
-    [[gnu::noinline]] void start_streaming(uint32_t gen, bool set_paused = false)
+    [[gnu::noinline]] HRESULT start_streaming(uint32_t gen, bool set_paused = false)
     {
         tt::CallRefs refs;
         tt::BoxVec<SplitOut *> streams_b, dead_b;
-        if (!streams_b.v || !dead_b.v) return;
+        if (!streams_b.v || !dead_b.v) return E_OUTOFMEMORY;
         auto &streams_snap = *streams_b.v, &dead_snap = *dead_b.v;
         LONGLONG seg_start = 0, seg_stop = 0;
         double seg_rate = 1.0;
         {
             tt::UnwindLock l(lock_);
-            if (streaming_ || stop_gen_ != gen || stop_pending_) return;
+            if (streaming_ || stop_gen_ != gen || stop_pending_) return S_OK;
             std::vector<SplitOut *> act = fmt_ ? active() : std::vector<SplitOut *>{};
             if (act.empty()) {
                 if (set_paused) { state_ = State_Paused; cond_broadcast(); }
-                return;
+                return S_OK;
             }
             LONGLONG target = start_ + t0_;
             av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
@@ -1346,8 +1352,7 @@ public:
             if (!tt::try_vec_grow(streams_, act.size()) ||
                 !tt::try_vec_grow(dead_snap, act.size()) ||
                 !tt::try_vec_grow(streams_snap, act.size())) {
-                if (set_paused) { state_ = State_Paused; cond_broadcast(); }
-                return;
+                return E_OUTOFMEMORY;
             }
             for (auto *o : act) {
                 /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
@@ -1385,9 +1390,10 @@ public:
                 peer->NewSegment(seg_start, seg_stop, seg_rate);
             }
         }
+        bool spawn_failed = false;
         {
             tt::UnwindLock l(lock_);
-            if (streaming_ || !fmt_ || stop_gen_ != gen || stop_pending_) return;
+            if (streaming_ || !fmt_ || stop_gen_ != gen || stop_pending_) return S_OK;
             /* Drop pins disconnected during unlocked NewSegment while still State_Stopped. */
             streams_.erase(std::remove_if(streams_.begin(), streams_.end(),
                                           [](SplitOut *o) { return !o->peer_; }), streams_.end());
@@ -1398,13 +1404,44 @@ public:
                 state_ = State_Paused;
                 cond_broadcast();
             }
-            if (streams_.empty() && dead_snap.empty()) return;
+            if (streams_.empty() && dead_snap.empty()) return S_OK;
             streaming_ = true;
-            if (!streams_.empty()) demux_ = thread_start(demux, this);
-            for (auto *o : streams_) o->thread_ = thread_start(SplitOut::thread, o);
-            /* the end of stream from the pin's own thread: a paused renderer holds EndOfStream until Run */
-            for (auto *o : dead_snap) o->thread_ = thread_start(SplitOut::thread, o);
+            if (!streams_.empty()) {
+                demux_ = thread_start(demux, this);
+                if (!demux_) spawn_failed = true;
+            }
+            if (!spawn_failed) {
+                for (auto *o : streams_) {
+                    o->thread_ = thread_start(SplitOut::thread, o);
+                    if (!o->thread_) { spawn_failed = true; break; }
+                }
+            }
+            if (!spawn_failed) {
+                /* the end of stream from the pin's own thread: a paused renderer holds EndOfStream until Run */
+                for (auto *o : dead_snap) {
+                    o->thread_ = thread_start(SplitOut::thread, o);
+                    if (!o->thread_) { spawn_failed = true; break; }
+                }
+            }
+            if (spawn_failed) {
+                tt::ScopedLock ql(q_lock_);
+                quit_ = true;
+                for (auto *o : streams_) o->eof_ = true;
+                pthread_cond_broadcast(&q_cond_);
+            }
         }
+        if (spawn_failed) {
+            stop_streaming();
+            if (set_paused) {
+                tt::UnwindLock l(lock_);
+                if (stop_gen_ == gen && !stop_pending_ && state_ == State_Paused) {
+                    state_ = State_Stopped;
+                    cond_broadcast();
+                }
+            }
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
     }
     static void stop_streaming_undo(void *p)
     {
@@ -1498,10 +1535,10 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
         tt::BoxVec<IMemAllocator_ *> allocs_b;
         tt::UnwindUndo pending_undo(nullptr, stop_pending_undo, /*at_end=*/true);
+        tt::UnwindLock sl(state_lock_);
         {
             tt::UnwindLock l(lock_);
             stop_gen_++;   /* cancel any in-flight Pause/Run transition (e.g. re-entrant Stop in Commit/NewSegment) */
@@ -1536,10 +1573,10 @@ public:
         tt::CallRefs self_pin;
         AddRef();
         self_pin.hold(this);
-        tt::UnwindLock sl(state_lock_);
         tt::CallRefs refs;
         tt::BoxVec<IMemAllocator_ *> allocs_b;
         if (!allocs_b.v) return E_OUTOFMEMORY;
+        tt::UnwindLock sl(state_lock_);
         auto &allocs = *allocs_b.v;
         bool from_stop = false;
         uint32_t gen = 0;
@@ -1552,12 +1589,13 @@ public:
         if (from_stop) {
             snap_allocs(refs, allocs);
             for (auto *a : allocs) { tt::AppCall app; a->Commit(); }
-            start_streaming(gen, true);
+            HRESULT shr = start_streaming(gen, true);
             bool cancelled = false;
             { tt::UnwindLock l(lock_); cancelled = (stop_gen_ != gen || stop_pending_); }
-            if (cancelled) {
+            if (cancelled || shr < 0) {
                 for (auto *a : allocs) { tt::AppCall app; a->Decommit(); }
             }
+            if (shr < 0) return shr;
         } else {
             tt::UnwindLock l(lock_);
             if (stop_gen_ == gen && !stop_pending_) {
@@ -1595,10 +1633,10 @@ public:
         return S_OK;
     }
     /* a new position while streaming: flush, seek, new segment (state_lock_ held, lock_ not held) */
-    void restart()
+    HRESULT restart()
     {
         auto *peers = new (std::nothrow) std::vector<IPin_ *>();
-        if (!peers) return;
+        if (!peers) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         refs.hold(peers, [](void *p) { delete static_cast<std::vector<IPin_ *> *>(p); });
         uint32_t gen = 0;
@@ -1606,7 +1644,7 @@ public:
             std::vector<SplitOut *> act;
             {
                 tt::UnwindLock l(lock_);
-                if (state_ == State_Stopped || !streaming_) return;
+                if (state_ == State_Stopped || !streaming_) return S_OK;
                 gen = stop_gen_;
                 act = active();
             }
@@ -1630,7 +1668,7 @@ public:
             tt::UnwindLock l(lock_);
             resume = (state_ != State_Stopped && stop_gen_ == gen && !stop_pending_);
         }
-        if (resume) start_streaming(gen);   /* a message handled in the join can have stopped the filter */
+        return resume ? start_streaming(gen) : S_OK;   /* a message handled in the join can have stopped the filter */
     }
 };
 
@@ -2136,7 +2174,10 @@ HRESULT SplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWOR
         s_->start_ = nc; s_->stop_ = ns;
         if (seek) __atomic_store_n(&s_->position_, nc, __ATOMIC_RELAXED);
     }
-    if (seek) s_->restart();
+    if (seek) {
+        HRESULT hr = s_->restart();
+        if (hr < 0) return hr;
+    }
     if (cp && (cf & AM_SEEKING_ReturnTime)) *cur = nc;
     if (sp && (sf & AM_SEEKING_ReturnTime)) *stop = ns;
     return S_OK;

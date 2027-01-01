@@ -1291,17 +1291,29 @@ public:
                     tt::AppCall app;
                     filter->SetSyncSource(clk ? static_cast<IReferenceClock_ *>(clk->p) : nullptr);
                 }
-                tt::CallLock l(&lock_);
-                if (Entry *cur = find(filter)) {
-                    wcopy(cur->name, 128, chosen);
-                } else {
-                    Entry e;
-                    e.f = filter;
-                    e.box = box;
-                    wcopy(e.name, 128, chosen);
-                    filters_.push_back(e);
-                    __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
-                    refs.give(box);
+                bool oom = false;
+                {
+                    tt::CallLock l(&lock_);
+                    if (Entry *cur = find(filter)) {
+                        wcopy(cur->name, 128, chosen);
+                    } else if (!tt::try_vec_grow(filters_, filters_.size() + 1u)) {
+                        oom = true;
+                    } else {
+                        Entry e;
+                        e.f = filter;
+                        e.box = box;
+                        wcopy(e.name, 128, chosen);
+                        filters_.push_back(e);
+                        __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+                        refs.give(box);
+                    }
+                }
+                if (oom) {
+                    if (tt_probe_com_slots(filter, { 13 })) {
+                        tt::AppCall app;
+                        filter->JoinFilterGraph(nullptr, nullptr);
+                    }
+                    return E_OUTOFMEMORY;
                 }
             }
         }
@@ -3162,13 +3174,13 @@ public:
             }
             /* GetState can block until a renderer gets its sample: not under the graph lock */
             std::vector<IBaseFilter_ *> fs;
-            fs.reserve(boxes.size());
-            for (auto *b : boxes) fs.push_back(b->f);
+            bool fs_ok = tt::try_vec_grow(fs, boxes.size());
+            if (fs_ok) for (auto *b : boxes) fs.push_back(b->f);
             {
                 tt::ScopedLock al(g->async_lock_);
                 g->worker_boxes_.swap(boxes);
             }
-            bool cued = all_cued(fs, 10), ref = false;
+            bool cued = fs_ok && all_cued(fs, 10), ref = false;
             if (cued) {
                 /* after another thread's seek or IMediaFilter::Run (bug: in the middle of it, so a filter was told to run
                  * twice at once); after a seek the filters cue again */
@@ -3397,7 +3409,7 @@ public:
             LONG ver = 0;
             snapshot_filter_boxes(boxes.v, &ver);
             std::vector<IBaseFilter_ *> fs;
-            fs.reserve(boxes.v.size());
+            if (!tt::try_vec_grow(fs, boxes.v.size())) return E_OUTOFMEMORY;
             for (auto *b : boxes.v) fs.push_back(b->f);
             cued = all_cued(fs, 0);
         }
@@ -3802,8 +3814,8 @@ HRESULT EventSink::Notify(LONG code, LONG_PTR p1, LONG_PTR p2) { g->notify(code,
 HRESULT MediaEvent::GetEventHandle(OAEVENT *h)
 {
     if (!h) return E_POINTER;
-    *h = (OAEVENT)g->ev_handle_;
-    return S_OK;
+    if (!g->ev_handle_) return E_FAIL;
+    return tt_poke(h, (OAEVENT)g->ev_handle_) ? S_OK : E_POINTER;
 }
 HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
 {
@@ -5189,7 +5201,10 @@ static HRESULT create_filter_graph_agg(tt::IUnknown *outer, const GUID &iid, voi
     using GraphEv = decltype(std::declval<Graph>().events_)::value_type;
     constexpr size_t g_probe = sizeof(Graph) + (sizeof(GraphEv) > 512u ? sizeof(GraphEv) : 512u) + 32u * sizeof(void *);
     Graph *g = tt::try_alloc_probe(g_probe) ? new (std::nothrow) Graph() : nullptr;
-    if (!g) return E_OUTOFMEMORY;
+    if (!g || !g->ev_handle_) {
+        if (g) g->Release();
+        return E_OUTOFMEMORY;
+    }
     g->mta_.emplace();
     g->threaded_ = true;
     return tt::finish_agg(g, outer, *piid, out);
@@ -5207,7 +5222,12 @@ static HRESULT create_filter_graph_no_thread_agg(tt::IUnknown *outer, const GUID
     if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     using GraphEv = decltype(std::declval<Graph>().events_)::value_type;
     constexpr size_t g_probe = sizeof(Graph) + (sizeof(GraphEv) > 512u ? sizeof(GraphEv) : 512u) + 32u * sizeof(void *);
-    return tt::finish_agg(tt::try_alloc_probe(g_probe) ? new (std::nothrow) Graph() : nullptr, outer, *piid, out);
+    Graph *g = tt::try_alloc_probe(g_probe) ? new (std::nothrow) Graph() : nullptr;
+    if (!g || !g->ev_handle_) {
+        if (g) g->Release();
+        return E_OUTOFMEMORY;
+    }
+    return tt::finish_agg(g, outer, *piid, out);
 }
 
 } // namespace ds

@@ -102,7 +102,7 @@ IMMDeviceEnumerator_ *enumerator()
     tt_com_create(CLSID_MMDeviceEnumerator_, IID_IMMDeviceEnumerator_, (void **)&en);
     return en;
 }
-WINAPI UINT num_devs(int flow)
+UINT num_devs(int flow)
 {
     IMMDeviceEnumerator_ *en = enumerator();
     IMMDeviceCollection_ *col = nullptr;
@@ -126,7 +126,7 @@ WINAPI IMMDevice_ *get_dev(int flow, UINT id)
     return d;
 }
 /* the device ID of the default endpoint (what WAVE_MAPPER stands for) */
-WINAPI UINT default_id(int flow)
+UINT default_id(int flow)
 {
     IMMDeviceEnumerator_ *en = enumerator();
     if (!en) return 0;
@@ -2623,11 +2623,17 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
             p->hdr = {};
             p->hdr.lpData = (char *)p->pcm; p->hdr.dwBufferLength = (DWORD)total;
             if (p->loop) { p->hdr.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP; p->hdr.dwLoops = 0xFFFFFFFF; }
-            tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr);
-            tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr);
-            while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
-                if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { wave_out_reset_impl(wo); break; }
-            tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
+            if (tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr) != MMSYSERR_NOERROR) {
+                ok = FALSE;
+            } else {
+                if (tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr) != MMSYSERR_NOERROR) {
+                    ok = FALSE;
+                } else {
+                    while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
+                        if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { wave_out_reset_impl(wo); break; }
+                }
+                tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
+            }
         } else {
             size_t max_chunk = 0x40000000u - (0x40000000u % p->fmt->nBlockAlign);
             bool stopped = false;
@@ -2637,8 +2643,13 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
                     if (n > max_chunk) n = max_chunk;
                     p->hdr = {};
                     p->hdr.lpData = (char *)(p->pcm + off); p->hdr.dwBufferLength = (DWORD)n;
-                    tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr);
-                    tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr);
+                    if (tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr) != MMSYSERR_NOERROR) {
+                        ok = FALSE; stopped = true; break;
+                    }
+                    if (tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr) != MMSYSERR_NOERROR) {
+                        tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
+                        ok = FALSE; stopped = true; break;
+                    }
                     while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
                         if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { wave_out_reset_impl(wo); stopped = true; break; }
                     tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);

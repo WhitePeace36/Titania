@@ -1062,6 +1062,7 @@ public:
         GUID nsub_saved = {};
         bool want_dec_mft = false, is_video = false;
         HRESULT res = S_OK;
+        tt::UnwindUndo free_o(nullptr, [](void *p) { if (p && !tt_unwind_ending) delete (TtAvOut *)p; });
         {
             UnwindLock iol(io_lock_);   /* io_lock_ -> lock_ order */
             Stream *s = stream(index);
@@ -1100,7 +1101,7 @@ public:
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
-                tt::UnwindUndo free_o((void *)o, [](void *p) { if (!tt_unwind_ending) delete (TtAvOut *)p; });
+                free_o.held(o);
                 HRESULT hr;
                 { tt::AppCall app; hr = tt_av_output_type(type, native_copy, o, &t); }
                 free_o.end();
@@ -1392,7 +1393,10 @@ public:
             }
             if (snaps.empty()) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
             std::vector<IMFStreamDescriptor_ *> sds;
-            sds.reserve(snaps.size());
+            if (!tt::try_vec_grow(sds, snaps.size())) {
+                for (auto &sn : snaps) sn.mt->Release();
+                return E_OUTOFMEMORY;
+            }
             for (auto &sn : snaps) {
                 IMFStreamDescriptor_ *sd = nullptr;
                 hr = tt_mf_create_stream_descriptor(sn.id, 1, &sn.mt, &sd);
