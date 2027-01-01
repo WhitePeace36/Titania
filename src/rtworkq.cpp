@@ -90,8 +90,8 @@ public:
     AsyncResult *pool_next = nullptr;   /* typed slab freelist; vptr stays async_result_vtbl forever */
     AsyncResult() = default;
     ~AsyncResult() = default;
-    static AsyncResult *create(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
-    void publish();
+    static WINAPI AsyncResult *create(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
+    WINAPI void publish();
     void unreg();
     bool try_addref()
     {
@@ -457,7 +457,7 @@ inline void sync_platform_active_locked(void)
     __atomic_store_n(&platform_active_flag, (startup_count > 0 && platform_lock_count > 0) ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
-void AsyncResult::publish()
+WINAPI void AsyncResult::publish()
 {
     if (__builtin_expect(!__atomic_load_n(&async_result_vtbl, __ATOMIC_RELAXED), 0))
         __atomic_store_n(&async_result_vtbl, *(void *const *)this, __ATOMIC_RELEASE);
@@ -472,7 +472,7 @@ void AsyncResult::unreg()
     __atomic_store_n(&own_tag_, 0, __ATOMIC_RELEASE);
 }
 
-AsyncResult *AsyncResult::create(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
+WINAPI AsyncResult *AsyncResult::create(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
 {
     auto rel_com = [](void *p) { if (p && tt_probe_com_slots(p, { 2 }, false)) { tt::AppCall app; static_cast<tt::IUnknown *>(p)->Release(); } };
     tt::CallRefs refs;
@@ -961,7 +961,7 @@ void unref_queue_host_only(UserQueue *q)
     while (cur > 1 && !__atomic_compare_exchange_n(&q->refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
 }
 
-UserQueue *find_queue_locked(DWORD id)
+WINAPI UserQueue *find_queue_locked(DWORD id)
 {
     auto it = user_queues.find(id);
     return it != user_queues.end() ? it->second : nullptr;
@@ -2511,7 +2511,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_unlock_platform(void)
     return S_OK;
 }
 
-WINAPI __attribute__((noinline)) HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
+WINAPI __attribute__((noinline, no_stack_protector)) HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
     IMFAsyncResult_ *null_p = nullptr;
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &null_p, sizeof(null_p))) return E_POINTER;

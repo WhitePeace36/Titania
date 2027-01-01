@@ -4,22 +4,7 @@
   "com-release-under-lock": {},
   "fake-ok-null-out": {},
   "refguid-null-ub": {},
-  "try-vec-grow-const": {
-    "src/user32_misc.cpp": [
-      "attached_queue_tids_sbo:*overflow"
-    ]
-  },
+  "try-vec-grow-const": {},
   "unchecked-winapi-deref": {},
-  "unwind-peek-always-inline": {
-    "src/d3dkmt.cpp": [
-      "ShmWaiterGuard:ctor",
-      "WaitEnterGuard:ctor"
-    ],
-    "src/util/guest_array.h": [
-      "tt_copy_short:peek_table"
-    ],
-    "src/util/guest_copy.h": [
-      "tt_poke_copy_raw:peek_table"
-    ]
-  }
+  "unwind-peek-always-inline": {}
 }

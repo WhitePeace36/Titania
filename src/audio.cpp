@@ -3847,17 +3847,19 @@ public:
 };
 
 class Clock final : public Service<Clock, IAudioClock> {
+    static HRESULT WINAPI [[gnu::noinline, gnu::cold]] qi_clock2_cold(Clock *self, AudioClient *c, void **out)
+    {
+        auto *p = new (std::nothrow) Clock2(self, c);
+        if (!p) return E_OUTOFMEMORY;
+        return tt_com_qi_publish_ref(out, static_cast<IAudioClock2 *>(p), static_cast<IAudioClock2 *>(p));
+    }
 public:
     using Service::Service;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-        if (g == IID_IAudioClock2) {
-            auto *p = new (std::nothrow) Clock2(this, c_);
-            if (!p) return E_OUTOFMEMORY;
-            return tt_com_qi_publish_ref(out, static_cast<IAudioClock2 *>(p), static_cast<IAudioClock2 *>(p));
-        }
+        if (g == IID_IAudioClock2) return qi_clock2_cold(this, c_, out);
         return qi(g, out, { &IID_IAudioClock });
     }
     HRESULT WINAPI TT_NOSP GetFrequency(UINT64 *f) override

@@ -2137,15 +2137,18 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
 };
 
-HRESULT WINAPI BufferConfig::QueryInterface(const GUID &iid, void **out)
+static HRESULT WINAPI [[gnu::noinline, gnu::cold]] bufcfg_qi_dm_cold(BufferConfig *self, void **out)
+{
+    auto *dm = new (std::nothrow) BufferConfigDmObj(self);
+    if (!dm) return E_OUTOFMEMORY;
+    return tt_com_qi_publish_ref(out, static_cast<IDirectMusicObject_ds *>(dm), static_cast<IDirectMusicObject_ds *>(dm));
+}
+
+HRESULT WINAPI TT_NOSP BufferConfig::QueryInterface(const GUID &iid, void **out)
 {
     GUID g{};
     if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-    if (g == IID_IDirectMusicObject_ds) {
-        auto *dm = new (std::nothrow) BufferConfigDmObj(this);
-        if (!dm) return E_OUTOFMEMORY;
-        return tt_com_qi_publish_ref(out, static_cast<IDirectMusicObject_ds *>(dm), static_cast<IDirectMusicObject_ds *>(dm));
-    }
+    if (g == IID_IDirectMusicObject_ds) return bufcfg_qi_dm_cold(this, out);
     if (g != IID_IUnknown && g != IID_IPersistStream_ds && g != IID_IPersist_ds) return E_NOINTERFACE;
     AddRef();
     return tt_com_qi_publish_ref(out, static_cast<IPersistStream_ds *>(this), static_cast<IPersistStream_ds *>(this));

@@ -2559,7 +2559,7 @@ public:
         *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */ | (device_ ? 0 : 8 /* IS_SYSTEM_CLOCK */);
         return S_OK;
     }
-    HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
+    HRESULT WINAPI TT_NOSP GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
     {
         (void)reserved;
         if (!clock || !system || !tt_mem_writable(clock, sizeof(*clock)) || !tt_mem_writable(system, sizeof(*system))) return E_POINTER;
@@ -2834,7 +2834,7 @@ public:
         tt::AppCall app;
         return s->GetClockCharacteristics(caps);
     }
-    HRESULT WINAPI GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
+    HRESULT WINAPI TT_NOSP GetCorrelatedTime(DWORD reserved, LONGLONG *clock, LONGLONG *system) override
     {
         tt::CallRefs refs;
         tt::ComBox<IMFPresentationTimeSource_> src;

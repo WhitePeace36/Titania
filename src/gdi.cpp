@@ -401,7 +401,7 @@ DWORD gdi_object_count(bool peak)
 }
 static bool type_matches(int want, int have);
 /* Caller must hold gdi_lock. Returns nullptr (without freeing o) when the table is full. */
-HGDIOBJ tt_gdi::gdi_add_locked(gdi_obj *o)
+WINAPI HGDIOBJ tt_gdi::gdi_add_locked(gdi_obj *o)
 {
     uint32_t i;
     if (free_slots_n > 0u) i = free_slots[--free_slots_n];
@@ -482,28 +482,41 @@ void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
     }
 }
 extern void tt_user_ensure_gui_thread(void);
+static WINAPI [[gnu::noinline, gnu::cold]] void gdi_ensure_gui_thread_cold(void)
+{
+    tt_user_ensure_gui_thread();
+}
 static inline void gdi_ensure_gui_thread(void)
 {
     if (__builtin_expect(!tt_thread_has_teb(), 0)) return;
     tt_thread *me = tt_current();
     if (__builtin_expect(me != nullptr && !__atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE), 0))
-        tt_user_ensure_gui_thread();
+        gdi_ensure_gui_thread_cold();
 }
-/* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
-static WINAPI HGDIOBJ gdi_add_ms(gdi_obj *o)
+static WINAPI [[gnu::noinline, gnu::cold]] void gdi_add_oom_cold(gdi_obj *o)
 {
-    if (!o) return nullptr;
-    gdi_ensure_gui_thread();
     HANDLE fh = (HANDLE)(intptr_t)-1;
     gdi_late_bits late;
     {
         gdi_lock_hold g;
-        if (HGDIOBJ h = gdi_add_locked(o)) return h;
         fh = tt_mf_detach_fh(o);
         if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o), &late); else destroy(o, &late);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     }
     tt_mf_close_fh(fh);
+}
+/* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
+static WINAPI TT_NOSP HGDIOBJ gdi_add_ms(gdi_obj *o)
+{
+    if (!o) return nullptr;
+    gdi_ensure_gui_thread();
+    HGDIOBJ h;
+    {
+        gdi_lock_hold g;
+        h = gdi_add_locked(o);
+    }
+    if (__builtin_expect(h != nullptr, 1)) return h;
+    gdi_add_oom_cold(o);
     return nullptr;
 }
 HGDIOBJ gdi_add(gdi_obj *o) { return gdi_add_ms(o); }

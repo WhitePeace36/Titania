@@ -2394,7 +2394,7 @@ bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
     }
     return p != nullptr;
 }
-int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
+int WINAPI tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
 {
     RumbleJobs rjobs;
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);

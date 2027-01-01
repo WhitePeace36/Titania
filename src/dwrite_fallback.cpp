@@ -30,6 +30,8 @@
 #include <unicode/utf16.h>
 #include <new>
 
+extern bool tt_process_is_shutting_down(void);
+
 namespace tt_dwrite_fallback {
 typedef std::u16string ws;
 ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
@@ -266,11 +268,11 @@ struct FontFallback final : tt::LiveCom<FontFallback, IDWriteFontFallback1> {
 
 /* one MapCharacters call: its arguments and the fonts it opened */
 struct Mapper {
-    const Mappings &maps;
+    const Mappings *maps = nullptr;
     ws base_family, locale;
-    int weight, style, stretch;
-    tt::CallRefs &refs;
-    GuestGlyphScratch &scratch;
+    int weight = 0, style = 0, stretch = 0;
+    tt::CallRefs *refs = nullptr;
+    GuestGlyphScratch *scratch = nullptr;
     OpenFont base;
     std::vector<std::pair<Choice, OpenFont>> opened;   /* mapped and system fonts */
 
@@ -280,29 +282,29 @@ struct Mapper {
         IDWriteFont *f = nullptr;
         if (c.kind == Choice::SYSTEM) {
             f = dwrite_system_font(c.a, weight, style);
-            if (f) refs.hold(f, com_release_app);
+            if (f) refs->hold(f, com_release_app);
         } else {
-            f = family_font(maps[c.a]->coll.get(), maps[c.a]->families[c.b].wstr(), weight, style, stretch, refs);
+            f = family_font((*maps)[c.a]->coll.get(), (*maps)[c.a]->families[c.b].wstr(), weight, style, stretch, *refs);
         }
-        opened.emplace_back(c, OpenFont(f, refs));
+        opened.emplace_back(c, OpenFont(f, *refs));
         return opened.back().second;
     }
     /* whole: fonts with every character of the cluster, else the ones with its first */
     Choice choose(const ClusterText &c, bool whole, bool base_known = false, bool base_has_first = false)
     {
         if (!base_known) {
-            if (shows(base, scratch, c, whole)) return { Choice::BASE };
+            if (shows(base, *scratch, c, whole)) return { Choice::BASE };
         } else if (!whole && base_has_first) {
             return { Choice::BASE };
         }
         UINT32 cp = c.cps[0];
-        for (size_t m = 0; m < maps.size(); m++) {
-            const Mapping &map = *maps[m];
+        for (size_t m = 0; m < maps->size(); m++) {
+            const Mapping &map = *(*maps)[m];
             if (map.system) {
                 int i = dwrite_fallback_index((const WCHAR *)base_family.c_str(), (const WCHAR *)locale.c_str(), cp, weight, style);
                 if (i < 0) continue;
                 if (!whole || c.cps.size() == 1) return { Choice::SYSTEM, i };
-                if (shows(open({ Choice::SYSTEM, i }), scratch, c, true)) return { Choice::SYSTEM, i };
+                if (shows(open({ Choice::SYSTEM, i }), *scratch, c, true)) return { Choice::SYSTEM, i };
                 continue;
             }
             if (!map.covers(cp) || (!map.locale.empty() && !locale_fits(map.locale.data(), map.locale.size(), locale)) ||
@@ -310,12 +312,129 @@ struct Mapper {
                 continue;
             for (UINT32 f = 0; f < map.family_count; f++) {
                 Choice now{ Choice::MAPPED, (int)m, (int)f };
-                if (shows(open(now), scratch, c, whole)) return now;
+                if (shows(open(now), *scratch, c, whole)) return now;
             }
         }
         return whole && c.cps.size() > 1 ? choose(c, false, base_known, base_has_first) : Choice{};
     }
 };
+
+struct BatchCluster {
+    int32_t end;
+    uint16_t cp_off, cp_cnt;
+    UINT32 ignorable;
+    bool control;
+};
+struct MapWork {
+    GuestGlyphScratch scratch;
+    Mapper m;
+    tt::TryBuf tb;
+    std::vector<int32_t> ends;
+    ClusterText c;
+    BatchCluster bc[GuestGlyphScratch::kChunk];
+    UINT32 batch_cps[GuestGlyphScratch::kChunk];
+    UINT16 batch_g[GuestGlyphScratch::kChunk];
+    void init(const Mappings &ms, ws &&bf, int w, int st, int str, tt::CallRefs &r)
+    {
+        m.maps = &ms;
+        m.base_family = std::move(bf);
+        m.locale.clear();
+        m.weight = w;
+        m.style = st;
+        m.stretch = str;
+        m.refs = &r;
+        m.scratch = &scratch;
+        m.base = {};
+        m.opened.clear();
+        tb.clear();
+        ends.clear();
+        c.cps.clear();
+        c.control = false;
+        c.ignorable = 0;
+    }
+    /* Allocator-free reset safe under tt::NoStop / at_end unwind. */
+    void reset_for_pool()
+    {
+        m.maps = nullptr;
+        m.base_family.clear();
+        m.locale.clear();
+        m.weight = m.style = m.stretch = 0;
+        m.refs = nullptr;
+        m.scratch = nullptr;
+        m.base = {};
+        m.opened.clear();
+        tb.clear();
+        ends.clear();
+        c.cps.clear();
+        c.control = false;
+        c.ignorable = 0;
+    }
+    /* Release oversized retained buffers outside NoStop before returning to pool. */
+    void trim_oversized()
+    {
+        if (tb.capacity() > 16384) tb.reset();
+        if (ends.capacity() > 4096) std::vector<int32_t>().swap(ends);
+        if (c.cps.capacity() > 256) std::vector<UINT32>().swap(c.cps);
+        if (m.opened.capacity() > 64) std::vector<std::pair<Choice, OpenFont>>().swap(m.opened);
+        if (m.base_family.capacity() > 256) ws().swap(m.base_family);
+        if (m.locale.capacity() > 256) ws().swap(m.locale);
+    }
+};
+
+constexpr unsigned MAP_WORK_POOL_CAP = 16;
+MapWork *g_map_work_pool[MAP_WORK_POOL_CAP] = {};
+int32_t g_map_work_pool_n = 0;
+uint32_t g_map_work_pool_hint = 0;
+
+MapWork *map_work_pool_try_pop()
+{
+    if (__atomic_load_n(&g_map_work_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_map_work_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < MAP_WORK_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (MAP_WORK_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_map_work_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (MapWork *w = __atomic_exchange_n(&g_map_work_pool[idx], (MapWork *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_map_work_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_map_work_pool_hint, idx, __ATOMIC_RELAXED);
+            return w;
+        }
+    }
+    return nullptr;
+}
+
+bool map_work_pool_try_push(MapWork *w)
+{
+    if (!w || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_map_work_pool_n, __ATOMIC_RELAXED) >= (int32_t)MAP_WORK_POOL_CAP) return false;
+    w->reset_for_pool();
+    unsigned start = __atomic_load_n(&g_map_work_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < MAP_WORK_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (MAP_WORK_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_map_work_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        MapWork *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_map_work_pool[idx], &exp, w, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_map_work_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_map_work_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
+void map_work_release(void *p)
+{
+    auto *w = static_cast<MapWork *>(p);
+    if (!w) return;
+    if (!tt_unwind_ending) w->trim_oversized();
+    bool pushed = false;
+    {
+        tt::NoStop ns;
+        pushed = map_work_pool_try_push(w);
+    }
+    if (!pushed && !tt_unwind_ending) delete w;
+}
 
 HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
     int weight, int style, int stretch, UINT32 *mapped_len, IDWriteFont **mapped_font, FLOAT *scale)
@@ -342,28 +461,31 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
 
     tt::SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
-    struct BatchCluster {
-        int32_t end;
-        uint16_t cp_off, cp_cnt;
-        UINT32 ignorable;
-        bool control;
-    };
-    struct MapWork {
-        GuestGlyphScratch scratch;
-        Mapper m;
-        tt::TryBuf tb;
-        std::vector<int32_t> ends;
-        ClusterText c;
-        BatchCluster bc[GuestGlyphScratch::kChunk];
-        UINT32 batch_cps[GuestGlyphScratch::kChunk];
-        UINT16 batch_g[GuestGlyphScratch::kChunk];
-        MapWork(const Mappings &ms, ws bf, int w, int st, int str, tt::CallRefs &r)
-            : m{ ms, std::move(bf), {}, w, st, str, r, scratch, {}, {} } {}
-    };
-    auto *wk = new (std::nothrow) MapWork(maps, std::move(base_fam), weight, style, stretch, refs);
+    tt::UnwindUndo wk_undo(nullptr, map_work_release, true);
+    MapWork *wk = nullptr;
+    {
+        tt::NoStop ns;
+        wk = map_work_pool_try_pop();
+        if (!wk) wk = new (std::nothrow) MapWork();
+        if (wk) wk_undo.held(wk);
+    }
     if (!wk) return E_OUTOFMEMORY;
-    std::unique_ptr<MapWork> wk_own(wk);
-    tt::UnwindUndo wk_undo(wk, [](void *p) { delete static_cast<MapWork *>(p); });
+    struct MapWorkGuard {
+        MapWork *w;
+        tt::UnwindUndo &u;
+        ~MapWorkGuard()
+        {
+            u.end();
+            w->trim_oversized();
+            bool pushed;
+            {
+                tt::NoStop ns;
+                pushed = map_work_pool_try_push(w);
+            }
+            if (!pushed) delete w;
+        }
+    } wk_guard{ wk, wk_undo };
+    wk->init(maps, std::move(base_fam), weight, style, stretch, refs);
     Mapper &m = wk->m;
     const WCHAR *l = nullptr; UINT32 ln = 0;
     HRESULT lhr;

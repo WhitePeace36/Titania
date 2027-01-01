@@ -1024,13 +1024,20 @@ public:
     HRESULT WINAPI put_Vibration(GamepadVibration v) override
     {
         auto clamp = [](DOUBLE x) { return !(x > 0) ? 0.0 : x > 1 ? 1.0 : x; };
-        v.LeftMotor = clamp(v.LeftMotor); v.RightMotor = clamp(v.RightMotor); v.LeftTrigger = clamp(v.LeftTrigger); v.RightTrigger = clamp(v.RightTrigger);
+        uint16_t strong, weak;
         {
             tt::ScopedLock l(dev->lock);
-            dev->vib = v;
+            DOUBLE lm = clamp(v.LeftMotor);
+            DOUBLE rm = clamp(v.RightMotor);
+            dev->vib.LeftMotor = lm;
+            dev->vib.RightMotor = rm;
+            dev->vib.LeftTrigger = clamp(v.LeftTrigger);
+            dev->vib.RightTrigger = clamp(v.RightTrigger);
+            strong = (uint16_t)(lm * 65535 + 0.5);
+            weak = (uint16_t)(rm * 65535 + 0.5);
         }
         /* low-frequency (left, strong) and high-frequency (right, weak) motors; evdev has no trigger motors */
-        if (dev->is_connected()) tt_joy_rumble(dev->id, (uint16_t)(v.LeftMotor * 65535 + 0.5), (uint16_t)(v.RightMotor * 65535 + 0.5));
+        if (dev->is_connected()) tt_joy_rumble(dev->id, strong, weak);
         return S_OK;
     }
     static WINAPI __attribute__((noinline, cold)) HRESULT get_current_reading_slow(Dev *d, GamepadReading *r)

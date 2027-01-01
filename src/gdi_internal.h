@@ -167,7 +167,7 @@ struct gdi_held_present {
 extern uint32_t display_bmp_handle;
 bool display_bitmap_stale_invalidate_locked();
 WINAPI void dc_fast_publish(const gdi_dc *dc);
-HGDIOBJ gdi_add_locked(gdi_obj *o);
+WINAPI HGDIOBJ gdi_add_locked(gdi_obj *o);
 void destroy_unlink_locked(gdi_obj *o, gdi_late_bits *late = nullptr);
 /* 64-stripe asymmetric reader-writer lock: gdi_lock() is exclusive writer, gdi_shared_try_enter()
  * is a zero-contention parallel reader (used by fast BitBlt, CreateCompatibleDC, SelectObject, DeleteDC). */

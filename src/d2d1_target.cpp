@@ -368,6 +368,8 @@ struct RT {
     std::vector<Mat> sprite_saved_xfs;      /* unwind-safe transform stack for DrawSpriteBatch */
     std::vector<Sprite> sprite_scratch;     /* reusable scratch for MT/rotated DrawSpriteBatch */
     bool sprite_scratch_busy = false;
+    Path line_scratch;                      /* reusable scratch Path for draw_line_locked */
+    bool line_scratch_busy = false;
     static uint64_t tile_bytes(const Bitmap *b)
     {
         return (uint64_t)b->w * (uint64_t)b->h * (b->pf.format == (UINT32)FMT_RGBA16F ? 8ull : 4ull);
@@ -2710,11 +2712,34 @@ void WINAPI __attribute__((noipa)) RT::draw_line_locked(D2D1_POINT_2F p0, D2D1_P
 {
     RT *r = this;
     RECORD(line(p0, p1, b, w, s));
+    auto fill_line = [&](Path &p) -> bool {
+        p.fill_mode = D2D1_FILL_MODE_ALTERNATE;
+        if (p.figs.empty()) {
+            if (!tt::try_vec_grow(p.figs, 1)) return false;
+            p.figs.emplace_back();
+        } else {
+            p.figs.resize(1);
+        }
+        Figure &f = p.figs[0];
+        f.pts.clear();
+        f.segs.clear();
+        if (!tt::try_vec_grow(f.pts, 2) || !tt::try_vec_grow(f.segs, 1)) return false;
+        f.pts.push_back({ p0.x, p0.y });
+        f.pts.push_back({ p1.x, p1.y });
+        f.segs.push_back(SEG_LINE);
+        f.closed = false;
+        f.filled = true;
+        return true;
+    };
+    if (!line_scratch_busy) {
+        if (!fill_line(line_scratch)) { set_error(E_OUTOFMEMORY); return; }
+        line_scratch_busy = true;
+        struct BusyGuard { bool &b; ~BusyGuard() { b = false; } } guard{ line_scratch_busy };
+        stroke_path(line_scratch, b, w, s);
+        return;
+    }
     Path p;
-    Figure f;
-    f.pts = { { p0.x, p0.y }, { p1.x, p1.y } };
-    f.segs = { SEG_LINE };
-    p.figs.push_back(std::move(f));
+    if (!fill_line(p)) { set_error(E_OUTOFMEMORY); return; }
     stroke_path(p, b, w, s);
 }
 
@@ -5423,32 +5448,40 @@ struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
     }
 };
 
-/* QueryInterface of the render target objects */
-template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void **out, std::initializer_list<const GUID *> own)
+/* Outlined cold tear-off creators so RT/Context QueryInterface has 0 BB0 XMM6-15 spills. */
+static HRESULT WINAPI [[gnu::noinline, gnu::cold]] rt_qi_dc_cold(RT *core, tt::IUnknown *self, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    GUID g{};
-    if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(GUID))) return E_POINTER;
+    auto *d = new (std::nothrow) DCTearOff(core, self);
+    if (!d) return E_OUTOFMEMORY;
+    return d2d_publish_out(out, d, static_cast<void *>(static_cast<ID2D1DeviceContext7 *>(d)));
+}
+static HRESULT WINAPI [[gnu::noinline, gnu::cold]] rt_qi_gdi_cold(RT *core, tt::IUnknown *self, void **out)
+{
+    auto *g_obj = new (std::nothrow) GdiTearOff(core, self);
+    if (!g_obj) return E_OUTOFMEMORY;
+    return d2d_publish_out(out, g_obj, static_cast<void *>(static_cast<ID2D1GdiInteropRenderTarget *>(g_obj)));
+}
+
+/* QueryInterface of the render target objects (g already probed by caller) */
+template <class T>
+static inline __attribute__((always_inline)) HRESULT rt_qi_probed(T *self, RT *core, const GUID &g, void **out, std::initializer_list<const GUID *> own, bool allow_dc = true)
+{
     bool match = g == IID_IUnknown || g == IID_ID2D1Resource_ || g == IID_ID2D1RenderTarget;
     for (const GUID *og : own) match = match || g == *og;
     if (match) {
         self->AddRef();
-        void *p = self;
-        if (!tt_probe_poke_copy(out, &p, sizeof(p))) { self->Release(); return E_POINTER; }
-        return S_OK;
+        return tt_com_qi_publish_ref(out, static_cast<void *>(self), self);
     }
-    if (is_context_iid(g)) {
-        auto *d = new (std::nothrow) DCTearOff(core, self);
-        if (!d) return E_OUTOFMEMORY;
-        return d2d_publish_out(out, d, static_cast<void *>(static_cast<ID2D1DeviceContext7 *>(d)));
-    }
-    if (g == IID_ID2D1GdiInteropRenderTarget_) {
-        auto *g_obj = new (std::nothrow) GdiTearOff(core, self);
-        if (!g_obj) return E_OUTOFMEMORY;
-        return d2d_publish_out(out, g_obj, static_cast<void *>(static_cast<ID2D1GdiInteropRenderTarget *>(g_obj)));
-    }
+    if (allow_dc && is_context_iid(g)) return rt_qi_dc_cold(core, self, out);
+    if (g == IID_ID2D1GdiInteropRenderTarget_) return rt_qi_gdi_cold(core, self, out);
     return E_NOINTERFACE;
+}
+template <class T>
+static inline __attribute__((always_inline)) HRESULT rt_qi(T *self, RT *core, const GUID &iid, void **out, std::initializer_list<const GUID *> own)
+{
+    GUID g{};
+    if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+    return rt_qi_probed(self, core, g, out, own);
 }
 
 template <class T>
@@ -5469,7 +5502,7 @@ struct PlainRTObj final : Com<PlainRTObj, RTFront<ID2D1RenderTarget>> {
     void unpublish() { live_unreg(static_cast<ID2D1RenderTarget *>(this)); }
     static void destroy(void *p) { rt_obj_destroy<PlainRTObj>(p); }
     ~PlainRTObj() { unpublish(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, {}); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, {}); }
 };
 struct BitmapRTObj final : Com<BitmapRTObj, RTFront<ID2D1BitmapRenderTarget>> {
     RT core;
@@ -5489,7 +5522,7 @@ struct BitmapRTObj final : Com<BitmapRTObj, RTFront<ID2D1BitmapRenderTarget>> {
         delete self;
     }
     ~BitmapRTObj() { unpublish(); if (bitmap) bitmap->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1BitmapRenderTarget }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1BitmapRenderTarget }); }
     HRESULT WINAPI GetBitmap(ID2D1Bitmap **b) override
     {
         if (!tt_probe_out_ptr(reinterpret_cast<void **>(b))) return E_POINTER;
@@ -5509,7 +5542,7 @@ struct HwndRTObj final : Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     void unpublish() { live_unreg(static_cast<ID2D1HwndRenderTarget *>(this)); }
     static void destroy(void *p) { rt_obj_destroy<HwndRTObj>(p); }
     ~HwndRTObj() { unpublish(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1HwndRenderTarget }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1HwndRenderTarget }); }
     UINT32 WINAPI TT_NOSP CheckWindowState() override
     {
         auto iconic = gdi_user().IsIconic;
@@ -5578,7 +5611,7 @@ struct DCRTObj final : Com<DCRTObj, RTFront<ID2D1DCRenderTarget>> {
     void unpublish() { live_unreg(static_cast<ID2D1DCRenderTarget *>(this)); }
     static void destroy(void *p) { rt_obj_destroy<DCRTObj>(p); }
     ~DCRTObj() { unpublish(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1DCRenderTarget }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1DCRenderTarget }); }
     HRESULT WINAPI BindDC(HDC dc, const RECT *rc) override;
 };
 struct ContextObj final : Com<ContextObj, DCFront> {
@@ -5588,12 +5621,12 @@ struct ContextObj final : Com<ContextObj, DCFront> {
     void unpublish() { live_unreg(static_cast<ID2D1DeviceContext7 *>(this)); }
     static void destroy(void *p) { rt_obj_destroy<ContextObj>(p); }
     ~ContextObj() { unpublish(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (is_context_iid(g)) { AddRef(); return tt_com_qi_publish_ref(out, static_cast<ID2D1DeviceContext7 *>(this), static_cast<ID2D1DeviceContext7 *>(this)); }
-        return rt_qi(this, &core, g, out, {});
+        return rt_qi_probed(this, &core, g, out, {}, false);
     }
 };
 

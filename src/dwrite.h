@@ -1017,6 +1017,7 @@ HRESULT dwrite_create_text_analyzer(void **out);
 /* [pos, pos + len) of the source's text into out; shorter when the source has less */
 constexpr UINT32 DWRITE_MAX_TEXT = 8u << 20;   /* 8M UTF-16 code units = 16 MiB (fits int32_t for ICU) */
 HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, tt::TryBuf &out);
+HRESULT dwrite_fetch_text_sbo(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, char16_t *sbuf, UINT32 sbo_cap, UINT32 *out_n);
 
 /* src/dwrite_tables.cpp. Selects the charmap for Unicode lookups; true: it is a symbol font's. Under the face's lock. */
 bool dwrite_select_charmap(FT_Face f);

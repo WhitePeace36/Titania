@@ -174,7 +174,7 @@ public:
     virtual bool fixed_major_type(GUID *) { return false; }
     virtual void on_eos_marker() {}
     virtual DWORD audio_clock_state() { return MFCLOCK_STATE_INVALID; }
-    virtual void audio_clock_time(LONGLONG *clock, LONGLONG *sys) { *clock = 0; *sys = 0; }
+    virtual void WINAPI audio_clock_time(LONGLONG *clock, LONGLONG *sys) { *clock = 0; *sys = 0; }
     virtual LONGLONG sample_due_time(IMFSample_ *s) { LONGLONG t = 0; { tt::AppCall app; s->GetSampleTime(&t); } return t; }
     enum Due { RENDER, WAIT, DROP };
     virtual Due due(IMFSample_ *s, LONGLONG now, DWORD *wait_ms) = 0;
@@ -1358,7 +1358,7 @@ HRESULT WINAPI SinkTimeSource::GetClockCharacteristics(DWORD *caps)
     *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */;
     return S_OK;
 }
-HRESULT WINAPI SinkTimeSource::GetCorrelatedTime(DWORD, LONGLONG *clock, LONGLONG *system)
+HRESULT WINAPI TT_NOSP SinkTimeSource::GetCorrelatedTime(DWORD, LONGLONG *clock, LONGLONG *system)
 {
     if (!clock || !system || !tt_mem_writable(clock, sizeof(*clock)) || !tt_mem_writable(system, sizeof(*system))) return E_POINTER;
     sink->r_->audio_clock_time(clock, system);
@@ -3048,7 +3048,7 @@ public:
         tt::ScopedLock l(lock_);
         return ts_state_;
     }
-    void audio_clock_time(LONGLONG *clock, LONGLONG *sys) override
+    void WINAPI audio_clock_time(LONGLONG *clock, LONGLONG *sys) override
     {
         LONGLONG now, qpc;   /* the program's memory is written without the lock */
         {

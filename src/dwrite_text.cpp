@@ -191,6 +191,24 @@ HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len
     }
     return S_OK;
 }
+HRESULT dwrite_fetch_text_sbo(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, char16_t *sbuf, UINT32 sbo_cap, UINT32 *out_n)
+{
+    size_t fetched = 0;
+    while (fetched < len) {
+        UINT32 cur_pos;
+        if (__builtin_add_overflow(pos, (UINT32)fetched, &cur_pos)) break;
+        const WCHAR *p = NULL; UINT32 n = 0;
+        HRESULT hr;
+        { tt::CallOut app; hr = src->GetTextAtPosition(cur_pos, &p, &n); }
+        if (FAILED(hr) || !p || !n) break;
+        size_t take = std::min<size_t>(n, (size_t)len - fetched);
+        size_t cb = take * sizeof(char16_t);
+        if (fetched + take > sbo_cap || !tt_mem_readable(p, cb) || !tt_peek_copy(sbuf + fetched, p, cb)) return E_INVALIDARG;
+        fetched += take;
+    }
+    *out_n = (UINT32)fetched;
+    return S_OK;
+}
 namespace {
 /* Read guest BCP-47 locale tag at pos into stack buffer `out[cap]` via single-pass probe. */
 size_t locale_tag_at(IDWriteTextAnalysisSource *src, UINT32 pos, char *out, size_t cap)
@@ -242,24 +260,48 @@ bool no_visual(UChar32 c)
 bool weak_script(int sc) { return sc == USCRIPT_COMMON || sc == USCRIPT_INHERITED || sc == USCRIPT_UNKNOWN; }
 
 struct ScriptRun { UINT32 start, len; int script; bool novisual; };
-std::vector<ScriptRun> script_runs(const char16_t *s, UINT32 n)
+bool script_runs_into(const char16_t *s, UINT32 n, ScriptRun *sbo, size_t sbo_cap, size_t *out_n, std::vector<ScriptRun> **heap_out)
 {
-    std::vector<ScriptRun> runs;
+    *out_n = 0;
+    *heap_out = nullptr;
+    size_t rn = 0;
+    std::vector<ScriptRun> *heap = nullptr;
+    auto push_run = [&](UINT32 at, int sc, bool nv) -> bool {
+        ScriptRun r{ at, 0, sc, nv };
+        if (!heap && rn < sbo_cap) { sbo[rn++] = r; return true; }
+        if (!heap) {
+            heap = new (std::nothrow) std::vector<ScriptRun>();
+            if (!heap) return false;
+            size_t cap = sbo_cap * 2;
+            if (!tt::try_vec_grow(*heap, cap)) { delete heap; heap = nullptr; return false; }
+            heap->assign(sbo, sbo + rn);
+        } else if (heap->size() == heap->capacity()) {
+            size_t next = 0;
+            if (!tt::checked_add(heap->size(), (size_t)1, &next) || !tt::try_vec_grow(*heap, next)) {
+                delete heap;
+                heap = nullptr;
+                return false;
+            }
+        }
+        heap->push_back(r);
+        return true;
+    };
+    auto empty_runs = [&]() { return heap ? heap->empty() : rn == 0; };
+    auto back_run = [&]() -> ScriptRun & { return heap ? heap->back() : sbo[rn - 1]; };
     UINT32 i = 0;
-    auto open_run = [&](UINT32 at, int sc, bool nv) { runs.push_back({ at, 0, sc, nv }); };
     while (i < n) {
         UINT32 at = i; UChar32 c;
         U16_NEXT(s, i, n, c);
         if (no_visual(c)) {
-            if (runs.empty() || !runs.back().novisual) open_run(at, USCRIPT_INHERITED, true);
-            runs.back().len = i - runs.back().start;
+            if (empty_runs() || !back_run().novisual) { if (!push_run(at, USCRIPT_INHERITED, true)) return false; }
+            back_run().len = i - back_run().start;
             continue;
         }
         UErrorCode err = U_ZERO_ERROR;
         int sc = uscript_getScript(c, &err);
         if (U_FAILURE(err)) sc = USCRIPT_UNKNOWN;
-        if (runs.empty() || runs.back().novisual) open_run(at, weak_script(sc) ? USCRIPT_COMMON : sc, false);
-        ScriptRun &r = runs.back();
+        if (empty_runs() || back_run().novisual) { if (!push_run(at, weak_script(sc) ? USCRIPT_COMMON : sc, false)) return false; }
+        ScriptRun &r = back_run();
         if (!weak_script(sc) && sc != r.script) {
             if (weak_script(r.script)) {
                 r.script = sc;   /* leading Common characters take the first real script */
@@ -268,12 +310,14 @@ std::vector<ScriptRun> script_runs(const char16_t *s, UINT32 n)
                 int ne = uscript_getScriptExtensions(c, ext, 32, &err);
                 bool shared = false;
                 for (int k = 0; U_SUCCESS(err) && k < ne; k++) if (ext[k] == r.script) shared = true;
-                if (!shared) open_run(at, sc, false);
+                if (!shared && !push_run(at, sc, false)) return false;
             }
         }
-        runs.back().len = i - runs.back().start;
+        back_run().len = i - back_run().start;
     }
-    return runs;
+    *out_n = heap ? heap->size() : rn;
+    *heap_out = heap;
+    return true;
 }
 
 /* ================================================================== bidi */
@@ -910,24 +954,47 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     {
         if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
-        auto *tb = new (std::nothrow) tt::TryBuf();
-        if (!tb) return E_OUTOFMEMORY;
-        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        HRESULT hr = dwrite_fetch_text(src, pos, len, *tb);
-        if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
-        auto *runs = new (std::nothrow) std::vector<ScriptRun>(
-            script_runs((const char16_t *)tb->data(), (UINT32)(tb->size() / sizeof(char16_t))));
-        tb_undo.end();
-        delete tb;
-        if (!runs) return E_OUTOFMEMORY;
-        tt::UnwindUndo runs_undo(runs, [](void *p) { delete static_cast<std::vector<ScriptRun> *>(p); });
-        for (const ScriptRun &r : *runs) {
-            DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)r.script, r.novisual ? 1 : 0 };
-            { tt::CallOut app; hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa); }
+        constexpr UINT32 kScriptSbo = 256;
+        constexpr size_t kRunsSbo = 16;
+        ScriptRun sbo_runs[kRunsSbo];
+        size_t rn = 0;
+        std::vector<ScriptRun> *heap_runs = nullptr;
+        HRESULT hr = S_OK;
+        if (len <= kScriptSbo) {
+            char16_t sbuf[kScriptSbo];
+            UINT32 tn = 0;
+            hr = dwrite_fetch_text_sbo(src, pos, len, sbuf, kScriptSbo, &tn);
+            if (FAILED(hr)) return hr;
+            if (!tn) return S_OK;
+            if (!script_runs_into(sbuf, tn, sbo_runs, kRunsSbo, &rn, &heap_runs)) return E_OUTOFMEMORY;
+        } else {
+            auto *tb = new (std::nothrow) tt::TryBuf();
+            if (!tb) return E_OUTOFMEMORY;
+            tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            hr = dwrite_fetch_text(src, pos, len, *tb);
+            if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
+            bool ok = script_runs_into((const char16_t *)tb->data(), (UINT32)(tb->size() / sizeof(char16_t)), sbo_runs, kRunsSbo, &rn, &heap_runs);
+            tb_undo.end();
+            delete tb;
+            if (!ok) return E_OUTOFMEMORY;
+        }
+        const ScriptRun *rp = heap_runs ? heap_runs->data() : sbo_runs;
+        if (!heap_runs) {
+            for (size_t i = 0; i < rn; i++) {
+                DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)rp[i].script, rp[i].novisual ? 1 : 0 };
+                { tt::CallOut app; hr = sink->SetScriptAnalysis(pos + rp[i].start, rp[i].len, &sa); }
+                if (FAILED(hr)) break;
+            }
+            return FAILED(hr) ? hr : S_OK;
+        }
+        tt::UnwindUndo runs_undo(heap_runs, [](void *p) { delete static_cast<std::vector<ScriptRun> *>(p); });
+        for (size_t i = 0; i < rn; i++) {
+            DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)rp[i].script, rp[i].novisual ? 1 : 0 };
+            { tt::CallOut app; hr = sink->SetScriptAnalysis(pos + rp[i].start, rp[i].len, &sa); }
             if (FAILED(hr)) break;
         }
         runs_undo.end();
-        delete runs;
+        delete heap_runs;
         return FAILED(hr) ? hr : S_OK;
     }
 
@@ -1086,39 +1153,67 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (!src || !sink || !tt_probe_com_iface(src, 8, true) || !tt_probe_com_iface(sink, 7, true)) return E_INVALIDARG;
         if (!len) return S_OK;
         /* Windows reports only the ASCII digit runs whose digits the substitution replaces (as GetGlyphs would) */
-        auto *tb = new (std::nothrow) tt::TryBuf();
-        if (!tb) return E_OUTOFMEMORY;
-        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-        HRESULT hr = dwrite_fetch_text(src, pos, len, *tb);
-        if (FAILED(hr)) { tb_undo.end(); delete tb; return hr; }
-        const char16_t *t = (const char16_t *)tb->data();
-        UINT32 tn = (UINT32)(tb->size() / sizeof(char16_t));
-        auto *runs = new (std::nothrow) std::vector<ScriptRun>(script_runs(t, tn));
-        if (!runs) { tb_undo.end(); delete tb; return E_OUTOFMEMORY; }
-        tt::UnwindUndo runs_undo(runs, [](void *p) { delete static_cast<std::vector<ScriptRun> *>(p); });
-        hr = S_OK;
-        for (const ScriptRun &r : *runs) {
-            for (UINT32 i = r.start, end = r.start + r.len; i < end;) {
-                if (t[i] < u'0' || t[i] > u'9') { i++; continue; }
-                UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
-                { tt::CallOut app; hr = src->GetNumberSubstitution(pos + i, &n, &s); }
-                if (FAILED(hr)) goto done;
-                if (s && !tt_probe_com_iface(s, 3, true)) { hr = E_INVALIDARG; goto done; }
-                UINT32 j = i + 1;
-                while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
-                if (s) {
-                    tt::UnwindUndo s_undo(s, [](void *q) { tt::CallOut app; static_cast<IDWriteNumberSubstitution *>(q)->Release(); });
-                    if (subst_zero(s, r.script)) { tt::CallOut app; hr = sink->SetNumberSubstitution(pos + i, j - i, s); }
-                    s_undo.end();
-                    { tt::CallOut app; s->Release(); }
-                }
-                if (FAILED(hr)) goto done;
-                i = j;
-            }
+        constexpr UINT32 kNumSbo = 256;
+        constexpr size_t kRunsSbo = 16;
+        char16_t sbuf[kNumSbo];
+        tt::TryBuf *tb = nullptr;
+        const char16_t *t = nullptr;
+        UINT32 tn = 0;
+        HRESULT hr = S_OK;
+        if (len <= kNumSbo) {
+            hr = dwrite_fetch_text_sbo(src, pos, len, sbuf, kNumSbo, &tn);
+            if (FAILED(hr)) return hr;
+            t = sbuf;
+        } else {
+            tb = new (std::nothrow) tt::TryBuf();
+            if (!tb) return E_OUTOFMEMORY;
+            tt::UnwindUndo tb_fetch_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+            hr = dwrite_fetch_text(src, pos, len, *tb);
+            tb_fetch_undo.end();
+            if (FAILED(hr)) { delete tb; return hr; }
+            t = (const char16_t *)tb->data();
+            tn = (UINT32)(tb->size() / sizeof(char16_t));
         }
-    done:
+        bool has_digit = false;
+        for (UINT32 i = 0; i < tn; i++) {
+            if (t[i] >= u'0' && t[i] <= u'9') { has_digit = true; break; }
+        }
+        if (!has_digit) { delete tb; return S_OK; }
+        ScriptRun sbo_runs[kRunsSbo];
+        size_t rn = 0;
+        std::vector<ScriptRun> *heap_runs = nullptr;
+        if (!script_runs_into(t, tn, sbo_runs, kRunsSbo, &rn, &heap_runs)) { delete tb; return E_OUTOFMEMORY; }
+        auto run_loop = [&]() -> HRESULT {
+            const ScriptRun *rp = heap_runs ? heap_runs->data() : sbo_runs;
+            HRESULT lhr = S_OK;
+            for (size_t ri = 0; ri < rn; ri++) {
+                const ScriptRun &r = rp[ri];
+                for (UINT32 i = r.start, end = r.start + r.len; i < end;) {
+                    if (t[i] < u'0' || t[i] > u'9') { i++; continue; }
+                    UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
+                    { tt::CallOut app; lhr = src->GetNumberSubstitution(pos + i, &n, &s); }
+                    if (FAILED(lhr)) return lhr;
+                    if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+                    UINT32 j = i + 1;
+                    while (j < end && j - i < n && t[j] >= u'0' && t[j] <= u'9') j++;
+                    if (s) {
+                        tt::UnwindUndo s_undo(s, [](void *q) { tt::CallOut app; static_cast<IDWriteNumberSubstitution *>(q)->Release(); });
+                        if (subst_zero(s, r.script)) { tt::CallOut app; lhr = sink->SetNumberSubstitution(pos + i, j - i, s); }
+                        s_undo.end();
+                        { tt::CallOut app; s->Release(); }
+                    }
+                    if (FAILED(lhr)) return lhr;
+                    i = j;
+                }
+            }
+            return S_OK;
+        };
+        if (!tb && !heap_runs) return run_loop();
+        tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        tt::UnwindUndo runs_undo(heap_runs, [](void *p) { delete static_cast<std::vector<ScriptRun> *>(p); });
+        hr = run_loop();
         runs_undo.end();
-        delete runs;
+        delete heap_runs;
         tb_undo.end();
         delete tb;
         return FAILED(hr) ? hr : S_OK;

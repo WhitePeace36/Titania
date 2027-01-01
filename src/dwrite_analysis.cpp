@@ -677,51 +677,66 @@ HRESULT WINAPI DWriteTextAnalyzer2::AnalyzeVerticalGlyphOrientation(IDWriteTextA
 {
     if (!src || !sink || !tt_probe_com_iface(src, 9, true) || !tt_probe_com_iface(sink, 8, true)) return E_INVALIDARG;
     if (!len) return S_OK;
-    auto *tb = new (std::nothrow) tt::TryBuf;
-    if (!tb) return E_OUTOFMEMORY;
-    tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-    struct TbGuard {
-        tt::TryBuf *p;
-        tt::UnwindUndo &u;
-        ~TbGuard() { u.end(); delete p; }
-    } tb_guard{ tb, tb_undo };
-    HRESULT fhr = dwrite_fetch_text(src, pos, len, *tb);
-    if (FAILED(fhr)) return fhr;
-    const UChar *text = (const UChar *)tb->data();
-    UINT32 n = (UINT32)(tb->size() / sizeof(char16_t));
-    struct Orient { int angle; UINT8 level; bool side, rtl; bool operator==(const Orient &) const = default; };
-    Orient last = {};   /* the previous character's: a combining mark keeps it, so it is shaped with its base */
-    for (UINT32 i = 0; i < n;) {
-        UINT32 range = 0; int orientation = 0; UINT8 level = 0;
-        HRESULT hr;
-        { tt::CallOut app; hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level); }
-        if (FAILED(hr)) return hr;
-        UINT32 end = range && range < n - i ? i + range : n;
-        bool stacked = orientation == 1 /* STACKED */, odd = level & 1;
-        UINT8 even = odd ? (UINT8)std::min(level + 1, 126) : level;
-        auto turn = [&](UChar32 c) -> Orient {
-            if (u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) != U_VO_ROTATED)
-                return stacked ? Orient{ 0, even, true, false } : Orient{ 0, level, true, odd };
-            if (!stacked) return { 1 /* 90 */, level, false, odd };
-            UErrorCode err = U_ZERO_ERROR;
-            const ScriptInfo *si = script_info((UINT16)uscript_getScript(c, &err));
-            bool turns = (U_GET_GC_MASK(c) & (U_GC_PS_MASK | U_GC_PE_MASK | U_GC_PD_MASK | U_GC_ZS_MASK)) || (si && (si->flags & CONN));
-            return turns ? Orient{ odd ? 3 /* 270 */ : 1, even, false, odd } : Orient{ 0, even, true, false };
-        };
-        /* reads the character at k (a surrogate pair whole, even across ranges) and moves past it */
-        auto orient = [&](UINT32 &k) -> Orient {
-            UINT32 at = k; UChar32 c; U16_NEXT(text, k, n, c);
-            return at && (U_GET_GC_MASK(c) & U_GC_M_MASK) ? last : (last = turn(c));
-        };
-        while (i < end) {
-            UINT32 start = i;
-            Orient o = orient(i);
-            for (UINT32 k = i; k < end && orient(k) == o; ) i = k;
-            { tt::CallOut app; hr = sink->SetGlyphOrientation(pos + start, i - start, o.angle, o.level, o.side, o.rtl); }
-            if (FAILED(hr)) return hr;
-        }
+    constexpr UINT32 kVertSbo = 256;
+    char16_t sbuf[kVertSbo];
+    tt::TryBuf *tb = nullptr;
+    const UChar *text = nullptr;
+    UINT32 n = 0;
+    if (len <= kVertSbo) {
+        HRESULT fhr = dwrite_fetch_text_sbo(src, pos, len, sbuf, kVertSbo, &n);
+        if (FAILED(fhr)) return fhr;
+        text = (const UChar *)sbuf;
+    } else {
+        tb = new (std::nothrow) tt::TryBuf;
+        if (!tb) return E_OUTOFMEMORY;
+        tt::UnwindUndo tb_fetch_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+        HRESULT fhr = dwrite_fetch_text(src, pos, len, *tb);
+        tb_fetch_undo.end();
+        if (FAILED(fhr)) { delete tb; return fhr; }
+        text = (const UChar *)tb->data();
+        n = (UINT32)(tb->size() / sizeof(char16_t));
     }
-    return S_OK;
+    auto run_vert = [&]() -> HRESULT {
+        struct Orient { int angle; UINT8 level; bool side, rtl; bool operator==(const Orient &) const = default; };
+        Orient last = {};   /* the previous character's: a combining mark keeps it, so it is shaped with its base */
+        for (UINT32 i = 0; i < n;) {
+            UINT32 range = 0; int orientation = 0; UINT8 level = 0;
+            HRESULT hr;
+            { tt::CallOut app; hr = src->GetVerticalGlyphOrientation(pos + i, &range, &orientation, &level); }
+            if (FAILED(hr)) return hr;
+            UINT32 end = range && range < n - i ? i + range : n;
+            bool stacked = orientation == 1 /* STACKED */, odd = level & 1;
+            UINT8 even = odd ? (UINT8)std::min(level + 1, 126) : level;
+            auto turn = [&](UChar32 c) -> Orient {
+                if (u_getIntPropertyValue(c, UCHAR_VERTICAL_ORIENTATION) != U_VO_ROTATED)
+                    return stacked ? Orient{ 0, even, true, false } : Orient{ 0, level, true, odd };
+                if (!stacked) return { 1 /* 90 */, level, false, odd };
+                UErrorCode err = U_ZERO_ERROR;
+                const ScriptInfo *si = script_info((UINT16)uscript_getScript(c, &err));
+                bool turns = (U_GET_GC_MASK(c) & (U_GC_PS_MASK | U_GC_PE_MASK | U_GC_PD_MASK | U_GC_ZS_MASK)) || (si && (si->flags & CONN));
+                return turns ? Orient{ odd ? 3 /* 270 */ : 1, even, false, odd } : Orient{ 0, even, true, false };
+            };
+            /* reads the character at k (a surrogate pair whole, even across ranges) and moves past it */
+            auto orient = [&](UINT32 &k) -> Orient {
+                UINT32 at = k; UChar32 c; U16_NEXT(text, k, n, c);
+                return at && (U_GET_GC_MASK(c) & U_GC_M_MASK) ? last : (last = turn(c));
+            };
+            while (i < end) {
+                UINT32 start = i;
+                Orient o = orient(i);
+                for (UINT32 k = i; k < end && orient(k) == o; ) i = k;
+                { tt::CallOut app; hr = sink->SetGlyphOrientation(pos + start, i - start, o.angle, o.level, o.side, o.rtl); }
+                if (FAILED(hr)) return hr;
+            }
+        }
+        return S_OK;
+    };
+    if (!tb) return run_vert();
+    tt::UnwindUndo tb_undo(tb, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+    HRESULT hr = run_vert();
+    tb_undo.end();
+    delete tb;
+    return hr;
 }
 
 HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL sideways, DWRITE_MATRIX_ *m)

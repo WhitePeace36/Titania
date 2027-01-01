@@ -113,7 +113,7 @@ bool tt_joy_is_gamepad(const tt_joy_info *j);
 bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out);
 /* the rumble motors (0..65535, low-frequency strong and high-frequency weak), independent of
  * XInputEnable; 0 or -ENODEV */
-int tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak);
+int WINAPI tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak);
 
 /* the Windows (HID) numbering of a device's controls, as DirectInput and winmm present them: axes X,
  * Y, Z, Rx, Ry, Rz, then sliders; hats as POVs (a d-pad made of buttons as one more); buttons from

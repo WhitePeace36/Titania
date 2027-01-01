@@ -481,15 +481,18 @@ HRESULT WINAPI TT_NOSP HrtfParams::SetEnvironment(int env)
     return d_->update([&](auto &v) { v.env = env; });
 }
 
-HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
+static HRESULT WINAPI [[gnu::noinline, gnu::cold]] hrtf_qi_params_cold(HrtfApo *self, void **out)
+{
+    IXAPOHrtfParameters *p = new (std::nothrow) HrtfParams(self);
+    if (!p) return E_OUTOFMEMORY;
+    return tt_com_qi_publish_ref(out, p, p);
+}
+
+HRESULT WINAPI TT_NOSP HrtfApo::QueryInterface(const GUID &iid, void **out)
 {
     GUID g{};
     if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-    if (g == IID_IXAPOHrtfParameters) {
-        IXAPOHrtfParameters *p = new (std::nothrow) HrtfParams(this);
-        if (!p) return E_OUTOFMEMORY;
-        return tt_com_qi_publish_ref(out, p, p);
-    }
+    if (g == IID_IXAPOHrtfParameters) return hrtf_qi_params_cold(this, out);
     return qi(g, out, { &IID_IXAPO });
 }
 

@@ -695,11 +695,28 @@ public:
         self_pin.hold(static_cast<IMFSample_ *>(this));
         for (;;) {
             tt::CallRefs refs;
-            auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
-            if (!snap) return E_OUTOFMEMORY;
-            refs.hold(snap, drain_unkbox_vec);
+            static constexpr size_t kSnapSbo = 4;
+            tt_mfattr::UnkBox *sbo[kSnapSbo];
+            size_t sbo_n = 0;
+            std::vector<tt_mfattr::UnkBox *> *snap = nullptr;
             uint64_t gen = 0;
             {
+                tt::CallLock l(&lock_);
+                if (buffers_.empty()) return E_UNEXPECTED_;
+                if (buffers_.size() <= kSnapSbo) {
+                    sbo_n = buffers_.size();
+                    if (sbo_n > 1) gen = buf_gen_;
+                    for (size_t i = 0; i < sbo_n; i++) {
+                        tt_mfattr::UnkBox *b = buffers_[i];
+                        if (b) b->pin();
+                        sbo[i] = b;
+                    }
+                }
+            }
+            if (sbo_n == 0) {
+                snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+                if (!snap) return E_OUTOFMEMORY;
+                refs.hold(snap, drain_unkbox_vec);
                 tt::CallLock l(&lock_);
                 if (buffers_.empty()) return E_UNEXPECTED_;
                 if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
@@ -711,10 +728,15 @@ public:
                     gen = buf_gen_;
                     for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
                 }
+            } else {
+                for (size_t i = 0; i < sbo_n; i++)
+                    if (sbo[i]) refs.hold(sbo[i], tt_mfattr::unkbox_drop);
             }
-            if (snap->size() == 1) {
-                if (out && (*snap)[0] && (*snap)[0]->ptr) {
-                    auto *mb = static_cast<IMFMediaBuffer_ *>((*snap)[0]->ptr);
+            tt_mfattr::UnkBox *const *items = snap ? snap->data() : sbo;
+            size_t item_n = snap ? snap->size() : sbo_n;
+            if (item_n == 1) {
+                if (out && items[0] && items[0]->ptr) {
+                    auto *mb = static_cast<IMFMediaBuffer_ *>(items[0]->ptr);
                     if (tt::com_addref_safe(mb) && !tt_poke(out, mb)) {
                         tt::com_release_safe(mb);
                         return E_POINTER;
@@ -724,7 +746,8 @@ public:
             }
             /* Copy outside lock_ so guest IMFMediaBuffer::GetCurrentLength/Lock/Unlock never run under lock_. */
             uint64_t total64 = 0;
-            for (auto *b : *snap) {
+            for (size_t idx = 0; idx < item_n; idx++) {
+                tt_mfattr::UnkBox *b = items[idx];
                 DWORD n = 0;
                 if (b && b->ptr && tt_probe_com_iface(b->ptr, 6, true)) {
                     tt::AppCall app;
@@ -746,7 +769,8 @@ public:
             if (hr >= 0) {
                 refs.locked(nb);
                 DWORD off = 0;
-                for (auto *b : *snap) {
+                for (size_t idx = 0; idx < item_n; idx++) {
+                    tt_mfattr::UnkBox *b = items[idx];
                     if (!b || !b->ptr) continue;
                     auto *sb = static_cast<IMFMediaBuffer_ *>(b->ptr);
                     if (!tt_probe_com_iface(sb, 6, true)) { hr = E_INVALIDARG; break; }
@@ -853,6 +877,37 @@ public:
     HRESULT WINAPI RemoveAllBuffers() override
     {
         tt::SelfPin<Sample> self(this);
+        static constexpr size_t kDropSbo = 4;
+        tt_mfattr::UnkBox *sbo[kDropSbo] = {};
+        size_t sbo_n = 0;
+        bool need_heap = false;
+        {
+            tt::CallLock l(&lock_);
+            if (buffers_.empty()) { buf_gen_++; return S_OK; }
+            if (buffers_.size() <= kDropSbo) {
+                sbo_n = buffers_.size();
+                for (size_t i = 0; i < sbo_n; i++) sbo[i] = buffers_[i];
+                buffers_.clear();
+                buf_gen_++;
+            } else {
+                need_heap = true;
+            }
+        }
+        if (!need_heap) {
+            if (sbo_n == 1) {
+                if (sbo[0]) sbo[0]->unpin();
+                return S_OK;
+            }
+            tt::UnwindUndo u0(sbo[0], tt_mfattr::unkbox_drop);
+            tt::UnwindUndo u1(sbo[1], tt_mfattr::unkbox_drop);
+            tt::UnwindUndo u2(sbo_n > 2 ? sbo[2] : nullptr, tt_mfattr::unkbox_drop);
+            tt::UnwindUndo u3(sbo_n > 3 ? sbo[3] : nullptr, tt_mfattr::unkbox_drop);
+            if (sbo_n > 3) { u3.end(); if (sbo[3]) sbo[3]->unpin(); }
+            if (sbo_n > 2) { u2.end(); if (sbo[2]) sbo[2]->unpin(); }
+            u1.end(); if (sbo[1]) sbo[1]->unpin();
+            u0.end(); if (sbo[0]) sbo[0]->unpin();
+            return S_OK;
+        }
         auto *drop = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
         if (drop) {
             tt::UnwindUndo u(drop, drain_unkbox_vec);
@@ -886,17 +941,42 @@ public:
     HRESULT WINAPI GetTotalLength(DWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof(*len))) return E_INVALIDARG;
-        tt::CallRefs refs;
-        auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, drain_unkbox_vec);
+        static constexpr size_t kSnapSbo = 4;
+        tt_mfattr::UnkBox *sbo[kSnapSbo];
+        size_t sbo_n = 0;
+        bool need_heap = false;
         {
+            tt::CallLock l(&lock_);
+            if (buffers_.empty()) return tt_poke(len, (DWORD)0) ? S_OK : E_POINTER;
+            if (buffers_.size() <= kSnapSbo) {
+                sbo_n = buffers_.size();
+                for (size_t i = 0; i < sbo_n; i++) {
+                    tt_mfattr::UnkBox *b = buffers_[i];
+                    if (b) b->pin();
+                    sbo[i] = b;
+                }
+            } else {
+                need_heap = true;
+            }
+        }
+        tt::CallRefs refs;
+        std::vector<tt_mfattr::UnkBox *> *snap = nullptr;
+        if (need_heap) {
+            snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+            if (!snap) return E_OUTOFMEMORY;
+            refs.hold(snap, drain_unkbox_vec);
             tt::CallLock l(&lock_);
             if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
             for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
+        } else {
+            for (size_t i = 0; i < sbo_n; i++)
+                if (sbo[i]) refs.hold(sbo[i], tt_mfattr::unkbox_drop);
         }
+        tt_mfattr::UnkBox *const *items = snap ? snap->data() : sbo;
+        size_t item_n = snap ? snap->size() : sbo_n;
         uint64_t t = 0;
-        for (auto *b : *snap) {
+        for (size_t idx = 0; idx < item_n; idx++) {
+            tt_mfattr::UnkBox *b = items[idx];
             DWORD n = 0;
             if (b && b->ptr && tt_probe_com_iface(b->ptr, 6, true)) {
                 tt::AppCall app;
@@ -911,18 +991,42 @@ public:
     {
         if (surface_sample_) return E_NOTIMPL;
         if (!dst || !tt_probe_com_iface(dst, 7, true)) return E_INVALIDARG;
-        tt::CallRefs refs;
-        auto *snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
-        if (!snap) return E_OUTOFMEMORY;
-        refs.hold(snap, drain_unkbox_vec);
+        static constexpr size_t kSnapSbo = 4;
+        tt_mfattr::UnkBox *sbo[kSnapSbo];
+        size_t sbo_n = 0;
+        bool need_heap = false;
         {
+            tt::CallLock l(&lock_);
+            if (buffers_.size() <= kSnapSbo) {
+                sbo_n = buffers_.size();
+                for (size_t i = 0; i < sbo_n; i++) {
+                    tt_mfattr::UnkBox *b = buffers_[i];
+                    if (b) b->pin();
+                    sbo[i] = b;
+                }
+            } else {
+                need_heap = true;
+            }
+        }
+        tt::CallRefs refs;
+        std::vector<tt_mfattr::UnkBox *> *snap = nullptr;
+        if (need_heap) {
+            snap = new (std::nothrow) std::vector<tt_mfattr::UnkBox *>();
+            if (!snap) return E_OUTOFMEMORY;
+            refs.hold(snap, drain_unkbox_vec);
             tt::CallLock l(&lock_);
             if (!tt::try_vec_grow(*snap, buffers_.size())) return E_OUTOFMEMORY;
             for (auto *b : buffers_) { if (b) b->pin(); snap->push_back(b); }
+        } else {
+            for (size_t i = 0; i < sbo_n; i++)
+                if (sbo[i]) refs.hold(sbo[i], tt_mfattr::unkbox_drop);
         }
+        tt_mfattr::UnkBox *const *items = snap ? snap->data() : sbo;
+        size_t item_n = snap ? snap->size() : sbo_n;
         uint64_t total64 = 0;
         DWORD max = 0;
-        for (auto *b : *snap) {
+        for (size_t idx = 0; idx < item_n; idx++) {
+            tt_mfattr::UnkBox *b = items[idx];
             DWORD n = 0;
             if (b && b->ptr && tt_probe_com_iface(b->ptr, 6, true)) {
                 tt::AppCall app;
@@ -938,7 +1042,8 @@ public:
         refs.hold(dst, [](void *x) { tt::AppCall app; static_cast<IMFMediaBuffer_ *>(x)->Unlock(); });
         if (total64 > (uint64_t)max) return MF_E_BUFFERTOOSMALL;
         DWORD off = 0;
-        for (auto *b : *snap) {
+        for (size_t idx = 0; idx < item_n; idx++) {
+            tt_mfattr::UnkBox *b = items[idx];
             if (!b || !b->ptr) continue;
             auto *sb = static_cast<IMFMediaBuffer_ *>(b->ptr);
             if (!tt_probe_com_iface(sb, 6, true)) return E_INVALIDARG;
