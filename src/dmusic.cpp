@@ -6246,6 +6246,7 @@ private:
                     add_life_ref(); /* owned by player_thread_entry */
                     add_life_ref(); /* owned by this spawner until post-spawn cleanup completes */
                     spawn_undo.held(tok);
+                    tt_nosuspend_enter();
                     need_spawn = true;
                 } else {
                     delete ps;
@@ -6258,23 +6259,18 @@ private:
         }
         if (need_spawn) {
             DWORD err = 0;
-            {
-                tt::NoSuspend ns;
-                tok->ps = nullptr;
-                tok->worker_ref = false;
-            }
+            tok->ps = nullptr;
+            tok->worker_ref = false;
             HANDLE h = tt_thread_create_native((void *)player_thread_entry, ps, &err);
             tt_object *h_obj = h ? tt_handle_get(h, TT_OBJ_THREAD) : nullptr;
             if (h) {
-                tt::NoSuspend ns;
                 tok->stale = h; /* owned by tok until published to player_thr_ or closed */
                 tok->stale_obj = h_obj;
             } else {
-                delete ps;
-                if (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
+                tok->ps = ps;
+                tok->worker_ref = true;
             }
             HANDLE stale = nullptr;
-            tt_object *drop_obj = nullptr;
             bool join_stale = false;
             {
                 tt::ScopedLock l(mtx_);
@@ -6282,8 +6278,6 @@ private:
                     if (!player_stop_ && player_gen_ == spawn_gen) {
                         player_thr_ = h;
                         tok->stale = nullptr;
-                        drop_obj = tok->stale_obj;
-                        tok->stale_obj = nullptr;
                         player_spawning_ = false;
                         tok->spawning_flag = false;
                         pthread_cond_broadcast(&player_cv_);
@@ -6302,7 +6296,26 @@ private:
                     pthread_cond_broadcast(&player_cv_);
                 }
             }
-            if (drop_obj) tt_object_release(drop_obj);
+            tt_nosuspend_leave();
+            if (!h) {
+                PlayerStart *dead_ps = nullptr;
+                {
+                    tt::NoSuspend ns;
+                    dead_ps = tok->ps;
+                    tok->ps = nullptr;
+                    tok->worker_ref = false;
+                }
+                delete dead_ps;
+                drop_life_ref();
+            } else if (!stale) {
+                tt_object *drop_obj = nullptr;
+                {
+                    tt::NoSuspend ns;
+                    drop_obj = tok->stale_obj;
+                    tok->stale_obj = nullptr;
+                }
+                if (drop_obj) tt_object_release(drop_obj);
+            }
             if (stale) {
                 if (join_stale) {
                     using WaitFn = DWORD (WINAPI *)(HANDLE, DWORD);
@@ -9624,7 +9637,7 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI TT_NOSP CreateInstance(DMUnknown *pUnkOuter, const GUID *riid, void **ppv) override
+    HRESULT WINAPI CreateInstance(DMUnknown *pUnkOuter, const GUID *riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;

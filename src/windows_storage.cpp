@@ -1675,9 +1675,10 @@ TT_GUID(CLSID_InMemoryPropertyStore_,     0x9a02e012, 0x6303, 0x4e1e, 0xb9,0xa1,
 
 static constexpr HRESULT CLASS_E_NOAGGREGATION_ = (HRESULT)0x80040110u;
 
-static inline bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 32767)
+static inline bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 0)
 {
-    return tt_read_guest_wstr(s, out, max_len + 1);
+    (void)max_len;
+    return tt_peek_guest_wstr(s, out);
 }
 
 static inline std::u16string lower_u16(const std::u16string &s)
@@ -1936,12 +1937,10 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
     static void destroy_cb(void *p)
     {
         auto *self = static_cast<StorageStreamTransactionWsObj *>(p);
-        if (!self) return;
-        if (!tt_unwind_ending) {
-            tt::UnwindUndo rearm(self, destroy_cb, /*at_end=*/true);
-            self->tx.destroy();
-            rearm.end();
-        }
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(self, destroy_cb);
+        self->tx.destroy();
+        rearm.end();
         delete self;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_self(StorageStreamTransactionWsObj *self) { destroy_cb(self); }

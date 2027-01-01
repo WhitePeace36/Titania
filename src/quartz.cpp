@@ -3298,6 +3298,7 @@ public:
                     async_dead_ = false;
                     async_spawning_ = true;
                     spawn_undo.held(this);
+                    tt_nosuspend_enter();
                     do_spawn = true;
                     break;
                 }
@@ -3309,10 +3310,9 @@ public:
                 tt_cond_wait_look(&async_cond_, &async_lock_);
             if (tt_process_only_exiter()) break;
         }
-        if (old_gate) old_gate->drop();
-        if (dead) w32.CloseHandle(dead);
         if (do_spawn) {
             HANDLE new_th = nullptr;
+            AsyncGate *failed_gate = nullptr;
             AsyncGate *gate = new (std::nothrow) AsyncGate(this);
             if (gate) {
                 {
@@ -3326,8 +3326,7 @@ public:
                         spawning_gate_ = nullptr;
                     }
                     gate->g = nullptr;
-                    gate->drop();
-                    gate->drop();
+                    failed_gate = gate;
                     gate = nullptr;
                 }
             }
@@ -3344,7 +3343,14 @@ public:
                 spawn_undo.end();
                 pthread_cond_broadcast(&async_cond_);
             }
+            tt_nosuspend_leave();
+            if (failed_gate) {
+                failed_gate->drop();
+                failed_gate->drop();
+            }
         }
+        if (old_gate) old_gate->drop();
+        if (dead) w32.CloseHandle(dead);
         drain_abandoned_boxes();
         if (!have_thread) return start_filters(default_start(), gen);   /* no worker: run at once */
         {

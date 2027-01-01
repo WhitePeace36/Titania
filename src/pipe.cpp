@@ -35,6 +35,7 @@
 #include "util/guest_probe.h"
 #include "util/nosuspend.h"
 #include "util/retire_obj.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
@@ -305,10 +306,50 @@ struct pipe_pw {
     ~pipe_pw() { free(data); if (sync_efd >= 0) close(sync_efd); }
 };
 static pipe_pw *g_pipe_pw_retire = nullptr;
+static void pipe_pw_reap();
+static void pipe_conn_reap();
+static void pipe_drain_retired_all()
+{
+    pipe_pw_reap();
+    pipe_conn_reap();
+}
+TT_RETIRE_DRAIN_HOOK(g_pipe_retire_drain_hook, pipe_drain_retired_all)
+static void pipe_pw_repush(void *p)
+{
+    auto *list = static_cast<pipe_pw *>(p);
+    if (!list) return;
+    pipe_pw *tail = list;
+    while (tail->next_free) tail = tail->next_free;
+    pipe_pw *head = __atomic_load_n(&g_pipe_pw_retire, __ATOMIC_RELAXED);
+    do { tail->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_pipe_pw_retire, &head, list, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_pipe_retire_drain_hook);
+}
 static void pipe_pw_reap()
 {
-    pipe_pw *list = __atomic_exchange_n(&g_pipe_pw_retire, (pipe_pw *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { pipe_pw *nx = list->next_free; delete list; list = nx; }
+    if (__builtin_expect(!__atomic_load_n(&g_pipe_pw_retire, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_pipe_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, pipe_pw_repush, /*at_end=*/true);
+    pipe_pw *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_pipe_pw_retire, (pipe_pw *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        pipe_pw *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_free;
+            repush.held(list);
+            cur->next_free = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
 /* The last owner closes the eventfd (bug: the waiter, which saw sync_done, closed it while the other thread was about to
  * write to it: 8 bytes went into whatever file or socket had got the number) */
@@ -319,6 +360,7 @@ static void pipe_pw_drop_async(pipe_pw *w, uint32_t shares = 1)
         pipe_pw *head = __atomic_load_n(&g_pipe_pw_retire, __ATOMIC_RELAXED);
         do { w->next_free = head; }
         while (!__atomic_compare_exchange_n(&g_pipe_pw_retire, &head, w, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&g_pipe_retire_drain_hook);
     }
 }
 struct pipe_pr {
@@ -367,10 +409,42 @@ static pipe_conn *g_pipe_conn_retire = nullptr;
 static constexpr uint32_t CONN_WAIT = 0x80000000u;
 static void conn_ref(pipe_conn *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED); }
 static void conn_destroy(pipe_conn *c);
+static void pipe_conn_repush(void *p)
+{
+    auto *list = static_cast<pipe_conn *>(p);
+    if (!list) return;
+    pipe_conn *tail = list;
+    while (tail->next_free) tail = tail->next_free;
+    pipe_conn *head = __atomic_load_n(&g_pipe_conn_retire, __ATOMIC_RELAXED);
+    do { tail->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_pipe_conn_retire, &head, list, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_pipe_retire_drain_hook);
+}
 static void pipe_conn_reap()
 {
-    pipe_conn *list = __atomic_exchange_n(&g_pipe_conn_retire, (pipe_conn *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { pipe_conn *nx = list->next_free; conn_destroy(list); list = nx; }
+    if (__builtin_expect(!__atomic_load_n(&g_pipe_conn_retire, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_pipe_retire_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, pipe_conn_repush, /*at_end=*/true);
+    pipe_conn *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_pipe_conn_retire, (pipe_conn *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        pipe_conn *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_free;
+            repush.held(list);
+            cur->next_free = nullptr;
+        }
+        conn_destroy(cur);
+    }
+    repush.end();
 }
 static void conn_unref(pipe_conn *c)
 {
@@ -383,6 +457,7 @@ static void conn_unref_async(pipe_conn *c)
     pipe_conn *head = __atomic_load_n(&g_pipe_conn_retire, __ATOMIC_RELAXED);
     do { c->next_free = head; }
     while (!__atomic_compare_exchange_n(&g_pipe_conn_retire, &head, c, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_pipe_retire_drain_hook);
 }
 static void conn_destroy(pipe_conn *c)
 {
@@ -995,10 +1070,44 @@ struct PipeConnFd {
     PipeConnFd *next_retired = nullptr;
 };
 static PipeConnFd *g_pipe_cf_retire = nullptr;
+static void pipe_cf_reap();
+TT_RETIRE_DRAIN_HOOK(g_pipe_cf_drain_hook, pipe_cf_reap)
+static void pipe_cf_repush(void *p)
+{
+    auto *list = static_cast<PipeConnFd *>(p);
+    if (!list) return;
+    PipeConnFd *tail = list;
+    while (tail->next_free) tail = tail->next_free;
+    PipeConnFd *head = __atomic_load_n(&g_pipe_cf_retire, __ATOMIC_RELAXED);
+    do { tail->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_pipe_cf_retire, &head, list, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_pipe_cf_drain_hook);
+}
 static void pipe_cf_reap()
 {
-    PipeConnFd *list = __atomic_exchange_n(&g_pipe_cf_retire, (PipeConnFd *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) { PipeConnFd *nx = list->next_free; delete list; list = nx; }
+    if (__builtin_expect(!__atomic_load_n(&g_pipe_cf_retire, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_pipe_cf_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, pipe_cf_repush, /*at_end=*/true);
+    PipeConnFd *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_pipe_cf_retire, (PipeConnFd *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        PipeConnFd *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_free;
+            repush.held(list);
+            cur->next_free = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
 void tt_pipe_conn_fd_release(PipeConnFd *cf)
 {
@@ -1231,6 +1340,7 @@ void pipe_fd_unref_async(tt_pipe *p)
             PipeConnFd *head = __atomic_load_n(&g_pipe_cf_retire, __ATOMIC_RELAXED);
             do { cur->next_free = head; }
             while (!__atomic_compare_exchange_n(&g_pipe_cf_retire, &head, cur, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&g_pipe_cf_drain_hook);
         }
         cur = nx;
     }
@@ -7975,13 +8085,10 @@ int tt_pipe_anon_mode(tt_object *o) { return anon_pipe(o) ? anon_nowait(o) : -1;
 static bool may_set_mode(tt_object *o, tt_pipe *p) { return !p || p->server || !o->u.file.access || (o->u.file.access & 0x100u); }
 static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_coll, DWORD *timeout)
 {
-    DWORD mv = 0;
-    if (mode) {
-        if (!tt_mem_readable(mode, sizeof *mode)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-        mv = *mode;
-    }
-    if ((max_coll && !tt_mem_readable(max_coll, sizeof *max_coll)) ||
-        (timeout && !tt_mem_readable(timeout, sizeof *timeout))) {
+    DWORD mv = 0, dummy = 0;
+    if (mode && !tt_peek_copy(&mv, mode, sizeof mv)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if ((max_coll && !tt_peek_copy(&dummy, max_coll, sizeof dummy)) ||
+        (timeout && !tt_peek_copy(&dummy, timeout, sizeof dummy))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }

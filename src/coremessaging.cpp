@@ -917,9 +917,48 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     DispatcherQueueImpl *next_retired_shutdown_ = nullptr;
     DispatcherQueue2TearOff q2_iface_{ this };
 
+    void stop_all_timers_unlocked(HWND hw)
+    {
+        struct TimerBatch {
+            DispatcherQueueTimerImpl *items[32];
+            size_t pos = 0, n = 0;
+            static void unwind(void *p)
+            {
+                auto *b = static_cast<TimerBatch *>(p);
+                if (!b || tt_unwind_ending) return;
+                tt::UnwindUndo rearm(b, unwind);
+                while (b->pos < b->n) {
+                    DispatcherQueueTimerImpl *t = b->items[b->pos++];
+                    if (t) { t->stop_on_shutdown(); t->Release(); }
+                }
+                rearm.end();
+            }
+        };
+        for (;;) {
+            TimerBatch b;
+            {
+                tt::ScopedLock lk2(lock_);
+                while (!timers_.empty() && b.n < std::size(b.items)) {
+                    DispatcherQueueTimerImpl *t = timers_.back();
+                    timers_.pop_back();
+                    if (t && t->try_addref()) b.items[b.n++] = t;
+                }
+            }
+            if (!b.n) break;
+            tt::UnwindUndo bu(&b, TimerBatch::unwind);
+            while (b.pos < b.n) {
+                DispatcherQueueTimerImpl *t = b.items[b.pos++];
+                if (!t) continue;
+                if (hw) cm_kill_timer(hw, t->timer_id());
+                t->stop_on_shutdown();
+                t->Release();
+            }
+            bu.end();
+        }
+    }
+
     struct FinishState {
         DispatcherQueueImpl *q;
-        std::vector<DispatcherQueueTimerImpl *> active_timers;
         std::vector<HandlerNode *> completed;
         std::vector<ShutdownAsyncAction *> actions;
         HWND hwnd_to_destroy = nullptr;
@@ -931,15 +970,7 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
         FinishState *next_retired = nullptr;
         void cleanup_timers_and_hwnd()
         {
-            while (!active_timers.empty()) {
-                DispatcherQueueTimerImpl *t = active_timers.back();
-                active_timers.pop_back();
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                if (!t) continue;
-                if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
-                t->stop_on_shutdown();
-                t->Release();
-            }
+            q->stop_all_timers_unlocked(hwnd_to_destroy);
             if (!tables_cleaned) {
                 tables_cleaned = true;
                 tt::ScopedLock lk2(g_dq_table_lock);
@@ -1019,7 +1050,6 @@ public:
 private:
     void drain_retired_shutdown_begin()
     {
-        std::vector<DispatcherQueueTimerImpl *> active_timers;
         std::vector<ShutdownAsyncAction *> actions;
         HWND hw = nullptr;
         DWORD tid = 0;
@@ -1032,24 +1062,9 @@ private:
             if (!hw && msg_hwnd_) { hw = msg_hwnd_; msg_hwnd_ = nullptr; }
             tid = owner_tid_;
             is_dedicated = dedicated_;
-            if (tt::try_vec_grow(active_timers, timers_.size())) {
-                for (auto *t : timers_) { if (t->try_addref()) active_timers.push_back(t); }
-            } else {
-                for (auto *t : timers_) {
-                    if (!tt::try_vec_grow(active_timers, active_timers.size() + 1u)) break;
-                    if (t->try_addref()) active_timers.push_back(t);
-                }
-            }
             actions.swap(shutdown_actions_);
         }
-        while (!active_timers.empty()) {
-            DispatcherQueueTimerImpl *t = active_timers.back();
-            active_timers.pop_back();
-            if (!t) continue;
-            if (hw) cm_kill_timer(hw, t->timer_id());
-            t->stop_on_shutdown();
-            t->Release();
-        }
+        stop_all_timers_unlocked(hw);
         {
             tt::ScopedLock lk2(g_dq_table_lock);
             for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
@@ -1502,7 +1517,7 @@ public:
         refs.hold(this);
 
         /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
-        FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, {}, nullptr, 0, false, false, false, false, nullptr };
+        FinishState *fs = new (std::nothrow) FinishState{ this, {}, {}, nullptr, 0, false, false, false, false, nullptr };
         tt::UnwindUndo fs_undo(nullptr, FinishState::drop);
         tt::UnwindUndo fs_end(nullptr, [](void *p) {
             if (!p || !tt_unwind_ending) return;
@@ -1536,9 +1551,6 @@ public:
             fs->hwnd_to_destroy = hwnd_to_destroy;
             fs->tid_to_remove = tid_to_remove;
             fs->is_dedicated = is_dedicated;
-            if (tt::try_vec_grow(fs->active_timers, timers_.size())) {
-                for (auto *t : timers_) { if (t->try_addref()) fs->active_timers.push_back(t); }
-            }
             if (tt::try_vec_grow(fs->completed, on_completed_.size())) {
                 for (auto *n : on_completed_) {
                     if (n) { n->addref(); fs->completed.push_back(n); }
@@ -1549,6 +1561,7 @@ public:
         }
         lk2.unlock();
         if (!fs) {
+            stop_all_timers_unlocked(hwnd_to_destroy);
             tt::ScopedLock lk3(g_dq_table_lock);
             for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
                 if (it->second == this) it = g_hwnd_queues.erase(it);
@@ -3928,12 +3941,12 @@ static WINAPI NTSTATUS tt_BiActivateWorkItemForUser(void *sid, const GUID *id)
     if (!bi_sid_ok(sid)) return BI_INVALID_PARAMETER;
     return bi_work_item(id);
 }
-static WINAPI TT_NOSP NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags)
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags)
 {
     (void)state; (void)flags;
     return bi_package_call(nullptr, false, pkg);
 }
-static WINAPI TT_NOSP NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags)
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags)
 {
     (void)state; (void)flags;
     return bi_package_call(sid, true, pkg);
@@ -3965,13 +3978,13 @@ static WINAPI TT_NOSP NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *
     if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
     return (NTSTATUS)0xC0000225 /* STATUS_NOT_FOUND */;
 }
-static WINAPI TT_NOSP NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { return bi_package_call(nullptr, false, pkg); }
-static WINAPI TT_NOSP NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
-static WINAPI TT_NOSP NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)session_id; return bi_package_call(nullptr, false, pkg); }
-static WINAPI TT_NOSP NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
-static WINAPI TT_NOSP NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(nullptr, false, pkg); }
-static WINAPI TT_NOSP NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)flags; (void)reserved; return bi_package_call(nullptr, false, pkg); }
-static WINAPI TT_NOSP NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(sid, true, pkg); }
+static WINAPI NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
+static WINAPI NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)session_id; return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { return bi_package_call(sid, true, pkg); }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)flags; (void)reserved; return bi_package_call(nullptr, false, pkg); }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)flags; return bi_package_call(sid, true, pkg); }
 /* the background-access and lock-screen application lists are system policy: accepted from a system caller */
 static WINAPI NTSTATUS tt_BiUpdateBackgroundAccessApplicationsForUser(void *sid, DWORD count, void *apps)
 {

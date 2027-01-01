@@ -11473,22 +11473,21 @@ public:
         {
             tt::ScopedLock l(mu_);
             if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
-            tok = new (std::nothrow) DispatchStartToken{ this, 1, true, nullptr, nullptr, nullptr };
+            tok = new (std::nothrow) DispatchStartToken{ this, 2, true, nullptr, nullptr, nullptr };
             if (!tok) return;
             dispatch_starting_ = true;
-            add_life_ref(); /* owned by this ensure_win_dispatcher() call (tok->pending_refs == 1) */
+            add_life_ref(); /* owned by this ensure_win_dispatcher() call */
+            add_life_ref(); /* owned by dispatch_worker_proc (until th != nullptr) */
             start_undo.held(tok);
+            tt_nosuspend_enter();
         }
-        add_life_ref(); /* owned by dispatch_worker_proc (dropped below on !th) */
         DWORD err = 0;
         HANDLE th = tt_thread_create_native((void *)dispatch_worker_proc, this, &err);
         if (th) {
+            tok->pending_refs = 1; /* worker now owns its life_ref */
             tt_object *th_obj = tt_handle_get(th, 0);
-            {
-                tt::NoStop ns;
-                tok->th = th;
-                tok->th_obj = th_obj;
-            }
+            tok->th = th;
+            tok->th_obj = th_obj;
         }
         auto gtid = lookup_api<DWORD (WINAPI *)(HANDLE), "kernel32", "GetThreadId">();
         DWORD tid = (th && gtid) ? gtid(th) : 0;
@@ -11519,6 +11518,7 @@ public:
                 pthread_cond_broadcast(&dispatch_cv_);
             }
         }
+        tt_nosuspend_leave();
         if (stop_th) {
             wait_dispatcher_off_lock(stop_th, nullptr);
             if (defer_clear) {
@@ -11530,7 +11530,7 @@ public:
         }
         {
             tt::NoStop ns;
-            uint32_t n = (uint32_t)tok->pending_refs + (th ? 0u : 1u);
+            uint32_t n = (uint32_t)tok->pending_refs;
             tok->pending_refs = 0;
             start_undo.end();
             DispatchStartToken::retire(tok);
@@ -12951,12 +12951,10 @@ public:
     static void destroy_cb(void *p)
     {
         auto *self = static_cast<StorageStreamTransactionImpl *>(p);
-        if (!self) return;
-        if (!tt_unwind_ending) {
-            tt::UnwindUndo rearm(self, destroy_cb, /*at_end=*/true);
-            self->tx_.destroy();
-            rearm.end();
-        }
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo rearm(self, destroy_cb);
+        self->tx_.destroy();
+        rearm.end();
         delete self;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_self(StorageStreamTransactionImpl *self) { destroy_cb(self); }

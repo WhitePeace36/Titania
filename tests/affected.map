@@ -29917,3 +29917,17 @@ src/crypto_ssl.inc                     ^test_h78_p1_perf2_1440\b
 src/xinput.cpp                         ^test_h78_p1_perf2_1440\b
 src/util/c_locale.h                    ^test_h78_p1_perf2_1440\b
 tests/test_h78_p1_perf2_1440.c         ^test_h78_p1_perf2_1440\b
+src/dmusic.cpp                         ^test_h78_p1_dlk_1440\b
+src/winrt_classes_ext.cpp              ^test_h78_p1_dlk_1440\b
+src/p4_com_classes.cpp                 ^test_h78_p1_dlk_1440\b
+src/quartz.cpp                         ^test_h78_p1_dlk_1440\b
+src/windows_storage.cpp                ^test_h78_p1_dlk_1440\b
+src/dirwatch.cpp                       ^test_h78_p1_dlk_1440\b
+src/orpc.cpp                           ^test_h78_p1_dlk_1440\b
+src/opengl.cpp                         ^test_h78_p1_dlk_1440\b
+src/pipe.cpp                           ^test_h78_p1_dlk_1440\b
+src/comm.cpp                           ^test_h78_p1_dlk_1440\b
+src/winmm_midi.cpp                     ^test_h78_p1_dlk_1440\b
+src/wininet.cpp                        ^test_h78_p1_dlk_1440\b
+src/coremessaging.cpp                  ^test_h78_p1_dlk_1440\b
+tests/test_h78_p1_dlk_1440.c           ^test_h78_p1_dlk_1440\b

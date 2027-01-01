@@ -22514,6 +22514,7 @@ public:
             speak_ref_undo.held(this);
             spawn_undo.held(this);
             spawn_mark_undo.held(this);
+            tt_nosuspend_enter();
             lk.reset();
 
             job_undo.held(nullptr);
@@ -22527,12 +22528,15 @@ public:
                     speaking_ = false;
                     running_state_ = 1;
                     cur_cancel_.reset();
+                    job_undo.held(job);
                     spawn_mark_undo.end();
                     spawn_undo.end();
                     speak_ref_undo.end();
                     destroy_self = (life_refs_.fetch_sub(2, std::memory_order_acq_rel) == 2);
                     pthread_cond_broadcast(&cv_);
                 }
+                tt_nosuspend_leave();
+                job_undo.end();
                 SpeakJob::drop_raw(job);
                 if (destroy_self) destroy(this);
                 return E_OUTOFMEMORY;
@@ -22557,6 +22561,7 @@ public:
                 destroy_self = (life_refs_.fetch_sub(1, std::memory_order_acq_rel) == 1);
                 pthread_cond_broadcast(&cv_);
             }
+            tt_nosuspend_leave();
             if (destroy_self) destroy(this);
             if (stale_h) {
                 auto wfso = LOOKUP_FN("kernel32", "WaitForSingleObject", DWORD (WINAPI *)(HANDLE, DWORD));

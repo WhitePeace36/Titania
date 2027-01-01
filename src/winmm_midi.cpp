@@ -41,6 +41,7 @@
 #include "util/io_threads.h"
 #include "util/unwind_lock.h"
 #include "util/known_wait.h"
+#include "util/retire_drain.h"
 #include "util/unwind_undo.h"
 #include "util/vm_known.h"
 #include "util/plain_lock.h"
@@ -159,19 +160,50 @@ static inline void ring_advance_r(uint32_t nr)
     if (__builtin_expect(__atomic_load_n(&g.ring_waiters, __ATOMIC_SEQ_CST) != 0, 0))
         syscall(SYS_futex, &g.r, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
-static inline void drain_big_retire()
+static void drain_big_retire();
+TT_RETIRE_DRAIN_HOOK(g_midi_big_drain_hook, drain_big_retire)
+static void repush_big_retire(void *p)
 {
-    BigSysexNode *p = g.big_retire.exchange(nullptr, std::memory_order_acquire);
-    while (p) {
-        BigSysexNode *next = p->next;
-        free(p);
-        p = next;
+    auto *list = static_cast<BigSysexNode *>(p);
+    if (!list) return;
+    BigSysexNode *tail = list;
+    while (tail->next) tail = tail->next;
+    BigSysexNode *head = g.big_retire.load(std::memory_order_relaxed);
+    do { tail->next = head; }
+    while (!g.big_retire.compare_exchange_weak(head, list, std::memory_order_release, std::memory_order_relaxed));
+    tt_retire_drain_mark(&g_midi_big_drain_hook);
+}
+static void drain_big_retire()
+{
+    if (__builtin_expect(!g.big_retire.load(std::memory_order_acquire), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_midi_big_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, repush_big_retire, /*at_end=*/true);
+    BigSysexNode *p = nullptr;
+    {
+        tt::NoStop ns;
+        p = g.big_retire.exchange(nullptr, std::memory_order_acq_rel);
+        repush.held(p);
+    }
+    while (p) {
+        BigSysexNode *cur = p;
+        {
+            tt::NoStop ns;
+            p = cur->next;
+            repush.held(p);
+            cur->next = nullptr;
+        }
+        free(cur);
+    }
+    repush.end();
 }
 static inline void retire_big_sysex_rt(BigSysexNode *node)
 {
     BigSysexNode *head = g.big_retire.load(std::memory_order_relaxed);
     do { node->next = head; } while (!g.big_retire.compare_exchange_weak(head, node, std::memory_order_release, std::memory_order_relaxed));
+    tt_retire_drain_mark(&g_midi_big_drain_hook);
 }
 
 /* Non-blocking single-attempt append under g.lock; returns false if the ring is full. */
@@ -2886,7 +2918,7 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
     pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;
 }
-static WINAPI TT_NOSP MMRESULT tt_midiStreamPause(HANDLE h)
+static WINAPI MMRESULT tt_midiStreamPause(HANDLE h)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();

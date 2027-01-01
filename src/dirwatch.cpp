@@ -920,18 +920,22 @@ static void complete_unlocked(dw_completion &c)
         }
     }
 }
-static void complete_all_unlocked(std::vector<dw_completion> &comps)
+static void complete_all_unlocked(dw_completion *comps, size_t n)
 {
-    if (comps.empty()) return;
-    for (auto &c : comps) complete_unlocked(c);
+    if (!n) return;
+    for (size_t i = 0; i < n; i++) complete_unlocked(comps[i]);
     pthread_mutex_lock(&dw_lock);
     dw_completing.end(&dw_cond);
     pthread_mutex_unlock(&dw_lock);
     /* release refs after clearing dw_completing so dropping c.owner cannot re-enter destroy while counted */
-    for (const auto &c : comps) {
-        if (c.thread) tt_object_release(c.thread);
-        if (c.owner_ref && c.owner) tt_object_release(c.owner);
+    for (size_t i = 0; i < n; i++) {
+        if (comps[i].thread) tt_object_release(comps[i].thread);
+        if (comps[i].owner_ref && comps[i].owner) tt_object_release(comps[i].owner);
     }
+}
+static void complete_all_unlocked(std::vector<dw_completion> &comps)
+{
+    complete_all_unlocked(comps.data(), comps.size());
 }
 static void wait_completing_unlocked()
 {
@@ -1744,44 +1748,62 @@ static NTSTATUS end_status(const tt_dirwatch *w, const dw_req &r)
 {
     return !r.sync && w->owner && __atomic_load_n(&w->owner->handles, __ATOMIC_ACQUIRE) <= 0 ? ST_NOTIFY_CLEANUP : ST_CANCELLED;
 }
-[[nodiscard]] static int watch_free_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, tt_object **ev_out = nullptr)
+[[nodiscard]] static int watch_detach_locked(tt_dirwatch *w, tt_object **ev_out = nullptr)
 {
-    for (auto &r : w->reqs) {
-        dw_completion c = finish_req_locked(w->owner, r, end_status(w, r), 0, false, false);
-        if (c.has) comps->push_back(c);
-    }
-    w->reqs.clear();
     if (live.erase(w->id)) __atomic_sub_fetch(&live_count, 1u, __ATOMIC_RELEASE);
     const int fd = instance_leave_locked(w);
     if (ev_out) *ev_out = w->event;
     else if (w->event) tt_object_release(w->event);
-    delete w;
+    w->event = nullptr;
     return fd;
 }
 
 /* file.cpp: the directory handle's object goes away */
 void tt_dirwatch_destroy(tt_object *o)
 {
-    std::vector<dw_completion> comps;
+    dw_completion batch[16];
     tt_object *ev = nullptr;
     bool had_watch = false;
     int fd = -1;
-    pthread_mutex_lock(&dw_lock);
-    if (o->u.file.watch) { had_watch = true; fd = watch_free_locked(o->u.file.watch, &comps, &ev); }
-    o->u.file.watch = nullptr;
-    if (!comps.empty()) dw_completing.begin();
-    pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
+    tt_dirwatch *w = nullptr;
+    for (;;) {
+        size_t bn = 0;
+        bool more = false;
+        pthread_mutex_lock(&dw_lock);
+        if (!w) {
+            w = o->u.file.watch;
+            o->u.file.watch = nullptr;
+            if (w) {
+                had_watch = true;
+                fd = watch_detach_locked(w, &ev);
+            }
+        }
+        if (w) {
+            while (!w->reqs.empty()) {
+                if (bn >= std::size(batch)) { more = true; break; }
+                dw_req r = w->reqs.front();
+                w->reqs.pop_front();
+                dw_completion c = finish_req_locked(w->owner, r, end_status(w, r), 0, false, false);
+                if (c.has) batch[bn++] = c;
+            }
+        }
+        if (bn) dw_completing.begin();
+        pthread_mutex_unlock(&dw_lock);
+        if (bn) complete_all_unlocked(batch, bn);
+        if (!more) break;
+    }
+    delete w;
     if (fd >= 0) close(fd);
     if (ev) tt_object_release(ev);
     if (had_watch) wait_completing_unlocked();
 }
-/* cancel w's requests that match (dw_lock held) */
-template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, F match, bool pin_owner = false)
+/* cancel w's requests that match into a fixed stack batch (dw_lock held; OOM-infallible) */
+template <class F> static bool cancel_reqs_batch_locked(tt_dirwatch *w, dw_completion *batch, size_t cap, size_t &bn, F match, bool pin_owner = false, bool *more = nullptr)
 {
     bool hit = false;
     for (auto it = w->reqs.begin(); it != w->reqs.end(); ) {
         if (!match(*it)) { ++it; continue; }
+        if (bn >= cap) { if (more) *more = true; return hit; }
         bool pinned = false;
         if (pin_owner && w->owner) {
             if (!tt_object_try_ref(w->owner)) return hit; /* owner refs == 0: tt_dirwatch_destroy is about to cancel */
@@ -1790,20 +1812,38 @@ template <class F> static bool cancel_reqs_locked(tt_dirwatch *w, std::vector<dw
         hit = true;
         bool sig = (((it->nt_iosb && !it->nt_event) || (it->nt_gen && !it->nt_iosb)) && w->owner != nullptr);
         dw_completion c = finish_req_locked(w->owner, *it, end_status(w, *it), 0, pinned, sig);
-        if (c.has) comps->push_back(c);
+        if (c.has) batch[bn++] = c;
         it = w->reqs.erase(it);
     }
     return hit;
 }
 /* The last CloseHandle may have come before this request was queued, or before o had a watch for it to cancel (it looks at
- * u.file.watch without the lock, hence the fence): the request ends as if it had been queued just before. */
-static void cancel_if_closed_locked(tt_object *o, tt_dirwatch *w, std::vector<dw_completion> *comps)
+ * u.file.watch without the lock, hence the fence): the request ends as if it had been queued just before.
+ * Called and returns with dw_lock held; returns false if o->u.file.watch changed while draining a batch unlocked. */
+static bool cancel_if_closed_relock(tt_object *o, tt_dirwatch *w, void *check_iosb = nullptr, NTSTATUS *iosb_st = nullptr)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) {
-        const bool io_closed = tt_io_closed(o);
-        const bool sync_handle = !o->u.file.overlapped;
-        cancel_reqs_locked(w, comps, [&](const dw_req &r) { return !(r.sync && sync_handle) || io_closed; });
+    if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return true;
+    const bool io_closed = tt_io_closed(o);
+    const bool sync_handle = !o->u.file.overlapped;
+    dw_completion batch[16];
+    for (;;) {
+        size_t bn = 0;
+        bool more = false;
+        cancel_reqs_batch_locked(w, batch, std::size(batch), bn,
+            [&](const dw_req &r) { return !(r.sync && sync_handle) || io_closed; }, false, &more);
+        if (!bn) return true;
+        dw_completing.begin();
+        pthread_mutex_unlock(&dw_lock);
+        complete_all_unlocked(batch, bn);
+        if (check_iosb && iosb_st) {
+            for (size_t i = 0; i < bn; i++)
+                if (batch[i].nt_iosb == check_iosb && batch[i].status != ST_NOTIFY_CLEANUP)
+                    *iosb_st = batch[i].status;
+        }
+        pthread_mutex_lock(&dw_lock);
+        if (o->u.file.watch != w) return false;
+        if (!more) return true;
     }
 }
 /* iocp.cpp: CancelIo/CancelIoEx (ov NULL: all) and the last CloseHandle. A synchronous request too (bug: never
@@ -1811,19 +1851,24 @@ static void cancel_if_closed_locked(tt_object *o, tt_dirwatch *w, std::vector<dw
  * synchronous request completes; ending it (995) is the choice that cannot hang. */
 bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only)
 {
-    std::vector<dw_completion> comps;
+    dw_completion batch[16];
     bool hit = false;
     bool had_watch = false;
-    pthread_mutex_lock(&dw_lock);
-    if (tt_dirwatch *w = o->u.file.watch) {
-        had_watch = true;
-        hit = cancel_reqs_locked(w, &comps, [&](const dw_req &r) {
-            return (!ov || ov == (void *)r.ov || ov == r.nt_iosb) && (!only || r.issuer == only->serial);
-        });
+    for (;;) {
+        size_t bn = 0;
+        bool more = false;
+        pthread_mutex_lock(&dw_lock);
+        if (tt_dirwatch *w = o->u.file.watch) {
+            had_watch = true;
+            hit |= cancel_reqs_batch_locked(w, batch, std::size(batch), bn, [&](const dw_req &r) {
+                return (!ov || ov == (void *)r.ov || ov == r.nt_iosb) && (!only || r.issuer == only->serial);
+            }, false, &more);
+        }
+        if (bn) dw_completing.begin();
+        pthread_mutex_unlock(&dw_lock);
+        if (bn) complete_all_unlocked(batch, bn);
+        if (!more) break;
     }
-    if (!comps.empty()) dw_completing.begin();
-    pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
     if (had_watch) wait_completing_unlocked();
     return hit;
 }
@@ -1831,16 +1876,23 @@ bool tt_dirwatch_cancel(tt_object *o, void *ov, tt_thread *only)
 bool tt_dirwatch_cancel_sync(uint64_t serial)
 {
     if (!serial || !__atomic_load_n(&live_count, __ATOMIC_ACQUIRE)) return false;
-    std::vector<dw_completion> comps;
+    dw_completion batch[16];
     bool hit = false;
-    pthread_mutex_lock(&dw_lock);
-    for (auto &e : live)
-        hit |= cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) {
-            return r.sync && !(__atomic_load_n(&r.sync->state, __ATOMIC_ACQUIRE) & 4u) && r.issuer == serial;
-        }, true);
-    if (!comps.empty()) dw_completing.begin();
-    pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
+    for (;;) {
+        size_t bn = 0;
+        bool more = false;
+        pthread_mutex_lock(&dw_lock);
+        for (auto &e : live) {
+            hit |= cancel_reqs_batch_locked(e.second, batch, std::size(batch), bn, [&](const dw_req &r) {
+                return r.sync && !(__atomic_load_n(&r.sync->state, __ATOMIC_ACQUIRE) & 4u) && r.issuer == serial;
+            }, true, &more);
+            if (more) break;
+        }
+        if (bn) dw_completing.begin();
+        pthread_mutex_unlock(&dw_lock);
+        if (bn) complete_all_unlocked(batch, bn);
+        if (!more) break;
+    }
     return hit;
 }
 void tt_dirwatch_thread_gone(tt_thread *t)
@@ -1849,13 +1901,21 @@ void tt_dirwatch_thread_gone(tt_thread *t)
     tt_retire_obj_drain();
     if (!t || !t->serial || !__atomic_load_n(&live_count, __ATOMIC_ACQUIRE)) return;
     uint64_t serial = t->serial;
-    std::vector<dw_completion> comps;
-    pthread_mutex_lock(&dw_lock);
-    for (auto &e : live)
-        cancel_reqs_locked(e.second, &comps, [&](const dw_req &r) { return r.issuer == serial; }, true);
-    if (!comps.empty()) dw_completing.begin();
-    pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
+    dw_completion batch[16];
+    for (;;) {
+        size_t bn = 0;
+        bool more = false;
+        pthread_mutex_lock(&dw_lock);
+        for (auto &e : live) {
+            cancel_reqs_batch_locked(e.second, batch, std::size(batch), bn,
+                [&](const dw_req &r) { return r.issuer == serial; }, true, &more);
+            if (more) break;
+        }
+        if (bn) dw_completing.begin();
+        pthread_mutex_unlock(&dw_lock);
+        if (bn) complete_all_unlocked(batch, bn);
+        if (!more) break;
+    }
     wait_completing_unlocked();
     tt_retire_obj_drain();
 }
@@ -2003,8 +2063,8 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     }
     w->reqs.push_back(r);
     if (w->blind) scanner_start_locked();
-    cancel_if_closed_locked(o.get(), w, &comps);
-    deliver_locked(w, &comps, false);
+    if (cancel_if_closed_relock(o.get(), w))
+        deliver_locked(w, &comps, false);
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     if (discard) watch_discard(discard);
@@ -2168,13 +2228,15 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     }
     w->reqs.push_back(r);
     if (w->blind) scanner_start_locked();
-    cancel_if_closed_locked(o.get(), w, &comps);
-    deliver_locked(w, &comps, false);
+    NTSTATUS closed_st = ST_PENDING_;
+    if (cancel_if_closed_relock(o.get(), w, iosb, &closed_st))
+        deliver_locked(w, &comps, false);
     if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
     if (discard) watch_discard(discard);
     complete_all_unlocked(comps);
     if (async) {
+        if (closed_st != ST_PENDING_) return closed_st;
         for (const auto &c : comps) if (c.nt_iosb == iosb && c.status != ST_NOTIFY_CLEANUP) return c.status;
         return ST_PENDING_;
     }
@@ -2246,9 +2308,9 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     ev->u.event.manual = true;
     __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
     w->event = ev;
-    std::vector<dw_completion> comps;
     tt_object *ev_rel = nullptr;
     int fd = -1;
+    tt_dirwatch *dead_w = nullptr;
     pthread_mutex_lock(&dw_lock);
     watch_register_locked(w);
     __atomic_add_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
@@ -2258,11 +2320,11 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     if (h) notify_handles.emplace(ev, w);
     else {
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
-        fd = watch_free_locked(w, &comps, &ev_rel);
+        fd = watch_detach_locked(w, &ev_rel);
+        dead_w = w;
     }
-    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
+    delete dead_w;
     if (fd >= 0) close(fd);
     if (ev_rel) tt_object_release(ev_rel);
     if (!h) { tt_object_release(ev); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return bad; }
@@ -2301,19 +2363,19 @@ static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
 void tt_dirwatch_event_last_close(tt_object *o)
 {
     if (!o || !__atomic_load_n(&notify_count, __ATOMIC_ACQUIRE)) return;
-    std::vector<dw_completion> comps;
     tt_object *ev = nullptr;
     int fd = -1;
+    tt_dirwatch *dead_w = nullptr;
     pthread_mutex_lock(&dw_lock);
     auto it = notify_handles.find(o);
     if (it != notify_handles.end()) {
-        fd = watch_free_locked(it->second, &comps, &ev);
+        dead_w = it->second;
+        fd = watch_detach_locked(dead_w, &ev);
         notify_handles.erase(it);
         __atomic_sub_fetch(&notify_count, 1u, __ATOMIC_RELEASE);
     }
-    if (!comps.empty()) dw_completing.begin();
     pthread_mutex_unlock(&dw_lock);
-    complete_all_unlocked(comps);
+    delete dead_w;
     if (fd >= 0) close(fd);
     if (ev) tt_object_release(ev);
 }

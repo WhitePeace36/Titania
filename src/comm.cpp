@@ -30,6 +30,7 @@
 #include "util/io_threads.h"
 #include "util/keep_errno.h"
 #include "util/retire_obj.h"
+#include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <errno.h>
@@ -154,21 +155,52 @@ struct comm_op {
     }
 };
 comm_op *g_comm_op_retire = nullptr;
+void comm_op_reap();
+TT_RETIRE_DRAIN_HOOK(g_comm_op_drain_hook, comm_op_reap)
+void comm_op_repush(void *p)
+{
+    auto *list = static_cast<comm_op *>(p);
+    if (!list) return;
+    comm_op *tail = list;
+    while (tail->next_free) tail = tail->next_free;
+    comm_op *head = __atomic_load_n(&g_comm_op_retire, __ATOMIC_RELAXED);
+    do { tail->next_free = head; }
+    while (!__atomic_compare_exchange_n(&g_comm_op_retire, &head, list, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_comm_op_drain_hook);
+}
 void comm_op_retire_async(comm_op *op)
 {
     comm_op *head = __atomic_load_n(&g_comm_op_retire, __ATOMIC_RELAXED);
     do { op->next_free = head; }
     while (!__atomic_compare_exchange_n(&g_comm_op_retire, &head, op, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_comm_op_drain_hook);
 }
 void comm_op_pre_unwind(void *p) { if (p) comm_op_retire_async((comm_op *)p); }
 void comm_op_reap()
 {
-    comm_op *list = __atomic_exchange_n(&g_comm_op_retire, (comm_op *)nullptr, __ATOMIC_ACQ_REL);
-    while (list) {
-        comm_op *nx = list->next_free;
-        delete list;
-        list = nx;
+    if (__builtin_expect(!__atomic_load_n(&g_comm_op_retire, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_comm_op_drain_hook);
+        return;
     }
+    tt::UnwindUndo repush(nullptr, comm_op_repush, /*at_end=*/true);
+    comm_op *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_comm_op_retire, (comm_op *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
+    while (list) {
+        comm_op *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_free;
+            repush.held(list);
+            cur->next_free = nullptr;
+        }
+        delete cur;
+    }
+    repush.end();
 }
 alignas(64) pthread_mutex_t g_comm_list_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_comm *> g_comm_list;
@@ -1126,7 +1158,7 @@ static WINAPI BOOL tt_GetCommState(HANDLE h, DCB_ *d)
     if (!get_tio(c, &t, &err)) { tt_set_last_error(tt_errno_to_win(err)); return FALSE; }
     DCB_ out{};
     { tt::ScopedLock l(c->m); fill_dcb(c, t, &out); }
-    *d = out;
+    if (!tt_poke_copy(d, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -1134,8 +1166,8 @@ static WINAPI BOOL tt_SetCommState(HANDLE h, const DCB_ *d)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!d || !tt_mem_readable(d, sizeof *d)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    DCB_ dcb = *d;
+    DCB_ dcb{};
+    if (!d || !tt_peek_copy(&dcb, d, sizeof dcb)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* what the Windows serial driver refuses (STATUS_INVALID_PARAMETER) */
     if (!dcb.BaudRate || dcb.ByteSize < 5 || dcb.ByteSize > 8 || dcb.Parity > 4 || dcb.StopBits > 2 ||
         (dcb.ByteSize == 5 && dcb.StopBits == 2) || (dcb.ByteSize != 5 && dcb.StopBits == 1) ||
@@ -1173,15 +1205,15 @@ static WINAPI BOOL tt_GetCommTimeouts(HANDLE h, COMMTIMEOUTS_ *to)
     if (!to || !tt_mem_writable(to, sizeof *to)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     COMMTIMEOUTS_ out;
     { tt::ScopedLock l(c->m); out = c->to; }
-    *to = out;
+    if (!tt_poke_copy(to, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetCommTimeouts(HANDLE h, const COMMTIMEOUTS_ *to)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!to || !tt_mem_readable(to, sizeof *to)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    COMMTIMEOUTS_ in = *to;
+    COMMTIMEOUTS_ in{};
+    if (!to || !tt_peek_copy(&in, to, sizeof in)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     /* MAXDWORD for both read totals is not a valid combination (serial driver) */
     if (in.ReadIntervalTimeout == 0xFFFFFFFF && in.ReadTotalTimeoutMultiplier == 0xFFFFFFFF && in.ReadTotalTimeoutConstant == 0xFFFFFFFF) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
@@ -1332,7 +1364,8 @@ static WINAPI BOOL tt_GetCommModemStatus(HANDLE h, DWORD *st)
     if (!st || !tt_mem_writable(st, sizeof *st)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     int b = 0;
     { tt::ScopedLock l(c->m); b = modem_bits(c); }
-    *st = ((b & TIOCM_CTS) ? MS_CTS_ON : 0) | ((b & TIOCM_DSR) ? MS_DSR_ON : 0) | ((b & TIOCM_RNG) ? MS_RING_ON : 0) | ((b & TIOCM_CD) ? MS_RLSD_ON : 0);
+    DWORD val = ((b & TIOCM_CTS) ? MS_CTS_ON : 0) | ((b & TIOCM_DSR) ? MS_DSR_ON : 0) | ((b & TIOCM_RNG) ? MS_RING_ON : 0) | ((b & TIOCM_CD) ? MS_RLSD_ON : 0);
+    if (!tt_poke_copy(st, &val, sizeof val)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -1343,7 +1376,7 @@ static WINAPI BOOL tt_GetCommMask(HANDLE h, DWORD *mask)
     if (!mask || !tt_mem_writable(mask, sizeof *mask)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD out = 0;
     { tt::ScopedLock l(c->m); out = c->mask; }
-    *mask = out;
+    if (!tt_poke_copy(mask, &out, sizeof out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* a new mask ends a pending WaitCommEvent (its mask 0) and forgets recorded events it no longer asks for */
@@ -1431,16 +1464,24 @@ static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
 /* ---- COMMCONFIG ---- */
 static WINAPI BOOL tt_GetCommConfig(HANDLE h, COMMCONFIG_ *cc, DWORD *size)
 {
-    if (!size || !cc || !tt_mem_writable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD sz = 0;
+    if (!size || !cc || !tt_peek_copy(&sz, size, sizeof sz) || !tt_mem_writable(size, sizeof *size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    DWORD sz = *size;
-    if (sz < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-    if (!tt_mem_writable(cc, sizeof(*cc))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memset(cc, 0, sizeof *cc);
-    cc->dwSize = sizeof *cc; cc->wVersion = 1; cc->dwProviderSubType = 1;   /* PST_RS232 */
-    if (!tt_GetCommState(h, &cc->dcb)) return FALSE;
-    *size = sizeof *cc;
+    DWORD need = sizeof *cc;
+    if (sz < need) {
+        if (!tt_poke_copy(size, &need, sizeof need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE;
+    }
+    if (!tt_mem_writable(cc, sizeof *cc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    COMMCONFIG_ out{};
+    out.dwSize = sizeof out; out.wVersion = 1; out.dwProviderSubType = 1;   /* PST_RS232 */
+    if (!tt_GetCommState(h, &out.dcb)) return FALSE;
+    if (!tt_poke_copy(cc, &out, sizeof out) || !tt_poke_copy(size, &need, sizeof need)) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetCommConfig(HANDLE h, const COMMCONFIG_ *cc, DWORD size)
@@ -1448,8 +1489,9 @@ static WINAPI BOOL tt_SetCommConfig(HANDLE h, const COMMCONFIG_ *cc, DWORD size)
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if (!cc || size < sizeof *cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(cc, sizeof *cc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    return tt_SetCommState(h, &cc->dcb);
+    COMMCONFIG_ in{};
+    if (!tt_peek_copy(&in, cc, sizeof in)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return tt_SetCommState(h, &in.dcb);
 }
 
 /* The default configuration of a port (serialui): 9600 baud, 8 data bits, no parity, one stop bit

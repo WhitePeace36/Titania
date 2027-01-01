@@ -609,6 +609,7 @@ void notify_str(inet *h, DWORD status, const std::string &s)
     } else {
         tt::UA a(s.c_str());
         const char *as = a.c_str();
+        if (!as) return;
         size_t need = strlen(as) + 1;
         char *ab = (char *)tt_heap_alloc(need, false);
         if (!ab) return;
@@ -4299,30 +4300,28 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     tt::CallRefs refs;
     refs.hold(h, [](void *p) { unref(static_cast<inet *>(p)); });
     /* Recursively close child handles first (Windows WinINet closes request/connect children when a parent closes). */
-    std::vector<void *> *children = nullptr;
-    {
-        tt::ScopedRdLock l(hmap_mu);
-        if (hmap) {
-            for (const auto &kv : *hmap) {
-                if (kv.second && (kv.second->parent == h ||
-                    (kv.second->parent && !kv.second->parent->self && kv.second->parent->parent == h))) {
-                    if (!children) {
-                        children = new (std::nothrow) std::vector<void *>();
-                        if (!children) break;
+    DWORD saved_err = tt_get_last_error();
+    bool closed_any = false;
+    for (;;) {
+        void *batch[32];
+        size_t bn = 0;
+        {
+            tt::ScopedRdLock l(hmap_mu);
+            if (hmap) {
+                for (const auto &kv : *hmap) {
+                    if (kv.second && kv.second->self && (kv.second->parent == h ||
+                        (kv.second->parent && !kv.second->parent->self && kv.second->parent->parent == h))) {
+                        batch[bn++] = kv.second->self;
+                        if (bn == std::size(batch)) break;
                     }
-                    if (!tt::try_vec_grow(*children, children->size() + 1)) break;
-                    children->push_back(kv.second->self);
                 }
             }
         }
+        if (!bn) break;
+        closed_any = true;
+        for (size_t i = 0; i < bn; i++) tt_InternetCloseHandle(batch[i]);
     }
-    if (children) {
-        refs.hold(children, [](void *p) { delete static_cast<std::vector<void *> *>(p); });
-        DWORD saved_err = tt_get_last_error();
-        for (void *ch : *children) tt_InternetCloseHandle(ch);
-        tt_set_last_error(saved_err);
-        refs.undo(children);
-    }
+    if (closed_any) tt_set_last_error(saved_err);
     if (h->req) tt_http_cancel(h->req);
     {
         tt::ScopedLock sl(h->spool_mu);
@@ -11611,7 +11610,7 @@ static WINAPI DWORD tt_AppCacheGetFallbackUrl(void *h, const WCHAR *url, WCHAR *
     ac_release(obj);
     return ok ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_PARAMETER;
 }
-static WINAPI TT_NOSP DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
+static WINAPI DWORD tt_AppCacheGetGroupList(AppCacheGroupList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
     AppCacheGroupList_ zero = { 0, nullptr };

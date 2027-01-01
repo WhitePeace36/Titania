@@ -2143,13 +2143,16 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
             if (do_free) apt_free(ap);
         });
         tt::UnwindUndo wait_end(nullptr, apt_wait_leave_end, /*at_end=*/true);
+        bool has_q = false;
         {
             tt::ScopedLock lk(a->lock);
             if (me) __atomic_store_n(&me->msg_wake_fd1, a->efd + 1, __ATOMIC_SEQ_CST);
             a->waits++;
+            has_q = !a->free_pending && !a->q.empty();
             wait_undo.held(a);
             wait_end.held(a);
         }
+        if (has_q) drain(a, true);
         pump_sent();   /* those sent before the eventfd was set woke nobody */
         for (;;) {
             /* an incoming call may end the apartment (CoUninitialize): its eventfd is not polled then, and

@@ -41,6 +41,7 @@
 #include "util/plain_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
 #include "util/try_alloc.h"
 #include "util/tid_fast.h"
 #include "user.h"
@@ -1538,19 +1539,26 @@ static void destroy_ectx(gl_share_group *g, EGLDisplay d, EGLContext e)
 {
     pthread_mutex_lock(&gl_lock);
     bool later = false;
-    while (g->creating) {
+    while (g->creating && !tt_process_only_exiter()) {
         if (tt::try_vec_grow(g->late, g->late.size() + 1u)) {
             g->late.push_back({ d, e });
             later = true;
             break;
         }
-        pthread_cond_wait(&gl_create_cv, &gl_lock);
+        tt_cond_wait_look(&gl_create_cv, &gl_lock);
     }
     pthread_mutex_unlock(&gl_lock);
     if (!later) h_eglDestroyContext(d, e);
 }
+static void undo_creating(void *p)
+{
+    auto *g = static_cast<gl_share_group *>(p);
+    if (!g) return;
+    tt::PlainLock l(gl_lock);
+    if (!--g->creating) pthread_cond_broadcast(&gl_create_cv);
+}
 /* gl_lock not held: the eglCreateContext that raised g->creating is over */
-static void creation_done(gl_share_group *g)
+static void creation_done(gl_share_group *g, tt::UnwindUndo *undo = nullptr)
 {
     std::vector<std::pair<EGLDisplay, EGLContext>> late;
     pthread_mutex_lock(&gl_lock);
@@ -1558,7 +1566,9 @@ static void creation_done(gl_share_group *g)
         late.swap(g->late);
         pthread_cond_broadcast(&gl_create_cv);
     }
+    if (undo) undo->end();
     pthread_mutex_unlock(&gl_lock);
+    if (undo) tt_nosuspend_leave();
     for (auto [d, e] : late) h_eglDestroyContext(d, e);
 }
 
@@ -4291,7 +4301,7 @@ static void describe(int i, PFD *p)
 }
 static HWND format_window(HDC dc) { return tt_gdi_dc_window(dc); }
 
-static WINAPI TT_NOSP int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
+static WINAPI int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
 {
     if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!gl_ready()) return 0;
@@ -4626,7 +4636,12 @@ static glctx *create_ctx(void *share_h, const egl_attrs &attrs, EGLenum api, int
     }
     EGLContext share_ectx = share ? share->ctx : EGL_NO_CONTEXT;
     EGLDisplay edpy = share ? share->edpy : (use_pbuf_dpy && pbuf_dpy != EGL_NO_DISPLAY ? pbuf_dpy : dpy);
-    if (share) group->creating++;
+    tt::UnwindUndo create_undo(nullptr, undo_creating, /*at_end=*/true);
+    if (share) {
+        group->creating++;
+        create_undo.held(group.get());
+        tt_nosuspend_enter();
+    }
     pthread_mutex_unlock(&gl_lock);   /* (bug: the driver takes milliseconds, SwapBuffers of the other threads waited for it) */
     bool no_cfg = (edpy == pbuf_dpy) ? pbuf_has_no_config : has_no_config;
     EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
@@ -4636,7 +4651,7 @@ static glctx *create_ctx(void *share_h, const egl_attrs &attrs, EGLenum api, int
     EGLContext e = h_eglCreateContext(edpy, cfg, share_ectx, attrs.data());
     EGLint err = e == EGL_NO_CONTEXT ? h_eglGetError() : EGL_SUCCESS;
     if (prev_api != api && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
-    if (share) creation_done(group.get());
+    if (share) creation_done(group.get(), &create_undo);
     if (e == EGL_NO_CONTEXT) {
         static unsigned nlog;
         if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglCreateContext(api=%#x, share=%p) failed: %#x", (unsigned)api, share_h, err);
@@ -4979,7 +4994,10 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     int b_fmt = b->fmt;
     std::shared_ptr<gl_share_group> a_group = a->group, b_group = b->group;
     uintptr_t b_id = b->dbg_id;
+    tt::UnwindUndo create_undo(nullptr, undo_creating, /*at_end=*/true);
     a_group->creating++;
+    create_undo.held(a_group.get());
+    tt_nosuspend_enter();
     pthread_mutex_unlock(&gl_lock);
     bool no_cfg = (edpy == pbuf_dpy) ? pbuf_has_no_config : has_no_config;
     EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
@@ -4988,7 +5006,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     EGLConfig cfg = no_cfg ? EGL_NO_CONFIG_KHR : (edpy == pbuf_dpy && pf.sl_cfg ? pf.sl_cfg : pf.cfg);
     EGLContext nc = h_eglCreateContext(edpy, cfg, a_ectx, b_attrs.data());
     if (prev_api != b_api && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
-    creation_done(a_group.get());
+    creation_done(a_group.get(), &create_undo);
     pthread_mutex_lock(&gl_lock);
     itb = contexts.find(hb);
     if ((b_used && wgl_share_retry_once()) || itb == contexts.end() || itb->second->dbg_id != b_id || b->group != b_group || b->used != b_used || (b->owner && b->owner != me)) {
