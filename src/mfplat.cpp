@@ -1647,31 +1647,12 @@ HRESULT tt_mf_create_attributes(IMFAttributes_ **out) { return tt_MFCreateAttrib
 HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out) { return tt_MFCreateAsyncResult(obj, cb, state, out); }
 HRESULT tt_mf_invoke(IMFAsyncResult_ *r) { return tt_MFInvokeCallback(r); }
 
+extern void tt_com_mta_retire_drop(bool drain_now);
+extern void tt_com_mta_drain_retired(void);
 namespace {
-static int32_t g_mfplat_retired_mta_drops = 0;
-static void mfplat_drain_retired_mta(void);
-TT_RETIRE_DRAIN_HOOK(g_mfplat_mta_drain_hook, mfplat_drain_retired_mta)
-static void mfplat_drain_retired_mta(void)
-{
-    int32_t cur = __atomic_load_n(&g_mfplat_retired_mta_drops, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cur <= 0, 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_mfplat_mta_drain_hook);
-        return;
-    }
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&g_mfplat_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (cur > 1) tt_retire_drain_mark(&g_mfplat_mta_drain_hook);
-            tt_com_mta_usage(-1);
-            cur = __atomic_load_n(&g_mfplat_retired_mta_drops, __ATOMIC_ACQUIRE);
-        }
-    }
-}
 static void mfplat_mta_defer_drop(void *p)
 {
-    if (!p) return;
-    __atomic_add_fetch(&g_mfplat_retired_mta_drops, 1, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_mfplat_mta_drain_hook);
+    if (p) tt_com_mta_retire_drop(false);
 }
 struct ThreadWork { void (*fn)(void *); void *ctx; };
 WINAPI DWORD thread_thunk(void *p)
@@ -1690,10 +1671,9 @@ WINAPI DWORD thread_thunk(void *p)
     {
         tt::NoStop ns;
         mta_undo.end();
-        __atomic_add_fetch(&g_mfplat_retired_mta_drops, 1, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_mfplat_mta_drain_hook);
+        tt_com_mta_retire_drop(false);
     }
-    mfplat_drain_retired_mta();
+    tt_com_mta_drain_retired();
     return 0;
 }
 }

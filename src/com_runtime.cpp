@@ -478,9 +478,11 @@ void tt_com_revoke_apartment(long apt)
     if (!tt_com_has_any_apartment()) com_unload_all_servers();
 }
 
+extern void tt_com_mta_drain_retired(void);
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie);
 static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
 {
+    tt_com_mta_drain_retired();
     drain_retired_classes();
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;   /* before the arguments */
@@ -539,6 +541,7 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
 }
 static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 {
+    tt_com_mta_drain_retired();
     drain_retired_classes();
     long apt = tt_com_apartment();
     if (apt < 0) return CO_E_NOTINITIALIZED;
@@ -567,6 +570,7 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
 }
 static WINAPI HRESULT tt_CoResumeClassObjects(void)
 {
+    tt_com_mta_drain_retired();
     drain_retired_classes();
     std::vector<GUID> pub;
     bool pending = false;
@@ -597,6 +601,7 @@ static WINAPI HRESULT tt_CoResumeClassObjects(void)
 /* also what CoReleaseServerProcess does when the count reaches zero: new activations start a new server */
 static WINAPI HRESULT tt_CoSuspendClassObjects(void)
 {
+    tt_com_mta_drain_retired();
     std::vector<GUID> pub;
     {
         tt::ScopedWrLock l(classes_lock);
@@ -1039,6 +1044,7 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
 }
 static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *server, const GUID *iid, void **out)
 {
+    tt_com_mta_drain_retired();
     (void)server;
     if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
     GUID local_clsid, local_iid;
@@ -1556,6 +1562,7 @@ static WINAPI HRESULT co_create_instance_checked_ms(const GUID &local_clsid, tt:
 }
 static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
 {
+    tt_com_mta_drain_retired();
     if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
     GUID local_clsid, local_iid;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)) ||
@@ -1572,6 +1579,7 @@ HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out)
 struct MULTI_QI { const GUID *iid; void *itf; HRESULT hr; };
 static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *server, DWORD n, MULTI_QI *r)
 {
+    tt_com_mta_drain_retired();
     (void)server;
     GUID local_clsid;
     if (!n || !r || !clsid || !tt_mem_readable(clsid, sizeof(GUID)) ||
@@ -1767,6 +1775,7 @@ static void drain_retired_probe_cands(void)
 
 static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 {
+    tt_com_mta_drain_retired();
     (void)reserved;
     long apt = tt_com_apartment();
     if (apt < 0) return;   /* Windows: no-op on threads where COM is not initialized */
@@ -1861,6 +1870,7 @@ static WINAPI void tt_CoFreeUnusedLibrariesEx(DWORD delay, DWORD reserved)
 static WINAPI void tt_CoFreeUnusedLibraries(void) { tt_CoFreeUnusedLibrariesEx(0xFFFFFFFF, 0); }
 static WINAPI void tt_CoFreeAllLibraries(void)
 {
+    tt_com_mta_drain_retired();
     if (tt_com_apartment() < 0) return;
     com_unload_all_servers();
 }
@@ -1868,6 +1878,7 @@ static WINAPI void tt_CoFreeAllLibraries(void)
 extern HRESULT tt_marshal_lock_object_external(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases);
 static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL last_unlock_releases)
 {
+    tt_com_mta_drain_retired();
     return tt_marshal_lock_object_external(obj, lock, last_unlock_releases);
 }
 

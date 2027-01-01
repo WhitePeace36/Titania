@@ -62,6 +62,8 @@ extern int tt_portal_screencast_start_cancelable(int *pw_fd, uint32_t *node_id, 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 #include "util/screencast_pw.h"
 #include "com_server.h"
+extern void tt_com_mta_retire_drop(bool drain_now);
+extern void tt_com_mta_drain_retired(void);
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
 #include "util/file_save.h"
@@ -8615,7 +8617,6 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             Core *h = __atomic_load_n(&retired_cores, __ATOMIC_RELAXED);
             do { tail->next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_cores, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&start_drain_hook_);
         }
         static void destroy(void *p)
         {
@@ -8655,10 +8656,8 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         static void drain_retired_cores()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_cores, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-                tt_retire_drain_mark(&start_drain_hook_);
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
                 return;
-            }
             tt::UnwindUndo rest_u(nullptr, [](void *p) { push_retired_list(static_cast<Core *>(p)); }, /*at_end=*/true);
             Core *list = nullptr;
             {
@@ -8859,40 +8858,16 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             while (!__atomic_compare_exchange_n(&retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
     };
-    static inline int32_t retired_mta_drops_ = 0;
+    /* Unlocked WinRT entry drain (Core::drain_retired_cores runs guest delegate Release; never run in global hook). */
     static void drain_retired_all()
     {
         StartToken::drain_retired();
         Core::drain_retired_cores();
-        if (__atomic_load_n(&retired_mta_drops_, __ATOMIC_ACQUIRE) > 0) {
-            if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
-                tt_retire_drain_mark(&start_drain_hook_);
-                return;
-            }
-            int32_t rem = 0;
-            tt::UnwindUndo mta_u(nullptr, [](void *p) {
-                int32_t left = (int32_t)(intptr_t)p;
-                if (left > 0) __atomic_add_fetch(&retired_mta_drops_, left, __ATOMIC_RELEASE);
-                tt_retire_drain_mark(&start_drain_hook_);
-            }, /*at_end=*/true);
-            {
-                tt::NoStop ns;
-                rem = __atomic_exchange_n(&retired_mta_drops_, 0, __ATOMIC_ACQ_REL);
-                if (rem > 0) mta_u.held((void *)(intptr_t)rem);
-            }
-            while (rem > 0) {
-                {
-                    tt::NoStop ns;
-                    rem--;
-                    mta_u.held((void *)(intptr_t)rem);
-                }
-                tt_com_mta_usage(-1);
-            }
-            mta_u.end();
-        }
+        tt_com_mta_drain_retired();
     }
+    /* Global hook stays pure host token cleanup only. */
     static inline tt_retire_drain_hook start_drain_hook_ = {
-        drain_retired_all, nullptr, 0u, 0u
+        StartToken::drain_retired, nullptr, 0u, 0u
     };
     static void abort_start_plain(void *p)
     {
@@ -8958,13 +8933,10 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
                 pthread_cond_broadcast(&c->cv);
             }
             c->release_deferred();
-            tt_retire_drain_mark(&start_drain_hook_);
         }, /*at_end=*/true);
         (void)tt_pin_add(&core->worker_tid);
         tt::UnwindUndo mta_undo(nullptr, [](void *p) {
-            if (!p) return;
-            __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
-            tt_retire_drain_mark(&start_drain_hook_);
+            if (p) tt_com_mta_retire_drop(false);
         }, /*at_end=*/true);
         {
             tt::NoStop ns;
@@ -9041,15 +9013,13 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
         {
             tt::NoStop ns;
             mta_undo.end();
-            __atomic_add_fetch(&retired_mta_drops_, 1, __ATOMIC_RELEASE);
-            tt_retire_drain_mark(&start_drain_hook_);
+            tt_com_mta_retire_drop(false);
         }
         {
             tt::NoStop ns;
             core_undo.end();
             tt_pin_drop(&core->worker_tid);
             core->release_deferred();
-            tt_retire_drain_mark(&start_drain_hook_);
         }
         drain_retired_all();
         return 0;
@@ -9106,8 +9076,10 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             core_->weak = static_cast<WeakRefControl *>(wr);
     }
 public:
+    static void drain_retired_public() { drain_retired_all(); }
     static DeviceWatcherImpl *make(int32_t kind, std::u16string filter, bool ws_only, std::vector<DevReqProp> extra)
     {
+        drain_retired_all();
         Core *c = new (std::nothrow) Core();
         if (!c) return nullptr;
         auto *w = new (std::nothrow) DeviceWatcherImpl(c, kind, std::move(filter), ws_only, std::move(extra));
@@ -9147,6 +9119,7 @@ public:
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             destroy_cold(this, c);
+            drain_retired_all();
             return 0;
         }
         if (c) {
@@ -9154,6 +9127,7 @@ public:
                 wait_worker_cb_cold(c);
             c->release();
         }
+        drain_retired_all();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDeviceWatcher_ }); }
@@ -9161,36 +9135,42 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI add_Added(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
     {
+        drain_retired_all();
         if (!h || !tt_probe_com_iface(h, 4, true) || !tt_probe_write_obj(t)) return E_POINTER;
         return add_handler(core_, core_->added, h, t);
     }
-    HRESULT WINAPI remove_Added(EventRegistrationToken t) override { remove_handler(core_, core_->added, t); return S_OK; }
+    HRESULT WINAPI remove_Added(EventRegistrationToken t) override { drain_retired_all(); remove_handler(core_, core_->added, t); return S_OK; }
     HRESULT WINAPI add_Updated(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
     {
+        drain_retired_all();
         if (!h || !tt_probe_com_iface(h, 4, true) || !tt_probe_write_obj(t)) return E_POINTER;
         return add_handler(core_, core_->updated, h, t);
     }
-    HRESULT WINAPI remove_Updated(EventRegistrationToken t) override { remove_handler(core_, core_->updated, t); return S_OK; }
+    HRESULT WINAPI remove_Updated(EventRegistrationToken t) override { drain_retired_all(); remove_handler(core_, core_->updated, t); return S_OK; }
     HRESULT WINAPI add_Removed(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
     {
+        drain_retired_all();
         if (!h || !tt_probe_com_iface(h, 4, true) || !tt_probe_write_obj(t)) return E_POINTER;
         return add_handler(core_, core_->removed, h, t);
     }
-    HRESULT WINAPI remove_Removed(EventRegistrationToken t) override { remove_handler(core_, core_->removed, t); return S_OK; }
+    HRESULT WINAPI remove_Removed(EventRegistrationToken t) override { drain_retired_all(); remove_handler(core_, core_->removed, t); return S_OK; }
     HRESULT WINAPI add_EnumerationCompleted(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
     {
+        drain_retired_all();
         if (!h || !tt_probe_com_iface(h, 4, true) || !tt_probe_write_obj(t)) return E_POINTER;
         return add_handler(core_, core_->enum_done, h, t);
     }
-    HRESULT WINAPI remove_EnumerationCompleted(EventRegistrationToken t) override { remove_handler(core_, core_->enum_done, t); return S_OK; }
+    HRESULT WINAPI remove_EnumerationCompleted(EventRegistrationToken t) override { drain_retired_all(); remove_handler(core_, core_->enum_done, t); return S_OK; }
     HRESULT WINAPI add_Stopped(IDevWatcherHandler_ *h, EventRegistrationToken *t) override
     {
+        drain_retired_all();
         if (!h || !tt_probe_com_iface(h, 4, true) || !tt_probe_write_obj(t)) return E_POINTER;
         return add_handler(core_, core_->stopped, h, t);
     }
-    HRESULT WINAPI remove_Stopped(EventRegistrationToken t) override { remove_handler(core_, core_->stopped, t); return S_OK; }
+    HRESULT WINAPI remove_Stopped(EventRegistrationToken t) override { drain_retired_all(); remove_handler(core_, core_->stopped, t); return S_OK; }
     HRESULT WINAPI get_Status(int32_t *st) override
     {
+        drain_retired_all();
         if (!tt_probe_write_obj(st)) return E_POINTER;
         int32_t s = 0;
         { tt::ScopedLock l(core_->mu); s = core_->status; }
@@ -9333,6 +9313,7 @@ public:
     }
     HRESULT WINAPI Stop() override
     {
+        drain_retired_all();
         bool was_idle = false;
         {
             tt::ScopedLock l(core_->mu);
@@ -9353,6 +9334,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
     static HRESULT find_all_impl(HSTRING filter, tt::IInspectable *props, int32_t kind,
                                  IAsyncOperation_<IVectorView_<tt::IInspectable *> *> **op)
     {
+        DeviceWatcherImpl::drain_retired_public();
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string fstr;
         if (filter && !read_hstring_u16(filter, fstr)) return E_INVALIDARG;
@@ -9375,6 +9357,7 @@ class DeviceInformationFactory final : public tt::IActivationFactory {
     }
     static WINAPI HRESULT create_watcher_impl(HSTRING filter, tt::IInspectable *props, int32_t kind, IDeviceWatcher_ **w)
     {
+        DeviceWatcherImpl::drain_retired_public();
         if (!tt_probe_out_ptr((void **)w)) return E_POINTER;
         std::u16string fstr;
         if (filter && !read_hstring_u16(filter, fstr)) return E_INVALIDARG;
@@ -11057,7 +11040,6 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
 
     Direct3D11CaptureFramePoolImpl *next_retired_ = nullptr;
     static inline Direct3D11CaptureFramePoolImpl *retired_pools_ = nullptr;
-    static inline std::atomic<int> retired_mta_releases_{ 0 };
     static void push_retired_pools_list(Direct3D11CaptureFramePoolImpl *list)
     {
         if (!list) return;
@@ -11066,69 +11048,32 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         Direct3D11CaptureFramePoolImpl *h = __atomic_load_n(&retired_pools_, __ATOMIC_RELAXED);
         do { tail->next_retired_ = h; }
         while (!__atomic_compare_exchange_n(&retired_pools_, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&dispatch_start_drain_hook_);
-    }
-    static void drain_retired_mta()
-    {
-        if (retired_mta_releases_.load(std::memory_order_acquire) <= 0) return;
-        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) {
-            tt_retire_drain_mark(&dispatch_start_drain_hook_);
-            return;
-        }
-        int rem = 0;
-        tt::UnwindUndo mta_u(nullptr, [](void *p) {
-            int left = (int)(intptr_t)p;
-            if (left > 0) retired_mta_releases_.fetch_add(left, std::memory_order_acq_rel);
-            tt_retire_drain_mark(&dispatch_start_drain_hook_);
-        }, /*at_end=*/true);
-        {
-            tt::NoStop ns;
-            rem = retired_mta_releases_.exchange(0, std::memory_order_acq_rel);
-            if (rem > 0) mta_u.held((void *)(intptr_t)rem);
-        }
-        while (rem > 0) {
-            {
-                tt::NoStop ns;
-                rem--;
-                mta_u.held((void *)(intptr_t)rem);
-            }
-            tt_com_mta_usage(-1);
-        }
-        mta_u.end();
     }
     static void drain_retired_pools()
     {
-        bool has_pools = __atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE) != nullptr;
-        bool has_mta = retired_mta_releases_.load(std::memory_order_acquire) > 0;
-        if (!has_pools && !has_mta) return;
-        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb()) {
-            tt_retire_drain_mark(&dispatch_start_drain_hook_);
+        if (__builtin_expect(!__atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE), 1)) return;
+        if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb())
             return;
+        tt::UnwindUndo rest_u(nullptr, [](void *p) {
+            push_retired_pools_list(static_cast<Direct3D11CaptureFramePoolImpl *>(p));
+        }, /*at_end=*/true);
+        Direct3D11CaptureFramePoolImpl *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
+            rest_u.held(list);
         }
-        if (has_pools) {
-            tt::UnwindUndo rest_u(nullptr, [](void *p) {
-                push_retired_pools_list(static_cast<Direct3D11CaptureFramePoolImpl *>(p));
-            }, /*at_end=*/true);
-            Direct3D11CaptureFramePoolImpl *list = nullptr;
+        while (list) {
+            Direct3D11CaptureFramePoolImpl *cur = list;
             {
                 tt::NoStop ns;
-                list = __atomic_exchange_n(&retired_pools_, (Direct3D11CaptureFramePoolImpl *)nullptr, __ATOMIC_ACQ_REL);
+                list = cur->next_retired_;
+                cur->next_retired_ = nullptr;
                 rest_u.held(list);
             }
-            while (list) {
-                Direct3D11CaptureFramePoolImpl *cur = list;
-                {
-                    tt::NoStop ns;
-                    list = cur->next_retired_;
-                    cur->next_retired_ = nullptr;
-                    rest_u.held(list);
-                }
-                destroy(cur);
-            }
-            rest_u.end();
+            destroy(cur);
         }
-        if (__builtin_expect(retired_mta_releases_.load(std::memory_order_acquire) > 0, 0))
-            drain_retired_mta();
+        rest_u.end();
     }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
     void drop_life_ref()
@@ -11174,13 +11119,9 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             while (!__atomic_compare_exchange_n(&retired_head, &h, tok, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
     };
-    static void drain_all_retired()
-    {
-        DispatchStartToken::drain_retired();
-        drain_retired_pools();
-    }
+    /* Global hook stays pure host token cleanup only (retired_pools_ joins worker + runs guest COM Release). */
     static inline tt_retire_drain_hook dispatch_start_drain_hook_ = {
-        drain_all_retired, nullptr, 0u, 0u
+        DispatchStartToken::drain_retired, nullptr, 0u, 0u
     };
 
     static DWORD WINAPI dispatch_worker_proc(void *arg)
@@ -11194,9 +11135,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         }, /*at_end=*/true);
         (void)tt_pin_add(&self->dispatch_tid_);
         tt::UnwindUndo mta_undo(nullptr, [](void *p) {
-            if (!p) return;
-            retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
-            tt_retire_drain_mark(&dispatch_start_drain_hook_);
+            if (p) tt_com_mta_retire_drop(false);
         }, /*at_end=*/true);
         {
             tt::NoStop ns;
@@ -11249,8 +11188,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         {
             tt::NoStop ns;
             mta_undo.end();
-            retired_mta_releases_.fetch_add(1, std::memory_order_acq_rel);
-            tt_retire_drain_mark(&dispatch_start_drain_hook_);
+            tt_com_mta_retire_drop(false);
         }
         {
             tt::NoStop ns;
@@ -11259,6 +11197,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             self->drop_life_refs_deferred(1);
         }
         drain_retired_pools();
+        tt_com_mta_drain_retired();
         return 0;
     }
 
@@ -11370,6 +11309,7 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
         HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
+            drain_retired_pools();
             SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(o));
             o->shutdown_resources();
             return S_OK;
@@ -11620,6 +11560,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) destroy_cold(this);
+        else drain_retired_pools();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3D11CaptureFramePool_, &IID_IClosable_ }); }
@@ -11627,6 +11568,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI Recreate(tt::IInspectable *device, int32_t pixel_format, int32_t num_buffers, WgcSizeInt32_ size) override
     {
+        drain_retired_pools();
         if (num_buffers <= 0 || size.Width <= 0 || size.Height <= 0 || size.Width > 7680 || size.Height > 4320) return E_INVALIDARG;
         if (device && !tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
@@ -11666,6 +11608,7 @@ public:
     }
     HRESULT WINAPI TryGetNextFrame(IDirect3D11CaptureFrame_ **result) override
     {
+        drain_retired_pools();
         if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
         IDirect3D11CaptureFrame_ *f = nullptr;
         {
@@ -11679,6 +11622,7 @@ public:
     }
     HRESULT WINAPI add_FrameArrived(tt::IUnknown *h, EventRegistrationToken *t) override
     {
+        drain_retired_pools();
         if (!tt_probe_write_obj(t)) return E_POINTER;
         if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
@@ -11714,6 +11658,7 @@ public:
     }
     HRESULT WINAPI remove_FrameArrived(EventRegistrationToken t) override
     {
+        drain_retired_pools();
         WinrtDelegateBox<tt::IUnknown> *drop = nullptr;
         {
             tt::ScopedLock l(mu_);
@@ -11726,6 +11671,7 @@ public:
     }
     HRESULT WINAPI CreateCaptureSession(IGraphicsCaptureItem_ *item, IGraphicsCaptureSession_ **result) override
     {
+        drain_retired_pools();
         if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
         if (!item || !tt_probe_com_iface(item, 8, true)) return E_INVALIDARG;
         SelfPin self_pin(static_cast<IDirect3D11CaptureFramePool_ *>(this));
@@ -11741,6 +11687,7 @@ public:
     }
     HRESULT WINAPI get_DispatcherQueue(tt::IInspectable **v) override
     {
+        drain_retired_pools();
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         tt::ScopedLock l(mu_);
         return closed_ ? RO_E_CLOSED_ : S_OK;
@@ -11950,6 +11897,7 @@ void GraphicsCaptureSessionImpl::on_pw_frame(void *ctx, uint32_t w, uint32_t h, 
 
 HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
 {
+    Direct3D11CaptureFramePoolImpl::drain_retired_pools_public();
     tt::CallRefs refs;
     AddRef();
     refs.hold(this);
@@ -12026,7 +11974,7 @@ class GraphicsCaptureSessionFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI IsSupported(uint8_t *r) override { if (!tt_probe_write_obj(r)) return E_POINTER; *r = 1; return S_OK; }
+        HRESULT WINAPI IsSupported(uint8_t *r) override { Direct3D11CaptureFramePoolImpl::drain_retired_pools_public(); if (!tt_probe_write_obj(r)) return E_POINTER; *r = 1; return S_OK; }
     };
     S1 s1_;
     ~GraphicsCaptureSessionFactory() = default;
@@ -26568,6 +26516,12 @@ static WINAPI HRESULT tt_CreateControlInputEx(tt::IUnknown *pCoreWindow, const G
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;
+}
+
+void tt_winrt_classes_ext_drain_retired(void)
+{
+    tt_winrt_ext::DeviceWatcherImpl::drain_retired_public();
+    tt_winrt_ext::Direct3D11CaptureFramePoolImpl::drain_retired_pools_public();
 }
 
 TT_EXPORTS("windows.ui", windows_ui,

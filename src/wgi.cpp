@@ -26,6 +26,8 @@
 #include "hid.h"
 #include "joystick.h"
 #include "com_server.h"
+extern void tt_com_mta_retire_drop(bool drain_now);
+extern void tt_com_mta_drain_retired(void);
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_identity.h"
@@ -2347,30 +2349,9 @@ void on_joy(void *, uint32_t, int type, int, int)
     if ((type == TT_JOY_ADDED || type < 0) && wake_obj) tt_event_set(wake_obj);
 }
 
-static int32_t g_wgi_retired_mta_drops = 0;
-static void wgi_drain_retired_mta(void);
-TT_RETIRE_DRAIN_HOOK(g_wgi_mta_drain_hook, wgi_drain_retired_mta)
-static void wgi_drain_retired_mta(void)
-{
-    int32_t cur = __atomic_load_n(&g_wgi_retired_mta_drops, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cur <= 0, 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_wgi_mta_drain_hook);
-        return;
-    }
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&g_wgi_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (cur > 1) tt_retire_drain_mark(&g_wgi_mta_drain_hook);
-            tt_com_mta_usage(-1);
-            cur = __atomic_load_n(&g_wgi_retired_mta_drops, __ATOMIC_ACQUIRE);
-        }
-    }
-}
 static void wgi_mta_defer_drop(void *p)
 {
-    if (!p) return;
-    __atomic_add_fetch(&g_wgi_retired_mta_drops, 1, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_wgi_mta_drain_hook);
+    if (p) tt_com_mta_retire_drop(false);
 }
 void init()
 {
@@ -2398,10 +2379,9 @@ void init()
             {
                 tt::NoStop ns;
                 mta_u.end();
-                __atomic_add_fetch(&g_wgi_retired_mta_drops, 1, __ATOMIC_RELEASE);
-                tt_retire_drain_mark(&g_wgi_mta_drain_hook);
+                tt_com_mta_retire_drop(false);
             }
-            wgi_drain_retired_mta();
+            tt_com_mta_drain_retired();
             return 0;
         }, ev, 0, nullptr, &err);
     if (t) {

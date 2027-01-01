@@ -28731,3 +28731,16 @@ src/xaudio2_internal.h                 ^test_h70_p1_dlk_audio_1440\b
 src/xaudio2.cpp                        ^test_h70_p1_dlk_audio_1440\b
 src/xaudio2_voice.cpp                  ^test_h70_p1_dlk_audio_1440\b
 tests/test_h70_p1_dlk_audio_1440.c     ^test_h70_p1_dlk_audio_1440\b
+src/snmp_net_ext.cpp                   ^test_h70_p1_dlk_retire2_1440\b
+src/winrt_classes_ext.cpp              ^test_h70_p1_dlk_retire2_1440\b
+src/winrt.cpp                          ^test_h70_p1_dlk_retire2_1440\b
+src/kernel32_ext.cpp                   ^test_h70_p1_dlk_retire2_1440\b
+src/misc.cpp                           ^test_h70_p1_dlk_retire2_1440\b
+src/com_runtime.cpp                    ^test_h70_p1_dlk_retire2_1440\b
+src/mfplat.cpp                         ^test_h70_p1_dlk_retire2_1440\b
+src/msi_package.cpp                    ^test_h70_p1_dlk_retire2_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h70_p1_dlk_retire2_1440\b
+src/rtworkq.cpp                        ^test_h70_p1_dlk_retire2_1440\b
+src/upnp.cpp                           ^test_h70_p1_dlk_retire2_1440\b
+src/wgi.cpp                            ^test_h70_p1_dlk_retire2_1440\b
+tests/test_h70_p1_dlk_retire2_1440.c   ^test_h70_p1_dlk_retire2_1440\b

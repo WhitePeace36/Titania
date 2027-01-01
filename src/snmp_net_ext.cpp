@@ -2421,9 +2421,11 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (r == 0) TT_COM_COLD(destroy(this));
+        drain_retired();
         return r;
     }
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
+        drain_retired();
         if (dwAf == 0 || (dwAf & ~3u) != 0) return HR_E_INVALIDARG_;
         tt::ScopedLock lk(mu_);
         if (af_set_) return (HRESULT)0x80030001u /* STG_E_INVALIDFUNCTION */;
@@ -2432,6 +2434,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         return HR_OK_;
     }
     HRESULT WINAPI RegisterNotificationSink(void *pSink) override {
+        drain_retired();
         if (!pSink || !tt_probe_com_iface(pSink, 5, true)) return HR_E_INVALIDARG_;
         if (!try_addref()) return HR_E_FAIL_;
         SelfRef self_ref{this};
@@ -2453,6 +2456,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         return HR_OK_;
     }
     HRESULT WINAPI UnRegisterNotificationSink(void *pSink) override {
+        drain_retired();
         if (!pSink) return HR_E_INVALIDARG_;
         tt::ComBox<IWSDiscoveryPublisherNotifyObj> removed;
         {
@@ -2472,6 +2476,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         return PublishEx(id, ver, inst, msg, sess, types, scopes, xaddrs, nullptr, nullptr, nullptr, nullptr, nullptr);
     }
     HRESULT WINAPI UnPublish(const WCHAR *id, uint64_t inst, uint64_t msg, const WCHAR *sess, const void *any) override {
+        drain_retired();
         std::u16string id16, sess16;
         if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
         if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
@@ -2498,6 +2503,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     HRESULT WINAPI PublishEx(const WCHAR *id, uint64_t ver, uint64_t inst, uint64_t msg, const WCHAR *sess,
                              const void *types, const void *scopes, const void *xaddrs,
                              const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
+        drain_retired();
         std::u16string id16, sess16;
         if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
         if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
@@ -2517,6 +2523,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     HRESULT WINAPI MatchProbeEx(const void *probe, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                                 uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs,
                                 const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
+        drain_retired();
         auto *xml = new (std::nothrow) std::string();
         if (!xml) return HR_E_OUTOFMEM_;
         {
@@ -2574,13 +2581,15 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     HRESULT WINAPI MatchResolveEx(const void *res, void *params, const WCHAR *id, uint64_t ver, uint64_t inst,
                                   uint64_t msg, const WCHAR *sess, const void *types, const void *scopes, const void *xaddrs,
                                   const void *hAny, const void *rpAny, const void *pAny, const void *epAny, const void *any) override {
+        drain_retired();
         (void)res; (void)params; (void)id; (void)ver; (void)inst; (void)msg; (void)sess;
         (void)types; (void)scopes; (void)xaddrs; (void)hAny; (void)rpAny; (void)pAny; (void)epAny; (void)any;
         return HR_OK_;
     }
-    HRESULT WINAPI RegisterScopeMatchingRule(void *rule) override { return rule ? HR_OK_ : HR_E_INVALIDARG_; }
-    HRESULT WINAPI UnRegisterScopeMatchingRule(void *rule) override { return rule ? HR_OK_ : HR_E_INVALIDARG_; }
+    HRESULT WINAPI RegisterScopeMatchingRule(void *rule) override { drain_retired(); return rule ? HR_OK_ : HR_E_INVALIDARG_; }
+    HRESULT WINAPI UnRegisterScopeMatchingRule(void *rule) override { drain_retired(); return rule ? HR_OK_ : HR_E_INVALIDARG_; }
     HRESULT WINAPI GetXMLContext(IWSDXMLContextObj **ppCtx) override {
+        drain_retired();
         if (!ppCtx) return HR_E_INVALIDARG_;
         if (!tt_mem_writable(ppCtx, sizeof(*ppCtx))) return HR_E_POINTER_;
         *ppCtx = ctx_;
@@ -2588,23 +2597,19 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         return HR_OK_;
     }
 };
-static void wsd_drain_retired_cb() { WsdDiscoveryPublisherImpl::drain_retired(); }
-TT_RETIRE_DRAIN_HOOK(g_wsd_retire_drain_hook, wsd_drain_retired_cb)
+/* Drained strictly at unlocked WSD entry points (never global TT_RETIRE_DRAIN_HOOK: joins thread + guest COM Release). */
 void WsdDiscoveryPublisherImpl::retire_start_cleanup(StartCleanup *st)
 {
     if (!st) return;
     StartCleanup *h = __atomic_load_n(&g_retired_starts_, __ATOMIC_RELAXED);
     do { st->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_starts_, &h, st, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_wsd_retire_drain_hook);
 }
 void WsdDiscoveryPublisherImpl::drain_retired()
 {
     if (__builtin_expect(!__atomic_load_n(&g_retired_starts_, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_wsd_retire_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     tt::UnwindUndo repush(nullptr, [](void *p) {
         auto *rem = static_cast<StartCleanup *>(p);
         if (!rem) return;
@@ -2613,7 +2618,6 @@ void WsdDiscoveryPublisherImpl::drain_retired()
         StartCleanup *h = __atomic_load_n(&g_retired_starts_, __ATOMIC_RELAXED);
         do { tail->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_starts_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_wsd_retire_drain_hook);
     }, /*at_end=*/true);
     tt::UnwindUndo cur_undo(nullptr, [](void *p) {
         if (p) retire_start_cleanup(static_cast<StartCleanup *>(p));
@@ -6955,6 +6959,7 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryProvider2(void *pContext, void *cfg, 
 
 static WINAPI HRESULT tt_WSDCreateDiscoveryPublisher(void *pContext, void **ppPublisher)
 {
+    tt_wsd::WsdDiscoveryPublisherImpl::drain_retired();
     if (!ppPublisher || !tt_mem_writable(ppPublisher, sizeof(*ppPublisher))) return HR_E_POINTER_;
     *ppPublisher = nullptr;
     if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;

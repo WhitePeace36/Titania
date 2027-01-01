@@ -610,13 +610,20 @@ static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **ou
     return hr;
 }
 
+extern void tt_com_mta_drain_retired(void);
+extern void tt_winrt_classes_ext_drain_retired(void);
+
 static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
 {
+    tt_com_mta_drain_retired();
+    tt_winrt_classes_ext_drain_retired();
     return ro_get_activation_factory(cls, iid, out, __builtin_return_address(0));
 }
 
 static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
 {
+    tt_com_mta_drain_retired();
+    tt_winrt_classes_ext_drain_retired();
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     const void *caller = __builtin_return_address(0);

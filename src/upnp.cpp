@@ -28,6 +28,8 @@
 
 extern bool tt_process_in_exit_process(void);
 extern void tt_com_mta_usage(int d);
+extern void tt_com_mta_retire_drop(bool drain_now);
+extern void tt_com_mta_drain_retired(void);
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 
 #define CLASS_E_CLASSNOTAVAILABLE_ ((HRESULT)0x80040111)
@@ -35,30 +37,9 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
 /* Non-anonymous namespace: IUPnPDeviceFinderCallback is called on guest COM objects (no GCC IPA devirtualization). */
 namespace tt_upnp {
 
-static int32_t g_upnp_retired_mta_drops = 0;
-static void upnp_drain_retired_mta(void);
-TT_RETIRE_DRAIN_HOOK(g_upnp_mta_drain_hook, upnp_drain_retired_mta)
-static void upnp_drain_retired_mta(void)
-{
-    int32_t cur = __atomic_load_n(&g_upnp_retired_mta_drops, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cur <= 0, 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_upnp_mta_drain_hook);
-        return;
-    }
-    while (cur > 0) {
-        if (__atomic_compare_exchange_n(&g_upnp_retired_mta_drops, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (cur > 1) tt_retire_drain_mark(&g_upnp_mta_drain_hook);
-            tt_com_mta_usage(-1);
-            cur = __atomic_load_n(&g_upnp_retired_mta_drops, __ATOMIC_ACQUIRE);
-        }
-    }
-}
 static void upnp_mta_defer_drop(void *p)
 {
-    if (!p) return;
-    __atomic_add_fetch(&g_upnp_retired_mta_drops, 1, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_upnp_mta_drain_hook);
+    if (p) tt_com_mta_retire_drop(false);
 }
 
 static __attribute__((noinline)) bool poke_ptr(void **dst, void *v) { return tt_poke(dst, v); }
@@ -638,10 +619,9 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
         {
             tt::NoStop ns;
             mta_undo.end();
-            __atomic_add_fetch(&g_upnp_retired_mta_drops, 1, __ATOMIC_RELEASE);
-            tt_retire_drain_mark(&g_upnp_mta_drain_hook);
+            tt_com_mta_retire_drop(false);
         }
-        upnp_drain_retired_mta();
+        tt_com_mta_drain_retired();
         {
             tt::NoStop ns;
             job_undo.end();

@@ -7453,9 +7453,11 @@ static WINAPI LONG tt_AppPolicyGetMediaFoundationCodecLoading(HANDLE tok, int *p
 static WINAPI LONG tt_AppPolicyGetCreateFileAccess(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
 static WINAPI LONG tt_AppPolicyGetLifecycleManagement(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
 
+extern void tt_winrt_classes_ext_drain_retired(void);
 /* WinRT initialisation is COM initialisation (no Windows Runtime classes are provided) */
 static WINAPI LONG tt_RoInitialize(int type)
 {
+    tt_winrt_classes_ext_drain_retired();
     typedef LONG (WINAPI *coinit_t)(void *, DWORD);
     if (type != 0 && type != 1) return (LONG)0x80070057;   /* E_INVALIDARG: only RO_INIT_SINGLETHREADED / MULTITHREADED */
     static void *ci_slot_; coinit_t const ci = (coinit_t)tt_cached_builtin(&ci_slot_, "ole32", "CoInitializeEx");
@@ -7463,6 +7465,7 @@ static WINAPI LONG tt_RoInitialize(int type)
 }
 static WINAPI void tt_RoUninitialize(void)
 {
+    tt_winrt_classes_ext_drain_retired();
     typedef void (WINAPI *couninit_t)(void);
     static void *cu_slot_; couninit_t const cu = (couninit_t)tt_cached_builtin(&cu_slot_, "ole32", "CoUninitialize");
     if (cu) cu();

@@ -803,21 +803,19 @@ struct ComThreadHolds {
 static __thread ComThreadHolds com_holds;
 static int32_t g_com_retired_mta_drops = 0;
 static void com_drain_retired_mta(void);
-TT_RETIRE_DRAIN_HOOK(g_com_mta_drain_hook, com_drain_retired_mta)
 void tt_com_mta_usage(int d);
 void tt_com_revoke_apartment(long apt);
 bool tt_com_has_any_apartment(void);
+/* Drained strictly at unlocked COM/WinRT entry points & thread exit (never global TT_RETIRE_DRAIN_HOOK:
+ * decrementing mta_users 1->0 invokes tt_com_revoke_apartment(0) -> guest COM Release + FreeLibrary/DllMain). */
 static WINAPI __attribute__((noinline, cold)) void com_drain_retired_mta_slow(void)
 {
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_com_mta_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    }
     int32_t rem = 0;
     tt::UnwindUndo rearm(nullptr, [](void *p) {
         int32_t left = (int32_t)(intptr_t)p;
         if (left > 0) __atomic_add_fetch(&g_com_retired_mta_drops, left, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_com_mta_drain_hook);
     }, /*at_end=*/true);
     {
         tt::NoStop ns;
@@ -847,7 +845,6 @@ static void com_drain_retired_mta(void)
 void tt_com_mta_retire_drop(bool drain_now)
 {
     __atomic_add_fetch(&g_com_retired_mta_drops, 1, __ATOMIC_RELEASE);
-    tt_retire_drain_mark(&g_com_mta_drain_hook);
     if (drain_now) com_drain_retired_mta();
 }
 void tt_com_mta_drain_retired(void)
@@ -865,7 +862,6 @@ static void com_thread_at_end(ComThreadHolds *h)
     if (apt > 0) __atomic_sub_fetch(&g_com_apt_count, apt, __ATOMIC_ACQ_REL);
     if (mta > 0) {
         __atomic_add_fetch(&g_com_retired_mta_drops, mta, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_com_mta_drain_hook);
     } else if (apt > 0 && !tt_com_has_any_apartment()) {
         __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
     }
@@ -1235,6 +1231,7 @@ void tt_com_mta_usage(int d)
         tt_com_revoke_apartment(0);
         if (!tt_com_has_any_apartment()) __atomic_store_n(&com_security_set, false, __ATOMIC_RELEASE);
     }
+    if (d < 0) com_drain_retired_mta();
 }
 /* CoIncrementMTAUsage keeps the MTA alive for threads that never call CoInitializeEx;
  * host-side fallible open-addressed set validates opaque cookies (0=empty, 1=tombstone, cookies>=3). */
@@ -1874,6 +1871,7 @@ HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *p
 }
 static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
 {
+    com_drain_retired_mta();
     if (!token || !tt_mem_writable(token, sizeof *token)) return E_POINTER;
     bool implicit;
     if (current_apartment(&implicit) < 0) return (LONG)0x800401F0;   /* CO_E_NOTINITIALIZED */
@@ -1884,6 +1882,7 @@ static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
 }
 static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
 {
+    com_drain_retired_mta();
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     if (!iid) { *out = NULL; return E_INVALIDARG; }
     GUID giid;
@@ -2484,12 +2483,14 @@ static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
 /* the settings are not used (every client is the same user); once per process: Windows 11, sweep117 install.CoInitializeSecurity.* */
 static WINAPI LONG tt_CoInitializeSecurity(void *, LONG, void *, void *, DWORD, DWORD, void *, DWORD, void *)
 {
+    com_drain_retired_mta();
     if (!tt_com_has_any_apartment()) return (LONG)0x800401F0;   /* CO_E_NOTINITIALIZED */
     return __atomic_exchange_n(&com_security_set, true, __ATOMIC_ACQ_REL) ? (LONG)0x80010119 /* RPC_E_TOO_LATE */ : S_OK;
 }
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return a ? S_OK : E_INVALIDARG; }
 static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown **prev)
 {
+    com_drain_retired_mta();
     bool implicit = false;
     int apt = current_apartment(&implicit);
     if (apt < 0 || apt == APT_MTA) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED (Win11: uninitialized and MTA both return CO_E_NOT_SUPPORTED) */
