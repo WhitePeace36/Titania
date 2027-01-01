@@ -4286,12 +4286,15 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *
     auto *mbuf = static_cast<MqiBuf *>(calloc(1, mb_bytes));
     if (!mbuf) return E_OUTOFMEMORY;
     mbuf->count = count;
+    mbuf->committed = true;   /* no owned pItf until the QI loop below */
     tt::CallRefs refs;
     refs.hold(mbuf, [](void *p) {
         auto *m = static_cast<MqiBuf *>(p);
         if (!m->committed) {
             for (DWORD i = 0; i < m->count; i++) {
-                if (m->items[i].pItf) tt::com_release_safe(m->items[i].pItf);
+                tt::IUnknown *u = m->items[i].pItf;
+                m->items[i].pItf = nullptr;
+                if (u) tt::com_release_safe(u);
             }
         }
         free(m);
@@ -4330,6 +4333,7 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *
     { tt::AppCall app; hr = pf->Load(name, mode); }
     refs.undo(pf);
     if (hr < 0) return fail_all(hr);
+    mbuf->committed = false;
     DWORD ok = 0;
     for (DWORD i = 0; i < count; i++) {
         local_res[i].pItf = nullptr;

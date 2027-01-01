@@ -604,6 +604,9 @@ static void test_caps_mf_comdlg_winspool_treeview_cfb(void)
                   "CoGetInstanceFromFile 35k hr=0x%lx mqi.hr=0x%lx", (unsigned long)hr, (unsigned long)mqi.hr);
             hr = CoGetInstanceFromFile(NULL, &fake_clsid, NULL, CLSCTX_INPROC_SERVER, 0, L"nonexistent.xyz", 1, (MULTI_QI *)g_ro_page);
             CHECK(hr == E_INVALIDARG, "CoGetInstanceFromFile RO results hr=0x%lx", (unsigned long)hr);
+            MULTI_QI mqi_nonnull = { &IID_IUnknown, (IUnknown *)(uintptr_t)0xdeadbeefu, S_OK };
+            hr = CoGetInstanceFromFile(NULL, &fake_clsid, NULL, CLSCTX_INPROC_SERVER, 0, L"nonexistent.xyz", 1, &mqi_nonnull);
+            CHECK(hr == E_INVALIDARG, "CoGetInstanceFromFile non-NULL pItf hr=0x%lx", (unsigned long)hr);
             free(w35k);
         }
 
