@@ -11160,6 +11160,107 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P30_1440 OK")
 '
+run "test_audio_exit_cutout_1440 (PipeWire stream/core teardown on TerminateProcess/ExitProcess/NtTerminateProcess/SIGTERM without sink xrun)" "TEST_AUDIO_EXIT_CUTOUT_1440 OK" python3 -I -c '
+import os, shutil, signal, subprocess, sys, tempfile, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+def fail(m): print("FAIL: " + m); sys.exit(1)
+titania = os.path.abspath("../titania")
+exe = os.path.abspath("test_audio_exit_cutout_1440.exe")
+srv_conf = os.path.abspath("../../tests/pipewire/server.conf")
+base_env = os.environ.copy()
+for k in ("TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_AUDIO", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"):
+    base_env.pop(k, None)
+base_env["WAYLAND_DISPLAY"] = "titania-none-%d" % os.getpid()
+base_env["TITANIA_STRICT"] = "1"
+have_pw = bool(shutil.which("pipewire") and shutil.which("wireplumber") and shutil.which("pw-cli") and shutil.which("pw-metadata"))
+if not have_pw:
+    e = base_env.copy(); e["TITANIA_AUDIO"] = "null"
+    r = subprocess.run([titania, exe], env=e, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or "TEST_AUDIO_EXIT_CUTOUT_1440 OK" not in r.stdout:
+        fail("null fallback failed rc=%d out=%r err=%r" % (r.returncode, r.stdout, r.stderr))
+    print("TEST_AUDIO_EXIT_CUTOUT_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-pw-exit-")
+procs = []
+try:
+    os.chmod(td, 0o700)
+    pw_env = base_env.copy()
+    pw_env.update({
+        "XDG_RUNTIME_DIR": td, "PIPEWIRE_RUNTIME_DIR": td, "PIPEWIRE_REMOTE": "pipewire-0",
+        "XDG_STATE_HOME": td, "XDG_CONFIG_HOME": td,
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent", "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/nonexistent",
+        "PIPEWIRE_DEBUG": "3",
+    })
+    pw_log = os.path.join(td, "pipewire.log")
+    wp_log = os.path.join(td, "wireplumber.log")
+    pw_f = open(pw_log, "w")
+    wp_f = open(wp_log, "w")
+    procs.append(subprocess.Popen(["pipewire", "-c", srv_conf], env=pw_env, stdout=pw_f, stderr=pw_f))
+    for _ in range(50):
+        if subprocess.run(["pw-cli", "info", "0"], env=pw_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            break
+        time.sleep(0.1)
+    else:
+        fail("private pipewire did not start")
+    procs.append(subprocess.Popen(["wireplumber", "-p", "policy"], env=pw_env, stdout=wp_f, stderr=wp_f))
+    for _ in range(50):
+        md = subprocess.run(["pw-metadata", "-n", "default", "0", "default.audio.sink"], env=pw_env, capture_output=True, text=True)
+        if "titania_null" in md.stdout:
+            break
+        time.sleep(0.1)
+    else:
+        fail("wireplumber did not set titania_null default")
+    # Background stream on the shared sink so any missed quantum triggers PipeWire graph xrun logging
+    rec = None
+    if shutil.which("pw-record"):
+        rec = subprocess.Popen(["pw-record", "--target", "titania_null",
+                                "-P", "{ stream.capture.sink = true node.dont-reconnect = true }",
+                                "--raw", "--format", "s16", "--rate", "48000", "--channels", "2", "-"],
+                               env=pw_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        procs.append(rec)
+        time.sleep(0.15)
+    run_env = base_env.copy()
+    run_env.update({"XDG_RUNTIME_DIR": td, "PIPEWIRE_RUNTIME_DIR": td, "PIPEWIRE_REMOTE": "pipewire-0"})
+    r = subprocess.run([titania, exe], env=run_env, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or "TEST_AUDIO_EXIT_CUTOUT_1440 OK" not in r.stdout:
+        fail("core exit modes failed rc=%d out=%r err=%r" % (r.returncode, r.stdout, r.stderr))
+    # Big-VMA TerminateProcess: exercises exit_mm() duration with active RT stream
+    rb = subprocess.run([titania, exe, "--terminate-big"], env=run_env, capture_output=True, text=True, timeout=30)
+    if rb.returncode != 47:
+        fail("--terminate-big rc=%d want 47 out=%r err=%r" % (rb.returncode, rb.stdout, rb.stderr))
+    # External SIGTERM under debug_sig_dump path (TITANIA_DEBUG=1)
+    sig_env = run_env.copy(); sig_env["TITANIA_DEBUG"] = "1"
+    psig = subprocess.Popen([titania, exe, "--sigterm-wait"], env=sig_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    line = psig.stdout.readline()
+    if "READY" not in line:
+        psig.kill()
+        fail("--sigterm-wait did not reach READY: %r" % line)
+    psig.send_signal(signal.SIGTERM)
+    try:
+        rc_sig = psig.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        psig.kill()
+        fail("--sigterm-wait hung after SIGTERM")
+    if rc_sig != -signal.SIGTERM and rc_sig != 128 + signal.SIGTERM:
+        fail("--sigterm-wait unexpected rc=%d" % rc_sig)
+    time.sleep(0.1)
+    pw_f.flush()
+    log_txt = open(pw_log).read()
+    xruns = [ln for ln in log_txt.splitlines() if "graph xrun" in ln]
+    if xruns:
+        fail("PipeWire reported %d graph xrun(s) during Titania exit:\n%s" % (len(xruns), "\n".join(xruns[:10])))
+finally:
+    for p in reversed(procs):
+        try: p.terminate()
+        except Exception: pass
+    for p in reversed(procs):
+        try: p.wait(timeout=3)
+        except Exception:
+            try: p.kill()
+            except Exception: pass
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_AUDIO_EXIT_CUTOUT_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

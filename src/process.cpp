@@ -4507,6 +4507,7 @@ extern "C" bool tt_debug_signal_dump(int sig)
     errno = e;
     return handled;
 }
+extern "C" void tt_audio_process_exit(void);   /* audio_pw.cpp */
 static void sigterm_debug_init(void)
 {
     if (tt_debug < 1 && tt_log_fd_cached() < 0) return;
@@ -4531,6 +4532,7 @@ static void sigterm_debug_init(void)
         struct timespec ts = { 0, 200000000 }, rem = {};   /* let SIG_STACKDUMP handlers flush to stderr */
         while (nanosleep(&ts, &rem) < 0 && errno == EINTR) ts = rem;
         fflush(stderr);
+        tt_audio_process_exit();
         __atomic_store_n(&debug_sig_dumping, 0, __ATOMIC_RELEASE);
         struct sigaction dfl = {};
         dfl.sa_handler = SIG_DFL;
@@ -5699,6 +5701,7 @@ int main(int argc, char **argv, char **envp)
             if (getenv("TITANIA_RELAY")) tt_relay_dump_all(60);
             sleep(1);
             tt_log("TITANIA_ABORT_AFTER: aborting\n");
+            tt_audio_process_exit();
             tt_console_exit();   /* the terminal's mode */
             signal(SIGABRT, SIG_DFL); abort();
         }, NULL);

@@ -30205,3 +30205,7 @@ src/p2_web_ifaces.cpp                  ^test_h81_p1_dlk_1440\b
 src/uiautomation.cpp                   ^test_h81_p1_dlk_1440\b
 src/p2_web_script_classes.cpp          ^test_h81_p1_dlk_1440\b
 tests/test_h81_p1_dlk_1440.c           ^test_h81_p1_dlk_1440\b
+src/audio_pw.cpp                       ^test_audio_exit_cutout_1440\b
+src/process_thread.cpp                 ^test_audio_exit_cutout_1440\b
+src/process.cpp                        ^test_audio_exit_cutout_1440\b
+tests/test_audio_exit_cutout_1440.c    ^test_audio_exit_cutout_1440\b

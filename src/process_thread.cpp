@@ -1637,6 +1637,7 @@ static void top_filter_exc_flush(void)
         tt_log("unhandled exception 0x%x at %p (%s) during top-level filter\n",
                top_filter_exc.code, top_filter_exc.addr, top_filter_exc.loc);
 }
+extern "C" void tt_audio_process_exit(void);   /* audio_pw.cpp */
 static void exit_teardown(int code)
 {
     __atomic_store_n(&shutdown_detach_dll, (const char *)nullptr, __ATOMIC_RELEASE);
@@ -1646,6 +1647,8 @@ static void exit_teardown(int code)
     set_shutdown_phase("log_flush");
     top_filter_exc_flush();
     tt_log_flush_sync();
+    set_shutdown_phase("audio_exit");
+    tt_audio_process_exit();
     { extern void tt_vm_away_shutdown(void); tt_vm_away_shutdown(); }
     set_shutdown_phase("timer_rundown");
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
@@ -2365,6 +2368,7 @@ static DWORD terminate_for_peer(tt_thread *t, DWORD code)
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
     terminate_thread(t, code);
     if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
+        tt_audio_process_exit();
         tt_console_exit();   /* the terminal's mode */
         if (tt_own_exit_claim(code)) kill(getpid(), SIGKILL);
         for (;;) pause();
