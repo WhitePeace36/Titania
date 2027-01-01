@@ -310,12 +310,16 @@ static void test_accel(void *na_page, void *ro_page)
 /* ---- 5. H82-AV-13: kernel32_more / mscms / advapi32_sec_audit_ext / p3_nobuiltin_a ---- */
 static void test_av13(void *na_page, void *ro_page)
 {
-    /* GetVolumePathNamesForVolumeNameA fault safety */
+    /* GetVolumePathNamesForVolumeNameA/W fault safety */
     DWORD ret = 0;
     char vbuf[256];
+    WCHAR wvbuf[256];
     SetLastError(0);
     BOOL ok = GetVolumePathNamesForVolumeNameA((LPCSTR)na_page, vbuf, sizeof(vbuf), &ret);
     CHECK(!ok && GetLastError() == ERROR_NOACCESS, "GetVolumePathNamesForVolumeNameA(na vol) err=%lu", (unsigned long)GetLastError());
+    SetLastError(0);
+    ok = GetVolumePathNamesForVolumeNameW((LPCWSTR)na_page, wvbuf, 256, &ret);
+    CHECK(!ok && GetLastError() == ERROR_NOACCESS, "GetVolumePathNamesForVolumeNameW(na vol) err=%lu", (unsigned long)GetLastError());
 
     char vname[128] = {0};
     if (GetVolumeNameForVolumeMountPointA("C:\\", vname, sizeof(vname))) {
@@ -330,13 +334,17 @@ static void test_av13(void *na_page, void *ro_page)
         typedef BOOL (WINAPI *pfn_cms_a)(LPCSTR, LPCSTR, LPCSTR);
         typedef BOOL (WINAPI *pfn_cms_w)(LPCWSTR, LPCWSTR, LPCWSTR);
         pfn_cms_a pAssocA = (pfn_cms_a)GetProcAddress(hmscms, "AssociateColorProfileWithDeviceA");
+        pfn_cms_w pAssocW = (pfn_cms_w)GetProcAddress(hmscms, "AssociateColorProfileWithDeviceW");
         pfn_cms_a pDisA   = (pfn_cms_a)GetProcAddress(hmscms, "DisassociateColorProfileFromDeviceA");
         pfn_cms_w pDisW   = (pfn_cms_w)GetProcAddress(hmscms, "DisassociateColorProfileFromDeviceW");
-        CHECK(pAssocA && pDisA && pDisW, "mscms exports missing");
-        if (pAssocA && pDisA && pDisW) {
+        CHECK(pAssocA && pAssocW && pDisA && pDisW, "mscms exports missing");
+        if (pAssocA && pAssocW && pDisA && pDisW) {
+            CHECK(!pAssocW(NULL, (LPCWSTR)na_page, L"h82_dev") && GetLastError() == ERROR_INVALID_PARAMETER, "AssociateW(na)");
+            CHECK(pAssocW(NULL, L"h82_prof.icm", L"h82_dev"), "AssociateW(valid)");
+            CHECK(pDisW(NULL, L"h82_prof.icm", L"h82_dev"), "DisassociateW(valid)");
             CHECK(!pDisA(NULL, (LPCSTR)na_page, "dev") && GetLastError() == ERROR_INVALID_PARAMETER, "DisassociateA(na)");
-            CHECK(pDisW(NULL, L"h82_nonexistent.icm", L"h82_dev"), "DisassociateW(valid)");
-            CHECK(pDisA(NULL, "h82_nonexistent.icm", "h82_dev"), "DisassociateA(valid)");
+            CHECK(pAssocA(NULL, "h82_prof.icm", "h82_dev"), "AssociateA(valid)");
+            CHECK(pDisA(NULL, "h82_prof.icm", "h82_dev"), "DisassociateA(valid)");
         }
         FreeLibrary(hmscms);
     }
@@ -432,14 +440,21 @@ static void test_avicap32(void *ro_page)
 }
 
 /* ---- 7. H82-AV-17: snmp_net_ext / eat_grouped_sat / p3_adsldpc ---- */
-static void test_av17(void)
+typedef struct {
+    BYTE  bfPrivilege;
+    WCHAR wszPhoneNumber[129];
+} RAS_USER_0_T;
+
+static void test_av17(void *na_page, void *ro_page)
 {
-    /* mprapi.dll (snmp_net_ext.cpp): CompressPhoneNumber with >256-char string */
+    /* mprapi.dll (snmp_net_ext.cpp): CompressPhoneNumber >256 + RasPrivilegeAndCallBackNumber fixed-field overflow guard */
     HMODULE hmpr = LoadLibraryA("mprapi.dll");
     if (hmpr) {
         typedef DWORD (WINAPI *pfn_cmp)(const WCHAR *, WCHAR *);
+        typedef DWORD (WINAPI *pfn_ras_cb)(BOOL, RAS_USER_0_T *);
         pfn_cmp pCmp = (pfn_cmp)GetProcAddress(hmpr, "CompressPhoneNumber");
-        CHECK(pCmp != NULL, "CompressPhoneNumber missing");
+        pfn_ras_cb pRasCb = (pfn_ras_cb)GetProcAddress(hmpr, "RasPrivilegeAndCallBackNumber");
+        CHECK(pCmp != NULL && pRasCb != NULL, "mprapi exports missing");
         if (pCmp) {
             const size_t N = 600;
             WCHAR *in = (WCHAR *)calloc(N + 1, sizeof(WCHAR));
@@ -451,6 +466,25 @@ static void test_av17(void)
                       "CompressPhoneNumber(600) rc=%lu len=%zu", (unsigned long)rc, wcslen(out));
             }
             free(in); free(out);
+        }
+        if (pRasCb) {
+            CHECK(pRasCb(TRUE, (RAS_USER_0_T *)na_page) == ERROR_INVALID_PARAMETER, "RasPrivilegeAndCallBackNumber(na)");
+            CHECK(pRasCb(TRUE, (RAS_USER_0_T *)ro_page) == ERROR_INVALID_PARAMETER, "RasPrivilegeAndCallBackNumber(ro)");
+            /* Review regression: unterminated 129-WCHAR wszPhoneNumber followed by mapped non-NUL bytes must NOT smash host stack */
+            struct { RAS_USER_0_T u; WCHAR tail[512]; } ovf;
+            memset(&ovf, 0, sizeof(ovf));
+            ovf.u.bfPrivilege = 1;
+            for (size_t i = 0; i < 129; i++) ovf.u.wszPhoneNumber[i] = L'9';
+            for (size_t i = 0; i < 511; i++) ovf.tail[i] = L'9';
+            ovf.tail[511] = 0;
+            CHECK(pRasCb(TRUE, &ovf.u) == ERROR_INVALID_PARAMETER, "RasPrivilegeAndCallBackNumber(unterminated 129)");
+            /* Valid phone number compresses cleanly in-place */
+            RAS_USER_0_T valid_u;
+            memset(&valid_u, 0, sizeof(valid_u));
+            valid_u.bfPrivilege = 1;
+            wcscpy(valid_u.wszPhoneNumber, L"1-(800) 555-0199");
+            CHECK(pRasCb(TRUE, &valid_u) == ERROR_SUCCESS && wcscmp(valid_u.wszPhoneNumber, L"18005550199") == 0,
+                  "RasPrivilegeAndCallBackNumber(valid)");
         }
         FreeLibrary(hmpr);
     }
@@ -616,7 +650,7 @@ int main(void)
     test_accel(na_page, ro_page);
     test_av13(na_page, ro_page);
     test_avicap32(ro_page);
-    test_av17();
+    test_av17(na_page, ro_page);
     test_wininet_proxy(na_page, ro_page);
 
     VirtualFree(na_page, 0, MEM_RELEASE);

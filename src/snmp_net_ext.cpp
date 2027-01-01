@@ -12190,11 +12190,21 @@ static WINAPI DWORD tt_MprPortSetUsage(DWORD usage)
 static WINAPI DWORD tt_RasPrivilegeAndCallBackNumber(BOOL compress, RAS_USER_0_ *pUser)
 {
     if (!pUser || !tt_mem_writable(pUser, sizeof(*pUser))) return ERROR_INVALID_PARAMETER;
+    RAS_USER_0_ ru{};
+    if (!tt_peek_copy(&ru, pUser, sizeof(ru))) return ERROR_INVALID_PARAMETER;
     if (compress) {
+        size_t len = 0;
+        while (len < 129u && ru.wszPhoneNumber[len]) len++;
+        if (len == 129u) return ERROR_INVALID_PARAMETER;
         WCHAR tmp[129] = {};
-        DWORD rc = tt_CompressPhoneNumber(pUser->wszPhoneNumber, tmp);
-        if (rc != ERROR_SUCCESS) return rc;
-        memcpy(pUser->wszPhoneNumber, tmp, sizeof(tmp));
+        size_t out_n = 0;
+        for (size_t i = 0; i < len; i++) {
+            WCHAR ch = ru.wszPhoneNumber[i];
+            if (ch == ' ' || ch == '-' || ch == '(' || ch == ')' || ch == '.') continue;
+            tmp[out_n++] = ch;
+        }
+        tmp[out_n] = 0;
+        if (!tt_poke_copy(pUser->wszPhoneNumber, tmp, sizeof(tmp))) return ERROR_INVALID_PARAMETER;
     }
     return ERROR_SUCCESS;
 }

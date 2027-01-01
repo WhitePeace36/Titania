@@ -188,7 +188,8 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
 {
     if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
     std::u16string vol_w;
-    if (!tt_peek_guest_wstr(vol, vol_w)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(vol, vol_w, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_); return FALSE; }
     if (vol_w.size() == 1 && vol_w[0] == u'\\') { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U8 v((const WCHAR *)vol_w.c_str());
     if (!v.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

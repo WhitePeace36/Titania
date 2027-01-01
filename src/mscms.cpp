@@ -2270,7 +2270,11 @@ static WINAPI BOOL tt_AssociateColorProfileWithDeviceW(LPCWSTR machine, LPCWSTR 
         return FALSE;
     }
     if (machine) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    std::string up = tt_u16_to_utf8(pname), ud = tt_u16_to_utf8(dname);
+    std::string up, ud;
+    if (!tt_u16_to_utf8(pname, up) || !tt_u16_to_utf8(dname, ud)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     std::string bn = basename_win(up.c_str());
     std::string dkey = lower_ascii(ud.c_str());
     std::string lbn = lower_ascii(bn);
