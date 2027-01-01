@@ -6284,6 +6284,7 @@ static HRESULT WINAPI tt_AVIStreamOpenFromFileA(IAVIStream_ **ppavi, const char 
     *ppavi = nullptr;
     if (sfile.size() > (size_t)INT_MAX) return AVIERR_MEMORY_;
     WCHAR *w = tt_acp2w(sfile.data(), (int)sfile.size());
+    std::string().swap(sfile);
     if (!w) return AVIERR_MEMORY_;
     tt::UnwindUndo w_undo(w, free);
     HRESULT hr = tt_AVIStreamOpenFromFileW(ppavi, w, fccType, lParam, mode, pclsidHandler);
@@ -6599,7 +6600,16 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
         return AVIERR_BADPARAM_;
     if (lpfnCallback && !tt_code_callable((const void *)lpfnCallback))
         return AVIERR_BADPARAM_;
+    size_t fchars = 0, fbytes = 0;
+    if (!tt::checked_add(fsnap.size(), (size_t)1u, &fchars) ||
+        !tt::checked_mul(fchars, sizeof(WCHAR), &fbytes))
+        return AVIERR_MEMORY_;
     tt::CallRefs snap_refs;
+    auto *wfile = (WCHAR *)malloc(fbytes);
+    if (!wfile) return AVIERR_MEMORY_;
+    memcpy(wfile, fsnap.c_str(), fbytes);
+    std::u16string().swap(fsnap);
+    snap_refs.hold(wfile, free);
     auto *in_streams = (IAVIStream_ **)calloc((size_t)nStreams, sizeof(IAVIStream_ *));
     if (!in_streams) return AVIERR_MEMORY_;
     snap_refs.hold(in_streams, free);
@@ -6613,7 +6623,7 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
         if (!tt_peek_copy(in_opts, plpOptions, (size_t)nStreams * sizeof(AVICOMPRESSOPTIONS_ *)))
             return AVIERR_BADPARAM_;
     }
-    return avi_save_vw_core((const WCHAR *)fsnap.c_str(), pclsidHandler, lpfnCallback, nStreams, in_streams, in_opts);
+    return avi_save_vw_core(wfile, pclsidHandler, lpfnCallback, nStreams, in_streams, in_opts);
 }
 
 static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
@@ -6635,6 +6645,7 @@ static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVIS
     if (sfile.empty()) return AVIERR_BADPARAM_;
     if (sfile.size() > (size_t)INT_MAX) return AVIERR_MEMORY_;
     WCHAR *w = tt_acp2w(sfile.data(), (int)sfile.size());
+    std::string().swap(sfile);
     if (!w) return AVIERR_MEMORY_;
     tt::UnwindUndo w_undo(w, free);
     HRESULT hr = tt_AVISaveVW(w, pclsidHandler, lpfnCallback, nStreams, ppavi, plpOptions);
@@ -6660,7 +6671,16 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
     }
     if (lpfnCallback && !tt_code_callable((const void *)lpfnCallback))
         return AVIERR_BADPARAM_;
+    size_t fchars = 0, fbytes = 0;
+    if (!tt::checked_add(fsnap.size(), (size_t)1u, &fchars) ||
+        !tt::checked_mul(fchars, sizeof(WCHAR), &fbytes))
+        return AVIERR_MEMORY_;
     tt::CallRefs va_refs;
+    auto *wfile = (WCHAR *)malloc(fbytes);
+    if (!wfile) return AVIERR_MEMORY_;
+    memcpy(wfile, fsnap.c_str(), fbytes);
+    std::u16string().swap(fsnap);
+    va_refs.hold(wfile, free);
     auto *streams = (IAVIStream_ **)calloc((size_t)nStreams, sizeof(IAVIStream_ *));
     auto *opts = (AVICOMPRESSOPTIONS_ **)calloc((size_t)nStreams, sizeof(AVICOMPRESSOPTIONS_ *));
     if (!streams || !opts) { free(streams); free(opts); return AVIERR_MEMORY_; }
@@ -6675,7 +6695,7 @@ static HRESULT CDECL tt_AVISaveW(const WCHAR *szFile, GUID *pclsidHandler, AVISA
         opts[(size_t)i]    = __builtin_va_arg(ap, AVICOMPRESSOPTIONS_ *);
     }
     tt_va_end(ap);
-    return avi_save_vw_core((const WCHAR *)fsnap.c_str(), pclsidHandler, lpfnCallback, nStreams, streams, opts);
+    return avi_save_vw_core(wfile, pclsidHandler, lpfnCallback, nStreams, streams, opts);
 }
 
 static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
@@ -6712,6 +6732,7 @@ static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAV
     }
     tt_va_end(ap);
     WCHAR *w = tt_acp2w(fsnap.data(), (int)fsnap.size());
+    std::string().swap(fsnap);
     if (!w) return AVIERR_MEMORY_;
     va_refs.hold(w, free);
     return avi_save_vw_core(w, pclsidHandler, lpfnCallback, nStreams, streams, opts);

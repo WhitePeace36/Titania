@@ -512,6 +512,18 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
     bool save_rt = false;
     uint32_t rt_flags = 0;
     std::string rt_sub, rt_print;
+    auto try_assign_str = [](std::string &dst, const char *p, size_t n) -> bool {
+        if (!tt::try_str_reserve(dst, n)) return false;
+        dst.assign(p, n);
+        return true;
+    };
+    auto try_cat_str = [](std::string &dst, const char *a, size_t na, const char *b, size_t nb) -> bool {
+        size_t tot = 0;
+        if (!tt::checked_add(na, nb, &tot) || !tt::try_str_reserve(dst, tot)) return false;
+        dst.assign(a, na);
+        dst.append(b, nb);
+        return true;
+    };
     if (rooted) {   /* "\x": on the volume that holds the link (Windows, Go's os.Symlink), not the current drive; never the raw "\" (the host's /) */
         size_t fo;
         const WCHAR *l_raw = (const WCHAR *)link_snap.c_str();
@@ -527,22 +539,40 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
         tu = d;
         if (!tu) { free(l); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         save_rt = true; rt_flags = 1;
-        rt_sub = orig_t;
+        if (!try_assign_str(rt_sub, orig_t.data(), orig_t.size())) {
+            free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
         for (char &ch : rt_sub) if (ch == '/') ch = '\\';
-        rt_print = rt_sub;
+        if (!try_assign_str(rt_print, rt_sub.data(), rt_sub.size())) {
+            free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
     } else if (q_prefix) {
         const char *rest = tu + 4;
-        bool is_vol = !strncasecmp(rest, "Volume{", 7) && strlen(rest) >= 44 && rest[43] == '}' && (rest[44] == '\\' || rest[44] == '/' || !rest[44]);
+        size_t rest_len = strlen(rest);
+        bool is_vol = !strncasecmp(rest, "Volume{", 7) && rest_len >= 44 && rest[43] == '}' && (rest[44] == '\\' || rest[44] == '/' || !rest[44]);
         bool is_drv = isalpha((unsigned char)rest[0]) && rest[1] == ':' && (rest[2] == '\\' || rest[2] == '/');
         if (is_vol || !is_drv) {
             save_rt = true; rt_flags = 0;
-            rt_sub = std::string("\\??\\") + rest;
-            rt_print = (tu[1] == '\\') ? orig_t : std::string(rest);
+            if (!try_cat_str(rt_sub, "\\??\\", 4, rest, rest_len) ||
+                !(tu[1] == '\\' ? try_assign_str(rt_print, orig_t.data(), orig_t.size()) : try_assign_str(rt_print, rest, rest_len))) {
+                free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+            }
             if (!is_vol) {
-                t = strdup((std::string(".tt-nt-target/") + rest).c_str());
+                static constexpr char kNtTgt[] = ".tt-nt-target/";
+                size_t tb = 0;
+                if (!tt::checked_add(sizeof(kNtTgt), rest_len, &tb)) {
+                    free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
+                t = (char *)malloc(tb);
+                if (!t) { free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                memcpy(t, kNtTgt, sizeof(kNtTgt) - 1u);
+                memcpy(t + sizeof(kNtTgt) - 1u, rest, rest_len + 1u);
                 free(tu); tu = nullptr;
             } else if (!rest[44]) {
-                std::string vp = std::string(tu) + "\\";
+                std::string vp;
+                if (!try_cat_str(vp, tu, rest_len + 4u, "\\", 1)) {
+                    free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
                 { tt::Wow64NoRedir nr; t = tt_win_to_unix(vp.c_str()); }
                 free(tu); tu = nullptr;
             }
@@ -553,23 +583,30 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
         if (absolute) {
             if (!save_rt && tu[0] && tu[1] == ':') {
                 /* Preserve Windows SubstituteName ("\??\<normalized>") and caller PrintName (e.g. mixed slashes / trailing \). */
-                std::string norm_sub = orig_t;
-                for (char &ch : norm_sub) if (ch == '/') ch = '\\';
-                std::string collapsed;
-                for (size_t i = 0; i < norm_sub.size(); i++) {
-                    if (norm_sub[i] == '\\' && !collapsed.empty() && collapsed.back() == '\\') continue;
-                    collapsed.push_back(norm_sub[i]);
+                size_t cap_sub = 0;
+                if (!tt::checked_add(orig_t.size(), (size_t)4u, &cap_sub) ||
+                    !tt::try_str_reserve(rt_sub, cap_sub) ||
+                    !try_assign_str(rt_print, orig_t.data(), orig_t.size())) {
+                    free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                }
+                rt_sub.assign("\\??\\", 4);
+                bool prev_slash = false;
+                for (size_t i = 0; i < orig_t.size(); i++) {
+                    char ch = orig_t[i] == '/' ? '\\' : orig_t[i];
+                    if (ch == '\\' && prev_slash) continue;
+                    rt_sub.push_back(ch);
+                    prev_slash = (ch == '\\');
                 }
                 save_rt = true; rt_flags = 0;
-                rt_sub = "\\??\\" + collapsed;
-                rt_print = orig_t;
             }
             { tt::Wow64NoRedir nr; t = tt_win_to_unix(tu); }
             free(tu);
         } else {
             save_rt = true; rt_flags = 1;
-            rt_sub = orig_t;
-            rt_print = orig_t;
+            if (!try_assign_str(rt_sub, orig_t.data(), orig_t.size()) ||
+                !try_assign_str(rt_print, orig_t.data(), orig_t.size())) {
+                free(l); free(tu); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+            }
             t = tu; for (char *p = t; *p; p++) if (*p == '\\') *p = '/';
         }
     }

@@ -25,6 +25,7 @@
 #include "shell32_ns.h"
 #include "util/com_cold.h"
 #include <algorithm>
+#include <limits.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -35,8 +36,36 @@
 static wstr to_w(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
 static std::string to_u(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions' strings: the ANSI code page */
-static wstr to_wa(const std::string &s) { WCHAR *w = tt_acp2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
-static std::string to_a(const WCHAR *w) { if (!w) return ""; char *s = tt_w2acp(w, -1); std::string r = s ? s : ""; free(s); return r; }
+static bool try_to_wa(const std::string &s, wstr &out)
+{
+    out.clear();
+    if (s.empty()) return true;
+    if (s.size() > (size_t)INT_MAX) return false;
+    int n = tt_acp_to_utf16(s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return n == 0;
+    if (!tt::try_str_reserve(out, (size_t)n)) return false;
+    out.resize((size_t)n);
+    int got = tt_acp_to_utf16(s.data(), (int)s.size(), &out[0], n);
+    if (got < 0 || got > n) { out.clear(); return false; }
+    out.resize((size_t)got);
+    return true;
+}
+static bool try_to_a(const WCHAR *w, size_t len, std::string &out)
+{
+    out.clear();
+    if (!w || !len) return true;
+    if (len > (size_t)INT_MAX) return false;
+    int n = tt_utf16_to_acp(w, (int)len, nullptr, 0);
+    if (n <= 0) return n == 0;
+    if (!tt::try_str_reserve(out, (size_t)n)) return false;
+    out.resize((size_t)n);
+    int got = tt_utf16_to_acp(w, (int)len, &out[0], n);
+    if (got < 0 || got > n) { out.clear(); return false; }
+    out.resize((size_t)got);
+    return true;
+}
+static wstr to_wa(const std::string &s) { wstr r; try_to_wa(s, r); return r; }
+static std::string to_a(const WCHAR *w) { std::string r; if (w) try_to_a(w, tt_wcslen(w), r); return r; }
 static std::string unix_of(const wstr &win) { std::string u = to_u(win.c_str()); char *p = tt_win_to_unix(u.c_str()); std::string r = p ? p : ""; free(p); return r; }
 static size_t last_sep(const wstr &p) { size_t i = p.find_last_of((const WCHAR *)u"\\/"); return i; }
 static wstr dir_part(const wstr &p) { size_t i = last_sep(p); return i == wstr::npos ? wstr() : p.substr(0, i && p[i - 1] == ':' ? i + 1 : i); }
@@ -118,7 +147,8 @@ static WINAPI void *tt_ILCreateFromPathA(const char *path)
 {
     std::string local;
     if (!path || !tt_peek_guest_astr(path, local)) return nullptr;
-    wstr w = to_wa(local);
+    wstr w;
+    if (!try_to_wa(local, w)) return nullptr;
     return tt_ILCreateFromPathW(w.c_str());
 }
 static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD n, int flags)
@@ -1639,34 +1669,55 @@ static WINAPI BOOL tt_GetSaveFileNameW(void *o) { return file_dialog((OFN *)o, t
 static WINAPI BOOL tt_GetSaveFileNameA(void *o) { return file_dialog((OFN *)o, true, false); }
 static WINAPI DWORD tt_CommDlgExtendedError(void) { return dlg_error; }
 /* display title via Explorer rules (SHGetFileInfoW SHGFI_DISPLAYNAME | SHGFI_USEFILEATTRIBUTES) */
-static wstr file_title_name(const wstr &file)
+static bool try_file_title_name(const WCHAR *data, size_t len, wstr &out)
 {
-    if (file.empty()) return wstr();
-    wstr trimmed = file;
-    while (trimmed.size() > 1 && (trimmed.back() == u'\\' || trimmed.back() == u'/') &&
-           !(trimmed.size() == 3 && trimmed[1] == u':'))
-        trimmed.pop_back();
-    size_t sep = trimmed.find_last_of((const WCHAR *)u"\\/");
-    size_t col = trimmed.rfind(u':');
-    wstr query = (col != wstr::npos && (sep == wstr::npos || col > sep) && col + 1 < trimmed.size())
-                 ? trimmed.substr(col + 1) : trimmed;
+    out.clear();
+    if (!data || !len) return true;
+    size_t end = len;
+    while (end > 1 && (data[end - 1] == u'\\' || data[end - 1] == u'/') &&
+           !(end == 3 && data[1] == u':'))
+        end--;
+    size_t sep = wstr::npos, col = wstr::npos;
+    for (size_t i = end; i-- > 0;) {
+        if (sep == wstr::npos && (data[i] == u'\\' || data[i] == u'/')) sep = i;
+        if (col == wstr::npos && data[i] == u':') col = i;
+        if (sep != wstr::npos && col != wstr::npos) break;
+    }
+    size_t qoff = (col != wstr::npos && (sep == wstr::npos || col > sep) && col + 1 < end) ? col + 1 : 0;
+    size_t qlen = end - qoff;
+    const WCHAR *qptr = data + qoff;
+    wstr qbuf;
+    if (end != len) {
+        if (!tt::try_str_reserve(qbuf, qlen)) return false;
+        qbuf.assign(data + qoff, qlen);
+        qptr = qbuf.c_str();
+    }
     struct SHFILEINFOW_gft { HANDLE hIcon; int iIcon; DWORD dwAttributes; WCHAR szDisplayName[260]; WCHAR szTypeName[80]; };
     auto shgfi = (DWORD_PTR (WINAPI *)(const WCHAR *, DWORD, SHFILEINFOW_gft *, UINT, UINT))CDLG_API("shell32", "SHGetFileInfoW");
     SHFILEINFOW_gft sfi = {};
-    if (shgfi && shgfi(query.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */, &sfi, sizeof sfi,
-                       0x200 /* SHGFI_DISPLAYNAME */ | 0x10 /* SHGFI_USEFILEATTRIBUTES */))
-        return wstr(sfi.szDisplayName);
-    size_t i = trimmed.find_last_of((const WCHAR *)u"\\/:");
-    return i == wstr::npos ? trimmed : trimmed.substr(i + 1);
+    if (shgfi && shgfi(qptr, 0x80 /* FILE_ATTRIBUTE_NORMAL */, &sfi, sizeof sfi,
+                       0x200 /* SHGFI_DISPLAYNAME */ | 0x10 /* SHGFI_USEFILEATTRIBUTES */)) {
+        size_t dlen = tt_wcslen(sfi.szDisplayName);
+        if (!tt::try_str_reserve(out, dlen)) return false;
+        out.assign(sfi.szDisplayName, dlen);
+        return true;
+    }
+    size_t last = wstr::npos;
+    for (size_t i = end; i-- > 0;) {
+        if (data[i] == u'\\' || data[i] == u'/' || data[i] == u':') { last = i; break; }
+    }
+    size_t tail_off = (last == wstr::npos) ? 0 : (last + 1);
+    size_t tail_len = end - tail_off;
+    if (!tt::try_str_reserve(out, tail_len)) return false;
+    out.assign(data + tail_off, tail_len);
+    return true;
 }
 static WINAPI short tt_GetFileTitleW(const WCHAR *file, WCHAR *buf, WORD n)
 {
     std::u16string fsnap;
     if (!file || !tt_peek_guest_wstr(file, fsnap) || fsnap.empty()) return -10;
-    wstr wf;
-    if (!tt::try_str_reserve(wf, fsnap.size())) return -1;
-    wf.assign((const WCHAR *)fsnap.data(), fsnap.size());
-    wstr name = file_title_name(wf);
+    wstr name;
+    if (!try_file_title_name((const WCHAR *)fsnap.c_str(), fsnap.size(), name)) return -1;
     size_t need = name.size() + 1;
     if (need > 32767) return -1;
     if (!buf || need > n) return (short)need;
@@ -1678,17 +1729,23 @@ static WINAPI short tt_GetFileTitleA(const char *file, char *buf, WORD n)
 {
     std::string local;
     if (!file || !tt_peek_guest_astr(file, local) || local.empty()) return -10;
-    wstr wf = to_wa(local);
-    wstr name = file_title_name(wf);
-    std::string a = to_a(name.c_str());
+    wstr wf;
+    if (!try_to_wa(local, wf)) return -1;
+    wstr name;
+    if (!try_file_title_name(wf.c_str(), wf.size(), name)) return -1;
+    std::string a;
+    if (!try_to_a(name.data(), name.size(), a)) return -1;
     size_t need = a.size() + 1;
     if (buf && need <= n) {
         if (!tt_poke_copy(buf, a.c_str(), need)) return -10;
         return 0;
     }
     size_t i = wf.find_last_of((const WCHAR *)u"\\/:");
-    wstr raw = (i == wstr::npos || i + 1 == wf.size()) ? wf : wf.substr(i + 1);
-    size_t raw_need = to_a(raw.c_str()).size() + 1;
+    const WCHAR *rp = (i == wstr::npos || i + 1 == wf.size()) ? wf.data() : (wf.data() + i + 1);
+    size_t rlen = (i == wstr::npos || i + 1 == wf.size()) ? wf.size() : (wf.size() - (i + 1));
+    std::string raw_a;
+    if (!try_to_a(rp, rlen, raw_a)) return -1;
+    size_t raw_need = raw_a.size() + 1;
     size_t ret = raw_need > need ? raw_need : need;
     if (ret > 32767) return -1;
     return (short)ret;

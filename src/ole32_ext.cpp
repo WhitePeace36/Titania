@@ -4277,34 +4277,47 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *
     std::u16string name_snap;
     bool oom = false;
     if (!tt_peek_guest_wstr(name, name_snap, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
-    size_t rbytes = 0;
+    size_t rbytes = 0, mb_bytes = 0;
+    struct MqiBuf { DWORD count; bool committed; MULTI_QI_ items[1]; };
     if (!tt::checked_mul((size_t)count, sizeof(MULTI_QI_), &rbytes) || !tt_mem_writable(results, rbytes)) return E_INVALIDARG;
+    if (!tt::checked_add(offsetof(MqiBuf, items), rbytes, &mb_bytes)) return E_OUTOFMEMORY;
     GUID c = {};
     if (clsid && !tt_peek_copy(&c, clsid, sizeof(c))) return E_INVALIDARG;
-    std::vector<MULTI_QI_> local_res;
-    if (!tt::try_vec_grow(local_res, count)) return E_OUTOFMEMORY;
-    local_res.resize(count);
-    if (!tt_peek_copy(local_res.data(), results, rbytes)) return E_INVALIDARG;
+    auto *mbuf = static_cast<MqiBuf *>(calloc(1, mb_bytes));
+    if (!mbuf) return E_OUTOFMEMORY;
+    mbuf->count = count;
+    tt::CallRefs refs;
+    refs.hold(mbuf, [](void *p) {
+        auto *m = static_cast<MqiBuf *>(p);
+        if (!m->committed) {
+            for (DWORD i = 0; i < m->count; i++) {
+                if (m->items[i].pItf) tt::com_release_safe(m->items[i].pItf);
+            }
+        }
+        free(m);
+    });
+    MULTI_QI_ *local_res = mbuf->items;
+    if (!tt_peek_copy(local_res, results, rbytes)) return E_INVALIDARG;
     for (DWORD i = 0; i < count; i++) if (local_res[i].pItf) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     auto fail_all = [&](HRESULT fhr) -> HRESULT {
         for (DWORD i = 0; i < count; i++) { local_res[i].pItf = nullptr; local_res[i].hr = fhr; }
-        (void)tt_poke_copy(results, local_res.data(), rbytes);
+        (void)tt_poke_copy(results, local_res, rbytes);
         return fhr;
     };
     for (DWORD i = 0; i < count; i++) { local_res[i].pItf = nullptr; local_res[i].hr = E_NOINTERFACE; }
-    if (!tt_poke_copy(results, local_res.data(), rbytes)) return E_INVALIDARG;
+    if (!tt_poke_copy(results, local_res, rbytes)) return E_INVALIDARG;
     if (c == CLSID_NULL_e) {
         HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "GetClassFile")((const WCHAR *)name_snap.c_str(), &c);
         if (hr < 0) return hr;
     }
+    std::u16string().swap(name_snap);   /* release before guest AppCalls / SEH unwind */
     tt::IUnknown *obj = nullptr;
     HRESULT hr = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
         &c, outer, ctx, &IID_IUnknown_e, (void **)&obj);
     (void)server_info;
     if (hr < 0) return fail_all(hr);
     if (!obj || !tt_probe_com_iface(obj, 3, true)) return fail_all(E_UNEXPECTED_);
-    tt::CallRefs refs;
     refs.hold(obj, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
     IPersistFile_ *pf = nullptr;
     GUID giid = IID_IPersistFile_e;
@@ -4330,11 +4343,8 @@ static WINAPI TT_NOSP HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *
         }
         if (local_res[i].hr >= 0) ok++;
     }
-    if (!tt_poke_copy(results, local_res.data(), rbytes)) {
-        for (DWORD i = 0; i < count; i++)
-            if (local_res[i].pItf) tt::com_release_safe(local_res[i].pItf);
-        return E_POINTER;
-    }
+    if (!tt_poke_copy(results, local_res, rbytes)) return E_POINTER;
+    mbuf->committed = true;
     if (ok == count) return S_OK;
     return ok ? (HRESULT)0x00080012 /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }

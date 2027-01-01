@@ -699,10 +699,17 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
     if (old && n && omini != nmini) {
         /* moving between the mini stream and the FAT: keep old_chain reserved & untouched until copy succeeds */
         uint64_t keep = std::min(old, n);
-        std::vector<uint8_t> tmp((size_t)keep);
-        if ((hr = io(idx, 0, tmp.data(), tmp.size(), false)) < 0) return hr;
+        uint8_t stack_tmp[4096];
+        std::vector<uint8_t> heap_tmp;
+        uint8_t *tmp_p = stack_tmp;
+        if (keep > sizeof(stack_tmp)) {
+            if (keep > (uint64_t)SIZE_MAX || !tt::try_vec_grow(heap_tmp, (size_t)keep)) return STG_E_INSUFFICIENTMEMORY;
+            heap_tmp.resize((size_t)keep);
+            tmp_p = heap_tmp.data();
+        }
+        if ((hr = io(idx, 0, tmp_p, (size_t)keep, false)) < 0) return hr;
         if (!alive(idx, old_gen)) return STG_E_FILENOTFOUND;
-        std::vector<uint32_t> old_chain = chains[idx];
+        std::vector<uint32_t> old_chain = std::move(chains[idx]);
         uint32_t old_start = dir[idx].start;
         TailSnap snap = snap_tail(fat_secs, difat_secs, minifat_secs, dir_secs, chains, dir[0].size, flushes, hdr_dirty);
         auto free_old = [&] {
@@ -713,7 +720,7 @@ HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero
         };
         chains[idx].clear(); dir[idx].start = ENDOFCHAIN; dir[idx].size = 0;
         hr = resize(idx, n, keep, zero_to > keep ? zero_to : keep);
-        if (hr >= 0) hr = io(idx, 0, tmp.data(), tmp.size(), true);
+        if (hr >= 0) hr = io(idx, 0, tmp_p, (size_t)keep, true);
         if (hr < 0) {
             if (alive(idx, old_gen) && (dir[idx].size == 0 || dir[idx].size == n)) {
                 (void)resize(idx, 0, 0, 0); trim(snap);
@@ -1074,15 +1081,22 @@ HRESULT File::write(uint32_t n, uint64_t off, const void *buf, size_t len)
     if (old && is_mini(n, old) && !is_mini(n, off + len)) {
         /* mini -> FAT growth: keep old mini sectors reserved & untouched until the full write succeeds */
         uint64_t keep = std::min(old, off);
-        std::vector<uint8_t> tmp((size_t)keep);
-        if (keep && (hr = io(n, 0, tmp.data(), tmp.size(), false)) < 0) return hr;
+        uint8_t stack_tmp[4096];
+        std::vector<uint8_t> heap_tmp;
+        uint8_t *tmp_p = stack_tmp;
+        if (keep > sizeof(stack_tmp)) {
+            if (keep > (uint64_t)SIZE_MAX || !tt::try_vec_grow(heap_tmp, (size_t)keep)) return STG_E_INSUFFICIENTMEMORY;
+            heap_tmp.resize((size_t)keep);
+            tmp_p = heap_tmp.data();
+        }
+        if (keep && (hr = io(n, 0, tmp_p, (size_t)keep, false)) < 0) return hr;
         if (!alive(n, old_gen)) return STG_E_FILENOTFOUND;
-        std::vector<uint32_t> old_chain = chains[n];
+        std::vector<uint32_t> old_chain = std::move(chains[n]);
         uint32_t old_start = dir[n].start;
         chains[n].clear(); dir[n].start = ENDOFCHAIN; dir[n].size = 0;
         hr = resize(n, off + len, keep, off);
         if (hr >= 0) hr = io(n, off, (void *)buf, len, true);
-        if (hr >= 0 && keep) hr = io(n, 0, tmp.data(), tmp.size(), true);
+        if (hr >= 0 && keep) hr = io(n, 0, tmp_p, (size_t)keep, true);
         if (hr < 0) {
             if (alive(n, old_gen) && (dir[n].size == 0 || dir[n].size == off + len)) {
                 (void)resize(n, 0, 0, 0); trim();

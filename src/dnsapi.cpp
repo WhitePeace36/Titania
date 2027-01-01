@@ -1824,21 +1824,33 @@ BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::vector<BYTE> body;
-    size_t a = 0;
-    std::string nm = name.size() > 1 && name.back() == '.' ? name.substr(0, name.size() - 1) : name;
-    if (nm != "." && !nm.empty())
-        while (a <= nm.size()) {
-            size_t e = nm.find('.', a); if (e == std::string::npos) e = nm.size();
-            if (e == a || e - a > 63) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
-            body.push_back((BYTE)(e - a)); body.insert(body.end(), nm.begin() + (long)a, nm.begin() + (long)e);
+    BYTE body[260];
+    size_t blen = 0;
+    size_t nlen = name.size();
+    if (nlen > 1 && name[nlen - 1] == '.') nlen--;
+    if (nlen > 253) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
+    if (nlen > 0 && !(nlen == 1 && name[0] == '.')) {
+        size_t a = 0;
+        while (a <= nlen) {
+            size_t e = name.find('.', a);
+            if (e == std::string::npos || e > nlen) e = nlen;
+            size_t llen = e - a;
+            if (llen == 0 || llen > 63 || blen + 1u + llen > 254u) {
+                tt_set_last_error(DNS_ERROR_INVALID_NAME_);
+                return FALSE;
+            }
+            body[blen++] = (BYTE)llen;
+            memcpy(body + blen, name.data() + a, llen);
+            blen += llen;
             a = e + 1;
         }
-    body.push_back(0);
-    if (body.size() > 255) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
-    BYTE tc[4] = { (BYTE)(type >> 8), (BYTE)type, 0, 1 /* IN */ };
-    body.insert(body.end(), tc, tc + 4);
-    DWORD need = (DWORD)(sizeof(DNS_HEADER_) + body.size());
+    }
+    body[blen++] = 0;
+    body[blen++] = (BYTE)(type >> 8);
+    body[blen++] = (BYTE)type;
+    body[blen++] = 0;
+    body[blen++] = 1 /* IN */;
+    DWORD need = (DWORD)(sizeof(DNS_HEADER_) + blen);
     constexpr DWORD udp_max = 1472;   /* the largest DNS message in one Ethernet UDP packet */
     if (!buf || cap < udp_max) {
         DWORD um = udp_max;
@@ -1850,7 +1862,7 @@ BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, 
     h.Xid = xid; h.Flags1 = recurse ? 1 : 0; h.QuestionCount = htons(1);
     BYTE pkt[sizeof(DNS_HEADER_) + 260];
     memcpy(pkt, &h, sizeof h);
-    memcpy(pkt + sizeof h, body.data(), body.size());
+    memcpy(pkt + sizeof h, body, blen);
     if (!tt_probe_poke_copy(buf, pkt, need) || !tt_probe_poke_copy(size, &need, sizeof need)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2587,7 +2599,9 @@ bool safe_read_u8(const WCHAR *p, size_t max_chars, std::string &out)
     if (!safe_read_wstr(p, max_chars, w)) return false;
     tt::U8 u((const WCHAR *)w.c_str());
     if (!u.c_str()) return false;
-    out = u.c_str();
+    size_t ulen = strlen(u.c_str());
+    if (!tt::try_str_reserve(out, ulen)) return false;
+    out.assign(u.c_str(), ulen);
     return true;
 }
 
@@ -2607,27 +2621,28 @@ std::string canon_dns_name(const std::string &s)
 
 bool normalize_wire_name(const std::string &raw, std::string &out, bool allow_root = false)
 {
-    if (raw.empty()) return false;
+    if (raw.empty() || raw.size() > 254u) return false;
     if (raw == ".") {
         if (!allow_root) return false;
         out = ".";
         return true;
     }
-    std::string nm = raw;
-    if (nm.back() == '.') nm.pop_back(); /* strip at most one trailing root dot */
-    if (nm.empty()) return false;
+    size_t nlen = raw.size();
+    if (raw[nlen - 1] == '.') nlen--; /* strip at most one trailing root dot */
+    if (!nlen || nlen > 253u) return false;
     size_t a = 0, wire_len = 1; /* terminating root 0 byte */
-    while (a <= nm.size()) {
-        size_t e = nm.find('.', a);
-        if (e == std::string::npos) e = nm.size();
+    while (a <= nlen) {
+        size_t e = raw.find('.', a);
+        if (e == std::string::npos || e > nlen) e = nlen;
         size_t llen = e - a;
         if (llen == 0 || llen > 63) return false;
         wire_len += 1 + llen;
         if (wire_len > 255) return false;
-        if (e == nm.size()) break;
+        if (e == nlen) break;
         a = e + 1;
     }
-    out = std::move(nm);
+    if (!tt::try_str_reserve(out, nlen)) return false;
+    out.assign(raw.data(), nlen);
     return true;
 }
 
@@ -8392,7 +8407,12 @@ static WINAPI LONG tt_DnsQueryRaw(const void *req, void *cancel)
         if (!tt_peek_guest_wstr(rq.dnsQueryName, w, false, &oom))
             return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
         if (w.empty()) return ERROR_INVALID_PARAMETER;
-        std::string nm = to8((const WCHAR *)w.c_str(), CS_UNICODE);
+        tt::U8 nu((const WCHAR *)w.c_str());
+        if (!nu.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+        size_t nulen = strlen(nu.c_str());
+        std::string nm;
+        if (!tt::try_str_reserve(nm, nulen)) return ERROR_NOT_ENOUGH_MEMORY;
+        nm.assign(nu.c_str(), nulen);
         BYTE qbuf[1472];
         DWORD qlen = sizeof qbuf;
         WORD xid = 0;
@@ -8594,8 +8614,17 @@ static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *quer
     if (!tt_getrandom_full(&xid, sizeof xid)) xid = g_dns_xid_seq.fetch_add(1, std::memory_order_relaxed);
     if (!st) {
         DWORD keep = tt_get_last_error();   /* write_question's failures are a status here, not the caller's last error */
-        std::string name = to8((const WCHAR *)qw.c_str(), CS_UNICODE);
-        if (qw.empty() || name.empty() || !write_question(q, &qlen, name, T_SOA_, xid, TRUE)) st = VALSVR_INVALID_NAME_;
+        if (qw.empty()) {
+            st = VALSVR_INVALID_NAME_;
+        } else {
+            tt::U8 nu((const WCHAR *)qw.c_str());
+            if (!nu.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+            size_t nulen = strlen(nu.c_str());
+            std::string name;
+            if (!tt::try_str_reserve(name, nulen)) return ERROR_NOT_ENOUGH_MEMORY;
+            name.assign(nu.c_str(), nulen);
+            if (name.empty() || !write_question(q, &qlen, name, T_SOA_, xid, TRUE)) st = VALSVR_INVALID_NAME_;
+        }
         tt_set_last_error(keep);
     }
     if (!st) st = validate_server_probe(ss, sl, q, qlen);
@@ -8664,7 +8693,13 @@ static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, con
         return err;
     }
     std::string q8;
-    if (!w.empty()) q8 = to8((const WCHAR *)w.c_str(), CS_UNICODE);
+    if (!w.empty()) {
+        tt::U8 nu((const WCHAR *)w.c_str());
+        if (!nu.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+        size_t nulen = strlen(nu.c_str());
+        if (!tt::try_str_reserve(q8, nulen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+        q8.assign(nu.c_str(), nulen);
+    }
     return validate_server_array_u8(cnt, ips, &q8);
 }
 static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query)

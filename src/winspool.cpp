@@ -1420,8 +1420,12 @@ static WINAPI BOOL tt_SetDefaultPrinterA(LPCSTR name)
         tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt_wstr w = from_acp(na.c_str());
-    return tt_SetDefaultPrinterW(w.c_str());
+    std::u16string w;
+    if (!tt_acp_to_u16(na, w)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    return tt_SetDefaultPrinterW((const WCHAR *)w.c_str());
 }
 
 /* ---- DocumentProperties */

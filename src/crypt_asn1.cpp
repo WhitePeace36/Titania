@@ -1278,8 +1278,9 @@ bool e_oid(ectx &c, const char *oid, bytes &o)
         return c.fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
     if (oid_s.empty()) return c.fail(E_INVALIDARG_);   /* an empty OID string is no OID (Win11 26100: EKU, names) */
     if (!oid_encode(oid_s.c_str(), v)) return c.fail(E_ASN1_BADARGS);   /* Windows: CRYPT_E_ASN1_ERROR family */
-    size_t on = 0;
-    if (!tt::checked_add(o.size(), v.size() + 10u, &on) || !tt::try_vec_grow(o, on))
+    size_t on = 0, add = 0;
+    if (!tt::checked_add(v.size(), (size_t)10u, &add) || !tt::checked_add(o.size(), add, &on) ||
+        !tt::try_vec_grow(o, on))
         return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     der_put(o, T_OID, v);
     return true;

@@ -1971,7 +1971,7 @@ template <class F> void session_notify(Session *s, F f)
         if (s->events.empty()) return;
     }
     session_addref(s);
-    if (!notify_post([s, f]() {
+    if (!notify_post([s, f = std::move(f)]() {
         auto *st = new (std::nothrow) AudioCbState<IAudioSessionEvents>();
         if (!st) { session_release(s); return; }
         st->cleanup = AudioCbState<IAudioSessionEvents>::run_cleanup;
@@ -4268,7 +4268,7 @@ public:
             if (!tt::try_str_reserve(s->display, v.size())) return E_OUTOFMEMORY;
             s->display = v;
         }
-        session_notify(s, [v, g](IAudioSessionEvents *c) {
+        session_notify(s, [v = std::move(v), g](IAudioSessionEvents *c) {
             WCHAR *gw = audio_stage_u16(v);
             if (!gw) return;
             tt::UnwindUndo wu(gw, [](void *p) { tt_heap_free(p); }, false);
@@ -4308,7 +4308,7 @@ public:
             if (!tt::try_str_reserve(s->icon, v.size())) return E_OUTOFMEMORY;
             s->icon = v;
         }
-        session_notify(s, [v, g](IAudioSessionEvents *c) {
+        session_notify(s, [v = std::move(v), g](IAudioSessionEvents *c) {
             WCHAR *gw = audio_stage_u16(v);
             if (!gw) return;
             tt::UnwindUndo wu(gw, [](void *p) { tt_heap_free(p); }, false);

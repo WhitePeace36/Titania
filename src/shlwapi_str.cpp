@@ -13,6 +13,7 @@
 #include "util/guid.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
+#include <limits.h>
 #include <vector>
 
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -329,6 +330,19 @@ bool try_to_w(const char *s, wstr &out)
     while (!out.empty() && !out.back()) out.pop_back();
     return true;
 }
+bool try_to_a(const WCHAR *w, size_t wlen, std::string &out)
+{
+    out.clear();
+    if (!w || !wlen) return true;
+    if (wlen > (size_t)INT_MAX) return false;
+    int n = tt_utf16_to_acp(w, (int)wlen, nullptr, 0);
+    if (n <= 0) return n == 0;
+    if (!tt::try_str_reserve(out, (size_t)n)) return false;
+    out.resize((size_t)n);
+    tt_utf16_to_acp(w, (int)wlen, &out[0], n);
+    while (!out.empty() && !out.back()) out.pop_back();
+    return true;
+}
 /* the STRRET's text as UTF-16 (taking ownership of a WSTR); false: no string */
 bool strret_text(STRRET_ *sr, const void *pidl, wstr &out, bool &wide)
 {
@@ -543,7 +557,8 @@ static WINAPI HRESULT tt_StrRetToBufA(STRRET_ *sr, const void *pidl, char *buf, 
     if (!tt_probe_poke_copy(buf, &z, sizeof z)) return E_POINTER;
     wstr t; bool wide;
     if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
-    std::string a = to_a(t.c_str());
+    std::string a;
+    if (!try_to_a(t.data(), t.size(), a)) return E_OUTOFMEMORY;
     size_t n = a.size() < (size_t)cch - 1 ? a.size() : (size_t)cch - 1;
     if ((n && !tt_probe_poke_copy(buf, a.c_str(), n)) ||
         !tt_probe_poke_copy(buf + n, &z, sizeof z))
@@ -570,7 +585,8 @@ static WINAPI HRESULT tt_StrRetToStrA(STRRET_ *sr, const void *pidl, char **out)
     if (!sr) return E_INVALIDARG;
     wstr t; bool wide;
     if (!strret_text(sr, pidl, t, wide)) return E_FAIL;
-    std::string a = to_a(t.c_str());
+    std::string a;
+    if (!try_to_a(t.data(), t.size(), a)) return E_OUTOFMEMORY;
     char *r = (char *)co_alloc(a.size() + 1);
     if (!r) return E_OUTOFMEMORY;
     put(r, a.c_str(), a.size(), a.size() + 1);
