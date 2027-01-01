@@ -1710,6 +1710,7 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
     if (!read_file(ctx->wfile, ctx->src, &e)) { ctx_undo.end(); delete ctx; return hr_from_win32(e); }
     {
         tt::U8 u8((const WCHAR *)ctx->wfile.c_str());
+        if (!u8.c_str()) { ctx_undo.end(); delete ctx; return E_OUTOFMEMORY; }
         ctx->name.assign(u8.c_str());
     }
     HRESULT hr = compile2_impl<47>(ctx->src.data(), ctx->src.size(), ctx->name.c_str(), (const WCHAR *)ctx->wfile.c_str(), defs, inc, entry, target, flags, eff, 0, nullptr, 0, shader, err);

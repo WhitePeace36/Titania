@@ -231,8 +231,9 @@ node str(const char16_t *k, const std::string &v)
 {
     tt::U16 w(v.c_str());
     node n; n.key = k; n.text = true;
-    const uint8_t *p = (const uint8_t *)w.c_str();
-    n.value.assign(p, p + (tt_wcslen(w.c_str()) + 1) * 2);
+    const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u"";
+    const uint8_t *p = (const uint8_t *)wp;
+    n.value.assign(p, p + (tt_wcslen(wp) + 1) * 2);
     return n;
 }
 /* FileDescription of the system32 file a builtin stands in for (Windows 10 22H2's strings); others: the
@@ -381,6 +382,7 @@ bool block_of(LPCWSTR file, tt::TryBuf &out, bool allow_loaded = true)
     out.drop_front(out.size());
     if (!file || !*file) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return false; }
     tt::U8 name(file);
+    if (!name.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     std::string n = name.c_str();
     size_t slash = n.find_last_of("\\/");
     std::string base = slash == std::string::npos ? n : n.substr(slash + 1), lbase;
@@ -646,6 +648,7 @@ bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::strin
         len++;
     }
     tt::U8 u((const WCHAR *)w.c_str());
+    if (!u.c_str()) return false;
     out = u.c_str();
     return true;
 }

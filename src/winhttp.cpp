@@ -107,6 +107,7 @@ std::string host_port(const char *url)
 WCHAR *wdup(const std::string &s)   /* GlobalFree-able, as WinHTTP documents */
 {
     tt::U16 w(s.c_str());
+    if (!w.c_str()) return nullptr;
     size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
     WCHAR *r = (WCHAR *)tt_local_alloc(n, false);
     if (!r) return nullptr;
@@ -1694,20 +1695,22 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     if (!h->async) {
         if (h->parent && !h->parent->host.empty()) {
             tt::U16 wh(h->parent->host.c_str());
-            notify(h.get(), 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)(tt_wcslen(wh.c_str()) + 1));
+            if (wh.c_str()) notify(h.get(), 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)(tt_wcslen(wh.c_str()) + 1));
             if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
         }
         /* as async: SENDING_REQUEST once connected (pinning may close the handle), REQUEST_SENT after the send */
         if (!wait_sent(h.get(), 0)) { tt_set_last_error(secure_failure(h.get(), map_err(tt_http_get_err(h->req)))); return FALSE; }
         if (h->parent && !h->parent->host.empty()) {
             tt::U16 wh(h->parent->host.c_str());
-            DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
-            notify(h.get(), 0x2 /* NAME_RESOLVED */, (void *)wh.c_str(), wlen);
-            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
-            notify(h.get(), 0x4 /* CONNECTING_TO_SERVER */, (void *)wh.c_str(), wlen);
-            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
-            notify(h.get(), 0x8 /* CONNECTED_TO_SERVER */, (void *)wh.c_str(), wlen);
-            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+            if (wh.c_str()) {
+                DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
+                notify(h.get(), 0x2 /* NAME_RESOLVED */, (void *)wh.c_str(), wlen);
+                if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+                notify(h.get(), 0x4 /* CONNECTING_TO_SERVER */, (void *)wh.c_str(), wlen);
+                if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+                notify(h.get(), 0x8 /* CONNECTED_TO_SERVER */, (void *)wh.c_str(), wlen);
+                if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+            }
         }
         notify(h.get(), 0x10 /* SENDING_REQUEST */, nullptr, 0);
         if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
@@ -1724,7 +1727,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
         if (hp->parent && !hp->parent->host.empty()) {
             tt::U16 wh(hp->parent->host.c_str());
-            notify(hp, 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)(tt_wcslen(wh.c_str()) + 1));
+            if (wh.c_str()) notify(hp, 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)(tt_wcslen(wh.c_str()) + 1));
             if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
         }
         /* as on Windows, SENDING_REQUEST comes once connected and the TLS handshake is done, before anything is
@@ -1733,13 +1736,15 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         if (!wait_sent(hp, 0)) { fail_async(hp, 5 /* API_SEND_REQUEST */, map_err(tt_http_get_err(hp->req))); return; }
         if (hp->parent && !hp->parent->host.empty()) {
             tt::U16 wh(hp->parent->host.c_str());
-            DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
-            notify(hp, 0x2 /* NAME_RESOLVED */, (void *)wh.c_str(), wlen);
-            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
-            notify(hp, 0x4 /* CONNECTING_TO_SERVER */, (void *)wh.c_str(), wlen);
-            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
-            notify(hp, 0x8 /* CONNECTED_TO_SERVER */, (void *)wh.c_str(), wlen);
-            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+            if (wh.c_str()) {
+                DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
+                notify(hp, 0x2 /* NAME_RESOLVED */, (void *)wh.c_str(), wlen);
+                if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+                notify(hp, 0x4 /* CONNECTING_TO_SERVER */, (void *)wh.c_str(), wlen);
+                if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+                notify(hp, 0x8 /* CONNECTED_TO_SERVER */, (void *)wh.c_str(), wlen);
+                if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+            }
         }
         notify(hp, 0x10 /* SENDING_REQUEST */, nullptr, 0);
         if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
@@ -1818,8 +1823,10 @@ static bool wh_notify_redirect_hop(whandle *hp, DWORD raw_n, const std::string &
     notify(hp, 0x80 /* RESPONSE_RECEIVED */, &raw_n, sizeof raw_n);
     if (is_closed()) return false;
     tt::U16 weff(eff.c_str());
-    DWORD wlen = (DWORD)(tt_wcslen(weff.c_str()) + 1);
-    notify(hp, 0x4000 /* REDIRECT */, (void *)weff.c_str(), wlen);
+    if (weff.c_str()) {
+        DWORD wlen = (DWORD)(tt_wcslen(weff.c_str()) + 1);
+        notify(hp, 0x4000 /* REDIRECT */, (void *)weff.c_str(), wlen);
+    }
     if (is_closed()) return false;
     notify(hp, 0x10 /* SENDING_REQUEST */, nullptr, 0);
     if (is_closed()) return false;
@@ -5149,6 +5156,7 @@ static WINAPI DWORD tt_WinHttpConnectionGetNameList(WinHttpConnNameList_ *list)
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
     for (size_t i = 0; i < keys.size(); i++) {
         tt::U16 w(keys[i].c_str());
+        if (!w.c_str()) { wh_local_free(arr); return ERROR_NOT_ENOUGH_MEMORY; }
         size_t n = std::min<size_t>(tt_wcslen(w.c_str()), 64);
         memcpy(arr[i].wszName, w.c_str(), n * sizeof(WCHAR));
         arr[i].wszName[n] = 0;

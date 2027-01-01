@@ -80,8 +80,8 @@ std::string log_of(const std::u16string &name)
     static const char16_t *const builtin[] = { u"Application", u"System", u"Security" };
     std::vector<std::u16string> logs = registry_logs();
     for (const char16_t *b : builtin) { bool seen = false; for (auto &l : logs) seen |= lower(l) == lower(b); if (!seen) logs.push_back(b); }
-    for (auto &l : logs) if (lower(l) == lower(name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str(); }
-    for (auto &l : logs) if (log_has_source(l, name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str(); }
+    for (auto &l : logs) if (lower(l) == lower(name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str() ? std::string(u.c_str()) : std::string(); }
+    for (auto &l : logs) if (log_has_source(l, name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str() ? std::string(u.c_str()) : std::string(); }
     if (lower(name) == u"eventlog") return "System";
     return "Application";
 }
@@ -104,6 +104,7 @@ void log_limits(const std::string &log, DWORD *max, DWORD *retention)
 {
     *max = 20u << 20; *retention = 0;
     tt::U16 l(log.c_str());
+    if (!l.c_str()) return;
     std::u16string path = std::u16string(SVC) + u"\\" + (const char16_t *)l.c_str();
     DWORD v = 0, n = 4;
     if (!tt_reg_internal_get_value(HKLM_(), path.c_str(), u"MaxSize", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && n == 4) *max = v;

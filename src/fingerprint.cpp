@@ -634,7 +634,7 @@ static std::string reg_sz(const char16_t *key, const char16_t *value)
                                   0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY: a 32-bit process too */,
                                   nullptr, buf, &n)) return "";
     tt::U8 u(buf);
-    return u.c_str();
+    return u.c_str() ? std::string(u.c_str()) : std::string();
 }
 /* The DNS host name: the host's label in its own case, letters, digits and '-' (63 at most); without a real
  * name the NetBIOS name */
@@ -965,6 +965,7 @@ static std::string guid_of_data(const std::string &data)
         if (it.name.size() == 48 && it.name.compare(0, 11, u"\\??\\Volume{") == 0 && it.name[47] == u'}' &&
             it.data.size() == data.size() && !memcmp(it.data.data(), data.data(), data.size())) {
             tt::U8 u((const WCHAR *)it.name.c_str() + 10);
+            if (!u.c_str()) return "";
             std::string found = u.c_str();
             for (auto &c : found) c = (char)tolower((unsigned char)c);
             return found;

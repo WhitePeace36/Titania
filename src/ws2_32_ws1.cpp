@@ -650,6 +650,7 @@ static WINAPI int tt_GetAddressByNameW(DWORD ns, WS_GUID *type, WCHAR *name, int
         std::u16string wname;
         if (!tt_peek_guest_wstr(name, wname)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         tt::U8 n(reinterpret_cast<const WCHAR *>(wname.c_str()));
+        if (!n.c_str()) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         sname = n.c_str();
     }
     return address_by_name(ns, type, name ? sname.c_str() : nullptr, protos, res, async, buf, len, alias ? alias : nullptr, nullptr, alen);
@@ -884,7 +885,7 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
         if (s.empty()) return 0;
         if (!wide) {
             tt::UA a(s.c_str());
-            return strlen(a.c_str()) + 1;
+            return (a.c_str() ? strlen(a.c_str()) : 0) + 1;
         }
         int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
         return n > 0 ? (size_t)n * 2 : 2;
@@ -944,9 +945,10 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
             return p;
         } else {
             tt::UA a(s.c_str());
-            size_t b = strlen(a.c_str()) + 1;
+            const char *ap = a.c_str() ? a.c_str() : "";
+            size_t b = strlen(ap) + 1;
             uint8_t *p = alloc_in(b);
-            memcpy(p, a.c_str(), b);
+            memcpy(p, ap, b);
             return p;
         }
     };

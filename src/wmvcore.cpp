@@ -1967,7 +1967,7 @@ class StreamConfig final : public tt::Com<StreamConfig, IWMStreamConfig_> {
     public:
         using TearOff::TearOff;
         MediaType type;
-        HRESULT WINAPI GetType(GUID *t) override { if (!t) return E_POINTER; *t = type.mt.majortype; return S_OK; }
+        HRESULT WINAPI GetType(GUID *t) override { if (!t || !tt_probe_poke_copy(t, &type.mt.majortype, sizeof(*t))) return E_POINTER; return S_OK; }
         HRESULT WINAPI GetMediaType(WM_MEDIA_TYPE_ *mt, DWORD *size) override { return type.get(mt, size); }
         HRESULT WINAPI SetMediaType(WM_MEDIA_TYPE_ *mt) override
         {
@@ -1998,16 +1998,36 @@ public:
         if (g == IID_IWMMediaProps) { AddRef(); *out = static_cast<IWMMediaProps_ *>(&props_); return S_OK; }
         return qi(g, out, { &IID_IWMStreamConfig });
     }
-    HRESULT WINAPI GetStreamType(GUID *t) override { if (!t) return E_POINTER; *t = props_.type.mt.majortype; return S_OK; }
-    HRESULT WINAPI GetStreamNumber(WORD *n) override { if (!n) return E_POINTER; *n = number_; return S_OK; }
+    HRESULT WINAPI GetStreamType(GUID *t) override { if (!t || !tt_probe_poke_copy(t, &props_.type.mt.majortype, sizeof(*t))) return E_POINTER; return S_OK; }
+    HRESULT WINAPI GetStreamNumber(WORD *n) override { if (!n || !tt_probe_poke_copy(n, &number_, sizeof(*n))) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetStreamNumber(WORD n) override { if (!n || n > 63) return E_INVALIDARG; number_ = n; return S_OK; }
     HRESULT WINAPI GetStreamName(WCHAR *name, WORD *len) override { return copy_wstr(name_, name, len); }
-    HRESULT WINAPI SetStreamName(const WCHAR *name) override { if (!name) return E_POINTER; name_ = tt::U8(name).c_str(); return S_OK; }
+    HRESULT WINAPI SetStreamName(const WCHAR *name) override
+    {
+        if (!name) return E_POINTER;
+        std::u16string ws;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        tt::U8 u((const WCHAR *)ws.c_str());
+        if (!u.c_str()) return E_OUTOFMEMORY;
+        name_ = u.c_str();
+        return S_OK;
+    }
     HRESULT WINAPI GetConnectionName(WCHAR *name, WORD *len) override { return copy_wstr(conn_, name, len); }
-    HRESULT WINAPI SetConnectionName(const WCHAR *name) override { if (!name) return E_POINTER; conn_ = tt::U8(name).c_str(); return S_OK; }
-    HRESULT WINAPI GetBitrate(DWORD *r) override { if (!r) return E_POINTER; *r = bitrate_; return S_OK; }
+    HRESULT WINAPI SetConnectionName(const WCHAR *name) override
+    {
+        if (!name) return E_POINTER;
+        std::u16string ws;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        tt::U8 u((const WCHAR *)ws.c_str());
+        if (!u.c_str()) return E_OUTOFMEMORY;
+        conn_ = u.c_str();
+        return S_OK;
+    }
+    HRESULT WINAPI GetBitrate(DWORD *r) override { if (!r || !tt_probe_poke_copy(r, &bitrate_, sizeof(*r))) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetBitrate(DWORD r) override { bitrate_ = r; return S_OK; }
-    HRESULT WINAPI GetBufferWindow(DWORD *ms) override { if (!ms) return E_POINTER; *ms = window_; return S_OK; }
+    HRESULT WINAPI GetBufferWindow(DWORD *ms) override { if (!ms || !tt_probe_poke_copy(ms, &window_, sizeof(*ms))) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetBufferWindow(DWORD ms) override { window_ = ms; return S_OK; }
 };
 
@@ -2019,7 +2039,7 @@ class OutputProps final : public tt::Com<OutputProps, IWMOutputMediaProps_> {
 public:
     OutputProps(const MediaType &t, WORD stream) : major_(t.mt.majortype), type_(t), conn_(std::to_string(stream)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWMMediaProps, &IID_IWMOutputMediaProps }); }
-    HRESULT WINAPI GetType(GUID *t) override { if (!t) return E_POINTER; *t = major_; return S_OK; }
+    HRESULT WINAPI GetType(GUID *t) override { if (!t || !tt_probe_poke_copy(t, &major_, sizeof(*t))) return E_POINTER; return S_OK; }
     HRESULT WINAPI GetMediaType(WM_MEDIA_TYPE_ *mt, DWORD *size) override { return type_.get(mt, size); }
     HRESULT WINAPI SetMediaType(WM_MEDIA_TYPE_ *mt) override
     {
@@ -8246,8 +8266,13 @@ static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
 static WINAPI HRESULT tt_WMCheckURLExtension(const WCHAR *url)
 {
     if (!url) return E_INVALIDARG;
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, ws, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    tt::U8 u8((const WCHAR *)ws.c_str());
+    if (!u8.c_str()) return E_OUTOFMEMORY;
     static const char *const exts[] = { "asf", "wma", "wmv", "wm", "asx", "wax", "wvx", "wmx", "wpl", "dvr-ms", "wmd", "mp3", nullptr };
-    std::string u = tt::U8(url).c_str();
+    std::string u = u8.c_str();
     for (char &c : u) c = (char)tolower((unsigned char)c);
     if (u.find('.') == std::string::npos) return S_OK;
     for (size_t p = u.find('.'); p != std::string::npos; p = u.find('.', p + 1)) {
@@ -8261,8 +8286,13 @@ static WINAPI HRESULT tt_WMCheckURLExtension(const WCHAR *url)
 static WINAPI HRESULT tt_WMCheckURLScheme(const WCHAR *scheme)
 {
     if (!scheme) return NS_E_INVALID_NAME;
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(scheme, ws, false, &oom)) return oom ? E_OUTOFMEMORY : NS_E_INVALID_NAME;
+    tt::U8 u8((const WCHAR *)ws.c_str());
+    if (!u8.c_str()) return E_OUTOFMEMORY;
     static const char *const ok[] = { "http", "https", "mms", "mmsu", "mmst", "rtsp", "rtspu", "rtspt", "file", nullptr };
-    std::string s = tt::U8(scheme).c_str();
+    std::string s = u8.c_str();
     for (char &c : s) c = (char)tolower((unsigned char)c);
     if (!s.empty() && s.back() == ':') s.pop_back();
     for (int i = 0; ok[i]; i++) if (s == ok[i]) return S_OK;
@@ -8271,8 +8301,11 @@ static WINAPI HRESULT tt_WMCheckURLScheme(const WCHAR *scheme)
 static WINAPI HRESULT tt_WMIsAvailableOffline(const WCHAR *url, const WCHAR *, BOOL *offline)
 {
     if (!url || !offline) return E_INVALIDARG;
-    std::u16string w(reinterpret_cast<const char16_t *>(url));
-    *offline = (w.empty() || tt_file_url_to_win_path(w, nullptr)) ? TRUE : FALSE;
+    std::u16string w;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    BOOL val = (w.empty() || tt_file_url_to_win_path(w, nullptr)) ? TRUE : FALSE;
+    if (!tt_probe_poke_copy(offline, &val, sizeof(val))) return E_INVALIDARG;
     return S_OK;
 }
 

@@ -359,8 +359,8 @@ void flush_deferred_free()
 }
 
 /* ---- format names and MIME types ---- */
-std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return std::string(u.c_str()); }
-std::u16string utf16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
+std::string utf8(const std::u16string &s) { tt::U8 u((const WCHAR *)s.c_str()); return u.c_str() ? std::string(u.c_str()) : std::string(); }
+std::u16string utf16(const std::string &s) { tt::U16 w(s.c_str()); return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string(); }
 /* CF_TEXT is in the ANSI code page, CF_OEMTEXT in the OEM one */
 unsigned text_cp(UINT fmt) { return fmt == 7 /* CF_OEMTEXT */ ? tt_oemcp : tt_acp; }
 std::u16string from_cp(const std::string &s, UINT fmt) { tt::A16 w(s.c_str(), -1, text_cp(fmt)); return std::u16string(w.c_str() ? (const char16_t *)w.c_str() : u""); }

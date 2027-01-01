@@ -1142,7 +1142,7 @@ struct be_startup { DWORD cb; void *r[3]; DWORD d[8]; WORD w[2]; void *r2; HANDL
 struct be_procinfo { HANDLE process, thread; DWORD pid, tid; };
 typedef BOOL (WINAPI *create_process_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, be_startup *, be_procinfo *);
 void be_status(unsigned char code) { (void)tt_write_all_fd(1, &code, 1); }
-std::u16string widen(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
+std::u16string widen(const std::string &s) { tt::U16 w(s.c_str()); return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string(); }
 /* a value of BELauncher.ini: "Key=value" at the start of a line (case-insensitive, skips UTF-8 BOM) */
 bool ini_value(const std::string &text, const char *key, std::string &out)
 {

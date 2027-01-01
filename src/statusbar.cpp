@@ -169,6 +169,7 @@ LRESULT get_text(statusbar *s, int i, void *buf, bool ansi)
     int len = (int)p->text.size();
     if (ansi) {
         tt::A8 u((const WCHAR *)p->text.c_str());
+        if (!u.c_str()) return 0;
         len = (int)strlen(u.c_str());
         if (buf) {
             if (!tt_mem_writable(buf, (size_t)len + 1)) return 0;
@@ -350,7 +351,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         part *p = part_at(s, idx, false);
         if (!p) return 0;
         int len = (p->type & SBT_OWNERDRAW) ? 0 : (int)p->text.size();
-        if (m == 0x0403 && !(p->type & SBT_OWNERDRAW)) { tt::A8 u((const WCHAR *)p->text.c_str()); len = (int)strlen(u.c_str()); }
+        if (m == 0x0403 && !(p->type & SBT_OWNERDRAW)) { tt::A8 u((const WCHAR *)p->text.c_str()); if (!u.c_str()) return 0; len = (int)strlen(u.c_str()); }
         return (LRESULT)(DWORD)UI_MAKELONG(len, p->type);
     }
     case 0x0400 + 4: {   /* SB_SETPARTS */
@@ -438,8 +439,14 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         buf_u.end();
         tt_heap_free(buf);
         bool ansi = (m == 0x0412);
-        size_t need = ansi ? (std::min<size_t>(strlen(tt::A8((const WCHAR *)out.c_str()).c_str()), (size_t)(n - 1)) + 1)
-                           : (std::min<size_t>(out.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);
+        size_t need = 0;
+        if (ansi) {
+            tt::A8 a((const WCHAR *)out.c_str());
+            if (!a.c_str()) return 0;
+            need = std::min<size_t>(strlen(a.c_str()), (size_t)(n - 1)) + 1;
+        } else {
+            need = (std::min<size_t>(out.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);
+        }
         if (!tt_mem_writable((void *)lp, need)) return 0;
         text_out(out, (void *)lp, n, ansi);
         return 0;
@@ -471,22 +478,23 @@ static WINAPI HWND tt_CreateStatusWindowA(LONG style, const char *text, HWND par
         return nullptr;
     }
     tt::A16 w(text ? s.c_str() : "");
+    if (text && !w.c_str()) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return tt_CreateStatusWindowW(style, text ? w.c_str() : nullptr, parent, id);
 }
 /* DrawStatusText: one part's frame and text as the status bar draws it */
-static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text, UINT flags)
+static void draw_status_text_w_host(HDC dc, const RECT &rc, const std::u16string *text, UINT flags)
 {
-    if (!dc || !rc || !tt_mem_readable(rc, sizeof(*rc))) return;
-    size_t tlen = 0;
-    if (text && !tt_safe_wcsnlen(text, 65536, &tlen)) return;
     gdi g(dc);
-    RECT r = *rc;
+    RECT r = rc;
     if (!(flags & SBT_NOBORDERS)) g.edge(r, (flags & SBT_POPOUT) ? 4 : 2, 0xF | 0x800 /* BF_RECT | BF_ADJUST */);
     if (!(flags & SBT_NOBORDERS)) { r.left++; r.top++; r.right--; r.bottom--; }
     if (!text) return;
     r.left += 3;
     std::u16string piece[3]; int k = 0;
-    for (size_t i = 0; i < tlen; i++) { if (text[i] == '\t' && k < 2) k++; else piece[k] += (char16_t)text[i]; }
+    for (char16_t ch : *text) { if (ch == u'\t' && k < 2) k++; else piece[k] += ch; }
     int om = g.mode(1);
     UINT base = 0x20 | 0x4 | 0x800;
     if (!piece[0].empty()) g.text(piece[0], r, base);
@@ -494,13 +502,25 @@ static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text,
     if (!piece[2].empty()) g.text(piece[2], r, base | 2);
     g.mode(om);
 }
+static WINAPI void tt_DrawStatusTextW(HDC dc, const RECT *rc, const WCHAR *text, UINT flags)
+{
+    RECT r{};
+    if (!dc || !rc || !tt_probe_peek_copy(&r, rc, sizeof(r))) return;
+    std::u16string wtext;
+    if (text && !tt_peek_guest_wstr(text, wtext)) return;
+    draw_status_text_w_host(dc, r, text ? &wtext : nullptr, flags);
+}
 static WINAPI void tt_DrawStatusTextA(HDC dc, const RECT *rc, const char *text, UINT flags)
 {
-    if (!dc || !rc || !tt_mem_readable(rc, sizeof(*rc))) return;
-    size_t tlen = 0;
-    if (text && !tt_safe_cstrnlen(text, 65536, &tlen)) return;
-    tt::A16 w(text ? text : "");
-    tt_DrawStatusTextW(dc, rc, text ? w.c_str() : nullptr, flags);
+    RECT r{};
+    if (!dc || !rc || !tt_probe_peek_copy(&r, rc, sizeof(r))) return;
+    if (!text) { draw_status_text_w_host(dc, r, nullptr, flags); return; }
+    std::string atext;
+    if (!tt_peek_guest_astr(text, atext) || atext.size() > (size_t)INT32_MAX) return;
+    tt::A16 w(atext.c_str(), (int)atext.size());
+    if (!w.c_str()) return;
+    std::u16string wtext((const char16_t *)w.c_str());
+    draw_status_text_w_host(dc, r, &wtext, flags);
 }
 
 TT_EXPORTS("comctl32", comctl32_status,

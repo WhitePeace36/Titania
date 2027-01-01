@@ -3524,6 +3524,7 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
             DWORD n = gmfn(nullptr, w, 1024);
             if (n > 0 && n < 1024) {
                 tt::U8 u(w);
+                if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
                 path = u.c_str();
             } else if (n >= 1024) {
                 std::vector<WCHAR> big;
@@ -3532,14 +3533,14 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
                     big.resize(cap);
                     DWORD n2 = gmfn(nullptr, big.data(), (DWORD)cap);
                     if (!n2) break;
-                    if (n2 < cap) { big[n2] = 0; tt::U8 u(big.data()); path = u.c_str(); break; }
+                    if (n2 < cap) { big[n2] = 0; tt::U8 u(big.data()); if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY; path = u.c_str(); break; }
                     if (cap > (size_t)UINT32_MAX / 2u) break;
                     cap *= 2u;
                 }
             }
         }
     } else {   /* (bug, topic 581: /proc/<pid>/exe of any host pid, as a Linux path) */
-        if (WCHAR *w = tt_process_image_path(pid)) { tt::U8 u(w); path = u.c_str(); free(w); }
+        if (WCHAR *w = tt_process_image_path(pid)) { tt::U8 u(w); free(w); if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY; path = u.c_str(); }
     }
     /* Win11: pid 0 (Idle) or a process without an image: ERROR_NOT_FOUND; no such process: ERROR_INVALID_PARAMETER */
     if (path.empty()) return pid && tt_process_scope(pid) == TT_SCOPE_NONE ? ERR_INVALID_PARAMETER : ERR_NOT_FOUND;

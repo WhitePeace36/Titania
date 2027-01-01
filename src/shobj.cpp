@@ -1676,6 +1676,7 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     if (!alias_optional && (alias_buf.empty() || !alias_buf[0])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     static const WCHAR no_alias[1] = { 0 };   /* ntdll's namespaces are reached through RootDirectory */
     tt::U8 a(alias_buf.empty() ? no_alias : alias_buf.data());
+    if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (strchr(a.c_str(), '\\')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* (ntdll: STATUS_OBJECT_NAME_INVALID) */
     std::string alias_str(a.c_str());
     if (!alias_str.empty()) {

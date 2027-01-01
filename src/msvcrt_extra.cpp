@@ -413,7 +413,9 @@ static bool tmpnam_next(int kind, std::string &out)
         WCHAR tmp[262];   /* UTF-8 inside (bug: GetTempPathA's ANSI bytes were taken as UTF-8) */
         DWORD n = K32_FN("GetTempPathW", DWORD (WINAPI *)(DWORD, WCHAR *))(262, tmp);
         if (!n || n >= 262) return false;
-        base = tt::U8(tmp).c_str();
+        tt::U8 u(tmp);
+        if (!u.c_str()) return false;
+        base = u.c_str();
         base += wide ? (s ? 'x' : 'v') : (s ? 'u' : 's');
         base += b36(pid) + ".";
     } else {
@@ -431,13 +433,19 @@ template <class C> static void put_name(C *d, const std::string &n, bool ucrt = 
 {
     if constexpr (sizeof(C) == 1) {
         if (crt_ctype_cp(nullptr, ucrt) == 65001) { memcpy(d, n.c_str(), n.size() + 1); return; }
-        tt::UA a(n.c_str()); memcpy(d, a.c_str(), strlen(a) + 1);   /* the ANSI code page */
+        tt::UA a(n.c_str());
+        const char *ap = a.c_str() ? a.c_str() : "";
+        memcpy(d, ap, strlen(ap) + 1);   /* the ANSI code page */
     }
     else { int w = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0); tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, w); }
 }
 template <class C> static size_t name_len(const std::string &n, bool ucrt = false)
 {
-    if constexpr (sizeof(C) == 1) return crt_ctype_cp(nullptr, ucrt) == 65001 ? n.size() : strlen(tt::UA(n.c_str()));
+    if constexpr (sizeof(C) == 1) {
+        if (crt_ctype_cp(nullptr, ucrt) == 65001) return n.size();
+        tt::UA a(n.c_str());
+        return a.c_str() ? strlen(a.c_str()) : 0;
+    }
     return (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1;
 }
 struct extra_crt_tls { char tn_a[2][262]; WCHAR tn_w[2][262]; WCHAR werr[128]; WCHAR pwerr[256]; };

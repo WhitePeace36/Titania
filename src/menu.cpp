@@ -875,13 +875,13 @@ static bool get_info(const item *i, MII *mi, bool ansi)
         if (mi->fType & MF_BITMAP_) {
             mi->dwTypeData = (LPWSTR)i->bmp;
             if (!i->has_text) mi->cch = 0;
-            else if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); mi->cch = (UINT)strlen(s.c_str()); }
+            else if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); if (!s.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; } mi->cch = (UINT)strlen(s.c_str()); }
             else mi->cch = (UINT)i->text.size();
             skip_str_copy = true;
         } else if (mi->fType & (MF_OWNERDRAW_ | MF_SEPARATOR_)) {
             mi->dwTypeData = nullptr;
             if (!i->has_text) mi->cch = 0;
-            else if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); mi->cch = (UINT)strlen(s.c_str()); }
+            else if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); if (!s.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; } mi->cch = (UINT)strlen(s.c_str()); }
             else mi->cch = (UINT)i->text.size();
             skip_str_copy = true;
         }
@@ -895,7 +895,7 @@ static bool get_info(const item *i, MII *mi, bool ansi)
             }
             mi->cch = 0;
         } else {
-            std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
+            std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); if (!s.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; } a = s.c_str(); }
             UINT len = ansi ? (UINT)a.size() : (UINT)i->text.size();
             if (buf) {
                 if (ansi) {
@@ -3219,6 +3219,7 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
     if (!found) return menu_string_fail(buf, n, 1456 /* ERROR_MENU_ITEM_NOT_FOUND */);
     if (!buf || n <= 0) {
         tt::A8 s((const WCHAR *)text.c_str());
+        if (!s.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         return (int)strlen(s.c_str());
     }
     size_t cap = std::min<size_t>((size_t)n, text.size() * 4 + 1);

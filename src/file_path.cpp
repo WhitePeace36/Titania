@@ -4218,14 +4218,17 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
     std::vector<std::pair<int64_t, std::u16string>> items;
     if (!S_ISDIR(st.st_mode)) items.emplace_back((LONGLONG)st.st_size, std::u16string(u"::$DATA"));
     if (has_streams(u, false)) {
+        bool stream_oom = false;
         each_stream(u, [&](const std::string &path, const char *stream) {
             struct stat sst;
             if (lstat(path.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(path.c_str())) {
                 tt::U16 ws((":" + std::string(stream) + ":$DATA").c_str());
+                if (!ws.c_str()) { stream_oom = true; return true; }
                 items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
             }
             return false;
         });
+        if (stream_oom) { free(u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     }
     /* in the order of the names, as NTFS keeps them (sweep237 after.old_to_-x.*) */
     std::sort(items.begin() + !S_ISDIR(st.st_mode), items.end(), [](const auto &a, const auto &b) {
@@ -4330,14 +4333,17 @@ bool tt_serialize_file_streams(const char *unix_path, const struct stat *st, voi
     if (!S_ISDIR(use_st.st_mode))
         items.push_back({ (int64_t)use_st.st_size, alloc_of(use_st), u"::$DATA" });
     if (base_path && has_streams(base_path, false)) {
+        bool stream_oom = false;
         each_stream(base_path, [&](const std::string &spath, const char *stream) {
             struct stat sst{};
             if (lstat(spath.c_str(), &sst) == 0 && S_ISREG(sst.st_mode) && tt_ads_sidecar_ours(spath.c_str())) {
                 tt::U16 ws((":" + std::string(stream) + ":$DATA").c_str());
+                if (!ws.c_str()) { stream_oom = true; return true; }
                 items.push_back({ (int64_t)sst.st_size, alloc_of(sst), std::u16string((const char16_t *)ws.c_str()) });
             }
             return false;
         });
+        if (stream_oom) return false;
     }
     if (items.size() > (size_t)(!S_ISDIR(use_st.st_mode))) {
         std::sort(items.begin() + !S_ISDIR(use_st.st_mode), items.end(), [](const stream_rec &a, const stream_rec &b) {

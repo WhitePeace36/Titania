@@ -210,7 +210,7 @@ bool probe_multi_sz_a(const char *p, std::string &out)
         p += step;
     }
 }
-std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str(); }
+std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str() ? std::string(a.c_str()) : std::string(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
 
 /* ---- driver service helpers (SERVICE_KERNEL_DRIVER / SERVICE_FILE_SYSTEM_DRIVER / SERVICE_RECOGNIZER_DRIVER) ---- */
@@ -975,27 +975,35 @@ DWORD registry_write(const config &c, DWORD level, bool *made = nullptr, bool wr
     auto delval = SVC_ADV("RegDeleteValueW", LONG (WINAPI *)(HANDLE, const WCHAR *));
     if (!create || !set || !close || !delval) return ERROR_NOT_ENOUGH_MEMORY;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + c.name).c_str());
+    if (!path.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     HANDLE k = nullptr;
     DWORD disp = 0, err = (DWORD)create(HKLM, path.c_str(), 0, nullptr, 0, 0xF003F, nullptr, &k, &disp);
     if (made) *made = !err && disp == 1 /* REG_CREATED_NEW_KEY */;
     if (err) return err;
     auto put = [&](const char *n, DWORD type, const void *p, size_t cb) {
         tt::U16 wn(n);
+        if (!wn.c_str()) { if (!err) err = ERROR_NOT_ENOUGH_MEMORY; return; }
         if (!err) err = (DWORD)set(k, wn.c_str(), 0, type, (const BYTE *)p, (DWORD)cb);
     };
     auto del = [&](const char *n) {
         tt::U16 wn(n);
+        if (!wn.c_str()) { if (!err) err = ERROR_NOT_ENOUGH_MEMORY; return; }
         DWORD e = err ? 0 : (DWORD)delval(k, wn.c_str());
         if (e && e != ERROR_FILE_NOT_FOUND) err = e;
     };
     auto str = [&](const char *n, const std::string &v, DWORD type = 1 /* REG_SZ */) {
         if (v.empty()) return del(n);
         tt::U16 wv(v.c_str());
+        if (!wv.c_str()) { if (!err) err = ERROR_NOT_ENOUGH_MEMORY; return; }
         put(n, type, wv.c_str(), (tt_wcslen(wv.c_str()) + 1) * 2);
     };
     auto list = [&](const char *n, const std::vector<std::string> &v) {
         std::vector<WCHAR> w;
-        for (const std::string &s : v) { tt::U16 u(s.c_str()); w.insert(w.end(), u.c_str(), u.c_str() + tt_wcslen(u.c_str()) + 1); }
+        for (const std::string &s : v) {
+            tt::U16 u(s.c_str());
+            if (!u.c_str()) { if (!err) err = ERROR_NOT_ENOUGH_MEMORY; return; }
+            w.insert(w.end(), u.c_str(), u.c_str() + tt_wcslen(u.c_str()) + 1);
+        }
         if (w.empty()) return del(n);
         w.push_back(0);
         put(n, 7 /* REG_MULTI_SZ */, w.data(), w.size() * 2);
@@ -1042,6 +1050,7 @@ void registry_delete(const std::string &name)
     RegDeleteTreeW_t del = SVC_ADV("RegDeleteTreeW", RegDeleteTreeW_t);
     if (!del) return;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + name).c_str());
+    if (!path.c_str()) return;
     del(HKLM, path.c_str());
 }
 /* SCM-7 (Win11 26100, RUN24 HB 2): overlay live registry values (ImagePath, Type, ErrorControl, ObjectName, and optionally
@@ -1056,6 +1065,7 @@ bool registry_overlay(const std::string &name, config &c, DWORD *reg_start, bool
     auto rclose = SVC_ADV("RegCloseKey", RegCloseKey_t);
     if (!ropen || !rqv || !rclose) return false;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + name).c_str());
+    if (!path.c_str()) return false;
     HANDLE k = nullptr;
     LONG rc = ropen(HKLM, path.c_str(), 0, 0x20019 /* KEY_READ */, &k);
     if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
@@ -1712,7 +1722,7 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
     for (int k = 0; k < 5; k++) {
         size_t a = 0, wchars = 0;   /* each part of a list on its own: UTF-16, or the ANSI code page for the A call */
         while (a <= strs[k].size()) { size_t e = strs[k].find('\0', a); std::string part = strs[k].substr(a, e == std::string::npos ? std::string::npos : e - a);
-            if (sizeof(C) == 1) { std::string x = ua(part); enc[k].insert(enc[k].end(), x.begin(), x.end()); tt::U16 w(part.c_str()); wchars += tt_wcslen(w.c_str()) + 1; }
+            if (sizeof(C) == 1) { std::string x = ua(part); enc[k].insert(enc[k].end(), x.begin(), x.end()); tt::U16 w(part.c_str()); if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } wchars += tt_wcslen(w.c_str()) + 1; }
             else { tt::U16 w(part.c_str()); for (const WCHAR *q = w.c_str(); q && *q; q++) enc[k].push_back((C)*q); }
             if (e == std::string::npos) break; enc[k].push_back(0); a = e + 1; }
         enc[k].push_back(0);
@@ -1740,10 +1750,10 @@ template <class C> static C *put_text(BYTE *&p, const std::string &s)
 {
     C *r = (C *)p;
     if (sizeof(C) == 1) { std::string a = ua(s); memcpy(p, a.c_str(), a.size() + 1); p += a.size() + 1; }
-    else { tt::U16 w(s.c_str()); size_t n = tt_wcslen(w.c_str()) + 1; memcpy(p, w.c_str(), n * 2); p += n * 2; }
+    else { tt::U16 w(s.c_str()); const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u""; size_t n = tt_wcslen(wp) + 1; memcpy(p, wp, n * 2); p += n * 2; }
     return r;
 }
-static size_t utf16_len(const std::string &s) { tt::U16 w(s.c_str()); return tt_wcslen(w.c_str()) + 1; }
+static size_t utf16_len(const std::string &s) { tt::U16 w(s.c_str()); return (w.c_str() ? tt_wcslen(w.c_str()) : 0) + 1; }
 /* the real layouts (bug: their x64 alignment padding was left out, 36/20 bytes for 40/24, and the
  * upper half of lpsaActions was not written) */
 struct failure_actions_ { DWORD reset; void *reboot, *command; DWORD count; void *actions; };
@@ -2983,6 +2993,7 @@ struct failure_watch {
         std::unique_ptr<job> j((job *)p);
         if (j->type == 3 /* SC_ACTION_RUN_COMMAND */) {
             tt::U16 cmd(j->command.c_str());
+            if (!cmd.c_str()) return 0;
             std::vector<WCHAR> line(cmd.c_str(), cmd.c_str() + tt_wcslen(cmd.c_str()) + 1);
             struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
             si.cb = sizeof si;
@@ -3524,6 +3535,12 @@ static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
      * and HKLM's, none of HKCU's), and it starts in System32: nothing of the caller's (review 162 M4: an unelevated
      * caller with SERVICE_START chose PATH, DLL search and all, of a process that runs elevated) */
     tt::U16 mark(("TITANIA_SERVICE=" + v.name).c_str());
+    if (!mark.c_str()) {
+        st.state = SVC_STOPPED; st.wait = 0; st.exit = ERROR_NOT_ENOUGH_MEMORY; st.pid = 0; st.connected = 0;
+        (void)write_status(v.name, st);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     std::vector<WCHAR> block(mark.c_str(), mark.c_str() + tt_wcslen(mark.c_str()) + 1);
     block.push_back(0);
     std::string line = system_expand(v.binary);   /* (Windows 26100, run 24, q1440.path.*) */
@@ -3536,6 +3553,12 @@ static BOOL start_service(HANDLE h, const char *args_data, size_t args_len)
     const bool nt = !line.compare(0, 4, "\\??\\");
     if (!strncasecmp(line.c_str(), "system32\\", 9)) line = "C:\\windows\\" + line;
     tt::U16 cmd(line.c_str());
+    if (!cmd.c_str()) {
+        st.state = SVC_STOPPED; st.wait = 0; st.exit = ERROR_NOT_ENOUGH_MEMORY; st.pid = 0; st.connected = 0;
+        (void)write_status(v.name, st);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     std::vector<WCHAR> cmdline(cmd.c_str(), cmd.c_str() + tt_wcslen(cmd.c_str()) + 1);
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
@@ -3970,10 +3993,10 @@ template <class C> static void put_str(C *&p, const std::string &s, C **slot)
 {
     *slot = p;
     if (sizeof(C) == 1) { std::string a = ua(s); memcpy(p, a.c_str(), a.size() + 1); p += a.size() + 1; return; }
-    tt::U16 w(s.c_str()); size_t n = tt_wcslen(w.c_str()) + 1;
-    memcpy(p, w.c_str(), n * sizeof(C)); p += n;
+    tt::U16 w(s.c_str()); const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u""; size_t n = tt_wcslen(wp) + 1;
+    memcpy(p, wp, n * sizeof(C)); p += n;
 }
-static size_t wlen(const std::string &s) { tt::U16 w(s.c_str()); return tt_wcslen(w.c_str()) + 1; }
+static size_t wlen(const std::string &s) { tt::U16 w(s.c_str()); return (w.c_str() ? tt_wcslen(w.c_str()) : 0) + 1; }
 /* Resume handles this process was given: the position the list had reached, and the last service returned (its name;
  * the handle is the position plus a multiple of 65536 when that stands for another name already). The next call goes on after
  * that name (bug: at the position: a service deleted or created in between was left out or given twice). Entries are refcounted
@@ -4202,7 +4225,7 @@ DWORD disp_start_service(disp_state *d, const std::string &svc_name, DWORD svc_t
         fclose(f);
     }
     for (const std::string &a : args) {
-        if (d->wide) { tt::U16 w(a.c_str()); r->argv_store.emplace_back(w.c_str(), w.c_str() + tt_wcslen(w.c_str()) + 1); }
+        if (d->wide) { tt::U16 w(a.c_str()); const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u""; r->argv_store.emplace_back(wp, wp + tt_wcslen(wp) + 1); }
         else { std::string n = ua(a); std::vector<WCHAR> b((n.size() + 2) / 2 + 1, 0); memcpy(b.data(), n.c_str(), n.size() + 1); r->argv_store.push_back(b); }
     }
     for (auto &v : r->argv_store) r->argv.push_back(v.data());
@@ -4864,13 +4887,17 @@ void deliver(tt_object *th, SERVICE_NOTIFY_2W_ *n, void *cb, const Sight &r, con
     if (!names.empty()) {
         if (wide) {
             std::vector<WCHAR> w;
+            bool ok = true;
             for (size_t at = 0; at < names.size(); at += strlen(names.c_str() + at) + 1) {
                 tt::U16 u(names.c_str() + at);
+                if (!u.c_str()) { ok = false; break; }
                 w.insert(w.end(), u.c_str(), u.c_str() + tt_wcslen(u.c_str()) + 1);
             }
-            w.push_back(0);
-            list = (WCHAR *)tt_heap_alloc(w.size() * sizeof(WCHAR), false);
-            if (list) memcpy(list, w.data(), w.size() * sizeof(WCHAR));
+            if (ok) {
+                w.push_back(0);
+                list = (WCHAR *)tt_heap_alloc(w.size() * sizeof(WCHAR), false);
+                if (list) memcpy(list, w.data(), w.size() * sizeof(WCHAR));
+            }
         } else {
             std::vector<char> a;
             for (size_t at = 0; at < names.size(); at += strlen(names.c_str() + at) + 1) {

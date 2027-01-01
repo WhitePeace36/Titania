@@ -647,8 +647,14 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         int n = wp ? (int)wp : (ansi ? 81 : (int)s.size() + 1);
         if (n <= 0) return 0;
-        size_t need = ansi ? (std::min<size_t>(strlen(tt::A8((const WCHAR *)s.c_str()).c_str()), (size_t)(n - 1)) + 1)
-                           : (std::min<size_t>(s.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);
+        size_t need = 0;
+        if (ansi) {
+            tt::A8 a((const WCHAR *)s.c_str());
+            if (!a.c_str()) return 0;
+            need = std::min<size_t>(strlen(a.c_str()), (size_t)(n - 1)) + 1;
+        } else {
+            need = (std::min<size_t>(s.size(), (size_t)(n - 1)) + 1) * sizeof(WCHAR);
+        }
         if (!tt_mem_writable(out_buf, need)) return 0;
         text_out(s, out_buf, n, ansi);
         return 0;

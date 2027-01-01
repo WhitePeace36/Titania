@@ -6630,6 +6630,7 @@ public:
         audio_drain_retired_items();
         if (be.impl) be.impl->ensure_connected();
         tt::U8 s((const WCHAR *)id_w.c_str());
+        if (!s.c_str()) return E_OUTOFMEMORY;
         Device *found = nullptr;
         {
             tt::ScopedLock lk(be.lock);

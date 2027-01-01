@@ -392,7 +392,7 @@ size_t tapi_str_bytes(const std::string &s)
     if constexpr (!Wide) return s.size() + 1;
     else {
         tt::U16 w(s.c_str());
-        return (tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR);
+        return ((w.c_str() ? tt_wcslen(w.c_str()) : 0) + 1) * sizeof(WCHAR);
     }
 }
 
@@ -407,8 +407,9 @@ void tapi_write_str(BYTE *base, DWORD &off, const std::string &s, DWORD &out_sz,
         off += sz;
     } else {
         tt::U16 w(s.c_str());
-        DWORD sz = (DWORD)((tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR));
-        memcpy(base + off, w.c_str(), sz);
+        const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u"";
+        DWORD sz = (DWORD)((tt_wcslen(wp) + 1) * sizeof(WCHAR));
+        memcpy(base + off, wp, sz);
         out_sz = sz;
         out_off = off;
         off += sz;
@@ -1794,6 +1795,7 @@ static WINAPI LONG tt_tapiGetLocationInfoW(WCHAR *country_code, WCHAR *city_code
         loc_cfg = st.location_configured;
     }
     tt::U16 wcc(cc.c_str()), wcity(city.c_str());
+    if (!wcc.c_str() || !wcity.c_str()) return LINEERR_NOMEM_;
     size_t nb_cc = (tt_wcslen(wcc.c_str()) + 1) * sizeof(WCHAR);
     size_t nb_city = (tt_wcslen(wcity.c_str()) + 1) * sizeof(WCHAR);
     if (country_code && !tt_mem_writable(country_code, nb_cc)) return LINEERR_INVALPOINTER_;

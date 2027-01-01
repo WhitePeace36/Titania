@@ -3368,6 +3368,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             for (; i < key.size(); i++) if (up(p[i]) != up(key[i])) break;
             if (i < key.size()) continue;
             tt::U8 val((const WCHAR *)(p + key.size() + 1));
+            if (!val.c_str()) return false;
             synced.push_back(std::string(name) + "=" + val.c_str());
             return true;
         }
@@ -3421,6 +3422,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
                 for (; i < key.size(); i++) if (up(p[i]) != up(key[i])) break;
                 if (i < key.size()) continue;
                 tt::U8 val((const WCHAR *)(p + key.size() + 1));
+                if (!val.c_str()) return false;
                 out = std::string(name, klen) + "=" + val.c_str();
                 return true;
             }
@@ -8086,9 +8088,11 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
 
     if (__builtin_expect(tt_debug || tt_trace_syscalls, 0)) {
         tt::U8 img_u((const WCHAR *)win_image.c_str()), cmd_u((const WCHAR *)opt.cmd.c_str());
+        const char *img_s = img_u.c_str() ? img_u.c_str() : "";
+        const char *cmd_s = cmd_u.c_str() ? cmd_u.c_str() : "";
         tt_log("NtCreateUserProcess(image=%s, cmd=%s, pflags=%#x, tflags=%#x)\n",
-               img_u.c_str(), cmd_u.c_str(), (unsigned)ProcessFlags, (unsigned)ThreadFlags);
-        if ((tt_debug >= 2 || tt_trace_syscalls) && strstr(cmd_u.c_str(), "--error-code:") && getenv("TITANIA_RELAY")) {
+               img_s, cmd_s, (unsigned)ProcessFlags, (unsigned)ThreadFlags);
+        if ((tt_debug >= 2 || tt_trace_syscalls) && strstr(cmd_s, "--error-code:") && getenv("TITANIA_RELAY")) {
             extern void tt_relay_dump(int n);
             extern void tt_relay_dump_all(int n);
             tt_relay_dump(60);

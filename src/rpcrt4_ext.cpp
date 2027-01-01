@@ -4304,9 +4304,14 @@ static WINAPI LONG tt_I_RpcNsBindingSetEntryName(void *binding, ULONG syntax, WC
 static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *if_spec)
 {
     if (!name || !if_spec || !tt_mem_readable(if_spec, sizeof(ULONG))) return RPC_S_INVALID_ARG;
-    size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 1024, &nlen) || nlen == 0) return RPC_S_INVALID_ARG;
-    std::string key = std::to_string(syntax) + ":" + rpc_from_w(name);
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, ws, false, &oom))
+        return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
+    if (ws.empty()) return RPC_S_INVALID_ARG;
+    tt::U8 u8((const WCHAR *)ws.c_str());
+    if (!u8.c_str()) return RPC_S_OUT_OF_MEMORY_;
+    std::string key = std::to_string(syntax) + ":" + u8.c_str();
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end()) {
@@ -4327,9 +4332,14 @@ static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *
 static WINAPI LONG tt_I_RpcNsInterfaceUnexported(ULONG syntax, WCHAR *name, void *if_spec)
 {
     if (!name || !if_spec) return RPC_S_INVALID_ARG;
-    size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 1024, &nlen) || nlen == 0) return RPC_S_INVALID_ARG;
-    std::string key = std::to_string(syntax) + ":" + rpc_from_w(name);
+    std::u16string ws;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, ws, false, &oom))
+        return oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ARG;
+    if (ws.empty()) return RPC_S_INVALID_ARG;
+    tt::U8 u8((const WCHAR *)ws.c_str());
+    if (!u8.c_str()) return RPC_S_OUT_OF_MEMORY_;
+    std::string key = std::to_string(syntax) + ":" + u8.c_str();
     tt::ScopedLock l(g_rpc_ext_lock);
     auto it = g_ns_exported_ifs.find(key);
     if (it == g_ns_exported_ifs.end() || !it->second.erase(if_spec))

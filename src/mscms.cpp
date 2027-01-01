@@ -1611,6 +1611,7 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
         if (name.find(u'\\') == std::u16string::npos && name.find(u'/') == std::u16string::npos)
             name = u"" COLOR_DIR "\\" + name;
         tt::U8 u((const WCHAR *)name.c_str());
+        if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         if (strstr(u.c_str(), SRGB_NAME)) free(srgb_path());
         static void *s_open, *s_size, *s_read;
         auto fopen_as = [&](bool write, DWORD disp) {

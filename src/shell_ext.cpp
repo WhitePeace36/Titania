@@ -371,6 +371,7 @@ static int host_open_path(const std::u16string &win, int depth)
         }
         if (f) fclose(f);
         tt::U16 w(url.c_str());
+        if (!w.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
         std::u16string uw = (const char16_t *)w.c_str();
         if (url.empty() || !is_url(uw)) return 1155;
         int r = host_open(uw, depth + 1);
@@ -417,6 +418,7 @@ int tt_hostopen_main(void)
     int rc = 0;
     for (int i = 1; i < tt_argc; i++) {
         tt::U16 w(tt_argv[i]);
+        if (!w.c_str()) { rc = ERROR_NOT_ENOUGH_MEMORY; continue; }
         if (int r = host_open((const char16_t *)w.c_str())) rc = r;
     }
     return rc;
@@ -1232,19 +1234,22 @@ int tt_shell_open_uri_in_prefix(const char *uri)
 {
     if (!uri || !*uri) return 2;
     tt::U16 w(uri);
+    if (!w.c_str()) return 1;
     std::u16string u = (const char16_t *)w.c_str();
     if (!is_url(u)) return 2;
     std::u16string scheme = scheme_of(u);
     std::u16string cmd, verb_key;
     if (!cr_has_value(scheme, u"URL Protocol") || !cr_verb(scheme, u"open", &cmd, &verb_key)) {
+        tt::U8 su((const WCHAR *)scheme.c_str());
         fprintf(stderr, "titania: no Windows URL handler registered for scheme '%s'\n",
-                tt::U8((const WCHAR *)scheme.c_str()).c_str());
+                su.c_str() ? su.c_str() : "");
         return 1;
     }
     std::vector<std::u16string> tok = split_command(cmd);
     if (tok.empty() || is_hostopen(tok[0])) {
+        tt::U8 su((const WCHAR *)scheme.c_str());
         fprintf(stderr, "titania: refusing to dispatch hostopen.exe for --open-uri scheme '%s'\n",
-                tt::U8((const WCHAR *)scheme.c_str()).c_str());
+                su.c_str() ? su.c_str() : "");
         return 1;
     }
     SEIW e = {};
@@ -1300,7 +1305,7 @@ static UINT drop_files(HANDLE drop, UINT want, std::u16string *file, POINT *pt, 
                 std::string a;
                 while (o < size && p[o]) { if (hit) a += (char)p[o]; o++; }
                 o++;
-                if (hit && file) { tt::A16 w(a.c_str()); *file = (const char16_t *)w.c_str(); empty = file->empty(); }
+                if (hit && file) { tt::A16 w(a.c_str()); *file = w.c_str() ? (const char16_t *)w.c_str() : u""; empty = file->empty(); }
             }
             if (empty) break;
             if (hit) { k++; break; }
@@ -1337,6 +1342,7 @@ static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
     if (i == 0xFFFFFFFF) return c;
     if (i >= c) return 0;
     tt::A8 a((const WCHAR *)f.c_str());
+    if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     UINT len = (UINT)strlen(a.c_str());
     if (!buf || !n) return len;
     UINT k = len < n - 1 ? len : n - 1;

@@ -633,6 +633,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
         if (msg_type == 1 /* NegGetCallerName */) {
             std::string caller = computer_name() + "\\" + user_name();
             tt::U16 w(caller.c_str());
+            if (!w.c_str()) return ST_NO_MEMORY_;
             size_t wbytes = (tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR);
             struct NegCallerResp { ULONG MessageType; WCHAR *CallerName; };
             size_t total = sizeof(NegCallerResp) + wbytes;
@@ -1612,9 +1613,10 @@ template <class C> std::vector<C> wts_encode_str(const std::string &s);
 template <> std::vector<WCHAR> wts_encode_str<WCHAR>(const std::string &s)
 {
     tt::U16 w(s.c_str());
-    size_t n = tt_wcslen(w.c_str());
+    const WCHAR *p = w.c_str() ? w.c_str() : (const WCHAR *)u"";
+    size_t n = tt_wcslen(p);
     std::vector<WCHAR> out(n + 1);
-    memcpy(out.data(), w.c_str(), (n + 1) * sizeof(WCHAR));
+    memcpy(out.data(), p, (n + 1) * sizeof(WCHAR));
     return out;
 }
 template <> std::vector<char> wts_encode_str<char>(const std::string &s)
@@ -1854,7 +1856,7 @@ static_assert(offsetof(WTSINFOA_, CurrentTime) == 136, "WTSINFOA CurrentTime ABI
 static void copy_wts_w(WCHAR *dst, size_t cap, const std::string &src)
 {
     tt::U16 w(src.c_str());
-    size_t n = tt_wcslen(w.c_str());
+    size_t n = w.c_str() ? tt_wcslen(w.c_str()) : 0;
     if (n >= cap) n = cap - 1;
     if (n) memcpy(dst, w.c_str(), n * sizeof(WCHAR));
     dst[n] = 0;
@@ -1904,7 +1906,9 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     DWORD eff_sid = (session == 0xFFFFFFFFu) ? live_peb_session_id() : session;
     bool is_sess0 = (eff_sid == 0);
     auto str = [&](const std::string &s) -> BOOL {
-        tt::U16 w(s.c_str()); size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
+        tt::U16 w(s.c_str());
+        if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
         void *p = wts_alloc(n);
         if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         memcpy(p, w.c_str(), n);
@@ -2003,6 +2007,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
     }
     tt::A8 s(w);
     tt_WTSFreeMemory(w);
+    if (!s.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t l = strlen(s.c_str()) + 1;
     void *p = wts_alloc(l);
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

@@ -165,7 +165,7 @@ inline std::u16string text_in(const void *p, bool ansi)
     if (!p || p == LPSTR_TEXTCALLBACK_) return u"";
     if (!ansi) return std::u16string((const char16_t *)p);
     tt::A16 w((const char *)p);   /* the ANSI code page */
-    return std::u16string((const char16_t *)w.c_str());
+    return w.c_str() ? std::u16string((const char16_t *)w.c_str()) : std::u16string();
 }
 /* copy into a caller's buffer of n characters; the characters copied (without the terminator) */
 inline int text_out(const std::u16string &s, void *buf, int n, bool ansi)
@@ -177,6 +177,7 @@ inline int text_out(const std::u16string &s, void *buf, int n, bool ansi)
         return k;
     }
     tt::A8 u((const WCHAR *)s.c_str());
+    if (!u.c_str()) { ((char *)buf)[0] = 0; return 0; }
     int len = (int)strlen(u.c_str()), k = len < n - 1 ? len : n - 1;
     memcpy(buf, u.c_str(), (size_t)k); ((char *)buf)[k] = 0;
     return k;

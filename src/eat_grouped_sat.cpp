@@ -1101,6 +1101,7 @@ static WINAPI NTSTATUS tt_GetSecurityUserInfo(const sat_luid *logon_id, ULONG fl
     if (!gun || !gun(user, &ulen) || ulen == 0) {
         const char *un = tt_user_name();
         tt::U16 wu(un && *un ? un : "User");
+        if (!wu.c_str()) return ST_NO_MEMORY_;
         size_t n = tt_wcslen(wu.c_str());
         if (n >= 256) n = 255;
         memcpy(user, wu.c_str(), n * sizeof(WCHAR));
@@ -1110,6 +1111,7 @@ static WINAPI NTSTATUS tt_GetSecurityUserInfo(const sat_luid *logon_id, ULONG fl
     if (!gcn || !gcn(comp, &clen) || clen == 0) {
         std::string cn = tt_fp::computer_name();
         tt::U16 wc(!cn.empty() ? cn.c_str() : "DESKTOP-PC");
+        if (!wc.c_str()) return ST_NO_MEMORY_;
         size_t n = tt_wcslen(wc.c_str());
         if (n >= 256) n = 255;
         memcpy(comp, wc.c_str(), n * sizeof(WCHAR));

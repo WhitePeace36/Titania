@@ -5,6 +5,7 @@
  */
 #include "user.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/take_msg.h"
 #include "util/try_alloc.h"
 #include <map>
@@ -77,9 +78,14 @@ static WINAPI HANDLE tt_OpenDesktopA(LPCSTR name, DWORD flags, BOOL inherit, DWO
 {
     WCHAR *w = nullptr;
     if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_cstrnlen(name, 32768, &nlen)) { set_error(998 /* ERROR_NOACCESS */); return nullptr; }
-        w = tt_acp2w(name, (int)nlen);   /* the ANSI code page (bug: UTF-8) */
+        std::string aname;
+        bool oom = false;
+        if (!tt_peek_guest_astr(name, aname, false, &oom)) {
+            set_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+            return nullptr;
+        }
+        if (aname.size() > (size_t)INT32_MAX) { set_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        w = tt_acp2w(aname.c_str(), (int)aname.size());   /* the ANSI code page (bug: UTF-8) */
         if (!w) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     }
     HANDLE h = ((HANDLE (WINAPI *)(const WCHAR *, DWORD, BOOL, DWORD))U32_API("OpenDesktopW"))(w, flags, inherit, access);
@@ -105,7 +111,13 @@ static WINAPI BOOL tt_EnumDesktopWindows(HANDLE desk, wndenum_t fn, LPARAM lp)
         WCHAR name[64], mine[64];
         if (!desktop_name(desk, name, sizeof name)) { set_error(ERROR_INVALID_HANDLE); return FALSE; }
         HANDLE cur = ((HANDLE (WINAPI *)(DWORD))U32_API("GetThreadDesktop"))(((DWORD (WINAPI *)(void))K32_API("GetCurrentThreadId"))());
-        if (!desktop_name(cur, mine, sizeof mine) || strcasecmp(tt::U8(name), tt::U8(mine))) other_desk = true;
+        if (!desktop_name(cur, mine, sizeof mine)) {
+            other_desk = true;
+        } else {
+            tt::U8 nu(name), mu(mine);
+            if (!nu.c_str() || !mu.c_str()) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            if (strcasecmp(nu.c_str(), mu.c_str())) other_desk = true;
+        }
     }
     if (!fn) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (other_desk) return TRUE;   /* no windows on it */

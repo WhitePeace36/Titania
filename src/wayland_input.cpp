@@ -1457,7 +1457,7 @@ static struct {
     int cx, cy, cw, ch;
     std::u16string preedit, commit; int cbegin = -1, cend = -1; unsigned before, after; bool pending;
 } ti;
-static std::u16string u16_of(const char *s) { std::u16string o; if (!s) return o; tt::U16 w(s); o = (const char16_t *)w.c_str(); return o; }
+static std::u16string u16_of(const char *s) { std::u16string o; if (!s) return o; tt::U16 w(s); if (w.c_str()) o = (const char16_t *)w.c_str(); return o; }
 /* UTF-8 byte offset -> UTF-16 index */
 static int u16_index(const char *s, int byte)
 {

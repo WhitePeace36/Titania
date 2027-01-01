@@ -551,6 +551,7 @@ static WINAPI HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, vo
             }
             if (!has_embedded_nul) {
                 tt::U8 cls_u8(cls_buf, (int)cls_len);
+                if (!cls_u8.c_str()) return E_OUTOFMEMORY;
                 if (cls_u8.c_str()[0] && tt_sxs_winrt_class(cls_u8.c_str(), &sxs_ac) && !sxs_ac.file.empty())
                     sxs_hit = true;
             }
@@ -1178,7 +1179,7 @@ std::string guid_sig(const GUID &g)
 {
     return tt_guid_format_a(g, false, true);
 }
-std::string u8(const WCHAR *w) { tt::U8 s(w ? w : (const WCHAR *)u""); return s.c_str(); }
+std::string u8(const WCHAR *w) { tt::U8 s(w ? w : (const WCHAR *)u""); return s.c_str() ? std::string(s.c_str()) : std::string(); }
 struct SigCtx {
     const RoLocator *loc;
     const WCHAR *const *el_ptrs;

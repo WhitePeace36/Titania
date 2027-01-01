@@ -655,7 +655,8 @@ private:
     /* the device interface path Windows reports: \\?\SWD#MMDEVAPI#<endpoint id>#{render/capture interface class} */
     static std::vector<WCHAR> interface_path(const DsDevInfo &d)
     {
-        std::string s = "\\\\?\\SWD#MMDEVAPI#" + std::string(tt::U8(d.id.data()).c_str()) +
+        tt::U8 id8(d.id.data());
+        std::string s = "\\\\?\\SWD#MMDEVAPI#" + std::string(id8.c_str() ? id8.c_str() : "") +
                         (d.flow ? "#{2eef81be-33fa-4800-9670-1cd474972c3f}" : "#{e6327cad-dcec-4949-ae8a-991e976a79d2}");
         std::vector<WCHAR> w;
         for (char ch : s) w.push_back((WCHAR)(unsigned char)ch);
@@ -762,7 +763,10 @@ public:
                 if (!tt_probe_peek_copy(&wm, data, sizeof(wm))) return E_INVALIDARG;
                 flow = wm.DataFlow;
                 std::string a;
-                if (!wm.DeviceName || !tt_read_guest_astr(wm.DeviceName, a, 4096)) return DSERR_INVALIDPARAM;
+                bool oom = false;
+                if (!wm.DeviceName || !tt_peek_guest_astr(wm.DeviceName, a, false, &oom))
+                    return oom ? E_OUTOFMEMORY : DSERR_INVALIDPARAM;
+                if (a.size() > (size_t)INT32_MAX - 1u) return DSERR_INVALIDPARAM;
                 int n = k32().MultiByteToWideChar(0, 0, a.c_str(), -1, nullptr, 0);
                 name.resize(n > 0 ? n : 1);
                 if (n > 0) k32().MultiByteToWideChar(0, 0, a.c_str(), -1, name.data(), n);
@@ -771,7 +775,9 @@ public:
                 if (!tt_probe_peek_copy(&wm, data, sizeof(wm))) return E_INVALIDARG;
                 flow = wm.DataFlow;
                 std::u16string w;
-                if (!wm.DeviceName || !tt_read_guest_wstr(wm.DeviceName, w, 4096)) return DSERR_INVALIDPARAM;
+                bool oom = false;
+                if (!wm.DeviceName || !tt_peek_guest_wstr(wm.DeviceName, w, false, &oom))
+                    return oom ? E_OUTOFMEMORY : DSERR_INVALIDPARAM;
                 name.assign(w.begin(), w.end());
                 name.push_back(0);
             }

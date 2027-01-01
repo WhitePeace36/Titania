@@ -326,8 +326,9 @@ struct Ui {
         auto sel = TT_API("gdi32", "SelectObject", select_t);
         HANDLE old = sel(dc, font);
         RECT r = { 0, 0, W - 2 * M - 14, 0 };
-        int h = TT_API("user32", "DrawTextW", int (WINAPI *)(HANDLE, const WCHAR *, int, RECT *, UINT))(dc, tt::U16(s.c_str()), -1, &r,
-                    0x10 | 0x40 | 0x400 | 0x800 | 0x2000 /* DT_WORDBREAK|DT_EXPANDTABS|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL */);
+        tt::U16 wu(s.c_str());
+        int h = wu.c_str() ? TT_API("user32", "DrawTextW", int (WINAPI *)(HANDLE, const WCHAR *, int, RECT *, UINT))(dc, wu.c_str(), -1, &r,
+                    0x10 | 0x40 | 0x400 | 0x800 | 0x2000 /* DT_WORDBREAK|DT_EXPANDTABS|DT_CALCRECT|DT_NOPREFIX|DT_EDITCONTROL */) : 0;
         sel(dc, old);
         TT_API("user32", "ReleaseDC", int (WINAPI *)(HWND, HANDLE))(st[i], dc);
         return h > 0 && r.bottom + 2 > ST_MIN ? r.bottom + 2 : ST_MIN;
@@ -564,10 +565,19 @@ int redist_ui_main()
     std::vector<std::pair<std::string, std::string>> failed;
     std::string idlist;
     for (int i = 1; i < argc; i++) {
-        std::string a = tt::U8(argv[i]).c_str();
-        if (a == "--for" && i + 1 < argc) u.model.program = tt::U8(argv[++i]).c_str();
-        else if (a == "--failed" && i + 2 < argc) { std::string id = tt::U8(argv[i + 1]).c_str(); failed.push_back({ id, tt::U8(argv[i + 2]).c_str() }); i += 2; }
-        else idlist = a;
+        tt::U8 au(argv[i]);
+        if (!au.c_str()) { tt_LocalFree(argv); return 1; }
+        std::string a = au.c_str();
+        if (a == "--for" && i + 1 < argc) {
+            tt::U8 pu(argv[++i]);
+            if (!pu.c_str()) { tt_LocalFree(argv); return 1; }
+            u.model.program = pu.c_str();
+        } else if (a == "--failed" && i + 2 < argc) {
+            tt::U8 idu(argv[i + 1]), ru(argv[i + 2]);
+            if (!idu.c_str() || !ru.c_str()) { tt_LocalFree(argv); return 1; }
+            failed.push_back({ idu.c_str(), ru.c_str() });
+            i += 2;
+        } else idlist = a;
     }
     tt_LocalFree(argv);
     const char *pfx = getenv("TITANIA_PREFIX");
