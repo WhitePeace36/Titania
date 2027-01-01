@@ -4875,17 +4875,9 @@ static UINT real_get_window_class_w_sysv(HWND h, LPWSTR buf, UINT n, bool host_b
     return cp;
 }
 
-static WINAPI __attribute__((noinline)) UINT real_get_window_class_w_ms(HWND h, LPWSTR buf, UINT n)
+static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
     return real_get_window_class_w_sysv(h, buf, n, false);
-}
-
-static WINAPI __attribute__((no_stack_protector)) UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
-{
-    if (!n) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (n == 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    return real_get_window_class_w_ms(h, buf, n);
 }
 
 static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)

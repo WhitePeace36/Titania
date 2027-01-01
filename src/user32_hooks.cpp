@@ -690,7 +690,7 @@ static WINAPI __attribute__((noinline)) HANDLE set_hook(int id, void *fn, HINSTA
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, true); }
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, false); }
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { return set_hook(id, fn, m, tid, !(flags & 2 /* HF_ANSI */)); }
-static WINAPI __attribute__((noinline)) BOOL unhook_impl_ms(HANDLE hh)
+static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 {
     hooks_reap();   /* (a hook whose thread ended is gone already) */
     bool found = false;
@@ -709,7 +709,6 @@ static WINAPI __attribute__((noinline)) BOOL unhook_impl_ms(HANDLE hh)
     tt_user32_ui_ext_hook_removed(hh);
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_UnhookWindowsHookEx(HANDLE hh) { return unhook_impl_ms(hh); }
 /* this thread ends: the hooks on it go, and the global ones it installed. One it installed on another thread stays (an
  * overlay hooks the game's thread from a short-lived one). They are only marked: no DllMain may run here any more. */
 void tt_user32::hooks_thread_exit(tt_thread *t)

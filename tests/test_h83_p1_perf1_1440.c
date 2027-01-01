@@ -559,6 +559,23 @@ static void test_prf08_and_av04_user32(void)
         CHECK(al == 14 && strcmp(acls, "H83PerfTestCls") == 0, "RealGetWindowClassA (%u)", al);
         DestroyWindow(hw);
     }
+    {
+        /* Win11 precedence: invalid HWND must return ERROR_INVALID_WINDOW_HANDLE before buffer/size checks */
+        WCHAR tmp[4] = {0};
+        HWND bad = (HWND)(uintptr_t)0xdead;
+        SetLastError(0);
+        CHECK(RealGetWindowClassW(bad, tmp, 0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+              "RealGetWindowClassW(bad, buf, 0) -> ERROR_INVALID_WINDOW_HANDLE");
+        SetLastError(0);
+        CHECK(RealGetWindowClassW(bad, NULL, 10) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+              "RealGetWindowClassW(bad, NULL, 10) -> ERROR_INVALID_WINDOW_HANDLE");
+        SetLastError(0);
+        CHECK(RealGetWindowClassW(bad, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+              "RealGetWindowClassW(bad, NULL, 0) -> ERROR_INVALID_WINDOW_HANDLE");
+        SetLastError(0);
+        CHECK(RealGetWindowClassW(bad, tmp, 1) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+              "RealGetWindowClassW(bad, buf, 1) -> ERROR_INVALID_WINDOW_HANDLE");
+    }
 
     XMM_BEGIN();
     HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, h83_hook_proc, NULL, GetCurrentThreadId());
