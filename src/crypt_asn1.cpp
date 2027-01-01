@@ -132,7 +132,7 @@ void der_len(std::vector<BYTE> &o, size_t n)
     o.push_back((BYTE)(0x80 | k));
     while (k) o.push_back(b[--k]);
 }
-void der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n)
+bool der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n)
 {
     size_t len_bytes = 1;
     if (n >= 0x80) {
@@ -144,10 +144,11 @@ void der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n)
         !tt::checked_add(hdr, n, &hdr) ||
         !tt::checked_add(o.size(), hdr, &need) ||
         !tt::try_vec_grow(o, need))
-        return;
+        return false;
     o.push_back(tag);
     der_len(o, n);
     if (n) o.insert(o.end(), v, v + n);
+    return true;
 }
 
 bool oid_encode(const char *oid, std::vector<BYTE> &out)
@@ -176,8 +177,9 @@ bool oid_encode(const char *oid, std::vector<BYTE> &out)
     for (size_t i = 2; i < arcs.size(); i++) if (!put(arcs[i])) return false;
     return true;
 }
-std::string oid_decode(const BYTE *d, size_t n)
+std::string oid_decode(const BYTE *d, size_t n, bool *oom)
 {
+    if (oom) *oom = false;
     std::string s;
     uint64_t v = 0; bool first = true;
     for (size_t i = 0; i < n; i++) {
@@ -190,8 +192,10 @@ std::string oid_decode(const BYTE *d, size_t n)
             k = snprintf(b, sizeof b, "%u.%llu", a, (unsigned long long)(v - a * 40)); first = false;
         } else k = snprintf(b, sizeof b, ".%llu", (unsigned long long)v);
         size_t need = 0;
-        if (k < 0 || !tt::checked_add(s.size(), (size_t)k, &need) || !tt::try_str_reserve(s, need))
+        if (k < 0 || !tt::checked_add(s.size(), (size_t)k, &need) || !tt::try_str_reserve(s, need)) {
+            if (oom) *oom = true;
             return {};
+        }
         s.append(b, (size_t)k); v = 0;
     }
     return s;
@@ -265,7 +269,13 @@ bool d_path_len(dctx &c, const tlv &t, DWORD *out)
     if (t.len && (t.v[0] & 0x80)) { int32_t v; if (!d_i32_value(c, t, &v)) return false; *out = (DWORD)v; return true; }
     return d_u32_value(c, t, out);
 }
-char *d_oid(dctx &c, const tlv &t) { return c.pk.str(oid_decode(t.v, t.len)); }
+char *d_oid(dctx &c, const tlv &t)
+{
+    bool oom = false;
+    std::string s = oid_decode(t.v, t.len, &oom);
+    if (oom) { c.fail(ERROR_NOT_ENOUGH_MEMORY); c.pk.overflow = true; return nullptr; }
+    return c.pk.str(s);
+}
 bool d_algid(dctx &c, const tlv &t, ALGID *a)
 {
     der_reader r(t.v, t.len); tlv o, p;
@@ -1811,8 +1821,10 @@ ENC(enc_rsa_pub, BYTE)
     if (ml && !mbe) return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     for (size_t i = 0; i < ml; i++) mbe.get()[i] = b[20 + ml - 1 - i];
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
-    bytes v = der_uint_be(mbe.get(), ml); append(v, der_uint_be(ebe, 4));
-    der_put(o, T_SEQ, v);
+    bytes v = der_uint_be(mbe.get(), ml);
+    bytes ev = der_uint_be(ebe, 4);
+    if (v.empty() || ev.empty() || !append(v, ev) || !der_put(o, T_SEQ, v))
+        return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     return true;
 }
 ENCDECL(enc_cng_rsa_pub, BYTE)
@@ -1824,8 +1836,10 @@ ENC(enc_cng_rsa_pub, BYTE)
     if (!tt::checked_add(total, (size_t)h[2], &total) || !tt::checked_add(total, (size_t)h[3], &total) || !tt_mem_readable(&s, total))
         return c.fail(E_ACCESS_VIOLATION);
     const BYTE *e = &s + 24, *m = e + h[2];
-    bytes v = der_uint_be(m, h[3]); append(v, der_uint_be(e, h[2]));
-    der_put(o, T_SEQ, v);
+    bytes v = der_uint_be(m, h[3]);
+    bytes ev = der_uint_be(e, h[2]);
+    if (v.empty() || ev.empty() || !append(v, ev) || !der_put(o, T_SEQ, v))
+        return c.fail(ERROR_NOT_ENOUGH_MEMORY);
     return true;
 }
 ENCDECL(enc_attr, ATTR)
@@ -1833,7 +1847,7 @@ ENC(enc_attr, ATTR) { return e_attr(c, s, o); }
 ENCDECL(enc_attrs, ATTRS)
 ENC(enc_attrs, ATTRS) { return e_attrs(c, s.cAttr, s.rgAttr, o, T_SET); }
 ENCDECL(enc_octets, BLOB)
-ENC(enc_octets, BLOB) { if (!blob_ok(c, s)) return false; der_put(o, T_OCTETS, s.pbData, s.cbData); return true; }
+ENC(enc_octets, BLOB) { if (!blob_ok(c, s)) return false; if (!der_put(o, T_OCTETS, s.pbData, s.cbData)) return c.fail(ERROR_NOT_ENOUGH_MEMORY); return true; }
 ENCDECL(enc_int, int)
 ENC(enc_int, int) { append(o, der_int(s)); return true; }
 ENCDECL(enc_enum, int)
@@ -2059,21 +2073,23 @@ ENC(enc_rsa_priv, BYTE)
         for (size_t i = 0; i < n; i++) x.get()[i] = p[n - 1 - i];
         bytes der = der_uint_be(x.get(), n);
         if (n) OPENSSL_cleanse(x.get(), n);
-        append(out_b, der);
+        bool ok_b = !der.empty() && append(out_b, der);
         if (!der.empty()) OPENSSL_cleanse(der.data(), der.size());
-        return true;
+        return ok_b ? true : c.fail(ERROR_NOT_ENOUGH_MEMORY);
     };
     const BYTE *p = b + 20;
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     bytes v = der_int(0);
-    bool ok = be(p, ml, v);
+    bool ok = !v.empty() && be(p, ml, v);
     if (ok) {
-        append(v, der_uint_be(ebe, 4));
-        ok = be(p + ml + 5 * hl, ml, v) &&
+        bytes ev = der_uint_be(ebe, 4);
+        ok = !ev.empty() && append(v, ev) &&
+             be(p + ml + 5 * hl, ml, v) &&
              be(p + ml, hl, v) && be(p + ml + hl, hl, v) && be(p + ml + 2 * hl, hl, v) &&
              be(p + ml + 3 * hl, hl, v) && be(p + ml + 4 * hl, hl, v);
     }
-    if (ok) der_put(o, T_SEQ, v);
+    if (!ok && !c.err) c.fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (ok && !der_put(o, T_SEQ, v)) ok = c.fail(ERROR_NOT_ENOUGH_MEMORY);
     if (!v.empty()) OPENSSL_cleanse(v.data(), v.size());
     return ok;
 }
@@ -2293,7 +2309,7 @@ bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *bu
     packer sz{ nullptr, 0 };
     dctx c1{ sz, flags };
     c1.size_only = !buf;
-    if (!cd->dec(c1, t)) { *err = c1.err ? c1.err : E_ASN1_CORRUPT; return false; }
+    if (!cd->dec(c1, t) || c1.err) { *err = c1.err ? c1.err : E_ASN1_CORRUPT; return false; }
     if (sz.overflow || sz.pos > UINT32_MAX) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     *need = sz.pos;
     if (!buf) return true;
@@ -2301,7 +2317,7 @@ bool run_decoder(const coder *cd, const BYTE *d, size_t n, DWORD flags, BYTE *bu
     memset(buf, 0, sz.pos);
     packer pk{ buf, cap };
     dctx c2{ pk, flags };
-    if (!cd->dec(c2, t)) { *err = c2.err ? c2.err : E_ASN1_CORRUPT; return false; }
+    if (!cd->dec(c2, t) || c2.err) { *err = c2.err ? c2.err : E_ASN1_CORRUPT; return false; }
     if (pk.overflow) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     return true;
 }
@@ -3218,13 +3234,14 @@ constexpr DWORD STR_SIMPLE = 1, STR_OID = 2, STR_X500 = 3, STR_SEMICOLON = 0x400
                 STR_CRLF = 0x08000000, STR_COMMA = 0x04000000, STR_REVERSE = 0x02000000, STR_FORWARD = 0x01000000,
                 STR_ENABLE_T61 = 0x00020000, STR_ENABLE_UTF8 = 0x00040000, STR_FORCE_UTF8_DIR = 0x00080000, STR_DISABLE_IE4_UTF8 = 0x00010000;
 /* a value as text: 8-bit strings as Latin-1, the wide ones as UTF-16 */
-std::vector<WCHAR> value_text(DWORD type, const BLOB &v)
+std::vector<WCHAR> value_text(DWORD type, const BLOB &v, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
     std::vector<WCHAR> w;
     if (v.cbData && !v.pbData) return w;
     if (type == 11 || type == 12 || type == 13) {
         size_t n = v.cbData / 2;
-        if (!tt::try_vec_grow(w, n)) return {};
+        if (!tt::try_vec_grow(w, n)) { if (oom) *oom = true; return {}; }
         const WCHAR *p = (const WCHAR *)v.pbData;
         if (n) w.assign(p, p + n);
     } else if (type == 1 || type == 2) {   /* encoded blob / octets: hex */
@@ -3232,12 +3249,14 @@ std::vector<WCHAR> value_text(DWORD type, const BLOB &v)
         size_t hex_chars = 0, need = 0;
         if (!tt::checked_mul((size_t)v.cbData, (size_t)2u, &hex_chars) ||
             !tt::checked_add(hex_chars, (size_t)1u, &need) ||
-            !tt::try_vec_grow(w, need))
+            !tt::try_vec_grow(w, need)) {
+            if (oom) *oom = true;
             return {};
+        }
         w.push_back('#');
         for (DWORD i = 0; i < v.cbData; i++) { w.push_back(hx[v.pbData[i] >> 4]); w.push_back(hx[v.pbData[i] & 15]); }
     } else {
-        if (!tt::try_vec_grow(w, v.cbData)) return {};
+        if (!tt::try_vec_grow(w, v.cbData)) { if (oom) *oom = true; return {}; }
         for (DWORD i = 0; i < v.cbData; i++) w.push_back(v.pbData[i]);
     }
     return w;
@@ -3250,7 +3269,13 @@ bool needs_quotes(const std::vector<WCHAR> &w)
     for (WCHAR c : w) if (c == ',' || c == '+' || c == '=' || c == '"' || c == '\n' || c == '<' || c == '>' || c == '#' || c == ';' || c == '\r') return true;
     return false;
 }
-void append_str(std::vector<WCHAR> &o, const char *s) { while (*s) o.push_back((WCHAR)*s++); }
+bool append_str(std::vector<WCHAR> &o, const char *s)
+{
+    size_t slen = strlen(s), need = 0;
+    if (!tt::checked_add(o.size(), slen, &need) || !tt::try_vec_grow(o, need)) return false;
+    for (size_t i = 0; i < slen; i++) o.push_back((WCHAR)(unsigned char)s[i]);
+    return true;
+}
 }
 namespace cr {
 std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, size_t cap, DWORD *err_out)
@@ -3259,33 +3284,62 @@ std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type, size_t cap, DWORD *
     DWORD err = 0;
     NAME_INFO *ni = name.pbData ? (NAME_INFO *)decode_alloc(x509_type(7), name.pbData, name.cbData, &err) : nullptr;
     if (!ni) { if (err_out) *err_out = err; return o; }
+    auto fail_oom = [&]() -> std::vector<WCHAR> {
+        tt_heap_free(ni);
+        if (err_out) *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        return {};
+    };
+    auto push_wc = [&](WCHAR ch) -> bool {
+        if (!tt::try_vec_grow(o, o.size() + 1u)) return false;
+        o.push_back(ch);
+        return true;
+    };
     DWORD fmt = type & 0xFFFF;
     const char *sep = (type & STR_SEMICOLON) ? "; " : (type & STR_CRLF) ? "\r\n" : ", ";
     const char *plus = (type & STR_NO_PLUS) ? " " : " + ";
     bool reverse = (type & STR_REVERSE) != 0;
     for (DWORD i = 0; i < ni->cRDN; i++) {
         const RDN &r = ni->rgRDN[reverse ? ni->cRDN - 1 - i : i];
-        if (i) append_str(o, sep);
+        if (i && !append_str(o, sep)) return fail_oom();
         for (DWORD k = 0; k < r.cRDNAttr; k++) {
             const RDN_ATTR &a = r.rgRDNAttr[k];
-            if (k) append_str(o, plus);
+            if (k && !append_str(o, plus)) return fail_oom();
             /* an attribute name that does not fit what is left of cap is left out whole, the rest is cut
              * (Win11 26100, 6 characters: "2.5.4.3=\"Quoted, Name\"" -> "=\"Quo") */
-            auto key = [&](const char *pre, const char *s) {
-                if (o.size() + strlen(pre) + strlen(s) <= cap) { append_str(o, pre); append_str(o, s); }
+            auto key = [&](const char *pre, const char *s) -> bool {
+                size_t klen = 0, need = 0;
+                if (tt::checked_add(strlen(pre), strlen(s), &klen) &&
+                    tt::checked_add(o.size(), klen, &need) && need <= cap) {
+                    return append_str(o, pre) && append_str(o, s);
+                }
+                return true;
             };
-            if (fmt == STR_OID) { key("", a.pszObjId); o.push_back('='); }
-            else if (fmt == STR_X500) {
+            if (fmt == STR_OID) {
+                if (!key("", a.pszObjId) || !push_wc('=')) return fail_oom();
+            } else if (fmt == STR_X500) {
                 const char *sn = rdn_short_name(a.pszObjId);
-                if (sn) key("", sn); else key("OID.", a.pszObjId);
-                o.push_back('=');
+                if (!(sn ? key("", sn) : key("OID.", a.pszObjId)) || !push_wc('=')) return fail_oom();
             }
-            std::vector<WCHAR> v = value_text(a.dwValueType, a.Value);
+            bool v_oom = false;
+            std::vector<WCHAR> v = value_text(a.dwValueType, a.Value, &v_oom);
+            if (v_oom) return fail_oom();
             if (!(type & STR_NO_QUOTING) && needs_quotes(v)) {
+                size_t extra = 2u;
+                for (WCHAR c : v) if (c == '"') extra++;
+                size_t add = 0, need = 0;
+                if (!tt::checked_add(v.size(), extra, &add) ||
+                    !tt::checked_add(o.size(), add, &need) ||
+                    !tt::try_vec_grow(o, need))
+                    return fail_oom();
                 o.push_back('"');
                 for (WCHAR c : v) { if (c == '"') o.push_back('"'); o.push_back(c); }
                 o.push_back('"');
-            } else o.insert(o.end(), v.begin(), v.end());
+            } else {
+                size_t need = 0;
+                if (!tt::checked_add(o.size(), v.size(), &need) || !tt::try_vec_grow(o, need))
+                    return fail_oom();
+                if (!v.empty()) o.insert(o.end(), v.begin(), v.end());
+            }
         }
     }
     tt_heap_free(ni);
@@ -3308,17 +3362,28 @@ static DWORD out_wstr(const std::vector<WCHAR> &s, WCHAR *out, DWORD cch)
 }
 static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
 {
-    std::vector<WCHAR> w = s; w.push_back(0);
-    tt::A8 a8(w.data()); std::string a = a8.c_str() ? a8.c_str() : "";   /* the ANSI code page (bug: UTF-8) */
-    DWORD n = (DWORD)a.size();
+    size_t wneed = 0;
+    std::vector<WCHAR> w;
+    if (!tt::checked_add(s.size(), (size_t)1u, &wneed) || !tt::try_vec_grow(w, wneed)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    if (!s.empty()) w.assign(s.begin(), s.end());
+    w.push_back(0);
+    tt::A8 a8(w.data());   /* the ANSI code page (bug: UTF-8) */
+    if (!a8.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    const char *a = a8.c_str();
+    size_t alen = strlen(a);
+    if (alen >= (size_t)UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    DWORD n = (DWORD)alen;
     if (!out || !cch) return n + 1;
     /* too small: Windows' conversion fills the buffer, then the call returns an empty string (1) */
     if (n >= cch) {
         if (!tt_mem_writable(out, cch)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        memcpy(out, a.data(), cch); out[0] = 0; return 1;
+        memcpy(out, a, cch); out[0] = 0; return 1;
     }
     if (!tt_mem_writable(out, (size_t)n + 1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(out, a.data(), n); out[n] = 0;
+    memcpy(out, a, n); out[n] = 0;
     return n + 1;
 }
 static bool probe_guest_blob(const BLOB *in, BLOB &out)
@@ -3330,29 +3395,39 @@ static bool probe_guest_blob(const BLOB *in, BLOB &out)
 }
 /* the name as text (cut to fit cap characters, see name_to_str); an unknown encoding type: no decoder
  * (ERROR_FILE_NOT_FOUND), a name that does not decode: the decoder's error (CRYPT_E_ASN1_EOD), the empty string */
-static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type, size_t cap = SIZE_MAX)
+static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type, size_t cap = SIZE_MAX, bool *oom_out = nullptr)
 {
+    if (oom_out) *oom_out = false;
     if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return {}; }
     DWORD err = 0;
     BLOB b{};
     if (name && !probe_guest_blob(name, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return {}; }
     std::vector<WCHAR> s = name ? name_to_str(b, type, cap, &err) : std::vector<WCHAR>();
+    if (err == ERROR_NOT_ENOUGH_MEMORY && oom_out) *oom_out = true;
     tt_set_last_error(err);
     return s;
 }
 static WINAPI DWORD tt_CertNameToStrW(DWORD enc, const BLOB *name, DWORD type, WCHAR *out, DWORD cch)
 {
-    return out_wstr(name_text(enc, name, type, out && cch ? cch - 1 : SIZE_MAX), out, cch);
+    bool oom = false;
+    std::vector<WCHAR> s = name_text(enc, name, type, out && cch ? cch - 1 : SIZE_MAX, &oom);
+    if (oom) return 0;
+    return out_wstr(s, out, cch);
 }
 static WINAPI DWORD tt_CertNameToStrA(DWORD enc, const BLOB *name, DWORD type, char *out, DWORD cch)
 {
-    return out_astr(name_text(enc, name, type), out, cch);
+    bool oom = false;
+    std::vector<WCHAR> s = name_text(enc, name, type, SIZE_MAX, &oom);
+    if (oom) return 0;
+    return out_astr(s, out, cch);
 }
 static WINAPI DWORD tt_CertRDNValueToStrW(DWORD type, const BLOB *v, WCHAR *out, DWORD cch)
 {
     BLOB b{};
     if (v && !probe_guest_blob(v, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return 0; }
-    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b) : std::vector<WCHAR>();
+    bool oom = false;
+    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b, &oom) : std::vector<WCHAR>();
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (out && cch && s.size() >= cch) {
         if (!tt_mem_writable(out, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         out[0] = 0; return 1;
@@ -3363,7 +3438,9 @@ static WINAPI DWORD tt_CertRDNValueToStrA(DWORD type, const BLOB *v, char *out, 
 {
     BLOB b{};
     if (v && !probe_guest_blob(v, b)) { tt_set_last_error(E_ACCESS_VIOLATION); return 0; }
-    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b) : std::vector<WCHAR>();
+    bool oom = false;
+    std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, b, &oom) : std::vector<WCHAR>();
+    if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return out_astr(s, out, cch);
 }
 

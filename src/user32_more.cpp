@@ -182,22 +182,41 @@ static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
 {
     if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!len) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_readable(len, sizeof(DWORD)) || !tt_mem_writable(len, sizeof(DWORD))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
     DWORD cap = 0;
-    memcpy(&cap, len, sizeof(DWORD));
+    if (!tt_peek_copy(&cap, len, sizeof(DWORD)) || !tt_mem_writable(len, sizeof(DWORD))) {
+        set_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     std::u16string text;
     {
         tt::ScopedLock l(sbr_lock);
         auto it = sbr ? sbr->find(h) : decltype(sbr->end())();
         if (!sbr || it == sbr->end()) return FALSE;
-        text = it->second;
+        if (!tt::try_str_reserve(text, it->second.size())) {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        text.assign(it->second);
     }
-    DWORD need = (DWORD)text.size() + 1;
-    if (!buf) { *len = need; return TRUE; }
-    if (cap < need) { *len = need; set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    memcpy(buf, text.c_str(), (size_t)need * sizeof(WCHAR));
-    *len = need;
+    if (text.size() >= (size_t)UINT32_MAX) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD need = (DWORD)(text.size() + 1u);
+    if (!buf) {
+        if (!tt_poke(len, need)) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        return TRUE;
+    }
+    if (cap < need) {
+        if (!tt_poke(len, need)) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        set_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) ||
+        !tt_mem_writable(buf, bytes) ||
+        !tt_poke_copy(buf, text.c_str(), bytes) ||
+        !tt_poke(len, need)) {
+        set_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     return TRUE;
 }
 

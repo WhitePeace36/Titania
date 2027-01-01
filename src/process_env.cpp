@@ -1906,9 +1906,18 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
                 char *cw = have_peb_cwd ? cwd_snap_to_utf8(peb_buf, peb_nch) : NULL;
                 if (!cw) cw = tt_cwd_get();
                 if (cw && (cw[0] == 'C' || cw[0] == 'c') && cw[1] == ':' && cw[2] == '\\') {
-                    std::string full = cw;
-                    if (full.back() != '\\') full += '\\';
-                    full += s;
+                    size_t cwlen = strlen(cw), slen = strlen(s), need = 0;
+                    bool sep = cwlen && cw[cwlen - 1] != '\\';
+                    std::string full;
+                    if (!tt::checked_add(cwlen, (size_t)(sep ? 1u : 0u), &need) ||
+                        !tt::checked_add(need, slen, &need) ||
+                        !tt::try_str_reserve(full, need)) {
+                        free(cw); free_peb_cwd(); free_tmp();
+                        return NULL;
+                    }
+                    full.assign(cw, cwlen);
+                    if (sep) full.push_back('\\');
+                    full.append(s, slen);
                     for (char &c : full) if (c == '/') c = '\\';
                     if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
                         free(cw); free_peb_cwd(); free_tmp();

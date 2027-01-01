@@ -14,6 +14,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/sized_read.h"
+#include "util/try_alloc.h"
 #include <new>
 #include <vector>
 
@@ -169,33 +170,71 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         /* invalid arguments keep what an earlier Init set up (Win11 26100); "" names nothing */
         std::u16string assoc_s;
         if (assoc) {
-            if (!tt_read_guest_wstr(assoc, assoc_s) || assoc_s.empty()) return E_INVALIDARG;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(assoc, assoc_s, false, &oom))
+                return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (assoc_s.empty()) return E_INVALIDARG;
             assoc = (const WCHAR *)assoc_s.c_str();
         } else if (!key) {
             return E_INVALIDARG;
         }
         reset();
         inited = true;
+        auto try_set = [](wstr &dst, const WCHAR *src, size_t n) -> bool {
+            dst.clear();
+            if (!tt::try_str_reserve(dst, n)) return false;
+            if (n) dst.assign(src, n);
+            return true;
+        };
+        auto try_join = [](wstr &dst, const WCHAR *pre, size_t pn, const WCHAR *src, size_t sn) -> bool {
+            size_t need = 0;
+            dst.clear();
+            if (!tt::checked_add(pn, sn, &need) || !tt::try_str_reserve(dst, need)) return false;
+            if (pn) dst.assign(pre, pn);
+            if (sn) dst.append(src, sn);
+            return true;
+        };
+        auto oom_fail = [&]() -> HRESULT { reset(); return E_OUTOFMEMORY; };
         if (assoc) {
+            size_t alen = assoc_s.size();
             if (flags & ASSOCF_INIT_BYEXENAME) {
                 /* "notepad.exe" or a path to it: HKCR\Applications\<file name> */
                 const WCHAR *n = assoc;
                 for (const WCHAR *p = assoc; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') n = p + 1;
-                exe_name = n;
-                wstr sub = L<WCHAR>("Applications\\") + exe_name;
+                size_t nlen = alen - (size_t)(n - assoc);
+                if (!try_set(exe_name, n, nlen)) return oom_fail();
+                static const WCHAR kApps[] = { 'A','p','p','l','i','c','a','t','i','o','n','s','\\',0 };
+                wstr sub;
+                if (!try_join(sub, kApps, 13u, exe_name.c_str(), exe_name.size())) return oom_fail();
                 source = progid = open_key(HKCR, sub.c_str());
-                if (progid) { source_name = sub; progid_name = sub; }
+                if (progid) {
+                    if (!try_set(source_name, sub.c_str(), sub.size()) ||
+                        !try_set(progid_name, sub.c_str(), sub.size()))
+                        return oom_fail();
+                }
             } else {
                 /* a CLSID lives at HKCR\CLSID\{guid} (review L3; Wine and before: HKCR\{guid}, which Windows
                  * does not have) */
-                if (assoc[0] == '{') { wstr sub = L<WCHAR>("CLSID\\") + assoc; source = open_key(HKCR, sub.c_str()); if (source) source_name = sub; }
-                else { source = open_key(HKCR, assoc); if (source) source_name = assoc; }
-                if (source && assoc[0] != '.' && assoc[0] != '{') { progid = source; progid_name = assoc; }
-                else if (source) {
+                if (assoc[0] == '{') {
+                    static const WCHAR kClsid[] = { 'C','L','S','I','D','\\',0 };
+                    wstr sub;
+                    if (!try_join(sub, kClsid, 6u, assoc, alen)) return oom_fail();
+                    source = open_key(HKCR, sub.c_str());
+                    if (source && !try_set(source_name, sub.c_str(), sub.size())) return oom_fail();
+                } else {
+                    source = open_key(HKCR, assoc);
+                    if (source && !try_set(source_name, assoc, alen)) return oom_fail();
+                }
+                if (source && assoc[0] != '.' && assoc[0] != '{') {
+                    progid = source;
+                    if (!try_set(progid_name, assoc, alen)) return oom_fail();
+                } else if (source) {
                     /* an extension names its ProgID in its default value, a CLSID in its ProgID subkey */
                     wstr name;
                     bool have = assoc[0] == '.' ? str_value(source, (const WCHAR *)nullptr, name) : str_value_at(source, "ProgID", nullptr, name);
-                    if (have && (progid = open_key(HKCR, name.c_str()))) progid_name = name;
+                    if (have && (progid = open_key(HKCR, name.c_str()))) {
+                        if (!try_set(progid_name, name.c_str(), name.size())) return oom_fail();
+                    }
                 }
             }
             named = source != nullptr;
@@ -204,7 +243,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             if (!source && flags & ASSOCF_INIT_DEFAULTTOFOLDER) { source = progid = open_key(HKCR, "Folder"); progid_name = L<WCHAR>("Folder"); }
             /* an extension no class handles is Unknown's (Windows: OpenWith.exe), its own shell\ verbs first */
             if (assoc[0] == '.' && !(flags & ASSOCF_INIT_BYEXENAME)) {
-                ext = assoc;
+                if (!try_set(ext, assoc, alen)) return oom_fail();
                 if (!(flags & ASSOCF_INIT_IGNOREUNKNOWN)) {
                     HANDLE sh = source && !progid ? open_key(source, "shell") : nullptr;
                     if (!progid && !sh && (progid = open_key(HKCR, "Unknown")) && !source) source = progid;

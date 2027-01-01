@@ -211,12 +211,18 @@ struct der_reader {
 };
 bool der_read(const BYTE *d, size_t n, tlv &t, DWORD *err);   /* one element at d */
 void der_len(std::vector<BYTE> &o, size_t n);
-void der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n);
-inline void der_put(std::vector<BYTE> &o, BYTE tag, const std::vector<BYTE> &v) { der_put(o, tag, v.data(), v.size()); }
-inline std::vector<BYTE> der_wrap(BYTE tag, const std::vector<BYTE> &v) { std::vector<BYTE> o; der_put(o, tag, v); return o; }
-inline void append(std::vector<BYTE> &o, const std::vector<BYTE> &v) { o.insert(o.end(), v.begin(), v.end()); }
+bool der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n);
+inline bool der_put(std::vector<BYTE> &o, BYTE tag, const std::vector<BYTE> &v) { return der_put(o, tag, v.data(), v.size()); }
+inline std::vector<BYTE> der_wrap(BYTE tag, const std::vector<BYTE> &v) { std::vector<BYTE> o; if (!der_put(o, tag, v)) o.clear(); return o; }
+inline bool append(std::vector<BYTE> &o, const std::vector<BYTE> &v)
+{
+    size_t need = 0;
+    if (!tt::checked_add(o.size(), v.size(), &need) || !tt::try_vec_grow(o, need)) return false;
+    if (!v.empty()) o.insert(o.end(), v.begin(), v.end());
+    return true;
+}
 bool oid_encode(const char *oid, std::vector<BYTE> &out);    /* the OID's content octets */
-std::string oid_decode(const BYTE *d, size_t n);
+std::string oid_decode(const BYTE *d, size_t n, bool *oom = nullptr);
 std::vector<BYTE> der_oid(const char *oid);
 std::vector<BYTE> der_uint_be(const BYTE *be, size_t n);      /* INTEGER from big-endian unsigned bytes */
 std::vector<BYTE> der_int(int64_t v);

@@ -29566,6 +29566,7 @@ src/actctx.cpp                         ^test_h75_p1_av_lim_1440\b
 src/advapi32_ext.cpp                   ^test_h75_p1_av_lim_1440\b
 src/crypt32_ext.cpp                    ^test_h75_p1_av_lim_1440\b
 src/crypt_asn1.cpp                     ^test_h75_p1_av_lim_1440\b
+src/crypt_int.h                        ^test_h75_p1_av_lim_1440\b
 src/cursoricon.cpp                     ^test_h75_p1_av_lim_1440\b
 src/dbghelp.cpp                        ^test_h75_p1_av_lim_1440\b
 src/dirwatch.cpp                       ^test_h75_p1_av_lim_1440\b
@@ -29585,10 +29586,12 @@ src/oleaut32_ext.cpp                   ^test_h75_p1_av_lim_1440\b
 src/p2_launcher_ui_classes.cpp         ^test_h75_p1_av_lim_1440\b
 src/process_env.cpp                    ^test_h75_p1_av_lim_1440\b
 src/security_access.cpp                ^test_h75_p1_av_lim_1440\b
+src/security_aclapi.cpp                ^test_h75_p1_av_lim_1440\b
 src/shcore_ext.cpp                     ^test_h75_p1_av_lim_1440\b
 src/shdocvw.cpp                        ^test_h75_p1_av_lim_1440\b
 src/shell32_fs.cpp                     ^test_h75_p1_av_lim_1440\b
 src/shell_ext.cpp                      ^test_h75_p1_av_lim_1440\b
+src/shlwapi_assoc.cpp                  ^test_h75_p1_av_lim_1440\b
 src/shlwapi_ext.cpp                    ^test_h75_p1_av_lim_1440\b
 src/shlwapi_stream.cpp                 ^test_h75_p1_av_lim_1440\b
 src/spawn.cpp                          ^test_h75_p1_av_lim_1440\b

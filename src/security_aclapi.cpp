@@ -364,6 +364,20 @@ struct parser {
         v.insert(v.end(), (const BYTE *)&len32, (const BYTE *)&len32 + 4);
         if (b) v.insert(v.end(), (const BYTE *)w.c_str(), (const BYTE *)w.c_str() + b);
     }
+    bool push_b(std::vector<BYTE> &v, BYTE b)
+    {
+        if (!tt::try_vec_grow(v, v.size() + 1u)) { fail = true; return false; }
+        v.push_back(b);
+        return true;
+    }
+    bool put_utf16_span(std::vector<BYTE> &v, BYTE tok, const char *q, size_t len)
+    {
+        std::string tmp;
+        if (!tt::try_str_reserve(tmp, len)) { fail = true; return false; }
+        if (len) tmp.assign(q, len);
+        put_utf16(v, tok, tmp);
+        return !fail;
+    }
     /* one literal into v; false: not a literal */
     bool literal(std::vector<BYTE> &v)
     {
@@ -373,14 +387,23 @@ struct parser {
             const char *q = ++p;
             while (p < e && *p != '"') p++;
             if (p >= e) { fail = true; return false; }
-            put_utf16(v, 0x10, std::string(q, p)); p++;
+            if (!put_utf16_span(v, 0x10, q, (size_t)(p - q))) return false;
+            p++;
             return true;
         }
         if (*p == '#') {   /* octet string */
             const char *q = ++p;
             while (p < e && isxdigit((unsigned char)*p)) p++;
             if ((p - q) & 1) { fail = true; return false; }
-            v.push_back(0x18); put32(v, (DWORD)((p - q) / 2));
+            size_t nbytes = (size_t)(p - q) / 2u, need = 0;
+            if (nbytes > (size_t)UINT32_MAX ||
+                !tt::checked_add(v.size(), (size_t)5u, &need) ||
+                !tt::checked_add(need, nbytes, &need) ||
+                !tt::try_vec_grow(v, need)) {
+                fail = true;
+                return false;
+            }
+            v.push_back(0x18); put32(v, (DWORD)nbytes);
             for (const char *x = q; x < p; x += 2) { unsigned b; sscanf(x, "%2x", &b); v.push_back((BYTE)b); }
             return true;
         }
@@ -391,7 +414,15 @@ struct parser {
             if (!sddl_sid(p, &s)) { fail = true; return false; }
             sp(); if (p >= e || *p != ')') { fail = true; return false; }
             p++;
-            v.push_back(0x51); put32(v, sid_len(s.b)); v.insert(v.end(), s.b, s.b + sid_len(s.b));
+            DWORD slen = sid_len(s.b);
+            size_t need = 0;
+            if (!tt::checked_add(v.size(), (size_t)5u, &need) ||
+                !tt::checked_add(need, (size_t)slen, &need) ||
+                !tt::try_vec_grow(v, need)) {
+                fail = true;
+                return false;
+            }
+            v.push_back(0x51); put32(v, slen); v.insert(v.end(), s.b, s.b + slen);
             return true;
         }
         if (*p == '{') {
@@ -407,7 +438,16 @@ struct parser {
                 if (p < e && *p == '}') { p++; break; }
                 fail = true; return false;
             }
-            v.push_back(0x50); put32(v, (DWORD)items.size()); v.insert(v.end(), items.begin(), items.end());
+            size_t need = 0;
+            if (items.size() > (size_t)UINT32_MAX ||
+                !tt::checked_add(v.size(), (size_t)5u, &need) ||
+                !tt::checked_add(need, items.size(), &need) ||
+                !tt::try_vec_grow(v, need)) {
+                fail = true;
+                return false;
+            }
+            v.push_back(0x50); put32(v, (DWORD)items.size());
+            if (!items.empty()) v.insert(v.end(), items.begin(), items.end());
             return true;
         }
         if (isdigit((unsigned char)*p) || ((*p == '-' || *p == '+') && p + 1 < e && isdigit((unsigned char)p[1]))) {
@@ -425,6 +465,8 @@ struct parser {
             }
             if (val > (sign == 2 ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX)) { fail = true; return false; }
             int64_t sv = sign == 2 ? (int64_t)(0ULL - val) : (int64_t)val;
+            size_t need = 0;
+            if (!tt::checked_add(v.size(), (size_t)11u, &need) || !tt::try_vec_grow(v, need)) { fail = true; return false; }
             v.push_back(0x04); v.insert(v.end(), (BYTE *)&sv, (BYTE *)&sv + 8); v.push_back(sign); v.push_back(base);
             return true;
         }
@@ -439,8 +481,7 @@ struct parser {
         const char *q = p;
         while (p < e && (isalnum((unsigned char)*p) || strchr("_:./%", *p))) p++;
         if (p == q) return false;
-        put_utf16(v, tok, std::string(q, p));
-        return true;
+        return put_utf16_span(v, tok, q, (size_t)(p - q));
     }
     bool operand(std::vector<BYTE> &v) { return literal(v) || (!fail && attr(v)); }
     bool primary()
@@ -449,18 +490,18 @@ struct parser {
         if (lit("(")) { if (!deeper() || !expr()) return false; if (!lit(")")) { fail = true; return false; } return true; }
         for (const opdef &o : ops) if (o.kind == 1 && word(o.name)) {
             if (!operand(out)) { fail = true; return false; }
-            out.push_back(o.tok); return true;
+            return push_b(out, o.tok);
         }
         if (!attr(out)) { fail = true; return false; }
         for (const opdef &o : ops) if (o.kind == 2 && (isalpha((unsigned char)o.name[0]) ? word(o.name) : lit(o.name))) {
             if (!operand(out)) { fail = true; return false; }
-            out.push_back(o.tok); return true;
+            return push_b(out, o.tok);
         }
         return true;   /* a bare attribute: its truth value */
     }
-    bool unary() { if (lit("!")) { if (!deeper() || !unary()) return false; out.push_back(0xa2); return true; } return primary(); }
-    bool and_expr() { if (!unary()) return false; while (lit("&&")) { if (!unary()) return false; out.push_back(0xa0); } return true; }
-    bool expr() { if (!and_expr()) return false; while (lit("||")) { if (!and_expr()) return false; out.push_back(0xa1); } return !fail; }
+    bool unary() { if (lit("!")) { if (!deeper() || !unary()) return false; return push_b(out, 0xa2); } return primary(); }
+    bool and_expr() { if (!unary()) return false; while (lit("&&")) { if (!unary() || !push_b(out, 0xa0)) return false; } return true; }
+    bool expr() { if (!and_expr()) return false; while (lit("||")) { if (!and_expr() || !push_b(out, 0xa1)) return false; } return !fail; }
 };
 /* SDDL condition "(...)" at p (up to e) -> "artx" + tokens, padded to DWORDs; p moves past it */
 bool compile(const char *&p, const char *e, std::vector<BYTE> &bin)
@@ -469,8 +510,14 @@ bool compile(const char *&p, const char *e, std::vector<BYTE> &bin)
     ps.sp();
     if (ps.p >= e || *ps.p != '(') return false;
     if (!ps.primary() || ps.fail) return false;
-    bin = { 'a', 'r', 't', 'x' };
-    bin.insert(bin.end(), ps.out.begin(), ps.out.end());
+    size_t body = 0, padded = 0;
+    if (!tt::checked_add((size_t)4u, ps.out.size(), &body)) return false;
+    size_t pad = (4u - (body & 3u)) & 3u;
+    if (!tt::checked_add(body, pad, &padded) || !tt::try_vec_grow(bin, padded)) return false;
+    bin.clear();
+    static const BYTE magic[4] = { 'a', 'r', 't', 'x' };
+    bin.insert(bin.end(), magic, magic + 4);
+    if (!ps.out.empty()) bin.insert(bin.end(), ps.out.begin(), ps.out.end());
     while (bin.size() & 3) bin.push_back(0);
     p = ps.p;
     return true;

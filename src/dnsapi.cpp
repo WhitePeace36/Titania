@@ -6117,7 +6117,13 @@ bool policy_adapter_key(const WCHAR *adapter, std::string &out)
     if (u16.empty()) return true;
     tt::U8 u8((const WCHAR *)u16.c_str());
     if (!u8.c_str()) return false;
-    out = canon_dns_name(u8.c_str());
+    const char *s = u8.c_str();
+    size_t ulen = strlen(s);
+    if (ulen > 1 && s[ulen - 1] == '.') ulen--;
+    if (!tt::try_str_reserve(out, ulen)) return false;
+    out.assign(s, ulen);
+    for (char &c : out)
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
     return true;
 }
 

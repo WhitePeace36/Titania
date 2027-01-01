@@ -20,6 +20,7 @@
 #include "com.h"
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
@@ -300,18 +301,19 @@ public:
         if (!probe_obj(cb, 5)) return E_POINTER;
         if (props && !probe_obj(props, 3)) return E_INVALIDARG;
         if (state && !probe_obj(state, 3)) return E_INVALIDARG;
-        std::u16string url_s;
+        tt::Box<std::u16string> url_box;
+        if (!url_box) return E_OUTOFMEMORY;
         bool oom = false;
-        if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-        if (url_s.empty()) return E_INVALIDARG;
-        if (!scheme_matches_url(kind_, url_s)) return MF_E_UNSUPPORTED_SCHEME;
+        if (!tt_peek_guest_wstr(url, *url_box, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (url_box->empty()) return E_INVALIDARG;
+        if (!scheme_matches_url(kind_, *url_box)) return MF_E_UNSUPPORTED_SCHEME;
         if ((flags & 0x1u) && (flags & 0x2u)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
         if (!(flags & 0x3u)) return E_INVALIDARG;
 
         IMFSourceResolver_ *sr = get_resolver();
         if (!sr) return E_FAIL;
         /* Pass MF_RESOLUTION_DISABLE_LOCAL_PLUGINS to prevent recursion if registered locally */
-        HRESULT hr = sr->BeginCreateObjectFromURL(reinterpret_cast<const WCHAR *>(url_s.c_str()),
+        HRESULT hr = sr->BeginCreateObjectFromURL(reinterpret_cast<const WCHAR *>(url_box->c_str()),
                                                   flags | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS_v,
                                                   props, cancel, cb, state);
         sr->Release();
@@ -430,17 +432,18 @@ public:
         if (!probe_obj(stream, 17) || !probe_obj(cb, 5)) return E_POINTER;
         if (props && !probe_obj(props, 3)) return E_INVALIDARG;
         if (state && !probe_obj(state, 3)) return E_INVALIDARG;
-        std::u16string url_s;
+        tt::Box<std::u16string> url_box;
         if (url) {
+            if (!url_box) return E_OUTOFMEMORY;
             bool oom = false;
-            if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+            if (!tt_peek_guest_wstr(url, *url_box, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         }
         if ((flags & 0x1u) && (flags & 0x2u)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
         if (!(flags & 0x1u)) return E_INVALIDARG;
 
         IMFSourceResolver_ *sr = get_resolver();
         if (!sr) return E_FAIL;
-        HRESULT hr = sr->BeginCreateObjectFromByteStream(stream, url ? reinterpret_cast<const WCHAR *>(url_s.c_str()) : nullptr,
+        HRESULT hr = sr->BeginCreateObjectFromByteStream(stream, url ? reinterpret_cast<const WCHAR *>(url_box->c_str()) : nullptr,
                                                          flags | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS_v,
                                                          props, cancel, cb, state);
         sr->Release();
@@ -579,10 +582,11 @@ public:
             !priid || !tt_probe_peek_copy(&iid_g, priid, sizeof(GUID)))
             return E_INVALIDARG;
         if (!url) return E_POINTER;
-        std::u16string url_s;
+        tt::Box<std::u16string> url_box;
+        if (!url_box) return E_OUTOFMEMORY;
         bool oom = false;
-        if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-        if (url_s.empty()) return E_INVALIDARG;
+        if (!tt_peek_guest_wstr(url, *url_box, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (url_box->empty()) return E_INVALIDARG;
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
         if (clsid_g == CLSID_MFSourceReader_) {
@@ -590,8 +594,7 @@ public:
             fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromURL");
             if (!fn) return E_NOTIMPL;
             IMFSourceReader_ *sr = nullptr;
-            HRESULT hr = fn(reinterpret_cast<const WCHAR *>(url_s.c_str()), attrs, &sr);
-            std::u16string().swap(url_s);
+            HRESULT hr = fn(reinterpret_cast<const WCHAR *>(url_box->c_str()), attrs, &sr);
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(sr, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
@@ -603,8 +606,7 @@ public:
             fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSinkWriterFromURL");
             if (!fn) return E_NOTIMPL;
             tt::IUnknown *sw = nullptr;
-            HRESULT hr = fn(reinterpret_cast<const WCHAR *>(url_s.c_str()), nullptr, attrs, &sw);
-            std::u16string().swap(url_s);
+            HRESULT hr = fn(reinterpret_cast<const WCHAR *>(url_box->c_str()), nullptr, attrs, &sw);
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(sw, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });

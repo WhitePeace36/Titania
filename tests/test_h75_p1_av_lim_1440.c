@@ -582,16 +582,34 @@ static void test_lim01_caps(void)
         }
     }
 
-    /* user32!ShutdownBlockReasonCreate >32768 reason */
+    /* user32!ShutdownBlockReasonCreate + ShutdownBlockReasonQuery >32768 reason */
     {
         HWND hwnd = CreateWindowExW(0, L"STATIC", L"h75", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
         if (hwnd) {
             typedef BOOL (WINAPI *sbrc_t)(HWND, LPCWSTR);
+            typedef BOOL (WINAPI *sbrq_t)(HWND, LPWSTR, DWORD *);
             typedef BOOL (WINAPI *sbrd_t)(HWND);
             sbrc_t sbrc = (sbrc_t)GetProcAddress(hu32, "ShutdownBlockReasonCreate");
+            sbrq_t sbrq = (sbrq_t)GetProcAddress(hu32, "ShutdownBlockReasonQuery");
             sbrd_t sbrd = (sbrd_t)GetProcAddress(hu32, "ShutdownBlockReasonDestroy");
             if (sbrc && w40k) {
                 CHECK(sbrc(hwnd, w40k) == TRUE, "ShutdownBlockReasonCreate 40k err=%lu", (unsigned long)GetLastError());
+                if (sbrq) {
+                    DWORD want_len = (DWORD)wcslen(w40k) + 1;
+                    DWORD qlen = 0;
+                    CHECK(sbrq(hwnd, NULL, &qlen) == TRUE && qlen == want_len && qlen > 32768,
+                          "ShutdownBlockReasonQuery 40k size qlen=%lu want=%lu", (unsigned long)qlen, (unsigned long)want_len);
+                    WCHAR *qbuf = (WCHAR *)malloc(qlen * sizeof(WCHAR));
+                    if (qbuf) {
+                        DWORD qlen2 = qlen;
+                        CHECK(sbrq(hwnd, qbuf, &qlen2) == TRUE && qlen2 == want_len && wcscmp(qbuf, w40k) == 0,
+                              "ShutdownBlockReasonQuery 40k read qlen2=%lu", (unsigned long)qlen2);
+                        free(qbuf);
+                    }
+                    SetLastError(0);
+                    CHECK(sbrq(hwnd, NULL, (DWORD *)g_ro_page) == FALSE && GetLastError() == ERROR_NOACCESS,
+                          "ShutdownBlockReasonQuery RO len err=%lu", (unsigned long)GetLastError());
+                }
                 SetLastError(0);
                 CHECK(sbrc(hwnd, (LPCWSTR)g_noaccess_page) == FALSE && GetLastError() == ERROR_NOACCESS,
                       "ShutdownBlockReasonCreate NOACCESS err=%lu", (unsigned long)GetLastError());

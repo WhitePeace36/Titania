@@ -53,7 +53,7 @@ struct FileStream final : IStream_ {
     HANDLE h;
     DWORD mode;
     wstr name;
-    FileStream(HANDLE h_, DWORD m, const WCHAR *n) : h(h_), mode(m), name(n) {}
+    FileStream(HANDLE h_, DWORD m) : h(h_), mode(m) {}
     bool writable() const { return (mode & 3) == STGM_WRITE_ || (mode & 3) == STGM_READWRITE_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -216,9 +216,13 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
 {
     (void)tmpl;
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!file) return E_INVALIDARG;
+    std::u16string fcopy;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(file, fcopy, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    const WCHAR *fw = reinterpret_cast<const WCHAR *>(fcopy.c_str());
     /* reads work on a STGM_WRITE stream too (Windows opens it for reading as well) */
     DWORD access = (mode & 3) == STGM_WRITE_ || (mode & 3) == STGM_READWRITE_ ? GENERIC_READ_ | GENERIC_WRITE_ : GENERIC_READ_;
     if ((mode & 0xF) > 2 || (mode & 0xF0) > STGM_SHARE_DENY_NONE_ || (mode & 0xF000 & ~STGM_CREATE_)) return E_INVALIDARG;
@@ -233,13 +237,18 @@ HRESULT create_on_file(const WCHAR *file, DWORD mode, DWORD attrs, BOOL create, 
     DWORD fl = attrs ? attrs : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
     /* STGM_DELETEONRELEASE is accepted and reported by Stat, but the file stays (Windows) */
     HANDLE h = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
-        file, access, share, nullptr, disp, fl, nullptr);
+        fw, access, share, nullptr, disp, fl, nullptr);
     if (h == INVALID_HANDLE_VALUE) return hr_last();
-    auto *s = new (std::nothrow) FileStream(h, mode, file);
+    auto *s = new (std::nothrow) FileStream(h, mode);
     if (!s) {
         K32(CloseHandle, BOOL, HANDLE)(h);
         return E_OUTOFMEMORY;
     }
+    if (!tt::try_str_reserve(s->name, fcopy.size())) {
+        s->Release();
+        return E_OUTOFMEMORY;
+    }
+    s->name.assign(fw, fcopy.size());
     if (!tt_poke_copy(out, &s, sizeof s)) {
         s->Release();
         return E_POINTER;
@@ -256,16 +265,14 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileEx(const WCHAR *file, DWORD mode, D
 static WINAPI HRESULT tt_SHCreateStreamOnFileW(const WCHAR *file, DWORD mode, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (mode & (STGM_CONVERT_ | STGM_TRANSACTED_ | STGM_DELETEONRELEASE_)) return E_INVALIDARG;
     return create_on_file(file, mode, 0, FALSE, nullptr, out);
 }
 static WINAPI HRESULT tt_SHCreateStreamOnFileA(const char *file, DWORD mode, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
-    IStream_ *z = nullptr;
-    if (!tt_poke_copy(out, &z, sizeof(z))) return E_POINTER;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (!file) return (HRESULT)0x80070003;   /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
     std::string fcopy;
     bool oom = false;

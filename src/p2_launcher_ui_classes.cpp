@@ -13569,13 +13569,26 @@ public:
         pthread_mutex_unlock(&g_kf_mu);
         return n ? S_OK : HRESULT_ERROR_FILE_NOT_FOUND_;
     }
+    static bool try_normalize_kf_path(const std::u16string &src, std::u16string &out)
+    {
+        size_t n = src.size();
+        while (n > 3 && (src[n - 1] == u'\\' || src[n - 1] == u'/')) n--;
+        out.clear();
+        if (!tt::try_str_reserve(out, n)) return false;
+        out.resize(n);
+        for (size_t i = 0; i < n; i++) {
+            char16_t c = src[i];
+            if (c == u'/') c = u'\\';
+            else if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
+            out[i] = c;
+        }
+        return true;
+    }
     static std::u16string normalize_kf_path(std::u16string s)
     {
-        for (char16_t &c : s) {
-            if (c == u'/') c = u'\\';
-        }
-        while (s.size() > 3 && s.back() == u'\\') s.pop_back();
-        return to_lower_u16(s);
+        std::u16string out;
+        (void)try_normalize_kf_path(s, out);
+        return out;
     }
 
     HRESULT WINAPI FindFolderFromPath(const WCHAR *pszPath, int32_t mode, IKnownFolder_ **ppkf) override
@@ -13718,10 +13731,11 @@ public:
                 }
             }
             if (!len) return E_FAIL;
-            std::u16string to;
+            std::u16string to, norm_old, norm_to;
             if (!tt::try_str_reserve(to, len)) return E_OUTOFMEMORY;
             to.assign(reinterpret_cast<const char16_t *>(dir.data()), len);
-            if (normalize_kf_path(old_path) != normalize_kf_path(to) && !kf_copy_tree(old_path, to)) return E_FAIL;   /* the folder stays where its files are */
+            if (!try_normalize_kf_path(old_path, norm_old) || !try_normalize_kf_path(to, norm_to)) return E_OUTOFMEMORY;
+            if (norm_old != norm_to && !kf_copy_tree(old_path, to)) return E_FAIL;   /* the folder stays where its files are */
         }
         /* KF_REDIRECT_DEL_SOURCE_CONTENTS (0x400) deletes nothing: CopyFileW neither syncs nor keeps named streams, so the originals stay (KF-DEL in scans/bugs.tsv) */
         return tt_kf_set_path(&id, 0, nullptr, custom ? exp.data() : (const WCHAR *)target.c_str());
