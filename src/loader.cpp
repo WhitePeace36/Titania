@@ -6938,33 +6938,41 @@ void tt_ldr_eos_restore(void)
     }
     g_eos_ldr_snap.active = false;
 }
+static void file_back_base_dll_one(const char *n, void (*after_dll)(const char *, void *), void *ctx)
+{
+    if (g_eos_ldr_snap.active) {
+        if (!strcmp(n, "ntdll")) eos_ldr_set_stage(1);
+        else if (!strcmp(n, "kernel32")) eos_ldr_set_stage(2);
+        else if (!strcmp(n, "kernelbase")) eos_ldr_set_stage(3);
+        else tt_ldr_eos_restore();
+    }
+    tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
+        return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
+    });
+    if (loc.found) {
+        /* the layout the module was built with, never re-read from its header page (the program's to change) */
+        lazy_dir *ld = lazy_dir_by_base((const uint8_t *)loc.base);
+        if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
+    }
+    if (after_dll && (!strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase"))) {
+        if (g_eos_ldr_snap.active) {
+            if (!strcmp(n, "ntdll")) eos_ldr_set_stage(2);
+            else if (!strcmp(n, "kernel32")) eos_ldr_set_stage(3);
+            else tt_ldr_eos_restore();
+        }
+        after_dll(n, ctx);
+    }
+}
+void tt_builtin_file_back_dlls_cb(const char *const *dlls, size_t n, void (*after_dll)(const char *, void *), void *ctx)
+{
+    for (size_t i = 0; i < n; i++)
+        file_back_base_dll_one(dlls[i], after_dll, ctx);
+}
 void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), void *ctx)
 {
     struct EosRestoreGuard { ~EosRestoreGuard() { tt_ldr_eos_restore(); } } restore_guard;
-    for (const char *n : { "ntdll", "kernel32", "kernelbase", "win32u", "user32", "gdi32" }) {
-        if (g_eos_ldr_snap.active) {
-            if (!strcmp(n, "ntdll")) eos_ldr_set_stage(1);
-            else if (!strcmp(n, "kernel32")) eos_ldr_set_stage(2);
-            else if (!strcmp(n, "kernelbase")) eos_ldr_set_stage(3);
-            else tt_ldr_eos_restore();
-        }
-        tt::module_loc loc = tt::with_module_by_name(n, [](tt_module *m) {
-            return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
-        });
-        if (loc.found) {
-            /* the layout the module was built with, never re-read from its header page (the program's to change) */
-            lazy_dir *ld = lazy_dir_by_base((const uint8_t *)loc.base);
-            if (ld) file_back_one_dll(*ld, loc.name, loc.size, /*published=*/true);
-        }
-        if (after_dll && (!strcmp(n, "ntdll") || !strcmp(n, "kernel32") || !strcmp(n, "kernelbase"))) {
-            if (g_eos_ldr_snap.active) {
-                if (!strcmp(n, "ntdll")) eos_ldr_set_stage(2);
-                else if (!strcmp(n, "kernel32")) eos_ldr_set_stage(3);
-                else tt_ldr_eos_restore();
-            }
-            after_dll(n, ctx);
-        }
-    }
+    static const char *const base[] = { "ntdll", "kernel32", "kernelbase", "win32u", "user32", "gdi32" };
+    tt_builtin_file_back_dlls_cb(base, sizeof base / sizeof base[0], after_dll, ctx);
 }
 void tt_builtin_file_back_base_dlls(void) { tt_builtin_file_back_base_dlls_cb(nullptr, nullptr); }
 #endif

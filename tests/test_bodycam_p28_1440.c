@@ -396,21 +396,21 @@ static void check_x64_p28(HMODULE nt, int is_eos)
     CHECK((uint32_t)p28_call_kuser_ssn(0x2000u) == 0xC000001Cu, "table-2 SSN != STATUS_INVALID_SYSTEM_SERVICE");
 
     /* 2. Verify __wine_unix_call_dispatcher switches %rsp to %rcx (48 89 cc) -> movq %r8, %rdi (4c 89 c7)
-     *    -> callq *(%r10,%rdx,8) (41 ff 14 d2) with ZERO spliced cmpq $14 (48 83 fa 0e)! */
+     *    -> callq *(%r10,%rdx,8) (41 ff 14 d2), with Pass 29 cmpq $14 (48 83 fa 0e) OOB guard replacing the 1 MiB PROT_NONE .bss hole. */
     const uint8_t *ud = (const uint8_t *)(void *)*p_ud;
     static const uint8_t want_ud_hot[10] = {
         0x48, 0x89, 0xcc,             /* movq %rcx, %rsp */
         0x4c, 0x89, 0xc7,             /* movq %r8, %rdi */
         0x41, 0xff, 0x14, 0xd2,       /* callq *(%r10,%rdx,8) */
     };
-    static const uint8_t bad_cmp14[4] = { 0x48, 0x83, 0xfa, 0x0e };
+    static const uint8_t cmp14_pat[4] = { 0x48, 0x83, 0xfa, 0x0e };
     int hot_pos = -1, has_cmp14 = 0;
     for (int i = 171 + 16; i < 171 + 64; i++) {
         if (hot_pos < 0 && memcmp(ud + i, want_ud_hot, sizeof want_ud_hot) == 0) hot_pos = i;
-        if (memcmp(ud + i, bad_cmp14, sizeof bad_cmp14) == 0) has_cmp14 = 1;
+        if (memcmp(ud + i, cmp14_pat, sizeof cmp14_pat) == 0) has_cmp14 = 1;
     }
-    CHECK(hot_pos >= 171 + 16 && has_cmp14 == 0,
-          "__wine_unix_call_dispatcher hot movq %%rcx,%%rsp; movq %%r8,%%rdi; callq mismatch: pos=%d cmp14=%d",
+    CHECK(hot_pos >= 171 + 16 && has_cmp14 == 1,
+          "__wine_unix_call_dispatcher hot movq %%rcx,%%rsp; movq %%r8,%%rdi; callq / cmpq $14 mismatch: pos=%d cmp14=%d",
           hot_pos, has_cmp14);
 
     /* Live unixcall executes on SYSSTACK directly below TEB+0x378 */

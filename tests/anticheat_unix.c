@@ -728,7 +728,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
-                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28")) && hdr_ok && orig && p3 && gs_ok) {
+                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29")) && hdr_ok && orig && p3 && gs_ok) {
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
                     unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0, rbp = 0, rax = 0, rcx = 0, rdx = 0, r10 = 0;
                     unsigned int scid = 0;
@@ -960,6 +960,60 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                  dll, sp_pivot_ok, sdt_in_ntso, sig8_ok, ver_in_img);
                         v19_log_line(logp, line);
                     }
+                    if (getenv("TT_V19_LOG_P29")) {
+                        uintptr_t live_sp = (uintptr_t)&line;
+                        uintptr_t wf_addr = (uintptr_t)wf;
+                        unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
+                        unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
+                        int on_init_stk = (slim && sbase > slim && live_sp >= slim && live_sp < sbase) ? 1 : 0;
+                        int on_sys_stk  = (wf_addr && live_sp < wf_addr && (wf_addr - live_sp) < 0x40000u && !on_init_stk) ? 1 : 0;
+                        int frame_seeded = (wf && rip != 0ull && scid == 0x28u) ? 1 : 0;
+                        int sdt_dlsym_ok = 0, ucall14_ok = 0, no_prot_none = 1;
+                        void *nh = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;
+                        void *teb370 = *(void **)(gs + 0x370);
+                        if (nh && teb370) {
+                            void *const *st0 = *(void *const **)teb370;
+                            uintptr_t lim0 = *(const uintptr_t *)((const uint8_t *)teb370 + 0x10);
+                            if (st0 && lim0 > 0x50u) {
+                                void *d_mv = dlsym(nh, "NtMapViewOfSection");
+                                void *d_cl = dlsym(nh, "NtClose");
+                                void *d_av = dlsym(nh, "NtAllocateVirtualMemory");
+                                void *d_pv = dlsym(nh, "NtProtectVirtualMemory");
+                                if (d_mv && d_mv == st0[0x28] && d_cl && d_cl == st0[0x0f] &&
+                                    d_av && d_av == st0[0x18] && d_pv && d_pv == st0[0x50])
+                                    sdt_dlsym_ok = 1;
+                            }
+                            void *const *uf = (void *const *)dlsym(nh, "__wine_unix_call_funcs");
+                            if (uf) {
+                                int ok14 = 1;
+                                for (int ui = 0; ui < 14; ui++) {
+                                    if (!uf[ui]) ok14 = 0;
+                                    for (int uj = 0; uj < ui; uj++) if (uf[uj] == uf[ui]) ok14 = 0;
+                                }
+                                ucall14_ok = ok14;
+                            }
+                        }
+                        if (nh) dlclose(nh);
+                        FILE *mf = fopen("/proc/self/maps", "r");
+                        if (mf) {
+                            char ml[512];
+                            int prev_ntso = 0;
+                            while (fgets(ml, sizeof ml, mf)) {
+                                unsigned long long a = 0, b = 0;
+                                char perms[8] = "";
+                                if (sscanf(ml, "%llx-%llx %7s", &a, &b, perms) == 3) {
+                                    int is_ntso = strstr(ml, "/ntdll.so") != NULL;
+                                    if ((is_ntso || prev_ntso) && !strcmp(perms, "---p") && (b - a) >= 0x100000ull)
+                                        no_prot_none = 0;
+                                    prev_ntso = is_ntso;
+                                }
+                            }
+                            fclose(mf);
+                        }
+                        snprintf(line, sizeof line, "V19_P29 %s on_init_stk=%d on_sys_stk=%d frame_seeded=%d rip_ok=%d rsp_ok=%d sdt_dlsym_ok=%d ucall14_ok=%d no_prot_none=%d\n",
+                                 dll, on_init_stk, on_sys_stk, frame_seeded, rip_ok, rsp_ok, sdt_dlsym_ok, ucall14_ok, no_prot_none);
+                        v19_log_line(logp, line);
+                    }
                 }
                 if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate && p10_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
@@ -1031,6 +1085,37 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                 snprintf(line, sizeof line, "V19_REG_GEN_BEFORE_NTSO path=%s off=0x%lx len=0x%lx\n",
                          linkbuf, (unsigned long)off, (unsigned long)len);
                 v19_log_line(logp, line);
+            } else if (getenv("TT_V19_LOG_P29") && is_dll && armed && fixed && orig && p3 && off == 0) {
+                static const char *const gui_dlls[3] = { "/win32u.dll", "/user32.dll", "/gdi32.dll" };
+                const char *gdll = NULL;
+                for (int gi = 0; gi < 3; gi++) {
+                    size_t gl = strlen(gui_dlls[gi]);
+                    if ((size_t)rl >= gl && strncasecmp(linkbuf + (size_t)rl - gl, gui_dlls[gi], gl) == 0) {
+                        gdll = gui_dlls[gi] + 1;
+                        break;
+                    }
+                }
+                unsigned long gs = 0;
+                if (gdll && syscall(SYS_arch_prctl, ARCH_GET_GS, &gs) == 0 && gs) {
+                    char gline[256];
+                    uintptr_t live_sp = (uintptr_t)&gline;
+                    uint8_t *wf = *(uint8_t **)(gs + 0x378);
+                    uintptr_t wf_addr = (uintptr_t)wf;
+                    unsigned long long sbase = *(const unsigned long long *)(gs + 0x08);
+                    unsigned long long slim  = *(const unsigned long long *)(gs + 0x10);
+                    unsigned long long rip = 0;
+                    unsigned int scid = 0;
+                    if (wf) {
+                        memcpy(&rip, wf + 0x70, 8);
+                        memcpy(&scid, wf + 0xb0, 4);
+                    }
+                    int on_init_stk = (slim && sbase > slim && live_sp >= slim && live_sp < sbase) ? 1 : 0;
+                    int on_sys_stk  = (wf_addr && live_sp < wf_addr && (wf_addr - live_sp) < 0x40000u && !on_init_stk) ? 1 : 0;
+                    int frame_seeded = (wf && rip != 0ull && scid == 0x28u) ? 1 : 0;
+                    snprintf(gline, sizeof gline, "V19_P29_GUI %s on_init_stk=%d on_sys_stk=%d frame_seeded=%d\n",
+                             gdll, on_init_stk, on_sys_stk, frame_seeded);
+                    v19_log_line(logp, gline);
+                }
             } else if (is_exe && armed && fixed && orig && !p3 && caller_ntso && prot == (PROT_READ | PROT_WRITE)) {
                 uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
                 size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);

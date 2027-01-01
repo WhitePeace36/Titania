@@ -1012,13 +1012,13 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             extern void tt_vm_release_eos_windows(void);   /* kernel32_vm.cpp */
             tt_vm_release_eos_windows();
         }
-        extern void tt_builtin_file_back_base_dlls_cb(void (*after_dll)(const char *, void *), void *ctx);   /* loader.cpp */
+        extern void tt_builtin_file_back_dlls_cb(const char *const *dlls, size_t n, void (*after_dll)(const char *, void *), void *ctx);   /* loader.cpp */
         struct after_ctx { const std::string *dir; bool *sigs_unblocked; };
         after_ctx actx = { &udir, &sigs_unblocked };
         auto after_core_dll = [](const char *n, void *ctx) {
             const after_ctx *c = (const after_ctx *)ctx;
             if (!strcmp(n, "ntdll")) {
-                /* Match Proton's exact post-ntdll.dll sequence before kernel32.dll:
+                /* Match Proton's exact post-ntdll.dll sequence before kernel32.dll (on initial Linux stack, TEB+0x378 unseeded):
                  * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> 9+SIGSYS rt_sigaction via ntdll.so ->
                  * arch_prctl(ARCH_SET_GS, teb) via ntdll.so -> SUD prctl via ntdll.so -> sigprocmask(UNBLOCK, 0x10012a07). */
                 extern void tt_syscall_replay_eos_dispatcher_page(void);   /* syscall.cpp */
@@ -1038,10 +1038,6 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&unb, s);
                 eos_sigprocmask(SIG_UNBLOCK, &unb, NULL);
                 if (c && c->sigs_unblocked) *c->sigs_unblocked = true;
-                if (tt_debug) {
-                    extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
-                    tt_eos_log_pre_k32(game_main_teb);
-                }
                 return;
             }
             const std::string *dir = c ? c->dir : nullptr;
@@ -1049,11 +1045,14 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             std::string so = *dir + "/" + n + ".so";
             if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
         };
+        /* Phase 1: ntdll.dll file-back + 0x7FFE1000/rt_sigaction/SET_GS/SUD/SIG_UNBLOCK on initial Linux stack with TEB+0x378 unseeded. */
+        static const char *const ntdll_only[] = { "ntdll" };
+        static const char *const k32_kb[] = { "kernel32", "kernelbase" };
+        static const char *const gui_dlls[] = { "win32u", "user32", "gdi32" };
+        tt_builtin_file_back_dlls_cb(ntdll_only, 1, gs_borrowed ? +after_core_dll : nullptr, &actx);
+        /* Phase 2: seed Wine 11.23 NtMapViewOfSection syscall_frame at TEB+0x378 and pivot %rsp onto SYSSTACK
+         * STRICTLY around kernel32.dll + kernelbase.dll (matching Proton where only k32/kb mmap inside NtMapViewOfSection). */
         if (gs_borrowed) {
-            /* Seed a live Wine 11.23 NtMapViewOfSection syscall_frame at TEB+0x378 around core DLL file-back
-             * (matching Proton where kernel32.dll/kernelbase.dll mmap runs inside NtMapViewOfSection).
-             * __wine_syscall_dispatcher applies `subq $0xb, 0x70(%rcx)` so frame->rip points at stub+0x14
-             * (the `c3` immediately after `0f 05` `syscall`), and [frame->rsp] holds an in-ntdll.dll return PC. */
             uint8_t *teb = (uint8_t *)game_main_teb;
             uint8_t *frame = *(uint8_t **)(teb + 0x378);
             if (frame) {
@@ -1097,13 +1096,26 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
             struct fb_pivot_ctx { void (*after)(const char *, void *); void *ctx; } pctx = { +after_core_dll, &actx };
             auto run_fb = [](void *p) {
                 const fb_pivot_ctx *c = (const fb_pivot_ctx *)p;
-                tt_builtin_file_back_base_dlls_cb(c->after, c->ctx);
+                if (tt_debug) {
+                    extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
+                    tt_eos_log_pre_k32(game_main_teb);
+                }
+                static const char *const k32_kb_inner[] = { "kernel32", "kernelbase" };
+                tt_builtin_file_back_dlls_cb(k32_kb_inner, 2, c->after, c->ctx);
             };
             tt_eos_call_on_stack((void *)((uintptr_t)(seeded_frame - 0x40u) & ~(uintptr_t)15u), +run_fb, &pctx);
+            memcpy(seeded_frame, saved_frame, sizeof saved_frame);
+            seeded_frame = nullptr;
         } else {
-            tt_builtin_file_back_base_dlls_cb(gs_borrowed ? +after_core_dll : nullptr, &actx);
+            if (gs_borrowed && tt_debug) {
+                extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
+                tt_eos_log_pre_k32(game_main_teb);
+            }
+            tt_builtin_file_back_dlls_cb(k32_kb, 2, gs_borrowed ? +after_core_dll : nullptr, &actx);
         }
+        /* Phase 3: restore full LDR + file-back GUI DLLs on initial Linux stack with TEB+0x378 unseeded. */
         tt_ldr_eos_restore();
+        tt_builtin_file_back_dlls_cb(gui_dlls, 3, nullptr, nullptr);
         if (gs_borrowed) {
             uint8_t *teb = (uint8_t *)game_main_teb;
             if (seeded_frame) memcpy(seeded_frame, saved_frame, sizeof saved_frame);

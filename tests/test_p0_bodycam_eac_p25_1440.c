@@ -417,7 +417,7 @@ static void check_x64_pass25(HMODULE nt, int is_eos, const char *wine_dir)
     CHECK(memcmp(sd, pat_s_prolog, sizeof pat_s_prolog) == 0, "__wine_syscall_dispatcher Wine 11.23 prologue mismatch");
     CHECK(find_bytes(sd, 256, pat_gs30_r13, sizeof pat_gs30_r13) != NULL, "__wine_syscall_dispatcher missing mov %%gs:0x30, %%r13");
     CHECK(find_bytes(sd, 256, pat_sel_0, sizeof pat_sel_0) != NULL, "__wine_syscall_dispatcher missing movb $0, 0x340(%%r13)");
-    CHECK(find_bytes(sd, 256, pat_sel_1, sizeof pat_sel_1) != NULL, "__wine_syscall_dispatcher missing movb $1, 0x340(%%r13)");
+    CHECK(find_bytes(sd, 640, pat_sel_1, sizeof pat_sel_1) != NULL, "__wine_syscall_dispatcher missing movb $1, 0x340(%%r13)");
 
     /* 3. Live syscall through __wine_syscall_dispatcher preserving r13 + updating TEB+0x340 */
     void *pClose = (void *)GetProcAddress(nt, "NtClose");

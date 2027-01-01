@@ -10641,7 +10641,7 @@ try:
     ltxt = open(lg).read() if os.path.exists(lg) else ""
     if rp25.returncode != 0:
         fail("--eos-p25 failed rc=%d out=%r err=%r log=%r" % (rp25.returncode, rp25.stdout, rp25.stderr, ltxt))
-    for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+    for dll in ("kernel32.dll", "kernelbase.dll"):
         want = "V19_P25 %s frame=1 cs=0x33 ss=0x2b rip_ok=1 rsp_ok=1 scid=0x28 efl=0x202" % dll
         if want not in ltxt:
             fail("missing %r in P25 v19 log: %r" % (want, ltxt))
@@ -10983,6 +10983,79 @@ run "test_h75_p2_perf2_1440 (Hunt 75 Domain-3 Part B: H75-PRF-09 mshtml/dshow/qu
 run "test_h75_p1_dlk_1440 (Hunt 75 Domain-1 H75-DLK-01..09 + H75-DLK-P3-1..4 + H75-WSI-P3-01 + H75-PRF-06: nested_suspend across 25+ sites, combase OOM cycle, host-only dns/wmi/http hooks, d2d1_effect FLock/g_bmpsrc, !tt_thread_has_teb & repush order, host-only dtors & local drains, gdeflate lock-free hw_threads)" "TEST_H75_P1_DLK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h75_p1_dlk_1440.exe
 run "test_h75_p0_av_core_1440 (Hunt 75 Domain-2 Part A: H75-AV-01..04/06/07/08/LIM-01 U8/u2w OOM & poke safety, sync/dns/security fail-closed, placement-new singletons, deque probes, locked STL)" "TEST_H75_P0_AV_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h75_p0_av_core_1440.exe
 run "test_h75_p1_av_lim_1440 (Hunt 75 Domain-2 Part B: H75-PRF-01 dirwatch wake, H75-AV-05/07/08/09 TOCTOU/STL/U8 OOM guards, H75-LIM-01 artificial cap removal across 37 files)" "TEST_H75_P1_AV_LIM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h75_p1_av_lim_1440.exe
+run "test_bodycam_p29_1440 (Bodycam Pass 29: ntdll.so .data.rel.ro pre-constructor tables + zero PROT_NONE hole + cmpq \$14 OOB guard, k32/kb-only SYSSTACK pivot & unseeded ntdll/GUI TEB+0x378, dlsym(ntdll.so,NtFoo)==wine_sdt[0].service_table[ssn])" "TEST_BODYCAM_P29_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+ntso = os.path.abspath("../ntdll.so")
+sec_out = subprocess.check_output(["readelf", "-SW", ntso], text=True)
+sec_idx = {}
+for line in sec_out.splitlines():
+    m = re.match(r"\s*\[\s*(\d+)\]\s+(\S+)", line)
+    if m: sec_idx[m.group(2)] = m.group(1)
+if ".data.rel.ro" not in sec_idx: fail("ntdll.so missing .data.rel.ro section")
+if ".bss.zz_ucall_guard" in sec_idx: fail("ntdll.so still has .bss.zz_ucall_guard")
+sym_out = subprocess.check_output(["readelf", "-sW", ntso], text=True)
+sym_sec = {}
+for line in sym_out.splitlines():
+    parts = line.split()
+    if len(parts) >= 8 and parts[0].endswith(":"):
+        sym_sec[parts[7]] = parts[6]
+if "ntdll_so_init" in sym_sec or "__tt_ucall_guard" in sym_sec:
+    fail("ntdll.so still has constructor/guard symbols")
+relro_idx = sec_idx[".data.rel.ro"]
+if sym_sec.get("__wine_unix_call_funcs") != relro_idx:
+    fail("__wine_unix_call_funcs not in .data.rel.ro: got %r want %r" % (sym_sec.get("__wine_unix_call_funcs"), relro_idx))
+if x64:
+    for nm in ("__tt_wine_sdt", "nt_service_table", "w32_service_table"):
+        if sym_sec.get(nm) != relro_idx:
+            fail("%s not in .data.rel.ro: got %r want %r" % (nm, sym_sec.get(nm), relro_idx))
+    rel_out = subprocess.check_output(["readelf", "-rW", ntso], text=True)
+    if rel_out.count("R_X86_64_RELATIVE") < 2000:
+        fail("expected >= 2000 R_X86_64_RELATIVE dynamic relocations in ntdll.so")
+    if "R_X86_64_64" in rel_out:
+        fail("unexpected interposable R_X86_64_64 relocation in ntdll.so")
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p29_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p29"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p29 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_BODYCAM_P29_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p29-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    ep29 = base_env.copy()
+    ep29.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_STRICT_P6": "1", "TT_V19_STRICT_P10": "1", "TT_V19_LOG_P29": "1"})
+    rp29 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p29"],
+                          env=ep29, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    if rp29.returncode != 0:
+        fail("--eos-p29 failed rc=%d out=%r err=%r log=%r" % (rp29.returncode, rp29.stdout, rp29.stderr, ltxt))
+    want_nt = "V19_P29 ntdll.dll on_init_stk=1 on_sys_stk=0 frame_seeded=0 rip_ok=0 rsp_ok=0 sdt_dlsym_ok=1 ucall14_ok=1 no_prot_none=1"
+    if want_nt not in ltxt:
+        fail("ntdll.dll P29 invariant failed (expected %r): %r" % (want_nt, ltxt))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        want = "V19_P29 %s on_init_stk=0 on_sys_stk=1 frame_seeded=1 rip_ok=1 rsp_ok=1 sdt_dlsym_ok=1 ucall14_ok=1 no_prot_none=1" % dll
+        if want not in ltxt:
+            fail("%s P29 invariant failed (expected %r): %r" % (dll, want, ltxt))
+    if "V19_P29_GUI " in ltxt:
+        for ln in ltxt.splitlines():
+            if ln.startswith("V19_P29_GUI ") and "on_init_stk=1 on_sys_stk=0 frame_seeded=0" not in ln:
+                fail("GUI DLL still pivoted/seeded: %r" % ln)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P29_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

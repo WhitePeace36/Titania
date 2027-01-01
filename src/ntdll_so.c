@@ -97,6 +97,7 @@ int __tt_ntdll_sigaction(int sig, const struct sigaction *act, struct sigaction 
         return fn ? fn args : 0xC0000002u; \
     }
 
+#ifndef __x86_64__
 FWD_NT(NtClose, (void *h), (h))
 FWD_NT(NtCreateKey, (void **k, unsigned int a, void *oa, unsigned int ti, void *cls, unsigned int o, unsigned int *d), (k, a, oa, ti, cls, o, d))
 FWD_NT(NtSetValueKey, (void *k, const void *n, unsigned int ti, unsigned int t, const void *d, unsigned int s), (k, n, ti, t, d, s))
@@ -108,6 +109,7 @@ FWD_NT(NtQueryPerformanceCounter, (void *c, void *f), (c, f))
 FWD_NT(NtQueryInformationToken, (void *t, int c, void *b, unsigned int l, unsigned int *r), (t, c, b, l, r))
 FWD_NT(NtQueryInformationProcess, (void *p, int c, void *b, unsigned int l, unsigned int *r), (p, c, b, l, r))
 FWD_NT(NtOpenProcess, (void **h, unsigned int a, const void *oa, const void *cid), (h, a, oa, cid))
+#endif
 FWD_NT(RtlUTF8ToUnicodeN, (WCHAR *d, unsigned int dl, unsigned int *r, const char *s, unsigned int sl), (d, dl, r, s, sl))
 FWD_NT(RtlUnicodeToUTF8N, (char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl), (d, dl, r, s, sl))
 FWD_NT(ntdll_get_unix_file_name, (const WCHAR *nt, char **u, unsigned int disp), (nt, u, disp))
@@ -138,7 +140,7 @@ void *PsGetCurrentThreadId(void)
 }
 #ifdef __x86_64__
 typedef struct {
-    void **service_table;
+    void *const *service_table;
     void *counter_table;
     uintptr_t service_limit;
     const uint8_t *arg_table;
@@ -176,15 +178,70 @@ __attribute__((used, visibility("hidden"))) const uint8_t __tt_nt_tail_flags[TT_
     [TT_SSN_NtRaiseException]   = 1,
     [TT_SSN_NtSetContextThread] = 1,
 };
-static void *nt_service_table[TT_NT_NSYS];
-static void *w32_service_table[TT_W32_NW32];
-static tt_wine_sdt_t __tt_wine_sdt[4];
+#define TT_SYSCALL(n, name, a) extern void __tt_nt_stub_##name(void) __attribute__((visibility("hidden")));
+#define TT_SYSCALL_NOSTUB(n, name, a) extern void __tt_nt_stub_##name(void) __attribute__((visibility("hidden")));
+#include "syscall_table.inc"
+#undef TT_SYSCALL
+#undef TT_SYSCALL_NOSTUB
+#define TT_WIN32U(name, a) extern void __tt_w32_stub_##name(void) __attribute__((visibility("hidden")));
+#include "win32u_table.inc"
+#undef TT_WIN32U
+__asm__(
+    ".pushsection .text\n"
+#define TT_SYSCALL(n, name, a) \
+    ".p2align 4\n" \
+    ".globl " #name "\n" \
+    ".type " #name ",@function\n" \
+    ".globl __tt_nt_stub_" #name "\n" \
+    ".hidden __tt_nt_stub_" #name "\n" \
+    #name ":\n" \
+    "__tt_nt_stub_" #name ":\n" \
+    "    movl $" #n ", %eax\n" \
+    "    jmp __tt_nt_svc_common\n" \
+    ".size " #name ", . - " #name "\n"
+#define TT_SYSCALL_NOSTUB(n, name, a) TT_SYSCALL(n, name, a)
+#include "syscall_table.inc"
+#undef TT_SYSCALL
+#undef TT_SYSCALL_NOSTUB
+    ".set __tt_w32_i, 0\n"
+#define TT_WIN32U(name, a) \
+    ".p2align 4\n" \
+    ".globl __tt_w32_stub_" #name "\n" \
+    ".hidden __tt_w32_stub_" #name "\n" \
+    ".type __tt_w32_stub_" #name ",@function\n" \
+    "__tt_w32_stub_" #name ":\n" \
+    "    movl $__tt_w32_i, %eax\n" \
+    "    jmp __tt_w32_svc_common\n" \
+    ".size __tt_w32_stub_" #name ", . - __tt_w32_stub_" #name "\n" \
+    ".set __tt_w32_i, __tt_w32_i + 1\n"
+#include "win32u_table.inc"
+#undef TT_WIN32U
+    ".popsection\n"
+);
+/* Statically initialized in .data.rel.ro so dynamic relocations populate all tables BEFORE _dl_debug_state. */
+static void *const nt_service_table[TT_NT_NSYS] = {
+#define TT_SYSCALL(n, name, a) [n] = (void *)&__tt_nt_stub_##name,
+#define TT_SYSCALL_NOSTUB(n, name, a) [n] = (void *)&__tt_nt_stub_##name,
+#include "syscall_table.inc"
+#undef TT_SYSCALL
+#undef TT_SYSCALL_NOSTUB
+};
+static void *const w32_service_table[TT_W32_NW32] = {
+#define TT_WIN32U(name, a) (void *)&__tt_w32_stub_##name,
+#include "win32u_table.inc"
+#undef TT_WIN32U
+};
+static const tt_wine_sdt_t __tt_wine_sdt[4] = {
+    { nt_service_table, NULL, TT_NT_NSYS, nt_arg_table },
+    { w32_service_table, NULL, TT_W32_NW32, w32_arg_table },
+    { NULL, NULL, 0, NULL },
+    { NULL, NULL, 0, NULL },
+};
 __attribute__((used, visibility("hidden"))) void *const *__tt_host_nt_table;
 __attribute__((used, visibility("hidden"))) void *const *__tt_host_w32_table;
 __attribute__((used, visibility("hidden"))) uint32_t __tt_host_nt_count;
 __attribute__((used, visibility("hidden"))) uint32_t __tt_host_w32_count;
 __attribute__((used, visibility("hidden"))) void *__tt_host_instr_fn;
-extern char __tt_nt_svc_stubs[], __tt_w32_svc_stubs[];
 static NTSTATUS uninit_syscall_dispatch(void) { return 0xC0000002u; }
 __attribute__((used, visibility("hidden"))) void *__tt_syscall_dispatch_target = (void *)uninit_syscall_dispatch;
 __attribute__((used, visibility("hidden"))) void *__tt_unix_call_dispatch_target = (void *)uninit_syscall_dispatch;
@@ -292,6 +349,7 @@ __asm__(
     "    lock addq $1, __tt_syscall_disp_hits(%rip)\n"
     "2:  movq %r10, %rcx\n"
     "    callq *%r11\n"
+    "__tt_sc_call_ret:\n"
     "    movq %r14, %rsp\n"
     "    .cfi_endproc\n"
     ".size __wine_syscall_dispatcher, . - __wine_syscall_dispatcher\n"
@@ -336,6 +394,9 @@ __asm__(
     ".globl __tt_nt_svc_common\n.hidden __tt_nt_svc_common\n.type __tt_nt_svc_common,@function\n"
     "__tt_nt_svc_common:\n"
     "    .cfi_startproc\n"
+    "    leaq __tt_sc_call_ret(%rip), %r10\n"
+    "    cmpq (%rsp), %r10\n"
+    "    jne .Lsvc_direct\n"
     "    cmpl __tt_host_nt_count(%rip), %eax\n"
     "    jae .Lsvc_bad\n"
     "    movq __tt_host_nt_table(%rip), %r11\n"
@@ -351,6 +412,9 @@ __asm__(
     ".Lsvc_w32:\n"
     ".globl __tt_w32_svc_common\n.hidden __tt_w32_svc_common\n"
     "__tt_w32_svc_common:\n"
+    "    leaq __tt_sc_call_ret(%rip), %r10\n"
+    "    cmpq (%rsp), %r10\n"
+    "    jne .Lsvc_w32_direct\n"
     "    cmpl __tt_host_w32_count(%rip), %eax\n"
     "    jae .Lsvc_bad\n"
     "    movq __tt_host_w32_table(%rip), %r11\n"
@@ -422,6 +486,27 @@ __asm__(
     "    pushq 0x80(%r10)\n"
     "    popfq\n"
     "    jmpq *%r11\n"
+    ".Lsvc_direct:\n"
+    "    cmpl __tt_host_nt_count(%rip), %eax\n"
+    "    jae .Lsvc_bad\n"
+    "    movq __tt_host_nt_table(%rip), %r11\n"
+    "    testq %r11, %r11\n"
+    "    jz .Lsvc_bad\n"
+    "    movq (%r11,%rax,8), %r11\n"
+    "    testq %r11, %r11\n"
+    "    jz .Lsvc_bad\n"
+    "    jmpq *%r11\n"
+    ".Lsvc_w32_direct:\n"
+    "    cmpl __tt_host_w32_count(%rip), %eax\n"
+    "    jae .Lsvc_bad\n"
+    "    movq __tt_host_w32_table(%rip), %r11\n"
+    "    testq %r11, %r11\n"
+    "    jz .Lsvc_bad\n"
+    "    movq (%r11,%rax,8), %r11\n"
+    "    testq %r11, %r11\n"
+    "    jz .Lsvc_bad\n"
+    "    orl $0x1000, %eax\n"
+    "    jmpq *%r11\n"
     ".Lsvc_bad:\n"
     "    movl $0xC000001C, %eax\n"
     "    ret\n"
@@ -474,7 +559,9 @@ __asm__(
     "    subq $0x300, %rcx\n"
     "    movq %rcx, 0x378(%r13)\n"
     "    movl %edx, %edx\n"
-    "    movq %rcx, %rsp\n"
+    "    cmpq $14, %rdx\n"
+    "    jae 8f\n"
+    "2:  movq %rcx, %rsp\n"
     "    movq %r8, %rdi\n"
     "__tt_ucall_call_site:\n"
     "    callq *(%r10,%rdx,8)\n"
@@ -527,6 +614,10 @@ __asm__(
     "    movq %r10, %rcx\n"
     "    movq __tt_unix_call_dispatch_target(%rip), %r11\n"
     "    jmpq *%r11\n"
+    "8:  leaq __wine_unix_call_funcs(%rip), %rax\n"
+    "    cmpq %rax, %r10\n"
+    "    je __tt_ucall_fallback\n"
+    "    jmp 2b\n"
     "    .cfi_endproc\n"
     ".size __wine_unix_call_dispatcher, . - __wine_unix_call_dispatcher\n"
     ".popsection\n"
@@ -659,86 +750,8 @@ static NTSTATUS unixcall_compat_wine_nt_to_unix_file_name(void *args)
     __atomic_fetch_add(&ucall_hits_0xd, 1, __ATOMIC_RELAXED);
     return invoke_host_ucall(0xdu, args);
 }
-/* Proton 11 unix ntdll.so 14-slot non-aliased __wine_unix_call_funcs table (slots 0x2,0x7,0x8,0x9,0xa,0xd wired to host). */
-#ifdef __x86_64__
-__asm__(
-    ".pushsection .bss.zz_ucall_guard,\"aw\",@nobits\n"
-    ".p2align 12\n"
-    ".globl __tt_ucall_page\n.hidden __tt_ucall_page\n"
-    "__tt_ucall_page:\n"
-    "    .space 4096 - 112\n"
-    ".globl __wine_unix_call_funcs\n"
-    ".type __wine_unix_call_funcs,@object\n"
-    "__wine_unix_call_funcs:\n"
-    "    .space 112\n"
-    ".size __wine_unix_call_funcs, 112\n"
-    ".globl __tt_ucall_guard\n.hidden __tt_ucall_guard\n"
-    "__tt_ucall_guard:\n"
-    "    .space 0x100000\n"
-    ".popsection\n"
-);
-extern const void *__wine_unix_call_funcs[14];
-extern char __tt_ucall_page[], __tt_ucall_guard[];
-static __attribute__((constructor, noinline)) void ntdll_so_init(void)
-{
-    __asm__(
-        ".pushsection .text\n"
-        ".p2align 4\n"
-        ".globl __tt_nt_svc_stubs\n.hidden __tt_nt_svc_stubs\n"
-        "__tt_nt_svc_stubs:\n"
-        ".set __tt_nt_i, 0\n"
-        ".rept %c0\n"
-        "    .p2align 4\n"
-        "    movl $__tt_nt_i, %%eax\n"
-        "    jmp __tt_nt_svc_common\n"
-        "    .set __tt_nt_i, __tt_nt_i + 1\n"
-        ".endr\n"
-        ".p2align 4\n"
-        ".globl __tt_w32_svc_stubs\n.hidden __tt_w32_svc_stubs\n"
-        "__tt_w32_svc_stubs:\n"
-        ".set __tt_w32_i, 0\n"
-        ".rept %c1\n"
-        "    .p2align 4\n"
-        "    movl $__tt_w32_i, %%eax\n"
-        "    jmp __tt_w32_svc_common\n"
-        "    .set __tt_w32_i, __tt_w32_i + 1\n"
-        ".endr\n"
-        ".popsection\n"
-        :: "i"(TT_NT_NSYS), "i"(TT_W32_NW32)
-    );
-    for (unsigned i = 0; i < TT_NT_NSYS; i++)
-        nt_service_table[i] = (void *)(__tt_nt_svc_stubs + (size_t)i * 16u);
-    for (unsigned i = 0; i < TT_W32_NW32; i++)
-        w32_service_table[i] = (void *)(__tt_w32_svc_stubs + (size_t)i * 16u);
-    __tt_wine_sdt[0].service_table = nt_service_table;
-    __tt_wine_sdt[0].counter_table = NULL;
-    __tt_wine_sdt[0].service_limit = TT_NT_NSYS;
-    __tt_wine_sdt[0].arg_table = nt_arg_table;
-    __tt_wine_sdt[1].service_table = w32_service_table;
-    __tt_wine_sdt[1].counter_table = NULL;
-    __tt_wine_sdt[1].service_limit = TT_W32_NW32;
-    __tt_wine_sdt[1].arg_table = w32_arg_table;
-    static const void *const init_ucall[14] = {
-        (const void *)unixcall_load_so_dll,
-        (const void *)unixcall_unwind_builtin_dll,
-        (const void *)unixcall_wine_dbg_write,
-        (const void *)unixcall_wine_server_call,
-        (const void *)unixcall_fd_to_handle,
-        (const void *)unixcall_handle_to_fd,
-        (const void *)unixcall_spawnvp,
-        (const void *)unixcall_system_time_precise,
-        (const void *)unixcall_wine_get_unix_env,
-        (const void *)unixcall_wine_set_unix_env,
-        (const void *)unixcall_wine_dbg_ftrace,
-        (const void *)unixcall_steamclient_setup_trampolines,
-        (const void *)unixcall_debugstr_pc,
-        (const void *)unixcall_compat_wine_nt_to_unix_file_name,
-    };
-    for (unsigned i = 0; i < 14u; i++) __wine_unix_call_funcs[i] = init_ucall[i];
-    (void)syscall(SYS_mprotect, __tt_ucall_page, (size_t)4096, PROT_READ);
-    (void)syscall(SYS_mprotect, __tt_ucall_guard, (size_t)0x100000, PROT_NONE);
-}
-#else
+/* Proton 11 unix ntdll.so 14-slot non-aliased __wine_unix_call_funcs table in .data.rel.ro
+ * (populated by dynamic relocations before _dl_debug_state; slots 0x2,0x7,0x8,0x9,0xa,0xd wired to host). */
 const void *const __wine_unix_call_funcs[14] = {
     (const void *)unixcall_load_so_dll,
     (const void *)unixcall_unwind_builtin_dll,
@@ -755,7 +768,6 @@ const void *const __wine_unix_call_funcs[14] = {
     (const void *)unixcall_debugstr_pc,
     (const void *)unixcall_compat_wine_nt_to_unix_file_name,
 };
-#endif
 unsigned int ntdll_umbstowcs(const char *src, unsigned int srclen, WCHAR *dst, unsigned int dstlen)
 {
     static void *slot_;
@@ -859,9 +871,14 @@ void RtlInitCodePageTable(uint16_t *p, void *t) { (void)p; (void)t; }
 NTSTATUS RtlCustomCPToUnicodeN(void *cp, WCHAR *d, unsigned int dl, unsigned int *r, const char *s, unsigned int sl) { (void)cp; (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
 NTSTATUS RtlUnicodeToCustomCPN(void *cp, char *d, unsigned int dl, unsigned int *r, const WCHAR *s, unsigned int sl) { (void)cp; (void)d; (void)dl; (void)r; (void)s; (void)sl; return 0xC0000002u; }
 
-/* ---- Proton 11.0 unix ntdll.so Nt* syscall exports ---- */
+/* ---- Proton 11.0 unix ntdll.so non-syscall / i386 Nt* exports ---- */
 #define STUB_NT(name) __attribute__((noinline)) NTSTATUS name(void) { __asm__ __volatile__(""); return 0xC0000002u; }
 
+STUB_NT(NtGetTickCount)
+STUB_NT(PsCreateSystemThread)
+STUB_NT(PsTerminateSystemThread)
+
+#ifndef __x86_64__
 STUB_NT(NtAcceptConnectPort)
 STUB_NT(NtAccessCheck)
 STUB_NT(NtAccessCheckAndAuditAlarm)
@@ -951,7 +968,6 @@ STUB_NT(NtGetCurrentProcessorNumber)
 STUB_NT(NtGetNextProcess)
 STUB_NT(NtGetNextThread)
 STUB_NT(NtGetNlsSectionPtr)
-STUB_NT(NtGetTickCount)
 STUB_NT(NtGetWriteWatch)
 STUB_NT(NtImpersonateAnonymousToken)
 STUB_NT(NtImpersonateClientOfPort)
@@ -1111,6 +1127,5 @@ STUB_NT(NtWriteFile)
 STUB_NT(NtWriteFileGather)
 STUB_NT(NtWriteRequestData)
 STUB_NT(NtWriteVirtualMemory)
-STUB_NT(PsCreateSystemThread)
-STUB_NT(PsTerminateSystemThread)
 STUB_NT(NtYieldExecution)
+#endif

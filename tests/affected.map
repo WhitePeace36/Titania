@@ -29603,3 +29603,11 @@ src/version.cpp                        ^test_h75_p1_av_lim_1440\b
 src/win32u_ext.cpp                     ^test_h75_p1_av_lim_1440\b
 src/ws2_32_ws1.cpp                     ^test_h75_p1_av_lim_1440\b
 tests/test_h75_p1_av_lim_1440.c        ^test_h75_p1_av_lim_1440\b
+src/ntdll_so.c                         ^test_bodycam_p29_1440\b
+src/anticheat.cpp                      ^test_bodycam_p29_1440\b
+src/loader.cpp                         ^test_bodycam_p29_1440\b
+src/unixlib.cpp                        ^test_bodycam_p29_1440\b
+src/fiber.cpp                          ^test_bodycam_p29_1440\b
+src/seh.cpp                            ^test_bodycam_p29_1440\b
+tests/anticheat_unix.c                 ^test_bodycam_p29_1440\b
+tests/test_bodycam_p29_1440.c          ^test_bodycam_p29_1440\b
