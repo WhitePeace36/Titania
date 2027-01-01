@@ -2119,8 +2119,7 @@ public:
         session_release(self->run_sess_);
         self->run_sess_ = nullptr;
         self->set_session_running(false, true);
-        delete self->late_;
-        self->late_ = nullptr;
+        if (self->late_) { self->late_->close(); delete self->late_; self->late_ = nullptr; }
         tt_audio_be::Stream *st = __atomic_exchange_n(&self->stream_, nullptr, __ATOMIC_ACQ_REL);
         if (st) { st->close(); delete st; }
         free(self->ring_);
@@ -2864,6 +2863,7 @@ private:
             if (!(late_ = open_server(false))) { late_next_ = now + 200000; return; }   /* the sink is told, the connection is complete in some ms */
         }
         if (late_->is_invalidated()) {   /* refused: again after 1 s, 2 s, then every 4 s */
+            late_->close();
             delete late_;
             late_ = nullptr;
             late_next_ = now_100ns() + late_pause_;

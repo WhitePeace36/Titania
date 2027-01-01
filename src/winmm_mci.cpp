@@ -1686,11 +1686,13 @@ MCIERROR start_recorder(Device *d, double limit_ms)
         }
         pthread_cond_broadcast(&dev->cv);
     }, /*at_end=*/true);
-    l.unlock();
-    DWORD err;
-    HANDLE th = tt_thread_create_native((void *)recorder_thread, st, &err);
-    tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
+    bool ok = false;
     {
+        tt::NoStop ns;
+        l.unlock();
+        DWORD err;
+        HANDLE th = tt_thread_create_native((void *)recorder_thread, st, &err);
+        tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
         tt::ScopedLock l2(d->lock);
         d->starting = false;
         if (!th) {
@@ -1698,18 +1700,19 @@ MCIERROR start_recorder(Device *d, double limit_ms)
             d->running = false;
             d->recording = false;
             d->out = d->out_event = nullptr;
-            start_u.end();
-            pthread_cond_broadcast(&d->cv);
-            l2.unlock();
-            delete st;
-            ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
-            K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
-            return MCIERR_OUT_OF_MEMORY;
+        } else {
+            d->thread = th;
+            d->thread_obj = th_obj;
+            ok = true;
         }
-        d->thread = th;
-        d->thread_obj = th_obj;
         start_u.end();
         pthread_cond_broadcast(&d->cv);
+    }
+    if (!ok) {
+        delete st;
+        ((UINT (WINAPI *)(HANDLE))wapi("waveInClose"))(wi);
+        K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(ev);
+        return MCIERR_OUT_OF_MEMORY;
     }
     return 0;
 }
@@ -1893,35 +1896,40 @@ MCIERROR start_player(Device *d)
         }
         pthread_cond_broadcast(&dev->cv);
     }, /*at_end=*/true);
-    l.unlock();
-    DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
-    HANDLE th = tt_thread_create_native((void *)player, st, &err);
-    tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
+    bool ok = false;
+    bool is_pcm = false;
+    HANDLE out = nullptr, out_ev = nullptr;
     {
+        tt::NoStop ns;
+        l.unlock();
+        DWORD err;   /* (native: skips DLL_THREAD_ATTACH/DETACH so FreeLibrary teardown cannot deadlock on loader lock) */
+        HANDLE th = tt_thread_create_native((void *)player, st, &err);
+        tt_object *th_obj = th ? tt_handle_get(th, TT_OBJ_THREAD) : nullptr;
         tt::ScopedLock l2(d->lock);
         d->starting = false;
         if (!th) {
             d->waiters--;
             d->running = false;
-            bool is_pcm = d->pcm();
-            HANDLE out = d->out, out_ev = d->out_event;
+            is_pcm = d->pcm();
+            out = d->out; out_ev = d->out_event;
             d->out = d->out_event = nullptr;
-            start_u.end();
-            pthread_cond_broadcast(&d->cv);
-            l2.unlock();
-            delete st;
-            if (is_pcm) {
-                if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
-                if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
-            } else {
-                if (out) ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(out);
-            }
-            return MCIERR_OUT_OF_MEMORY;
+        } else {
+            d->thread = th;
+            d->thread_obj = th_obj;
+            ok = true;
         }
-        d->thread = th;
-        d->thread_obj = th_obj;
         start_u.end();
         pthread_cond_broadcast(&d->cv);
+    }
+    if (!ok) {
+        delete st;
+        if (is_pcm) {
+            if (out) ((UINT (WINAPI *)(HANDLE))wapi("waveOutClose"))(out);
+            if (out_ev) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(out_ev);
+        } else {
+            if (out) ((UINT (WINAPI *)(HANDLE))wapi("midiOutClose"))(out);
+        }
+        return MCIERR_OUT_OF_MEMORY;
     }
     return 0;
 }
@@ -2114,7 +2122,7 @@ bool stop_player_cmd(Device *&d, UINT id, bool abort_notify, tt::UnwindLock<tt::
     tt::UnwindUndo wait_undo(nullptr, retire_mci_waiter_unwind, /*at_end=*/true);
     {
         tt::ScopedLock l(d->lock);
-        if ((only_gen && d->play_gen != only_gen) || (!d->thread && !d->stopping)) return true;
+        if ((only_gen && d->play_gen != only_gen) || (!d->thread && !d->stopping && !d->starting)) return true;
         d->waiters++;
         wait_undo.held(d);
     }

@@ -1741,6 +1741,7 @@ bool ensure_server(void)
     std::string path;
     int fd = -1;
     tt::UnwindUndo start_u(nullptr, server_start_undo, /*at_end=*/true);
+    bool started = false;
     {
         tt::ScopedLock l(server_lock);
         while (server_starting && !server_started) tt_cond_wait_look(&server_cv, &server_lock);
@@ -1762,31 +1763,37 @@ bool ensure_server(void)
         wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         server_starting = true;
         start_u.held((void *)1);
-    }
-    DWORD err;   /* unlocked: never spawn thread or close handles under server_lock */
-    HANDLE t = tt_thread_create_internal(256 << 10, listener_thread, nullptr, 0, nullptr, &err);
-    if (!t) {
         {
-            tt::ScopedLock l(server_lock);
-            start_u.end();
-            if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
-            if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
-            server_starting = false;
-            pthread_cond_broadcast(&server_cv);
+            tt::NoStop ns;
+            l.unlock();
+            DWORD err;   /* unlocked: never spawn thread or close handles under server_lock */
+            HANDLE t = tt_thread_create_internal(256 << 10, listener_thread, nullptr, 0, nullptr, &err);
+            if (!t) {
+                tt::ScopedLock l2(server_lock);
+                start_u.end();
+                if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
+                if (listen_fd >= 0) { close(listen_fd); listen_fd = -1; }
+                server_starting = false;
+                pthread_cond_broadcast(&server_cv);
+            } else {
+                {
+                    tt::ScopedLock l2(server_lock);
+                    start_u.end();
+                    server_starting = false;
+                    __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
+                    pthread_cond_broadcast(&server_cv);
+                }
+                if (tt_object *tobj = tt_handle_get(t, TT_OBJ_THREAD)) {
+                    tt_handle_close_if(t, tobj);
+                    tt_object_release(tobj);
+                }
+                started = true;
+            }
         }
+    }
+    if (!started) {
         unlink(path.c_str());
         return false;
-    }
-    {
-        tt::ScopedLock l(server_lock);
-        start_u.end();
-        server_starting = false;
-        __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
-        pthread_cond_broadcast(&server_cv);
-    }
-    if (tt_object *tobj = tt_handle_get(t, TT_OBJ_THREAD)) {
-        tt_handle_close_if(t, tobj);
-        tt_object_release(tobj);
     }
     return true;
 }
