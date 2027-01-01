@@ -846,12 +846,6 @@ static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
  * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
-static std::vector<tt_joy_info> raw_joysticks(void)
-{
-    tt_joy_list_buf js;
-    if (!js.n) return {};
-    return std::vector<tt_joy_info>(js.data.get(), js.data.get() + js.n);
-}
 static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
 {
     if (sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
@@ -860,8 +854,8 @@ static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT
     if (!n || !tt_peek_copy(&cap, n, sizeof cap) || !tt_probe_write_range(n, sizeof *n, &pst)) {
         tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1;
     }
-    std::vector<tt_joy_info> js = raw_joysticks();
-    UINT count = 2 + (UINT)js.size();
+    tt_joy_list_buf js;
+    UINT count = 2 + (UINT)js.n;
     if (!l) {
         if (!tt_poke_copy(n, &count, sizeof count)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
         return 0;
@@ -881,7 +875,7 @@ static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT
     }
     out[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
     out[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
-    for (size_t i = 0; i < js.size(); i++) out[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
+    for (int i = 0; i < js.n; i++) out[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
     if (!tt_poke_copy(l, out, (size_t)count * sizeof *out)) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     return count;
 }

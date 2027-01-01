@@ -681,7 +681,7 @@ static HRESULT d3drm_make_array(const GUID &iid, const std::vector<ComBox<T>> &s
     tt::CallRefs refs;
     HeapVecPin<tt::IUnknown *> raw;
     if (!raw) return E_OUTOFMEMORY;
-    raw.vec().reserve(snap.size());
+    if (!tt::try_vec_grow(raw.vec(), snap.size())) return E_OUTOFMEMORY;
     for (const auto &e : snap) {
         if (e && e.get() && tt::com_addref_safe(e.get())) {
             refs.hold(e.get(), d3drm_rel_unk);
@@ -3842,29 +3842,31 @@ public:
                 }
             }
             if (oom) return E_OUTOFMEMORY;
-            std::string x = "xof 0302txt 0064\r\nMesh ";
-            if (!mname.empty()) { x += mname; x += " "; }
-            x += "{\r\n ";
+            tt::TryBuf x;
+            auto app_s = [&](const char *s) { return x.append(s, strlen(s)); };
+            if (!app_s("xof 0302txt 0064\r\nMesh ")) return E_OUTOFMEMORY;
+            if (!mname.empty() && (!x.append(mname.data(), mname.size()) || !x.append(" ", 1))) return E_OUTOFMEMORY;
+            if (!app_s("{\r\n ")) return E_OUTOFMEMORY;
             char num[128];
-            snprintf(num, sizeof(num), "%zu;\r\n", vs.size());
-            x += num;
+            int n = snprintf(num, sizeof(num), "%zu;\r\n", vs.size());
+            if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < vs.size(); ++i) {
-                snprintf(num, sizeof(num), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z,
-                         (i + 1 < vs.size()) ? "," : ";");
-                x += num;
+                n = snprintf(num, sizeof(num), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z,
+                             (i + 1 < vs.size()) ? "," : ";");
+                if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
             }
-            snprintf(num, sizeof(num), " %zu;\r\n", lfs.size());
-            x += num;
+            n = snprintf(num, sizeof(num), " %zu;\r\n", lfs.size());
+            if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < lfs.size(); ++i) {
-                snprintf(num, sizeof(num), " %zu;", lfs[i].vidx.size());
-                x += num;
+                n = snprintf(num, sizeof(num), " %zu;", lfs[i].vidx.size());
+                if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
                 for (size_t k = 0; k < lfs[i].vidx.size(); ++k) {
-                    snprintf(num, sizeof(num), "%u%s", lfs[i].vidx[k], (k + 1 < lfs[i].vidx.size()) ? "," : ";");
-                    x += num;
+                    n = snprintf(num, sizeof(num), "%u%s", lfs[i].vidx[k], (k + 1 < lfs[i].vidx.size()) ? "," : ";");
+                    if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
                 }
-                x += (i + 1 < lfs.size()) ? ",\r\n" : ";\r\n";
+                if (!app_s((i + 1 < lfs.size()) ? ",\r\n" : ";\r\n")) return E_OUTOFMEMORY;
             }
-            x += "}\r\n";
+            if (!app_s("}\r\n")) return E_OUTOFMEMORY;
             return tt_save_file(pbuf.data(), x.data(), x.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;   /* (inferred) */
         }
         HRESULT WINAPI Scale(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->scale_impl(x, y, z); }
@@ -5440,20 +5442,21 @@ public:
                 if (!tt::try_str_reserve(fname, f->st_.name.size())) return E_OUTOFMEMORY;
                 fname.assign(f->st_.name);
             }
-            std::string text;
-            text.reserve(fname.size() + 320);
-            text += "xof 0302txt 0064\r\nFrame ";
-            text += fname;
-            text += " {\r\n FrameTransformMatrix {\r\n  ";
+            tt::TryBuf text;
+            auto app_s = [&](const char *s) { return text.append(s, strlen(s)); };
+            if (!app_s("xof 0302txt 0064\r\nFrame ") ||
+                (!fname.empty() && !text.append(fname.data(), fname.size())) ||
+                !app_s(" {\r\n FrameTransformMatrix {\r\n  "))
+                return E_OUTOFMEMORY;
             for (int r = 0; r < 4; r++) {
                 for (int c = 0; c < 4; c++) {
                     char nb[64];
-                    snprintf(nb, sizeof(nb), "%.6f", m[r][c]);
-                    text += nb;
-                    if (r != 3 || c != 3) text += ',';
+                    int n = snprintf(nb, sizeof(nb), "%.6f", m[r][c]);
+                    if (n > 0 && !text.append(nb, (size_t)n)) return E_OUTOFMEMORY;
+                    if ((r != 3 || c != 3) && !text.append(",", 1)) return E_OUTOFMEMORY;
                 }
             }
-            text += ";;\r\n }\r\n}\r\n";
+            if (!app_s(";;\r\n }\r\n}\r\n")) return E_OUTOFMEMORY;
             return tt_save_file(pbuf.data(), text.data(), text.size()) ? D3DRMERR_BADFILE_ : D3DRM_OK_;   /* (inferred) */
         }
     } i2;
@@ -5513,7 +5516,7 @@ public:
                 tt::CallRefs refs;
                 HeapVecPin<tt::IUnknown *> out_vis;
                 if (!out_vis) return E_OUTOFMEMORY;
-                out_vis.vec().reserve(k);
+                if (!tt::try_vec_grow(out_vis.vec(), k)) return E_OUTOFMEMORY;
                 for (DWORD i = 0; i < k; i++) {
                     if (snap.vec()[i] && snap.vec()[i].get() && tt::com_addref_safe(snap.vec()[i].get())) {
                         refs.hold(snap.vec()[i].get(), d3drm_rel_unk);

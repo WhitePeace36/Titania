@@ -52,7 +52,7 @@ public:
     }
     static void close_handle_cb(void *p) { if (p) k32().CloseHandle((HANDLE)p); }
     static void release_com_cb(void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); }
-    static void destroy(CaptureBuffer *b)
+    static __attribute__((noinline, cold)) void WINAPI destroy(CaptureBuffer *b)
     {
         if (!b) return;
         if (b->thread && tt_process_only_exiter()) {
@@ -238,7 +238,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override
     {
-        return get_format(wfx, f, size, written);
+        return get_format(wfx.data(), (DWORD)wfx.size(), f, size, written);
     }
     HRESULT WINAPI GetStatus(DWORD *s) override
     {
@@ -442,20 +442,19 @@ public:
         b->silence = f.kind == K_U8 ? 0x80 : 0;
         if (b->silence) memset(b->mem, 0x80, b->len);
         b->flags = d.dwFlags & ~DSCBCAPS_CTRLFX;
-        b->wfx = wf_copy;
+        b->wfx = std::move(wf_copy);
         b->event = new_event();
         b->quit = new_event();
+        if (!b->event || !b->quit) { CaptureBuffer::destroy(b); return DSERR_OUTOFMEMORY; }
         /* WASAPI rejects a header whose nAvgBytesPerSec does not match the layout (E_INVALIDARG, like
          * Windows' engine); DirectSound capture accepts it and so do we: hand WASAPI a completed copy */
-        std::vector<BYTE> wf = std::move(wf_copy);
-        auto *wfp = (WAVEFORMATEX *)wf.data();
-        wfp->nAvgBytesPerSec = (DWORD)wfp->nBlockAlign * wfp->nSamplesPerSec;
         tt::AudioSpec &spec = b->keep.spec;
         spec.flow = 1;
         spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
         spec.rests = true;
         spec.dur = 200000;
-        memcpy(&spec.fmt, wf.data(), std::min(wf.size(), sizeof spec.fmt));
+        memcpy(&spec.fmt, b->wfx.data(), std::min(b->wfx.size(), sizeof spec.fmt));
+        spec.fmt.Format.nAvgBytesPerSec = (DWORD)spec.fmt.Format.nBlockAlign * spec.fmt.Format.nSamplesPerSec;
         spec.event = b->event;
         if (role < 0) { mm->AddRef(); spec.dev = mm; } else spec.role = role;
         HRESULT hr = spec.open(&b->client, (void **)&b->cap);

@@ -392,19 +392,27 @@ void normalize_format(std::vector<BYTE> &v)
     }
 }
 
-HRESULT WINAPI get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written)
+HRESULT WINAPI TT_NOSP get_format(const BYTE *data, DWORD need, WAVEFORMATEX *out, DWORD size, DWORD *written)
 {
-    if (written && !tt_mem_writable(written, sizeof(*written))) return DSERR_INVALIDPARAM;
-    DWORD need = (DWORD)f.size();
     if (out) {
-        if (size < need) { if (written) *written = 0; return DSERR_INVALIDPARAM; }
-        if (!tt_mem_writable(out, need)) return DSERR_INVALIDPARAM;
-        memcpy(out, f.data(), need);
-        if (written) *written = need;
+        if (size < need) {
+            if (written) {
+                DWORD z = 0;
+                (void)tt_probe_poke_copy(written, &z, sizeof(z));
+            }
+            return DSERR_INVALIDPARAM;
+        }
+        if (written) {
+            DWORD prev = 0;
+            if (!tt_probe_peek_copy(&prev, written, sizeof(prev)) || !tt_probe_poke_copy(written, &prev, sizeof(prev)))
+                return DSERR_INVALIDPARAM;
+        }
+        if (need && !tt_probe_poke_copy(out, data, need)) return DSERR_INVALIDPARAM;
+        if (written && !tt_probe_poke_copy(written, &need, sizeof(need))) return DSERR_INVALIDPARAM;
         return DS_OK_;
     }
     if (!written) return DSERR_INVALIDPARAM;
-    *written = need;
+    if (!tt_probe_poke_copy(written, &need, sizeof(need))) return DSERR_INVALIDPARAM;
     return DS_OK_;
 }
 
@@ -539,6 +547,7 @@ HRESULT Device::open(IMMDevice_ *dev, int role)
     f.wValidBitsPerSample = 32; f.dwChannelMask = mask; f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
     event = new_event();
     quit = new_event();
+    if (!event || !quit) return DSERR_OUTOFMEMORY;
     keep.spec.flags = 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */;
     keep.spec.dur = 200000;   /* 20 ms */
     keep.spec.fmt = f;
@@ -1495,14 +1504,35 @@ HRESULT WINAPI TT_NOSP Buffer::GetCurrentPosition(DWORD *play, DWORD *write)
     return DS_OK_;
 }
 
-HRESULT WINAPI Buffer::GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written)
+static __attribute__((noinline, cold)) HRESULT WINAPI get_format_large(Buffer *self, WAVEFORMATEX *f, DWORD size, DWORD *written)
 {
     std::vector<BYTE> snap;
     {
-        DsGuard l(dev->lock);
-        snap = primary ? dev->primary_fmt : wfx;
+        DsGuard l(self->dev->lock);
+        const std::vector<BYTE> &v = self->primary ? self->dev->primary_fmt : self->wfx;
+        if (!tt::try_vec_grow(snap, v.size())) return DSERR_OUTOFMEMORY;
+        snap.assign(v.begin(), v.end());
     }
-    return get_format(snap, f, size, written);
+    return get_format(snap.data(), (DWORD)snap.size(), f, size, written);
+}
+
+HRESULT WINAPI Buffer::GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written)
+{
+    BYTE sbuf[64];
+    DWORD need = 0;
+    bool large = false;
+    {
+        DsGuard l(dev->lock);
+        const std::vector<BYTE> &v = primary ? dev->primary_fmt : wfx;
+        if (__builtin_expect(v.size() > sizeof(sbuf), 0)) {
+            large = true;
+        } else {
+            need = (DWORD)v.size();
+            if (need) memcpy(sbuf, v.data(), need);
+        }
+    }
+    if (__builtin_expect(large, 0)) return get_format_large(this, f, size, written);
+    return get_format(sbuf, need, f, size, written);
 }
 
 HRESULT WINAPI TT_NOSP Buffer::GetVolume(LONG *v)

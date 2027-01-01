@@ -1396,14 +1396,28 @@ WINAPI MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b
         WCHAR *id = nullptr;
         if (!d || d->GetId(&id) != S_OK || !id) { if (d) d->Release(); return MMSYSERR_NODRIVER; }
         d->Release();
-        std::u16string s;
         bool iface = m == DRV_QUERYDEVICEINTERFACE || m == DRV_QUERYDEVICEINTERFACESIZE;
-        if (iface) s = u"\\\\?\\SWD#MMDEVAPI#";
-        s += (const char16_t *)id;
+        const char16_t *pre = iface ? u"\\\\?\\SWD#MMDEVAPI#" : u"";
+        const char16_t *suf = iface ? (flow == eRender_ ? u"#{e6327cad-dcec-4949-ae8a-991e976a79d2}"
+                                                        : u"#{2eef81be-33fa-4800-9670-1cd474972c3f}") : u"";
+        size_t pre_n = std::char_traits<char16_t>::length(pre);
+        size_t id_n = std::char_traits<char16_t>::length((const char16_t *)id);
+        size_t suf_n = std::char_traits<char16_t>::length(suf);
+        size_t total_ch = 0, need_bytes = 0;
+        if (!tt::checked_add(pre_n, id_n, &total_ch) || !tt::checked_add(total_ch, suf_n, &total_ch) ||
+            !tt::checked_add(total_ch, (size_t)1, &need_bytes) || !tt::checked_mul(need_bytes, sizeof(WCHAR), &need_bytes) ||
+            need_bytes > UINT32_MAX) {
+            tt_CoTaskMemFree(id);
+            return MMSYSERR_NOMEM;
+        }
+        ULONG need = (ULONG)need_bytes;
+        if (want_size) { tt_CoTaskMemFree(id); *(ULONG *)a = need; return MMSYSERR_NOERROR; }
+        std::u16string s;
+        if (!tt::try_str_reserve(s, total_ch)) { tt_CoTaskMemFree(id); return MMSYSERR_NOMEM; }
+        if (pre_n) s.append(pre, pre_n);
+        if (id_n) s.append((const char16_t *)id, id_n);
         tt_CoTaskMemFree(id);
-        if (iface) s += flow == eRender_ ? u"#{e6327cad-dcec-4949-ae8a-991e976a79d2}" : u"#{2eef81be-33fa-4800-9670-1cd474972c3f}";
-        ULONG need = (ULONG)((s.size() + 1) * sizeof(WCHAR));
-        if (want_size) { *(ULONG *)a = need; return MMSYSERR_NOERROR; }
+        if (suf_n) s.append(suf, suf_n);
         if (b < need || !tt_mem_writable((void *)a, need)) return MMSYSERR_INVALPARAM;
         memcpy((void *)a, s.c_str(), need);
         return MMSYSERR_NOERROR;
@@ -2595,6 +2609,10 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
     auto create_event = WAVE_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *));
     auto wait_multi = WAVE_API("kernel32", "WaitForMultipleObjects", DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD));
     HANDLE done = create_event(nullptr, FALSE, FALSE, nullptr), wo = nullptr;
+    if (!done) {
+        player_finish_cleanup(p, true, &exit_undo);
+        return FALSE;
+    }
     { tt::ScopedLock l(ps_lock); p->done_ev = done; }
     BOOL ok = tt_waveOutOpen(&wo, WAVE_MAPPER, p->fmt, (DWORD_PTR)done, 0, CALLBACK_EVENT) == MMSYSERR_NOERROR;
     if (ok) {
@@ -2657,6 +2675,7 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
             )) { delete p; return FALSE; }
         p->loop = (flags & SND_LOOP) && (flags & SND_ASYNC);
         p->stop = WAVE_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, TRUE, FALSE, nullptr);
+        if (!p->stop) { delete p; return FALSE; }
     }
     player *orphan = nullptr;
     tt::UnwindUndo spawn_undo(nullptr, ps_spawn_unwind, /*at_end=*/true);

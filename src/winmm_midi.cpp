@@ -796,7 +796,7 @@ void synth_release()
 enum PortKind { PORT_SYNTH = 0, PORT_VIRTUAL = 1, PORT_ALSA_SEQ = 2 };
 struct MidiPort {
     PortKind kind = PORT_SYNTH;
-    std::string name;
+    char name[32] = {};
     int alsa_client = -1;
     int alsa_port = -1;
 };
@@ -864,12 +864,18 @@ bool alsa_discovery_allowed()
 
 static bool try_push_midi_port(std::vector<MidiPort> &v, PortKind kind, const char *name, int cid, int pid)
 {
-    size_t len = name ? strlen(name) : 0u;
-    std::string s;
-    if (!tt::try_str_reserve(s, len)) return false;
-    if (len) s.assign(name, len);
     if (!tt::try_vec_grow(v, v.size() + 1)) return false;
-    v.push_back({ kind, std::move(s), cid, pid });
+    MidiPort p{};
+    p.kind = kind;
+    if (name) {
+        size_t len = strlen(name);
+        if (len >= sizeof(p.name)) len = sizeof(p.name) - 1;
+        memcpy(p.name, name, len);
+        p.name[len] = '\0';
+    }
+    p.alsa_client = cid;
+    p.alsa_port = pid;
+    v.push_back(p);
     return true;
 }
 
@@ -1555,7 +1561,6 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
         if (is_synth) synth_release();
         return reg_ok ? MMSYSERR_INVALPARAM : MMSYSERR_NOMEM;
     }
-    std::string().swap(port.name);
     callback(o, MOM_OPEN, 0);
     return MMSYSERR_NOERROR;
 }
@@ -1670,14 +1675,14 @@ void fill_caps(UINT dev, MIDIOUTCAPSW_ *c)
     c->wMid = 1;   /* MM_MICROSOFT */
     c->vDriverVersion = 0x0100;
     c->wChannelMask = 0xFFFF;
-    std::string label;
+    const char *label = "";
+    MidiPort p{};
     if (dev == MIDI_MAPPER) {
         c->wPid = 1 /* MM_MIDI_MAPPER */;
         c->wTechnology = 5 /* MOD_MAPPER */;
         c->dwSupport = 0x1 | 0x2;   /* MIDICAPS_VOLUME | MIDICAPS_LRVOLUME */
         label = "Microsoft MIDI Mapper";
     } else {
-        MidiPort p;
         get_out_port(dev, &p);
         if (p.kind == PORT_SYNTH) {
             c->wPid = 27 /* MM_MSFT_GENERIC_MIDISYNTH */;
@@ -1692,7 +1697,7 @@ void fill_caps(UINT dev, MIDIOUTCAPSW_ *c)
             label = p.name;
         }
     }
-    for (size_t i = 0; i < label.size() && i < 31; i++) c->szPname[i] = (WCHAR)(unsigned char)label[i];
+    for (size_t i = 0; label[i] && i < 31; i++) c->szPname[i] = (WCHAR)(unsigned char)label[i];
 }
 
 struct midi_mbi_t {
@@ -2181,7 +2186,7 @@ void fill_in_caps(UINT dev, MIDIINCAPSW_ *c)
     c->dwSupport = 0;
     MidiPort p;
     if (get_in_port(dev, &p)) {
-        for (size_t i = 0; i < p.name.size() && i < 31; i++) c->szPname[i] = (WCHAR)(unsigned char)p.name[i];
+        for (size_t i = 0; p.name[i] && i < 31; i++) c->szPname[i] = (WCHAR)(unsigned char)p.name[i];
     }
 }
 

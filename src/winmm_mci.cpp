@@ -161,7 +161,6 @@ template <class F, ApiLit Dll, ApiLit Name> inline F api() { return (F)api_slot_
 
 /* ------------------------------------------------------------------ strings (UTF-8 inside) */
 typedef std::string str;
-str from_w(const WCHAR *w) { return tt_u16_to_utf8(w); }
 std::vector<WCHAR> to_w(const str &s)
 {
     std::vector<WCHAR> w;
@@ -882,6 +881,7 @@ void post_notify(HWND h, WPARAM status, UINT id)
 HANDLE open_read(const str &path)
 {
     std::vector<WCHAR> w = to_w(path);
+    if (w.empty()) return INVALID_HANDLE_VALUE;
     return K32(HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "CreateFileW")(w.data(), 0x80000000, 1, nullptr, 3, 0, nullptr);
 }
 uint64_t file_size(HANDLE f) { DWORD hi = 0, lo = K32(DWORD (WINAPI *)(HANDLE, DWORD *), "GetFileSize")(f, &hi); return (uint64_t)hi << 32 | lo; }
@@ -939,6 +939,7 @@ MCIERROR load_media(Device *d)
 #ifdef TT_HAVE_FFMPEG
     if (!tt_av_load()) return MCIERR_CANNOT_LOAD_DRIVER;
     std::vector<WCHAR> w = to_w(d->element), full;
+    if (w.empty()) return MCIERR_OUT_OF_MEMORY;
     auto gfp = K32(DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **), "GetFullPathNameW");
     DWORD need = 1024;
     for (;;) {
@@ -952,13 +953,13 @@ MCIERROR load_media(Device *d)
         need = next;
     }
     if (K32(DWORD (WINAPI *)(const WCHAR *), "GetFileAttributesW")(full.data()) == 0xFFFFFFFF) return MCIERR_FILE_NOT_FOUND;
-    char *upath = tt_win_to_unix(from_w(full.data()).c_str());
+    std::string full_u8;
+    if (!tt_u16_to_utf8((const char16_t *)full.data(), full_u8)) return MCIERR_OUT_OF_MEMORY;
+    std::unique_ptr<char, decltype(&free)> upath(tt_win_to_unix(full_u8.c_str()), free);
     if (!upath) return MCIERR_FILE_NOT_FOUND;
-    str upath_keep = upath;
     AvSource *a = new (std::nothrow) AvSource;
-    if (!a) { free(upath); return MCIERR_OUT_OF_MEMORY; }
-    HRESULT hr = tt_av_open(upath, nullptr, &a->fc, &a->io);
-    free(upath);
+    if (!a) return MCIERR_OUT_OF_MEMORY;
+    HRESULT hr = tt_av_open(upath.get(), nullptr, &a->fc, &a->io);
     if (hr != S_OK) { delete a; return MCIERR_INVALID_FILE; }
     for (unsigned i = 0; i < a->fc->nb_streams; i++) {
         AVCodecParameters *cp = a->fc->streams[i]->codecpar;
@@ -974,7 +975,7 @@ MCIERROR load_media(Device *d)
         VideoSurfacePtr surf(new (std::nothrow) VideoSurface());
         if (!surf) { delete a; return MCIERR_OUT_OF_MEMORY; }
         VideoDec *vd = new (std::nothrow) VideoDec;
-        if (vd && vd->open(upath_keep.c_str(), surf)) {
+        if (vd && vd->open(upath.get(), surf)) {
             d->video_surf = surf;
             d->vdec = vd;
         } else {
@@ -1286,6 +1287,7 @@ MCIERROR open_output(Device *d)
 {
     if (d->pcm()) {
         d->out_event = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        if (!d->out_event) return MCIERR_OUT_OF_MEMORY;
         if (((UINT (WINAPI *)(HANDLE *, UINT, const void *, DWORD_PTR, DWORD_PTR, DWORD))wapi("waveOutOpen"))(&d->out, 0xFFFFFFFF, d->wfx(), (DWORD_PTR)d->out_event, 0, 0x50000)) {
             K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(d->out_event);
             d->out = d->out_event = nullptr;
@@ -1722,6 +1724,7 @@ MCIERROR save_wave_file(Device *d, const str &path)
     const WAVEFORMATEX_ *f = d->wfx();
     if (!f || path.empty()) return MCIERR_FILE_NOT_SAVED;
     std::vector<WCHAR> wp = to_w(path);
+    if (wp.empty()) return MCIERR_OUT_OF_MEMORY;
     auto cf = K32(HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE), "CreateFileW");
     auto ch = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");
     if (!cf || !ch) return MCIERR_FILE_NOT_SAVED;
@@ -3413,6 +3416,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             ps.i++;
         }
         std::vector<WCHAR> w = to_w(name);
+        if (w.empty()) return MCIERR_OUT_OF_MEMORY;
         pb.sound.lpstrSoundName = w.data();
         return command(0, MCI_SOUND, flags, (DWORD_PTR)&pb, cx);
     }
@@ -3685,6 +3689,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
         case MCI_SAVE:
             if (!(flags & MCI_SAVE_FILE)) {
                 save_path = to_w(ps.t[ps.i].s);
+                if (save_path.empty()) { r = MCIERR_OUT_OF_MEMORY; break; }
                 pb.save.lpfilename = save_path.data();
                 flags |= MCI_SAVE_FILE;
                 ps.i++;
@@ -3731,6 +3736,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
             } else if (ps.is("text")) {
                 if (ps.i + 1 >= ps.t.size()) { r = MCIERR_MISSING_STRING_ARGUMENT; break; }
                 win_text = to_w(ps.t[ps.i + 1].s);
+                if (win_text.empty()) { r = MCIERR_OUT_OF_MEMORY; break; }
                 pb.win.lpstrText = win_text.data();
                 flags |= MCI_DGV_WINDOW_TEXT; ps.i += 2;
             } else if (ps.is("state")) {

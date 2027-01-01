@@ -326,7 +326,7 @@ const K32 &k32();
 bool copy_format(const WAVEFORMATEX *w, std::vector<BYTE> &out);
 HRESULT snapshot_format(const WAVEFORMATEX *w, std::vector<BYTE> &out, bool allow_extra);
 void normalize_format(std::vector<BYTE> &v);
-HRESULT WINAPI get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DWORD *written);
+HRESULT WINAPI get_format(const BYTE *data, DWORD need, WAVEFORMATEX *out, DWORD size, DWORD *written);
 bool endpoint_guid(IMMDevice_ *dev, GUID *g, WCHAR **name);
 IMMDeviceEnumerator_ *enumerator();
 int default_role(int flow, const GUID *want);

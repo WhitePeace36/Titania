@@ -4126,8 +4126,8 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI CallFunction(const char *ns, ID3D11Module_ *mod, const char *fn_name, ID3D11LinkingNode_ **out_node) override
     {
-        if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node))) return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
-        *out_node = nullptr;
+        if (!out_node || !tt_mem_writable(out_node, sizeof(*out_node)) || !tt_poke_zero(out_node, sizeof(*out_node)))
+            return fail(E_INVALIDARG, "error: output call node pointer is NULL\n");
         size_t fn_len = 0, ns_len = 0;
         if (!mod || !fn_name || !tt_peek_len(fn_name, &fn_len) || !fn_len)
             return fail(E_INVALIDARG, "error: invalid module or function name\n");
@@ -4294,8 +4294,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI GetLastError(ID3DBlob_ **error) override
     {
-        if (!error || !tt_mem_writable(error, sizeof(*error))) return E_INVALIDARG;
-        *error = nullptr;
+        if (!error || !tt_mem_writable(error, sizeof(*error)) || !tt_poke_zero(error, sizeof(*error))) return E_INVALIDARG;
         std::string err_copy;
         {
             tt::ScopedLock lk(lock);
@@ -4482,8 +4481,8 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
     HRESULT WINAPI GenerateHlsl(UINT flags, ID3DBlob_ **buffer) override
     {
-        if (!buffer || !tt_mem_writable(buffer, sizeof(*buffer))) return fail(E_INVALIDARG, "error: output buffer pointer is NULL\n");
-        *buffer = nullptr;
+        if (!buffer || !tt_mem_writable(buffer, sizeof(*buffer)) || !tt_poke_zero(buffer, sizeof(*buffer)))
+            return fail(E_INVALIDARG, "error: output buffer pointer is NULL\n");
         if (flags != 0) return fail(E_INVALIDARG, "error: unsupported GenerateHlsl flags\n");
         std::string hlsl;
         bool oom = false;

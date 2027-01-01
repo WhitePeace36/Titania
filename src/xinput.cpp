@@ -53,7 +53,6 @@ extern bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/utsname.h>
@@ -898,7 +897,6 @@ bool probe_synthetic(Pad &p)
     return true;
 }
 
-std::string sysfs(const std::string &p);
 static const char *xinput_sysfs_root(void);
 /* Linux sysfs input capabilities/{key,abs} always format hex words using the kernel's
  * BITS_PER_LONG (64-bit on x86_64/aarch64 even for a 32-bit i386 process), highest word first. */
@@ -1359,7 +1357,7 @@ void *input_thread(void *)
     std::vector<Pad *> who;
     std::vector<std::pair<uint32_t, std::string>> resolve;
     std::vector<tt_joy_event> ev_batch;
-    ev_batch.reserve(64);
+    (void)tt::try_vec_grow(ev_batch, 64);
     std::vector<std::pair<tt_joy_listener, void *>> ls_snap;
     std::vector<std::pair<tt_joy_batch_listener, void *>> bls_snap;
     int filter_wd = -1;
@@ -1415,21 +1413,28 @@ void *input_thread(void *)
         if (__builtin_expect(filter_watch_dirty && xi.ino >= 0, 0)) {   /* watch SteamVirtualGamepadInfo's directory so runtime VDF edits unhide/hide pads without polling */
             std::string want_dir, want_base;
             size_t sl = cur_filter_file.rfind('/');
-            if (sl != std::string::npos) { want_dir = sl ? cur_filter_file.substr(0, sl) : "/"; want_base = cur_filter_file.substr(sl + 1); }
-            bool armed = want_dir != filter_dir || want_base != filter_base;
-            if (want_dir != filter_dir) {
-                if (filter_wd >= 0 && filter_wd != xi.dir_wd) inotify_rm_watch(xi.ino, filter_wd);
-                filter_wd = -1;
-                filter_dir.clear();
-                if (!want_dir.empty()) {
-                    uint32_t m = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_MASK_ADD;
-                    filter_wd = inotify_add_watch(xi.ino, want_dir.c_str(), m);
-                }
-                if (filter_wd >= 0) filter_dir = want_dir;
+            bool ok_str = true;
+            if (sl != std::string::npos) {
+                size_t dlen = sl ? sl : 1u, blen = cur_filter_file.size() - (sl + 1u);
+                if (!tt::try_str_reserve(want_dir, dlen) || !tt::try_str_reserve(want_base, blen)) ok_str = false;
+                else { want_dir.assign(sl ? cur_filter_file.data() : "/", dlen); want_base.assign(cur_filter_file.data() + sl + 1u, blen); }
             }
-            filter_base = want_base;
-            if (armed && filter_wd >= 0) { refresh_filter(true); wait_ms = 0; }
-            __atomic_store_n(&xi_filter_watched_gen, (filter_wd >= 0 && !filter_base.empty()) ? seen_filter_gen : 0ull, __ATOMIC_RELEASE);
+            if (ok_str) {
+                bool armed = want_dir != filter_dir || want_base != filter_base;
+                if (want_dir != filter_dir) {
+                    if (filter_wd >= 0 && filter_wd != xi.dir_wd) inotify_rm_watch(xi.ino, filter_wd);
+                    filter_wd = -1;
+                    filter_dir.clear();
+                    if (!want_dir.empty()) {
+                        uint32_t m = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_MASK_ADD;
+                        filter_wd = inotify_add_watch(xi.ino, want_dir.c_str(), m);
+                    }
+                    if (filter_wd >= 0) filter_dir = std::move(want_dir);
+                }
+                filter_base = std::move(want_base);
+                if (armed && filter_wd >= 0) { refresh_filter(true); wait_ms = 0; }
+                __atomic_store_n(&xi_filter_watched_gen, (filter_wd >= 0 && !filter_base.empty()) ? seen_filter_gen : 0ull, __ATOMIC_RELEASE);
+            }
         }
         if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); wait_ms = 0; }   /* what is due next has changed */
         if (!resolve.empty()) { resolve_batteries(resolve); wait_ms = 0; }
@@ -1464,20 +1469,26 @@ void *input_thread(void *)
                         filter_changed = true;
                     }
                     if (ev->wd == xi.dir_wd && ev->len && !strncmp(ev->name, "event", 5) && !strchr(ev->name, '.') && (ev->mask & (IN_CREATE | IN_ATTRIB | IN_MOVED_TO))) {
-                        std::string path = xi.dir + "/" + ev->name;
-                        /* the pad that had this node goes first (bug: its end was not read yet, so the pad that took its name,
-                         * or came back, was never opened) */
-                        struct stat st;
-                        Pad *old = nullptr;
-                        for (Pad *q : xi.pads) if (q->path == path) old = q;
-                        if (old && !stat(path.c_str(), &st) && (st.st_ino != old->ino || st.st_rdev != old->rdev)) {
-                            for (size_t k = 0; k < who.size(); k++) if (who[k] == old) pf[k].revents = 0;
-                            pthread_mutex_lock(&xi.lock);
-                            Pad *dead = close_device(old);
-                            pthread_mutex_unlock(&xi.lock);
-                            if (dead) free_pad(dead);
+                        std::string path;
+                        size_t elen = strnlen(ev->name, ev->len), plen = 0;
+                        if (tt::checked_add(xi.dir.size(), elen + 1u, &plen) && tt::try_str_reserve(path, plen)) {
+                            path.assign(xi.dir);
+                            path.push_back('/');
+                            path.append(ev->name, elen);
+                            /* the pad that had this node goes first (bug: its end was not read yet, so the pad that took its name,
+                             * or came back, was never opened) */
+                            struct stat st;
+                            Pad *old = nullptr;
+                            for (Pad *q : xi.pads) if (q->path == path) old = q;
+                            if (old && !stat(path.c_str(), &st) && (st.st_ino != old->ino || st.st_rdev != old->rdev)) {
+                                for (size_t k = 0; k < who.size(); k++) if (who[k] == old) pf[k].revents = 0;
+                                pthread_mutex_lock(&xi.lock);
+                                Pad *dead = close_device(old);
+                                pthread_mutex_unlock(&xi.lock);
+                                if (dead) free_pad(dead);
+                            }
+                            open_device(path);
                         }
-                        open_device(path);
                     }
                     if (filter_wd >= 0 && ev->wd == filter_wd && ev->len && !filter_base.empty() && !strcmp(ev->name, filter_base.c_str()))
                         filter_changed = true;
@@ -1775,26 +1786,17 @@ static WINAPI TT_NOSP DWORD tt_XInputGetCapabilitiesEx(DWORD unk, DWORD i, DWORD
 }
 
 namespace {
-std::string sysfs(const std::string &p)
+bool read_line(const char *path, std::string *out)
 {
-    const char *r = xinput_sysfs_root();
-    if (!r || !*r) return p;
-    std::string out;
-    out.reserve(strlen(r) + p.size());
-    out.append(r);
-    out.append(p);
-    return out;
-}
-bool read_line(const std::string &path, std::string *out)
-{
-    FILE *f = fopen(path.c_str(), "re");
+    if (!path) return false;
+    FILE *f = fopen(path, "re");
     if (!f) return false;
     bool ok = tt_getline_str(f, *out);
     fclose(f);
     if (ok) while (!out->empty() && (out->back() == '\n' || out->back() == ' ')) out->pop_back();
     return ok;
 }
-bool read_num(const std::string &path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }
+bool read_num(const char *path, long long *v) { std::string s; if (!read_line(path, &s) || s.empty()) return false; *v = atoll(s.c_str()); return true; }
 
 /* the power supply of a controller (its evdev node path): a battery whose device is the input device or
  * one of its ancestors, not the system's own; only static attributes are read (type, scope, links) */
@@ -1802,23 +1804,39 @@ bool find_supply(const char *dev_path, std::string *out)
 {
     const char *base = strrchr(dev_path, '/');
     base = base ? base + 1 : dev_path;
-    std::unique_ptr<char, decltype(&free)> in(realpath(sysfs(std::string("/sys/class/input/") + base + "/device").c_str(), nullptr), free);
+    const char *r = xinput_sysfs_root();
+    const char *pfx = (r && *r) ? r : "";
+    char sp[PATH_MAX];
+    int n = snprintf(sp, sizeof sp, "%s/sys/class/input/%s/device", pfx, base);
+    if (n < 0 || (size_t)n >= sizeof sp) return false;
+    std::unique_ptr<char, decltype(&free)> in(realpath(sp, nullptr), free);
     if (!in) return false;
-    std::string root = sysfs("/sys/class/power_supply");
-    DIR *d = opendir(root.c_str());
+    char root[PATH_MAX];
+    n = snprintf(root, sizeof root, "%s/sys/class/power_supply", pfx);
+    if (n < 0 || (size_t)n >= sizeof root) return false;
+    DIR *d = opendir(root);
     if (!d) return false;
     bool found = false;
     while (struct dirent *e = readdir(d)) {
         if (e->d_name[0] == '.') continue;
-        std::string dir = root + "/" + e->d_name + "/", type, scope;
-        if (read_line(dir + "type", &type) && type != "Battery") continue;
-        if (read_line(dir + "scope", &scope) && scope == "System") continue;   /* the laptop's own battery */
-        std::unique_ptr<char, decltype(&free)> ps(realpath((dir + "device").c_str(), nullptr), free);
+        char dir[PATH_MAX], sub[PATH_MAX];
+        int dn = snprintf(dir, sizeof dir, "%s/%s/", root, e->d_name);
+        if (dn < 0 || (size_t)dn >= sizeof dir) continue;
+        std::string type, scope;
+        int sn = snprintf(sub, sizeof sub, "%stype", dir);
+        if (sn >= 0 && (size_t)sn < sizeof sub && read_line(sub, &type) && type != "Battery") continue;
+        sn = snprintf(sub, sizeof sub, "%sscope", dir);
+        if (sn >= 0 && (size_t)sn < sizeof sub && read_line(sub, &scope) && scope == "System") continue;   /* the laptop's own battery */
+        sn = snprintf(sub, sizeof sub, "%sdevice", dir);
+        if (sn < 0 || (size_t)sn >= sizeof sub) continue;
+        std::unique_ptr<char, decltype(&free)> ps(realpath(sub, nullptr), free);
         if (!ps) continue;
-        size_t n = strlen(ps.get());
-        if (strncmp(in.get(), ps.get(), n) || (in.get()[n] && in.get()[n] != '/')) continue;
-        *out = dir;
-        found = true;
+        size_t plen = strlen(ps.get());
+        if (strncmp(in.get(), ps.get(), plen) || (in.get()[plen] && in.get()[plen] != '/')) continue;
+        if (tt::try_str_reserve(*out, (size_t)dn)) {
+            out->assign(dir, (size_t)dn);
+            found = true;
+        }
         break;
     }
     closedir(d);
@@ -1829,20 +1847,25 @@ bool find_supply(const char *dev_path, std::string *out)
  * battery report itself): never on a game's thread */
 bool read_supply(const std::string &dir, tt_joy_battery_info *out, std::string *status_text = nullptr)
 {
+    char sub[PATH_MAX];
+    auto sub_path = [&](const char *leaf) -> const char * {
+        int n = snprintf(sub, sizeof sub, "%s%s", dir.c_str(), leaf);
+        return (n >= 0 && (size_t)n < sizeof sub) ? sub : nullptr;
+    };
     tt_joy_battery_info r = {};
     std::string st;
-    read_line(dir + "status", &st);
-    if (status_text) *status_text = st;
+    read_line(sub_path("status"), &st);
     r.status = st == "Charging" ? 3 : st == "Discharging" ? 1 : 2;   /* BatteryStatus: Full, Not charging, unknown: idle */
+    if (status_text) *status_text = std::move(st);
     long long now, full, design, power, cap;
-    if (read_num(dir + "energy_now", &now) && read_num(dir + "energy_full", &full)) {   /* uWh */
+    if (read_num(sub_path("energy_now"), &now) && read_num(sub_path("energy_full"), &full)) {   /* uWh */
         r.remaining = (int)(now / 1000); r.full = (int)(full / 1000);
-        r.design = read_num(dir + "energy_full_design", &design) ? (int)(design / 1000) : r.full;
-        if (read_num(dir + "power_now", &power)) { r.rate = (int)((r.status == 1 ? -power : power) / 1000); r.has_rate = true; }
+        r.design = read_num(sub_path("energy_full_design"), &design) ? (int)(design / 1000) : r.full;
+        if (read_num(sub_path("power_now"), &power)) { r.rate = (int)((r.status == 1 ? -power : power) / 1000); r.has_rate = true; }
     } else {   /* most controllers only give a percentage (or a level) */
         std::string level;
-        if (read_num(dir + "capacity", &cap)) r.remaining = (int)cap;
-        else if (read_line(dir + "capacity_level", &level))
+        if (read_num(sub_path("capacity"), &cap)) r.remaining = (int)cap;
+        else if (read_line(sub_path("capacity_level"), &level))
             r.remaining = level == "Full" ? 100 : level == "High" ? 75 : level == "Normal" ? 50 : level == "Low" ? 25 : level == "Critical" ? 5 : 0;
         else return false;
         r.full = r.design = 100;
@@ -1859,13 +1882,12 @@ bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out)
 }
 
 namespace {
-/* the battery thread: reads the power supplies of the pads that want a reading, at low priority, so a
+/* the battery thread: reads the power supplies of the pads that want a reading, so a
  * slow property read stalls neither a game thread nor the input thread. Started with the first pad
  * that has a battery (wired pads never start it). */
 struct { pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; pthread_cond_t cond = PTHREAD_COND_INITIALIZER; bool started = false, wake = false; } bat;
 void *battery_thread(void *)
 {
-    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
     std::vector<std::pair<uint32_t, std::string>> todo;
     for (;;) {
         pthread_mutex_lock(&bat.lock);

@@ -237,7 +237,9 @@ HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
         const WCHAR *id_begin = nullptr, *cls = nullptr;
         size_t id_len = 0;
         if (tt_wasapi::parse_swd_device_path(path, &id_begin, &id_len, &cls)) {
-            std::u16string id((const char16_t *)id_begin, id_len);
+            std::u16string id;
+            if (!tt::try_str_reserve(id, id_len)) { en->Release(); return E_OUTOFMEMORY; }
+            id.assign((const char16_t *)id_begin, id_len);
             /* the interface class must be the endpoint's: render endpoints are {0.0.0...}, capture {0.0.1...} */
             int flow = id.size() > 5 && id[5] == u'1' ? eCapture : eRender;
             if (!cls || !ieq(cls, iface_class[flow])) { en->Release(); return E_INVALIDARG; }
@@ -924,10 +926,23 @@ HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out || !tt_mem_writab
 HRESULT trust(int *t) { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; /* BaseTrust */ return S_OK; }
 
 /* the default endpoint's device interface path; no default endpoint: an empty string */
-std::u16string interface_path(int flow, const WCHAR *id)
+bool try_interface_path(int flow, const WCHAR *id, std::u16string &out)
 {
-    if (!id || !*id) return std::u16string();
-    return std::u16string(path_prefix) + (const char16_t *)id + u"#" + iface_class[flow];
+    out.clear();
+    if (!id || !*id) return true;
+    const char16_t *cls = iface_class[flow];
+    size_t n1 = std::char_traits<char16_t>::length(path_prefix);
+    size_t n2 = std::char_traits<char16_t>::length((const char16_t *)id);
+    size_t n3 = std::char_traits<char16_t>::length(cls);
+    size_t total = 0;
+    if (!tt::checked_add(n1, n2, &total) || !tt::checked_add(total, (size_t)1, &total) ||
+        !tt::checked_add(total, n3, &total) || !tt::try_str_reserve(out, total))
+        return false;
+    out.append(path_prefix, n1);
+    out.append((const char16_t *)id, n2);
+    out.push_back(u'#');
+    out.append(cls, n3);
+    return true;
 }
 
 HRESULT default_id(int flow, int role, HSTRING *out)
@@ -941,19 +956,22 @@ HRESULT default_id(int flow, int role, HSTRING *out)
     WCHAR *id = nullptr;
     if (en->GetDefaultAudioEndpoint(flow, role ? 2 /* eCommunications */ : 0 /* eConsole */, &d) == S_OK) { d->GetId(&id); d->Release(); }
     en->Release();
-    std::u16string s = interface_path(flow, id);
+    std::u16string s;
+    bool ok = try_interface_path(flow, id, s);
     tt_CoTaskMemFree(id);
+    if (!ok) return E_OUTOFMEMORY;
     return s.empty() ? S_OK : tt_hstring_create(s.c_str(), out);
 }
 
 HRESULT selector(int kind, HSTRING *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    static const char16_t *const cls[3] = { u"{E6327CAD-DCEC-4949-AE8A-991E976A79D2}", u"{2EEF81BE-33FA-4800-9670-1CD474972C3F}",
-                                            u"{E5323777-F976-4F5B-9B55-B94699C46E44}" /* KSCATEGORY_VIDEO_CAMERA */ };
-    std::u16string s = std::u16string(u"System.Devices.InterfaceClassGuid:=\"") + cls[kind] +
-                       u"\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True";
-    return tt_hstring_create(s.c_str(), out);
+    static const char16_t *const sels[3] = {
+        u"System.Devices.InterfaceClassGuid:=\"{E6327CAD-DCEC-4949-AE8A-991E976A79D2}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
+        u"System.Devices.InterfaceClassGuid:=\"{2EEF81BE-33FA-4800-9670-1CD474972C3F}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
+        u"System.Devices.InterfaceClassGuid:=\"{E5323777-F976-4F5B-9B55-B94699C46E44}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
+    };
+    return tt_hstring_create(sels[kind], out);
 }
 
 class ChangedArgs final : public tt::Com<ChangedArgs, IDefaultAudioDeviceChangedEventArgs> {
@@ -1009,7 +1027,9 @@ public:
             }
         }
         if (hs.v->empty()) return S_OK;
-        ChangedArgs *args = new (std::nothrow) ChangedArgs(flow, role ? 1 : 0, interface_path(flow, id));
+        std::u16string ipath;
+        if (!try_interface_path(flow, id, ipath)) return E_OUTOFMEMORY;
+        ChangedArgs *args = new (std::nothrow) ChangedArgs(flow, role ? 1 : 0, std::move(ipath));
         if (!args) return E_OUTOFMEMORY;
         tt::UnwindUndo args_u(args, [](void *p) {
             if (p && !tt_unwind_ending) static_cast<ChangedArgs *>(p)->Release();

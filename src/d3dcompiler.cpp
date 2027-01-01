@@ -40,6 +40,7 @@
 #include <new>
 #include <unistd.h>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <zlib.h>
@@ -247,10 +248,14 @@ bool read_file(const std::u16string &path, tt::TryBuf &out, DWORD *err)
     ch(h);
     return true;
 }
-std::u16string dir_of(const std::u16string &p)
+bool try_dir_of(const std::u16string &p, std::u16string &out)
 {
+    out.clear();
     size_t s = p.find_last_of(u"\\/");
-    return s == std::u16string::npos ? std::u16string() : p.substr(0, s + 1);
+    if (s == std::u16string::npos) return true;
+    if (!tt::try_str_reserve(out, s + 1)) return false;
+    out.assign(p.data(), s + 1);
+    return true;
 }
 bool absolute(const std::u16string &p) { return (p.size() > 1 && p[1] == u':') || (!p.empty() && (p[0] == u'\\' || p[0] == u'/')); }
 
@@ -270,15 +275,25 @@ struct std_include final : ID3DInclude_ {
         (void)type;
         if (!name || !data || !bytes) return E_INVALIDARG_;
         /* #include "..." codepage inside HLSL source is unrecorded on Windows; keep main's UTF-8 decode. */
-        std::u16string n = tt_utf8_to_u16(name), dir = base;
-        for (auto *f : files) if (parent && f->buf == parent) dir = f->dir;
+        std::u16string n;
+        if (!tt_utf8_to_u16(name, strlen(name), n)) return E_OUTOFMEMORY_;
+        const std::u16string *dir = &base;
+        for (auto *f : files) if (parent && f->buf == parent) dir = &f->dir;
         tt::TryBuf tmp;
         DWORD err = 0;
         bool abs_n = absolute(n);
-        std::u16string path = abs_n ? n : dir + n;
+        std::u16string path;
+        if (!abs_n) {
+            size_t plen = 0;
+            if (!tt::checked_add(dir->size(), n.size(), &plen) || !tt::try_str_reserve(path, plen))
+                return E_OUTOFMEMORY_;
+            path.assign(*dir);
+            path.append(n);
+        }
+        const std::u16string &open_path = abs_n ? n : path;
         bool used_fallback = false;
-        if (!read_file(path, tmp, &err)) {
-            if (dir.size() && !abs_n && read_file(n, tmp, &err)) {
+        if (!read_file(open_path, tmp, &err)) {
+            if (!dir->empty() && !abs_n && read_file(n, tmp, &err)) {
                 used_fallback = true;
             } else {
                 return hr_from_win32(err);
@@ -292,7 +307,7 @@ struct std_include final : ID3DInclude_ {
         if (!o->buf) { delete o; return E_OUTOFMEMORY_; }
         if (sz) memcpy(o->buf, tmp.data(), sz);
         o->len = (UINT)sz;
-        o->dir = dir_of((used_fallback || abs_n) ? n : path);
+        if (!try_dir_of((used_fallback || abs_n) ? n : path, o->dir)) { delete o; return E_OUTOFMEMORY_; }
         if (!tt::try_vec_grow(files, files.size() + 1)) { delete o; return E_OUTOFMEMORY_; }
         files.push_back(o);
         *data = o->buf;
@@ -1163,7 +1178,15 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
     guest_include_proxy ginc(gst);
     ID3DInclude_ *use_inc = inc;
     if (inc == STANDARD_INCLUDE) {
-        si.base = dir_of(wide_file ? std::u16string((const char16_t *)wide_file) : tt_acp_to_u16(file ? gst->file_copy.c_str() : nullptr));
+        std::u16string wbase;
+        if (wide_file) {
+            size_t wl = std::char_traits<char16_t>::length((const char16_t *)wide_file);
+            if (!tt::try_str_reserve(wbase, wl)) { delete gst; return E_OUTOFMEMORY_; }
+            wbase.assign((const char16_t *)wide_file, wl);
+        } else if (file && !tt_acp_to_u16(gst->file_copy, wbase)) {
+            delete gst; return E_OUTOFMEMORY_;
+        }
+        if (!try_dir_of(wbase, si.base)) { delete gst; return E_OUTOFMEMORY_; }
         use_inc = &si;
     } else if (inc) {
         use_inc = &ginc;
@@ -1233,8 +1256,13 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     std_include si;
     guest_include_proxy ginc(gst);
     ID3DInclude_ *use_inc = inc;
-    if (inc == STANDARD_INCLUDE) { si.base = dir_of(tt_acp_to_u16(file ? gst->file_copy.c_str() : nullptr)); use_inc = &si; }
-    else if (inc) { use_inc = &ginc; }
+    if (inc == STANDARD_INCLUDE) {
+        std::u16string wbase;
+        if ((file && !tt_acp_to_u16(gst->file_copy, wbase)) || !try_dir_of(wbase, si.base)) {
+            delete gst; return E_OUTOFMEMORY_;
+        }
+        use_inc = &si;
+    } else if (inc) { use_inc = &ginc; }
     const void *use_d = n ? (const void *)gst->data_snap.data() : (const void *)"";
     const char *use_f = file ? gst->file_copy.c_str() : nullptr;
     const SHADER_MACRO *use_defs = defs ? gst->def_copy.data() : nullptr;
@@ -1263,7 +1291,7 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     }
     return hr;
 }
-void append_comments(std::string &out, const char *comments);
+bool append_comments(tt::TryBuf &out, const char *comments);
 HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
@@ -1286,17 +1314,20 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
         const char *txt = (const char *)local->GetBufferPointer();
         SIZE_T len = local->GetBufferSize();
         size_t slen = (txt && len) ? (txt[len - 1] == '\0' ? len - 1 : len) : 0;
-        std::string body(txt ? txt : "", slen);
-        if (body.find(cmt) == std::string::npos) {
-            std::string prefix;
-            append_comments(prefix, cmt.c_str());
+        std::string_view body(txt ? txt : "", slen);
+        if (body.find(cmt) == std::string_view::npos) {
+            tt::TryBuf prefix;
+            if (!append_comments(prefix, cmt.c_str())) {
+                local->Release();
+                return E_OUTOFMEMORY_;
+            }
             size_t total = 0, blob_sz = 0;
             if (tt::checked_add(prefix.size(), slen, &total) &&
                 tt::checked_add(total, (size_t)1, &blob_sz)) {
                 ID3DBlob_ *wrapped = nullptr;
                 if (new_blob_impl(nullptr, blob_sz, &wrapped) == S_OK) {
                     char *dst = (char *)wrapped->GetBufferPointer();
-                    memcpy(dst, prefix.data(), prefix.size());
+                    if (prefix.size()) memcpy(dst, prefix.data(), prefix.size());
                     if (slen) memcpy(dst + prefix.size(), body.data(), slen);
                     dst[total] = '\0';
                     local->Release();
@@ -1321,7 +1352,11 @@ ID3DInclude_ *StdIncludeHolder::resolve(ID3DInclude_ *inc, const char *base_file
     if (inc != STANDARD_INCLUDE) return inc;
     auto *si = new (std::nothrow) std_include();
     if (!si) return nullptr;
-    si->base = dir_of(tt_acp_to_u16(base_file));
+    std::u16string wbase;
+    if ((base_file && !tt_acp_to_u16(base_file, strlen(base_file), wbase)) || !try_dir_of(wbase, si->base)) {
+        delete si;
+        return nullptr;
+    }
     impl = si;
     return si;
 }
@@ -2286,29 +2321,32 @@ void split_disasm_inst_lines(const char *text, size_t len, std::vector<std::stri
     }
 }
 
-std::string format_sm4_inst_fallback(const sm4_inst &inst)
+size_t format_sm4_inst_fallback(const sm4_inst &inst, char *buf, size_t cap)
 {
-    char buf[64];
     const char *name = sm4_opcode_name(inst.opcode);
-    if (!strcmp(name, "op")) snprintf(buf, sizeof buf, "op_%u", inst.opcode);
-    else snprintf(buf, sizeof buf, "%s", name);
-    return buf;
+    int n = !strcmp(name, "op") ? snprintf(buf, cap, "op_%u", inst.opcode)
+                                : snprintf(buf, cap, "%s", name);
+    if (n <= 0) return 0;
+    return (size_t)n < cap ? (size_t)n : (cap ? cap - 1 : 0);
 }
 
-void append_comments(std::string &out, const char *comments)
+bool append_comments(tt::TryBuf &out, const char *comments)
 {
-    if (!comments || !comments[0]) return;
+    if (!comments || !comments[0]) return true;
     const char *p = comments;
     while (*p) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
         if (len && p[len - 1] == '\r') len--;
-        if (!(len >= 2 && p[0] == '/' && p[1] == '/')) out += "// ";
-        out.append(p, len);
-        out += '\n';
+        if (!(len >= 2 && p[0] == '/' && p[1] == '/')) {
+            if (!out.append("// ", 3)) return false;
+        }
+        if (len && !out.append(p, len)) return false;
+        if (!out.append("\n", 1)) return false;
         if (!nl) break;
         p = nl + 1;
     }
+    return true;
 }
 } // namespace
 
@@ -2368,11 +2406,12 @@ static WINAPI HRESULT tt_D3DDisassembleRegion(const void *src, SIZE_T src_size, 
 
     SIZE_T start_idx = insts.size();
     if (start_offset == stream_end && num_insts == 0) {
-        std::string text;
-        append_comments(text, cmt.empty() ? nullptr : cmt.c_str());
+        tt::TryBuf text;
+        if (!append_comments(text, cmt.empty() ? nullptr : cmt.c_str()) || !text.append("\0", 1))
+            return E_OUTOFMEMORY_;
         if (finish_offset && (!tt_mem_writable(finish_offset, sizeof(*finish_offset)) || !tt_poke(finish_offset, stream_end)))
             return E_INVALIDARG_;
-        return new_blob(text.c_str(), text.size() + 1, out);
+        return new_blob(text.data(), text.size(), out);
     }
     for (SIZE_T i = 0; i < insts.size(); i++) {
         if (insts[i].byte_offset == start_offset) { start_idx = i; break; }
@@ -2392,20 +2431,30 @@ static WINAPI HRESULT tt_D3DDisassembleRegion(const void *src, SIZE_T src_size, 
         full->Release();
     }
 
-    std::string text;
-    append_comments(text, cmt.empty() ? nullptr : cmt.c_str());
+    tt::TryBuf text;
+    if (!append_comments(text, cmt.empty() ? nullptr : cmt.c_str())) return E_OUTOFMEMORY_;
     bool use_vk = disasm_lines.size() == insts.size();
     for (SIZE_T i = start_idx; i < end_idx; i++) {
         if (flags & DISASM_ENABLE_INST_NUM) {
-            char nb[32]; snprintf(nb, sizeof nb, "/* %4zu */ ", (size_t)i); text += nb;
+            char nb[32]; int nn = snprintf(nb, sizeof nb, "/* %4zu */ ", (size_t)i);
+            if (nn > 0 && !text.append(nb, (size_t)nn)) return E_OUTOFMEMORY_;
         }
         if (flags & DISASM_ENABLE_INST_OFFSET) {
-            char ob[32]; snprintf(ob, sizeof ob, "/* 0x%04zx */ ", (size_t)insts[i].byte_offset); text += ob;
+            char ob[32]; int on = snprintf(ob, sizeof ob, "/* 0x%04zx */ ", (size_t)insts[i].byte_offset);
+            if (on > 0 && !text.append(ob, (size_t)on)) return E_OUTOFMEMORY_;
         }
-        text += use_vk ? disasm_lines[i] : format_sm4_inst_fallback(insts[i]);
-        text += '\n';
+        if (use_vk) {
+            if (!disasm_lines[i].empty() && !text.append(disasm_lines[i].data(), disasm_lines[i].size()))
+                return E_OUTOFMEMORY_;
+        } else {
+            char fb[64];
+            size_t fn = format_sm4_inst_fallback(insts[i], fb, sizeof fb);
+            if (fn && !text.append(fb, fn)) return E_OUTOFMEMORY_;
+        }
+        if (!text.append("\n", 1)) return E_OUTOFMEMORY_;
     }
-    return new_blob(text.c_str(), text.size() + 1, out);
+    if (!text.append("\0", 1)) return E_OUTOFMEMORY_;
+    return new_blob(text.data(), text.size(), out);
 }
 
 /* ---- D3DDisassemble10Effect: inspect any ID3D10Effect through its public COM interface ---- */
@@ -2475,8 +2524,9 @@ bool emit_pass_shader(tt::TryBuf &out, EffectScratch *es, const char *setter, co
         if (snapshot_dxbc(sd.pBytecode, sd.BytecodeLength, snap, nullptr, E_FAIL_) == S_OK &&
             parse_shdr_insts(snap.data(), snap.size(), insts, &end_b)) {
             for (const auto &in : insts) {
-                std::string fb = format_sm4_inst_fallback(in);
-                if (!tb_str(out, "            ") || !out.append(fb.data(), fb.size()) || !tb_chr(out, '\n')) return false;
+                char fb[64];
+                size_t fn = format_sm4_inst_fallback(in, fb, sizeof fb);
+                if (!tb_str(out, "            ") || (fn && !out.append(fb, fn)) || !tb_chr(out, '\n')) return false;
             }
         } else {
             snprintf(hdr, sizeof hdr, "            // %u bytes\n", sd.BytecodeLength);
@@ -2824,8 +2874,17 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
         if (n > 0 && !append_str(buf, (size_t)n < sizeof buf ? (size_t)n : sizeof(buf) - 1)) return finish(E_OUTOFMEMORY_);
         if (step.ID < ts->exec_to_all.size()) {
             size_t idx = ts->exec_to_all[step.ID];
-            const std::string line = use_vk ? ts->disasm_lines[idx] : format_sm4_inst_fallback(ts->insts[idx]);
-            if (!append_str(line.data(), line.size()) || !append_str("\n", 1)) return finish(E_OUTOFMEMORY_);
+            char fb[64];
+            const char *lp = nullptr;
+            size_t ln = 0;
+            if (use_vk) {
+                lp = ts->disasm_lines[idx].data();
+                ln = ts->disasm_lines[idx].size();
+            } else {
+                ln = format_sm4_inst_fallback(ts->insts[idx], fb, sizeof fb);
+                lp = fb;
+            }
+            if ((ln && !append_str(lp, ln)) || !append_str("\n", 1)) return finish(E_OUTOFMEMORY_);
         }
         for (UINT r = 0; r < step.NumRegistersRead; r++) {
             sc->reg = {}; sc->val = {};
