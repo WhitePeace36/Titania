@@ -3847,22 +3847,24 @@ public:
             if (!app_s("xof 0302txt 0064\r\nMesh ")) return E_OUTOFMEMORY;
             if (!mname.empty() && (!x.append(mname.data(), mname.size()) || !x.append(" ", 1))) return E_OUTOFMEMORY;
             if (!app_s("{\r\n ")) return E_OUTOFMEMORY;
-            char num[128];
-            int n = snprintf(num, sizeof(num), "%zu;\r\n", vs.size());
-            if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
+            char num[192];
+            auto app_n = [&](int n) {
+                if (n <= 0) return true;
+                size_t len = (size_t)n < sizeof(num) ? (size_t)n : sizeof(num) - 1;
+                return x.append(num, len);
+            };
+            if (!app_n(snprintf(num, sizeof(num), "%zu;\r\n", vs.size()))) return E_OUTOFMEMORY;
             for (size_t i = 0; i < vs.size(); ++i) {
-                n = snprintf(num, sizeof(num), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z,
-                             (i + 1 < vs.size()) ? "," : ";");
-                if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
+                if (!app_n(snprintf(num, sizeof(num), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z,
+                                    (i + 1 < vs.size()) ? "," : ";")))
+                    return E_OUTOFMEMORY;
             }
-            n = snprintf(num, sizeof(num), " %zu;\r\n", lfs.size());
-            if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
+            if (!app_n(snprintf(num, sizeof(num), " %zu;\r\n", lfs.size()))) return E_OUTOFMEMORY;
             for (size_t i = 0; i < lfs.size(); ++i) {
-                n = snprintf(num, sizeof(num), " %zu;", lfs[i].vidx.size());
-                if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
+                if (!app_n(snprintf(num, sizeof(num), " %zu;", lfs[i].vidx.size()))) return E_OUTOFMEMORY;
                 for (size_t k = 0; k < lfs[i].vidx.size(); ++k) {
-                    n = snprintf(num, sizeof(num), "%u%s", lfs[i].vidx[k], (k + 1 < lfs[i].vidx.size()) ? "," : ";");
-                    if (n > 0 && !x.append(num, (size_t)n)) return E_OUTOFMEMORY;
+                    if (!app_n(snprintf(num, sizeof(num), "%u%s", lfs[i].vidx[k], (k + 1 < lfs[i].vidx.size()) ? "," : ";")))
+                        return E_OUTOFMEMORY;
                 }
                 if (!app_s((i + 1 < lfs.size()) ? ",\r\n" : ";\r\n")) return E_OUTOFMEMORY;
             }
@@ -5452,7 +5454,7 @@ public:
                 for (int c = 0; c < 4; c++) {
                     char nb[64];
                     int n = snprintf(nb, sizeof(nb), "%.6f", m[r][c]);
-                    if (n > 0 && !text.append(nb, (size_t)n)) return E_OUTOFMEMORY;
+                    if (n > 0 && !text.append(nb, (size_t)n < sizeof(nb) ? (size_t)n : sizeof(nb) - 1)) return E_OUTOFMEMORY;
                     if ((r != 3 || c != 3) && !text.append(",", 1)) return E_OUTOFMEMORY;
                 }
             }

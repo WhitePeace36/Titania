@@ -941,11 +941,11 @@ MCIERROR load_media(Device *d)
     std::vector<WCHAR> w = to_w(d->element), full;
     if (w.empty()) return MCIERR_OUT_OF_MEMORY;
     auto gfp = K32(DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **), "GetFullPathNameW");
-    DWORD need = 1024;
+    DWORD need = 1024, got = 0;
     for (;;) {
         if (!tt::try_vec_grow(full, need)) return MCIERR_OUT_OF_MEMORY;
         full.resize(need);
-        DWORD got = gfp(w.data(), need, full.data(), nullptr);
+        got = gfp(w.data(), need, full.data(), nullptr);
         if (!got) return MCIERR_FILE_NOT_FOUND;
         if (got < need) break;
         DWORD next = got > need ? got : (need < UINT32_MAX ? need + 1u : 0u);
@@ -954,7 +954,7 @@ MCIERROR load_media(Device *d)
     }
     if (K32(DWORD (WINAPI *)(const WCHAR *), "GetFileAttributesW")(full.data()) == 0xFFFFFFFF) return MCIERR_FILE_NOT_FOUND;
     std::string full_u8;
-    if (!tt_u16_to_utf8((const char16_t *)full.data(), full_u8)) return MCIERR_OUT_OF_MEMORY;
+    if (!tt_u16_to_utf8(full.data(), (size_t)got, full_u8)) return MCIERR_OUT_OF_MEMORY;
     std::unique_ptr<char, decltype(&free)> upath(tt_win_to_unix(full_u8.c_str()), free);
     if (!upath) return MCIERR_FILE_NOT_FOUND;
     AvSource *a = new (std::nothrow) AvSource;

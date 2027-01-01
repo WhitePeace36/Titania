@@ -2437,11 +2437,11 @@ static WINAPI HRESULT tt_D3DDisassembleRegion(const void *src, SIZE_T src_size, 
     for (SIZE_T i = start_idx; i < end_idx; i++) {
         if (flags & DISASM_ENABLE_INST_NUM) {
             char nb[32]; int nn = snprintf(nb, sizeof nb, "/* %4zu */ ", (size_t)i);
-            if (nn > 0 && !text.append(nb, (size_t)nn)) return E_OUTOFMEMORY_;
+            if (nn > 0 && !text.append(nb, (size_t)nn < sizeof nb ? (size_t)nn : sizeof(nb) - 1)) return E_OUTOFMEMORY_;
         }
         if (flags & DISASM_ENABLE_INST_OFFSET) {
             char ob[32]; int on = snprintf(ob, sizeof ob, "/* 0x%04zx */ ", (size_t)insts[i].byte_offset);
-            if (on > 0 && !text.append(ob, (size_t)on)) return E_OUTOFMEMORY_;
+            if (on > 0 && !text.append(ob, (size_t)on < sizeof ob ? (size_t)on : sizeof(ob) - 1)) return E_OUTOFMEMORY_;
         }
         if (use_vk) {
             if (!disasm_lines[i].empty() && !text.append(disasm_lines[i].data(), disasm_lines[i].size()))

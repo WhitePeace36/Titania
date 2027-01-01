@@ -406,10 +406,17 @@ uint64_t find_joy_stamp_locked(const std::deque<joy_stamp> &log, uint32_t id)
     return 0;
 }
 
-std::string owner_get_locked(const GUID &g)
+bool owner_get_locked(const GUID &g, std::string &out)
 {
-    for (const DevOwner &o : g_owners) if (o.guid == g) return o.user;
-    return {};
+    out.clear();
+    for (const DevOwner &o : g_owners) {
+        if (o.guid == g) {
+            if (!tt::try_str_reserve(out, o.user.size())) return false;
+            out.assign(o.user.data(), o.user.size());
+            return true;
+        }
+    }
+    return true;
 }
 void owner_set_locked(const GUID &g, const std::string &u)
 {
@@ -1759,9 +1766,11 @@ public:
         if (has_str) copy_name(((DIPROPSTRING_ *)h)->wsz, out_str.c_str(), 260);
         if (has_ptr) ((DIPROPPOINTER_ *)h)->uData = out_ptr;
         if (want_user) {
+            std::string owner;
             pthread_mutex_lock(&di_lock);
-            std::string owner = owner_get_locked(dv->d.instance);
+            bool ok_own = owner_get_locked(dv->d.instance, owner);
             pthread_mutex_unlock(&di_lock);
+            if (!ok_own) return DIERR_OUTOFMEMORY;
             DIPROPSTRING_ *s = (DIPROPSTRING_ *)h;
             if (owner.empty()) { s->wsz[0] = 0; hr = DI_NOEFFECT; }
             else { copy_name(s->wsz, owner == "<default>" ? "" : owner.c_str(), 260); }
@@ -4094,11 +4103,13 @@ public:
             ensure_joy_listener();
             std::vector<dev_desc> all;
             if (!all_devices(all) || !tt::try_vec_grow(*matched, all.size())) { delete matched; return DIERR_OUTOFMEMORY; }
+            std::string own;
             for (dev_desc &d : all) {
                 if ((flags & DIEDBSFL_FORCEFEEDBACK) && !d.ff) continue;
                 pthread_mutex_lock(&di_lock);
-                std::string own = owner_get_locked(d.instance);
+                bool ok_own = owner_get_locked(d.instance, own);
                 pthread_mutex_unlock(&di_lock);
+                if (!ok_own) { delete matched; return DIERR_OUTOFMEMORY; }
                 bool want_this = (flags & DIEDBSFL_THISUSER) != 0;
                 bool want_avail = (flags & DIEDBSFL_AVAILABLEDEVICES) != 0;
                 if (want_this || want_avail) {

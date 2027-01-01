@@ -40,6 +40,7 @@
 #include <dsound.h>
 #include <d3drm.h>
 #include <xinput.h>
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,7 +348,7 @@ static void test_d3drm_save_and_arrays(void)
             IDirect3DRMMeshBuilder_SetName(mb, "H76Tri");
             IDirect3DRMMeshBuilder_AddVertex(mb, 0.0f, 0.0f, 0.0f);
             IDirect3DRMMeshBuilder_AddVertex(mb, 1.0f, 0.0f, 0.0f);
-            IDirect3DRMMeshBuilder_AddVertex(mb, 0.0f, 1.0f, 0.0f);
+            IDirect3DRMMeshBuilder_AddVertex(mb, -FLT_MAX, -FLT_MAX, -FLT_MAX);
             IDirect3DRMFrame_AddVisual(root, (LPDIRECT3DRMVISUAL)mb);
 
             IDirect3DRMFrame3 *f3 = NULL;
@@ -373,11 +374,12 @@ static void test_d3drm_save_and_arrays(void)
                     FILE *f = fopen(mpath, "rb");
                     CHECK(f != NULL, "open saved mesh .x");
                     if (f) {
-                        char buf[256];
+                        char buf[512];
                         size_t rd = fread(buf, 1, sizeof(buf) - 1, f);
                         buf[rd] = 0;
                         fclose(f);
-                        CHECK(strstr(buf, "xof 0302txt 0064") && strstr(buf, "Mesh H76Tri"), "mesh .x contents");
+                        CHECK(strstr(buf, "xof 0302txt 0064") && strstr(buf, "Mesh H76Tri") && strstr(buf, "340282346638528859811704183484516925440.000000"),
+                              "mesh .x contents");
                     }
                     DeleteFileA(mpath);
                     IDirect3DRMMeshBuilder2_Release(mb2);

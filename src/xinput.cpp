@@ -1366,6 +1366,7 @@ void *input_thread(void *)
     for (;;) {
         pf.clear(); who.clear(); resolve.clear();
         bool filter_watch_dirty = false;
+        uint64_t next_filter_gen = seen_filter_gen;
         std::string cur_filter_file;
         pthread_mutex_lock(&xi.lock);
         for (Pad *p : xi.pads) {
@@ -1376,7 +1377,7 @@ void *input_thread(void *)
         if (__builtin_expect(xi.filter_watch_gen != seen_filter_gen, 0)) {
             if (tt::try_str_reserve(cur_filter_file, xi.filter_watch_file.size())) {
                 cur_filter_file = xi.filter_watch_file;
-                seen_filter_gen = xi.filter_watch_gen;
+                next_filter_gen = xi.filter_watch_gen;
                 filter_watch_dirty = true;
             }
         }
@@ -1420,6 +1421,7 @@ void *input_thread(void *)
                 else { want_dir.assign(sl ? cur_filter_file.data() : "/", dlen); want_base.assign(cur_filter_file.data() + sl + 1u, blen); }
             }
             if (ok_str) {
+                seen_filter_gen = next_filter_gen;
                 bool armed = want_dir != filter_dir || want_base != filter_base;
                 if (want_dir != filter_dir) {
                     if (filter_wd >= 0 && filter_wd != xi.dir_wd) inotify_rm_watch(xi.ino, filter_wd);
