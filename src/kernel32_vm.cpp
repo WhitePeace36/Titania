@@ -11127,6 +11127,7 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
         my_gen = ++g_high_seal.start_gen;
         g_high_seal.active = true;
         if (u) u->held(&g_high_seal);
+        tt_nosuspend_enter();
     }
 
     uintptr_t limit_start = user_limit + 1;
@@ -11219,6 +11220,7 @@ static void seal_high_vmas_work(tt::UnwindUndo *u)
         g_high_seal.active = false;
         if (u) u->end();
         pthread_cond_broadcast(&g_high_seal.cv);
+        tt_nosuspend_leave();
     }
 }
 void tt_vm_seal_above_user_limit(void)

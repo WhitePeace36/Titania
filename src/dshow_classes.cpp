@@ -5711,6 +5711,7 @@ public:
             rec_stop_worker(true);
             rec_release_held();
         }
+        rec_drain_retired_com();
     }
     HRESULT intermediate() override
     {
@@ -23570,6 +23571,7 @@ struct DllClassEntry {
 
 static WINAPI HRESULT dll_gco_from_table(const DllClassEntry *tbl, size_t n, const GUID *clsid, const GUID *iid, void **out)
 {
+    TransformFilter::rec_drain_retired_com();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !iid || !tt_mem_readable(iid, sizeof(GUID)))
@@ -23667,7 +23669,7 @@ __attribute__((constructor)) static void dshow_wmp_progids(void)
 
 /* ================================================================== Per-DLL COM Entry Points */
 
-static WINAPI HRESULT tt_dsext_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_dsext_DllCanUnloadNow(void) { TransformFilter::rec_drain_retired_com(); return S_FALSE; }
 static WINAPI HRESULT tt_dsext_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_dsext_DllUnregisterServer(void) { return S_OK; }
 

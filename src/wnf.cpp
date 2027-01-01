@@ -28,6 +28,8 @@
 #include "util/win_id.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include <linux/futex.h>
 #include <sys/mman.h>
@@ -217,10 +219,11 @@ void foreground(uint32_t *stamp, uint32_t *pid)
 
 /* ---- subscriptions ---- */
 typedef NTSTATUS_ (WINAPI *wnf_callback)(uint64_t state, uint32_t stamp, const void *type, void *context, const void *buf, ULONG size);
-struct sub { uint64_t state; wnf_callback cb; void *ctx; uint32_t seen; bool dead; };
+struct sub { uint64_t state; wnf_callback cb; void *ctx; uint32_t seen; bool dead; sub *next_retired = nullptr; };
 pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t sub_cond = PTHREAD_COND_INITIALIZER;
 std::vector<sub *> *subs;
+sub *retired_subs;
 sub *running;              /* the subscription whose callback runs now */
 uint64_t running_fid;      /* fiber ID running `running`'s callback (sub_lock) */
 bool watcher_started;
@@ -229,11 +232,61 @@ pthread_cond_t ho_cv = PTHREAD_COND_INITIALIZER;
 bool ho_started;
 bool ho_restart;
 
+void wnf_drain_retired_subs(void);
+TT_RETIRE_DRAIN_HOOK(g_wnf_sub_drain_hook, wnf_drain_retired_subs)
+
+void wnf_repush_retired_subs(void *p)
+{
+    auto *rem = static_cast<sub *>(p);
+    if (!rem) return;
+    sub *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(sub_lock);
+        tail->next_retired = retired_subs;
+        __atomic_store_n(&retired_subs, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_wnf_sub_drain_hook);
+}
+void wnf_drain_retired_subs(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&retired_subs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_wnf_sub_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, wnf_repush_retired_subs, /*at_end=*/true);
+    sub *list = nullptr;
+    {
+        tt::ScopedLock l(sub_lock);
+        list = retired_subs;
+        __atomic_store_n(&retired_subs, (sub *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
+    }
+    while (list) {
+        sub *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
+}
+inline void wnf_retire_sub_locked(sub *s)
+{
+    s->next_retired = retired_subs;
+    __atomic_store_n(&retired_subs, s, __ATOMIC_RELEASE);
+}
+
 DWORD WINAPI watcher(void *);
 void watcher_start_undo(void *p)
 {
     if (!p) return;
     bool need_handover = false;
+    bool retired = false;
     tt_mutex_lock_plain(&sub_lock);
     watcher_started = false;
     if (p != (void *)1 && subs) {
@@ -241,7 +294,8 @@ void watcher_start_undo(void *p)
         for (auto it = subs->begin(); it != subs->end(); ++it) {
             if (*it == s) {
                 subs->erase(it);
-                delete s;
+                wnf_retire_sub_locked(s);
+                retired = true;
                 break;
             }
         }
@@ -252,6 +306,10 @@ void watcher_start_undo(void *p)
         }
     }
     tt_mutex_unlock_plain(&sub_lock);
+    if (retired) {
+        if (tt_unwind_ending || tt_nosuspend != 0) tt_retire_drain_mark(&g_wnf_sub_drain_hook);
+        else wnf_drain_retired_subs();
+    }
     if (need_handover && __atomic_load_n(&ho_started, __ATOMIC_ACQUIRE)) {
         tt_mutex_lock_plain(&ho_lock);
         ho_restart = true;
@@ -290,12 +348,13 @@ DWORD WINAPI wnf_restart_work(void *)
                 start_undo.held((void *)1);
             } else {
                 for (size_t i = 0; i < subs->size(); ) {
-                    if ((*subs)[i]->dead) { sub *d = (*subs)[i]; subs->erase(subs->begin() + (long)i); delete d; }
+                    if ((*subs)[i]->dead) { sub *d = (*subs)[i]; subs->erase(subs->begin() + (long)i); wnf_retire_sub_locked(d); }
                     else i++;
                 }
             }
         }
     }
+    wnf_drain_retired_subs();
     if (need && !start_watcher(&start_undo)) {
         tt::ScopedLock l(sub_lock);
         tt::NoStop ns;
@@ -398,7 +457,7 @@ DWORD WINAPI watcher(void *)
         pthread_mutex_lock(&sub_lock);
         for (size_t i = 0; i < subs->size(); i++) {
             sub *s = (*subs)[i];
-            if (s->dead) { subs->erase(subs->begin() + (long)i--); delete s; continue; }
+            if (s->dead) { subs->erase(subs->begin() + (long)i--); wnf_retire_sub_locked(s); continue; }
             if (s->state != WNF_SHEL_FOREGROUND || stamp == s->seen) continue;
             s->seen = stamp;
             running = s;
@@ -415,6 +474,7 @@ DWORD WINAPI watcher(void *)
             i = (size_t)-1;   /* the list may have changed meanwhile: from the start (seen stamps are skipped) */
         }
         pthread_mutex_unlock(&sub_lock);
+        wnf_drain_retired_subs();
         syscall(SYS_futex, &pg->seq, FUTEX_WAIT, seq, NULL, NULL, 0);
     }
     return 0;
@@ -698,16 +758,19 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
     uint64_t state = s->state;
     s->dead = true;
     while (running == s && running_fid != self_fid && !tt_process_is_shutting_down()) tt_cond_wait_look(&sub_cond, &sub_lock);
+    sub *to_free = nullptr;
     if ((state != WNF_SHEL_FOREGROUND || !watcher_started) && subs) {   /* not on any live watcher walk: freed now */
         for (size_t i = 0; i < subs->size(); i++) {
             if ((*subs)[i] == s) {
                 subs->erase(subs->begin() + (long)i);
-                delete s;
+                to_free = s;
                 break;
             }
         }
     }
     pthread_mutex_unlock(&sub_lock);
+    delete to_free;
+    wnf_drain_retired_subs();
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfStateChangeNotification(void *s) { return tt_RtlUnsubscribeWnfNotificationWaitForCompletion(s); }

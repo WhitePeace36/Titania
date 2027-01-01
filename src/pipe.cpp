@@ -32,6 +32,7 @@
 #include "util/open_eintr.h"
 #include "util/fd_pass.h"
 #include "util/keep_errno.h"
+#include "util/guest_probe.h"
 #include "util/nosuspend.h"
 #include "util/retire_obj.h"
 #include "util/unwind_lock.h"
@@ -4938,11 +4939,11 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
 {
     uint64_t only_serial = only ? only->serial : 0;
     uint32_t cst = status ? status : (uint32_t)ST_CANCELLED;
-    std::vector<PipeDone> local_done;
     uint64_t wait_op_seq = 0;
     OVERLAPPED_ *wait_ov = nullptr;
     uint64_t wait_cur_d_seq = 0;
     bool completing = false;
+    bool first_pass = true;
     tt::UnwindUndo wait_undo(nullptr, [](void *arg) {
         if (!arg) return;
         tt_pipe *pp = (tt_pipe *)arg;
@@ -4962,60 +4963,69 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
             wait_undo.end();
         }
     };
-    {
-        tt::ScopedLock l(p->fd_lock);
-        xpw_op *op = p->xpw;
-        bool wake = false;
-        if (op) {
-            if (op->ov && (!ovp || op->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->issuer == only_serial)) {
-                uint32_t z = 0;
-                if (__atomic_compare_exchange_n(&op->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                    wake = true;
-                    if (did_any) *did_any = true;
+    for (;;) {
+        PipeDone batch[16];
+        xpw_deferred *del[16];
+        size_t bn = 0;
+        {
+            tt::ScopedLock l(p->fd_lock);
+            if (first_pass) {
+                first_pass = false;
+                xpw_op *op = p->xpw;
+                bool wake = false;
+                if (op) {
+                    if (op->ov && (!ovp || op->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->issuer == only_serial)) {
+                        uint32_t z = 0;
+                        if (__atomic_compare_exchange_n(&op->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                            wake = true;
+                            if (did_any) *did_any = true;
+                        }
+                        wait_op_seq = op->seq;
+                        wait_ov = op->ov;
+                    }
+                    if (op->cur_d && op->cur_d->ov && (!ovp || op->cur_d->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->cur_d->issuer == only_serial)) {
+                        uint32_t z = 0;
+                        if (__atomic_compare_exchange_n(&op->cur_d->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                            wake = true;
+                            if (did_any) *did_any = true;
+                        }
+                        wait_op_seq = op->seq;
+                        wait_cur_d_seq = op->cur_d_seq;
+                    }
                 }
-                wait_op_seq = op->seq;
-                wait_ov = op->ov;
-            }
-            if (op->cur_d && op->cur_d->ov && (!ovp || op->cur_d->ov == (OVERLAPPED_ *)ovp) && (!only_serial || op->cur_d->issuer == only_serial)) {
-                uint32_t z = 0;
-                if (__atomic_compare_exchange_n(&op->cur_d->cancel_status, &z, cst, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                    wake = true;
-                    if (did_any) *did_any = true;
+                if (wake && op) {
+                    __atomic_store_n(&op->woken, 1u, __ATOMIC_RELEASE);
+                    xpw_reactor_wake();
                 }
-                wait_op_seq = op->seq;
-                wait_cur_d_seq = op->cur_d_seq;
             }
-        }
-        for (auto it = p->xpw_q.begin(); it != p->xpw_q.end(); ) {
-            xpw_deferred *qd = *it;
-            if (qd->ov && (!ovp || qd->ov == (OVERLAPPED_ *)ovp) && (!only_serial || qd->issuer == only_serial)) {
-                if (!tt::try_vec_grow(local_done, local_done.size() + 1)) break;
-                it = p->xpw_q.erase(it);
-                local_done.push_back({ qd->o, qd->ov, (NTSTATUS)cst, 0, qd->apc, qd->apc_thread, true });
-                delete qd;
-                if (did_any) *did_any = true;
+            for (auto it = p->xpw_q.begin(); it != p->xpw_q.end() && bn < 16; ) {
+                xpw_deferred *qd = *it;
+                if (qd->ov && (!ovp || qd->ov == (OVERLAPPED_ *)ovp) && (!only_serial || qd->issuer == only_serial)) {
+                    it = p->xpw_q.erase(it);
+                    batch[bn] = { qd->o, qd->ov, (NTSTATUS)cst, 0, qd->apc, qd->apc_thread, true };
+                    del[bn++] = qd;
+                    if (did_any) *did_any = true;
+                } else {
+                    ++it;
+                }
+            }
+            if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
+            if (bn) {
+                if (!completing) {
+                    p->xpw_completing.begin();
+                    completing = true;
+                }
             } else {
-                ++it;
+                if (completing) p->xpw_completing.end(&p->xpw_cv);
+                wait_barriers_locked();
+                return;
             }
         }
-        if (!local_done.empty()) {
-            p->xpw_completing.begin();
-            completing = true;
-        }
-        if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
-        if (wake && op) {
-            __atomic_store_n(&op->woken, 1u, __ATOMIC_RELEASE);
-            xpw_reactor_wake();
-        }
-        if (!completing) {
-            wait_barriers_locked();
-            return;
+        for (size_t i = 0; i < bn; i++) {
+            delete del[i];
+            flush_pipe_done_one(batch[i]);
         }
     }
-    flush_pipe_done(local_done);
-    tt::ScopedLock l(p->fd_lock);
-    p->xpw_completing.end(&p->xpw_cv);
-    wait_barriers_locked();
 }
 static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
 {
@@ -6904,7 +6914,18 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     if (!access || (open_mode & ~0xC10C0003u) || !max_inst || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
-    if (!wname || !*wname) {
+    if (!wname) {
+        if (pipe_dbg_budget(ERROR_PATH_NOT_FOUND)) { int se = errno; TT_TRACE("CreateNamedPipeW(empty/NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
+        tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
+    }
+    std::u16string wname_copy;
+    bool wname_oom = false;
+    if (!tt_peek_guest_wstr(wname, wname_copy, false, &wname_oom)) {
+        DWORD ne = wname_oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */;
+        if (pipe_dbg_budget(ne)) { int se = errno; TT_TRACE("CreateNamedPipeW(bad wname) -> err=%u\n", (unsigned)ne); errno = se; }
+        tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
+    }
+    if (wname_copy.empty()) {
         if (pipe_dbg_budget(ERROR_PATH_NOT_FOUND)) { int se = errno; TT_TRACE("CreateNamedPipeW(empty/NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
     }
@@ -6919,12 +6940,15 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
     if (((open_mode | nt_access) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
         tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return INVALID_HANDLE_VALUE;
     }
-    tt::U8 u(wname);
+    tt::U8 u((const WCHAR *)wname_copy.c_str());
+    if (!u.c_str()) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE;
+    }
     const char *name = strip_prefix(u);
     if (!name || !*name) {
-        DWORD ne = (!name && u.c_str() && dev_prefix(u) && u.c_str()[4])
+        DWORD ne = (!name && dev_prefix(u) && u.c_str()[4])
                  ? ERROR_FILE_NOT_FOUND : ERROR_INVALID_NAME_;
-        if (pipe_dbg_budget((DWORD)ne)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ne); errno = se; }
+        if (pipe_dbg_budget((DWORD)ne)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str(), (unsigned)ne); errno = se; }
         tt_set_last_error(ne); return INVALID_HANDLE_VALUE;
     }
     static bool swept;
@@ -7089,8 +7113,15 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
 }
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
-    tt::A16 w(name);
-    if (name && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!name) return tt_CreateNamedPipeW(nullptr, om, pm, mi, os, is, to, sa);
+    std::string aname;
+    bool aoom = false;
+    if (!tt_peek_guest_astr(name, aname, false, &aoom)) {
+        tt_set_last_error(aoom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return INVALID_HANDLE_VALUE;
+    }
+    tt::A16 w(aname.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return tt_CreateNamedPipeW(w, om, pm, mi, os, is, to, sa);
 }
 /* a client came first: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it has gone again (the server

@@ -473,6 +473,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
         shared_init_busy = true;
         undo.held((void *)1);
+        tt_nosuspend_enter();
     }
     /* Run /dev/shm sweep (tt_session_shm_open), mmap, and up to 1 s claim_shared usleep off shared_init_lock. */
     char name[96]; uint64_t cookie = 0;
@@ -514,6 +515,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
             shared_init_busy = false;
             undo.end();
             pthread_cond_broadcast(&shared_init_cv);
+            tt_nosuspend_leave();
             return nullptr;
         }
         {
@@ -535,6 +537,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         shared_init_busy = false;
         undo.end();
         pthread_cond_broadcast(&shared_init_cv);
+        tt_nosuspend_leave();
     }
     return sf;
 }

@@ -823,16 +823,32 @@ bool tt_winusb_cancel(tt_object *o, void *ov, tt_thread *only)
 void tt_winusb_thread_gone(tt_thread *t)
 {
     if (!t || !t->serial) return;
-    std::vector<std::shared_ptr<WinUsbAsync>> snap;
-    {
-        tt::ScopedLock lk(g_winusb_lock);
-        for (auto &kv : g_winusb_devs) {
-            if (!kv.second.async) continue;
-            if (!tt::try_vec_grow(snap, snap.size() + 1u)) break;
-            snap.push_back(kv.second.async);
+    uintptr_t after = 0;
+    for (;;) {
+        uintptr_t keys[16];
+        std::shared_ptr<WinUsbAsync> batch[16];
+        size_t n = 0;
+        {
+            tt::ScopedLock lk(g_winusb_lock);
+            for (auto &kv : g_winusb_devs) {
+                if (!kv.second.async) continue;
+                uintptr_t k = (uintptr_t)kv.first;
+                if (k <= after) continue;
+                if (n == 16 && k >= keys[15]) continue;
+                size_t pos = n < 16 ? n++ : 15;
+                while (pos > 0 && keys[pos - 1] > k) {
+                    keys[pos] = keys[pos - 1];
+                    batch[pos] = std::move(batch[pos - 1]);
+                    pos--;
+                }
+                keys[pos] = k;
+                batch[pos] = kv.second.async;
+            }
         }
+        if (!n) break;
+        after = keys[n - 1];
+        for (size_t i = 0; i < n; i++) cancel_async_ops(batch[i].get(), 0, -1, nullptr, t);
     }
-    for (auto &async : snap) cancel_async_ops(async.get(), 0, -1, nullptr, t);
 }
 
 void tt_winusb_release(tt_object *o)

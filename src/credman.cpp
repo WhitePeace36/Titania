@@ -538,6 +538,7 @@ void session_alive_init()
         if (g_session_alive_fd >= 0 && g_session_alive_prefix == ph) return;
         session_alive_busy = true;
         undo.held((void *)1);
+        tt_nosuspend_enter();
     }
     int fd = -1;
     std::string dir, alive;
@@ -597,6 +598,7 @@ void session_alive_init()
         session_alive_busy = false;
         undo.end();
         pthread_cond_broadcast(&cred_cv);
+        tt_nosuspend_leave();
     }
     if (old_fd >= 0) close(old_fd);
 }
@@ -658,6 +660,7 @@ struct CredWriteGate {
         cred_write_busy = true;
         held_ = true;
         undo_.held((void *)1);
+        tt_nosuspend_enter();
     }
     [[gnu::noinline]] void release()
     {
@@ -667,6 +670,7 @@ struct CredWriteGate {
         cred_write_busy = false;
         undo_.end();
         pthread_cond_broadcast(&cred_cv);
+        tt_nosuspend_leave();
     }
     __attribute__((always_inline)) CredWriteGate()
         : undo_(nullptr, cred_write_gate_unwind, /*at_end=*/true) { acquire(); }
@@ -711,6 +715,7 @@ int choose_backend()
         if (cur != BK_UNKNOWN) return cur;
         backend_busy = true;
         undo.held((void *)1);
+        tt_nosuspend_enter();
     }
     int chosen = BK_UNKNOWN;
     const char *env = getenv("TITANIA_CREDENTIALS");
@@ -743,6 +748,7 @@ int choose_backend()
         backend_busy = false;
         undo.end();
         pthread_cond_broadcast(&cred_cv);
+        tt_nosuspend_leave();
     }
     return chosen;
 }

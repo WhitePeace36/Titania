@@ -9637,20 +9637,45 @@ struct fls_free_ctx {
     unsigned in_c;
     void *vals[];
 };
-static void fls_drain_retired(fls_free_ctx *list)
+static void fls_repush_retired_ctxs(void *p)
 {
-    while (list) { fls_free_ctx *nx = list->next_retired; free(list); list = nx; }
+    auto *rem = static_cast<fls_free_ctx *>(p);
+    if (!rem) return;
+    fls_free_ctx *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(tls_lock);
+        tail->next_retired = g_fls_retired_ctxs;
+        __atomic_store_n(&g_fls_retired_ctxs, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_fls_drain_hook);
 }
 static void fls_drain_retired_ctxs(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_fls_retired_ctxs, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_fls_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, fls_repush_retired_ctxs, /*at_end=*/true);
     fls_free_ctx *list = nullptr;
     {
         tt::ScopedLock l(tls_lock);
         list = g_fls_retired_ctxs;
-        g_fls_retired_ctxs = nullptr;
+        __atomic_store_n(&g_fls_retired_ctxs, (fls_free_ctx *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
     }
-    fls_drain_retired(list);
+    while (list) {
+        fls_free_ctx *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        free(cur);
+    }
+    repush.end();
 }
 static void fls_free_finish(void *p)
 {
@@ -9753,11 +9778,9 @@ static WINAPI __attribute__((noinline)) BOOL fls_free_slow_ms(DWORD i)
         undo.end();
         __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
         if (ch->count > 0) ch->count--;
-        fls_free_ctx *retired = g_fls_retired_ctxs;
-        g_fls_retired_ctxs = NULL;
         pthread_mutex_unlock(&tls_lock);
         free(ctx);
-        fls_drain_retired(retired);
+        fls_drain_retired_ctxs();
         return TRUE;
     }
     pthread_mutex_unlock(&tls_lock);
@@ -9771,11 +9794,9 @@ static WINAPI __attribute__((noinline)) BOOL fls_free_slow_ms(DWORD i)
     undo.end();
     __atomic_store_n(&ch->callbacks[in_c].callback, (void *)NULL, __ATOMIC_RELEASE);
     if (ch->count > 0) ch->count--;
-    fls_free_ctx *retired = g_fls_retired_ctxs;
-    g_fls_retired_ctxs = NULL;
     pthread_mutex_unlock(&tls_lock);
     free(ctx);
-    fls_drain_retired(retired);
+    fls_drain_retired_ctxs();
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_FlsFree(DWORD i)

@@ -423,20 +423,51 @@ struct job { item_owner *owner; void *arg; int64_t queued_ns; io_packet io; uint
 /* a worker's entry in its pool's idle list. On the heap: a worker that an APC ends (ExitThread) while idle leaves it in
  * the list, where it only costs one job a late start (tt_thread memory stays valid: a late wake is harmless) */
 struct idle_worker { tt_thread *t; idle_worker *next; bool woken; };
+struct JobQueue {
+    job *buf = nullptr;
+    size_t head = 0, count = 0, cap = 0;   /* cap is 0 or power of 2 */
+    ~JobQueue() { free(buf); }
+    bool empty() const noexcept { return count == 0; }
+    size_t size() const noexcept { return count; }
+    job &operator[](size_t i) noexcept { return buf[(head + i) & (cap - 1u)]; }
+    job &front() noexcept { return buf[head]; }
+    job &back() noexcept { return buf[(head + count - 1u) & (cap - 1u)]; }
+    void pop_front() noexcept { head = (head + 1u) & (cap - 1u); count--; }
+    void erase_at(size_t idx) noexcept
+    {
+        if (idx == 0) { pop_front(); return; }
+        size_t mask = cap - 1u;
+        for (size_t i = idx; i + 1u < count; i++)
+            buf[(head + i) & mask] = buf[(head + i + 1u) & mask];
+        count--;
+    }
+    WINAPI __attribute__((noinline, cold)) bool grow() noexcept
+    {
+        size_t ncap = cap ? cap * 2u : 16u;
+        if (ncap < cap || ncap > SIZE_MAX / sizeof(job)) return false;
+        job *nb = (job *)malloc(ncap * sizeof(job));
+        if (!nb) return false;
+        for (size_t i = 0; i < count; i++) nb[i] = buf[(head + i) & (cap - 1u)];
+        free(buf);
+        buf = nb; head = 0; cap = ncap;
+        return true;
+    }
+    __attribute__((always_inline)) bool ensure_space() noexcept
+    {
+        return __builtin_expect(count < cap, 1) || grow();
+    }
+    __attribute__((always_inline)) void push_back_unchecked(const job &j) noexcept
+    {
+        buf[(head + count) & (cap - 1u)] = j;
+        count++;
+    }
+};
 struct tp_pool {
     alignas(8) uint64_t magic = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::unique_ptr<std::deque<job>> jobs;
-    bool jobs_empty() const noexcept { return !jobs || jobs->empty(); }
-    size_t jobs_size() const noexcept { return jobs ? jobs->size() : 0u; }
-    bool ensure_jobs_locked() noexcept
-    {
-        if (jobs) return true;
-        constexpr size_t dq_probe = sizeof(std::deque<job>) + (sizeof(job) > 512u ? sizeof(job) : 512u) + 32u * sizeof(void *);
-        if (!tt::try_alloc_probe(dq_probe)) return false;
-        jobs.reset(new (std::nothrow) std::deque<job>());
-        return jobs != nullptr;
-    }
+    JobQueue jobs;
+    bool jobs_empty() const noexcept { return jobs.empty(); }
+    size_t jobs_size() const noexcept { return jobs.size(); }
     int workers = 0, idle = 0;   /* idle: waiting workers no submit has claimed yet */
     int claimed = 0;             /* idle workers a submit took for its job that have not woken yet */
     int unwoken = 0;             /* the claimed ones not signalled yet (due_wakes_locked) */
@@ -536,7 +567,7 @@ static stale_handle *retired_stales = nullptr;
 static tp_pool *retired_pools = nullptr;
 static worker_spawn_tok *retired_spawn_toks = nullptr;
 static waiter *retired_waiters = nullptr;
-static void tp_drain_retired_pools(bool force_pin = false);
+static WINAPI void tp_drain_retired_pools(bool force_pin = false);
 static void tp_drain_retired_hook() { tp_drain_retired_pools(true); }
 TT_RETIRE_DRAIN_HOOK(g_tp_pool_drain_hook, tp_drain_retired_hook)
 static void tp_free_retired_waiters(waiter *list, tt::UnwindUndo *ws_u);
@@ -713,9 +744,11 @@ WINAPI bool close_async(item_owner *o, int *others = nullptr, bool *closed_first
  * Lock order: pools_lock -> p->lock -> o->lock; pools_lock -> wq_lock; t_lock -> p->lock. */
 pthread_mutex_t pools_lock = PTHREAD_MUTEX_INITIALIZER;
 constexpr int64_t INJECT_NS = 25000000;
-int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+static WINAPI __attribute__((noinline)) int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+static WINAPI __attribute__((noinline, cold)) void tp_mutex_lock_plain_ms(pthread_mutex_t *m) { tt_mutex_lock_plain(m); }
+static WINAPI __attribute__((noinline, cold)) void tp_mutex_unlock_plain_ms(pthread_mutex_t *m) { tt_mutex_unlock_plain(m); }
 std::vector<tp_pool *> *live_pools;   /* private pools (pools_lock): the injector scans them and the default pool */
-tp_pool *default_pool_get(void)
+WINAPI tp_pool *default_pool_get(void)
 {
     static tp_pool *cached = nullptr;
     tp_pool *d = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
@@ -733,7 +766,7 @@ static inline void pool_ref(tp_pool *p, int n = 1)
 {
     if (!p->is_default) __atomic_add_fetch(&p->refs, n, __ATOMIC_RELAXED);
 }
-static tp_pool *tp_pin_pool(tp_pool *p)
+static WINAPI tp_pool *tp_pin_pool(tp_pool *p)
 {
     if (!tp_valid_ms(p, TP_KIND_POOL)) return nullptr;
     int s = tp_pin_enter_ms();
@@ -1191,12 +1224,19 @@ int due_wakes_locked(tp_pool *p, tt_thread *(&out)[WAKES])
 /* Unlocks p->lock (a worker of a closing private pool may free p from then on), then wakes the n workers in wk (a
  * tt_thread is never freed): woken under the lock they ran straight into it. No suspension in between, as under the
  * lock: they may be other submits' workers. */
-void unlock_and_wake(tp_pool *p, tt_thread *const *wk, int n, bool plain = false)
+WINAPI void unlock_and_wake(tp_pool *p, tt_thread *const *wk, int n, bool plain = false)
 {
     if (!plain) tt_nosuspend_enter();
-    if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
+    if (__builtin_expect(plain, 0)) tp_mutex_unlock_plain_ms(&p->lock);
+    else tt_mutex_unlock_ms(&p->lock);
     for (int i = 0; i < n; i++) tt_thread_wake(wk[i]);
-    if (!plain) tt_nosuspend_leave();
+    if (!plain) {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(--tt_nosuspend == 0, 1)) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (__builtin_expect(tt_suspend_pending != 0, 0)) tt_unwind_leave_ms();
+        }
+    }
 }
 /* p->lock held: every idle worker rechecks the pool */
 void wake_all_idle_locked(tp_pool *p)
@@ -1319,7 +1359,7 @@ DWORD WINAPI worker_main(void *arg)
             tp_worker_cb_leave(cb_slot, cb_slot_undo);
             return 0;
         }
-        auto &jq = *p->jobs;
+        auto &jq = p->jobs;
         job j = jq.front();
         if (last_owner && j.owner == last_owner && jq.size() > 1 && jq.back().owner != last_owner) {
             /* Fair round-robin across work objects (Win11: one TP_WORK burst cannot starve another on 1-thread pool) */
@@ -1330,7 +1370,7 @@ DWORD WINAPI worker_main(void *arg)
             }
             if (pick) {
                 j = jq[pick];
-                jq.erase(jq.begin() + (ptrdiff_t)pick);
+                jq.erase_at(pick);
             } else {
                 jq.pop_front();
             }
@@ -1364,10 +1404,10 @@ static void start_workers_unwind(void *arg)
     tp_retire_push(retired_spawn_toks, tok);
     tt_retire_drain_mark(&g_tp_pool_drain_hook);
 }
-void injector_kick(bool plain = false);
+WINAPI void injector_kick(bool plain = false);
 /* starts n workers of p (p->lock not held; their count and references are taken already).
  * If tok != nullptr, caller entered tt_nosuspend while holding p->lock; start_workers arms spawn_u and leaves it. */
-void start_workers(tp_pool *p, int n, bool plain = false, worker_spawn_tok *tok = nullptr)
+WINAPI void start_workers(tp_pool *p, int n, bool plain = false, worker_spawn_tok *tok = nullptr)
 {
     keep_last_error kle(!plain);
     tt::UnwindUndo spawn_u(tok, start_workers_unwind, /*at_end=*/true);
@@ -1427,7 +1467,7 @@ int reserve_workers_locked(tp_pool *p, int want)
     return n;
 }
 /* p->lock held: reserve workers together with a pre-allocated unwind token + tt_nosuspend bridge to start_workers(). */
-int reserve_workers_guarded_locked(tp_pool *p, int want, bool plain, worker_spawn_tok **tok_out)
+WINAPI int reserve_workers_guarded_locked(tp_pool *p, int want, bool plain, worker_spawn_tok **tok_out)
 {
     *tok_out = nullptr;
     int can = 0;
@@ -1483,8 +1523,8 @@ bool inject_round(bool set_proc_comm = false)
             continue;
         }
         backlog = true;
-        if (!p->jobs->front().queued_ns) p->jobs->front().queued_ns = now;
-        if (ng < 16 && now - p->jobs->front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
+        if (!p->jobs.front().queued_ns) p->jobs.front().queued_ns = now;
+        if (ng < 16 && now - p->jobs.front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
             p->grown_ns = now; grow[ng++] = p;
         }
         pthread_mutex_unlock(&p->lock);
@@ -1522,7 +1562,7 @@ void *injector_main(void *)
     return nullptr;
 }
 /* Must be called WITHOUT p->lock or wq_lock held */
-void injector_kick(bool plain)
+WINAPI void injector_kick(bool plain)
 {
     if (__atomic_load_n(&injector_ticking, __ATOMIC_SEQ_CST)) return;
     if (plain) tt_mutex_lock_plain(&pools_lock); else pthread_mutex_lock(&pools_lock);
@@ -1534,23 +1574,39 @@ void injector_kick(bool plain)
     pthread_cond_signal(&inject_cond);
     if (plain) tt_mutex_unlock_plain(&pools_lock); else pthread_mutex_unlock(&pools_lock);
 }
+static WINAPI __attribute__((noinline, cold)) void submit_drop_ms(tp_pool *p, item_owner *o, void *arg, bool plain)
+{
+    if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
+    HMODULE last = race_of_job(o, arg);
+    if (last) last = race_give(last);
+    if (o->free_arg) o->free_arg(arg);
+    else if (o->kind == 'S') free(arg);
+    owner_done(o, DONE_QUEUED, plain);
+    if (last) race_free(last);
+}
+static WINAPI __attribute__((noinline, cold)) void submit_no_idle_ms(tp_pool *p, bool plain, int *spawn_out, worker_spawn_tok **tok_out, int64_t *qns_out, bool *kick_out)
+{
+    if ((DWORD)(p->workers - p->long_running) < burst_cap(p)) {
+        *spawn_out = reserve_workers_guarded_locked(p, 1, plain, tok_out);
+        if (!*spawn_out && (DWORD)p->workers < p->max) { *qns_out = pool_now_ns(); *kick_out = true; }
+    } else if ((DWORD)p->workers < p->max) {
+        *qns_out = pool_now_ns();   /* saturated: the injector grows it while this job waits */
+        *kick_out = true;
+    }
+}
 /* counted: the caller counted the callback queued already (it pinned the object) */
-WINAPI void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false, const io_packet *io = nullptr, uint64_t fire_gen = 0)
+WINAPI TT_NOSP void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false, bool plain = false, const io_packet *io = nullptr, uint64_t fire_gen = 0)
 {
     if (!counted) __atomic_fetch_add(&o->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
-    if (plain) tt_mutex_lock_plain(&p->lock); else pthread_mutex_lock(&p->lock);
+    if (__builtin_expect(plain, 0)) tp_mutex_lock_plain_ms(&p->lock);
+    else tt_mutex_lock_ms(&p->lock);
     /* a fire counted before a cancel (review 235 L3), or a simple callback on an already-closed pool (WNN-2): dropped here */
-    if ((p->closed && (o->kind == 'S' || o->kind == 'P')) ||
-        (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && fire_gen && __atomic_load_n(&o->due_gen, __ATOMIC_ACQUIRE) != fire_gen))) ||
-        !p->ensure_jobs_locked() || !tt::try_deque_push_ok(*p->jobs)) {
-        if (plain) tt_mutex_unlock_plain(&p->lock); else pthread_mutex_unlock(&p->lock);
-        HMODULE last = race_of_job(o, arg);
-        if (last) last = race_give(last);
-        if (o->free_arg) o->free_arg(arg);
-        else if (o->kind == 'S') free(arg);
-        owner_done(o, DONE_QUEUED, plain);
-        if (last) race_free(last);
+    if (__builtin_expect(
+            (p->closed && (o->kind == 'S' || o->kind == 'P')) ||
+            (counted && ((__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) || (o->kind == 'T' && fire_gen && __atomic_load_n(&o->due_gen, __ATOMIC_ACQUIRE) != fire_gen))) ||
+            !p->jobs.ensure_space(), 0)) {
+        submit_drop_ms(p, o, arg, plain);
         return;
     }
     bool kick = false;
@@ -1558,28 +1614,22 @@ WINAPI void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool count
     worker_spawn_tok *spawn_tok = nullptr;
     tt_thread *wk[WAKES];
     int64_t qns = 0;
-    if (p->idle) claim_idle_locked(p);   /* this job's worker (a later submit does not count on it) */
-    else if ((DWORD)(p->workers - p->long_running) < burst_cap(p)) {
-        spawn = reserve_workers_guarded_locked(p, 1, plain, &spawn_tok);
-        if (!spawn && (DWORD)p->workers < p->max) { qns = pool_now_ns(); kick = true; }
-    } else if ((DWORD)p->workers < p->max) {
-        qns = pool_now_ns();   /* saturated: the injector grows it while this job waits */
-        kick = true;
-    }
-    p->jobs->push_back({ o, arg, qns, io ? *io : io_packet{}, fire_gen });
+    if (__builtin_expect(p->idle > 0, 1)) claim_idle_locked(p);   /* this job's worker (a later submit does not count on it) */
+    else submit_no_idle_ms(p, plain, &spawn, &spawn_tok, &qns, &kick);
+    p->jobs.push_back_unchecked({ o, arg, qns, io ? *io : io_packet{}, fire_gen });
     if (p->unwoken) { nwk = due_wakes_locked(p, wk); kick |= !nwk; }   /* (none signalled: the injector watches those on their way) */
     unlock_and_wake(p, wk, nwk, plain);
-    if (spawn) start_workers(p, spawn, plain, spawn_tok);
-    if (kick) injector_kick(plain);
+    if (__builtin_expect(spawn != 0, 0)) start_workers(p, spawn, plain, spawn_tok);
+    if (__builtin_expect(kick, 0)) injector_kick(plain);
 }
 /* takes this owner's queued (not yet running) jobs out -> how many: the caller tells jobs_dropped */
-int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr, uint64_t max_fire_gen = 0)
+WINAPI int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr, uint64_t max_fire_gen = 0)
 {
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     int removed = 0;
     pthread_mutex_lock(&p->lock);
-    if (p->jobs) {
-        auto &jq = *p->jobs;
+    if (!p->jobs.empty()) {
+        auto &jq = p->jobs;
         const size_t n = jq.size();
         size_t dst = 0;
         for (size_t i = 0; i < n; i++) {
@@ -1594,13 +1644,13 @@ int jobs_remove(item_owner *o, HMODULE *last = nullptr, int *nlast = nullptr, ui
                 dst++;
             }
         }
-        if (dst != n) jq.resize(dst);
+        jq.count = dst;
     }
     pthread_mutex_unlock(&p->lock);
     return removed;
 }
 /* n queued jobs of o are gone; true if o was closed, became idle, and was reaped */
-bool jobs_dropped(item_owner *o, int n)
+WINAPI bool jobs_dropped(item_owner *o, int n)
 {
     pthread_mutex_lock(&o->lock);
     uint64_t after = __atomic_sub_fetch(&o->state, ST_Q_ONE * (uint64_t)n, __ATOMIC_SEQ_CST);
@@ -1718,7 +1768,7 @@ static inline void group_unref(cleanup_group *g, bool plain = false)
     if (g && __atomic_sub_fetch(&g->refs, 1, __ATOMIC_ACQ_REL) == 0)
         tp_retire_pin_free(retired_free_groups, g, plain);
 }
-static void tp_drain_retired_pools(bool force_pin)
+static WINAPI void tp_drain_retired_pools(bool force_pin)
 {
     bool has_t = __atomic_load_n(&retired_spawn_toks, __ATOMIC_RELAXED) != nullptr;
     bool has_w = __atomic_load_n(&retired_waiters, __ATOMIC_RELAXED) != nullptr;
@@ -1951,16 +2001,40 @@ void apply_env(item_owner *o, const callback_env *env)
 struct timer_entry { item_owner *owner = nullptr; int64_t due_ns = 0; DWORD period_ms = 0; bool armed = false; bool is_set = false; int64_t due_ft = 0; bool dead = false; int heap_idx = -1; };
 pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t t_cond = PTHREAD_COND_INITIALIZER;
-std::vector<timer_entry *> *timers;   /* intrusive binary min-heap of armed timers (ordered by due_ns) */
+struct TimerHeap {
+    timer_entry **buf = nullptr;
+    size_t n = 0, cap = 0;
+    bool empty() const noexcept { return n == 0; }
+    size_t size() const noexcept { return n; }
+    timer_entry *&operator[](size_t i) noexcept { return buf[i]; }
+    WINAPI __attribute__((noinline, cold)) bool grow() noexcept
+    {
+        size_t ncap = cap ? cap * 2u : 16u;
+        if (ncap < cap || ncap > SIZE_MAX / sizeof(timer_entry *)) return false;
+        timer_entry **nb = (timer_entry **)realloc(buf, ncap * sizeof(timer_entry *));
+        if (!nb) return false;
+        buf = nb;
+        cap = ncap;
+        return true;
+    }
+    __attribute__((always_inline)) bool push_back(timer_entry *t) noexcept
+    {
+        if (__builtin_expect(n == cap, 0) && !grow()) return false;
+        buf[n++] = t;
+        return true;
+    }
+    void pop_back() noexcept { n--; }
+};
+TimerHeap timers;   /* intrusive binary min-heap of armed timers (ordered by due_ns) */
 bool timer_thread_started;
 int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
-inline void theap_swap(std::vector<timer_entry *> &h, int i, int j)
+inline void theap_swap(TimerHeap &h, int i, int j)
 {
     timer_entry *a = h[i], *b = h[j];
     h[i] = b; h[j] = a;
     b->heap_idx = i; a->heap_idx = j;
 }
-void theap_sift_up(std::vector<timer_entry *> &h, int i)
+WINAPI void theap_sift_up(TimerHeap &h, int i)
 {
     while (i > 0) {
         int p = (i - 1) >> 1;
@@ -1969,7 +2043,7 @@ void theap_sift_up(std::vector<timer_entry *> &h, int i)
         i = p;
     }
 }
-void theap_sift_down(std::vector<timer_entry *> &h, int i)
+WINAPI void theap_sift_down(TimerHeap &h, int i)
 {
     int n = (int)h.size();
     for (;;) {
@@ -1981,13 +2055,15 @@ void theap_sift_down(std::vector<timer_entry *> &h, int i)
         i = s;
     }
 }
-void theap_push(std::vector<timer_entry *> &h, timer_entry *t)
+WINAPI bool theap_push(TimerHeap &h, timer_entry *t)
 {
-    t->heap_idx = (int)h.size();
-    h.push_back(t);
-    theap_sift_up(h, t->heap_idx);
+    int idx = (int)h.size();
+    if (!h.push_back(t)) return false;
+    t->heap_idx = idx;
+    theap_sift_up(h, idx);
+    return true;
 }
-void theap_remove(std::vector<timer_entry *> &h, timer_entry *t)
+WINAPI void theap_remove(TimerHeap &h, timer_entry *t)
 {
     int idx = t->heap_idx;
     if (idx < 0) return;
@@ -2003,7 +2079,7 @@ void theap_remove(std::vector<timer_entry *> &h, timer_entry *t)
         theap_sift_down(h, idx);
     }
 }
-void theap_update(std::vector<timer_entry *> &h, timer_entry *t)
+WINAPI void theap_update(TimerHeap &h, timer_entry *t)
 {
     int idx = t->heap_idx;
     if (idx < 0) return;
@@ -2018,11 +2094,11 @@ void *timer_main(void *)
     for (;;) {
         int64_t now = mono_ns();
         bool kick = false;
-        while (timers && !timers->empty() && (*timers)[0]->due_ns <= now) {
-            timer_entry *t = (*timers)[0];
+        while (!timers.empty() && timers[0]->due_ns <= now) {
+            timer_entry *t = timers[0];
             if (uint64_t left = t->due_ft ? tt_timer_left_100ns(t->due_ft) : 0) {   /* the program does not read that time yet: the next tick */
                 t->due_ns = tt_due_mono_ns(left, mono_ns());
-                theap_sift_down(*timers, 0);
+                theap_sift_down(timers, 0);
                 continue;
             }
             /* A periodic timer whose last callback still waits for a thread: this period is dropped, as on Windows (sweep214
@@ -2046,10 +2122,10 @@ void *timer_main(void *)
                 t->due_ft = 0;   /* relative from now on, as Windows re-inserts it: only the first expiry follows a clock set */
                 if (t->due_ns <= now)
                     t->due_ns = (now > INT64_MAX - period_ns) ? INT64_MAX : now + period_ns;
-                theap_sift_down(*timers, 0);
+                theap_sift_down(timers, 0);
             } else {
                 t->armed = false;
-                theap_remove(*timers, t);
+                theap_remove(timers, t);
             }
         }
         if (!fire.empty() || kick) {
@@ -2059,7 +2135,7 @@ void *timer_main(void *)
             fire.clear();
             pthread_mutex_lock(&t_lock);
         }   /* (now is a little old then: a deadline since passed ends the wait below at once) */
-        int64_t next = (timers && !timers->empty()) ? (*timers)[0]->due_ns : INT64_MAX;
+        int64_t next = !timers.empty() ? timers[0]->due_ns : INT64_MAX;
         /* on CLOCK_MONOTONIC, as the deadlines (bug, audit2 9.12: a CLOCK_REALTIME wait, so setting the clock back
          * by an hour stopped every threadpool and timer-queue timer for that hour). INT64_MAX: none due ever (a
          * "forever" due time). A far one is slept for a day at a time (bug, audit2 9.11: realtime + a due time
@@ -2073,13 +2149,22 @@ void *timer_main(void *)
     }
     return nullptr;
 }
+static WINAPI __attribute__((noinline, cold)) int64_t timer_abs_due_ms(int64_t due_ft)
+{
+    return tt_due_mono_ns(tt_timer_left_100ns(due_ft), mono_ns());
+}
+static WINAPI __attribute__((noinline, cold)) void timer_cancel_queued_ms(item_owner *o, uint64_t cancel_gen)
+{
+    int queued = jobs_remove(o, nullptr, nullptr, cancel_gen);
+    if (queued) jobs_dropped(o, queued);
+}
 /* set (SetThreadpoolTimer, a cancelling wait): cancels what was set before, an expiry too whose callback has not begun. -> whether there was
  * something to cancel (sweep404 cancel.*, race.*, fired.*): TRUE to one of several callers, and never followed by that callback (SHE-2); a
  * one-shot timer has nothing from the start of its callback on (SHE-3), a periodic one always. Null: the callback on its way still comes */
 WINAPI void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
 {
     uint64_t cancel_gen = 0;
-    pthread_mutex_lock(&t_lock);
+    tt_mutex_lock_ms(&t_lock);
     if (set) {
         uint64_t cur = __atomic_load_n(&t->owner->due_gen, __ATOMIC_ACQUIRE);
         bool due = false;
@@ -2095,38 +2180,32 @@ WINAPI void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, 
     }
     if (!armed || t->dead) {
         t->armed = false; __atomic_store_n(&t->is_set, false, __ATOMIC_RELEASE); t->due_ft = 0;
-        if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
-        pthread_mutex_unlock(&t_lock);
-        if (cancel_gen) {
+        if (t->heap_idx >= 0) theap_remove(timers, t);
+        tt_mutex_unlock_ms(&t_lock);
+        if (__builtin_expect(cancel_gen != 0, 0)) {
             /* Drop t_lock before jobs_remove (PH1-ION-08): cancel_gen bounds removal to pre-cancel expiries. */
-            int queued = jobs_remove(t->owner, nullptr, nullptr, cancel_gen);
-            if (queued) jobs_dropped(t->owner, queued);
+            timer_cancel_queued_ms(t->owner, cancel_gen);
         }
         return;
     }
-    if (!timers) timers = new (std::nothrow) std::vector<timer_entry *>();
-    if (!timers) {
-        pthread_mutex_unlock(&t_lock);
-        if (cancel_gen) {
-            int queued = jobs_remove(t->owner, nullptr, nullptr, cancel_gen);
-            if (queued) jobs_dropped(t->owner, queued);
-        }
-        return;
+    int64_t old_root = timers.empty() ? INT64_MAX : timers[0]->due_ns;
+    int64_t eff_due = __builtin_expect(due_ft != 0, 0) ? timer_abs_due_ms(due_ft) : due_ns;
+    t->due_ns = eff_due; t->period_ms = period; t->due_ft = due_ft;
+    bool ok = true;
+    if (t->heap_idx >= 0) {
+        t->armed = true; __atomic_store_n(&t->is_set, true, __ATOMIC_RELEASE);
+        theap_update(timers, t);
+    } else if (theap_push(timers, t)) {
+        t->armed = true; __atomic_store_n(&t->is_set, true, __ATOMIC_RELEASE);
+    } else {
+        t->armed = false; __atomic_store_n(&t->is_set, false, __ATOMIC_RELEASE); t->due_ft = 0;
+        ok = false;
     }
-    int64_t old_root = timers->empty() ? INT64_MAX : (*timers)[0]->due_ns;
-    t->due_ns = due_ns; t->period_ms = period; t->armed = true; __atomic_store_n(&t->is_set, true, __ATOMIC_RELEASE); t->due_ft = due_ft;
-    /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
-     * conversion and here) */
-    if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_timer_left_100ns(t->due_ft), mono_ns());
-    if (t->heap_idx >= 0) theap_update(*timers, t);
-    else theap_push(*timers, t);
-    bool wake = (*timers)[0]->due_ns < old_root;
-    pthread_mutex_unlock(&t_lock);
+    bool wake = ok && !timers.empty() && timers[0]->due_ns < old_root;
+    tt_mutex_unlock_ms(&t_lock);
     if (wake) pthread_cond_signal(&t_cond);
-    if (cancel_gen) {
-        int queued = jobs_remove(t->owner, nullptr, nullptr, cancel_gen);
-        if (queued) jobs_dropped(t->owner, queued);
-    }
+    if (__builtin_expect(cancel_gen != 0, 0))
+        timer_cancel_queued_ms(t->owner, cancel_gen);
 }
 /* false: no thread can be made (bug: it was taken for started, and no pool timer of the process fired from then on) */
 bool timer_thread_start(void)
@@ -2146,7 +2225,7 @@ void timer_forget(timer_entry *t, bool plain = false)
     t->armed = false;
     __atomic_store_n(&t->is_set, false, __ATOMIC_RELEASE);
     t->due_ft = 0;
-    if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
+    if (t->heap_idx >= 0) theap_remove(timers, t);
     if (plain) tt_mutex_unlock_plain(&t_lock); else pthread_mutex_unlock(&t_lock);
 }
 /* the wall clock was set (tt_clock_watch): absolute timers' deadlines from their FILETIMEs again */
@@ -2155,15 +2234,16 @@ void timer_clock_set(void)
     pthread_mutex_lock(&t_lock);
     int64_t now = mono_ns();
     bool any = false;
-    if (timers && !timers->empty()) {
-        for (timer_entry *t : *timers) {
+    if (!timers.empty()) {
+        for (size_t i = 0; i < timers.size(); i++) {
+            timer_entry *t = timers[i];
             if (t->due_ft) {
                 t->due_ns = tt_due_mono_ns(tt_timer_left_100ns(t->due_ft), now);
                 any = true;
             }
         }
         if (any) {
-            for (int i = (int)timers->size() / 2 - 1; i >= 0; i--) theap_sift_down(*timers, i);
+            for (int i = (int)timers.size() / 2 - 1; i >= 0; i--) theap_sift_down(timers, i);
         }
     }
     pthread_mutex_unlock(&t_lock);
@@ -3057,7 +3137,7 @@ static void free_simple_pair(void *arg)
     simple_pair_pool.release(q);
 }
 #define WT_EXECUTELONGFUNCTION 0x10
-static WINAPI BOOL tt_CallbackMayRunLong(instance *in);
+static WINAPI TT_NOSP BOOL tt_CallbackMayRunLong(instance *in);
 typedef DWORD (WINAPI *LPTHREAD_START)(void *);
 static inline void tp_mark_shared_flags(instance *in, void *fn, uint8_t extra)
 {
@@ -3256,18 +3336,18 @@ static WINAPI BOOL callback_may_run_long(instance *in, tp_pool *p)
 {
     if (in->may_run_long) return TRUE;
     in->may_run_long = true;   /* also when it fails: a repeat does not ask again (Wine sets it unconditionally too) */
-    pthread_mutex_lock(&p->lock);
+    tt_mutex_lock_ms(&p->lock);
     p->long_running++;   /* until it returns (worker_main): later submits start workers past it */
     if (in->fin_guard) in->fin_guard->long_pool = p;
     else if (in->long_undo) in->long_undo->held(p);
     bool ok = (DWORD)p->workers < p->max || (p->idle && (DWORD)p->workers == p->max);   /* workers above it are leaving */
     worker_spawn_tok *spawn_tok = nullptr;
     int spawn = !p->idle && !p->jobs_empty() ? reserve_workers_guarded_locked(p, 1, false, &spawn_tok) : 0;
-    pthread_mutex_unlock(&p->lock);
-    if (spawn) start_workers(p, spawn, false, spawn_tok);
+    tt_mutex_unlock_ms(&p->lock);
+    if (__builtin_expect(spawn != 0, 0)) start_workers(p, spawn, false, spawn_tok);
     return ok;
 }
-static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
+static WINAPI TT_NOSP BOOL tt_CallbackMayRunLong(instance *in)
 {
     tt::UnwindUndo pin_u(nullptr, pool_pin_unwind, /*at_end=*/true);
     tp_pool *p = nullptr;
@@ -4018,38 +4098,47 @@ static WINAPI void tt_CloseThreadpool(tp_pool *p)
 {
     if (!tp_pin_pool(p)) return;
     if (p->is_default) return;
-    std::vector<void *> dropped_args;
-    std::vector<std::pair<item_owner *, void *>> dropped_owned;
     pthread_mutex_lock(&p->lock);
     if (p->closed) { pthread_mutex_unlock(&p->lock); pool_unref(p); return; }
     p->closed = true;
-    if (p->jobs) {
-        for (auto it = p->jobs->begin(); it != p->jobs->end();) {
-            if (it->owner == &simple_owner) {
-                if (!tt::try_vec_grow(dropped_args, dropped_args.size() + 1)) break;
-                dropped_args.push_back(it->arg);
-                it = p->jobs->erase(it);
-            } else if (it->owner->kind == 'P') {
-                if (!tt::try_vec_grow(dropped_owned, dropped_owned.size() + 1)) break;
-                dropped_owned.push_back({ it->owner, it->arg });
-                it = p->jobs->erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
     wake_all_idle_locked(p);
-    pthread_mutex_unlock(&p->lock);
-    if (!dropped_args.empty()) {
-        for (void *a : dropped_args) free_simple_pair(a);
-        __atomic_sub_fetch(&simple_owner.state, ST_Q_ONE * (uint64_t)dropped_args.size(), __ATOMIC_SEQ_CST);
-    }
-    for (auto &[o, a] : dropped_owned) {
-        HMODULE held = race_of_job(o, a);
-        if (held) held = race_give(held);
-        if (o->free_arg) o->free_arg(a);
-        owner_done(o, DONE_QUEUED);
-        if (held) race_free(held);
+    for (;;) {
+        void *dropped_args[32];
+        std::pair<item_owner *, void *> dropped_owned[32];
+        size_t na = 0, no = 0;
+        if (!p->jobs.empty()) {
+            auto &jq = p->jobs;
+            const size_t n = jq.size();
+            size_t dst = 0;
+            for (size_t i = 0; i < n; i++) {
+                job &j = jq[i];
+                if (j.owner == &simple_owner && na < 32) {
+                    dropped_args[na++] = j.arg;
+                } else if (j.owner->kind == 'P' && no < 32) {
+                    dropped_owned[no++] = { j.owner, j.arg };
+                } else {
+                    if (dst != i) jq[dst] = j;
+                    dst++;
+                }
+            }
+            jq.count = dst;
+        }
+        pthread_mutex_unlock(&p->lock);
+        if (!na && !no) break;
+        if (na) {
+            for (size_t i = 0; i < na; i++) free_simple_pair(dropped_args[i]);
+            __atomic_sub_fetch(&simple_owner.state, ST_Q_ONE * (uint64_t)na, __ATOMIC_SEQ_CST);
+        }
+        for (size_t i = 0; i < no; i++) {
+            item_owner *o = dropped_owned[i].first;
+            void *a = dropped_owned[i].second;
+            HMODULE held = race_of_job(o, a);
+            if (held) held = race_give(held);
+            if (o->free_arg) o->free_arg(a);
+            owner_done(o, DONE_QUEUED);
+            if (held) race_free(held);
+        }
+        pthread_mutex_lock(&p->lock);
     }
     pool_unref(p, 2);   /* handle ref + our pin ref */
 }

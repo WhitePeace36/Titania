@@ -407,6 +407,7 @@ struct DosDevWriteGate {
         g_dosdev_write_busy = true;
         held_ = true;
         undo_.held((void *)1);
+        tt_nosuspend_enter();
     }
     [[gnu::noinline]] void release()
     {
@@ -418,6 +419,7 @@ struct DosDevWriteGate {
         g_dosdev_write_busy = false;
         undo_.end();
         pthread_cond_broadcast(&g_dosdev_write_cv);
+        tt_nosuspend_leave();
     }
     __attribute__((always_inline)) DosDevWriteGate()
         : undo_(nullptr, dosdev_write_gate_unwind, /*at_end=*/true) { acquire(); }
@@ -3674,28 +3676,43 @@ void tt_mailslot_last_close(tt_object *o)
 bool tt_mailslot_cancel_sync(uint64_t serial)
 {
     if (!serial || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return false;
-    std::vector<mailslot_core *> cores;
-    {
-        tt::ScopedLock lk(g_mailslot_lock);
-        if (tt::try_vec_grow(cores, g_mailslot_objs.size())) {
-            for (const auto &kv : g_mailslot_objs) {
-                if (kv.second && kv.second->is_server && kv.second->core) {
-                    mailslot_core_ref(kv.second->core);
-                    cores.push_back(kv.second->core);
-                }
-            }
-        }
-    }
     bool any = false;
-    for (mailslot_core *c : cores) {
-        pthread_mutex_lock(&c->mu);
-        bool hit = false;
-        for (mailslot_sync_wait *sw : c->sync_waits) {
-            if (sw->issuer == serial && !sw->cancelled) { sw->cancelled = true; hit = true; }
+    uintptr_t after = 0;
+    for (;;) {
+        uintptr_t keys[32];
+        mailslot_core *batch[32];
+        size_t bn = 0;
+        {
+            tt::ScopedLock lk(g_mailslot_lock);
+            for (const auto &kv : g_mailslot_objs) {
+                if (!kv.second || !kv.second->is_server || !kv.second->core) continue;
+                uintptr_t k = (uintptr_t)kv.first;
+                if (k <= after) continue;
+                if (bn == 32 && k >= keys[31]) continue;
+                size_t pos = bn < 32 ? bn++ : 31;
+                while (pos > 0 && keys[pos - 1] > k) {
+                    keys[pos] = keys[pos - 1];
+                    batch[pos] = batch[pos - 1];
+                    pos--;
+                }
+                keys[pos] = k;
+                batch[pos] = kv.second->core;
+            }
+            for (size_t i = 0; i < bn; i++) mailslot_core_ref(batch[i]);
         }
-        if (hit) { mailslot_wake(c); any = true; }
-        pthread_mutex_unlock(&c->mu);
-        mailslot_core_release(c);
+        if (!bn) break;
+        after = keys[bn - 1];
+        for (size_t i = 0; i < bn; i++) {
+            mailslot_core *c = batch[i];
+            pthread_mutex_lock(&c->mu);
+            bool hit = false;
+            for (mailslot_sync_wait *sw : c->sync_waits) {
+                if (sw->issuer == serial && !sw->cancelled) { sw->cancelled = true; hit = true; }
+            }
+            if (hit) { mailslot_wake(c); any = true; }
+            pthread_mutex_unlock(&c->mu);
+            mailslot_core_release(c);
+        }
     }
     return any;
 }
@@ -3708,41 +3725,62 @@ void tt_mailslot_thread_gone(tt_thread *t)
         return;
     }
     uint64_t serial = t->serial;
-    std::vector<mailslot_core *> cores;
-    {
-        tt::ScopedLock lk(g_mailslot_lock);
-        if (tt::try_vec_grow(cores, g_mailslot_objs.size())) {
+    uintptr_t after = 0;
+    for (;;) {
+        uintptr_t keys[32];
+        mailslot_core *batch[32];
+        size_t bn = 0;
+        {
+            tt::ScopedLock lk(g_mailslot_lock);
             for (const auto &kv : g_mailslot_objs) {
-                if (kv.second && kv.second->is_server && kv.second->core) {
-                    mailslot_core_ref(kv.second->core);
-                    cores.push_back(kv.second->core);
+                if (!kv.second || !kv.second->is_server || !kv.second->core) continue;
+                uintptr_t k = (uintptr_t)kv.first;
+                if (k <= after) continue;
+                if (bn == 32 && k >= keys[31]) continue;
+                size_t pos = bn < 32 ? bn++ : 31;
+                while (pos > 0 && keys[pos - 1] > k) {
+                    keys[pos] = keys[pos - 1];
+                    batch[pos] = batch[pos - 1];
+                    pos--;
+                }
+                keys[pos] = k;
+                batch[pos] = kv.second->core;
+            }
+            for (size_t i = 0; i < bn; i++) mailslot_core_ref(batch[i]);
+        }
+        if (!bn) break;
+        after = keys[bn - 1];
+        for (size_t bi = 0; bi < bn; bi++) {
+            mailslot_core *c = batch[bi];
+            mailslot_sync_wait *sw_drops = nullptr;
+            pthread_mutex_lock(&c->mu);
+            for (size_t i = 0; i < c->sync_waits.size(); ) {
+                mailslot_sync_wait *sw = c->sync_waits[i];
+                if (sw->issuer == serial) {
+                    sw->cancelled = true;
+                    sw->linked = false;
+                    c->sync_waits[i] = c->sync_waits.back();
+                    c->sync_waits.pop_back();
+                    if (--sw->refs == 0) {
+                        sw->next_retired = sw_drops;
+                        sw_drops = sw;
+                    }
+                } else {
+                    i++;
                 }
             }
-        }
-    }
-    for (mailslot_core *c : cores) {
-        std::vector<mailslot_core *> drop_cores;
-        pthread_mutex_lock(&c->mu);
-        for (size_t i = 0; i < c->sync_waits.size(); ) {
-            mailslot_sync_wait *sw = c->sync_waits[i];
-            if (sw->issuer == serial) {
-                sw->cancelled = true;
-                sw->linked = false;
-                c->sync_waits[i] = c->sync_waits.back();
-                c->sync_waits.pop_back();
-                if (--sw->refs == 0) {
-                    if (tt::try_vec_grow(drop_cores, drop_cores.size() + 1)) drop_cores.push_back(sw->core);
-                    delete sw;
-                }
-            } else {
-                i++;
+            (void)mailslot_drain_cancelled_locked(c, [&](const mailslot_pending &pr) {
+                return pr.issuer == serial;
+            }, false);
+            while (sw_drops) {
+                mailslot_sync_wait *cur = sw_drops;
+                sw_drops = cur->next_retired;
+                mailslot_core *dc = cur->core;
+                delete cur;
+                if (dc) mailslot_core_release(dc);
             }
+            mailslot_core_release(c);
         }
-        (void)mailslot_drain_cancelled_locked(c, [&](const mailslot_pending &pr) {
-            return pr.issuer == serial;
-        }, false);
-        for (mailslot_core *dc : drop_cores) mailslot_core_release(dc);
-        mailslot_core_release(c);
     }
     mailslot_drain_retired_sw();
 }

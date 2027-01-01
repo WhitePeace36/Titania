@@ -608,6 +608,7 @@ void sync_nodes(bool force)
         }
         sync_in_progress = true;
         sync_undo.held((void *)1);
+        tt_nosuspend_enter();   /* prevent SuspendThread from parking the gate owner before release */
     }
     /* Collect hardware/sysfs/HID/display snapshots off sync_lock so I/O never blocks lock waiters. */
     int n = tt_hid_refresh();
@@ -862,6 +863,7 @@ void sync_nodes(bool force)
         sync_in_progress = false;
         sync_undo.end();
         pthread_cond_broadcast(&sync_cv);
+        tt_nosuspend_leave();
     }
 }
 static DWORD next_devinst_handle = 2;
@@ -2503,6 +2505,7 @@ bool tt_devenum_ensure_pnp_registry()
         if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return true;
         in_progress = true;
         undo.held((void *)1);
+        tt_nosuspend_enter();
     }
     busy = true;
     {
@@ -2650,6 +2653,7 @@ bool tt_devenum_ensure_pnp_registry()
         in_progress = false;
         undo.end();
         pthread_cond_broadcast(&cv);
+        tt_nosuspend_leave();
     }
     return true;
 }

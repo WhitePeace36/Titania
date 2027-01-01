@@ -1096,29 +1096,37 @@ void tt_flocks_thread_gone(tt_thread *t)
     if (__atomic_load_n(&g_fl_retire, __ATOMIC_ACQUIRE)) fl_reap_retired();
     if (!t || !t->serial || !__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return;
     uint64_t serial = t->serial;
-    std::vector<tt_flocks *> to_unref;
-    {
-        tt::ScopedLock wg(flocks_wait_m);
-        bool removed = false;
-        size_t w = 0;
-        for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
-            sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
-            if (sw->issuer == serial && tt::try_vec_grow(to_unref, to_unref.size() + 1)) {
-                {
-                    FLock g(sw->l);
-                    fl_unlist(sw->l, sw->kw);
-                    if (sw->kw.fd >= 0) { close(sw->kw.fd); sw->kw.fd = -1; }
+    for (;;) {
+        tt_flocks *batch[32];
+        size_t bn = 0;
+        bool more = false;
+        {
+            tt::ScopedLock wg(flocks_wait_m);
+            bool removed = false;
+            size_t w = 0;
+            for (size_t i = 0; i < flocks_sync_waits.size(); i++) {
+                sync_lk_wait *sw = flocks_sync_waits[i];   /* (its stack is still there) */
+                if (sw->issuer == serial) {
+                    if (bn < 32) {
+                        {
+                            FLock g(sw->l);
+                            fl_unlist(sw->l, sw->kw);
+                            if (sw->kw.fd >= 0) { close(sw->kw.fd); sw->kw.fd = -1; }
+                        }
+                        batch[bn++] = sw->l;   /* (lock_range's FlRef) */
+                        removed = true;
+                        continue;
+                    }
+                    more = true;
                 }
-                to_unref.push_back(sw->l);   /* (lock_range's FlRef) */
-                removed = true;
-            } else {
                 flocks_sync_waits[w++] = sw;
             }
+            flocks_sync_waits.resize(w);
+            if (removed) fl_update_nwaits();
         }
-        flocks_sync_waits.resize(w);
-        if (removed) fl_update_nwaits();
+        for (size_t i = 0; i < bn; i++) fl_unref(batch[i]);
+        if (!more) break;
     }
-    for (tt_flocks *l : to_unref) fl_unref(l);
     tt_flocks_cancel(nullptr, nullptr, t);
 }
 /* NtLockFile's completion: the IO_STATUS_BLOCK, the event, then the APC (to the issuing thread) or, without one, a

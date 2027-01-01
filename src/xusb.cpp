@@ -792,7 +792,6 @@ void tt_xusb_thread_gone(uint64_t thread)
      * (it cannot be released meanwhile): completing drops the event's and thread's references, whose destroy may
      * come back here (bug: completed under xs.lock, a self-deadlock); a handle already being destroyed completes
      * its own in tt_xusb_release */
-    std::vector<tt_object *> to_drain;
     tt_xusbh::sync *sync_drops = nullptr;
     for (;;) {
         std::pair<tt_object *, tt_xusbh::pend> batch[16];
@@ -834,8 +833,6 @@ void tt_xusb_thread_gone(uint64_t thread)
                     pw++;
                 }
                 h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
-                if (!more && h->completing.under_way && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
-                    to_drain.push_back(h->obj);
             }
         }
         for (size_t i = 0; i < n; i++) {
@@ -849,13 +846,41 @@ void tt_xusb_thread_gone(uint64_t thread)
         }
         if (!more) break;
     }
-    for (tt_object *o : to_drain) {
-        tt_xusbh *h = o->u.file.xusb;
+    uintptr_t after = 0;
+    for (;;) {
+        uintptr_t keys[16];
+        tt_object *drain[16];
+        size_t dn = 0;
         {
             tt::ScopedLock l(xs.lock);
-            h->completing.wait(&xs.drain_cond, &xs.lock);
+            for (tt_xusbh *h : xs.handles) {
+                if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE) || !h->completing.under_way) continue;
+                uintptr_t k = (uintptr_t)h->obj;
+                if (k <= after) continue;
+                if (dn == 16 && k >= keys[15]) continue;
+                size_t pos = dn < 16 ? dn++ : 15;
+                while (pos > 0 && keys[pos - 1] > k) {
+                    keys[pos] = keys[pos - 1];
+                    drain[pos] = drain[pos - 1];
+                    pos--;
+                }
+                keys[pos] = k;
+                drain[pos] = h->obj;
+            }
+            for (size_t i = 0; i < dn; i++)
+                if (!tt_object_try_ref(drain[i])) drain[i] = nullptr;
         }
-        tt_object_release(o);
+        if (!dn) break;
+        after = keys[dn - 1];
+        for (size_t i = 0; i < dn; i++) {
+            if (!drain[i]) continue;
+            tt_xusbh *h = drain[i]->u.file.xusb;
+            {
+                tt::ScopedLock l(xs.lock);
+                h->completing.wait(&xs.drain_cond, &xs.lock);
+            }
+            tt_object_release(drain[i]);
+        }
     }
     while (sync_drops) {
         tt_xusbh::sync *cur = sync_drops;

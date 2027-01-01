@@ -1103,9 +1103,25 @@ static constexpr uint32_t FINISHING_WAIT = 0x80000000u;
 static __thread uint32_t finishing_self;
 /* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
  * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
+static sock_op *g_oom_cancel_head = nullptr;
+static void oom_cancel_push(sock_op *op)
+{
+    sock_op *h = __atomic_load_n(&g_oom_cancel_head, __ATOMIC_RELAXED);
+    do { op->free_next = h; }
+    while (!__atomic_compare_exchange_n(&g_oom_cancel_head, &h, op, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 void tt_ws2::finishing_begin() { tt_nosuspend_enter(); finishing_self++; __atomic_add_fetch(&finishing[reactor_slot].n, 1, __ATOMIC_SEQ_CST); }
 void tt_ws2::finishing_end()
 {
+    if (__builtin_expect(__atomic_load_n(&g_oom_cancel_head, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+        sock_op *ovf = __atomic_exchange_n(&g_oom_cancel_head, (sock_op *)nullptr, __ATOMIC_ACQ_REL);
+        while (ovf) {
+            sock_op *nx = ovf->free_next;
+            ovf->free_next = nullptr;
+            finish(ovf, S_CANCELLED, false);
+            ovf = nx;
+        }
+    }
     finishing_self--;
     uint32_t *n = &finishing[reactor_slot].n;
     if (__builtin_expect(__atomic_sub_fetch(n, 1, __ATOMIC_SEQ_CST) & FINISHING_WAIT, 0)) {
@@ -1965,10 +1981,18 @@ void tt_ws2::tcp_defaults(int fd)
     int syn = 20;
     setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &syn, sizeof syn);
 }
+static int g_syn_limit = 21000;
+static pthread_once_t g_syn_limit_once = PTHREAD_ONCE_INIT;
+static void syn_limit_init(void)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *t = getenv("TITANIA_TEST_CONNECT_LIMIT");
+    g_syn_limit = h && *h == '1' && t ? atoi(t) : 21000;
+}
 /* a TCP connect under way ends after 21 s, or TCP_MAXRT when the program set it (run 24 q1440.dead.connect); connected: no limit */
 void tt_ws2::syn_limit_locked(tt_sock *s, bool on)
 {
-    static const int limit = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *t = getenv("TITANIA_TEST_CONNECT_LIMIT"); return h && *h == '1' && t ? atoi(t) : 21000; }();
+    pthread_once(&g_syn_limit_once, syn_limit_init);
+    const int limit = g_syn_limit;
     int v = 0; socklen_t n = sizeof v; const int fd = s->o->u.file.fd;
     if (on && (s->type != SOCK_STREAM || s->family == AF_UNIX || s->syn_limit || getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &v, &n) || v)) return;
     v = on ? limit : 0;
@@ -3110,7 +3134,7 @@ struct issuer_key_hash {
         return (size_t)x;
     }
 };
-struct issuer_entry { uint64_t issuer; tt_object *owner; uint32_t count; };
+struct issuer_entry { uint64_t issuer; tt_object *owner; uint32_t count; bool cancelling; };
 struct alignas(64) issuer_shard {
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     std::vector<issuer_entry> entries;
@@ -3132,7 +3156,7 @@ static bool sock_issuer_inc(uint64_t issuer, tt_object *owner)
     }
     if (!tt::try_vec_grow(sh.entries, sh.entries.size() + 1) || !tt::try_hash_insert_probe(sh.index)) return false;
     size_t idx = sh.entries.size();
-    sh.entries.push_back({ issuer, owner, 1u });
+    sh.entries.push_back({ issuer, owner, 1u, false });
     sh.index.emplace(k, idx);
     __atomic_add_fetch(&sh.total, 1u, __ATOMIC_RELEASE);
     return true;
@@ -3906,12 +3930,11 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     return qrc;
 }
 /* ls->m held: cancel AcceptEx ops that moved onto their accept socket's rq (lock order: ls->m -> as->m) */
-void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin)
+static void cancel_accepted_list_locked(tt_sock *ls, void *ov, tt_thread *only, sock_op *&head, sock_op *&tail, bool &fin)
 {
     for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
         sock_op *op = *it;
         if ((ov && op->ov != ov) || (only && (op->issuer & ~ISSUER_UNTRACKED) != only->serial)) { ++it; continue; }
-        if (!tt::try_vec_grow(out, out.size() + 1)) break;
         tt_sock *as = op->acc ? op->acc->u.file.sock : nullptr;
         bool found = false;
         if (as) {
@@ -3930,7 +3953,39 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
         }
         if (found) {
             op->tracked = false;
-            out.push_back(op);
+            op->free_next = nullptr;
+            if (tail) tail->free_next = op;
+            else head = op;
+            tail = op;
+        }
+        it = ls->accepted_ops.erase(it);
+    }
+}
+void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin)
+{
+    for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
+        sock_op *op = *it;
+        if ((ov && op->ov != ov) || (only && (op->issuer & ~ISSUER_UNTRACKED) != only->serial)) { ++it; continue; }
+        tt_sock *as = op->acc ? op->acc->u.file.sock : nullptr;
+        bool found = false;
+        if (as) {
+            pthread_mutex_lock(&as->m);
+            for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
+                if (*ait == op) {
+                    as->rq.erase(ait);
+                    qlen_store_wake(as, &as->rq_len, &as->rq_waiting, (uint32_t)as->rq.size());
+                    update_interest(as);
+                    found = true;
+                    if (!fin) { finishing_begin(); fin = true; }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&as->m);
+        }
+        if (found) {
+            op->tracked = false;
+            if (tt::try_vec_grow(out, out.size() + 1)) out.push_back(op);
+            else oom_cancel_push(op);   /* drained before finishing_end() decrements finishing */
         }
         it = ls->accepted_ops.erase(it);
     }
@@ -3939,19 +3994,22 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     tt_sock *s = o->u.file.sock;
     if (!s) return false;
-    std::vector<sock_op *> c;
+    sock_op *c_head = nullptr, *c_tail = nullptr;
     bool fin = false;
     pthread_mutex_lock(&s->m);
     for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || ((*it)->issuer & ~ISSUER_UNTRACKED) == only->serial)) {
-                if (!tt::try_vec_grow(c, c.size() + 1)) break;
-                if ((*it)->connect_retry) {
-                    (*it)->connect_retry = false;
-                    (*it)->connect_retry_gen = 0;
+                sock_op *op = *it;
+                if (op->connect_retry) {
+                    op->connect_retry = false;
+                    op->connect_retry_gen = 0;
                     if (s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
                 }
-                c.push_back(*it);
+                op->free_next = nullptr;
+                if (c_tail) c_tail->free_next = op;
+                else c_head = op;
+                c_tail = op;
                 it = q->erase(it);
             } else ++it;
     qlen_store_wake(s, &s->rq_len, &s->rq_waiting, (uint32_t)s->rq.size());
@@ -3962,17 +4020,23 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
             shutdown(o->u.file.fd, SHUT_WR);
         }
     }
-    if (!c.empty()) { finishing_begin(); fin = true; }
-    cancel_accepted_locked(s, ov, only, c, fin);
-    if (!c.empty()) update_interest(s);
+    if (c_head) { finishing_begin(); fin = true; }
+    cancel_accepted_list_locked(s, ov, only, c_head, c_tail, fin);
+    if (c_head) update_interest(s);
     pthread_mutex_unlock(&s->m);
+    bool any = c_head != nullptr;
     if (fin) {
-        for (sock_op *op : c) finish(op, S_CANCELLED, false);
+        for (sock_op *op = c_head; op; ) {
+            sock_op *nx = op->free_next;
+            op->free_next = nullptr;
+            finish(op, S_CANCELLED, false);
+            op = nx;
+        }
         finishing_end();
     }
     bool polled = afd_cancel(o, ov, only);
     wait_finishing();   /* always: the reactor may still be finishing another op or poll it took off this handle */
-    return !c.empty() || polled;
+    return any || polled;
 }
 bool tt_sock_synchronous(tt_object *o) { return o->u.file.sock->sync_io; }
 void tt_sock_cancel_thread(tt_thread *t)
@@ -3980,18 +4044,27 @@ void tt_sock_cancel_thread(tt_thread *t)
     if (!t || !t->serial) return;
     issuer_shard &sh = g_issuer_shards[t->serial & 63u];
     if (!__atomic_load_n(&sh.total, __ATOMIC_ACQUIRE)) return;
-    std::vector<tt_object *> snap;
-    {
-        tt::ScopedLock l(sh.m);
-        for (const issuer_entry &e : sh.entries) {
-            if (e.issuer == t->serial && tt::try_vec_grow(snap, snap.size() + 1) && tt_object_try_ref(e.owner))
-                snap.push_back(e.owner);
+    for (;;) {
+        tt_object *batch[32];
+        size_t bn = 0;
+        {
+            tt::ScopedLock l(sh.m);
+            for (issuer_entry &e : sh.entries) {
+                if (e.issuer == t->serial && !e.cancelling) {
+                    e.cancelling = true;
+                    if (!__atomic_load_n(&e.owner->port, __ATOMIC_ACQUIRE) && tt_object_try_ref(e.owner))
+                        batch[bn++] = e.owner;
+                    if (bn == 32) break;
+                }
+            }
         }
-    }
-    for (tt_object *o : snap) {
-        /* Win11 (Vista+): overlapped I/O on an IOCP-bound socket survives thread exit (only non-IOCP I/O cancels). */
-        if (o->u.file.sock && !__atomic_load_n(&o->port, __ATOMIC_ACQUIRE)) tt_sock_cancel(o, nullptr, t);
-        tt_object_release(o);
+        if (!bn) break;
+        for (size_t i = 0; i < bn; i++) {
+            /* Win11 (Vista+): overlapped I/O on an IOCP-bound socket survives thread exit (only non-IOCP I/O cancels). */
+            if (batch[i]->u.file.sock && !__atomic_load_n(&batch[i]->port, __ATOMIC_ACQUIRE))
+                tt_sock_cancel(batch[i], nullptr, t);
+            tt_object_release(batch[i]);
+        }
     }
 }
 void tt_sock_destroy(tt_object *o)

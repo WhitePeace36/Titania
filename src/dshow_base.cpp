@@ -19,6 +19,7 @@
 #include "util/guest_raise.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
+#include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
@@ -261,26 +262,80 @@ struct DsWorker {
     bool done = false;
     int refs = 2;   /* 1 for thread_start (dropped after linking), 1 for thread_thunk */
     DsWorker *next = nullptr;
+    DsWorker *next_retired = nullptr;
 };
 pthread_mutex_t g_ds_workers_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_ds_workers_cv = PTHREAD_COND_INITIALIZER;
 DsWorker *g_ds_workers = nullptr;
+DsWorker *g_ds_workers_retired = nullptr;
 
+void ds_worker_drain_retired(void);
+TT_RETIRE_DRAIN_HOOK(g_ds_workers_drain_hook, ds_worker_drain_retired)
+
+void ds_worker_repush_retired(void *p)
+{
+    auto *rem = static_cast<DsWorker *>(p);
+    if (!rem) return;
+    DsWorker *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    {
+        tt::PlainLock l(g_ds_workers_mu);
+        tail->next_retired = g_ds_workers_retired;
+        __atomic_store_n(&g_ds_workers_retired, rem, __ATOMIC_RELEASE);
+    }
+    tt_retire_drain_mark(&g_ds_workers_drain_hook);
+}
+void ds_worker_drain_retired(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&g_ds_workers_retired, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_ds_workers_drain_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, ds_worker_repush_retired, /*at_end=*/true);
+    DsWorker *list = nullptr;
+    {
+        tt::ScopedLock l(g_ds_workers_mu);
+        list = g_ds_workers_retired;
+        __atomic_store_n(&g_ds_workers_retired, (DsWorker *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
+    }
+    while (list) {
+        DsWorker *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        delete cur;
+    }
+    repush.end();
+}
 void ds_worker_start_undo(void *p)
 {
     auto *w = static_cast<DsWorker *>(p);
     if (!w) return;
-    bool free_now = false;
+    bool free_now = false, retired = false;
     tt_mutex_lock_plain(&g_ds_workers_mu);
-    free_now = (--w->refs == 0);
+    if (--w->refs == 0) {
+        if (tt_unwind_ending || tt_nosuspend != 0) {
+            w->next_retired = g_ds_workers_retired;
+            __atomic_store_n(&g_ds_workers_retired, w, __ATOMIC_RELEASE);
+            retired = true;
+        } else {
+            free_now = true;
+        }
+    }
     tt_mutex_unlock_plain(&g_ds_workers_mu);
-    if (free_now) delete w;
+    if (retired) tt_retire_drain_mark(&g_ds_workers_drain_hook);
+    else if (free_now) delete w;
 }
 void ds_worker_end(void *p)
 {
     auto *w = static_cast<DsWorker *>(p);
     if (!w) return;
-    bool free_now = false;
+    bool free_now = false, retired = false;
     tt_mutex_lock_plain(&g_ds_workers_mu);
     w->done = true;
     if (w->linked) {
@@ -291,10 +346,19 @@ void ds_worker_end(void *p)
         }
         w->linked = false;
     }
-    free_now = (--w->refs == 0);
+    if (--w->refs == 0) {
+        if (tt_unwind_ending || tt_nosuspend != 0) {
+            w->next_retired = g_ds_workers_retired;
+            __atomic_store_n(&g_ds_workers_retired, w, __ATOMIC_RELEASE);
+            retired = true;
+        } else {
+            free_now = true;
+        }
+    }
     pthread_cond_broadcast(&g_ds_workers_cv);
     tt_mutex_unlock_plain(&g_ds_workers_mu);
-    if (free_now) delete w;
+    if (retired) tt_retire_drain_mark(&g_ds_workers_drain_hook);
+    else if (free_now) delete w;
 }
 }
 static DWORD WINAPI thread_thunk(void *p)
@@ -320,19 +384,20 @@ static DWORD WINAPI thread_thunk(void *p)
         w_undo.end();
         ds_worker_end(w);
     }
+    ds_worker_drain_retired();
     return 0;
 }
 /* often called under a lock: internal native thread skips DLL_THREAD_ATTACH/DETACH and avoids guest hooks */
 HANDLE thread_start(void (*fn)(void *), void *ctx)
 {
-    DsWorker *w = new (std::nothrow) DsWorker{ fn, ctx, nullptr, 0, false, false, 2, nullptr };
+    ds_worker_drain_retired();
+    DsWorker *w = new (std::nothrow) DsWorker{ fn, ctx, nullptr, 0, false, false, 2, nullptr, nullptr };
     if (!w) return nullptr;
     tt::UnwindUndo start_undo(w, ds_worker_start_undo, /*at_end=*/true);
     DWORD err;
     HANDLE h = tt_thread_create_native((void *)thread_thunk, w, &err);
     if (!h) {
-        tt::NoStop ns;
-        start_undo.end();
+        { tt::NoStop ns; start_undo.end(); }
         delete w;
         return nullptr;
     }

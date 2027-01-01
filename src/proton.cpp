@@ -374,7 +374,7 @@ struct StageLock {
     int fd = -1;
     bool owns_gate_ = false;
     __attribute__((noinline)) void acquire(const char *prefix) {
-        /* Single-flight in-process gate: keeps tt_nosuspend == 0 across blocking flock, copy, and fsync. */
+        /* Single-flight in-process gate: holds tt_nosuspend across staging (blocking flock nests tt_ns_blocked++). */
         {
             tt::ScopedLock l(mu);
             while (busy && !tt_process_only_exiter()) tt_cond_wait_look(&cv, &mu);
@@ -382,6 +382,7 @@ struct StageLock {
             busy = true;
             owns_gate_ = true;
             gate_undo_.held((void *)&busy);
+            tt_nosuspend_enter();
         }
         if (prefix && *prefix) {
             std::string lp = std::string(prefix) + "/.titania-stage.lock";
@@ -407,6 +408,7 @@ struct StageLock {
             owns_gate_ = false;
             gate_undo_.end();
             pthread_cond_broadcast(&cv);
+            tt_nosuspend_leave();
         }
     }
     __attribute__((always_inline)) explicit StageLock(const char *prefix)

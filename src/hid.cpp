@@ -3025,7 +3025,6 @@ void tt_hid_thread_gone(uint64_t thread)
     /* collected under the locks in zero-alloc stack batches, completed after them with a reference on the handle
      * (it cannot be released meanwhile): completion (event, port, waiters) may come back into hid_list.lock (bug:
      * completed under it, a self-deadlock); a handle already being destroyed completes its own in tt_hid_release */
-    std::vector<tt_object *> to_drain;
     for (;;) {
         std::pair<tt_object *, tt_hidh::pend> batch[16];
         size_t n = 0;
@@ -3063,9 +3062,6 @@ void tt_hid_thread_gone(uint64_t thread)
                         }
                         q->erase(q->begin() + (ptrdiff_t)qw, q->end());
                     }
-                    if (!more && __atomic_load_n(&h->completing.under_way, __ATOMIC_ACQUIRE) &&
-                        tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
-                        to_drain.push_back(h->obj);
                 }
                 pthread_mutex_unlock(&h->m);
             }
@@ -3078,7 +3074,38 @@ void tt_hid_thread_gone(uint64_t thread)
         }
         if (!more) break;
     }
-    for (tt_object *o : to_drain) { hid_drain_in_flight(o->u.file.hid); tt_object_release(o); }
+    uintptr_t after = 0;
+    for (;;) {
+        uintptr_t keys[16];
+        tt_object *drain[16];
+        size_t dn = 0;
+        {
+            tt::ScopedLock l(hid_list.lock);
+            for (tt_hidh *h : hid_list.handles) {
+                if (h->obj->port || !__atomic_load_n(&h->completing.under_way, __ATOMIC_ACQUIRE)) continue;
+                uintptr_t k = (uintptr_t)h->obj;
+                if (k <= after) continue;
+                if (dn == 16 && k >= keys[15]) continue;
+                size_t pos = dn < 16 ? dn++ : 15;
+                while (pos > 0 && keys[pos - 1] > k) {
+                    keys[pos] = keys[pos - 1];
+                    drain[pos] = drain[pos - 1];
+                    pos--;
+                }
+                keys[pos] = k;
+                drain[pos] = h->obj;
+            }
+            for (size_t i = 0; i < dn; i++)
+                if (!tt_object_try_ref(drain[i])) drain[i] = nullptr;
+        }
+        if (!dn) break;
+        after = keys[dn - 1];
+        for (size_t i = 0; i < dn; i++) {
+            if (!drain[i]) continue;
+            hid_drain_in_flight(drain[i]->u.file.hid);
+            tt_object_release(drain[i]);
+        }
+    }
     hid_drain_deferred_syncs();
 }
 

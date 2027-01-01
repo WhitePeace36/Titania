@@ -707,6 +707,7 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
         }
         loading = true;
         undo.held((void *)1);
+        tt_nosuspend_enter();
     }
     unsigned char local_k[32];
     bool local_have = false;
@@ -775,6 +776,7 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
         loading = false;
         undo.end();
         pthread_cond_broadcast(&cv);
+        tt_nosuspend_leave();
     }
     if (local_have) memcpy(key, local_k, 32);
     OPENSSL_cleanse(local_k, sizeof local_k);

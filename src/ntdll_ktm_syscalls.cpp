@@ -3087,57 +3087,82 @@ void tt_ktm_thread_gone(uint64_t serial)
 {
     if (!serial || __builtin_expect(__atomic_load_n(&tt_ktm::g_ktm_async_active, __ATOMIC_SEQ_CST) == 0, 1))
         return;
-    std::vector<tt::Ref> rms;
-    {
-        auto &reg = tt_ktm::ktm_reg();
-        tt::ScopedLock lk(reg.mu);
-        for (const auto &kv : reg.rms) {
-            if (!tt::try_vec_grow(rms, rms.size() + 1)) break;
-            tt_object *o = kv.second;
-            int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-            while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            if (refs > 0) rms.push_back(tt::Ref(o));
-        }
-    }
-    for (const auto &rm_obj : rms) {
-        auto *r = (tt_ktm::rm_state *)rm_obj->u.custom.data;
-        if (!r) continue;
-        std::vector<tt_ktm::KtmAsyncWaiter> cancelled;
-        uint32_t erased_count = 0;
-        tt::Ref iocp_post_obj;
-        ULONG_PTR iocp_key = 0;
-        pthread_mutex_lock(&r->nq_mu);
-        for (auto it = r->async_waiters.begin(); it != r->async_waiters.end();) {
-            if (it->issuer == serial) {
-                if (tt::try_vec_grow(cancelled, cancelled.size() + 1))
-                    cancelled.push_back(*it);
-                erased_count++;
-                it = r->async_waiters.erase(it);
-            } else {
-                ++it;
+    uintptr_t after = 0;
+    for (;;) {
+        uintptr_t keys[32];
+        tt_object *objs[32];
+        size_t rn = 0;
+        {
+            auto &reg = tt_ktm::ktm_reg();
+            tt::ScopedLock lk(reg.mu);
+            for (const auto &kv : reg.rms) {
+                uintptr_t k = (uintptr_t)kv.second;
+                if (k <= after) continue;
+                if (rn == 32 && k >= keys[31]) continue;
+                size_t pos = rn < 32 ? rn++ : 31;
+                while (pos > 0 && keys[pos - 1] > k) {
+                    keys[pos] = keys[pos - 1];
+                    objs[pos] = objs[pos - 1];
+                    pos--;
+                }
+                keys[pos] = k;
+                objs[pos] = kv.second;
+            }
+            for (size_t i = 0; i < rn; i++) {
+                tt_object *o = objs[i];
+                int refs = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+                while (refs > 0 && !__atomic_compare_exchange_n(&o->refs, &refs, refs + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                if (refs <= 0) objs[i] = nullptr;
             }
         }
-        if (erased_count) {
-            if (r->iocp_obj && !cancelled.empty()) {
-                tt_object *raw_iocp = r->iocp_obj.get();
-                __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
-                iocp_post_obj = tt::Ref(raw_iocp);
-                iocp_key = r->iocp_key;
+        if (!rn) break;
+        after = keys[rn - 1];
+        for (size_t i = 0; i < rn; i++) {
+            if (!objs[i]) continue;
+            tt::Ref rm_obj(objs[i]);
+            auto *r = (tt_ktm::rm_state *)rm_obj->u.custom.data;
+            if (!r) continue;
+            bool began = false;
+            uint32_t total_erased = 0;
+            for (;;) {
+                tt_ktm::KtmAsyncWaiter batch[16];
+                size_t bn = 0;
+                tt::Ref iocp_post_obj;
+                ULONG_PTR iocp_key = 0;
+                pthread_mutex_lock(&r->nq_mu);
+                for (auto it = r->async_waiters.begin(); it != r->async_waiters.end() && bn < 16;) {
+                    if (it->issuer == serial) {
+                        batch[bn++] = *it;
+                        it = r->async_waiters.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (bn) {
+                    if (r->iocp_obj) {
+                        tt_object *raw_iocp = r->iocp_obj.get();
+                        __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
+                        iocp_post_obj = tt::Ref(raw_iocp);
+                        iocp_key = r->iocp_key;
+                    }
+                    if (!began) { r->completing.begin(); began = true; }
+                    total_erased += (uint32_t)bn;
+                    pthread_mutex_unlock(&r->nq_mu);
+                    if (iocp_post_obj) {
+                        for (size_t bi = 0; bi < bn; bi++)
+                            tt_iocp_post(iocp_post_obj.get(), iocp_key, (void *)batch[bi].ctx, (DWORD)ST_CANCELLED, 0);
+                    }
+                    continue;
+                }
+                if (began) {
+                    r->completing.end(&r->nq_cv);
+                    __atomic_fetch_sub(&tt_ktm::g_ktm_async_active, total_erased, __ATOMIC_RELEASE);
+                }
+                r->completing.wait(&r->nq_cv, &r->nq_mu);
+                pthread_mutex_unlock(&r->nq_mu);
+                break;
             }
-            r->completing.begin();
         }
-        pthread_mutex_unlock(&r->nq_mu);
-        if (!cancelled.empty() && iocp_post_obj) {
-            for (const auto &w : cancelled)
-                tt_iocp_post(iocp_post_obj.get(), iocp_key, (void *)w.ctx, (DWORD)ST_CANCELLED, 0);
-        }
-        pthread_mutex_lock(&r->nq_mu);
-        if (erased_count) {
-            r->completing.end(&r->nq_cv);
-            __atomic_fetch_sub(&tt_ktm::g_ktm_async_active, erased_count, __ATOMIC_RELEASE);
-        }
-        r->completing.wait(&r->nq_cv, &r->nq_mu);
-        pthread_mutex_unlock(&r->nq_mu);
     }
 }
 

@@ -121,6 +121,7 @@ struct ClipOpenGate {
         clip_open_gate_depth++;
         held_ = true;
         undo_.held((void *)1);
+        tt_nosuspend_enter();
     }
     [[gnu::noinline]] void unlock()
     {
@@ -132,6 +133,7 @@ struct ClipOpenGate {
             pthread_cond_broadcast(&clip_open_cv);
         }
         undo_.end();
+        tt_nosuspend_leave();
     }
     __attribute__((always_inline)) explicit ClipOpenGate(DWORD me)
         : undo_(nullptr, clip_open_gate_unwind, /*at_end=*/true) { acquire(me); }
@@ -840,6 +842,7 @@ struct ClipShmGate {
         clip_shm_busy = true;
         held_ = true;
         undo_.held((void *)1);
+        tt_nosuspend_enter();
     }
     [[gnu::noinline]] void release()
     {
@@ -856,6 +859,7 @@ struct ClipShmGate {
         clip_shm_busy = false;
         undo_.end();
         pthread_cond_broadcast(&clip_shm_cv);
+        tt_nosuspend_leave();
     }
     __attribute__((always_inline)) ClipShmGate()
         : undo_(nullptr, clip_shm_gate_unwind, /*at_end=*/true) { acquire(); }
