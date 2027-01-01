@@ -1810,10 +1810,13 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
             if (chk != S_OK) hr = chk < 0 ? chk : VFW_E_TYPE_NOT_ACCEPTED;
             else if (auto pbox = slot_make(connector); !pbox) hr = E_OUTOFMEMORY;
             else {
+                DShowBox *keep_box = pbox.node();
                 {
                     tt::NoStop ns;
                     refs.give(connector);
                     refs.give(mt_local);
+                    keep_box->pin();
+                    refs.hold(keep_box, unpin_dshow_box);
                     mt_ = *mt_local;
                     peer_ = connector;
                     drop = slot_swap(&peer_, std::move(pbox));

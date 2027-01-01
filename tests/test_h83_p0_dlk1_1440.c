@@ -792,7 +792,10 @@ typedef struct {
     const IAR_Vtbl *ar_vtbl;
     LONG refs;
     IBF_Obj *splitter;
+    IPIN_Obj *in_pin;
+    int disconnect_in_length;
     int release_saw_unlock;
+    int refs_during_length;
     BYTE wav[52];
 } FakePullPin;
 
@@ -844,6 +847,11 @@ static ULONG WINAPI far_release(void *This)
 static HRESULT WINAPI far_length(void *This, LONGLONG *total, LONGLONG *avail)
 {
     FakePullPin *p = ar_to_pin(This);
+    if (p->disconnect_in_length && p->in_pin) {
+        /* Concurrent Disconnect while open_reader dropped lock_: keep_box must keep FakePullPin alive */
+        p->in_pin->lpVtbl->Disconnect(p->in_pin);
+        p->refs_during_length = (int)InterlockedCompareExchange(&p->refs, 0, 0);
+    }
     *total = (LONGLONG)sizeof(p->wav);
     *avail = (LONGLONG)sizeof(p->wav);
     return S_OK;
@@ -874,6 +882,13 @@ static const IAR_Vtbl g_far_vtbl = {
     far_qi, far_addref, far_release,
     far_s3, far_s2, far_s3b, fp_stub1, far_syncread, far_length, fp_stub_hr, fp_stub_hr
 };
+
+static DWORD WINAPI dlk10_probe_lock_thread(LPVOID arg)
+{
+    IBF_Obj *wp = (IBF_Obj *)arg;
+    DWORD st = 99;
+    return SUCCEEDED(wp->lpVtbl->GetState(wp, 0, &st)) ? 1 : 0;
+}
 
 static void test_h83_dlk_10_dshow(void)
 {
@@ -918,6 +933,18 @@ static void test_h83_dlk_10_dshow(void)
         CHECK(hr == S_OK, "H83-DLK-10 ReceiveConnection(WaveParser) hr=0x%lx", (unsigned long)hr);
         CHECK(src.release_saw_unlock == 1, "H83-DLK-10 IAsyncReader::Release did not observe unlocked splitter");
 
+        /* Verify filter_->lock_ is cleanly unlocked (no depth underflow) from a second thread */
+        HANDLE pt = CreateThread(NULL, 0, dlk10_probe_lock_thread, wp, 0, NULL);
+        CHECK(pt != NULL, "H83-DLK-10 CreateThread failed");
+        if (pt) {
+            DWORD wr = WaitForSingleObject(pt, 5000);
+            DWORD ec = 0;
+            GetExitCodeThread(pt, &ec);
+            CHECK(wr == WAIT_OBJECT_0 && ec == 1, "H83-DLK-10 lock_ corrupted/deadlocked after ReceiveConnection wr=%lu ec=%lu",
+                  (unsigned long)wr, (unsigned long)ec);
+            CloseHandle(pt);
+        }
+
         /* 8b: BaseFilter::Run directly from State_Stopped -> base_filter_pause_locked */
         leave_stale_undo();
         hr = wp->lpVtbl->Run(wp, 0);
@@ -926,6 +953,17 @@ static void test_h83_dlk_10_dshow(void)
         CHECK(SUCCEEDED(hr), "H83-DLK-10 WaveParser::Stop hr=0x%lx", (unsigned long)hr);
 
         in_pin->lpVtbl->Disconnect(in_pin);
+
+        /* 8c: Disconnect() during open_reader unlocked window: keep_box pins peer and ReceiveConnection fails cleanly */
+        src.in_pin = in_pin;
+        src.disconnect_in_length = 1;
+        src.refs_during_length = 0;
+        src.refs = 1;
+        hr = in_pin->lpVtbl->ReceiveConnection(in_pin, &src.pin_vtbl, &mt);
+        CHECK(FAILED(hr), "H83-DLK-10 ReceiveConnection(disconnected mid-open) unexpectedly succeeded");
+        CHECK(src.refs_during_length >= 2, "H83-DLK-10 peer ref dropped during Disconnect mid-open_reader (refs=%d)", src.refs_during_length);
+        CHECK(src.refs == 1, "H83-DLK-10 peer ref leaked after disconnected ReceiveConnection (refs=%ld)", (long)src.refs);
+
         in_pin->lpVtbl->Release(in_pin);
     }
     wp->lpVtbl->Release(wp);

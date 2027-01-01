@@ -7753,55 +7753,58 @@ public:
         {
             tt::CallMutexTempUnlock unl;
             unl.unlock(&lock_);
-            IAsyncReader_ *rdr = nullptr;
-            HRESULT qhr = ds_qi(peer, IID_IAsyncReader, (void **)&rdr);
-            if (qhr < 0 || !rdr) {
-                read_hr = E_NOINTERFACE;
-            } else {
-                tt::CallRefs refs;
-                refs.hold(rdr, [](void *x) { tt::com_release_safe(static_cast<IAsyncReader_ *>(x)); });
-                if (!tt_probe_com_slots(rdr, { 7, 8 })) {
+            {
+                IAsyncReader_ *rdr = nullptr;
+                HRESULT qhr = ds_qi(peer, IID_IAsyncReader, (void **)&rdr);
+                if (qhr < 0 || !rdr) {
                     read_hr = E_NOINTERFACE;
                 } else {
-                    LONGLONG total = 0, avail = 0;
-                    HRESULT hr;
-                    { tt::AppCall app; hr = rdr->Length(&total, &avail); }
-                    if (hr < 0 || total <= 0) {
-                        read_hr = VFW_E_TYPE_NOT_ACCEPTED;
-                    } else if ((uint64_t)total > SIZE_MAX) {
-                        read_hr = E_OUTOFMEMORY;
+                    tt::CallRefs refs;
+                    refs.hold(rdr, [](void *x) { tt::com_release_safe(static_cast<IAsyncReader_ *>(x)); });
+                    if (!tt_probe_com_slots(rdr, { 7, 8 })) {
+                        read_hr = E_NOINTERFACE;
                     } else {
-                        auto *raw = new (std::nothrow) tt::TryBuf();
-                        if (!raw) {
+                        LONGLONG total = 0, avail = 0;
+                        HRESULT hr;
+                        { tt::AppCall app; hr = rdr->Length(&total, &avail); }
+                        if (hr < 0 || total <= 0) {
+                            read_hr = VFW_E_TYPE_NOT_ACCEPTED;
+                        } else if ((uint64_t)total > SIZE_MAX) {
                             read_hr = E_OUTOFMEMORY;
                         } else {
-                            refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
-                            size_t piece = (uint64_t)total < (1u << 20) ? (size_t)total : (1u << 20);
-                            BYTE *chunk = (BYTE *)tt_heap_alloc(piece, false);
-                            if (!chunk) {
+                            auto *raw = new (std::nothrow) tt::TryBuf();
+                            if (!raw) {
                                 read_hr = E_OUTOFMEMORY;
                             } else {
-                                refs.hold(chunk, [](void *p) { tt_heap_free(p); });
-                                LONGLONG pos = 0;
-                                while (pos < total) {
-                                    LONG want = (LONG)((total - pos) < (LONGLONG)piece ? (total - pos) : (LONGLONG)piece);
-                                    memset(chunk, 0, (size_t)want);
-                                    { tt::AppCall app; hr = rdr->SyncRead(pos, want, chunk); }
-                                    if (hr < 0) { read_hr = VFW_E_TYPE_NOT_ACCEPTED; break; }
-                                    if (!raw->append(chunk, (size_t)want)) { read_hr = E_OUTOFMEMORY; break; }
-                                    pos += want;
+                                refs.hold(raw, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
+                                size_t piece = (uint64_t)total < (1u << 20) ? (size_t)total : (1u << 20);
+                                BYTE *chunk = (BYTE *)tt_heap_alloc(piece, false);
+                                if (!chunk) {
+                                    read_hr = E_OUTOFMEMORY;
+                                } else {
+                                    refs.hold(chunk, [](void *p) { tt_heap_free(p); });
+                                    LONGLONG pos = 0;
+                                    while (pos < total) {
+                                        LONG want = (LONG)((total - pos) < (LONGLONG)piece ? (total - pos) : (LONGLONG)piece);
+                                        memset(chunk, 0, (size_t)want);
+                                        { tt::AppCall app; hr = rdr->SyncRead(pos, want, chunk); }
+                                        if (hr < 0) { read_hr = VFW_E_TYPE_NOT_ACCEPTED; break; }
+                                        if (!raw->append(chunk, (size_t)want)) { read_hr = E_OUTOFMEMORY; break; }
+                                        pos += want;
+                                    }
+                                    refs.undo(chunk);
                                 }
-                                refs.undo(chunk);
-                            }
-                            refs.undo(rdr);
-                            if (read_hr == S_OK) {
-                                refs.give(raw);
-                                raw_own.reset(raw);
+                                refs.undo(rdr);
+                                if (read_hr == S_OK) {
+                                    refs.give(raw);
+                                    raw_own.reset(raw);
+                                }
                             }
                         }
                     }
                 }
             }
+            unl.relock();
         }
         if (read_hr < 0 || !raw_own) return read_hr < 0 ? read_hr : E_OUTOFMEMORY;
         if (!in_ || in_->peer_ != peer || state_ != State_Stopped) return VFW_E_NOT_CONNECTED;
