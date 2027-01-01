@@ -376,9 +376,9 @@ bool expand_macros_buf(const std::string &in, const std::unordered_map<std::stri
             auto it = macros.find(id);
             if (it != macros.end() && !active.count(id)) {
                 if (!tt::try_hash_insert_probe(active, id.size() + 1u)) return false;
-                auto ins = active.insert(std::move(id));
+                active.insert(std::move(id));
                 bool ok = expand_macros_buf(it->second, macros, active, dst);
-                active.erase(ins.first);
+                active.erase(it->first);
                 if (!ok) return false;
             } else {
                 if (!dst.append(id.data(), id.size())) return false;
@@ -566,8 +566,8 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc, bool is_guest_inc,
                          tt::TryBuf &out, std::string &errors, bool nested)
 {
-    if (tt_stack_ends(32768)) { errors += "error: #include nesting too deep\n"; return false; }
-    if (len && (!src || !tt_mem_readable(src, len))) { errors += "error: unreadable shader source\n"; return false; }
+    if (tt_stack_ends(32768)) { str_append(errors, "error: #include nesting too deep\n"); return false; }
+    if (len && (!src || !tt_mem_readable(src, len))) { str_append(errors, "error: unreadable shader source\n"); return false; }
 
     struct CondFrame { bool parent_active, this_active, any_taken, seen_else; };
     struct FrameState {
@@ -576,16 +576,16 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
         std::string line, dir, inc_name;
     };
     tt::Box<FrameState> fb;
-    if (!fb) { errors += "error: out of memory\n"; return false; }
+    if (!fb) { str_append(errors, "error: out of memory\n"); return false; }
 
     char fixed[256];
     char *sbuf = fixed;
     if (len > sizeof(fixed)) {
         fb->sbuf_heap.reset(new (std::nothrow) char[len]);
-        if (!fb->sbuf_heap) { errors += "error: out of memory\n"; return false; }
+        if (!fb->sbuf_heap) { str_append(errors, "error: out of memory\n"); return false; }
         sbuf = fb->sbuf_heap.get();
     }
-    if (len && !tt_peek_copy(sbuf, src, len)) { errors += "error: unreadable shader source\n"; return false; }
+    if (len && !tt_peek_copy(sbuf, src, len)) { str_append(errors, "error: unreadable shader source\n"); return false; }
 
     /* Strip block comments and splice backslash-newline continuations in-place (clean_len <= i) */
     size_t clean_len = 0;
@@ -598,7 +598,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 if (sbuf[i] == '\n') sbuf[clean_len++] = '\n';
                 i++;
             }
-            if (!closed) { errors += "error: unterminated block comment\n"; return false; }
+            if (!closed) { str_append(errors, "error: unterminated block comment\n"); return false; }
         } else if (sbuf[i] == '\\' && i + 1 < len && (sbuf[i + 1] == '\n' || (sbuf[i + 1] == '\r' && i + 2 < len && sbuf[i + 2] == '\n'))) {
             i += (sbuf[i + 1] == '\r') ? 3 : 2;
         } else if (sbuf[i] == '\r' || sbuf[i] == '\0') {
@@ -615,7 +615,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     auto is_active = [&]() { return conds.empty() || (conds.back().parent_active && conds.back().this_active); };
     auto append_nl = [&]() -> bool {
         if (!out.append("\n", 1)) {
-            errors += "error: out of memory\n";
+            str_append(errors, "error: out of memory\n");
             return false;
         }
         return true;
@@ -756,7 +756,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 HRESULT ihr = E_FAIL;
                 if (is_guest_inc) {
                     if (!tt_probe_com_iface(inc, 2, true)) {
-                        errors += "error: invalid include handler\n";
+                        str_append(errors, "error: invalid include handler\n");
                         return false;
                     }
                     struct IncOpenScratch {
@@ -766,12 +766,12 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     };
                     size_t sc_sz = 0;
                     if (__builtin_add_overflow(offsetof(IncOpenScratch, name), inc_name.size() + 1u, &sc_sz)) {
-                        errors += "error: out of memory\n";
+                        str_append(errors, "error: out of memory\n");
                         return false;
                     }
                     auto *sc = (IncOpenScratch *)tt_heap_alloc(sc_sz, false);
                     if (!sc) {
-                        errors += "error: out of memory\n";
+                        str_append(errors, "error: out of memory\n");
                         return false;
                     }
                     sc->data = nullptr;
@@ -799,7 +799,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 auto *ug = new (std::nothrow) AsmIncUndo{ inc, idata, is_guest_inc };
                 if (!ug) {
                     asm_close_inc(inc, idata, is_guest_inc);
-                    errors += "error: out of memory\n";
+                    str_append(errors, "error: out of memory\n");
                     return false;
                 }
                 bool ok = false;
@@ -810,7 +810,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                         asm_close_inc(g.inc, g.data, g.guest);
                     });
                     if (ibytes && !tt_mem_readable(idata, ibytes)) {
-                        errors += "error: unreadable include data\n";
+                        str_append(errors, "error: unreadable include data\n");
                     } else {
                         ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, is_guest_inc, out, errors, true);
                     }
@@ -835,13 +835,13 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
         } else if (is_active()) {
             if (macros.empty()) {
                 if (!out.append(line.data(), line.size()) || !out.append("\n", 1)) {
-                    errors += "error: out of memory\n";
+                    str_append(errors, "error: out of memory\n");
                     return false;
                 }
             } else {
                 std::unordered_set<std::string> active;
                 if (!expand_macros_buf(line, macros, active, out)) {
-                    errors += "error: macro expansion failed\n";
+                    str_append(errors, "error: macro expansion failed\n");
                     return false;
                 }
                 if (!append_nl()) return false;
@@ -852,7 +852,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
         line_no++;
     }
     if (!conds.empty()) {
-        errors += "error: unterminated #if/#ifdef/#ifndef\n";
+        str_append(errors, "error: unterminated #if/#ifdef/#ifndef\n");
         return false;
     }
     (void)filename;
@@ -864,18 +864,18 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
                     bool is_guest_inc, tt::TryBuf &out, std::string &errors)
 {
     tt::Box<std::unordered_map<std::string, std::string>> macros;
-    if (!macros) { errors += "error: out of memory\n"; return false; }
+    if (!macros) { str_append(errors, "error: out of memory\n"); return false; }
     if (defs) {
         for (size_t i = 0; ; i++) {
             SHADER_MACRO m{};
             if (!tt_peek_copy(&m, defs + i, sizeof(m))) {
-                errors += "error: unreadable macro definition\n";
+                str_append(errors, "error: unreadable macro definition\n");
                 return false;
             }
             if (!m.Name) break;
             std::string name, val;
             if (!read_guest_str_unbounded(m.Name, name) || (m.Definition && !read_guest_str_unbounded(m.Definition, val))) {
-                errors += "error: unreadable macro string\n";
+                str_append(errors, "error: unreadable macro string\n");
                 return false;
             }
             auto mit = macros->find(name);
@@ -993,11 +993,11 @@ uint32_t encode_reg_base(uint32_t type, uint32_t num)
     return 0x80000000u | ((type & 7u) << 28) | (((type >> 3) & 3u) << 11) | (num & 0x7FFu);
 }
 
-bool parse_swizzle(const std::string &sw, uint32_t &out)
+bool parse_swizzle(const char *sw, size_t n, uint32_t &out)
 {
-    if (sw.empty() || sw.size() > 4) return false;
+    if (!n || n > 4) return false;
     uint32_t comps[4] = {};
-    for (size_t i = 0; i < sw.size(); i++) {
+    for (size_t i = 0; i < n; i++) {
         char c = (char)tolower((unsigned char)sw[i]);
         if (c == 'x' || c == 'r') comps[i] = 0;
         else if (c == 'y' || c == 'g') comps[i] = 1;
@@ -1005,17 +1005,17 @@ bool parse_swizzle(const std::string &sw, uint32_t &out)
         else if (c == 'w' || c == 'a') comps[i] = 3;
         else return false;
     }
-    for (size_t i = sw.size(); i < 4; i++) comps[i] = comps[sw.size() - 1];
+    for (size_t i = n; i < 4; i++) comps[i] = comps[n - 1];
     out = comps[0] | (comps[1] << 2) | (comps[2] << 4) | (comps[3] << 6);
     return true;
 }
 
-bool parse_writemask(const std::string &wm, uint32_t &out)
+bool parse_writemask(const char *wm, size_t n, uint32_t &out)
 {
-    if (wm.empty() || wm.size() > 4) return false;
+    if (!n || n > 4) return false;
     uint32_t mask = 0;
-    for (char ch : wm) {
-        char c = (char)tolower((unsigned char)ch);
+    for (size_t i = 0; i < n; i++) {
+        char c = (char)tolower((unsigned char)wm[i]);
         uint32_t bit = 0;
         if (c == 'x' || c == 'r') bit = 1;
         else if (c == 'y' || c == 'g') bit = 2;
@@ -1035,15 +1035,18 @@ struct asm_operand {
     uint32_t rel_tok = 0;
 };
 
-bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, int minor, uint32_t dst_mods, uint32_t dst_shift, asm_operand &out)
+bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, int minor, uint32_t dst_mods, uint32_t dst_shift, asm_operand &out, bool *out_oom = nullptr)
 {
-    std::string s = raw;
+    auto fail_oom = [&]() -> bool { if (out_oom) *out_oom = true; return false; };
+    std::string s;
+    if (!str_assign(s, raw)) return fail_oom();
     auto trim = [](std::string &x) {
         size_t a = 0;
         while (a < x.size() && (x[a] == ' ' || x[a] == '\t')) a++;
         size_t b = x.size();
         while (b > a && (x[b - 1] == ' ' || x[b - 1] == '\t')) b--;
-        x = x.substr(a, b - a);
+        x.erase(b);
+        x.erase(0, a);
     };
     trim(s);
     if (s.empty()) return false;
@@ -1057,24 +1060,26 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
             if (k < s.size() && s[k] == '-') {
                 if (!is_ps || major != 1) return false;
                 comp = true;
-                s = s.substr(k + 1);
+                s.erase(0, k + 1);
                 trim(s);
                 if (s.empty()) return false;
             }
         }
-        if (!comp && s[0] == '-') { neg = true; s = s.substr(1); trim(s); }
-        else if (!comp && s[0] == '!') { log_not = true; s = s.substr(1); trim(s); }
+        if (!comp && s[0] == '-') { neg = true; s.erase(0, 1); trim(s); }
+        else if (!comp && s[0] == '!') { log_not = true; s.erase(0, 1); trim(s); }
         /* Handle |reg| and |reg|.swizzle abs syntax */
         if (s.size() >= 2 && s.front() == '|') {
             size_t bar = s.find('|', 1);
             if (bar == std::string::npos) return false;
-            std::string inner = s.substr(1, bar - 1);
-            std::string after = s.substr(bar + 1);
+            std::string inner, after;
+            if (!str_assign(inner, s.data() + 1, bar - 1) ||
+                !str_assign(after, s.data() + bar + 1, s.size() - bar - 1))
+                return fail_oom();
             trim(inner);
             trim(after);
             if (inner.empty() || (!after.empty() && after[0] != '.')) return false;
             is_abs = true;
-            s = inner + after;
+            if (!str_assign(s, inner) || !str_append(s, after)) return fail_oom();
         }
     }
 
@@ -1085,22 +1090,28 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
     if (lb != std::string::npos) {
         size_t rb = s.find(']', lb + 1);
         if (rb == std::string::npos) return false;
-        base_part = s.substr(0, lb);
-        rel_expr = s.substr(lb + 1, rb - lb - 1);
-        tail_part = s.substr(rb + 1);
+        if (!str_assign(base_part, s.data(), lb) ||
+            !str_assign(rel_expr, s.data() + lb + 1, rb - lb - 1) ||
+            !str_assign(tail_part, s.data() + rb + 1, s.size() - rb - 1))
+            return fail_oom();
     } else {
         size_t dot = s.find('.');
-        if (dot != std::string::npos) { base_part = s.substr(0, dot); tail_part = s.substr(dot); }
-        else base_part = s;
+        if (dot != std::string::npos) {
+            if (!str_assign(base_part, s.data(), dot) ||
+                !str_assign(tail_part, s.data() + dot, s.size() - dot))
+                return fail_oom();
+        } else {
+            base_part = std::move(s);
+        }
     }
     trim(base_part);
     trim(tail_part);
 
     /* Extract trailing _bias, _bx2, _x2, _dz, _dw, _abs modifiers from base_part (if no dot) or tail_part */
     if (!is_dst) {
-        auto strip_mod = [&](std::string &target) {
+        auto strip_mod = [&](std::string &target, bool &oom) -> bool {
             std::string lo;
-            if (!try_to_lower_ascii(target, lo)) return false;
+            if (!try_to_lower_ascii(target, lo)) { oom = true; return false; }
             struct { const char *sfx; uint32_t mod; } mods[] = {
                 { "_bias", 2 }, { "_bx2", 4 }, { "_x2", 7 }, { "_dz", 9 }, { "_dw", 10 }, { "_abs", 11 }
             };
@@ -1115,7 +1126,12 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
             }
             return false;
         };
-        if (!strip_mod(base_part)) strip_mod(tail_part);
+        bool mod_oom = false;
+        if (!strip_mod(base_part, mod_oom)) {
+            if (mod_oom) return fail_oom();
+            strip_mod(tail_part, mod_oom);
+            if (mod_oom) return fail_oom();
+        }
         if (is_abs && major < 3) return false;
         if (src_mod != 0 && (!is_ps || major != 1)) return false;
         if (neg && (src_mod == 9 || src_mod == 10)) return false;
@@ -1124,10 +1140,10 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
     /* Allow bare register prefixes (c[0], c[a0.x], v[a0.x], etc.) when [...] index is present */
     if (lb != std::string::npos) {
         std::string lo;
-        if (!try_to_lower_ascii(base_part, lo)) return false;
+        if (!try_to_lower_ascii(base_part, lo)) return fail_oom();
         if (lo == "c" || lo == "v" || lo == "r" || lo == "o" || lo == "i" || lo == "b" ||
             lo == "t" || lo == "s" || lo == "oc" || lo == "od" || lo == "ot") {
-            if (!str_append_ch(base_part, '0')) return false;
+            if (!str_append_ch(base_part, '0')) return fail_oom();
         }
     }
 
@@ -1195,12 +1211,13 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
             if (!can_rel || rel_expr.find('-') != std::string::npos) return false;
 
             /* Split '+'-separated terms: integer offsets + exactly one index register (a0 / aL) */
-            std::string rreg;
+            std::string rreg, term;
             int64_t add_off = 0;
             size_t ti = 0;
             while (ti <= rel_expr.size()) {
                 size_t plus = rel_expr.find('+', ti);
-                std::string term = (plus == std::string::npos) ? rel_expr.substr(ti) : rel_expr.substr(ti, plus - ti);
+                size_t tlen = (plus == std::string::npos) ? (rel_expr.size() - ti) : (plus - ti);
+                if (!str_assign(term, rel_expr.data() + ti, tlen)) return fail_oom();
                 trim(term);
                 if (term.empty()) return false;
                 if (isdigit((unsigned char)term[0])) {
@@ -1211,7 +1228,7 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
                     if (add_off > INT_MAX) return false;
                 } else {
                     if (!rreg.empty()) return false;
-                    rreg = term;
+                    rreg = std::move(term);
                 }
                 if (plus == std::string::npos) break;
                 ti = plus + 1;
@@ -1219,9 +1236,15 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
             if (rreg.empty()) return false;
             if (add_off && !apply_reg_offset((int)add_off)) return false;
 
-            std::string rbase = rreg, rsw;
+            std::string rbase, rsw;
             size_t rdot = rreg.find('.');
-            if (rdot != std::string::npos) { rbase = rreg.substr(0, rdot); rsw = rreg.substr(rdot + 1); }
+            if (rdot != std::string::npos) {
+                if (!str_assign(rbase, rreg.data(), rdot) ||
+                    !str_assign(rsw, rreg.data() + rdot + 1, rreg.size() - rdot - 1))
+                    return fail_oom();
+            } else {
+                rbase = std::move(rreg);
+            }
             uint32_t rtype = 0, rnum = 0;
             if (!parse_reg_base(rbase, is_ps, major, minor, false, rtype, rnum)) return false;
             if (rtype != 3 && rtype != 15) return false;
@@ -1229,7 +1252,7 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
             if (rtype == 15 && !rsw.empty()) return false; /* aL is scalar: no swizzle */
             if (rtype == 3 && major == 1 && (rsw.size() != 1 || (rsw[0] != 'x' && rsw[0] != 'X'))) return false; /* vs_1_1 requires a0.x */
             uint32_t sw = 0xE4;
-            if (!rsw.empty() && !parse_swizzle(rsw, sw)) return false;
+            if (!rsw.empty() && !parse_swizzle(rsw.data(), rsw.size(), sw)) return false;
             out.has_rel = true;
             out.rel_tok = encode_reg_base(rtype, rnum) | (sw << 16);
         }
@@ -1241,13 +1264,13 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, i
     if (is_dst) {
         uint32_t wm = 0xFu;
         if (!tail_part.empty()) {
-            if (tail_part[0] != '.' || !parse_writemask(tail_part.substr(1), wm)) return false;
+            if (tail_part[0] != '.' || !parse_writemask(tail_part.data() + 1, tail_part.size() - 1, wm)) return false;
         }
         tok |= (wm << 16) | (dst_mods << 20) | ((dst_shift & 0xFu) << 24);
     } else {
         uint32_t sw = 0xE4u;
         if (!tail_part.empty()) {
-            if (tail_part[0] != '.' || !parse_swizzle(tail_part.substr(1), sw)) return false;
+            if (tail_part[0] != '.' || !parse_swizzle(tail_part.data() + 1, tail_part.size() - 1, sw)) return false;
         }
         if (is_abs) src_mod = neg ? 12 : 11;
         else if (comp) src_mod = 6;
@@ -1331,13 +1354,14 @@ const asm_op_info *find_asm_op(const std::string &name)
 HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename, ID3DBlob_ **shader, ID3DBlob_ **errors)
 {
     asm_state st;
-    st.file = filename ? filename : "";
+    if (filename && !str_assign(st.file, filename)) return E_OUTOFMEMORY;
     size_t pos = 0;
+    std::string line;
 
     while (pos < src_len) {
         const char *nlp = (const char *)memchr(src_data + pos, '\n', src_len - pos);
         size_t nl = nlp ? (size_t)(nlp - src_data) : src_len;
-        std::string line(src_data + pos, nl - pos);
+        if (!str_assign(line, src_data + pos, nl - pos)) { st.oom = true; goto fail; }
         pos = nl < src_len ? nl + 1 : nl;
 
         size_t s = 0;
@@ -1345,7 +1369,8 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
         size_t e = line.size();
         while (e > s && (line[e - 1] == ' ' || line[e - 1] == '\t')) e--;
         if (s == e) { st.line++; continue; }
-        line = line.substr(s, e - s);
+        line.erase(e);
+        line.erase(0, s);
 
         if (line[0] == '#') {
             /* #line N ["file"] */
@@ -1384,8 +1409,9 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
             if (rp == std::string::npos) { st.err("unterminated predicate"); goto fail; }
             std::string pstr;
             if (!str_assign(pstr, line.data() + 1, rp - 1)) { st.oom = true; goto fail; }
-            if (!parse_operand(pstr, false, st.is_ps, st.major, st.minor, 0, 0, pred_op)) {
-                st.err("invalid predicate operand"); goto fail;
+            if (!parse_operand(pstr, false, st.is_ps, st.major, st.minor, 0, 0, pred_op, &st.oom)) {
+                if (!st.oom) st.err("invalid predicate operand");
+                goto fail;
             }
             predicated = true;
             line.erase(0, rp + 1);
@@ -1459,7 +1485,7 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
                 goto fail;
             }
             asm_operand dst{};
-            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, 0, 0, dst)) { st.err_q("invalid destination in ", head); goto fail; }
+            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, 0, 0, dst, &st.oom)) { if (!st.oom) st.err_q("invalid destination in ", head); goto fail; }
             uint32_t op = (head == "def") ? 0x51u : (head == "defi") ? 0x30u : 0x2Fu;
             uint32_t plen = (uint32_t)need;
             if (!try_push(st.code, op | (st.major >= 2 ? (plen << 24) : 0)) || !try_push(st.code, dst.tok)) { st.oom = true; goto fail; }
@@ -1523,7 +1549,7 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
             uint32_t usage_tok = 0;
             if (!parse_dcl_usage(sfx, is_sampler, usage_tok)) { st.err_q("unknown dcl semantic '", head, "'"); goto fail; }
             asm_operand dst{};
-            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, dst_mods, 0, dst)) { st.err_q("invalid dcl register '", args[0], "'"); goto fail; }
+            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, dst_mods, 0, dst, &st.oom)) { if (!st.oom) st.err_q("invalid dcl register '", args[0], "'"); goto fail; }
             (void)is_sampler;
             if (!try_push(st.code, 31u | (st.major >= 2 ? (2u << 24) : 0)) ||
                 !try_push(st.code, usage_tok) ||
@@ -1596,8 +1622,8 @@ HRESULT assemble_sm13(const char *src_data, size_t src_len, const char *filename
         for (size_t a = 0; a < args.size(); a++) {
             bool is_dst = ((int)a < info->dsts);
             asm_operand op{};
-            if (!parse_operand(args[a], is_dst, st.is_ps, st.major, st.minor, is_dst ? dst_mods : 0, is_dst ? dst_shift : 0, op)) {
-                st.err_q("invalid operand '", args[a], "'");
+            if (!parse_operand(args[a], is_dst, st.is_ps, st.major, st.minor, is_dst ? dst_mods : 0, is_dst ? dst_shift : 0, op, &st.oom)) {
+                if (!st.oom) st.err_q("invalid operand '", args[a], "'");
                 goto fail;
             }
             if (nparams >= 14) { st.err("too many operand tokens"); goto fail; }
@@ -4006,7 +4032,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
     std::string last_error;
     ~FunctionLinkingGraph() { pthread_mutex_destroy(&lock); }
 
-    HRESULT fail_locked(HRESULT hr, const char *msg) { last_error = msg ? msg : ""; return hr; }
+    HRESULT fail_locked(HRESULT hr, const char *msg) { str_assign(last_error, msg ? msg : ""); return hr; }
     HRESULT fail(HRESULT hr, const char *msg) { tt::ScopedLock lk(lock); return fail_locked(hr, msg); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11FunctionLinkingGraph_ }); }
