@@ -13,6 +13,7 @@
 #include "display.h"
 #include "util/box_vec.h"
 #include "util/ascii.h"
+#include "util/c_locale.h"
 #include "util/base64.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -6314,7 +6315,7 @@ struct JsonU16Parser {
         num_str.reserve(pos - start);
         for (size_t k = start; k < pos; ++k) num_str.push_back((char)s[k]);
         char *endp = nullptr;
-        static const locale_t c_num = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);   /* '.' whatever the host LC_NUMERIC */
+        locale_t c_num = tt_c_numeric_locale();   /* '.' whatever the host LC_NUMERIC */
         errno = 0;
         double d = c_num ? strtod_l(num_str.c_str(), &endp, c_num) : strtod(num_str.c_str(), &endp);
         if (!endp || *endp != '\0') return WEB_E_INVALID_JSON_STRING_;
@@ -21207,12 +21208,23 @@ struct XmlDomLock {
         return fallback_slow();
     }
 };
-static std::unordered_map<const void *, XmlDomNodeImpl *> &xml_live_map()
+using XmlLiveMap = std::unordered_map<const void *, XmlDomNodeImpl *>;
+static pthread_once_t g_xml_live_map_once = PTHREAD_ONCE_INIT;
+static XmlLiveMap *g_xml_live_map = nullptr;
+static void xml_live_map_init(void)
 {
-    using Map = std::unordered_map<const void *, XmlDomNodeImpl *>;
-    alignas(Map) static unsigned char buf[sizeof(Map)];
-    static Map *m = new (buf) Map();
-    return *m;
+    alignas(XmlLiveMap) static unsigned char buf[sizeof(XmlLiveMap)];
+    __atomic_store_n(&g_xml_live_map, new (buf) XmlLiveMap(), __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) XmlLiveMap *xml_live_map_slow(void)
+{
+    pthread_once(&g_xml_live_map_once, xml_live_map_init);
+    return __atomic_load_n(&g_xml_live_map, __ATOMIC_ACQUIRE);
+}
+static inline XmlLiveMap &xml_live_map()
+{
+    XmlLiveMap *m = __atomic_load_n(&g_xml_live_map, __ATOMIC_ACQUIRE);
+    return __builtin_expect(m != nullptr, 1) ? *m : *xml_live_map_slow();
 }
 
 class XmlDomNodeListImpl final : public IXmlNodeList_dom_ {
@@ -22549,7 +22561,7 @@ public:
         if (!r) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
-    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         if (type_ == XMLNT_Element) return winrt_iids_out(c, g, { &IID_IXmlElement_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ });
         if (type_ == XMLNT_Attribute) return winrt_iids_out(c, g, { &IID_IXmlAttribute_dom_, &IID_IXmlNode_dom_, &IID_IXmlNodeSerializer_dom_ });

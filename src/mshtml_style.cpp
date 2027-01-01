@@ -5,6 +5,7 @@
  */
 #include "mshtml_internal.h"
 #include "util/ascii.h"
+#include "util/c_locale.h"
 #include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -28,22 +29,16 @@
 #endif
 
 namespace {
-static locale_t css_c_num_loc() noexcept
-{
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return loc;
-}
-
 static double css_c_strtod(const char *s, char **end) noexcept
 {
-    locale_t c = css_c_num_loc();
+    locale_t c = tt_c_numeric_locale();
     return c ? strtod_l(s, end, c) : std::strtod(s, end);
 }
 
 __attribute__((format(printf, 3, 4)))
 static int css_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    locale_t c = css_c_num_loc();
+    locale_t c = tt_c_numeric_locale();
     locale_t prev = c ? uselocale(c) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);
@@ -1660,10 +1655,33 @@ struct ParsedRule {
     size_t approx_bytes = sizeof(ParsedRule);
 };
 
+struct ParsedRuleCache {
+    std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> cur[2], old[2];
+};
+static pthread_once_t g_parsed_rule_cache_once = PTHREAD_ONCE_INIT;
+static ParsedRuleCache *g_parsed_rule_cache = nullptr;
+static void parsed_rule_cache_init(void)
+{
+    alignas(ParsedRuleCache) static unsigned char buf[sizeof(ParsedRuleCache)];
+    __atomic_store_n(&g_parsed_rule_cache, new (buf) ParsedRuleCache(), __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) ParsedRuleCache *parsed_rule_cache_slow(void)
+{
+    pthread_once(&g_parsed_rule_cache_once, parsed_rule_cache_init);
+    return __atomic_load_n(&g_parsed_rule_cache, __ATOMIC_ACQUIRE);
+}
+static inline ParsedRuleCache &parsed_rule_cache(void)
+{
+    ParsedRuleCache *c = __atomic_load_n(&g_parsed_rule_cache, __ATOMIC_ACQUIRE);
+    return __builtin_expect(c != nullptr, 1) ? *c : *parsed_rule_cache_slow();
+}
+
 static std::shared_ptr<const ParsedRule> get_parsed_rule(const std::u16string &body, bool ie9)
 {
     static pthread_mutex_t cache_mu = PTHREAD_MUTEX_INITIALIZER;
-    static std::unordered_map<std::u16string, std::shared_ptr<const ParsedRule>> cur[2], old[2];
+    auto &rc = parsed_rule_cache();
+    auto &cur = rc.cur;
+    auto &old = rc.old;
     static size_t cur_bytes[2] = { 0, 0 };
     static constexpr size_t kGenLimit = 4096;
     static constexpr size_t kGenByteLimit = 4u << 20; /* 4 MiB per gen/mode (<= 16 MiB total) */

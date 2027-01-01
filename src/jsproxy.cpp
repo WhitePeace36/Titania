@@ -11,6 +11,7 @@
  * output proxy strings via GlobalAlloc(GPTR, ...) per MSDN.
  */
 #include "titania.h"
+#include "util/c_locale.h"
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/host_clock.h"
@@ -577,23 +578,17 @@ int parse_weekday_name(std::string_view s) noexcept
 
 /* ---- Lightweight PAC JavaScript Tokenizer & Evaluator ---- */
 
-static locale_t c_num_locale() noexcept
-{
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return loc;
-}
-
 static double parse_c_double(const char *s) noexcept
 {
     tt::KeepErrno keep_errno;
-    locale_t c = c_num_locale();
+    locale_t c = tt_c_numeric_locale();
     return c ? strtod_l(s, nullptr, c) : strtod(s, nullptr);
 }
 
 __attribute__((format(printf, 3, 4)))
 static int c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    locale_t c = c_num_locale();
+    locale_t c = tt_c_numeric_locale();
     locale_t prev = c ? uselocale(c) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);

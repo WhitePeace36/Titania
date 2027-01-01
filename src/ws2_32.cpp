@@ -1307,7 +1307,26 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
 }
 
 static uint32_t ws2_test_delay_used;
-static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> &done, std::vector<afd_poll *> &pdone)
+static pthread_once_t ws2_test_delay_once = PTHREAD_ONCE_INIT;
+static int ws2_test_delay_val = 0;
+static bool ws2_test_delay_ready = false;
+static void ws2_test_delay_init(void)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_WS2_DELAY_FIRST_MS");
+    ws2_test_delay_val = h && !strcmp(h, "1") && d ? atoi(d) : 0;
+    __atomic_store_n(&ws2_test_delay_ready, true, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) int ws2_test_delay_slow(void)
+{
+    pthread_once(&ws2_test_delay_once, ws2_test_delay_init);
+    return ws2_test_delay_val;
+}
+static inline int ws2_test_delay_ms(void)
+{
+    return __builtin_expect(__atomic_load_n(&ws2_test_delay_ready, __ATOMIC_ACQUIRE), 1)
+           ? ws2_test_delay_val : ws2_test_delay_slow();
+}
+static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> &done, std::vector<afd_poll *> &pdone, int delay_ms)
 {
     pthread_mutex_lock(&s->m);
     if (s->closed || !s->armed) { pthread_mutex_unlock(&s->m); return; }
@@ -1326,10 +1345,6 @@ static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> 
         if (!has_done && pdone.empty() && !pfailed && !s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
         pthread_mutex_unlock(&s->m);
         if (has_done) {
-            static const int delay_ms = [] {
-                const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_WS2_DELAY_FIRST_MS");
-                return h && !strcmp(h, "1") && d ? atoi(d) : 0;
-            }();
             if (__builtin_expect(delay_ms > 0, 0) && !__atomic_exchange_n(&ws2_test_delay_used, 1u, __ATOMIC_ACQ_REL)) {
                 struct timespec ts = { delay_ms / 1000, (long)(delay_ms % 1000) * 1000000L };
                 nanosleep(&ts, nullptr);
@@ -1454,6 +1469,7 @@ static void *reactor(void *arg)
     std::vector<afd_poll *> pdone;
     uint32_t my_rel_epoch = 0;
     int extras_stage = (id == 0) ? 0 : 2;   /* 0: 1 reactor, 1: 2 reactors (>=2 sockets), 2: 4 reactors (>=6 sockets) */
+    const int delay_ms = ws2_test_delay_ms();
     for (;;) {
         int64_t wait_ns = afd_timeouts_ns(pdone);
         afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
@@ -1522,7 +1538,7 @@ static void *reactor(void *arg)
                 continue;
             }
             tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: its registration reference is released after this batch at the earliest */
-            run_sock_event(s, evs[i].events, done, pdone);
+            run_sock_event(s, evs[i].events, done, pdone, delay_ms);
         }
         if (__builtin_expect(__atomic_load_n(&rel_ro.rel_pending, __ATOMIC_ACQUIRE) &&
                              my_rel_epoch != __atomic_load_n(&rel_ro.rel_epoch, __ATOMIC_ACQUIRE), 0))

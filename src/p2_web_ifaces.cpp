@@ -28,6 +28,7 @@
  */
 #include "p2_web_ifaces.h"
 #include "titania.h"
+#include "util/c_locale.h"
 
 #define P2WEB_BUILTIN(dll, name) ({ \
     static void *tt_cached_slot_ = nullptr; \
@@ -89,7 +90,7 @@ static inline HRESULT with_sg(const GUID &src, Fn &&fn)
 
 static inline double c_strtod(const char *s, char **end) noexcept
 {
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    locale_t loc = tt_c_numeric_locale();
     return loc ? strtod_l(s, end, loc) : strtod(s, end);
 }
 }

@@ -4407,7 +4407,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI TT_NOSP IsParamSupported(const GUID *rguidType) override
+    HRESULT WINAPI IsParamSupported(const GUID *rguidType) override
     {
         if (kind_ == DmTrackKind::SignPost || kind_ == DmTrackKind::Seq || kind_ == DmTrackKind::SysEx) return E_NOTIMPL;
         GUID g = {};

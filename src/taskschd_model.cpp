@@ -9,6 +9,7 @@
  */
 #include "taskschd.h"
 #include "util/ascii.h"
+#include "util/c_locale.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
@@ -494,7 +495,7 @@ bool parse_duration(const std::string &s, int64_t *secs)
         if (i == b || i >= s.size() || i - b > 18 || dots > 1 || s[b] == '.' || s[i - 1] == '.') return false;
         char u = s[i++];
         if (dots && !(in_time && u == 'S')) return false;
-        static const locale_t c_num = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+        locale_t c_num = tt_c_numeric_locale();
         char nb[24];
         size_t nlen = i - 1 - b;
         memcpy(nb, s.data() + b, nlen);

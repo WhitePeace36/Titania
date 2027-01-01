@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/guid.h"
+#include "util/c_locale.h"
 #include "com.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
@@ -159,22 +160,16 @@ static inline HRESULT with_sg(const GUID &src, Fn &&fn)
     return fn(static_cast<const GUID &>(sg));
 }
 
-static inline locale_t ps_c_locale() noexcept
-{
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return loc;
-}
-
 static inline double ps_c_strtod(const char *s, char **end) noexcept
 {
     tt::KeepErrno ke;
-    locale_t loc = ps_c_locale();
+    locale_t loc = tt_c_numeric_locale();
     return loc ? strtod_l(s, end, loc) : strtod(s, end);
 }
 
 static __attribute__((format(printf, 3, 4))) int ps_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    locale_t loc = ps_c_locale();
+    locale_t loc = tt_c_numeric_locale();
     locale_t prev = loc ? uselocale(loc) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);

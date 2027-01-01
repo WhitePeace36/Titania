@@ -249,7 +249,7 @@ static size_t mb_case(unsigned cp, char *s, size_t n, bool upper)
     if (tt_nls_case(nullptr, upper, &w, 1, &w, 1) == 1 && crt_wc_char(cp, w, out) == k && memcmp(s, out, (size_t)k)) memcpy(s, out, (size_t)k);
     return (size_t)k;
 }
-static WINAPI void str_case(char *s, size_t n, bool upper, void *loc, bool ucrt)
+static void str_case(char *s, size_t n, bool upper, void *loc, bool ucrt)
 {
     const unsigned char *m = crt_case_of(loc, upper, ucrt);
     const unsigned short *type = crt_pctype_of(loc, ucrt);
@@ -275,7 +275,7 @@ template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strlwr_s(cha
 template <crt_dll D, bool U = (D == CRT_UCRT)> static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s<D, U>(s, n, true, NULL); }
 template <bool U> static CDECL int strlwr_s_l_(char *s, size_t n, void *l) { return str_case_s<CRT_SHARED, U>(s, n, false, l); }
 template <bool U> static CDECL int strupr_s_l_(char *s, size_t n, void *l) { return str_case_s<CRT_SHARED, U>(s, n, true, l); }
-static CDECL char *tt__strrev(char *s) { size_t n = strlen(s); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
+static CDECL TT_SCAN_FN char *tt__strrev(char *s) { TT_LEAF(); size_t n = scan_len((const uint8_t *)s, SIZE_MAX); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
 /* the CRT's messages for Windows' errno numbers (msvcrt.cpp's _sys_errlist), not the host's text */
 static CDECL char *tt_strerror(int e) { return (char *)crt_strerror(e); }
 template <crt_dll D> static int strerror_s_(char *b, size_t n, int e, bool ucrt)
@@ -1270,9 +1270,11 @@ static CDECL TT_NOSP size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { TT_LEAF
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
 static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = tt_wcslen_impl(s); WCHAR *d = (WCHAR *)tt_heap_alloc((l + 1) * 2, false); if (d) tt_copy_measured(d, s, l); return d; }
 static __thread WCHAR *wcstok_tls;
-static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
+static CDECL __attribute__((noinline, cold)) WCHAR *wcstok_invalid_ms(void) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) WCHAR *wcstok_refuse_ms(void) { crt_refuse<D>(); return NULL; }
+static CDECL WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 {
-    if (!d || !ctx) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (__builtin_expect(!d || !ctx, 0)) return wcstok_invalid_ms();
     if (!s) s = *ctx;
     if (!s) return NULL;
     s += tt_wcsspn(s, d);
@@ -1284,7 +1286,7 @@ static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 /* msvcrt.dll's wcstok takes 2 arguments (thread-local state); ucrtbase's takes 3 (ctx may be NULL) */
 static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d) { return wcstok_impl(s, d, &wcstok_tls); }
 static CDECL WCHAR *ucrt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx ? ctx : &wcstok_tls); }
-template <crt_dll D> static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_refuse<D>(); return NULL; } return wcstok_impl(s, d, ctx); }
+template <crt_dll D> static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { if (TOK_INVALID(s, d, ctx)) return wcstok_refuse_ms<D>(); return wcstok_impl(s, d, ctx); }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL __attribute__((no_stack_protector, no_icf)) WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { crt_move(d, s, n * 2); return d; }
 static CDECL TT_NOSP WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { TT_LEAF(); for (size_t i = 0; i < n; i++) wr16(d + i, c); return d; }

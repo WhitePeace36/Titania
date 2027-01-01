@@ -2777,7 +2777,7 @@ public:
         return hr;
     }
     HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out) *out = nullptr; return S_FALSE; }
-    HRESULT WINAPI TT_NOSP Freeze(DWORD aspect, LONG, void *, DWORD *out) override
+    HRESULT WINAPI Freeze(DWORD aspect, LONG, void *, DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !probe_poke_val(out, (DWORD)0)) return E_POINTER;
         MedBox *found = ensure_slot_box(aspect, 0, nullptr);
@@ -2848,7 +2848,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP GetExtent(DWORD aspect, LONG, void *, SIZE_ *sz) override
+    HRESULT WINAPI GetExtent(DWORD aspect, LONG, void *, SIZE_ *sz) override
     {
         SIZE_ zsz = { 0, 0 };
         if (!sz || !tt_mem_writable(sz, sizeof(*sz)) || !tt_probe_poke_copy(sz, &zsz, sizeof zsz)) return E_POINTER;
@@ -3834,7 +3834,7 @@ public:
         extent_ = s;
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP GetExtent(DWORD aspect, SIZE_ *sz) override
+    HRESULT WINAPI GetExtent(DWORD aspect, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
         if (cache_->GetExtent(aspect, -1, nullptr, sz) == S_OK) return S_OK;

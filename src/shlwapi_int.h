@@ -40,7 +40,7 @@ template <class C> inline C *srchr(const C *s, int c) { C *r = nullptr; for (; *
 static inline WINAPI __attribute__((noinline, cold)) WCHAR upc_slow(WCHAR c) { return SHL_API("ntdll", RtlUpcaseUnicodeChar, WCHAR, WCHAR)(c); }
 inline WCHAR upc(WCHAR c) { return c < 0x80 ? (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c) : upc_slow(c); }
 inline char upc(char c) { return c >= 'a' && c <= 'z' ? (char)(c - 32) : c; }
-static inline WINAPI TT_NOSP __attribute__((noinline, cold)) WCHAR lwc_slow(WCHAR c) { WCHAR b[2] = { c, 0 }; SHL_API("user32", CharLowerW, WCHAR *, WCHAR *)(b); return b[0]; }
+static inline WINAPI __attribute__((noinline, cold)) WCHAR lwc_slow(WCHAR c) { WCHAR b[2] = { c, 0 }; SHL_API("user32", CharLowerW, WCHAR *, WCHAR *)(b); return b[0]; }
 inline WCHAR lwc(WCHAR c) { return c < 0x80 ? (WCHAR)(c >= 'A' && c <= 'Z' ? c + 32 : c) : lwc_slow(c); }
 inline char lwc(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
 /* the character at p and its length: a DBCS character is one, lead | trail << 8 (see StrChrA in shlwapi_str.cpp) */

@@ -140,12 +140,27 @@ static bool clocksource_is_tsc(void)
     close(fd);
     return !strcmp(buf, "tsc\n") || !strcmp(buf, "tsc");
 }
+static pthread_once_t tsc_test_once = PTHREAD_ONCE_INIT;
+static char tsc_test_val = 0;
+static bool tsc_test_ready = false;
+static void tsc_test_init(void)
+{
+    const char *e = getenv("TITANIA_TEST_TSC_CLOCK");
+    __atomic_store_n(&tsc_test_val, e ? e[0] : '0', __ATOMIC_RELAXED);
+    __atomic_store_n(&tsc_test_ready, true, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) char tsc_test_slow(void)
+{
+    pthread_once(&tsc_test_once, tsc_test_init);
+    return __atomic_load_n(&tsc_test_val, __ATOMIC_RELAXED);
+}
 static bool tsc_clock_allowed(void)
 {
     /* TITANIA_TEST_TSC_CLOCK=1: tests, on a PC whose Linux has another clocksource (kvm-clock in a virtual machine);
      * =2: only when it is asked for the first time, Linux changes its clocksource then */
-    static char test = [] { const char *e = getenv("TITANIA_TEST_TSC_CLOCK"); return e ? e[0] : '0'; }();
-    if (test == '2') { test = '3'; return true; }
+    char test = __builtin_expect(__atomic_load_n(&tsc_test_ready, __ATOMIC_ACQUIRE), 1)
+                ? __atomic_load_n(&tsc_test_val, __ATOMIC_RELAXED) : tsc_test_slow();
+    if (test == '2') { __atomic_store_n(&tsc_test_val, '3', __ATOMIC_RELAXED); return true; }
     return test == '1' || (test != '3' && has_invariant_tsc() && clocksource_is_tsc());
 }
 static inline uint64_t read_tsc_ordered(void)
@@ -355,13 +370,24 @@ static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw
  * The stamp can be later, up to the exact time: util/file_stamp.h.
  * With ticks longer than 1 ms (HZ below 1000) that time would be older than Windows' ever is, 2 ms: the exact clock there.
  * shortcut: files can still be up to a tick older on such a kernel, until it stamps them with a finer clock itself */
-static uint64_t tick_100ns(void)   /* the kernel's tick, 0: the exact clock is used */
+static pthread_once_t tick_100ns_once = PTHREAD_ONCE_INIT;
+static uint32_t tick_100ns_val = 0;
+static bool tick_100ns_ready = false;
+static void tick_100ns_init(void)
 {
-    static const uint32_t tick = [] {
-        struct timespec r;
-        return !clock_getres(CLOCK_REALTIME_COARSE, &r) && !r.tv_sec && r.tv_nsec <= 1000000 ? (uint32_t)(r.tv_nsec + 99) / 100 : 0;
-    }();
-    return tick;
+    struct timespec r;
+    tick_100ns_val = !clock_getres(CLOCK_REALTIME_COARSE, &r) && !r.tv_sec && r.tv_nsec <= 1000000 ? (uint32_t)(r.tv_nsec + 99) / 100 : 0;
+    __atomic_store_n(&tick_100ns_ready, true, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) uint64_t tick_100ns_slow(void)
+{
+    pthread_once(&tick_100ns_once, tick_100ns_init);
+    return tick_100ns_val;
+}
+static inline uint64_t tick_100ns(void)   /* the kernel's tick, 0: the exact clock is used */
+{
+    return __builtin_expect(__atomic_load_n(&tick_100ns_ready, __ATOMIC_ACQUIRE), 1)
+           ? tick_100ns_val : tick_100ns_slow();
 }
 static uint64_t coarse_filetime_now(void)
 {

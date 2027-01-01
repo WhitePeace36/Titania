@@ -26,6 +26,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/c_locale.h"
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
 #include "util/fd_io.h"
@@ -109,22 +110,16 @@ extern "C" volatile int tt_process_exiting;
 
 namespace tt_p4_com {
 
-static locale_t p4_c_num_loc() noexcept
-{
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return loc;
-}
-
 static double p4_c_strtod(const char *s, char **end) noexcept
 {
-    locale_t c = p4_c_num_loc();
+    locale_t c = tt_c_numeric_locale();
     return c ? strtod_l(s, end, c) : strtod(s, end);
 }
 
 __attribute__((format(printf, 3, 4)))
 static int p4_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    locale_t c = p4_c_num_loc();
+    locale_t c = tt_c_numeric_locale();
     locale_t prev = c ? uselocale(c) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);

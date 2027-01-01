@@ -17,6 +17,7 @@
 #include "com_server.h"
 #include "p2_web_ifaces.h"
 #include "util/base64.h"
+#include "util/c_locale.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
@@ -1073,19 +1074,14 @@ static bool read_guest_bstr(BSTR d, std::u16string &out, bool *oom = nullptr)
     }
     return true;
 }
-static locale_t c_num_locale()
-{
-    static const locale_t loc = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    return loc;
-}
 static double c_strtod(const char *s, char **end)
 {
-    locale_t loc = c_num_locale();
+    locale_t loc = tt_c_numeric_locale();
     return loc ? strtod_l(s, end, loc) : strtod(s, end);
 }
 static int c_snprintf(char *buf, size_t sz, const char *fmt, ...)
 {
-    locale_t loc = c_num_locale();
+    locale_t loc = tt_c_numeric_locale();
     locale_t prev = loc ? uselocale(loc) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);
