@@ -119,8 +119,8 @@ bool read_props(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, std::vector<Fo
         return false;
     if (!vec_ready(own, count)) return false;
     for (UINT32 i = 0; i < count; i++) {
-        DWRITE_FONT_PROPERTY_ p;
-        tt_read_once(p, props + i);
+        DWRITE_FONT_PROPERTY_ p{};
+        if (!tt_peek_copy(&p, props + i, sizeof p)) return false;
         if (!valid_prop_id(p.propertyId) || !p.propertyValue) return false;
         ws val, loc;
         if (!read_guest_wstr_unbounded(p.propertyValue, val, false)) return false;
@@ -535,8 +535,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     /* ---- IDWriteFontFaceReference1 */
     HRESULT WINAPI CreateFontFace(IDWriteFontFace5 **fontface) override
     {
-        if (!fontface || !tt_mem_writable(fontface, sizeof *fontface)) return E_INVALIDARG;
-        *fontface = NULL;
+        if (!fontface || !tt_poke_zero(fontface, sizeof *fontface)) return E_INVALIDARG;
         tt::SelfPin<FontFaceReference> self_pin(this);
         tt::CallRefs refs;
         IDWriteFontFile *f = ensure_file_held(refs);
@@ -557,8 +556,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
         if (num_values < axis_values.size()) return (HRESULT)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
         size_t cb = 0;
         if (!axis_values.empty()) {
-            if (!tt::checked_mul(axis_values.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_mem_writable(values, cb)) return E_INVALIDARG;
-            memcpy(values, axis_values.data(), cb);
+            if (!tt::checked_mul(axis_values.size(), sizeof(DWRITE_FONT_AXIS_VALUE_), &cb) || !tt_poke_copy(values, axis_values.data(), cb)) return E_INVALIDARG;
         }
         return S_OK;
     }

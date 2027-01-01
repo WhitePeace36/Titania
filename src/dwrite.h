@@ -1015,7 +1015,6 @@ struct DWriteTextAnalyzer2 : IDWriteTextAnalyzer {
 std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims);
 HRESULT dwrite_create_text_analyzer(void **out);
 /* [pos, pos + len) of the source's text into out; shorter when the source has less */
-constexpr UINT32 DWRITE_MAX_TEXT = 8u << 20;   /* 8M UTF-16 code units = 16 MiB (fits int32_t for ICU) */
 HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, tt::TryBuf &out);
 HRESULT dwrite_fetch_text_sbo(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, char16_t *sbuf, UINT32 sbo_cap, UINT32 *out_n);
 
@@ -1037,7 +1036,6 @@ void dwrite_recommended_mode(FaceData *d, double ppem, bool aliased_threshold, i
 BOOL dwrite_is_color_font(FaceData *d);
 void dwrite_palette_size(FaceData *d, UINT32 *palettes, UINT32 *entries);
 HRESULT dwrite_palette_entries(FaceData *d, UINT32 palette, UINT32 first, UINT32 n, DWRITE_COLOR_F_ *entries);
-constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 20;   /* in one run; more is E_OUTOFMEMORY (a failed vector allocation is abort()) */
 /* the font's advances for a run that has none, in the measuring mode */
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv);
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out);

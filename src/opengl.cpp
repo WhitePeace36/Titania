@@ -126,11 +126,14 @@ template <typename R, typename... Args> struct gl_ns_fn<R (*)(Args...)> {
 
 #define EGL_FUNCS(X) X(eglGetProcAddress) X(eglGetPlatformDisplay) X(eglInitialize) X(eglBindAPI) X(eglQueryAPI) X(eglChooseConfig) \
     X(eglGetConfigAttrib) X(eglCreateContext) X(eglDestroyContext) X(eglMakeCurrent) X(eglCreatePlatformWindowSurface) \
-    X(eglCreatePbufferSurface) X(eglDestroySurface) X(eglSwapBuffers) X(eglSwapInterval) X(eglGetError) X(eglQueryString) \
+    X(eglCreatePbufferSurface) X(eglDestroySurface) X(eglSwapInterval) X(eglGetError) X(eglQueryString) \
     X(eglSurfaceAttrib) X(eglQuerySurface)
 #define X(n) static gl_ns_fn<decltype(&::n)> h_##n;
 EGL_FUNCS(X)
 #undef X
+/* eglSwapBuffers blocks on Wayland wp_fifo_v1 / wl_buffer.release; keep it outside tt::NoSuspend
+ * so SuspendThread / TerminateThread never stall or deadlock on a minimized/occluded window. */
+static decltype(&::eglSwapBuffers) h_eglSwapBuffers;
 static gl_ns_fn<struct wl_egl_window *(*)(void *surface, int w, int h)> h_wl_egl_window_create;
 static gl_ns_fn<void (*)(struct wl_egl_window *)> h_wl_egl_window_destroy;
 static gl_ns_fn<void (*)(struct wl_egl_window *, int w, int h, int dx, int dy)> h_wl_egl_window_resize;
@@ -1319,8 +1322,9 @@ static void gl_init()
 #define X(n) h_##n = (decltype(&::n))dlsym(egl, #n);
     EGL_FUNCS(X)
 #undef X
-    if (!h_eglGetPlatformDisplay || !h_eglInitialize) { TT_FIXME("OpenGL: libEGL lacks EGL 1.5\n"); return; }
-    if (tt_frame_trace) h_eglSwapBuffers = (decltype(&::eglSwapBuffers))tt_frame_gl("eglSwapBuffers", (void *)h_eglSwapBuffers.fn);
+    h_eglSwapBuffers = (decltype(&::eglSwapBuffers))dlsym(egl, "eglSwapBuffers");
+    if (!h_eglGetPlatformDisplay || !h_eglInitialize || !h_eglSwapBuffers) { TT_FIXME("OpenGL: libEGL lacks EGL 1.5\n"); return; }
+    if (tt_frame_trace) h_eglSwapBuffers = (decltype(&::eglSwapBuffers))tt_frame_gl("eglSwapBuffers", (void *)h_eglSwapBuffers);
     void *wl = tt_wl_available() ? tt_wl_display() : NULL;
     if (wl) {
         void *we = dlopen("libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -1480,7 +1484,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     EGLSurface surf = EGL_NO_SURFACE;
     EGLContext swap_ctx = EGL_NO_CONTEXT;   /* lazily created for unbound / cross-surface SwapBuffers */
     gl_gamma *gamma = nullptr;              /* private GL state owned by swap_ctx (gl_gamma.cpp) */
-    pthread_mutex_t swap_bind_lock = PTHREAD_MUTEX_INITIALIZER;
+    tt::CallMutex swap_bind_lock;           /* non-nosuspend lock across slow-path helper-ctx bind + eglSwapBuffers */
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
     struct tt_wl_child *wl_child = nullptr;
@@ -1648,7 +1652,6 @@ static void glsurf_unref_locked(glsurf *s)
     }
     free(s->front_px); s->front_px = nullptr; s->front_bytes = 0;
     free(s->peer_px); s->peer_px = nullptr; s->peer_bytes = 0;
-    pthread_mutex_destroy(&s->swap_bind_lock);
     /* keep s itself allocated so any late Wayland frame callback can safely increment frame_seq */
 }
 
@@ -3107,7 +3110,6 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
                 s->wls = nullptr;
                 if (d) tt_wl_destroy_detached_surface(d);
             }
-            pthread_mutex_destroy(&s->swap_bind_lock);
             delete s;
             *err = ERROR_NOT_ENOUGH_MEMORY;
             return nullptr;
@@ -3693,105 +3695,106 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
     if (gamma_on && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s) {
         if (auto fl = __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)) { tt::NoSuspend ns; fl(); }
     }
-    pthread_mutex_lock(&s->swap_bind_lock);
-    pthread_mutex_lock(&gl_lock);
-    if (s->swap_ctx == EGL_NO_CONTEXT && !s->dead) {
-        EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
-        if (prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
-        EGLConfig cfg = (s->fmt > 0 && (size_t)s->fmt <= fmts.size())
-            ? fmts[s->fmt - 1].cfg
-            : (has_no_config ? EGL_NO_CONFIG_KHR : fmts[0].cfg);
-        EGLint a[] = { EGL_NONE };
-        s->swap_ctx = h_eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, a);
-        if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
-    }
-    EGLContext sctx = s->dead ? EGL_NO_CONTEXT : s->swap_ctx;
-    bool is_wl = s->wayland;
-    EGLDisplay pedpy = cur_ctx ? cur_ctx->edpy : EGL_NO_DISPLAY;
-    EGLSurface pds = ctx_cur_surf(cur_ctx, cur_draw);
-    EGLSurface prs = ctx_cur_surf(cur_ctx, cur_read);
-    EGLContext pctx = cur_ctx ? cur_ctx->ctx : EGL_NO_CONTEXT;
-    EGLenum papi = cur_ctx ? cur_ctx->api : EGL_NONE;
-    pthread_mutex_unlock(&gl_lock);
-
     BOOL ok = FALSE;
     bool attempted_swap = false;
-    if (sctx != EGL_NO_CONTEXT) {
-        EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
-        const bool switch_unbind = pedpy != EGL_NO_DISPLAY && (pedpy != dpy || papi != EGL_OPENGL_API);
-        if (switch_unbind) {
-            h_eglBindAPI(papi);
-            h_eglMakeCurrent(pedpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    {
+        tt::UnwindLock<tt::CallMutex> sbl(s->swap_bind_lock);
+        pthread_mutex_lock(&gl_lock);
+        if (s->swap_ctx == EGL_NO_CONTEXT && !s->dead) {
+            EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
+            if (prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
+            EGLConfig cfg = (s->fmt > 0 && (size_t)s->fmt <= fmts.size())
+                ? fmts[s->fmt - 1].cfg
+                : (has_no_config ? EGL_NO_CONFIG_KHR : fmts[0].cfg);
+            EGLint a[] = { EGL_NONE };
+            s->swap_ctx = h_eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, a);
+            if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
         }
-        if (switch_unbind || prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
-        auto do_temp_swap = [&]() -> bool {
-            if (!h_eglMakeCurrent(dpy, surf, surf, sctx)) return false;
-            if (is_wl) apply_egl_interval(s, dpy, want_iv);
-            if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) {
-                EGLint sw = 0, sh = 0;
-                if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh)) {
-                    tt::NoSuspend ns;
-                    tt_gl_gamma_draw(&s->gamma, gl_gamma_proc, sw, sh);
-                }
-            }
-            __atomic_store_n(&s->cross_swap_pending, 0, __ATOMIC_RELEASE);
-            attempted_swap = true;
-            ok = h_eglSwapBuffers(dpy, surf);
-            if (!ok && __builtin_expect(tt_debug, 0)) {
-                static unsigned nerr;
-                gl_log_capped(&nerr, "eglSwapBuffers(%p, unbound) failed: %#x", hw, h_eglGetError());
-            }
-            if (pedpy != EGL_NO_DISPLAY) {
-                if (switch_unbind) h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        EGLContext sctx = s->dead ? EGL_NO_CONTEXT : s->swap_ctx;
+        bool is_wl = s->wayland;
+        EGLDisplay pedpy = cur_ctx ? cur_ctx->edpy : EGL_NO_DISPLAY;
+        EGLSurface pds = ctx_cur_surf(cur_ctx, cur_draw);
+        EGLSurface prs = ctx_cur_surf(cur_ctx, cur_read);
+        EGLContext pctx = cur_ctx ? cur_ctx->ctx : EGL_NO_CONTEXT;
+        EGLenum papi = cur_ctx ? cur_ctx->api : EGL_NONE;
+        pthread_mutex_unlock(&gl_lock);
+
+        if (sctx != EGL_NO_CONTEXT) {
+            EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
+            const bool switch_unbind = pedpy != EGL_NO_DISPLAY && (pedpy != dpy || papi != EGL_OPENGL_API);
+            if (switch_unbind) {
                 h_eglBindAPI(papi);
-                h_eglMakeCurrent(pedpy, pds, prs, pctx);
-            } else {
-                h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-                if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+                h_eglMakeCurrent(pedpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
             }
-            return true;
-        };
-        if (!do_temp_swap()) {
-            EGLint err = h_eglGetError();
-            if (err == 0x3002 /* EGL_BAD_ACCESS */) {
-                /* Another thread holds surf current in EGL. Full-barrier Dekker pair with gl_claim_late_swap_locked():
-                 * increment pending before reading bound_tid; if the owner already unbound, claim single-consumer token
-                 * via xchg before retrying so neither double-swap nor lost swap can occur. */
-                __atomic_add_fetch(&s->cross_swap_pending, 1u, __ATOMIC_SEQ_CST);
-                bool retried_ok = false;
-                if (__atomic_load_n(&s->bound_tid, __ATOMIC_SEQ_CST) == 0 &&
-                    __atomic_exchange_n(&s->cross_swap_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
-                    if (do_temp_swap()) {
-                        retried_ok = true;
-                    } else if (h_eglGetError() == 0x3002 /* EGL_BAD_ACCESS */) {
-                        /* A third thread bound surf in the meantime; hand the token back to it. */
-                        __atomic_add_fetch(&s->cross_swap_pending, 1u, __ATOMIC_SEQ_CST);
+            if (switch_unbind || prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
+            auto do_temp_swap = [&]() -> bool {
+                if (!h_eglMakeCurrent(dpy, surf, surf, sctx)) return false;
+                if (is_wl) apply_egl_interval(s, dpy, want_iv);
+                if (__builtin_expect(__atomic_load_n(&tt_gamma_on, __ATOMIC_ACQUIRE), 0)) {
+                    EGLint sw = 0, sh = 0;
+                    if (h_eglQuerySurface && h_eglQuerySurface(dpy, surf, EGL_WIDTH, &sw) && h_eglQuerySurface(dpy, surf, EGL_HEIGHT, &sh)) {
+                        tt::NoSuspend ns;
+                        tt_gl_gamma_draw(&s->gamma, gl_gamma_proc, sw, sh);
                     }
                 }
-                if (!retried_ok) {
+                __atomic_store_n(&s->cross_swap_pending, 0, __ATOMIC_RELEASE);
+                attempted_swap = true;
+                ok = h_eglSwapBuffers(dpy, surf);
+                if (!ok && __builtin_expect(tt_debug, 0)) {
+                    static unsigned nerr;
+                    gl_log_capped(&nerr, "eglSwapBuffers(%p, unbound) failed: %#x", hw, h_eglGetError());
+                }
+                if (pedpy != EGL_NO_DISPLAY) {
+                    if (switch_unbind) h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                    h_eglBindAPI(papi);
+                    h_eglMakeCurrent(pedpy, pds, prs, pctx);
+                } else {
+                    h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                    if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+                }
+                return true;
+            };
+            if (!do_temp_swap()) {
+                EGLint err = h_eglGetError();
+                if (err == 0x3002 /* EGL_BAD_ACCESS */) {
+                    /* Another thread holds surf current in EGL. Full-barrier Dekker pair with gl_claim_late_swap_locked():
+                     * increment pending before reading bound_tid; if the owner already unbound, claim single-consumer token
+                     * via xchg before retrying so neither double-swap nor lost swap can occur. */
+                    __atomic_add_fetch(&s->cross_swap_pending, 1u, __ATOMIC_SEQ_CST);
+                    bool retried_ok = false;
+                    if (__atomic_load_n(&s->bound_tid, __ATOMIC_SEQ_CST) == 0 &&
+                        __atomic_exchange_n(&s->cross_swap_pending, 0u, __ATOMIC_SEQ_CST) != 0u) {
+                        if (do_temp_swap()) {
+                            retried_ok = true;
+                        } else if (h_eglGetError() == 0x3002 /* EGL_BAD_ACCESS */) {
+                            /* A third thread bound surf in the meantime; hand the token back to it. */
+                            __atomic_add_fetch(&s->cross_swap_pending, 1u, __ATOMIC_SEQ_CST);
+                        }
+                    }
+                    if (!retried_ok) {
+                        if (switch_unbind) {
+                            h_eglBindAPI(papi);
+                            h_eglMakeCurrent(pedpy, pds, prs, pctx);
+                        } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
+                            h_eglBindAPI(prev_api);
+                        }
+                        ok = TRUE;
+                    }
+                } else {
                     if (switch_unbind) {
                         h_eglBindAPI(papi);
                         h_eglMakeCurrent(pedpy, pds, prs, pctx);
                     } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
                         h_eglBindAPI(prev_api);
                     }
-                    ok = TRUE;
-                }
-            } else {
-                if (switch_unbind) {
-                    h_eglBindAPI(papi);
-                    h_eglMakeCurrent(pedpy, pds, prs, pctx);
-                } else if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) {
-                    h_eglBindAPI(prev_api);
-                }
-                if (__builtin_expect(tt_debug, 0)) {
-                    static unsigned nerr;
-                    gl_log_capped(&nerr, "eglSwapBuffers(%p) temp eglMakeCurrent failed: %#x", hw, err);
+                    if (__builtin_expect(tt_debug, 0)) {
+                        static unsigned nerr;
+                        gl_log_capped(&nerr, "eglSwapBuffers(%p) temp eglMakeCurrent failed: %#x", hw, err);
+                    }
                 }
             }
         }
     }
-    pthread_mutex_unlock(&s->swap_bind_lock);
     if (!ok && !attempted_swap && cur_ctx && !cur_ctx->is_peer && cur_ctx->edpy == dpy && cur_draw == s)
         return h_eglSwapBuffers(dpy, surf);
     return ok;

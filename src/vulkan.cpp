@@ -36,6 +36,7 @@
 #include "util/open_eintr.h"
 #include "util/retire_drain.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <algorithm>
 #include <atomic>
@@ -266,7 +267,7 @@ static void tt_wrap_vkGetDeviceQueue(VkDevice dev, uint32_t qfi, uint32_t qi, Vk
     VkQueue q = VK_NULL_HANDLE;
     { vk_nosuspend ns; fn(dev, qfi, qi, &q); }
     if (q) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *m = queue_devs();
         if (m->find(q) != m->end() || tt::try_hash_insert_probe(*m))
             (*m)[q] = dev;
@@ -284,7 +285,7 @@ static void tt_wrap_vkGetDeviceQueue2(VkDevice dev, const VkDeviceQueueInfo2 *pQ
     VkQueue q = VK_NULL_HANDLE;
     { vk_nosuspend ns; fn(dev, &qi_snap, &q); }
     if (q) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *m = queue_devs();
         if (m->find(q) != m->end() || tt::try_hash_insert_probe(*m))
             (*m)[q] = dev;
@@ -413,7 +414,7 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
 {
     if (!dev) return true;
     uint64_t key = vk_image_key(img);
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *m = multiplanar_images();
     multiplanar_image_key mk{ vk_disp_key(dev), key };
     auto it = m->find(mk);
@@ -427,7 +428,7 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
 {
     if (!dev) return;
     uint64_t key = vk_image_key(img);
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *m = multiplanar_images();
     if (m->erase(multiplanar_image_key{ vk_disp_key(dev), key }))
         multiplanar_image_bloom.remove_locked(key);
@@ -436,7 +437,7 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
 {
     if (!dev || !multiplanar_image_bloom.any()) return;
     void *dk = vk_disp_key(dev);
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *m = multiplanar_images();
     for (auto it = m->begin(); it != m->end(); ) {
         if (it->first.dev_key == dk) {
@@ -450,7 +451,7 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
 {
     if (!cb || !multiplanar_image_bloom.may_match(vk_image_key(img)))
         return 1;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *m = multiplanar_images();
     auto it = m->find(multiplanar_image_key{ vk_disp_key(cb), vk_image_key(img) });
     return it != m->end() ? it->second : 1;
@@ -584,7 +585,7 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
     if (real_gdpa) { vk_nosuspend ns; wi = (PFN_vkDeviceWaitIdle)real_gdpa(dev, "vkDeviceWaitIdle"); }
     if (!wi) wi = __atomic_load_n(&tt_real_vkDeviceWaitIdle, __ATOMIC_ACQUIRE);
     if (!wi) return true;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *v = cpu_icd_devs();
     if (!tt::try_vec_grow(*v, v->size() + 1u)) return false;
     v->push_back({ dev, wi });
@@ -594,7 +595,7 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
 [[gnu::noinline, gnu::cold]] static void cpu_icd_device_destroyed(VkDevice dev)
 {
     if (!dev || __atomic_load_n(&cpu_icd_dev_count, __ATOMIC_RELAXED) == 0) return;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *v = cpu_icd_devs();
     for (size_t i = 0; i < v->size(); i++) {
         if ((*v)[i].dev == dev) {
@@ -608,7 +609,7 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
 {
     PFN_vkDeviceWaitIdle wi = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (const auto &e : *cpu_icd_devs()) {
             if (e.dev == dev) { wi = e.wait_idle; break; }
         }
@@ -795,7 +796,7 @@ static void phys_dev_record(VkInstance inst, const VkPhysicalDevice *pds, uint32
     tt::guest_array<VkPhysicalDevice, 16> snap(count);
     if (!snap.p || !snap.read(pds, count)) return;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = live_instances();
         bool alive = false;
         for (const auto &e : *v) if (e.inst == inst) { alive = true; break; }
@@ -1339,7 +1340,7 @@ static void *tt_vk_dev_dispatch(void *handle, int idx)
             }
         }
     }
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *v = dev_fns();
     void *fallback = NULL;
     for (auto it = v->rbegin(); it != v->rend(); ++it) {
@@ -1385,7 +1386,7 @@ static bool dev_dispatch_register(VkDevice dev)
         p0 = (void *)real_gdpa(dev, "vkCmdDraw");
         p1 = (void *)real_gdpa(dev, "vkDeviceWaitIdle");
     }
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *ld = live_devs();
     if (!tt::try_vec_grow(*ld, ld->size() + 1u)) return false;
     ld->push_back({ key, dev });
@@ -1408,7 +1409,7 @@ static void dev_dispatch_forget(VkDevice dev)
 {
     if (!dev) return;
     void *key = *(void **)dev;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     auto *ld = live_devs();
     size_t old_sz = ld->size();
     ld->erase(std::remove_if(ld->begin(), ld->end(), [dev](const live_dev_entry &e) { return e.dev == dev; }), ld->end());
@@ -1608,7 +1609,7 @@ void tt_vk_set_blt_hwnd(HWND h, bool blt)
     if (!h) return;
     bool changed = false;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto it = std::find(blt_hwnds.begin(), blt_hwnds.end(), h);
         if (it != blt_hwnds.end()) {
             if (!blt) {
@@ -1630,13 +1631,13 @@ void tt_vk_set_blt_hwnd(HWND h, bool blt)
 static bool hwnd_is_blt(HWND h)
 {
     if (!h || __atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) == 0) return false;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (HWND x : blt_hwnds) if (x == h) return true;
     return false;
 }
 static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *ww = NULL, bool remote = false, struct tt_wl_child *child = NULL, uint8_t d3d = 0)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     vk_surface_entry ent = { s, h, wls != NULL, remote, wls, ww, child, 0, 0, 0, 0, h && h == blend_next, d3d };
     for (auto &e : surfaces) {
         if (!e.surface) { e = ent; __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; }
@@ -1646,18 +1647,18 @@ static bool surface_map(VkSurfaceKHR s, HWND h, void *wls, struct tt_wl_window *
     __atomic_add_fetch(&surfaces_live, 1, __ATOMIC_RELEASE);
     return true;
 }
-static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, struct tt_wl_child **child, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) { *wls = e.wls; *hwnd = e.hwnd; if (child) *child = e.child; *min_w = e.min_w; *min_h = e.min_h; *max_w = e.max_w; *max_h = e.max_h; break; } }
+static void surface_get_info(VkSurfaceKHR s, void **wls, HWND *hwnd, struct tt_wl_child **child, uint32_t *min_w, uint32_t *min_h, uint32_t *max_w, uint32_t *max_h) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) { *wls = e.wls; *hwnd = e.hwnd; if (child) *child = e.child; *min_w = e.min_w; *min_h = e.min_h; *max_w = e.max_w; *max_h = e.max_h; break; } }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
-static bool surface_is_remote(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.remote; return false; }
-static bool surface_blends(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.blend; return false; }
-static uint8_t surface_d3d(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.d3d; return 0; }
-static bool surface_is_wayland(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.wayland; return false; }
+static bool surface_is_remote(VkSurfaceKHR s) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.remote; return false; }
+static bool surface_blends(VkSurfaceKHR s) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.blend; return false; }
+static uint8_t surface_d3d(VkSurfaceKHR s) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.d3d; return 0; }
+static bool surface_is_wayland(VkSurfaceKHR s) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.wayland; return false; }
 /* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it or a child uses that surface */
 bool tt_vk_window_has_wayland_surface(HWND h)
 {
     if (__atomic_load_n(&surfaces_live, __ATOMIC_ACQUIRE) == 0) return false;
     tt_window *w = h ? tt_window_get(h) : NULL;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (const auto &e : surfaces)
         if (e.surface && e.wayland &&
             (e.hwnd == h ||
@@ -1677,15 +1678,15 @@ void tt_vk_window_destroyed(HWND hwnd)
     wsi_window_destroying(hwnd);
     bool changed = false;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (const auto &e : surfaces)
             if (e.surface && e.hwnd == hwnd && e.child)
                 changed |= tt_wl_child_kill_wsi(e.child);
     }
     if (changed) tt_wl_flush();
 }
-static HWND surface_hwnd(VkSurfaceKHR s) { tt::ScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.hwnd; return NULL; }
-static bool surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { tt::ScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) { if (wls_out) *wls_out = e.wls; if (ww_out) *ww_out = e.ww; if (child_out) *child_out = e.child; if (e.blend) blend_next = e.hwnd; e = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; } return false; }
+static HWND surface_hwnd(VkSurfaceKHR s) { tt::SysvScopedLock l(vk_lock); for (const auto &e : surfaces) if (e.surface == s) return e.hwnd; return NULL; }
+static bool surface_unmap(VkSurfaceKHR s, void **wls_out = NULL, struct tt_wl_window **ww_out = NULL, struct tt_wl_child **child_out = NULL) { tt::SysvScopedLock l(vk_lock); for (auto &e : surfaces) if (e.surface == s) { if (wls_out) *wls_out = e.wls; if (ww_out) *ww_out = e.ww; if (child_out) *child_out = e.child; if (e.blend) blend_next = e.hwnd; e = {}; __atomic_sub_fetch(&surfaces_live, 1, __ATOMIC_RELEASE); return true; } return false; }
 /* a local surface (Wayland or headless) whose HWND is not (or no longer) a live window, or whose
  * kept wl_surface was orphaned by DestroyWindow: Windows drivers create a surface for a NULL or
  * dead HWND, then report it lost to capability queries and refuse swapchains on it */
@@ -1694,7 +1695,7 @@ static bool surface_is_windowless(VkSurfaceKHR s)
     if (!s) return false;
     bool local = false; HWND h = NULL; void *wls = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (const auto &e : surfaces) if (e.surface == s) { local = !e.remote; h = e.hwnd; wls = e.wls; break; }
     }
     return local && (!tt_window_get(h) || (wls && __builtin_expect(tt_wl_vulkan_any_dead(), 0) && tt_wl_vulkan_surface_dead(wls)));
@@ -1702,13 +1703,13 @@ static bool surface_is_windowless(VkSurfaceKHR s)
 
 static uint8_t instance_d3d(VkInstance inst)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (const auto &e : *live_instances()) if (e.inst == inst) return e.d3d;
     return 0;
 }
 static void *host_gipa_live(VkInstance inst, const char *name)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     if (!host_gipa) return NULL;
     for (const auto &e : *live_instances())
         if (e.inst == inst) return (void *)host_gipa(inst, name);
@@ -1732,7 +1733,7 @@ void tt_vk_keep_child(HWND h)
 }
 static __attribute__((noinline, cold)) VkResult surface_table_full(VkInstance inst, VkSurfaceKHR *out)
 {
-    tt_log("vulkan: more than 256 live surfaces: vkCreateWin32SurfaceKHR refused\n");
+    tt_log("vulkan: OOM growing surface table: vkCreateWin32SurfaceKHR refused\n");
     if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; fn(inst, *out, NULL); }
     *out = VK_NULL_HANDLE;
     return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1809,7 +1810,7 @@ static WINAPI VkBool32 tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysi
     extern void *tt_wl_display(void);
     PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR f = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = live_instances();
         auto *pm = phys_dev_insts();
         bool found_owner = false;
@@ -1892,7 +1893,7 @@ static void fix_extent(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitie
     uint32_t max_w = c->maxImageExtent.width, max_h = c->maxImageExtent.height;
     HWND hwnd = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (auto &e : surfaces) if (e.surface == s) {
             hwnd = e.hwnd;
             if (min_w && min_w != 0xFFFFFFFFu) e.min_w = min_w;
@@ -2493,7 +2494,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
         bool tracked = false;
         uint64_t my_gen = 0;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *v = dbg_utils_wraps();
             if (tt::try_vec_grow(*v, v->size() + 1)) {
                 my_gen = ++vk_reg_gen;
@@ -2509,7 +2510,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
         if (!tt_poke_copy(out, &handle, sizeof handle)) {
             bool removed = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *v = dbg_utils_wraps();
                 for (size_t k = 0; k < v->size(); k++) {
                     if ((*v)[k].inst == i && (*v)[k].handle == handle && (*v)[k].w == w && (*v)[k].gen == my_gen) {
@@ -2534,7 +2535,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDebugUtilsMessengerEXT(VkInstance 
     if (!m) return;
     cb_wrap *w = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = dbg_utils_wraps();
         for (size_t k = 0; k < v->size(); k++) {
             if ((*v)[k].inst == i && (*v)[k].handle == m) { w = (*v)[k].w; v->erase(v->begin() + (long)k); break; }
@@ -2560,7 +2561,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
         bool tracked = false;
         uint64_t my_gen = 0;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *v = dbg_report_wraps();
             if (tt::try_vec_grow(*v, v->size() + 1)) {
                 my_gen = ++vk_reg_gen;
@@ -2576,7 +2577,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
         if (!tt_poke_copy(out, &handle, sizeof handle)) {
             bool removed = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *v = dbg_report_wraps();
                 for (size_t k = 0; k < v->size(); k++) {
                     if ((*v)[k].inst == i && (*v)[k].handle == handle && (*v)[k].w == w && (*v)[k].gen == my_gen) {
@@ -2601,7 +2602,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDebugReportCallbackEXT(VkInstance 
     if (!m) return;
     cb_wrap *w = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = dbg_report_wraps();
         for (size_t k = 0; k < v->size(); k++) {
             if ((*v)[k].inst == i && (*v)[k].handle == m) { w = (*v)[k].w; v->erase(v->begin() + (long)k); break; }
@@ -3022,7 +3023,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
         bool tracked = false;
         uint64_t my_gen = 0;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
                 (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(inst, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
             auto *lv = live_instances();
@@ -3045,7 +3046,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             bool removed = false;
             cb_wrap *to_free = NULL;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *v = live_instances();
                 for (auto it = v->begin(); it != v->end(); ++it) {
                     if (it->inst == inst && it->gen == my_gen) { v->erase(it); removed = true; break; }
@@ -3058,7 +3059,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             if (removed) {
                 { vk_nosuspend ns; if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL); }
                 {
-                    tt::ScopedLock l(vk_lock);
+                    tt::SysvScopedLock l(vk_lock);
                     if (live_instances()->empty()) dev_dispatch_reset_all_locked();
                 }
                 while (to_free) { cb_wrap *n = to_free->next; free(to_free); to_free = n; }
@@ -3084,7 +3085,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
     PFN_vkDestroyInstance real_di = NULL;
     cb_wrap *to_free = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = live_instances();
         for (auto it = v->begin(); it != v->end(); ++it) {
             if (it->inst == i) { inst_gen = it->gen; v->erase(it); removed = true; break; }
@@ -3100,7 +3101,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
     /* Free ci->pNext debug callback wraps (and any un-destroyed messenger/report wraps for this instance)
      * AFTER host vkDestroyInstance finishes invoking create/destroy-time callbacks. */
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         if (live_instances()->empty()) dev_dispatch_reset_all_locked();
     }
     while (to_free) { cb_wrap *n = to_free->next; free(to_free); to_free = n; }
@@ -3564,7 +3565,7 @@ static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool wan
             rec.import_fence_fd = (PFN_vkImportFenceFdKHR)real_gdpa(dev, "vkImportFenceFdKHR");
         }
     }
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     if (tt::try_vec_grow(*ext_win32_devs(), ext_win32_devs()->size() + 1u))
         ext_win32_devs()->push_back(rec);
 }
@@ -3587,7 +3588,7 @@ static void ext_cache_nt_obj(std::unordered_map<ext_obj_key, ext_export_meta, ex
     tt_object *drop_unpin = nullptr;
     tt_object *drop_ref = obj;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto it = m->find({ dev, vk_handle });
         if (it != m->end()) {
             tt_object *&slot = is_km ? it->second.nt_obj_km : it->second.nt_obj;
@@ -3640,7 +3641,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
     std::vector<std::shared_ptr<kmt_mutex_obj>> drop_kms;
     std::vector<std::shared_ptr<kmt_sync_obj>> drop_sw_syncs;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *dv = ext_win32_devs();
         for (size_t i = 0; i < dv->size(); i++) {
             if ((*dv)[i].dev == dev) { dv->erase(dv->begin() + (long)i); break; }
@@ -3734,7 +3735,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
 static bool ext_win32_dev_lookup(VkDevice dev, ext_win32_dev *out)
 {
     if (!dev) return false;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (const auto &d : *ext_win32_devs()) {
         if (d.dev == dev) { if (out) *out = d; return true; }
     }
@@ -4501,7 +4502,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
         }
         bool tracked = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_mem_exports();
             ext_obj_key key{ dev, (uint64_t)mem_h };
             auto it = m->find(key);
@@ -4547,7 +4548,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
     std::shared_ptr<kmt_mutex_obj> drop_km;
     if (mem != VK_NULL_HANDLE &&
         __builtin_expect(ext_mem_bloom.may_match((uint64_t)mem), 0)) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         auto it = m->find({ dev, (uint64_t)mem });
         if (it != m->end()) {
@@ -4725,7 +4726,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     if ((has_export_win32 || meta.export_types) && sem_h != VK_NULL_HANDLE) {
         bool tracked = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
             ext_obj_key key{ dev, (uint64_t)sem_h };
             auto it = m->find(key);
@@ -4769,7 +4770,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySemaphore(VkDevice dev, VkSemaphor
     std::shared_ptr<kmt_sync_obj> drop_sw_sync;
     if (sem != VK_NULL_HANDLE &&
         __builtin_expect(ext_sem_bloom.may_match((uint64_t)sem), 0)) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         auto it = m->find({ dev, (uint64_t)sem });
         if (it != m->end()) {
@@ -4892,7 +4893,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     if ((has_export_win32 || meta.export_types) && fence_h != VK_NULL_HANDLE) {
         bool tracked = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_fence_exports();
             ext_obj_key key{ dev, (uint64_t)fence_h };
             auto it = m->find(key);
@@ -4930,7 +4931,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
     tt_object *drop_imp_pin = nullptr;
     if (fence != VK_NULL_HANDLE &&
         __builtin_expect(ext_fence_bloom.may_match((uint64_t)fence), 0)) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         auto it = m->find({ dev, (uint64_t)fence });
         if (it != m->end()) {
@@ -5030,7 +5031,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
         UINT probe_imp_kmt = 0;
         int fallback_fd = -1;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_mem_exports();
             auto it = m->find({ dev, (uint64_t)memory });
             uint32_t allowed = it != m->end() ? (is_nv ? it->second.nv_export_types : it->second.export_types) : 0u;
@@ -5102,7 +5103,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
             UINT drop_kmt = 0;
             bool erased = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *m = ext_mem_exports();
                 auto it = m->find({ dev, (uint64_t)memory });
                 if (it != m->end()) {
@@ -5146,7 +5147,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
                 tt_object *stale2 = nullptr;
                 bool stale2_pinned = false;
                 {
-                    tt::ScopedLock l(vk_lock);
+                    tt::SysvScopedLock l(vk_lock);
                     auto *m = ext_mem_exports();
                     auto it = m->find({ dev, (uint64_t)memory });
                     if (it != m->end()) {
@@ -5184,7 +5185,7 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
             UINT drop_dup = 0;
             bool erased = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *m = ext_mem_exports();
                 auto it = m->find({ dev, (uint64_t)memory });
                 if (it == m->end()) {
@@ -5406,7 +5407,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         bool fallback_nt = false;
         int fallback_fd = -1;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
             auto it = m->find({ dev, (uint64_t)sem });
             uint32_t allowed = it != m->end() ? it->second.export_types : 0u;
@@ -5494,7 +5495,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             UINT drop_kmt = 0;
             bool erased = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *m = ext_sem_exports();
                 auto it = m->find({ dev, (uint64_t)sem });
                 if (it != m->end()) {
@@ -5543,7 +5544,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
                 tt_object *stale2 = nullptr;
                 bool stale2_pinned = false;
                 {
-                    tt::ScopedLock l(vk_lock);
+                    tt::SysvScopedLock l(vk_lock);
                     auto *m = ext_sem_exports();
                     auto it = m->find({ dev, (uint64_t)sem });
                     if (it != m->end() && it->second.nt_obj) {
@@ -5571,7 +5572,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         if (sw_sem && exported_sync && !sw_sync) {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
             auto it = m->find({ dev, (uint64_t)sem });
             if (it != m->end() && !it->second.sw_sync) {
@@ -5585,7 +5586,7 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
             UINT drop_dup = 0;
             bool erased = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *m = ext_sem_exports();
                 auto it = m->find({ dev, (uint64_t)sem });
                 if (it == m->end()) {
@@ -5667,7 +5668,7 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
         std::shared_ptr<kmt_sync_obj> old_sw_sync;
         bool tracked = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
             ext_obj_key key{ dev, (uint64_t)info_snap.semaphore };
             auto it = m->find(key);
@@ -5727,7 +5728,7 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
         /* Temporary non-sw FD import over a previously sw_sync-backed semaphore: clear stale sw_sync. */
         std::shared_ptr<kmt_sync_obj> old_sw_sync;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
             auto it = m->find({ dev, (uint64_t)info_snap.semaphore });
             if (it != m->end() && it->second.sw_sync) {
@@ -5757,7 +5758,7 @@ static VkResult vk_wrap_get_sem_counter(PFN_vkGetSemaphoreCounterValue fn, VkDev
     if (__builtin_expect(dev && sem && sw_sem_bloom.may_match((uint64_t)sem), 0)) {
         std::shared_ptr<kmt_sync_obj> sync;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             sync = ext_lookup_sw_sync_locked(dev, sem);
         }
         if (sync) {
@@ -5776,7 +5777,7 @@ static VkResult vk_wrap_signal_sem(PFN_vkSignalSemaphore fn, VkDevice dev, const
         if (vk_read_val(pSignalInfo, &si) && si.semaphore && sw_sem_bloom.may_match_unchecked((uint64_t)si.semaphore)) {
             std::shared_ptr<kmt_sync_obj> sync;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 sync = ext_lookup_sw_sync_locked(dev, si.semaphore);
             }
             if (sync) {
@@ -5839,7 +5840,7 @@ static VkResult vk_wrap_wait_sems(PFN_vkWaitSemaphores fn, VkDevice dev, const V
                         if (!tt::try_vec_grow(sw_syncs, n) || !tt::try_vec_grow(sw_vals, n))
                             return VK_ERROR_OUT_OF_HOST_MEMORY;
                         {
-                            tt::ScopedLock l(vk_lock);
+                            tt::SysvScopedLock l(vk_lock);
                             for (uint32_t i = 0; i < n; i++) {
                                 auto s = ext_lookup_sw_sync_locked(dev, sems[i]);
                                 if (s) {
@@ -5960,7 +5961,7 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
         bool fallback_nt = false;
         int fallback_fd = -1;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_fence_exports();
             auto it = m->find({ dev, (uint64_t)fen });
             uint32_t allowed = it != m->end() ? it->second.export_types : 0u;
@@ -6037,7 +6038,7 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             UINT drop_kmt = 0;
             bool erased = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *m = ext_fence_exports();
                 auto it = m->find({ dev, (uint64_t)fen });
                 if (it != m->end()) {
@@ -6082,7 +6083,7 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
                 tt_object *stale2 = nullptr;
                 bool stale2_pinned = false;
                 {
-                    tt::ScopedLock l(vk_lock);
+                    tt::SysvScopedLock l(vk_lock);
                     auto *m = ext_fence_exports();
                     auto it = m->find({ dev, (uint64_t)fen });
                     if (it != m->end() && it->second.nt_obj) {
@@ -6115,7 +6116,7 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
             UINT drop_dup = 0;
             bool erased = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 auto *m = ext_fence_exports();
                 auto it = m->find({ dev, (uint64_t)fen });
                 if (it == m->end()) {
@@ -6188,7 +6189,7 @@ static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const Vk
         tt_object *old_imp_pin = nullptr;
         bool tracked = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *m = ext_fence_exports();
             ext_obj_key key{ dev, (uint64_t)info_snap.fence };
             auto it = m->find(key);
@@ -6806,7 +6807,7 @@ void tt_vk_km_flush(void)
 {
     size_t need = 0;
     {
-        tt::ScopedLock l(km_lock);
+        tt::SysvScopedLock l(km_lock);
         for (km_queue *k : *km_queues()) {
             if (k->stop) continue;
             for (const km_pending &e : k->list) {
@@ -6843,7 +6844,7 @@ void tt_vk_km_flush(void)
     for (;;) {
         size_t qn = 0;
         {
-            tt::ScopedLock l(km_lock);
+            tt::SysvScopedLock l(km_lock);
             for (km_queue *k : *km_queues()) {
                 if (k->stop) continue;
                 bool has_work = false;
@@ -6873,7 +6874,7 @@ void tt_vk_km_flush(void)
         auto *ext = (km_queue **)malloc(qn * sizeof(km_queue *));
         if (!ext) {
             /* OOM growing external array: flush up to cap queues cleanly. */
-            tt::ScopedLock l(km_lock);
+            tt::SysvScopedLock l(km_lock);
             size_t idx = 0;
             for (km_queue *k : *km_queues()) {
                 if (k->stop || idx >= cap) continue;
@@ -6923,7 +6924,7 @@ void tt_vk_km_flush(void)
         size_t fn = 0;
         f_dyn.clear();
         {
-            tt::ScopedLock l(km_lock);
+            tt::SysvScopedLock l(km_lock);
             size_t last_work = 0;
             for (size_t i = 0; i < k->list.size(); i++) {
                 if (!k->list[i].rels.empty() || !k->list[i].sw_sigs.empty()) last_work = i + 1u;
@@ -6944,7 +6945,7 @@ void tt_vk_km_flush(void)
         }
         bool free_k = false;
         {
-            tt::ScopedLock l(km_lock);
+            tt::SysvScopedLock l(km_lock);
             if (done) {
                 size_t j = 0;
                 for (km_pending &e : k->list) {
@@ -6970,14 +6971,14 @@ void tt_vk_km_flush(void)
 }
 static VkResult km_queue_lost(VkQueue q)
 {
-    tt::ScopedLock l(km_lock);
+    tt::SysvScopedLock l(km_lock);
     for (km_queue *k : *km_queues()) if (k->q == q) return k->lost;
     return VK_SUCCESS;
 }
 static void km_device_destroyed(VkDevice dev)
 {
     {
-        tt::ScopedLock l(km_lock);
+        tt::SysvScopedLock l(km_lock);
         for (km_queue *k : *km_queues()) {
             if (k->dev == dev) {
                 k->stop = true;
@@ -6988,7 +6989,7 @@ static void km_device_destroyed(VkDevice dev)
     for (;;) {
         km_queue *k = nullptr;
         {
-            tt::ScopedLock l(km_lock);
+            tt::SysvScopedLock l(km_lock);
             for (;;) {
                 auto *v = km_queues();
                 bool waited = false;
@@ -7040,7 +7041,7 @@ static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQ
         {
             km_queue *k = nullptr;
             {
-                tt::ScopedLock l(km_lock);
+                tt::SysvScopedLock l(km_lock);
                 k = km_queue_find_locked(q, dev);
                 if (k && tt::try_deque_push_ok(k->list)) {
                     for (const auto &m : rels) tt_kmt_vk_keyed_mutex_releasing(m.km);
@@ -7062,7 +7063,7 @@ static VkResult km_release_when_done(VkQueue q, VkDevice dev, VkFence f, PFN_vkQ
                     pthread_sigmask(SIG_SETMASK, &old, nullptr);
                     if (e) { delete cand; cand = nullptr; }
                 }
-                tt::ScopedLock l(km_lock);
+                tt::SysvScopedLock l(km_lock);
                 k = km_queue_find_locked(q, dev);
                 if (cand) {
                     if (!k && tt::try_vec_grow(*km_queues(), km_queues()->size() + 1u)) {
@@ -7295,7 +7296,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
     }
 
     if (any_km || any_sw_cand) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         dev = vk_dev_for_queue_locked(q, qkey, &ambiguous);
         if (any_km) {
             for (uint32_t i = 0; i < submitCount; i++) {
@@ -7602,7 +7603,7 @@ static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
     }
 
     if (any_km || any_sw_cand) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         dev = vk_dev_for_queue_locked(q, qkey, &ambiguous);
         if (any_km) {
             for (uint32_t i = 0; i < submitCount; i++) {
@@ -8103,7 +8104,7 @@ static pthread_mutex_t vk_raw_bias_mu = PTHREAD_MUTEX_INITIALIZER;
 static constexpr int64_t VK_RAW_MAX_BRACKET_NS = 20000LL;   /* 20 us: reject preempted bracket reads */
 static __attribute__((noinline, cold)) int64_t vk_boottime_minus_mono_raw_refresh(void)
 {
-    tt::ScopedLock lk(vk_raw_bias_mu);
+    tt::SysvScopedLock lk(vk_raw_bias_mu);
     struct timespec mt;
     clock_gettime(CLOCK_MONOTONIC, &mt);
     int64_t now_mono = (int64_t)mt.tv_sec * 1000000000LL + mt.tv_nsec;
@@ -8245,7 +8246,7 @@ static const VkSwapchainKHR WSI_PENDING = (VkSwapchainKHR)~0ull;
 static VkSwapchainKHR wsi_top_sc;
 static unsigned wsi_top_reparent_gen;
 extern unsigned tt_wl_child_reparent_gen;   /* wayland_popup.cpp: bumped on child owner change */
-static void wsi_top_changed(void) { tt::ScopedLock l(wsi_lock); __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED); }
+static void wsi_top_changed(void) { tt::SysvScopedLock l(wsi_lock); __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED); }
 /* under wsi_lock: the live swapchain on `surface` other than `old` (NULL: none) */
 static wsi_chain *wsi_owner(VkSurfaceKHR surface, VkDevice dev, VkSwapchainKHR old)
 {
@@ -8287,7 +8288,7 @@ static __attribute__((noinline, cold)) void wsi_drain_in_flight(HWND destroyed_h
     if (wsi_self_in_present || !(__atomic_load_n(&wsi_in_present, __ATOMIC_SEQ_CST) & 0x7FFFFFFFu)) return;
     bool need = false;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         for (const auto &c : wsi_chains) {
             if (!c.sc || c.sc == WSI_PENDING) continue;
             if (c.destroyed || (destroyed_hwnd && c.hwnd == destroyed_hwnd) || wsi_unseen(c)) { need = true; break; }
@@ -8319,7 +8320,7 @@ static void wsi_window_destroying(HWND hwnd)
 {
     bool any = false;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         for (auto &c : wsi_chains)
             if (c.sc && c.hwnd == hwnd) { c.destroyed = true; any = true; }
     }
@@ -8338,7 +8339,7 @@ static __attribute__((noinline, cold)) bool wsi_unseen_extent(VkPhysicalDevice p
 {
     if (!surface_d3d(s) || !image_release_of(VK_NULL_HANDLE, pd)) return false;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         wsi_chain *c = wsi_owner(s, VK_NULL_HANDLE, VK_NULL_HANDLE);
         if (c && !c->d3d) return false;   /* its device cannot give images back: its frames do not end here */
         if (c && c->w && c->h) { *cw = c->w; *ch = c->h; return true; }
@@ -8367,7 +8368,7 @@ static __attribute__((noinline, cold)) bool wsi_unseen_pace(VkSwapchainKHR sc, H
 {
     int64_t due = 0;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         for (const auto &c : wsi_chains) if (c.sc == sc) { due = c.due; break; }
     }
     if (tt_vblank_now() >= due) return false;
@@ -8378,7 +8379,7 @@ static __attribute__((noinline, cold)) bool wsi_unseen_pace(VkSwapchainKHR sc, H
 /* whether a wait for this present id is over: no frame of a minimized window has to reach the screen, none that ended here does */
 static __attribute__((noinline, cold)) bool wsi_unseen_done(VkSwapchainKHR sc, VkDevice dev, uint64_t id)
 {
-    tt::ScopedLock l(wsi_lock);
+    tt::SysvScopedLock l(wsi_lock);
     for (const auto &c : wsi_chains) if (c.sc == sc && c.dev == dev) return id <= c.unseen_id || wsi_unseen(c);
     return false;
 }
@@ -8452,7 +8453,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     vk_gamma *evicted = NULL;
     const uint8_t d3d = image_release_of(dev, VK_NULL_HANDLE) ? surface_d3d(ci->surface) : 0;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         if (wsi_chain *o = wsi_owner(ci->surface, dev, ci->oldSwapchain)) {
             TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p): swapchain %#llx owns the surface -> NATIVE_WINDOW_IN_USE\n",
                      (unsigned long long)ci->surface, hwnd, (unsigned long long)o->sc);
@@ -8508,14 +8509,14 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     { vk_nosuspend ns; r = real_cs(dev, pass_ci, NULL, &sc_local); }
     bool pre_canceled = false;
     if (gamma && r == VK_SUCCESS && slot) {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         pre_canceled = slot->canceled != 0;
     }
     vk_gamma *ramp = NULL;
     if (gamma && r == VK_SUCCESS && !pre_canceled) { vk_nosuspend ns; ramp = wsi_gamma_new(dev, pass_ci, sc_local); }
     uint8_t canceled = 0;
     if (slot) {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         canceled = slot->canceled;
         if (canceled || r != VK_SUCCESS) {
             *slot = {};
@@ -8541,7 +8542,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     if (r == VK_SUCCESS && !tt_poke_copy(out, &sc_local, sizeof sc_local)) {
         vk_gamma *drop_ramp = slot ? NULL : ramp;
         if (slot) {
-            tt::ScopedLock l(wsi_lock);
+            tt::SysvScopedLock l(wsi_lock);
             if (slot->sc == sc_local && slot->dev == dev) { drop_ramp = slot->gamma; *slot = {}; }
             if (wls && !child) wsi_clear_wl_if_idle_locked(hwnd, wls);
             __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
@@ -8577,7 +8578,7 @@ static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
     void *wls = NULL;
     struct tt_wl_child *child = NULL;
     if (s && s != WSI_PENDING) {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         for (auto &c : wsi_chains)
             if (c.sc == s && c.dev == dev) {
                 ramp = c.gamma;
@@ -8594,7 +8595,7 @@ static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
         __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
     }
     if (wls && !child) {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         wsi_clear_wl_if_idle_locked(hwnd, wls);
     }
 }
@@ -8607,7 +8608,7 @@ static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
         vk_gamma *one = NULL;
         bool more = false;
         {
-            tt::ScopedLock l(wsi_lock);
+            tt::SysvScopedLock l(wsi_lock);
             for (auto &c : wsi_chains) {
                 if (!c.gamma || !((dev && c.dev == dev) || (s && c.surface == s))) continue;
                 if (tt::try_vec_grow(ramps, ramps.size() + 1u)) {
@@ -8631,7 +8632,7 @@ static void wsi_free_ramps(VkDevice dev, VkSurfaceKHR s)
 static void wsi_device_destroyed(VkDevice dev)
 {
     wsi_free_ramps(dev, VK_NULL_HANDLE);
-    tt::ScopedLock l(wsi_lock);
+    tt::SysvScopedLock l(wsi_lock);
     struct cleared_surf { HWND hwnd; void *wls; };
     std::vector<cleared_surf> cleared;
     for (auto &c : wsi_chains) {
@@ -8650,7 +8651,7 @@ static void wsi_device_destroyed(VkDevice dev)
 static void wsi_surface_destroyed(VkSurfaceKHR s)
 {
     wsi_free_ramps(VK_NULL_HANDLE, s);
-    tt::ScopedLock l(wsi_lock);
+    tt::SysvScopedLock l(wsi_lock);
     bool any = false;
     for (auto &c : wsi_chains) {
         if (!c.sc || c.surface != s) continue;
@@ -8683,7 +8684,7 @@ static __attribute__((noinline, cold)) void wsi_extent_cache_fill(VkSwapchainKHR
     int slot = -1;
     unsigned gen;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         gen = __atomic_load_n(&wsi_chains_gen, __ATOMIC_RELAXED);
         for (size_t k = 0; k < wsi_chains.size(); k++) {
             const auto &c = wsi_chains[k];
@@ -8715,7 +8716,7 @@ static void wsi_refresh_glass_blend(HWND h, bool blt_update, bool blt_val)
     if (!blt_update && __atomic_load_n(&blt_hwnds_live, __ATOMIC_ACQUIRE) == 0) return;
     tt_window *w = tt_window_get(h);
     bool glass = w && tt_window_glass(w) != 0;
-    tt::ScopedLock l(wsi_lock);
+    tt::SysvScopedLock l(wsi_lock);
     bool bumped = false;
     for (auto &c : wsi_chains) {
         if (c.sc && c.sc != WSI_PENDING && !c.retired && c.hwnd == h && !c.dcomp_blend) {
@@ -8742,7 +8743,7 @@ static __attribute__((noinline, cold)) int wsi_mark_presented_slow(const VkSwapc
     tt::guest_array<VkSwapchainKHR, 64> local_scs(n);
     if (!local_scs.p || !local_scs.read(scs, n)) return 0;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         for (uint32_t i = 0; i < n; i++) {
             if (!local_scs.p[i] || local_scs.p[i] == WSI_PENDING) continue;
             for (auto &c : wsi_chains)
@@ -8774,7 +8775,7 @@ static __attribute__((noinline, cold)) void wsi_notify_wl_presented(const VkPres
     if (pi->pResults && (!results.p || !results.read(pi->pResults, cnt))) return;
     bool single_ok = false;
     {
-        tt::ScopedLock l(wsi_lock);
+        tt::SysvScopedLock l(wsi_lock);
         for (uint32_t i = 0; i < cnt; i++) {
             VkResult ri = pi->pResults ? results.p[i] : res;
             if (ri != VK_SUCCESS && ri != VK_SUBOPTIMAL_KHR) continue;
@@ -8851,7 +8852,7 @@ static __attribute__((noinline)) void wsi_presenting(const VkPresentInfoKHR *pi)
     if (!n || !vk_can_read_array(info.pSwapchains, n)) return;
     tt::guest_array<VkSwapchainKHR, 64> scs(n);
     if (!scs.p || !scs.read(info.pSwapchains, n)) return;
-    tt::ScopedLock l(wsi_lock);   /* (rare: a presenter change; also orders the wsi_top_sc store after the raise) */
+    tt::SysvScopedLock l(wsi_lock);   /* (rare: a presenter change; also orders the wsi_top_sc store after the raise) */
     unsigned rgen = __atomic_load_n(&tt_wl_child_reparent_gen, __ATOMIC_ACQUIRE);
     bool all_attached = true;
     for (uint32_t i = 0; i < n; i++) {
@@ -8906,7 +8907,7 @@ static VKT_WINAPI __attribute__((noinline, cold)) bool wsi_window_gone_slow(cons
     VkDevice matched_dev = dev;
     bool any_dead_allowed = false;
     {
-        tt::ScopedLock l(wsi_lock);   /* (lock order wsi_lock -> wl.lock, as in wsi_presenting) */
+        tt::SysvScopedLock l(wsi_lock);   /* (lock order wsi_lock -> wl.lock, as in wsi_presenting) */
         for (uint32_t i = 0; i < n; i++)
             for (auto &c : wsi_chains)
                 if (c.sc == local_scs.p[i] && (!dev || c.dev == dev)) {
@@ -9157,7 +9158,7 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
             (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR && !has_mono)) {
             bool is_raw = (d == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR);
             d = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
-            tt::ScopedLock l(wsi_lock);
+            tt::SysvScopedLock l(wsi_lock);
             for (auto &c : wsi_chains)
                 if (c.sc == s && c.dev == dev) {
                     bool changed = !c.has_qpc_dom || c.qpc_dom_id != ids[i] || c.qpc_dom_is_raw != is_raw;
@@ -9229,7 +9230,7 @@ static __attribute__((noinline, cold)) VkResult wsi_unseen_present(VkQueue q, co
     __atomic_store_n(&wsi_any_unseen, true, __ATOMIC_RELAXED);
     VkDevice dev = VK_NULL_HANDLE;
     {
-        tt::ScopedLock l(wsi_lock);   /* (lock order wsi_lock -> wl.lock, as in wsi_presenting) */
+        tt::SysvScopedLock l(wsi_lock);   /* (lock order wsi_lock -> wl.lock, as in wsi_presenting) */
         for (auto &c : wsi_chains) if (c.sc == sc) {
             dev = c.dev;
             c.unseen_id = std::max(c.unseen_id, id);
@@ -9273,7 +9274,7 @@ static __attribute__((noinline, cold)) VkResult wsi_unseen_present(VkQueue q, co
         if (!tinfos.p[i].targetTime || !wsi_cache_of(scs.p[i])) continue;
         if (tinfos.p[i].flags & VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) {
             if (!wsi_ext_cache.saw_rel) {   /* the first one only */
-                tt::ScopedLock l(wsi_lock);
+                tt::SysvScopedLock l(wsi_lock);
                 bool changed = false;
                 for (auto &c : wsi_chains) {
                     if (c.sc == scs.p[i]) {
@@ -9522,7 +9523,7 @@ pthread_cond_t rswap_idle = PTHREAD_COND_INITIALIZER;   /* with vk_lock: the las
 pid_t rswap_tid(void) { return tt_thread_has_teb() ? tt_current()->tid : 0; }   /* 0 (a thread of ours): never counts as ended */
 static __attribute__((noinline)) void rswap_unref(rswap *r)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     r->users.leave(rswap_tid());
     if (r->destroying && r->users.idle()) pthread_cond_broadcast(&rswap_idle);
 }
@@ -9531,12 +9532,12 @@ static __attribute__((noinline)) void rswap_unref(rswap *r)
 void rswap_retire(rswap *r)
 {
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         r->lost = true;
         if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);   /* wakes any poll()er without closing/reusing the fd */
         pthread_cond_broadcast(&r->cv);
     }
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     r->destroying = true;
     r->users.wait_out(&rswap_idle, &vk_lock);
 }
@@ -9556,7 +9557,7 @@ struct rswap_ref {
 };
 dev_ref dev_of(VkDevice d)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (dev_rec *r : devs) {
         if (r->dev == d && !r->destroyed.load(std::memory_order_acquire)) {
             r->refs.fetch_add(1, std::memory_order_relaxed);
@@ -9567,7 +9568,7 @@ dev_ref dev_of(VkDevice d)
 }
 static __attribute__((noinline)) rswap *rswap_of_slow(VkSwapchainKHR s, VkDevice dev)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (rswap *r : rswaps) {
         if (r->shadow == s && (!dev || !r->dev || r->dev == dev)) {
             if (!tt::try_vec_grow(r->users.tids, r->users.tids.size() + 1u)) return NULL;
@@ -9627,7 +9628,7 @@ int sync_drm(void)
 {
     int fd = __atomic_load_n(&sync_drm_fd, __ATOMIC_ACQUIRE);
     if (fd != -2) return fd;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     if (sync_drm_fd != -2) return sync_drm_fd;
     fd = -1;
     for (int n = 128; n < 144 && fd < 0; n++) {
@@ -9874,11 +9875,11 @@ void formats_changed(rswap *r, tt_xp_formats *f, size_t n)
     size_t have = (n - offsetof(tt_xp_formats, f)) / sizeof f->f[0];
     if (f->count > have) f->count = (uint32_t)have;
     bool sub = false;
-    { tt::ScopedLock l(r->mu); sub = r->suboptimal; }
+    { tt::SysvScopedLock l(r->mu); sub = r->suboptimal; }
     if (!r->d || r->d->destroyed.load(std::memory_order_acquire) || sub) return;
     std::vector<uint64_t> ours = device_modifiers(r->d->pd, r->format);
     if (!tt_xp_suboptimal(f, r->drm, ours.data(), (uint32_t)ours.size(), r->modifier, r->scanout_refused)) return;
-    { tt::ScopedLock l(r->mu); r->suboptimal = true; }
+    { tt::SysvScopedLock l(r->mu); r->suboptimal = true; }
     TT_TRACE("remote swapchain: the compositor's formats changed and modifier %#llx is not what a new swapchain would get: suboptimal\n", (unsigned long long)r->modifier);
 }
 uint64_t mono_to_qpc(uint64_t mono_ns)
@@ -9914,7 +9915,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
     if (got_any) *got_any = false;
     tt::UnwindUndo read_undo(nullptr, rswap_reading_undo, /*at_end=*/true);
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         while (r->reading && !tt_process_only_exiter())
             tt_cond_wait_look(&r->cv, &r->mu);
         if (r->lost || r->reading) return false;
@@ -9934,12 +9935,12 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
         if (n >= (ssize_t)offsetof(tt_xp_formats, f) && u.f.op == XP_FORMATS) { formats_changed(r, &u.f, (size_t)n); continue; }
         if (n != (ssize_t)sizeof m) continue;
         if (m.op == XP_SUBOPTIMAL) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             r->suboptimal = true;
         } else if (m.op == XP_RELEASE) {
             uint32_t sig_tl = 0; uint64_t sig_pt = 0;
             {
-                tt::ScopedLock l(r->mu);
+                tt::SysvScopedLock l(r->mu);
                 if (m.id < r->images.size()) {
                     rimage &i = r->images[m.id];
                     /* explicit sync: only the present it names (a late answer for an earlier present of the
@@ -9958,7 +9959,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
             }
             if (sig_tl) so_signal(sync_drm(), sig_tl, sig_pt);
         } else if (m.op == XP_PRESENTED) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (m.w >= 500000u && m.w <= 1000000000u && r->refresh_ns != m.w) {
                 r->refresh_ns = m.w;
                 r->timing_props_counter++;
@@ -10000,7 +10001,7 @@ bool drain_nonblock(rswap *r, bool *got_any = NULL)
     bool retire_self = false;
     bool ok;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         if (lost) r->lost = true;
         r->reading = false;
         read_undo.end();
@@ -10018,7 +10019,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
     if (got || timeout_ms == 0) return true;
     bool do_poll = false;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         if (r->lost) return false;
         if (stop_if_free) {
             for (const rimage &i : r->images) if (i.free_) return true;
@@ -10035,7 +10036,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
         pollfd p = { r->sock, POLLIN, 0 };
         tt_poll_eintr(&p, 1, timeout_ms);
         bool ok = drain_nonblock(r);
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         r->polling.leave(rswap_tid());
         pthread_cond_broadcast(&r->cv);
         return ok && !r->lost;
@@ -10053,7 +10054,7 @@ void sync_collect(rswap *r)
         uint32_t *hp = handles, *wp = which;
         uint64_t *pp = points;
         {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             uint32_t busy = 0;
             for (const rimage &img : r->images) if (!img.free_ && img.point) busy++;
             if (busy > 64u && tt::try_vec_grow(vh, busy) && tt::try_vec_grow(vp, busy) && tt::try_vec_grow(vw, busy)) {
@@ -10068,7 +10069,7 @@ void sync_collect(rswap *r)
         }
         int k = so_wait(drm, hp, pp, n, 0);
         if (k < 0) return;
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         if (wp[k] < r->images.size() && r->images[wp[k]].point == pp[k]) {
             r->images[wp[k]].free_ = true; r->images[wp[k]].point = 0;
         }
@@ -10087,7 +10088,7 @@ bool sync_wait(rswap *r, int timeout_ms)
     uint32_t *hp = handles; uint64_t *pp = points;
     int evfd = -1;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         uint32_t busy = 0;
         for (rimage &i : r->images) {
             if (i.free_) return true;
@@ -10129,7 +10130,7 @@ static void rswap_rollback_poke_fail(rswap *r, VkDevice dev, VkSwapchainKHR shad
 {
     bool removed = false;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (size_t i = 0; i < rswaps.size(); i++) {
             if (rswaps[i] == r) { rswaps[i] = rswaps.back(); rswaps.pop_back(); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); removed = true; break; }
         }
@@ -10288,7 +10289,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     VkSwapchainKHR shadow = r->shadow;
     bool pushed = false;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
             rswaps.push_back(r);
             __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
@@ -10315,7 +10316,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
     (void)a;
     rswap *r = NULL;
     if (__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) && s) {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (size_t i = 0; i < rswaps.size(); i++) {
             if (rswaps[i]->shadow == s && (!dev || !rswaps[i]->dev || rswaps[i]->dev == dev)) {
                 r = rswaps[i];
@@ -10407,7 +10408,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         if (r->sync) sync_collect(r);
         int picked = -1; bool sub = false;
         {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
             uint32_t k = (uint32_t)r->images.size();
             for (uint32_t j = 0; j < k; j++) {
@@ -10422,7 +10423,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         if (picked >= 0) {
             uint32_t i = (uint32_t)picked;
             if (!r->d || r->d->destroyed.load(std::memory_order_acquire)) {
-                tt::ScopedLock l(r->mu);
+                tt::SysvScopedLock l(r->mu);
                 r->images[i].free_ = true;
                 pthread_cond_broadcast(&r->cv);   /* r->cv is shared across reading/free-image/present_id waiters */
                 return VK_ERROR_DEVICE_LOST;
@@ -10438,7 +10439,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                         TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir);
                 }
                 if (ir != VK_SUCCESS) {
-                    tt::ScopedLock l(r->mu);
+                    tt::SysvScopedLock l(r->mu);
                     r->images[i].free_ = true;
                     pthread_cond_broadcast(&r->cv);
                     return ir < 0 ? ir : VK_ERROR_DEVICE_LOST;
@@ -10455,7 +10456,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
                         TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir);
                 }
                 if (ir != VK_SUCCESS) {
-                    tt::ScopedLock l(r->mu);
+                    tt::SysvScopedLock l(r->mu);
                     r->images[i].free_ = true;
                     pthread_cond_broadcast(&r->cv);
                     return ir < 0 ? ir : VK_ERROR_DEVICE_LOST;
@@ -10480,7 +10481,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         if (spent >= asked + 250000000ull) {
             tt_xp_msg um = {}; um.op = XP_UNPARK;
             if (!tt_xp_send(r->sock, &um, sizeof um, -1)) {
-                tt::ScopedLock l(r->mu);
+                tt::SysvScopedLock l(r->mu);
                 r->lost = true; pthread_cond_broadcast(&r->cv);
                 return VK_ERROR_SURFACE_LOST_KHR;
             }
@@ -10494,7 +10495,7 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
         }
         if (!(r->sync ? sync_wait(r, ms) : drain(r, ms, true))) return VK_ERROR_SURFACE_LOST_KHR;
         if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             r->lost = true; pthread_cond_broadcast(&r->cv);
             return VK_ERROR_SURFACE_LOST_KHR;
         }
@@ -10572,7 +10573,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkS
         }
         res = remote_acquire(r.get(), dev, timeout, sem, fence, &local_idx);
         if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && !tt_poke_copy(idx, &local_idx, sizeof local_idx)) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (local_idx < r->images.size()) {
                 r->images[local_idx].free_ = true;
                 pthread_cond_broadcast(&r->cv);
@@ -10602,7 +10603,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
         }
         res = remote_acquire(r.get(), dev, ai_copy.timeout, ai_copy.semaphore, ai_copy.fence, &local_idx);
         if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && !tt_poke_copy(idx, &local_idx, sizeof local_idx)) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (local_idx < r->images.size()) {
                 r->images[local_idx].free_ = true;
                 pthread_cond_broadcast(&r->cv);
@@ -10833,7 +10834,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi_safe.waitSemaphoreCount, waits, stages };
     bool lost;
     {   /* lost (owner gone, or a failed fence wait below: the fence may still be pending and must not be submitted again) */
-        tt::ScopedLock l(first->mu);
+        tt::SysvScopedLock l(first->mu);
         lost = first->lost;
     }
     if (lost) { drop_rs(); return wsi_present_result(&pi_safe, wsi_lost_present(q, &pi_safe)); }
@@ -10855,7 +10856,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         VkResult wr = __atomic_load_n(&tt_real_vkWaitForFences, __ATOMIC_ACQUIRE)(dev, 1, &first->fence, VK_TRUE, 10000000000ull);
         if (wr != VK_SUCCESS) {   /* still pending (GPU hang) or device lost: a reset or the next submit with it is invalid */
             {
-                tt::ScopedLock l(first->mu);
+                tt::SysvScopedLock l(first->mu);
                 first->lost = true; pthread_cond_broadcast(&first->cv);
             }   /* the semaphores were waited by the submit above; the present fences still have to signal */
             drop_rs();
@@ -10893,7 +10894,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
             bool was_lost = false, sub = false;
             uint64_t pt = 0;
             {
-                tt::ScopedLock l(r->mu);
+                tt::SysvScopedLock l(r->mu);
                 was_lost = r->lost;
                 sub = r->suboptimal;
                 if (r->sync && !was_lost) pt = ++r->serial;
@@ -10915,11 +10916,11 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                 m.point = pt;
                 /* a point that cannot be made would hold the owner's surface up for good: nothing is sent */
                 if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file.fd, &waited)) {
-                    tt::ScopedLock l(r->mu);
+                    tt::SysvScopedLock l(r->mu);
                     r->lost = true; pthread_cond_broadcast(&r->cv);
                     was_lost = true;
                 } else {
-                    tt::ScopedLock l(r->mu);
+                    tt::SysvScopedLock l(r->mu);
                     if (m.id < r->images.size()) r->images[m.id].point = m.point;
                 }
             }
@@ -10930,7 +10931,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
                     TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
             }
             if (was_lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) {
-                tt::ScopedLock l(r->mu);
+                tt::SysvScopedLock l(r->mu);
                 r->lost = true; pthread_cond_broadcast(&r->cv);
                 one = VK_ERROR_SURFACE_LOST_KHR;
             } else if (sub) one = VK_SUBOPTIMAL_KHR;
@@ -11007,7 +11008,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
 HWND tt_vk_swapchain_window(VkSwapchainKHR s)
 {
     if (rswap_ref r = rswap_of(s)) return r->hwnd;
-    tt::ScopedLock l(wsi_lock);
+    tt::SysvScopedLock l(wsi_lock);
     for (const auto &c : wsi_chains) if (c.sc == s) return c.hwnd;
     return NULL;
 }
@@ -11102,7 +11103,7 @@ static __attribute__((noinline)) VkResult wsi_gamma_present(VkQueue q, const VkP
                 continue;
             }
             {
-                tt::ScopedLock l(wsi_lock);
+                tt::SysvScopedLock l(wsi_lock);
                 const wsi_chain *hit = NULL;
                 if (cached && wsi_ext_cache.slot >= 0 && (size_t)wsi_ext_cache.slot < wsi_chains.size() &&
                     wsi_chains[(size_t)wsi_ext_cache.slot].sc == scs[i])
@@ -11265,7 +11266,7 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
     }
     uint32_t *idxs = idx_arr.p;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         uint32_t freed = 0;
         for (uint32_t i = 0; i < info.imageIndexCount; i++)
             if (idxs[i] < r->images.size()) { r->images[idxs[i]].free_ = true; r->images[idxs[i]].point = 0; freed++; }
@@ -11278,7 +11279,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesEXT(VkDevice de
 static uint64_t rswap_refresh_ns(rswap *r)
 {
     uint32_t ns;
-    { tt::ScopedLock l(r->mu); ns = r->refresh_ns; }
+    { tt::SysvScopedLock l(r->mu); ns = r->refresh_ns; }
     if (ns) return ns;
     tt_vblank_info vb = {};
     tt_vblank_query(vk_window_monitor(r->hwnd), tt_vblank_now(), &vb);
@@ -11289,7 +11290,7 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
         if (id == 0 || r->completed_present_id >= id) return VK_SUCCESS;
         if (timeout == 0) return VK_TIMEOUT;
@@ -11305,7 +11306,7 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
 
         bool do_poll = false;
         {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
             if (r->completed_present_id >= id) return VK_SUCCESS;
             r->polling.drop_ended([](pid_t) {});
@@ -11325,7 +11326,7 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
             tt_poll_eintr(&p, 1, slice_ms);
             bool ok = drain_nonblock(r);
             {
-                tt::ScopedLock l(r->mu);
+                tt::SysvScopedLock l(r->mu);
                 r->polling.leave(rswap_tid());
                 pthread_cond_broadcast(&r->cv);
                 if (!ok || r->lost) return VK_ERROR_SURFACE_LOST_KHR;
@@ -11333,12 +11334,12 @@ static __attribute__((noinline)) VkResult remote_wait_present(rswap *r, uint64_t
             }
         } else {
             if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
             if (r->completed_present_id >= id) return VK_SUCCESS;
         }
         if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             r->lost = true;
             pthread_cond_broadcast(&r->cv);
             return VK_ERROR_SURFACE_LOST_KHR;
@@ -11499,7 +11500,7 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_swapchain_status_remote
     if (!r) return wsi_local_swapchain_status_sysv(dev, s);
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     if (!drain_nonblock(r.get())) return VK_ERROR_SURFACE_LOST_KHR;
-    tt::ScopedLock l(r->mu);
+    tt::SysvScopedLock l(r->mu);
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
@@ -11518,7 +11519,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT
         return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", res);
     }
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
-    tt::ScopedLock l(r->mu);
+    tt::SysvScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     r->timing_queue_cap = size;
     if (r->past_timings) while (r->past_timings->size() > size) r->past_timings->pop_front();
@@ -11563,7 +11564,7 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_timing_props_remote_or_
     bool lost = false;
     uint64_t cnt = 0;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         lost = r->lost;
         cnt = r->timing_props_counter;
     }
@@ -11614,7 +11615,7 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_time_domains_remote_or_
     bool lost = false;
     uint64_t cnt = 0;
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         lost = r->lost;
         cnt = r->time_domains_counter;
     }
@@ -11733,7 +11734,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
     if (props && pin.pPresentationTimings && pin.presentationTimingCount > 0) {
         uint32_t avail_pre = 0;
         {
-            tt::ScopedLock l(r->mu);
+            tt::SysvScopedLock l(r->mu);
             if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
             avail_pre = r->past_timings ? (uint32_t)r->past_timings->size() : 0u;
         }
@@ -11779,7 +11780,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
         }
     }
     {
-        tt::ScopedLock l(r->mu);
+        tt::SysvScopedLock l(r->mu);
         lost = r->lost;
         if (!lost) {
             tp_cnt = r->timing_props_counter;
@@ -11897,7 +11898,7 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDev
     }
     bool pushed = false;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         if (tt::try_vec_grow(devs, devs.size() + 1u)) {
             devs.push_back(d);
             pushed = true;
@@ -11908,7 +11909,7 @@ static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const VkDev
 /* a device's vkReleaseSwapchainImages, or that of any device on pd */
 static PFN_vkReleaseSwapchainImagesKHR image_release_of(VkDevice dev, VkPhysicalDevice pd)
 {
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     for (dev_rec *r : devs) if (r->release && (dev ? r->dev == dev : r->pd == pd)) return r->release;
     return NULL;
 }
@@ -11922,7 +11923,7 @@ static void remote_device_destroyed(VkDevice dev)
         gone_swaps.clear();
         more_swaps = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             if (!gone) {
                 for (size_t i = 0; i < devs.size(); i++) {
                     if (devs[i]->dev == dev) {
@@ -12126,7 +12127,7 @@ int tt_xp_test(HWND hwnd, int what)
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
         bool pushed = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                 rswaps.push_back(s);
                 __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
@@ -12211,7 +12212,7 @@ int tt_xp_test(HWND hwnd, int what)
         /* bit 7 (0x080): VK_EXT_present_timing queue, QPC conversion, targetTime matching, VK_INCOMPLETE */
         if (tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 4) == VK_SUCCESS) {
             {
-                tt::ScopedLock l(s->mu);
+                tt::SysvScopedLock l(s->mu);
                 if (vk_try_opt_deque_init(s->pending_timings) && tt::try_deque_push_n_ok(*s->pending_timings, 2)) {
                     s->pending_timings->push_back({ 20, 777000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
                     s->pending_timings->push_back({ 21, 888000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
@@ -12333,7 +12334,7 @@ int tt_xp_test(HWND hwnd, int what)
             tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti_lost, &ptp_lost) == VK_ERROR_OUT_OF_DATE_KHR) r |= 0x200;
 
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             for (size_t i = 0; i < rswaps.size(); i++) {
                 if (rswaps[i] == s) { rswaps[i] = rswaps.back(); rswaps.pop_back(); break; }
             }
@@ -12372,7 +12373,7 @@ int tt_xp_test(HWND hwnd, int what)
             s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
             bool pushed = false;
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                     rswaps.push_back(s);
                     __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
@@ -12385,7 +12386,7 @@ int tt_xp_test(HWND hwnd, int what)
             pthread_create(&tw1, NULL, wfn, &w1);
             pthread_create(&tw2, NULL, wfn, &w2);
             /* wait until both waiters hold rswap_ref and have entered remote_wait_present */
-            auto calls = [s] { tt::ScopedLock l(vk_lock); return s->users.tids.size(); };
+            auto calls = [s] { tt::SysvScopedLock l(vk_lock); return s->users.tids.size(); };
             for (int spin = 0; spin < 2000 && calls() < 2; spin++) {
                 timespec ts = { 0, 500000L }; nanosleep(&ts, NULL);
             }
@@ -12418,7 +12419,7 @@ int tt_xp_test(HWND hwnd, int what)
             if (!tt::try_vec_grow(s->images, s->images.size() + 1u)) { delete s; s = nullptr; close(sv[0]); close(sv[1]); return -1; }
             s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
             {
-                tt::ScopedLock l(vk_lock);
+                tt::SysvScopedLock l(vk_lock);
                 if (!tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                     l.unlock();
                     delete s; s = nullptr; close(sv[0]); close(sv[1]);
@@ -12431,9 +12432,9 @@ int tt_xp_test(HWND hwnd, int what)
         case 1: { uint32_t idx = 9; VkResult res = tt_vk_special_vkAcquireNextImageKHR(VK_NULL_HANDLE, sc, UINT64_MAX, VK_NULL_HANDLE, VK_NULL_HANDLE, &idx); return res ? (int)res : (int)idx; }
         case 2: { tt_xp_msg m = {}; m.op = XP_RELEASE; return tt_xp_send(owner, &m, sizeof m, -1) ? 0 : -1; }
         case 3: tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, sc, NULL); close(owner); return 0;
-        case 4: { int n; { tt::ScopedLock l(vk_lock); n = (int)s->users.tids.size(); } tt::ScopedLock l(s->mu); return n | (int)s->polling.tids.size() << 8; }
-        case 5: { tt::ScopedLock l(s->mu); s->reading = true; return 0; }
-        case 6: { tt::ScopedLock l(s->mu); s->reading = false; pthread_cond_broadcast(&s->cv); return 0; }
+        case 4: { int n; { tt::SysvScopedLock l(vk_lock); n = (int)s->users.tids.size(); } tt::SysvScopedLock l(s->mu); return n | (int)s->polling.tids.size() << 8; }
+        case 5: { tt::SysvScopedLock l(s->mu); s->reading = true; return 0; }
+        case 6: { tt::SysvScopedLock l(s->mu); s->reading = false; pthread_cond_broadcast(&s->cv); return 0; }
         }
         return -1;
     }
@@ -12460,7 +12461,7 @@ int tt_xp_test(HWND hwnd, int what)
         if (!rs) return -1;
         bool pushed = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *v = dev_fns();
             if (tt::try_vec_grow(*v, v->size() + 1u) && tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                 prev_real = __atomic_load_n(tt_vk_funcs[df_idx].real, __ATOMIC_ACQUIRE);
@@ -12477,7 +12478,7 @@ int tt_xp_test(HWND hwnd, int what)
         if (!pushed) { delete rs; return -1; }
         tt_vk_special_vkDestroyDevice(dev, NULL);
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *v = dev_fns();
             v->erase(std::remove_if(v->begin(), v->end(), [](const dev_fn_entry &e) { return e.key == &dummy_key; }), v->end());
             dev_state[df_idx] = prev_state;
@@ -12503,7 +12504,7 @@ int tt_xp_test(HWND hwnd, int what)
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
         bool pushed = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                 rswaps.push_back(s);
                 __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
@@ -12557,7 +12558,7 @@ int tt_xp_test(HWND hwnd, int what)
             auto stub_reset = [](VkDevice, uint32_t, const VkFence *) -> VkResult { return VK_SUCCESS; };
             auto stub_present = [](VkQueue, const VkPresentInfoKHR *p) -> VkResult {
                 local_called = true;
-                { tt::ScopedLock l(vk_lock); idle_in_local = chk_s->users.idle(); }
+                { tt::SysvScopedLock l(vk_lock); idle_in_local = chk_s->users.idle(); }
                 if (p && p->pResults && p->swapchainCount) p->pResults[0] = VK_SUCCESS;
                 return VK_SUCCESS;
             };
@@ -12599,7 +12600,7 @@ int tt_xp_test(HWND hwnd, int what)
         }
 
         bool idle = false;
-        { tt::ScopedLock l(vk_lock); idle = s->users.idle(); }
+        { tt::SysvScopedLock l(vk_lock); idle = s->users.idle(); }
         tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, sc, NULL);
         close(sv[1]);
         if (idle) res |= 0x100;
@@ -12649,7 +12650,7 @@ int tt_xp_test(HWND hwnd, int what)
         VkSwapchainKHR fake_sc = (VkSwapchainKHR)(uintptr_t)0x14A002;
         int slot_i = -1;
         {
-            tt::ScopedLock l(wsi_lock);
+            tt::SysvScopedLock l(wsi_lock);
             for (size_t k = 0; k < wsi_chains.size(); k++)
                 if (!wsi_chains[k].sc) { wsi_chains[k] = {}; wsi_chains[k].sc = fake_sc; wsi_chains[k].dev = fake_dev; slot_i = (int)k; break; }
             if (slot_i < 0 && tt::try_deque_push_ok(wsi_chains)) {
@@ -12712,7 +12713,7 @@ int tt_xp_test(HWND hwnd, int what)
             __atomic_store_n(&tt_real_vkQueueSubmit, saved_sub, __ATOMIC_RELEASE);
 
             {
-                tt::ScopedLock l(wsi_lock);
+                tt::SysvScopedLock l(wsi_lock);
                 wsi_chains[slot_i] = {};
                 __atomic_add_fetch(&wsi_chains_gen, 1, __ATOMIC_RELEASE);
             }
@@ -12735,7 +12736,7 @@ int tt_xp_test(HWND hwnd, int what)
                 r2->dev = fake_dev; r2->shadow = sh2; r2->sock = -1;
                 bool pushed = false;
                 {
-                    tt::ScopedLock l(vk_lock);
+                    tt::SysvScopedLock l(vk_lock);
                     if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                         rswaps.push_back(r1);
                         __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
@@ -12775,7 +12776,7 @@ int tt_xp_test(HWND hwnd, int what)
         extern int tt_kmt_h14a_test(void);
         int bits = 0;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             if (live_instances()->empty() &&
                 __atomic_load_n(&tt_real_vkEnumeratePhysicalDevices, __ATOMIC_ACQUIRE) == NULL)
                 bits |= 0x01;
@@ -12912,7 +12913,7 @@ int tt_xp_test(HWND hwnd, int what)
         VkResult r1 = wsi_create_swapchain(d1, &ci, &out1, NULL, false);
         bool sc2_intact = false;
         {
-            tt::ScopedLock l(wsi_lock);
+            tt::SysvScopedLock l(wsi_lock);
             for (const auto &c : wsi_chains)
                 if (c.sc == sc2 && c.dev == d2 && c.surface == s2 && !c.canceled) sc2_intact = true;
             for (const auto &c : wsi_chains)
@@ -12925,7 +12926,7 @@ int tt_xp_test(HWND hwnd, int what)
         VkResult r2 = wsi_create_swapchain(d1, &ci, &out1, NULL, false);
         sc2_intact = false;
         {
-            tt::ScopedLock l(wsi_lock);
+            tt::SysvScopedLock l(wsi_lock);
             for (const auto &c : wsi_chains)
                 if (c.sc == sc2 && c.dev == d2 && c.surface == s2 && !c.canceled) sc2_intact = true;
             for (const auto &c : wsi_chains)
@@ -13095,7 +13096,7 @@ int tt_xp_test(HWND hwnd, int what)
         VkFence f_exp = (VkFence)(uintptr_t)0x2505, f_imp = (VkFence)(uintptr_t)0x2506;
         auto sv_mp = __atomic_exchange_n(&tt_real_vkGetPhysicalDeviceMemoryProperties, m_mp, __ATOMIC_ACQ_REL);
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             ext_win32_devs()->push_back(drec);
             if (auto [it, ins] = ext_mem_exports()->try_emplace({ fdev, (uint64_t)m_khr }); true) {
                 it->second.export_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -13165,7 +13166,7 @@ int tt_xp_test(HWND hwnd, int what)
                 bool pushed = false;
                 if (tt::try_vec_grow(rs->images, rs->images.size() + 1u)) {
                     rs->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, true, 0, 0, 0 });
-                    tt::ScopedLock l(vk_lock);
+                    tt::SysvScopedLock l(vk_lock);
                     if (tt::try_vec_grow(rswaps, rswaps.size() + 1u)) {
                         rswaps.push_back(rs);
                         __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
@@ -13179,7 +13180,7 @@ int tt_xp_test(HWND hwnd, int what)
                     VkResult a1_retry = tt_vk_special_vkAcquireNextImageKHR(fdev, sc, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, &ok_idx);
                     if (a1 == VK_ERROR_OUT_OF_HOST_MEMORY && a1_retry == VK_SUCCESS && ok_idx == 0) bits |= 0x02;
 
-                    { tt::ScopedLock l(rs->mu); rs->images[0].free_ = true; }
+                    { tt::SysvScopedLock l(rs->mu); rs->images[0].free_ = true; }
                     mprotect(h25_prot_page, 4096, PROT_READ | PROT_WRITE);
                     VkAcquireNextImageInfoKHR ai = { VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR, NULL, sc, 0, (VkSemaphore)(uintptr_t)1, VK_NULL_HANDLE, 1 };
                     VkResult a2 = tt_vk_special_vkAcquireNextImage2KHR(fdev, &ai, bad_idx);
@@ -13331,7 +13332,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     if (!w) w = win32_dev_func(name, NULL);
     if (w) {
         if (!inst) return NULL;
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (const auto &e : *live_instances()) if (e.inst == inst) return w;
         return NULL;
     }
@@ -13339,7 +13340,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
         if (!inst) return NULL;
         const tt_vk_func *f = find_func(name);
         if (!f) return NULL;
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         for (const auto &e : *live_instances()) if (e.inst == inst) return (PFN_vkVoidFunction)f->thunk;
         return NULL;
     }
@@ -13356,7 +13357,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     if (!inst) return f->level == 0 ? (PFN_vkVoidFunction)f->thunk : NULL;
     void *host = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = live_instances();
         bool alive = false;
         for (const auto &e : *v) if (e.inst == inst) { alive = true; break; }
@@ -13399,7 +13400,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
      * pointers for the same command, downgrade to a loader trampoline (when available) or to the
      * cold SysV dispatcher (f->disp or special_disp[idx], backed by dev_cache + dev_fns). */
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         int idx = (int)(f - tt_vk_funcs);
         void *disp = disp_of(idx);
         if (disp) {
@@ -13586,7 +13587,7 @@ static VkResult vk_host_create_instance(const VkInstanceCreateInfo *ci, const Vk
         const uint8_t d3d = !strncmp(eng, "vkd3d", 5) ? 2 : !strcmp(eng, "DXVK") ? 1 : 0;
         bool tracked = false;
         {
-            tt::ScopedLock l(vk_lock);
+            tt::SysvScopedLock l(vk_lock);
             auto *v = live_instances();
             if (tt::try_vec_grow(*v, v->size() + 1)) {
                 PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR wl_sup =
@@ -13619,7 +13620,7 @@ static void vk_host_destroy_instance(VkInstance inst, const VkAllocationCallback
     if (!inst) return;
     PFN_vkDestroyInstance real_di = NULL;
     {
-        tt::ScopedLock l(vk_lock);
+        tt::SysvScopedLock l(vk_lock);
         auto *v = live_instances();
         for (auto it = v->begin(); it != v->end(); ++it) {
             if (it->inst == inst) { v->erase(it); break; }
@@ -13631,7 +13632,7 @@ static void vk_host_destroy_instance(VkInstance inst, const VkAllocationCallback
         if (!v->empty()) resolve_remaining_instances_locked();
     }
     if (real_di) { vk_nosuspend ns; real_di(inst, a); }
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     if (live_instances()->empty()) dev_dispatch_reset_all_locked();
 }
 
@@ -14036,7 +14037,7 @@ static void vk_host_record_dev_fn(VkDevice dev, const char *name, void *host)
 {
     const tt_vk_func *f = find_func(name);
     if (!f || !host) return;
-    tt::ScopedLock l(vk_lock);
+    tt::SysvScopedLock l(vk_lock);
     int idx = (int)(f - tt_vk_funcs);
     void *disp = disp_of(idx);
     if (disp) {
@@ -14377,7 +14378,7 @@ int tt_vk_test_sj_wsi(HWND hwnd)
     vk_raw_bias_cache_t saved_cache = {};
     int64_t (*saved_hook)(int64_t *) = NULL;
     {
-        tt::ScopedLock lk(vk_raw_bias_mu);
+        tt::SysvScopedLock lk(vk_raw_bias_mu);
         saved_cache = vk_raw_bias_cache;
         vk_raw_bias_cache = {};
         saved_hook = vk_raw_measure_hook;
@@ -14396,7 +14397,7 @@ int tt_vk_test_sj_wsi(HWND hwnd)
 
     /* Bit 6 (0x40): expire cache (>50ms), inject preempted bracket (>20us / >50us) -> rejects & keeps previous 12345678 */
     {
-        tt::ScopedLock lk2(vk_raw_bias_mu);
+        tt::SysvScopedLock lk2(vk_raw_bias_mu);
         vk_raw_bias_cache.mono_ns -= 60000000LL;
     }
     mock_off = 99999999LL; mock_span = 120000LL;
@@ -14409,7 +14410,7 @@ int tt_vk_test_sj_wsi(HWND hwnd)
     if (r3 == 12346000LL) bits |= 0x80;
 
     {
-        tt::ScopedLock lk3(vk_raw_bias_mu);
+        tt::SysvScopedLock lk3(vk_raw_bias_mu);
         vk_raw_measure_hook = saved_hook;
         vk_raw_bias_cache = saved_cache;
     }

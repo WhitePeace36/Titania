@@ -55,7 +55,7 @@ struct LookupTable3D final : Com<LookupTable3D, ID2D1LookupTable3D_> {
     }
     bool publish()
     {
-        tt::ScopedLock l(g_lut3d_lock);
+        tt::SysvScopedLock l(g_lut3d_lock);
         if (!tt::try_hash_insert_probe(g_lut3d_live)) return false;
         g_lut3d_live.insert(static_cast<const void *>(this));
         published = true;
@@ -63,17 +63,17 @@ struct LookupTable3D final : Com<LookupTable3D, ID2D1LookupTable3D_> {
     }
     ~LookupTable3D()
     {
-        if (published) { tt::ScopedLock l(g_lut3d_lock); g_lut3d_live.erase(static_cast<const void *>(this)); }
+        if (published) { tt::SysvScopedLock l(g_lut3d_lock); g_lut3d_live.erase(static_cast<const void *>(this)); }
         factory->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1LookupTable3D_ });
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof(*f))) return;
-        *f = factory;
+        ID2D1Factory *fv = factory;
+        if (!f || !tt_poke_copy(f, &fv, sizeof fv)) return;
         factory->AddRef();
     }
 };
@@ -102,7 +102,7 @@ bool lut3d_check_and_addref(tt::IUnknown *u, Factory *f, tt::IUnknown **out)
     if (!u || !out) return false;
     LookupTable3D *lut = nullptr;
     {
-        tt::ScopedLock l(g_lut3d_lock);
+        tt::SysvScopedLock l(g_lut3d_lock);
         if (!g_lut3d_live.count(static_cast<const void *>(u))) return false;
         auto *cand = static_cast<LookupTable3D *>(u);
         if (f && cand->factory != f) return false;
@@ -4133,9 +4133,8 @@ void WINAPI TT_NOSP DCFront::GetTarget(ID2D1Image **img)
 }
 void WINAPI TT_NOSP DCFront::SetRenderingControls(const D2D1_RENDERING_CONTROLS *c)
 {
-    if (!c || !tt_mem_readable(c, sizeof *c)) return;
     D2D1_RENDERING_CONTROLS v;
-    memcpy(&v, c, sizeof v);
+    if (!c || !tt_peek_copy(&v, c, sizeof v)) return;
     RTL;
     r->controls = v;
 }
@@ -4144,7 +4143,7 @@ void WINAPI TT_NOSP DCFront::GetRenderingControls(D2D1_RENDERING_CONTROLS *c)
     if (!c || !tt_mem_writable(c, sizeof *c)) return;
     D2D1_RENDERING_CONTROLS v;
     { RTL; v = r->controls; }
-    memcpy(c, &v, sizeof v);
+    (void)tt_poke_copy(c, &v, sizeof v);
 }
 void WINAPI TT_NOSP DCFront::SetPrimitiveBlend(UINT32 b) { RTL; if (b <= 4) r->blend = b; }
 UINT32 WINAPI TT_NOSP DCFront::GetPrimitiveBlend() { return r->blend; }
@@ -4182,14 +4181,8 @@ void WINAPI DCFront::DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, con
     self_ref.hold(static_cast<tt::IUnknown *>(this));
     D2D1_POINT_2F off_v = { 0, 0 };
     D2D1_RECT_F rect_v = {};
-    if (offset) {
-        if (!tt_mem_readable(offset, sizeof(*offset))) { RTL; r->set_error(E_INVALIDARG); return; }
-        off_v = *offset;
-    }
-    if (rect) {
-        if (!tt_mem_readable(rect, sizeof(*rect))) { RTL; r->set_error(E_INVALIDARG); return; }
-        rect_v = *rect;
-    }
+    if (offset && !tt_peek_copy(&off_v, offset, sizeof off_v)) { RTL; r->set_error(E_INVALIDARG); return; }
+    if (rect && !tt_peek_copy(&rect_v, rect, sizeof rect_v)) { RTL; r->set_error(E_INVALIDARG); return; }
     const D2D1_POINT_2F *poff = offset ? &off_v : nullptr;
     const D2D1_RECT_F *prect = rect ? &rect_v : nullptr;
     if (is_custom_effect(img)) {
@@ -4602,14 +4595,11 @@ HRESULT WINAPI DCFront::CreateImageSourceFromWic(IWICBitmapSource_ *src, UINT32 
 { ComPin pin(r->self); return image_source_create(r->dev, src, options, alpha, out); }
 HRESULT WINAPI DCFront::CreateLookupTable3D(UINT32 precision, const UINT32 *extents, const BYTE *data, UINT32 data_count, const UINT32 *strides, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     if (precision < 1u || precision > 5u) return E_INVALIDARG;
-    if (!extents || !tt_mem_readable(extents, 3 * sizeof(UINT32))) return E_INVALIDARG;
-    if (!strides || !tt_mem_readable(strides, 2 * sizeof(UINT32))) return E_INVALIDARG;
     UINT32 ext[3], str[2];
-    memcpy(ext, extents, sizeof ext);
-    memcpy(str, strides, sizeof str);
+    if (!extents || !tt_peek_copy(ext, extents, sizeof ext)) return E_INVALIDARG;
+    if (!strides || !tt_peek_copy(str, strides, sizeof str)) return E_INVALIDARG;
     for (int i = 0; i < 3; i++) if (ext[i] < 2u || ext[i] > 256u) return E_INVALIDARG;
     UINT32 bpp = (precision <= 2u) ? 4u : (precision <= 4u ? 8u : 16u);
     uint64_t row_bytes = (uint64_t)ext[0] * bpp;
@@ -4639,11 +4629,13 @@ HRESULT WINAPI DCFront::CreateLookupTable3D(UINT32 precision, const UINT32 *exte
         srgb8_lut = __atomic_load_n(&g_srgb8_lut, __ATOMIC_ACQUIRE);
         if (__builtin_expect(!srgb8_lut, 0)) srgb8_lut = Srgb8LutInit::init();
     }
+    BYTE row_buf[256u * 16u];
     for (UINT32 z = 0; z < ext[2]; z++) {
         for (UINT32 y = 0; y < ext[1]; y++) {
-            const BYTE *row = data + (size_t)z * str[1] + (size_t)y * str[0];
+            const BYTE *src_row = data + (size_t)z * str[1] + (size_t)y * str[0];
+            if (!tt_peek_copy(row_buf, src_row, (size_t)row_bytes)) return E_INVALIDARG;
             for (UINT32 x = 0; x < ext[0]; x++) {
-                const BYTE *px = row + (size_t)x * bpp;
+                const BYTE *px = row_buf + (size_t)x * bpp;
                 float *dst = &rgba[((size_t)(z * ext[1] + y) * ext[0] + x) * 4u];
                 if (precision == 1u) {
                     for (int c = 0; c < 4; c++) dst[c] = px[c] / 255.0f;
@@ -5219,6 +5211,7 @@ void WINAPI DCFront::BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2
     Mat xf = r->xf;
     if (SUCCEEDED(hr)) hr = r->on_texture(src, [&](auto &c) {
         c.core.xf = mul(xf, Mat{ 1, 0, 0, 1, -x0 / sx, -y0 / sy });   /* the box's corner at the texture's */
+        FUnlock du(r->factory);
         c.DrawImage(img, offset, rect, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     });
     if (SUCCEEDED(hr)) {
@@ -5782,29 +5775,33 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
         {
             FLock rl(factory);
             RT &s = sc->core;
-            s.set_target(t);
-            s.outer = this;
-            s.dpix = space ? space->dpix : dpix; s.dpiy = space ? space->dpiy : dpiy; s.unit = space ? space->unit : unit;   /* for lists with pixel units */
-            s.error = S_OK;
-            s.drawing = true;
-            tile_guest_undo.held(&s);
-            {
-                tt::NoStop ns;
-                __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
-                tile_end_undo.held(&s);
+            /* draw() drops FLock around DrawImage: another thread drawing with this scratch meanwhile is refused */
+            if (s.drawing) out_hr = D2DERR_WRONG_STATE;
+            else {
+                s.set_target(t);
+                s.outer = this;
+                s.dpix = space ? space->dpix : dpix; s.dpiy = space ? space->dpiy : dpiy; s.unit = space ? space->unit : unit;   /* for lists with pixel units */
+                s.error = S_OK;
+                s.drawing = true;
+                tile_guest_undo.held(&s);
+                {
+                    tt::NoStop ns;
+                    __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+                    tile_end_undo.held(&s);
+                }
+                s.clear(nullptr);
+                draw(*sc);
+                s.set_target(nullptr);
+                tile_guest_undo.end();
+                {
+                    tt::NoStop ns;
+                    tile_end_undo.end();
+                    __atomic_store_n(&s.drawing, false, __ATOMIC_RELEASE);
+                    __atomic_store_n(&s.outer, (RT *)nullptr, __ATOMIC_RELEASE);
+                    __atomic_sub_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+                }
+                out_hr = s.error;
             }
-            s.clear(nullptr);
-            draw(*sc);
-            s.set_target(nullptr);
-            tile_guest_undo.end();
-            {
-                tt::NoStop ns;
-                tile_end_undo.end();
-                __atomic_store_n(&s.drawing, false, __ATOMIC_RELEASE);
-                __atomic_store_n(&s.outer, (RT *)nullptr, __ATOMIC_RELEASE);
-                __atomic_sub_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
-            }
-            out_hr = s.error;
         }
         sc_u.end();
         self_u.end();
@@ -5826,6 +5823,7 @@ HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, doub
         }
         double ux = pixels ? 1 : 96 / r->dpix, uy = pixels ? 1 : 96 / r->dpiy;
         c.core.xf = { (float)kx, 0, 0, (float)ky, (float)(-x * kx * ux), (float)(-y * ky * uy) };
+        FUnlock du(r->factory);
         c.DrawImage(img, nullptr, nullptr, 1, D2D1_COMPOSITE_MODE_SOURCE_OVER);
     });
 }
@@ -5887,6 +5885,7 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
                 bool px = u == D2D1_UNIT_MODE_PIXELS;
                 double ux = px ? 1 : 96 / dx, uy = px ? 1 : 96 / dy;
                 s.core.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-src_r.left * x.k - x.first) * ux), (float)((-src_r.top * y.k - y.first) * uy) };
+                FUnlock du(factory);
                 s.DrawImage(img, nullptr, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             }, space);
         }
@@ -6680,11 +6679,9 @@ static UINT32 rt_gdi(const D2D1_RENDER_TARGET_PROPERTIES *p)
 HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
     d2d_drain_retired_batches();
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!safe_com_vtable(surface) || !p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     D2D1_RENDER_TARGET_PROPERTIES rp;
-    memcpy(&rp, p, sizeof rp);
+    if (!safe_com_vtable(surface) || !p || !tt_peek_copy(&rp, p, sizeof rp)) return E_INVALIDARG;
     float dx, dy;
     if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
@@ -6753,13 +6750,10 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
 HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, const D2D1_HWND_RENDER_TARGET_PROPERTIES *hp, ID2D1HwndRenderTarget **out)
 {
     d2d_drain_retired_batches();
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!p || !hp || !tt_mem_readable(p, sizeof(*p)) || !tt_mem_readable(hp, sizeof(*hp))) return E_INVALIDARG;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     D2D1_RENDER_TARGET_PROPERTIES rp;
     D2D1_HWND_RENDER_TARGET_PROPERTIES rhp;
-    memcpy(&rp, p, sizeof rp);
-    memcpy(&rhp, hp, sizeof rhp);
+    if (!p || !hp || !tt_peek_copy(&rp, p, sizeof rp) || !tt_peek_copy(&rhp, hp, sizeof rhp)) return E_INVALIDARG;
     float dx, dy;
     if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
     const auto &gu = gdi_user();
@@ -6847,11 +6841,9 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
 HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1DCRenderTarget **out)
 {
     d2d_drain_retired_batches();
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     D2D1_RENDER_TARGET_PROPERTIES rp;
-    memcpy(&rp, p, sizeof rp);
+    if (!p || !tt_peek_copy(&rp, p, sizeof rp)) return E_INVALIDARG;
     float dx, dy;
     if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
     D2D1_PIXEL_FORMAT pf = rp.pixelFormat;
@@ -6879,8 +6871,7 @@ HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     if (!bmp) {
         /* Windows 10.0.26100 dereferences bmp before checking it (0xC0000005); raise before locking */
         ULONG_PTR info[2] = { 0, 0 };
@@ -6888,11 +6879,10 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
         return E_INVALIDARG;
     }
     if (!tt_probe_com_iface(bmp, 11, true)) return E_INVALIDARG;
-    if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
+    D2D1_RENDER_TARGET_PROPERTIES rp;
+    if (!p || !tt_peek_copy(&rp, p, sizeof rp)) return E_INVALIDARG;
     d2d_drain_retired_batches();
     ComPin pin(static_cast<ID2D1Factory1 *>(this));
-    D2D1_RENDER_TARGET_PROPERTIES rp;
-    memcpy(&rp, p, sizeof rp);
     float dx, dy;
     if (!rt_props(&rp, &dx, &dy)) return E_INVALIDARG;
     GUID fmt;

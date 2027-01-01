@@ -173,7 +173,6 @@ HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len
     out.drop_front(out.size());
     size_t fetched = 0;
     while (fetched < len) {
-        if (fetched >= DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         UINT32 cur_pos;
         if (__builtin_add_overflow(pos, (UINT32)fetched, &cur_pos)) break;
         const WCHAR *p = NULL; UINT32 n = 0;
@@ -181,7 +180,6 @@ HRESULT dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len
         { tt::CallOut app; hr = src->GetTextAtPosition(cur_pos, &p, &n); }
         if (FAILED(hr) || !p || !n) break;
         size_t take = std::min<size_t>(n, (size_t)len - fetched);
-        if (take > DWRITE_MAX_TEXT - fetched) return E_OUTOFMEMORY;
         size_t cb = 0, old_sz = out.size(), new_sz = 0;
         if (!tt::checked_mul(take, sizeof(char16_t), &cb) || !tt::checked_add(old_sz, cb, &new_sz)) return E_OUTOFMEMORY;
         if (!tt_mem_readable(p, cb)) return E_INVALIDARG;
@@ -539,6 +537,7 @@ int ot_script_of(int script)
 #ifdef DW_HB
 bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
 {
+    if (a.len > (UINT32)INT_MAX) return false;
     hb_font_t *font = hb_font_of(d);
     ThreadShapeCache *tc = thread_shape_cache();
     hb_buffer_t *b = (tc && hb_buf_reset) ? tc->hb_buf : nullptr;
@@ -624,6 +623,7 @@ void char_breaks_key_init() { pthread_key_create(&char_breaks_key, [](void *p) {
 } // namespace
 UBreakIterator *dwrite_char_breaks(const WCHAR *s, UINT32 n)
 {
+    if (n > (UINT32)INT32_MAX) return nullptr;
     UErrorCode err = U_ZERO_ERROR;
     if (!tls_char_breaks) {
         pthread_once(&char_breaks_once, char_breaks_key_init);
@@ -1022,6 +1022,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (bidi) tc->bidi = nullptr;
         else bidi = ubidi_open();
         if (!bidi) { free(bt_heap); return E_OUTOFMEMORY; }
+        if (n > (UINT32)INT32_MAX) { free(bt_heap); return E_OUTOFMEMORY; }
         ubidi_setPara(bidi, (const UChar *)bt, (int32_t)n, para, NULL, &err);
         const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(bidi, &err) : NULL;
         if (U_SUCCESS(err) && lv) memcpy(res, lv, n);
@@ -1270,6 +1271,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
                 }
             }
         }
+        if (n > (UINT32)INT32_MAX) return false;
         if (bi) {
             ubrk_setText(bi, (const UChar *)t, (int32_t)n, &err);
             if (U_FAILURE(err)) {
@@ -1521,11 +1523,12 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
     {
         if (!text || !len || !face || !tt_probe_com_iface(face, 18, true) || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count)
             return E_INVALIDARG;
-        if (len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         DWRITE_SCRIPT_ANALYSIS_ sa_snap{};
         size_t tcb = 0, clcb = 0, tpcb = 0;
+        /* the text copy below: one that cannot be allocated is E_OUTOFMEMORY, before the program's buffers are looked at */
+        if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt::can_alloc_hw(tcb)) return E_OUTOFMEMORY;
         if (!tt_peek_copy(&sa_snap, sa, sizeof sa_snap) || !tt_mem_writable(glyph_count, sizeof *glyph_count) ||
-            !tt::checked_mul((size_t)len, sizeof(WCHAR), &tcb) || !tt_mem_readable(text, tcb) ||
+            !tt_mem_readable(text, tcb) ||
             !tt::checked_mul((size_t)len, sizeof(UINT16), &clcb) || !tt_mem_writable(clusters, clcb) ||
             !tt::checked_mul((size_t)len, sizeof(DWRITE_SHAPING_TEXT_PROPERTIES_), &tpcb) || !tt_mem_writable(text_props, tpcb))
             return E_INVALIDARG;
@@ -1663,7 +1666,6 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ &sa, const std::u16string &loc, const ShapeFeat *feats, size_t feat_count, uint64_t feat_hash,
         PlaceState &ps, UINT32 *upem)
     {
-        if (n > DWRITE_MAX_GLYPHS) return E_OUTOFMEMORY;
         DWRITE_FONT_METRICS_ fm; { tt::CallOut app; face->GetMetrics(&fm); }
         *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
         if (!n) return S_OK;
@@ -1722,7 +1724,6 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         (void)clusters; (void)text_props;
         if (!text || !glyphs || !glyph_props || !face || !tt_probe_com_iface(face, 18, true) || !sa || !advances || !offsets)
             return E_INVALIDARG;
-        if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         DWRITE_SCRIPT_ANALYSIS_ sa_snap{};
         size_t tcb = 0, gcb = 0, gpcb = 0, acb = 0, ocb = 0;
         if (!tt_peek_copy(&sa_snap, sa, sizeof sa_snap) ||
@@ -1769,7 +1770,6 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         (void)clusters; (void)text_props;
         if (!text || !glyphs || !glyph_props || !face || !tt_probe_com_iface(face, 18, true) || !sa || !advances || !offsets)
             return E_INVALIDARG;
-        if (glyph_count > DWRITE_MAX_GLYPHS || len > DWRITE_MAX_TEXT) return E_OUTOFMEMORY;
         DWRITE_SCRIPT_ANALYSIS_ sa_snap{};
         DWRITE_MATRIX_ xform_snap{};
         size_t tcb = 0, gcb = 0, gpcb = 0, acb = 0, ocb = 0;

@@ -20,6 +20,7 @@
 #include "util/fnv1a.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -1078,7 +1079,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     {
         if (batch_oom) return oom_cmd_sink;
         if (!tt::try_vec_grow(cmds, cmds.size() + 1u)) { batch_oom = true; return oom_cmd_sink; }
-        if (cmds.empty()) { tt::ScopedLock ql(q_mu); has_cmds = true; }
+        if (cmds.empty()) { tt::SysvScopedLock ql(q_mu); has_cmds = true; }
         Cmd c = {};
         c.op = op; c.res = res; c.srv = srv; c.samp = samp; c.mask = mask_;
         cmds.push_back(c);
@@ -1091,7 +1092,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         if (data.capacity() > (64u << 20)) data.shrink_to_fit();
         owners.swap(batch_owners);
         {
-            tt::ScopedLock ql(q_mu);
+            tt::SysvScopedLock ql(q_mu);
             has_cmds = false;
             if (active_submits == 0 && !mask_retire.empty()) retire.swap(mask_retire);
         }
@@ -1135,7 +1136,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         if (srv || tex) {
             size_t cnt = (srv ? 1u : 0u) + (tex ? 1u : 0u);
             {
-                tt::ScopedLock ql(q_mu);
+                tt::SysvScopedLock ql(q_mu);
                 if (has_cmds || active_submits > 0) {
                     if (!tt::try_vec_grow(mask_retire, mask_retire.size() + cnt)) return false;
                     if (srv) mask_retire.push_back(srv);

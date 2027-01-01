@@ -399,29 +399,28 @@ public:
         }
         return DS_OK_;
     }
-    HRESULT WINAPI GetCaps(DSCCAPS *c) override
+    HRESULT WINAPI TT_NOSP GetCaps(DSCCAPS *c) override
     {
         if (!mm) return DSERR_UNINITIALIZED;
-        if (!c || c->dwSize < sizeof(DSCCAPS)) return DSERR_INVALIDPARAM;
-        c->dwFlags = DSCCAPS_MULTIPLECAPTURE | DSCAPS_CERTIFIED;
-        c->dwFormats = 0xFFFFF;   /* every WAVE_FORMAT_* rate/size/channel combination (the engine converts) */
-        c->dwChannels = channels;
-        return DS_OK_;
+        DWORD sz = 0;
+        if (!c || !tt_peek_copy(&sz, &c->dwSize, sizeof(sz)) || sz < sizeof(DSCCAPS)) return DSERR_INVALIDPARAM;
+        DSCCAPS out_c = {};
+        out_c.dwSize = sz;
+        out_c.dwFlags = DSCCAPS_MULTIPLECAPTURE | DSCAPS_CERTIFIED;
+        out_c.dwFormats = 0xFFFFF;   /* every WAVE_FORMAT_* rate/size/channel combination (the engine converts) */
+        out_c.dwChannels = channels;
+        return tt_poke_copy(c, &out_c, sizeof(out_c)) ? DS_OK_ : DSERR_INVALIDPARAM;
     }
     HRESULT WINAPI CreateCaptureBuffer(const DSCBUFFERDESC *desc, IDirectSoundCaptureBuffer **out, tt::IUnknown *outer) override
     {
         if (outer) return DSERR_NOAGGREGATION;
-        if (!desc || !out || !tt_mem_writable(out, sizeof(*out))) return DSERR_INVALIDPARAM;
-        *out = nullptr;
+        if (!desc || !out || !tt_poke_zero(out, sizeof(*out))) return DSERR_INVALIDPARAM;
         if (!mm) return DSERR_UNINITIALIZED;
-        if (!tt_mem_readable(desc, sizeof(DWORD))) return DSERR_INVALIDPARAM;
         DWORD dsz = 0;
-        memcpy(&dsz, &desc->dwSize, sizeof(dsz));
+        if (!tt_peek_copy(&dsz, &desc->dwSize, sizeof(dsz))) return DSERR_INVALIDPARAM;
         if (dsz != sizeof(DSCBUFFERDESC) && dsz != sizeof(DSCBUFFERDESC1)) return DSERR_INVALIDPARAM;
-        if (!tt_mem_readable(desc, dsz)) return DSERR_INVALIDPARAM;
         DSCBUFFERDESC d = {};
-        memcpy(&d, desc, dsz);
-        asm volatile("" : "+m"(d));
+        if (!tt_peek_copy(&d, desc, dsz)) return DSERR_INVALIDPARAM;
         d.dwSize = dsz;
         if (!d.dwBufferBytes || !d.lpwfxFormat) return DSERR_INVALIDPARAM;
         std::vector<BYTE> wf_copy;
@@ -462,7 +461,8 @@ public:
         if (hr != S_OK) { CaptureBuffer::destroy(b); return DSERR_BADFORMAT; }
         b->thread = start_thread([](void *p) WINAPI -> DWORD { tt_mmcss_scope mmcss("Capture"); ((CaptureBuffer *)p)->run(); return 0; }, b);
         if (!b->thread) { CaptureBuffer::destroy(b); return DSERR_NODRIVER; }
-        *out = b;
+        IDirectSoundCaptureBuffer *pb = b;
+        if (!tt_poke_copy(out, &pb, sizeof pb)) { CaptureBuffer::destroy(b); return DSERR_INVALIDPARAM; }
         return DS_OK_;
     }
 };

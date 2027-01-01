@@ -6,6 +6,7 @@
 #include "util/nested_suspend.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <new>
 
@@ -552,13 +553,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
         if (outer) return (HRESULT)0x80040110;   /* CLASS_E_NOAGGREGATION */
         IXAPO *apo = nullptr;
         HRESULT hr = tt_CreateHrtfApo(nullptr, &apo);
         if (hr != S_OK) return hr;
-        hr = apo->QueryInterface(iid, out);
+        hr = apo->QueryInterface(g, out);
         apo->Release();
         return hr;
     }
@@ -567,11 +569,13 @@ public:
 
 static HRESULT WINAPI tt_CreateHrtfEngineFactory(void **factory)
 {
-    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
-    *factory = nullptr;
+    if (!factory || !tt_poke_zero(factory, sizeof(*factory))) return E_POINTER;
     HrtfEngineFactory *f = new (std::nothrow) HrtfEngineFactory();
     if (!f) return E_OUTOFMEMORY;
-    *factory = static_cast<IClassFactory_ *>(f);
+    if (!tt_poke(factory, static_cast<void *>(static_cast<IClassFactory_ *>(f)))) {
+        f->Release();
+        return E_POINTER;
+    }
     return S_OK;
 }
 

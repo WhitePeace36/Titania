@@ -927,7 +927,7 @@ void to_texels(const EffectResult &o, const Box &r, float out[4])
     static RenderState *rs_acquire_locked(Device *d)
     {
         if (auto *c = static_cast<CpuStagingCache *>(d->cpu_stg_cache)) {
-            tt::ScopedLock l(c->mu);
+            tt::SysvScopedLock l(c->mu);
             if (c->free_rs_n > 0) {
                 RenderState *rs = c->free_rs[--c->free_rs_n];
                 c->free_rs[c->free_rs_n] = nullptr;
@@ -960,7 +960,7 @@ void to_texels(const EffectResult &o, const Box &r, float out[4])
             if (c) d->cpu_stg_cache = c;
         }
         if (c) {
-            tt::ScopedLock l(c->mu);
+            tt::SysvScopedLock l(c->mu);
             if (c->free_rs_n < 4) {
                 c->free_rs[c->free_rs_n++] = rs;
                 return;
@@ -1326,7 +1326,7 @@ struct Renderer {
             tt::UnwindUndo csu(cs, cpu_read_cleanup);
             unl.drain();
             if (cs->cache) {
-                tt::ScopedLock cl(cs->cache->mu);
+                tt::SysvScopedLock cl(cs->cache->mu);
                 int best = -1;
                 uint64_t best_area = UINT64_MAX;
                 const uint64_t need_area = (uint64_t)w * (uint64_t)h0;
@@ -1395,7 +1395,7 @@ struct Renderer {
                     d3d::unmap(cs->dev->ctx, cs->stg);
                 }
                 if (cs->cache && SUCCEEDED(mhr)) {
-                    tt::ScopedLock cml(cs->cache->mu);
+                    tt::SysvScopedLock cml(cs->cache->mu);
                     UINT32 put = CpuStagingCache::kSlots;
                     uint64_t oldest = UINT64_MAX;
                     UINT32 lru_idx = 0;

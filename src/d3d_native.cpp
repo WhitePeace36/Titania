@@ -17,6 +17,7 @@
 #include "display.h"
 #include "user.h"
 #include "util/guest_copy.h"
+#include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
 #include <dlfcn.h>
@@ -844,7 +845,10 @@ void *tt_d3d_native_resolve_sym(const char *lname, const char *sym)
     int s = dll_to_stack(lname);
     if (s < 0 || __atomic_load_n(&g_stacks[s].state, __ATOMIC_ACQUIRE) <= 0) return nullptr;
     tt_d3d_native_resolve_fn rfn = g_stacks[s].resolve_fn;
-    return rfn ? rfn(lname, sym) : (g_stacks[s].so ? dlsym(g_stacks[s].so, sym) : nullptr);
+    if (rfn) return rfn(lname, sym);
+    if (!g_stacks[s].so) return nullptr;
+    tt::NoSuspend ns;
+    return dlsym(g_stacks[s].so, sym);
 }
 
 /* Lock-free check for loader.cpp::is_code(fn) / tt_code_callable(p): true if fn lies inside a loaded native D3D .so PF_X segment. */

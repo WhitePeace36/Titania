@@ -11610,6 +11610,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 '
 run "test_h84_p1_av1_1440 (Bug Hunt 84 Wave 1: H84-AV-01..10 + SysvScopedLock across win32u_ext/mailslot/file/registry/sync/security_access/ntdll_nls_ext/ntdll_propset/kernelbase_internal_ext/ieframe/p3_kernel_sat/p2_security_ext/mscms/tdh/ws2_32/schannel/taskschd_engine/credui/resutils/p3_nobuiltin_b/kernel32_vm/kernel32_heap/ntdll)" "TEST_H84_P1_AV1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null prlimit --core=1 ../titania test_h84_p1_av1_1440.exe
+run "test_h84_p0_wsi1_1440 (Bug Hunt 84 Wave 1: opengl non-nosuspend swap, D2D1 FLock/PropsT/SysvScopedLock/probes, dwrite >1M glyphs/probes, hrtfapo/dsound_capture/d3drm/pipe)" "TEST_H84_P0_WSI1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_h84_p0_wsi1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

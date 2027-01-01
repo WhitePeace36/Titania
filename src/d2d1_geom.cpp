@@ -1439,7 +1439,7 @@ struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
     {
         auto *self = static_cast<XformGeometry *>(c->self);
         if (__atomic_load_n(&self->synced, __ATOMIC_ACQUIRE)) return;
-        tt::ScopedLock l(self->sync_lock);
+        tt::SysvScopedLock l(self->sync_lock);
         if (__atomic_load_n(&self->synced, __ATOMIC_RELAXED)) return;
         GeometryImpl *gi = geometry_impl(self->src);
         if (!gi) return;
@@ -1735,22 +1735,19 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
     HRESULT WINAPI GetSegmentCount(UINT32 *n) override
     {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
-        *n = segments;
+        if (!n || !tt_poke(n, segments)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI GetFigureCount(UINT32 *n) override
     {
         if (!core.is_ready()) return D2DERR_WRONG_STATE;
-        if (!n || !tt_mem_writable(n, sizeof(*n))) return E_INVALIDARG;
-        *n = (UINT32)core.path.figs.size();
+        if (!n || !tt_poke(n, (UINT32)core.path.figs.size())) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI ComputePointAndSegmentAtLength(FLOAT len_, UINT32 start, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_DESCRIPTION *d) override
     {
         (void)start;
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
-        memset(d, 0, sizeof *d);
+        if (!d || !tt_poke_zero(d, sizeof *d)) return E_INVALIDARG;
         return ComputePointAtLength(len_, xf, tol, &d->point, &d->unitTangentVector);
     }
 };

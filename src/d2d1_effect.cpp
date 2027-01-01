@@ -65,7 +65,7 @@ static std::unordered_map<const void *, BitmapSourceSlot> g_bmpsrc_map;
 
 Bitmap *ext_bitmap_source_pin(const Effect &e)
 {
-    tt::ScopedLock l(g_bmpsrc_lock);
+    tt::SysvScopedLock l(g_bmpsrc_lock);
     auto it = g_bmpsrc_map.find(static_cast<const void *>(&e));
     if (it == g_bmpsrc_map.end() || !it->second.bmp || !it->second.bmp->try_addref()) return nullptr;
     return it->second.bmp;
@@ -503,10 +503,12 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
             auto *hbox = new (std::nothrow) std::shared_ptr<WicSrcHold>();
             if (!hbox) { if (n) (void)tt_poke_zero(v, n); return E_OUTOFMEMORY; }
             {
-                tt::ScopedLock l(g_bmpsrc_lock);
+                tt::SysvScopedLock l(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
                 if (it != g_bmpsrc_map.end()) *hbox = it->second.wic;
             }
+            /* Drop FLock strictly before constructing UnwindUndo and relock after its dtor. */
+            FUnlock unl(t_flock_factory.get(), /*defer_drain=*/true);
             tt::UnwindUndo hu(hbox, [](void *p) {
                 if (!p || tt_unwind_ending) return;
                 auto *b = static_cast<std::shared_ptr<WicSrcHold> *>(p);
@@ -514,16 +516,16 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
                 delete b;
                 if (hold) { FUnlock u(t_flock_factory.get()); hold.reset(); }
             });
+            unl.drain();
             if (*hbox && (*hbox)->src) {
                 tt::IUnknown *src = (*hbox)->src;
-                FUnlock unl(t_flock_factory.get());
                 if (tt_probe_com_iface(src, 3, true)) { tt::AppCall ac; src->AddRef(); }
             }
             hu.end();
             {
                 std::shared_ptr<WicSrcHold> hold = std::move(*hbox);
                 delete hbox;
-                if (hold && !tt_unwind_ending) { FUnlock u(t_flock_factory.get()); hold.reset(); }
+                if (hold && !tt_unwind_ending) hold.reset();
             }
         } else {
             reinterpret_cast<tt::IUnknown *>(e->color)->AddRef();
@@ -623,7 +625,7 @@ Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.des
             bool inserted = false;
             BitmapSourceSlot old_slot;
             {
-                tt::ScopedLock l(g_bmpsrc_lock);
+                tt::SysvScopedLock l(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
                 if (it != g_bmpsrc_map.end()) {
                     old_slot = std::move(it->second);
@@ -664,7 +666,7 @@ void Effect::unpublish()
         Bitmap *b = nullptr;
         std::shared_ptr<WicSrcHold> wic;
         {
-            tt::ScopedLock l(g_bmpsrc_lock);
+            tt::SysvScopedLock l(g_bmpsrc_lock);
             auto it = g_bmpsrc_map.find(static_cast<const void *>(self));
             if (it == g_bmpsrc_map.end()) break;
             if (it->second.bmp) {
@@ -935,7 +937,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
             tt::IUnknown *new_wic_src = new_wic ? new_wic->src : nullptr;
             bool oom = false;
             {
-                tt::ScopedLock bl(g_bmpsrc_lock);
+                tt::SysvScopedLock bl(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
                 if (it != g_bmpsrc_map.end()) {
                     old_slot = std::move(it->second);
@@ -2036,7 +2038,7 @@ public:
         auto *dead = new (std::nothrow) DeadNodes();
         if (dead) {
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 dead->v = std::move(nodes_);
                 nodes_.clear();
                 dead->out = output_;
@@ -2051,7 +2053,7 @@ public:
         for (;;) {
             NodeRef *n = nullptr;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (clear_dev) dev_ = nullptr;
                 single_ = false;
                 passthrough_ = false;
@@ -2065,7 +2067,7 @@ public:
     void detach() { detach_or_clear(true); }
     void snapshot(bool *pt, UINT32 *pt_idx, NodeRef **out) const
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (pt) *pt = passthrough_;
         if (pt_idx) *pt_idx = passthrough_idx_;
         if (out) {
@@ -2081,7 +2083,7 @@ public:
         if (out_di) *out_di = nullptr;
         Device *dev = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             dev = dev_;
             if (dev) retain_dev(dev);
         }
@@ -2148,7 +2150,7 @@ public:
         if (FAILED(hr) || !tn || !probe_qi_iface(tn, 4)) return false;
         bool found = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (auto &e : nodes_) if (e->node == tn) { found = true; break; }
         }
         if (found && out_tn) *out_tn = tn;
@@ -2181,7 +2183,7 @@ public:
         info_pin.detach();
         tn_pin.detach();
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             dead->v = std::move(nodes_);
             nodes_ = std::move(next_nodes);
             dead->out = output_;
@@ -2199,7 +2201,7 @@ public:
         if (!probe_com_vtable(u)) return E_INVALIDARG;
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1TransformGraph_ *>(this));
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (single_) return E_INVALIDARG;
         }
         ID2D1TransformNode_ *tn = nullptr;
@@ -2208,7 +2210,7 @@ public:
         GuestPin tn_pin(tn);
         bool dup = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (single_) dup = true;
             else for (auto &e : nodes_) if (e->node == tn) { dup = true; break; }
         }
@@ -2224,7 +2226,7 @@ public:
         tn_pin.detach();
         bool conflict = false, oom = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (single_) conflict = true;
             else {
                 for (auto *e : nodes_) if (e->node == tn) { conflict = true; break; }
@@ -2249,7 +2251,7 @@ public:
         NodeRef *dead_node = nullptr, *dead_out = nullptr;
         bool found = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (size_t i = 0; i < nodes_.size(); i++) {
                 if (nodes_[i]->node == tn) {
                     if (output_ && output_->node == tn) { dead_out = output_; output_ = nullptr; }
@@ -2276,7 +2278,7 @@ public:
         NodeRef *old_out = nullptr;
         bool found = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (auto *e : nodes_) {
                 if (e->node == tn) {
                     old_out = output_;
@@ -2322,7 +2324,7 @@ public:
         auto *dead = new (std::nothrow) DeadNodes();
         if (!dead) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             dead->v = std::move(nodes_);
             nodes_.clear();
             dead->out = output_;
@@ -2699,14 +2701,13 @@ public:
     { return color_context_from_file(dev_->factory, filename, (ID2D1ColorContext **)out); }
     HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *wic_cc, tt::IUnknown **out) override
     { return color_context_from_wic(dev_->factory, (IWICColorContext_ *)wic_cc, (ID2D1ColorContext **)out); }
-    HRESULT WINAPI CheckFeatureSupport(UINT32 feature, void *data, UINT32 size) override
+    HRESULT WINAPI TT_NOSP CheckFeatureSupport(UINT32 feature, void *data, UINT32 size) override
     {
         if (!data || !tt_mem_writable(data, size)) return E_INVALIDARG;
         if (feature == 0u /* D2D1_FEATURE_DOUBLES */ || feature == 1u /* D2D1_FEATURE_D3D10_X_HARDWARE_OPTIONS */) {
             if (size != sizeof(BOOL)) return E_INVALIDARG;
             BOOL v = feature == 1u ? TRUE : FALSE;
-            memcpy(data, &v, sizeof(v));
-            return S_OK;
+            return tt_poke_copy(data, &v, sizeof(v)) ? S_OK : E_INVALIDARG;
         }
         return E_INVALIDARG;
     }
@@ -3081,17 +3082,17 @@ public:
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
         if (i < own) {
             const CustomProp &cp = desc->props[i];
-            if (type != T_UNKNOWN && type != cp.type) { memset(v, 0, n); return E_INVALIDARG; }
+            if (type != T_UNKNOWN && type != cp.type) { if (n) (void)tt_poke_zero(v, n); return E_INVALIDARG; }
             if (cp.get_fn) {
-                if (cp.type != T_BLOB && cp.type != T_STRING && n != cp.size) { memset(v, 0, n); return E_INVALIDARG; }
+                if (cp.type != T_BLOB && cp.type != T_STRING && n != cp.size) { if (n) (void)tt_poke_zero(v, n); return E_INVALIDARG; }
                 UINT32 actual = 0;
                 HRESULT hr;
                 { tt::AppCall ac; hr = cp.get_fn(impl, v, n, &actual); }
                 return hr;
             }
-            if (cp.has_binding) { memset(v, 0, n); return E_INVALIDARG; }
+            if (cp.has_binding) { if (n) (void)tt_poke_zero(v, n); return E_INVALIDARG; }
             if (cp.type == T_BLOB) {
-                if (n) memset(v, 0, n);
+                if (n && !tt_poke_zero(v, n)) return E_INVALIDARG;
                 return S_OK;
             }
         }
@@ -3104,7 +3105,7 @@ public:
             FLock l(dev->factory);
             hr = PropsT<ID2D1Effect>::GetValue(i, type, dst, n);
         }
-        if (n && (SUCCEEDED(hr) || hr == E_INVALIDARG)) memcpy(v, tmp.get(), n);
+        if (n && (SUCCEEDED(hr) || hr == E_INVALIDARG) && !tt_poke_copy(v, tmp.get(), n)) return E_INVALIDARG;
         return hr;
     }
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override

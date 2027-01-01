@@ -5196,7 +5196,7 @@ public:
             { tt::ScopedLock l(f->st_.mu); lv = f->vel_; }
             return tt_poke_copy(v, &lv, sizeof lv) ? D3DRM_OK_ : E_INVALIDARG;
         }
-        HRESULT WINAPI GetOrientation(tt::IUnknown *, D3DVECTOR_ *dir, D3DVECTOR_ *up) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetOrientation(tt::IUnknown *, D3DVECTOR_ *dir, D3DVECTOR_ *up) override
         {
             if ((dir && !tt_mem_writable(dir, sizeof *dir)) || (up && !tt_mem_writable(up, sizeof *up))) return E_INVALIDARG;
             D3DVECTOR_ ld{}, lu{};
@@ -5205,8 +5205,7 @@ public:
                 ld = { f->xform_[2][0], f->xform_[2][1], f->xform_[2][2] };
                 lu = { f->xform_[1][0], f->xform_[1][1], f->xform_[1][2] };
             }
-            if (dir) *dir = ld;
-            if (up) *up = lu;
+            if ((dir && !tt_poke_copy(dir, &ld, sizeof ld)) || (up && !tt_poke_copy(up, &lu, sizeof lu))) return E_INVALIDARG;
             return D3DRM_OK_;
         }
         HRESULT WINAPI GetVisuals(ID3DRMArray **out) override
@@ -5221,23 +5220,23 @@ public:
             }
             return d3drm_make_array(IID_IDirect3DRMVisualArray_, snap.vec(), out);
         }
-        HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetTextureTopology(BOOL *wu, BOOL *wv) override
         {
             if ((wu && !tt_mem_writable(wu, 4)) || (wv && !tt_mem_writable(wv, 4))) return E_INVALIDARG;
             BOOL lu, lv;
             { tt::ScopedLock l(f->st_.mu); lu = f->wrap_u_; lv = f->wrap_v_; }
-            if (wu) *wu = lu; if (wv) *wv = lv;
+            if ((wu && !d3drm_poke(wu, lu)) || (wv && !d3drm_poke(wv, lv))) return E_INVALIDARG;
             return D3DRM_OK_;
         }
         HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DVECTOR_ *s) override
         {
-            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
+            D3DVECTOR_ sv{};
+            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_peek_copy(&sv, s, sizeof sv)) return E_INVALIDARG;
             D3DRMMATRIX4D_ cur, inv;
             { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
             if (!mat_invert(inv, cur)) return D3DRMERR_BADVALUE_;
-            D3DVECTOR_ sv = *s;
-            *d = vec_transform(inv, sv);
-            return D3DRM_OK_;
+            D3DVECTOR_ dv = vec_transform(inv, sv);
+            return tt_poke_copy(d, &dv, sizeof dv) ? D3DRM_OK_ : E_INVALIDARG;
         }
         HRESULT WINAPI Load(void *src, void *oid, D3DRMLOADOPTIONS fl, void *cb, void *ctx) override { return f->load_impl(src, oid, fl, cb, ctx); }
         HRESULT WINAPI LookAt(tt::IUnknown *tgt, tt::IUnknown *ref, DWORD c) override { return f->look_at_impl(tgt, ref, c); }
@@ -5489,7 +5488,7 @@ public:
         HRESULT WINAPI GetTexture(tt::IUnknown **out) override { return f->i2.GetTexture(out); }
         HRESULT WINAPI GetTransform(tt::IUnknown *, D3DRMMATRIX4D_ m) override { return f->i2.GetTransform(m); }
         HRESULT WINAPI GetVelocity(tt::IUnknown *r, D3DVECTOR_ *v, BOOL wr) override { return f->i2.GetVelocity(r, v, wr); }
-        HRESULT WINAPI GetOrientation(tt::IUnknown *r, D3DVECTOR_ *d, D3DVECTOR_ *u) override { return f->i2.GetOrientation(r, d, u); }
+        HRESULT WINAPI __attribute__((no_stack_protector)) GetOrientation(tt::IUnknown *r, D3DVECTOR_ *d, D3DVECTOR_ *u) override { return f->i2.GetOrientation(r, d, u); }
         HRESULT WINAPI GetVisuals(DWORD *cnt, tt::IUnknown **vis) override
         {
             if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;

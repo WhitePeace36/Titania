@@ -660,8 +660,8 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
     if (!(min_advance >= 0)) {   /* Windows clears a separate output first */
         size_t ocb = 0;
         if (out_advances && out_advances != advances &&
-            tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &ocb) && tt_mem_writable(out_advances, ocb))
-            memset(out_advances, 0, ocb);
+            tt::checked_mul((size_t)glyph_count, sizeof(FLOAT), &ocb))
+            (void)tt_poke_zero(out_advances, ocb);
         return E_INVALIDARG;
     }
     if (!len || !glyph_count) return S_OK;
@@ -674,19 +674,24 @@ HRESULT WINAPI DWriteTextAnalyzer2::ApplyCharacterSpacing(FLOAT leading, FLOAT t
         !clusters_ok(clusters, len, glyph_count))
         return E_INVALIDARG;
     /* another thread of the program may have changed the map since clusters_ok: each entry is read once more, and checked */
-    UINT16 c;
-    tt_read_once(c, clusters);
+    UINT16 c = 0;
+    if (!tt_peek_copy(&c, clusters, sizeof c)) return E_INVALIDARG;
     UINT32 start = c;
     if (start >= glyph_count) return E_INVALIDARG;
     /* glyphs before the first cluster stay as they are */
-    for (UINT32 g = 0; g < start; g++) { out_advances[g] = advances[g]; out_offsets[g] = offsets[g]; }
+    for (UINT32 g = 0; g < start; g++) {
+        FLOAT a = 0; DWRITE_GLYPH_OFFSET_ o{};
+        if (!tt_peek_copy(&a, advances + g, sizeof a) || !tt_peek_copy(&o, offsets + g, sizeof o) ||
+            !tt_poke_copy(out_advances + g, &a, sizeof a) || !tt_poke_copy(out_offsets + g, &o, sizeof o))
+            return E_INVALIDARG;
+    }
     FLOAT deltas_fixed[64];
     std::unique_ptr<FLOAT[]> deltas_heap;
     size_t deltas_cap = 64;
     for (UINT32 i = 0; i < len;) {
         UINT32 next = i + 1, end = glyph_count;
         for (; next < len; next++) {
-            tt_read_once(c, clusters + next);
+            if (!tt_peek_copy(&c, clusters + next, sizeof c)) return E_INVALIDARG;
             if (c != start) { end = c; break; }
         }
         if (end <= start || end > glyph_count) return E_INVALIDARG;
@@ -950,8 +955,7 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
     const DWRITE_GLYPH_OFFSET_ *justified_offsets, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 *actual_count,
     UINT16 *out_clusters, UINT16 *out_glyphs, FLOAT *out_advances, DWRITE_GLYPH_OFFSET_ *out_offsets)
 {
-    if (!actual_count || !tt_mem_writable(actual_count, sizeof(*actual_count))) return E_INVALIDARG;
-    *actual_count = 0;
+    if (!actual_count || !tt_poke(actual_count, (UINT32)0)) return E_INVALIDARG;
     const ScriptInfo *si = script_info(sa.script);
     if (!si) return E_INVALIDARG;
     size_t ccb = 0;
@@ -979,11 +983,9 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetJustifiedGlyphs(IDWriteFontFace *face, FL
         tt::UnwindUndo &u;
         ~MapGuard() { u.end(); delete[] p; }
     } map_guard{ map_heap, map_undo };
+    if (len && !tt_peek_copy(map_p, clusters, ccb)) return E_INVALIDARG;
     for (UINT32 i = 0; i < len; i++) {
-        UINT16 c;
-        tt_read_once(c, clusters + i);
-        if (c >= glyph_count || (i && c < map_p[i - 1])) return E_INVALIDARG;
-        map_p[i] = c;
+        if (map_p[i] >= glyph_count || (i && map_p[i] < map_p[i - 1])) return E_INVALIDARG;
     }
     /* kashidas for the stretched joins of connected scripts, when the font has one */
     UINT16 kashida = 0;
