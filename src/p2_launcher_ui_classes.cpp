@@ -1928,6 +1928,12 @@ public:
             t->Release();
             return UI_E_OBJECT_SEALED_;
         }
+        if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            v->Release();
+            t->Release();
+            return E_OUTOFMEMORY;
+        }
         entries_.push_back({ v, t, (!std::isfinite(offset) || offset < 0.0) ? 0.0 : offset, cur_v });
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -2000,10 +2006,14 @@ public:
         if (std::isnan(timeNow) || std::isinf(timeNow)) return E_INVALIDARG;
         std::vector<Entry> snap;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(snap, entries_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         start_time_ = timeNow;
         elapsed_time_ = 0.0;
         status_ = 3; /* UI_ANIMATION_STORYBOARD_PLAYING */
-        snap = entries_;
+        snap.assign(entries_.begin(), entries_.end());
         for (auto &e : snap) {
             e.var->addref_internal();
             e.trans->addref_internal();
@@ -2032,8 +2042,12 @@ public:
     {
         std::vector<Entry> snap;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(snap, entries_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         status_ = 5; /* FINISHED */
-        snap = entries_;
+        snap.assign(entries_.begin(), entries_.end());
         for (auto &e : snap) {
             e.var->addref_internal();
             e.trans->addref_internal();
@@ -2052,6 +2066,10 @@ public:
     {
         std::vector<UIAnimationVariableImpl *> vars;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(vars, entries_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         status_ = 2; /* CANCELLED */
         for (auto &e : entries_) {
             e.var->addref_internal();
@@ -2471,7 +2489,11 @@ public:
     {
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
-        snap = storyboards_;
+        if (!tt::try_vec_grow(snap, storyboards_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        snap.assign(storyboards_.begin(), storyboards_.end());
         for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         for (auto *s : snap) {
@@ -2484,7 +2506,11 @@ public:
     {
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
-        snap = storyboards_;
+        if (!tt::try_vec_grow(snap, storyboards_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        snap.assign(storyboards_.begin(), storyboards_.end());
         for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         for (auto *s : snap) {
@@ -2505,7 +2531,11 @@ public:
             if (updateResult) *updateResult = 0; /* NOCHANGE */
             return S_OK;
         }
-        snap = storyboards_;
+        if (!tt::try_vec_grow(snap, storyboards_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        snap.assign(storyboards_.begin(), storyboards_.end());
         for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
 
@@ -2523,7 +2553,11 @@ public:
         if (!tt_probe_out_ptr((void **)variable)) return E_POINTER;
         std::vector<UIAnimationVariableImpl *> snap;
         pthread_mutex_lock(&mu_);
-        snap = vars_;
+        if (!tt::try_vec_grow(snap, vars_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        snap.assign(vars_.begin(), vars_.end());
         for (auto *v : snap) v->addref_internal();
         pthread_mutex_unlock(&mu_);
         IUIAnimationVariable_ *found = nullptr;
@@ -2543,7 +2577,11 @@ public:
         if (!tt_probe_out_ptr((void **)storyboard)) return E_POINTER;
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
-        snap = storyboards_;
+        if (!tt::try_vec_grow(snap, storyboards_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
+        snap.assign(storyboards_.begin(), storyboards_.end());
         for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         IUIAnimationStoryboard_ *found = nullptr;
@@ -3343,14 +3381,13 @@ public:
     HRESULT WINAPI Stop() override { pthread_mutex_lock(&mu_); status_ = 5 /* DIRECTMANIPULATION_READY */; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI Abandon() override
     {
-        std::vector<tt::IUnknown *> drop;
+        decltype(handlers_) drop;
         pthread_mutex_lock(&mu_);
         status_ = 0; /* BUILDING */
-        for (auto &kv : handlers_) drop.push_back(kv.second);
-        handlers_.clear();
+        drop.swap(handlers_);
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
-        for (auto *p : drop) if (p) refs.hold(p, guest_release_cb);
+        for (auto &kv : drop) if (kv.second) refs.hold(kv.second, guest_release_cb);
         return S_OK;
     }
 };
@@ -3791,7 +3828,12 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             pos_ += take;
             pthread_mutex_unlock(&mu_);
             std::vector<REGISTERWORDA_> out;
-            out.reserve(take);
+            if (!tt::try_vec_grow(out, take)) {
+                pthread_mutex_lock(&mu_);
+                if (pos_ == start + take) pos_ = start;
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             for (size_t i = 0; i < take; i++) {
                 const auto &e = entries_[start + i];
                 std::string r = tt_u16_to_acp(e.reading);
@@ -4601,6 +4643,8 @@ class AccPropServicesImpl final : public IAccPropServices_ {
 
             std::vector<VARIANT> old_vals;
             std::vector<tt::IUnknown *> old_srvs;
+            if (!tt::try_vec_grow(old_vals, gids.size()) || !tt::try_vec_grow(old_srvs, gids.size()))
+                return E_OUTOFMEMORY;
             {
                 tt::ScopedLock lk(mu_);
                 for (const GUID &g : gids) {
@@ -6987,6 +7031,10 @@ public:
         size_t insert_pos = 0;
         pthread_mutex_lock(&mu_);
         std::vector<size_t> root_idxs;
+        if (!tt::try_vec_grow(root_idxs, nodes_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (size_t i = 0; i < nodes_.size(); i++) {
             if (nodes_[i].parent == -1) root_idxs.push_back(i);
         }
@@ -7008,6 +7056,11 @@ public:
         if (expand) cb->pin();
         bool select_expanded = false;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(nodes_, nodes_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            if (expand) cb->unpin();
+            return E_OUTOFMEMORY;
+        }
         if (insert_pos > nodes_.size()) insert_pos = nodes_.size();
         bool any_sel = false;
         for (auto &en : nodes_) if (en.state & 0x0001u) any_sel = true;
@@ -7157,6 +7210,10 @@ public:
         if (!tt_probe_out_ptr((void **)ppsiaRootItems)) return E_POINTER;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(snap, nodes_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &n : nodes_) {
             if (n.parent == -1 && n.box) { n.box->pin(); snap.push_back(n.box); }
         }
@@ -7165,7 +7222,7 @@ public:
         tt::CallRefs refs;
         for (auto *b : snap) refs.hold(b, combox_unpin_cb);
         std::vector<IShellItem_ *> roots;
-        roots.reserve(snap.size());
+        if (!tt::try_vec_grow(roots, snap.size())) return E_OUTOFMEMORY;
         for (auto *b : snap) {
             IShellItem_ *it = static_cast<IShellItem_ *>(b->ptr);
             if (it && guest_com_ok(it, 3)) {
@@ -7206,10 +7263,12 @@ public:
                 for (int pass = 0; pass < 4 && idx < 0; pass++) {
                     std::vector<std::pair<ComBox *, HANDLE>> cands;
                     pthread_mutex_lock(&mu_);
-                    for (size_t i = 0; i < nodes_.size(); i++) {
-                        if (!nodes_[i].populated && nodes_[i].box) {
-                            nodes_[i].box->pin();
-                            cands.push_back({ nodes_[i].box, nodes_[i].hti });
+                    if (tt::try_vec_grow(cands, nodes_.size())) {
+                        for (size_t i = 0; i < nodes_.size(); i++) {
+                            if (!nodes_[i].populated && nodes_[i].box) {
+                                nodes_[i].box->pin();
+                                cands.push_back({ nodes_[i].box, nodes_[i].hti });
+                            }
                         }
                     }
                     pthread_mutex_unlock(&mu_);
@@ -7326,6 +7385,10 @@ public:
         if (!tt_probe_out_ptr((void **)psiaItems)) return E_POINTER;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(snap, nodes_.size())) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &n : nodes_) {
             if ((n.state & 0x0001u /* NSTCIS_SELECTED */) && n.box) { n.box->pin(); snap.push_back(n.box); }
         }
@@ -7334,7 +7397,7 @@ public:
         tt::CallRefs refs;
         for (auto *b : snap) refs.hold(b, combox_unpin_cb);
         std::vector<IShellItem_ *> sel;
-        sel.reserve(snap.size());
+        if (!tt::try_vec_grow(sel, snap.size())) return E_OUTOFMEMORY;
         for (auto *b : snap) {
             IShellItem_ *it = static_cast<IShellItem_ *>(b->ptr);
             if (it && guest_com_ok(it, 3)) {
@@ -8724,7 +8787,13 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
             }
             std::vector<ComBox *> out;
             pthread_mutex_lock(&owner_->mu_);
-            while (out.size() < celt && pos_ < owner_->items_.size()) {
+            size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
+            size_t take = (size_t)celt < avail ? (size_t)celt : avail;
+            if (!tt::try_vec_grow(out, take)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                return E_OUTOFMEMORY;
+            }
+            while (out.size() < take) {
                 ComBox *b = owner_->items_[pos_++];
                 b->pin();
                 out.push_back(b);
@@ -8769,7 +8838,12 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
             std::vector<ComBox *> snap;
             size_t cur_pos = 0;
             pthread_mutex_lock(&owner_->mu_);
-            snap = owner_->items_;
+            if (!tt::try_vec_grow(snap, owner_->items_.size())) {
+                pthread_mutex_unlock(&owner_->mu_);
+                clone->Release();
+                return E_OUTOFMEMORY;
+            }
+            snap.assign(owner_->items_.begin(), owner_->items_.end());
             for (auto *b : snap) b->pin();
             cur_pos = pos_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -8805,7 +8879,13 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
             }
             std::vector<ComBox *> snap;
             pthread_mutex_lock(&owner_->mu_);
-            while (snap.size() < celt && pos_ < owner_->items_.size()) {
+            size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
+            size_t take = (size_t)celt < avail ? (size_t)celt : avail;
+            if (!tt::try_vec_grow(snap, take)) {
+                pthread_mutex_unlock(&owner_->mu_);
+                return E_OUTOFMEMORY;
+            }
+            while (snap.size() < take) {
                 ComBox *b = owner_->items_[pos_++];
                 b->pin();
                 snap.push_back(b);
@@ -8849,7 +8929,12 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
             std::vector<ComBox *> snap;
             size_t cur_pos = 0;
             pthread_mutex_lock(&owner_->mu_);
-            snap = owner_->items_;
+            if (!tt::try_vec_grow(snap, owner_->items_.size())) {
+                pthread_mutex_unlock(&owner_->mu_);
+                clone->Release();
+                return E_OUTOFMEMORY;
+            }
+            snap.assign(owner_->items_.begin(), owner_->items_.end());
             for (auto *b : snap) b->pin();
             cur_pos = pos_;
             pthread_mutex_unlock(&owner_->mu_);
@@ -8940,6 +9025,11 @@ public:
         ComBox *b = new (std::nothrow) ComBox(punk);
         if (!b) { guest_release(punk); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            b->unpin();
+            return E_OUTOFMEMORY;
+        }
         items_.push_back(b);
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -9164,6 +9254,10 @@ public:
         e.blob.assign((const uint8_t *)pcomp, (const uint8_t *)pcomp + sz);
         e.source = read_comp_source(e.blob.data(), e.blob.size());
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(comps_, comps_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         DWORD id = next_comp_id_++;
         e.id = id;
         memcpy(e.blob.data() + 4, &id, sizeof id);
@@ -9289,13 +9383,18 @@ public:
         if (!pszSource || !tt_read_guest_wstr(pszSource, url) || url.empty()) return E_INVALIDARG;
         if (pcomp) return AddDesktopItem(pcomp, 0);
         CompEntry e;
+        if (!tt::try_vec_grow(e.blob, kMinCompSz)) return E_OUTOFMEMORY;
         e.blob.assign(kMinCompSz, 0);
         DWORD sz = (DWORD)kMinCompSz;
         memcpy(e.blob.data(), &sz, sizeof sz);
         size_t cpy = std::min<size_t>(url.size(), 2083);
         if (cpy) memcpy(e.blob.data() + kSourceOff, url.data(), cpy * 2);
-        e.source = url;
+        e.source = std::move(url);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(comps_, comps_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         DWORD id = next_comp_id_++;
         e.id = id;
         memcpy(e.blob.data() + 4, &id, sizeof id);
@@ -10775,10 +10874,12 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     {
         std::vector<ComBox *> out;
         pthread_mutex_lock(&mu_);
-        for (auto &kv : sinks_) {
-            if (!kv.second) continue;
-            kv.second->pin();
-            out.push_back(kv.second);
+        if (tt::try_vec_grow(out, sinks_.size())) {
+            for (auto &kv : sinks_) {
+                if (!kv.second) continue;
+                kv.second->pin();
+                out.push_back(kv.second);
+            }
         }
         pthread_mutex_unlock(&mu_);
         return out;
@@ -10912,13 +11013,12 @@ private:
 
     void destroy_impl()
     {
-        std::vector<ComBox *> drop;
+        decltype(sinks_) drop;
         ComBox *old_view = nullptr;
         HWND hw = nullptr;
         pthread_mutex_lock(&mu_);
         destroyed_ = true;
-        for (auto &kv : sinks_) drop.push_back(kv.second);
-        sinks_.clear();
+        drop.swap(sinks_);
         old_view = view_;
         view_ = nullptr;
         hw = hwnd_;
@@ -10927,7 +11027,7 @@ private:
         focused_ = false;
         pthread_mutex_unlock(&mu_);
         tt::CallRefs refs;
-        for (auto *b : drop) if (b) refs.hold(b, combox_unpin_cb);
+        for (auto &kv : drop) if (kv.second) refs.hold(kv.second, combox_unpin_cb);
         if (old_view) {
             ComBoxPin ov_pin(old_view);
             if (old_view->ptr && guest_com_ok(old_view->ptr, 11)) {
@@ -11177,12 +11277,20 @@ public:
     HRESULT WINAPI BrowseToIDList(const void *pidl, UINT uFlags) override
     {
         tt::SelfPin<tt::IUnknown> self_pin(this);
+        std::vector<uint8_t> cur_pidl;
         pthread_mutex_lock(&mu_);
         bool dead = destroyed_;
         bool browsed = has_browsed_;
         int32_t opts = opts_;
         int cur_idx = hist_idx_;
-        std::vector<uint8_t> cur_pidl = (cur_idx >= 0 && cur_idx < (int)history_.size()) ? history_[cur_idx] : std::vector<uint8_t>();
+        if (cur_idx >= 0 && cur_idx < (int)history_.size()) {
+            const auto &src = history_[cur_idx];
+            if (!tt::try_vec_grow(cur_pidl, src.size())) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            cur_pidl.assign(src.begin(), src.end());
+        }
         size_t hist_sz = history_.size();
         pthread_mutex_unlock(&mu_);
 
@@ -11201,7 +11309,11 @@ public:
             is_hist_nav = true;
             new_hist_idx = cur_idx - 1;
             pthread_mutex_lock(&mu_);
-            if (new_hist_idx >= 0 && new_hist_idx < (int)history_.size()) target_pidl = history_[new_hist_idx];
+            if (new_hist_idx >= 0 && new_hist_idx < (int)history_.size()) {
+                const auto &src = history_[new_hist_idx];
+                if (!tt::try_vec_grow(target_pidl, src.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+                target_pidl.assign(src.begin(), src.end());
+            }
             pthread_mutex_unlock(&mu_);
         } else if (nav_mode == 0x8000u /* SBSP_NAVIGATEFORWARD */) {
             if (!browsed) return E_FAIL;
@@ -11209,7 +11321,11 @@ public:
             is_hist_nav = true;
             new_hist_idx = cur_idx + 1;
             pthread_mutex_lock(&mu_);
-            if (new_hist_idx >= 0 && new_hist_idx < (int)history_.size()) target_pidl = history_[new_hist_idx];
+            if (new_hist_idx >= 0 && new_hist_idx < (int)history_.size()) {
+                const auto &src = history_[new_hist_idx];
+                if (!tt::try_vec_grow(target_pidl, src.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+                target_pidl.assign(src.begin(), src.end());
+            }
             pthread_mutex_unlock(&mu_);
         } else if (nav_mode == 0x2000u /* SBSP_PARENT */) {
             if (!browsed) return E_FAIL;
@@ -11278,14 +11394,21 @@ public:
             }
         }
 
+        std::vector<uint8_t> hist_entry;
+        if (!is_hist_nav && !same_loc && pidl_len > 0) {
+            if (!tt::try_vec_grow(hist_entry, pidl_len)) return E_OUTOFMEMORY;
+            hist_entry.assign(g_pidl, g_pidl + pidl_len);
+        }
         pthread_mutex_lock(&mu_);
         has_browsed_ = true;
         if (is_hist_nav) {
             hist_idx_ = new_hist_idx;
         } else if (!same_loc) {
             if (hist_idx_ + 1 < (int)history_.size()) history_.resize((size_t)(hist_idx_ + 1));
-            history_.emplace_back(g_pidl, g_pidl + pidl_len);
-            hist_idx_ = (int)history_.size() - 1;
+            if (tt::try_vec_grow(history_, history_.size() + 1u)) {
+                history_.push_back(std::move(hist_entry));
+                hist_idx_ = (int)history_.size() - 1;
+            }
         }
         pthread_mutex_unlock(&mu_);
 
@@ -11893,9 +12016,15 @@ public:
         if (!tt_read_guest_wstr(pszNewName, nm) || !is_valid_leaf_name(nm)) return E_INVALIDARG;
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         if (pfopsItem && !s) return E_NOINTERFACE;
+        GuestRef s_g(s);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(queue_, queue_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         queue_.push_back({ OP_RENAME, std::move(sp), {}, nullptr, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
+        s_g.release();
         return S_OK;
     }
     HRESULT WINAPI RenameItems(tt::IUnknown *pUnkItems, const WCHAR *pszNewName) override
@@ -11909,11 +12038,17 @@ public:
         tt::CallRefs refs;
         for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
+        if (!tt::try_vec_grow(pending, items.size())) return E_OUTOFMEMORY;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) pending.push_back({ OP_RENAME, std::move(sp), {}, nullptr, nm, 0, nullptr });
         }
         pthread_mutex_lock(&mu_);
+        size_t need = 0;
+        if (!tt::checked_add(queue_.size(), pending.size(), &need) || !tt::try_vec_grow(queue_, need)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -11932,9 +12067,15 @@ public:
         if (pfopsItem && !s) return E_NOINTERFACE;
         GuestRef s_g(s);
         guest_addref(psiDest);
+        GuestRef dst_g(psiDest);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(queue_, queue_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         queue_.push_back({ OP_MOVE, std::move(sp), std::move(dp), psiDest, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
+        dst_g.release();
         s_g.release();
         return S_OK;
     }
@@ -11950,6 +12091,7 @@ public:
         tt::CallRefs refs;
         for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
+        if (!tt::try_vec_grow(pending, items.size())) return E_OUTOFMEMORY;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) {
@@ -11959,6 +12101,11 @@ public:
             }
         }
         pthread_mutex_lock(&mu_);
+        size_t need = 0;
+        if (!tt::checked_add(queue_.size(), pending.size(), &need) || !tt::try_vec_grow(queue_, need)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         for (size_t i = 0; i < pending.size(); i++) refs.give(psiDest);
@@ -11978,9 +12125,15 @@ public:
         if (pfopsItem && !s) return E_NOINTERFACE;
         GuestRef s_g(s);
         guest_addref(psiDest);
+        GuestRef dst_g(psiDest);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(queue_, queue_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         queue_.push_back({ OP_COPY, std::move(sp), std::move(dp), psiDest, std::move(nm), 0, s });
         pthread_mutex_unlock(&mu_);
+        dst_g.release();
         s_g.release();
         return S_OK;
     }
@@ -11996,6 +12149,7 @@ public:
         tt::CallRefs refs;
         for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
+        if (!tt::try_vec_grow(pending, items.size())) return E_OUTOFMEMORY;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) {
@@ -12005,6 +12159,11 @@ public:
             }
         }
         pthread_mutex_lock(&mu_);
+        size_t need = 0;
+        if (!tt::checked_add(queue_.size(), pending.size(), &need) || !tt::try_vec_grow(queue_, need)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         for (size_t i = 0; i < pending.size(); i++) refs.give(psiDest);
@@ -12019,9 +12178,15 @@ public:
         if (!extract_item_path(psiItem, sp)) return E_INVALIDARG;
         IFileOperationProgressSink_ *s = qi_sink(pfopsItem);
         if (pfopsItem && !s) return E_NOINTERFACE;
+        GuestRef s_g(s);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(queue_, queue_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         queue_.push_back({ OP_DELETE, std::move(sp), {}, nullptr, {}, 0, s });
         pthread_mutex_unlock(&mu_);
+        s_g.release();
         return S_OK;
     }
     HRESULT WINAPI DeleteItems(tt::IUnknown *punkItems) override
@@ -12033,11 +12198,17 @@ public:
         tt::CallRefs refs;
         for (auto *it : items) refs.hold(it, guest_release_cb);
         std::vector<QueuedOp> pending;
+        if (!tt::try_vec_grow(pending, items.size())) return E_OUTOFMEMORY;
         for (auto *it : items) {
             std::u16string sp;
             if (extract_item_path(it, sp)) pending.push_back({ OP_DELETE, std::move(sp), {}, nullptr, {}, 0, nullptr });
         }
         pthread_mutex_lock(&mu_);
+        size_t need = 0;
+        if (!tt::checked_add(queue_.size(), pending.size(), &need) || !tt::try_vec_grow(queue_, need)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         for (auto &op : pending) queue_.push_back(std::move(op));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -12054,9 +12225,15 @@ public:
         if (pfopsItem && !s) return E_NOINTERFACE;
         GuestRef s_g(s);
         guest_addref(psiDest);
+        GuestRef dst_g(psiDest);
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(queue_, queue_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         queue_.push_back({ OP_NEW, {}, std::move(dp), psiDest, std::move(nm), dwFileAttributes, s });
         pthread_mutex_unlock(&mu_);
+        dst_g.release();
         s_g.release();
         return S_OK;
     }
@@ -12078,6 +12255,7 @@ public:
         {
             tt::ScopedLock lk(mu_);
             if (queue_.empty()) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
+            if (!tt::try_vec_grow(pst->global_sink_boxes, sinks_.size())) return E_OUTOFMEMORY;
             pst->ops.swap(queue_);
             op_flags = flags_;
             owner = owner_;
@@ -12106,6 +12284,7 @@ public:
             opd->StartProgressDialog(owner, 0);
             opd->UpdateProgress(0, (ULONGLONG)pst->ops.size(), 0, 0, 0, (ULONGLONG)pst->ops.size());
         }
+        if (!tt::try_vec_grow(pst->global_sinks, pst->global_sink_boxes.size())) return E_OUTOFMEMORY;
         for (auto *b : pst->global_sink_boxes) {
             if (b->ptr && guest_com_ok(b->ptr, 17)) pst->global_sinks.push_back(static_cast<IFileOperationProgressSink_ *>(b->ptr));
         }
@@ -13460,9 +13639,14 @@ public:
         if (!tt_probe_out_ptr((void **)ppKFId) || !tt_probe_write_obj(pCount)) return E_POINTER;
         *pCount = 0;
         std::vector<GUID> ids;
-        ids.reserve(sizeof(kKnownFolders) / sizeof(kKnownFolders[0]));
-        for (const auto &kf : kKnownFolders) ids.push_back(kf.id);
+        constexpr size_t kBuiltinCount = sizeof(kKnownFolders) / sizeof(kKnownFolders[0]);
         pthread_mutex_lock(&g_kf_mu);
+        size_t total_ids = 0;
+        if (!tt::checked_add(kBuiltinCount, g_custom_kfs.size(), &total_ids) || !tt::try_vec_grow(ids, total_ids)) {
+            pthread_mutex_unlock(&g_kf_mu);
+            return E_OUTOFMEMORY;
+        }
+        for (const auto &kf : kKnownFolders) ids.push_back(kf.id);
         for (const auto &kv : g_custom_kfs) ids.push_back(kv.first.g);
         pthread_mutex_unlock(&g_kf_mu);
         size_t bytes = 0;
@@ -13632,12 +13816,16 @@ public:
         std::vector<std::pair<GUID, CustomKnownFolderEntry>> custom_entries;
         std::vector<std::pair<GUID, std::pair<CustomKnownFolderEntry, std::u16string>>> custom_snap;
         pthread_mutex_lock(&g_kf_mu);
-        custom_entries.reserve(g_custom_kfs.size());
+        if (!tt::try_vec_grow(custom_entries, g_custom_kfs.size()) ||
+            !tt::try_vec_grow(custom_snap, g_custom_kfs.size())) {
+            pthread_mutex_unlock(&g_kf_mu);
+            return E_OUTOFMEMORY;
+        }
         for (const auto &kv : g_custom_kfs) custom_entries.push_back({ kv.first.g, kv.second });
         for (const auto &ce : custom_entries) {
             std::u16string resolved;
             if (kf_resolve_path_locked(ce.first, 0x4000u /* KF_FLAG_DONT_VERIFY */, resolved) >= 0 && !resolved.empty())
-                custom_snap.push_back({ ce.first, { ce.second, resolved } });
+                custom_snap.push_back({ ce.first, { ce.second, std::move(resolved) } });
         }
         pthread_mutex_unlock(&g_kf_mu);
         for (const auto &kv : custom_snap) {
@@ -14286,13 +14474,35 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
     TT_DISPATCH_NO_TYPEINFO
     TT_DISPATCH_BY_NAME(IShellLinkDual2_p2, kIShellLinkDual2T)
+    template <typename Fn>
+    static HRESULT read_sl_str(Fn &&fn, std::u16string &out)
+    {
+        size_t cap = 1024;
+        std::vector<WCHAR> buf;
+        for (;;) {
+            if (!tt::try_vec_grow(buf, cap)) return E_OUTOFMEMORY;
+            buf.assign(cap, 0);
+            HRESULT hr = fn(buf.data(), (int)cap);
+            if (hr == (HRESULT)0x8007007Au || (hr >= 0 && tt_wcslen(buf.data()) + 1u >= cap)) {
+                if (cap > (size_t)INT_MAX / 2u) return E_OUTOFMEMORY;
+                cap *= 2u;
+                continue;
+            }
+            if (hr < 0) return hr;
+            size_t len = tt_wcslen(buf.data());
+            if (!tt::try_str_reset_resize(out, len)) return E_OUTOFMEMORY;
+            if (len) memcpy(&out[0], buf.data(), len * sizeof(WCHAR));
+            return hr;
+        }
+    }
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        WCHAR buf[1024] = {};
-        HRESULT hr = sl_ ? sl_->GetPath(buf, 1024, nullptr, 0) : E_FAIL;
+        if (!sl_) return E_FAIL;
+        std::u16string s;
+        HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetPath(b, c, nullptr, 0); }, s);
         if (hr < 0) return hr;
-        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_Path(BSTR bs) override
     {
@@ -14303,10 +14513,11 @@ public:
     HRESULT WINAPI get_Description(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        WCHAR buf[1024] = {};
-        HRESULT hr = sl_ ? sl_->GetDescription(buf, 1024) : E_FAIL;
+        if (!sl_) return E_FAIL;
+        std::u16string s;
+        HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetDescription(b, c); }, s);
         if (hr < 0) return hr;
-        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_Description(BSTR bs) override
     {
@@ -14317,10 +14528,11 @@ public:
     HRESULT WINAPI get_WorkingDirectory(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        WCHAR buf[1024] = {};
-        HRESULT hr = sl_ ? sl_->GetWorkingDirectory(buf, 1024) : E_FAIL;
+        if (!sl_) return E_FAIL;
+        std::u16string s;
+        HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetWorkingDirectory(b, c); }, s);
         if (hr < 0) return hr;
-        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_WorkingDirectory(BSTR bs) override
     {
@@ -14331,10 +14543,11 @@ public:
     HRESULT WINAPI get_Arguments(BSTR *pbs) override
     {
         if (!tt_probe_out_ptr((void **)pbs)) return E_POINTER;
-        WCHAR buf[1024] = {};
-        HRESULT hr = sl_ ? sl_->GetArguments(buf, 1024) : E_FAIL;
+        if (!sl_) return E_FAIL;
+        std::u16string s;
+        HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetArguments(b, c); }, s);
         if (hr < 0) return hr;
-        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(s));
     }
     HRESULT WINAPI put_Arguments(BSTR bs) override
     {
@@ -14362,10 +14575,13 @@ public:
     HRESULT WINAPI GetIconLocation(BSTR *pbs, int *piIcon) override
     {
         if (!tt_probe_out_ptr((void **)pbs) || !tt_probe_write_obj(piIcon)) return E_POINTER;
-        WCHAR buf[1024] = {};
-        HRESULT hr = sl_ ? sl_->GetIconLocation(buf, 1024, piIcon) : E_FAIL;
+        if (!sl_) return E_FAIL;
+        std::u16string s;
+        int idx = 0;
+        HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetIconLocation(b, c, &idx); }, s);
         if (hr < 0) return hr;
-        return p2l_poke_bstr(pbs, tt_SysAllocString(buf));
+        *piIcon = idx;
+        return p2l_poke_bstr(pbs, tt_alloc_bstr(s));
     }
     HRESULT WINAPI SetIconLocation(BSTR bs, int iIcon) override
     {
@@ -14576,7 +14792,12 @@ public:
             pos_ += take;
             pthread_mutex_unlock(&mu_);
             std::vector<VARIANT> out;
-            out.reserve(take);
+            if (!tt::try_vec_grow(out, take)) {
+                pthread_mutex_lock(&mu_);
+                if (pos_ == start + take) pos_ = start;
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
             for (size_t i = 0; i < take; i++) {
                 auto *vb = new (std::nothrow) ShellVerbImpl(verbs_[start + i]);
                 if (!vb) {
@@ -15242,14 +15463,14 @@ public:
 inline HRESULT WINAPI ShellLinkDualImpl::get_Target(FolderItem_p2 **ppfi)
 {
     if (!tt_probe_out_ptr((void **)ppfi)) return E_POINTER;
-    WCHAR buf[1024] = {};
-    HRESULT hr = sl_ ? sl_->GetPath(buf, 1024, nullptr, 0) : E_FAIL;
-    if (hr < 0 || !buf[0]) return S_FALSE;
-    std::u16string full((const char16_t *)buf);
+    if (!sl_) return S_FALSE;
+    std::u16string full;
+    HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetPath(b, c, nullptr, 0); }, full);
+    if (hr < 0 || full.empty()) return S_FALSE;
     size_t sep = full.find_last_of(u"\\/");
     std::u16string nm = (sep == std::u16string::npos) ? full : full.substr(sep + 1);
     auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
-    DWORD attr = gfa ? gfa(buf) : 0;
+    DWORD attr = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : 0;
     bool is_dir = (attr != 0xFFFFFFFFu) && ((attr & 0x10u) != 0);
     return p2_publish_com(ppfi, new (std::nothrow) ShellFolderItemImpl(nullptr, std::move(full), std::move(nm), is_dir));
 }

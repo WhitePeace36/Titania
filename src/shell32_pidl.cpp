@@ -130,8 +130,16 @@ wstr pidl_to_path_w(const void *pidl)
 
 wstr desktop_dir_w()
 {
+    static const GUID kFolderIdDesktop = { 0xB4BFCC3Au, 0xDB2Cu, 0x424Cu, { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 } };
+    auto kf = TT_BUILTIN_FN("shell32", SHGetKnownFolderPath, HRESULT, const GUID *, DWORD, HANDLE, WCHAR **);
+    WCHAR *kp = nullptr;
+    if (kf && kf(&kFolderIdDesktop, 0, nullptr, &kp) == S_OK && kp) {
+        wstr r = kp[0] ? wstr(kp) : wstr{};
+        tt_CoTaskMemFree(kp);
+        return r;
+    }
     auto fn = TT_BUILTIN_FN("shell32", SHGetFolderPathW, HRESULT, HWND, int, HANDLE, DWORD, WCHAR *);
-    WCHAR buf[1024] = { 0 };
+    WCHAR buf[260] = { 0 };
     if (fn && fn(nullptr, 0x10 /* CSIDL_DESKTOPDIRECTORY */, nullptr, 0, buf) == S_OK && buf[0])
         return buf;
     return {};

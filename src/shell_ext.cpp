@@ -1706,11 +1706,16 @@ static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
         DWORD n = pGfpn(path, 1024, stack_buf, nullptr);
         if (n > 0 && n < 1024) {
             use = stack_buf;
-        } else if (n >= 1024 && n <= 32760) {
-            if (!tt::try_vec_grow(dyn, (size_t)n + 1)) return {};
-            dyn.resize((size_t)n + 1, 0);
-            DWORD n2 = pGfpn(path, n + 1, dyn.data(), nullptr);
-            if (n2 > 0 && n2 <= n) use = dyn.data();
+        } else if (n >= 1024 && n < UINT32_MAX) {
+            DWORD cap = n;
+            for (int tries = 0; tries < 4 && cap < UINT32_MAX; tries++) {
+                if (!tt::try_vec_grow(dyn, (size_t)cap + 1u)) return {};
+                dyn.resize((size_t)cap + 1u, 0);
+                DWORD n2 = pGfpn(path, cap + 1u, dyn.data(), nullptr);
+                if (!n2) break;
+                if (n2 <= cap) { use = dyn.data(); break; }
+                cap = n2;
+            }
         }
     }
     void *pidl = tt_pidl_from_path(use);

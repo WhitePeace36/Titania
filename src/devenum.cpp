@@ -9318,9 +9318,13 @@ static WINAPI BOOL tt_TitaniaDevNotifyTestMount(const char *mountinfo_path)
         mounts_initialized = false;
         return TRUE;
     }
-    size_t nlen = 0;
-    if (!tt_safe_cstrnlen(mountinfo_path, PATH_MAX, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    rescan_mounts_file(mountinfo_path, true, true);
+    std::string path_snap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(mountinfo_path, path_snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    rescan_mounts_file(path_snap.c_str(), true, true);
     return TRUE;
 }
 

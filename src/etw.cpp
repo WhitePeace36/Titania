@@ -2306,12 +2306,24 @@ std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
         bool dup = false;
         for (auto &x : out) {
             if (x.guid == providers[i].guid) {
-                if (x.name.empty() && providers[i].name && providers[i].name[0]) x.name = providers[i].name;
+                if (x.name.empty() && providers[i].name && providers[i].name[0]) {
+                    size_t nlen = strlen(providers[i].name);
+                    if (tt::try_str_reserve(x.name, nlen)) x.name.assign(providers[i].name, nlen);
+                }
                 dup = true;
                 break;
             }
         }
-        if (!dup) out.push_back({ providers[i].guid, providers[i].name ? providers[i].name : "", providers[i].classic });
+        if (!dup) {
+            std::string nm;
+            if (providers[i].name && providers[i].name[0]) {
+                size_t nlen = strlen(providers[i].name);
+                if (!tt::try_str_reserve(nm, nlen)) break;
+                nm.assign(providers[i].name, nlen);
+            }
+            if (!tt::try_vec_grow(out, out.size() + 1u)) break;
+            out.push_back({ providers[i].guid, std::move(nm), providers[i].classic });
+        }
     }
     return out;
 }
@@ -2839,7 +2851,7 @@ static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG
     std::vector<BYTE> snap;
     if (info && len) {
         if (!tt_mem_readable(info, len)) return ERROR_NOACCESS;
-        if (!tt::try_alloc_probe(len)) return ERROR_NOT_ENOUGH_MEMORY;
+        if (!tt::try_vec_grow(snap, len)) return ERROR_NOT_ENOUGH_MEMORY;
         snap.resize(len);
         if (!tt_peek_copy(snap.data(), info, len)) return ERROR_NOACCESS;
     }
@@ -2856,7 +2868,9 @@ static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG
         }
         case 6: { /* TraceProfileSourceConfigInfo */
             if (snap.size() % sizeof(ULONG) != 0) return ERROR_BAD_LENGTH;
-            g_profile_sources.resize(snap.size() / sizeof(ULONG));
+            size_t cnt = snap.size() / sizeof(ULONG);
+            if (!tt::try_vec_grow(g_profile_sources, cnt)) return ERROR_NOT_ENOUGH_MEMORY;
+            g_profile_sources.resize(cnt);
             if (!snap.empty()) memcpy(g_profile_sources.data(), snap.data(), snap.size());
             return ERROR_SUCCESS;
         }
@@ -2881,16 +2895,22 @@ static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG
         if (snap.size() % 24u != 0) return ERROR_BAD_LENGTH;
         s->pmc_events = std::move(snap);
         return ERROR_SUCCESS;
-    case 9:  /* TracePmcCounterListInfo: array of ULONG */
+    case 9: { /* TracePmcCounterListInfo: array of ULONG */
         if (snap.size() % sizeof(ULONG) != 0) return ERROR_BAD_LENGTH;
-        s->pmc_counters.resize(snap.size() / sizeof(ULONG));
+        size_t cnt = snap.size() / sizeof(ULONG);
+        if (!tt::try_vec_grow(s->pmc_counters, cnt)) return ERROR_NOT_ENOUGH_MEMORY;
+        s->pmc_counters.resize(cnt);
         if (!snap.empty()) memcpy(s->pmc_counters.data(), snap.data(), snap.size());
         return ERROR_SUCCESS;
-    case 12: /* TraceSetDisallowList: array of GUID (16B each) */
+    }
+    case 12: { /* TraceSetDisallowList: array of GUID (16B each) */
         if (snap.size() % sizeof(GUID) != 0) return ERROR_BAD_LENGTH;
-        s->disallow_list.resize(snap.size() / sizeof(GUID));
+        size_t cnt = snap.size() / sizeof(GUID);
+        if (!tt::try_vec_grow(s->disallow_list, cnt)) return ERROR_NOT_ENOUGH_MEMORY;
+        s->disallow_list.resize(cnt);
         if (!snap.empty()) memcpy(s->disallow_list.data(), snap.data(), snap.size());
         return ERROR_SUCCESS;
+    }
     case 15: /* TraceCompressionInfo */
         if (snap.size() < sizeof(ULONG)) return ERROR_BAD_LENGTH;
         memcpy(&s->compression_mode, snap.data(), sizeof(ULONG));

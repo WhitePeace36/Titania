@@ -6387,10 +6387,19 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Build wire HTTP/1.1 response header from validated snapshots */
     char sline[32];
-    snprintf(sline, sizeof sline, "HTTP/1.1 %u ", (unsigned)resp.StatusCode);
-    std::string wire = sline;
-    if (!reason.empty()) wire.append(reason);
-    wire.append("\r\n");
+    int slen = snprintf(sline, sizeof sline, "HTTP/1.1 %u ", (unsigned)resp.StatusCode);
+    std::string wire;
+    auto wire_append = [&](const char *p, size_t n) -> bool {
+        size_t need = 0;
+        if (!n) return true;
+        if (!tt::checked_add(wire.size(), n, &need) || !tt::try_str_reserve(wire, need)) return false;
+        wire.append(p, n);
+        return true;
+    };
+    if ((slen > 0 && !wire_append(sline, (size_t)slen)) ||
+        !wire_append(reason.data(), reason.size()) ||
+        !wire_append("\r\n", 2))
+        return ERR_NOT_ENOUGH_MEMORY;
 
     bool more_data = (flags & HTTP_SEND_FLAG_MORE_DATA) != 0;
     bool disconnect = (flags & HTTP_SEND_FLAG_DISCONNECT) != 0;
@@ -6403,22 +6412,27 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     for (uint32_t i = 0; i < HdrResponseMaximum; i++) {
         const std::string &kv = known_vals[i];
         if (i == HdrDate) {
-            wire += format_http_date_header();
+            std::string dh = format_http_date_header();
+            if (!wire_append(dh.data(), dh.size())) return ERR_NOT_ENOUGH_MEMORY;
         } else if (!kv.empty()) {
             size_t span_start = wire.size();
             if (i == HdrConnection) {
                 if (header_has_token_ci(kv, "close")) caller_close = true;
                 if (force_close) continue;   /* override with Connection: close below (M6) */
             }
-            wire.append(RESP_HEADER_NAMES[i]);
-            wire.append(": ");
-            wire.append(kv);
-            wire.append("\r\n");
-            if (i == HdrConnection) conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
+            if (!wire_append(RESP_HEADER_NAMES[i], strlen(RESP_HEADER_NAMES[i])) ||
+                !wire_append(": ", 2) ||
+                !wire_append(kv.data(), kv.size()) ||
+                !wire_append("\r\n", 2))
+                return ERR_NOT_ENOUGH_MEMORY;
+            if (i == HdrConnection) {
+                if (!tt::try_vec_grow(conn_hdr_spans, conn_hdr_spans.size() + 1u)) return ERR_NOT_ENOUGH_MEMORY;
+                conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
+            }
         } else if (i == HdrContentLength && !has_cl && !more_data && !has_te && !no_body_status) {
             char clbuf[64];
-            snprintf(clbuf, sizeof clbuf, "Content-Length: %llu\r\n", (unsigned long long)body_total);
-            wire += clbuf;
+            int cln = snprintf(clbuf, sizeof clbuf, "Content-Length: %llu\r\n", (unsigned long long)body_total);
+            if (cln > 0 && !wire_append(clbuf, (size_t)cln)) return ERR_NOT_ENOUGH_MEMORY;
         }
     }
 
@@ -6427,19 +6441,23 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
         if (force_close && is_conn)
             continue;
         size_t span_start = wire.size();
-        wire.append(kv.first);
-        wire.append(": ");
-        wire.append(kv.second);
-        wire.append("\r\n");
-        if (is_conn) conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
+        if (!wire_append(kv.first.data(), kv.first.size()) ||
+            !wire_append(": ", 2) ||
+            !wire_append(kv.second.data(), kv.second.size()) ||
+            !wire_append("\r\n", 2))
+            return ERR_NOT_ENOUGH_MEMORY;
+        if (is_conn) {
+            if (!tt::try_vec_grow(conn_hdr_spans, conn_hdr_spans.size() + 1u)) return ERR_NOT_ENOUGH_MEMORY;
+            conn_hdr_spans.emplace_back(span_start, wire.size() - span_start);
+        }
     }
 
     if (force_close) {
-        wire.append("Connection: close\r\n");
+        if (!wire_append("Connection: close\r\n", 19)) return ERR_NOT_ENOUGH_MEMORY;
     }
 
     size_t hdr_end = wire.size();
-    wire.append("\r\n");
+    if (!wire_append("\r\n", 2)) return ERR_NOT_ENOUGH_MEMORY;
 
     uint64_t total_wire64 = 0;
     if (!tt::checked_add((uint64_t)wire.size(), body_total, &total_wire64))

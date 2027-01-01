@@ -11,6 +11,7 @@
 #include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
@@ -2833,23 +2834,28 @@ static WINAPI int tt_ASN1BERDotVal2Eoid(ASN1encoding_t enc, char *pszDotVal, ASN
 {
     if (!pszDotVal || !pOut || !tt_mem_writable(pOut, sizeof *pOut))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    size_t slen = 0;
-    if (!tt_safe_strnlen(pszDotVal, 1, 1024, &slen) || slen == 0)
+    std::string dot;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszDotVal, dot, false, &oom))
+        return enc_fail(enc, oom ? ASN1_ERR_MEMORY_ : ASN1_ERR_BADARGS_);
+    size_t slen = dot.size();
+    if (slen == 0)
         return enc_fail(enc, ASN1_ERR_BADARGS_);
     std::vector<uint32_t> arcs;
     size_t i = 0;
     while (i < slen) {
         if (arcs.size() >= MAX_OID_ARCS) return enc_fail(enc, ASN1_ERR_CORRUPT_);
-        if (pszDotVal[i] < '0' || pszDotVal[i] > '9') return enc_fail(enc, ASN1_ERR_CORRUPT_);
+        if (dot[i] < '0' || dot[i] > '9') return enc_fail(enc, ASN1_ERR_CORRUPT_);
         uint64_t v = 0;
-        while (i < slen && pszDotVal[i] >= '0' && pszDotVal[i] <= '9') {
-            v = v * 10ull + (uint64_t)(pszDotVal[i] - '0');
+        while (i < slen && dot[i] >= '0' && dot[i] <= '9') {
+            v = v * 10ull + (uint64_t)(dot[i] - '0');
             if (v > UINT32_MAX) return enc_fail(enc, ASN1_ERR_LARGE_);
             i++;
         }
+        if (!tt::try_vec_grow(arcs, arcs.size() + 1u)) return enc_fail(enc, ASN1_ERR_MEMORY_);
         arcs.push_back((uint32_t)v);
         if (i < slen) {
-            if (pszDotVal[i] != '.' || i + 1 >= slen) return enc_fail(enc, ASN1_ERR_CORRUPT_);
+            if (dot[i] != '.' || i + 1 >= slen) return enc_fail(enc, ASN1_ERR_CORRUPT_);
             i++;
         }
     }
@@ -2859,8 +2865,13 @@ static WINAPI int tt_ASN1BERDotVal2Eoid(ASN1encoding_t enc, char *pszDotVal, ASN
     auto *buf = (ASN1octet_t *)tracked_alloc(wire.size());
     if (!buf) return enc_fail(enc, ASN1_ERR_MEMORY_);
     memcpy(buf, wire.data(), wire.size());
-    pOut->length = (ASN1uint16_t)wire.size();
-    pOut->value = buf;
+    ASN1encodedOID_t res{};
+    res.length = (ASN1uint16_t)wire.size();
+    res.value = buf;
+    if (!tt_poke_copy(pOut, &res, sizeof res)) {
+        tracked_free(buf);
+        return enc_fail(enc, ASN1_ERR_BADARGS_);
+    }
     return 1;
 }
 

@@ -11,6 +11,7 @@
 #include "nls.h"
 #include "fingerprint.h"
 #include "util/fd_io.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/open_eintr.h"
@@ -690,8 +691,10 @@ static __attribute__((noinline, cold)) void trace_version_info(BOOL r, const voi
 static DWORD version_info_size(LPCWSTR file, DWORD *handle)
 {
     if (handle) {
-        if (!tt_mem_writable(handle, sizeof(*handle))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-        *handle = 0;
+        if (!tt_mem_writable(handle, sizeof(*handle)) || !tt_poke_zero(handle, sizeof(*handle))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
     }
     std::u16string wf;
     bool oom = false;
@@ -712,13 +715,13 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle)
     std::string af;
     bool oom = false;
     if (file && !tt_peek_guest_astr(file, af, false, &oom)) {
-        if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = 0;
+        if (handle && tt_mem_writable(handle, sizeof(*handle))) tt_poke_zero(handle, sizeof(*handle));
         tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
         return 0;
     }
     tt::A16 w(file ? af.c_str() : nullptr);
     if (file && !w.c_str()) {
-        if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = 0;
+        if (handle && tt_mem_writable(handle, sizeof(*handle))) tt_poke_zero(handle, sizeof(*handle));
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
@@ -1103,10 +1106,11 @@ static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLan
     if (!szLang || cchLang <= 1) return 0;
     const std::u16string name = ver_lang_lookup(wLang);
     size_t copy = std::min<size_t>(name.size(), cchLang - 1);
-    if (!tt_mem_writable(szLang, (copy + 1) * sizeof(WCHAR)))
+    WCHAR nul = 0;
+    if (!tt_mem_writable(szLang, (copy + 1) * sizeof(WCHAR)) ||
+        (copy && !tt_poke_copy(szLang, name.c_str(), copy * sizeof(WCHAR))) ||
+        !tt_poke_copy(szLang + copy, &nul, sizeof(nul)))
         return 0;
-    memcpy(szLang, name.c_str(), copy * sizeof(WCHAR));
-    szLang[copy] = 0;
     return (DWORD)copy;
 }
 
@@ -1115,8 +1119,9 @@ static WINAPI DWORD tt_VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang
     if (!szLang || !cchLang || !tt_mem_writable(szLang, cchLang)) return 0;
     const std::string name = tt_u16_to_acp(ver_lang_lookup(wLang));
     size_t copy = std::min<size_t>(name.size(), cchLang - 1);
-    memcpy(szLang, name.data(), copy);
-    szLang[copy] = 0;
+    char nul = 0;
+    if ((copy && !tt_poke_copy(szLang, name.data(), copy)) || !tt_poke_copy(szLang + copy, &nul, 1))
+        return 0;
     return (DWORD)copy;
 }
 
@@ -1206,24 +1211,26 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         ret |= 1u /* VFF_CURNEDEST */;
 
     auto copy_out = [&](const std::string &src, LPWSTR dst, UINT *plen) {
-        UINT in_len = *plen;
+        UINT in_len = 0;
+        if (!tt_peek_copy(&in_len, plen, sizeof(in_len))) { ret |= 4u; return; }
         WCHAR *w = tt_a2w(src.c_str(), -1, 65001);
         UINT need = (UINT)(w ? tt_wcslen(w) + 1 : 1);
         size_t need_bytes = 0, plen_bytes = 0;
+        WCHAR nul = 0;
         if (!dst || in_len < need || !tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes) ||
             !tt_mem_writable(dst, need_bytes)) {
             ret |= 4u /* VFF_BUFFTOOSMALL */;
             if (dst && in_len > 0 && in_len < need && w &&
                 tt::checked_mul((size_t)in_len, sizeof(WCHAR), &plen_bytes) &&
                 tt_mem_writable(dst, plen_bytes)) {
-                memcpy(dst, w, (in_len - 1) * sizeof(WCHAR));
-                dst[in_len - 1] = 0;
+                if (in_len > 1) tt_poke_copy(dst, w, (in_len - 1) * sizeof(WCHAR));
+                tt_poke_copy(dst + (in_len - 1), &nul, sizeof(nul));
             }
-            *plen = need;
+            tt_poke_copy(plen, &need, sizeof(need));
         } else {
-            if (w) memcpy(dst, w, need * sizeof(WCHAR));
-            else dst[0] = 0;
-            *plen = need;
+            if (!(w ? tt_poke_copy(dst, w, need_bytes) : tt_poke_copy(dst, &nul, sizeof(nul))))
+                ret |= 4u;
+            tt_poke_copy(plen, &need, sizeof(need));
         }
         free(w);
     };
@@ -1253,13 +1260,25 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    std::vector<WCHAR> wcur(MAX_PATH, 0), wdest(MAX_PATH, 0);
+    std::vector<WCHAR> wcur, wdest;
+    if (!tt::try_vec_grow(wcur, MAX_PATH) || !tt::try_vec_grow(wdest, MAX_PATH)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    wcur.assign(MAX_PATH, 0);
+    wdest.assign(MAX_PATH, 0);
     UINT wclen = (UINT)wcur.size(), wdlen = (UINT)wdest.size();
     DWORD ret = tt_VerFindFileW(uFlags, wfn.c_str(), szWinDir ? wwin.c_str() : nullptr,
                                 szAppDir ? wapp.c_str() : nullptr, wcur.data(), &wclen, wdest.data(), &wdlen);
     if (ret & 4u /* VFF_BUFFTOOSMALL */) {
-        if (wclen > wcur.size()) wcur.assign(wclen, 0);
-        if (wdlen > wdest.size()) wdest.assign(wdlen, 0);
+        if (wclen > wcur.size()) {
+            if (!tt::try_vec_grow(wcur, wclen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            wcur.assign(wclen, 0);
+        }
+        if (wdlen > wdest.size()) {
+            if (!tt::try_vec_grow(wdest, wdlen)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            wdest.assign(wdlen, 0);
+        }
         wclen = (UINT)wcur.size();
         wdlen = (UINT)wdest.size();
         ret = tt_VerFindFileW(uFlags, wfn.c_str(), szWinDir ? wwin.c_str() : nullptr,
@@ -1267,15 +1286,26 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
     }
     ret &= ~4u;
     auto copy_a = [&](const WCHAR *wsrc, LPSTR dst, UINT *plen) {
-        UINT in_len = *plen;
+        UINT in_len = 0;
+        if (!tt_peek_copy(&in_len, plen, sizeof(in_len))) { ret |= 4u; return; }
         int need = tt_utf16_to_acp(wsrc, -1, nullptr, 0);
         if (need <= 0) need = 1;
-        if (!dst || in_len < (UINT)need || !tt_mem_writable(dst, (size_t)need)) {
+        UINT uneed = (UINT)need;
+        if (!dst || in_len < uneed || !tt_mem_writable(dst, (size_t)need)) {
             ret |= 4u /* VFF_BUFFTOOSMALL */;
-            *plen = (UINT)need;
+            tt_poke_copy(plen, &uneed, sizeof(uneed));
         } else {
-            tt_utf16_to_acp(wsrc, -1, dst, need);
-            *plen = (UINT)need;
+            std::string acp;
+            if (!tt::try_str_reset_resize(acp, (size_t)need)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                ret |= 4u;
+                tt_poke_copy(plen, &uneed, sizeof(uneed));
+                return;
+            }
+            int got = tt_utf16_to_acp(wsrc, -1, &acp[0], need);
+            if (got <= 0) acp[0] = '\0';
+            if (!tt_poke_copy(dst, acp.data(), (size_t)need)) ret |= 4u;
+            tt_poke_copy(plen, &uneed, sizeof(uneed));
         }
     };
     copy_a(wcur.data(), szCurDir, puCurDirLen);
@@ -1307,8 +1337,10 @@ static bool read_ver_install_meta(const char *unix_path, VerInstallMeta &out)
     const uint8_t *tr = nullptr; UINT tr_len = 0; bool tr_text = false;
     if (query(bp, u"\\VarFileInfo\\Translation", &tr, &tr_len, &tr_text) && tr && tr_len >= 4) {
         size_t cnt = tr_len / 4;
-        out.langs.resize(cnt);
-        memcpy(out.langs.data(), tr, cnt * 4);
+        if (tt::try_vec_grow(out.langs, cnt)) {
+            out.langs.resize(cnt);
+            memcpy(out.langs.data(), tr, cnt * 4);
+        }
     }
     return true;
 }
@@ -1375,9 +1407,11 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     const DWORD kept = tt_get_last_error();   /* from here on it stays as it was (win26100 sweep208 q1440.verinst.*, as all below) */
     /* no temporary file is left: an empty name */
     auto no_temp = [&](DWORD r) {
-        if (szTmpFile && puTmpFileLen && *puTmpFileLen > 0 && tt_mem_writable(szTmpFile, sizeof(WCHAR))) {
-            szTmpFile[0] = 0;
-            *puTmpFileLen = 1;
+        UINT in_len = 0;
+        if (szTmpFile && puTmpFileLen && tt_peek_copy(&in_len, puTmpFileLen, sizeof(in_len)) &&
+            in_len > 0 && tt_poke_zero(szTmpFile, sizeof(WCHAR))) {
+            UINT one = 1;
+            tt_poke_copy(puTmpFileLen, &one, sizeof(one));
         }
         return r;
     };
@@ -1491,16 +1525,22 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     /* the new file stays under a temporary name, so that an installer can put it in place at the next start of Windows */
     ret |= VIF_TEMPFILE_;
     if (puTmpFileLen) {
-        UINT in_len = *puTmpFileLen;
-        WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
-        UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
-        if (!szTmpFile || in_len < need || !tt_mem_writable(szTmpFile, need * sizeof(WCHAR))) {
+        UINT in_len = 0;
+        if (!tt_peek_copy(&in_len, puTmpFileLen, sizeof(in_len))) {
             ret |= VIF_BUFFTOOSMALL_;
-        } else if (wt) {
-            memcpy(szTmpFile, wt, need * sizeof(WCHAR));
+        } else {
+            WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
+            UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
+            size_t need_bytes = 0;
+            if (!szTmpFile || in_len < need || !tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes) ||
+                !tt_mem_writable(szTmpFile, need_bytes)) {
+                ret |= VIF_BUFFTOOSMALL_;
+            } else if (wt && !tt_poke_copy(szTmpFile, wt, need_bytes)) {
+                ret |= VIF_BUFFTOOSMALL_;
+            }
+            tt_poke_copy(puTmpFileLen, &need, sizeof(need));
+            free(wt);
         }
-        *puTmpFileLen = need;
-        free(wt);
     }
     free(src_u); free(dst_u); free(tmp_u);
     return ret;
@@ -1533,15 +1573,29 @@ static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCST
     DWORD r = tt_VerInstallFileW(uFlags, ws.c_str(), wd.c_str(), wsd.c_str(), wdd.c_str(),
                                  szCurDir ? wcd.c_str() : nullptr, wtmp.data(), &wlen);
     if (puTmpFileLen) {
-        UINT in_len = *puTmpFileLen;
-        int need = tt_utf16_to_acp(wtmp.data(), -1, nullptr, 0);
-        if (need <= 0) need = 1;
-        if (!szTmpFile || in_len < (UINT)need || !tt_mem_writable(szTmpFile, (size_t)need)) {
+        UINT in_len = 0;
+        if (!tt_peek_copy(&in_len, puTmpFileLen, sizeof(in_len))) {
             if (r & 1u /* VIF_TEMPFILE */) r |= 0x00040000u /* VIF_BUFFTOOSMALL */;
         } else {
-            tt_utf16_to_acp(wtmp.data(), -1, szTmpFile, need);
+            int need = tt_utf16_to_acp(wtmp.data(), -1, nullptr, 0);
+            if (need <= 0) need = 1;
+            UINT uneed = (UINT)need;
+            if (!szTmpFile || in_len < uneed || !tt_mem_writable(szTmpFile, (size_t)need)) {
+                if (r & 1u /* VIF_TEMPFILE */) r |= 0x00040000u /* VIF_BUFFTOOSMALL */;
+            } else {
+                std::string acp;
+                if (!tt::try_str_reset_resize(acp, (size_t)need)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    if (r & 1u /* VIF_TEMPFILE */) r |= 0x00040000u /* VIF_BUFFTOOSMALL */;
+                } else {
+                    int got = tt_utf16_to_acp(wtmp.data(), -1, &acp[0], need);
+                    if (got <= 0) acp[0] = '\0';
+                    if (!tt_poke_copy(szTmpFile, acp.data(), (size_t)need) && (r & 1u))
+                        r |= 0x00040000u /* VIF_BUFFTOOSMALL */;
+                }
+            }
+            tt_poke_copy(puTmpFileLen, &uneed, sizeof(uneed));
         }
-        *puTmpFileLen = (UINT)need;
     }
     return r;
 }

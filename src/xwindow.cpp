@@ -2619,6 +2619,10 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
         if (y == 3) {
             /* Queue 2 FIFO frames behind a live in_flight callback (simulating dxvk-submit before SW_HIDE). */
             frame f1 = { 9001, 0, 0, 0, false, {} }, f2 = { 9002, 0, 0, 0, false, {} };
+            if (!tt::try_deque_push_n_ok(c->queue, 2u)) {
+                tt_wl_unlock();
+                return 0;
+            }
             c->queue.push_back(f1);
             c->queue.push_back(f2);
             out[0] = c->in_flight ? 1u : 0u;

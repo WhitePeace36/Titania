@@ -607,7 +607,13 @@ struct RT {
                 dev->mask_x += tw;
                 dev->mask_h = std::max(dev->mask_h, th);
                 size_t off = dev->data.size();
-                dev->data.resize(off + (((size_t)tw * th + 15) & ~(size_t)15));
+                size_t add = ((size_t)tw * th + 15u) & ~(size_t)15u;
+                size_t need = 0;
+                if (!tt::checked_add(off, add, &need) || !tt::try_vec_grow(dev->data, need)) {
+                    set_error(E_OUTOFMEMORY);
+                    return;
+                }
+                dev->data.resize(need);
                 for (int y = 0; y < th; y++) memcpy(&dev->data[off + (size_t)y * tw], &m.a[(size_t)(ty + y) * m.w + tx], tw);
                 auto &u = dev->record(Device::C_UPDATE, dev->mask);
                 u.x0 = ax; u.y0 = ay; u.x1 = ax + tw; u.y1 = ay + th; u.off = off; u.inst = (UINT)tw;

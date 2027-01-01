@@ -1037,12 +1037,12 @@ bool tt_imm_xproc_handle(pid_t peer, HWND h, uint32_t sub, const uint8_t *data, 
         std::u16string pre, com;
         size_t off = sizeof hdr;
         if (hdr.pre_units) {
-            pre.resize(hdr.pre_units);
+            if (!tt::try_str_reset_resize(pre, hdr.pre_units)) return false;
             memcpy(&pre[0], data + off, (size_t)hdr.pre_units * 2);
             off += (size_t)hdr.pre_units * 2;
         }
         if (hdr.com_units) {
-            com.resize(hdr.com_units);
+            if (!tt::try_str_reset_resize(com, hdr.com_units)) return false;
             memcpy(&com[0], data + off, (size_t)hdr.com_units * 2);
         }
         uint64_t gen = __atomic_load_n(&ime_state_gen, __ATOMIC_ACQUIRE);

@@ -4593,12 +4593,14 @@ public:
     {
         if (pid < 30000 || pid > 30200) return E_INVALIDARG;
         tt::ScopedLock g(mu_);
+        if (!tt::try_vec_grow(props, props.size() + 1u)) return E_OUTOFMEMORY;
         props.push_back(pid);
         return S_OK;
     }
     HRESULT WINAPI AddPattern(int pid) override
     {
         tt::ScopedLock g(mu_);
+        if (!tt::try_vec_grow(patterns, patterns.size() + 1u)) return E_OUTOFMEMORY;
         patterns.push_back(pid);
         return S_OK;
     }
@@ -4623,13 +4625,19 @@ public:
         }
         ComCacheRequest *c = new (std::nothrow) ComCacheRequest(fclone);
         if (!c) { tt::com_release_safe(fclone); return E_OUTOFMEMORY; }
+        bool clone_ok = true;
         {
             tt::ScopedLock g(mu_);
-            c->props = props;
-            c->patterns = patterns;
-            c->scope = scope;
-            c->mode = mode;
+            if (!tt::try_vec_grow(c->props, props.size()) || !tt::try_vec_grow(c->patterns, patterns.size())) {
+                clone_ok = false;
+            } else {
+                c->props.assign(props.begin(), props.end());
+                c->patterns.assign(patterns.begin(), patterns.end());
+                c->scope = scope;
+                c->mode = mode;
+            }
         }
+        if (!clone_ok) { c->Release(); return E_OUTOFMEMORY; }
         IUIAutomationCacheRequest_ *res = c;
         if (!uia_poke(out, res)) { c->Release(); return E_POINTER; }
         return S_OK;

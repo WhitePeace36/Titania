@@ -19,6 +19,7 @@
 #include "util/wow64_mirror.h"
 #include "util/win_id.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/peek_len.h"
@@ -2497,15 +2498,16 @@ static WINAPI NTSTATUS tt_RtlGetPersistedStateLocation(const WCHAR *src_id, cons
     (void)src_id; (void)custom_val; (void)type;
     if (!def_path) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
-    size_t n = 0;
-    if (!tt_safe_wcsnlen(def_path, 32768, &n)) return ST_ACCESS_VIOLATION;
-    if (n >= 32768) return ST_INVALID_PARAMETER;
     std::u16string snap;
-    if (n) {
-        if (!tt::try_str_reset_resize(snap, n)) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
-        if (!tt_peek_copy(snap.data(), def_path, n * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
-    }
-    ULONG need = (ULONG)((n + 1) * sizeof(WCHAR));
+    bool oom = false;
+    if (!tt_peek_guest_wstr(def_path, snap, false, &oom))
+        return oom ? (NTSTATUS)0xC0000017 /* STATUS_NO_MEMORY */ : ST_ACCESS_VIOLATION;
+    size_t n = snap.size();
+    size_t need_sz = 0;
+    if (!tt::checked_add(n, (size_t)1u, &need_sz) || !tt::checked_mul(need_sz, sizeof(WCHAR), &need_sz) ||
+        need_sz > UINT32_MAX)
+        return ST_INVALID_PARAMETER;
+    ULONG need = (ULONG)need_sz;
     if (req_bytes) {
         if (!tt_probe_write_range(req_bytes, sizeof *req_bytes, &pst)) return pst;
         if (!tt_poke_copy(req_bytes, &need, sizeof need)) return ST_ACCESS_VIOLATION;

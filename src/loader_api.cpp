@@ -2555,22 +2555,16 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         }
         return mp;
     }
-    size_t name_len = 0;
-    if (!native_done && by_name && !tt_safe_cstrnlen(name, 32768, &name_len)) {
-        tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
-        return NULL;
-    }
-    /* Snapshot guest `name` off-lock so concurrent VirtualProtect/VirtualFree cannot fault under gpa_lock/tt_loader_lock. */
-    tt::guest_array<char, 256> name_snap((!native_done && by_name) ? name_len + 1 : 1);
+    /* Snapshot guest `name` off-lock (unbounded) so concurrent VirtualProtect/VirtualFree cannot fault under gpa_lock/tt_loader_lock. */
+    std::string name_snap;
     const char *safe_name = name;
     if (!native_done && by_name) {
-        if (!name_snap.p) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
-        if (!tt_peek_copy(name_snap.p, name, name_len + 1)) {
-            tt_set_last_nt_error((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+        bool oom = false;
+        if (!tt_peek_guest_astr(name, name_snap, false, &oom)) {
+            tt_set_last_nt_error(oom ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC0000005);
             return NULL;
         }
-        name_snap.p[name_len] = '\0';
-        safe_name = name_snap.p;
+        safe_name = name_snap.c_str();
     }
     if (native_done) {
         /* resolved lock-free above */
@@ -2798,16 +2792,21 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
 FARPROC tt_gpa_via_hooked_ldr(HMODULE h, LPCSTR lpProcName, const void *caller, bool *handled);
 static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
 {
-    if (tt_safe_cstrnlen(name, 32768, nullptr) && wine_name(name) && wine_name_denied(h, caller, ctx)) {
-        if (__builtin_expect(tt_debug, 0)) {
-            static unsigned gpa_wine_n;
-            extern bool tt_trace_budget(unsigned *n, const char *what);
-            if (tt_trace_budget(&gpa_wine_n, "GetProcAddress denied Wine name"))
-                TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
+    char pfx[7];
+    if (((uintptr_t)name >> 16) && tt_peek_copy(pfx, name, sizeof(pfx)) && wine_name(pfx) &&
+        wine_name_denied(h, caller, ctx)) {
+        std::string name_snap;
+        if (tt_peek_guest_astr(name, name_snap) && wine_name(name_snap.c_str())) {
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned gpa_wine_n;
+                extern bool tt_trace_budget(unsigned *n, const char *what);
+                if (tt_trace_budget(&gpa_wine_n, "GetProcAddress denied Wine name"))
+                    TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name_snap.c_str(), caller);
+            }
+            tt_set_last_nt_error((NTSTATUS)0xC0000139);
+            if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name_snap.c_str(), NULL, caller);
+            return NULL;
         }
-        tt_set_last_nt_error((NTSTATUS)0xC0000139);
-        if (__builtin_expect(tt_syscall_record, 0)) trace_gpa_guest(h, name, NULL, caller);
-        return NULL;
     }
     if (__builtin_expect((uint8_t)__atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) |
                          (uint8_t)__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE), 0)) {

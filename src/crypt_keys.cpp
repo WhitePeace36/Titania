@@ -268,12 +268,20 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     if (subj_snap.cbData && (!subj_snap.pbData || !tt_mem_readable(subj_snap.pbData, subj_snap.cbData)))
         return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
     KEY_PROV_INFO kpi_snap{};
+    std::u16string kpi_cont, kpi_prov;
     if (kpi) {
         if (!tt_peek_copy(&kpi_snap, kpi, sizeof kpi_snap)) return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (kpi_snap.pwszContainerName && !tt_safe_cwcsnlen(kpi_snap.pwszContainerName, 32768, nullptr))
-            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
-        if (kpi_snap.pwszProvName && !tt_safe_cwcsnlen(kpi_snap.pwszProvName, 32768, nullptr))
-            return (const CERT_CONTEXT *)(intptr_t)fail(E_ACCESS_VIOLATION);
+        bool oom = false;
+        if (kpi_snap.pwszContainerName) {
+            if (!tt_peek_guest_wstr(kpi_snap.pwszContainerName, kpi_cont, false, &oom))
+                return (const CERT_CONTEXT *)(intptr_t)fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
+            kpi_snap.pwszContainerName = (WCHAR *)kpi_cont.c_str();
+        }
+        if (kpi_snap.pwszProvName) {
+            if (!tt_peek_guest_wstr(kpi_snap.pwszProvName, kpi_prov, false, &oom))
+                return (const CERT_CONTEXT *)(intptr_t)fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
+            kpi_snap.pwszProvName = (WCHAR *)kpi_prov.c_str();
+        }
         size_t kpi_pp_bytes = 0;
         if (kpi_snap.cProvParam && (!kpi_snap.rgProvParam || !tt::checked_mul((size_t)kpi_snap.cProvParam, sizeof(*kpi_snap.rgProvParam), &kpi_pp_bytes) ||
                                     !tt_mem_readable(kpi_snap.rgProvParam, kpi_pp_bytes)))
@@ -439,15 +447,21 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
 
 /* ================================================================== PKCS#12 */
 namespace {
-bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
+bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out, std::u16string *pw_snap = nullptr)
 {
-    if (!b || !tt_mem_readable(b, sizeof *b)) return false;
-    BLOB bl;
-    memcpy(&bl, b, sizeof bl);
+    BLOB bl{};
+    if (!b || !tt_peek_copy(&bl, b, sizeof bl)) return false;
     if (!bl.pbData || !bl.cbData || (sizeof(long) < 8 && bl.cbData > (DWORD)LONG_MAX)) return false;
     if (!tt_mem_readable(bl.pbData, bl.cbData)) return false;
-    if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return false;
-    const unsigned char *p = bl.pbData;
+    std::u16string pw_local;
+    std::u16string &pw_dst = pw_snap ? *pw_snap : pw_local;
+    tt_wipe_on_exit w_pw_local{ pw_local };
+    if (pw && !tt_peek_guest_wstr(pw, pw_dst)) return false;
+    std::vector<uint8_t> raw;
+    if (!tt::try_vec_grow(raw, bl.cbData)) return false;
+    raw.resize(bl.cbData);
+    if (!tt_peek_copy(raw.data(), bl.pbData, bl.cbData)) return false;
+    const unsigned char *p = raw.data();
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
     /* Bind PKCS12 to the isolated legacy libctx so legacy RC2/3DES/SHA1 PFX blobs work without
      * polluting the process-wide default OSSL_LIB_CTX. */
@@ -497,10 +511,12 @@ static WINAPI BOOL tt_PFXVerifyPassword(BLOB *b, const WCHAR *pw, DWORD flags)
     (void)flags;
     if (!b) return fail(ERROR_INVALID_PARAMETER);
     PKCS12 *p12 = nullptr;
-    if (!pfx_parse(b, pw, &p12)) return fail(E_BAD_ENCODE);
+    std::u16string pw_snap;
+    tt_wipe_on_exit w_pw{ pw_snap };
+    if (!pfx_parse(b, pw, &p12, &pw_snap)) return fail(E_BAD_ENCODE);
     std::string u; const char *use;
     tt_wipe_on_exit w_u{ u };
-    BOOL r = pfx_mac_ok(p12, pw, u, &use);
+    BOOL r = pfx_mac_ok(p12, pw ? (const WCHAR *)pw_snap.c_str() : nullptr, u, &use);
     PKCS12_free(p12);
     return r;
 }
@@ -508,14 +524,16 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
 {
     PKCS12 *p12 = nullptr;
     if (!b) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-    if (!pfx_parse(b, pw, &p12)) return (void *)(intptr_t)fail(E_BAD_ENCODE);
+    std::u16string pw_snap;
+    tt_wipe_on_exit w_pw{ pw_snap };
+    if (!pfx_parse(b, pw, &p12, &pw_snap)) return (void *)(intptr_t)fail(E_BAD_ENCODE);
     /* a PFX without readable authenticated safes (just the outer header) is malformed, not a password matter */
     STACK_OF(PKCS7) *safes = PKCS12_unpack_authsafes(p12);
     if (!safes) { PKCS12_free(p12); return (void *)(intptr_t)fail(E_BAD_ENCODE); }
     sk_PKCS7_pop_free(safes, PKCS7_free);
     std::string u; const char *use = nullptr;
     tt_wipe_on_exit w_u{ u };
-    if (!pfx_mac_ok(p12, pw, u, &use)) { PKCS12_free(p12); return (void *)(intptr_t)fail(86 /* ERROR_INVALID_PASSWORD */); }
+    if (!pfx_mac_ok(p12, pw ? (const WCHAR *)pw_snap.c_str() : nullptr, u, &use)) { PKCS12_free(p12); return (void *)(intptr_t)fail(86 /* ERROR_INVALID_PASSWORD */); }
     EVP_PKEY *key = nullptr; X509 *leaf = nullptr; STACK_OF(X509) *ca = nullptr;
     if (!PKCS12_parse(p12, use, &key, &leaf, &ca) &&
         !(u.empty() && PKCS12_parse(p12, use ? nullptr : "", &key, &leaf, &ca))) {
@@ -609,9 +627,13 @@ static WINAPI BOOL tt_PFXExportCertStoreEx(void *store, BLOB *out, const WCHAR *
     (void)res;
     if (!out || (flags & ~0x33F7u)) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(out, sizeof *out)) return fail(E_ACCESS_VIOLATION);
-    if (pw && !tt_safe_cwcsnlen(pw, 32768, nullptr)) return fail(E_ACCESS_VIOLATION);
+    std::u16string pw_snap;
+    tt_wipe_on_exit w_pw{ pw_snap };
+    bool oom = false;
+    if (pw && !tt_peek_guest_wstr(pw, pw_snap, false, &oom))
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_ACCESS_VIOLATION);
     if (!store_is(store)) return fail(store ? E_INVALIDARG_ : ERROR_INVALID_PARAMETER);
-    std::string u = pw ? w2u(pw) : "";
+    std::string u = pw ? w2u((const WCHAR *)pw_snap.c_str()) : "";
     tt_wipe_on_exit w_u{ u };
     std::vector<const CERT_CONTEXT *> certs = store_certs(store);
     EVP_PKEY *key = nullptr; X509 *keycert = nullptr;

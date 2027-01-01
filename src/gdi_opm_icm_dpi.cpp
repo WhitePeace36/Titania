@@ -440,7 +440,10 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
             *err_out = nt_probe_to_win32(pst);
             return false;
         }
-        memcpy(core_words, (const uint8_t *)pbmi + 4, sizeof core_words);
+        if (!tt_peek_copy(core_words, (const uint8_t *)pbmi + 4, sizeof core_words)) {
+            *err_out = ERROR_NOACCESS;
+            return false;
+        }
         w = (LONG)core_words[0];
         h = (LONG)core_words[1];
         bpp = core_words[3];
@@ -454,7 +457,10 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
             *err_out = nt_probe_to_win32(pst);
             return false;
         }
-        memcpy(&hdr, pbmi, sizeof hdr);
+        if (!tt_peek_copy(&hdr, pbmi, sizeof hdr)) {
+            *err_out = ERROR_NOACCESS;
+            return false;
+        }
         /* Pin hdr.biSize to the already-validated bsz (eliminates TOCTOU on biSize). */
         hdr.biSize = bsz;
         w = hdr.biWidth;
@@ -485,8 +491,16 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
         *err_out = nt_probe_to_win32(pst);
         return false;
     }
+    if (!tt::try_vec_grow(snap, total_bytes)) {
+        *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
     snap.resize(total_bytes);
-    memcpy(snap.data(), pbmi, total_bytes);
+    if (!tt_peek_copy(snap.data(), pbmi, total_bytes)) {
+        snap.clear();
+        *err_out = ERROR_NOACCESS;
+        return false;
+    }
     /* Write back the exact validated header prefix so concurrent guest mutation cannot
      * desynchronize snap's header from snap.size() before dib_parse() reads it. */
     if (*is_core) {

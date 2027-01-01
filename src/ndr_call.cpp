@@ -15,6 +15,7 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <new>
 
@@ -977,7 +978,7 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     as->cp = new (std::nothrow) Call;
     if (!as->cp) { as_undo.end(); delete as; return RPC_S_OUT_OF_MEMORY; }
     Call &c = *as->cp;
-    c.desc = *desc;
+    if (!tt_peek_copy(&c.desc, desc, sizeof(c.desc))) { as_undo.end(); delete as->cp; delete as; return RPC_S_INVALID_ARG; }
     c.desc.pFormatTypes = types;
     if (!parse(f, types, c.pr)) { as_undo.end(); delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
     Proc &pr = c.pr;
@@ -985,8 +986,9 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     size_t fbytes = pr.stack ? (size_t)pr.stack : sizeof(void *);
     if (pr.handle && (size_t)u16(pr.handle + 2) + sizeof(void *) > fbytes) { as_undo.end(); delete as->cp; delete as; return RPC_S_INTERNAL_ERROR; }
     if (!tt_mem_readable(frame, fbytes)) { as_undo.end(); delete as->cp; delete as; return RPC_S_INVALID_ARG; }
+    if (!tt::try_vec_grow(as->frame_copy, fbytes)) { as_undo.end(); delete as->cp; delete as; return RPC_S_OUT_OF_MEMORY; }
     as->frame_copy.resize(fbytes);
-    memcpy(as->frame_copy.data(), frame, fbytes);
+    if (!tt_peek_copy(as->frame_copy.data(), frame, fbytes)) { as_undo.end(); delete as->cp; delete as; return RPC_S_INVALID_ARG; }
     MIDL_STUB_MESSAGE_ &m = c.m;
     m.RpcMsg = &c.msg;
     m.StubDesc = &c.desc;

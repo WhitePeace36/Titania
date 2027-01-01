@@ -7746,6 +7746,22 @@ BYTE *mru_stage_pair(size_t a_bytes, size_t b_bytes, size_t *off_b)
     return buf;
 }
 
+bool mru_snapshot_cands_locked(const mru_list *m, std::vector<mru_cand> &cands)
+{
+    for (size_t i = 0; i < m->order.size(); i++) {
+        int s = m->order[i] - 'a';
+        if (s < 0 || s >= 29 || !m->slots[s].used) continue;
+        if (!tt::try_vec_grow(cands, cands.size() + 1u)) return false;
+        std::vector<BYTE> data_copy;
+        if (!m->slots[s].data.empty()) {
+            if (!tt::try_vec_grow(data_copy, m->slots[s].data.size())) return false;
+            data_copy.assign(m->slots[s].data.begin(), m->slots[s].data.end());
+        }
+        cands.push_back({ s, i, std::move(data_copy) });
+    }
+    return true;
+}
+
 int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bool unicode,
                             const std::u16string &sw, const std::string &sa, size_t *out_pos)
 {
@@ -7892,10 +7908,7 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
             snap_gen = m->gen;
             cmp_fn = m->cmp_fn;
             list_unicode = m->unicode;
-            for (size_t i = 0; i < m->order.size(); i++) {
-                int s = m->order[i] - 'a';
-                if (s >= 0 && s < 29 && m->slots[s].used) st->cands.push_back({ s, i, m->slots[s].data });
-            }
+            if (!mru_snapshot_cands_locked(m, st->cands)) { tt_set_last_error(saved_err); return -1; }
         }
 
         /* Run caller comparator outside g_mru_lock (fault/re-entrancy safe) */
@@ -8037,10 +8050,7 @@ int mru_find_string_impl(HANDLE hMRU, const void *str_ptr, int *lpRegNum, bool u
         mru_list *m = it->second;
         cmp_fn = m->cmp_fn;
         list_unicode = m->unicode;
-        for (size_t i = 0; i < m->order.size(); i++) {
-            int s = m->order[i] - 'a';
-            if (s >= 0 && s < 29 && m->slots[s].used) st->cands.push_back({ s, i, m->slots[s].data });
-        }
+        if (!mru_snapshot_cands_locked(m, st->cands)) return -1;
     }
     size_t pos = 0;
     int slot = mru_find_match_unlocked(st->cands, cmp_fn, list_unicode, st->sw, st->sa, &pos);
@@ -8108,10 +8118,7 @@ static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
             if (m->max_items == 0) return -1;
             snap_gen = m->gen;
             cmp_fn = m->cmp_fn;
-            for (size_t i = 0; i < m->order.size(); i++) {
-                int s = m->order[i] - 'a';
-                if (s >= 0 && s < 29 && m->slots[s].used) st->cands.push_back({ s, i, m->slots[s].data });
-            }
+            if (!mru_snapshot_cands_locked(m, st->cands)) return -1;
         }
         size_t found_pos = 0;
         int found_slot = mru_find_bin_unlocked(st->cands, cmp_fn, cmp_in, cbData, &found_pos);
@@ -8184,10 +8191,7 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
         if (it == g_mrus.end()) return -1;
         mru_list *m = it->second;
         cmp_fn = m->cmp_fn;
-        for (size_t i = 0; i < m->order.size(); i++) {
-            int s = m->order[i] - 'a';
-            if (s >= 0 && s < 29 && m->slots[s].used) st->cands.push_back({ s, i, m->slots[s].data });
-        }
+        if (!mru_snapshot_cands_locked(m, st->cands)) return -1;
     }
     size_t pos = 0;
     int slot = mru_find_bin_unlocked(st->cands, cmp_fn, cmp_in, cbData, &pos);

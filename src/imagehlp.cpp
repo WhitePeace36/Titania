@@ -643,6 +643,7 @@ static bool parse_pe_from(uint64_t file_size, ReadFn &&read_at, PeInfo &pe, bool
     }
 
     if (load_sections && fh.NumberOfSections > 0) {
+        if (!tt::try_vec_grow(pe.sections, fh.NumberOfSections)) return false;
         pe.sections.resize(fh.NumberOfSections);
         if (!read_at(sections_off64, pe.sections.data(), (size_t)sec_bytes)) return false;
     }

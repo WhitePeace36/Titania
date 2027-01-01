@@ -798,11 +798,11 @@ static bool parse_tensor_desc(const DML_TENSOR_DESC *td, TensorInfo *out)
 {
     if (!td || !tt_probe_read_obj(td)) return false;
     DML_TENSOR_DESC hdr = {};
-    memcpy(&hdr, td, sizeof(hdr));
+    if (!tt_peek_copy(&hdr, td, sizeof(hdr))) return false;
     if (hdr.Type != DML_TENSOR_TYPE_BUFFER || !hdr.Desc) return false;
     if (!tt_probe_read_obj(static_cast<const DML_BUFFER_TENSOR_DESC *>(hdr.Desc))) return false;
     DML_BUFFER_TENSOR_DESC bd = {};
-    memcpy(&bd, hdr.Desc, sizeof(bd));
+    if (!tt_peek_copy(&bd, hdr.Desc, sizeof(bd))) return false;
 
     size_t eb = dtype_bytes(bd.DataType);
     if (eb == 0 || bd.DimensionCount == 0 || bd.DimensionCount > 8 || !bd.Sizes) return false;
@@ -811,17 +811,21 @@ static bool parse_tensor_desc(const DML_TENSOR_DESC *td, TensorInfo *out)
 
     out->present = true;
     out->dtype = bd.DataType;
+    if (!tt::try_vec_grow(out->sizes, bd.DimensionCount)) return false;
     out->sizes.resize(bd.DimensionCount);
-    memcpy(out->sizes.data(), bd.Sizes, bd.DimensionCount * sizeof(UINT32));
+    if (!tt_peek_copy(out->sizes.data(), bd.Sizes, bd.DimensionCount * sizeof(UINT32))) return false;
 
     UINT64 count = 1;
     for (UINT32 d : out->sizes) {
         if (d == 0) return false;
         if (__builtin_mul_overflow(count, (UINT64)d, &count)) return false;
     }
+    if (!tt::try_vec_grow(out->strides, bd.DimensionCount)) return false;
     out->strides.resize(bd.DimensionCount);
     if (bd.Strides) {
-        for (UINT32 i = 0; i < bd.DimensionCount; ++i) out->strides[i] = bd.Strides[i];
+        UINT32 raw_strides[8] = {};
+        if (!tt_peek_copy(raw_strides, bd.Strides, bd.DimensionCount * sizeof(UINT32))) return false;
+        for (UINT32 i = 0; i < bd.DimensionCount; ++i) out->strides[i] = raw_strides[i];
     } else {
         UINT64 stride = 1;
         for (int i = (int)bd.DimensionCount - 1; i >= 0; --i) {

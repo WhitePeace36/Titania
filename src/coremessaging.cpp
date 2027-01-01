@@ -3801,13 +3801,14 @@ constexpr NTSTATUS BI_NOT_FOUND = (NTSTATUS)0xC0000225;
 
 static bool bi_str_ok(const WCHAR *s)
 {
-    size_t n = 0;
-    return s && tt_safe_cwcsnlen(s, 32768, &n) && n;
+    std::u16string snap;
+    return s && tt_peek_guest_wstr(s, snap) && !snap.empty();
 }
 static bool bi_sid_ok(const void *sid)   /* SID: Revision 1, at most 15 sub-authorities */
 {
-    const BYTE *b = (const BYTE *)sid;
-    return b && tt_mem_readable(b, 8) && b[0] == 1 && b[1] <= 15 && tt_mem_readable(b, 8u + 4u * b[1]);
+    BYTE hdr[8];
+    if (!sid || !tt_peek_copy(hdr, sid, sizeof(hdr))) return false;
+    return hdr[0] == 1 && hdr[1] <= 15 && tt_mem_readable(sid, 8u + 4u * hdr[1]);
 }
 static bool bi_guid_ok(const GUID *id) { return id && tt_mem_readable(id, sizeof(*id)); }
 static bool bi_data_ok(const void *data, DWORD len) { return !len || (data && tt_mem_readable(data, len)); }

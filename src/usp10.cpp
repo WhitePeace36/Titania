@@ -1388,9 +1388,11 @@ usp_cache *create_cache(HDC hdc, const LOGFONT_RAW &lf, const TEXTMETRICW_ &tm)
     for (ULONG tag : want) {
         DWORD len = gdi.GetFontData ? gdi.GetFontData(hdc, tag, 0, nullptr, 0) : 0xFFFFFFFF;
         if (len == 0xFFFFFFFF || !len) continue;
-        std::vector<uint8_t> &t = c->tables[tag];
+        std::vector<uint8_t> t;
+        if (!tt::try_vec_grow(t, len)) continue;
         t.resize(len);
-        if (gdi.GetFontData(hdc, tag, 0, t.data(), len) != len) c->tables.erase(tag);
+        if (gdi.GetFontData(hdc, tag, 0, t.data(), len) == len && tt::try_hash_insert_probe(c->tables))
+            c->tables.emplace(tag, std::move(t));
     }
     pick_cmap(c);
     auto head = c->tables.find(TAG('h','e','a','d'));

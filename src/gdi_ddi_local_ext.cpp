@@ -25,6 +25,7 @@
  */
 #include "titania.h"
 #include "util/k32_alloc.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "gdi_internal.h"
@@ -500,7 +501,10 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
             *err_out = nt_probe_to_win32(pst);
             return false;
         }
-        memcpy(core_words, (const uint8_t *)pbmi + 4, sizeof core_words);
+        if (!tt_peek_copy(core_words, (const uint8_t *)pbmi + 4, sizeof core_words)) {
+            *err_out = ERROR_NOACCESS;
+            return false;
+        }
         bpp = core_words[3];
         is_core = true;
         table_off = 12u;
@@ -510,7 +514,10 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
             *err_out = nt_probe_to_win32(pst);
             return false;
         }
-        memcpy(&hdr, pbmi, sizeof hdr);
+        if (!tt_peek_copy(&hdr, pbmi, sizeof hdr)) {
+            *err_out = ERROR_NOACCESS;
+            return false;
+        }
         hdr.biSize = bsz;
         bpp = hdr.biBitCount;
         comp = hdr.biCompression;
@@ -536,8 +543,16 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
         *err_out = nt_probe_to_win32(pst);
         return false;
     }
+    if (!tt::try_vec_grow(snap, total_bytes)) {
+        *err_out = ERROR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
     snap.resize(total_bytes);
-    memcpy(snap.data(), pbmi, total_bytes);
+    if (!tt_peek_copy(snap.data(), pbmi, total_bytes)) {
+        snap.clear();
+        *err_out = ERROR_NOACCESS;
+        return false;
+    }
     if (is_core) {
         memcpy(snap.data(), &bsz, sizeof bsz);
         memcpy(snap.data() + 4, core_words, sizeof core_words);

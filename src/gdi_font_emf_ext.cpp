@@ -591,12 +591,15 @@ void prune_stale_spool_docs()
     {
         tt::ScopedLock l(g_font_emf_lock);
         if (g_emf_spools.empty()) return;
-        snap.reserve(g_emf_spools.size());
+        if (!tt::try_vec_grow(snap, g_emf_spools.size())) return;
         for (const auto &kv : g_emf_spools) snap.push_back({ kv.first, kv.second.gen });
     }
     std::vector<std::pair<HANDLE, uint64_t>> dead;
     for (const auto &p : snap) {
-        if (!is_valid_spool_handle(p.first)) dead.push_back(p);
+        if (!is_valid_spool_handle(p.first)) {
+            if (!tt::try_vec_grow(dead, dead.size() + 1u)) break;
+            dead.push_back(p);
+        }
     }
     if (dead.empty()) return;
     std::vector<HGDIOBJ> to_del_pages;
@@ -606,6 +609,11 @@ void prune_stale_spool_docs()
         for (const auto &p : dead) {
             auto it = g_emf_spools.find(p.first);
             if (it == g_emf_spools.end() || it->second.gen != p.second) continue;
+            size_t need_pages = 0;
+            if ((it->second.active_rec_dc && !tt::try_vec_grow(to_del_dcs, to_del_dcs.size() + 1u)) ||
+                !tt::checked_add(to_del_pages.size(), it->second.pages.size(), &need_pages) ||
+                !tt::try_vec_grow(to_del_pages, need_pages))
+                break;
             if (it->second.active_rec_dc) to_del_dcs.push_back(it->second.active_rec_dc);
             for (HGDIOBJ pg : it->second.pages) to_del_pages.push_back(pg);
             g_emf_spools.erase(it);
@@ -630,7 +638,10 @@ bool probe_and_snapshot_devmode(const void *pdm, bool wide, std::vector<uint8_t>
         tt_set_last_error(probe_err(st));
         return false;
     }
-    memcpy(hdr, pdm, hdr_min);
+    if (!tt_peek_copy(hdr, pdm, hdr_min)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     WORD dmSize = 0, dmExtra = 0;
     memcpy(&dmSize, hdr + sz_off, 2);
     memcpy(&dmExtra, hdr + sz_off + 2, 2);
@@ -643,8 +654,16 @@ bool probe_and_snapshot_devmode(const void *pdm, bool wide, std::vector<uint8_t>
         tt_set_last_error(probe_err(st));
         return false;
     }
+    if (!tt::try_vec_grow(out, total)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     out.resize(total);
-    memcpy(out.data(), pdm, total);
+    if (!tt_peek_copy(out.data(), pdm, total)) {
+        out.clear();
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     /* Pin validated dmSize / dmDriverExtra to eliminate TOCTOU. */
     memcpy(out.data() + sz_off, &dmSize, 2);
     memcpy(out.data() + sz_off + 2, &dmExtra, 2);

@@ -43,6 +43,7 @@
 #include "util/owned_calls.h"
 #include "util/plain_lock.h"
 #include "util/poll_eintr.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/fiber_tls.h"
 #include "util/unwind_undo.h"
@@ -3857,20 +3858,24 @@ static WINAPI LONG tt_TitaniaClipTest(int op, void *p)
         }
         ClipMockCfgGuest g{};
         if (!tt_peek_copy(&g, p, sizeof g) || g.count > 8) return -3;
+        std::vector<MockEntryHost> staged;
+        if (!tt::try_vec_grow(staged, g.count)) return -4;
+        for (uint32_t i = 0; i < g.count; i++) {
+            MockEntryHost me;
+            if (g.entries[i].mime && !tt_peek_guest_astr(g.entries[i].mime, me.mime)) return -3;
+            me.len = g.entries[i].len;
+            me.delay_ms = g.entries[i].delay_ms;
+            me.flags = g.entries[i].flags;
+            if (!(me.flags & 4u) && g.entries[i].data && me.len) {
+                if (!tt::try_str_reset_resize(me.data, me.len)) return -4;
+                if (!tt_peek_copy(&me.data[0], g.entries[i].data, me.len)) return -3;
+            }
+            staged.push_back(std::move(me));
+        }
         {
             tt::ScopedLock ml(mock.mu);
-            mock.entries.clear();
+            mock.entries.swap(staged);
             mock.total_reads = 0;
-            for (uint32_t i = 0; i < g.count; i++) {
-                MockEntryHost me;
-                if (g.entries[i].mime) me.mime = g.entries[i].mime;
-                me.len = g.entries[i].len;
-                me.delay_ms = g.entries[i].delay_ms;
-                me.flags = g.entries[i].flags;
-                if (!(me.flags & 4u) && g.entries[i].data && me.len)
-                    me.data.assign(g.entries[i].data, me.len);
-                mock.entries.push_back(std::move(me));
-            }
         }
         tt_wl_clip_set_test_reader([](const char *mime, tt::TryBuf &out, int timeout_ms, size_t cap) -> bool {
             uint32_t delay_ms = 0, flags = 0, len = 0, call_num = 0;

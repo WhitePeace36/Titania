@@ -670,21 +670,12 @@ constexpr ULONG RTL_QREG_NOEXPAND   = 0x00000010u;
 constexpr ULONG RTL_QREG_DIRECT     = 0x00000020u;
 constexpr ULONG RTL_QREG_DELETE     = 0x00000040u;
 
-static bool probe_guest_wstr(const WCHAR *s, size_t *out_len, NTSTATUS *pst)
+static bool probe_guest_wstr(const WCHAR *s, std::u16string &out, NTSTATUS *pst)
 {
-    if ((uintptr_t)s > tt_probe_user_max()) {
-        if (pst) *pst = ST_ACCESS_VIOLATION;
-        return false;
-    }
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 32768, &len) || len >= 32768) {
-        if (pst) *pst = ST_ACCESS_VIOLATION;
-        return false;
-    }
-    if (!tt_probe_read_range(s, (len + 1) * sizeof(WCHAR), pst))
-        return false;
-    *out_len = len;
-    return true;
+    tt_probe_str_status st = tt_peek_cstr_u16(s, out, SIZE_MAX, true);
+    if (st == TT_PROBE_STR_OK) return true;
+    if (pst) *pst = (st == TT_PROBE_STR_OOM) ? ST_NO_MEMORY : ST_ACCESS_VIOLATION;
+    return false;
 }
 
 static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out)
@@ -701,14 +692,13 @@ static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out
     }
     out = base;
     if (path) {
-        size_t len = 0;
+        std::u16string p;
         NTSTATUS pst = ST_SUCCESS;
-        if (!probe_guest_wstr(path, &len, &pst)) return pst;
+        if (!probe_guest_wstr(path, p, &pst)) return pst;
         size_t base_len = out.size(), total = 0;
-        if (!tt::checked_add(base_len, len, &total) || total > 32767u) return ST_INVALID_PARAMETER;
+        if (!tt::checked_add(base_len, p.size(), &total)) return ST_INVALID_PARAMETER;
         if (!tt::try_str_reserve(out, total)) return ST_NO_MEMORY;
-        out.resize(total);
-        if (len && !tt_peek_copy(&out[base_len], path, len * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+        out.append(p);
         if ((rel & 0xFFu) == RTL_REG_USER && !out.empty() && out[0] == u'\\')
             out.erase(0, 1);
     }
@@ -1329,12 +1319,15 @@ static WINAPI NTSTATUS tt_RtlCreateRegistryKey(ULONG rel, WCHAR *path)
 static WINAPI NTSTATUS tt_RtlDeleteRegistryValue(ULONG rel, const WCHAR *path, const WCHAR *value_name)
 {
     LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
-    size_t vlen = 0;
+    std::u16string vname;
     NTSTATUS pst = ST_SUCCESS;
-    if (value_name && !probe_guest_wstr(value_name, &vlen, &pst)) return pst;
+    if (value_name) {
+        if (!probe_guest_wstr(value_name, vname, &pst)) return pst;
+        if (vname.size() > 32767u) return ST_INVALID_PARAMETER;
+    }
     UNICODE_STRING vs = {};
-    vs.Length = vs.MaximumLength = (USHORT)(vlen * 2);
-    vs.Buffer = (WCHAR *)value_name;
+    vs.Length = vs.MaximumLength = (USHORT)(vname.size() * 2);
+    vs.Buffer = value_name ? (WCHAR *)vname.c_str() : nullptr;
     if (rel & RTL_REG_HANDLE) return tt_nt_delete_value_key_internal((HANDLE)path, &vs);
     HANDLE hk = nullptr;
     NTSTATUS st = open_reg_rel(rel, path, &hk, false, 0x0002u /* KEY_SET_VALUE */);
@@ -1348,12 +1341,15 @@ static WINAPI NTSTATUS tt_RtlWriteRegistryValue(ULONG rel, const WCHAR *path, co
     ULONG type, void *data, ULONG len)
 {
     LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
-    size_t nlen = 0;
+    std::u16string vname;
     NTSTATUS pst = ST_SUCCESS;
-    if (name && !probe_guest_wstr(name, &nlen, &pst)) return pst;
+    if (name) {
+        if (!probe_guest_wstr(name, vname, &pst)) return pst;
+        if (vname.size() > 32767u) return ST_INVALID_PARAMETER;
+    }
     UNICODE_STRING vs = {};
-    vs.Length = vs.MaximumLength = (USHORT)(nlen * 2);
-    vs.Buffer = (WCHAR *)name;
+    vs.Length = vs.MaximumLength = (USHORT)(vname.size() * 2);
+    vs.Buffer = name ? (WCHAR *)vname.c_str() : nullptr;
     if (rel & RTL_REG_HANDLE) return tt_nt_set_value_key_internal((HANDLE)path, &vs, 0, type, data, len, true);
     HANDLE hk = nullptr;
     NTSTATUS st = open_reg_rel(rel, path, &hk, false, 0x0002u /* KEY_SET_VALUE */);
@@ -1684,10 +1680,11 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (q.Flags & RTL_QREG_SUBKEY) {
                 h = nullptr;
                 if (!q.Name) { ret = ST_INVALID_PARAMETER; break; }
-                size_t slen = 0;
+                std::u16string sub;
                 NTSTATUS pst = ST_SUCCESS;
-                if (!probe_guest_wstr(q.Name, &slen, &pst)) { ret = pst; break; }
-                UNICODE_STRING sub_us = make_ustr((USHORT)(slen * 2), (USHORT)(slen * 2), (WCHAR *)q.Name);
+                if (!probe_guest_wstr(q.Name, sub, &pst)) { ret = pst; break; }
+                if (sub.size() > 32767u) { ret = ST_INVALID_PARAMETER; break; }
+                UNICODE_STRING sub_us = make_ustr((USHORT)(sub.size() * 2), (USHORT)(sub.size() * 2), (WCHAR *)sub.c_str());
                 OA_ oa = {};
                 oa.Length = sizeof(OA_);
                 oa.RootDirectory = topkey;
@@ -1742,10 +1739,11 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             }
             if (count == 0 && (q.Flags & RTL_QREG_REQUIRED)) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
         } else {
-            size_t nlen = 0;
+            std::u16string vname;
             NTSTATUS pst = ST_SUCCESS;
-            if (!probe_guest_wstr(q.Name, &nlen, &pst)) { ret = pst; break; }
-            UNICODE_STRING vn = make_ustr((USHORT)(nlen * 2), (USHORT)(nlen * 2), (WCHAR *)q.Name);
+            if (!probe_guest_wstr(q.Name, vname, &pst)) { ret = pst; break; }
+            if (vname.size() > 32767u) { ret = ST_INVALID_PARAMETER; break; }
+            UNICODE_STRING vn = make_ustr((USHORT)(vname.size() * 2), (USHORT)(vname.size() * 2), (WCHAR *)vname.c_str());
             ULONG need = 0;
             NTSTATUS qs = tt_nt_query_value_key_internal(h, &vn, 1 /* KeyValueFullInformation */, buf, (ULONG)buf_cap, &need);
             if (qs == ST_BUFFER_OVERFLOW || qs == ST_BUFFER_TOO_SMALL) {

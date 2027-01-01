@@ -2480,7 +2480,10 @@ public:
     WINAPI __attribute__((noinline, cold)) BYTE *get_buffer_wrap_ms(UINT32 n)
     {
         size_t need = (size_t)n * fmt_.block;
-        if (staging_.size() < need) staging_.resize(need);
+        if (staging_.size() < need) {
+            if (!tt::try_vec_grow(staging_, need)) return nullptr;
+            staging_.resize(need);
+        }
         return staging_.data();
     }
     WINAPI __attribute__((noinline, cold)) void release_buffer_copy_ms(UINT32 n, DWORD flags)
@@ -2504,7 +2507,10 @@ public:
             if (__builtin_expect(n > bufsize_ - held_, 0)) return AUDCLNT_E_BUFFER_TOO_LARGE;
             if (__builtin_expect(!n, 0)) return S_OK;
             if (__builtin_expect(wpos_ + n <= bufsize_, 1)) p = ring_ + (size_t)wpos_ * fmt_.block;
-            else p = get_buffer_wrap_ms(n);   /* wraps: hand out a contiguous copy */
+            else {
+                p = get_buffer_wrap_ms(n);   /* wraps: hand out a contiguous copy */
+                if (__builtin_expect(!p, 0)) return E_OUTOFMEMORY;
+            }
             getbuf_ptr_ = p;
             getbuf_pending_ = true; getbuf_frames_ = n;
         }
@@ -2534,7 +2540,10 @@ public:
     WINAPI __attribute__((noinline, cold)) BYTE *cap_buffer_wrap_ms(UINT32 rpos, UINT32 n)
     {
         size_t need = (size_t)n * fmt_.block;
-        if (staging_.size() < need) staging_.resize(need);
+        if (staging_.size() < need) {
+            if (!tt::try_vec_grow(staging_, need)) return nullptr;
+            staging_.resize(need);
+        }
         UINT32 first = bufsize_ - rpos;
         memcpy(staging_.data(), ring_ + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
         memcpy(staging_.data() + (size_t)first * fmt_.block, ring_, (size_t)(n - first) * fmt_.block);
@@ -2557,15 +2566,20 @@ public:
             else {
                 UINT32 n = period_frames_, rpos = (wpos_ + bufsize_ - held_) % bufsize_;
                 if (__builtin_expect(rpos + n <= bufsize_, 1)) getbuf_ptr_ = ring_ + (size_t)rpos * fmt_.block;
-                else getbuf_ptr_ = cap_buffer_wrap_ms(rpos, n);
-                if (!pkt_valid_) {   /* a packet released with 0 frames comes back with the same flags and positions */
-                    pkt_valid_ = true;
-                    pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
-                    discont_ = false;
-                    pkt_qpc_ = cap_end_ - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
+                else {
+                    getbuf_ptr_ = cap_buffer_wrap_ms(rpos, n);
+                    if (__builtin_expect(!getbuf_ptr_, 0)) hr = E_OUTOFMEMORY;
                 }
-                getbuf_pending_ = true; getbuf_frames_ = n;
-                od = getbuf_ptr_; ofr = n; ofl = pkt_flags_; odev = read_pos_; oqpc = pkt_qpc_;
+                if (hr == S_OK) {
+                    if (!pkt_valid_) {   /* a packet released with 0 frames comes back with the same flags and positions */
+                        pkt_valid_ = true;
+                        pkt_flags_ = discont_ ? AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY : 0;
+                        discont_ = false;
+                        pkt_qpc_ = cap_end_ - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
+                    }
+                    getbuf_pending_ = true; getbuf_frames_ = n;
+                    od = getbuf_ptr_; ofr = n; ofl = pkt_flags_; odev = read_pos_; oqpc = pkt_qpc_;
+                }
             }
         }
         if (__builtin_expect(hr == AUDCLNT_E_OUT_OF_ORDER, 0)) return hr;   /* outputs other than data stay untouched, like Windows */

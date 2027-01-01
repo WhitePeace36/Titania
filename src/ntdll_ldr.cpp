@@ -714,10 +714,11 @@ static NTSTATUS build_search_path(bool exe_mode, const WCHAR *exe_name, WCHAR **
     bool include_cwd = true;
     bool safe_mode = !exe_mode && (__atomic_load_n(&g_path_safe_mode, __ATOMIC_ACQUIRE) != 0);
     if (exe_mode && exe_name) {
-        size_t n = 0;
-        if (!tt_safe_wcsnlen(exe_name, 32768, &n)) return (NTSTATUS)0xC0000005;
-        bool has_slash = false;
-        for (size_t i = 0; i < n; i++) if (exe_name[i] == '\\') { has_slash = true; break; }
+        std::u16string exe_snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(exe_name, exe_snap, false, &oom))
+            return oom ? ST_NO_MEMORY : (NTSTATUS)0xC0000005;
+        bool has_slash = (exe_snap.find(u'\\') != std::u16string::npos);
         if (!has_slash && genv) {
             static const char16_t kNoCwd[] = u"NoDefaultCurrentDirectoryInExePath";
             if (genv((const WCHAR *)kNoCwd, nullptr, 0) > 0 || tt_get_last_error() != ERROR_ENVVAR_NOT_FOUND)

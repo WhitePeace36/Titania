@@ -4037,11 +4037,16 @@ static WINAPI NTSTATUS tt_RtlQueryActivationContextApplicationSettings(DWORD fla
     if (retlen && !tt_probe_write_range(retlen, sizeof(SIZE_T), &pst)) return pst;
     if (size > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
     if (buf && size && !tt_probe_write_range(buf, size * sizeof(WCHAR), &pst)) return pst;
-    size_t nlen = 0;
-    if (ns && (!tt_safe_wcsnlen(ns, 32768, &nlen) || nlen >= 32768)) return (NTSTATUS)0xC0000005;
-    if (name && (!tt_safe_wcsnlen(name, 32768, &nlen) || nlen >= 32768)) return (NTSTATUS)0xC0000005;
+    std::u16string ns_s, name_s;
+    bool oom = false;
+    if (ns && !tt_peek_guest_wstr(ns, ns_s, false, &oom))
+        return oom ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC0000005;
+    if (name && !tt_peek_guest_wstr(name, name_s, false, &oom))
+        return oom ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC0000005;
     DWORD saved = tt_get_last_error();
-    BOOL ok = tt_QueryActCtxSettingsW(flags, (HANDLE)h, ns, name, buf, size, retlen);
+    BOOL ok = tt_QueryActCtxSettingsW(flags, (HANDLE)h,
+        ns ? (const WCHAR *)ns_s.c_str() : nullptr,
+        name ? (const WCHAR *)name_s.c_str() : nullptr, buf, size, retlen);
     DWORD err = tt_get_last_error();
     tt_set_last_error(saved);
     return ok ? 0 : actctx_err_to_nt(err);

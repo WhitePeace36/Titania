@@ -652,15 +652,15 @@ std::u16string temp_hive_name(void)
     GetTempPathW_t gtp = (GetTempPathW_t)tt_cached_builtin(&s1, "kernel32", "GetTempPathW");
     CreateFileW_t cf = (CreateFileW_t)tt_cached_builtin(&s2, "kernel32", "CreateFileW");
     if (!gtp || !cf) return std::u16string();
-    std::u16string dir(260, u'\0');
+    std::u16string dir;
+    if (!tt::try_str_reset_resize(dir, 260)) return std::u16string();
     DWORD n = 0;
     for (int tries = 0; tries < 4; tries++) {
         DWORD cap = (DWORD)dir.size();
         n = gtp(cap, (WCHAR *)dir.data());
         if (!n) return std::u16string();
         if (n < cap) break;
-        if (n > 32768u) return std::u16string();
-        dir.resize((size_t)n + 1u);
+        if (n == UINT32_MAX || !tt::try_str_reset_resize(dir, (size_t)n + 1u)) return std::u16string();
     }
     if (!n || n >= dir.size()) return std::u16string();
     dir.resize(n);

@@ -2198,8 +2198,15 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
                                      UINT nout, const MFT_REGISTER_TYPE_INFO_ *out, IMFAttributes_ *attrs)
 {
     (void)attrs;
-    size_t name_len = 0, in_bytes = 0, out_bytes = 0;
-    if (name && !tt_safe_cwcsnlen(name, 32768, &name_len)) return E_POINTER;
+    size_t name_bytes = 0, in_bytes = 0, out_bytes = 0;
+    std::u16string name_snap;
+    bool oom = false;
+    if (name) {
+        if (!tt_peek_guest_wstr(name, name_snap, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (!tt::checked_mul(name_snap.size() + 1u, sizeof(WCHAR), &name_bytes) || name_bytes > UINT32_MAX)
+            return E_INVALIDARG;
+    }
     if (nin && in) {
         if (!tt::checked_mul((size_t)nin, sizeof(*in), &in_bytes) || in_bytes > UINT32_MAX) return E_INVALIDARG;
         if (!tt_mem_readable(in, in_bytes)) return E_POINTER;
@@ -2221,7 +2228,7 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
     if (cr) return (cr == 5 || cr == 19) ? (HRESULT)0x80070005 : (HRESULT)(0x80070000 | (cr & 0xFFFF));   /* E_ACCESSDENIED on ro/denied HKLM */
     static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 }, out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 },
                        flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
-    if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name, (DWORD)((name_len + 1) * sizeof(WCHAR)));
+    if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name_snap.c_str(), (DWORD)name_bytes);
     if (nin && in) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, (DWORD)in_bytes);
     if (nout && out) setv(k, out_types, 0, 3, (const BYTE *)out, (DWORD)out_bytes);
     setv(k, flagsv, 0, 4 /* REG_DWORD */, (const BYTE *)&flags, 4);

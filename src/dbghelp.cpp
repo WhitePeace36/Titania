@@ -580,6 +580,7 @@ bool peek_pe_sections(const void *base, std::vector<IMAGE_SECTION_HEADER> &out, 
     size_t bytes = (size_t)fh.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
     if (!tt::checked_add<uintptr_t>(nt_addr, 24u + (uintptr_t)fh.SizeOfOptionalHeader, &sec_addr) ||
         !tt::checked_add<uintptr_t>(sec_addr, bytes, &sec_end)) return false;
+    if (!tt::try_vec_grow(out, fh.NumberOfSections)) return false;
     out.resize(fh.NumberOfSections);
     if (!tt_peek_copy(out.data(), (const void *)sec_addr, bytes)) { out.clear(); return false; }
     return true;

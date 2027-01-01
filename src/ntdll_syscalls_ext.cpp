@@ -866,7 +866,7 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
     NTSTATUS st = 0;
     if (!probe_rd(src, sizeof *src, &st)) return st;
     PORT_MESSAGE_ h32{};
-    memcpy(&h32, src, sizeof h32);
+    if (!tt_peek_copy(&h32, src, sizeof h32)) return ST_ACCESS_VIOLATION;
     USHORT dlen = h32.u1.s1.DataLength;
     USHORT tlen = h32.u1.s1.TotalLength;
 #if !TT_64
@@ -874,7 +874,7 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
         if (tlen > max_len) return ST_INVALID_PARAMETER;
         if (!probe_rd(src, sizeof(PORT_MESSAGE64_), &st)) return st;
         PORT_MESSAGE64_ h64{};
-        memcpy(&h64, src, sizeof h64);
+        if (!tt_peek_copy(&h64, src, sizeof h64)) return ST_ACCESS_VIOLATION;
         out.hdr.u1.s1.DataLength = dlen;
         out.hdr.u1.s1.TotalLength = tlen;
         out.hdr.u2.ZeroInit = h64.u2.ZeroInit;
@@ -885,8 +885,9 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
         out.is_msg64 = true;
         if (dlen) {
             if (!probe_rd((const BYTE *)src + sizeof(PORT_MESSAGE64_), dlen, &st)) return st;
+            if (!tt::try_vec_grow(out.payload, dlen)) return ST_NO_MEMORY;
             out.payload.resize(dlen);
-            memcpy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE64_), dlen);
+            if (!tt_peek_copy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE64_), dlen)) return ST_ACCESS_VIOLATION;
         }
         return ST_OK;
     }
@@ -897,8 +898,9 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
     if (tlen > max_len) return ST_INVALID_PARAMETER;
     if (dlen) {
         if (!probe_rd((const BYTE *)src + sizeof(PORT_MESSAGE_), dlen, &st)) return st;
+        if (!tt::try_vec_grow(out.payload, dlen)) return ST_NO_MEMORY;
         out.payload.resize(dlen);
-        memcpy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE_), dlen);
+        if (!tt_peek_copy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE_), dlen)) return ST_ACCESS_VIOLATION;
     }
     return ST_OK;
 }
@@ -907,7 +909,7 @@ NTSTATUS copy_alpc_send_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg
 {
     NTSTATUS st = 0;
     PORT_MESSAGE_ hdr{};
-    memcpy(&hdr, src, sizeof hdr);
+    if (!tt_peek_copy(&hdr, src, sizeof hdr)) return ST_ACCESS_VIOLATION;
     USHORT dlen = hdr.u1.s1.DataLength;
 #if TT_64
     USHORT tlen = hdr.u1.s1.TotalLength;
@@ -926,8 +928,9 @@ NTSTATUS copy_alpc_send_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg
     out.is_msg64 = false;
     if (dlen) {
         if (!probe_rd((const BYTE *)src + sizeof(PORT_MESSAGE_), dlen, &st)) return st;
+        if (!tt::try_vec_grow(out.payload, dlen)) return ST_NO_MEMORY;
         out.payload.resize(dlen);
-        memcpy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE_), dlen);
+        if (!tt_peek_copy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE_), dlen)) return ST_ACCESS_VIOLATION;
     }
     return ST_OK;
 }
