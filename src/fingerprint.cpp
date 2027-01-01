@@ -61,7 +61,7 @@ static T cache_once(T *&slot, Fn &&fn)
 {
     if (T *p = __atomic_load_n(&slot, __ATOMIC_ACQUIRE)) return *p;
     T val = fn();
-    T *n = new (std::nothrow) T(val);
+    T *n = new (std::nothrow) T(std::move(val));
     if (!n) return val;
     T *expected = nullptr;
     if (!__atomic_compare_exchange_n(&slot, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {

@@ -746,7 +746,7 @@ public:
             topo_ = std::move(nr);
         }
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFTopologyNodeAttributeEditor });
     }
@@ -897,7 +897,7 @@ public:
         delete self;
     }
     ~SourceTopologyProvider() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMediaSourceTopologyProvider });
     }
@@ -957,7 +957,7 @@ class RealTimeClientExIface final : public IMFRealTimeClientEx_ {
     RealTimeClient *rt_;
 public:
     explicit RealTimeClientExIface(RealTimeClient *r) : rt_(r) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI RegisterThreadsEx(DWORD *task_index, const WCHAR *classname, LONG basepriority) override;
@@ -976,7 +976,7 @@ public:
     RealTimeClientExIface ex_{ this };
 
     explicit RealTimeClient(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
@@ -1015,7 +1015,7 @@ public:
         return S_OK;
     }
 };
-HRESULT WINAPI RealTimeClientExIface::QueryInterface(const GUID &iid, void **out) { return rt_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP RealTimeClientExIface::QueryInterface(const GUID &iid, void **out) { return rt_->QueryInterface(iid, out); }
 ULONG WINAPI RealTimeClientExIface::AddRef() { return rt_->AddRef(); }
 ULONG WINAPI RealTimeClientExIface::Release() { return rt_->Release(); }
 HRESULT WINAPI RealTimeClientExIface::RegisterThreadsEx(DWORD *task_index, const WCHAR *classname, LONG basepriority)
@@ -1796,7 +1796,7 @@ public:
         delete self;
     }
     tt::ComBoxNode<IMFTimedTextNotify_> *detach_notify() noexcept { return notify_.detach(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFTimedText });
     }
@@ -2754,7 +2754,7 @@ public:
 class MediaEngineExtension final : public AggCom<MediaEngineExtension, IMFMediaEngineExtension_> {
 public:
     explicit MediaEngineExtension(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMediaEngineExtension });
     }
@@ -2812,7 +2812,7 @@ class MediaEngineSrcElements final : public AggCom<MediaEngineSrcElements, IMFMe
     std::vector<Elem> elems_;
 public:
     explicit MediaEngineSrcElements(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMediaEngineSrcElements });
     }
@@ -2871,7 +2871,7 @@ class MediaEngineAudioEndpointId final : public AggCom<MediaEngineAudioEndpointI
     std::u16string endpoint_;
 public:
     explicit MediaEngineAudioEndpointId(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMediaEngineAudioEndpointId });
     }
@@ -2916,7 +2916,7 @@ class ByteStreamBuffering final : public AggCom<ByteStreamBuffering, IMFByteStre
     bool enabled_ = false;
 public:
     explicit ByteStreamBuffering(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFByteStreamBuffering });
     }
@@ -2945,7 +2945,7 @@ class ByteStreamTimeSeek final : public AggCom<ByteStreamTimeSeek, IMFByteStream
     QWORD start_ = 0, stop_ = 0, dur_ = 0;
 public:
     explicit ByteStreamTimeSeek(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFByteStreamTimeSeek });
     }
@@ -2984,7 +2984,7 @@ public:
 class ByteStreamCacheControl final : public AggCom<ByteStreamCacheControl, IMFByteStreamCacheControl_> {
 public:
     explicit ByteStreamCacheControl(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFByteStreamCacheControl });
     }
@@ -2997,7 +2997,7 @@ class SampleOutputStream final : public AggCom<SampleOutputStream, IMFSampleOutp
     bool closed_ = false;
 public:
     SampleOutputStream(tt::IUnknown *owner, IMFByteStream_ *bs) : AggCom(owner), bs_(bs) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFSampleOutputStream });
     }
@@ -3090,7 +3090,7 @@ class StreamingSinkConfig final : public AggCom<StreamingSinkConfig, IMFStreamin
     QWORD seek_offset_ = 0;
 public:
     explicit StreamingSinkConfig(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFStreamingSinkConfig });
     }
@@ -3110,7 +3110,7 @@ class AudioPolicy final : public AggCom<AudioPolicy, IMFAudioPolicy_> {
     std::u16string icon_path_;
 public:
     explicit AudioPolicy(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFAudioPolicy });
     }
@@ -3324,7 +3324,7 @@ class MetadataProvider final : public AggCom<MetadataProvider, IMFMetadataProvid
 public:
     explicit MetadataProvider(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
     ~MetadataProvider() { for (auto &kv : by_stream_) kv.second->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFMetadataProvider });
     }
@@ -3393,7 +3393,7 @@ public:
         delete self;
     }
     ~VideoProcessorControl() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFVideoProcessorControl, &IID_IMFVideoProcessorControl2, &IID_IMFVideoProcessorControl3 });
     }
@@ -3521,7 +3521,7 @@ class QualityAdviseLimitsIface final : public IMFQualityAdviseLimits_ {
     QualityAdvise *q_;
 public:
     explicit QualityAdviseLimitsIface(QualityAdvise *q) : q_(q) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetMaximumDropMode(DWORD *mode) override;
@@ -3537,7 +3537,7 @@ public:
     QualityAdviseLimitsIface limits_{ this };
 
     explicit QualityAdvise(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_com_qi_publish(out, nullptr)) return E_POINTER;
         GUID g{};
@@ -3593,7 +3593,7 @@ public:
         return S_OK;
     }
 };
-HRESULT WINAPI QualityAdviseLimitsIface::QueryInterface(const GUID &iid, void **out) { return q_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP QualityAdviseLimitsIface::QueryInterface(const GUID &iid, void **out) { return q_->QueryInterface(iid, out); }
 ULONG WINAPI QualityAdviseLimitsIface::AddRef() { return q_->AddRef(); }
 ULONG WINAPI QualityAdviseLimitsIface::Release() { return q_->Release(); }
 HRESULT WINAPI QualityAdviseLimitsIface::GetMaximumDropMode(DWORD *mode)
@@ -3630,7 +3630,7 @@ public:
         delete self;
     }
     ~ClockConsumer() { pthread_mutex_destroy(&lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return agg_qi(iid, out, { &IID_IMFClockConsumer });
     }
