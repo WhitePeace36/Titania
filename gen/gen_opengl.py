@@ -24,7 +24,7 @@ SKIP_TYPES = ("GLVULKANPROCNV", "GLDEBUGPROC")   # Vulkan interop returns a host
 # Blocking wait/sync commands (or wrappers that block on software semaphores) must remain suspendable
 # so SuspendThread does not stall on waiting threads.
 BLOCKING = {
-    "glFinish", "glClientWaitSync", "glWaitSync",
+    "glClear", "glFlush", "glFinish", "glClientWaitSync", "glWaitSync",
     "glWaitSemaphoreEXT", "glSignalSemaphoreEXT",
     "glImportMemoryWin32HandleEXT", "glImportMemoryWin32NameEXT",
     "glImportSemaphoreWin32HandleEXT", "glImportSemaphoreWin32NameEXT",

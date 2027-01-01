@@ -27,6 +27,7 @@
 #include <d2d1_1.h>
 #include <d2d1effects.h>
 #include <dwrite_3.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -198,6 +199,39 @@ static void test_dwrite(void)
         if (advs) VirtualFree(advs, 0, MEM_RELEASE);
         if (offs) VirtualFree(offs, 0, MEM_RELEASE);
         if (gprops) VirtualFree(gprops, 0, MEM_RELEASE);
+
+        /* 1d2. CreateAlphaTexture extreme INT_MAX/INT_MIN rect with non-empty glyph (no int32 narrowing OOB) */
+        {
+            UINT32 cpA = 'A';
+            UINT16 gidA = 0;
+            if (SUCCEEDED(IDWriteFontFace_GetGlyphIndices(face, &cpA, 1, &gidA)) && gidA) {
+                FLOAT advA = 10.0f;
+                DWRITE_GLYPH_RUN runA;
+                memset(&runA, 0, sizeof(runA));
+                runA.fontFace = face;
+                runA.fontEmSize = 16.0f;
+                runA.glyphCount = 1;
+                runA.glyphIndices = &gidA;
+                runA.glyphAdvances = &advA;
+                IDWriteGlyphRunAnalysis *graA = NULL;
+                hr = IDWriteFactory3_CreateGlyphRunAnalysis(fac3, &runA, NULL, DWRITE_RENDERING_MODE1_NATURAL,
+                    DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                    0.0f, 0.0f, &graA);
+                CHECK(hr == S_OK && graA != NULL, "CreateGlyphRunAnalysis('A') hr=0x%08lx", (unsigned long)hr);
+                if (graA) {
+                    BYTE buf[8 * 8 * 3];
+                    RECT r_hi = { INT_MAX - 8, 0, INT_MAX, 8 };
+                    RECT r_lo = { INT_MIN + 8, 0, INT_MIN + 16, 8 };
+                    memset(buf, 0xA5, sizeof(buf));
+                    hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(graA, DWRITE_TEXTURE_ALIASED_1x1, &r_hi, buf, 64);
+                    CHECK(hr == S_OK && buf[0] == 0 && buf[63] == 0, "CreateAlphaTexture(INT_MAX rect) hr=0x%08lx", (unsigned long)hr);
+                    memset(buf, 0xA5, sizeof(buf));
+                    hr = IDWriteGlyphRunAnalysis_CreateAlphaTexture(graA, DWRITE_TEXTURE_ALIASED_1x1, &r_lo, buf, 64);
+                    CHECK(hr == S_OK && buf[0] == 0 && buf[63] == 0, "CreateAlphaTexture(INT_MIN rect) hr=0x%08lx", (unsigned long)hr);
+                    IDWriteGlyphRunAnalysis_Release(graA);
+                }
+            }
+        }
 
         /* 1e. FontFace / GdiInterop / Factory / InMemoryFontFileLoader fault-safe probes */
         hr = IDWriteFontFace_GetGdiCompatibleMetrics(face, 12.0f, 1.0f, (const DWRITE_MATRIX *)g_na_page, (DWRITE_FONT_METRICS *)g_ro_page);
@@ -572,11 +606,23 @@ static void test_opengl_swap(void)
         CHECK(rc != NULL, "wglCreateContext failed");
         if (rc) {
             CHECK(wglMakeCurrent(dc, rc), "wglMakeCurrent(dc, rc) failed");
-            /* Bound fast-path SwapBuffers (h_eglSwapBuffers outside tt::NoSuspend) */
+            /* glClear + glFlush + bound fast-path SwapBuffers (all outside tt::NoSuspend across eglSwapBuffers) */
+            HMODULE hgl = GetModuleHandleA("opengl32.dll");
+            typedef void (WINAPI *gl_clear_t)(unsigned int);
+            typedef void (WINAPI *gl_void_t)(void);
+            gl_clear_t pClear = hgl ? (gl_clear_t)(void *)GetProcAddress(hgl, "glClear") : NULL;
+            gl_void_t pFlush = hgl ? (gl_void_t)(void *)GetProcAddress(hgl, "glFlush") : NULL;
+            if (pClear) pClear(0x00004000u /* GL_COLOR_BUFFER_BIT */);
+            if (pFlush) pFlush();
             CHECK(SwapBuffers(dc), "SwapBuffers bound fast-path failed");
             /* Unbound slow-path SwapBuffers (CallMutex swap_bind_lock + non-nosuspend h_eglSwapBuffers) */
             CHECK(wglMakeCurrent(NULL, NULL), "wglMakeCurrent(NULL, NULL) failed");
             CHECK(SwapBuffers(dc), "SwapBuffers unbound slow-path failed");
+            /* Re-bind and exercise glClear/glFlush again after unbound swap */
+            CHECK(wglMakeCurrent(dc, rc), "wglMakeCurrent rebind failed");
+            if (pClear) pClear(0x00004000u);
+            if (pFlush) pFlush();
+            CHECK(wglMakeCurrent(NULL, NULL), "wglMakeCurrent unbind failed");
             wglDeleteContext(rc);
         }
     }

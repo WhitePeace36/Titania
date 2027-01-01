@@ -812,7 +812,7 @@ static void wrap_glGetUnsignedBytei_vEXT(GLenum target, GLuint index, GLubyte *p
 static void wrap_glClear(GLbitfield mask)
 {
     if (cur_ctx) gl_drain_cross_swap_if_pending();
-    __atomic_load_n(&real_glClear, __ATOMIC_ACQUIRE)(mask);
+    { tt::NoSuspend ns; __atomic_load_n(&real_glClear, __ATOMIC_ACQUIRE)(mask); }
     if (cur_ctx) gl_bmp_mark_dirty();
 }
 static bool gl_skip_wl_pbuf_flush();
@@ -827,7 +827,7 @@ static void wrap_glFinish(void)
 }
 static void wrap_glFlush(void)
 {
-    if (!gl_skip_wl_pbuf_flush()) __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)();
+    if (!gl_skip_wl_pbuf_flush()) { tt::NoSuspend ns; __atomic_load_n(&real_glFlush, __ATOMIC_ACQUIRE)(); }
     if (cur_ctx) {
         gl_bmp_on_flush();
         gl_present_single_buf();
@@ -1183,7 +1183,7 @@ static void wrap_glWaitSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, G
             uint64_t v = 1;
             tt_kmt_sync_wait(&sync, &v, 1, false, UINT64_MAX, true);
         }
-        { tt::NoSuspend ns; wrap_glFlush(); }
+        wrap_glFlush();
         return;
     }
     if (gl_sw_sem_is(sem)) {
@@ -1191,7 +1191,7 @@ static void wrap_glWaitSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs, G
             uint64_t v = 1;
             tt_kmt_sync_wait(&sync, &v, 1, false, UINT64_MAX, true);
         }
-        { tt::NoSuspend ns; wrap_glFlush(); }
+        wrap_glFlush();
         return;
     }
     tt::NoSuspend ns;
@@ -1205,7 +1205,6 @@ static void wrap_glSignalSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs,
             wrap_glFinish();
             tt_kmt_sync_signal(sync, 1);
         } else {
-            tt::NoSuspend ns;
             wrap_glFlush();
         }
         return;
@@ -1215,7 +1214,6 @@ static void wrap_glSignalSemaphoreEXT(GLuint sem, GLuint nb, const GLuint *bufs,
             wrap_glFinish();
             tt_kmt_sync_signal(sync, 1);
         } else {
-            tt::NoSuspend ns;
             wrap_glFlush();
         }
         return;
@@ -3823,7 +3821,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
     int interval = s->interval;
     if (!wayland || !ww) {
         pthread_mutex_unlock(&gl_lock);
-        if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
+        if (p_glFlush && cur_ctx) p_glFlush();
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
         bool rebind = !s->dead && track_size(s) && cur_draw == s && cur_ctx && !cur_ctx->is_peer;
@@ -3864,7 +3862,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
         s->preconfig_swapped = false;
         track_size(s);
         pthread_mutex_unlock(&gl_lock);
-        if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
+        if (p_glFlush && cur_ctx) p_glFlush();
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
         glsurf_unref_locked(s);
@@ -3898,7 +3896,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
         }
         track_size(s);
         pthread_mutex_unlock(&gl_lock);
-        if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
+        if (p_glFlush && cur_ctx) p_glFlush();
         gl_exchange_front_back(s);
         pthread_mutex_lock(&gl_lock);
         glsurf_unref_locked(s);
@@ -3945,7 +3943,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
         if (!s->ww) {
             track_size(s);
             pthread_mutex_unlock(&gl_lock);
-            if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
+            if (p_glFlush && cur_ctx) p_glFlush();
             gl_exchange_front_back(s);
             pthread_mutex_lock(&gl_lock);
             glsurf_unref_locked(s);
@@ -3966,7 +3964,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw, int want_iv)
             s->preconfig_swapped = false;
             track_size(s);
             pthread_mutex_unlock(&gl_lock);
-            if (p_glFlush && cur_ctx) { tt::NoSuspend ns; p_glFlush(); }
+            if (p_glFlush && cur_ctx) p_glFlush();
             gl_exchange_front_back(s);
             pthread_mutex_lock(&gl_lock);
             glsurf_unref_locked(s);

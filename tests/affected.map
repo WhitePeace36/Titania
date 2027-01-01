@@ -30458,6 +30458,7 @@ src/kernel32_vm.cpp                    ^test_h84_p1_av1_1440\b
 src/kernel32_heap.cpp                  ^test_h84_p1_av1_1440\b
 src/ntdll.cpp                          ^test_h84_p1_av1_1440\b
 tests/test_h84_p1_av1_1440.c           ^test_h84_p1_av1_1440\b
+gen/gen_opengl.py                      ^test_h84_p0_wsi1_1440\b
 src/opengl.cpp                         ^test_h84_p0_wsi1_1440\b
 src/d2d1_internal.h                    ^test_h84_p0_wsi1_1440\b
 src/d2d1_target.cpp                    ^test_h84_p0_wsi1_1440\b

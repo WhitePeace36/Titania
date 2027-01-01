@@ -1000,6 +1000,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
 
     static HRESULT run_bidi_compute(const char16_t *t, UINT32 n, UBiDiLevel para, UINT8 *expl, UINT8 *res)
     {
+        if (n > (UINT32)INT32_MAX) return E_OUTOFMEMORY;
         constexpr UINT32 kSbo = 256;
         char16_t bt_s[kSbo];
         char16_t *bt_heap = nullptr;
@@ -1022,7 +1023,6 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, DWriteTextAnalyzer2> {
         if (bidi) tc->bidi = nullptr;
         else bidi = ubidi_open();
         if (!bidi) { free(bt_heap); return E_OUTOFMEMORY; }
-        if (n > (UINT32)INT32_MAX) { free(bt_heap); return E_OUTOFMEMORY; }
         ubidi_setPara(bidi, (const UChar *)bt, (int32_t)n, para, NULL, &err);
         const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(bidi, &err) : NULL;
         if (U_SUCCESS(err) && lv) memcpy(res, lv, n);

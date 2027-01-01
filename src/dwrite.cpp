@@ -4076,8 +4076,8 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
             for (int y = 0; y < g.h; y++) {
                 int64_t ty = (int64_t)g.y + y - r.top;
                 if (ty < 0 || ty >= h) continue;
-                int x0 = (int)std::max<int64_t>(0, (int64_t)r.left - g.x);
-                int x1 = (int)std::min<int64_t>(g.w, (int64_t)r.left + w - g.x);
+                int64_t x0 = std::max<int64_t>(0, (int64_t)r.left - g.x);
+                int64_t x1 = std::min<int64_t>(g.w, (int64_t)r.left + w - g.x);
                 if (x0 >= x1) continue;
                 size_t row_bytes = (size_t)(x1 - x0) * (size_t)bpp;
                 const uint8_t *sv = g.a.get() + ((size_t)y * (size_t)g.w + (size_t)x0) * (size_t)bpp;
