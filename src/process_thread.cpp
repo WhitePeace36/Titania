@@ -2060,7 +2060,6 @@ extern void tt_retire_obj_defer_enter(void), tt_retire_obj_defer_leave(void);   
 extern WINAPI void tt_retire_obj_drain(void);   /* file.cpp */
 extern void tt_tp_drain_retired(void);   /* threadpool.cpp */
 extern void tt_state_drain_retired(void);   /* kernelbase_state_ext.cpp */
-extern void tt_temp_resume_drain_retired(void);   /* process_suspend.cpp */
 static void retire_obj_defer_undo(void *p)
 {
     if (!p) return;
@@ -2596,7 +2595,7 @@ static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
 /* GetThreadIOPendingFlag: on Windows a thread's I/O requests are queued to it, and the flag tells a thread pool whether
  * retiring the thread would cancel I/O. Titania's pending I/O belongs to the file object and completes on its worker
  * or io_uring whatever the issuing thread does, so no thread ever has I/O that depends on it: FALSE for every thread */
-static WINAPI BOOL tt_GetThreadIOPendingFlag(HANDLE h, BOOL *pending)
+static WINAPI TT_NOSP BOOL tt_GetThreadIOPendingFlag(HANDLE h, BOOL *pending)
 {
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_of_rights(h, href, &rights);
     const bool remote = !t && href && tt_thread_obj_remote(href.get());

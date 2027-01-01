@@ -81,6 +81,7 @@ extern bool tt_alpc_cl_enqueue(void *chan, const void *hdr, size_t hdr_sz, const
 #include <unordered_set>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -827,10 +828,13 @@ HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_att
 
 CLIENT_ID_ current_cid()
 {
-    typedef DWORD (WINAPI *id_fn)(void);
-    DWORD pid = ((id_fn)tt_builtin_lookup("kernel32", "GetCurrentProcessId"))();
-    DWORD tid = ((id_fn)tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
-    return { (HANDLE)(uintptr_t)pid, (HANDLE)(uintptr_t)tid };
+    if (__builtin_expect(tt_thread_has_teb(), 1)) {
+        uint8_t *teb = tt_teb();
+        DWORD pid = (DWORD)*(volatile ULONG_PTR *)(teb + TEB_ClientId);
+        DWORD tid = (DWORD)*(volatile ULONG_PTR *)(teb + TEB_ClientId + sizeof(ULONG_PTR));
+        return { (HANDLE)(uintptr_t)pid, (HANDLE)(uintptr_t)tid };
+    }
+    return { (HANDLE)(uintptr_t)tt_win_id(tt_self_pid()), (HANDLE)(uintptr_t)tt_win_id((uint32_t)syscall(SYS_gettid)) };
 }
 
 int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline)
@@ -1821,7 +1825,8 @@ static WINAPI NTSTATUS tt_NtRegisterThreadTerminatePort(HANDLE port_h)
     if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
     uint64_t created = 0, ft[3];   /* FILETIMEs */
     typedef WINAPI BOOL (*times_fn)(HANDLE, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
-    times_fn times = (times_fn)tt_builtin_lookup("kernel32", "GetThreadTimes");
+    static void *s_times;
+    times_fn times = (times_fn)tt_cached_builtin(&s_times, "kernel32", "GetThreadTimes");
     if (!times || !times((HANDLE)(LONG_PTR)-2, &created, &ft[0], &ft[1], &ft[2])) created = 0;
     tt::ScopedLock l(g_term_lock);
     if (!g_term_ports) {
@@ -2939,13 +2944,14 @@ WINAPI __attribute__((noinline, cold)) void init_nls_defaults_slow()
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, [] {
         typedef DWORD (WINAPI *glcid_t)(void);
-        auto gu = (glcid_t)tt_builtin_lookup("kernel32", "GetUserDefaultLCID");
-        auto gs = (glcid_t)tt_builtin_lookup("kernel32", "GetSystemDefaultLCID");
+        static void *s_gu, *s_gs, *s_gui;
+        auto gu = (glcid_t)tt_cached_builtin(&s_gu, "kernel32", "GetUserDefaultLCID");
+        auto gs = (glcid_t)tt_cached_builtin(&s_gs, "kernel32", "GetSystemDefaultLCID");
         DWORD ul = gu ? gu() : 0x0409;
         DWORD sl = gs ? gs() : 0x0409;
         __atomic_store_n(&g_user_lcid, ul ? ul : 0x0409, __ATOMIC_RELEASE);
         __atomic_store_n(&g_sys_lcid,  sl ? sl : 0x0409, __ATOMIC_RELEASE);
-        auto gui = (WORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetUserDefaultUILanguage");
+        auto gui = (WORD (WINAPI *)(void))tt_cached_builtin(&s_gui, "kernel32", "GetUserDefaultUILanguage");
         WORD ui = gui ? gui() : 0x0409;
         __atomic_store_n(&g_user_ui, ui, __ATOMIC_RELEASE);
         __atomic_store_n(&g_install_ui, ui, __ATOMIC_RELEASE);
@@ -3205,7 +3211,8 @@ static WINAPI NTSTATUS tt_NtGetNlsSectionPtr(ULONG type, ULONG id, void *unknown
     if (type != 11 && type != 12 && type != 14) return (NTSTATUS)0xC00000EFu; /* STATUS_INVALID_PARAMETER_1 */
     if (type == 11) {
         typedef BOOL (WINAPI *ivcp_t)(UINT);
-        auto pIVCP = (ivcp_t)tt_builtin_lookup("kernel32", "IsValidCodePage");
+        static void *s_ivcp;
+        auto pIVCP = (ivcp_t)tt_cached_builtin(&s_ivcp, "kernel32", "IsValidCodePage");
         if (!id || id == 65000 || id == 65001 || !pIVCP || !pIVCP(id))
             return (NTSTATUS)0xC0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND */
     }
@@ -3374,7 +3381,8 @@ static bool parse_driver_reg_path(const std::u16string &s, std::u16string &subke
 static NTSTATUS open_driver_reg_key(const std::u16string &subkey, HANDLE *hk_out)
 {
     typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    auto ropen = (ropen_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    static void *s_ropen;
+    auto ropen = (ropen_t)tt_cached_builtin(&s_ropen, "advapi32", "RegOpenKeyExW");
     if (!ropen) return ST_OBJECT_NAME_NOT_FOUND;
     tt_reg_system reg_sys_;
     HANDLE hk = nullptr;
@@ -3401,8 +3409,9 @@ static WINAPI NTSTATUS tt_NtLoadDriver(const UNICODE_STRING *name)
     if (st != ST_OK) { tt_set_last_error(saved_err); return st; }
     typedef LONG (WINAPI *rquery_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rclose_t)(HANDLE);
-    auto rquery = (rquery_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
-    auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    static void *s_rquery, *s_rclose;
+    auto rquery = (rquery_t)tt_cached_builtin(&s_rquery, "advapi32", "RegQueryValueExW");
+    auto rclose = (rclose_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey");
     std::string img_path;
     if (rquery) {
         tt_reg_system reg_sys_;
@@ -3451,7 +3460,8 @@ static WINAPI NTSTATUS tt_NtUnloadDriver(const UNICODE_STRING *name)
     st = open_driver_reg_key(subkey, &hk);
     if (st != ST_OK) { tt_set_last_error(saved_err); return st; }
     typedef LONG (WINAPI *rclose_t)(HANDLE);
-    if (auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey")) {
+    static void *s_rclose;
+    if (auto rclose = (rclose_t)tt_cached_builtin(&s_rclose, "advapi32", "RegCloseKey")) {
         tt_reg_system reg_sys_;
         rclose(hk);
     }
@@ -4060,7 +4070,8 @@ static WINAPI TT_NOSP NTSTATUS tt_NtTraceEvent(HANDLE logger, ULONG flags, ULONG
     if (size < 48 /* sizeof(EVENT_TRACE_HEADER) */) return ST_INVALID_PARAMETER;
     if (!probe_rd(fields, size, &st)) return st;
     typedef ULONG (WINAPI *log_t)(ULONG64, void *);
-    auto log = (log_t)tt_builtin_lookup("ntdll", "EtwLogTraceEvent");
+    static void *s_log;
+    auto log = (log_t)tt_cached_builtin(&s_log, "ntdll", "EtwLogTraceEvent");
     if (!log) return ST_NOT_IMPLEMENTED;
     KeepLastError keep;
     ULONG e = log((ULONG64)(uintptr_t)logger, (void *)fields);
@@ -4268,7 +4279,8 @@ static WINAPI NTSTATUS tt_RtlCreateUserProcess(const UNICODE_STRING *image_path,
     si.cb = sizeof si;
     struct PROC_INFO_ { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; } pi{};
     typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-    auto fn = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    static void *s_cpw;
+    auto fn = (cpw_t)tt_cached_builtin(&s_cpw, "kernel32", "CreateProcessW");
     if (!fn) return ST_NOT_IMPLEMENTED;
 
     std::vector<WCHAR> wapp(win_img.size() + 1, 0);
@@ -4371,10 +4383,10 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlWow64GetThreadContext(HANDLE thread_h, void
     NTSTATUS st = 0;
     if (!ctx || !probe_wr(ctx, 716 /* sizeof(WOW64_CONTEXT) */, &st)) return ctx ? st : ST_ACCESS_VIOLATION;
     typedef NTSTATUS (WINAPI *qit_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
-    static void *s_hk;
+    static void *s_hk, *s_fn;
     if (void *hk = tt_ntdll_hooked(&s_hk, "NtQueryInformationThread"))   /* a program's hook on it */
         return tt_hooked_nt(hk, thread_h, (ULONG)29, ctx, (ULONG)716, (ULONG *)nullptr);
-    auto fn = (qit_t)tt_builtin_lookup("ntdll", "NtQueryInformationThread");
+    auto fn = (qit_t)tt_cached_builtin(&s_fn, "ntdll", "NtQueryInformationThread");
     if (!fn) return ST_NOT_IMPLEMENTED;
     return fn(thread_h, 29 /* ThreadWow64Context */, ctx, 716, nullptr);
 }
@@ -4384,10 +4396,10 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlWow64SetThreadContext(HANDLE thread_h, cons
     NTSTATUS st = 0;
     if (!ctx || !probe_rd(ctx, 716, &st)) return ctx ? st : ST_ACCESS_VIOLATION;
     typedef NTSTATUS (WINAPI *sit_t)(HANDLE, ULONG, const void *, ULONG);
-    static void *s_hk;
+    static void *s_hk, *s_fn;
     if (void *hk = tt_ntdll_hooked(&s_hk, "NtSetInformationThread"))
         return tt_hooked_nt(hk, thread_h, (ULONG)29, ctx, (ULONG)716);
-    auto fn = (sit_t)tt_builtin_lookup("ntdll", "NtSetInformationThread");
+    auto fn = (sit_t)tt_cached_builtin(&s_fn, "ntdll", "NtSetInformationThread");
     if (!fn) return ST_NOT_IMPLEMENTED;
     return fn(thread_h, 29 /* ThreadWow64Context */, ctx, 716);
 }
@@ -4633,18 +4645,19 @@ static WINAPI NTSTATUS tt_NtWow64WriteVirtualMemory64(HANDLE h, ULONG64 addr, co
 static WINAPI NTSTATUS tt_NtWow64GetNativeSystemInformation(ULONG cls, void *buf, ULONG len, ULONG *ret)
 {
     typedef NTSTATUS (WINAPI *gnsi_t)(ULONG, void *, ULONG, ULONG *);
-    static void *s_hk;
+    static void *s_hk, *s_fn;
     if (void *hk = tt_ntdll_hooked(&s_hk, "RtlGetNativeSystemInformation")) return tt_hooked_nt(hk, cls, buf, len, ret);
-    return ((gnsi_t)tt_builtin_lookup("ntdll", "RtlGetNativeSystemInformation"))(cls, buf, len, ret);
+    auto fn = (gnsi_t)tt_cached_builtin(&s_fn, "ntdll", "RtlGetNativeSystemInformation");
+    return fn ? fn(cls, buf, len, ret) : ST_NOT_IMPLEMENTED;
 }
 #endif
 
 static WINAPI TT_NOSP NTSTATUS tt_RtlWow64SuspendThread(HANDLE thread_h, ULONG *prev_count)
 {
     typedef NTSTATUS (WINAPI *susp_t)(HANDLE, ULONG *);
-    static void *s_hk;
+    static void *s_hk, *s_fn;
     if (void *hk = tt_ntdll_hooked(&s_hk, "NtSuspendThread")) return tt_hooked_nt(hk, thread_h, prev_count);   /* a program's hook on it */
-    auto fn = (susp_t)tt_builtin_lookup("ntdll", "NtSuspendThread");
+    auto fn = (susp_t)tt_cached_builtin(&s_fn, "ntdll", "NtSuspendThread");
     return fn ? fn(thread_h, prev_count) : ST_NOT_IMPLEMENTED;
 }
 

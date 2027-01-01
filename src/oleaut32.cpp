@@ -371,7 +371,7 @@ static void civil_from_days(long z, long *y, unsigned *m, unsigned *d)
 static const long OLE_EPOCH = -25569;   /* days_from_civil(1899, 12, 30) relative to 1970-01-01 */
 struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
 
-static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
+static WINAPI TT_NOSP INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
 {
     SYSTEMTIME_ s = {};
     if (!st || !out || !tt_peek_copy(&s, st, sizeof s) || !tt_mem_writable(out, sizeof *out)) return FALSE;
@@ -386,7 +386,7 @@ static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
     DATE res = days >= 0 ? days + frac : days - frac;
     return tt_poke_copy(out, &res, sizeof res) ? TRUE : FALSE;
 }
-static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
+static WINAPI TT_NOSP INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
 {
     if (!st || !tt_mem_writable(st, sizeof *st) || !(v >= -657434.0 && v < 2958466.0)) return FALSE;   /* 100-01-01 .. 9999-12-31; rejects NaN/Inf */
     double ip = trunc(v), frac = fabs(v - ip);
@@ -403,7 +403,7 @@ static WINAPI INT tt_VariantTimeToSystemTime(DATE v, SYSTEMTIME_ *st)
     out_st.wMilliseconds = 0;
     return tt_poke_copy(st, &out_st, sizeof out_st) ? TRUE : FALSE;
 }
-static WINAPI INT tt_DosDateTimeToVariantTime(USHORT dd, USHORT dt, DATE *out)
+static WINAPI TT_NOSP INT tt_DosDateTimeToVariantTime(USHORT dd, USHORT dt, DATE *out)
 {
     long year = 1980 + (dd >> 9);
     long month = (dd >> 5) & 15;
@@ -1935,7 +1935,7 @@ static WINAPI HRESULT tt_SafeArrayUnlock(SAFEARRAY *psa)
         if (__atomic_compare_exchange_n(&psa->cLocks, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return S_OK;
     }
 }
-static WINAPI HRESULT tt_SafeArrayAccessData(SAFEARRAY *psa, void **data)
+static WINAPI TT_NOSP HRESULT tt_SafeArrayAccessData(SAFEARRAY *psa, void **data)
 {
     if (!psa || !data || !sa_fast_write_ok(data, sizeof(*data))) return E_INVALIDARG;
     HRESULT hr = tt_SafeArrayLock(psa);
@@ -2447,7 +2447,7 @@ struct ErrorInfoImpl final : IErrorInfo {
         pthread_mutex_destroy(&lock);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -2525,7 +2525,7 @@ struct ErrorInfoImpl final : IErrorInfo {
     }
 };
 
-HRESULT WINAPI CreateErrorInfoTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP CreateErrorInfoTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
 ULONG WINAPI CreateErrorInfoTearOff::AddRef() { return outer->AddRef(); }
 ULONG WINAPI TT_NOSP CreateErrorInfoTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI CreateErrorInfoTearOff::SetGUID(const GUID *rguid)

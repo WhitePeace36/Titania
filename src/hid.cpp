@@ -38,6 +38,8 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+
+extern bool tt_process_is_shutting_down(void);
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -2655,6 +2657,48 @@ static bool hid_pend_locked(tt_object *o, std::deque<tt_hidh::pend> &q, OVL *ov,
     q.push_back({ ov, buf, tt_issuer(), busy, apc, apc_th });
     return true;
 }
+static constexpr unsigned HID_SYNC_POOL_CAP = 64;
+static tt_hidh::sync *g_hid_sync_pool[HID_SYNC_POOL_CAP];
+static int32_t g_hid_sync_pool_n = 0;
+static uint32_t g_hid_sync_pool_hint = 0;
+
+static tt_hidh::sync *hid_sync_pool_try_pop()
+{
+    if (__atomic_load_n(&g_hid_sync_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_hid_sync_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < HID_SYNC_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (HID_SYNC_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_hid_sync_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (tt_hidh::sync *s = __atomic_exchange_n(&g_hid_sync_pool[idx], (tt_hidh::sync *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_hid_sync_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hid_sync_pool_hint, idx, __ATOMIC_RELAXED);
+            return s;
+        }
+    }
+    return nullptr;
+}
+
+static bool hid_sync_pool_try_push(tt_hidh::sync *s)
+{
+    if (!s || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_hid_sync_pool_n, __ATOMIC_RELAXED) >= (int32_t)HID_SYNC_POOL_CAP) return false;
+    *s = { nullptr, nullptr, 0, false, false, 0, nullptr };
+    unsigned start = __atomic_load_n(&g_hid_sync_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < HID_SYNC_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (HID_SYNC_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_hid_sync_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        tt_hidh::sync *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_hid_sync_pool[idx], &exp, s, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_hid_sync_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_hid_sync_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
 static tt_hidh::sync *g_hid_deferred_syncs = nullptr;
 static void hid_drain_deferred_syncs();
 TT_RETIRE_DRAIN_HOOK(g_hid_sync_drain_hook, hid_drain_deferred_syncs)
@@ -2690,14 +2734,17 @@ static void hid_drain_deferred_syncs()
     }
     while (list) {
         tt_hidh::sync *cur = list;
+        tt_object *drop = nullptr;
+        bool pushed = false;
         {
             tt::NoStop ns;
             list = cur->next_drop;
             repush.held(list);
             cur->next_drop = nullptr;
+            drop = cur->obj;
+            pushed = hid_sync_pool_try_push(cur);
         }
-        tt_object *drop = cur->obj;
-        delete cur;
+        if (!pushed) delete cur;
         if (drop) tt_object_release(drop);
     }
     repush.end();
@@ -2763,17 +2810,20 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
              * an unplug ended it, a thread stuck in it held up the program's exit) */
             bool cancelled = false;
             if (!h->count && !h->dead) {
-                tt_hidh::sync *me = tt::try_vec_grow(h->syncs, h->syncs.size() + 1)
-                    ? new (std::nothrow) tt_hidh::sync{ o, h, tt_issuer(), false, true, 2, nullptr }
-                    : nullptr;
-                if (!me) {
-                    fail_err = ERROR_NOT_ENOUGH_MEMORY;
-                } else {
-                    {
-                        tt::NoStop ns;
+                tt_hidh::sync *me = nullptr;
+                if (tt::try_vec_grow(h->syncs, h->syncs.size() + 1)) {
+                    tt::NoStop ns;
+                    me = hid_sync_pool_try_pop();
+                    if (!me) me = new (std::nothrow) tt_hidh::sync{};
+                    if (me) {
+                        *me = { o, h, tt_issuer(), false, true, 2, nullptr };
                         __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
                         sync_undo.held(me);
                     }
+                }
+                if (!me) {
+                    fail_err = ERROR_NOT_ENOUGH_MEMORY;
+                } else {
                     h->syncs.push_back(me);
                     while (!h->count && !h->dead && !me->cancelled && !tt_process_only_exiter())
                         tt_cond_wait_look(&h->c, &h->m);

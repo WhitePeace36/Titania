@@ -30,6 +30,10 @@
 #include <memory>
 #include <new>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
 template <class T>
 class TryVec {
@@ -607,7 +611,7 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
     FLOAT *g_adv = nullptr;
     DWRITE_GLYPH_OFFSET_ *g_off = nullptr;
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID gval;
@@ -650,14 +654,14 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) override
+    HRESULT WINAPI TT_NOSP GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN_ **run) override
     {
         if (!run || !tt_mem_writable(run, sizeof *run)) return E_INVALIDARG;
         const DWRITE_COLOR_GLYPH_RUN_ *v = (valid && g_cur) ? &g_cur->base : nullptr;
         if (!tt_probe_poke_copy(run, &v, sizeof v)) return E_INVALIDARG;
         return valid ? S_OK : E_NOT_VALID_STATE_;
     }
-    HRESULT WINAPI GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN1_ **run) override
+    HRESULT WINAPI TT_NOSP GetCurrentRun(const DWRITE_COLOR_GLYPH_RUN1_ **run) override
     {
         if (!run || !tt_mem_writable(run, sizeof *run)) return E_INVALIDARG;
         const DWRITE_COLOR_GLYPH_RUN1_ *v = (valid && g_cur) ? g_cur : nullptr;

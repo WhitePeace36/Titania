@@ -3263,7 +3263,7 @@ void tt_process::susp_release(tt_thread *t)
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
 }
 /* the previous suspend count; no TEB needed (the handle broker resumes our main thread for the parent) */
-DWORD tt_process::resume_thread(tt_thread *t)
+WINAPI DWORD tt_process::resume_thread(tt_thread *t)
 {
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
     /* H34-DLK-02: wake a slowed kuser clock off-signal and outside suspend_lock before releasing a dirty context. */
@@ -3295,25 +3295,28 @@ DWORD tt_process::resume_thread(tt_thread *t)
         return prev;
     }
 }
-void tt_temp_resume_drain_retired(void);
-static WINAPI DWORD tt_ResumeThread(HANDLE h)
+static WINAPI __attribute__((noinline, cold)) DWORD rthread_suspend_ms(tt_object *o, bool resume)
+{
+    return tt_rthread_suspend(o, resume);
+}
+static WINAPI TT_NOSP DWORD tt_ResumeThread(HANDLE h)
 {
     tt_temp_resume_drain_retired();
     DWORD rights = 0;
     tt::Ref o = tt_ref_rights(h, TT_OBJ_THREAD, &rights);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
     if (!tt_rights_any(rights, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
-    if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);
+    if (tt_thread_obj_remote(o.get())) return rthread_suspend_ms(o.get(), true);
     return resume_thread(o->u.thread.t);
 }
-WINAPI DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
+WINAPI TT_NOSP DWORD tt_SuspendThread(HANDLE h)   /* (ntdll_thread.cpp too) */
 {
     tt_temp_resume_drain_retired();
     tt::Ref href; DWORD rights = 0; tt_thread *t = thread_from_handle_rights(h, href, &rights);
     if (!t) {
         if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
             if (!tt_rights_any(rights, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
-            return tt_rthread_suspend(href.get(), false);
+            return rthread_suspend_ms(href.get(), false);
         }
         tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
     }
@@ -3504,7 +3507,7 @@ void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64
 }
 /* locked: the caller holds suspend_lock (never for the calling thread). err: the error goes there instead of the
  * TEB (the handle broker, a native thread, suspends our main thread for the parent) */
-DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
+WINAPI DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
 {
     auto fail = [err](DWORD e) { if (err) *err = e; else tt_set_last_error(e); return (DWORD)-1; };
     if (!locked) {
@@ -4037,7 +4040,7 @@ struct TempResumeRetire {
     bool wake_kuser;
     TempResumeRetire *next;
 };
-static TempResumeRetire *g_temp_resume_retired = nullptr;
+TempResumeRetire *g_temp_resume_retired = nullptr;
 static TempResumeRetire *g_temp_resume_free = nullptr;
 static uint32_t g_temp_resume_free_cnt = 0;
 static pthread_mutex_t g_temp_resume_free_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4073,7 +4076,7 @@ static void temp_resume_node_free(TempResumeRetire *n)
     }
     delete n;
 }
-void tt_temp_resume_drain_retired(void)
+WINAPI __attribute__((noinline, cold)) void tt_temp_resume_drain_retired_slow(void)
 {
     if (__builtin_expect(!__atomic_load_n(&g_temp_resume_retired, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;

@@ -16,6 +16,8 @@
 #include <type_traits>
 #include <unordered_set>
 
+extern bool tt_process_is_shutting_down(void);
+
 namespace d2d {
 TT_GUID(CLSID_D2D1Blend_, 0x81c5b77b, 0x13f8, 0x4cdd, 0xad, 0x20, 0xc8, 0x90, 0x54, 0x7a, 0xc6, 0x5d);
 TT_GUID(CLSID_D2D13DTransform_, 0xe8467b04, 0xec61, 0x4b8a, 0xb5, 0xde, 0xd4, 0xd7, 0x3d, 0xeb, 0xea, 0x5a);
@@ -5881,6 +5883,56 @@ static void play_pop_frame(PlayState *st, bool unwinding)
         d3d::release(old_staging);
     }
 }
+static constexpr unsigned PLAY_STATE_POOL_CAP = 64;
+static PlayState *g_play_state_pool[PLAY_STATE_POOL_CAP];
+static int32_t g_play_state_pool_n = 0;
+static uint32_t g_play_state_pool_hint = 0;
+
+static PlayState *play_state_pool_try_pop()
+{
+    if (__atomic_load_n(&g_play_state_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_play_state_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < PLAY_STATE_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (PLAY_STATE_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_play_state_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (PlayState *st = __atomic_exchange_n(&g_play_state_pool[idx], (PlayState *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_play_state_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_play_state_pool_hint, idx, __ATOMIC_RELAXED);
+            return st;
+        }
+    }
+    return nullptr;
+}
+
+static bool play_state_pool_try_push(PlayState *st)
+{
+    if (!st || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_play_state_pool_n, __ATOMIC_RELAXED) >= (int32_t)PLAY_STATE_POOL_CAP) return false;
+    st->root_r = nullptr;
+    st->dev = nullptr;
+    st->scratch = nullptr;
+    st->prev_tile_targets = nullptr;
+    st->tile_targets.clear();
+    st->active_prev = 0;
+    st->frames.clear();
+    st->active_tiles = 0;
+    st->next_retired = nullptr;
+    unsigned start = __atomic_load_n(&g_play_state_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < PLAY_STATE_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (PLAY_STATE_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_play_state_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        PlayState *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_play_state_pool[idx], &exp, st, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_play_state_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_play_state_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
 static PlayState *g_d2d_retired_play_states = nullptr;
 
 static void play_state_repush_list(PlayState *list)
@@ -5931,12 +5983,16 @@ static void play_state_drain_retired_one(void *raw)
         st->scratch = nullptr;
         pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
     }
+    if (st->frames.capacity() > 64) std::vector<PlayFrame>().swap(st->frames);
+    if (st->tile_targets.capacity() > 64) std::vector<const Bitmap *>().swap(st->tile_targets);
+    bool pushed = false;
     {
         tt::NoStop ns;
         end_repush.end();
         again.end();
+        pushed = play_state_pool_try_push(st);
     }
-    delete st;
+    if (!pushed) delete st;
 }
 /* Drained strictly from unlocked D2D1 entry points (never inside TT_RETIRE_DRAIN_HOOK, as pin_release invokes guest COM). */
 void d2d_drain_retired_play_states()
@@ -6008,12 +6064,16 @@ static void play_state_cleanup_handoff(PlayState *st, tt::UnwindUndo *outer_end,
     if (!tt_unwind_ending && tt_cur_fiber_tls) {
         if (auto *rv = tl_list_replay.peek(); rv && rv->size() > st->active_prev) rv->resize(st->active_prev);
     }
+    if (st->frames.capacity() > 64) std::vector<PlayFrame>().swap(st->frames);
+    if (st->tile_targets.capacity() > 64) std::vector<const Bitmap *>().swap(st->tile_targets);
+    bool pushed = false;
     {
         tt::NoStop ns;
         again_end.end();
         again.end();
+        pushed = play_state_pool_try_push(st);
     }
-    delete st;
+    if (!pushed) delete st;
 }
 static void play_state_cleanup(void *raw)
 {
@@ -6035,13 +6095,28 @@ void DCFront::play_list(CommandList *l, D2D1_POINT_2F o, const D2D1_RECT_F *rect
 
     Device *dev = r->dev;
     ComPin dev_pin(dev);
-    auto *st = new (std::nothrow) PlayState();
+    tt::UnwindUndo guest_undo((void *)nullptr, play_state_cleanup);
+    tt::UnwindUndo end_undo((void *)nullptr, play_state_end_cleanup, /*at_end=*/true);
+    PlayState *st = nullptr;
+    {
+        tt::NoStop ns;
+        st = play_state_pool_try_pop();
+        if (!st) st = new (std::nothrow) PlayState();
+        if (st) {
+            st->root_r = r;
+            st->dev = dev;
+            st->scratch = nullptr;
+            st->prev_tile_targets = nullptr;
+            st->tile_targets.clear();
+            st->active_prev = rv0->size();
+            st->frames.clear();
+            st->active_tiles = 0;
+            st->next_retired = nullptr;
+            guest_undo.held(st);
+            end_undo.held(st);
+        }
+    }
     if (!st) { r->set_error(E_OUTOFMEMORY); return; }
-    st->root_r = r;
-    st->dev = dev;
-    st->active_prev = rv0->size();
-    tt::UnwindUndo guest_undo(st, play_state_cleanup);
-    tt::UnwindUndo end_undo(st, play_state_end_cleanup, /*at_end=*/true);
 
     auto push_list = [&](DCFront *target_dc, CommandList *sub, D2D1_POINT_2F off, const D2D1_RECT_F *sub_rect, UINT32 comp) {
         RT *tr = target_dc->r;

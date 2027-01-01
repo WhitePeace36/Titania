@@ -29,6 +29,9 @@
 #include <vector>
 #include <new>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 using namespace tt_mfattr;
 
@@ -148,7 +151,7 @@ class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_>
 public:
     const UINT token;
     explicit DeviceManager(UINT t) : token(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g;
@@ -1290,7 +1293,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g;
@@ -1446,7 +1449,7 @@ public:
     HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!tt_probe_write_obj(len)) return E_POINTER; *len = size(); return S_OK; }
 };
 
-HRESULT WINAPI TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI TwoD::AddRef() { return b->AddRef(); }
 ULONG WINAPI TwoD::Release() { return b->Release(); }
 HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
@@ -1576,7 +1579,7 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     return hr;
 }
 
-HRESULT WINAPI DxgiIface::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP DxgiIface::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
 ULONG WINAPI DxgiIface::AddRef() { return b->AddRef(); }
 ULONG WINAPI DxgiIface::Release() { return b->Release(); }
 HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)

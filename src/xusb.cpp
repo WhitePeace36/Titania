@@ -60,6 +60,8 @@
 #include <unistd.h>
 #include <vector>
 
+extern bool tt_process_is_shutting_down(void);
+
 #define GENERIC_READ  0x80000000u
 #define GENERIC_WRITE 0x40000000u
 #define GENERIC_ALL   0x10000000u
@@ -271,6 +273,48 @@ void unlist_sync(tt_xusbh *h, tt_xusbh::sync *me)
 {
     for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
 }
+constexpr unsigned XUSB_SYNC_POOL_CAP = 64;
+tt_xusbh::sync *g_xusb_sync_pool[XUSB_SYNC_POOL_CAP];
+int32_t g_xusb_sync_pool_n = 0;
+uint32_t g_xusb_sync_pool_hint = 0;
+
+tt_xusbh::sync *xusb_sync_pool_try_pop()
+{
+    if (__atomic_load_n(&g_xusb_sync_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_xusb_sync_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < XUSB_SYNC_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (XUSB_SYNC_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_xusb_sync_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (tt_xusbh::sync *s = __atomic_exchange_n(&g_xusb_sync_pool[idx], (tt_xusbh::sync *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_xusb_sync_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_xusb_sync_pool_hint, idx, __ATOMIC_RELAXED);
+            return s;
+        }
+    }
+    return nullptr;
+}
+
+bool xusb_sync_pool_try_push(tt_xusbh::sync *s)
+{
+    if (!s || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_xusb_sync_pool_n, __ATOMIC_RELAXED) >= (int32_t)XUSB_SYNC_POOL_CAP) return false;
+    *s = { nullptr, nullptr, 0, false, false, 0, nullptr };
+    unsigned start = __atomic_load_n(&g_xusb_sync_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < XUSB_SYNC_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (XUSB_SYNC_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_xusb_sync_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        tt_xusbh::sync *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_xusb_sync_pool[idx], &exp, s, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_xusb_sync_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_xusb_sync_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
 void drain_deferred_syncs();
 TT_RETIRE_DRAIN_HOOK(g_xusb_sync_drain_hook, drain_deferred_syncs)
 static void repush_deferred_syncs(void *p)
@@ -303,14 +347,17 @@ void drain_deferred_syncs()
     }
     while (list) {
         tt_xusbh::sync *cur = list;
+        tt_object *drop = nullptr;
+        bool pushed = false;
         {
             tt::NoStop ns;
             list = cur->next_drop;
             repush.held(list);
             cur->next_drop = nullptr;
+            drop = cur->obj;
+            pushed = xusb_sync_pool_try_push(cur);
         }
-        tt_object *drop = cur->obj;
-        delete cur;
+        if (!pushed) delete cur;
         if (drop) tt_object_release(drop);
     }
     repush.end();
@@ -342,12 +389,16 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD
     tt_xusbh::sync *me = nullptr;
     {
         tt::ScopedLock l(xs.lock);
-        me = tt::try_vec_grow(h->syncs, h->syncs.size() + 1) ? new (std::nothrow) tt_xusbh::sync{ h->obj, h, tt_issuer(), false, true, 2, nullptr } : nullptr;
-        if (me) {
-            __atomic_add_fetch(&h->obj->refs, 1, __ATOMIC_ACQ_REL);
-            me->cancelled = tt_io_closed(h->obj);
-            h->syncs.push_back(me);
-            undo.held(me);
+        if (tt::try_vec_grow(h->syncs, h->syncs.size() + 1)) {
+            tt::NoStop ns;
+            me = xusb_sync_pool_try_pop();
+            if (!me) me = new (std::nothrow) tt_xusbh::sync{};
+            if (me) {
+                *me = { h->obj, h, tt_issuer(), tt_io_closed(h->obj), true, 2, nullptr };
+                __atomic_add_fetch(&h->obj->refs, 1, __ATOMIC_ACQ_REL);
+                h->syncs.push_back(me);
+                undo.held(me);
+            }
         }
     }
     if (!me) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -796,7 +847,7 @@ void tt_xusb_thread_gone(uint64_t thread)
         tt_xusbh::sync *cur = sync_drops;
         sync_drops = cur->next_drop;
         tt_object *o = cur->obj;
-        delete cur;
+        if (!xusb_sync_pool_try_push(cur)) delete cur;
         if (o) tt_object_release(o);
     }
     drain_deferred_syncs();

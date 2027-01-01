@@ -2487,7 +2487,7 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
 }
 /* IsImmersiveProcess: no process here is a UWP (immersive) app. Like Windows it needs a process handle with query
  * access, and clears the last error on the answer FALSE so callers can tell it from a failure. */
-static WINAPI BOOL tt_IsImmersiveProcess(HANDLE p)
+static WINAPI TT_NOSP BOOL tt_IsImmersiveProcess(HANDLE p)
 {
     if (p != (HANDLE)(LONG_PTR)-1) {
         DWORD rights = 0;

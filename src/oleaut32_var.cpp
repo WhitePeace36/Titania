@@ -1372,7 +1372,7 @@ HRESULT tt_ole_num_from_str(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, 
 
 /* ================================================================== VarDec* arithmetic (11 exports) */
 
-static WINAPI HRESULT tt_VarDecNeg(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
+static WINAPI TT_NOSP HRESULT tt_VarDecNeg(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
 {
     DECIMAL_ d;
     if (!pdecIn || !pdecResult || !tt_probe_peek_copy(&d, pdecIn, sizeof(d))) return E_INVALIDARG;
@@ -1381,7 +1381,7 @@ static WINAPI HRESULT tt_VarDecNeg(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
     return tt_probe_poke_copy(pdecResult, &d, sizeof(d)) ? S_OK : E_INVALIDARG;
 }
 
-static WINAPI HRESULT tt_VarDecAbs(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
+static WINAPI TT_NOSP HRESULT tt_VarDecAbs(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)
 {
     DECIMAL_ d;
     if (!pdecIn || !pdecResult || !tt_probe_peek_copy(&d, pdecIn, sizeof(d))) return E_INVALIDARG;
@@ -1712,7 +1712,7 @@ static WINAPI HRESULT tt_VarCyInt(CY_ cyIn, CY_ *pcyResult)
     return S_OK;
 }
 
-static WINAPI HRESULT tt_VarCyRound(CY_ cyIn, INT cDecimals, CY_ *pcyResult)
+static WINAPI TT_NOSP HRESULT tt_VarCyRound(CY_ cyIn, INT cDecimals, CY_ *pcyResult)
 {
     if (!pcyResult || cDecimals < 0) return E_INVALIDARG;
     if (cDecimals >= 4) {

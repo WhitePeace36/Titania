@@ -31,6 +31,10 @@
 #include "util/com_cold.h"
 #include "util/call_refs.h"
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* ================================================================== COM interfaces
  * (Outside anonymous namespace per CLAUDE.md: COM interfaces called on/by guest objects.) */
 
@@ -526,9 +530,13 @@ struct XmlQiScope {
 };
 static tt::FiberVal<XmlQiScope *> t_xml_qi_top;
 
-static inline void xml_qi_note(const void *obj, int delta)
+static WINAPI [[gnu::noinline, gnu::cold]] void xml_qi_note_slow(const void *obj, int delta)
 {
     for (XmlQiScope *s = t_xml_qi_top.get(); s; s = s->prev) s->note(obj, delta);
+}
+static inline void xml_qi_note(const void *obj, int delta)
+{
+    if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0)) xml_qi_note_slow(obj, delta);
 }
 
 struct XmlQiGuard {
@@ -2301,7 +2309,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetNodeType(UINT *node_type) override
+    HRESULT WINAPI TT_NOSP GetNodeType(UINT *node_type) override
     {
         if (!node_type) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed || read_state_ == XMLREADSTATE_EndOfFile || read_state_ == XMLREADSTATE_Error) {
@@ -2467,7 +2475,7 @@ public:
         return (attr_idx_ < 0 && node_type_ == XMLNODE_Element && is_empty_elem_) ? TRUE : FALSE;
     }
 
-    HRESULT WINAPI GetLineNumber(UINT *lineNumber) override
+    HRESULT WINAPI TT_NOSP GetLineNumber(UINT *lineNumber) override
     {
         if (!lineNumber) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed) {
@@ -2482,7 +2490,7 @@ public:
         return tt_poke_copy(lineNumber, &ln, sizeof ln) ? S_OK : E_INVALIDARG_;
     }
 
-    HRESULT WINAPI GetLinePosition(UINT *linePosition) override
+    HRESULT WINAPI TT_NOSP GetLinePosition(UINT *linePosition) override
     {
         if (!linePosition) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed) {
@@ -2497,14 +2505,14 @@ public:
         return tt_poke_copy(linePosition, &lp, sizeof lp) ? S_OK : E_INVALIDARG_;
     }
 
-    HRESULT WINAPI GetAttributeCount(UINT *attributeCount) override
+    HRESULT WINAPI TT_NOSP GetAttributeCount(UINT *attributeCount) override
     {
         if (!attributeCount) return E_INVALIDARG_;
         UINT cnt = (UINT)attrs_.size();
         return tt_poke_copy(attributeCount, &cnt, sizeof cnt) ? S_OK : E_INVALIDARG_;
     }
 
-    HRESULT WINAPI GetDepth(UINT *depth) override
+    HRESULT WINAPI TT_NOSP GetDepth(UINT *depth) override
     {
         if (!depth) return E_INVALIDARG_;
         UINT d = 0;

@@ -5659,7 +5659,7 @@ public:
         if (recording_ && rec_sb_) return map_try_set(rec_sb_->transforms, state, m) ? DD_OK : DDERR_OUTOFMEMORY;
         return map_try_set(transforms_, state, m) ? DD_OK : DDERR_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetTransform(DWORD state, float *matrix) override
+    HRESULT WINAPI TT_NOSP GetTransform(DWORD state, float *matrix) override
     {
         if (!matrix || !tt_mem_writable(matrix, sizeof(Mat4))) return DDERR_INVALIDPARAMS;
         Mat4 m;
@@ -5730,7 +5730,7 @@ public:
         lights_.emplace(idx, LightEntry{ lt, false });
         return DD_OK;
     }
-    HRESULT WINAPI GetLight(DWORD idx, void *light) override
+    HRESULT WINAPI TT_NOSP GetLight(DWORD idx, void *light) override
     {
         if (!light || !tt_mem_writable(light, sizeof(D3DLight7_))) return DDERR_INVALIDPARAMS;
         D3DLight7_ lt;

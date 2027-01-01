@@ -37,6 +37,8 @@
 #include <new>
 #include <vector>
 
+extern bool tt_process_is_shutting_down(void);
+
 namespace tt_gdeflate {
 
 inline constexpr uint8_t  kId              = 0x04u;
@@ -1105,6 +1107,58 @@ static inline void mt_tile_worker_run(MtTileJob *j, DecompScratch &sc)
     }
 }
 
+inline constexpr unsigned BATCH_POOL_CAP = 64;
+inline DecompBatch *g_batch_pool[BATCH_POOL_CAP] = {};
+inline int32_t g_batch_pool_n = 0;
+inline uint32_t g_batch_pool_hint = 0;
+
+inline DecompBatch *batch_pool_try_pop()
+{
+    if (__atomic_load_n(&g_batch_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_batch_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < BATCH_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (BATCH_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_batch_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (DecompBatch *b = __atomic_exchange_n(&g_batch_pool[idx], (DecompBatch *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_batch_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_batch_pool_hint, idx, __ATOMIC_RELAXED);
+            return b;
+        }
+    }
+    return nullptr;
+}
+
+inline bool batch_pool_try_push(DecompBatch *b)
+{
+    if (!b || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_batch_pool_n, __ATOMIC_RELAXED) >= (int32_t)BATCH_POOL_CAP) return false;
+    b->pool = nullptr;
+    b->caller_sc = nullptr;
+    b->refs = 1u;
+    b->remaining = 0u;
+    b->abandoned = 0u;
+    b->ok = 1u;
+    b->heap_offsets = nullptr;
+    b->owned_src = nullptr;
+    b->owned_dst = nullptr;
+    b->buf_free = nullptr;
+    b->next_retired = nullptr;
+    unsigned start = __atomic_load_n(&g_batch_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < BATCH_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (BATCH_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_batch_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        DecompBatch *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_batch_pool[idx], &exp, b, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_batch_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_batch_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
 inline DecompBatch *g_retired_batches = nullptr;
 inline void drain_retired_batches(void);
 inline tt_retire_drain_hook g_retire_hook = { drain_retired_batches, nullptr, 0u, 0u };
@@ -1237,7 +1291,7 @@ struct DecompPool {
         if (opid != 0 && opid != tt_self_pid()) return;
         {
             tt::ScopedLock lk(mu);
-            shutting_down = true;
+            __atomic_store_n(&shutting_down, true, __ATOMIC_RELEASE);
             for (auto &wp : slots) {
                 if (wp && wp->started) {
                     __atomic_or_fetch(&wp->state, kStateStop, __ATOMIC_ACQ_REL);
@@ -1259,6 +1313,12 @@ struct DecompPool {
             b->next_retired = nullptr;
             batch_destroy(b);
             b = nxt;
+        }
+        for (unsigned i = 0; i < BATCH_POOL_CAP; i++) {
+            if (DecompBatch *b = __atomic_exchange_n(&g_batch_pool[i], (DecompBatch *)nullptr, __ATOMIC_ACQ_REL)) {
+                __atomic_sub_fetch(&g_batch_pool_n, 1, __ATOMIC_RELEASE);
+                delete b;
+            }
         }
     }
 
@@ -1348,8 +1408,9 @@ struct DecompPool {
 inline void batch_destroy(DecompBatch *b)
 {
     if (!b) return;
+    DecompPool *p = b->pool;
     if (b->caller_sc) {
-        if (b->pool) b->pool->release_scratch(b->caller_sc);
+        if (p) p->release_scratch(b->caller_sc);
         else delete b->caller_sc;
         b->caller_sc = nullptr;
     }
@@ -1365,6 +1426,8 @@ inline void batch_destroy(DecompBatch *b)
         b->buf_free(b->owned_dst);
         b->owned_dst = nullptr;
     }
+    bool allow_pool = !(p && __atomic_load_n(&p->shutting_down, __ATOMIC_ACQUIRE));
+    if (allow_pool && batch_pool_try_push(b)) return;
     delete b;
 }
 
@@ -1448,18 +1511,33 @@ static inline bool decompress(const uint8_t *src, size_t src_size,
     DecompBatch *batch = nullptr;
     {
         tt::NoStop ns;
-        batch = new (std::nothrow) DecompBatch{};
+        batch = batch_pool_try_pop();
+        if (!batch) batch = new (std::nothrow) DecompBatch{};
         if (batch) {
             batch->pool = &pool;
+            batch->caller_sc = nullptr;
+            batch->refs = 1u;
+            batch->remaining = 0u;
+            batch->abandoned = 0u;
+            batch->ok = 1u;
+            batch->heap_offsets = nullptr;
+            batch->owned_src = nullptr;
+            batch->owned_dst = nullptr;
+            batch->buf_free = nullptr;
+            batch->next_retired = nullptr;
             if (num_tiles > 64u) {
                 batch->heap_offsets = new (std::nothrow) uint32_t[num_tiles];
-                if (!batch->heap_offsets) { delete batch; batch = nullptr; }
+                if (!batch->heap_offsets) {
+                    if (!batch_pool_try_push(batch)) delete batch;
+                    batch = nullptr;
+                }
             }
             if (batch) {
                 batch->caller_sc = pool.acquire_scratch();
                 if (!batch->caller_sc) {
                     delete[] batch->heap_offsets;
-                    delete batch;
+                    batch->heap_offsets = nullptr;
+                    if (!batch_pool_try_push(batch)) delete batch;
                     batch = nullptr;
                 }
             }

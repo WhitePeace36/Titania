@@ -1938,7 +1938,7 @@ static __attribute__((noinline)) bool vk_pnext_readable(const void *head)
     }
     return true;
 }
-static VKT_WINAPI __attribute__((noinline)) bool vk_pnext_writable(void *head)
+static VKT_WINAPI TT_NOSP __attribute__((noinline)) bool vk_pnext_writable(void *head)
 {
     VkBaseOutStructure *slow = (VkBaseOutStructure *)head;
     VkBaseOutStructure *fast = slow;

@@ -100,7 +100,7 @@ extern tt_thread *main_thread;
 bool mkdirs(const char *path);
 void pe_thread_gone(tt_thread *t);
 const char *prefix_path(char *buf, size_t n);
-DWORD resume_thread(tt_thread *t);
+WINAPI DWORD resume_thread(tt_thread *t);
 extern volatile int shutdown_in_progress;
 extern bool spawn_service;
 void susp_ctx_lock(tt_thread *t);
@@ -108,7 +108,7 @@ void susp_ctx_unlock(tt_thread *t);
 bool suspend_begin(tt_thread *t, uint32_t *gen);
 extern pthread_mutex_t suspend_lock;
 bool suspend_signal(tt_thread *t);
-DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);
+WINAPI DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);
 void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen, bool event = false);
 void susp_release(tt_thread *t);
 DWORD thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm = nullptr);
@@ -127,3 +127,16 @@ void tt_log_flush_sync(void);
 extern int bind_delay_ms, create_delay_ms;
 } // namespace tt_process
 using namespace tt_process;
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
+struct TempResumeRetire;
+extern TempResumeRetire *g_temp_resume_retired;
+WINAPI __attribute__((noinline, cold)) void tt_temp_resume_drain_retired_slow(void);
+static inline __attribute__((always_inline)) void tt_temp_resume_drain_retired(void)
+{
+    if (__builtin_expect(__atomic_load_n(&g_temp_resume_retired, __ATOMIC_ACQUIRE) != nullptr, 0))
+        tt_temp_resume_drain_retired_slow();
+}

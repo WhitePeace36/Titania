@@ -23,6 +23,10 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* Keep COM / IStream ABI structs in a named namespace (never anonymous) so GCC IPA cannot
  * devirtualize or elide indirect calls through caller-supplied IStream vtables. */
 namespace tt_memstream {
@@ -343,7 +347,7 @@ static WINAPI void tt_RtlFinalReleaseOutOfProcessMemoryStream(RTL_MEMORY_STREAM_
     }
 }
 
-static WINAPI HRESULT tt_RtlQueryInterfaceMemoryStream(RtlIStream_ *This, const GUID *riid, void **ppvObject)
+static WINAPI TT_NOSP HRESULT tt_RtlQueryInterfaceMemoryStream(RtlIStream_ *This, const GUID *riid, void **ppvObject)
 {
     NTSTATUS pst = 0;
     if (!ppvObject) return HR_POINTER;
@@ -380,7 +384,7 @@ static WINAPI ULONG tt_RtlAddRefMemoryStream(RtlIStream_ *This)
     return (ULONG)r;
 }
 
-static WINAPI ULONG tt_RtlReleaseMemoryStream(RtlIStream_ *This)
+static WINAPI TT_NOSP ULONG tt_RtlReleaseMemoryStream(RtlIStream_ *This)
 {
     NTSTATUS pst = 0;
     if (!This || !tt_probe_write_range(This, sizeof(RTL_MEMORY_STREAM_), &pst)) return 0;
@@ -479,7 +483,7 @@ static WINAPI HRESULT tt_RtlReadOutOfProcessMemoryStream(RtlIStream_ *This, void
     return rtl_read_oop_memstream_impl(This, Buffer, Length, BytesRead, true);
 }
 
-static WINAPI HRESULT tt_RtlWriteMemoryStream(RtlIStream_ *This, const void *Buffer, ULONG Length, ULONG *BytesWritten)
+static WINAPI TT_NOSP HRESULT tt_RtlWriteMemoryStream(RtlIStream_ *This, const void *Buffer, ULONG Length, ULONG *BytesWritten)
 {
     (void)This;
     (void)Buffer;
@@ -491,7 +495,7 @@ static WINAPI HRESULT tt_RtlWriteMemoryStream(RtlIStream_ *This, const void *Buf
     return HR_NOTIMPL;
 }
 
-static WINAPI HRESULT tt_RtlSeekMemoryStream(RtlIStream_ *This, int64_t RelativeOffset, DWORD Origin, uint64_t *ResultOffset)
+static WINAPI TT_NOSP HRESULT tt_RtlSeekMemoryStream(RtlIStream_ *This, int64_t RelativeOffset, DWORD Origin, uint64_t *ResultOffset)
 {
     NTSTATUS pst = 0;
     if (!This || !tt_probe_write_range(This, sizeof(RTL_MEMORY_STREAM_), &pst)) return HR_INVALIDARG;
@@ -709,7 +713,7 @@ static WINAPI HRESULT tt_RtlUnlockMemoryStreamRegion(RtlIStream_ *This, uint64_t
     return HR_NOTIMPL;
 }
 
-static WINAPI HRESULT tt_RtlStatMemoryStream(RtlIStream_ *This, STATSTG_ *Stats, DWORD Flags)
+static WINAPI TT_NOSP HRESULT tt_RtlStatMemoryStream(RtlIStream_ *This, STATSTG_ *Stats, DWORD Flags)
 {
     NTSTATUS pst = 0;
     if (!This || !Stats) return HR_INVALIDARG;
@@ -727,7 +731,7 @@ static WINAPI HRESULT tt_RtlStatMemoryStream(RtlIStream_ *This, STATSTG_ *Stats,
     return HR_OK;
 }
 
-static WINAPI HRESULT tt_RtlCloneMemoryStream(RtlIStream_ *This, RtlIStream_ **ResultStream)
+static WINAPI TT_NOSP HRESULT tt_RtlCloneMemoryStream(RtlIStream_ *This, RtlIStream_ **ResultStream)
 {
     (void)This;
     if (ResultStream) {

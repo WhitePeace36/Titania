@@ -642,7 +642,22 @@ static const tt_cpu_topo &get_topo_full(void)
  * NUMA_NO_PREFERRED_NODE */
 WINAPI bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_nodes().size(); }
 /* the same nodes for the GetNuma* queries and SystemNumaProcessorMap (bug: they knew one node, the records several) */
-WINAPI TT_NOSP ULONG tt_numa_highest(void) { size_t n = get_nodes().size(); return n ? (ULONG)(n - 1) : 0; }
+static WINAPI __attribute__((noinline, cold)) ULONG numa_highest_slow_ms(void)
+{
+    size_t n = get_nodes().size();
+    return n ? (ULONG)(n - 1) : 0;
+}
+WINAPI TT_NOSP ULONG tt_numa_highest(void)
+{
+    if (const topo *t = __atomic_load_n(&topo_cur, __ATOMIC_ACQUIRE)) {
+        if (!t->n) return 0;
+        if (const auto *v = __atomic_load_n(&t->nodes, __ATOMIC_ACQUIRE)) {
+            size_t n = v->size();
+            return n ? (ULONG)(n - 1) : 0;
+        }
+    }
+    return numa_highest_slow_ms();
+}
 ULONGLONG tt_numa_mask(ULONG node) { const auto &ns = get_nodes(); return node < ns.size() ? ns[node] : 1; }   /* node <= tt_numa_highest() */
 struct NumaAvailSlot {
     int fd = -1;

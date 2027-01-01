@@ -33,6 +33,10 @@
 #include "util/try_shared.h"
 #include "util/guest_probe.h"
 #include "util/read_once.h"
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/unwind_undo.h"
 #include FT_TRUETYPE_TABLES_H
 #include <dlfcn.h>
@@ -363,7 +367,7 @@ struct Typography final : tt::Com<Typography, IDWriteTypography> {
         return S_OK;
     }
     UINT32 WINAPI GetFontFeatureCount() override { tt::ScopedLock l(lock); return (UINT32)features.size(); }
-    HRESULT WINAPI GetFontFeature(UINT32 i, DWRITE_FONT_FEATURE_ *f) override
+    HRESULT WINAPI TT_NOSP GetFontFeature(UINT32 i, DWRITE_FONT_FEATURE_ *f) override
     {
         if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG;
         DWRITE_FONT_FEATURE_ tmp{};

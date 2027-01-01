@@ -2965,7 +2965,7 @@ static snapshot *snap(HANDLE h, tt::Ref &ref)
     ref = tt::handle(h, TT_OBJ_CUSTOM);
     return ref && ref->u.custom.kind == TT_CK_TOOLHELP && ref->u.custom.destroy == snapshot_destroy ? (snapshot *)ref->u.custom.data : NULL;
 }
-static WINAPI BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
+static WINAPI TT_NOSP BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -3002,7 +3002,7 @@ static WINAPI TT_NOSP BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
     return TRUE;
 }
 static WINAPI BOOL tt_Process32First(HANDLE h, PROCESSENTRY32_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32Next(h, pe); }
-static WINAPI BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
+static WINAPI TT_NOSP BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -3040,7 +3040,7 @@ static WINAPI TT_NOSP BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
     return TRUE;
 }
 static WINAPI BOOL tt_Module32First(HANDLE h, MODULEENTRY32_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32Next(h, me); }
-static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
+static WINAPI TT_NOSP BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -3057,7 +3057,7 @@ static WINAPI BOOL tt_Thread32Next(HANDLE h, THREADENTRY32_ *te)
 }
 static WINAPI BOOL tt_Thread32First(HANDLE h, THREADENTRY32_ *te) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->ti = 0; return tt_Thread32Next(h, te); }
 
-static WINAPI BOOL tt_Heap32ListNext(HANDLE h, HEAPLIST32_ *hl)
+static WINAPI TT_NOSP BOOL tt_Heap32ListNext(HANDLE h, HEAPLIST32_ *hl)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
