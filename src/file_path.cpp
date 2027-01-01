@@ -4418,32 +4418,53 @@ bool tt_serialize_file_streams(const char *unix_path, const struct stat *st, voi
 /* ------------------------------------------------------------------ the A functions: the file code page (ANSI, or OEM after
  * SetFileApisToOEM) to and from the UTF-8 of the implementations above */
 #define FCP tt_file_cp()
-static WINAPI BOOL tt_DeleteFileA(LPCSTR p) { return u8_DeleteFile(tt::AU(p, FCP)); }
-static WINAPI BOOL tt_RemoveDirectoryA(LPCSTR p) { return u8_RemoveDirectory(tt::AU(p, FCP)); }
-static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { return u8_CreateDirectory(tt::AU(p, FCP), sa); }
+static WINAPI BOOL tt_DeleteFileA(LPCSTR p) { tt::AU u(p, FCP); if (p && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } return u8_DeleteFile(u); }
+static WINAPI BOOL tt_RemoveDirectoryA(LPCSTR p) { tt::AU u(p, FCP); if (p && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } return u8_RemoveDirectory(u); }
+static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { tt::AU u(p, FCP); if (p && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } return u8_CreateDirectory(u, sa); }
 static WINAPI BOOL tt_CreateDirectoryExA(LPCSTR t, LPCSTR p, void *sa)
 {
     if (!p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    if (!t) return u8_CreateDirectory(tt::AU(p, FCP), sa);
+    if (!t) {
+        tt::AU pu(p, FCP);
+        if (!pu.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        return u8_CreateDirectory(pu, sa);
+    }
     tt::AU tu(t, FCP), pu(p, FCP);
+    if (!tu.c_str() || !pu.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return u8_CreateDirectoryEx(tu, pu, sa);
 }
-static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { return u8_GetFileAttributes(tt::AU(p, FCP)); }
-static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { return u8_SetFileAttributes(tt::AU(p, FCP), a); }
+static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { tt::AU u(p, FCP); if (p && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFFu; } return u8_GetFileAttributes(u); }
+static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { tt::AU u(p, FCP); if (p && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } return u8_SetFileAttributes(u, a); }
 static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
     if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d);
+    tt::AU u(p, FCP);
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return u8_GetFileAttributesEx(u, lvl, d);
 }
-static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) { tt::AU x(a, FCP), y(b, FCP); return u8_MoveFileEx(x, y, flags); }
+static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags)
+{
+    tt::AU x(a, FCP), y(b, FCP);
+    if ((a && !x.c_str()) || (b && !y.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return u8_MoveFileEx(x, y, flags);
+}
 static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 2 /* MOVEFILE_COPY_ALLOWED */); }
 static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     tt::AU a(replaced, FCP), b(replacement, FCP), c(backup, FCP);
+    if ((replaced && !a.c_str()) || (replacement && !b.c_str()) || (backup && !c.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return u8_ReplaceFile(a, b, c, flags, x, y);
 }
-static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) { tt::AU x(a, FCP), y(b, FCP); return u8_CopyFile(x, y, fail); }
+static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail)
+{
+    tt::AU x(a, FCP), y(b, FCP);
+    if ((a && !x.c_str()) || (b && !y.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return u8_CopyFile(x, y, fail);
+}
 static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
 {
     std::u16string ws;
@@ -4457,7 +4478,7 @@ static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
     free(tmp);
     return al;
 }
-static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { tt::AU u(p, FCP); if (p && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } return u8_SetCurrentDirectory(u); }
 static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { std::string p = u8_GetTempPath(); return copy_out_a(p.c_str(), buf, n); }
 /* GetTempPath2: SYSTEM processes get C:\Windows\SystemTemp; a program's process never runs as SYSTEM */
 static WINAPI DWORD tt_GetTempPath2A(DWORD n, LPSTR buf) { return tt_GetTempPathA(n, buf); }

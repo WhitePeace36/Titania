@@ -199,7 +199,7 @@ static WINAPI LONG tt__CorValidateImage(void **image_base, const WCHAR *file)
     if (!tt_mem_readable(base, 2)) return (LONG)0x8007000B; /* COR_E_BADIMAGEFORMAT / ERROR_BAD_FORMAT */
     if (file) {
         size_t flen = 0;
-        if (!tt_safe_wcsnlen(file, 32768, &flen) || flen >= 32768) return (LONG)0x80070057;
+        if (!tt_safe_cwcsnlen(file, SIZE_MAX / sizeof(WCHAR), &flen)) return (LONG)0x80070057;
     }
     {
         tt::ScopedLock lk(g_cor_images_lock);

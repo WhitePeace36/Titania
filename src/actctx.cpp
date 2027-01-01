@@ -568,6 +568,7 @@ static int open_reg_ro_nb(const char *path, struct stat *st_out)
 static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len, DWORD *why)
 {
     tt::U8 u(path);
+    if (path && !u.c_str()) { *why = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     char *p = tt_win_to_unix(u.c_str());
     struct stat st = {};
     int fd = open_reg_ro_nb(p, &st);
@@ -2685,6 +2686,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
                           (source[0] && source[1] == ':');
             if (!is_abs) {
                 tt::U8 adu(asm_dir);
+                if (!adu.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
                 char *adp = tt_win_to_unix(adu.c_str());
                 struct stat adst;
                 bool ad_ok = adp && !stat(adp, &adst) && S_ISDIR(adst.st_mode);
@@ -2698,6 +2700,7 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
             }
         }
         tt::U8 u(source);
+        if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         char *p = tt_win_to_unix(u.c_str());
         struct stat st;
         bool ok = p && !stat(p, &st);

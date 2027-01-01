@@ -831,11 +831,17 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
     if (narrow) {
         /* FormatMessageA converts via UNICODE_STRING (max 65534 bytes = 32766 WCHARs + NUL). */
         if (res.size() >= 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        char *s = tt_w2acp((const WCHAR *)res.c_str(), (int)res.size());
-        nres = s ? s : "";
-        free(s);
-        len = nres.size();
-        if (len >= 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!res.empty()) {
+            char *s = tt_w2acp((const WCHAR *)res.c_str(), (int)res.size());
+            if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            size_t slen = strlen(s);
+            if (!tt::try_str_reserve(nres, slen)) { free(s); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+            nres.assign(s, slen);
+            free(s);
+            len = slen;
+        } else {
+            len = 0;
+        }
     }
     if (!len) {
         if (!narrow && !(flags & F_ALLOCATE) && buf && size > 0) ((WCHAR *)buf)[0] = 0;

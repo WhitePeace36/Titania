@@ -1070,8 +1070,14 @@ static WINAPI BOOL tt_SymSetSearchPath(HANDLE process, const char *path)
 {
     if (!path) return tt_SymSetSearchPathW(process, nullptr);
     std::string tmp;
-    if (!tt_peek_guest_astr(path, tmp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    tt::A16 w(tmp.c_str(), -1, tt_file_cp()); return tt_SymSetSearchPathW(process, w.c_str());
+    bool oom = false;
+    if (!tt_peek_guest_astr(path, tmp, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt::A16 w(tmp.c_str(), -1, tt_file_cp());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return tt_SymSetSearchPathW(process, w.c_str());
 }
 static WINAPI BOOL tt_SymGetSearchPathW(HANDLE process, WCHAR *out, DWORD n)
 {
@@ -1373,7 +1379,11 @@ static WINAPI DWORD64 tt_SymLoadModuleEx(HANDLE process, HANDLE file, const char
         return 0;
     }
     /* read_guest_cstr already converted tt_file_cp() -> UTF-8 */
-    tt::U16 wi(image ? img_s.c_str() : ""), wm(modname ? mod_s.c_str() : "");
+    tt::U16 wi(image ? img_s.c_str() : nullptr), wm(modname ? mod_s.c_str() : nullptr);
+    if ((image && !wi.c_str()) || (modname && !wm.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     return tt_SymLoadModuleExW(process, file, image ? wi.c_str() : nullptr, modname ? wm.c_str() : nullptr, base, size, data, flags);
 }
 static WINAPI DWORD64 tt_SymLoadModule64(HANDLE process, HANDLE file, const char *image, const char *modname, DWORD64 base, DWORD size)
@@ -1728,8 +1738,13 @@ static WINAPI BOOL tt_SymFromNameW(HANDLE process, const WCHAR *spec, SYMBOL_INF
     }
     if (!si || !spec || !tt_mem_writable(si, sizeof(*si))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     std::u16string wspec;
-    if (!tt_peek_guest_wstr(spec, wspec)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(spec, wspec, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     tt::U8 u(reinterpret_cast<const WCHAR *>(wspec.c_str()));
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::string n; DWORD64 a, b; ULONG idx = 0; DWORD sz = 0, fl = 0x200, tag = 10;
     return find_by_name(process, u.c_str(), &n, &a, &b, &idx, &sz, &fl, &tag) && fill_symbol(si, n, a, b, idx, sz, fl, tag);
 }
@@ -6470,7 +6485,10 @@ static WINAPI DWORD tt_UnDecorateSymbolNameW(const WCHAR *name, WCHAR *out, DWOR
     }
     DWORD cap = n > 65536u ? 65536u : n;
     tt::U8 u(reinterpret_cast<const WCHAR *>(wname.c_str()));
-    std::vector<char> b(cap);
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    std::vector<char> b;
+    if (!tt::try_vec_grow(b, cap)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    b.resize(cap);
     DWORD r = tt_UnDecorateSymbolName(u.c_str(), b.data(), cap, flags);
     if (!r) return 0;
     if (!out) {
@@ -8328,6 +8346,7 @@ static WINAPI DWORD tt_MapFileAndCheckSumA(const char *file, DWORD *header_sum, 
     std::string raw;
     if (!tt_peek_guest_astr(file, raw)) return 1;
     tt::AU u8(raw.c_str(), tt_file_cp());
+    if (!u8.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 1; }
     return map_file_and_checksum_u8(u8.c_str(), header_sum, check_sum);
 }
 static WINAPI DWORD tt_MapFileAndCheckSumW(const WCHAR *file, DWORD *header_sum, DWORD *check_sum)
@@ -8338,6 +8357,7 @@ static WINAPI DWORD tt_MapFileAndCheckSumW(const WCHAR *file, DWORD *header_sum,
     std::u16string raw;
     if (!tt_peek_guest_wstr(file, raw)) return 1;
     char *a = tt_w2u(reinterpret_cast<const WCHAR *>(raw.c_str()), (int)raw.size());
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 1; }
     DWORD r = map_file_and_checksum_u8(a, header_sum, check_sum);
     free(a);
     return r;
@@ -8355,6 +8375,7 @@ static WINAPI BOOL tt_DbgHelpCreateUserDumpW(const WCHAR *file_name, void *cb, v
         }
     }
     tt::U16 wpath(fname.c_str());
+    if (!wpath.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto create_file = API("kernel32", "CreateFileW", HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
     auto close_handle = API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
     if (!create_file || !close_handle) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
@@ -8371,6 +8392,7 @@ static WINAPI BOOL tt_DbgHelpCreateUserDump(const char *file_name, void *cb, voi
     std::string fa;
     if (!read_guest_cstr(file_name, fa) || fa.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U16 w(fa.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_DbgHelpCreateUserDumpW(w.c_str(), cb, user_data);
 }
 

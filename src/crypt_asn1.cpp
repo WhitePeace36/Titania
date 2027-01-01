@@ -132,7 +132,23 @@ void der_len(std::vector<BYTE> &o, size_t n)
     o.push_back((BYTE)(0x80 | k));
     while (k) o.push_back(b[--k]);
 }
-void der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n) { o.push_back(tag); der_len(o, n); if (n) o.insert(o.end(), v, v + n); }
+void der_put(std::vector<BYTE> &o, BYTE tag, const BYTE *v, size_t n)
+{
+    size_t len_bytes = 1;
+    if (n >= 0x80) {
+        size_t t = n;
+        while (t) { len_bytes++; t >>= 8; }
+    }
+    size_t hdr = 0, need = 0;
+    if (!tt::checked_add((size_t)1u, len_bytes, &hdr) ||
+        !tt::checked_add(hdr, n, &hdr) ||
+        !tt::checked_add(o.size(), hdr, &need) ||
+        !tt::try_vec_grow(o, need))
+        return;
+    o.push_back(tag);
+    der_len(o, n);
+    if (n) o.insert(o.end(), v, v + n);
+}
 
 bool oid_encode(const char *oid, std::vector<BYTE> &out)
 {
@@ -168,11 +184,15 @@ std::string oid_decode(const BYTE *d, size_t n)
         v = v << 7 | (d[i] & 0x7F);
         if (d[i] & 0x80) continue;
         char b[32];
+        int k;
         if (first) {
             unsigned a = v < 40 ? 0 : v < 80 ? 1 : 2;
-            snprintf(b, sizeof b, "%u.%llu", a, (unsigned long long)(v - a * 40)); first = false;
-        } else snprintf(b, sizeof b, ".%llu", (unsigned long long)v);
-        s += b; v = 0;
+            k = snprintf(b, sizeof b, "%u.%llu", a, (unsigned long long)(v - a * 40)); first = false;
+        } else k = snprintf(b, sizeof b, ".%llu", (unsigned long long)v);
+        size_t need = 0;
+        if (k < 0 || !tt::checked_add(s.size(), (size_t)k, &need) || !tt::try_str_reserve(s, need))
+            return {};
+        s.append(b, (size_t)k); v = 0;
     }
     return s;
 }
@@ -181,8 +201,12 @@ std::vector<BYTE> der_uint_be(const BYTE *be, size_t n)
 {
     while (n > 1 && !be[0]) { be++; n--; }
     std::vector<BYTE> v;
-    if (!n || be[0] & 0x80) v.push_back(0);
-    v.insert(v.end(), be, be + n);
+    bool pad = (!n || (be[0] & 0x80));
+    size_t need = 0;
+    if (!tt::checked_add(n, (size_t)(pad ? 1u : 0u), &need) || !tt::try_vec_grow(v, need))
+        return {};
+    if (pad) v.push_back(0);
+    if (n) v.insert(v.end(), be, be + n);
     return der_wrap(0x02, v);
 }
 std::vector<BYTE> der_int(int64_t v)
@@ -3197,12 +3221,25 @@ constexpr DWORD STR_SIMPLE = 1, STR_OID = 2, STR_X500 = 3, STR_SEMICOLON = 0x400
 std::vector<WCHAR> value_text(DWORD type, const BLOB &v)
 {
     std::vector<WCHAR> w;
-    if (type == 11 || type == 12 || type == 13) { const WCHAR *p = (const WCHAR *)v.pbData; w.assign(p, p + v.cbData / 2); }
-    else if (type == 1 || type == 2) {   /* encoded blob / octets: hex */
+    if (v.cbData && !v.pbData) return w;
+    if (type == 11 || type == 12 || type == 13) {
+        size_t n = v.cbData / 2;
+        if (!tt::try_vec_grow(w, n)) return {};
+        const WCHAR *p = (const WCHAR *)v.pbData;
+        if (n) w.assign(p, p + n);
+    } else if (type == 1 || type == 2) {   /* encoded blob / octets: hex */
         static const char hx[] = "0123456789ABCDEF";
+        size_t hex_chars = 0, need = 0;
+        if (!tt::checked_mul((size_t)v.cbData, (size_t)2u, &hex_chars) ||
+            !tt::checked_add(hex_chars, (size_t)1u, &need) ||
+            !tt::try_vec_grow(w, need))
+            return {};
         w.push_back('#');
         for (DWORD i = 0; i < v.cbData; i++) { w.push_back(hx[v.pbData[i] >> 4]); w.push_back(hx[v.pbData[i] & 15]); }
-    } else for (DWORD i = 0; i < v.cbData; i++) w.push_back(v.pbData[i]);
+    } else {
+        if (!tt::try_vec_grow(w, v.cbData)) return {};
+        for (DWORD i = 0; i < v.cbData; i++) w.push_back(v.pbData[i]);
+    }
     return w;
 }
 bool needs_quotes(const std::vector<WCHAR> &w)

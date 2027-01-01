@@ -96,7 +96,6 @@ struct IMarshal_m : tt::IUnknown {
 }
 namespace {
 
-ustr wz(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
 WCHAR *co_wstr(const ustr &s)
 {
     WCHAR *r = (WCHAR *)tt_CoTaskMemAlloc((s.size() + 1) * 2);
@@ -2593,19 +2592,21 @@ static WINAPI HRESULT tt_BindMoniker(IMoniker *mk, DWORD opt, const GUID *iid, v
 static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
 {
     if (!clsid) return E_INVALIDARG;
-    if (!tt_mem_writable(clsid, sizeof(*clsid))) return E_POINTER;
-    *clsid = CLSID_NULL_;
+    if (!tt_poke_copy(clsid, &CLSID_NULL_, sizeof(CLSID_NULL_))) return E_POINTER;
     if (!path) return E_INVALIDARG;
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_POINTER;
+    tt::Box<ustr> pbox;
+    if (!pbox) return E_OUTOFMEMORY;
+    HRESULT phr = peek_guest_ustr(path, *pbox);
+    if (phr < 0) return phr;
+    const WCHAR *pw = reinterpret_cast<const WCHAR *>(pbox->c_str());
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    if (((gfa_t)api_raw("kernel32", "GetFileAttributesW"))(path) == 0xFFFFFFFFu) return MK_E_CANTOPENFILE;
+    if (((gfa_t)api_raw("kernel32", "GetFileAttributesW"))(pw) == 0xFFFFFFFFu) return MK_E_CANTOPENFILE;
     typedef HRESULT (WINAPI *isf_t)(const WCHAR *);
-    if (((isf_t)api_raw("ole32", "StgIsStorageFile"))(path) == S_OK) {
+    if (((isf_t)api_raw("ole32", "StgIsStorageFile"))(pw) == S_OK) {
         IStorage *s = nullptr;
         typedef HRESULT (WINAPI *oss_t)(const WCHAR *, void *, DWORD, void *, DWORD, IStorage **);
         /* priority mode reads past any share mode of other opens */
-        HRESULT hr = ((oss_t)api_raw("ole32", "StgOpenStorage"))(path, nullptr, 0x40000 /* STGM_PRIORITY */, nullptr, 0, &s);
+        HRESULT hr = ((oss_t)api_raw("ole32", "StgOpenStorage"))(pw, nullptr, 0x40000 /* STGM_PRIORITY */, nullptr, 0, &s);
         if (hr >= 0 && s) {
             tt::CallRefs srefs;
             srefs.hold(s, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
@@ -2625,20 +2626,55 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
             }
         }
     }
-    ustr p = wz(path);
+    const ustr &p = *pbox;
     size_t dot = p.find_last_of(u'.'), slash = p.find_last_of(u"\\/");
     if (dot == ustr::npos || (slash != ustr::npos && dot < slash)) return MK_E_INVALIDEXTENSION;
-    ustr ext = p.substr(dot);
+    const WCHAR *ext_w = reinterpret_cast<const WCHAR *>(p.c_str() + dot);
     typedef LONG (WINAPI *rqv_t)(void *, const WCHAR *, WCHAR *, LONG *);
     const rqv_t rqv = (rqv_t)api_raw("advapi32", "RegQueryValueW");
     void *HKCR = (void *)(intptr_t)(int)0x80000000;
-    WCHAR progid[256]; LONG n = sizeof progid;
-    if (rqv(HKCR, (const WCHAR *)ext.c_str(), progid, &n) || !progid[0]) return MK_E_INVALIDEXTENSION;
-    ustr key = wz(progid) + u"\\CLSID";
-    WCHAR cls[64]; n = sizeof cls;
-    if (rqv(HKCR, (const WCHAR *)key.c_str(), cls, &n)) return MK_E_INVALIDEXTENSION;
+    auto query_reg_u16 = [&](const WCHAR *sub, ustr &out, HRESULT &oom_hr) -> bool {
+        oom_hr = S_OK;
+        LONG n = 0;
+        LONG rc = rqv(HKCR, sub, nullptr, &n);
+        if (rc != 0 || n <= 0) return false;
+        for (int tries = 0; tries < 4; tries++) {
+            size_t chars = ((size_t)n + sizeof(WCHAR) - 1) / sizeof(WCHAR);
+            size_t bytes = 0;
+            if (!chars || !tt::checked_mul(chars, sizeof(WCHAR), &bytes) || bytes > (size_t)LONG_MAX) {
+                oom_hr = E_OUTOFMEMORY;
+                return false;
+            }
+            if (!tt::try_str_reset_resize(out, chars)) { oom_hr = E_OUTOFMEMORY; return false; }
+            LONG got = (LONG)bytes;
+            rc = rqv(HKCR, sub, reinterpret_cast<WCHAR *>(&out[0]), &got);
+            if (rc == 0) {
+                size_t len = 0;
+                while (len < out.size() && out[len] != 0) len++;
+                out.resize(len);
+                return !out.empty();
+            }
+            if (rc == 234 /* ERROR_MORE_DATA */ && got > 0) { n = got; continue; }
+            return false;
+        }
+        return false;
+    };
+    ustr progid;
+    HRESULT oom_hr = S_OK;
+    if (!query_reg_u16(ext_w, progid, oom_hr))
+        return oom_hr < 0 ? oom_hr : MK_E_INVALIDEXTENSION;
+    size_t key_len = 0;
+    if (!tt::checked_add(progid.size(), (size_t)6u, &key_len) || !tt::try_str_reserve(progid, key_len))
+        return E_OUTOFMEMORY;
+    progid.append(u"\\CLSID", 6u);
+    ustr cls;
+    if (!query_reg_u16(reinterpret_cast<const WCHAR *>(progid.c_str()), cls, oom_hr))
+        return oom_hr < 0 ? oom_hr : MK_E_INVALIDEXTENSION;
     typedef HRESULT (WINAPI *cfs_t)(const WCHAR *, GUID *);
-    return ((cfs_t)api_raw("ole32", "CLSIDFromString"))(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
+    GUID g = CLSID_NULL_;
+    if (((cfs_t)api_raw("ole32", "CLSIDFromString"))(reinterpret_cast<const WCHAR *>(cls.c_str()), &g) < 0)
+        return MK_E_INVALIDEXTENSION;
+    return tt_poke_copy(clsid, &g, sizeof(g)) ? S_OK : E_POINTER;
 }
 
 HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMoniker **out);   /* ole32_ext.cpp */

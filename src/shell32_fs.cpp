@@ -2175,26 +2175,19 @@ static WINAPI HRESULT tt_SHELL32_GetSqmableFileName(const WCHAR *path, WCHAR *ou
     size_t bytes = 0;
     if (!out || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
         return E_INVALIDARG;
-    out[0] = 0;
-    size_t len = 0;
-    if (!path || !tt_safe_cwcsnlen(path, 32768, &len)) return E_INVALIDARG;
-    WCHAR sbuf[260];
-    WCHAR *snap = sbuf;
-    if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
-        snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
-        if (!snap) return E_OUTOFMEMORY;
-    }
-    if (len && !tt_peek_copy(snap, path, len * sizeof(WCHAR))) {
-        if (snap != sbuf) free(snap);
-        return E_INVALIDARG;
-    }
-    snap[len] = 0;
+    WCHAR nul = 0;
+    if (!tt_poke_copy(out, &nul, sizeof(nul))) return E_INVALIDARG;
+    std::u16string snap;
+    bool oom = false;
+    if (!path || !tt_peek_guest_wstr(path, snap, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     auto fn = TT_BUILTIN_FN("shlwapi", PathFindFileNameW, const WCHAR *, const WCHAR *);
-    const WCHAR *name = fn ? fn(snap) : snap;
-    size_t i = 0;
-    while (i + 1 < cch && name[i]) { out[i] = name[i]; i++; }
-    out[i] = 0;
-    if (snap != sbuf) free(snap);
+    const WCHAR *wsrc = reinterpret_cast<const WCHAR *>(snap.c_str());
+    const WCHAR *name = fn ? fn(wsrc) : wsrc;
+    size_t nlen = 0;
+    while (nlen + 1 < cch && name[nlen]) nlen++;
+    if (nlen && !tt_poke_copy(out, name, nlen * sizeof(WCHAR))) return E_INVALIDARG;
+    if (!tt_poke_copy(out + nlen, &nul, sizeof(nul))) return E_INVALIDARG;
     return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_NotifyLinkTrackingServiceOfMove(HANDLE, HANDLE, const WCHAR *, const WCHAR *) { return S_OK; }

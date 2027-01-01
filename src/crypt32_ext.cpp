@@ -527,6 +527,7 @@ static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_
     if (!peek_astr_local(store_name, sn, SIZE_MAX, &oom) || sn.empty())
         return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
     tt::A16 w(sn.c_str());
+    if (!w.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
     return tt_CertAddEncodedCertificateToSystemStoreW(w.c_str(), der, cb);
 }
 

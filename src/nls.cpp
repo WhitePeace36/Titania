@@ -1353,9 +1353,12 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bo
     *bin_out = nullptr;
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
-    if (n > 8192) return nullptr;
+    if (n < 0 || (n > 0 && !rules)) return nullptr;
     static const char16_t ignored[] = u"&[last tertiary ignorable]=\\-=\\'=\uFF0D=\uFF07=\u07F4=\u07F5";
-    std::u16string r((const char16_t *)rules, (size_t)n);
+    std::u16string r;
+    size_t rcap = 0;
+    if (!tt::checked_add((size_t)n, (size_t)512u, &rcap) || !tt::try_str_reserve(r, rcap)) return nullptr;
+    if (n > 0) r.assign((const char16_t *)rules, (size_t)n);
     bool expand_ae = r.find(u'\u00E6') == std::u16string::npos && r.find(u'\u00C6') == std::u16string::npos;
     if (r.find(u"[reorder") == std::u16string::npos)
         r.insert(0, u"[reorder space punct symbol currency digit Latn Grek Copt Cyrl Kana Hebr]");
@@ -1372,6 +1375,7 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bo
     if (non_ling_turkic) r += u"&i<<<I<<\u0131<<\u0130";
     /* Win11 Romansh (rm-CH) sorts È/è after F. */
     if (romansh) r += u"&F<\u00E8<<<\u00C8";
+    if (r.size() > (size_t)INT32_MAX) return nullptr;
     /* Compiling the rules takes 50 million instructions: ICU's compiled form is kept for the next process. The rules themselves
      * and the ICU that compiled them are the file's name (the two architectures may have different ones); a damaged file is
      * none (tt_cache_read). */
@@ -1393,13 +1397,15 @@ UCollator *windows_collator(UCollator *base, bool word, bool non_ling_turkic, bo
         }
     }
     UParseError pe;
-    UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
+    UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), (int32_t)r.size(), UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
     if (U_FAILURE(e)) return nullptr;
     const int32_t size = ucol_cloneBinary(c, nullptr, 0, &e);
     if (size > 0) {
-        std::string bin((size_t)size, 0);
-        e = U_ZERO_ERROR;
-        if (ucol_cloneBinary(c, (uint8_t *)bin.data(), size, &e) == size && U_SUCCESS(e)) tt_cache_write(name, version, bin);
+        std::string bin;
+        if (tt::try_str_reset_resize(bin, (size_t)size)) {
+            e = U_ZERO_ERROR;
+            if (ucol_cloneBinary(c, (uint8_t *)bin.data(), size, &e) == size && U_SUCCESS(e)) tt_cache_write(name, version, bin);
+        }
     }
     return c;
 }

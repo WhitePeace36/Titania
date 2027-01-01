@@ -5947,7 +5947,7 @@ public:
                 }
                 if (bstr) {
                     size_t blen = 0;
-                    if (!tt_safe_cwcsnlen(bstr, 65536, &blen)) return E_INVALIDARG_;
+                    if (!tt_safe_cwcsnlen(bstr, SIZE_MAX / sizeof(WCHAR), &blen)) return E_INVALIDARG_;
                 }
                 return put_accValue(child, bstr);
             }
@@ -7899,12 +7899,13 @@ static WINAPI HRESULT tt_AssocCreateForClasses(const void *rgClasses, ULONG cCla
 }
 static WINAPI HRESULT tt_AssocElemCreateForKey(const GUID *clsid, const WCHAR *pszKey, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!clsid || !pszKey || !riid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    size_t n = 0;
-    if (!tt_safe_cwcsnlen(pszKey, 32768, &n) || n >= 32768) return E_INVALIDARG;
-    return tt_assoc_create_inited(0, pszKey, nullptr, *riid, ppv);
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID gclsid = {}, giid = {};
+    if (!clsid || !pszKey || !riid || !tt_peek_copy(&gclsid, clsid, sizeof(GUID)) || !tt_peek_copy(&giid, riid, sizeof(GUID))) return E_INVALIDARG;
+    std::u16string key_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(pszKey, key_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    return tt_assoc_create_inited(0, reinterpret_cast<const WCHAR *>(key_s.c_str()), nullptr, giid, ppv);
 }
 namespace shell_ext_com {
 struct ISF2_se : tt::IUnknown {

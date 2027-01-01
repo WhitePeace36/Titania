@@ -1976,6 +1976,7 @@ static WINAPI BOOL tt_AccessCheckAndAuditAlarmA(const char *subsys, void *handle
         return FALSE;
     }
     tt::A16 ws(sb.c_str());
+    if (!ws.c_str()) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
     return tt_AccessCheckAndAuditAlarmW(ws.c_str(), handle_id, nullptr, nullptr, sd, desired, mapping,
                                         creation, granted, status, gen_on_close);
 }
@@ -4206,7 +4207,9 @@ static WINAPI BOOL tt_EncryptFileA(const char *f)
         tt_set_last_error(oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    return encrypt_file_utf8(tt::AU(ab.c_str(), tt_file_cp()));
+    tt::AU u(ab.c_str(), tt_file_cp());
+    if (!u.c_str()) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
+    return encrypt_file_utf8(u);
 }
 
 static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
@@ -4318,7 +4321,9 @@ static WINAPI DWORD tt_OpenEncryptedFileRawA(const char *filename, ULONG flags, 
     bool oom = false;
     if (!filename || !tt_peek_guest_astr(filename, ab, false, &oom))
         return oom ? ERR_NOT_ENOUGH_MEMORY_ : ERR_INVALID_PARAMETER_;
-    return open_efs_raw_utf8(tt::AU(ab.c_str(), tt_file_cp()), flags, ctx_out);
+    tt::AU u(ab.c_str(), tt_file_cp());
+    if (!u.c_str()) return ERR_NOT_ENOUGH_MEMORY_;
+    return open_efs_raw_utf8(u, flags, ctx_out);
 }
 
 typedef DWORD (WINAPI *fe_export_cb)(BYTE *pbData, void *pvCallbackContext, ULONG ulLength);

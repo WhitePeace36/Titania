@@ -2271,7 +2271,7 @@ template <crt_dll D> static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n)
     memcpy(b, w, need * sizeof(WCHAR)); free(w);
     return b;
 }
-template <crt_dll D> static CDECL int tt__wchdir(const WCHAR *p) { if (!p) { crt_refuse<D>(); return -1; } char *a = tt_w2u(p, -1); int r = u8_chdir(a); free(a); return r; }
+template <crt_dll D> static CDECL int tt__wchdir(const WCHAR *p) { if (!p) { crt_refuse<D>(); return -1; } char *a = tt_w2u(p, -1); if (!a) { errno = ENOMEM; return -1; } int r = u8_chdir(a); free(a); return r; }
 /* msvcrt x64 _fstat: struct _stat64i32 (32-bit size, 64-bit times), 48 bytes */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; int32_t st_size; ms_i64 st_atime_, st_mtime_, st_ctime_; } ms_stat64i32;
 static_assert(sizeof(ms_stat64i32) == 48, "struct _stat64i32");

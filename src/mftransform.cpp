@@ -5557,6 +5557,7 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
     tt_guid_format_a(category, cg, sizeof cg, true, true);
     snprintf(path, sizeof path, "Software\\Classes\\MediaFoundation\\Transforms\\Categories\\%s", cg);
     WCHAR *wpath = tt_u2w(path, -1);
+    if (!wpath) return;
     HANDLE cat = nullptr;
     LONG r = open((HANDLE)(ULONG_PTR)0x80000002, wpath, 0, 0x20019 /* KEY_READ */, &cat);
     free(wpath);
@@ -5567,6 +5568,7 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
     for (const auto &n : names) {
         const WCHAR *name = (const WCHAR *)n.c_str();
         char *u = tt_w2u(name, -1);
+        if (!u) continue;
         Candidate c;
         bool ok = tt_guid_parse_w(name, &c.clsid, TT_GUID_BRACED_ONLY);
         char tpath[160];
@@ -5576,6 +5578,7 @@ void registry_mfts(const GUID &category, std::vector<Candidate> *out)
         c.category = category;
         c.flags = 1 /* MFT_ENUM_FLAG_SYNCMFT */;
         WCHAR *wt = tt_u2w(tpath, -1);
+        if (!wt) continue;
         HANDLE k = nullptr;
         r = open((HANDLE)(ULONG_PTR)0x80000002, wt, 0, 0x20019, &k);
         free(wt);

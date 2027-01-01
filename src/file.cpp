@@ -2421,11 +2421,14 @@ static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD 
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile")) {
         WCHAR *w = tt_a2w(n, -1, tt_file_cp());
-        HANDLE h = w ? create_file_via_nt(fn, w, a, s, sa, d, f) : INVALID_HANDLE_VALUE;
+        if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        HANDLE h = create_file_via_nt(fn, w, a, s, sa, d, f);
         free(w);
         return h;
     }
-    return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f);
+    tt::AU u(n, tt_file_cp());
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    return create_file_sa(u, a, s, sa, d, f);
 }
 /* TITANIA_DEBUG >= 1: per-thread lock-free ring of the last 128 CreateFileW / NtCreateFile / NtOpenFile /
  * FindFirstFileW / MapViewOfFile / NtMapViewOfSection operations (success & failure), dumped (current thread +
@@ -4611,8 +4614,20 @@ static DWORD compressed_size(const char *path, DWORD *hi)
     if ((DWORD)n == 0xFFFFFFFF) tt_set_last_error(0);
     return (DWORD)n;
 }
-static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }
-static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(tt::AU(f, tt_file_cp()), hi); }
+static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi)
+{
+    char *p = f ? tt_w2u(f, -1) : nullptr;
+    if (f && !p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+    DWORD r = compressed_size(p, hi);
+    free(p);
+    return r;
+}
+static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi)
+{
+    tt::AU u(f, tt_file_cp());
+    if (f && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+    return compressed_size(u, hi);
+}
 /* GetVolumePathName: Win11 drive root ("C:\\"), extended-length ("\\\\?\\C:\\"), or UNC share. */
 extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
 std::string tt_resolve_mount_path(const WCHAR *mount);

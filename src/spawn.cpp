@@ -27,6 +27,8 @@
 #include "util/ascii.h"
 #include "util/try_alloc.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/fiber_tls.h"
 #include "nls.h"
 #include "nt_io.h"
@@ -3942,14 +3944,44 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
     if (si && tt_peek_copy(&siw_ex.si, si, sizeof(STARTUPINFOW_))) {
         if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && siw_ex.si.cb >= sizeof(STARTUPINFOW_) + sizeof(void *))
             (void)tt_peek_copy(&siw_ex.attr_list, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *));
-        auto conv_a = [](const char *p) -> WCHAR * {
+        bool si_oom = false;
+        auto conv_a = [&si_oom](const char *p) -> WCHAR * {
             if (!p) return NULL;
-            size_t len = 0;
-            return tt_safe_cstrnlen(p, 32767, &len) ? tt_acp2w(p, -1) : NULL;
+            std::string s;
+            bool oom = false;
+            if (!tt_peek_guest_astr(p, s, false, &oom)) {
+                if (oom) si_oom = true;
+                return NULL;
+            }
+            std::u16string w;
+            if (!tt_acp_to_u16(s, w)) {
+                si_oom = true;
+                return NULL;
+            }
+            size_t chars = 0, bytes = 0;
+            if (!tt::checked_add(w.size(), (size_t)1u, &chars) ||
+                !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) {
+                si_oom = true;
+                return NULL;
+            }
+            WCHAR *res = (WCHAR *)malloc(bytes);
+            if (!res) {
+                si_oom = true;
+                return NULL;
+            }
+            if (!w.empty()) memcpy(res, w.data(), w.size() * sizeof(WCHAR));
+            res[w.size()] = 0;
+            return res;
         };
         si_res = conv_a((const char *)siw_ex.si.lpReserved);
         si_desk = conv_a((const char *)siw_ex.si.lpDesktop);
         si_title = conv_a((const char *)siw_ex.si.lpTitle);
+        if (si_oom) {
+            free(si_res); free(si_desk); free(si_title);
+            free(a); free(c); free(d);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         siw_ex.si.lpReserved = si_res;
         siw_ex.si.lpDesktop = si_desk;
         siw_ex.si.lpTitle = si_title;

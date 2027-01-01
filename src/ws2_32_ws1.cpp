@@ -488,8 +488,13 @@ static WINAPI int tt_GetTypeByNameA(const char *name, WS_GUID *g) { return type_
 static WINAPI int tt_GetTypeByNameW(const WCHAR *name, WS_GUID *g)
 {
     std::u16string wname;
-    if (!name || !tt_peek_guest_wstr(name, wname)) return type_by_name(nullptr, g);
+    bool oom = false;
+    if (!name || !tt_peek_guest_wstr(name, wname, false, &oom)) {
+        if (oom) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
+        return type_by_name(nullptr, g);
+    }
     tt::U8 n(reinterpret_cast<const WCHAR *>(wname.c_str()));
+    if (!n.c_str()) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
     return type_by_name(n.c_str(), g);
 }
 static int name_by_type(const WS_GUID *g, std::string &out)

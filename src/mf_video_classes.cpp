@@ -203,18 +203,19 @@ enum SchemeKind : DWORD {
     SCHEME_DRMNET = 5,
 };
 
-static bool scheme_matches_url(SchemeKind kind, const WCHAR *url, size_t len)
+static bool scheme_matches_url(SchemeKind kind, const std::u16string &url)
 {
+    size_t len = url.size();
     if (len == 0) return false;
     /* Find scheme before ':' (stop at path separators so local/UNC paths with ':' aren't misclassified) */
     size_t colon = 0;
-    while (colon < len && url[colon] != ':' && url[colon] != '/' && url[colon] != '\\') colon++;
-    bool has_scheme = (colon > 1 && colon < len && url[colon] == ':');
+    while (colon < len && url[colon] != u':' && url[colon] != u'/' && url[colon] != u'\\') colon++;
+    bool has_scheme = (colon > 1 && colon < len && url[colon] == u':');
     char scheme[32] = {};
     if (has_scheme) {
         size_t n = colon < sizeof(scheme) - 1 ? colon : sizeof(scheme) - 1;
         for (size_t i = 0; i < n; i++) {
-            WCHAR c = url[i];
+            char16_t c = url[i];
             scheme[i] = (c < 128) ? (char)tolower((unsigned char)c) : '?';
         }
     }
@@ -292,23 +293,26 @@ public:
                                      tt::IUnknown *state) override
     {
         if (cancel) {
-            if (!tt_mem_writable(cancel, sizeof(*cancel))) return E_POINTER;
-            *cancel = nullptr;
+            tt::IUnknown *z = nullptr;
+            if (!tt_poke_copy(cancel, &z, sizeof(z))) return E_POINTER;
         }
         if (!url || !cb) return E_POINTER;
         if (!probe_obj(cb, 5)) return E_POINTER;
         if (props && !probe_obj(props, 3)) return E_INVALIDARG;
         if (state && !probe_obj(state, 3)) return E_INVALIDARG;
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(url, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
-        if (!scheme_matches_url(kind_, url, len)) return MF_E_UNSUPPORTED_SCHEME;
+        std::u16string url_s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (url_s.empty()) return E_INVALIDARG;
+        if (!scheme_matches_url(kind_, url_s)) return MF_E_UNSUPPORTED_SCHEME;
         if ((flags & 0x1u) && (flags & 0x2u)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
         if (!(flags & 0x3u)) return E_INVALIDARG;
 
         IMFSourceResolver_ *sr = get_resolver();
         if (!sr) return E_FAIL;
         /* Pass MF_RESOLUTION_DISABLE_LOCAL_PLUGINS to prevent recursion if registered locally */
-        HRESULT hr = sr->BeginCreateObjectFromURL(url, flags | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS_v,
+        HRESULT hr = sr->BeginCreateObjectFromURL(reinterpret_cast<const WCHAR *>(url_s.c_str()),
+                                                  flags | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS_v,
                                                   props, cancel, cb, state);
         sr->Release();
         return hr;
@@ -419,23 +423,24 @@ public:
                                      IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (cancel) {
-            if (!tt_mem_writable(cancel, sizeof(*cancel))) return E_POINTER;
-            *cancel = nullptr;
+            tt::IUnknown *z = nullptr;
+            if (!tt_poke_copy(cancel, &z, sizeof(z))) return E_POINTER;
         }
         if (!stream || !cb) return E_POINTER;
         if (!probe_obj(stream, 17) || !probe_obj(cb, 5)) return E_POINTER;
         if (props && !probe_obj(props, 3)) return E_INVALIDARG;
         if (state && !probe_obj(state, 3)) return E_INVALIDARG;
+        std::u16string url_s;
         if (url) {
-            size_t len = 0;
-            if (!tt_safe_wcsnlen(url, 32767, &len) || len >= 32767) return E_INVALIDARG;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         }
         if ((flags & 0x1u) && (flags & 0x2u)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
         if (!(flags & 0x1u)) return E_INVALIDARG;
 
         IMFSourceResolver_ *sr = get_resolver();
         if (!sr) return E_FAIL;
-        HRESULT hr = sr->BeginCreateObjectFromByteStream(stream, url,
+        HRESULT hr = sr->BeginCreateObjectFromByteStream(stream, url ? reinterpret_cast<const WCHAR *>(url_s.c_str()) : nullptr,
                                                          flags | MF_RESOLUTION_DISABLE_LOCAL_PLUGINS_v,
                                                          props, cancel, cb, state);
         sr->Release();
@@ -574,8 +579,10 @@ public:
             !priid || !tt_probe_peek_copy(&iid_g, priid, sizeof(GUID)))
             return E_INVALIDARG;
         if (!url) return E_POINTER;
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(url, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
+        std::u16string url_s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (url_s.empty()) return E_INVALIDARG;
         if (attrs && !probe_obj(attrs)) return E_INVALIDARG;
 
         if (clsid_g == CLSID_MFSourceReader_) {
@@ -583,7 +590,8 @@ public:
             fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSourceReaderFromURL");
             if (!fn) return E_NOTIMPL;
             IMFSourceReader_ *sr = nullptr;
-            HRESULT hr = fn(url, attrs, &sr);
+            HRESULT hr = fn(reinterpret_cast<const WCHAR *>(url_s.c_str()), attrs, &sr);
+            std::u16string().swap(url_s);
             if (hr < 0 || !sr) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(sr, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
@@ -595,7 +603,8 @@ public:
             fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfreadwrite", "MFCreateSinkWriterFromURL");
             if (!fn) return E_NOTIMPL;
             tt::IUnknown *sw = nullptr;
-            HRESULT hr = fn(url, nullptr, attrs, &sw);
+            HRESULT hr = fn(reinterpret_cast<const WCHAR *>(url_s.c_str()), nullptr, attrs, &sw);
+            std::u16string().swap(url_s);
             if (hr < 0 || !sw) return hr < 0 ? hr : E_FAIL;
             tt::CallRefs refs;
             refs.hold(sw, [](void *q) { tt::com_release_safe(static_cast<tt::IUnknown *>(q)); });
@@ -1908,9 +1917,12 @@ static WINAPI HRESULT tt_MFCreateByteCacheFile(const WCHAR *url, IMFByteStream_ 
     if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return E_POINTER;
     *ppStream = nullptr;
     if (!url) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(url, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
-    return tt_mf_create_file(1u /* MF_ACCESSMODE_READ */, 0 /* MF_OPENMODE_FAIL_IF_NOT_EXIST */, url, ppStream);
+    std::u16string url_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, url_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (url_s.empty()) return E_INVALIDARG;
+    return tt_mf_create_file(1u /* MF_ACCESSMODE_READ */, 0 /* MF_OPENMODE_FAIL_IF_NOT_EXIST */,
+                             reinterpret_cast<const WCHAR *>(url_s.c_str()), ppStream);
 }
 
 static WINAPI HRESULT tt_MFCreateCacheManager(const GUID *riid, void **ppv)
@@ -2599,8 +2611,10 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFile(const WCHAR *filename, BYTE **ppH
     if (!tt_poke(ppHeader, (BYTE *)nullptr) || !tt_poke(pcbHeader, (DWORD)0))
         return E_POINTER;
     if (!filename) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(filename, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
+    std::u16string fn_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(filename, fn_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (fn_s.empty()) return E_INVALIDARG;
 
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -2608,7 +2622,7 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFile(const WCHAR *filename, BYTE **ppH
     ch_t ch = (ch_t)TT_CACHED_BUILTIN("kernel32", "CloseHandle");
     if (!cf || !ch) return E_FAIL;
 
-    HANDLE h = cf(filename, 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
+    HANDLE h = cf(reinterpret_cast<const WCHAR *>(fn_s.c_str()), 0x80000000u /* GENERIC_READ */, 1u /* FILE_SHARE_READ */,
                   nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         typedef DWORD (WINAPI *gle_t)(void);
@@ -2624,11 +2638,13 @@ static WINAPI HRESULT tt_ASFReadHeaderFromFile(const WCHAR *filename, BYTE **ppH
 static WINAPI HRESULT tt_ASFWriteHeaderToFile(const WCHAR *filename, const BYTE *pHeader, DWORD cbHeader)
 {
     if (!filename || !pHeader) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(filename, 32767, &len) || len == 0 || len >= 32767) return E_INVALIDARG;
+    std::u16string fn_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(filename, fn_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (fn_s.empty()) return E_INVALIDARG;
     if (cbHeader < 30 || !tt_mem_readable(pHeader, cbHeader)) return ASF_E_INVALIDHEADER_v;
 
-    return tt_save_file(filename, pHeader, cbHeader, 0, true) ? E_FAIL : S_OK;
+    return tt_save_file(reinterpret_cast<const WCHAR *>(fn_s.c_str()), pHeader, cbHeader, 0, true) ? E_FAIL : S_OK;
 }
 
 /* ASF Presentation / Send Timestamp Conversion Math (100ns QWORD <-> ms DWORD) */

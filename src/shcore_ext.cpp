@@ -2507,21 +2507,21 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, in
 
 static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, DWORD accessMode, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!filePath || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    GUID iid;
-    memcpy(&iid, riid, sizeof iid);
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID iid = {};
+    if (!filePath || !riid || !tt_peek_copy(&iid, riid, sizeof(GUID))) return E_INVALIDARG;
     if (accessMode > 1u) return E_INVALIDARG;
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(filePath, 32768, &len) || len == 0) return E_INVALIDARG;
+    std::u16string path_s;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(filePath, path_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (path_s.empty()) return E_INVALIDARG;
 
     DWORD mode = (accessMode == 1u ? 0x00000002u /* STGM_READWRITE */ : 0x00000000u /* STGM_READ */) |
                  0x00000040u /* STGM_SHARE_DENY_NONE */;
     IStream_ *stm = nullptr;
     auto create_fn = SHL_API("shlwapi", SHCreateStreamOnFileEx, HRESULT, const WCHAR *, DWORD, DWORD, BOOL, IStream_ *, IStream_ **);
     if (!create_fn) return E_FAIL;
-    HRESULT hr = create_fn(filePath, mode, 0x80 /* FILE_ATTRIBUTE_NORMAL */, FALSE, nullptr, &stm);
+    HRESULT hr = create_fn(reinterpret_cast<const WCHAR *>(path_s.c_str()), mode, 0x80 /* FILE_ATTRIBUTE_NORMAL */, FALSE, nullptr, &stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
     tt::CallRefs refs;
     refs.hold(stm, sh_com_rel);

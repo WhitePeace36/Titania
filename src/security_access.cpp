@@ -9,6 +9,7 @@
 #include "nls.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/wow64_out.h"
@@ -759,15 +760,13 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     if (!acl || !sid || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!peek_sid_snap_access(sid, sb, &st)) { tt_set_last_error(st ? 1337 /* ERROR_INVALID_SID: unreadable (sweep164) */ : ERROR_INVALID_PARAMETER); return FALSE; }
     if (rlen && !tt_mem_writable(rlen, sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    size_t clen = 0;
-    if (!tt_safe_wcsnlen(cnd, 65536, &clen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (clen >= 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<WCHAR> cb;
-    if (!tt::try_vec_grow(cb, clen + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    cb.resize(clen + 1);
-    if (clen && !tt_peek_copy(cb.data(), cnd, clen * sizeof(WCHAR))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    cb[clen] = 0;
-    char *u = tt_w2u(cb.data(), -1);
+    std::u16string cb;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(cnd, cb, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(cb.c_str()), -1);
     if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<BYTE> bin;
     const char *p = u, *e = u + strlen(u);

@@ -786,12 +786,23 @@ static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok
                                                  int iFirstWeek, LCID lcid, int *pcbActual)
 {
     if (!rgbTok || cbTok < 0) return E_INVALIDARG;
-    size_t flen = 0;
-    if (pstrFormat && !tt_safe_wcsnlen(pstrFormat, 32768, &flen)) return E_INVALIDARG;
-    size_t needed = sizeof(FormatTokHeader) + (flen + 1) * sizeof(WCHAR);
+    std::u16string fmt;
+    if (pstrFormat) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pstrFormat, fmt, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    }
+    size_t flen = fmt.size();
+    size_t str_chars = 0, str_bytes = 0, needed = 0;
+    if (flen > (size_t)UINT32_MAX ||
+        !tt::checked_add(flen, (size_t)1u, &str_chars) ||
+        !tt::checked_mul(str_chars, sizeof(WCHAR), &str_bytes) ||
+        !tt::checked_add(sizeof(FormatTokHeader), str_bytes, &needed) ||
+        needed > (size_t)INT_MAX)
+        return E_OUTOFMEMORY;
     if (pcbActual) {
-        if (!tt_mem_writable(pcbActual, sizeof(int))) return E_INVALIDARG;
-        *pcbActual = (int)needed;
+        int actual = (int)needed;
+        if (!tt_poke_copy(pcbActual, &actual, sizeof(actual))) return E_INVALIDARG;
     }
     if ((size_t)cbTok < needed) return (HRESULT)0x80020013u /* DISP_E_BUFFERTOOSMALL */;
     if (!tt_mem_writable(rgbTok, needed)) return E_INVALIDARG;
@@ -802,10 +813,11 @@ static WINAPI HRESULT tt_VarTokenizeFormatString(WCHAR *pstrFormat, BYTE *rgbTok
     hdr.first_week = iFirstWeek;
     hdr.lcid = lcid;
     hdr.fmt_len = (uint32_t)flen;
-    memcpy(rgbTok, &hdr, sizeof hdr);
-    WCHAR *dst = (WCHAR *)(rgbTok + sizeof hdr);
-    if (flen && pstrFormat) memcpy(dst, pstrFormat, flen * sizeof(WCHAR));
-    dst[flen] = 0;
+    if (!tt_poke_copy(rgbTok, &hdr, sizeof(hdr))) return E_INVALIDARG;
+    WCHAR *dst = (WCHAR *)(rgbTok + sizeof(hdr));
+    if (flen && !tt_poke_copy(dst, fmt.data(), flen * sizeof(WCHAR))) return E_INVALIDARG;
+    WCHAR nul = 0;
+    if (!tt_poke_copy(dst + flen, &nul, sizeof(nul))) return E_INVALIDARG;
     return S_OK;
 }
 

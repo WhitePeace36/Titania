@@ -11,6 +11,7 @@
 #include "util/box_vec.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/sid.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -946,10 +947,15 @@ static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFO
     }
     if ((uFlags & 0x0008u /* DC_TEXT */) && pDt) {
         WCHAR buf[256] = {};
+        std::u16string str_copy;
         LPCWSTR txt = str;
         if (txt) {
-            size_t slen = 0;
-            if (!tt_safe_cwcsnlen(txt, 65536, &slen)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            bool oom = false;
+            if (!tt_peek_guest_wstr(txt, str_copy, false, &oom)) {
+                tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+                return FALSE;
+            }
+            txt = reinterpret_cast<LPCWSTR>(str_copy.c_str());
         } else if (hwnd) { tt_InternalGetWindowText(hwnd, buf, 256); txt = buf; }
         if (txt && txt[0]) {
             HGDIOBJ oldf = (hFont && pSo) ? pSo(hdc, hFont) : nullptr;
@@ -1324,7 +1330,7 @@ static WINAPI TT_NOSP UINT tt_PrivateExtractIconsW(LPCWSTR szFileName, int nIcon
     (void)flags;
     if (!szFileName) return 0;
     size_t fn_len = 0;
-    if (!tt_safe_cwcsnlen(szFileName, 32768, &fn_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!tt_safe_cwcsnlen(szFileName, SIZE_MAX / sizeof(WCHAR), &fn_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!fn_len) return (UINT)-1;
     typedef UINT (WINAPI *eie_t)(LPCWSTR, int, HICON *, HICON *, UINT);
     static void *slot_;
@@ -1347,11 +1353,19 @@ static WINAPI UINT tt_PrivateExtractIconsA(LPCSTR szFileName, int nIconIndex, in
                                            HICON *phicon, UINT *piconid, UINT nIcons, UINT flags)
 {
     if (!szFileName) return 0;
-    size_t fn_len = 0;
-    if (!tt_safe_cstrnlen(szFileName, 32768, &fn_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (!fn_len) return (UINT)-1;
-    std::u16string w = acp_to_u16(szFileName);
-    return tt_PrivateExtractIconsW((LPCWSTR)w.c_str(), nIconIndex, cxIcon, cyIcon, phicon, piconid, nIcons, flags);
+    std::string acopy;
+    bool oom = false;
+    if (!tt_peek_guest_astr(szFileName, acopy, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+        return 0;
+    }
+    if (acopy.empty()) return (UINT)-1;
+    std::u16string w;
+    if (!tt_acp_to_u16(acopy, w)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    return tt_PrivateExtractIconsW(reinterpret_cast<LPCWSTR>(w.c_str()), nIconIndex, cxIcon, cyIcon, phicon, piconid, nIcons, flags);
 }
 
 static WINAPI UINT tt_PrivateExtractIconExW(LPCWSTR lpszFile, int nIconIndex, HICON *phiconLarge, HICON *phiconSmall, UINT nIcons)

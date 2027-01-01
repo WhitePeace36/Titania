@@ -2053,7 +2053,7 @@ static WINAPI TT_NOSP HRESULT tt_SHPropertyBag_WriteBSTR(IPropertyBag_ *ppb, con
 {
     if (!tt_probe_com_slots(ppb, {4}, false) || !pszPropName) return E_INVALIDARG;
     size_t nlen = 0;
-    if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
+    if (!tt_safe_cwcsnlen(pszPropName, SIZE_MAX / sizeof(WCHAR), &nlen)) return E_INVALIDARG;
     VARIANT var{};
     var.vt = VT_BSTR;
     var.bstrVal = (BSTR)bstrVal;

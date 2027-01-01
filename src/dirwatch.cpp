@@ -30,6 +30,7 @@
 #include "util/fnv1a.h"
 #include "util/readlink_str.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/open_eintr.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
@@ -1964,7 +1965,10 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     tt_dirwatch *w = o->u.file.watch;
     if (!tt::try_deque_push_ok(w->reqs)) {
         pthread_mutex_unlock(&dw_lock);
-        if (ov) (void)tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC0000017u /* STATUS_NO_MEMORY */);
+        if (ov) {
+            (void)tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC0000017u /* STATUS_NO_MEMORY */);
+            tt_ov_wake_if_needed(ov);
+        }
         if (discard) watch_discard(discard);
         if (sw) {
             {
@@ -2215,11 +2219,14 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
     HANDLE bad = (HANDLE)(LONG_PTR)-1;
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return bad; }
     if (!filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
-    size_t plen = 0;
-    if (!tt_safe_cwcsnlen(path, 32768, &plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
-    std::u16string wcopy(plen, 0);
-    if (plen && !tt_peek_copy(wcopy.data(), path, plen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
-    tt::U8 p((const WCHAR *)wcopy.c_str());
+    std::u16string wcopy;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, wcopy, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return bad;
+    }
+    tt::U8 p(reinterpret_cast<const WCHAR *>(wcopy.c_str()));
+    if (!p.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return bad; }
     char *up = tt_win_to_unix(p.c_str());
     struct stat st;
     if (!up || stat(up, &st)) {
@@ -2262,11 +2269,14 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
 static WINAPI HANDLE tt_FindFirstChangeNotificationA(const char *path, BOOL subtree, DWORD filter)
 {
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return (HANDLE)(LONG_PTR)-1; }
-    size_t plen = 0;
-    if (!tt_safe_cstrnlen(path, 32768, &plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
-    std::string acopy(plen, '\0');
-    if (plen && !tt_peek_copy(acopy.data(), path, plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    std::string acopy;
+    bool oom = false;
+    if (!tt_peek_guest_astr(path, acopy, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return (HANDLE)(LONG_PTR)-1;
+    }
     tt::A16 w(acopy.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }
     return tt_FindFirstChangeNotificationW(w.c_str(), subtree, filter);
 }
 static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)

@@ -717,6 +717,11 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle)
         return 0;
     }
     tt::A16 w(file ? af.c_str() : nullptr);
+    if (file && !w.c_str()) {
+        if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = 0;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle);
 }
 /* one of Windows' own files of version 10.0, however its path is written: not a copy under another name or in another folder, nor a
@@ -807,6 +812,7 @@ static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD, DWORD n, void *dat
     bool oom = false;
     if (file && !tt_peek_guest_astr(file, af, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
     tt::A16 w(file ? af.c_str() : nullptr);
+    if (file && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return info_told(file ? w.c_str() : nullptr, n, data, tt_version_told_to(__builtin_return_address(0)));
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeExW(DWORD fl, LPCWSTR f, DWORD *h) { (void)fl; return tt_GetFileVersionInfoSizeW(f, h); }
@@ -818,6 +824,7 @@ static WINAPI BOOL tt_GetFileVersionInfoExA(DWORD, LPCSTR f, DWORD, DWORD n, voi
     bool oom = false;
     if (f && !tt_peek_guest_astr(f, af, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return FALSE; }
     tt::A16 w(f ? af.c_str() : nullptr);
+    if (f && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return info_told(f ? w.c_str() : nullptr, n, d, tt_version_told_to(__builtin_return_address(0)));
 }
 /* undocumented (version.dll, kernelbase): GetFileVersionInfo on an open file handle, in a block it allocates. Every program is told the
@@ -1234,11 +1241,18 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
         !tt_mem_writable(puDestDirLen, sizeof(*puDestDirLen)))
         return 0;
     std::string afn, awin, aapp;
-    if (!tt_peek_guest_astr(szFileName, afn, false) ||
-        !tt_peek_guest_astr(szWinDir, awin, true) ||
-        !tt_peek_guest_astr(szAppDir, aapp, true))
+    bool oom = false;
+    if (!tt_peek_guest_astr(szFileName, afn, false, &oom) ||
+        !tt_peek_guest_astr(szWinDir, awin, true, &oom) ||
+        !tt_peek_guest_astr(szAppDir, aapp, true, &oom)) {
+        if (oom) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
-    tt::A16 wfn(afn.c_str()), wwin(awin.c_str()), wapp(aapp.c_str());
+    }
+    tt::A16 wfn(afn.c_str()), wwin(szWinDir ? awin.c_str() : nullptr), wapp(szAppDir ? aapp.c_str() : nullptr);
+    if (!wfn.c_str() || (szWinDir && !wwin.c_str()) || (szAppDir && !wapp.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     std::vector<WCHAR> wcur(MAX_PATH, 0), wdest(MAX_PATH, 0);
     UINT wclen = (UINT)wcur.size(), wdlen = (UINT)wdest.size();
     DWORD ret = tt_VerFindFileW(uFlags, wfn.c_str(), szWinDir ? wwin.c_str() : nullptr,
@@ -1369,6 +1383,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     };
     typedef DWORD (WINAPI *attr_t)(LPCWSTR);
     const tt::U16 dst_w(dst_win.c_str());
+    if (!dst_w.c_str()) { close(sfd); free(src_u); free(dst_u); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return no_temp(VIF_CANNOTCREATE_); }
     DWORD attr = ((attr_t)VER_K32("GetFileAttributesW"))(dst_w.c_str());
     tt_set_last_error(kept);
     if (attr != ~0u && (attr & 0x11 /* a file, FILE_ATTRIBUTE_READONLY */) == 1) { close(sfd); free(src_u); free(dst_u); return no_temp(VIF_WRITEPROT_); }
@@ -1448,7 +1463,10 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
         /* by kernel32's own rules, in one step: the old file is there until the new one is */
         typedef BOOL (WINAPI *move_t)(LPCWSTR, LPCWSTR, DWORD);
         const tt::U16 tmp_w(join_utf8(dst_dir_u8, tmp_name).c_str());
-        if (other || !((move_t)VER_K32("MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+        if (!tmp_w.c_str()) {
+            unlink(tmp_u);
+            ret = VIF_CANNOTRENAME_;
+        } else if (other || !((move_t)VER_K32("MoveFileExW"))(tmp_w.c_str(), dst_w.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
             DWORD e = other ? 0 : tt_get_last_error();
             /* (5: a loaded program file; the folder itself can be written) */
             if (e == ERROR_ACCESS_DENIED || e == 32 /* ERROR_SHARING_VIOLATION */ || e == 1224 /* ERROR_USER_MAPPED_FILE */) ret = VIF_FILEINUSE_;
@@ -1462,7 +1480,7 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
                 (stat(dst_u, &dst_st) != 0 || cst.st_dev != dst_st.st_dev || cst.st_ino != dst_st.st_ino)) {
                 const tt::U16 cur_w(cur_win.c_str());
                 typedef BOOL (WINAPI *del_t)(LPCWSTR);
-                if (!((del_t)VER_K32("DeleteFileW"))(cur_w.c_str()))
+                if (!cur_w.c_str() || !((del_t)VER_K32("DeleteFileW"))(cur_w.c_str()))
                     ret = VIF_CANNOTDELETECUR_;
             }
             free(cur_u);
@@ -1502,7 +1520,11 @@ static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCST
         !tt_peek_guest_astr(szDestDir, add, false) ||
         !tt_peek_guest_astr(szCurDir, acd, true))
         return 0x00010000u;
-    tt::A16 ws(as.c_str()), wd(ad.c_str()), wsd(asd.c_str()), wdd(add.c_str()), wcd(acd.c_str());
+    tt::A16 ws(as.c_str()), wd(ad.c_str()), wsd(asd.c_str()), wdd(add.c_str()), wcd(szCurDir ? acd.c_str() : nullptr);
+    if (!ws.c_str() || !wd.c_str() || !wsd.c_str() || !wdd.c_str() || (szCurDir && !wcd.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0x00010000u;
+    }
     size_t init_cap = std::max<size_t>(MAX_PATH, (wd.c_str() ? tt_wcslen(wd.c_str()) : 0) + 64);
     std::vector<WCHAR> wtmp;
     if (!tt::try_vec_grow(wtmp, init_cap)) return 0x00040000u /* VIF_BUFFTOOSMALL */;

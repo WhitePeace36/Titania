@@ -2131,7 +2131,9 @@ static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name)
         HMODULE h = load_library_a_chained(name, nullptr, 0, false, &handled);
         if (handled) return h;
     }
-    return u8_LoadLibrary(tt::AU(name), nullptr, 0, tt_ntb_caller(__builtin_return_address(0)));
+    tt::AU u(name);
+    if (name && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return u8_LoadLibrary(u, nullptr, 0, tt_ntb_caller(__builtin_return_address(0)));
 }
 static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
 {
@@ -2141,9 +2143,16 @@ static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags)
         HMODULE h = load_library_a_chained(name, f, flags, true, &handled);
         if (handled) return h;
     }
-    return u8_LoadLibraryEx(tt::AU(name), f, flags, tt_ntb_caller(__builtin_return_address(0)));
+    tt::AU u(name);
+    if (name && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return u8_LoadLibraryEx(u, f, flags, tt_ntb_caller(__builtin_return_address(0)));
 }
-static WINAPI __attribute__((noinline)) HMODULE gmh_a_named(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name)); }
+static WINAPI __attribute__((noinline)) HMODULE gmh_a_named(LPCSTR name)
+{
+    tt::AU u(name);
+    if (name && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return u8_GetModuleHandle(u);
+}
 HMODULE tt_gmh_a_internal(LPCSTR name) { return name ? gmh_a_named(name) : peb_image_base(); }
 static TT_COLD_FN HMODULE gmh_a_slow_or_chained(LPCSTR name, const void *ra)
 {

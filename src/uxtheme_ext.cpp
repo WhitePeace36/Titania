@@ -6,6 +6,7 @@
  */
 #include "titania.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/stdcall_takes.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -1108,7 +1109,10 @@ static WINAPI void tt_RefreshImmersiveColorPolicyState(void) { __atomic_store_n(
  * relies on third-party styles being refused. */
 static WINAPI HRESULT tt_CheckThemeSignature(const WCHAR *file)
 {
-    if (!file || !tt_safe_cwcsnlen(file, 32768, nullptr)) return UX_E_INVALIDARG;
+    if (!file) return UX_E_INVALIDARG;
+    std::u16string fcopy;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(file, fcopy, false, &oom)) return oom ? E_OUTOFMEMORY : UX_E_INVALIDARG;
     static void *s_load, *s_find, *s_size, *s_res, *s_free;
     auto load = (HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD))tt_cached_builtin(&s_load, "kernel32", "LoadLibraryExW");
     auto find = (HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *))tt_cached_builtin(&s_find, "kernel32", "FindResourceW");
@@ -1116,7 +1120,7 @@ static WINAPI HRESULT tt_CheckThemeSignature(const WCHAR *file)
     auto res = (HANDLE (WINAPI *)(HMODULE, HANDLE))tt_cached_builtin(&s_res, "kernel32", "LoadResource");
     auto unload = (BOOL (WINAPI *)(HMODULE))tt_cached_builtin(&s_free, "kernel32", "FreeLibrary");
     if (!load || !find || !size || !res || !unload) return E_NOTIMPL;
-    HMODULE h = load(file, nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
+    HMODULE h = load(reinterpret_cast<const WCHAR *>(fcopy.c_str()), nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
     if (!h) {
         DWORD e = tt_get_last_error();
         return e ? (HRESULT)(0x80070000u | (e & 0xFFFF)) : UX_E_INVALIDARG;

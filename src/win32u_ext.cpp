@@ -1427,8 +1427,11 @@ static bool w32_read_sfnt_names(const WCHAR *nt_path, size_t wlen, std::string &
     size_t n = wlen;
     while (n > 0 && p[n - 1] == 0) n--;
     if (n >= 4 && p[0] == '\\' && (p[1] == '?' || p[1] == '\\') && p[2] == '?' && p[3] == '\\') { p += 4; n -= 4; }
-    std::u16string wp((const char16_t *)p, n);
+    std::u16string wp;
+    if (!tt::try_str_reserve(wp, n)) return false;
+    if (n) wp.assign((const char16_t *)p, n);
     tt::U8 u8((const WCHAR *)wp.c_str());
+    if (!u8.c_str()) return false;
     char *up = tt_win_to_unix(u8.c_str());
     int fd = -1;
     if (up) {

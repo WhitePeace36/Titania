@@ -1498,19 +1498,21 @@ static CDECL int tt___wine_dbg_output(const char *str)
 {
     tt::KeepErrno ke;
     size_t n = 0;
-    if (!str || !tt_safe_cstrnlen(str, 65536, &n) || !n) return 0;
+    if (!str || !tt_safe_cstrnlen(str, SIZE_MAX, &n) || !n) return 0;
     char sbuf[1024];
     if (n < sizeof sbuf) {
         if (!tt_peek_copy(sbuf, str, n)) return 0;
         sbuf[n] = '\0';
         return __wine_dbg_output(sbuf);
     }
-    if (char *copy = (char *)malloc(n + 1)) {
-        if (!tt_peek_copy(copy, str, n)) { free(copy); return 0; }
-        copy[n] = '\0';
-        int r = __wine_dbg_output(copy);
-        free(copy);
-        return r;
+    if (tt::can_alloc_hw(n + 1)) {
+        if (char *copy = (char *)malloc(n + 1)) {
+            if (!tt_peek_copy(copy, str, n)) { free(copy); return 0; }
+            copy[n] = '\0';
+            int r = __wine_dbg_output(copy);
+            free(copy);
+            return r;
+        }
     }
     /* OOM fallback: stream via stack buffer so raw guest `str` never reaches dbg_write/log_mu */
     int total = 0;

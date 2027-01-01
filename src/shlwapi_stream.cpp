@@ -16,6 +16,7 @@
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/code_ptr.h"
 #include "util/call_refs.h"
 #include "util/istream_read.h"
@@ -263,12 +264,16 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileW(const WCHAR *file, DWORD mode, IS
 static WINAPI HRESULT tt_SHCreateStreamOnFileA(const char *file, DWORD mode, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    IStream_ *z = nullptr;
+    if (!tt_poke_copy(out, &z, sizeof(z))) return E_POINTER;
     if (!file) return (HRESULT)0x80070003;   /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
-    if (!tt_safe_cstrnlen(file, 32768, nullptr)) return E_INVALIDARG;
-    wstr w = to_w(file);
-    return tt_SHCreateStreamOnFileW(w.c_str(), mode, out);
+    std::string fcopy;
+    bool oom = false;
+    if (!tt_peek_guest_astr(file, fcopy, false, &oom))
+        return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    std::u16string w;
+    if (!tt_acp_to_u16(fcopy, w)) return E_OUTOFMEMORY;
+    return tt_SHCreateStreamOnFileW(reinterpret_cast<const WCHAR *>(w.c_str()), mode, out);
 }
 
 /* IStream_Read / IStream_Write: all of it or E_FAIL */

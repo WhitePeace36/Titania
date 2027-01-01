@@ -2273,21 +2273,33 @@ static WINAPI LONG tt_DnsQueryConfig(DWORD config, DWORD flag, const WCHAR *adap
     case 8: /* DnsConfigAdapterInfo: documented as "Not implemented" on Windows (use GetAdaptersAddresses) */
         return ERROR_CALL_NOT_IMPLEMENTED_;
     case 9: { /* DnsConfigPrimaryHostNameRegistrationEnabled */
-        size_t alen = 0;
-        if (adapter && (!tt_safe_wcsnlen(adapter, 512, &alen) || alen >= 512)) return ERROR_INVALID_PARAMETER;
-        DWORD val = tt_DnsIsDynamicRegistrationEnabled(adapter) ? 1u : 0u;
+        std::u16string adap_s;
+        if (adapter) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(adapter, adap_s, false, &oom))
+                return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        }
+        DWORD val = tt_DnsIsDynamicRegistrationEnabled(adapter ? reinterpret_cast<const WCHAR *>(adap_s.c_str()) : nullptr) ? 1u : 0u;
         return config_deliver(flag, buf, buflen, &val, sizeof val);
     }
     case 10: { /* DnsConfigAdapterHostNameRegistrationEnabled */
-        size_t alen = 0;
-        if (adapter && (!tt_safe_wcsnlen(adapter, 512, &alen) || alen >= 512)) return ERROR_INVALID_PARAMETER;
-        DWORD val = tt_DnsIsAdapterDomainNameRegistrationEnabled(adapter) ? 1u : 0u;
+        std::u16string adap_s;
+        if (adapter) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(adapter, adap_s, false, &oom))
+                return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        }
+        DWORD val = tt_DnsIsAdapterDomainNameRegistrationEnabled(adapter ? reinterpret_cast<const WCHAR *>(adap_s.c_str()) : nullptr) ? 1u : 0u;
         return config_deliver(flag, buf, buflen, &val, sizeof val);
     }
     case 11: { /* DnsConfigAddressRegistrationMaxCount */
-        size_t alen = 0;
-        if (adapter && (!tt_safe_wcsnlen(adapter, 512, &alen) || alen >= 512)) return ERROR_INVALID_PARAMETER;
-        DWORD val = tt_DnsGetMaxNumberOfAddressesToRegister(adapter);
+        std::u16string adap_s;
+        if (adapter) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(adapter, adap_s, false, &oom))
+                return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        }
+        DWORD val = tt_DnsGetMaxNumberOfAddressesToRegister(adapter ? reinterpret_cast<const WCHAR *>(adap_s.c_str()) : nullptr);
         return config_deliver(flag, buf, buflen, &val, sizeof val);
     }
     case 4144: /* DnsConfigDnsServersUnspec */
@@ -7381,7 +7393,7 @@ static WINAPI TT_NOSP DWORD tt_DnsAsyncRegisterInit(const WCHAR *pwszAdapterName
 {
     if (pwszAdapterName) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pwszAdapterName, 512, &len)) return ERROR_INVALID_PARAMETER;
+        if (!tt_safe_cwcsnlen(pwszAdapterName, SIZE_MAX / sizeof(WCHAR), &len)) return ERROR_INVALID_PARAMETER;
     }
     g_async_reg_refs.fetch_add(1, std::memory_order_acq_rel);
     return 0;
@@ -7408,7 +7420,7 @@ static WINAPI TT_NOSP DWORD tt_DnsDhcpSrvRegisterInit(const WCHAR *pwszLogFile, 
     (void)dwMaxQueueSize;
     if (pwszLogFile) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(pwszLogFile, 1024, &len)) return ERROR_INVALID_PARAMETER;
+        if (!tt_safe_cwcsnlen(pwszLogFile, SIZE_MAX / sizeof(WCHAR), &len)) return ERROR_INVALID_PARAMETER;
     }
     g_dhcp_reg_init.store(true, std::memory_order_release);
     return 0;

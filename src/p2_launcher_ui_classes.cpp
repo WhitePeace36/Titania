@@ -13674,8 +13674,19 @@ public:
         if (!tt_read_guest_wstr(pszTargetPath, target) || target.empty()) return E_INVALIDARG;
         auto expand = lookup_api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD), "kernel32", "ExpandEnvironmentStringsW">();
         auto full = lookup_api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **), "kernel32", "GetFullPathNameW">();
-        std::vector<WCHAR> exp(32768), dir(32768);
-        const DWORD n = expand ? expand((const WCHAR *)target.c_str(), exp.data(), 32768) : 0;
+        std::vector<WCHAR> exp;
+        DWORD n = 0;
+        if (expand) {
+            DWORD cap = expand(reinterpret_cast<const WCHAR *>(target.c_str()), nullptr, 0);
+            for (int tries = 0; tries < 4 && cap > 0; tries++) {
+                if (!tt::try_vec_grow(exp, cap)) return E_OUTOFMEMORY;
+                exp.resize(cap);
+                DWORD got = expand(reinterpret_cast<const WCHAR *>(target.c_str()), exp.data(), cap);
+                if (!got) { n = 0; break; }
+                if (got <= cap) { n = got; break; }
+                cap = got;
+            }
+        }
 
         pthread_mutex_lock(&g_kf_mu);
         auto it = g_custom_kfs.find(GuidKey{ id });
@@ -13689,13 +13700,27 @@ public:
         std::u16string old_path;
         kf_resolve_path_locked(id, 0x4000u /* KF_FLAG_DONT_VERIFY */, old_path);
         pthread_mutex_unlock(&g_kf_mu);
-        if (!n || n > (custom ? 32768u : 260u)) return (HRESULT)0x800700CEu;   /* ERROR_FILENAME_EXCED_RANGE, as the setter says */
+        if (!n || (!custom && n > 260u)) return (HRESULT)0x800700CEu;   /* ERROR_FILENAME_EXCED_RANGE, as the setter says */
 
         if ((flags & 0x200u /* KF_REDIRECT_COPY_CONTENTS */) && kf_dir_exists(old_path)) {
             const bool absolute = (n > 3 && exp[1] == ':' && (exp[2] == '\\' || exp[2] == '/')) || (n > 2 && exp[0] == '\\' && exp[1] == '\\');
-            const DWORD len = absolute && full ? full(exp.data(), 32768, dir.data(), nullptr) : 0;
-            if (!len || len >= 32768) return E_FAIL;
-            const std::u16string to((const char16_t *)dir.data());
+            std::vector<WCHAR> dir;
+            DWORD len = 0;
+            if (absolute && full) {
+                DWORD cap = full(exp.data(), 0, nullptr, nullptr);
+                for (int tries = 0; tries < 4 && cap > 0; tries++) {
+                    if (!tt::try_vec_grow(dir, cap)) return E_OUTOFMEMORY;
+                    dir.resize(cap);
+                    DWORD got = full(exp.data(), cap, dir.data(), nullptr);
+                    if (!got) { len = 0; break; }
+                    if (got < cap) { len = got; break; }
+                    cap = got;
+                }
+            }
+            if (!len) return E_FAIL;
+            std::u16string to;
+            if (!tt::try_str_reserve(to, len)) return E_OUTOFMEMORY;
+            to.assign(reinterpret_cast<const char16_t *>(dir.data()), len);
             if (normalize_kf_path(old_path) != normalize_kf_path(to) && !kf_copy_tree(old_path, to)) return E_FAIL;   /* the folder stays where its files are */
         }
         /* KF_REDIRECT_DEL_SOURCE_CONTENTS (0x400) deletes nothing: CopyFileW neither syncs nor keeps named streams, so the originals stay (KF-DEL in scans/bugs.tsv) */

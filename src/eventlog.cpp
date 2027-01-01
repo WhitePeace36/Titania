@@ -971,9 +971,13 @@ static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
         if (!local_server(ssnap.c_str())) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
     }
     tt::U8 u8((const WCHAR *)fsnap.c_str());
+    if (!u8.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     char *upath = tt_win_to_unix(u8.c_str());
     if (!upath) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
-    std::string path = upath;
+    std::string path;
+    size_t ulen = strlen(upath);
+    if (!tt::try_str_reserve(path, ulen)) { free(upath); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    path.assign(upath, ulen);
     free(upath);
     LogFile f;
     if (!f.open_backup(path)) { tt_set_last_error(f.err); return NULL; }

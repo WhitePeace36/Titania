@@ -3045,7 +3045,7 @@ static WINAPI HRESULT tt_shdocvw_DllInstall(BOOL bInstall, LPCWSTR cmdline)
 {
     if (cmdline) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(cmdline, 4096, &len)) return E_INVALIDARG;
+        if (!tt_safe_cwcsnlen(cmdline, SIZE_MAX / sizeof(WCHAR), &len)) return E_INVALIDARG;
     }
     return bInstall ? tt_shdocvw_DllRegisterServer() : tt_shdocvw_DllUnregisterServer();
 }

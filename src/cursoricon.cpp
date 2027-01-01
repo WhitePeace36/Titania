@@ -1352,12 +1352,14 @@ char *tt_image_file_path(LPCWSTR name)
             tt_set_last_error(saved);
             tt::U8 u(n2 && n2 < n ? dyn : name);
             free(dyn);
+            if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             return tt_win_to_unix(u.c_str());
         }
         n = 0;
     }
     tt_set_last_error(saved);
     tt::U8 u(n && n < 512 ? found : name);
+    if (!u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return tt_win_to_unix(u.c_str());
 }
 static bool read_icon_file(const char *path, tt::TryBuf &out)

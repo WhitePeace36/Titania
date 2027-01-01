@@ -1601,7 +1601,12 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
     if ((s != tmp && !strncasecmp(s, "SystemRoot", 10) && (s[10] == '/' || s[10] == '\0')) ||
         (!strncasecmp(s, "/SystemRoot", 11) && (s[11] == '/' || s[11] == '\0'))) {
         const char *rest = (*s == '/') ? s + 11 : s + 10;
-        std::string d = std::string(verbatim ? "\\\\?\\" : "") + "C:\\windows" + (*rest ? rest : "");
+        const char *pfx = verbatim ? "\\\\?\\C:\\windows" : "C:\\windows";
+        size_t plen = strlen(pfx), rlen = strlen(rest), need = 0;
+        std::string d;
+        if (!tt::checked_add(plen, rlen, &need) || !tt::try_str_reserve(d, need)) { free_tmp(); return NULL; }
+        d.assign(pfx, plen);
+        if (rlen) d.append(rest, rlen);
         if (verbatim) for (char &ch : d) if (ch == '/') ch = '\\';
         free_tmp();
         return tt_win_to_unix_ex(d.c_str(), sbo_buf, sbo_cap, out_st, out_state);
@@ -1615,13 +1620,22 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
             char *end = nullptr;
             unsigned long vol = strtoul(dev, &end, 10);
             if (end && (*end == '/' || *end == '\0')) {
-                std::string want = "\\Device\\HarddiskVolume" + std::to_string(vol);
+                char want_buf[64];
+                snprintf(want_buf, sizeof want_buf, "\\Device\\HarddiskVolume%lu", vol);
                 char letter = 0;
                 for (char l = 'A'; l <= 'Z'; l++) {
-                    if (tt_fp::nt_volume(l) == want) { letter = l; break; }
+                    if (tt_fp::nt_volume(l) == want_buf) { letter = l; break; }
                 }
                 if (letter) {
-                    std::string d = std::string(verbatim ? "\\\\?\\" : "") + letter + ":" + (*end ? end : "/");
+                    size_t plen = verbatim ? 4u : 0u;
+                    const char *tail = *end ? end : "/";
+                    size_t tlen = strlen(tail), need = 0;
+                    std::string d;
+                    if (!tt::checked_add(plen + 2u, tlen, &need) || !tt::try_str_reserve(d, need)) { free_tmp(); return NULL; }
+                    if (plen) d.append("\\\\?\\", 4u);
+                    d.push_back(letter);
+                    d.push_back(':');
+                    d.append(tail, tlen);
                     if (verbatim) for (char &ch : d) if (ch == '/') ch = '\\';
                     free_tmp();
                     return tt_win_to_unix_ex(d.c_str(), sbo_buf, sbo_cap, out_st, out_state);
@@ -1631,8 +1645,19 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
     }
     /* "\\?\Volume{G}\path" (GetVolumeNameForVolumeMountPoint's names): the drive with that GUID (src/fingerprint.cpp) */
     if (s != tmp && !strncasecmp(s, "Volume{", 7) && strlen(s) >= 45 && s[43] == '}' && s[44] == '/') {
-        if (char l = tt_fp::volume_letter(std::string(s + 6, 38))) {
-            std::string d = std::string(verbatim ? "\\\\?\\" : "") + l + ":" + (s + 44);
+        std::string vol_id;
+        if (!tt::try_str_reserve(vol_id, 38u)) { free_tmp(); return NULL; }
+        vol_id.assign(s + 6, 38u);
+        if (char l = tt_fp::volume_letter(vol_id)) {
+            size_t plen = verbatim ? 4u : 0u;
+            const char *tail = s + 44;
+            size_t tlen = strlen(tail), need = 0;
+            std::string d;
+            if (!tt::checked_add(plen + 2u, tlen, &need) || !tt::try_str_reserve(d, need)) { free_tmp(); return NULL; }
+            if (plen) d.append("\\\\?\\", 4u);
+            d.push_back(l);
+            d.push_back(':');
+            d.append(tail, tlen);
             if (verbatim) for (char &ch : d) if (ch == '/') ch = '\\';
             free_tmp();
             return tt_win_to_unix_ex(d.c_str(), sbo_buf, sbo_cap, out_st, out_state);
@@ -1676,10 +1701,12 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
         std::string reg_redir;
         if (drive == 'c' && allow_redir && wow64_redirect(rest)) {
-            reg_redir.reserve(strlen(rest) + 9);
+            size_t rlen0 = strlen(rest), need = 0;
+            if (!tt::checked_add(rlen0, (size_t)9u, &need) || !tt::try_str_reserve(reg_redir, need))
+                return false;
             reg_redir.append(rest, 8);
             reg_redir.append("SysWOW64/", 9);
-            reg_redir.append(rest + 8);
+            reg_redir.append(rest + 8, rlen0 - 8);
             rest = reg_redir.data();
         }
         size_t rlen = strlen(rest);
@@ -1736,9 +1763,15 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         if (dosdev_depth < 32) {
             char *dos_tgt = dos_tls_scratch();
             if (dos_tgt && tt_dos_device_lookup_drive(drive, dos_tgt, PATH_MAX)) {
-                std::string mapped = dos_tgt;
-                if (!mapped.empty() && mapped.back() != '\\' && mapped.back() != '/' && *rest) mapped += '\\';
-                for (const char *q = rest; *q; q++) mapped.push_back(*q == '/' ? '\\' : *q);
+                size_t dlen = strlen(dos_tgt), rlen = strlen(rest), need = 0;
+                bool sep = dlen && dos_tgt[dlen - 1] != '\\' && dos_tgt[dlen - 1] != '/' && *rest;
+                std::string mapped;
+                if (!tt::checked_add(dlen, (size_t)(sep ? 1u : 0u), &need) ||
+                    !tt::checked_add(need, rlen, &need) ||
+                    !tt::try_str_reserve(mapped, need)) { free_tmp(); return NULL; }
+                mapped.assign(dos_tgt, dlen);
+                if (sep) mapped.push_back('\\');
+                for (size_t i = 0; i < rlen; i++) mapped.push_back(rest[i] == '/' ? '\\' : rest[i]);
                 free_tmp();
                 dosdev_depth++;
                 char *r = tt_win_to_unix_ex(mapped.c_str(), sbo_buf, sbo_cap, out_st, out_state);
@@ -1798,9 +1831,15 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
                     char *cw = cwd_snap_to_utf8(peb_buf, peb_nch);
                     if (cw) {
                         if (isalpha((unsigned char)cw[0]) && cw[1] == ':') {
-                            std::string full = cw;
-                            if (full.back() != '\\') full += '\\';
-                            full += s;
+                            size_t cwlen = strlen(cw), slen = strlen(s), need = 0;
+                            bool sep = cwlen && cw[cwlen - 1] != '\\';
+                            std::string full;
+                            if (!tt::checked_add(cwlen, (size_t)(sep ? 1u : 0u), &need) ||
+                                !tt::checked_add(need, slen, &need) ||
+                                !tt::try_str_reserve(full, need)) { free(cw); free_peb_cwd(); free_tmp(); return NULL; }
+                            full.assign(cw, cwlen);
+                            if (sep) full.push_back('\\');
+                            full.append(s, slen);
                             for (char &c : full) if (c == '/') c = '\\';
                             free(cw); free_peb_cwd(); free_tmp();
                             peb_rel_depth++;
@@ -1818,10 +1857,17 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         if (tt_no_z_drive() && !verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
             char *cw = have_peb_cwd ? cwd_snap_to_utf8(peb_buf, peb_nch) : NULL;
             if (!cw) cw = tt_cwd_get();
-            std::string full = (cw && isalpha((unsigned char)cw[0]) && cw[1] == ':') ? std::string(cw) : std::string("C:\\");
+            const char *base_cw = (cw && isalpha((unsigned char)cw[0]) && cw[1] == ':') ? cw : "C:\\";
+            size_t blen = strlen(base_cw), slen = strlen(s), need = 0;
+            bool sep = blen && base_cw[blen - 1] != '\\';
+            std::string full;
+            if (!tt::checked_add(blen, (size_t)(sep ? 1u : 0u), &need) ||
+                !tt::checked_add(need, slen, &need) ||
+                !tt::try_str_reserve(full, need)) { free(cw); free_peb_cwd(); free_tmp(); return NULL; }
+            full.assign(base_cw, blen);
             free(cw); free_peb_cwd();
-            if (full.back() != '\\') full += '\\';
-            full += s;
+            if (sep) full.push_back('\\');
+            full.append(s, slen);
             for (char &c : full) if (c == '/') c = '\\';
             free_tmp();
             peb_rel_depth++;

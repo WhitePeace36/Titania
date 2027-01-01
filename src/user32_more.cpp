@@ -144,18 +144,27 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
     if (!((BOOL (WINAPI *)(HWND))U32_API("IsWindow"))(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
     if (!reason) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t rlen = 0;
-    if (!tt_safe_wcsnlen(reason, 32768, &rlen)) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (rlen >= 32768) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string text;
-    if (!tt::try_str_reset_resize(text, rlen)) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (rlen && !tt_peek_copy(text.data(), reason, rlen * sizeof(WCHAR))) { set_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(reason, text, false, &oom)) {
+        set_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     tt::ScopedLock l(sbr_lock);
     if (!sbr) {
         sbr = new (std::nothrow) std::map<HWND, std::u16string>;
         if (!sbr) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    (*sbr)[h] = std::move(text);
+    auto it = sbr->find(h);
+    if (it != sbr->end()) {
+        it->second = std::move(text);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(std::pair<const HWND, std::u16string>) + 64u)) {
+            set_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        sbr->emplace(h, std::move(text));
+    }
     __atomic_store_n(&sbr_live, 1u, __ATOMIC_RELEASE);
     return TRUE;
 }
