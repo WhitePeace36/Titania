@@ -5715,6 +5715,13 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
         FUnlock unl(factory, /*defer_drain=*/true);
         tt::UnwindUndo self_u(self_r, pin_release_v);
         tt::UnwindUndo sc_u(static_cast<ID2D1DeviceContext7 *>(sc), pin_release_v);
+        tt::UnwindUndo tile_end_undo((void *)nullptr, [](void *p) {
+            RT *st = (RT *)p;
+            if (!st) return;
+            __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
+        }, /*at_end=*/true);
         tt::UnwindUndo tile_guest_undo((void *)nullptr, [](void *p) {
             RT *st = (RT *)p;
             if (!st) return;
@@ -5723,13 +5730,6 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
             st->set_target(nullptr);
             st->outer = nullptr;
         });
-        tt::UnwindUndo tile_end_undo((void *)nullptr, [](void *p) {
-            RT *st = (RT *)p;
-            if (!st) return;
-            __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
-            __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
-            __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
-        }, /*at_end=*/true);
         unl.drain();
         {
             FLock rl(factory);
@@ -5759,10 +5759,10 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
             out_hr = s.error;
         }
         sc_u.end();
-        static_cast<ID2D1DeviceContext7 *>(sc)->Release();
         self_u.end();
-        self_r->Release();
     }
+    pin_release(static_cast<ID2D1DeviceContext7 *>(sc));
+    pin_release(self_r);
     return out_hr;
 }
 HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky)
@@ -5842,13 +5842,13 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
                 s.DrawImage(img, nullptr, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
             }, space);
         }
-        t_u.end();
-        if (FAILED(hr)) static_cast<ID2D1Bitmap1 *>(t)->Release();
         img_u.end();
         img->Release();
+        t_u.end();
+        if (FAILED(hr)) static_cast<ID2D1Bitmap1 *>(t)->Release();
         self_u.end();
-        self_r->Release();
     }
+    pin_release(self_r);
     if (FAILED(hr)) { set_error(hr); return nullptr; }
     uint64_t tb = tile_bytes(t);
     tile_trim(tb, TILE_CACHE_MAX);

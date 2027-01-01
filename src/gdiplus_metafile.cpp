@@ -2379,10 +2379,10 @@ static void unwind_enumerate(void *p)
     GpPointF ldst[3] = { dst[0], dst[1], dst[2] };
     GpRectF lsrc = *src;
     int saved_depth = 0;
+    tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
     tt::UnwindUndo depth_undo(
         [&] { return (void *)(uintptr_t)(saved_depth = play_depth.get()); },
         [](void *p) { play_depth.set((int)(uintptr_t)p); });
-    tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
     GP_LOCK(g);
     struct DepthGuard {
         int saved; tt::UnwindUndo &u;
