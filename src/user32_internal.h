@@ -609,7 +609,6 @@ WINAPI __attribute__((noinline, cold)) void msgq_lock_slow(uint32_t *lk);
 WINAPI bool msgq_grow(struct tt_msgq *q);
 WINAPI __attribute__((noinline, cold)) void msgq_unlock_wake(uint32_t *lk);
 WINAPI __attribute__((noinline, cold)) void msgq_nosuspend_leave_slow(void);
-WINAPI __attribute__((noinline, cold)) void thread_wake_ms(tt_thread *t);
 WINAPI __attribute__((noinline, cold)) BOOL queue_post_slow_ms(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l);
 void paint_dirty_set(struct tt_msgq *q, tt_window *w, bool dirty);
 void msgq_aux_free(struct tt_msgq *q);

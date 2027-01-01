@@ -118,10 +118,6 @@ WINAPI __attribute__((noinline, cold)) void tt_user32::msgq_nosuspend_leave_slow
 {
     tt_nosuspend_leave_slow();
 }
-WINAPI __attribute__((noinline, cold)) void tt_user32::thread_wake_ms(tt_thread *t)
-{
-    tt_thread_wake(t);
-}
 WINAPI __attribute__((noinline, cold)) BOOL tt_user32::queue_post_slow_ms(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (queue_post_program(t, h, m, w, l)) return TRUE;

@@ -1968,8 +1968,8 @@ DWORD tt_wait_ex(DWORD count, const HANDLE *handles, bool wait_all, DWORD timeou
 DWORD tt_wait_single(HANDLE h, DWORD timeout_ms, bool alertable);   /* NtWaitForSingleObject: pseudo handles too */
 WINAPI NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *timeout);
 WINAPI NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *handles, bool wait_all, bool alertable, const LONGLONG *timeout);
-void tt_thread_wake(tt_thread *t);
-void tt_thread_wake_msg(tt_thread *t);
+WINAPI void tt_thread_wake(tt_thread *t);
+WINAPI void tt_thread_wake_msg(tt_thread *t);
 WINAPI int tt_wait_spin_budget(void);   /* pause iterations a waiter spins before it sleeps (TITANIA_WAIT_SPIN_US) */
 void tt_thread_finished(tt_thread *t);
 DWORD tt_thread_id(tt_thread *t);   /* its Windows thread ID (waits for a just-created thread to start) */
@@ -3061,9 +3061,9 @@ struct GuestScratch {
 #endif
         uintptr_t umax = tt_probe_user_max();
         uintptr_t p = (uintptr_t)ptr;
-        bool on_host = false;
+        bool on_host = ::tt_syscall_on_stack(p);
 #ifdef __x86_64__
-        on_host = tt_ntb_on_stack_fn(p) || ::tt_syscall_on_stack(p);
+        on_host = on_host || tt_ntb_on_stack_fn(p);
 #endif
         if (on_host || p > umax || umax - p < sizeof(T) - 1u) {
             ptr = (T *)tt_heap_alloc(sizeof(T), true);

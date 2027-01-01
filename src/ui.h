@@ -90,12 +90,6 @@ inline LRESULT send_struct(HWND h, UINT m, WPARAM w, T *s)
     if (!on_host && a <= umax && umax - a >= sizeof(T) - 1u)
         return send(h, m, w, (LPARAM)s);
     tt::GuestScratch<T> gs;
-#ifndef __x86_64__
-    if (gs && !gs.heap && ::tt_syscall_on_stack((uintptr_t)gs.ptr)) {
-        gs.ptr = (T *)tt_heap_alloc(sizeof(T), true);
-        gs.heap = (gs.ptr != nullptr);
-    }
-#endif
     if (!gs) return 0;
     tt::UnwindUndo gs_u(gs.heap ? (void *)gs.get() : nullptr, tt_heap_free);
     memcpy(gs.get(), s, sizeof(T));

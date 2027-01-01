@@ -594,7 +594,7 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
     msgq_unlock(q);   /* (a full barrier: a waiter counted in msg_waiting before it looked) */
     if (__builtin_expect(__atomic_load_n(&t->msg_waiting, __ATOMIC_SEQ_CST) != 0 ||
                          __atomic_load_n(&t->msg_wake_fd1, __ATOMIC_SEQ_CST) != 0, 0))
-        thread_wake_ms(t);
+        tt_thread_wake(t);
     if (__builtin_expect(ref_held, 0)) { __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); msgq_region_leave(); }
     return TRUE;
 }

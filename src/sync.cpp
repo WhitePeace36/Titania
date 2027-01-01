@@ -3375,7 +3375,7 @@ WINAPI void tt_run_apcs(void)
 }
 
 /* wake a thread blocked in a wait or in GetMessage (used when posting messages and APCs) */
-static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
+static WINAPI __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
 {
     tt_nosuspend_enter();
     __atomic_add_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
@@ -3388,7 +3388,7 @@ static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
     __atomic_sub_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
-void tt_thread_wake(tt_thread *t)
+WINAPI void tt_thread_wake(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST))
@@ -3399,7 +3399,7 @@ void tt_thread_wake(tt_thread *t)
  * message wait (msg_waiting > 0) or an STA COM modal wait (msg_wake_fd1 != 0). Paired with SEQ_CST
  * increments of msg_waiting before checking the queue so no message wake can be lost, while
  * 1000 Hz WM_MOUSEMOVE never spuriously wakes threads out of WaitOnAddress / WaitFor*Objects. */
-void tt_thread_wake_msg(tt_thread *t)
+WINAPI void tt_thread_wake_msg(tt_thread *t)
 {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&t->msg_waiting, __ATOMIC_ACQUIRE) ||

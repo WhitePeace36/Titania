@@ -28609,3 +28609,8 @@ src/dshow.h                            ^test_sib_unwind_regions_1440\b
 src/mfsinks.cpp                        ^test_sib_unwind_regions_1440\b
 src/winmm_mci.cpp                      ^test_sib_unwind_regions_1440\b
 tests/test_sib_unwind_regions_1440.c   ^test_sib_unwind_regions_1440\b
+src/ui.h                               ^test_titania_h_p3_1440\b
+src/user32.cpp                         ^test_titania_h_p3_1440\b
+src/user32_msg.cpp                     ^test_titania_h_p3_1440\b
+src/user32_internal.h                  ^test_titania_h_p3_1440\b
+tests/test_titania_h_p3_1440.c         ^test_titania_h_p3_1440\b
