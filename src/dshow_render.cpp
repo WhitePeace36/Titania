@@ -5126,8 +5126,9 @@ HRESULT OverlayImpl::SetPalette(DWORD n, void *pal)
     if (n > 0 && (!pal || !tt_mem_readable(pal, (size_t)n * sizeof(DWORD)))) return E_POINTER;
     std::vector<DWORD> next;
     if (n > 0) {
+        if (!tt::try_vec_grow(next, n)) return E_OUTOFMEMORY;
         next.resize(n);
-        memcpy(next.data(), pal, (size_t)n * sizeof(DWORD));
+        if (!tt_peek_copy(next.data(), pal, (size_t)n * sizeof(DWORD))) return E_POINTER;
     }
     tt::ScopedLock l(r->frame_lock_);
     r->overlay_pal_.swap(next);

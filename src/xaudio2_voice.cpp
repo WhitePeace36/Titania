@@ -72,8 +72,7 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
     nfx.clear();
     XAUDIO2_EFFECT_CHAIN c = {};
     if (chain) {
-        if (!tt_mem_readable(chain, sizeof c)) return XAUDIO2_E_INVALID_CALL;
-        memcpy(&c, chain, sizeof c);
+        if (!tt_mem_readable(chain, sizeof c) || !tt_peek_copy(&c, chain, sizeof c)) return XAUDIO2_E_INVALID_CALL;
         if (c.EffectCount) {
             size_t bytes = 0;
             if (!c.pEffectDescriptors || !tt::checked_mul((size_t)c.EffectCount, sizeof(XAUDIO2_EFFECT_DESCRIPTOR), &bytes) ||
@@ -85,7 +84,7 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
     HRESULT hr = S_OK;
     for (UINT32 i = 0; i < c.EffectCount; i++) {
         XAUDIO2_EFFECT_DESCRIPTOR d = {};
-        memcpy(&d, &c.pEffectDescriptors[i], sizeof d);
+        if (!tt_peek_copy(&d, &c.pEffectDescriptors[i], sizeof d)) { hr = XAUDIO2_E_INVALID_CALL; break; }
         Fx f = {};
         if (!d.pEffect || !tt_probe_com_slots(d.pEffect, { 0 }, false) ||
             !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS) { hr = XAUDIO2_E_INVALID_CALL; break; }
@@ -108,7 +107,8 @@ static HRESULT build_and_lock_fx(const XAUDIO2_EFFECT_CHAIN *chain, UINT32 in_ch
         HRESULT rhr;
         { tt_program_call prog; tt::AppCall app; rhr = slot.xapo->GetRegistrationProperties(&rp); }
         if (rhr == S_OK && rp) {
-            if (tt_mem_readable(rp, sizeof(*rp))) fl = rp->Flags;
+            XAPO_REGISTRATION_PROPERTIES rp_snap = {};
+            if (tt_mem_readable(rp, sizeof(rp_snap)) && tt_peek_copy(&rp_snap, rp, sizeof(rp_snap))) fl = rp_snap.Flags;
             tt_CoTaskMemFree(rp);
         }
         if ((fl & XAPO_FLAG_CHANNELS_MUST_MATCH) && d.OutputChannels != ch) {
@@ -854,8 +854,7 @@ protected:
         const SrcFormat &f = v_->fmt;   /* tag, block, ch are immutable after CreateSourceVoice */
         if (blp->AudioBytes % f.block) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_BUFFER_WMA wl = {};
-        if (!tt_mem_readable(wma, sizeof wl)) return XAUDIO2_E_INVALID_CALL;
-        memcpy(&wl, wma, sizeof wl);
+        if (!tt_mem_readable(wma, sizeof wl) || !tt_peek_copy(&wl, wma, sizeof wl)) return XAUDIO2_E_INVALID_CALL;
         UINT32 expected_pkts = blp->AudioBytes / f.block;
         size_t pbytes = 0;
         if (!wl.pDecodedPacketCumulativeBytes || !wl.PacketCount || wl.PacketCount != expected_pkts ||
@@ -863,7 +862,9 @@ protected:
             !tt_mem_readable(wl.pDecodedPacketCumulativeBytes, pbytes))
             return XAUDIO2_E_INVALID_CALL;
         DpdsBuf dpds_copy;
-        if (!dpds_copy.assign_copy(wl.pDecodedPacketCumulativeBytes, wl.PacketCount)) return E_OUTOFMEMORY;
+        bool bad_mem = false;
+        if (!dpds_copy.assign_copy(wl.pDecodedPacketCumulativeBytes, wl.PacketCount, &bad_mem))
+            return bad_mem ? XAUDIO2_E_INVALID_CALL : E_OUTOFMEMORY;
         for (UINT32 i = 0; i < wl.PacketCount; i++)
             if ((i && dpds_copy[i] < dpds_copy[i - 1]) || dpds_copy[i] % (2u * f.ch)) return XAUDIO2_E_INVALID_CALL;
         wl.pDecodedPacketCumulativeBytes = dpds_copy.data();

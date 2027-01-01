@@ -1379,19 +1379,24 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
         if (out_hr) *out_hr = E_INVALIDARG;
         return nullptr;
     }
-    if (key && key_size && !tt_mem_readable(key, key_size)) {
-        if (out_hr) *out_hr = E_INVALIDARG;
-        return nullptr;
-    }
+    std::string key_snap;
     if (key && key_size) {
-        size_t probe = 0;
-        if (!tt::checked_add((size_t)key_size, (size_t)1, &probe) || !tt::try_alloc_probe(probe)) {
+        if (!tt_mem_readable(key, key_size)) {
+            if (out_hr) *out_hr = E_INVALIDARG;
+            return nullptr;
+        }
+        if (!tt::try_str_reserve(key_snap, key_size)) {
             if (out_hr) *out_hr = E_OUTOFMEMORY;
+            return nullptr;
+        }
+        key_snap.resize(key_size);
+        if (!tt_peek_copy(&key_snap[0], key, key_size)) {
+            if (out_hr) *out_hr = E_INVALIDARG;
             return nullptr;
         }
     }
     struct StreamFaceHold { CustomFaceKey ck; std::shared_ptr<FaceData> d; };
-    auto *hold = new (std::nothrow) StreamFaceHold{ { ldr, key && key_size ? std::string((const char *)key, key_size) : std::string(), index }, {} };
+    auto *hold = new (std::nothrow) StreamFaceHold{ { ldr, std::move(key_snap), index }, {} };
     if (!hold) {
         if (out_hr) *out_hr = E_OUTOFMEMORY;
         return nullptr;
@@ -1410,10 +1415,10 @@ std::shared_ptr<FaceData> open_custom_stream_face(IDWriteFontFileLoader *ldr, co
     HRESULT hr;   /* (the program's loader and stream, reached from a text layout under its lock too: a tt::CallOut for each call) */
     {
         void *gkey = nullptr;
-        if (key && key_size) {
-            gkey = tt_heap_alloc(key_size, false);
+        if (!hold->ck.key.empty()) {
+            gkey = tt_heap_alloc(hold->ck.key.size(), false);
             if (!gkey) { if (out_hr) *out_hr = E_OUTOFMEMORY; return nullptr; }
-            memcpy(gkey, key, key_size);
+            memcpy(gkey, hold->ck.key.data(), hold->ck.key.size());
         }
         tt::UnwindUndo gkey_undo(gkey, [](void *kp) { if (kp) tt_heap_free(kp); });
         { tt::CallOut app; hr = ldr->CreateStreamFromKey(gkey, key_size, &s); }

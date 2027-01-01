@@ -30165,3 +30165,12 @@ src/wintab32.cpp                       ^test_h81_p1_wsi1_1440\b
 src/vulkan.cpp                         ^test_h81_p1_wsi1_1440\b
 src/audio.cpp                          ^test_h81_p1_wsi1_1440\b
 tests/test_h81_p1_wsi1_1440.c          ^test_h81_p1_wsi1_1440\b
+src/mfreader.cpp                       ^test_h81_p1_wsi2_1440\b
+src/dwrite.cpp                         ^test_h81_p1_wsi2_1440\b
+src/dwrite_fallback.cpp                ^test_h81_p1_wsi2_1440\b
+src/d2d1_ink.cpp                       ^test_h81_p1_wsi2_1440\b
+src/mfsinks.cpp                        ^test_h81_p1_wsi2_1440\b
+src/xaudio2_internal.h                 ^test_h81_p1_wsi2_1440\b
+src/xaudio2_voice.cpp                  ^test_h81_p1_wsi2_1440\b
+src/dshow_render.cpp                   ^test_h81_p1_wsi2_1440\b
+tests/test_h81_p1_wsi2_1440.c          ^test_h81_p1_wsi2_1440\b

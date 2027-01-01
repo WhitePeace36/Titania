@@ -3742,12 +3742,20 @@ public:
             if (!buf) return E_OUTOFMEMORY;
             img_size = need;
         }
-        memset(bih, 0, sizeof *bih);
-        bih->biSize = sizeof *bih; bih->biWidth = (LONG)w; bih->biHeight = (LONG)h; bih->biPlanes = 1; bih->biBitCount = 32;
-        bih->biSizeImage = img_size;
-        *size = img_size;
-        *dib = buf;
-        if (time) *time = ft;
+        BITMAPINFOHEADER_ out_bih = {};
+        out_bih.biSize = sizeof out_bih;
+        out_bih.biWidth = (LONG)w;
+        out_bih.biHeight = (LONG)h;
+        out_bih.biPlanes = 1;
+        out_bih.biBitCount = 32;
+        out_bih.biSizeImage = img_size;
+        if (!tt_poke_copy(bih, &out_bih, sizeof out_bih) ||
+            !tt_poke_copy(size, &img_size, sizeof img_size) ||
+            (time && !tt_poke_copy(time, &ft, sizeof ft)) ||
+            !tt_poke_copy(dib, &buf, sizeof buf)) {
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetBorderColor(DWORD c) override { r->border_ = c; return S_OK; }

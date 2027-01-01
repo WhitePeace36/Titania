@@ -763,7 +763,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         m.family_count = family_count;
         for (UINT32 i = 0; i < family_count; i++) {
             const WCHAR *fam = nullptr;
-            tt_read_once(fam, families + i);
+            if (!tt_peek_copy(&fam, families + i, sizeof fam)) return E_INVALIDARG;
             size_t flen = 0;
             if (!fam || !dwrite_peek_wlen(fam, &flen)) return E_INVALIDARG;
             bool bad_mem = false;
@@ -771,7 +771,7 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
         }
         m.ranges.reset(new (std::nothrow) DWRITE_UNICODE_RANGE_[range_count]);
         if (!m.ranges) return E_OUTOFMEMORY;
-        memcpy(m.ranges.get(), ranges, rcb);   /* one that ends before it starts covers nothing */
+        if (!tt_peek_copy(m.ranges.get(), ranges, rcb)) return E_INVALIDARG;   /* one that ends before it starts covers nothing */
         m.range_count = range_count;
         if (locale && loc_len) {
             bool bad_mem = false;

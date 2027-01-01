@@ -414,10 +414,11 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
         for (size_t i = 0; i < n; i++) {
             Sprite &s = tmp[i];
             s = Sprite{ {}, SPRITE_WHOLE, { 1, 1, 1, 1 }, IDENTITY };
-            if (dst) memcpy(&s.dst, (const BYTE *)dst + i * ds, sizeof s.dst);
-            if (src) memcpy(&s.src, (const BYTE *)src + i * ss, sizeof s.src);
-            if (col) memcpy(&s.color, (const BYTE *)col + i * cs, sizeof s.color);
-            if (xf) memcpy(&s.xf, (const BYTE *)xf + i * xs, sizeof s.xf);
+            if ((dst && !tt_peek_copy(&s.dst, (const BYTE *)dst + i * ds, sizeof s.dst)) ||
+                (src && !tt_peek_copy(&s.src, (const BYTE *)src + i * ss, sizeof s.src)) ||
+                (col && !tt_peek_copy(&s.color, (const BYTE *)col + i * cs, sizeof s.color)) ||
+                (xf && !tt_peek_copy(&s.xf, (const BYTE *)xf + i * xs, sizeof s.xf)))
+                return E_INVALIDARG;
         }
         FLock l(dev->factory);
         if (n > UINT32_MAX - sprites.size()) return E_OUTOFMEMORY;
@@ -440,10 +441,11 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
         if ((dst && !dtmp.resize(n)) || (src && !stmp.resize(n)) || (col && !ctmp.resize(n)) || (xf && !xtmp.resize(n)))
             return E_OUTOFMEMORY;
         for (size_t i = 0; i < n; i++) {
-            if (dst) memcpy(&dtmp[i], (const BYTE *)dst + i * ds, sizeof dtmp[i]);
-            if (src) memcpy(&stmp[i], (const BYTE *)src + i * ss, sizeof stmp[i]);
-            if (col) memcpy(&ctmp[i], (const BYTE *)col + i * cs, sizeof ctmp[i]);
-            if (xf) memcpy(&xtmp[i], (const BYTE *)xf + i * xs, sizeof xtmp[i]);
+            if ((dst && !tt_peek_copy(&dtmp[i], (const BYTE *)dst + i * ds, sizeof dtmp[i])) ||
+                (src && !tt_peek_copy(&stmp[i], (const BYTE *)src + i * ss, sizeof stmp[i])) ||
+                (col && !tt_peek_copy(&ctmp[i], (const BYTE *)col + i * cs, sizeof ctmp[i])) ||
+                (xf && !tt_peek_copy(&xtmp[i], (const BYTE *)xf + i * xs, sizeof xtmp[i])))
+                return E_INVALIDARG;
         }
         FLock l(dev->factory);
         if (!there(at, n)) return E_INVALIDARG;
@@ -470,10 +472,11 @@ struct SpriteBatch final : Com<SpriteBatch, ID2D1SpriteBatch> {
         }
         for (UINT32 i = 0; i < n; i++) {
             const Sprite &s = tmp[i];
-            if (dst) dst[i] = s.dst;
-            if (src) src[i] = s.src;
-            if (col) col[i] = s.color;
-            if (xf) xf[i] = s.xf;
+            if ((dst && !tt_poke_copy(dst + i, &s.dst, sizeof s.dst)) ||
+                (src && !tt_poke_copy(src + i, &s.src, sizeof s.src)) ||
+                (col && !tt_poke_copy(col + i, &s.color, sizeof s.color)) ||
+                (xf && !tt_poke_copy(xf + i, &s.xf, sizeof s.xf)))
+                return E_INVALIDARG;
         }
         return S_OK;
     }

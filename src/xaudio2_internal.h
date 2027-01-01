@@ -9,6 +9,7 @@
 #include "util/known_wait.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
+#include "util/guest_copy.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -704,15 +705,20 @@ struct DpdsBuf {
         return *this;
     }
     __attribute__((always_inline)) ~DpdsBuf() { reset(); }
-    bool assign_copy(const UINT32 *src, size_t cnt)
+    bool assign_copy(const UINT32 *src, size_t cnt, bool *bad_mem = nullptr)
     {
+        if (bad_mem) *bad_mem = false;
         reset();
         if (!cnt) return true;
         size_t bytes = 0;
         if (!tt::checked_mul(cnt, sizeof(UINT32), &bytes)) return false;
         UINT32 *buf = (UINT32 *)malloc(bytes);
         if (!buf) return false;
-        memcpy(buf, src, bytes);
+        if (!tt_peek_copy(buf, src, bytes)) {
+            free(buf);
+            if (bad_mem) *bad_mem = true;
+            return false;
+        }
         p = buf; n = cnt;
         return true;
     }
