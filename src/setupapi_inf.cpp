@@ -301,6 +301,9 @@ std::vector<const Inf *> inf_chain(const Inf *f)
     std::vector<const Inf *> out;
     if (!f) return out;
     tt::ScopedLock l(inf_lock_owner(f)->mu);
+    size_t n = 0;
+    for (const Inf *g = f; g; g = g->next.get()) n++;
+    if (!tt::try_vec_grow(out, n)) return out;
     for (const Inf *g = f; g; g = g->next.get()) out.push_back(g);
     return out;
 }
@@ -1376,8 +1379,13 @@ BOOL set_dirid(void *h, DWORD id, const ustr *dir)
         std::vector<std::pair<int, ustr>> removed;
         {
             tt::ScopedLock fl(f->mu);
-            removed.reserve(f->dirids.size());
-            for (const auto &kv : f->dirids) removed.push_back(kv);
+            if (!tt::try_vec_grow(removed, f->dirids.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+            for (const auto &kv : f->dirids) {
+                ustr vc;
+                if (!tt::try_str_reserve(vc, kv.second.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+                vc = kv.second;
+                removed.push_back({ kv.first, std::move(vc) });
+            }
             f->dirids.clear();
         }
         if (!removed.empty()) {
@@ -1390,21 +1398,52 @@ BOOL set_dirid(void *h, DWORD id, const ustr *dir)
         return TRUE;
     }
     if (id < DIRID_USER) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr d_inf, d_glob;
+    if (dir) {
+        if (!tt::try_str_reserve(d_inf, dir->size()) || !tt::try_str_reserve(d_glob, dir->size())) {
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        d_inf = *dir;
+        d_glob = *dir;
+    }
     ustr prev;
     bool had_prev = false;
     {
         tt::ScopedLock fl(f->mu);
         auto it = f->dirids.find((int)id);
-        if (it != f->dirids.end()) { prev = it->second; had_prev = true; }
-        if (!dir) f->dirids.erase((int)id);
-        else f->dirids[(int)id] = *dir;
+        if (it != f->dirids.end()) {
+            if (!tt::try_str_reserve(prev, it->second.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+            prev = it->second;
+            had_prev = true;
+        }
+        if (!dir) {
+            if (it != f->dirids.end()) f->dirids.erase(it);
+        } else if (it != f->dirids.end()) {
+            it->second = std::move(d_inf);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(f->dirids)::value_type) + 64u)) {
+                set_error(ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            f->dirids.emplace((int)id, std::move(d_inf));
+        }
     }
     tt::ScopedLock l(g_user_dirids_lock);
     if (!dir) {
         auto git = g_user_dirids.find((int)id);
         if (git != g_user_dirids.end() && (!had_prev || git->second == prev)) g_user_dirids.erase(git);
     } else {
-        g_user_dirids[(int)id] = *dir;
+        auto git = g_user_dirids.find((int)id);
+        if (git != g_user_dirids.end()) {
+            git->second = std::move(d_glob);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_user_dirids)::value_type) + 64u)) {
+                set_error(ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_user_dirids.emplace((int)id, std::move(d_glob));
+        }
     }
     return TRUE;
 }
@@ -3970,7 +4009,15 @@ static bool find_inf_catalog_name(void *h, ustr &out)
             while ((de = readdir(d))) {
                 int num = -1;
                 if (!is_oem_inf_filename(de->d_name, &num)) continue;
-                if (num >= 0) used_nums.insert(num);
+                if (num >= 0 && !used_nums.count(num)) {
+                    if (!tt::try_alloc_probe(sizeof(int) + 64u)) {
+                        closedir(d);
+                        free(uinfdir);
+                        set_error(ERR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
+                    used_nums.insert(num);
+                }
                 if (existing_match.empty()) {
                     ustr cand = infdir + u"\\" + tt_utf8_to_u16(de->d_name);
                     if (read_file(cand, other, err) && trybuf_eq(other, data))
@@ -3994,8 +4041,12 @@ static bool find_inf_catalog_name(void *h, ustr &out)
     dest = infdir + u"\\oem" + msi::itos(free_n) + u".inf";
     if (!tt_copy_file_over(wc(src), wc(dest), TRUE)) return FALSE;
     {
+        std::string oem_k = u8(fold(base_of(dest)));
+        ustr oem_v = base_of(src);
         tt::ScopedLock lk(g_oem_orig_mu);
-        g_oem_orig_inf[u8(fold(base_of(dest)))] = base_of(src);
+        auto oit = g_oem_orig_inf.find(oem_k);
+        if (oit != g_oem_orig_inf.end()) oit->second = std::move(oem_v);
+        else if (tt::try_hash_insert_probe(g_oem_orig_inf)) g_oem_orig_inf.emplace(std::move(oem_k), std::move(oem_v));
     }
     /* the catalog */
     DWORD e = 0;
@@ -4422,6 +4473,12 @@ WINAPI void *tt_SetupCreateDiskSpaceListW(void *reserved1, DWORD reserved2, UINT
     dsl->flags = flags;
     {
         tt::ScopedLock l(dsl_lock);
+        if (!tt::try_alloc_probe(sizeof(DiskSpaceList *) + 64u)) {
+            l.unlock();
+            delete dsl;
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
         dsl_set.insert(dsl);
     }
     set_error(0);
@@ -4456,7 +4513,34 @@ WINAPI void *tt_SetupDuplicateDiskSpaceListW(void *h, void *reserved1, DWORD res
     DiskSpaceList *orig = dsl_of_locked(h);
     if (!orig) { delete copy; set_error(ERR_INVALID_HANDLE); return nullptr; }
     copy->flags = orig->flags;
-    copy->drives = orig->drives;
+    auto copy_map_i64 = [](const std::map<ustr, int64_t> &src, std::map<ustr, int64_t> &dst) -> bool {
+        for (const auto &kv : src) {
+            ustr k;
+            if (!tt::try_str_reserve(k, kv.first.size())) return false;
+            k = kv.first;
+            if (!tt::try_alloc_probe(sizeof(std::map<ustr, int64_t>::value_type) + 64u)) return false;
+            dst.emplace(std::move(k), kv.second);
+        }
+        return true;
+    };
+    bool ok = true;
+    for (const auto &dkv : orig->drives) {
+        ustr dk;
+        DriveSpace ds;
+        ds.adjust = dkv.second.adjust;
+        if (!tt::try_str_reserve(dk, dkv.first.size()) ||
+            !copy_map_i64(dkv.second.copies, ds.copies) ||
+            !copy_map_i64(dkv.second.deletes, ds.deletes)) { ok = false; break; }
+        dk = dkv.first;
+        if (!tt::try_alloc_probe(sizeof(decltype(copy->drives)::value_type) + 64u)) { ok = false; break; }
+        copy->drives.emplace(std::move(dk), std::move(ds));
+    }
+    if (!ok || !tt::try_alloc_probe(sizeof(DiskSpaceList *) + 64u)) {
+        l.unlock();
+        delete copy;
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     dsl_set.insert(copy);
     set_error(0);
     return copy;
@@ -4506,7 +4590,15 @@ BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, vo
     tt::ScopedLock l(dsl_lock);
     DiskSpaceList *dsl = dsl_of_locked(h);
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    DriveSpace &ds = dsl->drives[drv];
+    auto dit = dsl->drives.find(drv);
+    if (dit == dsl->drives.end()) {
+        if (!tt::try_alloc_probe(sizeof(decltype(dsl->drives)::value_type) + 64u)) {
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        dit = dsl->drives.emplace(std::move(drv), DriveSpace{}).first;
+    }
+    DriveSpace &ds = dit->second;
     if (op == FILEOP_COPY) {
         int64_t new_sz = dsl_round_cluster(file_size);
         int64_t delta = new_sz;
@@ -4517,12 +4609,31 @@ BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, vo
                 return FALSE;
             }
         }
-        ds.deletes.erase(key);
-        ds.copies[key] = delta;
+        auto cit = ds.copies.find(key);
+        if (cit != ds.copies.end()) {
+            ds.deletes.erase(key);
+            cit->second = delta;
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(ds.copies)::value_type) + 64u)) {
+                set_error(ERR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            ds.deletes.erase(key);
+            ds.copies.emplace(std::move(key), delta);
+        }
     } else {
         if (!ds.copies.count(key)) {
             int64_t delta = (on_disk > 0) ? -dsl_round_cluster(on_disk) : 0;
-            ds.deletes[key] = delta;
+            auto xit = ds.deletes.find(key);
+            if (xit != ds.deletes.end()) {
+                xit->second = delta;
+            } else {
+                if (!tt::try_alloc_probe(sizeof(decltype(ds.deletes)::value_type) + 64u)) {
+                    set_error(ERR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                ds.deletes.emplace(std::move(key), delta);
+            }
         }
     }
     set_error(0);
@@ -4715,13 +4826,6 @@ WINAPI BOOL tt_SetupRemoveInstallSectionFromDiskSpaceListA(void *d, void *hi, vo
     return dsl_install_section_op(d, hi, hl, s, false, r1, r2);
 }
 
-static ustr dsl_lower_drive(const ustr &d)
-{
-    ustr out = d;
-    for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
-    return out;
-}
-
 WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size, DWORD *req)
 {
     if (!probe_wbuf_out(buf, size, req)) return FALSE;
@@ -4730,8 +4834,14 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
         tt::ScopedLock l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-        drives.reserve(dsl->drives.size());
-        for (const auto &kv : dsl->drives) drives.push_back(dsl_lower_drive(kv.first));
+        if (!tt::try_vec_grow(drives, dsl->drives.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (const auto &kv : dsl->drives) {
+            ustr ld;
+            if (!tt::try_str_reserve(ld, kv.first.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+            ld = kv.first;
+            for (char16_t &c : ld) if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
+            drives.push_back(std::move(ld));
+        }
     }
     if (!buf) {
         size_t total = 1;
@@ -4766,14 +4876,23 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
 WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListA(void *h, char *buf, DWORD size, DWORD *req)
 {
     if (!probe_abuf_out(buf, size, req)) return FALSE;
-    std::vector<std::string> drives;
+    std::vector<ustr> wdrives;
     {
         tt::ScopedLock l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-        drives.reserve(dsl->drives.size());
-        for (const auto &kv : dsl->drives) drives.push_back(u16_to_ansi(dsl_lower_drive(kv.first)));
+        if (!tt::try_vec_grow(wdrives, dsl->drives.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (const auto &kv : dsl->drives) {
+            ustr ld;
+            if (!tt::try_str_reserve(ld, kv.first.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+            ld = kv.first;
+            for (char16_t &c : ld) if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
+            wdrives.push_back(std::move(ld));
+        }
     }
+    std::vector<std::string> drives;
+    if (!tt::try_vec_grow(drives, wdrives.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    for (const auto &wd : wdrives) drives.push_back(u16_to_ansi(wd));
     if (!buf) {
         size_t total = 1;
         for (const auto &d : drives) total += d.size() + 1;
@@ -5419,17 +5538,43 @@ FileLog *fl_of_locked(void *h)
     return fl_set.count((FileLog *)h) ? (FileLog *)h : nullptr;
 }
 
-std::string fl_escape_field(const ustr &s)
+static bool fl_append_u8(tt::TryBuf &out, const ustr &s, bool escape)
 {
-    std::string u = u8(s), out;
-    out.reserve(u.size() + 2);
-    out.push_back('"');
-    for (char c : u) {
-        if (c == '"' || c == '\\') out.push_back('\\');
-        if (c != '\r' && c != '\n') out.push_back(c);
+    char tmp[256];
+    size_t pos = 0;
+    auto flush = [&]() -> bool {
+        if (!pos) return true;
+        bool ok = out.append(tmp, pos);
+        pos = 0;
+        return ok;
+    };
+    auto put = [&](char c) -> bool {
+        if (pos == sizeof(tmp) && !flush()) return false;
+        tmp[pos++] = c;
+        return true;
+    };
+    if (escape && !put('"')) return false;
+    for (size_t i = 0; i < s.size(); i++) {
+        uint32_t cp = s[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF)
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (s[++i] - 0xDC00u));
+        char enc[4];
+        size_t en = 0;
+        if (cp < 0x80) enc[en++] = (char)cp;
+        else if (cp < 0x800) { enc[en++] = (char)(0xC0 | (cp >> 6)); enc[en++] = (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) { enc[en++] = (char)(0xE0 | (cp >> 12)); enc[en++] = (char)(0x80 | ((cp >> 6) & 0x3F)); enc[en++] = (char)(0x80 | (cp & 0x3F)); }
+        else { enc[en++] = (char)(0xF0 | (cp >> 18)); enc[en++] = (char)(0x80 | ((cp >> 12) & 0x3F)); enc[en++] = (char)(0x80 | ((cp >> 6) & 0x3F)); enc[en++] = (char)(0x80 | (cp & 0x3F)); }
+        for (size_t j = 0; j < en; j++) {
+            char c = enc[j];
+            if (escape) {
+                if ((c == '"' || c == '\\') && !put('\\')) return false;
+                if (c == '\r' || c == '\n') continue;
+            }
+            if (!put(c)) return false;
+        }
     }
-    out.push_back('"');
-    return out;
+    if (escape && !put('"')) return false;
+    return flush();
 }
 
 /* 0 or the Win32 error (that SetupInitializeFileLog and the others give it is inferred) */
@@ -5437,17 +5582,22 @@ std::string fl_escape_field(const ustr &s)
 {
     if (!fl || fl->query_only || fl->path.empty() || !in_drive_c(fl->path)) return 0;
     make_dirs(dir_of(fl->path));
-    std::string out;
+    tt::TryBuf out;
     for (const auto &skv : fl->sections) {
-        out += "[" + u8(skv.second.first) + "]\r\n";
+        if (!out.append("[", 1) || !fl_append_u8(out, skv.second.first, false) || !out.append("]\r\n", 3))
+            return ERR_NOT_ENOUGH_MEMORY;
         for (const auto &ekv : skv.second.second) {
             const FileLogEntry &e = ekv.second;
-            out += u8(e.target_orig) + "=" + fl_escape_field(e.source) + "," +
-                   fl_escape_field(e.checksum) + "," + fl_escape_field(e.tagfile) + "," +
-                   fl_escape_field(e.desc) + "," + fl_escape_field(e.other) + "\r\n";
+            if (!fl_append_u8(out, e.target_orig, false) || !out.append("=", 1) ||
+                !fl_append_u8(out, e.source, true) || !out.append(",", 1) ||
+                !fl_append_u8(out, e.checksum, true) || !out.append(",", 1) ||
+                !fl_append_u8(out, e.tagfile, true) || !out.append(",", 1) ||
+                !fl_append_u8(out, e.desc, true) || !out.append(",", 1) ||
+                !fl_append_u8(out, e.other, true) || !out.append("\r\n", 2))
+                return ERR_NOT_ENOUGH_MEMORY;
         }
     }
-    DWORD err = tt_save_file((const WCHAR *)fl->path.c_str(), out.data(), out.size());
+    DWORD err = tt_save_file((const WCHAR *)fl->path.c_str(), out.data() ? out.data() : "", out.size());
     if (!err) fl->dirty = false;
     return err;
 }
@@ -5558,6 +5708,12 @@ void *init_file_log_impl(const ustr *name, DWORD flags)
     }
     {
         tt::ScopedLock l(fl_lock);
+        if (!tt::try_alloc_probe(sizeof(FileLog *) + 64u)) {
+            l.unlock();
+            delete fl;
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return (void *)-1;
+        }
         fl_set.insert(fl);
     }
     set_error(0);
@@ -7050,9 +7206,54 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
     st->q = queue_of(handle);
     if (!st->q) { set_error(ERR_INVALID_HANDLE); return finish(FALSE); }
     {
+        auto try_join = [](const ustr &a, const ustr &b, ustr &out) -> bool {
+            out.clear();
+            if (a.empty()) {
+                if (!tt::try_str_reserve(out, b.size())) return false;
+                out = b;
+                return true;
+            }
+            if (b.empty()) {
+                if (!tt::try_str_reserve(out, a.size())) return false;
+                out = a;
+                return true;
+            }
+            size_t i = 0;
+            while (i < b.size() && b[i] == u'\\') i++;
+            size_t bs = (a.back() != u'\\') ? 1u : 0u;
+            size_t need = 0;
+            if (__builtin_add_overflow(a.size(), bs, &need) ||
+                __builtin_add_overflow(need, b.size() - i, &need) ||
+                !tt::try_str_reserve(out, need))
+                return false;
+            out = a;
+            if (bs) out.push_back(u'\\');
+            out.append(b, i, b.size() - i);
+            return true;
+        };
+        const ustr empty_u;
         tt::ScopedLock ql(st->q->mu);
-        st->snap.reserve(st->q->copies.size());
-        for (const Op &op : st->q->copies) st->snap.push_back({ op_source(op), op_target(op) });
+        if (!tt::try_vec_grow(st->snap, st->q->copies.size())) {
+            ql.unlock();
+            set_error(ERR_NOT_ENOUGH_MEMORY);
+            return finish(FALSE);
+        }
+        for (const Op &op : st->q->copies) {
+            ustr os, ot, tmp;
+            bool ok_src = false;
+            if (!op.src_file.empty() && op.src_file[0] == u'@') {
+                if (tt::try_str_reserve(os, op.src_file.size())) { os = op.src_file; ok_src = true; }
+            } else {
+                const ustr &root = op.media ? op.media->root : empty_u;
+                ok_src = try_join(root, op.src_path, tmp) && try_join(tmp, op.src_file, os);
+            }
+            if (!ok_src || !try_join(op.dst_path, op.dst_file, ot)) {
+                ql.unlock();
+                set_error(ERR_NOT_ENOUGH_MEMORY);
+                return finish(FALSE);
+            }
+            st->snap.push_back({ std::move(os), std::move(ot) });
+        }
     }
     if (st->snap.empty()) {
         if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) *result = 1;
@@ -7081,12 +7282,14 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
     if (flags & SPQ_SCAN_PRUNE_COPY_QUEUE) {
         tt::ScopedLock ql(st->q->mu);
         if (st->q->copies.size() == st->prune.size()) {
-            std::vector<Op> kept;
-            kept.reserve(st->q->copies.size());
+            size_t w = 0;
             for (size_t i = 0; i < st->q->copies.size(); i++) {
-                if (!st->prune[i]) kept.push_back(std::move(st->q->copies[i]));
+                if (!st->prune[i]) {
+                    if (w != i) st->q->copies[w] = std::move(st->q->copies[i]);
+                    w++;
+                }
             }
-            st->q->copies = std::move(kept);
+            st->q->copies.resize(w);
         }
     }
     if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) {
@@ -7590,6 +7793,7 @@ WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *b
     size_t need_bytes = 0;
     std::vector<char> copy;
     bool valid = false;
+    bool oom = false;
     {
         tt::ScopedLock l(g_st_lock);
         SetupStringTable *t = (SetupStringTable *)h;
@@ -7598,11 +7802,16 @@ WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *b
             valid = true;
             need_bytes = (wlen + 1) * sizeof(WCHAR);
             if (buf && cap >= need_bytes) {
-                const char *src = t->data + id + sizeof(uint32_t);
-                copy.assign(src, src + need_bytes);
+                if (!tt::try_vec_grow(copy, need_bytes)) {
+                    oom = true;
+                } else {
+                    const char *src = t->data + id + sizeof(uint32_t);
+                    copy.assign(src, src + need_bytes);
+                }
             }
         }
     }
+    if (oom) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     if (!valid) { *buflen = 0; return FALSE; }
     *buflen = (DWORD)need_bytes;
     if (!buf || cap < need_bytes) return FALSE;
@@ -8989,6 +9198,14 @@ WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
             const WCHAR *s = (const WCHAR *)(t->data + off + sizeof(uint32_t));
             SnapEntry e;
             e.id = off;
+            if (!tt::try_str_reserve(e.str, wlen) ||
+                (t->max_extra_size > 0 && !tt::try_vec_grow(e.extra, t->max_extra_size)) ||
+                !tt::try_vec_grow(*snap, snap->size() + 1)) {
+                l.unlock();
+                delete snap;
+                set_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             e.str.assign((const char16_t *)s, wlen);
             if (t->max_extra_size > 0) {
                 const BYTE *ex = (const BYTE *)(t->data + off + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR));
@@ -9784,9 +10001,18 @@ WINAPI BOOL tt_pSetupSetSystemSourceFlags(DWORD flags)
 static DWORD updsp_set_dynamic_string_u16(const SetupRefPtr<Inf> &f, const ustr &k, const ustr &v)
 {
     ustr fk = fold(k);
+    ustr vc;
+    if (!tt::try_str_reserve(vc, v.size())) { set_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
+    vc = v;
     /* not into [Strings]: growing sections/lines would free what concurrent readers point at */
     tt::ScopedLock d(g_dyn_strings_lock);
-    f->dyn_strings[fk] = v;
+    auto it = f->dyn_strings.find(fk);
+    if (it != f->dyn_strings.end()) {
+        it->second = std::move(vc);
+    } else {
+        if (!tt::try_hash_insert_probe(f->dyn_strings)) { set_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
+        f->dyn_strings.emplace(std::move(fk), std::move(vc));
+    }
     set_error(0);
     return 1;
 }

@@ -980,7 +980,11 @@ HRESULT load_task(const std::string &host, Node **out)
         tt::ScopedLock g(l);
         if (!logged) logged = new (std::nothrow) std::vector<std::string>;
         if (logged && std::find(logged->begin(), logged->end(), host) == logged->end() && logged->size() < 256) {
-            logged->push_back(host);
+            std::string hcopy;
+            if (tt::try_str_reserve(hcopy, host.size()) && tt::try_vec_grow(*logged, logged->size() + 1)) {
+                hcopy = host;
+                logged->push_back(std::move(hcopy));
+            }
             tt_log("Task Scheduler: %s is not a valid task (%#x), skipped\n", host.c_str(), (unsigned)hr);
         }
         return hr;

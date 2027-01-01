@@ -1933,7 +1933,7 @@ public:
             }
             if (mapped == -1) {
                 mapped = kAxDispidBase + (DISPID)disp_map_.size();
-                if (mapped > kAxDispidMax) return E_OUTOFMEMORY;
+                if (mapped > kAxDispidMax || !tt::try_vec_grow(disp_map_, disp_map_.size() + 1)) return E_OUTOFMEMORY;
                 disp_map_.push_back(inner);
             }
         }

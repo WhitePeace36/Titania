@@ -289,11 +289,24 @@ static AptWorkerMap &apt_worker_map()
     return __builtin_expect(p != nullptr, 1) ? *p : *apt_worker_map_init_slow();
 }
 
-static void apt_worker_register(HWND h, AptWorkerSlot *s)
+static bool apt_worker_register(HWND h, AptWorkerSlot *s)
 {
-    s->addref();
     tt::ScopedLock gl(g_apt_jobs_mu);
-    apt_worker_map()[h].push_back(s);
+    auto &mp = apt_worker_map();
+    auto it = mp.find(h);
+    if (it == mp.end()) {
+        std::vector<AptWorkerSlot *> v;
+        if (!tt::try_vec_grow(v, 1) || !tt::try_hash_insert_probe(mp))
+            return false;
+        v.push_back(s);
+        mp.emplace(h, std::move(v));
+    } else {
+        if (!tt::try_vec_grow(it->second, it->second.size() + 1))
+            return false;
+        it->second.push_back(s);
+    }
+    s->addref();
+    return true;
 }
 
 static void apt_worker_unregister(HWND h, AptWorkerSlot *s)
@@ -859,16 +872,38 @@ void tt_mshtml_window_clear_timers_for_token(uintptr_t doc_token)
 {
     if (!doc_token) return;
     std::vector<MshtmlTimerEntry> drop;
-    pthread_mutex_lock(&g_mshtml_timer_mu);
-    for (auto it = g_mshtml_timers.begin(); it != g_mshtml_timers.end(); ) {
-        if (it->doc_token == doc_token) {
-            drop.push_back(std::move(*it));
-            it = g_mshtml_timers.erase(it);
+    bool drained_all = false;
+    while (!drained_all) {
+        MshtmlTimerEntry one{};
+        bool have_one = false;
+        pthread_mutex_lock(&g_mshtml_timer_mu);
+        size_t match_n = 0;
+        for (const auto &e : g_mshtml_timers) if (e.doc_token == doc_token) match_n++;
+        if (match_n == 0) {
+            drained_all = true;
+        } else if (tt::try_vec_grow(drop, drop.size() + match_n)) {
+            for (auto it = g_mshtml_timers.begin(); it != g_mshtml_timers.end(); ) {
+                if (it->doc_token == doc_token) {
+                    drop.push_back(std::move(*it));
+                    it = g_mshtml_timers.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            drained_all = true;
         } else {
-            ++it;
+            for (auto it = g_mshtml_timers.begin(); it != g_mshtml_timers.end(); ++it) {
+                if (it->doc_token == doc_token) {
+                    one = std::move(*it);
+                    g_mshtml_timers.erase(it);
+                    have_one = true;
+                    break;
+                }
+            }
         }
+        pthread_mutex_unlock(&g_mshtml_timer_mu);
+        if (have_one) kill_win_timer(one.hwnd, one.id);
     }
-    pthread_mutex_unlock(&g_mshtml_timer_mu);
     for (const auto &e : drop) kill_win_timer(e.hwnd, e.id);
 }
 
@@ -1089,9 +1124,9 @@ void tt_mshtml_fetch_url_async(const std::u16string &url, bool picture,
     warg->cb = cb;
     warg->cancel = cancel;
     warg->picture = picture;
-    apt_worker_register(w, slot);
-    if (!tt::http_reader_pool_submit(async_fetch_worker, warg)) {
-        apt_worker_unregister(w, slot);
+    bool reg_ok = apt_worker_register(w, slot);
+    if (!reg_ok || !tt::http_reader_pool_submit(async_fetch_worker, warg)) {
+        if (reg_ok) apt_worker_unregister(w, slot);
         slot->release();
         if (warg->started) tt_http_stop(req);
         delete req;
@@ -1642,7 +1677,13 @@ class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
     bool post_states_locked(HWND wnd, unsigned my_gen, std::initializer_list<LONG> states)
     {
         if (my_gen != gen_) return false;
-        for (LONG s : states) pending_states_.push_back(s);
+        if (tt::try_deque_push_n_ok(pending_states_, states.size())) {
+            for (LONG s : states) pending_states_.push_back(s);
+        } else if (states.size() > 0 && !pending_states_.empty()) {
+            pending_states_.back() = *(states.end() - 1);
+        } else {
+            return false;
+        }
         __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!tt_post_native(wnd, WM_MSHTML_XHR_STATE, 0, (LPARAM)this))
             __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
@@ -2363,8 +2404,8 @@ public:
                     slot->release_on_apt = release_xhr_obj_void;
                     slot->req = r;
                     __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-                    apt_worker_register(w, slot);
-                    if (tt::http_reader_pool_submit(worker_proc, j)) {
+                    bool reg_ok = apt_worker_register(w, slot);
+                    if (reg_ok && tt::http_reader_pool_submit(worker_proc, j)) {
                         sg->cleared = true;
                         sg->req = nullptr;
                         send_end_undo.end();
@@ -2379,7 +2420,7 @@ public:
                     send_end_undo.end();
                     l.unlock();
                     mshtml_send_guard_free(sg);
-                    apt_worker_unregister(w, slot);
+                    if (reg_ok) apt_worker_unregister(w, slot);
                     slot->release();
                     delete j;
                     tt_http_stop(r);
@@ -2709,11 +2750,19 @@ class HtmlXdrObj final : public IHTMLXDomainRequest_x {
                             x->nosniff_ = nosniff;
                             x->has_content_type_ = !x->content_type_.empty();
                         }
-                        x->pending_events_.push_back({ my_gen, outcome });
-                        __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
-                        if (!tt_post_native(wnd, WM_MSHTML_XDR_DONE, outcome, (LPARAM)x)) {
-                            x->pending_events_.pop_back();
-                            __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                        bool pushed_ev = false;
+                        if (tt::try_deque_push_ok(x->pending_events_)) {
+                            x->pending_events_.push_back({ my_gen, outcome });
+                            pushed_ev = true;
+                        } else if (!x->pending_events_.empty()) {
+                            x->pending_events_.back() = { my_gen, outcome };
+                        }
+                        if (pushed_ev || !x->pending_events_.empty()) {
+                            __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                            if (!tt_post_native(wnd, WM_MSHTML_XDR_DONE, outcome, (LPARAM)x)) {
+                                if (pushed_ev) x->pending_events_.pop_back();
+                                __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                            }
                         }
                     }
                 }
@@ -2805,11 +2854,19 @@ public:
                     ev_outcome = ev.second;
                     valid = true;
                     if (ev_outcome == XDR_MSG_LOAD) {
-                        url_snap = url_;
-                        ct_snap = content_type_;
-                        nosniff = nosniff_;
                         size_t n = resp_body_.size() < 256u ? resp_body_.size() : 256u;
-                        sample.assign(resp_body_.data() ? resp_body_.data() : "", n);
+                        nosniff = nosniff_;
+                        if (!nosniff) {
+                            if (tt::try_str_reserve(url_snap, url_.size()) &&
+                                tt::try_str_reserve(ct_snap, content_type_.size()) &&
+                                tt::try_str_reserve(sample, n)) {
+                                url_snap = url_;
+                                ct_snap = content_type_;
+                                sample.assign(resp_body_.data() ? resp_body_.data() : "", n);
+                            } else {
+                                nosniff = true;
+                            }
+                        }
                     }
                     break;
                 }
@@ -2945,7 +3002,14 @@ public:
         *p = nullptr;
         std::string ct;
         bool has = false;
-        { tt::ScopedLock l(mu_); ct = content_type_; has = has_content_type_; }
+        {
+            tt::ScopedLock l(mu_);
+            if (has_content_type_) {
+                if (!tt::try_str_reserve(ct, content_type_.size())) return E_OUTOFMEMORY;
+                ct = content_type_;
+                has = true;
+            }
+        }
         if (!has) return S_OK;
         BSTR b = utf8_to_bstr(ct);
         if (!b) return E_OUTOFMEMORY;
@@ -3111,8 +3175,8 @@ public:
             slot->release_on_apt = release_xdr_obj_void;
             slot->req = r;
             __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-            apt_worker_register(w, slot);
-            if (tt::http_reader_pool_submit(worker_proc, j)) {
+            bool reg_ok = apt_worker_register(w, slot);
+            if (reg_ok && tt::http_reader_pool_submit(worker_proc, j)) {
                 sg->cleared = true;
                 sg->req = nullptr;
                 send_end_undo.end();
@@ -3127,7 +3191,7 @@ public:
             send_end_undo.end();
             l.unlock();
             mshtml_send_guard_free(sg);
-            apt_worker_unregister(w, slot);
+            if (reg_ok) apt_worker_unregister(w, slot);
             slot->release();
             delete j;
             tt_http_stop(r);

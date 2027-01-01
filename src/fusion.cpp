@@ -4269,10 +4269,19 @@ public:
             char tbuf[96];
             snprintf(tbuf, sizeof tbuf, ".fusion_%d_%llu_%zu.tmp",
                      (int)pid, (unsigned long long)seq, idx);
-            std::string tmp_name(tbuf);
+            std::string tmp_name, target_copy, exist_copy;
+            size_t tlen = strlen(tbuf);
+            if (!tt::try_str_reserve(tmp_name, tlen) ||
+                !tt::try_str_reserve(target_copy, target_name.size()) ||
+                (exists && !tt::try_str_reserve(exist_copy, exist_ci.size())) ||
+                !tt::try_vec_grow(staged, staged.size() + 1))
+                return E_OUTOFMEMORY;
+            tmp_name.assign(tbuf, tlen);
+            target_copy = target_name;
+            if (exists) exist_copy = exist_ci;
             if (!copy_fd_to_temp_in_dir(in_fd, ver_dir_fd, tmp_name))
                 return E_FAIL;
-            staged.push_back({ std::move(tmp_name), target_name, exists ? exist_ci : std::string() });
+            staged.push_back({ std::move(tmp_name), std::move(target_copy), std::move(exist_copy) });
             return S_OK;
         };
 
@@ -4285,16 +4294,33 @@ public:
             if (src_dir_fd < 0) {
                 fail_hr = HR_FILE_NOT_FOUND;
             } else {
-                auto lower_ascii = [](const std::string &s) {
-                    std::string r = s;
+                auto try_lower_ascii = [](const std::string &s, std::string &r) -> bool {
+                    r.clear();
+                    if (!tt::try_str_reserve(r, s.size())) return false;
+                    r = s;
                     for (char &c : r) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-                    return r;
+                    return true;
                 };
                 std::unordered_set<std::string> seen_targets;
-                seen_targets.insert(lower_ascii(main_target));
+                std::string main_lo;
+                if (!try_lower_ascii(main_target, main_lo) || !tt::try_hash_insert_probe(seen_targets)) {
+                    fail_hr = E_OUTOFMEMORY;
+                } else {
+                    seen_targets.insert(std::move(main_lo));
+                }
                 for (size_t i = 0; hr_ok(fail_hr) && i < meta.external_files.size(); i++) {
-                    if (!seen_targets.insert(lower_ascii(meta.external_files[i])).second)
+                    std::string ext_lo;
+                    if (!try_lower_ascii(meta.external_files[i], ext_lo)) {
+                        fail_hr = E_OUTOFMEMORY;
+                        break;
+                    }
+                    if (seen_targets.find(ext_lo) != seen_targets.end())
                         continue;
+                    if (!tt::try_hash_insert_probe(seen_targets)) {
+                        fail_hr = E_OUTOFMEMORY;
+                        break;
+                    }
+                    seen_targets.insert(std::move(ext_lo));
                     std::string actual_ext;
                     if (!find_entry_ci(src_dir_fd, meta.external_files[i], actual_ext)) {
                         fail_hr = HR_FILE_NOT_FOUND;

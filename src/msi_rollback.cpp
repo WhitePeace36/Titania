@@ -664,8 +664,10 @@ static void meta_record(Journal *j, uint8_t tag, const std::vector<uint8_t> &pay
             fd = tt_openat_eintr(o->lock, "meta-undo", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
             if (fd >= 0) {
                 struct stat st;
-                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); fd = -1; }
-                else g_meta_fds[o] = fd;
+                if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+                    (g_meta_fds.find(o) == g_meta_fds.end() && !tt::try_hash_insert_probe(g_meta_fds))) {
+                    close(fd); fd = -1;
+                } else g_meta_fds[o] = fd;
             }
         }
     }

@@ -707,7 +707,7 @@ template <class T, class... Args>
 T *make_part(Args &&...args)
 {
     T *x = new (std::nothrow) T(std::forward<Args>(args)...);
-    if (x) x->publish();
+    if (x && !x->publish()) { delete x; return nullptr; }
     return x;
 }
 
@@ -716,10 +716,14 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     LONG own_refs_ = 1;
     PartRef p;
     Part(Node *root, const std::string &pre) { p.root = root; p.pre = pre; node_ref(root); }
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(part_live_lock);
-        live_parts[static_cast<tt::IUnknown *>(this)] = { static_cast<tt::IUnknown *>(this), &own_refs_, &p };
+        auto *key = static_cast<tt::IUnknown *>(this);
+        if (live_parts.find(key) == live_parts.end() && !tt::try_hash_insert_probe(live_parts))
+            return false;
+        live_parts[key] = { key, &own_refs_, &p };
+        return true;
     }
     void unreg()
     {
@@ -746,11 +750,16 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     HRESULT gs(const char *leaf, BSTR *out)
     {
         if (!out_ok(out)) return E_POINTER;
+        std::string pth = path(leaf);
         bool has = false;
         std::string text;
         {
             tt::ScopedLock l(tree_lock);
-            if (Node *n = find(p.root, path(leaf))) { has = true; text = n->text; }
+            if (Node *n = find(p.root, pth)) {
+                if (!tt::try_str_reserve(text, n->text.size())) return E_OUTOFMEMORY;
+                has = true;
+                text = n->text;
+            }
         }
         BSTR b = has ? bstr(text) : nullptr;
         if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
@@ -852,10 +861,13 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     }
     HRESULT pmask(const char *leaf, const char *const *names, int n, int m)
     {
+        std::string pth = path(leaf);
+        size_t cnt = 0;
+        for (int i = 0; i < n; i++) if (m & (1 << i)) cnt++;
         tt::ScopedLock l(tree_lock);
-        remove(p.root, path(leaf));
-        Node *x = find(p.root, path(leaf), true);
-        if (!x) return E_OUTOFMEMORY;
+        remove(p.root, pth);
+        Node *x = find(p.root, pth, true);
+        if (!x || !tt::try_vec_grow(x->kids, x->kids.size() + cnt)) return E_OUTOFMEMORY;
         for (int i = 0; i < n; i++)
             if (m & (1 << i)) {
                 Node *k = node_new(names[i][0] == '#' ? "Day" : names[i]);
@@ -1690,6 +1702,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
         tt::ScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth", true);
         if (!x) return E_OUTOFMEMORY;
+        if (v && !tt::try_vec_grow(x->kids, x->kids.size() + 1)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < x->kids.size(); i++) if (x->kids[i]->text == "Last") { detach(x->kids[i]); break; }
         if (v) { Node *k = node_new("Day"); if (!k) return E_OUTOFMEMORY; k->text = "Last"; x->kids.push_back(k); k->parent = x; }
         return S_OK;
@@ -1719,9 +1732,19 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
         tt::ScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
         if (!x) return E_OUTOFMEMORY;
+        size_t add_n = 0;
+        for (int w = 0; w < 4; w++) if (v & (1 << w)) add_n++;
+        if (add_n && !tt::try_vec_grow(x->kids, x->kids.size() + add_n)) return E_OUTOFMEMORY;
         for (size_t i = x->kids.size(); i-- > 0;) if (x->kids[i]->text != "Last") detach(x->kids[i]);
         size_t pos = 0;
-        for (int w = 0; w < 4; w++) if (v & (1 << w)) { Node *k = node_new("Week"); if (!k) return E_OUTOFMEMORY; k->text = std::to_string(w + 1); x->kids.insert(x->kids.begin() + (ptrdiff_t)pos++, k); k->parent = x; }
+        for (int w = 0; w < 4; w++) if (v & (1 << w)) {
+            Node *k = node_new("Week");
+            if (!k) return E_OUTOFMEMORY;
+            char wb[2] = { (char)('1' + w), '\0' };
+            k->text = wb;
+            x->kids.insert(x->kids.begin() + (ptrdiff_t)pos++, k);
+            k->parent = x;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_MonthsOfYear(short *v) override { return gmask("ScheduleByMonthDayOfWeek/Months", MONTH_NAMES, 12, v); }
@@ -1742,6 +1765,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
         tt::ScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
         if (!x) return E_OUTOFMEMORY;
+        if (v && !tt::try_vec_grow(x->kids, x->kids.size() + 1)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < x->kids.size(); i++) if (x->kids[i]->text == "Last") { detach(x->kids[i]); break; }
         if (v) { Node *k = node_new("Week"); if (!k) return E_OUTOFMEMORY; k->text = "Last"; x->kids.push_back(k); k->parent = x; }
         return S_OK;
@@ -1822,9 +1846,25 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
     {
         if (!out_ok(out)) return E_POINTER;
         std::vector<IDispatch *> v;
+        bool oom = false;
         {
             tt::ScopedLock l(tree_lock);
-            if (Node *t = find(p.root, "Triggers")) for (Node *k : t->kids) v.push_back(wrap_trigger(k));
+            if (Node *t = find(p.root, "Triggers")) {
+                if (!tt::try_vec_grow(v, t->kids.size())) {
+                    oom = true;
+                } else {
+                    for (Node *k : t->kids) {
+                        IDispatch *w = wrap_trigger(k);
+                        if (!w) { oom = true; break; }
+                        v.push_back(w);
+                    }
+                }
+            }
+        }
+        if (oom) {
+            for (IDispatch *d : v) d->Release();
+            *out = nullptr;
+            return E_OUTOFMEMORY;
         }
         EnumVariant *ev = EnumVariant::adopt(v);
         if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
@@ -1964,9 +2004,25 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     {
         if (!out_ok(out)) return E_POINTER;
         std::vector<IDispatch *> v;
+        bool oom = false;
         {
             tt::ScopedLock l(tree_lock);
-            if (Node *t = find(p.root, "Actions")) for (Node *k : t->kids) v.push_back(wrap_action(k));
+            if (Node *t = find(p.root, "Actions")) {
+                if (!tt::try_vec_grow(v, t->kids.size())) {
+                    oom = true;
+                } else {
+                    for (Node *k : t->kids) {
+                        IDispatch *w = wrap_action(k);
+                        if (!w) { oom = true; break; }
+                        v.push_back(w);
+                    }
+                }
+            }
+        }
+        if (oom) {
+            for (IDispatch *d : v) d->Release();
+            *out = nullptr;
+            return E_OUTOFMEMORY;
         }
         EnumVariant *ev = EnumVariant::adopt(v);
         if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
@@ -1991,6 +2047,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             if (list->kids.size() >= 32) {
                 too_many = true;
             } else {
+                if (!tt::try_vec_grow(list->kids, list->kids.size() + 1)) return E_OUTOFMEMORY;
                 n = node_new(name);
                 if (!n) return E_OUTOFMEMORY;
                 list->kids.push_back(n); n->parent = list;
@@ -2172,7 +2229,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         for (Node *k : p.root->kids) { k->parent = nullptr; node_unref(k); }
         p.root->kids.swap(n->kids);
         for (Node *k : p.root->kids) k->parent = p.root;
-        p.root->attrs = n->attrs; p.root->text = n->text;
+        p.root->attrs = std::move(n->attrs); p.root->text = std::move(n->text);
         node_unref(n);
         return S_OK;
     }

@@ -1572,6 +1572,7 @@ public:
         tt::ScopedLock l(view_mtx_);
         if (!view_hwnd_) return E_FAIL;
         if (find_item_locked(bytes) < 0) {
+            if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
             ViewItem vi{};
             vi.pidl = std::move(bytes);
             items_.push_back(std::move(vi));
@@ -1907,7 +1908,17 @@ public:
             {
                 tt::ScopedLock l(view_mtx_);
                 bool sel_only = ((uFlags & 0x0Fu) == 1 /* SVGIO_SELECTION */);
-                for (const auto &it : items_) if (!sel_only || it.selected) pidls.push_back(it.pidl);
+                size_t want = 0;
+                for (const auto &it : items_) if (!sel_only || it.selected) want++;
+                if (!tt::try_vec_grow(pidls, want)) return E_OUTOFMEMORY;
+                for (const auto &it : items_) {
+                    if (!sel_only || it.selected) {
+                        std::vector<uint8_t> cp;
+                        if (!tt::try_vec_grow(cp, it.pidl.size())) return E_OUTOFMEMORY;
+                        cp.assign(it.pidl.begin(), it.pidl.end());
+                        pidls.push_back(std::move(cp));
+                    }
+                }
             }
             std::vector<const void *> ptrs;
             ptrs.reserve(pidls.size());
@@ -2098,7 +2109,14 @@ public:
                     break;
                 }
             }
-            if (!found) view_props_.push_back({ std::move(bytes), k, nbox });
+            if (!found) {
+                if (!tt::try_vec_grow(view_props_, view_props_.size() + 1)) {
+                    l.unlock();
+                    nbox->unpin();
+                    return E_OUTOFMEMORY;
+                }
+                view_props_.push_back({ std::move(bytes), k, nbox });
+            }
         }
         if (old) old->unpin();
         return S_OK;
@@ -2151,6 +2169,7 @@ public:
         tt::ScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx < 0) {
+            if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
             ViewItem vi{};
             vi.pidl = std::move(bytes);
             vi.tile_props = std::move(plist);
@@ -2169,6 +2188,7 @@ public:
         tt::ScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx < 0) {
+            if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
             ViewItem vi{};
             vi.pidl = std::move(bytes);
             vi.ext_tile_props = std::move(plist);
@@ -2355,6 +2375,7 @@ public:
         UINT idx = 0;
         {
             tt::ScopedLock l(view_mtx_);
+            if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
             idx = (UINT)items_.size();
             ViewItem vi{};
             vi.pidl = std::move(bytes);
@@ -2500,6 +2521,7 @@ public:
         tt::ScopedLock l(view_mtx_);
         int idx = find_item_locked(bytes);
         if (idx < 0) {
+            if (!tt::try_vec_grow(items_, items_.size() + 1)) return E_OUTOFMEMORY;
             ViewItem vi{};
             vi.pidl = std::move(bytes);
             vi.pos = pt;
@@ -3498,6 +3520,11 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArrayEx(HKEY hKey, const WCHAR *pszS
     }
     auto register_arr = [&](PropSheetExtArrayImpl *a) -> HANDLE {
         tt::ScopedLock l(psxa_lock);
+        if (psxa_live.find(a) == psxa_live.end() && !tt::try_hash_insert_probe(psxa_live)) {
+            l.unlock();
+            PropSheetExtArrayImpl::unpin_unwind(a);
+            return nullptr;
+        }
         psxa_live.insert(a);
         return (HANDLE)a;
     };
@@ -3760,6 +3787,11 @@ static WINAPI HANDLE tt_SHChangeNotification_Lock(HANDLE hChange, DWORD dwProcId
     }
     {
         tt::ScopedLock l(shcn_locks_mu);
+        if (shcn_locks_map.find(ptr) == shcn_locks_map.end() && !tt::try_hash_insert_probe(shcn_locks_map)) {
+            l.unlock();
+            if (unlock_fn) unlock_fn(ptr);
+            return nullptr;
+        }
         shcn_locks_map[ptr] = { hChange, dwProcId, is_async };
     }
     return (HANDLE)ptr;
@@ -4594,6 +4626,8 @@ static WINAPI LRESULT tt_netaddress_wndproc(HWND hwnd, UINT msg, WPARAM wParam, 
 
     if (msg == NCM_SETALLOWTYPE_) {
         tt::ScopedLock lk(g_netaddr_lock);
+        if (g_netaddr_allow.find(hwnd) == g_netaddr_allow.end() && !tt::try_hash_insert_probe(g_netaddr_allow))
+            return FALSE;
         g_netaddr_allow[hwnd] = (DWORD)wParam;
         return TRUE;
     }

@@ -590,24 +590,50 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
     static constexpr ULONG PID_IS_DESCRIPTION_= 12;
     static constexpr ULONG PID_IS_COMMENT_    = 13;
 
-    std::string serialize_locked() const
+    static bool append_u16_utf8(tt::TryBuf &out, const std::u16string &s)
     {
-        std::string body = "[InternetShortcut]\r\nURL=" + tt_u16_to_utf8(data_.url) + "\r\n";
-        if (data_.has_icon_file)
-            body += "IconFile=" + tt_u16_to_utf8(data_.icon_file) + "\r\n";
-        if (data_.has_icon_index)
-            body += "IconIndex=" + std::to_string(data_.icon_index) + "\r\n";
-        if (data_.has_working_dir)
-            body += "WorkingDirectory=" + tt_u16_to_utf8(data_.working_dir) + "\r\n";
-        if (data_.has_hotkey)
-            body += "HotKey=" + std::to_string((unsigned)data_.hotkey) + "\r\n";
-        if (data_.has_show_cmd)
-            body += "ShowCommand=" + std::to_string(data_.show_cmd) + "\r\n";
-        if (data_.has_description)
-            body += "Description=" + tt_u16_to_utf8(data_.description) + "\r\n";
-        if (data_.has_comment)
-            body += "Comment=" + tt_u16_to_utf8(data_.comment) + "\r\n";
-        return body;
+        char tmp[256];
+        size_t pos = 0;
+        auto flush = [&]() -> bool {
+            if (!pos) return true;
+            bool ok = out.append(tmp, pos);
+            pos = 0;
+            return ok;
+        };
+        for (size_t i = 0; i < s.size(); i++) {
+            uint32_t cp = s[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF)
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (s[++i] - 0xDC00u));
+            if (pos + 4 > sizeof(tmp) && !flush()) return false;
+            if (cp < 0x80) tmp[pos++] = (char)cp;
+            else if (cp < 0x800) { tmp[pos++] = (char)(0xC0 | (cp >> 6)); tmp[pos++] = (char)(0x80 | (cp & 0x3F)); }
+            else if (cp < 0x10000) { tmp[pos++] = (char)(0xE0 | (cp >> 12)); tmp[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[pos++] = (char)(0x80 | (cp & 0x3F)); }
+            else { tmp[pos++] = (char)(0xF0 | (cp >> 18)); tmp[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F)); tmp[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[pos++] = (char)(0x80 | (cp & 0x3F)); }
+        }
+        return flush();
+    }
+
+    bool serialize_locked(tt::TryBuf &body) const
+    {
+        body.clear();
+        auto add_lit = [&](const char *s) -> bool { return body.append(s, strlen(s)); };
+        auto add_kv_w = [&](const char *k, const std::u16string &v) -> bool {
+            return add_lit(k) && append_u16_utf8(body, v) && body.append("\r\n", 2);
+        };
+        auto add_kv_i = [&](const char *k, long long v) -> bool {
+            char num[32];
+            int n = snprintf(num, sizeof(num), "%lld\r\n", v);
+            return n > 0 && add_lit(k) && body.append(num, (size_t)n);
+        };
+        if (!add_kv_w("[InternetShortcut]\r\nURL=", data_.url)) return false;
+        if (data_.has_icon_file && !add_kv_w("IconFile=", data_.icon_file)) return false;
+        if (data_.has_icon_index && !add_kv_i("IconIndex=", data_.icon_index)) return false;
+        if (data_.has_working_dir && !add_kv_w("WorkingDirectory=", data_.working_dir)) return false;
+        if (data_.has_hotkey && !add_kv_i("HotKey=", (unsigned)data_.hotkey)) return false;
+        if (data_.has_show_cmd && !add_kv_i("ShowCommand=", data_.show_cmd)) return false;
+        if (data_.has_description && !add_kv_w("Description=", data_.description)) return false;
+        if (data_.has_comment && !add_kv_w("Comment=", data_.comment)) return false;
+        return true;
     }
 
     struct PersistTearoff final : IPersistFile_shdoc {
@@ -664,13 +690,18 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     return oom ? E_OUTOFMEMORY : E_INVALIDARG;
                 if (target.empty()) return E_INVALIDARG;
             }
-            std::string body;
+            tt::TryBuf body;
             bool empty_url = false;
+            bool oom = false;
             pthread_mutex_lock(&owner->lock_);
-            if (target.empty()) target = owner->cur_file_;
+            if (target.empty()) {
+                if (!tt::try_str_reserve(target, owner->cur_file_.size())) oom = true;
+                else target = owner->cur_file_;
+            }
             empty_url = owner->data_.url.empty();
-            if (!empty_url) body = owner->serialize_locked();
+            if (!oom && !empty_url && !owner->serialize_locked(body)) oom = true;
             pthread_mutex_unlock(&owner->lock_);
+            if (oom) return E_OUTOFMEMORY;
             if (target.empty() || empty_url) return E_FAIL;
             if (!write_win_file((LPCWSTR)target.c_str(), body.data(), body.size())) return E_FAIL;
             if (fRemember || !pszFileName) {
@@ -1078,8 +1109,21 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     return oom ? E_OUTOFMEMORY : E_INVALIDARG;
                 pairs.emplace_back(id, std::move(name));
             }
+            std::vector<ULONG> inserted_keys;
+            if (!tt::try_vec_grow(inserted_keys, pairs.size())) return E_OUTOFMEMORY;
             pthread_mutex_lock(&owner_->lock_);
-            for (auto &pr : pairs) owner_->prop_names_[pr.first] = std::move(pr.second);
+            for (const auto &pr : pairs) {
+                if (owner_->prop_names_.find(pr.first) == owner_->prop_names_.end()) {
+                    if (!tt::try_hash_insert_probe(owner_->prop_names_)) {
+                        for (ULONG k : inserted_keys) owner_->prop_names_.erase(k);
+                        pthread_mutex_unlock(&owner_->lock_);
+                        return E_OUTOFMEMORY;
+                    }
+                    owner_->prop_names_.emplace(pr.first, std::u16string{});
+                    inserted_keys.push_back(pr.first);
+                }
+            }
+            for (auto &pr : pairs) owner_->prop_names_.find(pr.first)->second = std::move(pr.second);
             owner_->dirty_ = true;
             pthread_mutex_unlock(&owner_->lock_);
             return S_OK;
@@ -1106,13 +1150,16 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             (void)grfCommitFlags;
             if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
             std::u16string target;
-            std::string body;
+            tt::TryBuf body;
             bool empty_url = false;
+            bool oom = false;
             pthread_mutex_lock(&owner_->lock_);
-            target = owner_->cur_file_;
+            if (!tt::try_str_reserve(target, owner_->cur_file_.size())) oom = true;
+            else target = owner_->cur_file_;
             empty_url = owner_->data_.url.empty();
-            if (!target.empty() && !empty_url) body = owner_->serialize_locked();
+            if (!oom && !target.empty() && !empty_url && !owner_->serialize_locked(body)) oom = true;
             pthread_mutex_unlock(&owner_->lock_);
+            if (oom) return E_OUTOFMEMORY;
             if (!target.empty() && !empty_url) {
                 if (!write_win_file((LPCWSTR)target.c_str(), body.data(), body.size())) return E_FAIL;
                 pthread_mutex_lock(&owner_->lock_);
@@ -1127,20 +1174,29 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
             *ppenum = nullptr;
             std::vector<PropStgEnum::Item> items;
+            if (!tt::try_vec_grow(items, 8)) return E_OUTOFMEMORY;
             pthread_mutex_lock(&owner_->lock_);
-            auto name_for = [&](ULONG pid) -> std::u16string {
+            bool oom = false;
+            auto add_item = [&](ULONG pid, USHORT vt) {
+                if (oom) return;
+                std::u16string nm;
                 auto it = owner_->prop_names_.find(pid);
-                return it != owner_->prop_names_.end() ? it->second : std::u16string();
+                if (it != owner_->prop_names_.end()) {
+                    if (!tt::try_str_reserve(nm, it->second.size())) { oom = true; return; }
+                    nm = it->second;
+                }
+                items.push_back({ std::move(nm), pid, vt });
             };
-            if (!owner_->data_.url.empty()) items.push_back({ name_for(PID_IS_URL_), PID_IS_URL_, VT_LPWSTR });
-            if (owner_->data_.has_icon_file) items.push_back({ name_for(PID_IS_ICONFILE_), PID_IS_ICONFILE_, VT_LPWSTR });
-            if (owner_->data_.has_icon_index) items.push_back({ name_for(PID_IS_ICONINDEX_), PID_IS_ICONINDEX_, VT_I4 });
-            if (owner_->data_.has_working_dir) items.push_back({ name_for(PID_IS_WORKINGDIR_), PID_IS_WORKINGDIR_, VT_LPWSTR });
-            if (owner_->data_.has_hotkey) items.push_back({ name_for(PID_IS_HOTKEY_), PID_IS_HOTKEY_, VT_UI2 });
-            if (owner_->data_.has_show_cmd) items.push_back({ name_for(PID_IS_SHOWCMD_), PID_IS_SHOWCMD_, VT_I4 });
-            if (owner_->data_.has_description) items.push_back({ name_for(PID_IS_DESCRIPTION_), PID_IS_DESCRIPTION_, VT_LPWSTR });
-            if (owner_->data_.has_comment) items.push_back({ name_for(PID_IS_COMMENT_), PID_IS_COMMENT_, VT_LPWSTR });
+            if (!owner_->data_.url.empty()) add_item(PID_IS_URL_, VT_LPWSTR);
+            if (owner_->data_.has_icon_file) add_item(PID_IS_ICONFILE_, VT_LPWSTR);
+            if (owner_->data_.has_icon_index) add_item(PID_IS_ICONINDEX_, VT_I4);
+            if (owner_->data_.has_working_dir) add_item(PID_IS_WORKINGDIR_, VT_LPWSTR);
+            if (owner_->data_.has_hotkey) add_item(PID_IS_HOTKEY_, VT_UI2);
+            if (owner_->data_.has_show_cmd) add_item(PID_IS_SHOWCMD_, VT_I4);
+            if (owner_->data_.has_description) add_item(PID_IS_DESCRIPTION_, VT_LPWSTR);
+            if (owner_->data_.has_comment) add_item(PID_IS_COMMENT_, VT_LPWSTR);
             pthread_mutex_unlock(&owner_->lock_);
+            if (oom) return E_OUTOFMEMORY;
             tt_shdocvw_com::IEnumSTATPROPSTG_sd *obj = new (std::nothrow) PropStgEnum(std::move(items));
             if (!obj) return E_OUTOFMEMORY;
             if (!tt_probe_poke_copy(ppenum, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
@@ -2365,7 +2421,22 @@ public:
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
         *ppEnum = nullptr;
         std::vector<UrlHistEntry> snap;
-        { tt::ScopedLock lk(mu_); snap = entries_; }
+        {
+            tt::ScopedLock lk(mu_);
+            if (!tt::try_vec_grow(snap, entries_.size())) return E_OUTOFMEMORY;
+            for (const auto &e : entries_) {
+                UrlHistEntry c{};
+                if (!tt::try_str_reserve(c.url, e.url.size()) ||
+                    !tt::try_str_reserve(c.title, e.title.size()))
+                    return E_OUTOFMEMORY;
+                c.url = e.url;
+                c.title = e.title;
+                c.visited = e.visited;
+                c.updated = e.updated;
+                c.expires = e.expires;
+                snap.push_back(std::move(c));
+            }
+        }
         auto *obj = new (std::nothrow) UrlHistEnum(std::move(snap));
         if (!obj) return E_OUTOFMEMORY;
         void *pv = obj;
@@ -3076,7 +3147,19 @@ static WINAPI BOOL tt_ImportPrivacySettings(LPCWSTR filename, BOOL *pGlobalPrefs
         }
         if (!parsed_sites.empty() || lo.find("<persite") != std::string::npos) {
             pthread_mutex_lock(&g_privacy_lock);
-            for (auto &kv : parsed_sites) g_privacy.site_rules[kv.first] = kv.second;
+            while (!parsed_sites.empty()) {
+                auto nh = parsed_sites.extract(parsed_sites.begin());
+                auto it = g_privacy.site_rules.find(nh.key());
+                if (it != g_privacy.site_rules.end()) {
+                    it->second = std::move(nh.mapped());
+                } else if (tt::try_hash_insert_probe(g_privacy.site_rules)) {
+                    g_privacy.site_rules.emplace(std::move(nh.key()), std::move(nh.mapped()));
+                } else {
+                    pthread_mutex_unlock(&g_privacy_lock);
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+            }
             pthread_mutex_unlock(&g_privacy_lock);
             imported_site = true;
         }

@@ -618,6 +618,7 @@ DbAux *db_aux_get(const Database *db, bool create)
     std::unique_ptr<DbAux> a(new (std::nothrow) DbAux());
     if (!a) return nullptr;
     DbAux *p = a.get();
+    if (!tt::try_hash_insert_probe(g_db_aux)) return nullptr;
     g_db_aux.emplace(db, std::move(a));
     return p;
 }
@@ -889,14 +890,23 @@ void Table::ensure_sorted(Database *db)
         if (db) db_aux_drop_table(db, this);
     }
 }
-static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
+static TableAux *aux_of_locked(DbAux *da, const Table *t)
 {
+    if (!da) return nullptr;
+    auto it = da->tables.find(t);
+    if (it != da->tables.end()) return &it->second;
+    if (!tt::try_hash_insert_probe(da->tables)) return nullptr;
+    return &da->tables.emplace(t, TableAux{}).first->second;
+}
+static bool table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
+{
+    if (!tt::try_vec_grow(t.rows, t.rows.size() + 1)) return false;
     for (size_t c = 0; c < t.cols.size() && c < r->v.size(); c++)
         if (is_string(t.cols[c].type) && !is_binary(t.cols[c].type) && !r->v[c].null())
             db->intern(r->v[c].s);
     const auto &keys = t.ensure_pk_cols();
     DbAux *da = db_aux_get(db, true);
-    TableAux *aux = da ? &da->tables[&t] : nullptr;
+    TableAux *aux = aux_of_locked(da, &t);
     if (aux) {
         if (!t.rows_dirty) {
             if (!aux_fresh(t, *aux)) { aux_reset(*aux); aux_stamp(t, *aux); }
@@ -909,12 +919,24 @@ static void table_insert_row(Database *db, Table &t, const std::shared_ptr<Row> 
     size_t idx = t.rows.size();
     t.rows.push_back(r);
     if (aux) {
-        if (aux->pos_valid) aux->row_pos[r.get()] = idx;
+        if (aux->pos_valid) {
+            auto pit = aux->row_pos.find(r.get());
+            if (pit != aux->row_pos.end()) pit->second = idx;
+            else if (tt::try_hash_insert_probe(aux->row_pos)) aux->row_pos.emplace(r.get(), idx);
+            else { aux->pos_valid = false; aux->row_pos.clear(); }
+        }
         if (!in_order) aux_mark_displaced(*aux, idx);
         aux_stamp(t, *aux);
     }
     if (!in_order) t.mark_dirty(2);
-    if (t.pk_built && !keys.empty()) t.pk_index.emplace(encode_row_key(*r, keys), r);
+    if (t.pk_built && !keys.empty()) {
+        ustr rk = encode_row_key(*r, keys);
+        if (t.pk_index.find(rk) == t.pk_index.end()) {
+            if (tt::try_hash_insert_probe(t.pk_index)) t.pk_index.emplace(std::move(rk), r);
+            else t.invalidate_index();
+        }
+    }
+    return true;
 }
 static void table_remove_row(Database *db, Table &t, const std::shared_ptr<Row> &r)
 {
@@ -926,7 +948,7 @@ static void table_remove_row(Database *db, Table &t, const std::shared_ptr<Row> 
         return;
     }
     DbAux *da = db_aux_get(db, true);
-    TableAux *aux = da ? &da->tables[&t] : nullptr;
+    TableAux *aux = aux_of_locked(da, &t);
     if (aux) {
         if (!t.rows_dirty) {
             if (!aux_fresh(t, *aux)) { aux_reset(*aux); aux_stamp(t, *aux); }
@@ -940,7 +962,12 @@ static void table_remove_row(Database *db, Table &t, const std::shared_ptr<Row> 
     size_t last = t.rows.size() - 1;
     if (idx < last) {
         t.rows[idx] = std::move(t.rows[last]);
-        if (aux && aux->pos_valid) aux->row_pos[t.rows[idx].get()] = idx;
+        if (aux && aux->pos_valid) {
+            auto pit = aux->row_pos.find(t.rows[idx].get());
+            if (pit != aux->row_pos.end()) pit->second = idx;
+            else if (tt::try_hash_insert_probe(aux->row_pos)) aux->row_pos.emplace(t.rows[idx].get(), idx);
+            else { aux->pos_valid = false; aux->row_pos.clear(); }
+        }
         if (aux) aux_on_swap_remove(*aux, idx, last);
         t.mark_dirty(2);
     } else if (aux) {
@@ -2656,7 +2683,6 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         }
         if (!out) return ERROR_SUCCESS;
         std::unordered_set<ustr> seen;
-        if (q.distinct) seen.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
             Ptr<Record> rec(new (std::nothrow) Record(q.sel.size()));
             if (!rec) return 14 /* ERROR_OUTOFMEMORY */;
@@ -2674,14 +2700,22 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
             }
             if (q.from.size() == 1) { rec->table = tabs[0]; rec->row_keep = tu[0]; rec->row = tu[0].get(); }
             else {
-                rec->join_rows.reserve(q.from.size());
-                for (size_t j = 0; j < q.from.size(); j++) rec->join_rows.push_back({ q.from[j], tu[j] });
+                if (!tt::try_vec_grow(rec->join_rows, q.from.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                for (size_t j = 0; j < q.from.size(); j++) {
+                    ustr jn;
+                    if (!tt::try_str_reserve(jn, q.from[j].size())) return 14 /* ERROR_OUTOFMEMORY */;
+                    jn = q.from[j];
+                    rec->join_rows.push_back({ std::move(jn), tu[j] });
+                }
             }
             if (q.distinct) {
                 ustr dk;
                 for (size_t i = 1; i < rec->f.size(); i++) encode_key_field(dk, rec->f[i]);
-                if (!seen.insert(std::move(dk)).second) continue;
+                if (seen.find(dk) != seen.end()) continue;
+                if (!tt::try_hash_insert_probe(seen)) return 14 /* ERROR_OUTOFMEMORY */;
+                seen.insert(std::move(dk));
             }
+            if (!tt::try_vec_grow(*out, out->size() + 1)) return 14 /* ERROR_OUTOFMEMORY */;
             out->push_back(rec);
         }
         return ERROR_SUCCESS;
@@ -2722,7 +2756,7 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         if (t->temporary && (t->name == u"_Tables" || t->name == u"_Columns")) return E_FUNCTION_FAILED;
         if (db->read_only && !q.temporary && !t->temporary) return E_FUNCTION_FAILED;   /* Win11: only TEMPORARY rows */
         auto r = tt::try_make_shared<Row>();
-        if (!r) return 14 /* ERROR_OUTOFMEMORY */;
+        if (!r || !tt::try_vec_grow(r->v, t->cols.size())) return 14 /* ERROR_OUTOFMEMORY */;
         r->v.resize(t->cols.size());
         for (size_t i = 0; i < q.ins_cols.size(); i++) {
             UINT e = store_field(db, t, *r, q.ins_cols[i].ci, param_or_const(q.values[i].get(), params));
@@ -2731,11 +2765,18 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         for (size_t c = 0; c < t->cols.size(); c++)
             if (!(t->cols[c].type & T_NULLABLE) && r->v[c].null()) return E_FUNCTION_FAILED;
         std::vector<Field> keys;
-        for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(r->v[c]);
+        if (!tt::try_vec_grow(keys, t->cols.size())) return 14 /* ERROR_OUTOFMEMORY */;
+        for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) {
+            Field kf;
+            kf.k = r->v[c].k; kf.i = r->v[c].i; kf.blob = r->v[c].blob;
+            if (!tt::try_str_reserve(kf.s, r->v[c].s.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            kf.s = r->v[c].s;
+            keys.push_back(std::move(kf));
+        }
         if (t->find(keys)) return E_FUNCTION_FAILED;
         r->temporary = q.temporary || t->temporary;
         commit_streams(db, t, *r);
-        table_insert_row(db, *t, r);
+        if (!table_insert_row(db, *t, r)) return 14 /* ERROR_OUTOFMEMORY */;
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -2771,7 +2812,8 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         std::vector<ustr> old_pk;
         std::vector<size_t> upd_idx;
         DbAux *da = touches_key ? db_aux_get(db, true) : nullptr;
-        TableAux *aux = da ? &da->tables[t] : nullptr;
+        TableAux *aux = aux_of_locked(da, t);
+        std::vector<ustr> new_pk;
         if (touches_key) {
             if (aux) {
                 if (!t->rows_dirty) {
@@ -2781,10 +2823,21 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
                     aux->full_dirty = true;
                 }
             }
-            saved.reserve(rows.size());
-            for (auto &tu : rows) saved.push_back(tu[0]->v);
+            if (!tt::try_vec_grow(saved, rows.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            for (auto &tu : rows) {
+                std::vector<Field> sv;
+                if (!tt::try_vec_grow(sv, tu[0]->v.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                for (const auto &fld : tu[0]->v) {
+                    Field cf;
+                    cf.k = fld.k; cf.i = fld.i; cf.blob = fld.blob;
+                    if (!tt::try_str_reserve(cf.s, fld.s.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                    cf.s = fld.s;
+                    sv.push_back(std::move(cf));
+                }
+                saved.push_back(std::move(sv));
+            }
             if (aux && !aux->full_dirty && rows.size() <= TableAux::MAX_DISPLACED) {
-                upd_idx.reserve(rows.size());
+                if (!tt::try_vec_grow(upd_idx, rows.size())) return 14 /* ERROR_OUTOFMEMORY */;
                 for (auto &tu : rows) {
                     size_t idx = find_row_index(db, *t, aux, tu[0]);
                     if (idx == SIZE_MAX) { upd_idx.clear(); aux->full_dirty = true; aux->displaced.clear(); break; }
@@ -2792,7 +2845,8 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
                 }
             }
             if (fast_pk) {
-                old_pk.reserve(rows.size());
+                if (!tt::try_vec_grow(old_pk, rows.size()) || !tt::try_vec_grow(new_pk, rows.size()))
+                    return 14 /* ERROR_OUTOFMEMORY */;
                 for (auto &tu : rows) {
                     ustr k = encode_row_key(*tu[0], keys);
                     auto it = t->pk_index.find(k);
@@ -2801,13 +2855,20 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
                 }
             }
         }
-        std::vector<ustr> new_pk;
         auto undo = [&] {
             if (!touches_key) return;
-            for (size_t i = 0; i < rows.size(); i++) rows[i][0]->v = saved[i];
+            for (size_t i = 0; i < rows.size(); i++) rows[i][0]->v = std::move(saved[i]);
             if (fast_pk) {
                 for (const ustr &k : new_pk) t->pk_index.erase(k);
-                for (size_t i = 0; i < rows.size(); i++) t->pk_index.emplace(old_pk[i], rows[i][0]);
+                for (size_t i = 0; i < rows.size(); i++) {
+                    if (t->pk_index.find(old_pk[i]) == t->pk_index.end()) {
+                        if (!tt::try_hash_insert_probe(t->pk_index)) {
+                            t->invalidate_index();
+                            break;
+                        }
+                        t->pk_index.emplace(std::move(old_pk[i]), rows[i][0]);
+                    }
+                }
             } else {
                 t->invalidate_index();
             }
@@ -2821,10 +2882,14 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
                 }
         if (touches_key) {
             if (fast_pk) {
-                new_pk.reserve(rows.size());
                 for (auto &tu : rows) {
                     ustr nk = encode_row_key(*tu[0], keys);
-                    if (!t->pk_index.emplace(nk, tu[0]).second) { undo(); return E_FUNCTION_FAILED; }
+                    if (t->pk_index.find(nk) != t->pk_index.end()) { undo(); return E_FUNCTION_FAILED; }
+                    ustr nk_idx;
+                    if (!tt::try_str_reserve(nk_idx, nk.size())) { undo(); return 14 /* ERROR_OUTOFMEMORY */; }
+                    nk_idx = nk;
+                    if (!tt::try_hash_insert_probe(t->pk_index)) { undo(); return 14 /* ERROR_OUTOFMEMORY */; }
+                    t->pk_index.emplace(std::move(nk_idx), tu[0]);
                     new_pk.push_back(std::move(nk));
                 }
             } else {
@@ -2869,11 +2934,15 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
             }
         } else {
             std::unordered_set<const Row *> gone;
-            gone.reserve(rows.size() * 2 + 8);
+            for (auto &tu : rows) {
+                if (gone.find(tu[0].get()) == gone.end()) {
+                    if (!tt::try_hash_insert_probe(gone)) return 14 /* ERROR_OUTOFMEMORY */;
+                    gone.insert(tu[0].get());
+                }
+            }
             for (auto &tu : rows) {
                 for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !tu[0]->v[c].null()) db->delete_stream(tu[0]->v[c].s);
                 t->unindex_row(*tu[0]);
-                gone.insert(tu[0].get());
             }
             if (!gone.empty()) {
                 t->rows.erase(std::remove_if(t->rows.begin(), t->rows.end(),
@@ -2889,9 +2958,15 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         const ustr &n = q.from[0];
         if (db->table(n)) return E_BAD_QUERY_SYNTAX;
         std::unique_ptr<Table> t(new (std::nothrow) Table());
-        if (!t) return 14 /* ERROR_OUTOFMEMORY */;
+        if (!t || !tt::try_str_reserve(t->name, n.size()) || !tt::try_vec_grow(t->cols, q.create.size()))
+            return 14 /* ERROR_OUTOFMEMORY */;
         t->name = n;
-        t->cols = q.create;
+        for (const auto &c : q.create) {
+            Column cc;
+            if (!tt::try_str_reserve(cc.name, c.name.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            cc.name = c.name; cc.type = c.type;
+            t->cols.push_back(std::move(cc));
+        }
         bool all_temp = true;
         for (auto &c : t->cols) if (!(c.type & T_TEMPORARY)) all_temp = false;
         /* Mark primary keys and swap each nth PK into slot n (Windows MSI column-order rule) */
@@ -2908,8 +2983,38 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         if (all_temp && !q.hold) return ERROR_SUCCESS;   /* unheld temp table is immediately freed */
         db->intern(n);
         for (auto &c : t->cols) db->intern(c.name);
-        if (!all_temp) { db->table_order.push_back(n); db->columns[n] = t->cols; }
-        db->tables[n] = std::move(t);
+        ustr n_tabs;
+        if (!tt::try_str_reserve(n_tabs, n.size())) return 14 /* ERROR_OUTOFMEMORY */;
+        n_tabs = n;
+        if (!all_temp) {
+            ustr n_order, n_cols;
+            std::vector<Column> cols_copy;
+            if (!tt::try_str_reserve(n_order, n.size()) ||
+                !tt::try_str_reserve(n_cols, n.size()) ||
+                !tt::try_vec_grow(cols_copy, t->cols.size()) ||
+                !tt::try_vec_grow(db->table_order, db->table_order.size() + 1))
+                return 14 /* ERROR_OUTOFMEMORY */;
+            n_order = n; n_cols = n;
+            for (const auto &c : t->cols) {
+                Column cc;
+                if (!tt::try_str_reserve(cc.name, c.name.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                cc.name = c.name; cc.type = c.type;
+                cols_copy.push_back(std::move(cc));
+            }
+            size_t map_need = (db->columns.count(n) ? 0u : (sizeof(decltype(db->columns)::value_type) + 64u)) +
+                              (db->tables.count(n) ? 0u : (sizeof(decltype(db->tables)::value_type) + 64u));
+            if (map_need && !tt::try_alloc_probe(map_need)) return 14 /* ERROR_OUTOFMEMORY */;
+            db->table_order.push_back(std::move(n_order));
+            auto cit = db->columns.find(n_cols);
+            if (cit != db->columns.end()) cit->second = std::move(cols_copy);
+            else db->columns.emplace(std::move(n_cols), std::move(cols_copy));
+        } else if (!db->tables.count(n)) {
+            if (!tt::try_alloc_probe(sizeof(decltype(db->tables)::value_type) + 64u))
+                return 14 /* ERROR_OUTOFMEMORY */;
+        }
+        auto tit = db->tables.find(n_tabs);
+        if (tit != db->tables.end()) tit->second = std::move(t);
+        else db->tables.emplace(std::move(n_tabs), std::move(t));
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -2930,12 +3035,36 @@ UINT sql_execute_locked(Database *db, Query &q, const Record *params, std::vecto
         if (!t) return E_BAD_QUERY_SYNTAX;
         if (!q.create.empty()) {
             if (t->col(q.create[0].name) >= 0) return E_BAD_QUERY_SYNTAX;
-            t->cols.push_back(q.create[0]);
+            Column new_col;
+            if (!tt::try_str_reserve(new_col.name, q.create[0].name.size()) ||
+                !tt::try_vec_grow(t->cols, t->cols.size() + 1))
+                return 14 /* ERROR_OUTOFMEMORY */;
+            new_col.name = q.create[0].name;
+            new_col.type = q.create[0].type;
+            for (auto &r : t->rows) {
+                if (!tt::try_vec_grow(r->v, r->v.size() + 1)) return 14 /* ERROR_OUTOFMEMORY */;
+            }
+            bool upd_cols = !(q.create[0].type & T_TEMPORARY) && db->columns.count(t->name);
+            std::vector<Column> cols_copy;
+            if (upd_cols) {
+                if (!tt::try_vec_grow(cols_copy, t->cols.size() + 1)) return 14 /* ERROR_OUTOFMEMORY */;
+                for (const auto &c : t->cols) {
+                    Column cc;
+                    if (!tt::try_str_reserve(cc.name, c.name.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                    cc.name = c.name; cc.type = c.type;
+                    cols_copy.push_back(std::move(cc));
+                }
+                Column cc;
+                if (!tt::try_str_reserve(cc.name, new_col.name.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                cc.name = new_col.name; cc.type = new_col.type;
+                cols_copy.push_back(std::move(cc));
+            }
+            t->cols.push_back(std::move(new_col));
             for (auto &r : t->rows) r->v.emplace_back();
             if (q.create[0].type & T_KEY) { t->invalidate_index(); db_aux_drop_table(db, t); }
             if (!(q.create[0].type & T_TEMPORARY)) {
                 db->intern(q.create[0].name);
-                if (db->columns.count(t->name)) db->columns[t->name] = t->cols;
+                if (upd_cols) db->columns.find(t->name)->second = std::move(cols_copy);
             }
             db->dirty = true;
         }
@@ -3078,7 +3207,18 @@ UINT view_modify(View *v, int mode, Record *rec)
         for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) return (int)c;
         return -1;
     };
-    auto keys_of = [&](Row &r) { std::vector<Field> k; for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) k.push_back(r.v[c]); return k; };
+    auto keys_of = [&](Row &r, std::vector<Field> &k) -> bool {
+        k.clear();
+        if (!tt::try_vec_grow(k, t->cols.size())) return false;
+        for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) {
+            Field kf;
+            kf.k = r.v[c].k; kf.i = r.v[c].i; kf.blob = r.v[c].blob;
+            if (!tt::try_str_reserve(kf.s, r.v[c].s.size())) return false;
+            kf.s = r.v[c].s;
+            k.push_back(std::move(kf));
+        }
+        return true;
+    };
     /* a record this table's view fetched. rec->table may dangle (a virtual table rebuilt, a table dropped) and a new
      * table reuse its address: the row's width is checked too, so key and field indexes stay inside it */
     auto own_row = [&]() { return rec->row && rec->table == t && rec->row->v.size() == t->cols.size(); };
@@ -3145,10 +3285,12 @@ UINT view_modify(View *v, int mode, Record *rec)
         if (db->read_only && mode != 7 && !t->temporary) return E_FUNCTION_FAILED;
         if (mode == 4 && (db->virtual_table(t->name) || !own_row())) return E_FUNCTION_FAILED;   /* REPLACE: a fetched record (Win11 26100) */
         auto r = tt::try_make_shared<Row>();
-        if (!r) return 14 /* ERROR_OUTOFMEMORY */;
+        if (!r || !tt::try_vec_grow(r->v, t->cols.size())) return 14 /* ERROR_OUTOFMEMORY */;
         r->v.resize(t->cols.size());
         if (to_row(*r)) return E_FUNCTION_FAILED;
-        auto old = t->find(keys_of(*r));
+        std::vector<Field> rkeys;
+        if (!keys_of(*r, rkeys)) return 14 /* ERROR_OUTOFMEMORY */;
+        auto old = t->find(rkeys);
         if (old) {
             if (mode == 1 || mode == 7) return E_FUNCTION_FAILED;   /* no MsiViewGetError report: that is the validations' (Win11 26100) */
             if (mode == 5) {   /* MERGE: fails when non-key data differ */
@@ -3161,7 +3303,7 @@ UINT view_modify(View *v, int mode, Record *rec)
                         v->last_error = 2 /* MSIDBERROR_REQUIRED */; v->last_error_col = (int)c;
                         return E_FUNCTION_FAILED;
                     }
-                old->v = r->v;
+                old->v = std::move(r->v);
             } else if (to_row(*old)) return E_FUNCTION_FAILED;
             commit_streams(db, t, *old);
             rec->row = old.get(); rec->row_keep = old; rec->table = t;
@@ -3174,7 +3316,7 @@ UINT view_modify(View *v, int mode, Record *rec)
                 }
             r->temporary = mode == 7 || t->temporary;
             commit_streams(db, t, *r);
-            table_insert_row(db, *t, r);
+            if (!table_insert_row(db, *t, r)) return 14 /* ERROR_OUTOFMEMORY */;
             rec->row = r.get(); rec->row_keep = r; rec->table = t;
         }
         db->dirty = true;
@@ -3184,9 +3326,20 @@ UINT view_modify(View *v, int mode, Record *rec)
         /* a virtual table is a throwaway build: own_row() would pass or fail by heap address reuse */
         if (db->virtual_table(t->name) || !own_row()) return E_FUNCTION_FAILED;
         if (db->read_only && !t->temporary && !rec->row->temporary) return E_FUNCTION_FAILED;
-        Row probe = *rec->row;
+        Row probe;
+        probe.temporary = rec->row->temporary;
+        if (!tt::try_vec_grow(probe.v, rec->row->v.size())) return 14 /* ERROR_OUTOFMEMORY */;
+        for (const auto &fld : rec->row->v) {
+            Field cf;
+            cf.k = fld.k; cf.i = fld.i; cf.blob = fld.blob;
+            if (!tt::try_str_reserve(cf.s, fld.s.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            cf.s = fld.s;
+            probe.v.push_back(std::move(cf));
+        }
         if (to_row(probe)) return E_FUNCTION_FAILED;
-        if (keys_of(probe).size() && t->find(keys_of(probe)).get() != rec->row) return E_FUNCTION_FAILED;
+        std::vector<Field> pkeys;
+        if (!keys_of(probe, pkeys)) return 14 /* ERROR_OUTOFMEMORY */;
+        if (!pkeys.empty() && t->find(pkeys).get() != rec->row) return E_FUNCTION_FAILED;
         if (to_row(*rec->row)) return E_FUNCTION_FAILED;
         commit_streams(db, t, *rec->row);
         db->dirty = true;
@@ -3209,9 +3362,13 @@ UINT view_modify(View *v, int mode, Record *rec)
         if (rec->row && !own_row()) return E_FUNCTION_FAILED;
         std::shared_ptr<Row> r = rec->row ? rec->row_keep : nullptr;
         if (!r) {
-            Row probe; probe.v.resize(t->cols.size());
+            Row probe;
+            if (!tt::try_vec_grow(probe.v, t->cols.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            probe.v.resize(t->cols.size());
             if (!keys_selected() || to_row(probe)) return E_FUNCTION_FAILED;
-            r = t->find(keys_of(probe));
+            std::vector<Field> pkeys;
+            if (!keys_of(probe, pkeys)) return 14 /* ERROR_OUTOFMEMORY */;
+            r = t->find(pkeys);
         }
         if (!r) return E_FUNCTION_FAILED;
         if (db->read_only && !t->temporary && !r->temporary) return E_FUNCTION_FAILED;
@@ -3221,9 +3378,13 @@ UINT view_modify(View *v, int mode, Record *rec)
     }
     case -1: {  /* SEEK */
         if (rec->count() < q.sel.size()) return E_INVALID_DATA;
-        Row probe; probe.v.resize(t->cols.size());
+        Row probe;
+        if (!tt::try_vec_grow(probe.v, t->cols.size())) return 14 /* ERROR_OUTOFMEMORY */;
+        probe.v.resize(t->cols.size());
         if (!keys_selected() || to_row(probe)) return E_FUNCTION_FAILED;
-        auto r = t->find(keys_of(probe));
+        std::vector<Field> pkeys;
+        if (!keys_of(probe, pkeys)) return 14 /* ERROR_OUTOFMEMORY */;
+        auto r = t->find(pkeys);
         if (!r) return E_FUNCTION_FAILED;
         for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++)
             rec->f[i + 1] = q.sel[i].literal ? Field::of(q.sel[i].name) : to_rec_field(q.sel[i].ci, r->v[q.sel[i].ci]);
@@ -3234,10 +3395,14 @@ UINT view_modify(View *v, int mode, Record *rec)
         /* Win11 26100: VALIDATE, VALIDATE_NEW and VALIDATE_DELETE without a _Validation table fail without an error
          * report; with one, a record the view did not fetch validates like a fetched one */
         if (mode != 10 && !db->table(u"_Validation")) return E_FUNCTION_FAILED;
-        Row probe; probe.v.resize(t->cols.size());
+        Row probe;
+        if (!tt::try_vec_grow(probe.v, t->cols.size())) return 14 /* ERROR_OUTOFMEMORY */;
+        probe.v.resize(t->cols.size());
         if (to_row(probe)) return E_INVALID_DATA;
         if (mode == 9 /* VALIDATE_NEW */) {
-            if (t->find(keys_of(probe))) {
+            std::vector<Field> pkeys;
+            if (!keys_of(probe, pkeys)) return 14 /* ERROR_OUTOFMEMORY */;
+            if (t->find(pkeys)) {
                 v->last_error = 1 /* MSIDBERROR_DUPLICATEKEY */;
                 v->last_error_col = first_key_col();
                 return E_INVALID_DATA;

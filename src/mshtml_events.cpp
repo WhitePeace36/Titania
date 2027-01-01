@@ -1953,6 +1953,12 @@ HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv)
             d = tt::try_make_shared<EventData>();
             if (!d) return E_OUTOFMEMORY;
             pthread_mutex_lock(&src->mu_);
+            if (!tt::try_str_reserve(d->type, src->type.size()) ||
+                !tt::try_str_reserve(d->qualifier, src->qualifier.size()) ||
+                !tt::try_str_reserve(d->property_name, src->property_name.size())) {
+                pthread_mutex_unlock(&src->mu_);
+                return E_OUTOFMEMORY;
+            }
             d->kind = src->kind; d->type = src->type; d->has_type = src->has_type;
             d->bubbles = src->bubbles; d->cancelable = src->cancelable;
             d->alt_key = src->alt_key; d->ctrl_key = src->ctrl_key; d->shift_key = src->shift_key;
@@ -2086,13 +2092,20 @@ void tt_mshtml_event_set_storage(const std::shared_ptr<EventData> &ev,
                                  const std::u16string &url, tt::IUnknown *storage_area)
 {
     if (!ev) return;
+    std::u16string key_c, old_c, new_c, url_c;
+    if (!tt::try_str_reserve(key_c, key.size()) ||
+        !tt::try_str_reserve(old_c, old_val.size()) ||
+        !tt::try_str_reserve(new_c, new_val.size()) ||
+        !tt::try_str_reserve(url_c, url.size()))
+        return;
+    key_c = key; old_c = old_val; new_c = new_val; url_c = url;
     auto na = box_from_guest(storage_area);
     tt::ComBox<tt::IUnknown> old_a;
     pthread_mutex_lock(&ev->mu_);
-    ev->has_storage_key = has_key; ev->storage_key = key;
-    ev->has_storage_old = has_old; ev->storage_old = old_val;
-    ev->has_storage_new = has_new; ev->storage_new = new_val;
-    ev->has_storage_url = !url.empty(); ev->storage_url = url;
+    ev->has_storage_key = has_key; ev->storage_key = std::move(key_c);
+    ev->has_storage_old = has_old; ev->storage_old = std::move(old_c);
+    ev->has_storage_new = has_new; ev->storage_new = std::move(new_c);
+    ev->has_storage_url = !url_c.empty(); ev->storage_url = std::move(url_c);
     old_a = std::move(ev->storage_area); ev->storage_area = std::move(na);
     pthread_mutex_unlock(&ev->mu_);
 }

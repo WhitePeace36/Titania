@@ -187,7 +187,7 @@ bool reg_add(tt_object *o, tt_shobj *s)
         for (reg_group *c : *groups) if (!c->running && start_relay(c)) groups_unstarted--;
     reg_group *g = find_group(groups->size() < SOFT_RELAYS ? GROUP_SOFT : GROUP_HARD, true);
     if (!g) {
-        g = new (std::nothrow) reg_group;
+        g = tt::try_vec_grow(*groups, groups->size() + 1) ? new (std::nothrow) reg_group : nullptr;
         if (!g) {
             g = find_group(GROUP_HARD, true);
             if (!g) g = find_group(GROUP_HARD, false);

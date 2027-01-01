@@ -421,16 +421,25 @@ static std::unordered_map<IMshtmlDocumentHost *, HostHistoryState> g_host_hist;
 static void record_host_history(IMshtmlDocumentHost *host, const std::u16string &url, bool replace_cur = false)
 {
     if (!host || url.empty()) return;
+    std::u16string ucopy;
+    if (!tt::try_str_reserve(ucopy, url.size())) return;
+    ucopy = url;
     tt::ScopedLock l(g_hist_mu);
-    auto &st = g_host_hist[host];
+    auto it = g_host_hist.find(host);
+    if (it == g_host_hist.end()) {
+        if (!tt::try_hash_insert_probe(g_host_hist)) return;
+        it = g_host_hist.emplace(host, HostHistoryState{}).first;
+    }
+    auto &st = it->second;
     if (replace_cur && st.idx >= 0 && (size_t)st.idx < st.urls.size()) {
-        st.urls[(size_t)st.idx] = url;
+        st.urls[(size_t)st.idx] = std::move(ucopy);
         return;
     }
     if (st.idx >= 0 && (size_t)st.idx + 1 < st.urls.size())
         st.urls.resize((size_t)st.idx + 1);
-    if (st.urls.empty() || st.urls.back() != url) {
-        st.urls.push_back(url);
+    if (st.urls.empty() || st.urls.back() != ucopy) {
+        if (!tt::try_vec_grow(st.urls, st.urls.size() + 1)) return;
+        st.urls.push_back(std::move(ucopy));
         st.idx = (int)st.urls.size() - 1;
     }
 }
@@ -985,6 +994,14 @@ public:
     {
         std::u16string k, v;
         if (!read_bstr_safe(bstrKey, k) || !read_bstr_safe(bstrValue, v)) return E_INVALIDARG;
+        std::u16string k_store, v_store, orig_key;
+        if (!tt::try_str_reserve(k_store, k.size()) ||
+            !tt::try_str_reserve(v_store, v.size()) ||
+            !tt::try_str_reserve(orig_key, origin_.size()))
+            return E_OUTOFMEMORY;
+        k_store = k;
+        v_store = v;
+        orig_key = origin_;
         bool had_old = false;
         std::u16string old_val;
         bool changed = false;
@@ -1000,9 +1017,10 @@ public:
                     if (kv.first == k) {
                         if (v.size() > (size_t)kMaxStorageSpace || used - kv.second.size() > (size_t)kMaxStorageSpace - v.size())
                             return E_OUTOFMEMORY;
+                        if (!tt::try_str_reserve(old_val, kv.second.size())) return E_OUTOFMEMORY;
                         had_old = true;
                         old_val = kv.second;
-                        if (kv.second != v) { kv.second = v; changed = true; }
+                        if (kv.second != v_store) { kv.second = std::move(v_store); changed = true; }
                         found = true;
                         break;
                     }
@@ -1012,7 +1030,17 @@ public:
                 if (k.size() > (size_t)kMaxStorageSpace || v.size() > (size_t)kMaxStorageSpace - k.size() ||
                     used > (size_t)kMaxStorageSpace - k.size() - v.size())
                     return E_OUTOFMEMORY;
-                m[origin_].entries.emplace_back(k, v);
+                if (it != m.end()) {
+                    if (!tt::try_vec_grow(it->second.entries, it->second.entries.size() + 1))
+                        return E_OUTOFMEMORY;
+                    it->second.entries.emplace_back(std::move(k_store), std::move(v_store));
+                } else {
+                    std::remove_reference_t<decltype(m.begin()->second)> fresh;
+                    if (!tt::try_vec_grow(fresh.entries, fresh.entries.size() + 1) || !tt::try_hash_insert_probe(m))
+                        return E_OUTOFMEMORY;
+                    fresh.entries.emplace_back(std::move(k_store), std::move(v_store));
+                    m.emplace(std::move(orig_key), std::move(fresh));
+                }
                 changed = true;
             }
         }
@@ -4000,10 +4028,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!name) return S_OK;
             std::u16string target;
             if (!read_guest_wstr_loc(name, target) || target.empty()) return S_OK;
-            std::u16string own;
-            { tt::ScopedLock l(o_->mu_); own = o_->name_; }
-            if (target == u"_self" || target == u"_top" || target == u"_parent" ||
-                (!own.empty() && target == own)) {
+            bool own_match = false;
+            { tt::ScopedLock l(o_->mu_); own_match = !o_->name_.empty() && target == o_->name_; }
+            if (target == u"_self" || target == u"_top" || target == u"_parent" || own_match) {
                 o_->AddRef();
                 *ret = static_cast<IHTMLWindow2_m *>(o_);
             }

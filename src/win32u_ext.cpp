@@ -690,7 +690,10 @@ static WINAPI HANDLE tt_NtGdiCreateClientObj(ULONG type)
         if (!next_idx) next_idx = 1;
         hval = (uintptr_t)((type & 0x007F0000u) | next_idx | 0x80000000u);
     }
-    if (placed) w32_client_objs[hval] = { type };
+    if (placed) {
+        if (!tt::try_hash_insert_probe(w32_client_objs)) placed = false;
+        else w32_client_objs[hval] = { type };
+    }
     pthread_mutex_unlock(&w32_state_lock);
     return placed ? (HANDLE)hval : nullptr;
 }
@@ -1998,7 +2001,7 @@ static void w32_ensure_default_imc_locked(DWORD pid, DWORD tid)
         if (kv.second.is_default && kv.second.thread_id == tid) return;
     }
     uintptr_t hval = w32_alloc_imc_handle_locked();
-    if (hval) {
+    if (hval && tt::try_hash_insert_probe(w32_imcs)) {
         w32_imcs[hval] = { 0, pid, tid, nullptr, true };
         __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
     }
@@ -2018,8 +2021,12 @@ static WINAPI HANDLE tt_NtUserCreateInputContext(UINT_PTR client_ptr)
     w32_ensure_default_imc_locked(pid, tid);
     uintptr_t hval = w32_alloc_imc_handle_locked();
     if (hval) {
-        w32_imcs[hval] = { client_ptr, pid, tid, nullptr, false };
-        __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+        if (!tt::try_hash_insert_probe(w32_imcs)) {
+            hval = 0;
+        } else {
+            w32_imcs[hval] = { client_ptr, pid, tid, nullptr, false };
+            __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+        }
     }
     pthread_mutex_unlock(&w32_state_lock);
     if (!hval) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -2063,33 +2070,65 @@ void tt_win32u_thread_exit(DWORD tid)
     tid = tt_win_id(tid);   /* (kept as GetCurrentThreadId gives it) */
     std::vector<HANDLE> dead_handles;
     std::vector<HANDLE> real_himcs;
-    pthread_mutex_lock(&w32_state_lock);
-    if (!w32_imcs.empty()) {
-        for (auto it = w32_imcs.begin(); it != w32_imcs.end(); ) {
-            if (it->second.thread_id == tid) {
-                dead_handles.push_back((HANDLE)it->first);
-                if (it->second.real_himc) real_himcs.push_back(it->second.real_himc);
-                it = w32_imcs.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        if (!dead_handles.empty()) {
-            __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
-            if (!w32_hwnd_imc.empty()) {
-                for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
-                    bool drop = false;
-                    for (HANDLE dh : dead_handles) {
-                        if (hit->second == dh) { drop = true; break; }
-                    }
-                    if (drop) hit = w32_hwnd_imc.erase(hit);
-                    else ++hit;
+    for (;;) {
+        HANDLE one_real = nullptr;
+        bool more = false;
+        pthread_mutex_lock(&w32_state_lock);
+        if (!w32_imcs.empty()) {
+            size_t n_dead = 0, n_real = 0;
+            for (const auto &kv : w32_imcs) {
+                if (kv.second.thread_id == tid) {
+                    n_dead++;
+                    if (kv.second.real_himc) n_real++;
                 }
-                w32_sync_hwnd_count_locked();
+            }
+            if (n_dead && tt::try_vec_grow(dead_handles, n_dead) && tt::try_vec_grow(real_himcs, n_real)) {
+                for (auto it = w32_imcs.begin(); it != w32_imcs.end(); ) {
+                    if (it->second.thread_id == tid) {
+                        dead_handles.push_back((HANDLE)it->first);
+                        if (it->second.real_himc) real_himcs.push_back(it->second.real_himc);
+                        it = w32_imcs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+                if (!w32_hwnd_imc.empty()) {
+                    for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
+                        bool drop = false;
+                        for (HANDLE dh : dead_handles) {
+                            if (hit->second == dh) { drop = true; break; }
+                        }
+                        if (drop) hit = w32_hwnd_imc.erase(hit);
+                        else ++hit;
+                    }
+                    w32_sync_hwnd_count_locked();
+                }
+            } else if (n_dead) {
+                for (auto it = w32_imcs.begin(); it != w32_imcs.end(); ++it) {
+                    if (it->second.thread_id == tid) {
+                        HANDLE dh = (HANDLE)it->first;
+                        one_real = it->second.real_himc;
+                        w32_imcs.erase(it);
+                        __atomic_store_n(&w32_imc_count, w32_imcs.size(), __ATOMIC_RELEASE);
+                        for (auto hit = w32_hwnd_imc.begin(); hit != w32_hwnd_imc.end(); ) {
+                            if (hit->second == dh) hit = w32_hwnd_imc.erase(hit);
+                            else ++hit;
+                        }
+                        w32_sync_hwnd_count_locked();
+                        more = (n_dead > 1);
+                        break;
+                    }
+                }
             }
         }
+        pthread_mutex_unlock(&w32_state_lock);
+        if (one_real) {
+            W32_FN(BOOL, "imm32", ImmDestroyContext, HANDLE);
+            if (fn) fn(one_real);
+        }
+        if (!more) break;
     }
-    pthread_mutex_unlock(&w32_state_lock);
     if (!real_himcs.empty()) {
         W32_FN(BOOL, "imm32", ImmDestroyContext, HANDLE);
         if (fn) {
@@ -2208,8 +2247,14 @@ static WINAPI UINT tt_NtUserAssociateInputContext(HWND hwnd, HANDLE ctx, ULONG f
     UINT r = tt_imm_associate_context_ex(hwnd, real_ctx, flags, false);
     if (r == 2 /* AICR_FAILED */) return 2;
     pthread_mutex_lock(&w32_state_lock);
-    if (flags & 0x0010u /* IACE_DEFAULT */) w32_hwnd_imc.erase((uintptr_t)hwnd);
-    else w32_hwnd_imc[(uintptr_t)hwnd] = ctx;
+    if (flags & 0x0010u /* IACE_DEFAULT */) {
+        w32_hwnd_imc.erase((uintptr_t)hwnd);
+    } else {
+        auto it = w32_hwnd_imc.find((uintptr_t)hwnd);
+        if (it != w32_hwnd_imc.end()) it->second = ctx;
+        else if (tt::try_hash_insert_probe(w32_hwnd_imc)) w32_hwnd_imc.emplace((uintptr_t)hwnd, ctx);
+        else { pthread_mutex_unlock(&w32_state_lock); return 2 /* AICR_FAILED */; }
+    }
     w32_sync_hwnd_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     return r;
@@ -2570,8 +2615,10 @@ static WINAPI ULONG_PTR tt_NtUserCallTwoParam(ULONG_PTR arg1, ULONG_PTR arg2, UL
         if (!arg2 || !w32_read_val((const W32_FREE_ICON_PARAMS *)arg2, &fp)) return 0;
         if (!w32_valid_icon((HANDLE)arg1)) return 0;
         pthread_mutex_lock(&w32_state_lock);
-        ULONG_PTR prev = w32_icon_param[(uintptr_t)arg1];
-        w32_icon_param[(uintptr_t)arg1] = (ULONG_PTR)fp.param;
+        auto it = w32_icon_param.find((uintptr_t)arg1);
+        ULONG_PTR prev = (it != w32_icon_param.end()) ? it->second : 0;
+        if (it != w32_icon_param.end()) it->second = (ULONG_PTR)fp.param;
+        else if (tt::try_hash_insert_probe(w32_icon_param)) w32_icon_param.emplace((uintptr_t)arg1, (ULONG_PTR)fp.param);
         w32_sync_icon_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return prev;
@@ -2777,7 +2824,9 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         W32_FN(BOOL, "user32", IsWindow, HWND);
         if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
-        w32_hwnd_dlginfo[(uintptr_t)hwnd] = (void *)param;
+        auto it = w32_hwnd_dlginfo.find((uintptr_t)hwnd);
+        if (it != w32_hwnd_dlginfo.end()) it->second = (void *)param;
+        else if (tt::try_hash_insert_probe(w32_hwnd_dlginfo)) w32_hwnd_dlginfo.emplace((uintptr_t)hwnd, (void *)param);
         w32_sync_hwnd_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return 0;
@@ -2786,7 +2835,9 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         W32_FN(BOOL, "user32", IsWindow, HWND);
         if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
-        w32_hwnd_mdiinfo[(uintptr_t)hwnd] = (void *)param;
+        auto it = w32_hwnd_mdiinfo.find((uintptr_t)hwnd);
+        if (it != w32_hwnd_mdiinfo.end()) it->second = (void *)param;
+        else if (tt::try_hash_insert_probe(w32_hwnd_mdiinfo)) w32_hwnd_mdiinfo.emplace((uintptr_t)hwnd, (void *)param);
         w32_sync_hwnd_count_locked();
         pthread_mutex_unlock(&w32_state_lock);
         return 0;
@@ -4115,7 +4166,17 @@ static WINAPI BOOL tt_NtUserSetCursorIconData(HANDLE cursor, UNICODE_STRING *mod
     e.mask = f0.mask;
     e.hotspot = f0.hotspot;
     pthread_mutex_lock(&w32_state_lock);
-    w32_icon_meta[(uintptr_t)cursor] = std::move(e);
+    auto it_im = w32_icon_meta.find((uintptr_t)cursor);
+    if (it_im != w32_icon_meta.end()) {
+        it_im->second = std::move(e);
+    } else {
+        if (!tt::try_hash_insert_probe(w32_icon_meta)) {
+            pthread_mutex_unlock(&w32_state_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        w32_icon_meta.emplace((uintptr_t)cursor, std::move(e));
+    }
     w32_sync_icon_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     return TRUE;
@@ -4183,7 +4244,17 @@ static WINAPI BOOL tt_NtUserSetWindowFNID(HWND hwnd, WORD fnid)
     W32_FN(BOOL, "user32", IsWindow, HWND);
     if (!fn || !fn(hwnd)) return FALSE;
     pthread_mutex_lock(&w32_state_lock);
-    w32_hwnd_fnid[(uintptr_t)hwnd] = fnid;
+    auto it_fn = w32_hwnd_fnid.find((uintptr_t)hwnd);
+    if (it_fn != w32_hwnd_fnid.end()) {
+        it_fn->second = fnid;
+    } else {
+        if (!tt::try_hash_insert_probe(w32_hwnd_fnid)) {
+            pthread_mutex_unlock(&w32_state_lock);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        w32_hwnd_fnid.emplace((uintptr_t)hwnd, fnid);
+    }
     w32_sync_hwnd_count_locked();
     pthread_mutex_unlock(&w32_state_lock);
     return TRUE;

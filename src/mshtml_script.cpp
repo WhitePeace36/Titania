@@ -927,6 +927,12 @@ class ScriptHostImpl final : public IScriptHost {
                 }
             }
             if (!winner) {
+                if (!tt::try_vec_grow(engines_, engines_.size() + 1)) {
+                    l.unlock();
+                    eh_u.end();
+                    close_engine(*eh);
+                    return E_OUTOFMEMORY;
+                }
                 engines_.push_back(*eh);
                 winner = *eh;
             }
@@ -1225,8 +1231,10 @@ public:
             closed_ = true;
             h.old.swap(engines_);
             disp_map_.clear();
-            for (const auto &e : h.old) {
-                if (e && e->disp_box) h.old_boxes.push_back(std::move(e->disp_box));
+            if (tt::try_vec_grow(h.old_boxes, h.old.size())) {
+                for (const auto &e : h.old) {
+                    if (e && e->disp_box) h.old_boxes.push_back(std::move(e->disp_box));
+                }
             }
         }
         if (hold) {

@@ -405,14 +405,40 @@ ustr Package::prop(const ustr &n)
     tt::ScopedLock l(lock);
     return prop_locked(n);
 }
+static bool pkg_map_set(std::map<ustr, ustr> &m, const ustr &k, const ustr &v)
+{
+    auto it = m.find(k);
+    if (it != m.end()) {
+        if (!tt::try_str_reserve(it->second, v.size())) return false;
+        it->second = v;
+        return true;
+    }
+    ustr kc, vc;
+    if (!tt::try_str_reserve(kc, k.size()) || !tt::try_str_reserve(vc, v.size())) return false;
+    kc = k; vc = v;
+    if (!tt::try_alloc_probe(sizeof(std::map<ustr, ustr>::value_type) + 64u)) return false;
+    m.emplace(std::move(kc), std::move(vc));
+    return true;
+}
+static bool pkg_map_set_bool(std::map<ustr, bool> &m, const ustr &k, bool v)
+{
+    auto it = m.find(k);
+    if (it != m.end()) { it->second = v; return true; }
+    ustr kc;
+    if (!tt::try_str_reserve(kc, k.size())) return false;
+    kc = k;
+    if (!tt::try_alloc_probe(sizeof(std::map<ustr, bool>::value_type) + 64u)) return false;
+    m.emplace(std::move(kc), v);
+    return true;
+}
 void Package::set_prop(const ustr &n, const ustr &v)
 {
     tt::ScopedLock l(lock);
     if (in_deferred) return;
     if (v.empty()) props.erase(n);
-    else props[n] = v;
+    else if (!pkg_map_set(props, n, v)) return;
     /* a directory property (or SourceDir/SOURCEDIR) set after costing moves the directory */
-    if (dirs.count(n)) dir_set[n] = !v.empty();
+    if (dirs.count(n)) (void)pkg_map_set_bool(dir_set, n, !v.empty());
     if (costed && (dirs.count(n) || n == u"SourceDir" || n == u"SOURCEDIR")) {
         for (auto &d : dirs) d.second.resolved = false;
         resolve_dirs_locked();
@@ -1168,7 +1194,8 @@ void Package::resolve_dirs_locked()
                 }
             }
         }
-        if (pv != props.end() && !pv->second.empty() && dir_set[id]) d.target = with_bs(pv->second);
+        auto dsi = dir_set.find(id);
+        if (pv != props.end() && !pv->second.empty() && dsi != dir_set.end() && dsi->second) d.target = with_bs(pv->second);
         else if (root) d.target = with_bs(id == u"TARGETDIR" ? (prop_locked(u"ROOTDRIVE").empty() ? ustr(u"C:\\") : prop_locked(u"ROOTDRIVE")) : prop_locked(id));
         else if (d.target_name == u"." || d.target_name.empty()) d.target = tgt_parent;
         else if (!tgt_parent.empty() && safe_component(d.target_name)) d.target = tgt_parent + d.target_name + u"\\";
@@ -1182,14 +1209,15 @@ void Package::resolve_dirs_locked()
         d.resolved = true;
         d.busy = false;
         if (costed) {
-            props[id] = d.target;
-            if (!d.target.empty()) dir_set[id] = true;
+            (void)pkg_map_set(props, id, d.target);
+            if (!d.target.empty()) (void)pkg_map_set_bool(dir_set, id, true);
         }
     };
     /* iterative: a crafted Directory table can chain thousands of rows; busy stops cycles */
     std::vector<std::map<ustr, Dir>::iterator> chain;
     for (auto top = dirs.begin(); top != dirs.end(); ++top) {
         for (auto it = top; it != dirs.end() && !it->second.resolved && !it->second.busy;) {
+            if (!tt::try_vec_grow(chain, chain.size() + 1)) break;
             it->second.busy = true;
             chain.push_back(it);
             const ustr &parent = it->second.parent;
@@ -1349,8 +1377,9 @@ UINT Package::costing()
                     if (sl != ustr::npos) reg_dir.resize(sl + 1);
                 }
                 if (under_drive_c(reg_dir)) {
-                    props[c.dir] = with_bs(reg_dir);
-                    dir_set[c.dir] = true;
+                    if (!pkg_map_set(props, c.dir, with_bs(reg_dir)) ||
+                        !pkg_map_set_bool(dir_set, c.dir, true))
+                        return 14 /* ERROR_OUTOFMEMORY */;
                     any_reg_dir = true;
                 }
             }
@@ -1366,8 +1395,15 @@ UINT Package::costing()
         if (it != features.end() && eval_condition_locked(r->str(3)) == 1) it->second.level = r->integer(2);
     }
     std::set<ustr> comp_compressed;
-    for (const auto &fl : files)
-        if (fl.attrs & 0x4000 /* msidbFileAttributesCompressed */) comp_compressed.insert(fl.comp);
+    for (const auto &fl : files) {
+        if ((fl.attrs & 0x4000 /* msidbFileAttributesCompressed */) && !comp_compressed.count(fl.comp)) {
+            ustr cc;
+            if (!tt::try_str_reserve(cc, fl.comp.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            cc = fl.comp;
+            if (!tt::try_alloc_probe(sizeof(ustr) + 64u)) return 14 /* ERROR_OUTOFMEMORY */;
+            comp_compressed.insert(std::move(cc));
+        }
+    }
     if (installed) {
         for (auto &kv : comps) {
             if (kv.second.installed != IS_SOURCE) continue;
@@ -1389,13 +1425,20 @@ UINT Package::costing()
     bool explicit_sel = !addlocal.empty() || !remove.empty() || !reinstall.empty() || !addsource.empty() || !adddefault.empty();
     struct FeatCompFlags { bool has_comp = false, any_sourceable = false, any_localable = false; };
     std::unordered_map<ustr, FeatCompFlags> feat_flags;
-    feat_flags.reserve(features.size() * 2 + 8);
     for (const auto &ckv : comps) {
         bool compressed = comp_compressed.count(ckv.first) != 0;
         bool sourceable = !compressed;
         bool localable = ((ckv.second.attrs & 0x03) != 1) || compressed;
         for (const auto &fn : ckv.second.features) {
-            FeatCompFlags &fl = feat_flags[fn];
+            auto fit = feat_flags.find(fn);
+            if (fit == feat_flags.end()) {
+                ustr fk;
+                if (!tt::try_str_reserve(fk, fn.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                fk = fn;
+                if (!tt::try_hash_insert_probe(feat_flags)) return 14 /* ERROR_OUTOFMEMORY */;
+                fit = feat_flags.emplace(std::move(fk), FeatCompFlags{}).first;
+            }
+            FeatCompFlags &fl = fit->second;
             fl.has_comp = true;
             if (sourceable) fl.any_sourceable = true;
             if (localable) fl.any_localable = true;
@@ -1490,9 +1533,13 @@ UINT Package::costing()
         if (MSI_K32("GetDiskFreeSpaceExW", BOOL (WINAPI *)(const WCHAR *, uint64_t *, uint64_t *, uint64_t *))(wc(root), &avail, &total, &freeb)) {
             uint64_t avail_512 = avail / 512, req_512 = (req_bytes + 511) / 512;
             uint64_t rem_512 = avail_512 > req_512 ? avail_512 - req_512 : 0;
-            props[u"PrimaryVolumeSpaceAvailable"] = u16(std::to_string((unsigned long long)avail_512).c_str());
-            props[u"PrimaryVolumeSpaceRequired"] = u16(std::to_string((unsigned long long)req_512).c_str());
-            props[u"PrimaryVolumeSpaceRemaining"] = u16(std::to_string((unsigned long long)rem_512).c_str());
+            char nbuf[32];
+            snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)avail_512);
+            if (!pkg_map_set(props, u"PrimaryVolumeSpaceAvailable", u16(nbuf))) return 14 /* ERROR_OUTOFMEMORY */;
+            snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)req_512);
+            if (!pkg_map_set(props, u"PrimaryVolumeSpaceRequired", u16(nbuf))) return 14 /* ERROR_OUTOFMEMORY */;
+            snprintf(nbuf, sizeof(nbuf), "%llu", (unsigned long long)rem_512);
+            if (!pkg_map_set(props, u"PrimaryVolumeSpaceRemaining", u16(nbuf))) return 14 /* ERROR_OUTOFMEMORY */;
         }
     }
     costed = true;
@@ -4707,14 +4754,17 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
             tt::ScopedLock l(p->lock);
             if (!p->in_deferred) {
                 if (v.empty()) p->props.erase(source);
-                else p->props[source] = v;
+                else if (!pkg_map_set(p->props, source, v)) return 14 /* ERROR_OUTOFMEMORY */;
             }
-            p->dir_set[source] = !v.empty();
+            if (!pkg_map_set_bool(p->dir_set, source, !v.empty())) return 14 /* ERROR_OUTOFMEMORY */;
             for (auto &d : p->dirs) {
                 d.second.resolved = false;
                 ustr cur = d.second.parent;
                 for (int hop = 0; hop < 64 && !cur.empty(); hop++) {
-                    if (cur == source) { p->dir_set[d.first] = false; break; }
+                    if (cur == source) {
+                        if (!pkg_map_set_bool(p->dir_set, d.first, false)) return 14 /* ERROR_OUTOFMEMORY */;
+                        break;
+                    }
                     auto pit = p->dirs.find(cur);
                     if (pit == p->dirs.end() || pit->second.parent == cur) break;
                     cur = pit->second.parent;
@@ -5528,7 +5578,7 @@ UINT Package::do_action(const ustr &a)
                 "FavoritesFolder", "TemplateFolder", "SendToFolder", nullptr };
             for (int i = 0; sys_dirs[i]; i++) {
                 ustr dn = S(sys_dirs[i]);
-                if (dirs.count(dn)) dir_set[dn] = false;
+                if (dirs.count(dn)) (void)pkg_map_set_bool(dir_set, dn, false);
             }
             for (auto &dk : dirs) dk.second.resolved = false;
         }
@@ -5583,7 +5633,10 @@ UINT Package::do_action(const ustr &a)
                 }
             }
         }
-        if (!sd.empty()) { props[u"SourceDir"] = sd; props[u"SOURCEDIR"] = sd; }
+        if (!sd.empty()) {
+            if (!pkg_map_set(props, u"SourceDir", sd) || !pkg_map_set(props, u"SOURCEDIR", sd))
+                return 14 /* ERROR_OUTOFMEMORY */;
+        }
         for (auto &dk : dirs) dk.second.resolved = false;
         resolve_dirs_locked();
         return ERROR_SUCCESS;
@@ -5593,8 +5646,8 @@ UINT Package::do_action(const ustr &a)
         tt::ScopedLock l(lock);
         install_validated = true;
         ustr root = prop_locked(u"ROOTDRIVE");
-        if (root.size() >= 2 && root[1] == u':') props[u"PrimaryVolumePath"] = root.substr(0, 2);
-        else props[u"PrimaryVolumePath"] = u"C:";
+        ustr pv = (root.size() >= 2 && root[1] == u':') ? root.substr(0, 2) : ustr(u"C:");
+        if (!pkg_map_set(props, u"PrimaryVolumePath", pv)) return 14 /* ERROR_OUTOFMEMORY */;
         return ERROR_SUCCESS;
     }
     if (a == u"InstallInitialize") {
@@ -5920,7 +5973,13 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
         db->pkg_props_owner = raw_pkg;
         db->pkg_props_cb = [raw_pkg](std::vector<std::pair<ustr, ustr>> &kv) {
             tt::ScopedLock pl(raw_pkg->lock);
-            for (auto &e : raw_pkg->props) kv.push_back(e);
+            if (!tt::try_vec_grow(kv, kv.size() + raw_pkg->props.size())) return;
+            for (const auto &e : raw_pkg->props) {
+                ustr k, v;
+                if (!tt::try_str_reserve(k, e.first.size()) || !tt::try_str_reserve(v, e.second.size())) return;
+                k = e.first; v = e.second;
+                kv.push_back({ std::move(k), std::move(v) });
+            }
         };
     }
     p->package_path = path.empty() ? ustr() : full_path(path);
@@ -6219,9 +6278,15 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
         int lvl = p->ui_level & 0xF;
         ustr exe = machine == 0x14C ? u"C:\\windows\\SysWOW64\\msiexec.exe" : u"C:\\windows\\system32\\msiexec.exe";
         ustr cl = u"\"" + exe + u"\" /i \"" + full + u"\" " + (lvl == 2 ? u"/qn" : lvl == 0 || lvl == 1 || lvl == 5 ? u"" : u"/qb");
+        std::string log_path_snap;
         {
             tt::ScopedLock l(ui_lock);
-            if (!ui.log_path.empty()) { char *w = tt_unix_to_win(ui.log_path.c_str()); cl += u" /l*v \"" + u16(w) + u"\""; free(w); }
+            if (!ui.log_path.empty() && tt::try_str_reserve(log_path_snap, ui.log_path.size()))
+                log_path_snap = ui.log_path;
+        }
+        if (!log_path_snap.empty()) {
+            char *w = tt_unix_to_win(log_path_snap.c_str());
+            if (w) { cl += u" /l*v \"" + u16(w) + u"\""; free(w); }
         }
         cl += u" " + cmdline;
         p->log("Custom action DLLs are %s: continuing in %s", machine == 0x14C ? "32-bit" : "64-bit", u8(exe).c_str());
@@ -6476,8 +6541,18 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
         if (p->dirs.count(u"TARGETDIR")) v = p->source_path_locked(u"TARGETDIR");
         else v = with_bs(p->prop_locked(u"SourceDir"));
         if (v.empty()) return E_DIRECTORY;
-        if (dir == u"SourceDir" && p->props[u"SourceDir"].empty()) p->props[u"SourceDir"] = v;
-        if (p->props[u"SOURCEDIR"].empty()) p->props[u"SOURCEDIR"] = v;
+        if (dir == u"SourceDir") {
+            auto it_sd = p->props.find(u"SourceDir");
+            if (it_sd == p->props.end() || it_sd->second.empty()) {
+                if (!pkg_map_set(p->props, u"SourceDir", v)) return 14 /* ERROR_OUTOFMEMORY */;
+            }
+        }
+        {
+            auto it_sd2 = p->props.find(u"SOURCEDIR");
+            if (it_sd2 == p->props.end() || it_sd2->second.empty()) {
+                if (!pkg_map_set(p->props, u"SOURCEDIR", v)) return 14 /* ERROR_OUTOFMEMORY */;
+            }
+        }
         if (dir == u"SOURCEDIR" && !compressed) return E_DIRECTORY;
         return ERROR_SUCCESS;
     }
@@ -6533,12 +6608,13 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
     /* Trim leading/trailing spaces on each path component and collapse duplicate separators (Win11). */
     ustr clean;
     ustr norm = full_path(path);
+    if (!tt::try_str_reserve(clean, norm.size() + 2u)) return 14 /* ERROR_OUTOFMEMORY */;
     size_t pos = 0;
     if (norm.size() >= 2 && (norm[0] == u'\\' || norm[0] == u'/') && (norm[1] == u'\\' || norm[1] == u'/')) {
         clean = u"\\";
         pos = 2;
     } else if (norm.size() >= 2 && norm[1] == u':') {
-        clean = norm.substr(0, 2);
+        clean.assign(norm, 0, 2);
         pos = 2;
     }
     while (pos < norm.size()) {
@@ -6551,13 +6627,17 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
         if (a < b) { clean += u'\\'; clean.append(norm, a, b - a); }
         pos = end;
     }
-    p->props[dir] = with_bs(clean.empty() ? norm : clean);
-    p->dir_set[dir] = true;
+    if (!pkg_map_set(p->props, dir, with_bs(clean.empty() ? norm : clean)) ||
+        !pkg_map_set_bool(p->dir_set, dir, true))
+        return 14 /* ERROR_OUTOFMEMORY */;
     for (auto &d : p->dirs) {
         d.second.resolved = false;
         ustr cur = d.second.parent;
         for (int hop = 0; hop < 64 && !cur.empty(); hop++) {
-            if (cur == dir) { p->dir_set[d.first] = false; break; }
+            if (cur == dir) {
+                if (!pkg_map_set_bool(p->dir_set, d.first, false)) return 14 /* ERROR_OUTOFMEMORY */;
+                break;
+            }
             auto pit = p->dirs.find(cur);
             if (pit == p->dirs.end() || pit->second.parent == cur) break;
             cur = pit->second.parent;
@@ -6820,13 +6900,27 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
         tt::ScopedLock l(p->lock);
         if (!p->features.count(fw)) return E_UNKNOWN_FEATURE;
         std::set<ustr> feats;
-        feats.insert(fw);
+        auto try_add_feat = [&](const ustr &fn) -> int {
+            if (feats.count(fn)) return 0;
+            ustr fc;
+            if (!tt::try_str_reserve(fc, fn.size())) return -1;
+            fc = fn;
+            if (!tt::try_alloc_probe(sizeof(ustr) + 64u)) return -1;
+            feats.insert(std::move(fc));
+            return 1;
+        };
+        if (try_add_feat(fw) < 0) return 14 /* ERROR_OUTOFMEMORY */;
         if (tree == 1 /* MSICOSTTREE_CHILDREN */) {
             bool added = true;
             while (added) {
                 added = false;
-                for (const auto &kv : p->features)
-                    if (!kv.second.parent.empty() && feats.count(kv.second.parent) && feats.insert(kv.first).second) added = true;
+                for (const auto &kv : p->features) {
+                    if (!kv.second.parent.empty() && feats.count(kv.second.parent)) {
+                        int ir = try_add_feat(kv.first);
+                        if (ir < 0) return 14 /* ERROR_OUTOFMEMORY */;
+                        if (ir > 0) added = true;
+                    }
+                }
             }
         } else if (tree == 2 /* MSICOSTTREE_PARENTS */) {
             ustr cur = fw;
@@ -6834,7 +6928,9 @@ static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int 
                 auto it = p->features.find(cur);
                 if (it == p->features.end() || it->second.parent.empty()) break;
                 cur = it->second.parent;
-                if (!feats.insert(cur).second) break;
+                int ir = try_add_feat(cur);
+                if (ir < 0) return 14 /* ERROR_OUTOFMEMORY */;
+                if (ir == 0) break;
             }
         }
         int64_t total = 0;

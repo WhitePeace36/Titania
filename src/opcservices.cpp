@@ -1444,6 +1444,11 @@ public:
                     if (r->id() == cand_id) { dup = true; break; }
                 }
                 if (!dup) {
+                    if (!tt::try_vec_grow(rels_, rels_.size() + 1)) {
+                        l.unlock();
+                        obj->Release();
+                        return E_OUTOFMEMORY;
+                    }
                     rels_.push_back(obj);
                     gen_++;
                     if (relationship) obj->retain();
@@ -1542,6 +1547,9 @@ public:
         {
             tt::ScopedLock l(lock_);
             g = gen_;
+            size_t match_n = 0;
+            for (auto *r : rels_) if (r->type() == stype) match_n++;
+            if (!tt::try_vec_grow(snap, match_n)) return E_OUTOFMEMORY;
             for (auto *r : rels_) {
                 if (r->type() == stype) {
                     r->retain();
@@ -1908,6 +1916,11 @@ public:
                 if (ex->name_lower() == p->name_lower()) { dup = true; break; }
             }
             if (!dup) {
+                if (!tt::try_vec_grow(parts_, parts_.size() + 1)) {
+                    l.unlock();
+                    p->Release();
+                    return E_OUTOFMEMORY;
+                }
                 parts_.push_back(p);
                 gen_++;
                 p->retain();

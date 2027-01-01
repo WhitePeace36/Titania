@@ -503,11 +503,13 @@ std::vector<std::u16string> names(HANDLE k, bool keys)
     }
     return out;
 }
-std::u16string lower_u16(const std::u16string &s)
+bool try_lower_u16(const std::u16string &s, std::u16string &r)
 {
-    std::u16string r = s;
+    r.clear();
+    if (!tt::try_str_reserve(r, s.size())) return false;
+    r = s;
     for (auto &c : r) c = (char16_t)tt_downcase16_hot(c);
-    return r;
+    return true;
 }
 /* SHREGENUM_BOTH: O(N) merged, deduplicated list (HKCU first, then HKLM entries not in HKCU) */
 void rebuild_both_locked(USKey *k, bool keys)
@@ -516,16 +518,43 @@ void rebuild_both_locked(USKey *k, bool keys)
     cache.clear();
     std::unordered_set<std::u16string> seen;
     std::vector<std::u16string> cu = names(k->cu, keys);
-    cache.reserve(cu.size());
-    seen.reserve(cu.size());
+    if (!tt::try_vec_grow(cache, cu.size())) {
+        (keys ? k->both_keys_valid : k->both_vals_valid) = false;
+        return;
+    }
     for (auto &n : cu) {
-        seen.insert(lower_u16(n));
+        std::u16string low;
+        if (!try_lower_u16(n, low)) {
+            cache.clear();
+            (keys ? k->both_keys_valid : k->both_vals_valid) = false;
+            return;
+        }
+        if (seen.find(low) == seen.end()) {
+            if (!tt::try_hash_insert_probe(seen)) {
+                cache.clear();
+                (keys ? k->both_keys_valid : k->both_vals_valid) = false;
+                return;
+            }
+            seen.insert(std::move(low));
+        }
         cache.push_back({ k->cu, std::move(n) });
     }
     std::vector<std::u16string> lm = names(k->lm, keys);
     for (auto &n : lm) {
-        if (seen.find(lower_u16(n)) == seen.end())
+        std::u16string low;
+        if (!try_lower_u16(n, low)) {
+            cache.clear();
+            (keys ? k->both_keys_valid : k->both_vals_valid) = false;
+            return;
+        }
+        if (seen.find(low) == seen.end()) {
+            if (!tt::try_vec_grow(cache, cache.size() + 1)) {
+                cache.clear();
+                (keys ? k->both_keys_valid : k->both_vals_valid) = false;
+                return;
+            }
             cache.push_back({ k->lm, std::move(n) });
+        }
     }
     (keys ? k->both_keys_valid : k->both_vals_valid) = true;
 }
@@ -536,6 +565,7 @@ bool both_entry(USKey *k, DWORD i, bool keys, HANDLE *key, std::u16string *name,
     if ((i == 0 && rebuild_zero) || !valid) rebuild_both_locked(k, keys);
     const auto &cache = keys ? k->both_keys : k->both_vals;
     if (i >= cache.size()) return false;
+    if (!tt::try_str_reserve(*name, cache[i].name.size())) return false;
     *key = cache[i].key;
     *name = cache[i].name;
     return true;

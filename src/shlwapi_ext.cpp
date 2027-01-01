@@ -892,6 +892,11 @@ struct PropertyBag final : IPropertyBag_ {
                 old = it->second;
                 it->second = nb;
             } else {
+                if (!tt::try_alloc_probe(sizeof(decltype(mem)::value_type) + 64u)) {
+                    g.unlock();
+                    nb->release();
+                    return E_OUTOFMEMORY;
+                }
                 mem.emplace(std::move(key), nb);
             }
         }

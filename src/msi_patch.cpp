@@ -1396,10 +1396,12 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
         }
         if (r) { p->log("Transform %s failed: %s", u8(t).c_str(), why.c_str()); return r; }
         p->log("Transform %s applied", u8(t).c_str());
+        size_t add_len = t.size() + (applied.empty() ? 0u : 1u);
+        if (!tt::try_str_reserve(applied, applied.size() + add_len)) return ERROR_NOT_ENOUGH_MEMORY;
         if (!applied.empty()) applied += u';';
         applied += t;
     }
-    p->transforms = applied;    /* full paths (RegisterProduct caches the files) */
+    p->transforms = std::move(applied);    /* full paths (RegisterProduct caches the files) */
     /* patches: those registered with the product (except the ones being removed) and the new ones, in one
      * sequence. Bug: registered patches came first, so an older patch of a family applied after a newer one
      * won. */
@@ -1629,6 +1631,12 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
             continue;
         }
         PatchInfo pi;
+        if (!tt::try_str_reserve(pi.code, c.pf.code.size()) ||
+            !tt::try_str_reserve(pi.obsoletes, c.pf.obsoletes.size()) ||
+            !tt::try_str_reserve(pi.transforms, c.pf.transforms.size()) ||
+            !tt::try_str_reserve(pi.source, c.path.size()) ||
+            (c.registered && !tt::try_str_reserve(pi.local, c.path.size())))
+            return ERROR_NOT_ENOUGH_MEMORY;
         pi.code = c.pf.code; pi.obsoletes = c.pf.obsoletes; pi.transforms = c.pf.transforms; pi.source = c.path; pi.registered = c.registered;
         if (c.registered) pi.local = c.path;
         pi.state = c.state;

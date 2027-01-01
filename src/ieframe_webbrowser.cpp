@@ -1745,11 +1745,14 @@ pthread_mutex_t g_wb_hwnd_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HWND, WebBrowserImpl *> g_wb_hwnd_map;
 pthread_once_t g_wb_classes_once = PTHREAD_ONCE_INIT;
 
-static void wb_register_hwnd(HWND hwnd, WebBrowserImpl *wb)
+static bool wb_register_hwnd(HWND hwnd, WebBrowserImpl *wb)
 {
-    if (!hwnd) return;
+    if (!hwnd) return false;
     tt::ScopedLock lk(g_wb_hwnd_mu);
+    if (g_wb_hwnd_map.find(hwnd) == g_wb_hwnd_map.end() && !tt::try_hash_insert_probe(g_wb_hwnd_map))
+        return false;
     g_wb_hwnd_map[hwnd] = wb;
+    return true;
 }
 static void wb_unregister_hwnd(HWND hwnd)
 {
@@ -2119,7 +2122,14 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             }
         }
         if (adopted == created) {
-            wb_register_hwnd(created, this);
+            if (!wb_register_hwnd(created, this)) {
+                {
+                    tt::ScopedLock lk(mu_);
+                    if (hwnd_ == created) hwnd_ = nullptr;
+                }
+                destroy_wb_window(created);
+                return nullptr;
+            }
         } else {
             destroy_wb_window(created);
         }
@@ -2163,10 +2173,20 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         if (newline) part += u"\r\n";
         {
             tt::ScopedLock lk(mu_);
-            if (!page_open_) set_page_locked({});
+            if (!page_open_) {
+                size_t add = std::min(part.size(), tt_mshtml::kMaxHtml);
+                std::u16string next;
+                if (add && !tt::try_str_reserve(next, add)) return E_OUTOFMEMORY;
+                if (add) next.assign(part, 0, add);
+                set_page_locked(std::move(next));
+            } else {
+                size_t avail = tt_mshtml::kMaxHtml - std::min(page_html_.size(), tt_mshtml::kMaxHtml);
+                size_t add = std::min(part.size(), avail);
+                if (add && !tt::try_str_reserve(page_html_, page_html_.size() + add)) return E_OUTOFMEMORY;
+                if (add) page_html_.append(part, 0, add);
+            }
             page_open_ = true;
             page_seq_ = nav_seq_;
-            page_html_.append(part, 0, tt_mshtml::kMaxHtml - std::min(page_html_.size(), tt_mshtml::kMaxHtml));
             page_text_.reset();
             page_gen_++;
         }
@@ -2179,11 +2199,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         std::u16string html = tt_mshtml::tt_mshtml_decode_html(bytes);
         size_t s = html.find_first_not_of(u" \t\r\n");
         if (!is_document && (s == std::u16string::npos || html[s] != u'<')) return S_OK;
+        std::string raw_copy;
+        if (is_document && !bytes.empty()) {
+            if (!tt::try_str_reserve(raw_copy, bytes.size())) return E_OUTOFMEMORY;
+            raw_copy = bytes;
+        }
         {
             tt::ScopedLock lk(mu_);
             set_page_locked(std::move(html));
-            if (is_document && !bytes.empty()) {
-                page_raw_ = bytes;
+            if (is_document && !raw_copy.empty()) {
+                page_raw_ = std::move(raw_copy);
                 has_page_raw_ = true;
             }
             page_seq_ = nav_seq_;
@@ -3714,6 +3739,12 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             if (!tt_poke_copy(pdwConnection, &cookie, sizeof(cookie))) return E_POINTER;
             {
                 tt::ScopedLock lk(o->mu_);
+                if (!tt::try_vec_grow(o->ole_advises_, o->ole_advises_.size() + 1)) {
+                    lk.unlock();
+                    DWORD z = 0;
+                    (void)tt_poke_copy(pdwConnection, &z, sizeof(z));
+                    return E_OUTOFMEMORY;
+                }
                 o->ole_advises_.emplace_back(cookie, std::move(ref));
             }
             return S_OK;
@@ -4015,7 +4046,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 DWORD c = 0;
                 { tt::ScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
                 if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
-                { tt::ScopedLock lk(o->mu_); o->prop_sinks_.emplace_back(c, std::move(ref)); }
+                {
+                    tt::ScopedLock lk(o->mu_);
+                    if (!tt::try_vec_grow(o->prop_sinks_, o->prop_sinks_.size() + 1)) {
+                        lk.unlock();
+                        DWORD z = 0;
+                        (void)tt_poke_copy(pdwCookie, &z, sizeof(z));
+                        return E_OUTOFMEMORY;
+                    }
+                    o->prop_sinks_.emplace_back(c, std::move(ref));
+                }
                 return S_OK;
             }
             void *qi_out = nullptr;
@@ -4035,7 +4075,16 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             DWORD c = 0;
             { tt::ScopedLock lk(o->mu_); c = o->next_cp_cookie_++; }
             if (!tt_poke_copy(pdwCookie, &c, sizeof(c))) return E_POINTER;
-            { tt::ScopedLock lk(o->mu_); o->event_sinks_.emplace_back(c, std::move(ref)); }
+            {
+                tt::ScopedLock lk(o->mu_);
+                if (!tt::try_vec_grow(o->event_sinks_, o->event_sinks_.size() + 1)) {
+                    lk.unlock();
+                    DWORD z = 0;
+                    (void)tt_poke_copy(pdwCookie, &z, sizeof(z));
+                    return E_OUTOFMEMORY;
+                }
+                o->event_sinks_.emplace_back(c, std::move(ref));
+            }
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
@@ -4217,7 +4266,7 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
     {
         tt::ScopedLock lk(mu_);
         std::vector<SharedGuest<IDispatch_ie>> out;
-        out.reserve(event_sinks_.size());
+        if (!tt::try_vec_grow(out, event_sinks_.size())) return out;
         for (const auto &kv : event_sinks_) out.push_back(kv.second);
         return out;
     }
@@ -4859,7 +4908,8 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
         std::vector<SharedGuest<IAdviseSink_ie>> advs;
         {
             tt::ScopedLock lk(mu_);
-            for (const auto &kv : ole_advises_) advs.push_back(kv.second);
+            if (tt::try_vec_grow(advs, ole_advises_.size()))
+                for (const auto &kv : ole_advises_) advs.push_back(kv.second);
         }
         if (!advs.empty()) {
             IAdviseSink_ie *stack_a[8];
@@ -5217,12 +5267,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 tt::Box<std::u16string> eff_box;
                 if (!eff_box) { busy_undo.end(); return; }
                 *eff_box = errored ? (u"res://ieframe.dll/dnserrordiagoff.htm#" + url) : url;
+                std::u16string cur_u, loc_u;
+                const std::u16string &loc_src = title.empty() ? url : title;
+                bool ok_c = tt::try_str_reserve(cur_u, url.size()) && tt::try_str_reserve(loc_u, loc_src.size());
+                if (ok_c) { cur_u = url; loc_u = loc_src; }
                 show_navigated(seq, flags, url, std::move(page), fetched);
                 tt::ScopedLock lk(mu_);
                 if (seq != nav_seq_) { busy_undo.end(); return; }
-                current_url_ = url;
+                if (ok_c) { current_url_ = std::move(cur_u); location_name_ = std::move(loc_u); }
                 effective_href_ = std::move(*eff_box);
-                location_name_ = title.empty() ? url : title;
                 doc_loaded_ = true;
                 is_first_load_ = false;
             }
@@ -5234,6 +5287,15 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
             return;
         }
 
+        std::u16string hist_u, cur_u, eff_u, loc_u;
+        const std::u16string &loc_src = title.empty() ? url : title;
+        bool ok_hist = tt::try_str_reserve(hist_u, url.size());
+        if (ok_hist) hist_u = url;
+        bool ok_strs = tt::try_str_reserve(cur_u, url.size()) &&
+                       tt::try_str_reserve(eff_u, url.size()) &&
+                       tt::try_str_reserve(loc_u, loc_src.size());
+        if (ok_strs) { cur_u = url; eff_u = url; loc_u = loc_src; }
+
         show_navigated(seq, flags, url, std::move(page), fetched);
 
         {
@@ -5243,17 +5305,21 @@ class WebBrowserImpl final : public IWebBrowser2_ie {
                 if (history_.empty() || history_[history_pos_] != url) {
                     if (history_pos_ + 1 < (int)history_.size())
                         history_.resize((size_t)(history_pos_ + 1));
-                    history_.push_back(url);
-                    history_pos_ = (int)history_.size() - 1;
+                    if (ok_hist && tt::try_vec_grow(history_, history_.size() + 1)) {
+                        history_.push_back(std::move(hist_u));
+                        history_pos_ = (int)history_.size() - 1;
+                    }
                 }
             }
             back_en = (history_pos_ > 0) &&
                       (starts_with_ci(history_[(size_t)(history_pos_ - 1)], "http://") ||
                        starts_with_ci(history_[(size_t)(history_pos_ - 1)], "https://"));
             fwd_en = (history_pos_ >= 0 && history_pos_ + 1 < (int)history_.size());
-            current_url_ = url;
-            effective_href_ = url;
-            location_name_ = title.empty() ? url : title;
+            if (ok_strs) {
+                current_url_ = std::move(cur_u);
+                effective_href_ = std::move(eff_u);
+                location_name_ = std::move(loc_u);
+            }
             doc_loaded_ = true;
             is_first_load_ = false;
             busy_ = true;
@@ -5972,7 +6038,17 @@ public:
         if (!prop || !read_guest_wstr(prop, k)) return E_INVALIDARG;
         std::u16string v;
         if (val.vt == VT_BSTR && val.bstr) read_guest_wstr(val.bstr, v);
-        { tt::ScopedLock lk(mu_); props_[tt_u16_to_utf8(k)] = std::move(v); }
+        std::string ku8 = tt_u16_to_utf8(k);
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = props_.find(ku8);
+            if (it != props_.end()) {
+                it->second = std::move(v);
+            } else {
+                if (!tt::try_hash_insert_probe(props_)) return E_OUTOFMEMORY;
+                props_.emplace(std::move(ku8), std::move(v));
+            }
+        }
         fire_bstr_event(DISPID_PROPERTYCHANGE_ie, k);
         return S_OK;
     }
@@ -5983,12 +6059,17 @@ public:
         memcpy(out, &v, sizeof(v));
         std::u16string k;
         if (!prop || !read_guest_wstr(prop, k)) return E_INVALIDARG;
+        std::string ku8 = tt_u16_to_utf8(k);
         std::u16string found_val;
         bool found = false;
         {
             tt::ScopedLock lk(mu_);
-            auto it = props_.find(tt_u16_to_utf8(k));
-            if (it != props_.end()) { found = true; found_val = it->second; }
+            auto it = props_.find(ku8);
+            if (it != props_.end()) {
+                if (!tt::try_str_reserve(found_val, it->second.size())) return E_OUTOFMEMORY;
+                found = true;
+                found_val = it->second;
+            }
         }
         if (found) {
             WCHAR *b = alloc_bstr(found_val);

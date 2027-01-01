@@ -4437,7 +4437,15 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
         if (!patch_applicable(db.get(), pf)) return E_PATCH_TARGET_NOT_FOUND;
         if (Table *m = db->table(u"Media")) {
             int cd = m->col(u"DiskId");
-            if (cd >= 0) for (const auto &row : m->rows) old_media.insert(row->v[cd].integer());
+            if (cd >= 0) {
+                for (const auto &row : m->rows) {
+                    int did = row->v[cd].integer();
+                    if (!old_media.count(did)) {
+                        if (!tt::try_alloc_probe(sizeof(int) + 64u)) return 14 /* ERROR_OUTOFMEMORY */;
+                        old_media.insert(did);
+                    }
+                }
+            }
         }
         if (Table *pt = db->table(u"Patch")) old_patch_rows = pt->rows.size();
     }
@@ -4510,6 +4518,7 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
         std::vector<std::shared_ptr<Row>> added;
         int base = 9999, next_disk = 100;
         if (cd >= 0 && cl_col >= 0) {
+            if (!tt::try_vec_grow(added, m->rows.size())) return 14 /* ERROR_OUTOFMEMORY */;
             for (auto &row : m->rows) {
                 if (old_media.count(row->v[cd].integer())) {
                     base = std::max(base, row->v[cl_col].integer());
@@ -4528,7 +4537,9 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             bool has_cab = false;
             std::unordered_set<ustr> keys;
         };
-        std::vector<AddedCab> cabs(added.size());
+        std::vector<AddedCab> cabs;
+        if (!tt::try_vec_grow(cabs, added.size())) return 14 /* ERROR_OUTOFMEMORY */;
+        cabs.resize(added.size());
         std::unordered_set<ustr> all_cab_keys;
         for (size_t k = 0; k < added.size(); k++) {
             if (cc < 0) continue;
@@ -4547,8 +4558,17 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             cabs[k].has_cab = true;
             for (const auto &cf : cabs[k].cab->files) {
                 ustr uk = upper(u16(cf.name.c_str()));
-                cabs[k].keys.insert(uk);
-                all_cab_keys.insert(uk);
+                if (cabs[k].keys.find(uk) == cabs[k].keys.end()) {
+                    ustr uk1;
+                    if (!tt::try_str_reserve(uk1, uk.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                    uk1 = uk;
+                    if (!tt::try_hash_insert_probe(cabs[k].keys)) return 14 /* ERROR_OUTOFMEMORY */;
+                    cabs[k].keys.insert(std::move(uk1));
+                }
+                if (all_cab_keys.find(uk) == all_cab_keys.end()) {
+                    if (!tt::try_hash_insert_probe(all_cab_keys)) return 14 /* ERROR_OUTOFMEMORY */;
+                    all_cab_keys.insert(std::move(uk));
+                }
             }
         }
         /* Compute sequence base above all untouched File rows and map upper(File) -> (seq, exact key) */
@@ -4560,8 +4580,15 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                     ustr k = row->v[fk].str();
                     int seq = row->v[fs].integer();
                     ustr uk = upper(k);
-                    file_by_upper[uk] = { seq, k };
-                    if (!all_cab_keys.count(uk) && seq != NULLINT) base = std::max(base, seq);
+                    bool in_cabs = all_cab_keys.count(uk) != 0;
+                    auto fit = file_by_upper.find(uk);
+                    if (fit != file_by_upper.end()) {
+                        fit->second = { seq, std::move(k) };
+                    } else {
+                        if (!tt::try_hash_insert_probe(file_by_upper)) return 14 /* ERROR_OUTOFMEMORY */;
+                        file_by_upper.emplace(std::move(uk), std::make_pair(seq, std::move(k)));
+                    }
+                    if (!in_cabs && seq != NULLINT) base = std::max(base, seq);
                 }
             }
         }
@@ -4573,10 +4600,22 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             std::map<ustr, DirEnt> dtab;
             if (Table *dt = db->table(u"Directory")) {
                 int c0 = dt->col(u"Directory"), c1 = dt->col(u"Directory_Parent"), c2 = dt->col(u"DefaultDir");
-                if (c0 >= 0 && c1 >= 0 && c2 >= 0)
-                    for (const auto &row : dt->rows) dtab[row->v[c0].str()] = { row->v[c1].str(), row->v[c2].str() };
+                if (c0 >= 0 && c1 >= 0 && c2 >= 0) {
+                    for (const auto &row : dt->rows) {
+                        ustr dk = row->v[c0].str(), dp = row->v[c1].str(), dd = row->v[c2].str();
+                        auto it = dtab.find(dk);
+                        if (it != dtab.end()) {
+                            it->second = { std::move(dp), std::move(dd) };
+                        } else {
+                            if (!tt::try_alloc_probe(sizeof(decltype(dtab)::value_type) + 64u))
+                                return 14 /* ERROR_OUTOFMEMORY */;
+                            dtab.emplace(std::move(dk), DirEnt{ std::move(dp), std::move(dd) });
+                        }
+                    }
+                }
             }
             std::map<ustr, ustr> dcache;
+            bool resolve_oom = false;
             auto resolve_dir = [&](const ustr &start_id) -> ustr {
                 std::vector<ustr> chain;
                 std::set<ustr> visiting;
@@ -4590,28 +4629,54 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                     ustr cur_copy, vis_copy;
                     if (!tt::try_str_reserve(cur_copy, cur.size()) ||
                         !tt::try_str_reserve(vis_copy, cur.size()) ||
-                        !tt::try_vec_grow(chain, chain.size() + 1))
-                        break;
+                        !tt::try_vec_grow(chain, chain.size() + 1)) { resolve_oom = true; break; }
                     cur_copy.assign(cur.data(), cur.size());
                     vis_copy.assign(cur.data(), cur.size());
-                    if (!tt::try_alloc_probe(sizeof(ustr) + 64u)) break;
+                    if (!tt::try_alloc_probe(sizeof(ustr) + 64u)) { resolve_oom = true; break; }
                     visiting.insert(std::move(vis_copy));
                     chain.push_back(std::move(cur_copy));
                     cur = it->second.parent;
                 }
                 for (size_t i = chain.size(); i-- > 0;) {
                     const ustr &id = chain[i];
-                    ustr part = admin_pick_name(dtab[id].def, true);
-                    if (part != u"." && part != u"SourceDir" && admin_safe_part(part)) base += part + u"\\";
-                    dcache[id] = base;
+                    auto dit = dtab.find(id);
+                    if (dit == dtab.end()) continue;
+                    ustr part = admin_pick_name(dit->second.def, true);
+                    if (part != u"." && part != u"SourceDir" && admin_safe_part(part)) {
+                        if (!tt::try_str_reserve(base, base.size() + part.size() + 1u)) { resolve_oom = true; break; }
+                        base += part;
+                        base.push_back(u'\\');
+                    }
+                    auto dc = dcache.find(id);
+                    if (dc != dcache.end()) {
+                        if (!tt::try_str_reserve(dc->second, base.size())) { resolve_oom = true; break; }
+                        dc->second = base;
+                    } else {
+                        ustr idk, bv;
+                        if (!tt::try_str_reserve(idk, id.size()) || !tt::try_str_reserve(bv, base.size())) { resolve_oom = true; break; }
+                        idk = id; bv = base;
+                        if (!tt::try_alloc_probe(sizeof(decltype(dcache)::value_type) + 64u)) { resolve_oom = true; break; }
+                        dcache.emplace(std::move(idk), std::move(bv));
+                    }
                 }
                 return base;
             };
             std::map<ustr, ustr> comp_dir;
             if (Table *ct = db->table(u"Component")) {
                 int c0 = ct->col(u"Component"), c1 = ct->col(u"Directory_");
-                if (c0 >= 0 && c1 >= 0)
-                    for (const auto &row : ct->rows) comp_dir[row->v[c0].str()] = row->v[c1].str();
+                if (c0 >= 0 && c1 >= 0) {
+                    for (const auto &row : ct->rows) {
+                        ustr ck = row->v[c0].str(), cd_v = row->v[c1].str();
+                        auto it = comp_dir.find(ck);
+                        if (it != comp_dir.end()) {
+                            it->second = std::move(cd_v);
+                        } else {
+                            if (!tt::try_alloc_probe(sizeof(decltype(comp_dir)::value_type) + 64u))
+                                return 14 /* ERROR_OUTOFMEMORY */;
+                            comp_dir.emplace(std::move(ck), std::move(cd_v));
+                        }
+                    }
+                }
             }
             if (Table *ft = db->table(u"File")) {
                 int fk = ft->col(u"File"), fc = ft->col(u"Component_"), fn = ft->col(u"FileName");
@@ -4621,7 +4686,18 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                         if (!admin_safe_part(fname)) continue;
                         auto cit = comp_dir.find(row->v[fc].str());
                         ustr dir = cit != comp_dir.end() ? resolve_dir(cit->second) : target_dir;
-                        file_targets[upper(row->v[fk].str())] = dir + fname;
+                        if (resolve_oom) return 14 /* ERROR_OUTOFMEMORY */;
+                        ustr fkey = upper(row->v[fk].str());
+                        ustr fval;
+                        if (!tt::try_str_reserve(fval, dir.size() + fname.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                        fval = dir; fval += fname;
+                        auto ftit = file_targets.find(fkey);
+                        if (ftit != file_targets.end()) {
+                            ftit->second = std::move(fval);
+                        } else {
+                            if (!tt::try_hash_insert_probe(file_targets)) return 14 /* ERROR_OUTOFMEMORY */;
+                            file_targets.emplace(std::move(fkey), std::move(fval));
+                        }
                     }
                 }
             }
@@ -4633,9 +4709,15 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
             Row &row = *added[k];
             if (cabs[k].has_cab) {
                 std::vector<std::pair<int, ustr>> cab_files;
+                if (!tt::try_vec_grow(cab_files, cabs[k].keys.size())) return 14 /* ERROR_OUTOFMEMORY */;
                 for (const auto &uk : cabs[k].keys) {
                     auto fit = file_by_upper.find(uk);
-                    if (fit != file_by_upper.end()) cab_files.push_back(fit->second);
+                    if (fit != file_by_upper.end()) {
+                        ustr fn;
+                        if (!tt::try_str_reserve(fn, fit->second.second.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                        fn = fit->second.second;
+                        cab_files.push_back({ fit->second.first, std::move(fn) });
+                    }
                 }
                 std::sort(cab_files.begin(), cab_files.end());
                 for (const auto &cf : cab_files) {
@@ -4652,7 +4734,13 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
                 int old_disk = row.v[cd].integer();
                 int new_disk = next_disk++;
                 row.v[cd] = Field::of(new_disk);
-                renum_disk[old_disk] = new_disk;
+                auto rit = renum_disk.find(old_disk);
+                if (rit != renum_disk.end()) rit->second = new_disk;
+                else {
+                    if (!tt::try_alloc_probe(sizeof(decltype(renum_disk)::value_type) + 64u))
+                        return 14 /* ERROR_OUTOFMEMORY */;
+                    renum_disk.emplace(old_disk, new_disk);
+                }
             }
             if (!cabs[k].has_cab) continue;
             const ustr &cab_name = cabs[k].cab_name;
@@ -4660,11 +4748,19 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
 
             if (is_uncompressed_admin || explicit_target) {
                 ExtractJob job;
+                if (!tt::try_vec_grow(job.dests, cab.files.size()) ||
+                    !tt::try_vec_grow(extract_jobs, extract_jobs.size() + 1) ||
+                    (cab.files.size() && !tt::try_alloc_probe((cab.files.size() / 8u) + 64u)))
+                    return 14 /* ERROR_OUTOFMEMORY */;
                 job.want.assign(cab.files.size(), false);
                 job.dests.resize(cab.files.size());
                 for (size_t ci = 0; ci < cab.files.size(); ci++) {
                     auto it = file_targets.find(upper(u16(cab.files[ci].name.c_str())));
-                    if (it != file_targets.end()) { job.want[ci] = true; job.dests[ci] = it->second; }
+                    if (it != file_targets.end()) {
+                        if (!tt::try_str_reserve(job.dests[ci], it->second.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                        job.want[ci] = true;
+                        job.dests[ci] = it->second;
+                    }
                 }
                 job.cab = std::move(cabs[k].cab);
                 extract_jobs.push_back(std::move(job));
@@ -4696,7 +4792,15 @@ static UINT apply_network_image_patch(const ustr &patch_path, const ustr &pkg_pa
 
     ustr new_pkg = db_prop_locked(db.get(), "PATCHNEWPACKAGECODE");
     if (!new_pkg.empty() && valid_guid(new_pkg) && db->suminfo) {
-        db->suminfo->props[9] = { 30 /* VT_LPSTR */, 0, 0, u8(new_pkg) };
+        std::string np8 = u8(new_pkg);
+        auto pit = db->suminfo->props.find(9);
+        if (pit != db->suminfo->props.end()) {
+            pit->second = { 30 /* VT_LPSTR */, 0, 0, std::move(np8) };
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(db->suminfo->props)::value_type) + 64u))
+                return 14 /* ERROR_OUTOFMEMORY */;
+            db->suminfo->props.emplace(9, SummaryInfo::Prop{ 30 /* VT_LPSTR */, 0, 0, std::move(np8) });
+        }
     }
     }
 

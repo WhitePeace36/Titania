@@ -741,13 +741,24 @@ public:
             }
         }
         tt::ScopedLock lk(mu_);
-        if (uFlags & 0x00000004u /* SVSI_DESELECTOTHERS */) selected_.clear();
-        if (copy.empty()) return S_OK;
+        bool desel = (uFlags & 0x00000004u /* SVSI_DESELECTOTHERS */) != 0;
+        if (copy.empty()) {
+            if (desel) selected_.clear();
+            return S_OK;
+        }
         auto it = std::find(selected_.begin(), selected_.end(), copy);
         if (uFlags & 0x00000001u /* SVSI_SELECT */) {
-            if (it == selected_.end()) selected_.push_back(std::move(copy));
+            if (desel) {
+                if (!tt::try_vec_grow(selected_, 1)) return E_OUTOFMEMORY;
+                selected_.clear();
+                selected_.push_back(std::move(copy));
+            } else if (it == selected_.end()) {
+                if (!tt::try_vec_grow(selected_, selected_.size() + 1)) return E_OUTOFMEMORY;
+                selected_.push_back(std::move(copy));
+            }
         } else {
-            if (it != selected_.end()) selected_.erase(it);
+            if (desel) selected_.clear();
+            else if (it != selected_.end()) selected_.erase(it);
         }
         return S_OK;
     }
@@ -822,9 +833,14 @@ public:
         LONG w[6] = {};
         memcpy(w, lpMenuWidths, sizeof w);
         w[0] = 0; w[2] = 0; w[4] = 0; /* browser owns File(0), View(2), Window(4) groups */
+        {
+            tt::ScopedLock lk(mu_);
+            if (merged_menus_.find(hmenuShared) == merged_menus_.end() &&
+                !tt::try_hash_insert_probe(merged_menus_))
+                return E_OUTOFMEMORY;
+            merged_menus_.insert(hmenuShared);
+        }
         memcpy(lpMenuWidths, w, sizeof w);
-        tt::ScopedLock lk(mu_);
-        merged_menus_.insert(hmenuShared);
         return S_OK;
     }
     HRESULT WINAPI SetMenuSB(HMENU hmenuShared, HANDLE holemenuRes, HWND hwndActiveObject) override
@@ -911,13 +927,25 @@ class DesktopDispatch final : public Obj<DesktopDispatch, IWebBrowser2_> {
     std::unordered_map<std::u16string, ExpVarBox *> props_;
     HRESULT push_nav(const std::u16string &url)
     {
-        tt::ScopedLock l(mu_);
-        if (hist_pos_ + 1 < history_.size()) history_.resize(hist_pos_ + 1);
-        history_.push_back(url);
-        hist_pos_ = history_.size() - 1;
-        loc_url_ = url;
+        std::u16string u_hist, u_loc, u_name;
         size_t sl = url.find_last_of(u"/\\");
-        loc_name_ = (sl != std::u16string::npos && sl + 1 < url.size()) ? url.substr(sl + 1) : url;
+        const char16_t *nm_p = (sl != std::u16string::npos && sl + 1 < url.size()) ? (url.data() + sl + 1) : url.data();
+        size_t nm_n = (sl != std::u16string::npos && sl + 1 < url.size()) ? (url.size() - sl - 1) : url.size();
+        if (!tt::try_str_reserve(u_hist, url.size()) ||
+            !tt::try_str_reserve(u_loc, url.size()) ||
+            !tt::try_str_reserve(u_name, nm_n))
+            return E_OUTOFMEMORY;
+        u_hist = url;
+        u_loc = url;
+        u_name.assign(nm_p, nm_n);
+        tt::ScopedLock l(mu_);
+        size_t next_sz = (hist_pos_ + 1 < history_.size()) ? (hist_pos_ + 2) : (history_.size() + 1);
+        if (!tt::try_vec_grow(history_, next_sz)) return E_OUTOFMEMORY;
+        if (hist_pos_ + 1 < history_.size()) history_.resize(hist_pos_ + 1);
+        history_.push_back(std::move(u_hist));
+        hist_pos_ = history_.size() - 1;
+        loc_url_ = std::move(u_loc);
+        loc_name_ = std::move(u_name);
         return S_OK;
     }
     LONG own_refs_ = 1;
@@ -1067,7 +1095,15 @@ public:
             tt::ScopedLock l(mu_);
             auto it = props_.find(*kp);
             if (it != props_.end()) { old = it->second; it->second = box; }
-            else props_.emplace(std::move(*kp), box);
+            else {
+                if (!tt::try_hash_insert_probe(props_)) {
+                    l.unlock();
+                    delete kp;
+                    box->drop();
+                    return E_OUTOFMEMORY;
+                }
+                props_.emplace(std::move(*kp), box);
+            }
         }
         delete kp;
         if (old) old->drop();

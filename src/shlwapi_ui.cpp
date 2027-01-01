@@ -387,7 +387,15 @@ static int msgcheck_box(HWND owner, const WCHAR *text, const WCHAR *caption, UIN
     } else put_item(t, 0x1 | 0x10000, 202, btY, 50, 14, 1, 0x80, u"OK");   /* MB_OK (other values: undefined on Windows) */
     MsgCheck *m = new (std::nothrow) MsgCheck{ 1, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, type, nullptr };
     if (!m) return -1;
-    { tt::ScopedLock l(msgcheck_lock); g_msgcheck_valid.insert(m); }
+    {
+        tt::ScopedLock l(msgcheck_lock);
+        if (g_msgcheck_valid.find(m) == g_msgcheck_valid.end() && !tt::try_hash_insert_probe(g_msgcheck_valid)) {
+            l.unlock();
+            delete m;
+            return -1;
+        }
+        g_msgcheck_valid.insert(m);
+    }
     tt::UnwindUndo u_m(m, msgcheck_box_cleanup);
     int r = (int)U32(DialogBoxIndirectParamW, INT_PTR, HINSTANCE, const void *, HWND, void *, LPARAM)(shlwapi_instance(), t.data(), owner, (void *)msgcheck_proc, (LPARAM)m);
     u_m.end();
@@ -563,7 +571,15 @@ static WINAPI INT_PTR tt_SHMessageBoxCheckExW(HWND h, HINSTANCE inst, const WCHA
     if (tt_msgbox_auto()) return ret;   /* the program's dialog cannot be answered: its "not shown" value */
     MsgCheckEx *m = new (std::nothrow) MsgCheckEx{ 1, proc, lp, id ? std::u16string((const char16_t *)id) : std::u16string(), id != nullptr, nullptr };
     if (!m) return -1;
-    { tt::ScopedLock l(msgcheck_lock); g_msgcheckex_valid.insert(m); }
+    {
+        tt::ScopedLock l(msgcheck_lock);
+        if (g_msgcheckex_valid.find(m) == g_msgcheckex_valid.end() && !tt::try_hash_insert_probe(g_msgcheckex_valid)) {
+            l.unlock();
+            delete m;
+            return -1;
+        }
+        g_msgcheckex_valid.insert(m);
+    }
     tt::UnwindUndo u_m(m, msgcheckex_box_cleanup);
     INT_PTR r = U32(DialogBoxParamW, INT_PTR, HINSTANCE, const WCHAR *, HWND, void *, LPARAM)(inst, name, h, (void *)msgcheckex_proc, (LPARAM)m);
     u_m.end();

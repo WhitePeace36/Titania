@@ -28,13 +28,15 @@ static std::vector<DWORD> free_handles;
 DWORD handle_new(Obj *o)
 {
     tt::ScopedLock l(handles_lock);
-    o->add_ref();
     if (!free_handles.empty()) {
+        o->add_ref();
         DWORD h = free_handles.back();
         free_handles.pop_back();
         handles[h] = o;
         return h;
     }
+    if (!tt::try_vec_grow(handles, handles.size() + 1)) return 0;
+    o->add_ref();
     handles.push_back(o);
     return (DWORD)handles.size() - 1;
 }
@@ -53,7 +55,7 @@ bool handle_close(DWORD h)
         if (!h || h >= handles.size() || !handles[h]) return false;
         o = handles[h];
         handles[h] = nullptr;
-        free_handles.push_back(h);
+        if (tt::try_vec_grow(free_handles, free_handles.size() + 1)) free_handles.push_back(h);
     }
     o->release();
     return true;
@@ -66,7 +68,7 @@ bool handle_close_if(DWORD h, Obj *expected)
         if (!h || h >= handles.size() || handles[h] != expected) return false;
         o = handles[h];
         handles[h] = nullptr;
-        free_handles.push_back(h);
+        if (tt::try_vec_grow(free_handles, free_handles.size() + 1)) free_handles.push_back(h);
     }
     o->release();
     return true;
@@ -74,14 +76,34 @@ bool handle_close_if(DWORD h, Obj *expected)
 UINT handle_close_all()
 {
     std::vector<Obj *> all;
-    {
-        tt::ScopedLock l(handles_lock);
-        for (size_t i = 1; i < handles.size(); i++) if (handles[i]) { all.push_back(handles[i]); handles[i] = nullptr; }
-        handles.resize(1);
-        free_handles.clear();
+    UINT closed = 0;
+    for (;;) {
+        Obj *one = nullptr;
+        {
+            tt::ScopedLock l(handles_lock);
+            size_t live = 0;
+            for (size_t i = 1; i < handles.size(); i++) if (handles[i]) live++;
+            if (live == 0) {
+                handles.resize(1);
+                free_handles.clear();
+                break;
+            }
+            if (tt::try_vec_grow(all, live)) {
+                for (size_t i = 1; i < handles.size(); i++) {
+                    if (handles[i]) { all.push_back(handles[i]); handles[i] = nullptr; }
+                }
+                handles.resize(1);
+                free_handles.clear();
+                break;
+            }
+            for (size_t i = handles.size(); i-- > 1;) {
+                if (handles[i]) { one = handles[i]; handles[i] = nullptr; break; }
+            }
+        }
+        if (one) { one->release(); closed++; }
     }
     for (Obj *o : all) o->release();
-    return (UINT)all.size();
+    return closed + (UINT)all.size();
 }
 
 /* MsiGetLastErrorRecord: per thread (RAII so exiting threads release the Record) */
@@ -836,6 +858,8 @@ std::shared_ptr<Blob> make_fd_blob(int fd, uint64_t fsz)
     if (!sp) return nullptr;
     {
         tt::ScopedLock l(g_fd_blobs_lock);
+        if (g_fd_blobs.find(raw) == g_fd_blobs.end() && !tt::try_hash_insert_probe(g_fd_blobs))
+            return nullptr;
         g_fd_blobs[raw] = FdBlobInfo{ fd, fsz };
     }
     return sp;
@@ -1088,6 +1112,8 @@ static std::shared_ptr<SummaryInfo> make_tracked_suminfo(const SummaryInfo &src)
     if (!sp) return nullptr;
     {
         tt::ScopedLock l(si_base_mu);
+        if (si_base_props.find(raw) == si_base_props.end() && !tt::try_hash_insert_probe(si_base_props))
+            return nullptr;
         si_base_props[raw] = base;
     }
     return sp;
@@ -1414,7 +1440,14 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
             memcpy(p.s.data(), src_p, src_n);
         }
     }
-    si->si->props[pid] = std::move(p);
+    auto it_p = si->si->props.find(pid);
+    if (it_p != si->si->props.end()) {
+        it_p->second = std::move(p);
+    } else {
+        if (!tt::try_alloc_probe(sizeof(decltype(si->si->props)::value_type) + 64u))
+            return 14 /* ERROR_OUTOFMEMORY */;
+        si->si->props.emplace(pid, std::move(p));
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSummaryInfoSetPropertyW(DWORD h, UINT pid, UINT type, int iv, FILETIME_ *ft, const WCHAR *s)
@@ -1475,15 +1508,35 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
                         if (e.name == sum_name) continue;
                         std::vector<uint8_t> d;
                         if (!db->stg.read_stream(i, d)) return E_FUNCTION_FAILED;
-                        out.push_back({ e.name, std::move(d) });
+                        ustr nm;
+                        if (!tt::try_str_reserve(nm, e.name.size()) || !tt::try_vec_grow(out, out.size() + 1))
+                            return 14 /* ERROR_OUTOFMEMORY */;
+                        nm = e.name;
+                        out.push_back({ std::move(nm), std::move(d) });
                     } else if (e.type == 1) {
-                        subs.push_back({ e.name, &db->stg, i });
+                        ustr nm;
+                        if (!tt::try_str_reserve(nm, e.name.size()) || !tt::try_vec_grow(subs, subs.size() + 1))
+                            return 14 /* ERROR_OUTOFMEMORY */;
+                        nm = e.name;
+                        subs.push_back({ std::move(nm), &db->stg, i });
                     }
                 }
             }
-            if (db->suminfo && !db->suminfo->props.empty()) out.push_back({ sum_name, db->suminfo->save() });
+            if (db->suminfo && !db->suminfo->props.empty()) {
+                ustr snm;
+                if (!tt::try_str_reserve(snm, sum_name.size()) || !tt::try_vec_grow(out, out.size() + 1))
+                    return 14 /* ERROR_OUTOFMEMORY */;
+                snm = sum_name;
+                out.push_back({ std::move(snm), db->suminfo->save() });
+            }
             std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
-            for (auto &o : out) list.push_back({ o.first, &o.second });
+            if (!tt::try_vec_grow(list, out.size())) return 14 /* ERROR_OUTOFMEMORY */;
+            for (auto &o : out) {
+                ustr lnm;
+                if (!tt::try_str_reserve(lnm, o.first.size())) return 14 /* ERROR_OUTOFMEMORY */;
+                lnm = o.first;
+                list.push_back({ std::move(lnm), &o.second });
+            }
             const uint8_t *clsid = db->stg.dir.empty() ? db->clsid : db->stg.root_clsid();
             cfb::VecBacking img;
             r = storage_image(img, list, clsid, subs.empty() ? nullptr : &subs) && db->save(img) ? ERROR_SUCCESS : E_FUNCTION_FAILED;

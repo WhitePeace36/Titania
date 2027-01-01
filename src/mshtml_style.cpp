@@ -853,6 +853,7 @@ struct CssStyleStore {
         auto it = prop_index_.find(prop);
         if (it == prop_index_.end()) return false;
         const auto &d = decls_[it->second];
+        if (!tt::try_str_reserve(out, d.val.size())) return false;
         out = d.val;
         if (imp) *imp = d.important;
         return true;
@@ -1201,10 +1202,25 @@ struct CssStyleStore {
     std::u16string serialize_css_text_locked(bool ie9) const
     {
         if (decls_.empty()) return {};
+        size_t need = 0;
+        for (size_t i = 0; i < decls_.size(); i++) {
+            size_t add = (i > 0 ? 2u : 0u) + 2u + (decls_[i].important ? 11u : 0u);
+            if (__builtin_add_overflow(need, add, &need) ||
+                __builtin_add_overflow(need, decls_[i].prop.size(), &need) ||
+                __builtin_add_overflow(need, decls_[i].val.size(), &need))
+                return {};
+        }
+        if (ie9 && __builtin_add_overflow(need, (size_t)1u, &need)) return {};
         std::u16string out;
+        if (!tt::try_str_reserve(out, need)) return {};
         for (size_t i = 0; i < decls_.size(); i++) {
             if (i > 0) out += u"; ";
-            out += ie9 ? decls_[i].prop : tt_u16_ascii_upper(decls_[i].prop);
+            if (ie9) {
+                out += decls_[i].prop;
+            } else {
+                for (char16_t ch : decls_[i].prop)
+                    out.push_back((ch >= u'a' && ch <= u'z') ? (char16_t)(ch - u'a' + u'A') : ch);
+            }
             out += u": ";
             out += decls_[i].val;
             if (decls_[i].important) out += u" !important";
@@ -2060,25 +2076,41 @@ class HtmlStyleObj final : public IHTMLStyle_s {
     HRESULT WINAPI core_put_tdec_bool(const char16_t *kw, VARIANT_BOOL v)
     {
         if (read_only_) return kReadOnlyErr_s;
-        pthread_mutex_lock(&store_->mu_);
         std::u16string cur;
+        pthread_mutex_lock(&store_->mu_);
         store_->get_raw_locked(u"text-decoration", cur);
+        pthread_mutex_unlock(&store_->mu_);
         auto toks = split_css_tokens(tt_u16_ascii_lower(cur));
         std::vector<std::u16string> next;
+        if (!tt::try_vec_grow(next, toks.size() + 1u)) return E_OUTOFMEMORY;
         bool has = false;
-        for (const auto &tk : toks) {
-            if (tk == kw) { has = true; if (v != VARIANT_FALSE) next.push_back(tk); }
-            else if (std::u16string(kw) == u"none" && v != VARIANT_FALSE) { /* none clears others */ }
+        bool is_none = (std::u16string(kw) == u"none");
+        for (auto &tk : toks) {
+            if (tk == kw) { has = true; if (v != VARIANT_FALSE) next.push_back(std::move(tk)); }
+            else if (is_none && v != VARIANT_FALSE) { /* none clears others */ }
             else if (tk == u"none" && v != VARIANT_FALSE) { /* adding keyword clears none */ }
-            else next.push_back(tk);
+            else next.push_back(std::move(tk));
         }
-        if (v != VARIANT_FALSE && !has) next.push_back(kw);
-        if (next.empty()) store_->remove_raw_locked(u"text-decoration");
-        else {
-            std::u16string built;
+        if (v != VARIANT_FALSE && !has) {
+            std::u16string kws;
+            size_t kwlen = 0;
+            while (kw[kwlen]) kwlen++;
+            if (!tt::try_str_reserve(kws, kwlen)) return E_OUTOFMEMORY;
+            kws.assign(kw, kwlen);
+            next.push_back(std::move(kws));
+        }
+        std::u16string built;
+        if (!next.empty()) {
+            size_t bneed = next.size() - 1u;
+            for (const auto &s : next) {
+                if (__builtin_add_overflow(bneed, s.size(), &bneed)) return E_OUTOFMEMORY;
+            }
+            if (!tt::try_str_reserve(built, bneed)) return E_OUTOFMEMORY;
             for (size_t i = 0; i < next.size(); i++) { if (i) built.push_back(u' '); built += next[i]; }
-            store_->set_raw_locked(u"text-decoration", built);
         }
+        pthread_mutex_lock(&store_->mu_);
+        if (next.empty()) store_->remove_raw_locked(u"text-decoration");
+        else store_->set_raw_locked(u"text-decoration", built);
         pthread_mutex_unlock(&store_->mu_);
         sync_back_attr();
         return S_OK;
