@@ -42,6 +42,7 @@
 #include "util/try_alloc.h"
 #include "module_lookup.h"
 #include "util/unwind_undo.h"
+#include "util/wine_frame.h"
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -302,14 +303,8 @@ void record_shim(void *h)
 {
     shim_handle = h;
     auto fn = (ntdll_mmap_fn)dlsym(h, "__tt_ntdll_mmap");
-    __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_mprotect_fn, (ntdll_mprotect_fn)dlsym(h, "__tt_ntdll_mprotect"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_munmap_fn, (ntdll_munmap_fn)dlsym(h, "__tt_ntdll_munmap"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigprocmask_fn, (ntdll_sigprocmask_fn)dlsym(h, "__tt_ntdll_sigprocmask"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigaltstack_fn, (ntdll_sigaltstack_fn)dlsym(h, "__tt_ntdll_sigaltstack"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_get_counters_fn, (ntdll_get_counters_fn)dlsym(h, "__tt_ntdll_get_counters"), __ATOMIC_RELEASE);
+    /* Publish ntdll.so RX bounds and .got.plt snapshot BEFORE publishing wrapper pointers so
+     * concurrent threads calling sigaction/sigprocmask via ntdll.so always see tt_ntdll_so_rx_lo. */
     if (fn) {
         Dl_info di = {};
         if (dladdr((const void *)fn, &di) && di.dli_fbase) {
@@ -391,6 +386,14 @@ void record_shim(void *h)
             }
         }
     }
+    __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_mprotect_fn, (ntdll_mprotect_fn)dlsym(h, "__tt_ntdll_mprotect"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_munmap_fn, (ntdll_munmap_fn)dlsym(h, "__tt_ntdll_munmap"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigprocmask_fn, (ntdll_sigprocmask_fn)dlsym(h, "__tt_ntdll_sigprocmask"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigaltstack_fn, (ntdll_sigaltstack_fn)dlsym(h, "__tt_ntdll_sigaltstack"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_get_counters_fn, (ntdll_get_counters_fn)dlsym(h, "__tt_ntdll_get_counters"), __ATOMIC_RELEASE);
     if (auto set_diag = (void (*)(int))dlsym(h, "__tt_set_diag_enabled"))
         set_diag(tt_debug ? 1 : 0);
     if (auto set_ucall = (void (*)(void *))dlsym(h, "__tt_set_ntdll_unix_call"))
@@ -802,18 +805,13 @@ static bool ucall_left_same_stack(uintptr_t fsp, uintptr_t sp)
     return fsp <= sp && sp - fsp < (16u << 20);
 }
 #ifdef __x86_64__
-static inline uintptr_t wine_frame_step(const uint8_t *teb)
-{
-    uint32_t s = teb ? *(const uint32_t *)(teb + 0x328) : 0u;
-    return s ? (uintptr_t)s : 0x300u;
-}
 extern int tt_syscall_fiber_parked_count(void);
 static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t),
                                  uintptr_t restored_teb378, uintptr_t restored_base, uintptr_t restored_owner, int restored_sel)
 {
     if (!tt_wine_frame_root || !tt_thread_has_teb()) return;
     uint8_t *teb = tt_teb();
-    uintptr_t fstep = wine_frame_step(teb);
+    uintptr_t fstep = tt_wine_frame_step(teb);
     uintptr_t root = tt_wine_frame_root;
     uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
     uintptr_t slo = 0, shi = 0;
@@ -848,7 +846,7 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
         if (cur != orig_cur) {
             *(uintptr_t *)(teb + 0x378) = cur;
             if (tt_wine_frame_base < cur) tt_wine_frame_base = cur;
-            bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
+            bool in_ucall = (fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
             if (!in_ucall) *(uint8_t *)(teb + 0x340) = 1u;
             else if (restored_sel >= 0 && same_owner) *(uint8_t *)(teb + 0x340) = (uint8_t)restored_sel;
             return;
@@ -860,11 +858,11 @@ static void wine_frame_unwind_to(uintptr_t sp, bool (*left)(uintptr_t, uintptr_t
     uintptr_t ghi = *(const uintptr_t *)(teb + TEB_StackBase);
     bool has_g = (glo && ghi > glo);
     if (restored_sel >= 0 && same_owner) {
-        bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
+        bool in_ucall = (fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
         if (!in_ucall && restored_sel == 0 && has_g && (sp < glo || sp > ghi)) in_ucall = true;
         *(uint8_t *)(teb + 0x340) = !in_ucall ? 1u : (uint8_t)restored_sel;
     } else if (restored_sel < 0 && *(const uint8_t *)(teb + 0x340) == 0u) {
-        bool in_ucall = (cur < tt_wine_frame_base && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
+        bool in_ucall = (fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0);
         if (!in_ucall && has_g && sp >= glo && sp <= ghi) *(uint8_t *)(teb + 0x340) = 1u;
     }
 }
@@ -1112,7 +1110,7 @@ void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp, uintptr_t sys_sp)
             if (sys_sp >= slo && sys_sp < cur && (!prot_sp || sys_sp < prot_sp)) prot_sp = sys_sp;
         }
         if (prot_sp && prot_sp > slo + 0x900u) {
-            uintptr_t fstep = wine_frame_step(teb);
+            uintptr_t fstep = tt_wine_frame_step(teb);
             uintptr_t pad = (prot_sp > slo + 0x4400u) ? 0x4000u : 0x500u;
             uintptr_t target = prot_sp - pad;
             uintptr_t d = ((cur - target + (fstep - 1u)) / fstep) * fstep;
@@ -1587,10 +1585,10 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
 #ifdef __x86_64__
     uint8_t *kcb_teb = tt_teb();
     uintptr_t kcb_teb378 = tt_wine_frame_base ? *(const uintptr_t *)(kcb_teb + 0x378) : 0u;
-    uintptr_t kcb_fstep = wine_frame_step(kcb_teb);
+    uintptr_t kcb_fstep = tt_wine_frame_step(kcb_teb);
     bool ucall_paused = __builtin_expect(
         tt_unix_call_depth != 0 ||
-        (tt_wine_frame_base && ((kcb_teb378 < tt_wine_frame_base && (*(const uint32_t *)(kcb_teb378 + kcb_fstep + 0xb4u) & 0x20000u) != 0) ||
+        (tt_wine_frame_base && ((kcb_fstep <= tt_wine_frame_base && kcb_teb378 <= tt_wine_frame_base - kcb_fstep && (*(const uint32_t *)(kcb_teb378 + kcb_fstep + 0xb4u) & 0x20000u) != 0) ||
                                 *(const uint8_t *)(kcb_teb + 0x340) == 0u)), 0);
 #else
     bool ucall_paused = __builtin_expect(tt_unix_call_depth != 0, 0);

@@ -192,6 +192,25 @@ static void check_x64_p31(HMODULE nt, int is_eos)
             CHECK(g_veh_hits == 1 && vret == (LONG)0x14403133u && *(const uintptr_t *)(teb + 0x378) == ctx.sframe0,
                   "VEH inside unixcall failed: hits=%ld ret=%#lx sf=%p",
                   (long)g_veh_hits, (unsigned long)vret, *(void **)(teb + 0x378));
+
+            /* Corrupt/unaligned/out-of-range TEB+0x328 values must safely fall back to 0x300 */
+            static const uint32_t bad_fsz[] = { 0u, 0x100u, 0x301u, 0x2000u, 0x80000000u };
+            for (size_t bi = 0; bi < sizeof(bad_fsz) / sizeof(bad_fsz[0]); bi++) {
+                *(volatile uint32_t *)(teb + 0x328) = bad_fsz[bi];
+                struct ucall_step_ctx bctx;
+                memset(&bctx, 0, sizeof bctx);
+                bctx.disp = *p_ud;
+                bctx.tbl = tbl;
+                bctx.sframe0 = (uintptr_t)sframe0;
+                LONG bret = (*p_ud)((uint64_t)(uintptr_t)tbl, 0u, &bctx);
+                *(volatile uint32_t *)(teb + 0x328) = frame_sz;
+                CHECK(bret == (LONG)0x14403131u && bctx.inner_ret == (LONG)0x14403132u &&
+                      bctx.nt_ret == (LONG)0xC0000008u &&
+                      bctx.sframe1 == bctx.sframe0 - 0x300u && bctx.sframe2 == bctx.sframe1 - 0x300u &&
+                      *(const uintptr_t *)(teb + 0x378) == bctx.sframe0,
+                      "bad TEB+0x328=%#x fallback failed: ret=%#lx sf1=%p sf2=%p",
+                      (unsigned)bad_fsz[bi], (unsigned long)bret, (void *)bctx.sframe1, (void *)bctx.sframe2);
+            }
         }
     }
 

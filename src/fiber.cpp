@@ -28,6 +28,7 @@
 #ifdef __x86_64__
 #define TEB_FiberData    0x020
 extern "C" {
+#include "util/wine_frame.h"
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_root;
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base;
 __attribute__((visibility("hidden"))) extern __thread size_t tt_unix_call_n;
@@ -245,8 +246,7 @@ static uintptr_t find_active_wine_svc_frame(
 {
     if (!tt_wine_frame_root || !sys_lo || teb378 >= tt_wine_frame_root || teb378 < sys_lo)
         return 0;
-    uint32_t fsz = *(const uint32_t *)(tt_teb() + 0x328);
-    uintptr_t fstep = fsz ? (uintptr_t)fsz : 0x300u;
+    uintptr_t fstep = tt_wine_frame_step(tt_teb());
     if ((tt_wine_frame_root - teb378) % fstep != 0)
         return 0;
     uintptr_t glo = (uintptr_t)TEB_FIELD(void *, TEB_DeallocationStack);
@@ -1253,8 +1253,7 @@ static __attribute__((noinline, cold)) void fiber_switch_pre_park_slow(
         if (on_sys && tt_wine_frame_root && tt_sys_stack_lo) {
             uint8_t *teb = tt_teb();
             uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
-            uint32_t fsz = *(const uint32_t *)(teb + 0x328);
-            uintptr_t fstep = fsz ? (uintptr_t)fsz : 0x300u;
+            uintptr_t fstep = tt_wine_frame_step(teb);
             if (cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + 0x900u) {
                 uintptr_t target = cur_sp - 0x500u;
                 uintptr_t drop = ((teb378 - target + (fstep - 1u)) / fstep) * fstep;

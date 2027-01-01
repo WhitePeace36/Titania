@@ -2042,6 +2042,7 @@ static __thread pe_img_cache_t pe_img_cache;
 {
     return in_pe_image_hit_only(pc) || in_pe_image_miss(pc);
 }
+#include "util/wine_frame.h"
 extern "C" {
 __attribute__((visibility("hidden"))) extern __thread int tt_unix_call_depth;   /* unixlib.cpp */
 __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_base; /* unixlib.cpp */
@@ -2052,9 +2053,8 @@ __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_ba
     if (__builtin_expect(tt_wine_frame_base && tt_thread_has_teb(), 0)) {
         uint8_t *teb = tt_teb();
         uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
-        uint32_t fsz = *(const uint32_t *)(teb + 0x328);
-        uintptr_t fstep = fsz ? (uintptr_t)fsz : 0x300u;
-        if (__builtin_expect(cur < tt_wine_frame_base && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0, 0))
+        uintptr_t fstep = tt_wine_frame_step(teb);
+        if (__builtin_expect(fstep <= tt_wine_frame_base && cur <= tt_wine_frame_base - fstep && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0, 0))
             return false;
     }
     if (__builtin_expect(eos_sud_passthrough, 0)) return in_pe_image_cached(site);

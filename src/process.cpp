@@ -3269,6 +3269,13 @@ TT_PAGE_CALLS(X)
 #define X(name) static decltype(&::name) next_##name;
 TT_MASK_CALLS(X)
 #undef X
+#ifdef __x86_64__
+extern "C" {
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_lo;   /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_hi;   /* unixlib.cpp */
+__attribute__((visibility("hidden"), used)) int (*tt_next_sigprocmask_ptr)(int, const sigset_t *, sigset_t *);
+}
+#endif
 /* before main (fork's caller may be a signal handler, where dlsym is not allowed), or for a library's constructor */
 __attribute__((constructor)) static void load_blocked_calls(void)
 {
@@ -3281,6 +3288,9 @@ __attribute__((constructor)) static void load_blocked_calls(void)
 #define X(name) next_##name = (decltype(next_##name))dlsym(RTLD_NEXT, #name);
     TT_MASK_CALLS(X)
 #undef X
+#ifdef __x86_64__
+    __atomic_store_n(&tt_next_sigprocmask_ptr, next_sigprocmask, __ATOMIC_RELEASE);
+#endif
 }
 #define X(ret, name, params, args, ex) \
     extern "C" ret (name) params ex { if (!next_##name) load_blocked_calls(); touch_stack(1); return next_##name args; }
@@ -3311,24 +3321,13 @@ TT_PAGE_CALLS(X)
 #define TT_UNBLOCK_SIGSYS(m) sigdelset(&(m), SIGSYS)
 #endif
 #ifdef __x86_64__
-extern "C" {
-__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_lo;   /* unixlib.cpp */
-__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_hi;   /* unixlib.cpp */
-__attribute__((visibility("hidden"), used)) int (*tt_next_sigprocmask_ptr)(int, const sigset_t *, sigset_t *);
-__attribute__((visibility("hidden"), used, noinline)) int tt_sigprocmask_slow(int how, const sigset_t *set, sigset_t *old) noexcept
+extern "C" __attribute__((visibility("hidden"), used, noinline)) int tt_sigprocmask_slow(int how, const sigset_t *set, sigset_t *old) noexcept
 {
     sigset_t most;
     if (!next_sigprocmask) load_blocked_calls();
-    tt_next_sigprocmask_ptr = next_sigprocmask;
     touch_stack(1);
     if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; }
     return next_sigprocmask(how, set, old);
-}
-__attribute__((constructor)) static void init_sigprocmask_ptr(void)
-{
-    if (!next_sigprocmask) load_blocked_calls();
-    __atomic_store_n(&tt_next_sigprocmask_ptr, next_sigprocmask, __ATOMIC_RELEASE);
-}
 }
 /* True tail-jump for ntdll.so callers (immune to -mincoming-stack-boundary=3 realignment) so libc/hook sees ntdll.so RA. */
 __asm__(
