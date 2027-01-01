@@ -2024,7 +2024,7 @@ template <class F> void session_notify(Session *s, F f)
         AudioCbState<IAudioSessionEvents>::run_cleanup_handoff(st, &st_end, &st_undo);
     })) session_release(s);
 }
-[[gnu::noinline]] void session_volume_changed(Session *s, const GUID *ctx)
+[[gnu::noinline]] void WINAPI session_volume_changed(Session *s, const GUID *ctx)
 {
     GUID g = ctx ? *ctx : GUID_NULL_;
     float v; bool m;
@@ -2529,6 +2529,12 @@ public:
             if (n > first) memcpy(ring_, staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
         }
     }
+    static __attribute__((noinline, cold)) void clear_getbuf_pending(void *p)
+    {
+        auto *c = static_cast<AudioClient *>(p);
+        ClientGuard l(c->lock_);
+        c->getbuf_pending_ = false;
+    }
     HRESULT WINAPI TT_NOSP __attribute__((noinline)) get_buffer(UINT32 n, BYTE **data)
     {
         if (__builtin_expect(!data, 0)) return E_POINTER;
@@ -2548,7 +2554,10 @@ public:
             getbuf_ptr_ = p;
             getbuf_pending_ = true; getbuf_frames_ = n;
         }
-        *data = p;   /* the program's memory: never under lock_ (a bad pointer must raise an ordinary exception) */
+        {
+            tt::UnwindUndo pending_undo(this, clear_getbuf_pending);
+            *data = p;   /* the program's memory: never under lock_ (a bad pointer must raise an ordinary exception) */
+        }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP __attribute__((noinline)) release_buffer(UINT32 n, DWORD flags)
@@ -2617,11 +2626,17 @@ public:
             }
         }
         if (__builtin_expect(hr == AUDCLNT_E_OUT_OF_ORDER, 0)) return hr;   /* outputs other than data stay untouched, like Windows */
-        *frames = ofr;
-        if (hr != S_OK) return hr;
-        *data = od; *flags = ofl;
-        if (devpos) *devpos = odev;
-        if (qpcpos) *qpcpos = oqpc;
+        if (hr != S_OK) {
+            *frames = ofr;
+            return hr;
+        }
+        {
+            tt::UnwindUndo pending_undo(this, clear_getbuf_pending);
+            *frames = ofr;
+            *data = od; *flags = ofl;
+            if (devpos) *devpos = odev;
+            if (qpcpos) *qpcpos = oqpc;
+        }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP cap_release_buffer(UINT32 n)
@@ -3953,7 +3968,7 @@ class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
         if (!s) { session_addref(s_); s = s_; }
         return s;
     }
-    [[gnu::noinline]] HRESULT WINAPI set_master_vol_impl(float v, const GUID *ctx)
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP set_master_vol_impl(float v, const GUID *ctx)
     {
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
@@ -3962,7 +3977,7 @@ class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
         session_volume_changed(s, &g);
         return S_OK;
     }
-    [[gnu::noinline]] HRESULT WINAPI set_mute_impl(BOOL m, const GUID *ctx)
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP set_mute_impl(BOOL m, const GUID *ctx)
     {
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
@@ -4020,7 +4035,7 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
         tt::ScopedLock l(sess_lock);
         return ch_count_locked(s);
     }
-    [[gnu::noinline]] void changed(Session *s, DWORD which, const GUID *ctx)
+    [[gnu::noinline]] void WINAPI changed(Session *s, DWORD which, const GUID *ctx)
     {
         GUID g = ctx ? *ctx : GUID_NULL_;
         UINT32 n;
@@ -4028,7 +4043,7 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
         { tt::ScopedLock l(sess_lock); n = ch_count_locked(s); memcpy(v, s->chvol, sizeof v); }
         session_notify(s, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); GUID gg = g; c->OnChannelVolumeChanged(n, t, which, &gg); });
     }
-    [[gnu::noinline]] HRESULT WINAPI set_channel_vol_impl(UINT32 i, float v, const GUID *ctx)
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP set_channel_vol_impl(UINT32 i, float v, const GUID *ctx)
     {
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
@@ -4042,7 +4057,7 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
         changed(s, i, &g);
         return S_OK;
     }
-    [[gnu::noinline]] HRESULT WINAPI set_all_vols_impl(UINT32 n, const float *v, const GUID *ctx)
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP set_all_vols_impl(UINT32 n, const float *v, const GUID *ctx)
     {
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;

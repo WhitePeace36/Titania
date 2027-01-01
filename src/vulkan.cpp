@@ -75,8 +75,8 @@ extern __thread bool tt_unwind_ending;
 #include "vulkan32.h"
 
 struct vk_nosuspend {
-    vk_nosuspend() { tt_nosuspend_enter(); }
-    ~vk_nosuspend() { tt_nosuspend_leave(); }
+    __attribute__((always_inline)) vk_nosuspend() { tt_nosuspend_enter(); }
+    __attribute__((always_inline)) ~vk_nosuspend() { tt_nosuspend_leave(); }
 };
 /* Zero-syscall, non-clamped page probes (safe for both guest pointers and host-stack internal callers on i386). */
 static inline bool vk_can_read(const void *p, size_t n)
@@ -1921,7 +1921,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesK
     if (surface_is_windowless(s)) return VK_ERROR_SURFACE_LOST_KHR;
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     VkSurfaceCapabilitiesKHR local_c = {};
-    VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(pd, s, &local_c);
+    VkResult r;
+    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(pd, s, &local_c); }
     if (r == VK_SUCCESS) {
         fix_extent(pd, s, &local_c);
         if (!tt_poke_copy(c, &local_c, sizeof local_c)) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -1993,7 +1994,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2
     if (!vk_can_write(c, sizeof *c) || !tt_peek_copy(&c_in, c, sizeof c_in) || !vk_pnext_writable(c_in.pNext))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (surface_is_windowless(info_copy.surface)) return VK_ERROR_SURFACE_LOST_KHR;
-    VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilities2KHR, __ATOMIC_ACQUIRE)(pd, info, c);
+    VkResult r;
+    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilities2KHR, __ATOMIC_ACQUIRE)(pd, info, c); }
     if (r == VK_SUCCESS) {
         VkSurfaceCapabilities2KHR c_local = {};
         if (!tt_peek_copy(&c_local, c, sizeof c_local)) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2448,7 +2450,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
     w->cb = (void *)c.pfnUserCallback; w->user = c.pUserData; w->next = NULL;
     c.pfnUserCallback = utils_tramp; c.pUserData = w;
     VkDebugUtilsMessengerEXT handle = VK_NULL_HANDLE;
-    VkResult r = __atomic_load_n(&tt_real_vkCreateDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)(i, &c, NULL, &handle);
+    VkResult r;
+    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkCreateDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)(i, &c, NULL, &handle); }
     if (r == VK_SUCCESS) {
         bool tracked = false;
         uint64_t my_gen = 0;
@@ -2462,7 +2465,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
             }
         }
         if (!tracked) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(i, handle, NULL); }
             free(w);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -2480,7 +2483,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugUtilsMessengerEXT(VkInstan
                 }
             }
             if (removed) {
-                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(i, handle, NULL); }
                 free(w);
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2501,7 +2504,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDebugUtilsMessengerEXT(VkInstance 
         }
     }
     if (!w) return;
-    if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) dfn(i, m, NULL);
+    if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugUtilsMessengerEXT, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(i, m, NULL); }
     free(w);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstance i, const VkDebugReportCallbackCreateInfoEXT *ci, const VkAllocationCallbacks *a, VkDebugReportCallbackEXT *out)
@@ -2514,7 +2517,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
     w->cb = (void *)c.pfnCallback; w->user = c.pUserData; w->next = NULL;
     c.pfnCallback = report_tramp; c.pUserData = w;
     VkDebugReportCallbackEXT handle = VK_NULL_HANDLE;
-    VkResult r = __atomic_load_n(&tt_real_vkCreateDebugReportCallbackEXT, __ATOMIC_ACQUIRE)(i, &c, NULL, &handle);
+    VkResult r;
+    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkCreateDebugReportCallbackEXT, __ATOMIC_ACQUIRE)(i, &c, NULL, &handle); }
     if (r == VK_SUCCESS) {
         bool tracked = false;
         uint64_t my_gen = 0;
@@ -2528,7 +2532,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
             }
         }
         if (!tracked) {
-            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(i, handle, NULL); }
             free(w);
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
@@ -2546,7 +2550,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDebugReportCallbackEXT(VkInstan
                 }
             }
             if (removed) {
-                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, handle, NULL);
+                if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(i, handle, NULL); }
                 free(w);
             }
             return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -2567,7 +2571,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDebugReportCallbackEXT(VkInstance 
         }
     }
     if (!w) return;
-    if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) dfn(i, m, NULL);
+    if (auto dfn = __atomic_load_n(&tt_real_vkDestroyDebugReportCallbackEXT, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(i, m, NULL); }
     free(w);
 }
 
@@ -2966,7 +2970,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
         *tail = after_last;
     }
     VkInstance inst = VK_NULL_HANDLE;
-    VkResult r = __atomic_load_n(&tt_real_vkCreateInstance, __ATOMIC_ACQUIRE)(&c, NULL, &inst);
+    VkResult r;
+    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkCreateInstance, __ATOMIC_ACQUIRE)(&c, NULL, &inst); }
     free(exts);
     if (r == VK_SUCCESS) {
         const uint8_t d3d = !strncmp(eng_buf, "vkd3d", 5) ? 2 : !strcmp(eng_buf, "DXVK") ? 1 : 0;
@@ -4508,7 +4513,7 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
             if (kmt_h && ext_transfer_kmt_locked(m, ext_mem_imp_kmts(), kmt_h)) kmt_h = 0;
         }
     }
-    __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
+    { vk_nosuspend ns; __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL); }
     if (drop_imp_fd >= 0) close(drop_imp_fd);
     ext_drop_nt_obj(drop_nt, drop_nt_pinned);
     ext_drop_nt_obj(drop_nt_km, drop_nt_km_pinned);
@@ -4726,7 +4731,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySemaphore(VkDevice dev, VkSemaphor
             if (kmt_h && ext_transfer_kmt_locked(m, ext_sem_imp_kmts(), kmt_h)) kmt_h = 0;
         }
     }
-    __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)(dev, sem, NULL);
+    { vk_nosuspend ns; __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)(dev, sem, NULL); }
     if (drop_imp_fd >= 0) close(drop_imp_fd);
     ext_drop_nt_obj(drop_nt, drop_nt_pinned);
     if (drop_imp_pin) tt_object_handle_unpin(drop_imp_pin);
@@ -4882,7 +4887,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
             if (kmt_h && ext_transfer_kmt_locked(m, ext_fence_imp_kmts(), kmt_h)) kmt_h = 0;
         }
     }
-    __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, fence, NULL);
+    { vk_nosuspend ns; __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)(dev, fence, NULL); }
     if (drop_imp_fd >= 0) close(drop_imp_fd);
     ext_drop_nt_obj(drop_nt, drop_nt_pinned);
     if (drop_imp_pin) tt_object_handle_unpin(drop_imp_pin);
@@ -9158,7 +9163,7 @@ static __attribute__((noinline, cold)) VkResult wsi_unseen_present(VkQueue q, co
         return res;
     };
     VkResult r = wsi_lost_present(q, pi, false, VK_SUCCESS, false);
-    if (r == VK_SUCCESS) r = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE)(q);   /* an image is given back only when nothing uses it any more */
+    if (r == VK_SUCCESS) { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE)(q); }   /* an image is given back only when nothing uses it any more */
     if (r != VK_SUCCESS) return write_res(r);
     __atomic_store_n(&wsi_any_unseen, true, __ATOMIC_RELAXED);
     VkDevice dev = VK_NULL_HANDLE;
@@ -10457,8 +10462,10 @@ static VkResult wsi_local_acquire(VkDevice dev, VkSwapchainKHR s, uint64_t timeo
         if (ai) {
             VkAcquireNextImageInfoKHR c = *ai;
             c.timeout = slice;
+            vk_nosuspend ns;
             return __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, &c, idx);
         }
+        vk_nosuspend ns;
         return __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, slice, sem, fence, idx);
     };
     const uint64_t slice_max = 50000000ull;   /* 50 ms */
@@ -11272,8 +11279,10 @@ static __attribute__((noinline)) VkResult wsi_local_wait_present_sysv(VkDevice d
         if (wi) {
             VkPresentWait2InfoKHR c = *wi;
             c.timeout = slice;
+            vk_nosuspend ns;
             return __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, &c);
         }
+        vk_nosuspend ns;
         return __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, slice);
     };
     if (wi) { timeout = wi->timeout; id = wi->presentId; }
@@ -11328,7 +11337,9 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_wait_present(VkDe
 }
 static VKT_WINAPI __attribute__((noinline, cold)) VkResult wsi_local_wait_present2_null(VkDevice dev, VkSwapchainKHR s)
 {
-    return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL));
+    VkResult r;
+    { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL); }
+    return wsi_wait_result("vkWaitForPresent2KHR", r);
 }
 static VKT_WINAPI __attribute__((noinline)) VkResult wsi_wait_present_remote_or_local(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
@@ -11340,7 +11351,11 @@ static VKT_WINAPI __attribute__((noinline)) VkResult wsi_wait_present2_remote_or
 {
     rswap_ref r = rswap_of(s, dev);
     if (!r) {
-        if (!wi) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL));
+        if (!wi) {
+            VkResult res;
+            { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, NULL); }
+            return wsi_wait_result("vkWaitForPresent2KHR", res);
+        }
         return wsi_wait_result("vkWaitForPresent2KHR", wsi_local_wait_present_sysv(dev, s, 0, wi->timeout, wi));
     }
     if (!wi) return VK_SUCCESS;
@@ -11421,7 +11436,11 @@ static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevic
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
     rswap_ref r = rswap_of(s, dev);
-    if (!r) return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size));
+    if (!r) {
+        VkResult res;
+        { vk_nosuspend ns; res = __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size); }
+        return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", res);
+    }
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
@@ -11494,7 +11513,11 @@ static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainTimingPropertiesE
         return wsi_timing_props_remote_or_local(dev, s, props, counter);
     return wsi_local_timing_props(dev, s, props, counter);
 }
-static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_local_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
+{
+    return wsi_swapchain_time_domains(dev, s, props, counter);
+}
+static VKT_WINAPI __attribute__((noinline)) VkResult wsi_time_domains_remote_or_local(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
 {
     rswap_ref r = rswap_of(s, dev);
     if (!r) return wsi_swapchain_time_domains(dev, s, props, counter);
@@ -11535,6 +11558,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(V
     if (pin.pTimeDomainIds && !tt_poke_copy(pin.pTimeDomainIds, &dom_id, sizeof dom_id)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!tt_poke_copy(&props->timeDomainCount, &one, sizeof one)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     return VK_SUCCESS;
+}
+static VKT_WINAPI TT_NOSP VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
+{
+    if (__builtin_expect(__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) != 0 && s != VK_NULL_HANDLE, 0))
+        return wsi_time_domains_remote_or_local(dev, s, props, counter);
+    return wsi_local_time_domains(dev, s, props, counter);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
 {

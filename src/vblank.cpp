@@ -195,11 +195,12 @@ slot *slot_for(void *output, int mhz)
     slot *s = find_slot(output);
     if (s && __atomic_load_n(&s->mode_mhz, __ATOMIC_RELAXED) == mhz) return s;
     bool rebased = false;
-    pthread_mutex_lock(&write_lock);
-    s = find_slot(output);
-    if (!s) s = claim_slot(output, mhz);
-    if (s && s->mode_mhz != mhz) { rebase_mode(s, mhz, mono_ns()); rebased = true; }
-    pthread_mutex_unlock(&write_lock);
+    {
+        tt::ScopedLock l(write_lock);
+        s = find_slot(output);
+        if (!s) s = claim_slot(output, mhz);
+        if (s && s->mode_mhz != mhz) { rebase_mode(s, mhz, mono_ns()); rebased = true; }
+    }
     if (rebased) { wake_waiters(); tt_wl_pres_rearm_now(true); }
     return s;
 }
@@ -218,20 +219,21 @@ void tt_vblank_remove(void *output)
 {
     if (!output) return;
     bool removed = false;
-    pthread_mutex_lock(&write_lock);
-    if (slot *s = find_slot(output)) {
-        write_begin(s);
-        __atomic_store_n(&s->output, (void *)nullptr, __ATOMIC_RELAXED);
-        s->anchored = s->vsync_seen = false;
-        s->anchor_ns = 0; s->anchor_count = s->floor_count = s->anchor_msc = 0;
-        s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
-        s->period_ns = mhz_period(60000);
-        s->mode_mhz = 60000;
-        __atomic_store_n(&s->used, false, __ATOMIC_RELEASE);
-        write_end(s);
-        removed = true;
+    {
+        tt::ScopedLock l(write_lock);
+        if (slot *s = find_slot(output)) {
+            write_begin(s);
+            __atomic_store_n(&s->output, (void *)nullptr, __ATOMIC_RELAXED);
+            s->anchored = s->vsync_seen = false;
+            s->anchor_ns = 0; s->anchor_count = s->floor_count = s->anchor_msc = 0;
+            s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
+            s->period_ns = mhz_period(60000);
+            s->mode_mhz = 60000;
+            __atomic_store_n(&s->used, false, __ATOMIC_RELEASE);
+            write_end(s);
+            removed = true;
+        }
     }
-    pthread_mutex_unlock(&write_lock);
     __atomic_add_fetch(&vblank_snap_gen, 1u, __ATOMIC_RELEASE);
     if (removed) wake_waiters();
 }
@@ -240,13 +242,14 @@ void tt_vblank_remove(void *output)
  * its counter go on as they are */
 void tt_vblank_test_forget(void *output)
 {
-    pthread_mutex_lock(&write_lock);
-    if (slot *s = find_slot(output)) {
-        write_begin(s);
-        s->anchored = s->vsync_seen = false; s->anchor_msc = 0; s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
-        write_end(s);
+    {
+        tt::ScopedLock l(write_lock);
+        if (slot *s = find_slot(output)) {
+            write_begin(s);
+            s->anchored = s->vsync_seen = false; s->anchor_msc = 0; s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
+            write_end(s);
+        }
     }
-    pthread_mutex_unlock(&write_lock);
     __atomic_add_fetch(&vblank_snap_gen, 1u, __ATOMIC_RELEASE);
     tt_wl_pres_rearm_now(true);
 }
@@ -260,68 +263,69 @@ void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t m
      * Bug: a refresh of 1 ns was taken, DwmFlush returned at once (a busy loop) and the rate
      * overflowed an int. */
     if (refresh_ns < min_period_ns || refresh_ns > max_period_ns) refresh_ns = 0;
-    pthread_mutex_lock(&write_lock);
-    int64_t now = mono_ns();
-    slot *s = find_slot(output);
-    if (!s) s = claim_slot(output, mhz);
-    if (!s) { pthread_mutex_unlock(&write_lock); return; }
-    if (s->mode_mhz != mhz) rebase_mode(s, mhz, now);
-    snapshot old; read_slot(s, &old);
-    int64_t op = old.period_ns, np = refresh_ns > 0 ? refresh_ns : op;
-    /* once an output sent vsync-aligned feedback, presents without the flag are tearing (async)
-     * flips at arbitrary times: they count as presents but do not move the grid */
-    bool anchor = vsync || !s->vsync_seen;
-    /* Bug: with VRR each feedback (four a second) moved the grid to wherever that frame fell: a program paced by
-     * DwmFlush or D3DKMTWaitForVerticalBlankEvent waited 8.1 to 8.4 ms instead of 6.06 there (165 Hz) */
-    if (!constant) anchor = false;
-    if (ns < 0 || ns > now + max_period_ns) anchor = false;             /* not this clock's time: no vblank of ours */
-    if (anchor && old.anchored && ns < old.anchor_ns) anchor = false;   /* out of order: keep the newer anchor */
-    int64_t pres = ns > now ? now : ns;
-    uint64_t count = 0, new_msc = msc, seen_floor = old.floor_count; int64_t frac = 0;
-    if (anchor) {
-        int64_t d = ns - old.anchor_ns;
-        if (!old.anchored) {
-            /* continue the counter readers saw on the unanchored grid */
-            int64_t c = (int64_t)old.anchor_count + floor_div(d, op);
-            count = c > 0 ? (uint64_t)c : 0;
-        } else if (msc && s->anchor_msc && msc >= s->anchor_msc && msc - s->anchor_msc < (1ull << 40)) count = old.anchor_count + (msc - s->anchor_msc);
-        else if (vsync) count = old.anchor_count + (uint64_t)((d + op / 2) / op);   /* vblanks: whole periods apart, with jitter */
-        else {
-            /* presents at arbitrary times (an output that never flags vsync): whole periods count,
-             * the rest is carried to the next anchor.
-             * Bug: the rounded difference was 0 for anchors less than half a period apart, so
-             * with feedback faster than twice the refresh rate the counter stood still. */
-            int64_t t = d + s->frac_ns;
-            count = old.anchor_count + (uint64_t)(t / op); frac = t % op;
+    {
+        tt::ScopedLock l(write_lock);
+        int64_t now = mono_ns();
+        slot *s = find_slot(output);
+        if (!s) s = claim_slot(output, mhz);
+        if (!s) return;
+        if (s->mode_mhz != mhz) rebase_mode(s, mhz, now);
+        snapshot old; read_slot(s, &old);
+        int64_t op = old.period_ns, np = refresh_ns > 0 ? refresh_ns : op;
+        /* once an output sent vsync-aligned feedback, presents without the flag are tearing (async)
+         * flips at arbitrary times: they count as presents but do not move the grid */
+        bool anchor = vsync || !s->vsync_seen;
+        /* Bug: with VRR each feedback (four a second) moved the grid to wherever that frame fell: a program paced by
+         * DwmFlush or D3DKMTWaitForVerticalBlankEvent waited 8.1 to 8.4 ms instead of 6.06 there (165 Hz) */
+        if (!constant) anchor = false;
+        if (ns < 0 || ns > now + max_period_ns) anchor = false;             /* not this clock's time: no vblank of ours */
+        if (anchor && old.anchored && ns < old.anchor_ns) anchor = false;   /* out of order: keep the newer anchor */
+        int64_t pres = ns > now ? now : ns;
+        uint64_t count = 0, new_msc = msc, seen_floor = old.floor_count; int64_t frac = 0;
+        if (anchor) {
+            int64_t d = ns - old.anchor_ns;
+            if (!old.anchored) {
+                /* continue the counter readers saw on the unanchored grid */
+                int64_t c = (int64_t)old.anchor_count + floor_div(d, op);
+                count = c > 0 ? (uint64_t)c : 0;
+            } else if (msc && s->anchor_msc && msc >= s->anchor_msc && msc - s->anchor_msc < (1ull << 40)) count = old.anchor_count + (msc - s->anchor_msc);
+            else if (vsync) count = old.anchor_count + (uint64_t)((d + op / 2) / op);   /* vblanks: whole periods apart, with jitter */
+            else {
+                /* presents at arbitrary times (an output that never flags vsync): whole periods count,
+                 * the rest is carried to the next anchor.
+                 * Bug: the rounded difference was 0 for anchors less than half a period apart, so
+                 * with feedback faster than twice the refresh rate the counter stood still. */
+                int64_t t = d + s->frac_ns;
+                count = old.anchor_count + (uint64_t)(t / op); frac = t % op;
+            }
+            /* a timestamp ahead of now (a predicted present): the same grid, anchored at its last
+             * vblank at or before now.
+             * Bug: with the anchor in the future, readers got the count at the anchor minus the
+             * periods until then, less than they had seen before. */
+            if (ns > now) {
+                uint64_t j = (uint64_t)((ns - now + np - 1) / np);
+                ns -= (int64_t)j * np;
+                count = count > j ? count - j : 0;
+                new_msc = msc > j ? msc - j : 0;
+            }
+            /* readers may already have seen the old grid's count for now; the new grid (another phase,
+             * another period) must not report less at now */
+            uint64_t seen = old.anchor_count + (uint64_t)floor_div(now - old.anchor_ns, op);   /* anchors are never ahead of now */
+            if (seen < old.floor_count) seen = old.floor_count;
+            uint64_t k_now = (uint64_t)floor_div(now - ns, np);
+            if (count + k_now < seen) { count = seen - k_now; frac = 0; }
+            seen_floor = seen;
         }
-        /* a timestamp ahead of now (a predicted present): the same grid, anchored at its last
-         * vblank at or before now.
-         * Bug: with the anchor in the future, readers got the count at the anchor minus the
-         * periods until then, less than they had seen before. */
-        if (ns > now) {
-            uint64_t j = (uint64_t)((ns - now + np - 1) / np);
-            ns -= (int64_t)j * np;
-            count = count > j ? count - j : 0;
-            new_msc = msc > j ? msc - j : 0;
+        write_begin(s);
+        if (vsync) s->vsync_seen = true;
+        if (anchor) {
+            s->anchored = true; s->anchor_ns = ns; s->anchor_count = count; s->anchor_msc = new_msc; s->frac_ns = frac;
+            s->period_ns = np; s->floor_count = seen_floor;
         }
-        /* readers may already have seen the old grid's count for now; the new grid (another phase,
-         * another period) must not report less at now */
-        uint64_t seen = old.anchor_count + (uint64_t)floor_div(now - old.anchor_ns, op);   /* anchors are never ahead of now */
-        if (seen < old.floor_count) seen = old.floor_count;
-        uint64_t k_now = (uint64_t)floor_div(now - ns, np);
-        if (count + k_now < seen) { count = seen - k_now; frac = 0; }
-        seen_floor = seen;
+        if (pres > s->present_ns) s->present_ns = pres;
+        s->presents++;
+        write_end(s);
     }
-    write_begin(s);
-    if (vsync) s->vsync_seen = true;
-    if (anchor) {
-        s->anchored = true; s->anchor_ns = ns; s->anchor_count = count; s->anchor_msc = new_msc; s->frac_ns = frac;
-        s->period_ns = np; s->floor_count = seen_floor;
-    }
-    if (pres > s->present_ns) s->present_ns = pres;
-    s->presents++;
-    write_end(s);
-    pthread_mutex_unlock(&write_lock);
     wake_waiters();
 }
 
@@ -516,7 +520,7 @@ static void vblank_warm_snap(int mon)
     vblank_vtiming(mon, 0, &va, &vt);
     slot *sl = slot_for(out, mhz);
     if (sl && vt > va) {
-        pthread_mutex_lock(&write_lock);
+        tt::ScopedLock l(write_lock);
         ScanlineSnap &sn = scanline_snap[mon];
         uint32_t sq = __atomic_load_n(&sn.seq, __ATOMIC_RELAXED);
         __atomic_store_n(&sn.seq, sq + 1u, __ATOMIC_RELAXED);
@@ -528,7 +532,6 @@ static void vblank_warm_snap(int mon)
         sn.vtotal = vt;
         sn.sl = sl;
         __atomic_store_n(&sn.seq, sq + 2u, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&write_lock);
     }
 }
 

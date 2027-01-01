@@ -725,7 +725,7 @@ void *motor_thread(void *)
 }
 bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is no such thread */
 {
-    pthread_mutex_lock(&motor.lock);
+    tt::ScopedLock l(motor.lock);
     if (!motor.started) {
         pthread_t th;
         if (!pthread_create(&th, nullptr, motor_thread, nullptr)) { pthread_detach(th); motor.started = true; }
@@ -741,7 +741,6 @@ bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is n
             pthread_cond_signal(&motor.cond);
         }
     }
-    pthread_mutex_unlock(&motor.lock);
     return ok;
 }
 /* the pad's vibration changed (xi.lock held): dropped when the motors already have it, else left to the input thread
@@ -1249,21 +1248,22 @@ void open_device(const std::string &path,
     sync_evdev(*p, nullptr, true);
     if (!p->synthetic || xinput_sysfs_root()) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     RumbleJobs rjobs;
-    pthread_mutex_lock(&xi.lock);
-    if (!tt::try_vec_grow(xi.pads, xi.pads.size() + 1u)) {
-        pthread_mutex_unlock(&xi.lock);
-        free_pad(p);
-        return;
+    {
+        tt::ScopedLock l(xi.lock);
+        if (!tt::try_vec_grow(xi.pads, xi.pads.size() + 1u)) {
+            l.unlock();
+            free_pad(p);
+            return;
+        }
+        apply_filter_locked(pol, std::move(src), rjobs);
+        if (!p->hidden) assign_slot_locked(p, rjobs);
+        p->id = ++xi.next_id;
+        commit(*p, false);
+        if (p->slot >= 0) publish(p->slot);   /* commit publishes only a change */
+        xi.pads.push_back(p);
+        publish_filter_meta_locked();
+        if (!p->hidden) notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
     }
-    apply_filter_locked(pol, std::move(src), rjobs);
-    if (!p->hidden) assign_slot_locked(p, rjobs);
-    p->id = ++xi.next_id;
-    commit(*p, false);
-    if (p->slot >= 0) publish(p->slot);   /* commit publishes only a change */
-    xi.pads.push_back(p);
-    publish_filter_meta_locked();
-    if (!p->hidden) notify(*p, TT_JOY_ADDED, p->keys.test(BTN_GAMEPAD) ? 1 : 0, 0);   /* code: a gamepad (raw input usage 5) */
-    pthread_mutex_unlock(&xi.lock);
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
     TT_TRACE("xinput: %s \"%s\" (%04x:%04x%s%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product,
              p->ff ? ", rumble" : "", p->hidden ? ", hidden" : "", p->slot);
@@ -1947,14 +1947,13 @@ void *battery_thread(void *)
 }
 void bat_kick()   /* no lock held */
 {
-    pthread_mutex_lock(&bat.lock);
+    tt::ScopedLock l(bat.lock);
     bat.wake = true;
     if (!bat.started) {
         pthread_t th;
         if (!pthread_create(&th, nullptr, battery_thread, nullptr)) { pthread_detach(th); bat.started = true; }
     }
     pthread_cond_signal(&bat.cond);
-    pthread_mutex_unlock(&bat.lock);
 }
 }
 

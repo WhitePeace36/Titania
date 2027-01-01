@@ -414,12 +414,13 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
         }
     }
     if (wCategory == WTI_STATUS) {
-        pthread_mutex_lock(&g_wt_mu);
-        UINT nctx = (UINT)g_contexts.size();
-        UINT nsys = 0;
-        for (const auto *c : g_contexts) if (c->ctx.lcOptions & CXO_SYSTEM) nsys++;
-        UINT nmgr = (UINT)g_managers.size();
-        pthread_mutex_unlock(&g_wt_mu);
+        UINT nctx = 0, nsys = 0, nmgr = 0;
+        {
+            tt::ScopedLock lk(g_wt_mu);
+            nctx = (UINT)g_contexts.size();
+            for (const auto *c : g_contexts) if (c->ctx.lcOptions & CXO_SYSTEM) nsys++;
+            nmgr = (UINT)g_managers.size();
+        }
         switch (nIndex) {
         case 1: return wt_copy_val<UINT>(nctx, lpOutput);
         case 2: return wt_copy_val<UINT>(nsys, lpOutput);
@@ -505,9 +506,11 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
         }
     }
     if (wCategory >= WTI_CURSORS && wCategory < WTI_CURSORS + 3) {
-        pthread_mutex_lock(&g_wt_mu);
-        CursorState c = g_cursors[wCategory - WTI_CURSORS];
-        pthread_mutex_unlock(&g_wt_mu);
+        CursorState c;
+        {
+            tt::ScopedLock lk(g_wt_mu);
+            c = g_cursors[wCategory - WTI_CURSORS];
+        }
         switch (nIndex) {
         case 1: return wt_copy_str(wide, c.name, lpOutput);
         case 2: return wt_copy_val(c.active, lpOutput);
@@ -542,22 +545,23 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
     ContextState *st = tt::try_alloc_probe(sizeof(ContextState) + q_chunk + 16u * sizeof(void *))
         ? new (std::nothrow) ContextState() : nullptr;
     if (!st) return nullptr;
-    pthread_mutex_lock(&g_wt_mu);
-    if (!tt::try_vec_grow(g_contexts, g_contexts.size() + 1)) {
-        pthread_mutex_unlock(&g_wt_mu);
-        delete st;
-        return nullptr;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        if (!tt::try_vec_grow(g_contexts, g_contexts.size() + 1)) {
+            lk.unlock();
+            delete st;
+            return nullptr;
+        }
+        st->handle = (HCTX)(uintptr_t)(g_next_hctx++);
+        st->owner = hWnd;
+        st->ctx = *lc;
+        if (st->ctx.lcMsgBase == 0) st->ctx.lcMsgBase = WT_DEFBASE;
+        if (st->ctx.lcPktRate == 0) st->ctx.lcPktRate = 133;
+        st->enabled = fEnable != 0;
+        st->ctx.lcStatus = st->enabled ? CXS_ONTOP : CXS_DISABLED;
+        st->queue_cap = 50;
+        g_contexts.push_back(st);
     }
-    st->handle = (HCTX)(uintptr_t)(g_next_hctx++);
-    st->owner = hWnd;
-    st->ctx = *lc;
-    if (st->ctx.lcMsgBase == 0) st->ctx.lcMsgBase = WT_DEFBASE;
-    if (st->ctx.lcPktRate == 0) st->ctx.lcPktRate = 133;
-    st->enabled = fEnable != 0;
-    st->ctx.lcStatus = st->enabled ? CXS_ONTOP : CXS_DISABLED;
-    st->queue_cap = 50;
-    g_contexts.push_back(st);
-    pthread_mutex_unlock(&g_wt_mu);
     return st->handle;
 }
 
@@ -590,28 +594,31 @@ static WINAPI HCTX tt_WTOpenW(HWND hWnd, LOGCONTEXTW *lpLogCtx, BOOL fEnable)
 
 static WINAPI BOOL tt_WTClose(HCTX hCtx)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    for (auto it = g_contexts.begin(); it != g_contexts.end(); ++it) {
-        if ((*it)->handle == hCtx) {
-            delete *it;
-            g_contexts.erase(it);
-            pthread_mutex_unlock(&g_wt_mu);
-            return TRUE;
+    ContextState *dead = nullptr;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        for (auto it = g_contexts.begin(); it != g_contexts.end(); ++it) {
+            if ((*it)->handle == hCtx) {
+                dead = *it;
+                g_contexts.erase(it);
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&g_wt_mu);
-    return FALSE;
+    delete dead;
+    return dead != nullptr ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_WTGetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
 {
     if (!lpLogCtx || !tt_mem_writable(lpLogCtx, sizeof(LOGCONTEXTA))) return FALSE;
     LOGCONTEXTW w{};
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    w = st->ctx;
-    pthread_mutex_unlock(&g_wt_mu);
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return FALSE;
+        w = st->ctx;
+    }
     LOGCONTEXTA a{};
     ctx_w_to_a(w, a);
     if (!tt_mem_writable(lpLogCtx, sizeof(a))) return FALSE;
@@ -623,11 +630,12 @@ static WINAPI BOOL tt_WTGetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
 {
     if (!lpLogCtx || !tt_mem_writable(lpLogCtx, sizeof(LOGCONTEXTW))) return FALSE;
     LOGCONTEXTW w{};
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    w = st->ctx;
-    pthread_mutex_unlock(&g_wt_mu);
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return FALSE;
+        w = st->ctx;
+    }
     if (!tt_mem_writable(lpLogCtx, sizeof(w))) return FALSE;
     memcpy(lpLogCtx, &w, sizeof(w));
     return TRUE;
@@ -640,11 +648,10 @@ static WINAPI BOOL tt_WTSetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
     memcpy(&a, lpLogCtx, sizeof(a));
     LOGCONTEXTW w{};
     ctx_a_to_w(a, w);
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    if (!st) return FALSE;
     st->ctx = w;
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -653,31 +660,29 @@ static WINAPI BOOL tt_WTSetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
     if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTW))) return FALSE;
     LOGCONTEXTW w{};
     memcpy(&w, lpLogCtx, sizeof(w));
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    if (!st) return FALSE;
     st->ctx = w;
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTEnable(HCTX hCtx, BOOL fEnable)
 {
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    if (!st) return FALSE;
     st->enabled = fEnable != 0;
     if (st->enabled) st->ctx.lcStatus &= ~CXS_DISABLED;
     else st->ctx.lcStatus |= CXS_DISABLED;
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTOverlap(HCTX hCtx, BOOL fToTop)
 {
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     auto it = std::find_if(g_contexts.begin(), g_contexts.end(), [&](ContextState *c) { return c->handle == hCtx; });
-    if (it == g_contexts.end()) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    if (it == g_contexts.end()) return FALSE;
     ContextState *st = *it;
     if (fToTop) {
         std::rotate(g_contexts.begin(), it, it + 1);
@@ -686,34 +691,29 @@ static WINAPI BOOL tt_WTOverlap(HCTX hCtx, BOOL fToTop)
         std::rotate(it, it + 1, g_contexts.end());
         st->ctx.lcStatus &= ~CXS_ONTOP;
     }
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTConfig(HCTX hCtx, HWND hWnd)
 {
     (void)hWnd;
-    pthread_mutex_lock(&g_wt_mu);
-    bool ok = find_ctx_locked(hCtx) != nullptr;
-    pthread_mutex_unlock(&g_wt_mu);
-    return ok ? TRUE : FALSE;
+    tt::ScopedLock lk(g_wt_mu);
+    return find_ctx_locked(hCtx) != nullptr ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_WTExtGet(HCTX hCtx, UINT wExt, LPVOID lpData)
 {
     (void)wExt; (void)lpData;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     bool ok = find_ctx_locked(hCtx) != nullptr;
-    pthread_mutex_unlock(&g_wt_mu);
     return ok ? FALSE : FALSE;
 }
 
 static WINAPI BOOL tt_WTExtSet(HCTX hCtx, UINT wExt, LPVOID lpData)
 {
     (void)wExt; (void)lpData;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     bool ok = find_ctx_locked(hCtx) != nullptr;
-    pthread_mutex_unlock(&g_wt_mu);
     return ok ? FALSE : FALSE;
 }
 
@@ -721,11 +721,12 @@ static WINAPI BOOL tt_WTSave(HCTX hCtx, LPVOID lpData)
 {
     if (!lpData || !tt_mem_writable(lpData, sizeof(SavedCtxBlob))) return FALSE;
     SavedCtxBlob blob{};
-    pthread_mutex_lock(&g_wt_mu);
-    ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
-    blob = { WTSAVE_MAGIC, st->ctx };
-    pthread_mutex_unlock(&g_wt_mu);
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ContextState *st = find_ctx_locked(hCtx);
+        if (!st) return FALSE;
+        blob = { WTSAVE_MAGIC, st->ctx };
+    }
     if (!tt_mem_writable(lpData, sizeof(blob))) return FALSE;
     memcpy(lpData, &blob, sizeof(blob));
     return TRUE;
@@ -742,22 +743,19 @@ static WINAPI HCTX tt_WTRestore(HWND hWnd, LPVOID lpSaveInfo, BOOL fEnable)
 
 static WINAPI int tt_WTQueueSizeGet(HCTX hCtx)
 {
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
-    int cap = st ? st->queue_cap : 0;
-    pthread_mutex_unlock(&g_wt_mu);
-    return cap;
+    return st ? st->queue_cap : 0;
 }
 
 static WINAPI BOOL tt_WTQueueSizeSet(HCTX hCtx, int nPkts)
 {
     if (nPkts <= 0) return FALSE;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
-    if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    if (!st) return FALSE;
     st->queue_cap = nPkts;
     while ((int)st->queue.size() > nPkts) st->queue.pop_front();
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -913,20 +911,17 @@ static WINAPI int tt_WTDataPeek(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts,
 /* ---- Manager & Hook APIs ---- */
 static WINAPI HMGR tt_WTMgrOpen(HWND hWnd, UINT wMsgBase)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    if (!tt::try_hash_insert_probe(g_managers)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!tt::try_hash_insert_probe(g_managers)) return nullptr;
     HMGR h = (HMGR)(uintptr_t)(g_next_hmgr++);
     g_managers[(uintptr_t)h] = { h, hWnd, wMsgBase };
-    pthread_mutex_unlock(&g_wt_mu);
     return h;
 }
 
 static WINAPI BOOL tt_WTMgrClose(HMGR hMgr)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    bool ok = g_managers.erase((uintptr_t)hMgr) > 0;
-    pthread_mutex_unlock(&g_wt_mu);
-    return ok ? TRUE : FALSE;
+    tt::ScopedLock lk(g_wt_mu);
+    return g_managers.erase((uintptr_t)hMgr) > 0 ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_WTMgrContextEnum(HMGR hMgr, WTENUMPROC lpEnumFunc, LPARAM lParam)
@@ -959,19 +954,19 @@ static WINAPI BOOL tt_WTMgrContextEnum(HMGR hMgr, WTENUMPROC lpEnumFunc, LPARAM 
 
 static WINAPI HWND tt_WTMgrContextOwner(HMGR hMgr, HCTX hCtx)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return nullptr;
     ContextState *st = find_ctx_locked(hCtx);
-    HWND owner = st ? st->owner : nullptr;
-    pthread_mutex_unlock(&g_wt_mu);
-    return owner;
+    return st ? st->owner : nullptr;
 }
 
 static WINAPI HCTX tt_WTMgrDefContext(HMGR hMgr, BOOL fSystem)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    bool ok = g_managers.count((uintptr_t)hMgr) != 0;
-    pthread_mutex_unlock(&g_wt_mu);
+    bool ok = false;
+    {
+        tt::ScopedLock lk(g_wt_mu);
+        ok = g_managers.count((uintptr_t)hMgr) != 0;
+    }
     if (!ok) return nullptr;
     LOGCONTEXTW w = make_default_context(fSystem != 0);
     return wt_open_impl(nullptr, &w, FALSE);
@@ -986,28 +981,25 @@ static WINAPI HCTX tt_WTMgrDefContextEx(HMGR hMgr, UINT wDevice, BOOL fSystem)
 static WINAPI UINT tt_WTMgrDeviceConfig(HMGR hMgr, UINT wDevice, HWND hWnd)
 {
     (void)hWnd;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     bool ok = g_managers.count((uintptr_t)hMgr) != 0;
-    pthread_mutex_unlock(&g_wt_mu);
     return (ok && wDevice == 0) ? 1 : 0;
 }
 
 static WINAPI BOOL tt_WTMgrExt(HMGR hMgr, UINT wExt, LPVOID lpData)
 {
     (void)wExt; (void)lpData;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     bool ok = g_managers.count((uintptr_t)hMgr) != 0;
-    pthread_mutex_unlock(&g_wt_mu);
     return ok ? FALSE : FALSE;
 }
 
 static WINAPI BOOL tt_WTMgrCsrEnable(HMGR hMgr, UINT wCursor, BOOL fEnable)
 {
     if (wCursor >= 3) return FALSE;
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     g_cursors[wCursor].active = fEnable != 0;
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -1023,24 +1015,22 @@ static WINAPI BOOL tt_WTMgrCsrButtonMap(HMGR hMgr, UINT wCursor, BYTE *lpLogBtns
         if (!tt_mem_readable(lpSysBtns, sizeof(sys_map))) return FALSE;
         memcpy(sys_map, lpSysBtns, sizeof(sys_map));
     }
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpLogBtns) memcpy(g_cursors[wCursor].log_btn_map, log_map, sizeof(log_map));
     if (lpSysBtns) memcpy(g_cursors[wCursor].sys_btn_map, sys_map, sizeof(sys_map));
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTMgrCsrPressureBtnMarks(HMGR hMgr, UINT wCursor, DWORD dwNMarks, DWORD dwTMarks)
 {
     if (wCursor >= 3) return FALSE;
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     g_cursors[wCursor].np_marks[0] = dwNMarks & 0xFFFFu;
     g_cursors[wCursor].np_marks[1] = (dwNMarks >> 16) & 0xFFFFu;
     g_cursors[wCursor].tp_marks[0] = dwTMarks & 0xFFFFu;
     g_cursors[wCursor].tp_marks[1] = (dwTMarks >> 16) & 0xFFFFu;
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -1056,11 +1046,10 @@ static WINAPI BOOL tt_WTMgrCsrPressureBtnMarksEx(HMGR hMgr, UINT wCursor, UINT *
         if (!tt_mem_readable(lpTMarks, sizeof(tmarks))) return FALSE;
         memcpy(tmarks, lpTMarks, sizeof(tmarks));
     }
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpNMarks) memcpy(g_cursors[wCursor].np_marks, nmarks, sizeof(nmarks));
     if (lpTMarks) memcpy(g_cursors[wCursor].tp_marks, tmarks, sizeof(tmarks));
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -1076,20 +1065,18 @@ static WINAPI BOOL tt_WTMgrCsrPressureResponse(HMGR hMgr, UINT wCursor, UINT *lp
         if (!tt_mem_readable(lpTResp, sizeof(tresp))) return FALSE;
         memcpy(tresp, lpTResp, sizeof(tresp));
     }
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpNResp) memcpy(g_cursors[wCursor].np_resp, nresp, sizeof(nresp));
     if (lpTResp) memcpy(g_cursors[wCursor].tp_resp, tresp, sizeof(tresp));
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTMgrCsrExt(HMGR hMgr, UINT wCursor, UINT wExt, LPVOID lpData)
 {
     (void)wExt; (void)lpData;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     bool ok = g_managers.count((uintptr_t)hMgr) && wCursor < 3;
-    pthread_mutex_unlock(&g_wt_mu);
     return ok ? FALSE : FALSE;
 }
 
@@ -1099,8 +1086,8 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExA(HMGR hMgr, BOOL fInstall, LPSTR lpsz
     if (fInstall) {
         if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszCfgProc, proc)) return FALSE;
     }
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (fInstall) {
         g_cfg_replace_mod = std::move(mod);
         g_cfg_replace_proc = std::move(proc);
@@ -1108,7 +1095,6 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExA(HMGR hMgr, BOOL fInstall, LPSTR lpsz
         g_cfg_replace_mod.clear();
         g_cfg_replace_proc.clear();
     }
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -1118,8 +1104,8 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExW(HMGR hMgr, BOOL fInstall, LPWSTR lps
     if (fInstall) {
         if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszCfgProc, proc)) return FALSE;
     }
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (fInstall) {
         g_cfg_replace_mod = std::move(mod);
         g_cfg_replace_proc = std::move(proc);
@@ -1127,7 +1113,6 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExW(HMGR hMgr, BOOL fInstall, LPWSTR lps
         g_cfg_replace_mod.clear();
         g_cfg_replace_proc.clear();
     }
-    pthread_mutex_unlock(&g_wt_mu);
     return TRUE;
 }
 
@@ -1136,11 +1121,10 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExA(HMGR hMgr, int nType, LPSTR lpszModu
     if (!lpszModule || !lpszHookProc) return nullptr;
     std::string mod, proc;
     if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) return nullptr;
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
     g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
-    pthread_mutex_unlock(&g_wt_mu);
     return hk;
 }
 
@@ -1149,28 +1133,24 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExW(HMGR hMgr, int nType, LPWSTR lpszMod
     if (!lpszModule || !lpszHookProc) return nullptr;
     std::string mod, proc;
     if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
-    pthread_mutex_lock(&g_wt_mu);
-    if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    tt::ScopedLock lk(g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr) || !tt::try_hash_insert_probe(g_hooks)) return nullptr;
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
     g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
-    pthread_mutex_unlock(&g_wt_mu);
     return hk;
 }
 
 static WINAPI BOOL tt_WTMgrPacketUnhook(HWTHOOK hHook)
 {
-    pthread_mutex_lock(&g_wt_mu);
-    bool ok = g_hooks.erase((uintptr_t)hHook) > 0;
-    pthread_mutex_unlock(&g_wt_mu);
-    return ok ? TRUE : FALSE;
+    tt::ScopedLock lk(g_wt_mu);
+    return g_hooks.erase((uintptr_t)hHook) > 0 ? TRUE : FALSE;
 }
 
 static WINAPI LRESULT tt_WTMgrPacketHookNext(HWTHOOK hHook, int nCode, WPARAM wParam, LPARAM lParam)
 {
     (void)nCode; (void)wParam; (void)lParam;
-    pthread_mutex_lock(&g_wt_mu);
+    tt::ScopedLock lk(g_wt_mu);
     bool ok = g_hooks.count((uintptr_t)hHook) != 0;
-    pthread_mutex_unlock(&g_wt_mu);
     return ok ? 0 : 0;
 }
 
