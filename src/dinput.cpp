@@ -2255,7 +2255,7 @@ public:
         }
         return hr;
     }
-    __attribute__((no_stack_protector))
+    __attribute__((noinline, no_stack_protector))
     HRESULT WINAPI GetDeviceData(DWORD objsize, DIDEVICEOBJECTDATA_ *out, DWORD *inout, DWORD flags) override
     {
         Device *dv = v_;
