@@ -89,8 +89,9 @@ public:
     HRESULT on_connect(IPin_ *) override { return S_OK; }   /* pull model: no allocator here */
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override
     {
-        if (mt && !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
-        if (mt && !(mt->majortype == GUID_NULL_) && mt->subtype == GUID_NULL_ && !(mt->formattype == GUID_NULL_)) {
+        AM_MEDIA_TYPE snap{};
+        if (mt && !tt_peek_copy(&snap, mt, sizeof(snap))) return E_POINTER;
+        if (mt && !(snap.majortype == GUID_NULL_) && snap.subtype == GUID_NULL_ && !(snap.formattype == GUID_NULL_)) {
             if (!receiver || !tt_probe_com_iface(receiver, 10, true)) return E_POINTER;
             FilterPin self_pin(filter_);
             {
@@ -103,9 +104,9 @@ public:
             { tt::AppCall app; qhr = receiver->QueryDirection(&d); }
             if (qhr >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
             /* Complete type (non-NULL major & format): try directly instead of wildcard enumeration (filesource.c:1387). */
-            return try_connect(receiver, mt);
+            return try_connect(receiver, &snap);
         }
-        return OutputPin::Connect(receiver, mt);
+        return OutputPin::Connect(receiver, mt ? &snap : nullptr);
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {

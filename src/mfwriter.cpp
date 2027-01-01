@@ -31,6 +31,7 @@
 #endif
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/istream_read.h"
 #include "util/io_threads.h"
@@ -2972,6 +2973,13 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
     IMFSinkWriter_ *zero = nullptr;
     if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &zero, sizeof(zero))) return E_POINTER;
     if (!url && !bs) return E_INVALIDARG;
+    std::u16string url_w;
+    const WCHAR *surl = nullptr;
+    if (url) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        surl = reinterpret_cast<const WCHAR *>(url_w.c_str());
+    }
     if (bs && !tt_probe_com_iface(bs, 17, true)) return E_INVALIDARG;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
     GUID container;
@@ -2982,10 +2990,10 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
         tt::AppCall app;
         ghr = attrs->GetGUID(sg_ct, &container);
     }
-    const GUID *c = ghr >= 0 ? &container : url ? extension_container(url) : nullptr;
+    const GUID *c = ghr >= 0 ? &container : surl ? extension_container(surl) : nullptr;
     if (!c || !container_muxer(*c))
         return E_INVALIDARG;   /* no sink for that container (or nothing to tell it) */
-    return create_writer(url, bs, nullptr, attrs, out);
+    return create_writer(surl, bs, nullptr, attrs, out);
 }
 static WINAPI HRESULT tt_MFCreateSinkWriterFromMediaSink(IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
 {

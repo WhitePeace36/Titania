@@ -2392,7 +2392,11 @@ public:
         tt::CallRefs self_pin;
         grab_ref();
         self_pin.hold(this);
-        if (url) url_ = url;
+        if (url) {
+            size_t ulen = strlen(url);
+            if (!tt::try_str_reserve(url_, ulen)) return E_OUTOFMEMORY;
+            url_.assign(url, ulen);
+        }
         if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
         if (bs && !tt::ComBox<IMFByteStream_>::retain(bs, bytes_)) return E_OUTOFMEMORY;
         /* Probe up to 64 KiB at offset 0 BEFORE tt_av_open so byte-stream reads stay 0x40000-aligned and AvIo position stays in sync. */
@@ -2404,6 +2408,7 @@ public:
             if (url && url[0]) {
                 int fd = tt_open_regular_ro(url);
                 if (fd >= 0) {
+                    if (!tt::try_vec_grow(hdr_buf, kMaxProbe)) { ::close(fd); return E_OUTOFMEMORY; }
                     hdr_buf.resize(kMaxProbe);
                     ssize_t r = tt_read_some_fd(fd, hdr_buf.data(), kMaxProbe);
                     ::close(fd);
@@ -2432,7 +2437,11 @@ public:
                         grefs.hold(gbuf, [](void *p) { tt_heap_free(p); });
                         HRESULT rhr;
                         { tt::AppCall app; rhr = bs->Read(gbuf, want, &got); }
-                        if (rhr >= 0 && got <= want) hdr_buf.assign(gbuf, gbuf + got);
+                        if (rhr >= 0 && got <= want && got) {
+                            if (!tt::try_vec_grow(hdr_buf, got)) return E_OUTOFMEMORY;
+                            hdr_buf.resize(got);
+                            if (!tt_peek_copy(hdr_buf.data(), gbuf, got)) hdr_buf.clear();
+                        }
                     }
                 }
             }
@@ -2464,6 +2473,7 @@ public:
             if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
             for (unsigned id : ids) if (id == (unsigned)st->id) ids_ok = false;
             if (st->id <= 0) ids_ok = false;
+            if (!tt::try_vec_grow(ids, ids.size() + 1u)) return E_OUTOFMEMORY;
             ids.push_back((unsigned)st->id);
         }
         const char *fmt_name = (fmt_->iformat && fmt_->iformat->name) ? fmt_->iformat->name : "";
@@ -4433,6 +4443,7 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
     HRESULT lhr = try_local_scheme_handlers(url, flags, props, type, out);
     if (lhr >= 0) return lhr;
     char *u = tt_mf_unix_url(url);
+    if (!u) return E_OUTOFMEMORY;
     const char *scheme_end = strstr(u, "://");
     bool network = scheme_end && strncasecmp(u, "file://", 7) != 0;
     if (network) {
@@ -4573,26 +4584,30 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
     }
     HRESULT begin(const WCHAR *url, IMFByteStream_ *bs, tt::IUnknown *props, DWORD flags, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
-        if (cancel) {
-            if (!tt_mem_writable(cancel, sizeof(*cancel))) return E_POINTER;
-            *cancel = nullptr;
-        }
+        if (cancel && (!tt_mem_writable(cancel, sizeof(*cancel)) || !tt_poke(cancel, (tt::IUnknown *)nullptr)))
+            return E_POINTER;
         if (!cb) return E_POINTER;
         if (!tt_probe_com_iface(cb, 5, true)) return E_INVALIDARG;
         if (bs && !tt_probe_com_iface(bs, 18, true)) return E_INVALIDARG;
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
         if (state && !tt_probe_com_iface(state, 3, true)) return E_INVALIDARG;
+        std::u16string url_w;
+        if (url) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        }
         tt::CallRefs refs;
         ResolverResult *res = ResolverResult::create();
         if (!res) return E_OUTOFMEMORY;
         refs.hold(res);
         WCHAR *copy = nullptr;
         if (url) {
-            size_t n = (tt_wcslen(url) + 1) * sizeof(WCHAR);
+            size_t n = 0;
+            if (!tt::checked_mul(url_w.size() + 1u, sizeof(WCHAR), &n)) return E_OUTOFMEMORY;
             copy = (WCHAR *)malloc(n);
             if (!copy) return E_OUTOFMEMORY;
             refs.hold(copy, free);
-            memcpy(copy, url, n);
+            memcpy(copy, url_w.c_str(), n);
         }
         Job *j = new (std::nothrow) Job{ this, copy, bs, props, flags, res, cb, state };
         if (!j) return E_OUTOFMEMORY;
@@ -4635,7 +4650,7 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
     static HRESULT end(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out)
     {
         if (!result || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr; *type = OBJ_INVALID;
+        if (!tt_poke(out, (tt::IUnknown *)nullptr) || !tt_poke(type, (DWORD)OBJ_INVALID)) return E_POINTER;
         if (!tt_probe_com_iface(result, 8, true)) return E_INVALIDARG;
         tt::CallRefs refs;
         tt::IUnknown *o = nullptr;
@@ -4659,11 +4674,14 @@ public:
     HRESULT WINAPI CreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
     {
         if (!url || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr; *type = OBJ_INVALID;
+        if (!tt_poke(out, (tt::IUnknown *)nullptr) || !tt_poke(type, (DWORD)OBJ_INVALID)) return E_POINTER;
         if (props && !tt_probe_com_iface(props, 3, true)) return E_INVALIDARG;
+        std::u16string url_w;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         DWORD ltype = OBJ_INVALID;
         tt::IUnknown *lobj = nullptr;
-        HRESULT hr = resolve_url(url, flags, props, &ltype, &lobj);
+        HRESULT hr = resolve_url(reinterpret_cast<const WCHAR *>(url_w.c_str()), flags, props, &ltype, &lobj);
         if (hr >= 0 && (!tt_poke(type, ltype) || !tt_poke(out, lobj))) {
             if (lobj) tt::com_release_safe(lobj);
             return E_POINTER;
@@ -4673,11 +4691,18 @@ public:
     HRESULT WINAPI CreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
     {
         if (!bs || !type || !out || !tt_mem_writable(type, sizeof(*type)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr; *type = OBJ_INVALID;
+        if (!tt_poke(out, (tt::IUnknown *)nullptr) || !tt_poke(type, (DWORD)OBJ_INVALID)) return E_POINTER;
         if (!tt_probe_com_iface(bs, 18, true) || (props && !tt_probe_com_iface(props, 3, true))) return E_INVALIDARG;
+        std::u16string url_w;
+        const WCHAR *surl = nullptr;
+        if (url) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+            surl = reinterpret_cast<const WCHAR *>(url_w.c_str());
+        }
         DWORD ltype = OBJ_INVALID;
         tt::IUnknown *lobj = nullptr;
-        HRESULT hr = resolve_bytestream(bs, url, flags, props, &ltype, &lobj);
+        HRESULT hr = resolve_bytestream(bs, surl, flags, props, &ltype, &lobj);
         if (hr >= 0 && (!tt_poke(type, ltype) || !tt_poke(out, lobj))) {
             if (lobj) tt::com_release_safe(lobj);
             return E_POINTER;

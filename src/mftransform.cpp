@@ -27,6 +27,7 @@
 #include "util/guid.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
+#include "util/str_conv.h"
 #include "util/peek_len.h"
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -5957,9 +5958,24 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
     if ((nin && (!in || !tt::checked_mul((size_t)nin, sizeof(*in), &in_bytes) || !tt_mem_readable(in, in_bytes))) ||
         (nout && (!out || !tt::checked_mul((size_t)nout, sizeof(*out), &out_bytes) || !tt_mem_readable(out, out_bytes))))
         return E_INVALIDARG;
-    size_t nlen = 0;
-    if (name && !tt_peek_len(name, &nlen)) return E_INVALIDARG;
-    if (nlen > (size_t)INT_MAX) return E_OUTOFMEMORY;
+    Candidate c;
+    c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
+    if (name) {
+        std::u16string name_w;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, name_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        if (!tt_u16_to_utf8(name_w, c.name)) return E_OUTOFMEMORY;
+    }
+    if (nin) {
+        if (!tt::try_vec_grow(c.in, nin)) return E_OUTOFMEMORY;
+        c.in.resize(nin);
+        if (!tt_peek_copy(c.in.data(), in, in_bytes)) return E_INVALIDARG;
+    }
+    if (nout) {
+        if (!tt::try_vec_grow(c.out, nout)) return E_OUTOFMEMORY;
+        c.out.resize(nout);
+        if (!tt_peek_copy(c.out.data(), out, out_bytes)) return E_INVALIDARG;
+    }
     MftBox *box = nullptr;
     if (factory) {
         box = new (std::nothrow) MftBox(factory);
@@ -5967,24 +5983,6 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
         tt::UnwindUndo box_u(box, [](void *p) { delete static_cast<MftBox *>(p); });
         { tt::AppCall app; factory->AddRef(); }
         box_u.end();
-    }
-    Candidate c;
-    c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
-    if (name) {
-        char *s = tt_w2u(name, (int)nlen);
-        if (!s) { if (box) box->unpin(); return E_OUTOFMEMORY; }
-        size_t slen = strlen(s);
-        if (!tt::try_str_reserve(c.name, slen)) { free(s); if (box) box->unpin(); return E_OUTOFMEMORY; }
-        c.name.assign(s, slen);
-        free(s);
-    }
-    if (nin) {
-        if (!tt::try_vec_grow(c.in, nin)) { if (box) box->unpin(); return E_OUTOFMEMORY; }
-        c.in.assign(in, in + nin);
-    }
-    if (nout) {
-        if (!tt::try_vec_grow(c.out, nout)) { if (box) box->unpin(); return E_OUTOFMEMORY; }
-        c.out.assign(out, out + nout);
     }
     c.factory = box;
     tt::ScopedLock l(local_lock);
@@ -6037,18 +6035,20 @@ static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *cat
 {
     if (!factory) return E_POINTER;
     if (!tt_probe_com_iface(factory, 3, true)) return E_INVALIDARG;
-    if (!category || !tt_mem_readable(category, sizeof(*category))) return E_INVALIDARG;
-    return register_local(factory, GUID{}, *category, name, flags, nin, in, nout, out);
+    GUID cat{};
+    if (!category || !tt_probe_read_guid(category, &cat)) return E_INVALIDARG;
+    return register_local(factory, GUID{}, cat, name, flags, nin, in, nout, out);
 }
 /* activation creates the CLSID through COM (a class the program registered, or a builtin) */
 static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID *clsid, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
                                                  const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if (!clsid || !category || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(category, sizeof(*category)))
+    GUID cid{}, cat{};
+    if (!clsid || !category || !tt_probe_read_guid(clsid, &cid) || !tt_probe_read_guid(category, &cat))
         return E_POINTER;
     static const GUID zero_guid = {};
-    if (tt_guid_eq(*clsid, zero_guid) || tt_guid_eq(*category, zero_guid)) return E_INVALIDARG;
-    return register_local(nullptr, *clsid, *category, name, flags, nin, in, nout, out);
+    if (tt_guid_eq(cid, zero_guid) || tt_guid_eq(cat, zero_guid)) return E_INVALIDARG;
+    return register_local(nullptr, cid, cat, name, flags, nin, in, nout, out);
 }
 /* NULL unregisters every local MFT, by factory and by CLSID */
 static WINAPI HRESULT tt_MFTUnregisterLocal(tt::IUnknown *factory)

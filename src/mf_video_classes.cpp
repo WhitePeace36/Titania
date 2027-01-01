@@ -114,20 +114,17 @@ inline bool probe_obj(const void *p, size_t slots = 3) { return tt_probe_com_ifa
 inline HRESULT safe_qi_match(tt::IUnknown *self, const GUID &iid, void **out,
                              std::initializer_list<const GUID *> iids)
 {
-    if (!out) return E_POINTER;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-    bool match = (*piid == IID_IUnknown);
-    for (const GUID *g : iids) {
-        if (*piid == *g) { match = true; break; }
+    if (!probe_out_ptr(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+    bool match = (g == IID_IUnknown);
+    for (const GUID *x : iids) {
+        if (g == *x) { match = true; break; }
     }
-    if (!match) {
-        *out = nullptr;
-        return E_NOINTERFACE;
-    }
+    if (!match) return E_NOINTERFACE;
     self->AddRef();
-    *out = self;
+    void *v = self;
+    if (!tt_probe_poke_copy(out, &v, sizeof(v))) { self->Release(); return E_POINTER; }
     return S_OK;
 }
 
@@ -135,16 +132,15 @@ inline HRESULT safe_qi_match(tt::IUnknown *self, const GUID &iid, void **out,
 inline HRESULT dll_gco_allowlist(const GUID *clsid, const GUID *iid, void **out,
                                  std::initializer_list<const GUID *> allowed)
 {
-    if (!out) return E_POINTER;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!probe_guid(clsid) || !probe_guid(iid)) return E_INVALIDARG;
+    if (!probe_out_ptr(out)) return E_POINTER;
+    GUID c{}, g{};
+    if (!tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &g)) return E_INVALIDARG;
     bool ok = false;
-    for (const GUID *g : allowed) {
-        if (*clsid == *g) { ok = true; break; }
+    for (const GUID *x : allowed) {
+        if (c == *x) { ok = true; break; }
     }
     if (!ok) return CLASS_E_CLASSNOTAVAILABLE_v;
-    return tt_dll_get_class_object(clsid, iid, out);
+    return tt_dll_get_class_object(&c, &g, out);
 }
 
 /* ================================================================== COM Interface Definitions */
@@ -170,27 +166,25 @@ struct IMFRemoteDesktopPlugin_ : tt::IUnknown {
 static HRESULT create_mf_video_mixer9(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)TT_CACHED_BUILTIN("evr", "MFCreateVideoMixer");
     if (!fn) return E_NOTIMPL;
-    return fn(outer, &IID_IDirect3DDevice9_v, piid, out);
+    return fn(outer, &IID_IDirect3DDevice9_v, &g, out);
 }
 
 static HRESULT create_mf_video_presenter9(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+    if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)TT_CACHED_BUILTIN("evr", "MFCreateVideoPresenter");
     if (!fn) return E_NOTIMPL;
-    return fn(outer, &IID_IDirect3DDevice9_v, piid, out);
+    return fn(outer, &IID_IDirect3DDevice9_v, &g, out);
 }
 
 /* ================================================================== 2. MF Scheme Handlers (mf.dll) */
@@ -350,12 +344,11 @@ template <SchemeKind K>
 static HRESULT create_scheme_plugin(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
     SchemeHandler *h = new (std::nothrow) SchemeHandler(K);
     if (!h) return E_OUTOFMEMORY;
-    HRESULT hr = h->QueryInterface(*piid, out);
+    HRESULT hr = h->QueryInterface(g, out);
     h->Release();
     return hr;
 }
@@ -496,12 +489,11 @@ template <ByteStreamKind K>
 static HRESULT create_bsh_plugin(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
     ByteStreamHandler *h = new (std::nothrow) ByteStreamHandler(K);
     if (!h) return E_OUTOFMEMORY;
-    HRESULT hr = h->QueryInterface(*piid, out);
+    HRESULT hr = h->QueryInterface(g, out);
     h->Release();
     return hr;
 }
@@ -552,12 +544,11 @@ template <SinkFactoryKind K>
 static HRESULT create_sink_factory(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
     SinkClassFactory *f = new (std::nothrow) SinkClassFactory(K);
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(*piid, out);
+    HRESULT hr = f->QueryInterface(g, out);
     f->Release();
     return hr;
 }
@@ -695,12 +686,11 @@ public:
 static HRESULT create_rw_class_factory(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
     ReadWriteClassFactory *f = new (std::nothrow) ReadWriteClassFactory;
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(*piid, out);
+    HRESULT hr = f->QueryInterface(g, out);
     f->Release();
     return hr;
 }
@@ -1760,7 +1750,6 @@ static WINAPI HRESULT tt_MFCreateVideoPresenter2(tt::IUnknown *owner, const GUID
                                                  const GUID *riid, void **out)
 {
     if (!tt_mf_video::probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
     if (!tt_mf_video::probe_guid(riid_device) || !tt_mf_video::probe_guid(riid)) return E_POINTER;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)TT_CACHED_BUILTIN("evr", "MFCreateVideoPresenter");
@@ -1789,8 +1778,7 @@ static WINAPI HRESULT tt_mf_DllGetClassObject(const GUID *clsid, const GUID *iid
 
 static WINAPI HRESULT tt_mf_MFCreateSourceResolver(IMFSourceResolver_ **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_probe_out_ptr((void **)out)) return E_POINTER;
     typedef HRESULT (WINAPI *fn_t)(IMFSourceResolver_ **);
     fn_t fn = (fn_t)TT_CACHED_BUILTIN("mfplat", "MFCreateSourceResolver");
     return fn ? fn(out) : E_NOTIMPL;
@@ -1799,89 +1787,89 @@ static WINAPI HRESULT tt_mf_MFCreateSourceResolver(IMFSourceResolver_ **out)
 static WINAPI HRESULT tt_MFCreateFileSchemePlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_FILE>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_FILE>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateHttpSchemePlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_HTTP>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_HTTP>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateSecureHttpSchemePlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_HTTPS>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_HTTPS>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateUrlmonSchemePlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_URLMON>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_URLMON>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateNetSchemePlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_NET>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_NET>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateDrmNetNDSchemePlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_DRMNET>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_DRMNET>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateASFByteStreamPlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_ASF>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_ASF>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateMP3ByteStreamPlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_MP3>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_MP3>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateLPCMByteStreamPlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_LPCM>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_LPCM>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateNSCByteStreamPlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_NSC>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_NSC>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateSAMIByteStreamPlugin(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_SAMI>(*riid, ppv);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::create_bsh_plugin<tt_mf_video::BSH_SAMI>(g, ppv);
 }
 
 static WINAPI HRESULT tt_MFCreateRemoteDesktopPlugin(tt_mf_video::IMFRemoteDesktopPlugin_ **ppPlugin)
@@ -1907,17 +1895,15 @@ static WINAPI HRESULT tt_MFCreateMediaProcessor(tt::IUnknown **ppProcessor)
 static WINAPI HRESULT tt_MFCreateAppSourceProxy(tt::IUnknown *src, const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!src || !tt_mf_video::probe_obj(src, 3) || !tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    tt::AppCall app;
-    return src->QueryInterface(*riid, ppv);
+    GUID g{};
+    if (!src || !tt_mf_video::probe_obj(src, 3) || !tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    return tt_mf_video::with_sg(g, [&](const GUID &sg) { tt::AppCall app; return src->QueryInterface(sg, ppv); });
 }
 
 /* mf!MFCreateByteCacheFile@8 */
 static WINAPI HRESULT tt_MFCreateByteCacheFile(const WCHAR *url, IMFByteStream_ **ppStream)
 {
-    if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return E_POINTER;
-    *ppStream = nullptr;
+    if (!ppStream || !tt_probe_out_ptr((void **)ppStream)) return E_POINTER;
     if (!url) return E_INVALIDARG;
     std::u16string url_s;
     bool oom = false;
@@ -1930,11 +1916,11 @@ static WINAPI HRESULT tt_MFCreateByteCacheFile(const WCHAR *url, IMFByteStream_ 
 static WINAPI HRESULT tt_MFCreateCacheManager(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     tt_mf_video::SimpleMfObject *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
     if (!obj) return E_OUTOFMEMORY;
-    HRESULT hr = obj->QueryInterface(*riid, ppv);
+    HRESULT hr = obj->QueryInterface(g, ppv);
     obj->Release();
     return hr;
 }
@@ -1951,8 +1937,7 @@ static WINAPI HRESULT tt_MFCreateSequencerSourceRemoteStream(tt::IUnknown *src,
                                                              IMFStreamDescriptor_ *sd,
                                                              tt::IUnknown **ppStream)
 {
-    if (!ppStream || !tt_mem_writable(ppStream, sizeof(*ppStream))) return E_POINTER;
-    *ppStream = nullptr;
+    if (!ppStream || !tt_probe_out_ptr((void **)ppStream)) return E_POINTER;
     if (!src || !tt_mf_video::probe_obj(src)) return E_INVALIDARG;
     if (sd && !tt_mf_video::probe_obj(sd)) return E_INVALIDARG;
     return E_NOTIMPL;
@@ -1977,7 +1962,7 @@ static WINAPI HRESULT tt_MFGetMultipleServiceProviders(tt::IUnknown *obj, DWORD 
     refs.hold(svc_snap, tt_heap_free);
     if (!tt_peek_copy(svc_snap, services, guids_bytes)) return E_POINTER;
     svc_snap[count] = IID_IUnknown;
-    memset(providers, 0, ptrs_bytes);
+    if (!tt_poke_zero(providers, ptrs_bytes)) return E_POINTER;
     typedef HRESULT (WINAPI *get_svc_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     get_svc_t get_svc = (get_svc_t)TT_CACHED_BUILTIN("mf", "MFGetService");
     if (!get_svc) return E_NOTIMPL;
@@ -2027,11 +2012,11 @@ TT_EXPORTS("mf", mf_video_classes,
 static WINAPI HRESULT tt_LFGetGlobalPool(const GUID *riid, void **ppv)
 {
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     tt_mf_video::SimpleMfObject *pool = new (std::nothrow) tt_mf_video::SimpleMfObject;
     if (!pool) return E_OUTOFMEMORY;
-    HRESULT hr = pool->QueryInterface(*riid, ppv);
+    HRESULT hr = pool->QueryInterface(g, ppv);
     pool->Release();
     return hr;
 }
@@ -2147,7 +2132,6 @@ static WINAPI HRESULT tt_msmpeg2vdec_DllGetClassObject(const GUID *clsid, const 
 static WINAPI HRESULT tt_GetH264DecoderFunctionTable(void **ppTable)
 {
     if (!tt_mf_video::probe_out_ptr(ppTable)) return E_POINTER;
-    *ppTable = nullptr;
     return E_NOTIMPL;
 }
 
@@ -2163,8 +2147,7 @@ static MFV_THISCALL HRESULT tt_CVIDEOfilter_GetSurfaceSize(void *self, int32_t i
 {
     (void)idx;
     if (!self || !tt_mem_readable(self, sizeof(void *))) return E_POINTER;
-    if (!out_size || !tt_mem_writable(out_size, sizeof(*out_size))) return E_POINTER;
-    *out_size = 0;
+    if (!out_size || !tt_mem_writable(out_size, sizeof(*out_size)) || !tt_poke(out_size, (int32_t)0)) return E_POINTER;
     return E_NOTIMPL;
 }
 
@@ -2213,13 +2196,13 @@ struct IClassFactory_mp3 : tt::IUnknown {
 static WINAPI HRESULT tt_mp3dmod_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out)
 {
     if (!tt_mf_video::probe_out_ptr(out)) return E_POINTER;
-    *out = nullptr;
-    if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    if (!outer) return tt_com_create(tt_mf_video::CLSID_CMP3DecMediaObject_v, *riid, out);
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
+    if (!outer) return tt_com_create(tt_mf_video::CLSID_CMP3DecMediaObject_v, g, out);
     tt_mf_video::IClassFactory_mp3 *cf = nullptr;
     HRESULT hr = tt_dll_get_class_object(&tt_mf_video::CLSID_CMP3DecMediaObject_v, &IID_IClassFactory, (void **)&cf);
     if (hr < 0 || !cf) return hr < 0 ? hr : E_FAIL;
-    hr = cf->CreateInstance(outer, *riid, out);
+    hr = cf->CreateInstance(outer, g, out);
     cf->Release();
     return hr;
 }
@@ -2272,10 +2255,11 @@ constexpr HRESULT ASF_E_BUFFEROVERRUN_v  = (HRESULT)0xC00D07D0;
 static bool asf_read_obj_hdr(const BYTE *buf, size_t len, GUID *guid_out, uint64_t *size_out)
 {
     if (!buf || len < 24) return false;
-    if (!tt_mem_readable(buf, 24)) return false;
-    memcpy(guid_out, buf, 16);
+    BYTE raw[24];
+    if (!tt_peek_copy(raw, buf, 24)) return false;
+    memcpy(guid_out, raw, 16);
     uint64_t sz = 0;
-    memcpy(&sz, buf + 16, 8);
+    memcpy(&sz, raw + 16, 8);
     if (sz < 24 || sz > len) return false;
     *size_out = sz;
     return true;
@@ -2286,13 +2270,11 @@ static HRESULT asf_find_root_impl(const BYTE *buf, DWORD len, const GUID *target
                                   const BYTE **obj_out, DWORD *size_out)
 {
     if (!buf || !target || !obj_out) return E_INVALIDARG;
-    if (!tt_mem_writable(obj_out, sizeof(*obj_out))) return E_POINTER;
-    *obj_out = nullptr;
-    if (size_out) {
-        if (!tt_mem_writable(size_out, sizeof(*size_out))) return E_POINTER;
-        *size_out = 0;
-    }
-    if (!tt_mf_video::probe_guid(target)) return E_INVALIDARG;
+    if (!tt_probe_out_ptr((void **)obj_out)) return E_POINTER;
+    if (size_out && (!tt_mem_writable(size_out, sizeof(*size_out)) || !tt_poke(size_out, (DWORD)0)))
+        return E_POINTER;
+    GUID tgt{};
+    if (!tt_probe_read_guid(target, &tgt)) return E_INVALIDARG;
     if (len < 24 || !tt_mem_readable(buf, len)) return ASF_E_INVALIDHEADER_v;
 
     size_t pos = 0;
@@ -2300,9 +2282,9 @@ static HRESULT asf_find_root_impl(const BYTE *buf, DWORD len, const GUID *target
         GUID g{};
         uint64_t sz = 0;
         if (!asf_read_obj_hdr(buf + pos, (size_t)len - pos, &g, &sz)) break;
-        if (g == *target) {
-            *obj_out = buf + pos;
-            if (size_out) *size_out = (sz > UINT32_MAX) ? UINT32_MAX : (DWORD)sz;
+        if (g == tgt) {
+            if (!tt_poke(obj_out, buf + pos)) return E_POINTER;
+            if (size_out && !tt_poke(size_out, (sz > UINT32_MAX) ? UINT32_MAX : (DWORD)sz)) return E_POINTER;
             return S_OK;
         }
         if (sz > (size_t)len - pos) break;
@@ -2316,13 +2298,11 @@ static HRESULT asf_find_header_subobj(const BYTE *hdr, DWORD hdr_len, const GUID
                                       const BYTE **obj_out, DWORD *size_out)
 {
     if (!hdr || !target || !obj_out) return E_INVALIDARG;
-    if (!tt_mem_writable(obj_out, sizeof(*obj_out))) return E_POINTER;
-    *obj_out = nullptr;
-    if (size_out) {
-        if (!tt_mem_writable(size_out, sizeof(*size_out))) return E_POINTER;
-        *size_out = 0;
-    }
-    if (!tt_mf_video::probe_guid(target)) return E_INVALIDARG;
+    if (!tt_probe_out_ptr((void **)obj_out)) return E_POINTER;
+    if (size_out && (!tt_mem_writable(size_out, sizeof(*size_out)) || !tt_poke(size_out, (DWORD)0)))
+        return E_POINTER;
+    GUID tgt{};
+    if (!tt_probe_read_guid(target, &tgt)) return E_INVALIDARG;
     if (hdr_len < 30 || !tt_mem_readable(hdr, hdr_len)) return ASF_E_INVALIDHEADER_v;
 
     GUID root_g{};
@@ -2332,16 +2312,16 @@ static HRESULT asf_find_header_subobj(const BYTE *hdr, DWORD hdr_len, const GUID
     if (root_sz < 30) return ASF_E_INVALIDHEADER_v;
 
     uint32_t obj_count = 0;
-    memcpy(&obj_count, hdr + 24, 4);
+    if (!tt_peek_copy(&obj_count, hdr + 24, 4)) return ASF_E_INVALIDHEADER_v;
     size_t pos = 30;
     size_t end = (root_sz < (uint64_t)hdr_len) ? (size_t)root_sz : (size_t)hdr_len;
     for (uint32_t i = 0; i < obj_count && end - pos >= 24; i++) {
         GUID g{};
         uint64_t sz = 0;
         if (!asf_read_obj_hdr(hdr + pos, end - pos, &g, &sz)) break;
-        if (g == *target) {
-            *obj_out = hdr + pos;
-            if (size_out) *size_out = (sz > UINT32_MAX) ? UINT32_MAX : (DWORD)sz;
+        if (g == tgt) {
+            if (!tt_poke(obj_out, hdr + pos)) return E_POINTER;
+            if (size_out && !tt_poke(size_out, (sz > UINT32_MAX) ? UINT32_MAX : (DWORD)sz)) return E_POINTER;
             return S_OK;
         }
         if (sz > end - pos) break;
@@ -2387,12 +2367,9 @@ static WINAPI HRESULT tt_ASFGetStreamPropertiesObject(const BYTE *hdr, DWORD hdr
                                                       const BYTE **obj_out, DWORD *size_out)
 {
     if (!hdr || !obj_out) return E_INVALIDARG;
-    if (!tt_mem_writable(obj_out, sizeof(*obj_out))) return E_POINTER;
-    *obj_out = nullptr;
-    if (size_out) {
-        if (!tt_mem_writable(size_out, sizeof(*size_out))) return E_POINTER;
-        *size_out = 0;
-    }
+    if (!tt_probe_out_ptr((void **)obj_out)) return E_POINTER;
+    if (size_out && (!tt_mem_writable(size_out, sizeof(*size_out)) || !tt_poke(size_out, (DWORD)0)))
+        return E_POINTER;
     if (hdr_len < 30 || !tt_mem_readable(hdr, hdr_len)) return ASF_E_INVALIDHEADER_v;
     GUID root_g{};
     uint64_t root_sz = 0;
@@ -2400,7 +2377,7 @@ static WINAPI HRESULT tt_ASFGetStreamPropertiesObject(const BYTE *hdr, DWORD hdr
         return ASF_E_INVALIDHEADER_v;
     if (root_sz < 30) return ASF_E_INVALIDHEADER_v;
     uint32_t obj_count = 0;
-    memcpy(&obj_count, hdr + 24, 4);
+    if (!tt_peek_copy(&obj_count, hdr + 24, 4)) return ASF_E_INVALIDHEADER_v;
     size_t pos = 30;
     size_t end = (root_sz < (uint64_t)hdr_len) ? (size_t)root_sz : (size_t)hdr_len;
     for (uint32_t i = 0; i < obj_count && end - pos >= 24; i++) {
@@ -2410,10 +2387,10 @@ static WINAPI HRESULT tt_ASFGetStreamPropertiesObject(const BYTE *hdr, DWORD hdr
         /* Stream Properties Object: flags WORD at offset 72 (low 7 bits = stream number) */
         if (g == tt_mf_video::ASF_Stream_Properties_Object_GUID && sz >= 78) {
             uint16_t flags = 0;
-            memcpy(&flags, hdr + pos + 72, 2);
+            if (!tt_peek_copy(&flags, hdr + pos + 72, 2)) break;
             if ((flags & 0x7Fu) == (stream_num & 0x7Fu)) {
-                *obj_out = hdr + pos;
-                if (size_out) *size_out = (sz > UINT32_MAX) ? UINT32_MAX : (DWORD)sz;
+                if (!tt_poke(obj_out, hdr + pos)) return E_POINTER;
+                if (size_out && !tt_poke(size_out, (sz > UINT32_MAX) ? UINT32_MAX : (DWORD)sz)) return E_POINTER;
                 return S_OK;
             }
         }
@@ -2487,7 +2464,6 @@ static WINAPI HRESULT tt_ASFCreateIOMonitor(void **ppMonitor)
 static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelector)
 {
     if (!tt_mf_video::probe_out_ptr(ppSelector)) return E_POINTER;
-    *ppSelector = nullptr;
     if (pProfile) {
         if (!tt_mf_video::probe_obj(pProfile, 3)) return E_INVALIDARG;
         tt::IUnknown *asf_prof = nullptr;
@@ -2518,21 +2494,20 @@ static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelect
 static WINAPI HRESULT tt_ASFGUIDFromCodecID(DWORD codec_id, GUID *guid_out)
 {
     if (!guid_out || !tt_mem_writable(guid_out, sizeof(GUID))) return E_POINTER;
-    *guid_out = tt_mf_video::WMMEDIASUBTYPE_Base_v;
-    guid_out->d1 = codec_id;
-    return S_OK;
+    GUID g = tt_mf_video::WMMEDIASUBTYPE_Base_v;
+    g.d1 = codec_id;
+    return tt_poke_copy(guid_out, &g, sizeof(g)) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_ASFGUIDToCodecID(const GUID *guid, DWORD *codec_id_out)
 {
-    if (!codec_id_out || !tt_mem_writable(codec_id_out, sizeof(*codec_id_out))) return E_POINTER;
-    *codec_id_out = 0;
-    if (!tt_mf_video::probe_guid(guid)) return E_INVALIDARG;
+    if (!codec_id_out || !tt_mem_writable(codec_id_out, sizeof(*codec_id_out)) || !tt_poke(codec_id_out, (DWORD)0)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(guid, &g)) return E_INVALIDARG;
     GUID base = tt_mf_video::WMMEDIASUBTYPE_Base_v;
-    if (guid->d2 != base.d2 || guid->d3 != base.d3 || memcmp(guid->d4, base.d4, 8) != 0)
+    if (g.d2 != base.d2 || g.d3 != base.d3 || memcmp(g.d4, base.d4, 8) != 0)
         return E_INVALIDARG;
-    *codec_id_out = guid->d1;
-    return S_OK;
+    return tt_poke(codec_id_out, g.d1) ? S_OK : E_POINTER;
 }
 
 /* ASF File Header Read/Write helpers */
@@ -2705,8 +2680,7 @@ static WINAPI uint8_t tt_ASFTimeToPresDeltaTime(uint64_t qns)
 static WINAPI HRESULT tt_ASFGetDataUnitInfo(void *pUnit, void *pInfo, DWORD cbInfo)
 {
     if (!pUnit || !tt_mem_readable(pUnit, sizeof(void *))) return E_INVALIDARG;
-    if (!pInfo || cbInfo == 0 || !tt_mem_writable(pInfo, cbInfo)) return E_POINTER;
-    memset(pInfo, 0, cbInfo);
+    if (!pInfo || cbInfo == 0 || !tt_mem_writable(pInfo, cbInfo) || !tt_poke_zero(pInfo, cbInfo)) return E_POINTER;
     return S_OK;
 }
 

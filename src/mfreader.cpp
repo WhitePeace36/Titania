@@ -2524,7 +2524,7 @@ static HRESULT create_reader(const char *url, IMFByteStream_ *bs, IMFAttributes_
 }
 HRESULT tt_mf_create_reader(const char *url, IMFByteStream_ *bs, IMFSourceReader_ **out)
 {
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSourceReader_ *)nullptr)) return E_POINTER;
     return create_reader(url ? url : "", bs, nullptr, out);
 }
 
@@ -2551,13 +2551,18 @@ char *tt_mf_unix_url(const WCHAR *url)
 
 static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSourceReader_ *)nullptr)) return E_POINTER;
     if (!url) return E_INVALIDARG;
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     if (attrs && !tt_probe_com_iface(attrs, 18, true)) return E_INVALIDARG;
-    char *u = tt_mf_unix_url(url);
-    if (!u || !*u) { free(u); return E_INVALIDARG; }
+    std::u16string url_w;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(url, url_w, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (url_w.empty()) return E_INVALIDARG;
+    const WCHAR *surl = reinterpret_cast<const WCHAR *>(url_w.c_str());
+    char *u = tt_mf_unix_url(surl);
+    if (!u) return E_OUTOFMEMORY;
+    if (!*u) { free(u); return E_INVALIDARG; }
     tt::CallRefs refs;
     refs.hold(u, free);
     if (!strstr(u, "://")) {
@@ -2565,7 +2570,7 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
         if (stat(u, &st) == 0 && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
             return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
         IMFByteStream_ *bs = nullptr;
-        HRESULT hr = tt_mf_open_media_url(url, &bs);
+        HRESULT hr = tt_mf_open_media_url(surl, &bs);
         if (hr < 0) return hr;
         refs.hold(bs);
         return create_reader(u, bs, attrs, out);
@@ -2574,8 +2579,7 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttrib
 }
 static WINAPI HRESULT tt_MFCreateSourceReaderFromByteStream(IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFSourceReader_ *)nullptr)) return E_POINTER;
     if (!bs) return E_INVALIDARG;
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     if (!tt_probe_com_iface(bs, 10, true)) return E_INVALIDARG;
@@ -4510,7 +4514,7 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
     if (!source || !out) return E_INVALIDARG;
     if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (!tt_mf_started() && tt_com_apartment() < 0) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
-    *out = nullptr;
+    if (!tt_poke(out, (IMFSourceReader_ *)nullptr)) return E_POINTER;
     if (!tt_probe_com_iface(source, 3, true))
         return E_INVALIDARG;
     if (attrs && !tt_probe_com_iface(attrs, 18, true))
