@@ -541,8 +541,8 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     MIDL_STUB_MESSAGE_ &m = c.m;
     m.RpcMsg = &c.msg;
     m.StubDesc = &c.desc;
-    m.pfnAllocate = desc->pfnAllocate;
-    m.pfnFree = desc->pfnFree;
+    m.pfnAllocate = c.desc.pfnAllocate;
+    m.pfnFree = c.desc.pfnFree;
     m.IsClient = 1;
     m.StackTop = frame;
     m.CorrDespIncrement = corr_increment(pr);
@@ -550,7 +550,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     m.dwDestContext = 2;   /* MSHCTX_DIFFERENTMACHINE, as Windows for plain RPC; a channel says otherwise */
     c.msg.ProcNum = pr.procnum;
     c.msg.DataRepresentation = 0x10;
-    c.msg.RpcInterfaceInformation = (void *)desc->RpcInterfaceInformation;
+    c.msg.RpcInterfaceInformation = (void *)c.desc.RpcInterfaceInformation;
     uint64_t retslot = 0;
     Binding b;
     IRpcChannelBuffer_ *chan = nullptr;
@@ -762,8 +762,8 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     MIDL_STUB_MESSAGE_ &m = c.m;
     m.RpcMsg = msg;
     m.StubDesc = &c.desc;
-    m.pfnAllocate = desc->pfnAllocate;
-    m.pfnFree = desc->pfnFree;
+    m.pfnAllocate = c.desc.pfnAllocate;
+    m.pfnFree = c.desc.pfnFree;
     m.IsClient = 0;
     m.StackTop = c.frame;
     m.CorrDespIncrement = corr_increment(pr);
@@ -992,8 +992,8 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     MIDL_STUB_MESSAGE_ &m = c.m;
     m.RpcMsg = &c.msg;
     m.StubDesc = &c.desc;
-    m.pfnAllocate = desc->pfnAllocate;
-    m.pfnFree = desc->pfnFree;
+    m.pfnAllocate = c.desc.pfnAllocate;
+    m.pfnFree = c.desc.pfnFree;
     m.IsClient = 1;
     m.StackTop = as->frame_copy.data();
     m.CorrDespIncrement = corr_increment(pr);
@@ -1001,7 +1001,7 @@ DWORD tt_ndr_async_client_start(const MIDL_STUB_DESC_ *desc, const uint8_t *type
     m.dwDestContext = 2;
     c.msg.ProcNum = pr.procnum;
     c.msg.DataRepresentation = 0x10;
-    c.msg.RpcInterfaceInformation = (void *)desc->RpcInterfaceInformation;
+    c.msg.RpcInterfaceInformation = (void *)c.desc.RpcInterfaceInformation;
     c.frame = as->frame_copy.data();
     DWORD st = client_binding(c, as->b);
     c.binding = as->b.h;

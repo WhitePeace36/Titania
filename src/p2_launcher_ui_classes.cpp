@@ -9245,13 +9245,13 @@ public:
     }
     HRESULT WINAPI AddDesktopItem(const void *pcomp, DWORD) override
     {
-        if (!pcomp || !tt_mem_readable(pcomp, sizeof(DWORD))) return E_INVALIDARG;
         DWORD sz = 0;
-        memcpy(&sz, pcomp, sizeof sz);
+        if (!pcomp || !tt_peek_copy(&sz, pcomp, sizeof sz)) return E_INVALIDARG;
         if (sz < 24 || !tt_mem_readable(pcomp, sz)) return E_INVALIDARG;
         CompEntry e;
         if (!tt::try_vec_grow(e.blob, sz)) return E_OUTOFMEMORY;
-        e.blob.assign((const uint8_t *)pcomp, (const uint8_t *)pcomp + sz);
+        e.blob.resize(sz);
+        if (!tt_peek_copy(e.blob.data(), pcomp, sz)) return E_INVALIDARG;
         e.source = read_comp_source(e.blob.data(), e.blob.size());
         pthread_mutex_lock(&mu_);
         if (!tt::try_vec_grow(comps_, comps_.size() + 1u)) {
@@ -9271,14 +9271,14 @@ public:
     }
     HRESULT WINAPI ModifyDesktopItem(const void *pcomp, DWORD) override
     {
-        if (!pcomp || !tt_mem_readable(pcomp, sizeof(DWORD) * 2)) return E_INVALIDARG;
-        DWORD sz = 0, id = 0;
-        memcpy(&sz, pcomp, sizeof sz);
-        memcpy(&id, (const uint8_t *)pcomp + 4, sizeof id);
+        DWORD hdr[2] = {};
+        if (!pcomp || !tt_peek_copy(hdr, pcomp, sizeof hdr)) return E_INVALIDARG;
+        DWORD sz = hdr[0], id = hdr[1];
         if (sz < 24 || !tt_mem_readable(pcomp, sz)) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (!tt::try_vec_grow(blob, sz)) return E_OUTOFMEMORY;
-        blob.assign((const uint8_t *)pcomp, (const uint8_t *)pcomp + sz);
+        blob.resize(sz);
+        if (!tt_peek_copy(blob.data(), pcomp, sz)) return E_INVALIDARG;
         std::u16string src = read_comp_source(blob.data(), blob.size());
         pthread_mutex_lock(&mu_);
         for (auto &c : comps_) {
@@ -12255,7 +12255,9 @@ public:
         {
             tt::ScopedLock lk(mu_);
             if (queue_.empty()) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
-            if (!tt::try_vec_grow(pst->global_sink_boxes, sinks_.size())) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(pst->global_sink_boxes, sinks_.size()) ||
+                !tt::try_vec_grow(pst->global_sinks, sinks_.size()))
+                return E_OUTOFMEMORY;
             pst->ops.swap(queue_);
             op_flags = flags_;
             owner = owner_;
@@ -12284,7 +12286,6 @@ public:
             opd->StartProgressDialog(owner, 0);
             opd->UpdateProgress(0, (ULONGLONG)pst->ops.size(), 0, 0, 0, (ULONGLONG)pst->ops.size());
         }
-        if (!tt::try_vec_grow(pst->global_sinks, pst->global_sink_boxes.size())) return E_OUTOFMEMORY;
         for (auto *b : pst->global_sink_boxes) {
             if (b->ptr && guest_com_ok(b->ptr, 17)) pst->global_sinks.push_back(static_cast<IFileOperationProgressSink_ *>(b->ptr));
         }
@@ -13813,19 +13814,43 @@ public:
             }
         }
 
-        std::vector<std::pair<GUID, CustomKnownFolderEntry>> custom_entries;
+        auto copy_kf_entry = [](const CustomKnownFolderEntry &src, CustomKnownFolderEntry &dst) -> bool {
+            dst.category = src.category;
+            dst.fid_parent = src.fid_parent;
+            dst.attrs = src.attrs;
+            if (!tt::try_str_reserve(dst.name, src.name.size()) ||
+                !tt::try_str_reserve(dst.desc, src.desc.size()) ||
+                !tt::try_str_reserve(dst.rel_path, src.rel_path.size()) ||
+                !tt::try_str_reserve(dst.parsing_name, src.parsing_name.size()) ||
+                !tt::try_str_reserve(dst.current_path, src.current_path.size()) ||
+                !tt::try_str_reserve(dst.verified_parent, src.verified_parent.size()) ||
+                !tt::try_str_reserve(dst.verified_path, src.verified_path.size()))
+                return false;
+            dst.name = src.name;
+            dst.desc = src.desc;
+            dst.rel_path = src.rel_path;
+            dst.parsing_name = src.parsing_name;
+            dst.current_path = src.current_path;
+            dst.verified_parent = src.verified_parent;
+            dst.verified_path = src.verified_path;
+            return true;
+        };
         std::vector<std::pair<GUID, std::pair<CustomKnownFolderEntry, std::u16string>>> custom_snap;
         pthread_mutex_lock(&g_kf_mu);
-        if (!tt::try_vec_grow(custom_entries, g_custom_kfs.size()) ||
-            !tt::try_vec_grow(custom_snap, g_custom_kfs.size())) {
+        if (!tt::try_vec_grow(custom_snap, g_custom_kfs.size())) {
             pthread_mutex_unlock(&g_kf_mu);
             return E_OUTOFMEMORY;
         }
-        for (const auto &kv : g_custom_kfs) custom_entries.push_back({ kv.first.g, kv.second });
-        for (const auto &ce : custom_entries) {
+        for (const auto &kv : g_custom_kfs) {
             std::u16string resolved;
-            if (kf_resolve_path_locked(ce.first, 0x4000u /* KF_FLAG_DONT_VERIFY */, resolved) >= 0 && !resolved.empty())
-                custom_snap.push_back({ ce.first, { ce.second, std::move(resolved) } });
+            if (kf_resolve_path_locked(kv.first.g, 0x4000u /* KF_FLAG_DONT_VERIFY */, resolved) >= 0 && !resolved.empty()) {
+                CustomKnownFolderEntry cp;
+                if (!copy_kf_entry(kv.second, cp)) {
+                    pthread_mutex_unlock(&g_kf_mu);
+                    return E_OUTOFMEMORY;
+                }
+                custom_snap.push_back({ kv.first.g, { std::move(cp), std::move(resolved) } });
+            }
         }
         pthread_mutex_unlock(&g_kf_mu);
         for (const auto &kv : custom_snap) {
@@ -14480,16 +14505,17 @@ public:
         size_t cap = 1024;
         std::vector<WCHAR> buf;
         for (;;) {
-            if (!tt::try_vec_grow(buf, cap)) return E_OUTOFMEMORY;
-            buf.assign(cap, 0);
+            if (!tt::try_vec_grow(buf, cap + 1u)) return E_OUTOFMEMORY;
+            buf.assign(cap + 1u, 0);
             HRESULT hr = fn(buf.data(), (int)cap);
-            if (hr == (HRESULT)0x8007007Au || (hr >= 0 && tt_wcslen(buf.data()) + 1u >= cap)) {
+            buf[cap] = 0;
+            size_t len = tt_wcslen(buf.data());
+            if (hr == (HRESULT)0x8007007Au || (hr >= 0 && len + 1u >= cap)) {
                 if (cap > (size_t)INT_MAX / 2u) return E_OUTOFMEMORY;
                 cap *= 2u;
                 continue;
             }
             if (hr < 0) return hr;
-            size_t len = tt_wcslen(buf.data());
             if (!tt::try_str_reset_resize(out, len)) return E_OUTOFMEMORY;
             if (len) memcpy(&out[0], buf.data(), len * sizeof(WCHAR));
             return hr;
@@ -14580,7 +14606,7 @@ public:
         int idx = 0;
         HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetIconLocation(b, c, &idx); }, s);
         if (hr < 0) return hr;
-        *piIcon = idx;
+        if (!p2_poke(piIcon, idx)) return E_POINTER;
         return p2l_poke_bstr(pbs, tt_alloc_bstr(s));
     }
     HRESULT WINAPI SetIconLocation(BSTR bs, int iIcon) override
@@ -15466,9 +15492,14 @@ inline HRESULT WINAPI ShellLinkDualImpl::get_Target(FolderItem_p2 **ppfi)
     if (!sl_) return S_FALSE;
     std::u16string full;
     HRESULT hr = read_sl_str([&](WCHAR *b, int c) { return sl_->GetPath(b, c, nullptr, 0); }, full);
+    if (hr == E_OUTOFMEMORY) return E_OUTOFMEMORY;
     if (hr < 0 || full.empty()) return S_FALSE;
     size_t sep = full.find_last_of(u"\\/");
-    std::u16string nm = (sep == std::u16string::npos) ? full : full.substr(sep + 1);
+    size_t nm_off = (sep == std::u16string::npos) ? 0u : sep + 1u;
+    size_t nm_len = full.size() - nm_off;
+    std::u16string nm;
+    if (!tt::try_str_reset_resize(nm, nm_len)) return E_OUTOFMEMORY;
+    if (nm_len) memcpy(&nm[0], full.data() + nm_off, nm_len * sizeof(char16_t));
     auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *), "kernel32", "GetFileAttributesW">();
     DWORD attr = gfa ? gfa(reinterpret_cast<const WCHAR *>(full.c_str())) : 0;
     bool is_dir = (attr != 0xFFFFFFFFu) && ((attr & 0x10u) != 0);

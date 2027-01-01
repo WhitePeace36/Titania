@@ -749,13 +749,6 @@ size_t format_http_date_header_buf(char *buf, size_t cap)
     return (size_t)n < cap ? (size_t)n : (cap ? cap - 1u : 0u);
 }
 
-std::string format_http_date_header()
-{
-    char buf[64];
-    size_t n = format_http_date_header_buf(buf, sizeof buf);
-    return std::string(buf, n);
-}
-
 /* ================================================================== URL prefix parsing & routing */
 
 enum class HostKind { StrongWildcard, Exact, WeakWildcard };
@@ -6412,8 +6405,9 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     for (uint32_t i = 0; i < HdrResponseMaximum; i++) {
         const std::string &kv = known_vals[i];
         if (i == HdrDate) {
-            std::string dh = format_http_date_header();
-            if (!wire_append(dh.data(), dh.size())) return ERR_NOT_ENOUGH_MEMORY;
+            char dbuf[64];
+            size_t dn = format_http_date_header_buf(dbuf, sizeof dbuf);
+            if (!wire_append(dbuf, dn)) return ERR_NOT_ENOUGH_MEMORY;
         } else if (!kv.empty()) {
             size_t span_start = wire.size();
             if (i == HdrConnection) {

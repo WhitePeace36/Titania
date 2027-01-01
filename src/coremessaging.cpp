@@ -3847,9 +3847,8 @@ static bool bi_event_known_locked(const GUID &g)
 }
 static NTSTATUS bi_signal(const GUID *id, const void *data, DWORD len)
 {
-    if (!bi_guid_ok(id) || !bi_data_ok(data, len)) return BI_INVALID_PARAMETER;
     GUID g;
-    memcpy(&g, id, sizeof(g));
+    if (!id || !tt_peek_copy(&g, id, sizeof(g)) || !bi_data_ok(data, len)) return BI_INVALID_PARAMETER;
     tt::ScopedLock lk2(g_bi_psm_lock);
     bool known = bi_event_known_locked(g);
     lk2.unlock();

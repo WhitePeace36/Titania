@@ -134,7 +134,9 @@ wstr desktop_dir_w()
     auto kf = TT_BUILTIN_FN("shell32", SHGetKnownFolderPath, HRESULT, const GUID *, DWORD, HANDLE, WCHAR **);
     WCHAR *kp = nullptr;
     if (kf && kf(&kFolderIdDesktop, 0, nullptr, &kp) == S_OK && kp) {
-        wstr r = kp[0] ? wstr(kp) : wstr{};
+        wstr r;
+        size_t len = tt_wcslen(kp);
+        if (len && tt::try_str_reset_resize(r, len)) memcpy(&r[0], kp, len * sizeof(WCHAR));
         tt_CoTaskMemFree(kp);
         return r;
     }

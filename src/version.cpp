@@ -1016,7 +1016,11 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     }
     /* copy UTF-16 value up to NUL or n code units (unaligned-safe) */
     std::vector<WCHAR> wtmp;
-    wtmp.reserve(n);
+    if (!tt::try_vec_grow(wtmp, n)) {
+        if (len) *len = 0;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     for (UINT i = 0; i < n; i++) {
         WCHAR ch;
         memcpy(&ch, v + (size_t)i * 2, 2);

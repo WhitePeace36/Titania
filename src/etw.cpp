@@ -2333,7 +2333,15 @@ bool tt_etw_find_provider(const GUID &guid, tt_etw_provider_info *out)
     tt::ScopedLock lock(etw_lock);
     for (ULONG i = 0; i < providers_hwm; i++) {
         if (providers[i].tag && providers[i].guid == guid) {
-            if (out) *out = { providers[i].guid, providers[i].name ? providers[i].name : "", providers[i].classic };
+            if (out) {
+                std::string nm;
+                if (providers[i].name && providers[i].name[0]) {
+                    size_t nlen = strlen(providers[i].name);
+                    if (!tt::try_str_reserve(nm, nlen)) return false;
+                    nm.assign(providers[i].name, nlen);
+                }
+                *out = { providers[i].guid, std::move(nm), providers[i].classic };
+            }
             return true;
         }
     }
