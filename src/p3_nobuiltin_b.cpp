@@ -3027,7 +3027,7 @@ static WINAPI HRESULT tt_RasAddBindings(INetCfg_ *pnc)
 {
     if (pnc && !tt_mem_readable(pnc, sizeof(void *))) return E_INVALIDARG;
     tt::ScopedLock lk(g_netcfg_lock);
-    if (g_netcfg_ras_bindings < 64u) g_netcfg_ras_bindings++;
+    if (g_netcfg_ras_bindings < UINT32_MAX) g_netcfg_ras_bindings++;
     return S_OK;
 }
 
@@ -3425,7 +3425,11 @@ static WINAPI HRESULT tt_DSRunStoreAsComServer(DWORD dwFlags)
 static WINAPI HRESULT tt_UHRunRemoteHandlerServer(const WCHAR *pszCmdLine)
 {
     std::u16string cmd;
-    if (pszCmdLine && !read_guest_wstr(pszCmdLine, &cmd, 4096u)) return E_INVALIDARG;
+    if (pszCmdLine) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr(pszCmdLine, cmd, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    }
     tt::ScopedLock lk(g_wu_lock);
     g_wu_state.service_state = 4u;
     return S_OK;

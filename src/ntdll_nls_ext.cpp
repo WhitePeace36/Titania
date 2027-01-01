@@ -1831,41 +1831,52 @@ static WINAPI NTSTATUS tt_RtlGetFullPathName_UstrEx(const UNICODE_STRING *file_n
     if (used_str && !tt_probe_write_range(used_str, sizeof(*used_str), &pst)) return pst;
 
     if (fn_in.Length < 2u) {
-        if (name_invalid) *name_invalid = TRUE;
+        if (name_invalid && !tt_probe_write_val(name_invalid, (BOOLEAN)TRUE, &pst)) return pst;
         return ST_OBJECT_NAME_INVALID_;
     }
-    std::u16string in((const char16_t *)fn_in.Buffer, fn_in.Length / 2);
-    in.push_back(0);
-    std::vector<WCHAR> tmp(1024);
+    size_t wlen = fn_in.Length / 2u;
+    std::vector<WCHAR> in;
+    if (!tt::try_vec_grow(in, wlen + 1u)) return ST_NO_MEMORY;
+    in.resize(wlen + 1u);
+    if (!tt_peek_copy(in.data(), fn_in.Buffer, wlen * sizeof(WCHAR))) return ST_ACCESS_VIOLATION;
+    in[wlen] = 0;
+
+    std::vector<WCHAR> tmp;
+    if (!tt::try_vec_grow(tmp, 1024u)) return ST_NO_MEMORY;
+    tmp.resize(1024u);
     WCHAR *fp = nullptr;
     static void *s_fn;
     auto fn = (ULONG (WINAPI *)(const WCHAR *, ULONG, WCHAR *, WCHAR **))
         tt_cached_builtin(&s_fn, "ntdll", "RtlGetFullPathName_U");
-    ULONG bytes = fn ? fn((const WCHAR *)in.c_str(), (ULONG)(tmp.size() * sizeof(WCHAR)), tmp.data(), &fp) : 0;
+    ULONG bytes = fn ? fn(in.data(), (ULONG)(tmp.size() * sizeof(WCHAR)), tmp.data(), &fp) : 0;
     if (fn && bytes + 2u > tmp.size() * sizeof(WCHAR)) {
         if (bytes > 0xFFFCu) return ST_NAME_TOO_LONG_;
-        tmp.resize((bytes / 2u) + 2u);
+        size_t want_w = (bytes / 2u) + 2u;
+        if (!tt::try_vec_grow(tmp, want_w)) return ST_NO_MEMORY;
+        tmp.resize(want_w);
         fp = nullptr;
-        bytes = fn((const WCHAR *)in.c_str(), (ULONG)(tmp.size() * sizeof(WCHAR)), tmp.data(), &fp);
+        bytes = fn(in.data(), (ULONG)(tmp.size() * sizeof(WCHAR)), tmp.data(), &fp);
     }
     if (bytes == 0) {
-        if (name_invalid) *name_invalid = TRUE;
+        if (name_invalid && !tt_probe_write_val(name_invalid, (BOOLEAN)TRUE, &pst)) return pst;
         return ST_OBJECT_NAME_INVALID_;
     }
     if (bytes > 0xFFFCu) return ST_NAME_TOO_LONG_;
     if (bytes + 2u > tmp.size() * sizeof(WCHAR)) return ST_BUFFER_TOO_SMALL;
-    if (name_invalid) *name_invalid = FALSE;
-    if (path_type) *path_type = 0;
-    if (bytes_required) *bytes_required = bytes + 2;
-    if (file_part_prefix_chars) *file_part_prefix_chars = (fp && fp >= tmp.data()) ? (SIZE_T)(fp - tmp.data()) : 0;
+    if (name_invalid && !tt_probe_write_val(name_invalid, (BOOLEAN)FALSE, &pst)) return pst;
+    if (path_type && !tt_probe_write_val(path_type, (ULONG)0, &pst)) return pst;
+    if (bytes_required && !tt_probe_write_val(bytes_required, (SIZE_T)(bytes + 2u), &pst)) return pst;
+    SIZE_T fpp = (fp && fp >= tmp.data()) ? (SIZE_T)(fp - tmp.data()) : 0;
+    if (file_part_prefix_chars && !tt_probe_write_val(file_part_prefix_chars, fpp, &pst)) return pst;
     if (static_str) {
         UNICODE_STRING ss = {};
         if (!tt_probe_read_val(static_str, &ss, &pst) || !tt_probe_write_range(static_str, sizeof(*static_str), &pst)) return pst;
         if (ss.Buffer && ss.MaximumLength >= bytes + 2) {
             if (!tt_probe_write_range(ss.Buffer, bytes + 2, &pst)) return pst;
-            memcpy(ss.Buffer, tmp.data(), bytes + 2);
-            static_str->Length = (USHORT)bytes;
-            if (used_str) *used_str = static_str;
+            if (!tt_poke_copy(ss.Buffer, tmp.data(), bytes + 2)) return ST_ACCESS_VIOLATION;
+            USHORT new_len = (USHORT)bytes;
+            if (!tt_poke_copy(&static_str->Length, &new_len, sizeof(new_len))) return ST_ACCESS_VIOLATION;
+            if (used_str && !tt_poke_copy(used_str, &static_str, sizeof(static_str))) return ST_ACCESS_VIOLATION;
             return ST_SUCCESS;
         }
     }
@@ -1874,10 +1885,20 @@ static WINAPI NTSTATUS tt_RtlGetFullPathName_UstrEx(const UNICODE_STRING *file_n
         WCHAR *buf = (WCHAR *)nls_heap_alloc(bytes + 2);
         if (!buf) return ST_NO_MEMORY;
         memcpy(buf, tmp.data(), bytes + 2);
-        dyn_str->Buffer = buf;
-        dyn_str->Length = (USHORT)bytes;
-        dyn_str->MaximumLength = (USHORT)(bytes + 2);
-        if (used_str) *used_str = dyn_str;
+        UNICODE_STRING ds = {};
+        ds.Length = (USHORT)bytes;
+        ds.MaximumLength = (USHORT)(bytes + 2);
+        ds.Buffer = buf;
+        if (!tt_poke_copy(dyn_str, &ds, sizeof(ds))) {
+            nls_heap_free(buf);
+            return ST_ACCESS_VIOLATION;
+        }
+        if (used_str && !tt_poke_copy(used_str, &dyn_str, sizeof(dyn_str))) {
+            UNICODE_STRING empty = {};
+            (void)tt_poke_copy(dyn_str, &empty, sizeof(empty));
+            nls_heap_free(buf);
+            return ST_ACCESS_VIOLATION;
+        }
         return ST_SUCCESS;
     }
     return ST_BUFFER_TOO_SMALL;

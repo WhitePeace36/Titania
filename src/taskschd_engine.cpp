@@ -1394,8 +1394,11 @@ WINAPI void rpc_NetrJobEnum(RPC_MESSAGE_ *msg)
     if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
     if (in_buf_ref) {
         uint32_t mx = r.u32();
-        if (!r.ok || mx != in_cnt || mx > 65536u) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
-        std::vector<uint32_t> refs(mx);
+        /* Each wire element carries at least 18 bytes (3*u32 + 2*u8 + u32). */
+        if (!r.ok || mx != in_cnt || (size_t)mx > (r.len - r.pos) / 16u) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
+        std::vector<uint32_t> refs;
+        if (!tt::try_vec_grow(refs, mx)) { rpc_raise(ndr::RPC_S_OUT_OF_MEMORY); return; }
+        refs.resize(mx);
         for (uint32_t i = 0; i < mx; i++) {
             r.u32(); r.u32(); r.u32(); r.u8(); r.u8(); refs[i] = r.u32();
             if (!r.ok) { rpc_raise(ndr::RPC_X_BAD_STUB_DATA); return; }
@@ -1432,6 +1435,14 @@ WINAPI void rpc_NetrJobEnum(RPC_MESSAGE_ *msg)
     for (uint32_t i = resume; i < total; i++) {
         size_t est = 32 + (all[i].command.size() + 1) * 2;
         if (pref_max != 0xFFFFFFFFu && !out.empty() && used + est > pref_max) { more = true; break; }
+        if (!tt::try_vec_grow(out, out.size() + 1u)) {
+            NdrWriter w;
+            w.u32(0); w.u32(0); w.u32(0);
+            if (resume_ref) { w.u32(w.new_ref()); w.u32(resume); } else w.u32(0);
+            w.u32(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+            rpc_send_reply(msg, w);
+            return;
+        }
         out.push_back(all[i]);
         used += est;
     }

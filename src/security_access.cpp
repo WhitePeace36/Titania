@@ -366,13 +366,12 @@ static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, D
     DWORD plen = 0;
     if (probe_privs) {
         if (!tt_probe_write_range(privlen, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
-        tt_read_once(plen, privlen);
+        if (!tt_probe_read_val(privlen, &plen, &pst)) return (NTSTATUS_S)pst;
         if (plen && !tt_probe_write_range(privs, plen, &pst)) return (NTSTATUS_S)pst;
     } else {
         plen = *privlen;
     }
-    if (!tt_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
-    memcpy(map_out, map, sizeof *map_out);
+    if (!tt_probe_read_val(map, map_out, &pst)) return (NTSTATUS_S)pst;
     if (rule == SD_LAST && !TT_64 && sd && !tt_probe_read_range(sd, sizeof(SD_), &pst)) return (NTSTATUS_S)pst;   /* WOW64 reads the header first */
     bool sd_ok = rule != SD_LAST && sd && sd_copy(v, sd, &pst);
     if (pst) return (NTSTATUS_S)pst;
@@ -386,22 +385,29 @@ static NTSTATUS_S access_check_args(const SD_ *sd, sd_snap &v, HANDLE token_h, D
     if (rule == SD_LAST && sd && !(sd_ok = sd_copy(v, sd, &pst))) return pst ? (NTSTATUS_S)pst : (NTSTATUS_S)tt_sa_status(v.err, (NTSTATUS)0xC0000079);
     if (rule == SD_ACL && v.err == ERROR_INVALID_ACL) return (NTSTATUS_S)0xC0000077;
     if (!sd_ok || !v.part[0] || !v.part[1]) return (NTSTATUS_S)0xC0000079;   /* STATUS_INVALID_SECURITY_DESCR */
-    if (plen < 20 /* sizeof(PRIVILEGE_SET) */) { DWORD need = 20; memcpy(privlen, &need, sizeof need); return (NTSTATUS_S)0xC0000023; }   /* STATUS_BUFFER_TOO_SMALL */
+    if (plen < 20 /* sizeof(PRIVILEGE_SET) */) {
+        DWORD need = 20;
+        if (!tt_poke_copy(privlen, &need, sizeof need)) return (NTSTATUS_S)0xC0000005;
+        return (NTSTATUS_S)0xC0000023;
+    }   /* STATUS_BUFFER_TOO_SMALL */
     *plen_out = plen;
     return 0;
 }
-/* the PRIVILEGE_SET of the privileges used; false: it does not fit (*privlen gets the size) */
-static bool put_privs(const ac_out &r, DWORD *privs, DWORD plen, DWORD *privlen)
+/* the PRIVILEGE_SET of the privileges used; 0 on success, STATUS_BUFFER_TOO_SMALL or STATUS_ACCESS_VIOLATION on error */
+static NTSTATUS_S put_privs(const ac_out &r, DWORD *privs, DWORD plen, DWORD *privlen)
 {
     DWORD need = 8 + 12 * (DWORD)(r.nused ? r.nused : 1);
-    if (plen < need) { memcpy(privlen, &need, sizeof need); return false; }
+    if (plen < need) {
+        if (!tt_poke_copy(privlen, &need, sizeof need)) return (NTSTATUS_S)0xC0000005;
+        return (NTSTATUS_S)0xC0000023;
+    }
     DWORD hdr[2] = { (DWORD)r.nused, 0 };
-    memcpy(privs, hdr, sizeof hdr);
+    if (!tt_poke_copy(privs, hdr, sizeof hdr)) return (NTSTATUS_S)0xC0000005;
     for (int i = 0; i < r.nused; i++) {
         DWORD e[3] = { r.used[i], 0, 0x80000000u /* SE_PRIVILEGE_USED_FOR_ACCESS */ };
-        memcpy(privs + 2 + 3 * i, e, sizeof e);
+        if (!tt_poke_copy(privs + 2 + 3 * i, e, sizeof e)) return (NTSTATUS_S)0xC0000005;
     }
-    return true;
+    return 0;
 }
 /* PrincipalSelfSid: *self becomes the copy (an invalid SID one that matches nothing). False: not readable */
 static bool self_copy(const void *&self, sid_buf &copy, NTSTATUS *st)
@@ -427,11 +433,12 @@ static WINAPI NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD de
         if ((size_t)nlist > (size_t)-1 / sizeof(OBJECT_TYPE_LIST_)) return (NTSTATUS_S)0xC0000005;
         if (!tt_probe_read_range(list, (size_t)nlist * sizeof(OBJECT_TYPE_LIST_), &pst)) return (NTSTATUS_S)pst;
         for (DWORD i = 0, above = 0; i < nlist; i++) {
-            OBJECT_TYPE_LIST_ e;
-            tt_read_once(e, &list[i]);
-            if (e.ObjectType && !tt_probe_read_range(e.ObjectType, 16, &pst)) return (NTSTATUS_S)pst;
+            OBJECT_TYPE_LIST_ e = {};
+            if (!tt_peek_copy(&e, &list[i], sizeof e)) return (NTSTATUS_S)0xC0000005;
+            GUID g = {};
+            if (e.ObjectType && !tt_probe_read_val(e.ObjectType, &g, &pst)) return (NTSTATUS_S)pst;
             if (!e.ObjectType || (i ? e.Level < 1 || e.Level > 4 || e.Level > above + 1 : e.Level != 0)) list_ok = false;
-            else if (!i) memcpy(&root, e.ObjectType, 16);
+            else if (!i) root = g;
             above = e.Level;
         }
     }
@@ -446,9 +453,10 @@ static WINAPI NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD de
     const GUID *types[1] = { &root };   /* the result is the root's */
     ac_out r;
     access_check(v, tk, desired, &lmap, self, types, nlist ? 1 : 0, r);
-    if (!put_privs(r, (DWORD *)privs, plen, privlen)) return (NTSTATUS_S)0xC0000023;
-    memcpy(granted, &r.granted, sizeof r.granted);
-    memcpy(status, &r.status, sizeof r.status);
+    if (NTSTATUS_S pst_p = put_privs(r, (DWORD *)privs, plen, privlen)) return pst_p;
+    if (!tt_poke_copy(granted, &r.granted, sizeof r.granted) ||
+        !tt_poke_copy(status, &r.status, sizeof r.status))
+        return (NTSTATUS_S)0xC0000005;
     return 0;
 }
 /* an object Titania checks itself (registry keys, kernel objects): tok_mode is -6 (effective: thread imp else
@@ -576,14 +584,12 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
     if (!self_copy(self, self_sid, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_read_range(list, list_bytes, &pst)) return (NTSTATUS_S)pst;
     tt::TryBuf lcopy_buf, guids_buf;
-    if (!lcopy_buf.append(list, list_bytes)) return (NTSTATUS_S)0xC000009A;
+    if (!lcopy_buf.resize(list_bytes)) return (NTSTATUS_S)0xC000009A;
+    if (list_bytes && !tt_peek_copy(lcopy_buf.data(), list, list_bytes)) return (NTSTATUS_S)0xC0000005;
     const OBJECT_TYPE_LIST_ *lcopy = (const OBJECT_TYPE_LIST_ *)lcopy_buf.data();
     for (ULONG i = 0; i < nlist; i++) {
         GUID g = {};
-        if (lcopy[i].ObjectType) {
-            if (!tt_probe_read_range(lcopy[i].ObjectType, 16, &pst)) return (NTSTATUS_S)pst;
-            memcpy(&g, lcopy[i].ObjectType, 16);
-        }
+        if (lcopy[i].ObjectType && !tt_probe_read_val(lcopy[i].ObjectType, &g, &pst)) return (NTSTATUS_S)pst;
         if (!guids_buf.append(&g, sizeof g)) return (NTSTATUS_S)0xC000009A;
     }
     const GUID *guids = (const GUID *)guids_buf.data();
@@ -615,7 +621,7 @@ static NTSTATUS_S check_result_list(const SD_ *sd, const void *self, HANDLE toke
         if (!g_out.append(&gr, sizeof gr) || !s_out.append(&r.status, sizeof r.status))
             return (NTSTATUS_S)0xC000009A;
     }
-    return put_privs(priv_res, (DWORD *)privs, plen, privlen) ? 0 : (NTSTATUS_S)0xC0000023;
+    return put_privs(priv_res, (DWORD *)privs, plen, privlen);
 }
 static NTSTATUS_S nt_access_check_result_list_impl(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
                                                    const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,

@@ -24,6 +24,7 @@ static_assert(tt_custom_kind_unique_check(TT_CK_TOOLHELP), "TT_OBJ_CUSTOM kind t
 #include "util/parked_stop.h"
 #include "util/apc_due.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/sa_copy.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -227,7 +228,7 @@ static bool blocks_grow(uint32_t limit)
         const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_HANDLE_BLOCKS");
         return h && h[0] == '1' && n ? (uint32_t)atoi(n) * TT_HANDLE_BLOCK : TT_MAX_HANDLES;
     }();
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (g_hlimit != limit) return true;
     if (limit >= most || !block_make(limit / TT_HANDLE_BLOCK)) return false;
     __atomic_store_n(&g_hlimit, limit + TT_HANDLE_BLOCK, __ATOMIC_RELEASE);
@@ -687,7 +688,7 @@ static uint32_t perm_obj_count = 0;
 bool tt_object_is_permanent(tt_object *o)
 {
     if (!o || !__atomic_load_n(&perm_obj_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(perm_obj_lock);
+    tt::SysvScopedLock l(perm_obj_lock);
     return perm_objs && perm_objs->count(o) != 0;
 }
 void tt_object_set_permanent(tt_object *o, bool on)
@@ -695,7 +696,7 @@ void tt_object_set_permanent(tt_object *o, bool on)
     if (!o) return;
     bool drop_ref = false;
     {
-        tt::ScopedLock l(perm_obj_lock);
+        tt::SysvScopedLock l(perm_obj_lock);
         if (on) {
             if (!perm_objs) perm_objs = new (std::nothrow) std::unordered_set<tt_object *>();
             if (perm_objs && perm_objs->find(o) == perm_objs->end() &&
@@ -2135,7 +2136,7 @@ static WINAPI BOOL tt_TitaniaTestNamedGap(volatile LONG *gap)   /* NULL turns it
 
 static void named_unregister(tt_object *o)
 {
-    tt::ScopedWrLock l(named_lock);
+    tt::SysvScopedWrLock l(named_lock);
     auto it = named_index.find(std::string_view(o->name));
     if (it != named_index.end() && it->second == o) named_index.erase(it);
     if (o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED)) {
@@ -2151,7 +2152,7 @@ static WINAPI __attribute__((noinline, cold)) void handle_count_drop_named_last(
 {
     bool last = false;
     {
-        tt::ScopedWrLock l(named_lock);
+        tt::SysvScopedWrLock l(named_lock);
         if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
             if (!tt_object_is_permanent(o)) {
                 auto it = named_index.find(std::string_view(o->name));
@@ -2168,7 +2169,7 @@ static tt_object *named_find(const char *name, int type, int reserve = 0, bool i
 {
     if (!name) return NULL;
     tt_object *r = NULL;
-    tt::ScopedRdLock l(named_lock);
+    tt::SysvScopedRdLock l(named_lock);
     auto it = named_index.find(std::string_view(name));
     if (it != named_index.end() && (!type || it->second->type == type)) {
         tt_object *o = it->second;
@@ -2185,7 +2186,7 @@ tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
 tt_object *tt_named_open(const char *name) { tt_object *o = named_find(name, 0, -1); if (o) named_gap_test(); return o; }
 void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 {
-    tt::ScopedRdLock l(named_lock);
+    tt::SysvScopedRdLock l(named_lock);
     if (!tt::try_vec_grow(out, out.size() + named_index.size())) return;
     for (const auto &kv : named_index) {
         tt_object *o = kv.second;
@@ -2202,7 +2203,7 @@ void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 tt_object *tt_named_insert(tt_object *o)
 {
     NamedGap gap;
-    tt::ScopedWrLock l(named_lock);
+    tt::SysvScopedWrLock l(named_lock);
     auto it = named_index.find(std::string_view(o->name));
     if (it == named_index.end()) {
         std::string key;
@@ -4016,7 +4017,7 @@ static WINAPI __attribute__((noinline, cold)) sync_multi_refs *sync_multi_alloc_
 {
     sync_multi_refs *mr = nullptr;
     {
-        tt::ScopedLock l(sync_multi_pool_lock);
+        tt::SysvScopedLock l(sync_multi_pool_lock);
         if (!sync_multi_pool_head && __atomic_load_n(&sync_retired_multi, __ATOMIC_ACQUIRE)) {
             sync_multi_refs *ml = __atomic_exchange_n(&sync_retired_multi, (sync_multi_refs *)nullptr, __ATOMIC_ACQ_REL);
             while (ml) {
@@ -4045,7 +4046,7 @@ static WINAPI __attribute__((noinline, cold)) void sync_multi_free_ms(sync_multi
 {
     if (!mr) return;
     {
-        tt::ScopedLock l(sync_multi_pool_lock);
+        tt::SysvScopedLock l(sync_multi_pool_lock);
         if (sync_multi_pool_cnt < 32) {
             mr->count = 0;
             mr->next = sync_multi_pool_head;
@@ -6109,20 +6110,43 @@ void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HAN
     if (!tt_debug || trace_obj_count >= 2000) return;
     caller = tt_sud_unwrap_caller(caller);
     if (tt_code_is_titania(caller)) return;
-    if (create && (!name || !n || !*name)) return;   /* unnamed */
+    WCHAR snap[1024];
+    size_t slen = 0;
+    bool bad_name = false;
+    if (name) {
+        if (n == (size_t)-1) {
+            while (slen < 1024) {
+                WCHAR ch = 0;
+                if (!tt_peek_u16(&name[slen], &ch)) { bad_name = (slen == 0); break; }
+                if (!ch) break;
+                snap[slen++] = ch;
+            }
+        } else {
+            size_t want = n < 1024 ? n : 1024;
+            while (slen < want) {
+                WCHAR ch = 0;
+                if (!tt_peek_u16(&name[slen], &ch)) { bad_name = (slen == 0); break; }
+                snap[slen++] = ch;
+            }
+        }
+    }
+    if (create && (!name || (!bad_name && slen == 0))) return;   /* unnamed */
     if (create && (nt ? !code : h && code != ERROR_ALREADY_EXISTS)) return;   /* a new object */
     trace_obj_count++;
     DWORD keep = tt_get_last_error();
     std::string q;
     if (!name) q = "NULL";
-    else {
-        if (n == (size_t)-1) { n = 0; while (name[n]) n++; }
+    else if (bad_name) {
+        char b[32];
+        snprintf(b, sizeof b, "<bad %p>", (const void *)name);
+        q = b;
+    } else {
         q = "\"";
-        for (size_t i = 0; i < n; i++) {
-            uint32_t c = name[i];
+        for (size_t i = 0; i < slen; i++) {
+            uint32_t c = snap[i];
             char e[16];
-            if (c >= 0xD800 && c < 0xDC00 && i + 1 < n && name[i + 1] >= 0xDC00 && name[i + 1] < 0xE000)
-                c = 0x10000 + ((c - 0xD800) << 10) + (name[++i] - 0xDC00);
+            if (c >= 0xD800 && c < 0xDC00 && i + 1 < slen && snap[i + 1] >= 0xDC00 && snap[i + 1] < 0xE000)
+                c = 0x10000 + ((c - 0xD800) << 10) + (snap[++i] - 0xDC00);
             else if (c >= 0xD800 && c < 0xE000) { snprintf(e, sizeof e, "\\u%04X", c); q += e; continue; }
             if (c < 0x20 || c == 0x7F || c == '"') { snprintf(e, sizeof e, "\\x%02X", c); q += e; }
             else if (c < 0x80) q += (char)c;
@@ -6143,8 +6167,29 @@ void tt_trace_objA(const char *fn, const char *name, DWORD access, HANDLE h, boo
 {
     if (!tt_debug || trace_obj_count >= 2000) return;
     DWORD e = tt_get_last_error();
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    tt_trace_obj(fn, w, (size_t)-1, access, h, e, false, create, caller);
+    if (!name) {
+        tt_trace_obj(fn, NULL, 0, access, h, e, false, create, caller);
+        tt_set_last_error(e);
+        return;
+    }
+    char abuf[1024];
+    size_t alen = 0;
+    bool bad = false;
+    while (alen < sizeof(abuf) - 1) {
+        uint8_t ch = 0;
+        if (!tt_peek_u8(&name[alen], &ch)) { bad = (alen == 0); break; }
+        if (!ch) break;
+        abuf[alen++] = (char)ch;
+    }
+    abuf[alen] = '\0';
+    if (bad) {
+        tt_trace_obj(fn, (const WCHAR *)name, (size_t)-1, access, h, e, false, create, caller);
+        tt_set_last_error(e);
+        return;
+    }
+    WCHAR *w = alen ? tt_acp2w(abuf, (int)alen) : NULL;
+    static const WCHAR empty_w[1] = { 0 };
+    tt_trace_obj(fn, w ? w : empty_w, w ? (size_t)-1 : 0, access, h, e, false, create, caller);
     free(w);
     tt_set_last_error(e);
 }
@@ -7946,7 +7991,7 @@ static cs_rtl_sem *cs_sem_get(CRITICAL_SECTION *cs)
     uint64_t h = cs_sem_hash(cs);
     CsSemShard &shard = g_cs_sem_shards[cs_sem_shard_idx(h)];
     {
-        tt::ScopedRdLock rl(shard.lock);
+        tt::SysvScopedRdLock rl(shard.lock);
         auto it = shard.map.find(cs);
         if (it != shard.map.end()) {
             cs_rtl_sem *s = it->second;
@@ -7954,7 +7999,7 @@ static cs_rtl_sem *cs_sem_get(CRITICAL_SECTION *cs)
             return s;
         }
     }
-    tt::ScopedWrLock wl(shard.lock);
+    tt::SysvScopedWrLock wl(shard.lock);
     auto it = shard.map.find(cs);
     if (it != shard.map.end()) {
         cs_rtl_sem *s = it->second;
@@ -7982,7 +8027,7 @@ TT_COLD_FN static uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
     CsSemShard &shard = g_cs_sem_shards[cs_sem_shard_idx(h)];
     cs_rtl_sem *drop = nullptr;
     {
-        tt::ScopedWrLock wl(shard.lock);
+        tt::SysvScopedWrLock wl(shard.lock);
         auto it = shard.map.find(cs);
         if (it != shard.map.end()) {
             drop = it->second;
@@ -9514,7 +9559,7 @@ static WINAPI __attribute__((noinline)) DWORD tls_alloc_slow_ms(void)
         pthread_mutex_unlock(&tls_lock);
         /* new slots start out zero in every thread */
         {
-            tt::ScopedRdLock rlk(tt_threads_lock);
+            tt::SysvScopedRdLock rlk(tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
                 if (!teb) continue;
@@ -9674,7 +9719,7 @@ static void fls_drain_retired(void)
     tt::UnwindUndo repush(nullptr, fls_repush_retired, /*at_end=*/true);
     FLS_LIST_ENTRY_ *list = nullptr;
     {
-        tt::ScopedLock l(fls_list_lock);
+        tt::SysvScopedLock l(fls_list_lock);
         list = fls_retired_head;
         fls_retired_head = nullptr;
         __atomic_store_n(&fls_retired_pending, 0u, __ATOMIC_RELEASE);
@@ -9858,7 +9903,7 @@ static void fls_run_end_undo(void *p)
 void tt_fls_thread_gone(tt_thread *t)   /* it ended, perhaps in a callback */
 {
     if (__builtin_expect(!__atomic_load_n(&fls_runs_n, __ATOMIC_ACQUIRE), 1)) return;
-    tt::ScopedLock l(tls_lock);
+    tt::SysvScopedLock l(tls_lock);
     for (size_t k = 0; k < fls_runs.size(); ) {
         if (!fls_runs[k].pinned && fls_runs[k].thread == t->serial) fls_run_pop_at(k, false);
         else k++;
@@ -9926,7 +9971,7 @@ static void fls_drain_retired_ctxs(void)
     tt::UnwindUndo repush(nullptr, fls_repush_retired_ctxs, /*at_end=*/true);
     fls_free_ctx *list = nullptr;
     {
-        tt::ScopedLock l(tls_lock);
+        tt::SysvScopedLock l(tls_lock);
         list = g_fls_retired_ctxs;
         __atomic_store_n(&g_fls_retired_ctxs, (fls_free_ctx *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);

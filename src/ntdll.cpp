@@ -11548,7 +11548,7 @@ static WINAPI NTSTATUS_ tt_RtlGetProcessPreferredUILanguages(DWORD flags, ULONG 
     if (count && !tt_probe_write_range(count, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
     if (!tt_probe_write_range(size, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
     ULONG avail = 0;
-    memcpy(&avail, size, sizeof avail);
+    if (!tt_peek_copy(&avail, size, sizeof avail)) return ST_ACCESS_VIOLATION;
     if (!buf && avail) return ST_INVALID_PARAMETER;
     if (buf && avail) {
         size_t bytes = 0;
@@ -11579,18 +11579,18 @@ static WINAPI NTSTATUS_ tt_RtlGetProcessPreferredUILanguages(DWORD flags, ULONG 
     list[len++] = 0;
     if (count) {
         ULONG c = (ULONG)n;
-        memcpy(count, &c, sizeof c);
+        if (!tt_poke_copy(count, &c, sizeof c)) return ST_ACCESS_VIOLATION;
     }
     if (!buf) {
-        memcpy(size, &len, sizeof len);
+        if (!tt_poke_copy(size, &len, sizeof len)) return ST_ACCESS_VIOLATION;
         return ST_SUCCESS;
     }
     if (avail < len) {
-        memcpy(size, &len, sizeof len);
+        if (!tt_poke_copy(size, &len, sizeof len)) return ST_ACCESS_VIOLATION;
         return ST_BUFFER_TOO_SMALL;
     }
-    memcpy(buf, list, (size_t)len * sizeof(WCHAR));
-    memcpy(size, &len, sizeof len);
+    if (!tt_poke_copy(buf, list, (size_t)len * sizeof(WCHAR)) || !tt_poke_copy(size, &len, sizeof len))
+        return ST_ACCESS_VIOLATION;
     return ST_SUCCESS;
 }
 
@@ -11613,7 +11613,7 @@ static WINAPI NTSTATUS_ tt_RtlSetProcessPreferredUILanguages(DWORD flags, const 
     }
     if (count) {
         ULONG c = (ULONG)n;
-        memcpy(count, &c, sizeof c);
+        if (!tt_poke_copy(count, &c, sizeof c)) return ST_ACCESS_VIOLATION;
     }
     return ST_SUCCESS;
 }

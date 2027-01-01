@@ -4140,10 +4140,20 @@ bool tt_mailslot_get_sd(tt_object *o, std::vector<BYTE> *out)
     out->clear();
     pthread_mutex_lock(&c->mu);
     mailslot_file_lock(c);
-    if (c->hdr && c->hdr->sd_len > 0 && c->hdr->sd_len <= TT_SD_MAX) {
-        if (tt::try_vec_grow(*out, c->hdr->sd_len)) {
-            out->resize(c->hdr->sd_len);
-            if (!tt_pread_all(c->io_fd, out->data(), out->size(), MAILSLOT_SD_OFF)) out->clear();
+    if (c->hdr) {
+        uint32_t sd_len = __atomic_load_n(&c->hdr->sd_len, __ATOMIC_ACQUIRE);
+        if (sd_len > 0) {
+            bool read_ok = false;
+            if (sd_len >= 20u && sd_len <= TT_SD_MAX && tt::try_vec_grow(*out, sd_len)) {
+                out->resize(sd_len);
+                read_ok = tt_pread_all(c->io_fd, out->data(), out->size(), MAILSLOT_SD_OFF);
+            }
+            if (!read_ok) {
+                if (tt::try_vec_grow(*out, TT_SD_NOBODY.n))
+                    out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
+                else
+                    out->clear();
+            }
         }
     }
     mailslot_file_unlock(c);
@@ -4159,7 +4169,7 @@ void tt_mailslot_set_sd(tt_object *o, const std::vector<BYTE> &sd)
     mailslot_file_lock(c);
     if (c->hdr && c->io_fd >= 0 && sd.size() <= TT_SD_MAX) {
         if (sd.empty() || tt_pwrite_all(c->io_fd, sd.data(), sd.size(), MAILSLOT_SD_OFF))
-            c->hdr->sd_len = (uint32_t)sd.size();
+            __atomic_store_n(&c->hdr->sd_len, (uint32_t)sd.size(), __ATOMIC_RELEASE);
     }
     mailslot_file_unlock(c);
     pthread_mutex_unlock(&c->mu);
@@ -4255,6 +4265,8 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     bool ok = (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 4096 && mailslot_server_alive_fd(fd));
     mailslot_shm_hdr *hdr = nullptr;
     std::vector<BYTE> sd;
+    bool sd_oom = false;
+    bool sd_corrupt = false;
     if (ok) {
         void *m = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE);
         if (m == MAP_FAILED) {
@@ -4265,9 +4277,21 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
             if (hdr->magic != MAILSLOT_SHM_MAGIC || klen != std::min(key.size(), sizeof(hdr->key_buf)) ||
                 (klen && memcmp(hdr->key_buf, key.data(), klen) != 0)) {
                 munmap(hdr, 4096); hdr = nullptr; ok = false;
-            } else if (hdr->sd_len > 0 && hdr->sd_len <= TT_SD_MAX) {
-                sd.resize(hdr->sd_len);
-                if (!tt_pread_all(fd, sd.data(), sd.size(), MAILSLOT_SD_OFF)) sd.clear();
+            } else {
+                uint32_t sd_len = __atomic_load_n(&hdr->sd_len, __ATOMIC_ACQUIRE);
+                if (sd_len > 0) {
+                    if (sd_len < 20u || sd_len > TT_SD_MAX) {
+                        sd_corrupt = true;
+                    } else if (!tt::try_vec_grow(sd, sd_len)) {
+                        sd_oom = true;
+                    } else {
+                        sd.resize(sd_len);
+                        if (!tt_pread_all(fd, sd.data(), sd.size(), MAILSLOT_SD_OFF)) {
+                            sd.clear();
+                            sd_corrupt = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -4278,6 +4302,12 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         if (__builtin_expect(tt_debug >= 2, 0))
             TT_TRACE("mailslot client open '%s' dead -> err=%u\n", subname, (unsigned)ERROR_FILE_NOT_FOUND);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (sd_oom) {
+        munmap(hdr, 4096);
+        close(fd);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
     if (!(share & 1u /* FILE_SHARE_READ */)) {
@@ -4291,6 +4321,12 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
     DWORD mapped = acc ? (tt_file_access(acc) | (acc & 0x01000000u)) : 0x00120116u;
     {
         DWORD granted = 0;
+        if (sd_corrupt) {
+            munmap(hdr, 4096);
+            close(fd);
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
         if (DWORD e = tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, acc ? acc : mapped, &granted)) {
             munmap(hdr, 4096);
             close(fd);

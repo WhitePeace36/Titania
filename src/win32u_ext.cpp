@@ -17,6 +17,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/guest_scratch.h"
 #include "util/k32_alloc.h"
 #include "util/sent_text.h"
 #include "util/try_alloc.h"
@@ -3614,14 +3615,20 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return send_fn(hwnd, msg, wparam, lparam);
 
     alignas(16) uint8_t sbuf[2560];
-    std::unique_ptr<uint8_t, decltype(&free)> hbuf(nullptr, &free);
-    tt::UnwindUndo hbuf_undo(nullptr, free, false);
+    tt::GuestScratchBuf hbuf;
+    auto stack_guest_ok = [](const void *p, size_t sz) -> bool {
+        if (!sz) return true;
+        uintptr_t umax = tt_probe_user_max();
+        uintptr_t a = (uintptr_t)p;
+        bool on_host = ::tt_syscall_on_stack(a);
+#ifdef __x86_64__
+        on_host = on_host || tt::tt_ntb_on_stack_fn(a);
+#endif
+        return !on_host && a <= umax && umax - a >= sz - 1u;
+    };
     auto alloc_tmp = [&](size_t sz) -> uint8_t * {
-        if (sz <= sizeof(sbuf)) { memset(sbuf, 0, sz); return sbuf; }
-        uint8_t *p = (uint8_t *)calloc(1, sz);
-        hbuf.reset(p);
-        hbuf_undo.held(p);
-        return p;
+        if (sz <= sizeof(sbuf) && stack_guest_ok(sbuf, sz)) { memset(sbuf, 0, sz); return sbuf; }
+        return hbuf.alloc(sz) ? hbuf.get() : nullptr;
     };
 
     auto send_struct = [&](size_t sz, bool copy_in, bool copy_out) -> LRESULT {
@@ -3630,7 +3637,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         if (copy_out && !w32_probe_w((void *)lparam, sz)) return 0;
         uint8_t *buf = alloc_tmp(sz);
         if (!buf) return 0;
-        if (copy_in) memcpy(buf, (const void *)lparam, sz);
+        if (copy_in && !w32_peek_copy_st(buf, (const void *)lparam, sz, nullptr)) return 0;
         LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)buf);
         if (copy_out) (void)tt_poke_copy((void *)lparam, buf, sz);
         return r;
@@ -3661,23 +3668,28 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case 0x0047u: /* WM_WINDOWPOSCHANGED */
         return send_struct(sizeof(W32_WINDOWPOS), true, false);
     case 0x004Au: { /* WM_COPYDATA */
-        if (!lparam || !w32_probe_r((const void *)lparam, sizeof(W32_COPYDATASTRUCT))) return 0;
         W32_COPYDATASTRUCT cds{};
-        memcpy(&cds, (const void *)lparam, sizeof(cds));
-        uint8_t dummy = 0;
+        if (!lparam || !w32_read_val((const W32_COPYDATASTRUCT *)lparam, &cds)) return 0;
         if (cds.lpData) {
             if (cds.cbData) {
                 if (!w32_probe_r(cds.lpData, cds.cbData)) return 0;
-                uint8_t *p = cds.cbData <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(cds.cbData);
-                if (!p) return 0;
-                if (p != sbuf) { hbuf.reset(p); hbuf_undo.held(p); }
-                memcpy(p, cds.lpData, cds.cbData);
+                uint8_t *p = alloc_tmp(cds.cbData);
+                if (!p || !w32_peek_copy_st(p, cds.lpData, cds.cbData, nullptr)) return 0;
                 cds.lpData = p;
             } else {
-                cds.lpData = &dummy;
+                uint8_t *d = alloc_tmp(1);
+                if (!d) return 0;
+                cds.lpData = d;
             }
         }
-        return send_fn(hwnd, msg, wparam, (LPARAM)&cds);
+        W32_COPYDATASTRUCT *cds_p = &cds;
+        tt::GuestScratchBuf cds_sc;
+        if (!stack_guest_ok(cds_p, sizeof(cds))) {
+            if (!cds_sc.alloc(sizeof(cds))) return 0;
+            cds_p = (W32_COPYDATASTRUCT *)cds_sc.get();
+            *cds_p = cds;
+        }
+        return send_fn(hwnd, msg, wparam, (LPARAM)cds_p);
     }
     case 0x007Cu: /* WM_STYLECHANGING */
         return send_struct(8u, true, true);
@@ -3695,12 +3707,13 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case 0x00B0u: /* EM_GETSEL */
     case 0x00E3u: /* SBM_GETRANGE */
     case 0x0140u: { /* CB_GETEDITSEL */
-        DWORD wp_tmp = 0, lp_tmp = 0;
-        if (wparam && w32_probe_r((const void *)wparam, sizeof(DWORD))) memcpy(&wp_tmp, (const void *)wparam, sizeof(DWORD));
-        if (lparam && w32_probe_r((const void *)lparam, sizeof(DWORD))) memcpy(&lp_tmp, (const void *)lparam, sizeof(DWORD));
-        LRESULT r = send_fn(hwnd, msg, (WPARAM)&wp_tmp, lparam ? (LPARAM)&lp_tmp : 0);
-        if (wparam) (void)tt_poke_copy((void *)wparam, &wp_tmp, sizeof(DWORD));
-        if (lparam) (void)tt_poke_copy((void *)lparam, &lp_tmp, sizeof(DWORD));
+        DWORD *pair = (DWORD *)alloc_tmp(2u * sizeof(DWORD));
+        if (!pair) return 0;
+        if (wparam) (void)w32_read_val((const DWORD *)wparam, &pair[0]);
+        if (lparam) (void)w32_read_val((const DWORD *)lparam, &pair[1]);
+        LRESULT r = send_fn(hwnd, msg, (WPARAM)&pair[0], lparam ? (LPARAM)&pair[1] : 0);
+        if (wparam) (void)tt_poke_copy((void *)wparam, &pair[0], sizeof(DWORD));
+        if (lparam) (void)tt_poke_copy((void *)lparam, &pair[1], sizeof(DWORD));
         return r;
     }
     case 0x0213u: /* WM_NEXTMENU */
@@ -3710,12 +3723,12 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case 0x0164u: { /* CB_GETCOMBOBOXINFO */
         if (!lparam || !w32_probe_r((const void *)lparam, sizeof(W32_COMBOBOXINFO)) ||
             !w32_probe_w((void *)lparam, sizeof(W32_COMBOBOXINFO))) return 0;
-        W32_COMBOBOXINFO cbi{};
-        memcpy(&cbi, (const void *)lparam, sizeof(cbi));
-        if constexpr (sizeof(void *) == 4) cbi.cbSize = (DWORD)sizeof(cbi);
-        LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)&cbi);
-        if constexpr (sizeof(void *) == 4) cbi.cbSize = (DWORD)sizeof(cbi);
-        (void)tt_poke_copy((void *)lparam, &cbi, sizeof(cbi));
+        W32_COMBOBOXINFO *cbi = (W32_COMBOBOXINFO *)alloc_tmp(sizeof(W32_COMBOBOXINFO));
+        if (!cbi || !w32_peek_copy_st(cbi, (const void *)lparam, sizeof(*cbi), nullptr)) return 0;
+        if constexpr (sizeof(void *) == 4) cbi->cbSize = (DWORD)sizeof(*cbi);
+        LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)cbi);
+        if constexpr (sizeof(void *) == 4) cbi->cbSize = (DWORD)sizeof(*cbi);
+        (void)tt_poke_copy((void *)lparam, cbi, sizeof(*cbi));
         return r;
     }
     case 0x00CBu: /* EM_SETTABSTOPS */
@@ -3724,8 +3737,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         size_t sz = (size_t)wparam * sizeof(UINT32);
         if (!w32_probe_r((const void *)lparam, sz)) return 0;
         uint8_t *buf = alloc_tmp(sz);
-        if (!buf) return 0;
-        memcpy(buf, (const void *)lparam, sz);
+        if (!buf || !w32_peek_copy_st(buf, (const void *)lparam, sz, nullptr)) return 0;
         return send_fn(hwnd, msg, wparam, (LPARAM)buf);
     }
     case 0x0191u: { /* LB_GETSELITEMS */
@@ -3767,10 +3779,8 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         return r;
     }
     case 0x00C4u: { /* EM_GETLINE */
-        if (!lparam || !w32_probe_r((const void *)lparam, sizeof(WORD))) return 0;
         WORD cap = 0;
-        memcpy(&cap, (const void *)lparam, sizeof(WORD));
-        if (!cap) return 0;
+        if (!lparam || !w32_read_val((const WORD *)lparam, &cap) || !cap) return 0;
         size_t csz = ansi ? 1u : 2u;
         size_t bytes = (size_t)cap * csz;
         if (bytes < sizeof(WORD)) bytes = sizeof(WORD);
@@ -3797,9 +3807,10 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         DWORD st = fn ? (DWORD)fn(hwnd, -16 /* GWL_STYLE */) : 0;
         bool ownerdraw_bin = (st & 0x30u) && !(st & (msg == 0x0148u ? 0x200u /* CBS_HASSTRINGS */ : 0x40u /* LBS_HASSTRINGS */));
         if (ownerdraw_bin) {
-            ULONG_PTR item = 0;
-            LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)&item);
-            if (r >= 0) (void)tt_poke_copy((void *)lparam, &item, sizeof(item));
+            ULONG_PTR *item = (ULONG_PTR *)alloc_tmp(sizeof(ULONG_PTR));
+            if (!item) return 0;
+            LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)item);
+            if (r >= 0) (void)tt_poke_copy((void *)lparam, item, sizeof(*item));
             return r;
         }
         /* the item is asked for its text whatever it said about its length */
@@ -3853,6 +3864,7 @@ static WINAPI LRESULT tt_NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, L
         LRESULT ok = 0;
         tt::GuestScratch<ULONG_PTR> msg_res;
         if (!msg_res) return 0;
+        tt::UnwindUndo msg_res_undo(msg_res.heap ? msg_res.ptr : nullptr, [](void *p) { if (p) tt_heap_free(p); });
         *msg_res.ptr = 0;
         if (ansi) {
             W32_FN(LRESULT, "user32", SendMessageTimeoutA, HWND, UINT, WPARAM, LPARAM, UINT, UINT, ULONG_PTR *);
@@ -3862,7 +3874,8 @@ static WINAPI LRESULT tt_NtUserMessageCall(HWND hwnd, UINT msg, WPARAM wparam, L
             ok = fn ? fn(hwnd, msg, wparam, lparam, tp.flags, tp.timeout, msg_res.ptr) : 0;
         }
         ULONG_PTR rval = *msg_res.ptr;
-        ((W32_SEND_MSG_TIMEOUT_PARAMS *)result_info)->result = (ULONG_PTR)ok;
+        ULONG_PTR ok_v = (ULONG_PTR)ok;
+        (void)w32_poke_copy(&((W32_SEND_MSG_TIMEOUT_PARAMS *)result_info)->result, &ok_v, sizeof(ok_v), nullptr);
         return ok ? (LRESULT)rval : 0;
     }
     case 0x02b7: { /* NtUserSendNotifyMessage */

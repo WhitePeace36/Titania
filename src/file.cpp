@@ -32,6 +32,7 @@
 #include "util/retire_obj.h"
 #include "util/host_io.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/sa_copy.h"
 #include "util/share_map.h"
 #include "util/sd_tail.h"
@@ -332,7 +333,7 @@ static bool file_needs_dyn_wt(tt_object *o)
 static void file_set_mode_extra(tt_object *o, DWORD extra)
 {
     if (!o || !extra) return;
-    tt::ScopedLock l(mode_extra_lock);
+    tt::SysvScopedLock l(mode_extra_lock);
     if (!mode_extra_map) mode_extra_map = new (std::nothrow) std::unordered_map<tt_object *, DWORD>();
     if (!mode_extra_map) return;
     auto it = mode_extra_map->find(o);
@@ -348,7 +349,7 @@ static void file_clear_mode_extra(tt_object *o)
     if (!o || (!__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&dyn_wt_count, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&time_freeze_count, __ATOMIC_ACQUIRE))) return;
-    tt::ScopedLock l(mode_extra_lock);
+    tt::SysvScopedLock l(mode_extra_lock);
     if (mode_extra_map && mode_extra_map->erase(o)) __atomic_sub_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
     if (dyn_wt_set && dyn_wt_set->erase(o)) __atomic_sub_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
     if (time_freeze_map && time_freeze_map->erase(o)) __atomic_sub_fetch(&time_freeze_count, 1, __ATOMIC_RELEASE);
@@ -357,7 +358,7 @@ extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
 {
     file_set_mode_extra(o, extra);
     if ((extra & 0x02u /* FILE_WRITE_THROUGH */) && file_needs_dyn_wt(o)) {
-        tt::ScopedLock l(mode_extra_lock);
+        tt::SysvScopedLock l(mode_extra_lock);
         if (!dyn_wt_set) dyn_wt_set = new (std::nothrow) std::unordered_set<tt_object *>();
         if (dyn_wt_set && !dyn_wt_set->count(o) && tt::try_hash_insert_probe(*dyn_wt_set) && dyn_wt_set->insert(o).second)
             __atomic_add_fetch(&dyn_wt_count, 1, __ATOMIC_RELEASE);
@@ -369,7 +370,7 @@ void tt_file_update_mode_flags(tt_object *o, DWORD mode)
     DWORD want = mode & 0x16u;   /* WRITE_THROUGH (0x02), SEQUENTIAL_ONLY (0x04), SYNCHRONOUS_IO_ALERT (0x10) */
     bool need_dyn = (want & 0x02u) && file_needs_dyn_wt(o);
     {
-        tt::ScopedLock l(mode_extra_lock);
+        tt::SysvScopedLock l(mode_extra_lock);
         if (mode_extra_map) {
             auto it = mode_extra_map->find(o);
             DWORD keep = it != mode_extra_map->end() ? (it->second & 0x08u) : 0u;   /* preserve FILE_NO_INTERMEDIATE_BUFFERING */
@@ -403,7 +404,7 @@ void tt_file_update_mode_flags(tt_object *o, DWORD mode)
 }
 static __attribute__((noinline)) bool file_is_dyn_wt_slow(tt_object *o)
 {
-    tt::ScopedLock l(mode_extra_lock);
+    tt::SysvScopedLock l(mode_extra_lock);
     return dyn_wt_set && dyn_wt_set->count(o) != 0;
 }
 static inline bool file_is_dyn_wt(tt_object *o)
@@ -417,7 +418,7 @@ static __attribute__((noinline)) int file_dyn_wt_sync(tt_object *o, int fd)
 }
 static __attribute__((noinline)) bool file_has_time_freeze_slow(tt_object *o)
 {
-    tt::ScopedLock l(mode_extra_lock);
+    tt::SysvScopedLock l(mode_extra_lock);
     return time_freeze_map && time_freeze_map->count(o) != 0;
 }
 static inline bool file_has_time_freeze(tt_object *o)
@@ -433,7 +434,7 @@ void tt_file_update_time_freeze(tt_object *o, int64_t a, int64_t w)
     if (!need_freeze && !need_unfreeze && !file_has_time_freeze(o)) return;
     struct stat st; tt_btime birth;
     bool have_st = need_freeze && !tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, &st, &birth);
-    tt::ScopedLock l(mode_extra_lock);
+    tt::SysvScopedLock l(mode_extra_lock);
     if (!time_freeze_map) {
         if (!need_freeze) return;
         time_freeze_map = new (std::nothrow) std::unordered_map<tt_object *, FileTimeFreeze>();
@@ -468,7 +469,7 @@ static __attribute__((noinline)) void file_restore_frozen_times_slow(tt_object *
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) return;
     FileTimeFreeze f = {};
     {
-        tt::ScopedLock l(mode_extra_lock);
+        tt::SysvScopedLock l(mode_extra_lock);
         if (!time_freeze_map) return;
         auto it = time_freeze_map->find(o);
         if (it == time_freeze_map->end()) return;
@@ -556,7 +557,7 @@ static std::atomic<uint32_t> pipe_noslash_cnt{ 0 };
 static void pipe_noslash_add(const tt_object *o)
 {
     if (!o) return;
-    tt::ScopedLock l(pipe_noslash_lock);
+    tt::SysvScopedLock l(pipe_noslash_lock);
     if (!pipe_noslash_set) pipe_noslash_set = new (std::nothrow) std::unordered_set<const tt_object *>();
     if (!pipe_noslash_set || pipe_noslash_set->count(o) || !tt::try_hash_insert_probe(*pipe_noslash_set)) return;
     if (pipe_noslash_set->insert(o).second) pipe_noslash_cnt.fetch_add(1, std::memory_order_release);
@@ -564,14 +565,14 @@ static void pipe_noslash_add(const tt_object *o)
 static void pipe_noslash_del(const tt_object *o)
 {
     if (!o || !pipe_noslash_cnt.load(std::memory_order_acquire)) return;
-    tt::ScopedLock l(pipe_noslash_lock);
+    tt::SysvScopedLock l(pipe_noslash_lock);
     if (pipe_noslash_set && pipe_noslash_set->erase(o)) pipe_noslash_cnt.fetch_sub(1, std::memory_order_release);
 }
 void tt_pipe_dir_no_slash_add(const tt_object *o) { pipe_noslash_add(o); }
 bool tt_pipe_dir_no_slash_has(const tt_object *o)
 {
     if (!o || !pipe_noslash_cnt.load(std::memory_order_acquire)) return false;
-    tt::ScopedLock l(pipe_noslash_lock);
+    tt::SysvScopedLock l(pipe_noslash_lock);
     return pipe_noslash_set && pipe_noslash_set->count(o) != 0;
 }
 
@@ -640,7 +641,7 @@ static void tls_retire_obj_dtor(void *)
     if (!head) return;
     tt_retire_obj_node *excess = nullptr;
     {
-        tt::ScopedLock l(g_retire_obj_free_lock);
+        tt::SysvScopedLock l(g_retire_obj_free_lock);
         while (head && g_retire_obj_free_cnt < 64) {
             tt_retire_obj_node *n = head;
             head = n->next;
@@ -773,7 +774,7 @@ static WINAPI __attribute__((noinline, cold)) tt_retire_obj_node *retire_obj_all
 {
     tt_retire_obj_node *n = nullptr;
     {
-        tt::ScopedLock l(g_retire_obj_free_lock);
+        tt::SysvScopedLock l(g_retire_obj_free_lock);
         if (g_retire_obj_free_head) {
             n = g_retire_obj_free_head;
             g_retire_obj_free_head = n->next;
@@ -808,7 +809,7 @@ static WINAPI __attribute__((noinline, cold)) void retire_obj_tls_init_slow(void
 static WINAPI __attribute__((noinline, cold)) void retire_obj_free_slow(tt_retire_obj_node *n)
 {
     {
-        tt::ScopedLock l(g_retire_obj_free_lock);
+        tt::SysvScopedLock l(g_retire_obj_free_lock);
         if (g_retire_obj_free_cnt < 64) {
             n->obj = nullptr;
             n->h = nullptr;
@@ -914,17 +915,17 @@ void tt_file_last_close(tt_object *o)
     tt_retire_obj_drain();
     if (o->u.file.locks) tt_flocks_release(o);   /* its byte-range locks too (bug: the file opened again was still locked) */
     if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) == 1) { file_cleanup(o); return; }   /* the closing handle's: no other call */
-    tt::ScopedWrLock l(share_use_of(o));
+    tt::SysvScopedWrLock l(share_use_of(o));
     file_cleanup(o);
 }
 bool tt_file_delete_pending(tt_object *o, nlink_t nlink)
 {
-    tt::ScopedRdLock l(share_use_of(o));
+    tt::SysvScopedRdLock l(share_use_of(o));
     return tt_share_delete_pending(o, nlink);
 }
 NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags)
 {
-    tt::ScopedRdLock l(share_use_of(o));
+    tt::SysvScopedRdLock l(share_use_of(o));
     if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE: closed meanwhile */
     return tt_share_set_disposition(o, flags);
 }
@@ -1016,7 +1017,7 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
     if (!tt_prefix || !*tt_prefix) return false;
     std::string src;
     {
-        tt::ScopedLock l(prefix_real_lock);
+        tt::SysvScopedLock l(prefix_real_lock);
         if (!tt_prefix || !*tt_prefix) return false;
         if (prefix_real_src == tt_prefix && !prefix_real_val.empty()) {
             if (!tt::try_str_reserve(pp_out, prefix_real_val.size()) ||
@@ -1043,7 +1044,7 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
     pp_out.assign(pp.get(), pplen);
     trim_out.assign(src.data(), trimlen);
     {
-        tt::ScopedLock l(prefix_real_lock);
+        tt::SysvScopedLock l(prefix_real_lock);
         if (tt_prefix && src == tt_prefix && (prefix_real_src != src || prefix_real_val.empty()) &&
             tt::try_str_reserve(prefix_real_src, src.size()) &&
             tt::try_str_reserve(prefix_real_val, pplen) &&
@@ -1149,7 +1150,7 @@ WINAPI HANDLE tt_std_handle(int fd)
     HANDLE h_new = nullptr;
     bool need_sync = false;
     {
-        tt::ScopedLock l(std_handles_lock);
+        tt::SysvScopedLock l(std_handles_lock);
         if (!std_handles_set[fd]) {
             if (HANDLE *rslot = peb_std_slot(fd)) {
                 HANDLE existing = nullptr;
@@ -1189,7 +1190,7 @@ void tt_std_handle_adopt(int i, HANDLE h)
     if (i < 0 || i > 2) return;
     bool need_sync = false;
     {
-        tt::ScopedLock l(std_handles_lock);
+        tt::SysvScopedLock l(std_handles_lock);
         __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
         if (HANDLE *slot = peb_std_slot(i)) need_sync = tt_poke(slot, h);
         __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
@@ -1787,8 +1788,14 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
                         tt_reparse_raw_del(st.st_dev, st.st_ino);
                         tt_ci_cache_invalidate_dir(tgt.c_str());
+                        char *nup = strdup(tgt.c_str());
+                        if (!nup) {
+                            free(up);
+                            set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017);
+                            return INVALID_HANDLE_VALUE;
+                        }
                         free(up);
-                        up = strdup(tgt.c_str());
+                        up = nup;
                         existed = true;
                         created_dir = true;
                         link = TT_LINK_NONE;
@@ -2682,7 +2689,7 @@ static ssize_t console_write(int fd, const void *buf, DWORD n)
         size_t chunk = std::min<size_t>(n - done, CHUNK);
         if (!tt::try_str_reset_resize(staged, chunk)) { errno = ENOMEM; return -1; }
         if (!tt_peek_copy(&staged[0], (const char *)buf + done, chunk)) { errno = EFAULT; return -1; }   /* copy guest memory outside console_wlock */
-        tt::ScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
+        tt::SysvScopedLock l(console_wlock);   /* the pending byte, and the order of the writes */
         unsigned cp = tt_console_cp(true);
         unsigned char lead = console_lead[fd];
         size_t in_len = (lead ? 1u : 0u) + staged.size();
@@ -5194,13 +5201,13 @@ static void mark_parent_net_dir(const char *path)
     if (have_st) {
         const uint64_t k[2] = { (uint64_t)pst.st_dev, (uint64_t)pst.st_ino };
         h = tt_fnv1a_64(k, sizeof k);
-        tt::ScopedLock lk(g_dosattrs_mark_lock);
+        tt::SysvScopedLock lk(g_dosattrs_mark_lock);
         if (g_dosattrs_marked_dirs && g_dosattrs_marked_dirs->count(h)) return;
     }
     if (setxattr(par.c_str(), TT_DIR_DOSATTRS_XATTR, "1", 1, 0) != 0) return;
     __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);
     if (have_st) {
-        tt::ScopedLock lk(g_dosattrs_mark_lock);
+        tt::SysvScopedLock lk(g_dosattrs_mark_lock);
         if (!g_dosattrs_marked_dirs) g_dosattrs_marked_dirs = new (std::nothrow) std::unordered_set<uint64_t>();
         if (g_dosattrs_marked_dirs) {
             if (g_dosattrs_marked_dirs->size() >= 4096) g_dosattrs_marked_dirs->clear();
@@ -5215,7 +5222,7 @@ void tt_dir_unmark_dosattrib(dev_t dev, ino_t ino)
     const uint64_t h = tt_fnv1a_64(k, sizeof k);
     bool erased = false;
     {
-        tt::ScopedLock lk(g_dosattrs_mark_lock);
+        tt::SysvScopedLock lk(g_dosattrs_mark_lock);
         if (g_dosattrs_marked_dirs) erased = g_dosattrs_marked_dirs->erase(h) != 0;
     }
     if (erased) __atomic_add_fetch(&g_dosattrs_mark_gen, 1, __ATOMIC_RELEASE);

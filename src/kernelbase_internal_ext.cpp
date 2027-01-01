@@ -413,9 +413,9 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
     };
     static_assert(sizeof(SD_REL_HDR) == 20u, "SD_REL_HDR size");
 
-    if (!tt_probe_read_range(sd, sizeof(SD_REL_HDR), st_out)) return false;
+    constexpr NTSTATUS ST_NO_MEMORY_ = (NTSTATUS)0xC0000017;
     SD_REL_HDR rel{};
-    memcpy(&rel, sd, sizeof(rel));
+    if (!tt_probe_read_val((const SD_REL_HDR *)sd, &rel, st_out)) return false;
     if (rel.Revision != 1u) {
         *st_out = ST_INVALID_PARAMETER_;
         return false;
@@ -434,7 +434,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
             }
             uint8_t sh[8];
             if (!tt_probe_read_range((const uint8_t *)sd + off, sizeof(sh), st_out)) return false;
-            memcpy(sh, (const uint8_t *)sd + off, sizeof(sh));
+            if (!tt_peek_copy(sh, (const uint8_t *)sd + off, sizeof(sh))) { *st_out = ST_ACCESS_VIOLATION_; return false; }
             if (sh[0] != 1u || sh[1] > 15u) {
                 *st_out = ST_INVALID_PARAMETER_;
                 return false;
@@ -455,7 +455,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
             }
             uint8_t ah[8];
             if (!tt_probe_read_range((const uint8_t *)sd + off, sizeof(ah), st_out)) return false;
-            memcpy(ah, (const uint8_t *)sd + off, sizeof(ah));
+            if (!tt_peek_copy(ah, (const uint8_t *)sd + off, sizeof(ah))) { *st_out = ST_ACCESS_VIOLATION_; return false; }
             WORD acl_sz = 0u;
             memcpy(&acl_sz, ah + 2, sizeof(acl_sz));
             if (acl_sz < 8u || (size_t)off + (size_t)acl_sz > MAX_SD_BYTES_KB5) {
@@ -472,13 +472,40 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
             return false;
         }
         if (!tt_probe_read_range(sd, total, st_out)) return false;
+        if (!tt::try_vec_grow(out, total)) { *st_out = ST_NO_MEMORY_; return false; }
         out.resize(total);
-        memcpy(out.data(), sd, total);
-        if (!(rel.Control & SE_SACL_PRESENT_)) {
+        if (!tt_peek_copy(out.data(), sd, total)) { out.clear(); *st_out = ST_ACCESS_VIOLATION_; return false; }
+        /* Re-validate header, offsets, and lengths on the snapped buffer to eliminate TOCTOU. */
+        SD_REL_HDR snap_hdr{};
+        memcpy(&snap_hdr, out.data(), sizeof(snap_hdr));
+        if (snap_hdr.Revision != 1u || !(snap_hdr.Control & SE_SELF_RELATIVE_)) {
+            out.clear(); *st_out = ST_INVALID_PARAMETER_; return false;
+        }
+        auto verify_sid_snap = [&](DWORD off) -> bool {
+            if (!off) return true;
+            if (off < sizeof(SD_REL_HDR) || (size_t)off + 8u > out.size()) return false;
+            const uint8_t *sh = out.data() + off;
+            if (sh[0] != 1u || sh[1] > 15u) return false;
+            return (size_t)off + 8u + (size_t)sh[1] * 4u <= out.size();
+        };
+        auto verify_acl_snap = [&](DWORD off) -> bool {
+            if (!off) return true;
+            if (off < sizeof(SD_REL_HDR) || (size_t)off + 8u > out.size()) return false;
+            WORD acl_sz = 0u;
+            memcpy(&acl_sz, out.data() + off + 2u, sizeof(acl_sz));
+            return acl_sz >= 8u && (size_t)off + (size_t)acl_sz <= out.size();
+        };
+        DWORD snap_sacl = (snap_hdr.Control & SE_SACL_PRESENT_) ? snap_hdr.Sacl : 0u;
+        DWORD snap_dacl = (snap_hdr.Control & SE_DACL_PRESENT_) ? snap_hdr.Dacl : 0u;
+        if (!verify_sid_snap(snap_hdr.Owner) || !verify_sid_snap(snap_hdr.Group) ||
+            !verify_acl_snap(snap_sacl) || !verify_acl_snap(snap_dacl)) {
+            out.clear(); *st_out = ST_INVALID_PARAMETER_; return false;
+        }
+        if (!(snap_hdr.Control & SE_SACL_PRESENT_)) {
             DWORD z = 0u;
             memcpy(out.data() + offsetof(SD_REL_HDR, Sacl), &z, sizeof(z));
         }
-        if (!(rel.Control & SE_DACL_PRESENT_)) {
+        if (!(snap_hdr.Control & SE_DACL_PRESENT_)) {
             DWORD z = 0u;
             memcpy(out.data() + offsetof(SD_REL_HDR, Dacl), &z, sizeof(z));
         }
@@ -496,8 +523,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         void *Dacl;
     };
     SD_ABS_HDR abs{};
-    if (!tt_probe_read_range(sd, sizeof(abs), st_out)) return false;
-    memcpy(&abs, sd, sizeof(abs));
+    if (!tt_probe_read_val((const SD_ABS_HDR *)sd, &abs, st_out)) return false;
     if (abs.Revision != 1u) {
         *st_out = ST_INVALID_PARAMETER_;
         return false;
@@ -508,25 +534,35 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         if (!p) return true;
         uint8_t sh[8];
         if (!tt_probe_read_range(p, sizeof(sh), st_out)) return false;
-        memcpy(sh, p, sizeof(sh));
+        if (!tt_peek_copy(sh, p, sizeof(sh))) { *st_out = ST_ACCESS_VIOLATION_; return false; }
         if (sh[0] != 1u || sh[1] > 15u) { *st_out = ST_INVALID_PARAMETER_; return false; }
         size_t slen = 8u + (size_t)sh[1] * 4u;
         if (!tt_probe_read_range(p, slen, st_out)) return false;
+        if (!tt::try_vec_grow(dst, slen)) { *st_out = ST_NO_MEMORY_; return false; }
         dst.resize(slen);
-        memcpy(dst.data(), p, slen);
+        if (!tt_peek_copy(dst.data(), p, slen)) { dst.clear(); *st_out = ST_ACCESS_VIOLATION_; return false; }
+        if (dst[0] != 1u || dst[1] > 15u || 8u + (size_t)dst[1] * 4u > dst.size()) {
+            dst.clear(); *st_out = ST_INVALID_PARAMETER_; return false;
+        }
         return true;
     };
     auto read_acl_ptr = [&](void *p, std::vector<uint8_t> &dst) -> bool {
         if (!p) return true;
         uint8_t ah[8];
         if (!tt_probe_read_range(p, sizeof(ah), st_out)) return false;
-        memcpy(ah, p, sizeof(ah));
+        if (!tt_peek_copy(ah, p, sizeof(ah))) { *st_out = ST_ACCESS_VIOLATION_; return false; }
         WORD acl_sz = 0u;
         memcpy(&acl_sz, ah + 2, sizeof(acl_sz));
         if (acl_sz < 8u) { *st_out = ST_INVALID_PARAMETER_; return false; }
         if (!tt_probe_read_range(p, acl_sz, st_out)) return false;
+        if (!tt::try_vec_grow(dst, acl_sz)) { *st_out = ST_NO_MEMORY_; return false; }
         dst.resize(acl_sz);
-        memcpy(dst.data(), p, acl_sz);
+        if (!tt_peek_copy(dst.data(), p, acl_sz)) { dst.clear(); *st_out = ST_ACCESS_VIOLATION_; return false; }
+        WORD snapped_sz = 0u;
+        memcpy(&snapped_sz, dst.data() + 2, sizeof(snapped_sz));
+        if (snapped_sz < 8u || (size_t)snapped_sz > dst.size()) {
+            dst.clear(); *st_out = ST_INVALID_PARAMETER_; return false;
+        }
         return true;
     };
     void *abs_sacl = (abs.Control & SE_SACL_PRESENT_) ? abs.Sacl : nullptr;
@@ -546,6 +582,7 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
     packed.Sbz1 = abs.Sbz1;
     packed.Control = (WORD)(abs.Control | SE_SELF_RELATIVE_);
     size_t off = sizeof(SD_REL_HDR);
+    if (!tt::try_vec_grow(out, total)) { *st_out = ST_NO_MEMORY_; return false; }
     out.resize(total);
     if (!owner_b.empty()) { packed.Owner = (DWORD)off; memcpy(out.data() + off, owner_b.data(), owner_b.size()); off += owner_b.size(); }
     if (!group_b.empty()) { packed.Group = (DWORD)off; memcpy(out.data() + off, group_b.data(), group_b.size()); off += group_b.size(); }

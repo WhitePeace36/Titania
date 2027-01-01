@@ -1904,20 +1904,22 @@ bool tt_ws2::ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::
     const char *end = p ? p + rem : p;
     size_t used = 0;
     bool on_heap = false;
-    bool oob_cap = false;
+    bool oom = false;
     auto add = [&](int level, int type, const void *d, size_t len) {
         size_t need = CMSG_SPACE(len);
         size_t cur = on_heap ? heap.size() : used;
-        if (need > (256u << 10) || cur > (256u << 10) - need) { oob_cap = true; return; }
+        size_t next = 0;
+        if (__builtin_add_overflow(cur, need, &next)) { oom = true; return; }
         char *dst;
-        if (!on_heap && used + need <= stk_cap) {
+        if (!on_heap && next <= stk_cap) {
             dst = stk + used;
             memset(dst, 0, need);
-            used += need;
+            used = next;
         } else {
+            if (!tt::try_vec_grow(heap, next)) { oom = true; return; }
             if (!on_heap) { heap.assign(stk, stk + used); on_heap = true; }
             size_t at = heap.size();
-            heap.resize(at + need, 0);
+            heap.resize(next, 0);
             dst = heap.data() + at;
         }
         cmsghdr *c = (cmsghdr *)dst;
@@ -1925,20 +1927,26 @@ bool tt_ws2::ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::
         memcpy(CMSG_DATA(c), d, len);
     };
     while (p && (size_t)(end - p) >= WCM_HDR) {
+        static_assert(WCM_HDR <= 16, "WCM_HDR");
+        char hdr[16];
+        if (!tt_peek_copy(hdr, p, WCM_HDR)) return false;
         SIZE_T cl; INT level, type;
-        memcpy(&cl, p, sizeof cl); memcpy(&level, p + sizeof cl, 4); memcpy(&type, p + sizeof cl + 4, 4);
+        memcpy(&cl, hdr, sizeof cl); memcpy(&level, hdr + sizeof cl, 4); memcpy(&type, hdr + sizeof cl + 4, 4);
         if (cl < WCM_HDR || cl > (SIZE_T)(end - p)) return false;
         const char *d = p + WCM_HDR; size_t dl = cl - WCM_HDR;
-        int iv = 0; if (dl >= 4) memcpy(&iv, d, 4);
-        if (level == 0 && type == 19 && dl >= 8) { in_pktinfo pi = {}; memcpy(&pi.ipi_spec_dst, d, 4); ULONG idx; memcpy(&idx, d + 4, 4); pi.ipi_ifindex = (int)idx; add(IPPROTO_IP, IP_PKTINFO, &pi, sizeof pi); }
-        else if (level == 41 && type == 19 && dl >= 20) { in6_pktinfo pi; memcpy(&pi.ipi6_addr, d, 16); ULONG idx; memcpy(&idx, d + 16, 4); pi.ipi6_ifindex = idx; add(IPPROTO_IPV6, IPV6_PKTINFO, &pi, sizeof pi); }
+        char dbuf[20] = {};
+        size_t dtake = dl < sizeof(dbuf) ? dl : sizeof(dbuf);
+        if (dtake && !tt_peek_copy(dbuf, d, dtake)) return false;
+        int iv = 0; if (dl >= 4) memcpy(&iv, dbuf, 4);
+        if (level == 0 && type == 19 && dl >= 8) { in_pktinfo pi = {}; memcpy(&pi.ipi_spec_dst, dbuf, 4); ULONG idx; memcpy(&idx, dbuf + 4, 4); pi.ipi_ifindex = (int)idx; add(IPPROTO_IP, IP_PKTINFO, &pi, sizeof pi); }
+        else if (level == 41 && type == 19 && dl >= 20) { in6_pktinfo pi; memcpy(&pi.ipi6_addr, dbuf, 16); ULONG idx; memcpy(&idx, dbuf + 16, 4); pi.ipi6_ifindex = idx; add(IPPROTO_IPV6, IPV6_PKTINFO, &pi, sizeof pi); }
         else if (level == 0 && (type == 3 || type == 50) && dl >= 4) add(IPPROTO_IP, IP_TOS, &iv, 4);   /* IP_TOS, IP_ECN */
         else if (level == 41 && (type == 39 || type == 50) && dl >= 4) add(IPPROTO_IPV6, IPV6_TCLASS, &iv, 4);
         else if (level == 0 && type == 4 && dl >= 4) add(IPPROTO_IP, IP_TTL, &iv, 4);
         else if (level == 41 && type == 21 && dl >= 4) add(IPPROTO_IPV6, IPV6_HOPLIMIT, &iv, 4);
         else if (level == IPPROTO_UDP && type == WS_UDP_SEND_MSG_SIZE_ && dl >= 4) { uint16_t g = (uint16_t)iv; add(IPPROTO_UDP, UDP_SEGMENT_, &g, 2); }
         else return false;
-        if (oob_cap) return false;
+        if (oom) return false;
         size_t step = wcm_align(cl);
         if (step < cl || step > (size_t)(end - p)) break;
         p += step;
@@ -1953,7 +1961,10 @@ bool tt_ws2::ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
     alignas(16) char stk[256];
     const char *data = nullptr; size_t len = 0;
     if (!ctl_from_win_buf(w, stk, sizeof stk, out, &data, &len)) return false;
-    if (len && data == stk) out.assign(stk, stk + len);
+    if (len && data == stk) {
+        if (!tt::try_vec_grow(out, len)) return false;
+        out.assign(stk, stk + len);
+    }
     return true;
 }
 

@@ -137,7 +137,7 @@ static WCHAR *resutil_dup_wstr(const WCHAR *s, size_t len)
 static WCHAR *resutil_expand_env(const WCHAR *src)
 {
     size_t slen = 0;
-    if (!src || !tt_safe_cwcsnlen(src, 65536, &slen)) {
+    if (!src || !tt_safe_cwcsnlen(src, SIZE_MAX / sizeof(WCHAR), &slen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }

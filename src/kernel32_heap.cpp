@@ -5074,7 +5074,7 @@ static WINAPI TT_NOSP BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_
         ULONG info[2] = {};
         NTSTATUS pst = 0;
         if (!tt_probe_read_range(i, sizeof(info), &pst)) { tt_set_last_nt_error(pst); return FALSE; }
-        memcpy(info, i, sizeof(info));
+        if (!tt_peek_copy(info, i, sizeof(info))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
         if (info[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (h && !xheap_lookup(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         /* NULL: the process heap only; a private heap could be destroyed by another thread while it compacts */
@@ -5150,7 +5150,10 @@ static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs)
             tt_set_last_nt_error(pst);
             return 0;
         }
-        memcpy(hs, buf, bytes);
+        if (!tt_poke_copy(hs, buf, bytes)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000005);
+            return 0;
+        }
     }
     return total;
 }

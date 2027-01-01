@@ -1007,16 +1007,21 @@ bool try_alloc_probe_sch(size_t bytes)
 bool copy_token(const SecBuffer *t, std::vector<uint8_t> &v)
 {
     if (!t || !t->pvBuffer || !tt_mem_readable(t->pvBuffer, t->cbBuffer)) return false;
-    if (t->cbBuffer && !try_alloc_probe_sch(t->cbBuffer)) return false;
+    v.clear();
+    if (!tt::try_vec_grow(v, t->cbBuffer)) return false;
     v.resize(t->cbBuffer);
     return tt_peek_copy(v.data(), t->pvBuffer, v.size());
 }
 /* what OpenSSL wants to send, still in the BIO: a buffer that is too small gets it with the next call */
-std::vector<uint8_t> peek_out(BIO *wb)
+bool peek_out(BIO *wb, std::vector<uint8_t> &out)
 {
+    out.clear();
     char *p = nullptr;
     long n = BIO_get_mem_data(wb, &p);
-    return n > 0 ? std::vector<uint8_t>((uint8_t *)p, (uint8_t *)p + n) : std::vector<uint8_t>();
+    if (n <= 0) return true;
+    if (!tt::try_vec_grow(out, (size_t)n)) return false;
+    out.assign((const uint8_t *)p, (const uint8_t *)p + n);
+    return true;
 }
 WINAPI void put_buf(SecBuffer *g, ULONG type, size_t cb)
 {
@@ -2864,7 +2869,11 @@ static SECURITY_STATUS tls_server_accept(sch_cred *cr, SecHandle *cred_h, ctx_re
             }
         }
     }
-    const std::vector<uint8_t> flight = peek_out(c->wb);
+    std::vector<uint8_t> flight;
+    if (!peek_out(c->wb, flight)) {
+        c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
+        return SEC_E_INSUFFICIENT_MEMORY;
+    }
     size_t pending = flight.size();
     SecBufSnap out_s;
     bool has_out = snap_bufdesc(out, out_s, false);
@@ -3656,7 +3665,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     }
     if (!is_new && newctx && newctx != ctx && !tt_poke_copy(newctx, &c->handle, sizeof c->handle)) return SEC_E_INVALID_PARAMETER;
     /* output token: what OpenSSL wants to send (also an alert after a failure) */
-    const std::vector<uint8_t> flight = peek_out(c->wb);
+    std::vector<uint8_t> flight;
+    if (!peek_out(c->wb, flight)) {
+        c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
+        return SEC_E_INSUFFICIENT_MEMORY;
+    }
     size_t pending = flight.size();
     int tout_i = has_out ? snap_find(out_s, SECBUFFER_TOKEN) : -1;
     bool tout_was_empty = false;

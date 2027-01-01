@@ -30,6 +30,7 @@
 #include "util/named_object.h"
 #include "util/retire_drain.h"
 #include "util/nosuspend.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "nt_io.h"
@@ -979,7 +980,7 @@ inline void key_unref_deferred(Key *k)
 {
     if (!k) return;
     if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         deferred_free_push_wl_held(k);
     }
 }
@@ -988,7 +989,7 @@ WINAPI void drain_deferred_free()
     if (!__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE) || __atomic_load_n(&reg_lock_drops, __ATOMIC_ACQUIRE)) return;
     Key *todo = nullptr;
     {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         todo = deferred_free;
         deferred_free = nullptr;
         __atomic_store_n(&deferred_free_n, 0, __ATOMIC_RELEASE);
@@ -1058,7 +1059,7 @@ void notify(Key *k, DWORD what, bool same = false)
     __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
     if (what & NOTIFY_NAME) key_births++;
     if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock wl(watches_lock);
+    tt::SysvScopedLock wl(watches_lock);
     size_t out = 0;
     for (size_t i = 0; i < watches.size(); i++) {
         Watch &w = watches[i];
@@ -1090,7 +1091,7 @@ void notify(Key *k, DWORD what, bool same = false)
 void notify_deleted(Key *k)
 {
     if (!__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock wl(watches_lock);
+    tt::SysvScopedLock wl(watches_lock);
     size_t out = 0;
     for (size_t i = 0; i < watches.size(); i++) {
         if (watches[i].key == k || watches[i].key2 == k) {
@@ -1165,11 +1166,11 @@ void free_tree(Key *k)
             Key *p = k->parent;
             delete k;
             if (p && __atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-                tt::ScopedLock wl(watches_lock);
+                tt::SysvScopedLock wl(watches_lock);
                 deferred_free_push_wl_held(p);
             }
         } else {
-            tt::ScopedLock wl(watches_lock);
+            tt::SysvScopedLock wl(watches_lock);
             deferred_free_push_wl_held(k);
         }
     }
@@ -4946,7 +4947,7 @@ void mount_handle_acquire(tt_object *o, Key *k)
     Key *top = k;
     while (top->parent && top->parent->mounted) top = top->parent;
     {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         for (auto &mh : mount_hrefs) {
             if (mh.root == top) {
                 mh.refs++;
@@ -4958,7 +4959,7 @@ void mount_handle_acquire(tt_object *o, Key *k)
     }
     int lfd = open_hive_lock_fd(mount_hold_lock_path(top));
     if (lfd >= 0 && tt_flock_eintr_blocked(lfd, LOCK_SH) != 0) { close(lfd); lfd = -1; }
-    tt::ScopedLock wl(watches_lock);
+    tt::SysvScopedLock wl(watches_lock);
     for (auto &mh : mount_hrefs) {
         if (mh.root == top) {
             if (lfd >= 0) close(lfd);
@@ -5149,7 +5150,7 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0, bool already
     if (__builtin_expect(__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE), 0) && k) {
         Key *top = k;
         while (top->parent) top = top->parent;
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         for (auto &a : app_refs) {
             if (a.root == top) {
                 a.refs++;
@@ -6594,7 +6595,7 @@ static void fonts_open(HANDLE parent, const char16_t *sub)
             entries.emplace_back(utf16(disp), std::move(fn));
         }
     }
-    tt::ScopedLock fl(mu);
+    tt::SysvScopedLock fl(mu);
     if (__atomic_load_n(&done, __ATOMIC_RELAXED)) return;
     if (!entries.empty()) {
         RegLock l;
@@ -6788,7 +6789,7 @@ struct EnumCache {
         uint64_t ida = a.id, idb = b ? b->id : 0, ga = a.gen, gb = b ? b->gen : 0;
         uint64_t h = ida ^ (idb * 0x9E3779B97F4A7C15ULL);
         Shard &sh = shards[(h ^ (h >> 4)) & 15u];
-        tt::ScopedLock ecl(sh.mu);
+        tt::SysvScopedLock ecl(sh.mu);
         Slot *hit = nullptr, *victim = &sh.ways[0], *same = nullptr;
         for (auto &s : sh.ways) {
             if (s.ida == ida && s.idb == idb) {
@@ -8098,7 +8099,7 @@ void drain_app_unloads_locked()
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
     std::vector<Key *> todo;
     {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         if (!tt::try_vec_grow(todo, pending_app_unloads.size())) return;
         for (Key *r : pending_app_unloads) {
             auto it = std::find_if(app_refs.begin(), app_refs.end(), [&](const AppRef &a) { return a.root == r && a.refs == 0; });
@@ -8633,7 +8634,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     if (!tt::try_vec_grow(mounts, mounts.size() + 1u)) { if (file_lfd >= 0) close(file_lfd); destroy(root); return ERROR_NO_SYSTEM_RESOURCES; }
     bool app_ok = false;
     {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         if (tt::try_vec_grow(app_refs, app_refs.size() + 1u) &&
             tt::try_vec_grow(pending_app_unloads, app_refs.size() + 1u)) {
             key_ref(root);
@@ -8648,7 +8649,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD sam, DWORD options, D
     HANDLE h = new_handle(root, view, g, false, false, out_obj);
     if (!h) {
         {
-            tt::ScopedLock wl(watches_lock);
+            tt::SysvScopedLock wl(watches_lock);
             for (auto it = app_refs.begin(); it != app_refs.end();) {
                 if (it->root == root) { key_unref_wl_held(it->root); it = app_refs.erase(it); } else ++it;
             }
@@ -9342,6 +9343,7 @@ tt_object *tt_key_import(const char *path, uint32_t flags, int view)
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     if (!o) return nullptr;
     o->u.key.pend = strdup(path);
+    if (!o->u.key.pend) { tt_object_release(o); return nullptr; }
     o->u.key.view = view;
     o->u.key.cr = flags & 1;
     o->u.key.cr_user = (flags & 2) != 0;
@@ -10398,7 +10400,7 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     if (!key) return no_key();
     if (LONG e = need(k, key, h_acc, KEY_NOTIFY_)) return e;
     {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         if (!tt::try_vec_grow(watches, watches.size() + 1u)) return ERROR_NO_SYSTEM_RESOURCES;
     }
     if (o) {
@@ -10415,7 +10417,7 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     bool watch_oom = false;
     {
         Key *wkey2 = second ? second : cr.on && cr.mach != key ? cr.mach : nullptr;
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         size_t next_sz = 0;
         if (!tt::checked_add(watches.size(), (size_t)1u, &next_sz) || !tt::try_vec_grow(watches, next_sz)) {
             watch_oom = true;
@@ -10444,7 +10446,7 @@ void tt_reg_key_closed(tt_object *o)
 {
     bool need_drain = false;
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE) || (o->u.key.notify & 0x60u)) {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         size_t out = 0;
         for (size_t i = 0; i < watches.size(); i++) {
             if (watches[i].handle == o) {
@@ -10522,7 +10524,7 @@ static bool on_thread_stack(tt_thread *t, const void *p, size_t n)   /* (before 
 void tt_reg_thread_exit(tt_thread *t)
 {
     if (__atomic_load_n(&watches_n, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock wl(watches_lock);
+        tt::SysvScopedLock wl(watches_lock);
         size_t out = 0;
         for (size_t i = 0; i < watches.size(); i++) {
             if (watches[i].thread == t) {

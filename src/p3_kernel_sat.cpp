@@ -4204,15 +4204,14 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
     HANDLE inv = INVALID_HANDLE_VALUE;
     if (!tt_probe_poke_copy(handle, &inv, sizeof(inv))) return ERROR_NOACCESS;
     if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
-    if (!params || !tt_mem_readable(params, sizeof(DWORD)))
-        return ERROR_INVALID_PARAMETER;
+    if (!params) return ERROR_INVALID_PARAMETER;
     DWORD pver = 0;
-    memcpy(&pver, params, sizeof pver);
-    if (pver < 1 || pver > 4) return ERROR_INVALID_PARAMETER; /* S145-OPEN-6 */
-    if (!tt_mem_readable(params, sizeof(CREATE_VIRTUAL_DISK_PARAMS_V1_)))
+    if (!tt_probe_peek_copy(&pver, params, sizeof pver))
         return ERROR_INVALID_PARAMETER;
+    if (pver < 1 || pver > 4) return ERROR_INVALID_PARAMETER; /* S145-OPEN-6 */
     CREATE_VIRTUAL_DISK_PARAMS_V1_ p{};
-    memcpy(&p, params, sizeof p);
+    if (!tt_probe_peek_copy(&p, params, sizeof p))
+        return ERROR_INVALID_PARAMETER;
     if (p.Version < 1 || p.Version > 4) return ERROR_INVALID_PARAMETER;
     ULONGLONG max_sz = p.MaximumSize;
     std::u16string parent_w, src_w;
@@ -4220,9 +4219,11 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
         if (p.ParentPath && !tt_read_guest_wstr(p.ParentPath, parent_w)) return ERROR_INVALID_PARAMETER;
         if (p.SourcePath && !tt_read_guest_wstr(p.SourcePath, src_w)) return ERROR_INVALID_PARAMETER;
     }
-    if (max_sz == 0 && !src_w.empty()) {
-        std::string s8 = tt_u16_to_utf8(src_w);
-        char *sux = tt_win_to_unix(s8.c_str());
+    std::string src_u8;
+    if (!src_w.empty() && !tt_u16_to_utf8(src_w, src_u8))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if (max_sz == 0 && !src_u8.empty()) {
+        char *sux = tt_win_to_unix(src_u8.c_str());
         if (sux) {
             struct stat sst{};
             if (stat(sux, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_size >= 512)
@@ -4232,7 +4233,8 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
     }
     if (max_sz < 512ull || (max_sz % 512ull) != 0) return ERROR_INVALID_PARAMETER;
     VIRTUAL_STORAGE_TYPE_ vt{};
-    memcpy(&vt, vtype, sizeof vt);
+    if (!tt_probe_peek_copy(&vt, vtype, sizeof vt))
+        return ERROR_INVALID_PARAMETER;
     bool is_vhdx = (vt.DeviceId == 3u);
     if (vt.DeviceId == 0) {
         if (wpath.size() >= 5 && tt_u16_ascii_ieq(wpath.substr(wpath.size() - 5), ".vhdx"))
@@ -4244,7 +4246,8 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
     for (size_t i = 0; i < sizeof(uid); i++) if (((const BYTE *)&uid)[i] != 0) { zero_uid = false; break; }
     if (zero_uid) tt_getrandom_full(&uid, sizeof uid);
 
-    std::string u8 = tt_u16_to_utf8(wpath);
+    std::string u8;
+    if (!tt_u16_to_utf8(wpath, u8)) return ERROR_NOT_ENOUGH_MEMORY;
     char *up = tt_win_to_unix(u8.c_str());
     if (!up) return ERROR_PATH_NOT_FOUND;
     int fd;
@@ -4272,9 +4275,8 @@ static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCH
             }
         }
     }
-    if (ok && !src_w.empty()) {
-        std::string s8 = tt_u16_to_utf8(src_w);
-        char *sux = tt_win_to_unix(s8.c_str());
+    if (ok && !src_u8.empty()) {
+        char *sux = tt_win_to_unix(src_u8.c_str());
         if (sux) {
             int sfd;
             do { sfd = open(sux, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (sfd < 0 && errno == EINTR);
@@ -4525,19 +4527,22 @@ static WINAPI DWORD tt_MergeVirtualDisk(HANDLE h, DWORD flags, void *params, voi
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!params || !tt_mem_readable(params, sizeof(MERGE_VD_PARAMS_))) return ERROR_INVALID_PARAMETER;
     MERGE_VD_PARAMS_ mp{};
-    memcpy(&mp, params, sizeof mp);
+    if (!params || !tt_probe_peek_copy(&mp, params, sizeof mp)) return ERROR_INVALID_PARAMETER;
     if ((mp.Version != 1 && mp.Version != 2) || mp.MergeDepth == 0) return ERROR_INVALID_PARAMETER;
     std::string ux;
     std::u16string par;
     {
         tt::ScopedLock lk(g_vd_lock);
+        if (!tt::try_str_reserve(ux, obj->unix_path.size()) ||
+            !tt::try_str_reserve(par, obj->parent_path.size()))
+            return ERROR_NOT_ENOUGH_MEMORY;
         ux = obj->unix_path;
         par = obj->parent_path;
     }
     if (!par.empty()) {
-        std::string p8 = tt_u16_to_utf8(par);
+        std::string p8;
+        if (!tt_u16_to_utf8(par, p8)) return ERROR_NOT_ENOUGH_MEMORY;
         char *pux = tt_win_to_unix(p8.c_str());
         if (!pux) return ERROR_FILE_NOT_FOUND;
         int sfd, dfd;
@@ -4571,9 +4576,8 @@ static WINAPI DWORD tt_MirrorVirtualDisk(HANDLE h, DWORD flags, void *params, vo
     tt::Ref ref;
     VirtDiskObj *obj = virtdisk_get(h, ref);
     if (!obj) return ERROR_INVALID_HANDLE;
-    if (!params || !tt_mem_readable(params, sizeof(MIRROR_VD_PARAMS_))) return ERROR_INVALID_PARAMETER;
     MIRROR_VD_PARAMS_ mp{};
-    memcpy(&mp, params, sizeof mp);
+    if (!params || !tt_probe_peek_copy(&mp, params, sizeof mp)) return ERROR_INVALID_PARAMETER;
     std::u16string mpath;
     if (mp.Version != 1 || !mp.MirrorVirtualDiskPath || !tt_read_guest_wstr(mp.MirrorVirtualDiskPath, mpath) || mpath.empty())
         return ERROR_INVALID_PARAMETER;
@@ -4583,7 +4587,8 @@ static WINAPI DWORD tt_MirrorVirtualDisk(HANDLE h, DWORD flags, void *params, vo
         if (!tt::try_str_reserve(ux, obj->unix_path.size())) return ERROR_NOT_ENOUGH_MEMORY;
         ux = obj->unix_path;
     }
-    std::string m8 = tt_u16_to_utf8(mpath);
+    std::string m8;
+    if (!tt_u16_to_utf8(mpath, m8)) return ERROR_NOT_ENOUGH_MEMORY;
     char *mux = tt_win_to_unix(m8.c_str());
     if (!mux) return ERROR_PATH_NOT_FOUND;
     int sfd, dfd;

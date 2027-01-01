@@ -6065,8 +6065,13 @@ public:
         std::u16string k;
         if (!prop || !read_guest_wstr(prop, k)) return E_INVALIDARG;
         std::u16string v;
-        if (val.vt == VT_BSTR && val.bstr) read_guest_wstr(val.bstr, v);
-        std::string ku8 = tt_u16_to_utf8(k);
+        if (val.vt == VT_BSTR && val.bstr) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(val.bstr, v, false, &oom))
+                return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        }
+        std::string ku8;
+        if (!tt_u16_to_utf8(k, ku8)) return E_OUTOFMEMORY;
         {
             tt::ScopedLock lk(mu_);
             auto it = props_.find(ku8);
@@ -6085,7 +6090,8 @@ public:
         if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
         std::u16string k;
         if (!prop || !read_guest_wstr(prop, k)) return E_INVALIDARG;
-        std::string ku8 = tt_u16_to_utf8(k);
+        std::string ku8;
+        if (!tt_u16_to_utf8(k, ku8)) return E_OUTOFMEMORY;
         std::u16string found_val;
         bool found = false;
         {

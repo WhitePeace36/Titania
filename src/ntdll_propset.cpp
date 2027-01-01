@@ -322,7 +322,7 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         if (!probe_cstr_len(src.pszVal, &len)) return false;
         auto *p = static_cast<char *>(tt_heap_alloc(len + 1, false));
         if (!p) return false;
-        memcpy(p, src.pszVal, len);
+        if (len && !tt_peek_copy(p, src.pszVal, len)) { tt_heap_free(p); return false; }
         p[len] = '\0';
         dst.pszVal = p;
         return true;
@@ -333,7 +333,7 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         if (!probe_wstr_len(src.pwszVal, &len) || !tt::checked_mul(len + 1, sizeof(WCHAR), &bytes)) return false;
         auto *p = static_cast<WCHAR *>(tt_heap_alloc(bytes, false));
         if (!p) return false;
-        memcpy(p, src.pwszVal, len * sizeof(WCHAR));
+        if (len && !tt_peek_copy(p, src.pwszVal, len * sizeof(WCHAR))) { tt_heap_free(p); return false; }
         p[len] = 0;
         dst.pwszVal = p;
         return true;
@@ -344,7 +344,7 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
         if (!src.blob.p || !tt_probe_read_range(src.blob.p, src.blob.cb, &pst)) return false;
         auto *p = static_cast<BYTE *>(tt_heap_alloc(src.blob.cb, false));
         if (!p) return false;
-        memcpy(p, src.blob.p, src.blob.cb);
+        if (!tt_peek_copy(p, src.blob.p, src.blob.cb)) { tt_heap_free(p); return false; }
         dst.blob.p = p;
         return true;
     }
@@ -1574,7 +1574,7 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
 
     FallibleArr<ULONG> pids;
     if (!pids.alloc(cprop)) return ST_NO_MEMORY;
-    for (ULONG i = 0; i < cprop; i++) memcpy(&pids[i], &rgpropid[i], sizeof(ULONG));
+    if (cprop > 0 && !tt_peek_copy(pids.p, rgpropid, (size_t)cprop * sizeof(ULONG))) return ST_ACCESS_VIOLATION;
 
     FallibleArr<std::pair<bool, std::u16string>> found_names;
     if (!found_names.alloc(cprop)) return ST_NO_MEMORY;
@@ -1633,7 +1633,7 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
     if (!OutContext) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(OutContext, sizeof(void *), &pst)) return pst;
     RTL_RXACT_CONTEXT_ *nil = nullptr;
-    memcpy(OutContext, &nil, sizeof(nil));
+    if (!tt_poke_copy(OutContext, &nil, sizeof(nil))) return ST_ACCESS_VIOLATION;
     if (!RootDirectory) return ST_INVALID_HANDLE;
 
     WCHAR rxact_name_buf[6] = { 'R', 'X', 'A', 'C', 'T', 0 };
@@ -1665,7 +1665,12 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
     ctx->KeyCount = 0;
     ctx->KeyHandles = nullptr;
 
-    memcpy(OutContext, &ctx, sizeof(ctx));
+    if (!tt_poke_copy(OutContext, &ctx, sizeof(ctx))) {
+        tt_heap_free(ctx);
+        API(nt_close, "ntdll", NtClose, NTSTATUS (WINAPI *NtClose_t)(HANDLE));
+        if (nt_close) nt_close(rx_key);
+        return ST_ACCESS_VIOLATION;
+    }
     return (disp == 1 /* REG_CREATED_NEW_KEY */) ? ST_RXACT_STATE_CREATED : ST_SUCCESS;
 }
 
@@ -1756,8 +1761,7 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     }
 
     RTL_RXACT_CONTEXT_ snap = {};
-    if (!tt_probe_read_range(Context, sizeof(snap), &pst)) return pst;
-    memcpy(&snap, Context, sizeof(snap));
+    if (!tt_probe_read_val(Context, &snap, &pst)) return pst;
 
     tt::ScopedLock l(g_rxact_lock);
     auto it = g_rxacts.find(Context);
@@ -1800,8 +1804,7 @@ static WINAPI NTSTATUS tt_RtlAddActionToRXact(RTL_RXACT_CONTEXT_ *Context, ULONG
     NTSTATUS pst = 0;
     if (!Context) return ST_INVALID_PARAMETER;
     RTL_RXACT_CONTEXT_ snap = {};
-    if (!tt_probe_read_range(Context, sizeof(snap), &pst)) return pst;
-    memcpy(&snap, Context, sizeof(snap));
+    if (!tt_probe_read_val(Context, &snap, &pst)) return pst;
     bool started;
     {
         tt::ScopedLock l(g_rxact_lock);

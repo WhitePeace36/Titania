@@ -2409,23 +2409,35 @@ static WINAPI BOOL tt_EnumColorProfilesW(LPCWSTR machine, ENUMTYPEW_ *record, BY
     std::vector<std::string> found = collect_matching_profiles(wrec);
     std::vector<WCHAR> multi;
     for (const auto &fn : found) {
-        WCHAR *w = tt_a2w(fn.c_str(), -1, 65001);
-        if (w) {
-            multi.insert(multi.end(), w, w + tt_wcslen(w) + 1);
-            free(w);
+        std::u16string w;
+        if (!tt_utf8_to_u16(fn, w)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t next_sz = 0;
+        if (!tt::checked_add(multi.size(), w.size() + 1u, &next_sz) || !tt::try_vec_grow(multi, next_sz)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
         }
+        multi.insert(multi.end(), (const WCHAR *)w.data(), (const WCHAR *)w.data() + w.size());
+        multi.push_back(0);
     }
+    if (!tt::try_vec_grow(multi, multi.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     multi.push_back(0); /* double NUL */
-    DWORD need = (DWORD)(multi.size() * sizeof(WCHAR));
-    if (number) *number = (DWORD)found.size();
-    if (!buf || *size < need) {
-        *size = need;
+    size_t need_sz = 0;
+    if (!tt::checked_mul(multi.size(), sizeof(WCHAR), &need_sz) || need_sz > UINT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    DWORD need = (DWORD)need_sz;
+    DWORD cnt = (DWORD)found.size();
+    DWORD cur_sz = 0;
+    if (!tt_probe_peek_copy(&cur_sz, size, sizeof(cur_sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (number && !tt_probe_poke_copy(number, &cnt, sizeof(cnt))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!buf || cur_sz < need) {
+        (void)tt_probe_poke_copy(size, &need, sizeof(need));
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(buf, multi.data(), need);
-    *size = need;
+    if (!tt_probe_poke_copy(buf, multi.data(), need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_poke_copy(size, &need, sizeof(need))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 
@@ -2469,21 +2481,35 @@ static WINAPI BOOL tt_EnumColorProfilesA(LPCSTR machine, ENUMTYPEA_ *record, BYT
     free(wdev);
     std::vector<char> multi;
     for (const auto &fn : found) {
-        std::string acp = tt_u16_to_acp(tt_utf8_to_u16(fn));
+        std::u16string wfn;
+        std::string acp;
+        if (!tt_utf8_to_u16(fn, wfn) || !tt_u16_to_acp(wfn, acp)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        size_t next_sz = 0;
+        if (!tt::checked_add(multi.size(), acp.size() + 1u, &next_sz) || !tt::try_vec_grow(multi, next_sz)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         multi.insert(multi.end(), acp.begin(), acp.end());
         multi.push_back(0);
     }
+    if (!tt::try_vec_grow(multi, multi.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     multi.push_back(0);
+    if (multi.size() > UINT32_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD need = (DWORD)multi.size();
-    if (number) *number = (DWORD)found.size();
-    if (!buf || *size < need) {
-        *size = need;
+    DWORD cnt = (DWORD)found.size();
+    DWORD cur_sz = 0;
+    if (!tt_probe_peek_copy(&cur_sz, size, sizeof(cur_sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (number && !tt_probe_poke_copy(number, &cnt, sizeof(cnt))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!buf || cur_sz < need) {
+        (void)tt_probe_poke_copy(size, &need, sizeof(need));
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(buf, multi.data(), need);
-    *size = need;
+    if (!tt_probe_poke_copy(buf, multi.data(), need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_poke_copy(size, &need, sizeof(need))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 

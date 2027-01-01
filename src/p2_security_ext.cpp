@@ -1380,7 +1380,8 @@ static WINAPI BOOL tt_AuthzUninstallSecurityEventSource(DWORD flags, const WCHAR
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::string key = tt_u16_to_utf8(name);
+    std::string key;
+    if (!tt_u16_to_utf8(name, key)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
     auto &st = authz_state();
     tt::ScopedLock lk(st.mu);

@@ -7738,12 +7738,10 @@ static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi);
 void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, size_t len, DWORD prot)
 {
     uintptr_t d = (uintptr_t)dst, lo = (uintptr_t)a;
-    if ((prot & 0x100 /* PAGE_GUARD */) && d < lo + len && d + n > lo) return;
+    if ((prot & 0x100 /* PAGE_GUARD */) && len && n && ((d >= lo) ? (d - lo < len) : (lo - d < n))) return;
     NTSTATUS st = 0;
     if (!tt_probe_write_range(dst, n, &st)) return;
-    if (n == 4) memcpy(dst, src, 4);        /* (these two without a call) */
-    else if (n == 8) memcpy(dst, src, 8);
-    else memcpy(dst, src, n);
+    (void)tt_poke_copy(dst, src, n);
 }
 /* Minimal x86/x64 instruction length & branch decoder for TITANIA_DEBUG trace_vp_exec jump chains.
  * shortcut: covers common ALU/MOV/LEA/CMP/TEST/PUSH/POP/NOP/SSE/JMP/JCC/CALL/RET opcodes; stops cleanly on VEX/x87/exotic ops. */

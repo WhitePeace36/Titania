@@ -717,27 +717,45 @@ static ULONG enum_providers(int source, tdh_provider_enumeration_info *buf, ULON
         for (const auto &p : all) {
             if (memcmp(&p.guid, &bp.guid, sizeof(GUID)) == 0) { dup = true; break; }
         }
-        if (!dup) all.push_back({ bp.guid, bp.name, bp.classic });
+        if (!dup) {
+            if (!tt::try_vec_grow(all, all.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            all.push_back({ bp.guid, bp.name, bp.classic });
+        }
     }
     std::vector<tt_etw_provider_info> provs;
-    for (auto &p : all)
-        if (source < 0 || source == (p.classic ? 1 : 0)) provs.push_back(std::move(p));
+    for (auto &p : all) {
+        if (source < 0 || source == (p.classic ? 1 : 0)) {
+            if (!tt::try_vec_grow(provs, provs.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
+            provs.push_back(std::move(p));
+        }
+    }
     std::vector<std::u16string> names;
-    names.reserve(provs.size());
+    if (!tt::try_vec_grow(names, provs.size())) return ERROR_NOT_ENOUGH_MEMORY;
     size_t hdr_sz = offsetof(tdh_provider_enumeration_info, TraceProviderInfoArray);
-    size_t arr_sz = provs.size() * sizeof(tdh_trace_provider_info);
+    size_t arr_sz = 0;
+    if (!tt::checked_mul(provs.size(), sizeof(tdh_trace_provider_info), &arr_sz)) return ERROR_NOT_ENOUGH_MEMORY;
     size_t str_sz = 0;
     for (const auto &p : provs) {
-        std::u16string wn = tt_utf8_to_u16(p.name.empty() ? tt_guid_format_a(p.guid, true, true) : p.name);
-        str_sz += (wn.size() + 1) * sizeof(WCHAR);
+        std::u16string wn;
+        const std::string src_s = p.name.empty() ? tt_guid_format_a(p.guid, true, true) : p.name;
+        if (!tt_utf8_to_u16(src_s, wn)) return ERROR_NOT_ENOUGH_MEMORY;
+        size_t nb = 0;
+        if (!tt::checked_mul(wn.size() + 1u, sizeof(WCHAR), &nb) || !tt::checked_add(str_sz, nb, &str_sz))
+            return ERROR_NOT_ENOUGH_MEMORY;
         names.push_back(std::move(wn));
     }
-    ULONG total = (ULONG)(hdr_sz + arr_sz + str_sz);
+    size_t total_sz = 0;
+    if (!tt::checked_add(hdr_sz, arr_sz, &total_sz) || !tt::checked_add(total_sz, str_sz, &total_sz) ||
+        total_sz > UINT32_MAX)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    ULONG total = (ULONG)total_sz;
     *required = total;
     if (!buf || buf_size < total) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_mem_writable(buf, total)) return ERROR_NOACCESS;
 
-    BYTE *base = (BYTE *)buf;
+    tt::TryBuf out;
+    if (!out.resize(total)) return ERROR_NOT_ENOUGH_MEMORY;
+    BYTE *base = out.bytes();
     ULONG n = (ULONG)provs.size(), pad = 0;
     memcpy(base, &n, 4);
     memcpy(base + 4, &pad, 4);
@@ -749,22 +767,23 @@ static ULONG enum_providers(int source, tdh_provider_enumeration_info *buf, ULON
         info.SchemaSource = provs[i].classic ? 1 : 0;
         info.ProviderNameOffset = (ULONG)str_off;
         memcpy(base + hdr_sz + i * sizeof(info), &info, sizeof info);
-        size_t nb = (names[i].size() + 1) * sizeof(WCHAR);
+        size_t nb = (names[i].size() + 1u) * sizeof(WCHAR);
         memcpy(base + str_off, names[i].c_str(), nb);
         str_off += nb;
     }
+    if (!tt_probe_poke_copy(buf, out.data(), total)) return ERROR_NOACCESS;
     return ERROR_SUCCESS;
 }
 
 static WINAPI ULONG tt_TdhEnumerateProviders(tdh_provider_enumeration_info *buf, ULONG *buf_size)
 {
     ULONG size = 0, required = 0;
-    if (!buf_size || !tt_mem_readable(buf_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
-    memcpy(&size, buf_size, sizeof size);
+    if (!buf_size || !tt_probe_peek_copy(&size, buf_size, sizeof size)) return ERROR_INVALID_PARAMETER;
     if (size && !buf) return ERROR_INVALID_PARAMETER;
     ULONG r = enum_providers(-1, buf, size, &required);
-    if ((r == ERROR_SUCCESS || r == ERROR_INSUFFICIENT_BUFFER) && !tt_mem_writable(buf_size, sizeof(ULONG))) return ERROR_NOACCESS;
-    if (r == ERROR_SUCCESS || r == ERROR_INSUFFICIENT_BUFFER) memcpy(buf_size, &required, sizeof required);
+    if ((r == ERROR_SUCCESS || r == ERROR_INSUFFICIENT_BUFFER) &&
+        !tt_probe_poke_copy(buf_size, &required, sizeof required))
+        return ERROR_NOACCESS;
     return r;
 }
 
@@ -778,7 +797,9 @@ static WINAPI ULONG tt_TdhEnumerateProvidersForDecodingSource(ULONG filter, tdh_
     if (buf_size && !buf) return ERROR_INVALID_PARAMETER;
     ULONG required = 0;
     ULONG r = enum_providers((int)filter, buf, buf_size, &required);
-    memcpy(buf_required, &required, sizeof required);
+    if ((r == ERROR_SUCCESS || r == ERROR_INSUFFICIENT_BUFFER) &&
+        !tt_probe_poke_copy(buf_required, &required, sizeof required))
+        return ERROR_NOACCESS;
     return r;
 }
 
