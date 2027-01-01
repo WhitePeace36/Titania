@@ -595,6 +595,7 @@ bool notify_guess()
 }
 bool notify_post_job(Job *j, tt::UnwindUndo *restart_u)
 {
+    if (tt_audio_exiting()) { delete j; return false; }
     bool need_restart = false, posted = false;
     {
         tt::ScopedLock l(nq.lock);
@@ -2728,7 +2729,8 @@ private:
         if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
         Device *d = device();
         if (gone() || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
-        if (be.impl && !d->name.empty() && be.impl->is_disconnected()) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "backend disconnected");
+        if (be.impl && !d->name.empty() && be.impl->is_disconnected())
+            return tt_audio_exiting() ? AUDCLNT_E_DEVICE_INVALIDATED : fail(AUDCLNT_E_DEVICE_INVALIDATED, "backend disconnected");
         loopback_ = flags & AUDCLNT_STREAMFLAGS_LOOPBACK;
         if (loopback_ && (d->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return fail(AUDCLNT_E_WRONG_ENDPOINT_TYPE, "bad loopback");
         capture_ = loopback_ || d->flow == eCapture;

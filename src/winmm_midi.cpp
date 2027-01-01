@@ -43,6 +43,7 @@
 #include "util/known_wait.h"
 #include "util/retire_drain.h"
 #include "util/unwind_undo.h"
+extern "C" bool tt_audio_exiting(void);
 #include "util/vm_known.h"
 #include "util/plain_lock.h"
 #include "util/try_alloc.h"
@@ -614,7 +615,7 @@ DWORD WINAPI render_thread(void *)
     auto wait = MIDI_API(DWORD (WINAPI *)(HANDLE, DWORD), "kernel32", "WaitForSingleObject");
     tt_own_thread own;
     ss.client->Start();
-    while (!g.quit.load(std::memory_order_acquire)) {
+    while (!g.quit.load(std::memory_order_acquire) && !tt_audio_exiting()) {
         if (g.idle.load(std::memory_order_acquire)) {   /* stopped: wait for an event, then start again on a fresh clock */
             wait(g.event, 0xFFFFFFFF);
             if (g.quit.load()) break;
@@ -638,13 +639,13 @@ DWORD WINAPI render_thread(void *)
         if (hr == S_OK && room) hr = ss.render->GetBuffer(room, &buf);
         if (hr != S_OK) {   /* the device went away (AUDCLNT_E_DEVICE_INVALIDATED, ...): reopen on the new default */
             close_session(ss);
-            while (!g.quit.load() && open_session(ss, false) != S_OK) {
+            while (!g.quit.load() && !tt_audio_exiting() && open_session(ss, false) != S_OK) {
                 if (!reopen_logged) { tt_log("midi: the audio device went away; reopening (%u Hz)\n", rate); reopen_logged = true; }
                 discard_due(tt_monotonic_100ns());
                 wait(g.event, 200);
             }
             reopen_logged = false;
-            if (g.quit.load()) break;
+            if (g.quit.load() || tt_audio_exiting()) break;
             clk.valid = false;
             ss.client->Start();
             continue;

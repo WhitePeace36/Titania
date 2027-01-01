@@ -178,3 +178,4 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
 void be_device_removed(int flow, uint32_t index);
 void be_defaults(const char *sink, const char *source);   /* nullptr: unchanged */
 DWORD be_default_mask(unsigned channels);
+extern "C" bool tt_audio_exiting(void);

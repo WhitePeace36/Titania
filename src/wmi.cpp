@@ -2025,6 +2025,7 @@ static void collect(const std::string &cls, std::vector<object> &out, const Coll
         add_s(o, "Status", "OK");
         out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_StartupCommand") ||
+               ieq(cls, "Win32_InstalledWin32Program") || ieq(cls, "Win32_InstalledStoreProgram") || ieq(cls, "Win32_Product") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
                ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||
                ieq(cls, "Win32_UserAccount") ||
@@ -6574,6 +6575,7 @@ public:
             "Win32_USBController", "Win32_USBHub", "Win32_PnPEntity", "Win32_Printer", "Win32_Bus",
             "Win32_Process", "Win32_Service", "Win32_SystemDriver", "Win32_PageFileUsage",
             "Win32_WinSAT", "Win32_PerfFormattedData_PerfOS_Processor", "Win32_PerfFormattedData_PerfOS_Memory",
+            "Win32_InstalledWin32Program", "Win32_InstalledStoreProgram", "Win32_Product",
             "Win32_DiskDriveToDiskPartition", "Win32_LogicalDiskToPartition", "Win32_NetworkAdapterSetting",
         };
         static const char *const kDefaultClasses[] = { "__SystemSecurity", "StdRegProv", "SystemRestore" };

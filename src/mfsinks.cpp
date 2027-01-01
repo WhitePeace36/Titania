@@ -2918,7 +2918,7 @@ public:
             UINT stage_frames = 0;
             {
                 tt::ScopedLock l(lock_);
-                if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_ || tt_process_only_exiter()) break;
+                if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_ || tt_process_only_exiter() || tt_audio_exiting()) break;
                 if (ts_state_ == MFCLOCK_STATE_PAUSED) {
                     tt_cond_wait_look(&cond_, &lock_);
                     continue;

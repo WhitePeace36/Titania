@@ -470,7 +470,7 @@ void core_done(void *, uint32_t id, int seq)
 }
 void core_error(void *, uint32_t id, int, int res, const char *msg)
 {
-    if (id != PW_ID_CORE) return;
+    if (id != PW_ID_CORE || __atomic_load_n(&pw_shutting_down, __ATOMIC_ACQUIRE)) return;
     int st = __atomic_load_n(&core_state, __ATOMIC_ACQUIRE);
     if (!retry_timer || st == CORE_CONNECTED) tt_log("audio: PipeWire error %d: %s\n", res, msg ? msg : "");   /* (not at every new try) */
     if (is_fatal_core_error(res) && st != CORE_DEAD) {
@@ -1182,6 +1182,13 @@ void *audio_exit_worker(void *)
 } // namespace
 
 Backend *tt_audio_be::make_pipewire_backend() { return new (std::nothrow) PwBackend(); }
+
+extern "C" volatile int tt_process_exiting;
+extern "C" bool tt_audio_exiting(void)
+{
+    return __atomic_load_n(&pw_shutting_down, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0;
+}
 
 /* Disconnect active PipeWire streams and core before _exit() / exit_mm() so the server drops
  * our PW_STREAM_FLAG_RT_PROCESS node immediately instead of xrunning the shared sink while the

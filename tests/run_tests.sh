@@ -11536,6 +11536,79 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P32_1440 OK")
 '
+run "test_wwm_audio_wmi_1440 (WWM audio exit reopen guard, Win32_InstalledWin32Program WMI classes, AI_NUMERICHOST trace_gai suppression)" "TEST_WWM_AUDIO_WMI_1440 OK" python3 -I -c '
+import os, shutil, signal, subprocess, sys, tempfile, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+def fail(m): print("FAIL: " + m); sys.exit(1)
+titania = os.path.abspath("../titania")
+exe = os.path.abspath("test_wwm_audio_wmi_1440.exe")
+srv_conf = os.path.abspath("../../tests/pipewire/server.conf")
+base_env = os.environ.copy()
+for k in ("TITANIA_LOG", "TITANIA_AUDIO", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR"):
+    base_env.pop(k, None)
+base_env["WAYLAND_DISPLAY"] = "titania-none-%d" % os.getpid()
+base_env["TITANIA_STRICT"] = "1"
+base_env["TITANIA_DEBUG"] = "2"
+def check_run(env):
+    r = subprocess.run([titania, exe], env=env, capture_output=True, text=True, timeout=30)
+    if r.returncode != 0 or "TEST_WWM_AUDIO_WMI_1440 OK" not in r.stdout:
+        fail("rc=%d out=%r err=%r" % (r.returncode, r.stdout, r.stderr[-1500:]))
+    err = r.stderr
+    if "getaddrinfo(127.0.0.1, (null)) -> 127.0.0.1" not in err:
+        fail("TITANIA_DEBUG=2 trace_gai missing expected IP-literal trace:\n%s" % err[-1500:])
+    for bad in (
+        "the audio device went away; opening it again",
+        "the audio device went away; reopening",
+        "Initialize failed (backend disconnected)",
+        "unknown class Win32_InstalledWin32Program",
+        "getaddrinfo(example.com, (null)) failed",
+    ):
+        if bad in err:
+            fail("unexpected debug log %r:\n%s" % (bad, err[-1500:]))
+have_pw = bool(shutil.which("pipewire") and shutil.which("wireplumber") and shutil.which("pw-cli") and shutil.which("pw-metadata"))
+if not have_pw:
+    e = base_env.copy(); e["TITANIA_AUDIO"] = "null"
+    check_run(e)
+    print("TEST_WWM_AUDIO_WMI_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-wwm-audio-")
+procs = []
+try:
+    os.chmod(td, 0o700)
+    pw_env = base_env.copy()
+    pw_env.update({
+        "XDG_RUNTIME_DIR": td, "PIPEWIRE_RUNTIME_DIR": td, "PIPEWIRE_REMOTE": "pipewire-0",
+        "XDG_STATE_HOME": td, "XDG_CONFIG_HOME": td,
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent", "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/nonexistent",
+    })
+    pw_f = open(os.path.join(td, "pipewire.log"), "w")
+    wp_f = open(os.path.join(td, "wireplumber.log"), "w")
+    procs.append(subprocess.Popen(["pipewire", "-c", srv_conf], env=pw_env, stdout=pw_f, stderr=pw_f))
+    for _ in range(50):
+        if subprocess.run(["pw-cli", "info", "0"], env=pw_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            break
+        time.sleep(0.1)
+    else:
+        fail("private pipewire did not start")
+    procs.append(subprocess.Popen(["wireplumber", "-p", "policy"], env=pw_env, stdout=wp_f, stderr=wp_f))
+    for _ in range(50):
+        md = subprocess.run(["pw-metadata", "-n", "default", "0", "default.audio.sink"], env=pw_env, capture_output=True, text=True)
+        if "titania_null" in md.stdout:
+            break
+        time.sleep(0.1)
+    else:
+        fail("wireplumber did not set titania_null default")
+    check_run(pw_env)
+    print("TEST_WWM_AUDIO_WMI_1440 OK")
+finally:
+    for p in reversed(procs):
+        if p.poll() is None:
+            try: p.terminate(); p.wait(timeout=3)
+            except Exception:
+                try: p.kill(); p.wait(timeout=2)
+                except Exception: pass
+    shutil.rmtree(td, ignore_errors=True)
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

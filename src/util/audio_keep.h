@@ -23,6 +23,7 @@
 #include <new>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
+extern "C" bool tt_audio_exiting(void);                                       /* audio_pw.cpp: true once process/audio teardown starts */
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uintptr_t tt_blocked_futex;   /* process_suspend.cpp */
 
 namespace tt {
@@ -43,6 +44,7 @@ struct AudioSpec {
     /* without the event: the thread that opens again may outlive it */
     HRESULT open(tt_wasapi::IAudioClient **client, void **service) const
     {
+        if (tt_audio_exiting()) return AUDIO_DEVICE_LOST;
         tt_wasapi::IMMDevice *d = dev;
         tt_wasapi::IAudioClient *c = nullptr;
         if (d) d->AddRef();
@@ -188,8 +190,9 @@ class AudioStandIn final : public tt_wasapi::IAudioClient, public tt_wasapi::IAu
     static DWORD WINAPI open_again(void *p)
     {
         Opener *o = (Opener *)p;
-        while (!__atomic_load_n(&o->quit, __ATOMIC_ACQUIRE)) {
+        while (!__atomic_load_n(&o->quit, __ATOMIC_ACQUIRE) && !tt_audio_exiting()) {
             if (o->spec.open(&o->client, &o->service) == S_OK) { __atomic_store_n(&o->done, 1, __ATOMIC_RELEASE); break; }
+            if (tt_audio_exiting()) break;
             usleep(200000);
         }
         o->unref();
@@ -335,6 +338,7 @@ public:
      * running: is the stream started; nobody may change that until the new client is in place. again: open it again */
     bool renew(bool lost, bool running, UINT32 held, UINT32 size, tt_wasapi::IAudioClient **client, void **service, bool again = true)
     {
+        if (tt_audio_exiting()) return false;
         if (!lost) {
             if (!stand_in_ || !stand_in_->take(spec.event, client, service)) return false;
             stand_in_ = nullptr;

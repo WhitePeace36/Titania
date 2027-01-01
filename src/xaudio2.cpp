@@ -30,6 +30,7 @@
 #include "util/guest_probe.h"
 #include "util/muldiv64.h"
 #include "util/retire_drain.h"
+extern "C" bool tt_audio_exiting(void);
 namespace tt_xa2 {
 static Engine::CommitScope *g_retired_commit_scopes = nullptr;
 static void drain_retired_commit_scopes(void);
@@ -1240,6 +1241,7 @@ void Engine::device_lost()
 {
     if (!master) return;
     master->lost = true;
+    if (tt_audio_exiting()) return;
     tt_log("xaudio2: the audio device was invalidated; OnCriticalError\n");
     if (!tt::try_vec_grow(pass_cbs, cbs.size())) return;
     pass_cbs.assign(cbs.begin(), cbs.end());   /* callbacks (and other threads meanwhile) may unregister */

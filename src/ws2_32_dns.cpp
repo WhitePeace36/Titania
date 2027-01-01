@@ -709,7 +709,8 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
         ~SfGuard() { finish(false, 0, {}); }
     } sf_guard{ key, sf_lead, lead_undo };
     int r = host_getaddrinfo(node, service, &h, &res);
-    if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
+    if (__builtin_expect(tt_debug, 0) && !((h.ai_flags & AI_NUMERICHOST) && r == EAI_NONAME))
+        trace_gai(node, service, r, res);
     if (r) {
         if ((r == EAI_NONAME || r == EAI_NODATA || r == EAI_AGAIN) &&
             node && !(h.ai_flags & AI_NUMERICHOST) &&
