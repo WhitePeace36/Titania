@@ -135,6 +135,7 @@ struct IPersistPropertyBag_ : tt::IUnknown {
 
 extern "C" {
 WINAPI uint64_t tt_qpc_fast_100ns(void);
+WINAPI uint64_t tt_awake_fast_100ns(void);
 WINAPI WCHAR *tt_SysAllocString(const WCHAR *s);
 WINAPI void tt_SysFreeString(WCHAR *s);
 }
@@ -299,8 +300,8 @@ bool parse_guid_str(const char *s, GUID *g)
     return tt_guid_parse_a(s, g, TT_GUID_BRACED_ONLY);
 }
 
-/* internal deadlines (invariant-TSC QPC domain, WINAPI leaf with 0 XMM spills) */
-inline UINT64 now_100ns() { return tt_qpc_fast_100ns(); }
+/* internal deadlines (CLOCK_MONOTONIC via invariant-TSC leaf, 0 XMM spills) */
+inline UINT64 now_100ns() { return tt_awake_fast_100ns(); }
 
 #define AUD_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 
@@ -3952,6 +3953,24 @@ class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
         if (!s) { session_addref(s_); s = s_; }
         return s;
     }
+    [[gnu::noinline]] HRESULT WINAPI set_master_vol_impl(float v, const GUID *ctx)
+    {
+        GUID g = GUID_NULL_;
+        if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
+        PlainSessionRef s(cur_session());
+        { tt::ScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
+        session_volume_changed(s, &g);
+        return S_OK;
+    }
+    [[gnu::noinline]] HRESULT WINAPI set_mute_impl(BOOL m, const GUID *ctx)
+    {
+        GUID g = GUID_NULL_;
+        if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
+        PlainSessionRef s(cur_session());
+        { tt::ScopedLock l(sess_lock); s->mute = m; s->vol_publish_locked(); }
+        session_volume_changed(s, &g);
+        return S_OK;
+    }
 public:
     explicit SimpleVolume(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { session_addref(s_); if (owner_) owner_->AddRef(); }
     ~SimpleVolume() { session_release(s_); if (owner_) owner_->Release(); }
@@ -3959,33 +3978,22 @@ public:
     HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) override
     {
         if (!vol_ok(v)) return E_INVALIDARG;
-        PlainSessionRef s(cur_session());
-        { tt::ScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
-        session_volume_changed(s, ctx);
-        return S_OK;
+        return set_master_vol_impl(v, ctx);
     }
     HRESULT WINAPI GetMasterVolume(float *v) override
     {
         if (!v) return NULL_REF_;
-        PlainSessionRef s(cur_session());
         float val;
-        { tt::ScopedLock l(sess_lock); val = s->master; }
+        { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->master; }
         *v = val;
         return S_OK;
     }
-    HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override
-    {
-        PlainSessionRef s(cur_session());
-        { tt::ScopedLock l(sess_lock); s->mute = m; s->vol_publish_locked(); }
-        session_volume_changed(s, ctx);
-        return S_OK;
-    }
+    HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) override { return set_mute_impl(m, ctx); }
     HRESULT WINAPI GetMute(BOOL *m) override
     {
         if (!m) return NULL_REF_;
-        PlainSessionRef s(cur_session());
         BOOL val;
-        { tt::ScopedLock l(sess_lock); val = s->mute; }
+        { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->mute; }
         *m = val;
         return S_OK;
     }
@@ -4683,6 +4691,13 @@ inline float db_of(vol_t v)
 }
 [[gnu::noinline]] vol_t WINAPI from_scalar_ms(float s) { return (vol_t)lrintf(s * tt_audio_be::VOL_NORM); }
 [[gnu::noinline]] vol_t WINAPI from_db_ms(float db) { return db <= VOL_MIN_DB ? 0 : (vol_t)lrint(tt_audio_be::VOL_NORM * pow(10.0, db / 60.0)); }
+[[gnu::noinline]] UINT WINAPI step_of_slow_ms(vol_t raw) { return (UINT)lrintf(scalar_of(raw) * (VOL_STEPS - 1)); }
+inline UINT step_of(vol_t raw)
+{
+    if (!raw) return 0;
+    if (raw >= tt_audio_be::VOL_NORM) return VOL_STEPS - 1;
+    return step_of_slow_ms(raw);
+}
 inline vol_t from_scalar(float s) { return from_scalar_ms(s); }
 inline vol_t from_db(float db) { return from_db_ms(db); }
 vol_t vol_max(const Volume &v) { vol_t m = 0; for (unsigned c = 0; c < v.channels; c++) if (v.v[c] > m) m = v.v[c]; return m; }
@@ -5096,12 +5111,12 @@ public:
     HRESULT WINAPI GetVolumeStepInfo(UINT *step, UINT *count) override
     {
         if (!step && !count) return E_POINTER;
-        UINT st = 0;
+        vol_t raw = 0;
         if (step) {
             tt::ScopedLock l(be.vlock);
-            st = (UINT)lrintf(scalar_of(vol_max(d_->vol)) * (VOL_STEPS - 1));
+            raw = vol_max(d_->vol);
         }
-        if (step) *step = st;
+        if (step) *step = step_of(raw);
         if (count) *count = VOL_STEPS;
         return S_OK;
     }
@@ -5331,8 +5346,18 @@ public:
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_AudioEndpoint_DeviceInterface) {
-            std::string iface = std::string("{2}.\\\\?\\SWD#MMDEVAPI#") + d.id + "#" +
-                (d.flow == eRender ? "{e6327cad-dcec-4949-ae8a-991e976a79d2}" : "{2eef81be-33fa-4800-9670-1cd474972c3f}");
+            static constexpr char kIfPfx[] = "{2}.\\\\?\\SWD#MMDEVAPI#";
+            const char *sfx = d.flow == eRender ? "#{e6327cad-dcec-4949-ae8a-991e976a79d2}" : "#{2eef81be-33fa-4800-9670-1cd474972c3f}";
+            const size_t sfx_len = 39;
+            size_t need = 0;
+            std::string iface;
+            if (!tt::checked_add(sizeof(kIfPfx) - 1, d.id.size(), &need) ||
+                !tt::checked_add(need, sfx_len, &need) ||
+                !tt::try_str_reserve(iface, need))
+                return E_OUTOFMEMORY;
+            iface.assign(kIfPfx, sizeof(kIfPfx) - 1);
+            iface.append(d.id);
+            iface.append(sfx, sfx_len);
             WCHAR *ws = co_u8dup(iface.c_str());
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
@@ -6614,13 +6639,17 @@ void sync_endpoint_registry(bool only_if_dirty)
     };
     auto dword = [](DWORD d) { return std::make_pair((DWORD)4 /* REG_DWORD */, std::string((const char *)&d, 4)); };
     auto sz = [](const std::string &s) { return std::make_pair((DWORD)1 /* REG_SZ */, s); };
-    const std::string base = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\";
+    static constexpr char kBase[] = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\";
+    constexpr size_t kBaseLen = sizeof(kBase) - 1;
+    std::string root;
+    if (!tt::try_str_reserve(root, kBaseLen + 7u)) return;
     /* endpoints of earlier sessions that are gone (an unplugged headset, a run without a sound server): NOTPRESENT,
      * as Windows keeps them; not from the null fallback, which knows no real endpoints (Windows' stopped audio service
      * leaves the store as it was) */
     if (enumk && openk && live_backend) {
         for (int f = 0; f < 2; f++) {
-            std::string root = base + (f == eRender ? "Render" : "Capture");
+            root.assign(kBase, kBaseLen);
+            root.append(f == eRender ? "Render" : "Capture");
             WCHAR *wr = tt_u2w(root.c_str(), -1);
             HANDLE h = nullptr;
             /* KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY */
@@ -6654,18 +6683,20 @@ void sync_endpoint_registry(bool only_if_dirty)
             for (const std::string &g : gone) put(g, { { "DeviceState", dword(DEVICE_STATE_NOTPRESENT) } });
         }
     }
-    put(base + "Render", {});    /* both are there on Windows, also with no endpoint of their flow (no microphone) */
-    put(base + "Capture", {});
+    root.assign(kBase, kBaseLen); root.append("Render", 6);
+    put(root, {});    /* both are there on Windows, also with no endpoint of their flow (no microphone) */
+    root.assign(kBase, kBaseLen); root.append("Capture", 7);
+    put(root, {});
     for (const Ep &e : eps) {
         std::string dev_desc, iface, path;
         if (!endpoint_names(e.desc, &dev_desc, &iface, nullptr)) continue;
         const char *sub = e.flow == eRender ? "Render\\" : "Capture\\";
         const size_t sub_len = e.flow == eRender ? 7u : 8u;
         size_t path_len = 0;
-        if (!tt::checked_add(base.size() + sub_len, e.guid.size(), &path_len) ||
+        if (!tt::checked_add(kBaseLen + sub_len, e.guid.size(), &path_len) ||
             !tt::try_str_reserve(path, path_len + 11u))
             continue;
-        path.assign(base);
+        path.assign(kBase, kBaseLen);
         path.append(sub, sub_len);
         path.append(e.guid);
         put(path, { { "DeviceState", dword(e.state) } });

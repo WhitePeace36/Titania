@@ -102,6 +102,32 @@ static void test_kuser_and_winmm_timer(void)
 }
 
 /* ------------------------------------------------------------------ 2. H77-WSI-02 + H77-PRF-06 #1: WASAPI */
+typedef struct {
+    IAudioEndpointVolumeCallback iface;
+    LONG refs;
+    HANDLE ev;
+} VolCb;
+static HRESULT WINAPI vcb_qi(IAudioEndpointVolumeCallback *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IAudioEndpointVolumeCallback)) {
+        *out = self;
+        InterlockedIncrement(&((VolCb *)self)->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI vcb_addref(IAudioEndpointVolumeCallback *self) { return (ULONG)InterlockedIncrement(&((VolCb *)self)->refs); }
+static ULONG WINAPI vcb_release(IAudioEndpointVolumeCallback *self) { return (ULONG)InterlockedDecrement(&((VolCb *)self)->refs); }
+static HRESULT WINAPI vcb_notify(IAudioEndpointVolumeCallback *self, PAUDIO_VOLUME_NOTIFICATION_DATA data)
+{
+    (void)data;
+    SetEvent(((VolCb *)self)->ev);
+    return S_OK;
+}
+static IAudioEndpointVolumeCallbackVtbl g_vcb_vtbl = { vcb_qi, vcb_addref, vcb_release, vcb_notify };
+
 static void test_wasapi_audio(void)
 {
     IMMDeviceEnumerator *en = NULL;
@@ -115,18 +141,22 @@ static void test_wasapi_audio(void)
     CHECK(hr == S_OK && dev != NULL, "GetDefaultAudioEndpoint hr=0x%08lx", (unsigned long)hr);
     if (!dev) { IMMDeviceEnumerator_Release(en); return; }
 
-    /* PropertyStore -> endpoint_names + PKEY_Device_InstanceId */
+    /* PropertyStore -> endpoint_names + PKEY_Device_InstanceId + PKEY_AudioEndpoint_DeviceInterface */
+    static const PROPERTYKEY kPKEY_AudioEndpoint_DeviceInterface = {
+        { 0x233164c8, 0x1b2c, 0x4c7d, { 0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67 } }, 1
+    };
     IPropertyStore *ps = NULL;
     hr = IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps);
     CHECK(hr == S_OK && ps != NULL, "OpenPropertyStore hr=0x%08lx", (unsigned long)hr);
     if (ps) {
-        const PROPERTYKEY *keys[4] = {
+        const PROPERTYKEY *keys[5] = {
             &PKEY_Device_FriendlyName,
             &PKEY_Device_DeviceDesc,
             &PKEY_DeviceInterface_FriendlyName,
-            &PKEY_Device_InstanceId
+            &PKEY_Device_InstanceId,
+            &kPKEY_AudioEndpoint_DeviceInterface
         };
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             PROPVARIANT pv;
             PropVariantInit(&pv);
             hr = IPropertyStore_GetValue(ps, keys[i], &pv);
@@ -192,6 +222,10 @@ static void test_wasapi_audio(void)
                     CHECK(ISimpleAudioVolume_GetMasterVolume(sv, &mv) == S_OK && fabsf(mv - 0.75f) < 1e-4f,
                           "SV::GetMasterVolume mv=%f", mv);
                     CHECK(ISimpleAudioVolume_SetMasterVolume(sv, 2.0f, NULL) == E_INVALIDARG, "SV::SetMasterVolume(2.0)");
+                    CHECK(ISimpleAudioVolume_SetMasterVolume(sv, 0.5f, (const GUID *)g_na_page) == E_POINTER,
+                          "SV::SetMasterVolume(NA ctx)");
+                    CHECK(ISimpleAudioVolume_SetMute(sv, TRUE, (const GUID *)g_na_page) == E_POINTER,
+                          "SV::SetMute(NA ctx)");
                     CHECK(ISimpleAudioVolume_SetMute(sv, TRUE, NULL) == S_OK, "SV::SetMute(TRUE)");
                     CHECK(ISimpleAudioVolume_GetMute(sv, &mt) == S_OK && mt == TRUE, "SV::GetMute=%d", mt);
                     CHECK(ISimpleAudioVolume_SetMute(sv, FALSE, NULL) == S_OK, "SV::SetMute(FALSE)");
@@ -299,6 +333,16 @@ static void test_wasapi_audio(void)
         CHECK(IAudioEndpointVolume_SetMute(ev, !orig_mute, NULL) == S_OK, "EV::SetMute flip");
         BOOL nm = orig_mute;
         CHECK(IAudioEndpointVolume_GetMute(ev, &nm) == S_OK && nm == !orig_mute, "EV::GetMute flip");
+        /* Notify callback fires promptly even under TITANIA_TEST_SUSPEND_OFFSET_MS=60000 (CLOCK_MONOTONIC) */
+        VolCb vcb = { { &g_vcb_vtbl }, 1, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        if (vcb.ev) {
+            CHECK(IAudioEndpointVolume_RegisterControlChangeNotify(ev, &vcb.iface) == S_OK, "EV::RegNotify");
+            CHECK(IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, 0.25f, NULL) == S_OK, "EV::Set(0.25)");
+            CHECK(WaitForSingleObject(vcb.ev, 2000) == WAIT_OBJECT_0,
+                  "EV notify callback timed out (CLOCK_MONOTONIC mismatch?)");
+            CHECK(IAudioEndpointVolume_UnregisterControlChangeNotify(ev, &vcb.iface) == S_OK, "EV::UnregNotify");
+            CloseHandle(vcb.ev);
+        }
         /* Restore */
         IAudioEndpointVolume_SetMute(ev, orig_mute, NULL);
         IAudioEndpointVolume_SetMasterVolumeLevelScalar(ev, orig_sc, NULL);
@@ -534,6 +578,20 @@ static void test_asf_and_mse_mime(void)
         /* SetIndexByteStreams with NA array pointer -> E_INVALIDARG */
         CHECK(IMFASFIndexer_SetIndexByteStreams(idx, (IMFByteStream **)g_na_page, 1) == E_INVALIDARG,
               "SetIndexByteStreams(NA bss)");
+
+        /* Sibling Splitter::Initialize & StreamSelector::init */
+        IMFASFSplitter *spl = NULL;
+        if (MFCreateASFSplitter(&spl) == S_OK && spl) {
+            CHECK(IMFASFSplitter_Initialize(spl, ci) == S_OK, "Splitter::Initialize");
+            IMFASFSplitter_Release(spl);
+        }
+        IMFASFStreamSelector *sel = NULL;
+        if (MFCreateASFStreamSelector(prof, &sel) == S_OK && sel) {
+            DWORD scnt = 0;
+            CHECK(IMFASFStreamSelector_GetStreamCount(sel, &scnt) == S_OK && scnt == 1,
+                  "StreamSelector::GetStreamCount=%lu", (unsigned long)scnt);
+            IMFASFStreamSelector_Release(sel);
+        }
     }
     if (idx) IMFASFIndexer_Release(idx);
     if (ci) IMFASFContentInfo_Release(ci);

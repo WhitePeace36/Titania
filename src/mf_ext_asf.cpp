@@ -2450,15 +2450,23 @@ public:
         if (!p) return MF_E_NOT_INITIALIZED;
         std::vector<StreamConfig *> ss = p->streams();
         p->Release();
-        std::vector<WORD> nums;
-        for (StreamConfig *s : ss) nums.push_back(s->GetStreamNumber());
+        std::vector<WORD> nums, sel;
+        if (!tt::try_vec_grow(nums, ss.size()) || !tt::try_vec_grow(sel, ss.size())) {
+            release_all(ss);
+            return E_OUTOFMEMORY;
+        }
+        for (StreamConfig *s : ss) {
+            WORD n = s->GetStreamNumber();
+            nums.push_back(n);
+            sel.push_back(n);
+        }
         release_all(ss);
         AsfGuard l(lock_);
         init_ = true;
         psize_ = psize;
         preroll_ = fp.preroll;
-        all_ = nums;
-        selected_ = nums;
+        all_ = std::move(nums);
+        selected_ = std::move(sel);
         pending_ = tt::TryBuf(); asm_.clear(); ready_.clear(); ready_bytes_ = 0;
         return S_OK;
     }
@@ -3115,6 +3123,12 @@ public:
     HRESULT init(Profile *p)
     {
         std::vector<StreamConfig *> ss = p->streams();
+        if (!tt::try_vec_grow(streams_, ss.size()) ||
+            !tt::try_vec_grow(bitrates_, ss.size()) ||
+            !tt::try_vec_grow(overrides_, ss.size())) {
+            release_all(ss);
+            return E_OUTOFMEMORY;
+        }
         for (StreamConfig *s : ss) {
             WORD n; IMFMediaType_ *t = nullptr;
             s->snapshot(&n, &t, nullptr);
