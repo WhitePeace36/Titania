@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fails = 0;
 #define CHECK(c, ...) do { \
@@ -314,6 +315,21 @@ static volatile LONG g_swap_restore_calls = 0;
 static volatile LONG g_prev_state_releases = 0;
 static volatile LONG g_d2d_wrong_thread = 0;
 static MockD3D *g_active_prev_state = NULL;
+static volatile LONG g_pstate_throw_on_rel = 0;
+
+#define H70_TEST_EXC 0xE0007008u
+static jmp_buf g_seh_jb;
+static volatile LONG g_seh_armed = 0;
+static DWORD g_seh_tid = 0;
+
+static LONG CALLBACK h70_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != H70_TEST_EXC ||
+        GetCurrentThreadId() != g_seh_tid || !g_seh_armed)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_seh_armed = 0;
+    longjmp(g_seh_jb, 1);
+}
 
 static MockD3D *md3d_new(void **vt, int kind)
 {
@@ -337,6 +353,8 @@ static ULONG WINAPI mpstate_release(MockD3D *o)
         InterlockedIncrement(&g_d2d_wrong_thread);
     LONG r = InterlockedDecrement(&o->refs);
     if (r == 0) free(o);
+    if (InterlockedExchange(&g_pstate_throw_on_rel, 0))
+        RaiseException(H70_TEST_EXC, 0, 0, NULL);
     return (ULONG)r;
 }
 static HRESULT WINAPI md3d_qi(MockD3D *o, REFIID iid, void **out)
@@ -572,6 +590,63 @@ static void test_d2d1_retire_isolation(void)
 
             IUnknown_Release((IUnknown *)dc2);
         }
+    }
+
+    /* Sub-test 2c (review #6259): Guest SEH/longjmp during d2d_drain_retired_batches()
+     * inside Device::destroy() must NOT leak the Device being destroyed (must destroy
+     * and release its D3D11 device ref BEFORE draining retired batches). */
+    if (dev && bmp) {
+        g_seh_tid = GetCurrentThreadId();
+        void *vh = AddVectoredExceptionHandler(1, h70_veh);
+        ID2D1DeviceContext *dc3 = NULL;
+        hr = ID2D1Device_CreateDeviceContext(dev, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc3);
+        CHECK(hr == S_OK && dc3, "CreateDeviceContext(2c) hr=%#lx", (unsigned long)hr);
+        MockD3D *mdev_b = md3d_new(g_dev_vt, 1);
+        ID2D1Device *dev_b = NULL;
+        hr = ID2D1Factory1_CreateDevice(fac, (IDXGIDevice *)mdev_b, &dev_b);
+        CHECK(hr == S_OK && dev_b, "CreateDevice(2c dev_b) hr=%#lx", (unsigned long)hr);
+        CHECK(mdev_b->refs >= 2, "2c expected dev_b to hold mdev_b ref: %ld", mdev_b->refs);
+        if (dc3 && dev_b) {
+            ID2D1DeviceContext_SetTarget(dc3, (void *)bmp);
+            D2D1_COLOR_F col = { 0.7f, 0.8f, 0.9f, 1.0f };
+            ID2D1RenderTarget_BeginDraw((ID2D1RenderTarget *)dc3);
+            ID2D1RenderTarget_Clear((ID2D1RenderTarget *)dc3, &col);
+
+            ResetEvent(g_ev_in_d3d);
+            InterlockedExchange(&g_swap_restore_calls, 0);
+            InterlockedExchange(&g_prev_state_releases, 0);
+            InterlockedExchange(&g_d2d_wrong_thread, 0);
+            InterlockedExchange(&g_block_clear, 1);
+
+            HANDLE th = CreateThread(NULL, 0, d2d_enddraw_thread, dc3, 0, NULL);
+            CHECK(th != NULL, "CreateThread(d2d_enddraw_thread 2c)");
+            CHECK(WaitForSingleObject(g_ev_in_d3d, 5000) == WAIT_OBJECT_0, "ClearRenderTargetView not entered (2c)");
+            CHECK(TerminateThread(th, 1), "TerminateThread(d2d_enddraw_thread 2c)");
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "terminated d2d_enddraw_thread(2c) did not exit");
+            CloseHandle(th);
+
+            /* Arm SEH throw inside retired batch's prev_state->Release(), then destroy dev_b */
+            InterlockedExchange(&g_pstate_throw_on_rel, 1);
+            int caught = 0;
+            if (!setjmp(g_seh_jb)) {
+                g_seh_armed = 1;
+                IUnknown_Release((IUnknown *)dev_b);
+            } else {
+                caught = 1;
+            }
+            g_seh_armed = 0;
+            dev_b = NULL;
+            CHECK(caught == 1, "2c expected SEH throw during Device::destroy retired-batch drain");
+            CHECK(mdev_b->refs == 1, "2c REGRESSION: Device::destroy leaked dev_b/mdev_b on SEH in drain (refs=%ld)", mdev_b->refs);
+            /* Drain any remainder cleanly on next D2D1 call */
+            ID2D1RenderTarget_Flush((ID2D1RenderTarget *)dc3, NULL, NULL);
+            CHECK(g_swap_restore_calls == 1 && g_prev_state_releases == 1,
+                  "2c batch drain state: swap=%ld rel=%ld", g_swap_restore_calls, g_prev_state_releases);
+        }
+        if (dev_b) IUnknown_Release((IUnknown *)dev_b);
+        if (dc3) IUnknown_Release((IUnknown *)dc3);
+        md3d_release(mdev_b);
+        if (vh) RemoveVectoredExceptionHandler(vh);
     }
 
     if (bmp) IUnknown_Release((IUnknown *)bmp);

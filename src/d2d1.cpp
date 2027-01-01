@@ -842,7 +842,6 @@ void d2d_drop_submit_queue(SubmitBatch *head)
 {
     auto *self = static_cast<Device *>(p);
     if (!self || tt_unwind_ending) return;
-    d2d_drain_retired_batches();
     tt::UnwindUndo retry(self, destroy, false, true);
     while (!self->loaded_shaders.empty()) {
         void *ps = self->loaded_shaders.back().ps;
@@ -949,6 +948,7 @@ void d2d_drop_submit_queue(SubmitBatch *head)
     }
     retry.end();
     delete self;
+    d2d_drain_retired_batches();
 }
 void Device::submit()
 {
