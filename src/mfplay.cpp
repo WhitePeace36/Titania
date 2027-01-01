@@ -24,6 +24,10 @@
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/fiber_tls.h"
 #include "util/endian.h"
 #include "util/guest_copy.h"
@@ -2420,16 +2424,18 @@ public:
         }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    void release_last()
+    {
+        tt::UnwindUndo u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<MediaPlayer *>(p)->unref(); });
+        Shutdown();
+        u.end();
+        unref();
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         ULONG r = (ULONG)__atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            tt::UnwindUndo u(this, [](void *p) { if (p && !tt_unwind_ending) static_cast<MediaPlayer *>(p)->unref(); });
-            Shutdown();
-            u.end();
-            unref();
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(release_last());
         return r;
     }
 
@@ -3186,7 +3192,7 @@ HWND thread_event_window()
 /* ---- PlayerPropertyStore ---- */
 HRESULT WINAPI PlayerPropertyStore::QueryInterface(const GUID &iid, void **out) { return player_->QueryInterface(iid, out); }
 ULONG WINAPI PlayerPropertyStore::AddRef() { return player_->AddRef(); }
-ULONG WINAPI PlayerPropertyStore::Release() { return player_->Release(); }
+ULONG WINAPI TT_NOSP PlayerPropertyStore::Release() { return player_->Release(); }
 HRESULT WINAPI PlayerPropertyStore::GetCount(DWORD *cProps)
 {
     if (!cProps) return E_POINTER;

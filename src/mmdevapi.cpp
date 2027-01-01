@@ -21,6 +21,10 @@
 #include "util/box_vec.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -87,14 +91,14 @@ class ProcessLoopbackClient final : public tt_wasapi::IAudioClient3 {
 public:
     explicit ProcessLoopbackClient(tt_wasapi::IAudioClient3 *inner) : inner_(inner) {}
     ~ProcessLoopbackClient() { if (inner_) inner_->Release(); }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
@@ -294,7 +298,7 @@ public:
         if (__builtin_expect(!r, 0)) destroy(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
@@ -976,7 +980,7 @@ int64_t next_token = 1;
 /* follows the endpoints' default changes (on src/audio.cpp's notification thread, a Windows thread) */
 class Listener final : public tt_wmm::IMMNotificationClient_ {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;
@@ -1087,7 +1091,7 @@ public:
     struct Statics final : IMediaDeviceStatics {
         MediaDeviceFactory *o_;
         explicit Statics(MediaDeviceFactory *o) : o_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &i, void **out) override { return o_->QueryInterface(i, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **out) override { return o_->QueryInterface(i, out); }
         ULONG WINAPI AddRef() override { return 2; }
         ULONG WINAPI Release() override { return 1; }
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o_->GetIids(c, g); }
@@ -1104,7 +1108,7 @@ public:
         HRESULT WINAPI remove_DefaultAudioRenderDeviceChanged(EventRegistrationToken t) override { return remove_handler(eRender, t); }
     } statics{ this };
     /* a static object of the process: references do not matter */
-    HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(i), out, &g)) return E_POINTER;

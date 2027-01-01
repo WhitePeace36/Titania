@@ -315,9 +315,9 @@ void WINAPI TT_NOSP __attribute__((noinline)) flock_leave_ms(Factory *f, unsigne
     if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
 }
 /* ---- the factory ---- */
-void factory_addref(Factory *f) { f->AddRef(); }
-void factory_release(Factory *f) { f->Release(); }
-ID2D1Factory *factory_iface(Factory *f) { return f; }
+void WINAPI TT_NOSP factory_addref(Factory *f) { f->AddRef(); }
+void WINAPI TT_NOSP factory_release(Factory *f) { f->Release(); }
+ID2D1Factory *WINAPI TT_NOSP factory_iface(Factory *f) { return f; }
 
 static HRESULT WINAPI __attribute__((noinline, cold)) factory_qi_multithread_ms(Factory *f, void **out)
 {
@@ -2620,7 +2620,7 @@ static WINAPI D2D1_COLOR_F tt_D2D1ConvertColorSpace(UINT32 src, UINT32 dst, cons
     return r;
 }
 
-static WINAPI void tt_D2D1GetGradientMeshInteriorPointsFromCoonsPatch(
+static WINAPI TT_NOSP void tt_D2D1GetGradientMeshInteriorPointsFromCoonsPatch(
     const D2D1_POINT_2F *p0, const D2D1_POINT_2F *p1, const D2D1_POINT_2F *p2, const D2D1_POINT_2F *p3,
     const D2D1_POINT_2F *p4, const D2D1_POINT_2F *p5, const D2D1_POINT_2F *p6, const D2D1_POINT_2F *p7,
     const D2D1_POINT_2F *p8, const D2D1_POINT_2F *p9, const D2D1_POINT_2F *p10, const D2D1_POINT_2F *p11,

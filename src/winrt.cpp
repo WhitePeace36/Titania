@@ -100,7 +100,7 @@ const WCHAR *WINAPI __attribute__((no_stack_protector)) tt_hstring_buffer(HSTRIN
 }
 void WINAPI tt_hstring_delete(HSTRING h) { if (h) ((HRESULT (WINAPI *)(HSTRING))TT_CACHED_FN("combase", "WindowsDeleteString"))(h); }
 
-HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids, size_t n)
+HRESULT WINAPI TT_NOSP tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids, size_t n)
 {
     if (!count || !out || !tt_mem_writable(count, sizeof *count) || !tt_mem_writable(out, sizeof *out))
         return E_POINTER;
@@ -120,7 +120,7 @@ HRESULT WINAPI tt_winrt_iids_n(ULONG *count, GUID **out, const GUID *const *iids
     }
     return S_OK;
 }
-HRESULT WINAPI tt_winrt_iid1(ULONG *count, GUID **out, const GUID *iid) { return tt_winrt_iids_n(count, out, &iid, 1); }
+HRESULT WINAPI TT_NOSP tt_winrt_iid1(ULONG *count, GUID **out, const GUID *iid) { return tt_winrt_iids_n(count, out, &iid, 1); }
 
 struct WinrtClassHT {
     struct Slot { uint64_t hash; uint32_t len; tt_winrt_class *c; };

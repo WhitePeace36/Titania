@@ -25,6 +25,10 @@
 #include "util/try_alloc.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guid.h"
@@ -772,27 +776,29 @@ public:
             if (s->throttled) pthread_cond_broadcast(&s->throttle_cond);
     }
 
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    void release_last()
+    {
+        bool wait_worker = false;
+        pthread_mutex_lock(&lock_);
+        if (worker_ && !exited_ && state_ != FINALIZING) {
+            quit_ = true;
+            if (tt::try_deque_push_ok(ops_)) ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
+            pthread_cond_signal(&worker_cond_);
+            wake_throttled_all_locked();
+            pthread_cond_broadcast(&cond_);
+            if (!on_worker()) wait_worker = true;
+        }
+        if (wait_worker) {
+            while (!exited_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
+        }
+        pthread_mutex_unlock(&lock_);
+        unref();
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            bool wait_worker = false;
-            pthread_mutex_lock(&lock_);
-            if (worker_ && !exited_ && state_ != FINALIZING) {
-                quit_ = true;
-                if (tt::try_deque_push_ok(ops_)) ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
-                pthread_cond_signal(&worker_cond_);
-                wake_throttled_all_locked();
-                pthread_cond_broadcast(&cond_);
-                if (!on_worker()) wait_worker = true;
-            }
-            if (wait_worker) {
-                while (!exited_ && !tt_process_only_exiter()) tt_cond_wait_look(&cond_, &lock_);
-            }
-            pthread_mutex_unlock(&lock_);
-            unref();
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(release_last());
         return (ULONG)r;
     }
 
@@ -2583,7 +2589,7 @@ public:
 
 HRESULT WINAPI EncoderConfig::QueryInterface(const GUID &iid, void **out) { return w->QueryInterface(iid, out); }
 ULONG WINAPI EncoderConfig::AddRef() { return w->AddRef(); }
-ULONG WINAPI EncoderConfig::Release() { return w->Release(); }
+ULONG WINAPI TT_NOSP EncoderConfig::Release() { return w->Release(); }
 HRESULT WINAPI EncoderConfig::SetTargetMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) { return w->set_target(index, type, params); }
 HRESULT WINAPI EncoderConfig::PlaceEncodingParameters(DWORD index, IMFAttributes_ *params) { return w->place_params(index, params); }
 
@@ -2630,7 +2636,7 @@ HRESULT WINAPI FileMediaSink::QueryInterface(const GUID &iid, void **out)
     return E_NOINTERFACE;
 }
 ULONG WINAPI FileMediaSink::AddRef() { return w->AddRef(); }
-ULONG WINAPI FileMediaSink::Release() { return w->Release(); }
+ULONG WINAPI TT_NOSP FileMediaSink::Release() { return w->Release(); }
 HRESULT WINAPI FileMediaSink::GetStreamSinkCount(DWORD *n)
 {
     if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;

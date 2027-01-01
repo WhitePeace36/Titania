@@ -31,6 +31,10 @@
 #include "util/fiber_tls.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/plain_lock.h"
@@ -418,7 +422,7 @@ struct StdIdentityHandler final : tt::IUnknown {
         return E_NOINTERFACE;
     }
 
-    ULONG WINAPI AddRef() override
+    ULONG WINAPI TT_NOSP AddRef() override
     {
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
@@ -433,13 +437,10 @@ struct StdIdentityHandler final : tt::IUnknown {
         return false;
     }
 
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
-            unpublish();
-            delete this;
-        }
+        if (__builtin_expect(r == 0, 0)) TT_COM_COLD(unpublish(); delete this);
         return (ULONG)r;
     }
 };
@@ -480,7 +481,7 @@ ULONG WINAPI StdIdentityMarshalTearOff::AddRef()
     return owner->AddRef();
 }
 
-ULONG WINAPI StdIdentityMarshalTearOff::Release()
+ULONG WINAPI TT_NOSP StdIdentityMarshalTearOff::Release()
 {
     tt::IUnknown *out_unk = owner->outer;
     if (out_unk) {
@@ -682,25 +683,28 @@ struct AggIdHandler final : tt::IUnknown {
         return E_NOINTERFACE;
     }
 
-    ULONG WINAPI AddRef() override
+    void release_last()
+    {
+        bool del = false;
+        {
+            tt::ScopedLock l(g_live_id_lock);
+            g_live_agg_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(this)));
+            g_live_agg_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff)));
+            dead = true;
+            del = (pins == 0);
+        }
+        if (del) destroy(this);
+    }
+
+    ULONG WINAPI TT_NOSP AddRef() override
     {
         return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
 
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
-            bool del = false;
-            {
-                tt::ScopedLock l(g_live_id_lock);
-                g_live_agg_ids.erase(static_cast<const void *>(static_cast<tt::IUnknown *>(this)));
-                g_live_agg_ids.erase(static_cast<const void *>(static_cast<IMarshal_ *>(&marshal_tearoff)));
-                dead = true;
-                del = (pins == 0);
-            }
-            if (del) destroy(this);
-        }
+        if (__builtin_expect(r == 0, 0)) TT_COM_COLD(release_last());
         return (ULONG)r;
     }
 };
@@ -821,7 +825,7 @@ ULONG WINAPI AggIdMarshalTearOff::AddRef()
     return owner->AddRef();
 }
 
-ULONG WINAPI AggIdMarshalTearOff::Release()
+ULONG WINAPI TT_NOSP AggIdMarshalTearOff::Release()
 {
     tt::IUnknown *out_unk = owner->outer;
     if (out_unk) {

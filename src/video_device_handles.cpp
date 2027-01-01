@@ -13,6 +13,49 @@
 #include "util/unwind_undo.h"
 #include <new>
 
+extern bool tt_process_is_shutting_down(void);
+
+static constexpr unsigned LOCK_UNDO_POOL_CAP = 64;
+static void *g_lock_undo_pool[LOCK_UNDO_POOL_CAP];
+static int32_t g_lock_undo_pool_n = 0;
+static uint32_t g_lock_undo_pool_hint = 0;
+
+static void *lock_undo_pool_try_pop()
+{
+    if (__atomic_load_n(&g_lock_undo_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_lock_undo_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < LOCK_UNDO_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (LOCK_UNDO_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_lock_undo_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (void *u = __atomic_exchange_n(&g_lock_undo_pool[idx], (void *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_lock_undo_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_lock_undo_pool_hint, idx, __ATOMIC_RELAXED);
+            return u;
+        }
+    }
+    return nullptr;
+}
+
+static bool lock_undo_pool_try_push(void *u)
+{
+    if (!u || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_lock_undo_pool_n, __ATOMIC_RELAXED) >= (int32_t)LOCK_UNDO_POOL_CAP) return false;
+    unsigned start = __atomic_load_n(&g_lock_undo_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < LOCK_UNDO_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (LOCK_UNDO_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_lock_undo_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        void *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_lock_undo_pool[idx], &exp, u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_lock_undo_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_lock_undo_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
 enum : unsigned { H_OPEN = 1, H_INVALID = 2, H_LOCKED = 4 };
 
 template <class Box> static void unpin_dev(Box *b)
@@ -179,27 +222,52 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
                 if (saved_state && !s->state) { s->state = saved_state; saved_state = nullptr; }
             }
         }
+        void reset()
+        {
+            self = nullptr;
+            h = nullptr;
+            b = nullptr;
+            saved_state = nullptr;
+            saved_gen = 0;
+            saved_lock_gen = 0;
+            newly_locked = false;
+        }
+        static bool try_recycle(LockUndo *u)
+        {
+            if (!u || tt_process_is_shutting_down()) return false;
+            u->reset();
+            return lock_undo_pool_try_push(u);
+        }
     };
     auto rollback_host = [](void *arg) {
         auto *u = static_cast<LockUndo *>(arg);
         if (!u) return;
-        if (!u->b) return;
-        {
-            tt::PlainLock l(u->self->lock_);
-            u->restore_locked();
+        if (u->b) {
+            {
+                tt::PlainLock l(u->self->lock_);
+                u->restore_locked();
+            }
+            if (tt_unwind_ending) {
+                DevBox *b = u->b;
+                u->b = nullptr;
+                unpin_dev_host_only(b);
+            }
         }
-        if (tt_unwind_ending) {
-            DevBox *b = u->b;
-            u->b = nullptr;
-            unpin_dev_host_only(b);
-        }
+        if (tt_unwind_ending) LockUndo::try_recycle(u);
     };
     auto rollback_guest = [](void *arg) {
         auto *u = static_cast<LockUndo *>(arg);
         if (!u) return;
-        DevBox *b = u->b;
-        tt::IUnknown *drop_state = u->saved_state;
-        delete u;
+        DevBox *b = nullptr;
+        tt::IUnknown *drop_state = nullptr;
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            b = u->b;
+            drop_state = u->saved_state;
+            pushed = LockUndo::try_recycle(u);
+        }
+        if (!pushed) delete u;
         if (drop_state) {
             tt::UnwindUndo b_u(b, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
             tt::com_release_safe(drop_state);
@@ -207,11 +275,21 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         }
         unpin_dev(b);
     };
-    LockUndo *u = new (std::nothrow) LockUndo{ this, h, nullptr, nullptr, 0, 0, false };
-    if (!u) return E_OUTOFMEMORY;
     DWORD tid = current_tid();
-    tt::UnwindUndo guest_u(u, rollback_guest);
-    tt::UnwindUndo host_u(u, rollback_host, true);
+    tt::UnwindUndo guest_u(nullptr, rollback_guest);
+    tt::UnwindUndo host_u(nullptr, rollback_host, true);
+    LockUndo *u = nullptr;
+    {
+        tt::NoStop ns;
+        u = static_cast<LockUndo *>(lock_undo_pool_try_pop());
+        if (!u) u = new (std::nothrow) LockUndo{};
+        if (u) {
+            *u = { this, h, nullptr, nullptr, 0, 0, false };
+            guest_u.held(u);
+            host_u.held(u);
+        }
+    }
+    if (!u) return E_OUTOFMEMORY;
     HRESULT early = S_OK;
     {
         tt::ScopedLock l(lock_);
@@ -251,7 +329,17 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
             }
         }
     }
-    if (early < 0) { host_u.end(); guest_u.end(); delete u; return early; }
+    if (early < 0) {
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            host_u.end();
+            guest_u.end();
+            pushed = LockUndo::try_recycle(u);
+        }
+        if (!pushed) delete u;
+        return early;
+    }
     auto cancel_lock = [&] {
         {
             tt::ScopedLock l(lock_);
@@ -272,11 +360,18 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         cancel_lock();
         return hr;
     }
-    host_u.end();
-    guest_u.end();
-    DevBox *b = u->b;
-    tt::IUnknown *st = u->saved_state;
-    delete u;
+    DevBox *b = nullptr;
+    tt::IUnknown *st = nullptr;
+    bool pushed = false;
+    {
+        tt::NoStop ns;
+        host_u.end();
+        guest_u.end();
+        b = u->b;
+        st = u->saved_state;
+        pushed = LockUndo::try_recycle(u);
+    }
+    if (!pushed) delete u;
     if (st) {
         tt::UnwindUndo su(st, [](void *p) { if (!tt_unwind_ending) tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         unpin_dev(b);

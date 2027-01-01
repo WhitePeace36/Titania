@@ -8,6 +8,9 @@
 #include "util/unwind_undo.h"
 #include <new>
 #include <utility>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 
 namespace tt_ds {
@@ -721,7 +724,7 @@ private:
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IKsPropertySet }); }
-    HRESULT WINAPI QuerySupport(const GUID &set, ULONG id, ULONG *support) override
+    HRESULT WINAPI TT_NOSP QuerySupport(const GUID &set, ULONG id, ULONG *support) override
     {
         if (!support || !tt_mem_writable(support, sizeof(*support))) return E_POINTER;
         GUID ps{};

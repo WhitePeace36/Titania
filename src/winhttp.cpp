@@ -3278,6 +3278,7 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
     notify(h.get(), 0x400 /* HANDLE_CREATED */, &ret, sizeof ret);
     return ret;
 }
+extern bool tt_process_is_shutting_down(void);
 struct WsAsyncUndo {
     tt_ws_conn *conn = nullptr;
     whandle *hp = nullptr;
@@ -3288,6 +3289,47 @@ struct WsAsyncUndo {
     bool pending = true;
     WsAsyncUndo *next = nullptr;
 };
+static constexpr unsigned WS_ASYNC_UNDO_POOL_CAP = 64;
+static WsAsyncUndo *g_ws_async_undo_pool[WS_ASYNC_UNDO_POOL_CAP];
+static int32_t g_ws_async_undo_pool_n = 0;
+static uint32_t g_ws_async_undo_pool_hint = 0;
+
+static WsAsyncUndo *ws_async_undo_try_pop()
+{
+    if (__atomic_load_n(&g_ws_async_undo_pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+    unsigned start = __atomic_load_n(&g_ws_async_undo_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < WS_ASYNC_UNDO_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (WS_ASYNC_UNDO_POOL_CAP - 1u);
+        if (!__atomic_load_n(&g_ws_async_undo_pool[idx], __ATOMIC_RELAXED)) continue;
+        tt::NoStop ns;
+        if (WsAsyncUndo *u = __atomic_exchange_n(&g_ws_async_undo_pool[idx], (WsAsyncUndo *)nullptr, __ATOMIC_ACQ_REL)) {
+            __atomic_sub_fetch(&g_ws_async_undo_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ws_async_undo_pool_hint, idx, __ATOMIC_RELAXED);
+            return u;
+        }
+    }
+    return nullptr;
+}
+
+static bool ws_async_undo_try_push(WsAsyncUndo *u)
+{
+    if (!u || tt_process_is_shutting_down()) return false;
+    if (__atomic_load_n(&g_ws_async_undo_pool_n, __ATOMIC_RELAXED) >= (int32_t)WS_ASYNC_UNDO_POOL_CAP) return false;
+    *u = { nullptr, nullptr, nullptr, 0, false, false, false, nullptr };
+    unsigned start = __atomic_load_n(&g_ws_async_undo_pool_hint, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < WS_ASYNC_UNDO_POOL_CAP; i++) {
+        unsigned idx = (start + i) & (WS_ASYNC_UNDO_POOL_CAP - 1u);
+        if (__atomic_load_n(&g_ws_async_undo_pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+        WsAsyncUndo *exp = nullptr;
+        tt::NoStop ns;
+        if (__atomic_compare_exchange_n(&g_ws_async_undo_pool[idx], &exp, u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            __atomic_add_fetch(&g_ws_async_undo_pool_n, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ws_async_undo_pool_hint, idx, __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
 static pthread_mutex_t g_wh_ws_retire_mu = PTHREAD_MUTEX_INITIALIZER;
 static WsAsyncUndo *g_wh_ws_retired = nullptr;
 static std::atomic<uint32_t> g_wh_ws_has_retired{ 0 };
@@ -3333,13 +3375,15 @@ static void wh_drain_retired_ws(void)
             { tt::NoStop ns; hp = cur->hp; cur->hp = nullptr; }
             unref(hp);
         }
+        bool pushed = false;
         {
             tt::NoStop ns;
             list = cur->next;
             cur->next = nullptr;
             repush_u.held(list);
+            pushed = ws_async_undo_try_push(cur);
         }
-        delete cur;
+        if (!pushed) delete cur;
     }
     repush_u.end();
 }
@@ -3351,7 +3395,7 @@ static void ws_async_undo_at_end(void *arg)
         un->pending = false;
         if (un->is_recv) tt_ws_recv_end(un->conn);
         else if (un->is_worker) tt_ws_send_async_done(un->conn);
-        else tt_ws_send_async_abort_plain(un->conn, un->prev_frag);
+        else if (un->f) tt_ws_send_async_abort_plain(un->conn, un->prev_frag);
     }
     tt::PlainLock lk(g_wh_ws_retire_mu);
     un->next = g_wh_ws_retired;
@@ -3373,14 +3417,27 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     if (!use.ok) return use.oom ? ERROR_NOT_ENOUGH_MEMORY : 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
     if (!h->async) return tt_ws_send_sync(w->conn, type, buf, len);
-    auto *un = new (std::nothrow) WsAsyncUndo;
-    if (!un) return ERROR_NOT_ENOUGH_MEMORY;
     tt::UnwindUndo send_u(nullptr, ws_async_undo_at_end, /*at_end=*/true);
+    WsAsyncUndo *un = nullptr;
+    {
+        tt::NoStop ns;
+        un = ws_async_undo_try_pop();
+        if (!un) un = new (std::nothrow) WsAsyncUndo();
+        if (un) {
+            *un = { w->conn, nullptr, nullptr, 0, false, false, true, nullptr };
+            send_u.held(un);
+        }
+    }
+    if (!un) return ERROR_NOT_ENOUGH_MEMORY;
     size_t flen = 0;
-    un->conn = w->conn;
-    un->is_recv = false;
     if (DWORD e = tt_ws_send_async_begin(w->conn, type, buf, len, &un->f, &flen, &un->prev_frag, &send_u, un)) {
-        delete un;
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            send_u.end();
+            pushed = ws_async_undo_try_push(un);
+        }
+        if (!pushed) delete un;
         return e;
     }
     whandle *hp = nullptr;
@@ -3406,14 +3463,17 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
             if (e) ws_error(hp, 0 /* SEND */, e);
             else { ws_status st{ len, type }; notify(hp, 0x100000 /* WRITE_COMPLETE */, &st, sizeof st); }
         }
+        bool pushed = false;
         {
             tt::NoStop ns;
             lu.end();
             un->hp = nullptr;
+            pushed = ws_async_undo_try_push(un);
         }
         unref(hp);
-        delete un;
+        if (!pushed) delete un;
     }, &send_u)) {
+        bool pushed = false;
         {
             tt::NoStop ns;
             tt_ws_send_async_abort(w->conn, f, prev_frag);
@@ -3421,9 +3481,10 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
             un->f = nullptr;
             un->hp = nullptr;
             send_u.end();
+            pushed = ws_async_undo_try_push(un);
         }
         unref(hp);
-        delete un;
+        if (!pushed) delete un;
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     return 0;
@@ -3465,17 +3526,17 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
     ws_use use(h.get());
     if (!use.ok) return use.oom ? ERROR_NOT_ENOUGH_MEMORY : 6 /* ERROR_INVALID_HANDLE */;
     wsock *w = use.w;
-    auto *un = new (std::nothrow) WsAsyncUndo;
-    if (!un) return ERROR_NOT_ENOUGH_MEMORY;
     tt::UnwindUndo rx_u(nullptr, ws_async_undo_at_end, /*at_end=*/true);
+    WsAsyncUndo *un = nullptr;
     whandle *hp = nullptr;
     {
         tt::NoStop ns;
-        if (DWORD be = tt_ws_recv_try_begin(w->conn)) { delete un; return be; }
-        un->conn = w->conn;
-        un->is_recv = true;
+        if (DWORD be = tt_ws_recv_try_begin(w->conn)) return be;
+        un = ws_async_undo_try_pop();
+        if (!un) un = new (std::nothrow) WsAsyncUndo();
+        if (!un) { tt_ws_recv_end(w->conn); return ERROR_NOT_ENOUGH_MEMORY; }
         hp = ref(h.get());
-        un->hp = hp;
+        *un = { w->conn, hp, nullptr, 0, true, false, true, nullptr };
         rx_u.held(un);
     }
     tt_http_worker *rw = ws_rworker(w);
@@ -3492,23 +3553,27 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
             if (e) ws_error(hp, 1 /* RECEIVE */, e);
             else { ws_status st{ g, t }; notify(hp, 0x80000 /* READ_COMPLETE */, &st, sizeof st); }
         }
+        bool pushed = false;
         {
             tt::NoStop ns;
             lu.end();
             un->hp = nullptr;
+            pushed = ws_async_undo_try_push(un);
         }
         unref(hp);
-        delete un;
+        if (!pushed) delete un;
     }, &rx_u)) {
+        bool pushed = false;
         {
             tt::NoStop ns;
             tt_ws_recv_end(w->conn);
             un->pending = false;
             un->hp = nullptr;
             rx_u.end();
+            pushed = ws_async_undo_try_push(un);
         }
         unref(hp);
-        delete un;
+        if (!pushed) delete un;
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     return 0;

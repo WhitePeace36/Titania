@@ -1370,8 +1370,8 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
         return tt_probe_poke_copy(d, &tmp, sizeof(tmp)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI TT_NOSP GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(0, d); }
-    HRESULT WINAPI GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(1, d); }
-    HRESULT WINAPI GetPixelShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(2, d); }
+    HRESULT WINAPI TT_NOSP GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(1, d); }
+    HRESULT WINAPI TT_NOSP GetPixelShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return get_shader_desc(2, d); }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
     ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
     {

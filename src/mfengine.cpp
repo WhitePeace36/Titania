@@ -25,6 +25,10 @@
  */
 #include "mf_d3d.h"
 #include "com.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "util/box_vec.h"
@@ -1734,14 +1738,14 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) gone();
+        if (__builtin_expect(!r, 0)) gone();
         return (ULONG)r;
     }
-    void gone()   /* the last COM reference */
+    void WINAPI [[gnu::noinline, gnu::cold]] gone()   /* the last COM reference */
     {
         tt::UnwindUndo unref_u((void *)this, unwind_worker_ref);
         Shutdown();
@@ -3082,7 +3086,7 @@ public:
 SessionEvents::SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g) : e(eng), session(s), gen(g) { e->ref(); s->AddRef(); }
 HRESULT WINAPI EngineGetService::QueryInterface(const GUID &iid, void **out) { return e_->QueryInterface(iid, out); }
 ULONG WINAPI EngineGetService::AddRef() { return e_->AddRef(); }
-ULONG WINAPI EngineGetService::Release() { return e_->Release(); }
+ULONG WINAPI TT_NOSP EngineGetService::Release() { return e_->Release(); }
 SessionEvents::~SessionEvents() { session->Release(); e->unref(); }
 HRESULT WINAPI SessionEvents::Invoke(IMFAsyncResult_ *r)
 {

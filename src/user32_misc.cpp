@@ -4966,7 +4966,7 @@ static uint16_t proximity_score(double dist, const RECT &tb)
     return (uint16_t)score;
 }
 
-static WINAPI BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
+static WINAPI TT_NOSP BOOL tt_EvaluateProximityToRect(const RECT *controlBoundingBox,
                                               const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
                                               TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)
 {

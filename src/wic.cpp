@@ -1079,7 +1079,7 @@ public:
         explicit MilSub(BitmapLock *o) : outer(o) {}
         HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
-        ULONG WINAPI Release() override { return outer->Release(); }
+        ULONG WINAPI WIC_NOSP Release() override { return outer->Release(); }
         HRESULT WINAPI WIC_NOSP GetSize(UINT *w, UINT *h) override { return outer->GetSize(w, h); }
         HRESULT WINAPI WIC_NOSP GetStride(UINT *s) override { return outer->GetStride(s); }
         HRESULT WINAPI WIC_NOSP GetDataPointer(UINT *size, BYTE **data) override { return outer->GetDataPointer(size, data); }
@@ -1123,7 +1123,7 @@ public:
         explicit MilSub(Bitmap *o) : outer(o) {}
         HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
-        ULONG WINAPI Release() override { return outer->Release(); }
+        ULONG WINAPI WIC_NOSP Release() override { return outer->Release(); }
         HRESULT WINAPI WIC_NOSP GetSize(UINT *pw, UINT *ph) override { return outer->GetSize(pw, ph); }
         HRESULT WINAPI WIC_NOSP GetPixelFormat(int *f) override { int v = wic_guid_to_mil_format(outer->fmt); return wic_poke_val(f, v) ? S_OK : E_INVALIDARG; }
         HRESULT WINAPI WIC_NOSP GetResolution(double *x, double *y) override { return outer->GetResolution(x, y); }
@@ -1343,11 +1343,11 @@ public:
         delete self;
         if (s) tt::com_release_safe(s);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI WIC_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI WIC_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICFormatConverter, &IID_IWICBitmapSource }); }
@@ -1662,7 +1662,7 @@ public:
         explicit MilSub(Scaler *o) : outer(o) {}
         HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
-        ULONG WINAPI Release() override { return outer->Release(); }
+        ULONG WINAPI WIC_NOSP Release() override { return outer->Release(); }
         HRESULT WINAPI WIC_NOSP GetSize(UINT *pw, UINT *ph) override { return outer->GetSize(pw, ph); }
         HRESULT WINAPI WIC_NOSP GetPixelFormat(int *f) override
         {
@@ -1712,11 +1712,11 @@ public:
         delete self;
         if (s) tt::com_release_safe(s);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI WIC_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI WIC_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override
@@ -1929,11 +1929,11 @@ public:
         delete self;
         if (s) tt::com_release_safe(s);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI WIC_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI WIC_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapClipper, &IID_IWICBitmapSource }); }
@@ -2020,11 +2020,11 @@ public:
         delete self;
         if (s) tt::com_release_safe(s);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI WIC_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI WIC_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     bool swapped() const { return (opt & 3) == 1 || (opt & 3) == 3; }
@@ -2239,11 +2239,11 @@ public:
         delete self;
         if (c) tt::com_release_safe(c);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI WIC_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI WIC_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICColorTransform, &IID_IWICBitmapSource }); }
@@ -2830,11 +2830,11 @@ public:
         retry.end();
         delete self;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI WIC_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI WIC_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
@@ -3120,7 +3120,7 @@ public:
         explicit Factory2Sub(Factory *o) : outer(o) {}
         HRESULT WINAPI WIC_NOSP QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
-        ULONG WINAPI Release() override { return outer->Release(); }
+        ULONG WINAPI WIC_NOSP Release() override { return outer->Release(); }
         HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *a, const GUID *b, DWORD c, DWORD d, IWICBitmapDecoder_ **e) override { return outer->CreateDecoderFromFilename(a, b, c, d, e); }
         HRESULT WINAPI CreateDecoderFromStream(IStream_ *a, const GUID *b, DWORD c, IWICBitmapDecoder_ **d) override { return outer->CreateDecoderFromStream(a, b, c, d); }
         HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR a, const GUID *b, DWORD c, IWICBitmapDecoder_ **d) override { return outer->CreateDecoderFromFileHandle(a, b, c, d); }

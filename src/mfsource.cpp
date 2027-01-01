@@ -440,11 +440,11 @@ class ByteCount final : public tt::Com<ByteCount, IByteCount> {
     LONG live_refs_ = 1;
     explicit ByteCount(ULONG c) { n = c; }
 public:
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&live_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     bool try_addref()
@@ -2124,18 +2124,20 @@ public:
     }
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy(this); }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    void release_last()
+    {
+        tt::UnwindUndo unref_u(this, [](void *p) {
+            if (p && !tt_unwind_ending) static_cast<MediaSource *>(p)->unref();
+        });
+        Shutdown();
+        unref_u.end();
+        unref();
+    }
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            tt::UnwindUndo unref_u(this, [](void *p) {
-                if (p && !tt_unwind_ending) static_cast<MediaSource *>(p)->unref();
-            });
-            Shutdown();
-            unref_u.end();
-            unref();
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(release_last());
         return (ULONG)r;
     }
     void grab_ref() { AddRef(); }
@@ -2973,8 +2975,8 @@ public:
     }
 };
 
-ULONG WINAPI SourceStream::AddRef() { return owner->AddRef(); }
-ULONG WINAPI SourceStream::Release() { return owner->Release(); }
+ULONG WINAPI TT_NOSP SourceStream::AddRef() { return owner->AddRef(); }
+ULONG WINAPI TT_NOSP SourceStream::Release() { return owner->Release(); }
 SourceStream::~SourceStream()
 {
     clear_packets();

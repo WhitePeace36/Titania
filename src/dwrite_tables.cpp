@@ -621,7 +621,7 @@ struct ColorRuns final : tt::Com<ColorRuns, IDWriteColorGlyphRunEnumerator1> {
         if (hr == S_OK && !tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
         return hr;
     }
-    HRESULT WINAPI MoveNext(BOOL *has_run) override
+    HRESULT WINAPI TT_NOSP MoveNext(BOOL *has_run) override
     {
         BOOL out_v = FALSE;
         if (!has_run || !tt_mem_writable(has_run, sizeof *has_run) || !tt_probe_poke_copy(has_run, &out_v, sizeof out_v))

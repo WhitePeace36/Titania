@@ -28,6 +28,9 @@
 #include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/reg_list.h"
 #include "util/try_alloc.h"
 #include <deque>
@@ -2226,7 +2229,7 @@ public:
     PropStoreTearOff *propstore_ = nullptr;
     ResizerPropsTearOff *resizer_props_ = nullptr;
     void delete_dmo();
-    HRESULT inner_qi(const GUID &iid, void **out);
+    HRESULT WINAPI TT_NOSP [[gnu::noinline]] inner_qi(const GUID &iid, void **out);
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
     {
         if (!in_min || !in_max || !out_min || !out_max ||
@@ -4158,7 +4161,7 @@ public:
         }
         pthread_mutex_destroy(&mp3_lock_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
     ULONG WINAPI Release() override { return t_->Release(); }
     HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override { return t_->GetStreamCount(in, out); }
@@ -4976,7 +4979,7 @@ class Transform::PropBagTearOff final : public IPropertyBag_mft {
     Transform *t_;
 public:
     explicit PropBagTearOff(Transform *t) : t_(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
     ULONG WINAPI Release() override { return t_->Release(); }
     HRESULT WINAPI Read(const WCHAR *name, void *var, tt::IUnknown *err_log) override
@@ -5019,7 +5022,7 @@ class Transform::PropStoreTearOff final : public IPropertyStore_mft {
 public:
     explicit PropStoreTearOff(Transform *t) : t_(t) {}
     ~PropStoreTearOff() { if (store_) store_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
     ULONG WINAPI Release() override { return t_->Release(); }
     HRESULT WINAPI GetCount(DWORD *cProps) override
@@ -5076,7 +5079,7 @@ class Transform::ResizerPropsTearOff final : public IWMResizerProps_mft {
     Transform *t_;
 public:
     explicit ResizerPropsTearOff(Transform *t) : t_(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
     ULONG WINAPI Release() override { return t_->Release(); }
     HRESULT WINAPI SetResizerQuality(LONG lquality) override { tt::UnwindLock l(t_->lock_); t_->resizer_quality_ = lquality; return S_OK; }
@@ -5137,7 +5140,7 @@ void Transform::delete_dmo()
     resizer_props_ = nullptr;
 }
 
-HRESULT Transform::inner_qi(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP [[gnu::noinline]] Transform::inner_qi(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;

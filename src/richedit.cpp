@@ -37,6 +37,9 @@
 #include "ui.h"
 #include "util/unwind_undo.h"
 #include "util/com_box.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "nls.h"
 #include "com.h"
 #include "richedit.h"
@@ -4510,7 +4513,7 @@ void re_unk_unregister(const re_IUnknown *u)
     tt::ScopedLock lk(g_re_unk_mu);
     g_re_live_unks.erase(u);
 }
-bool re_unk_try_addref(re_IUnknown *u, const void *vt, ULONG *ret_out)
+WINAPI bool re_unk_try_addref(re_IUnknown *u, const void *vt, ULONG *ret_out)
 {
     tt::ScopedLock lk(g_re_unk_mu);
     auto it = g_re_live_unks.find(u);
@@ -4524,7 +4527,7 @@ bool re_unk_try_addref(re_IUnknown *u, const void *vt, ULONG *ret_out)
     }
     return false;
 }
-ULONG re_unk_checked_release(re_IUnknown *u, const void *vt)
+WINAPI ULONG re_unk_checked_release(re_IUnknown *u, const void *vt)
 {
     void (*destroy)(re_IUnknown *) = nullptr;
     LONG next = 0;
@@ -4579,7 +4582,7 @@ WINAPI HRESULT re_outer_qi(re_IUnknown *u, const GUID *iid, void **out)
     return fn(u, iid, out);
 }
 
-WINAPI bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
+WINAPI TT_NOSP bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) return false;
@@ -4593,13 +4596,13 @@ WINAPI bool re_outer_addref_checked(re_IUnknown *u, ULONG *ret_out = nullptr)
     return true;
 }
 
-ULONG re_outer_addref(re_IUnknown *u)
+WINAPI TT_NOSP ULONG re_outer_addref(re_IUnknown *u)
 {
     ULONG r = 0;
     return re_outer_addref_checked(u, &r) ? r : 0;
 }
 
-WINAPI ULONG re_outer_release(re_IUnknown *u)
+WINAPI TT_NOSP ULONG re_outer_release(re_IUnknown *u)
 {
     void *vt = nullptr;
     if (!u || !tt_peek_ptr(u, &vt) || !vt) return 0;
@@ -7916,8 +7919,8 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     float def_tab = 36.0f;
     TomDocAdapter(re *e, re_IUnknown *o) : ed(e), outer(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return re_outer_qi(outer, tt_refiid_ptr(iid), out); }
-    ULONG WINAPI AddRef() override { return re_outer_addref(outer); }
-    ULONG WINAPI Release() override { return re_outer_release(outer); }
+    ULONG WINAPI TT_NOSP AddRef() override { return re_outer_addref(outer); }
+    ULONG WINAPI TT_NOSP Release() override { return re_outer_release(outer); }
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { UINT v = 1; if (!pct || !tt_mem_writable(pct, sizeof(*pct)) || !tt_probe_poke_copy(pct, &v, sizeof(v))) return E_INVALIDARG; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, DWORD, tt_tom::ITypeInfo_ **pp) override { return tom_get_typeinfo(tt_tom::IID_ITextDocument, i, pp); }
     HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **names, UINT cnt, DWORD, LONG *ids) override

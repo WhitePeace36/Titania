@@ -29,6 +29,9 @@
 #include "util/oleaut_decl.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/box_vec.h"
 #include "util/stack_room.h"
 #include "util/call_refs.h"
@@ -3406,7 +3409,7 @@ static WINAPI HRESULT tt_DispInvoke(void *self, ITypeInfo *ti, DISPID id, WORD f
     return ti->Invoke(self, id, flags, dp, res, ei, argerr);
 }
 /* argument `pos` (a named argument with that DISPID first, else the positional one) as vt */
-static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARIANT *res, UINT *argerr)
+static WINAPI TT_NOSP HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARIANT *res, UINT *argerr)
 {
     if (argerr && !tt_probe_write_obj(argerr)) return E_POINTER;
     DISPPARAMS dpl{};
@@ -3461,8 +3464,8 @@ class StdDispatch final : public IDispatch {
             }
             return self_->inner_qi(g, out);
         }
-        ULONG WINAPI AddRef() override { return self_->inner_addref(); }
-        ULONG WINAPI Release() override { return self_->inner_release(); }
+        ULONG WINAPI TT_NOSP AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI TT_NOSP Release() override { return self_->inner_release(); }
     };
     LONG refs_ = 1;
     tt::IUnknown *outer_ = nullptr;
@@ -3488,7 +3491,7 @@ public:
     ULONG inner_release()
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -3512,7 +3515,7 @@ public:
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         return inner_qi(g, out);
     }
-    ULONG WINAPI AddRef() override
+    ULONG WINAPI TT_NOSP AddRef() override
     {
         if (outer_) {
             if (!tt::com_outer_slot_ok(outer_, 1)) return 0;
@@ -3521,7 +3524,7 @@ public:
         }
         return inner_addref();
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         if (outer_) {
             if (!tt::com_outer_slot_ok(outer_, 2)) return 0;

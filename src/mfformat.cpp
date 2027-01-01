@@ -9,6 +9,7 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/dib.h"
@@ -551,7 +552,7 @@ UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv)
     return s > 0xFFFFFFFFu ? 0 : (UINT)s;
 }
 
-static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
+static WINAPI TT_NOSP HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
 {
     GUID g{};
     if (!sub || !size || !tt_probe_peek_copy(&g, sub, sizeof g) || !tt_mem_writable(size, sizeof *size)) return E_POINTER;
@@ -973,7 +974,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, cons
     return s.hr;
 }
 
-static WINAPI HRESULT tt_MFInitVideoFormat_RGB(MFVIDEOFORMAT_ *f, DWORD w, DWORD h, DWORD d3dfmt)
+static WINAPI TT_NOSP HRESULT tt_MFInitVideoFormat_RGB(MFVIDEOFORMAT_ *f, DWORD w, DWORD h, DWORD d3dfmt)
 {
     if (!f) return E_INVALIDARG;
     if (!d3dfmt) d3dfmt = D3DFMT_X8R8G8B8;
@@ -1024,7 +1025,7 @@ static WINAPI TT_NOSP HRESULT tt_MFConvertColorInfoFromDXVA(MFVIDEOFORMAT_ *f, D
     return tt_probe_poke_copy(&f->info, &i, sizeof i) ? S_OK : E_POINTER;
 }
 
-static WINAPI HRESULT tt_MFInitVideoFormat(MFVIDEOFORMAT_ *f, DWORD std_type)
+static WINAPI TT_NOSP HRESULT tt_MFInitVideoFormat(MFVIDEOFORMAT_ *f, DWORD std_type)
 {
     if (!f) return E_INVALIDARG;
     struct StdSpec {
@@ -2735,7 +2736,7 @@ public:
         if (attrs_) attrs_->AddRef();
         return attrs_ ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetInputStreamAttributes(DWORD id, IMFAttributes_ **out) override
+    HRESULT WINAPI TT_NOSP GetInputStreamAttributes(DWORD id, IMFAttributes_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFAttributes_ *)nullptr)) return E_POINTER;
         EvrComBox<IMFAttributes_> *ab = nullptr;
@@ -3021,7 +3022,7 @@ public:
         if (old) old->unpin();
         return S_OK;
     }
-    HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
@@ -3044,7 +3045,7 @@ public:
         refs.give(t);
         return S_OK;
     }
-    HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
@@ -3943,7 +3944,7 @@ public:
     ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI TT_NOSP GetDevice(void **dev) override;
@@ -4051,7 +4052,7 @@ public:
     ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
+        if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS();
         return (ULONG)r;
     }
     HRESULT WINAPI TT_NOSP TestCooperativeLevel() override { return S_OK; }
@@ -4686,7 +4687,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentMediaType(IMFFormatMediaType_ **type) override
+    HRESULT WINAPI TT_NOSP GetCurrentMediaType(IMFFormatMediaType_ **type) override
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;

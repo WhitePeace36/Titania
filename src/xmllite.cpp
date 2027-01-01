@@ -965,7 +965,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         node_guest_strs_.clear();
     }
 
-    const WCHAR *guest_str_for(const std::u16string &s, bool is_base_uri)
+    [[gnu::noinline, gnu::cold]] const WCHAR *WINAPI guest_str_for_slow(const std::u16string &s, bool is_base_uri)
     {
         if (s.empty()) {
             if (!guest_empty_) guest_empty_ = (WCHAR *)tt_heap_alloc(sizeof(WCHAR), true);
@@ -992,6 +992,16 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         p[s.size()] = 0;
         node_guest_strs_.emplace(&s, p);
         return p;
+    }
+
+    const WCHAR *WINAPI TT_NOSP guest_str_for(const std::u16string &s, bool is_base_uri)
+    {
+        if (s.empty()) {
+            if (__builtin_expect(guest_empty_ != nullptr, 1)) return guest_empty_;
+            return guest_str_for_slow(s, false);
+        }
+        if (is_base_uri && guest_base_uri_) return guest_base_uri_;
+        return guest_str_for_slow(s, is_base_uri);
     }
 
     void clear_node()
@@ -1572,7 +1582,13 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         return hr;
     }
 
-    HRESULT return_str(const std::u16string &s, const WCHAR **ppwsz, UINT *pcch, bool is_base_uri = false)
+    const Attr *cur_attr() const
+    {
+        size_t i = (size_t)attr_idx_;
+        return (attr_idx_ >= 0 && i < attrs_.size()) ? &attrs_.data()[i] : nullptr;
+    }
+
+    HRESULT WINAPI TT_NOSP return_str(const std::u16string &s, const WCHAR **ppwsz, UINT *pcch, bool is_base_uri = false)
     {
         const std::u16string &src = s.empty() ? empty_str_ : s;
         if (ppwsz && !tt_mem_writable(ppwsz, sizeof(const WCHAR *))) return E_POINTER;
@@ -1585,6 +1601,57 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         if (pcch) {
             UINT n = (UINT)src.size();
             if (!tt_poke_copy(pcch, &n, sizeof n)) return E_POINTER;
+        }
+        return S_OK;
+    }
+
+    [[gnu::noinline, gnu::cold]] HRESULT WINAPI get_value_cold(const WCHAR **value, UINT *value_length)
+    {
+        tt::SelfPin<XmlReaderObj> pin(this);
+        if (comment_pending_) {
+            HRESULT hr = finish_pending_comment();
+            if (FAILED(hr)) {
+                const WCHAR *nullp = nullptr;
+                UINT z = 0;
+                if (value) tt_poke_copy(value, &nullp, sizeof nullp);
+                if (value_length) tt_poke_copy(value_length, &z, sizeof z);
+                return hr;
+            }
+        }
+        if (FAILED(deferred_error_)) {
+            HRESULT hr = deferred_error_;
+            const WCHAR *nullp = nullptr;
+            UINT z = 0;
+            if (value) tt_poke_copy(value, &nullp, sizeof nullp);
+            if (value_length) tt_poke_copy(value_length, &z, sizeof z);
+            return fail_with(hr);
+        }
+        return get_value_fast(value, value_length);
+    }
+
+    HRESULT WINAPI TT_NOSP get_value_fast(const WCHAR **value, UINT *value_length)
+    {
+        value_locked_ = true;
+        const Attr *a = cur_attr();
+        const std::u16string &src = a ? a->value : cur_value_;
+        size_t off = (value_chunk_pos_ <= src.size()) ? value_chunk_pos_ : src.size();
+        size_t rem = src.size() - off;
+        if (value && !tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
+        if (value_length && !tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
+        if (value) {
+            const WCHAR *ptr = nullptr;
+            if (rem == 0) {
+                ptr = guest_str_for(empty_str_, false);
+            } else {
+                const WCHAR *base = guest_str_for(src, false);
+                if (base) ptr = base + off;
+            }
+            if (!ptr) return E_OUTOFMEMORY_;
+            if (!tt_poke_copy(value, &ptr, sizeof ptr)) return E_POINTER;
+        }
+        if (value_length) {
+            UINT n = (UINT)rem;
+            if (!tt_poke_copy(value_length, &n, sizeof n)) return E_POINTER;
         }
         return S_OK;
     }
@@ -2365,76 +2432,36 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetQualifiedName(const WCHAR **qualifiedName, UINT *qualifiedName_length) override
+    HRESULT WINAPI TT_NOSP GetQualifiedName(const WCHAR **qualifiedName, UINT *qualifiedName_length) override
     {
-        if (attr_idx_ >= 0) {
-            const Attr &a = attrs_[(size_t)attr_idx_];
-            return return_str(a.prefix.empty() ? a.local : a.qname, qualifiedName, qualifiedName_length);
-        }
+        if (const Attr *a = cur_attr())
+            return return_str(a->prefix.empty() ? a->local : a->qname, qualifiedName, qualifiedName_length);
         return return_str(cur_prefix_.empty() ? cur_local_ : cur_qname_, qualifiedName, qualifiedName_length);
     }
 
-    HRESULT WINAPI GetNamespaceUri(const WCHAR **namespaceUri, UINT *namespaceUri_length) override
+    HRESULT WINAPI TT_NOSP GetNamespaceUri(const WCHAR **namespaceUri, UINT *namespaceUri_length) override
     {
-        if (attr_idx_ >= 0) return return_str(attrs_[(size_t)attr_idx_].ns_uri, namespaceUri, namespaceUri_length);
+        if (const Attr *a = cur_attr()) return return_str(a->ns_uri, namespaceUri, namespaceUri_length);
         return return_str(cur_ns_uri_, namespaceUri, namespaceUri_length);
     }
 
-    HRESULT WINAPI GetLocalName(const WCHAR **local_name, UINT *local_name_length) override
+    HRESULT WINAPI TT_NOSP GetLocalName(const WCHAR **local_name, UINT *local_name_length) override
     {
-        if (attr_idx_ >= 0) return return_str(attrs_[(size_t)attr_idx_].local, local_name, local_name_length);
+        if (const Attr *a = cur_attr()) return return_str(a->local, local_name, local_name_length);
         return return_str(cur_local_, local_name, local_name_length);
     }
 
-    HRESULT WINAPI GetPrefix(const WCHAR **prefix, UINT *prefix_length) override
+    HRESULT WINAPI TT_NOSP GetPrefix(const WCHAR **prefix, UINT *prefix_length) override
     {
-        if (attr_idx_ >= 0) return return_str(attrs_[(size_t)attr_idx_].prefix, prefix, prefix_length);
+        if (const Attr *a = cur_attr()) return return_str(a->prefix, prefix, prefix_length);
         return return_str(cur_prefix_, prefix, prefix_length);
     }
 
-    HRESULT WINAPI GetValue(const WCHAR **value, UINT *value_length) override
+    HRESULT WINAPI TT_NOSP GetValue(const WCHAR **value, UINT *value_length) override
     {
-        tt::SelfPin<XmlReaderObj> pin(this);
-        if (comment_pending_) {
-            HRESULT hr = finish_pending_comment();
-            if (FAILED(hr)) {
-                const WCHAR *nullp = nullptr;
-                UINT z = 0;
-                if (value) tt_poke_copy(value, &nullp, sizeof nullp);
-                if (value_length) tt_poke_copy(value_length, &z, sizeof z);
-                return hr;
-            }
-        }
-        if (FAILED(deferred_error_)) {
-            HRESULT hr = deferred_error_;
-            const WCHAR *nullp = nullptr;
-            UINT z = 0;
-            if (value) tt_poke_copy(value, &nullp, sizeof nullp);
-            if (value_length) tt_poke_copy(value_length, &z, sizeof z);
-            return fail_with(hr);
-        }
-        value_locked_ = true;
-        const std::u16string &src = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].value : cur_value_;
-        size_t off = (value_chunk_pos_ <= src.size()) ? value_chunk_pos_ : src.size();
-        size_t rem = src.size() - off;
-        if (value && !tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
-        if (value_length && !tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
-        if (value) {
-            const WCHAR *ptr = nullptr;
-            if (rem == 0) {
-                ptr = guest_str_for(empty_str_, false);
-            } else {
-                const WCHAR *base = guest_str_for(src, false);
-                if (base) ptr = base + off;
-            }
-            if (!ptr) return E_OUTOFMEMORY_;
-            if (!tt_poke_copy(value, &ptr, sizeof ptr)) return E_POINTER;
-        }
-        if (value_length) {
-            UINT n = (UINT)rem;
-            if (!tt_poke_copy(value_length, &n, sizeof n)) return E_POINTER;
-        }
-        return S_OK;
+        if (__builtin_expect(comment_pending_ || FAILED(deferred_error_), 0))
+            return get_value_cold(value, value_length);
+        return get_value_fast(value, value_length);
     }
 
     HRESULT WINAPI ReadValueChunk(WCHAR *buffer, UINT chunk_size, UINT *read) override
@@ -2463,7 +2490,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI GetBaseUri(const WCHAR **baseUri, UINT *baseUri_length) override
+    HRESULT WINAPI TT_NOSP GetBaseUri(const WCHAR **baseUri, UINT *baseUri_length) override
     {
         return return_str(base_uri_, baseUri, baseUri_length, true);
     }

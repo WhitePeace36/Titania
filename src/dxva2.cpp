@@ -21,6 +21,9 @@
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -386,7 +389,7 @@ public:
         if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !zero_out(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -520,7 +523,7 @@ public:
         bufs_[BufferType].locked = false;
         return S_OK;
     }
-    HRESULT WINAPI BeginFrame(void *pRenderTarget, void *) override
+    HRESULT WINAPI TT_NOSP BeginFrame(void *pRenderTarget, void *) override
     {
         if (!pRenderTarget) return E_INVALIDARG;
         if (!probe_com_unk(pRenderTarget)) return E_INVALIDARG;
@@ -530,7 +533,7 @@ public:
         cur_rt_ = pRenderTarget;
         return S_OK;
     }
-    HRESULT WINAPI EndFrame(HANDLE *pHandleComplete) override
+    HRESULT WINAPI TT_NOSP EndFrame(HANDLE *pHandleComplete) override
     {
         HANDLE zh = nullptr;
         if (pHandleComplete && !tt_probe_poke_copy(pHandleComplete, &zh, sizeof(zh)))
@@ -610,14 +613,14 @@ public:
         retry.end();
         delete self;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !zero_out(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -803,15 +806,15 @@ public:
         delete self;
         if (d) tt::com_release_safe(d);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     void grab() { AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -906,15 +909,15 @@ public:
         delete self;
         if (d) tt::com_release_safe(d);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     void grab() { AddRef(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
@@ -1043,7 +1046,7 @@ public:
 };
 HRESULT WINAPI MemConfigIface::QueryInterface(const GUID &iid, void **out) { return ps_->QueryInterface(iid, out); }
 ULONG WINAPI MemConfigIface::AddRef() { return ps_->AddRef(); }
-ULONG WINAPI MemConfigIface::Release() { return ps_->Release(); }
+ULONG WINAPI TT_NOSP MemConfigIface::Release() { return ps_->Release(); }
 HRESULT WINAPI MemConfigIface::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
 {
     if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
@@ -1149,14 +1152,14 @@ public:
         retry.end();
         delete self;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);

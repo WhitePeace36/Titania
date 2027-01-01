@@ -1369,7 +1369,7 @@ public:
         if (!tt_poke_copy(n, &count, sizeof count)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetParamInfo(DWORD i, MP_PARAMINFO_ *info) override
+    HRESULT WINAPI TT_NOSP GetParamInfo(DWORD i, MP_PARAMINFO_ *info) override
     {
         if (!info) return E_POINTER;
         if (i >= st->nparams) return E_INVALIDARG;
@@ -1487,7 +1487,7 @@ struct DmoParts {
     DmoParams mp{ &st };
     DmoParamInfo mpi{ &st };
     DmoPersistStream ps{ &st };
-    HRESULT answer(const GUID &iid, tt::IUnknown *outer, void **out)
+    HRESULT WINAPI TT_NOSP answer(const GUID &iid, tt::IUnknown *outer, void **out)
     {
         tt::IUnknown *r = iid == IID_IMediaObject_ ? static_cast<tt::IUnknown *>(&mo) : iid == IID_IMediaObjectInPlace_ ? static_cast<tt::IUnknown *>(&mip)
                         : iid == IID_IMediaParams_ ? static_cast<tt::IUnknown *>(&mp) : iid == IID_IMediaParamInfo_ ? static_cast<tt::IUnknown *>(&mpi)
@@ -1554,7 +1554,7 @@ public:
             retry.end();
         }
     }
-    HRESULT inner_qi(const GUID &id, void **out)
+    HRESULT WINAPI TT_NOSP inner_qi(const GUID &id, void **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -1638,7 +1638,7 @@ public:
             retry.end();
         }
     }
-    HRESULT inner_qi(const GUID &id, void **out)
+    HRESULT WINAPI TT_NOSP inner_qi(const GUID &id, void **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;

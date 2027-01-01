@@ -28,6 +28,9 @@
 #include <cmath>
 #include <deque>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <unordered_map>
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: skips DLL_THREAD_ATTACH/DETACH */
@@ -695,7 +698,7 @@ public:
         mstart_ = *s; mend_ = *e; mtime_ = true;
         return S_OK;
     }
-    HRESULT WINAPI GetProperties(DWORD size, BYTE *p) override
+    HRESULT WINAPI TT_NOSP GetProperties(DWORD size, BYTE *p) override
     {
         if (!p) return E_POINTER;
         AM_SAMPLE2_PROPERTIES pr = {};
@@ -704,7 +707,7 @@ public:
         memcpy(p, &pr, size < sizeof pr ? size : sizeof pr);
         return S_OK;
     }
-    HRESULT WINAPI SetProperties(DWORD size, const BYTE *p) override
+    HRESULT WINAPI TT_NOSP SetProperties(DWORD size, const BYTE *p) override
     {
         if (!p) return E_POINTER;
         if (size < offsetof(AM_SAMPLE2_PROPERTIES, tStart)) return E_INVALIDARG;

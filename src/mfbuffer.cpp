@@ -12,6 +12,10 @@
 #include "mf_dxva_ifaces.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -626,11 +630,11 @@ public:
         }
         delete a;
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     static HRESULT make_buffer(const Config &cfg, void *device, bool is_d3d9, IMFMediaBuffer_ **out)
@@ -1203,7 +1207,7 @@ public:
 
 HRESULT WINAPI AllocCallback::QueryInterface(const GUID &iid, void **out) { return a->QueryInterface(iid, out); }
 ULONG WINAPI AllocCallback::AddRef() { return a->AddRef(); }
-ULONG WINAPI AllocCallback::Release() { return a->Release(); }
+ULONG WINAPI TT_NOSP AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
 {
     if (notify && !tt_mf_ifaces::probe_vtable(notify, 4)) return E_INVALIDARG;
@@ -1238,7 +1242,7 @@ HRESULT WINAPI Tracking::QueryInterface(const GUID &iid, void **out)
     return E_NOINTERFACE;
 }
 ULONG WINAPI Tracking::AddRef() { return a->AddRef(); }
-ULONG WINAPI Tracking::Release() { return a->Release(); }
+ULONG WINAPI TT_NOSP Tracking::Release() { return a->Release(); }
 HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
 {
     if (!r || !tt_probe_com_slots(r, { 6 })) return E_INVALIDARG;

@@ -42,6 +42,8 @@
 #include <new>
 #include <unordered_set>
 
+extern bool tt_process_is_shutting_down(void);
+
 using namespace tt_mfattr;
 
 namespace {
@@ -395,9 +397,65 @@ public:
         uint64_t tid = 0;
         bool removed = false;
         RenderToken *next_retired = nullptr;
+        static constexpr unsigned POOL_CAP = 64;
+        static inline RenderToken *pool[POOL_CAP] = {};
+        static inline int32_t pool_n = 0;
+        static inline uint32_t pool_hint = 0;
         static inline RenderToken *retired_head = nullptr;
         static void mark_drain_hook();
         static void repush_list(void *p);
+        static RenderToken *pool_try_pop()
+        {
+            if (__atomic_load_n(&pool_n, __ATOMIC_ACQUIRE) <= 0) return nullptr;
+            unsigned start = __atomic_load_n(&pool_hint, __ATOMIC_RELAXED);
+            for (unsigned i = 0; i < POOL_CAP; i++) {
+                unsigned idx = (start + i) & (POOL_CAP - 1u);
+                if (!__atomic_load_n(&pool[idx], __ATOMIC_RELAXED)) continue;
+                tt::NoStop ns;
+                if (RenderToken *t = __atomic_exchange_n(&pool[idx], (RenderToken *)nullptr, __ATOMIC_ACQ_REL)) {
+                    __atomic_sub_fetch(&pool_n, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&pool_hint, idx, __ATOMIC_RELAXED);
+                    return t;
+                }
+            }
+            return nullptr;
+        }
+        static bool pool_try_push(RenderToken *t)
+        {
+            if (!t || tt_process_is_shutting_down()) return false;
+            if (__atomic_load_n(&pool_n, __ATOMIC_RELAXED) >= (int32_t)POOL_CAP) return false;
+            t->sink = nullptr;
+            t->tid = 0;
+            t->removed = false;
+            t->next_retired = nullptr;
+            unsigned start = __atomic_load_n(&pool_hint, __ATOMIC_RELAXED);
+            for (unsigned i = 0; i < POOL_CAP; i++) {
+                unsigned idx = (start + i) & (POOL_CAP - 1u);
+                if (__atomic_load_n(&pool[idx], __ATOMIC_RELAXED) != nullptr) continue;
+                RenderToken *exp = nullptr;
+                tt::NoStop ns;
+                if (__atomic_compare_exchange_n(&pool[idx], &exp, t, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                    __atomic_add_fetch(&pool_n, 1, __ATOMIC_RELEASE);
+                    __atomic_store_n(&pool_hint, idx, __ATOMIC_RELAXED);
+                    return true;
+                }
+            }
+            return false;
+        }
+        static void unwind_recycle(void *p)
+        {
+            auto *t = static_cast<RenderToken *>(p);
+            if (!t) return;
+            if (pool_try_push(t)) return;
+            if (tt_unwind_ending) {
+                t->sink = nullptr;
+                t->tid = 0;
+                t->removed = true;
+                t->retire();
+                return;
+            }
+            delete t;
+        }
         static void drain_retired()
         {
             if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
@@ -414,14 +472,17 @@ public:
             }
             while (list) {
                 RenderToken *cur = list;
+                Sink *s = nullptr;
+                bool pushed = false;
                 {
                     tt::NoStop ns;
                     list = cur->next_retired;
                     cur->next_retired = nullptr;
                     repush.held(list);
+                    s = cur->sink;
+                    pushed = pool_try_push(cur);
                 }
-                Sink *s = cur->sink;
-                delete cur;
+                if (!pushed) delete cur;
                 if (s) s->unref();
             }
             repush.end();
@@ -462,6 +523,7 @@ public:
                             cur = nullptr;
                         }
                     }
+                    if (cur && pool_try_push(cur)) cur = nullptr;
                 }
                 if (cur) delete cur;
             }
@@ -1422,8 +1484,17 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     { tt::AppCall app; dhr = sample->GetSampleDuration(&sample_dur); }
     bool sample_has_dur = (dhr >= 0 && sample_dur > 0);
     LONGLONG due_t = sink->r_->use_clock_timer() ? sink->r_->sample_due_time(sample) : 0;
-    Sink::RenderToken *tok = sink->r_->rateless() ? new (std::nothrow) Sink::RenderToken() : nullptr;
-    if (tok) refs.hold(tok, [](void *p) { delete static_cast<Sink::RenderToken *>(p); });
+    tt::UnwindUndo tok_u(nullptr, Sink::RenderToken::unwind_recycle, /*at_end=*/true);
+    Sink::RenderToken *tok = nullptr;
+    if (sink->r_->rateless()) {
+        tt::NoStop ns;
+        tok = Sink::RenderToken::pool_try_pop();
+        if (!tok) tok = new (std::nothrow) Sink::RenderToken();
+        if (tok) {
+            *tok = {};
+            tok_u.held(tok);
+        }
+    }
     HRESULT hr = S_OK;
     bool render_sync = false;
     bool drop_stopped = false;
@@ -1479,7 +1550,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
                 if (sink->outstanding_) sink->outstanding_--;
                 tt_nosuspend_enter();
                 arm_ns = true;
-                refs.give(tok);
+                tok_u.end();
                 sink->ref();
                 tok->sink = sink;
                 tok->tid = tt_fiber_id();
@@ -1506,7 +1577,16 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
         }
     }
     if (arm_ns) tt_nosuspend_leave();
-    if (!render_sync && tok) { refs.undo(tok); tok = nullptr; }
+    if (!render_sync && tok) {
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            tok_u.end();
+            pushed = Sink::RenderToken::pool_try_push(tok);
+        }
+        if (!pushed) delete tok;
+        tok = nullptr;
+    }
     if (hr < 0 || drop_stopped) refs.undo(sample);
     else if (render_sync) {
         sink->r_->render(sample);
@@ -1528,6 +1608,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             }
         }
         bool last_sink = false;
+        bool pushed = false;
         {
             tt::NoStop ns;
             render_u.held(nullptr);
@@ -1535,8 +1616,9 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             LONG cur = __atomic_load_n(&sink->int_refs_, __ATOMIC_ACQUIRE);
             while (cur > 1 && !__atomic_compare_exchange_n(&sink->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
             if (cur == 1) last_sink = true;
+            pushed = Sink::RenderToken::pool_try_push(tok);
         }
-        delete tok;
+        if (!pushed) delete tok;
         if (last_sink) sink->unref();
     } else sink->schedule_timer();
     return hr;
@@ -1868,8 +1950,17 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     if (st_obj) refs.hold(st_obj);
     tt::ComBox<tt::IUnknown> old_key;
     IMFSample_ *smp = nullptr;
-    Sink::RenderToken *tok = new (std::nothrow) Sink::RenderToken();
-    if (tok) refs.hold(tok, [](void *p) { delete static_cast<Sink::RenderToken *>(p); });
+    tt::UnwindUndo tok_u(nullptr, Sink::RenderToken::unwind_recycle, /*at_end=*/true);
+    Sink::RenderToken *tok = nullptr;
+    {
+        tt::NoStop ns;
+        tok = Sink::RenderToken::pool_try_pop();
+        if (!tok) tok = new (std::nothrow) Sink::RenderToken();
+        if (tok) {
+            *tok = {};
+            tok_u.held(tok);
+        }
+    }
     bool stale = false, resched = false, arm_ns = false;
     {
         tt::UnwindLock l(sink->lock_);
@@ -1892,7 +1983,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
                         sink->items_.pop_front();
                         tt_nosuspend_enter();
                         arm_ns = true;
-                        refs.give(tok);
+                        tok_u.end();
                         sink->ref();
                         tok->sink = sink;
                         tok->tid = tt_fiber_id();
@@ -1906,7 +1997,16 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
         }
     }
     if (arm_ns) tt_nosuspend_leave();
-    if (!smp && tok) { refs.undo(tok); tok = nullptr; }
+    if (!smp && tok) {
+        bool pushed = false;
+        {
+            tt::NoStop ns;
+            tok_u.end();
+            pushed = Sink::RenderToken::pool_try_push(tok);
+        }
+        if (!pushed) delete tok;
+        tok = nullptr;
+    }
     if (smp) refs.hold(smp, [](void *p) { tt::com_release_safe(static_cast<IMFSample_ *>(p)); });
     auto *old_kbox = old_key.detach();
     if (old_kbox) refs.hold(old_kbox, [](void *p) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(p)->release(); });
@@ -1934,6 +2034,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
         }
         sink->schedule_timer();
         bool last_sink = false;
+        bool pushed = false;
         {
             tt::NoStop ns;
             render_u.held(nullptr);
@@ -1941,8 +2042,9 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
             LONG cur = __atomic_load_n(&sink->int_refs_, __ATOMIC_ACQUIRE);
             while (cur > 1 && !__atomic_compare_exchange_n(&sink->int_refs_, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
             if (cur == 1) last_sink = true;
+            pushed = Sink::RenderToken::pool_try_push(tok);
         }
-        delete tok;
+        if (!pushed) delete tok;
         if (last_sink) sink->unref();
     } else if (resched) {
         sink->schedule_timer();
@@ -4024,7 +4126,7 @@ public:
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override
     {
         LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
-        if (__builtin_expect(!r, 0)) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
     /* Exclusive FFmpeg / IMFByteStream I/O state (never hold lock_ across FFmpeg or COM callbacks) */
@@ -5036,7 +5138,7 @@ public:
 
 HRESULT WINAPI ArchiveTypeHandler::QueryInterface(const GUID &iid, void **out) { return stream_->QueryInterface(iid, out); }
 ULONG WINAPI ArchiveTypeHandler::AddRef() { return stream_->AddRef(); }
-ULONG WINAPI ArchiveTypeHandler::Release() { return stream_->Release(); }
+ULONG WINAPI TT_NOSP ArchiveTypeHandler::Release() { return stream_->Release(); }
 
 HRESULT WINAPI ArchiveTypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest)
 {
@@ -5138,7 +5240,7 @@ HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
 
 HRESULT WINAPI ArchiveSinkGetService::QueryInterface(const GUID &iid, void **out) { return sink_->QueryInterface(iid, out); }
 ULONG WINAPI ArchiveSinkGetService::AddRef() { return sink_->AddRef(); }
-ULONG WINAPI ArchiveSinkGetService::Release() { return sink_->Release(); }
+ULONG WINAPI TT_NOSP ArchiveSinkGetService::Release() { return sink_->Release(); }
 HRESULT WINAPI ArchiveSinkGetService::GetService(const GUID &service, const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -5156,7 +5258,7 @@ HRESULT WINAPI ArchiveSinkGetService::GetService(const GUID &service, const GUID
 
 HRESULT WINAPI ArchiveSinkEventGen::QueryInterface(const GUID &iid, void **out) { return sink_->QueryInterface(iid, out); }
 ULONG WINAPI ArchiveSinkEventGen::AddRef() { return sink_->AddRef(); }
-ULONG WINAPI ArchiveSinkEventGen::Release() { return sink_->Release(); }
+ULONG WINAPI TT_NOSP ArchiveSinkEventGen::Release() { return sink_->Release(); }
 HRESULT WINAPI ArchiveSinkEventGen::GetEvent(DWORD flags, IMFMediaEvent_ **ev)
 {
     tt::ComBox<IMFMediaEventQueue_> q;
@@ -5196,7 +5298,7 @@ HRESULT WINAPI ArchiveStreamSink::QueryInterface(const GUID &iid, void **out)
     return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
 }
 ULONG WINAPI ArchiveStreamSink::AddRef() { return sink_->AddRef(); }
-ULONG WINAPI ArchiveStreamSink::Release() { return sink_->Release(); }
+ULONG WINAPI TT_NOSP ArchiveStreamSink::Release() { return sink_->Release(); }
 HRESULT WINAPI ArchiveStreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
     if (!out) return E_POINTER;
@@ -5328,7 +5430,7 @@ HRESULT WINAPI ArchiveStreamSink::Flush()
 
 HRESULT WINAPI ArchiveClockSink::QueryInterface(const GUID &iid, void **out) { return sink_->QueryInterface(iid, out); }
 ULONG WINAPI ArchiveClockSink::AddRef() { return sink_->destroying_ ? 1 : sink_->AddRef(); }
-ULONG WINAPI ArchiveClockSink::Release() { return sink_->destroying_ ? 1 : sink_->Release(); }
+ULONG WINAPI TT_NOSP ArchiveClockSink::Release() { return sink_->destroying_ ? 1 : sink_->Release(); }
 HRESULT WINAPI ArchiveClockSink::OnClockStart(LONGLONG, LONGLONG)
 {
     std::vector<tt::ComBox<IMFMediaEventQueue_>> qs;

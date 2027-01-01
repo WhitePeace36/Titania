@@ -691,7 +691,7 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
         }
         return hr;
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
         if (!f || !tt_mem_writable(f, sizeof *f)) return;
         ID2D1Factory *fac = factory_iface(life->f);
@@ -713,8 +713,8 @@ template <class D, class I> struct AttrT : Com<D, I>, AttrBase {
     }
 };
 /* vectors of the attribute objects: start may be the end (appends) */
-[[gnu::noinline]] static bool svg_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
-[[gnu::noinline]] static bool svg_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
+[[gnu::noinline]] static WINAPI TT_NOSP bool svg_peek_copy(void *dst, const void *src, size_t n) { return tt_peek_copy(dst, src, n); }
+[[gnu::noinline]] static WINAPI TT_NOSP bool svg_poke_copy(void *dst, const void *src, size_t n) { return tt_poke_copy(dst, src, n); }
 
 template <class T> static HRESULT vec_update(Factory *f, FallibleVec<T> &v, const T *src, UINT32 n, UINT32 start)
 {
@@ -761,7 +761,7 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
     explicit Paint(DocLife *l) : AttrT(l, K_PAINT) {}
     HRESULT WINAPI SetPaintType(UINT32 t) override { if (t > PAINT_URI_CURRENT) return E_INVALIDARG; FLock l(life->f); val.type = t; return S_OK; }
     UINT32 WINAPI GetPaintType() override { FLock l(life->f); return val.type; }
-    HRESULT WINAPI SetColor(const D2D1_COLOR_F *c) override
+    HRESULT WINAPI TT_NOSP SetColor(const D2D1_COLOR_F *c) override
     {
         D2D1_COLOR_F tmp;
         if (!c || !svg_peek_copy(&tmp, c, sizeof tmp)) return E_INVALIDARG;
@@ -769,7 +769,7 @@ struct Paint final : AttrT<Paint, ID2D1SvgPaint> {
         val.color = tmp;
         return S_OK;
     }
-    void WINAPI GetColor(D2D1_COLOR_F *c) override
+    void WINAPI TT_NOSP GetColor(D2D1_COLOR_F *c) override
     {
         if (!c) return;
         D2D1_COLOR_F tmp;
@@ -1063,7 +1063,7 @@ struct Elem final : tt::Com<Elem, ID2D1SvgElement> {
         }
         return hr;
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
         if (!f || !tt_mem_writable(f, sizeof *f)) return;
         ID2D1Factory *fac = factory_iface(life->f);
@@ -1409,7 +1409,7 @@ struct Doc final : ID2D1SvgDocument {
         }
         return false;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -1442,7 +1442,7 @@ struct Doc final : ID2D1SvgDocument {
         }
         return release_slow();
     }
-    void WINAPI GetFactory(ID2D1Factory **f) override
+    void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override
     {
         if (!f) return;
         ID2D1Factory *fac = factory_iface(life->f);
@@ -1456,7 +1456,7 @@ struct Doc final : ID2D1SvgDocument {
         vp = s;
         return S_OK;
     }
-    D2D1_SIZE_F *WINAPI GetViewportSize(D2D1_SIZE_F *ret) override
+    D2D1_SIZE_F *WINAPI TT_NOSP GetViewportSize(D2D1_SIZE_F *ret) override
     {
         D2D1_SIZE_F tmp;
         { FLock l(life->f); tmp = vp; }

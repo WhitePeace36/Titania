@@ -563,9 +563,9 @@ struct Factory;
 Factory *geometry_factory(GeometryImpl *g);
 
 struct Factory;
-void factory_addref(Factory *f);
-void factory_release(Factory *f);
-ID2D1Factory *factory_iface(Factory *f);
+void WINAPI TT_NOSP factory_addref(Factory *f);
+void WINAPI TT_NOSP factory_release(Factory *f);
+ID2D1Factory *WINAPI TT_NOSP factory_iface(Factory *f);
 HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out);
 HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out);
 HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out);

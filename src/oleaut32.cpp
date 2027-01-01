@@ -255,7 +255,7 @@ static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
     tt_SysFreeString(cur);
     return TRUE;
 }
-static WINAPI INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
+static WINAPI TT_NOSP INT tt_SysReAllocString(BSTR *old, const WCHAR *s)
 {
     if (!old) return FALSE;
     BSTR cur = nullptr;
@@ -335,7 +335,7 @@ static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
     }
     return la == lb ? VARCMP_EQ : la < lb ? VARCMP_LT : VARCMP_GT;
 }
-static WINAPI HRESULT tt_VarBstrCat(BSTR a, BSTR b, BSTR *out)
+static WINAPI TT_NOSP HRESULT tt_VarBstrCat(BSTR a, BSTR b, BSTR *out)
 {
     if (!out) return E_INVALIDARG;
     NTSTATUS pst = 0;
@@ -2019,7 +2019,7 @@ static WINAPI HRESULT tt_SafeArrayPtrOfIndex(SAFEARRAY *psa, LONG *idx, void **o
     return S_OK;
 }
 /* (out of line: plain cells stay fast) */
-static WINAPI __attribute__((noinline)) HRESULT sa_variant_copy_held(SAFEARRAY *psa, VARIANT *to, const VARIANT *from)
+static WINAPI TT_NOSP __attribute__((noinline)) HRESULT sa_variant_copy_held(SAFEARRAY *psa, VARIANT *to, const VARIANT *from)
 {
     SaHold hold(psa, true);
     if (hold.full) return E_UNEXPECTED_;

@@ -2695,8 +2695,8 @@ static inline void scalar_from_ndr(RPC_MESSAGE_ *msg, void *target, size_t sz, s
     tt_poke_copy(&msg->Buffer, &next, sizeof(next));
 }
 static WINAPI TT_NOSP void tt_char_from_ndr(RPC_MESSAGE_ *msg, unsigned char *target) { scalar_from_ndr(msg, target, 1, 1); }
-static WINAPI void tt_short_from_ndr(RPC_MESSAGE_ *msg, unsigned short *target) { scalar_from_ndr(msg, target, 2, 2); }
-static WINAPI void tt_short_from_ndr_temp(unsigned char **src, unsigned short *target, ULONG fmt)
+static WINAPI TT_NOSP void tt_short_from_ndr(RPC_MESSAGE_ *msg, unsigned short *target) { scalar_from_ndr(msg, target, 2, 2); }
+static WINAPI TT_NOSP void tt_short_from_ndr_temp(unsigned char **src, unsigned short *target, ULONG fmt)
 {
     (void)fmt;
     if (!src || !target || !tt_mem_writable(src, sizeof(*src))) return;
@@ -2708,7 +2708,7 @@ static WINAPI void tt_short_from_ndr_temp(unsigned char **src, unsigned short *t
     tt_poke_copy(src, &p, sizeof(p));
 }
 static WINAPI TT_NOSP void tt_long_from_ndr(RPC_MESSAGE_ *msg, ULONG *target) { scalar_from_ndr(msg, target, 4, 4); }
-static WINAPI void tt_long_from_ndr_temp(unsigned char **src, ULONG *target, ULONG fmt)
+static WINAPI TT_NOSP void tt_long_from_ndr_temp(unsigned char **src, ULONG *target, ULONG fmt)
 {
     (void)fmt;
     if (!src || !target || !tt_mem_writable(src, sizeof(*src))) return;
@@ -2734,7 +2734,7 @@ static WINAPI TT_NOSP void tt_enum_from_ndr(RPC_MESSAGE_ *msg, unsigned int *tar
     tt_poke_copy(&msg->Buffer, &next, sizeof(next));
 }
 static WINAPI TT_NOSP void tt_float_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 4, 4); }
-static WINAPI void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 8, 8); }
+static WINAPI TT_NOSP void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 8, 8); }
 static WINAPI TT_NOSP void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr, size_t elem)
 {
     if (!msg || !arr || hi <= lo || !tt_mem_writable(&msg->Buffer, sizeof(msg->Buffer))) return;

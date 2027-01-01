@@ -58,7 +58,7 @@ struct InkStyle final : Com<InkStyle, ID2D1InkStyle> {
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1InkStyle });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
+    void WINAPI TT_NOSP SetNibTransform(const D2D1_MATRIX_3X2_F *m) override
     {
         if (!m || !tt_mem_readable(m, sizeof *m)) return;
         D2D1_MATRIX_3X2_F tmp;
@@ -94,7 +94,7 @@ struct Ink final : Com<Ink, ID2D1Ink> {
         return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Ink });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = factory; factory->AddRef(); }
-    void WINAPI SetStartPoint(const D2D1_INK_POINT *p) override
+    void WINAPI TT_NOSP SetStartPoint(const D2D1_INK_POINT *p) override
     {
         if (!p || !tt_mem_readable(p, sizeof *p)) return;
         D2D1_INK_POINT tmp;

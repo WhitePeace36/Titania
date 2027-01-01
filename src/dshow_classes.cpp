@@ -10913,7 +10913,7 @@ HRESULT WINAPI AMStreamMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *
         return E_POINTER;
     return S_OK;
 }
-[[gnu::noinline]] static WINAPI HRESULT am_set_sample_times(AMQueuedSample *q, const STREAM_TIME_ *st, const STREAM_TIME_ *en)
+[[gnu::noinline]] static WINAPI TT_NOSP HRESULT am_set_sample_times(AMQueuedSample *q, const STREAM_TIME_ *st, const STREAM_TIME_ *en)
 {
     STREAM_TIME_ s_val = 0, e_val = 0;
     if (st && (!tt_mem_readable(st, sizeof(*st)) || !tt_probe_peek_copy(&s_val, st, sizeof(s_val)))) return E_POINTER;
@@ -11716,7 +11716,7 @@ static void ddas_release(DDAllocatorSample *ddas) { ddas->Release(); }
 HRESULT WINAPI DDMediaSampleTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI DDMediaSampleTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI DDMediaSampleTearOff::Release() { return owner_->Release(); }
-HRESULT WINAPI DDMediaSampleTearOff::GetSurfaceAndReleaseLock(tt::IUnknown **ppSurf, RECT *pRect)
+HRESULT WINAPI TT_NOSP DDMediaSampleTearOff::GetSurfaceAndReleaseLock(tt::IUnknown **ppSurf, RECT *pRect)
 {
     return owner_->GetSurface(ppSurf, pRect);
 }

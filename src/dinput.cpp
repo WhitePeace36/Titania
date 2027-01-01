@@ -2488,7 +2488,7 @@ public:
         HRESULT hr = dv->handle_input_lost();
         return hr ? hr : DI_NOEFFECT;                         /* event-driven devices need no polling */
     }
-    HRESULT WINAPI SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *rgdod, DWORD *inout, DWORD flags) override
+    HRESULT WINAPI TT_NOSP SendDeviceData(DWORD size, const DIDEVICEOBJECTDATA_ *rgdod, DWORD *inout, DWORD flags) override
     {
         if (!inout || (flags & ~DISDD_CONTINUE) || (size != sizeof(DIDEVICEOBJECTDATA_) && size != OBJDATA_DX3))
             return DIERR_INVALIDPARAM;
@@ -4292,7 +4292,7 @@ public:
     HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD f) override FWD(EnumCreatedEffectObjects(cb, ctx, f))
     HRESULT WINAPI Escape(DIEFFESCAPE_ *e) override FWD(Escape(e))
     HRESULT WINAPI TT_NOSP Poll() override FWD(Poll())
-    HRESULT WINAPI SendDeviceData(DWORD sz, const DIDEVICEOBJECTDATA_ *d, DWORD *n, DWORD f) override FWD(SendDeviceData(sz, d, n, f))
+    HRESULT WINAPI TT_NOSP SendDeviceData(DWORD sz, const DIDEVICEOBJECTDATA_ *d, DWORD *n, DWORD f) override FWD(SendDeviceData(sz, d, n, f))
     HRESULT WINAPI EnumEffectsInFile(const C *f, void *cb, void *ctx, DWORD fl) override FWD(EnumEffectsInFile(f, cb, ctx, fl))
     HRESULT WINAPI WriteEffectToFile(const C *f, DWORD n, void *e, DWORD fl) override FWD(WriteEffectToFile(f, n, e, fl))
     HRESULT WINAPI BuildActionMap(void *m, const C *u, DWORD f) override FWD(BuildActionMap(m, u, f))
