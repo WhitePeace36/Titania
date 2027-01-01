@@ -3951,8 +3951,10 @@ public:
     ActiveIMMAppImpl() : pump_(this)
     {
         pthread_mutex_lock(&g_aimm_lock);
-        g_live_aimms.insert(this);
-        g_live_aimms_count.store(g_live_aimms.size(), std::memory_order_release);
+        if (tt::try_hash_insert_probe(g_live_aimms)) {
+            g_live_aimms.insert(this);
+            g_live_aimms_count.store(g_live_aimms.size(), std::memory_order_release);
+        }
         pthread_mutex_unlock(&g_aimm_lock);
     }
 
@@ -4202,6 +4204,10 @@ public:
         if (!szRegister || !tt_read_guest_astr(szRegister, w) || w.empty()) return E_INVALIDARG;
         RegWordEntry e{ hkl, dwStyle, tt_acp_to_u16(r), tt_acp_to_u16(w) };
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(reg_words_, reg_words_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         reg_words_.push_back(std::move(e));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -4213,6 +4219,10 @@ public:
         if (!szRegister || !tt_read_guest_wstr(szRegister, w) || w.empty()) return E_INVALIDARG;
         RegWordEntry e{ hkl, dwStyle, std::move(r), std::move(w) };
         pthread_mutex_lock(&mu_);
+        if (!tt::try_vec_grow(reg_words_, reg_words_.size() + 1u)) {
+            pthread_mutex_unlock(&mu_);
+            return E_OUTOFMEMORY;
+        }
         reg_words_.push_back(std::move(e));
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -9271,8 +9281,18 @@ public:
         std::u16string app, set;
         if (!tt_read_guest_wstr(pszApp, app) || !tt_read_guest_wstr(pszSet, set) || app.empty() || set.empty())
             return E_INVALIDARG;
+        std::pair<int32_t, std::u16string> key{ atSetType, to_lower_u16(set) };
         pthread_mutex_lock(&mu_);
-        assocs_[{ atSetType, to_lower_u16(set) }] = app;
+        auto it = assocs_.find(key);
+        if (it != assocs_.end()) {
+            it->second = std::move(app);
+        } else {
+            if (!tt::try_alloc_probe(sizeof(decltype(assocs_)::value_type) + 64u)) {
+                pthread_mutex_unlock(&mu_);
+                return E_OUTOFMEMORY;
+            }
+            assocs_.emplace(std::move(key), std::move(app));
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -9600,12 +9620,14 @@ class AutoCompleteImpl final : public IAutoComplete2_ {
 
             pthread_mutex_lock(&mu_);
             if (cur_has_bs) {
-                if (!has_expand_ || to_lower_u16(cur_prefix) != to_lower_u16(last_expand_) || needs_reset_) {
-                    last_expand_ = cur_prefix;
-                    has_expand_ = true;
-                    expand_arg = cur_prefix;
-                    do_expand = true;
-                    do_enum = true;
+                if (!has_expand_ || !tt_u16_ieq(cur_prefix, last_expand_) || needs_reset_) {
+                    if (tt::try_str_reserve(last_expand_, cur_prefix.size())) {
+                        last_expand_ = cur_prefix;
+                        has_expand_ = true;
+                        expand_arg = std::move(cur_prefix);
+                        do_expand = true;
+                        do_enum = true;
+                    }
                 }
             } else {
                 if (has_expand_ || !enumerated_ || needs_reset_) {
@@ -13346,7 +13368,7 @@ public:
         }
         pthread_mutex_lock(&g_kf_mu);
         for (const auto &kv : g_custom_kfs) {
-            if (to_lower_u16(kv.second.name) == low) {
+            if (tt_u16_ieq(kv.second.name, low)) {
                 GUID id = kv.first.g;
                 auto cf = kv.second;
                 pthread_mutex_unlock(&g_kf_mu);

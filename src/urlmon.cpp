@@ -7278,8 +7278,19 @@ public:
         }
         auto val = tt::try_make_shared<tt::TryBuf>(std::move(tb));
         if (!val) return E_OUTOFMEMORY_;
+        std::shared_ptr<const tt::TryBuf> old;
         pthread_mutex_lock(&lock_);
-        opts_[dwOption] = std::move(val);
+        auto it = opts_.find(dwOption);
+        if (it != opts_.end()) {
+            old = std::move(it->second);
+            it->second = std::move(val);
+        } else {
+            if (!tt::try_hash_insert_probe(opts_)) {
+                pthread_mutex_unlock(&lock_);
+                return E_OUTOFMEMORY_;
+            }
+            opts_.emplace(dwOption, std::move(val));
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }

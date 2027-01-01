@@ -2865,9 +2865,28 @@ static WINAPI ULONG_PTR tt_NtUserCallHwndParam(HWND hwnd, ULONG_PTR param, DWORD
         W32_FN(BOOL, "user32", IsWindow, HWND);
         if (!fn || !fn(hwnd)) return 0;
         pthread_mutex_lock(&w32_state_lock);
-        int64_t prev = w32_hwnd_priv[(uintptr_t)hwnd][sp.offset];
-        w32_hwnd_priv[(uintptr_t)hwnd][sp.offset] = sp.value;
-        w32_sync_hwnd_count_locked();
+        int64_t prev = 0;
+        auto oit = w32_hwnd_priv.find((uintptr_t)hwnd);
+        if (oit == w32_hwnd_priv.end()) {
+            size_t extra = 0;
+            std::unordered_map<UINT, int64_t> tmp;
+            if (tt::hash_insert_probe_bytes(tmp, &extra) &&
+                tt::try_hash_insert_probe(w32_hwnd_priv, extra)) {
+                oit = w32_hwnd_priv.emplace((uintptr_t)hwnd, std::unordered_map<UINT, int64_t>{}).first;
+                oit->second.emplace(sp.offset, sp.value);
+                w32_sync_hwnd_count_locked();
+            }
+        } else {
+            auto iit = oit->second.find(sp.offset);
+            if (iit != oit->second.end()) {
+                prev = iit->second;
+                iit->second = sp.value;
+                w32_sync_hwnd_count_locked();
+            } else if (tt::try_hash_insert_probe(oit->second)) {
+                oit->second.emplace(sp.offset, sp.value);
+                w32_sync_hwnd_count_locked();
+            }
+        }
         pthread_mutex_unlock(&w32_state_lock);
         return (ULONG_PTR)prev;
     }
@@ -5271,7 +5290,16 @@ static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD fl
         return FALSE;
     }
     tt::ScopedLock lk(g_w32_ext26_lock);
-    g_w32_job_ui_exceptions[key] |= flags;
+    auto it = g_w32_job_ui_exceptions.find(key);
+    if (it != g_w32_job_ui_exceptions.end()) {
+        it->second |= flags;
+    } else {
+        if (!tt::try_hash_insert_probe(g_w32_job_ui_exceptions)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        g_w32_job_ui_exceptions.emplace(key, flags);
+    }
     return TRUE;
 }
 

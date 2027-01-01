@@ -4528,7 +4528,13 @@ static WINAPI ULONG tt_ProcessTraceBufferIncrementReference(ULONG64 handle, cons
     TraceConsumer *c = find_consumer_by_handle_locked(handle);
     if (!c)
         return ERROR_INVALID_HANDLE;
-    g_etw_buf_refs[(uintptr_t)buf]++;
+    auto it = g_etw_buf_refs.find((uintptr_t)buf);
+    if (it != g_etw_buf_refs.end()) {
+        it->second++;
+    } else {
+        if (!tt::try_hash_insert_probe(g_etw_buf_refs)) return ERROR_NOT_ENOUGH_MEMORY;
+        g_etw_buf_refs.emplace((uintptr_t)buf, 1u);
+    }
     return ERROR_SUCCESS;
 }
 

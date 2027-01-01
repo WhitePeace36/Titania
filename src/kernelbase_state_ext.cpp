@@ -891,7 +891,7 @@ static WINAPI BOOL tt_SaveStateRootFolderPath(HANDLE state, const WCHAR *path)
 {
     std::u16string p;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(path, p, 32767, &err) || p.empty()) {
+    if (!tt_probe_copy_wstr_err(path, p, SIZE_MAX, &err) || p.empty()) {
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
@@ -1066,7 +1066,7 @@ static WINAPI HANDLE tt_CreateStateContainer(HANDLE state, DWORD location, const
     if (name) {
         std::u16string s;
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(name, s, 4096, &err)) {
+        if (!tt_probe_copy_wstr_err(name, s, SIZE_MAX, &err)) {
             tt_set_last_error(err);
             return nullptr;
         }
@@ -1102,7 +1102,7 @@ static WINAPI HANDLE tt_CreateStateSubcontainer(HANDLE parent_container, const W
     }
     std::u16string s;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(name, s, 4096, &err) || s.empty()) {
+    if (!tt_probe_copy_wstr_err(name, s, SIZE_MAX, &err) || s.empty()) {
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
@@ -1145,7 +1145,7 @@ static WINAPI BOOL tt_DeleteStateContainer(HANDLE state_or_ctr, const WCHAR *nam
     if (name) {
         std::u16string s;
         DWORD err = 0;
-        if (!tt_probe_copy_wstr_err(name, s, 4096, &err)) {
+        if (!tt_probe_copy_wstr_err(name, s, SIZE_MAX, &err)) {
             tt_set_last_error(err);
             return FALSE;
         }
@@ -1307,19 +1307,32 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
             return FALSE;
         }
     }
+    std::u16string key = fold_ascii_lower(vname);
+    if (key.empty() && !vname.empty()) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
     tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    std::u16string key = fold_ascii_lower(vname);
     StateValue sv;
     sv.orig_name = std::move(vname);
     sv.type = value_type;
     sv.data = std::move(bytes);
     sv.mod_time = tt_kuser_system_time();
-    slot->node->values[key] = std::move(sv);
+    auto vit = slot->node->values.find(key);
+    if (vit != slot->node->values.end()) {
+        vit->second = std::move(sv);
+    } else {
+        if (!tt::try_hash_insert_probe(slot->node->values)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+        slot->node->values.emplace(std::move(key), std::move(sv));
+    }
     return TRUE;
 }
 
@@ -1589,11 +1602,48 @@ static WINAPI BOOL tt_CommitStateAtom(HANDLE atom, DWORD flags, void *reserved)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    std::u16string key = fold_ascii_lower(slot->name);
+    std::u16string key;
+    if (!tt::try_str_reserve(key, slot->name.size())) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    for (char16_t c : slot->name) key.push_back((c >= 'A' && c <= 'Z') ? (char16_t)(c + 32) : c);
     StateAtomData data;
+    if (!tt::try_str_reserve(data.orig_name, slot->name.size())) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
     data.orig_name = slot->name;
-    data.values = slot->staged;
-    slot->parent->atoms[key] = std::move(data);
+    for (const auto &kv : slot->staged) {
+        std::u16string kcopy, ocopy;
+        if (!tt::try_str_reserve(kcopy, kv.first.size()) ||
+            !tt::try_str_reserve(ocopy, kv.second.orig_name.size())) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+        kcopy = kv.first;
+        ocopy = kv.second.orig_name;
+        StateValue sv;
+        sv.orig_name = std::move(ocopy);
+        sv.type = kv.second.type;
+        sv.data = kv.second.data;
+        sv.mod_time = kv.second.mod_time;
+        if (!tt::try_hash_insert_probe(data.values)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+        data.values.emplace(std::move(kcopy), std::move(sv));
+    }
+    auto ait = slot->parent->atoms.find(key);
+    if (ait != slot->parent->atoms.end()) {
+        ait->second = std::move(data);
+    } else {
+        if (!tt::try_hash_insert_probe(slot->parent->atoms)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+        slot->parent->atoms.emplace(std::move(key), std::move(data));
+    }
     return TRUE;
 }
 
@@ -1622,19 +1672,32 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
             return FALSE;
         }
     }
+    std::u16string key = fold_ascii_lower(vname);
+    if (key.empty() && !vname.empty()) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
     tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    std::u16string key = fold_ascii_lower(vname);
     StateValue sv;
     sv.orig_name = std::move(vname);
     sv.type = value_type;
     sv.data = std::move(bytes);
     sv.mod_time = tt_kuser_system_time();
-    slot->staged[key] = std::move(sv);
+    auto sit = slot->staged.find(key);
+    if (sit != slot->staged.end()) {
+        sit->second = std::move(sv);
+    } else {
+        if (!tt::try_hash_insert_probe(slot->staged)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+        slot->staged.emplace(std::move(key), std::move(sv));
+    }
     return TRUE;
 }
 
@@ -1805,7 +1868,17 @@ static WINAPI BOOL tt_RegisterStateLock(HANDLE state)
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
-    sslot->repo->registered_locks[std::u16string()] = true;
+    std::u16string empty_key;
+    auto lit = sslot->repo->registered_locks.find(empty_key);
+    if (lit != sslot->repo->registered_locks.end()) {
+        lit->second = true;
+    } else {
+        if (!tt::try_hash_insert_probe(sslot->repo->registered_locks)) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+        sslot->repo->registered_locks.emplace(std::move(empty_key), true);
+    }
     return TRUE;
 }
 
@@ -2373,7 +2446,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
 
     std::u16string path;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(dll_path, path, 32768, &err))
+    if (!tt_probe_copy_wstr_err(dll_path, path, SIZE_MAX, &err))
         return err == ERR_NOACCESS_KB3 ? HR_E_POINTER_KB3 : HR_E_INVALID_KB3;
     if (path.empty()) return HR_E_INVALID_KB3;
     GUID eid = {};

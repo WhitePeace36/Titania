@@ -529,12 +529,25 @@ static bool win_exists(const std::u16string &p)
     free(u);
     return there;
 }
-/* a path without an extension gets that of the program there: .com before .exe (sweep208 q1440.start.*), and never .scr.
- * path: room for MAX_PATH characters or more */
-static bool add_program_ext(WCHAR *path)
+/* a path without an extension gets that of the program there: .com before .exe (sweep208 q1440.start.*), and never .scr. */
+static bool add_program_ext(std::u16string &path)
 {
-    auto def_ext = TT_BUILTIN_FN("shlwapi", PathFileExistsDefExtW, BOOL, WCHAR *, DWORD);
-    return def_ext && def_ext(path, 0x3E /* .com .exe .bat .lnk .cmd */);
+    if (path.empty()) return false;
+    size_t sep = path.find_last_of(u"\\/");
+    size_t start = (sep == std::u16string::npos) ? 0 : sep + 1;
+    bool has_ext = path.find(u'.', start) != std::u16string::npos;
+    if (!has_ext) {
+        static const char16_t *const exts[] = { u".com", u".exe", u".bat", u".lnk", u".cmd" };
+        for (const char16_t *ext : exts) {
+            std::u16string cand;
+            if (!tt::try_str_reserve(cand, path.size() + 4u)) return false;
+            cand = path;
+            cand.append(ext);
+            if (win_exists(cand)) { path = std::move(cand); return true; }
+        }
+        return false;
+    }
+    return win_exists(path);
 }
 /* App Paths lookup for bare program names: HKCU first when non-elevated, HKLM always (elevated Win11 26100 skips HKCU) */
 static bool resolve_app_path(const std::u16string &file, std::u16string *resolved, std::u16string *path_env)
@@ -574,29 +587,55 @@ static std::u16string resolve_file(const std::u16string &file, const WCHAR *dir,
 {
     bool abs = (file.size() >= 3 && file[1] == u':' && (file[2] == u'\\' || file[2] == u'/')) || (file.size() >= 1 && (file[0] == u'\\' || file[0] == u'/'));
     typedef DWORD (WINAPI *gfp_t)(LPCWSTR, DWORD, LPWSTR, LPWSTR *);
-    std::vector<WCHAR> buf(1024), in_dir(1024);
-    in_dir[0] = 0;
+    auto gfp = (gfp_t)TT_BL_CACHED("kernel32", "GetFullPathNameW");
+    auto get_full = [&](const std::u16string &src) -> std::u16string {
+        if (!gfp) return {};
+        DWORD n = gfp((LPCWSTR)src.c_str(), 0, nullptr, nullptr);
+        if (!n) return {};
+        std::vector<WCHAR> b;
+        if (!tt::try_vec_grow(b, n)) return {};
+        b.resize(n);
+        DWORD n2 = gfp((LPCWSTR)src.c_str(), n, b.data(), nullptr);
+        if (!n2 || n2 >= n) return {};
+        std::u16string res;
+        if (!tt::try_str_reserve(res, n2)) return {};
+        res.assign((const char16_t *)b.data(), n2);
+        return res;
+    };
+    std::u16string in_dir;
     if (!abs && dir && *dir) {
         std::u16string d = (const char16_t *)dir;
         if (!d.empty() && d.back() != u'\\' && d.back() != u'/') d += u'\\';
-        std::u16string c = d + file;
-        DWORD n = ((gfp_t)TT_BL_CACHED("kernel32", "GetFullPathNameW"))((LPCWSTR)c.c_str(), 1024, in_dir.data(), nullptr);
-        if (!n || n >= 1024) in_dir[0] = 0;
-        else if (win_exists((const char16_t *)in_dir.data())) return (const char16_t *)in_dir.data();
+        in_dir = get_full(d + file);
+        if (!in_dir.empty() && win_exists(in_dir)) return in_dir;
     }
-    DWORD n = ((gfp_t)TT_BL_CACHED("kernel32", "GetFullPathNameW"))((LPCWSTR)file.c_str(), 1024, buf.data(), nullptr);
-    std::u16string full = n && n < 1024 ? std::u16string((const char16_t *)buf.data()) : file;
+    std::u16string full = get_full(file);
+    if (full.empty()) full = file;
     if (win_exists(full)) return full;
     typedef DWORD (WINAPI *sp_t)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, LPWSTR, LPWSTR *);
     if (!abs && file.find_first_of(u"\\/.") == std::u16string::npos) {
-        n = ((sp_t)TT_BL_CACHED("kernel32", "SearchPathW"))(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 1024, buf.data(), nullptr);
-        if (n && n < 1024) return (const char16_t *)buf.data();
+        auto sp = (sp_t)TT_BL_CACHED("kernel32", "SearchPathW");
+        if (sp) {
+            DWORD n = sp(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", 0, nullptr, nullptr);
+            if (n) {
+                std::vector<WCHAR> b;
+                if (tt::try_vec_grow(b, n)) {
+                    b.resize(n);
+                    DWORD n2 = sp(nullptr, (LPCWSTR)file.c_str(), (LPCWSTR)u".exe", n, b.data(), nullptr);
+                    if (n2 && n2 < n) {
+                        std::u16string res;
+                        if (tt::try_str_reserve(res, n2)) {
+                            res.assign((const char16_t *)b.data(), n2);
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
     }
-    if (in_dir[0] && add_program_ext(in_dir.data())) return (const char16_t *)in_dir.data();
-    if (full.size() < 1024) {
-        memcpy(buf.data(), full.c_str(), (full.size() + 1) * sizeof(WCHAR));
-        if (add_program_ext(buf.data())) return (const char16_t *)buf.data();
-    }
+    if (!in_dir.empty() && add_program_ext(in_dir)) return in_dir;
+    std::u16string full_ext = full;
+    if (add_program_ext(full_ext)) return full_ext;
     std::u16string ap;
     if (!abs && resolve_app_path(file, &ap, app_path_env)) return ap;
     return full;

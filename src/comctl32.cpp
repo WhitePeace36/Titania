@@ -7471,7 +7471,13 @@ static WINAPI BOOL tt_MakeDragList(HWND hLB)
         pRwm(msg);
     }
     tt::ScopedLock l(g_draglist_lock);
-    g_draglists[hLB] = true;
+    auto it = g_draglists.find(hLB);
+    if (it == g_draglists.end()) {
+        if (!tt::try_hash_insert_probe(g_draglists)) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+        g_draglists.emplace(hLB, true);
+    } else {
+        it->second = true;
+    }
     __atomic_store_n(&g_draglist_count, (uint32_t)g_draglists.size(), __ATOMIC_RELEASE);
     return TRUE;
 }

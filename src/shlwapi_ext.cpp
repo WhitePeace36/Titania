@@ -276,7 +276,10 @@ void ml_record_add(HMODULE m)
 {
     if (!m) return;
     tt::ScopedLock g(ml_state().mu);
-    ml_state().refs[(uintptr_t)m]++;
+    auto &refs = ml_state().refs;
+    auto it = refs.find((uintptr_t)m);
+    if (it != refs.end()) it->second++;
+    else if (tt::try_hash_insert_probe(refs)) refs.emplace((uintptr_t)m, 1u);
 }
 
 void ml_record_dec(HMODULE m)

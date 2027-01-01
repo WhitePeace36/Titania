@@ -627,8 +627,12 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
                 tt_set_last_error(U32_ERR_INVALID_HANDLE);
                 return FALSE;
             }
-            if (bEnable) g_wnd_obj_caps[w] |= dwCapability;
-            else {
+            if (bEnable) {
+                auto it = g_wnd_obj_caps.find(w);
+                if (it != g_wnd_obj_caps.end()) it->second |= dwCapability;
+                else if (tt::try_hash_insert_probe(g_wnd_obj_caps)) g_wnd_obj_caps.emplace(w, dwCapability);
+                else { pthread_mutex_unlock(&g_u32_sh_lock); tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
+            } else {
                 auto it = g_wnd_obj_caps.find(w);
                 if (it != g_wnd_obj_caps.end()) {
                     it->second &= ~dwCapability;
@@ -637,7 +641,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
             }
         } else {
             if (bEnable) {
-                g_other_obj_caps[(uintptr_t)hObject] |= dwCapability;
+                auto it = g_other_obj_caps.find((uintptr_t)hObject);
+                if (it != g_other_obj_caps.end()) it->second |= dwCapability;
+                else if (tt::try_hash_insert_probe(g_other_obj_caps)) g_other_obj_caps.emplace((uintptr_t)hObject, dwCapability);
+                else { pthread_mutex_unlock(&g_u32_sh_lock); tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
             } else {
                 auto it = g_other_obj_caps.find((uintptr_t)hObject);
                 if (it != g_other_obj_caps.end()) {
@@ -654,7 +661,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
     if (query_user_obj_name_lower(hObject, obj_name)) {
         pthread_mutex_lock(&g_u32_sh_lock);
         if (bEnable) {
-            g_named_obj_caps[obj_name] |= dwCapability;
+            auto it = g_named_obj_caps.find(obj_name);
+            if (it != g_named_obj_caps.end()) it->second |= dwCapability;
+            else if (tt::try_hash_insert_probe(g_named_obj_caps)) g_named_obj_caps.emplace(std::move(obj_name), dwCapability);
+            else { pthread_mutex_unlock(&g_u32_sh_lock); tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
         } else {
             auto it = g_named_obj_caps.find(obj_name);
             if (it != g_named_obj_caps.end()) {
@@ -669,7 +679,10 @@ static WINAPI BOOL tt_SetUserObjectCapability(HANDLE hObject, DWORD dwCapability
     if (valid_non_pseudo_kobj(hObject)) {
         pthread_mutex_lock(&g_u32_sh_lock);
         if (bEnable) {
-            g_other_obj_caps[(uintptr_t)hObject] |= dwCapability;
+            auto it = g_other_obj_caps.find((uintptr_t)hObject);
+            if (it != g_other_obj_caps.end()) it->second |= dwCapability;
+            else if (tt::try_hash_insert_probe(g_other_obj_caps)) g_other_obj_caps.emplace((uintptr_t)hObject, dwCapability);
+            else { pthread_mutex_unlock(&g_u32_sh_lock); tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
         } else {
             auto it = g_other_obj_caps.find((uintptr_t)hObject);
             if (it != g_other_obj_caps.end()) {

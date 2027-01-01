@@ -2190,14 +2190,18 @@ static WINAPI HRESULT tt_wiasParseEndorserString(BYTE *pWiasContext, LONG lFlags
             }
         }
     }
-    std::string tmpl;
+    std::u16string tmpl_w;
     {
         tt::ScopedLock lk(g_wia_mu);
         WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
         if (!ctx) return E_INVALIDARG;
         auto it = ctx->props.find(WIA_DPS_ENDORSER_STRING_);
-        if (it != ctx->props.end()) tmpl = tt_u16_to_utf8(it->second.sval);
+        if (it != ctx->props.end()) {
+            if (!tt::try_str_reserve(tmpl_w, it->second.sval.size())) return E_OUTOFMEMORY;
+            tmpl_w = it->second.sval;
+        }
     }
+    std::string tmpl = tt_u16_to_utf8(tmpl_w);
     time_t now = time(nullptr);
     struct tm tmv{};
     localtime_r(&now, &tmv);
@@ -2485,6 +2489,14 @@ static WINAPI HRESULT tt_wiasSendEndOfPage(BYTE *pWiasContext, LONG lPageCount, 
     return S_OK;
 }
 
+static WiaPropVal_ *wia_get_or_add_prop_locked(WiaItemCtx_ &ctx, ULONG pid)
+{
+    auto it = ctx.props.find(pid);
+    if (it != ctx.props.end()) return &it->second;
+    if (!tt::try_hash_insert_probe(ctx.props)) return nullptr;
+    return &ctx.props.emplace(pid, WiaPropVal_{}).first->second;
+}
+
 static WINAPI HRESULT tt_wiasSetItemPropAttribs(BYTE *pWiasContext, LONG cPropSpec,
                                                 const WIA_PROPSPEC_ *pPropSpec, const WIA_PROPERTY_INFO_ *pwpi)
 {
@@ -2502,7 +2514,9 @@ static WINAPI HRESULT tt_wiasSetItemPropAttribs(BYTE *pWiasContext, LONG cPropSp
     for (LONG i = 0; i < cPropSpec; i++) {
         ULONG pid = 0;
         if (!wia_resolve_snap_locked(specs[(size_t)i], *ctx, &pid)) continue;
-        WiaPropVal_ &p = ctx->props[pid];
+        WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, pid);
+        if (!pp) return E_OUTOFMEMORY;
+        WiaPropVal_ &p = *pp;
         const auto &in = infos[(size_t)i];
         p.access_flags = in.lAccessFlags;
         if (in.vt) p.vt = in.vt;
@@ -2594,7 +2608,9 @@ static WINAPI HRESULT tt_wiasSetPropertyAttributes(BYTE *pWiasContext, LONG cPro
     for (LONG i = 0; i < cPropSpec; i++) {
         ULONG pid = 0;
         if (!wia_resolve_snap_locked(specs[(size_t)i], *ctx, &pid)) continue;
-        WiaPropVal_ &p = ctx->props[pid];
+        WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, pid);
+        if (!pp) return E_OUTOFMEMORY;
+        WiaPropVal_ &p = *pp;
         p.access_flags = flags[(size_t)i];
         if (pPropVar) wia_store_prop_from_snap_locked(p, pvs[(size_t)i]);
     }
@@ -2606,7 +2622,9 @@ static WINAPI HRESULT tt_wiasSetValidFlag(BYTE *pWiasContext, ULONG propid, ULON
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_RANGE_ | WIA_PROP_LIST_)) | WIA_PROP_FLAG_;
     p.has_flag = true;
     p.fl_nom = ulNom;
@@ -2626,7 +2644,9 @@ static WINAPI HRESULT tt_wiasSetValidListFloat(BYTE *pWiasContext, ULONG propid,
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_RANGE_ | WIA_PROP_FLAG_)) | WIA_PROP_LIST_;
     p.list_f = std::move(vals);
     p.r_fnom = fNom;
@@ -2645,7 +2665,9 @@ static WINAPI HRESULT tt_wiasSetValidListGuid(BYTE *pWiasContext, ULONG propid, 
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_RANGE_ | WIA_PROP_FLAG_)) | WIA_PROP_LIST_;
     p.list_g = std::move(vals);
     if (p.vt == 0) { p.vt = 72; p.gval = guidNom; }
@@ -2663,7 +2685,9 @@ static WINAPI HRESULT tt_wiasSetValidListLong(BYTE *pWiasContext, ULONG propid, 
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_RANGE_ | WIA_PROP_FLAG_)) | WIA_PROP_LIST_;
     p.list_l = std::move(vals);
     p.r_lnom = lNom;
@@ -2688,7 +2712,9 @@ static WINAPI HRESULT tt_wiasSetValidListStr(BYTE *pWiasContext, ULONG propid, U
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_RANGE_ | WIA_PROP_FLAG_)) | WIA_PROP_LIST_;
     p.list_s = std::move(vals);
     if (p.vt == 0) { p.vt = 8; p.sval = std::move(nom); }
@@ -2702,7 +2728,9 @@ static WINAPI HRESULT tt_wiasSetValidRangeFloat(BYTE *pWiasContext, ULONG propid
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_LIST_ | WIA_PROP_FLAG_)) | WIA_PROP_RANGE_;
     p.has_range_f = true;
     p.r_fmin = fMin; p.r_fnom = fNom; p.r_fmax = fMax; p.r_fstep = fStep;
@@ -2717,7 +2745,9 @@ static WINAPI HRESULT tt_wiasSetValidRangeLong(BYTE *pWiasContext, ULONG propid,
     tt::ScopedLock lk(g_wia_mu);
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
-    WiaPropVal_ &p = ctx->props[propid];
+    WiaPropVal_ *pp = wia_get_or_add_prop_locked(*ctx, propid);
+    if (!pp) return E_OUTOFMEMORY;
+    WiaPropVal_ &p = *pp;
     p.access_flags = (p.access_flags & ~(WIA_PROP_NONE_ | WIA_PROP_LIST_ | WIA_PROP_FLAG_)) | WIA_PROP_RANGE_;
     p.has_range_l = true;
     p.r_lmin = lMin; p.r_lnom = lNom; p.r_lmax = lMax; p.r_lstep = lStep;

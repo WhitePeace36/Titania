@@ -4948,6 +4948,7 @@ static WINAPI LONG tt_JetSetCurrentIndex4W(ULONG_PTR sesid, ULONG_PTR tableid, c
     (void)pindexid; (void)grbit; (void)itagSequence;
     std::string idx_name;
     if (szIndexName && !read_jet_wstr(szIndexName, idx_name)) return JET_errInvalidParameter;
+    std::string idx_key = idx_name.empty() ? std::string() : to_lower_ascii(idx_name);
     tt::ScopedRdLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
     if (!find_session(sesid, &inst) || !inst) return JET_errInvalidSesid;
@@ -4960,9 +4961,9 @@ static WINAPI LONG tt_JetSetCurrentIndex4W(ULONG_PTR sesid, ULONG_PTR tableid, c
     if (idx_name.empty()) {
         cur->current_index.clear();
     } else {
-        std::string key = to_lower_ascii(idx_name);
-        auto it = t->indexes.find(key);
+        auto it = t->indexes.find(idx_key);
         if (it == t->indexes.end()) return JET_errIndexNotFound;
+        if (!tt::try_str_reserve(cur->current_index, it->second.name.size())) return JET_errOutOfMemory;
         cur->current_index = it->second.name;
     }
     cur->deleted = false;

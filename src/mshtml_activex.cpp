@@ -689,9 +689,15 @@ public:
         tt::ComBox<IDispatch> old;
         {
             tt::ScopedLock l(mu_);
-            auto &slot = handlers_[id];
-            old = std::move(slot);
-            slot = std::move(box);
+            auto it = handlers_.find(id);
+            if (it != handlers_.end()) {
+                old = std::move(it->second);
+                it->second = std::move(box);
+            } else if (tt::try_hash_insert_probe(handlers_)) {
+                handlers_.emplace(id, std::move(box));
+            } else {
+                old = std::move(box);
+            }
         }
     }
 

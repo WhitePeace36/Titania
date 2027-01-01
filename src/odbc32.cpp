@@ -1958,9 +1958,15 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttrW(SQLHDBC ConnectionHandle, SQLINTEG
                 if (BufferLength < 0) {
                     return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
                 }
-                str_val = dbc->str_attrs[Attribute];
+                auto sit = dbc->str_attrs.find(Attribute);
+                if (sit != dbc->str_attrs.end()) {
+                    if (!tt::try_str_reserve(str_val, sit->second.size()))
+                        return push_diag(dbc, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+                    str_val = sit->second;
+                }
             } else {
-                int_val = dbc->int_attrs[Attribute];
+                auto iit = dbc->int_attrs.find(Attribute);
+                int_val = (iit != dbc->int_attrs.end()) ? iit->second : 0u;
                 if (Attribute == SQL_ATTR_CONNECTION_DEAD_) int_val = dbc->connected ? 0u : 1u;
             }
         }
@@ -2041,7 +2047,7 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGE
     if (!is_conn_str_attr(Attribute)) return tt_SQLGetConnectAttrW(ConnectionHandle, Attribute, Value, BufferLength, StringLength);
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
-    std::string a;
+    std::u16string wval;
     {
         tt::ScopedLock lk(g_odbc_mutex);
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, ConnectionHandle);
@@ -2054,7 +2060,12 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGE
             if (BufferLength < 0) {
                 return push_diag(dbc, SQL_ERROR_, "HY090", 0, u"[Microsoft][ODBC Driver Manager] Invalid string or buffer length");
             }
-            a = u16_to_a(dbc->str_attrs[Attribute]);
+            auto sit = dbc->str_attrs.find(Attribute);
+            if (sit != dbc->str_attrs.end()) {
+                if (!tt::try_str_reserve(wval, sit->second.size()))
+                    return push_diag(dbc, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+                wval = sit->second;
+            }
         }
     }
     if (drv) {
@@ -2064,6 +2075,7 @@ static WINAPI SQLRETURN tt_SQLGetConnectAttr(SQLHDBC ConnectionHandle, SQLINTEGE
         drv_undo.end();
         return rc;
     }
+    std::string a = u16_to_a(wval);
     WriteStrRes r = write_a_bytes_i32(static_cast<SQLCHAR *>(Value), BufferLength, a, StringLength);
     if (r == WriteStrRes::BadPtr) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_ERROR_, "HY009", 0, u"Invalid pointer");
     if (r == WriteStrRes::Truncated) return push_diag_handle(SQL_HANDLE_DBC_, ConnectionHandle, SQL_SUCCESS_WITH_INFO_, "01004", 0, u"[Microsoft][ODBC Driver Manager] String data, right truncated");
@@ -2183,7 +2195,8 @@ static WINAPI SQLRETURN tt_SQLGetStmtAttrW(SQLHSTMT StatementHandle, SQLINTEGER 
         if (!is_known_stmt_attr(Attribute)) {
             return push_diag(st, SQL_ERROR_, "HY092", 0, u"[Microsoft][ODBC Driver Manager] Invalid attribute/option identifier");
         }
-        v = st->int_attrs[Attribute];
+        auto iit = st->int_attrs.find(Attribute);
+        v = (iit != st->int_attrs.end()) ? iit->second : 0u;
         has_drv = (st->drv != nullptr);
     }
     bool is_ptr_attr = (Attribute == SQL_ATTR_APP_ROW_DESC_ || Attribute == SQL_ATTR_APP_PARAM_DESC_ ||
@@ -3542,6 +3555,7 @@ static WINAPI SQLRETURN tt_SQLSetDescField(SQLHDESC DescriptorHandle, SQLSMALLIN
     if (FieldIdentifier != SQL_DESC_NAME_) return tt_SQLSetDescFieldW(DescriptorHandle, RecNumber, FieldIdentifier, Value, BufferLength);
     std::string a;
     if (!read_guest_astr(static_cast<const char *>(Value), BufferLength, a)) return SQL_ERROR_;
+    std::u16string wname = a_to_u16(a);
     OdbcDriverRef drv;
     SQLHANDLE drv_h = nullptr;
     {
@@ -3554,8 +3568,14 @@ static WINAPI SQLRETURN tt_SQLSetDescField(SQLHDESC DescriptorHandle, SQLSMALLIN
             drv_h = d->drv_handle;
         } else {
             if (RecNumber < 0) return push_diag(d, SQL_ERROR_, "07009", 0, u"Invalid descriptor index");
-            DescRecData &rec = d->desc_recs[RecNumber];
-            rec.name = a_to_u16(a);
+            auto rit = d->desc_recs.find(RecNumber);
+            if (rit == d->desc_recs.end()) {
+                if (!tt::try_alloc_probe(sizeof(decltype(d->desc_recs)::value_type) + 64u))
+                    return push_diag(d, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+                rit = d->desc_recs.emplace(RecNumber, DescRecData{}).first;
+            }
+            DescRecData &rec = rit->second;
+            rec.name = std::move(wname);
             rec.unnamed = rec.name.empty() ? 1 : 0;
             return SQL_SUCCESS_;
         }

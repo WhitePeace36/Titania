@@ -1581,7 +1581,10 @@ std::u16string utf8_to_u16(const char *s)
     if (!s || !*s) return {};
     WCHAR *w = tt_u2w(s, -1);
     if (!w) return {};
-    std::u16string r((const char16_t *)w);
+    size_t n = 0;
+    while (w[n]) n++;
+    std::u16string r;
+    if (tt::try_str_reserve(r, n)) r.assign((const char16_t *)w, n);
     free(w);
     return r;
 }
@@ -1597,7 +1600,7 @@ std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face
         if (sn.platform_id == TT_PLATFORM_MICROSOFT &&
             (sn.encoding_id == TT_MS_ID_UNICODE_CS || sn.encoding_id == TT_MS_ID_SYMBOL_CS) && (sn.string_len & 1) == 0) {
             std::u16string val;
-            val.reserve(sn.string_len / 2);
+            if (!tt::try_str_reserve(val, sn.string_len / 2)) continue;
             for (FT_UInt k = 0; k + 1 < sn.string_len; k += 2) {
                 char16_t ch = (char16_t)(((unsigned)sn.string[k] << 8) | sn.string[k + 1]);
                 if (ch) val.push_back(ch);
@@ -1610,16 +1613,20 @@ std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face
             }
             bool dup = false;
             for (const auto &e : ms) if (e.first == loc) { dup = true; break; }
-            if (!dup) ms.push_back({ std::move(loc), std::move(val) });
+            if (!dup && tt::try_vec_grow(ms, ms.size() + 1u)) ms.push_back({ std::move(loc), std::move(val) });
         } else if (sn.platform_id == TT_PLATFORM_MACINTOSH && sn.encoding_id == TT_MAC_ID_ROMAN && sn.language_id == 0) {
             std::u16string val;
-            val.reserve(sn.string_len);
+            if (!tt::try_str_reserve(val, sn.string_len)) continue;
             for (FT_UInt k = 0; k < sn.string_len; k++) if (sn.string[k]) val.push_back((char16_t)sn.string[k]);
-            if (!val.empty() && mac.empty()) mac.push_back({ u"en-us", std::move(val) });
+            if (!val.empty() && mac.empty() && tt::try_vec_grow(mac, 1u)) mac.push_back({ u"en-us", std::move(val) });
         }
     }
     if (!ms.empty()) return ms;
-    if (!unknown_ms.empty()) return { { u"en-us", std::move(unknown_ms) } };
+    if (!unknown_ms.empty()) {
+        std::vector<std::pair<std::u16string, std::u16string>> out;
+        if (tt::try_vec_grow(out, 1u)) out.push_back({ u"en-us", std::move(unknown_ms) });
+        return out;
+    }
     return mac;
 }
 } // namespace
@@ -1649,69 +1656,113 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_info_strings(
     case 19: sfnt_id = TT_NAME_ID_WWS_FAMILY; break;
     default: return {};
     }
-    tt::ScopedLock l(d->lock);
-    auto r = sfnt_names_locked(d->face, (UINT16)sfnt_id);
-    if (!r.empty()) return r;
-    /* Fallback to FreeType strings when the font has no explicit SFNT name entry */
+    const char *fb1 = nullptr;
+    const char *fb2 = nullptr;
+    std::vector<std::pair<std::u16string, std::u16string>> r;
+    {
+        tt::ScopedLock l(d->lock);
+        r = sfnt_names_locked(d->face, (UINT16)sfnt_id);
+        if (!r.empty()) return r;
+        /* Fallback to FreeType strings when the font has no explicit SFNT name entry */
+        if (info_id == 11 || info_id == 13 || info_id == 19) fb1 = d->face->family_name;
+        else if (info_id == 12 || info_id == 14) fb1 = d->face->style_name ? d->face->style_name : "Regular";
+        else if (info_id == 16) { fb1 = d->face->family_name; fb2 = d->face->style_name; }
+        else if (info_id == 17) fb1 = FT_Get_Postscript_Name(d->face);
+    }
     std::u16string fb;
-    if (info_id == 11 || info_id == 13 || info_id == 19) fb = utf8_to_u16(d->face->family_name);
-    else if (info_id == 12 || info_id == 14) fb = utf8_to_u16(d->face->style_name ? d->face->style_name : "Regular");
-    else if (info_id == 16) {
-        std::u16string fam = utf8_to_u16(d->face->family_name), st = utf8_to_u16(d->face->style_name);
-        fb = fam.empty() ? st : st.empty() ? fam : (fam + u" " + st);
-    } else if (info_id == 17) fb = utf8_to_u16(FT_Get_Postscript_Name(d->face));
-    if (!fb.empty()) r.push_back({ u"en-us", std::move(fb) });
+    if (info_id == 16) {
+        std::u16string fam = utf8_to_u16(fb1), st = utf8_to_u16(fb2);
+        if (fam.empty()) fb = std::move(st);
+        else if (st.empty()) fb = std::move(fam);
+        else {
+            size_t total = 0;
+            if (!__builtin_add_overflow(fam.size(), st.size(), &total) &&
+                !__builtin_add_overflow(total, (size_t)1u, &total) &&
+                tt::try_str_reserve(fb, total)) {
+                fb.append(fam);
+                fb.push_back(u' ');
+                fb.append(st);
+            }
+        }
+    } else if (fb1) {
+        fb = utf8_to_u16(fb1);
+    }
+    if (!fb.empty() && tt::try_vec_grow(r, 1u)) r.push_back({ u"en-us", std::move(fb) });
     return r;
 }
 
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names(FaceData *d)
 {
-    tt::ScopedLock l(d->lock);
-    for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_FAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
-        auto r = sfnt_names_locked(d->face, id);
-        if (!r.empty()) return r;
+    const char *fam = nullptr;
+    {
+        tt::ScopedLock l(d->lock);
+        for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_FAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
+            auto r = sfnt_names_locked(d->face, id);
+            if (!r.empty()) return r;
+        }
+        fam = d->face->family_name;
     }
-    std::u16string fb = utf8_to_u16(d->face->family_name);
+    std::u16string fb = utf8_to_u16(fam);
     if (fb.empty()) fb = u"Unknown";
-    return { { u"en-us", std::move(fb) } };
+    std::vector<std::pair<std::u16string, std::u16string>> out;
+    if (tt::try_vec_grow(out, 1u)) out.push_back({ u"en-us", std::move(fb) });
+    return out;
 }
 
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(FaceData *d)
 {
-    tt::ScopedLock l(d->lock);
-    for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_SUBFAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
-        auto r = sfnt_names_locked(d->face, id);
-        if (!r.empty()) return r;
+    const char *st = nullptr;
+    {
+        tt::ScopedLock l(d->lock);
+        for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_SUBFAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
+            auto r = sfnt_names_locked(d->face, id);
+            if (!r.empty()) return r;
+        }
+        st = d->face->style_name;
     }
-    std::u16string fb = utf8_to_u16(d->face->style_name);
+    std::u16string fb = utf8_to_u16(st);
     if (fb.empty()) fb = u"Regular";
-    return { { u"en-us", std::move(fb) } };
+    std::vector<std::pair<std::u16string, std::u16string>> out;
+    if (tt::try_vec_grow(out, 1u)) out.push_back({ u"en-us", std::move(fb) });
+    return out;
 }
 
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names_model(FaceData *d, DWRITE_FONT_FAMILY_MODEL_ model)
 {
     if (model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return dwrite_face_family_names(d);
-    tt::ScopedLock l(d->lock);
-    for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
-        auto r = sfnt_names_locked(d->face, id);
-        if (!r.empty()) return r;
+    const char *fam = nullptr;
+    {
+        tt::ScopedLock l(d->lock);
+        for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
+            auto r = sfnt_names_locked(d->face, id);
+            if (!r.empty()) return r;
+        }
+        fam = d->face->family_name;
     }
-    std::u16string fb = utf8_to_u16(d->face->family_name);
+    std::u16string fb = utf8_to_u16(fam);
     if (fb.empty()) fb = u"Unknown";
-    return { { u"en-us", std::move(fb) } };
+    std::vector<std::pair<std::u16string, std::u16string>> out;
+    if (tt::try_vec_grow(out, 1u)) out.push_back({ u"en-us", std::move(fb) });
+    return out;
 }
 
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names_model(FaceData *d, DWRITE_FONT_FAMILY_MODEL_ model)
 {
     if (model == DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE_) return dwrite_face_face_names(d);
-    tt::ScopedLock l(d->lock);
-    for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
-        auto r = sfnt_names_locked(d->face, id);
-        if (!r.empty()) return r;
+    const char *st = nullptr;
+    {
+        tt::ScopedLock l(d->lock);
+        for (UINT16 id : { (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
+            auto r = sfnt_names_locked(d->face, id);
+            if (!r.empty()) return r;
+        }
+        st = d->face->style_name;
     }
-    std::u16string fb = utf8_to_u16(d->face->style_name);
+    std::u16string fb = utf8_to_u16(st);
     if (fb.empty()) fb = u"Regular";
-    return { { u"en-us", std::move(fb) } };
+    std::vector<std::pair<std::u16string, std::u16string>> out;
+    if (tt::try_vec_grow(out, 1u)) out.push_back({ u"en-us", std::move(fb) });
+    return out;
 }
 
 std::vector<std::pair<std::u16string, std::u16string>> dwrite_sfnt_name_by_id(FaceData *d, UINT16 name_id)

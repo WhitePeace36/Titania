@@ -1336,8 +1336,12 @@ static WINAPI LONG tt_lineRegisterRequestRecipient(HLINEAPP_ a, DWORD inst, DWOR
     if (mode == 0 || (mode & ~3u)) return LINEERR_INVALREQUESTMODE_;
     auto &st = tapi_st();
     tt::ScopedLock lk(st.lock);
-    if (en) st.request_recipients[a] |= mode;
-    else {
+    if (en) {
+        auto it = st.request_recipients.find(a);
+        if (it != st.request_recipients.end()) it->second |= mode;
+        else if (tt::try_hash_insert_probe(st.request_recipients)) st.request_recipients.emplace(a, mode);
+        else return LINEERR_NOMEM_;
+    } else {
         auto it = st.request_recipients.find(a);
         if (it != st.request_recipients.end()) {
             it->second &= ~mode;

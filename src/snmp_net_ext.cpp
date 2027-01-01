@@ -460,19 +460,40 @@ class WsdXmlContextImpl final : public IWSDXMLContextObj {
         }
     }
 
-    NsRec find_or_insert_ns_locked(const std::u16string &u, const std::u16string &pref, bool rename_if_exists) {
+    bool find_or_insert_ns_locked(const std::u16string &u, const std::u16string &pref, bool rename_if_exists, NsRec &out) {
         for (auto &r : ns_list_) {
             if (r.uri == u) {
                 if (rename_if_exists && !pref.empty() && r.prefix != pref && !prefix_in_use_locked(pref, &u)) {
+                    if (!tt::try_str_reserve(r.prefix, pref.size())) return false;
                     r.prefix = pref;
                 }
-                return r;
+                if (!tt::try_str_reserve(out.uri, r.uri.size()) || !tt::try_str_reserve(out.prefix, r.prefix.size()))
+                    return false;
+                out.uri = r.uri;
+                out.prefix = r.prefix;
+                out.encoding = r.encoding;
+                return true;
             }
         }
-        std::u16string final_pref = (!pref.empty() && !prefix_in_use_locked(pref)) ? pref : alloc_un_prefix_locked();
-        NsRec rec{ u, std::move(final_pref), next_enc_++ };
-        ns_list_.push_back(rec);
-        return rec;
+        std::u16string final_pref;
+        if (!pref.empty() && !prefix_in_use_locked(pref)) {
+            if (!tt::try_str_reserve(final_pref, pref.size())) return false;
+            final_pref = pref;
+        } else {
+            final_pref = alloc_un_prefix_locked();
+        }
+        std::u16string u_rec, u_out, p_out;
+        if (!tt::try_str_reserve(u_rec, u.size()) || !tt::try_str_reserve(u_out, u.size()) ||
+            !tt::try_str_reserve(p_out, final_pref.size()) ||
+            !tt::try_vec_grow(ns_list_, ns_list_.size() + 1u))
+            return false;
+        u_rec = u; u_out = u; p_out = final_pref;
+        WORD enc = next_enc_++;
+        ns_list_.push_back(NsRec{ std::move(u_rec), std::move(final_pref), enc });
+        out.uri = std::move(u_out);
+        out.prefix = std::move(p_out);
+        out.encoding = enc;
+        return true;
     }
 public:
     ~WsdXmlContextImpl() = default;
@@ -500,7 +521,7 @@ public:
         NsRec rec;
         {
             tt::ScopedLock lk(mu_);
-            rec = find_or_insert_ns_locked(u, pref, true);
+            if (!find_or_insert_ns_locked(u, pref, true, rec)) return HR_E_OUTOFMEM_;
         }
         if (ppNs) {
             WSDXML_NAMESPACE_T *ns = alloc_linked_ns(nullptr, rec);
@@ -517,7 +538,7 @@ public:
         NsRec rec;
         {
             tt::ScopedLock lk(mu_);
-            rec = find_or_insert_ns_locked(u, {}, false);
+            if (!find_or_insert_ns_locked(u, {}, false, rec)) return HR_E_OUTOFMEM_;
         }
         if (!ppName) return HR_OK_;
         auto *out = (WSDXML_NAME_T *)wsd_linked_alloc(nullptr, sizeof(WSDXML_NAME_T));
@@ -2890,14 +2911,32 @@ public:
         tt::SelfPin<WsdDeviceHostImpl> self_pin(this);
         tt::ComBoxNode<IWSDUnknown> *box = pService ? tt::ComBoxNode<IWSDUnknown>::retain(pService) : nullptr;
         if (pService && !box) return HR_E_OUTOFMEM_;
+        std::u16string id_disc;
+        if (!tt::try_str_reserve(id_disc, id.size())) {
+            if (box) box->release();
+            return HR_E_OUTOFMEM_;
+        }
+        id_disc = id;
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
+        bool oom = false;
         {
             tt::ScopedLock lk(mu_);
-            auto it = services_.find(id);
-            if (it != services_.end()) old = it->second;
-            services_[id] = box;
-            discoverable_[id] = true;
+            auto sit = services_.find(id);
+            auto dit = discoverable_.find(id);
+            size_t need_s = 0, need_d = 0, total = 0;
+            bool ok_p = true;
+            if (sit == services_.end()) ok_p = ok_p && tt::hash_insert_probe_bytes(services_, &need_s);
+            if (dit == discoverable_.end()) ok_p = ok_p && tt::hash_insert_probe_bytes(discoverable_, &need_d);
+            if (!ok_p || __builtin_add_overflow(need_s, need_d, &total) || (total && !tt::try_alloc_probe(total))) {
+                oom = true;
+            } else {
+                if (sit != services_.end()) { old = sit->second; sit->second = box; }
+                else services_.emplace(std::move(id), box);
+                if (dit != discoverable_.end()) dit->second = true;
+                else discoverable_.emplace(std::move(id_disc), true);
+            }
         }
+        if (oom) { if (box) box->release(); return HR_E_OUTOFMEM_; }
         if (old) old->release();
         return HR_OK_;
     }
@@ -2929,7 +2968,12 @@ public:
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
         tt::ScopedLock lk(mu_);
         if (!services_.count(id)) return HR_E_INVALIDARG_;
-        discoverable_[id] = (fDiscoverable != 0);
+        auto dit = discoverable_.find(id);
+        if (dit != discoverable_.end()) dit->second = (fDiscoverable != 0);
+        else {
+            if (!tt::try_hash_insert_probe(discoverable_)) return HR_E_OUTOFMEM_;
+            discoverable_.emplace(std::move(id), fDiscoverable != 0);
+        }
         return HR_OK_;
     }
     HRESULT WINAPI SignalEvent(const WCHAR *pszServiceId, const void *, const void *) override
@@ -5565,11 +5609,12 @@ static WINAPI HANDLE tt_SnmpStrToEntity(HANDLE sess, const char *str)
     auto &st = wsnmp_state();
     tt::ScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
+    if (!tt::try_hash_insert_probe(st.entities)) { st.last_error = SNMPAPI_ALLOC_ERROR_; return nullptr; }
     HANDLE h = (HANDLE)(st.next_handle++);
     WinSnmpEntity e;
     e.session = sess;
     e.addr = std::move(s);
-    st.entities[h] = std::move(e);
+    st.entities.emplace(h, std::move(e));
     return h;
 }
 
@@ -6671,14 +6716,18 @@ static inline MgmtState &mgmt_state() { return LazySingleton<MgmtState>::get(); 
 static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, INT timeout, INT retries)
 {
     std::string a, c;
-    if (!agent || !read_astr_std(agent, a, 512) || a.empty() || !read_astr_std(community, c, 512)) {
+    if (!agent || !read_astr_std(agent, a, SIZE_MAX) || a.empty() || !read_astr_std(community, c, SIZE_MAX)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     auto &st = mgmt_state();
     tt::ScopedLock lk(st.mu);
+    if (!tt::try_hash_insert_probe(st.sessions)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     HANDLE h = (HANDLE)(st.next_h++);
-    st.sessions[h] = MgmtSession{ std::move(a), std::move(c), timeout, retries, 161u };
+    st.sessions.emplace(h, MgmtSession{ std::move(a), std::move(c), timeout, retries, 161u });
     return h;
 }
 
@@ -8295,14 +8344,22 @@ static WINAPI HANDLE tt_ClusterOpenEnum(HANDLE h, DWORD type)
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (type == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Cluster, {} };
-    if (type & 0x01u) for (HANDLE nh : cit->second.nodes) if (st.nodes.count(nh)) er.items.push_back({ 0x01u, st.nodes[nh].name });
-    if (type & 0x02u) for (const auto &rt : cit->second.res_types) er.items.push_back({ 0x02u, rt.first });
-    if (type & 0x04u) for (HANDLE rh : cit->second.resources) if (st.resources.count(rh)) er.items.push_back({ 0x04u, st.resources[rh].name });
-    if (type & 0x08u) for (HANDLE gh : cit->second.groups) if (st.groups.count(gh)) er.items.push_back({ 0x08u, st.groups[gh].name });
-    if (type & 0x10u) for (HANDLE nh : cit->second.networks) if (st.networks.count(nh)) er.items.push_back({ 0x10u, st.networks[nh].name });
-    if (type & 0x20u) for (HANDLE nih : cit->second.netifcs) if (st.netifcs.count(nih)) er.items.push_back({ 0x20u, st.netifcs[nih].name });
+    auto push_item = [&](DWORD t, const std::u16string &nm) -> bool {
+        std::u16string cp;
+        if (!tt::try_str_reserve(cp, nm.size()) || !tt::try_vec_grow(er.items, er.items.size() + 1u)) return false;
+        cp = nm;
+        er.items.push_back({ t, std::move(cp) });
+        return true;
+    };
+    if (type & 0x01u) for (HANDLE nh : cit->second.nodes) { auto it = st.nodes.find(nh); if (it != st.nodes.end() && !push_item(0x01u, it->second.name)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; } }
+    if (type & 0x02u) for (const auto &rt : cit->second.res_types) if (!push_item(0x02u, rt.first)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (type & 0x04u) for (HANDLE rh : cit->second.resources) { auto it = st.resources.find(rh); if (it != st.resources.end() && !push_item(0x04u, it->second.name)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; } }
+    if (type & 0x08u) for (HANDLE gh : cit->second.groups) { auto it = st.groups.find(gh); if (it != st.groups.end() && !push_item(0x08u, it->second.name)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; } }
+    if (type & 0x10u) for (HANDLE nh : cit->second.networks) { auto it = st.networks.find(nh); if (it != st.networks.end() && !push_item(0x10u, it->second.name)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; } }
+    if (type & 0x20u) for (HANDLE nih : cit->second.netifcs) { auto it = st.netifcs.find(nih); if (it != st.netifcs.end() && !push_item(0x20u, it->second.name)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; } }
+    if (!tt::try_hash_insert_probe(st.enums)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     HANDLE eh = (HANDLE)(st.next_h++);
-    st.enums[eh] = std::move(er);
+    st.enums.emplace(eh, std::move(er));
     return eh;
 }
 static WINAPI DWORD tt_ClusterGetEnumCount(HANDLE h) { return clus_enum_count(h, ClusEnumKind::Cluster); }
@@ -8841,13 +8898,21 @@ static WINAPI DWORD tt_CreateClusterResourceType(HANDLE hClus, const WCHAR *name
     if (!name || !disp || !dll || !read_wstr_u16(name, nm, 512) || nm.empty() ||
         !read_wstr_u16(disp, dp, 512) || !read_wstr_u16(dll, dl, 512))
         return ERROR_INVALID_PARAMETER;
+    std::u16string rk_path = u"ResourceTypes\\" + nm;
+    std::u16string nm_key = nm;
     auto &st = clus_state(); tt::ScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
     if (cit->second.res_types.count(nm)) return ERR_ALREADY_EXISTS_;
+    size_t need_rk = 0, need_rt = 0, total = 0;
+    if (!tt::hash_insert_probe_bytes(st.regkeys, &need_rk) ||
+        !tt::hash_insert_probe_bytes(cit->second.res_types, &need_rt) ||
+        __builtin_add_overflow(need_rk, need_rt, &total) ||
+        !tt::try_alloc_probe(total))
+        return ERROR_NOT_ENOUGH_MEMORY;
     HANDLE kh = (HANDLE)(st.next_h++);
-    st.regkeys[kh] = ClusRegKey{ hClus, u"ResourceTypes\\" + nm, {}, {}, {} };
-    cit->second.res_types[nm] = ClusResType{ nm, dp, dl, looksAlive, isAlive, kh };
+    st.regkeys.emplace(kh, ClusRegKey{ hClus, std::move(rk_path), {}, {}, {} });
+    cit->second.res_types.emplace(std::move(nm_key), ClusResType{ std::move(nm), std::move(dp), std::move(dl), looksAlive, isAlive, kh });
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_DeleteClusterResourceType(HANDLE hClus, const WCHAR *name)
@@ -9729,9 +9794,18 @@ static WINAPI HRESULT tt_SetCatalogState(const WCHAR *cat, const WCHAR *mach, DW
     {
         auto &st = query_state();
         tt::ScopedLock lk(st.mu);
-        auto &rec = st.catalogs[c];
-        prev = rec.state;
-        if ((newState & 0x10u /* CICAT_GET_STATE */) == 0) rec.state = newState;
+        auto it = st.catalogs.find(c);
+        if (it == st.catalogs.end()) {
+            if ((newState & 0x10u /* CICAT_GET_STATE */) == 0) {
+                if (!tt::try_hash_insert_probe(st.catalogs)) return HR_E_OUTOFMEM_;
+                it = st.catalogs.emplace(std::move(c), QueryCatalogRec{}).first;
+                prev = it->second.state;
+                it->second.state = newState;
+            }
+        } else {
+            prev = it->second.state;
+            if ((newState & 0x10u /* CICAT_GET_STATE */) == 0) it->second.state = newState;
+        }
     }
     if (oldState) *oldState = prev;
     return 0;
@@ -9775,9 +9849,26 @@ static WINAPI HRESULT tt_SetupCacheEx(const WCHAR *cat, const WCHAR *mach, const
     if (!cat || !read_wstr_u16(cat, c, 2048) || c.empty() || !read_wstr_u16(mach, m, 2048) ||
         !propSpec || !tt_mem_readable(propSpec, 16))
         return HR_E_INVALIDARG_;
+    std::u16string def_k(u"default");
     auto &st = query_state();
     tt::ScopedLock lk(st.mu);
-    st.catalogs[c].prop_cache[u"default"] = cbMaxLen;
+    auto cit = st.catalogs.find(c);
+    if (cit == st.catalogs.end()) {
+        size_t inner_need = 0;
+        std::unordered_map<std::u16string, DWORD> tmp_pc;
+        if (!tt::hash_insert_probe_bytes(tmp_pc, &inner_need) ||
+            !tt::try_hash_insert_probe(st.catalogs, inner_need))
+            return HR_E_OUTOFMEM_;
+        cit = st.catalogs.emplace(std::move(c), QueryCatalogRec{}).first;
+        cit->second.prop_cache.emplace(std::move(def_k), cbMaxLen);
+    } else {
+        auto pit = cit->second.prop_cache.find(def_k);
+        if (pit != cit->second.prop_cache.end()) pit->second = cbMaxLen;
+        else {
+            if (!tt::try_hash_insert_probe(cit->second.prop_cache)) return HR_E_OUTOFMEM_;
+            cit->second.prop_cache.emplace(std::move(def_k), cbMaxLen);
+        }
+    }
     return 0;
 }
 
@@ -9794,7 +9885,12 @@ static WINAPI HRESULT tt_CreateSecurityStore(const WCHAR *cat, const WCHAR *mach
         return HR_E_INVALIDARG_;
     auto &st = query_state();
     tt::ScopedLock lk(st.mu);
-    st.catalogs[c].has_sec_store = true;
+    auto cit = st.catalogs.find(c);
+    if (cit == st.catalogs.end()) {
+        if (!tt::try_hash_insert_probe(st.catalogs)) return HR_E_OUTOFMEM_;
+        cit = st.catalogs.emplace(std::move(c), QueryCatalogRec{}).first;
+    }
+    cit->second.has_sec_store = true;
     return 0;
 }
 
@@ -11584,7 +11680,12 @@ static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *use
     std::u16string ph;
     if (!read_wstr_u16(ru->wszPhoneNumber, ph, 129)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    auto &rec = st.users[u];
+    auto uit = st.users.find(u);
+    if (uit == st.users.end()) {
+        if (!tt::try_hash_insert_probe(st.users)) return ERROR_NOT_ENOUGH_MEMORY;
+        uit = st.users.emplace(std::move(u), MprUserRec{}).first;
+    }
+    auto &rec = uit->second;
     rec.privilege = ru->bfPrivilege;
     rec.phone = std::move(ph);
     return ERROR_SUCCESS;
@@ -11646,7 +11747,8 @@ static WINAPI DWORD tt_MprAdminUserReadProfFlags(HANDLE hUser, DWORD *pFlags)
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto it = st.open_users.find(hUser);
         if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
-        fl = st.users[it->second].prof_flags;
+        auto uit = st.users.find(it->second);
+        fl = (uit != st.users.end()) ? uit->second.prof_flags : 0u;
     }
     *pFlags = fl;
     return ERROR_SUCCESS;
@@ -11656,7 +11758,16 @@ static WINAPI DWORD tt_MprAdminUserWriteProfFlags(HANDLE hUser, DWORD flags)
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto it = st.open_users.find(hUser);
     if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
-    st.users[it->second].prof_flags = flags;
+    auto uit = st.users.find(it->second);
+    if (uit == st.users.end()) {
+        size_t extra = 0;
+        if (__builtin_add_overflow(it->second.size(), (size_t)1u, &extra) ||
+            __builtin_mul_overflow(extra, sizeof(char16_t), &extra) ||
+            !tt::try_hash_insert_probe(st.users, extra))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        uit = st.users.emplace(it->second, MprUserRec{}).first;
+    }
+    uit->second.prof_flags = flags;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminUpgradeUsers(const WCHAR *server, BOOL fLocal)
@@ -11671,8 +11782,14 @@ static WINAPI DWORD tt_MprAdminEstablishDomainRasServer(const WCHAR *dom, const 
     std::u16string d, m;
     if (!read_wstr_u16(dom, d, 256) || !mach || !read_wstr_u16(mach, m, 256) || m.empty())
         return ERROR_INVALID_PARAMETER;
+    std::u16string key = d + u"\\" + m;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    st.domain_ras_servers[d + u"\\" + m] = (enable != FALSE);
+    auto it = st.domain_ras_servers.find(key);
+    if (it != st.domain_ras_servers.end()) it->second = (enable != FALSE);
+    else {
+        if (!tt::try_hash_insert_probe(st.domain_ras_servers)) return ERROR_NOT_ENOUGH_MEMORY;
+        st.domain_ras_servers.emplace(std::move(key), enable != FALSE);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminIsDomainRasServer(const WCHAR *dom, const WCHAR *mach, BOOL *pIsRas)
@@ -11681,10 +11798,11 @@ static WINAPI DWORD tt_MprAdminIsDomainRasServer(const WCHAR *dom, const WCHAR *
     if (!read_wstr_u16(dom, d, 256) || !mach || !read_wstr_u16(mach, m, 256) || m.empty() ||
         !pIsRas || !tt_mem_writable(pIsRas, sizeof(*pIsRas)))
         return ERROR_INVALID_PARAMETER;
+    std::u16string key = d + u"\\" + m;
     BOOL res = FALSE;
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-        auto it = st.domain_ras_servers.find(d + u"\\" + m);
+        auto it = st.domain_ras_servers.find(key);
         res = (it != st.domain_ras_servers.end() && it->second) ? TRUE : FALSE;
     }
     *pIsRas = res;
@@ -11700,7 +11818,12 @@ static WINAPI DWORD tt_MprDomainSetAccess(const WCHAR *dom, DWORD flags)
     std::u16string d;
     if (!read_wstr_u16(dom, d, 256)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
-    st.domain_access[d] = flags;
+    auto it = st.domain_access.find(d);
+    if (it != st.domain_access.end()) it->second = flags;
+    else {
+        if (!tt::try_hash_insert_probe(st.domain_access)) return ERROR_NOT_ENOUGH_MEMORY;
+        st.domain_access.emplace(std::move(d), flags);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprDomainQueryAccess(const WCHAR *dom, DWORD *pFlags)
@@ -12407,8 +12530,12 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
         auto iit = st.ifcs.find(ifc);
         if (iit == st.ifcs.end()) return ERROR_INVALID_HANDLE;
         if (!eh) {
+            std::vector<HANDLE> snap_flows;
+            if (!tt::try_vec_grow(snap_flows, iit->second.flows.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            snap_flows = iit->second.flows;
+            if (!tt::try_hash_insert_probe(st.enums)) return ERROR_NOT_ENOUGH_MEMORY;
             eh = (HANDLE)(st.next_h++);
-            st.enums[eh] = TcFlowEnumRec{ ifc, 0, iit->second.flows };
+            st.enums.emplace(eh, TcFlowEnumRec{ ifc, 0, std::move(snap_flows) });
         }
         auto eit = st.enums.find(eh);
         if (eit == st.enums.end() || eit->second.ifc != ifc) return ERROR_INVALID_HANDLE;
@@ -12416,7 +12543,13 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
         next_idx = eit->second.cursor;
         for (; next_idx < eit->second.snapshot.size() && batch.size() < limit; next_idx++) {
             auto fit = st.flows.find(eit->second.snapshot[next_idx]);
-            if (fit != st.flows.end()) batch.push_back(FlowSnap{ fit->second.name, (ULONG)fit->second.filters.size() });
+            if (fit != st.flows.end()) {
+                std::u16string fn;
+                if (!tt::try_str_reserve(fn, fit->second.name.size()) || !tt::try_vec_grow(batch, batch.size() + 1u))
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                fn = fit->second.name;
+                batch.push_back(FlowSnap{ std::move(fn), (ULONG)fit->second.filters.size() });
+            }
         }
         if (!tt::checked_mul(batch.size(), sizeof(TcEnumBufHdr_), &need)) return ERROR_INVALID_PARAMETER;
         if (need > 0 && (!buf || avail_sz < need)) {

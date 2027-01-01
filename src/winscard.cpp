@@ -1121,10 +1121,17 @@ static LONG WINAPI tt_SCardEstablishContext(DWORD dwScope, const void *pvReserve
 
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
+    if (!tt::try_hash_insert_probe(g_contexts)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        if (ctx->pcsc_ctx && pcsc_bridge().ready()) pcsc_bridge().release((unsigned long)ctx->pcsc_ctx);
+        pthread_cond_destroy(&ctx->cv);
+        delete ctx;
+        return SCARD_E_NO_MEMORY_;
+    }
     SCARDCONTEXT_ h = g_next_ctx++;
     ctx->handle = h;
     ctx->scope = dwScope;
-    g_contexts[h] = ctx;
+    g_contexts.emplace(h, ctx);
     pthread_mutex_unlock(&g_scard_lock);
     if (!tt_poke(phContext, h)) {
         ContextObj *to_delete = nullptr;

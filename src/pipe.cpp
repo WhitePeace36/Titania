@@ -692,18 +692,28 @@ static void publish_client_token(ns *n, int slot, uint64_t gen, uint32_t sqos, b
     void *tok = tt_sec_capture_pipe_token((int)(sqos & 3u), (sqos & SQOS_EFFECTIVE_ONLY) != 0);
     if (cross_proc) write_tok_sidecar(n, slot, gen, tok);
     void *old_tok = nullptr;
+    bool stored = false;
+    auto store_locked = [&]() {
+        auto it = n->client_toks.find(slot);
+        if (it != n->client_toks.end()) {
+            old_tok = it->second.second;
+            it->second = { gen, tok };
+            stored = true;
+        } else if (tt::try_alloc_probe(sizeof(decltype(n->client_toks)::value_type) + 64u)) {
+            n->client_toks.emplace(slot, std::make_pair(gen, tok));
+            stored = true;
+        } else {
+            old_tok = tok;
+        }
+    };
     if (guard_held) {
-        auto &ent = n->client_toks[slot];
-        old_tok = ent.second;
-        ent = { gen, tok };
+        store_locked();
     } else {
         tt::ScopedLock l(n->lock);
-        auto &ent = n->client_toks[slot];
-        old_tok = ent.second;
-        ent = { gen, tok };
+        store_locked();
     }
     tt_sec_release_pipe_token(old_tok);
-    if (cached_serial && cached_gen) {
+    if (stored && cached_serial && cached_gen) {
         __atomic_store_n(cached_serial, ser, __ATOMIC_RELEASE);
         __atomic_store_n(cached_gen, gen, __ATOMIC_RELEASE);
     }
@@ -6781,7 +6791,13 @@ bool tt_pipe_set_attr(tt_object *o, DWORD attr_type, const std::string &name,
         p->attrs.erase(key);
         return true;
     }
-    p->attrs[std::move(key)] = std::move(buf);
+    auto it = p->attrs.find(key);
+    if (it != p->attrs.end()) {
+        it->second = std::move(buf);
+        return true;
+    }
+    if (!tt::try_alloc_probe(sizeof(decltype(p->attrs)::value_type) + 64u)) return false;
+    p->attrs.emplace(std::move(key), std::move(buf));
     return true;
 }
 

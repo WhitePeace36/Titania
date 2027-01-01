@@ -1213,8 +1213,14 @@ static WINAPI HANDLE icu_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags,
         raw = g_icu_next_sort_handle++;
         if (!raw) raw = g_icu_next_sort_handle++;
     } while (g_icu_sort_slots.count(raw));
+    if (!tt::try_hash_insert_probe(g_icu_sort_slots)) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        ucol_close(coll);
+        tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return nullptr;
+    }
     HANDLE h = (HANDLE)raw;
-    IcuSortSlot &s = g_icu_sort_slots[raw];
+    IcuSortSlot &s = g_icu_sort_slots.emplace(raw, IcuSortSlot{}).first->second;
     s.handle = h;
     s.coll = coll;
     s.flags = dwFlags;
@@ -1360,8 +1366,13 @@ static WINAPI HANDLE icu_GetDefaultICUGroupingLetters(const WCHAR *lpLocaleName)
         raw = g_icu_next_group_handle++;
         if (!raw) raw = g_icu_next_group_handle++;
     } while (g_icu_group_slots.count(raw));
+    if (!tt::try_hash_insert_probe(g_icu_group_slots)) {
+        pthread_mutex_unlock(&g_icu_ext_lock);
+        tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return nullptr;
+    }
     HANDLE h = (HANDLE)raw;
-    IcuGroupSlot &s = g_icu_group_slots[raw];
+    IcuGroupSlot &s = g_icu_group_slots.emplace(raw, IcuGroupSlot{}).first->second;
     s.handle = h;
     s.locale = std::move(loc);
     s.in_use = true;

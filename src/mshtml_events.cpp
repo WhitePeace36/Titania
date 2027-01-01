@@ -642,11 +642,17 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
         {
             if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
             *p = nullptr;
-            std::u16string ty;
             tt::ComBox<tt::IUnknown> cur;
             bool synth = false;
+            bool is_cb = false, is_dnd = false;
             pthread_mutex_lock(&o_->d_->mu_);
-            ty = tt_u16_ascii_lower(o_->d_->type);
+            {
+                std::u16string_view tv(o_->d_->type);
+                is_cb = (tt_u16_ieq(tv, u"copy") || tt_u16_ieq(tv, u"cut") || tt_u16_ieq(tv, u"paste") ||
+                         tt_u16_ieq(tv, u"beforecopy") || tt_u16_ieq(tv, u"beforecut") || tt_u16_ieq(tv, u"beforepaste"));
+                is_dnd = (tt_u16_ieq(tv, u"drag") || tt_u16_ieq(tv, u"dragstart") || tt_u16_ieq(tv, u"dragenter") ||
+                          tt_u16_ieq(tv, u"dragover") || tt_u16_ieq(tv, u"dragleave") || tt_u16_ieq(tv, u"drop") || tt_u16_ieq(tv, u"dragend"));
+            }
             cur = o_->d_->data_transfer;
             synth = o_->d_->from_create_event_object;
             pthread_mutex_unlock(&o_->d_->mu_);
@@ -655,10 +661,6 @@ class HtmlEventObj final : public IHTMLEventObj_ev {
             }
             /* Win11 26100 (S149-RP-06): synthetic createEventObject() events have NULL dataTransfer even for "drop". */
             if (synth) return S_OK;
-            bool is_cb = (ty == u"copy" || ty == u"cut" || ty == u"paste" ||
-                          ty == u"beforecopy" || ty == u"beforecut" || ty == u"beforepaste");
-            bool is_dnd = (ty == u"drag" || ty == u"dragstart" || ty == u"dragenter" ||
-                           ty == u"dragover" || ty == u"dragleave" || ty == u"drop" || ty == u"dragend");
             if (!is_cb && !is_dnd) return S_OK;
             void *raw = nullptr;
             HRESULT hr = tt_mshtml_create_data_transfer(is_cb, &raw);

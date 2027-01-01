@@ -1876,7 +1876,29 @@ static WINAPI HRESULT tt_SLSetGenuineInformation(const SLID *pAppId, LPCWSTR pws
 
     std::u16string key = ascii_lower(name);
     pthread_mutex_lock(&sl_lock);
-    sl_genuine_store[app_id][key] = SLGenuineValue{ eDataType, std::move(data) };
+    auto ait = sl_genuine_store.find(app_id);
+    if (ait == sl_genuine_store.end()) {
+        size_t inner_need = 0;
+        std::unordered_map<std::u16string, SLGenuineValue> tmp;
+        if (!tt::hash_insert_probe_bytes(tmp, &inner_need) ||
+            !tt::try_hash_insert_probe(sl_genuine_store, inner_need)) {
+            pthread_mutex_unlock(&sl_lock);
+            return E_OUTOFMEMORY;
+        }
+        ait = sl_genuine_store.emplace(app_id, std::unordered_map<std::u16string, SLGenuineValue>{}).first;
+        ait->second.emplace(std::move(key), SLGenuineValue{ eDataType, std::move(data) });
+    } else {
+        auto vit = ait->second.find(key);
+        if (vit != ait->second.end()) {
+            vit->second = SLGenuineValue{ eDataType, std::move(data) };
+        } else {
+            if (!tt::try_hash_insert_probe(ait->second)) {
+                pthread_mutex_unlock(&sl_lock);
+                return E_OUTOFMEMORY;
+            }
+            ait->second.emplace(std::move(key), SLGenuineValue{ eDataType, std::move(data) });
+        }
+    }
     pthread_mutex_unlock(&sl_lock);
     return S_OK;
 }

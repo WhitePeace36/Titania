@@ -1069,6 +1069,7 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         std::u16string svc_str((const char16_t *)svc_buf);
         std::u16string top_str((const char16_t *)top_buf);
 
+        std::u16string svc_low = svc_str.empty() ? std::u16string() : to_lower_u16(svc_str);
         PFNCALLBACK_ cb = nullptr;
         DWORD af_cmd = 0;
         bool unicode = true;
@@ -1078,10 +1079,9 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
         if (in && in->cb && !(in->af_cmd & (APPCMD_CLIENTONLY_ | CBF_FAIL_CONNECTIONS_)) && !in->services.empty()) {
             bool match = svc_str.empty() || !in->filter_on;
             if (!match) {
-                std::u16string low = to_lower_u16(svc_str);
                 for (HANDLE sh : in->services) {
                     if (DdeString *ds = find_hsz_locked(sh)) {
-                        if (ds->lower == low) { match = true; break; }
+                        if (ds->lower == svc_low) { match = true; break; }
                     }
                 }
             }
@@ -1092,7 +1092,9 @@ static LRESULT raw_dde_srv_proc_common(HWND h, UINT m, WPARAM wp, LPARAM lp, boo
                 hszSvc = svc_str.empty() ? in->services[0] : hsz_intern_locked(0, svc_str, true);
                 if (svc_str.empty() && hszSvc) {
                     hsz_add_internal_ref_locked(hszSvc);
-                    if (DdeString *ds = find_hsz_locked(hszSvc)) svc_str = ds->text;
+                    if (DdeString *ds = find_hsz_locked(hszSvc)) {
+                        if (tt::try_str_reserve(svc_str, ds->text.size())) svc_str = ds->text;
+                    }
                 }
                 hszTop = top_str.empty() ? nullptr : hsz_intern_locked(0, top_str, true);
             }

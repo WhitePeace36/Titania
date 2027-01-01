@@ -4277,12 +4277,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     }
                                     { tt::AppCall app; pex->Terminate(0); }
                                     sink->detach_proto();
-                                    tt::ScopedLock lk2(sink->mu_);
-                                    if (sink->body_.size()) {
-                                        out_text = utf8_to_u16(reinterpret_cast<const uint8_t *>(sink->body_.data()), sink->body_.size());
+                                    tt::TryBuf body_copy;
+                                    {
+                                        tt::ScopedLock lk2(sink->mu_);
+                                        body_copy.swap(sink->body_);
+                                    }
+                                    if (body_copy.size()) {
+                                        out_text = utf8_to_u16(reinterpret_cast<const uint8_t *>(body_copy.data()), body_copy.size());
                                         ok = true;
                                     }
-                                    lk2.unlock();
                                     sink_u.end();
                                     sink->Release();
                                 }
@@ -5918,14 +5921,32 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 lk3.unlock();
                 return E_INVALIDARG;
             }
-            if (fRemember) o_->save_file_ = path;
+            if (fRemember) {
+                if (!tt::try_str_reserve(o_->save_file_, path.size())) {
+                    lk3.unlock();
+                    return E_OUTOFMEMORY;
+                }
+                o_->save_file_ = path;
+            }
             o_->dirty_ = false;
             lk3.unlock();
 
             std::u16string key = normalize_zone_path(path);
             tt::ScopedLock lk4(g_zone_store_mu);
-            if (removed) g_zone_store.erase(key);
-            else g_zone_store[key] = z;
+            if (removed) {
+                g_zone_store.erase(key);
+            } else {
+                auto zit = g_zone_store.find(key);
+                if (zit != g_zone_store.end()) {
+                    zit->second = z;
+                } else {
+                    if (!tt::try_hash_insert_probe(g_zone_store)) {
+                        lk4.unlock();
+                        return E_OUTOFMEMORY;
+                    }
+                    g_zone_store.emplace(std::move(key), z);
+                }
+            }
             lk4.unlock();
             return S_OK;
         }
@@ -9061,8 +9082,17 @@ public:
         }
         std::shared_ptr<tt::TryBuf> old;
         tt::ScopedLock lk2(mu_);
-        old = std::move(opts_[dwOption]);
-        opts_[dwOption] = std::move(sp);
+        auto oit = opts_.find(dwOption);
+        if (oit != opts_.end()) {
+            old = std::move(oit->second);
+            oit->second = std::move(sp);
+        } else {
+            if (!tt::try_hash_insert_probe(opts_)) {
+                lk2.unlock();
+                return E_OUTOFMEMORY;
+            }
+            opts_.emplace(dwOption, std::move(sp));
+        }
         lk2.unlock();
         return S_OK;
     }

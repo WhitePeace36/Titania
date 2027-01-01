@@ -4360,7 +4360,12 @@ static void select_thread_imcs_for_layout(DWORD tid, void *old_hkl, void *new_hk
                 {
                     tt::ScopedLock l(imm_lock);
                     for (imc *c : snap) {
-                        auto &cache = c->hkl_cache[old_kl];
+                        auto it = c->hkl_cache.find(old_kl);
+                        if (it == c->hkl_cache.end()) {
+                            if (!tt::try_hash_insert_probe(c->hkl_cache)) continue;
+                            it = c->hkl_cache.emplace(old_kl, hkl_imc_cache{}).first;
+                        }
+                        auto &cache = it->second;
                         cache.fOpen = c->ic.fOpen;
                         cache.fdwConversion = c->ic.fdwConversion;
                         cache.fdwSentence = c->ic.fdwSentence;

@@ -2734,12 +2734,17 @@ static WINAPI BOOL tt__GetMUIStringFromCache(HANDLE hCache, const WCHAR *pszKey,
         return FALSE;
     }
 
+    std::u16string lkey = to_lower_ascii(key);
     std::u16string val;
     {
         tt::ScopedLock lk(g_mui_cache_lock);
-        auto it = g_mui_cache_map.find(to_lower_ascii(key));
+        auto it = g_mui_cache_map.find(lkey);
         if (it == g_mui_cache_map.end()) {
             tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        if (!tt::try_str_reserve(val, it->second.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         val = it->second;

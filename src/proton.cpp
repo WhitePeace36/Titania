@@ -159,14 +159,13 @@ static void scan(const std::string &dir, const char *prefix, std::string &best, 
 static void parse_libraryfolders_vdf(const std::string &path, std::vector<std::string> &out)
 {
     std::string text;
-    if (!tt_read_regular_file(path.c_str(), text, 1u << 20) || text.empty()) return;
+    if (!tt_read_regular_file(path.c_str(), text, SIZE_MAX) || text.empty()) return;
 
     auto add_unique = [&](std::string v) {
-        if (out.size() >= 64) return;
         while (v.size() > 1 && v.back() == '/') v.pop_back();
         if (v.empty() || v[0] != '/') return;
         for (const auto &e : out) if (e == v) return;
-        out.push_back(std::move(v));
+        if (tt::try_vec_grow(out, out.size() + 1u)) out.push_back(std::move(v));
     };
 
     for (const tt_vdf_pair &p : tt_vdf_parse_kv(text)) {

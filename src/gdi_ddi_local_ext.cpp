@@ -1649,7 +1649,16 @@ static WINAPI BOOL tt_GdiDciInitialize(HDC hdc)
     prune_stale_gdi_map(g_dci_initialized, G_DC);
     {
         tt::ScopedLock l(g_ddi_local_lock);
-        g_dci_initialized[hdc] = { dc_obj, ++g_dci_seq };
+        auto it = g_dci_initialized.find(hdc);
+        if (it == g_dci_initialized.end()) {
+            if (!tt::try_hash_insert_probe(g_dci_initialized)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_dci_initialized.emplace(hdc, dci_dc_entry{ dc_obj, ++g_dci_seq });
+        } else {
+            it->second = { dc_obj, ++g_dci_seq };
+        }
         __atomic_store_n(&g_ddi_has_dc, 1u, __ATOMIC_RELEASE);
     }
     return TRUE;
@@ -2716,8 +2725,21 @@ static WINAPI BOOL tt_GdiAssociateObject(HGDIOBJ hobj, ULONG_PTR hAssoc)
     prune_stale_gdi_map(g_obj_assoc, 0);
     {
         tt::ScopedLock l(g_ddi_local_lock);
-        if (hAssoc) { g_obj_assoc[hobj] = { live, hAssoc }; __atomic_store_n(&g_ddi_has_obj, 1u, __ATOMIC_RELEASE); }
-        else g_obj_assoc.erase(hobj);
+        if (hAssoc) {
+            auto it = g_obj_assoc.find(hobj);
+            if (it == g_obj_assoc.end()) {
+                if (!tt::try_hash_insert_probe(g_obj_assoc)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                g_obj_assoc.emplace(hobj, obj_assoc_entry{ live, hAssoc });
+            } else {
+                it->second = { live, hAssoc };
+            }
+            __atomic_store_n(&g_ddi_has_obj, 1u, __ATOMIC_RELEASE);
+        } else {
+            g_obj_assoc.erase(hobj);
+        }
     }
     return TRUE;
 }
@@ -2943,7 +2965,15 @@ static WINAPI BOOL tt_GdiSetAttrs(HDC hdc)
     prune_stale_gdi_map(g_dc_cache_state, G_DC);
     {
         tt::ScopedLock l(g_ddi_local_lock);
-        auto &e = g_dc_cache_state[hdc];
+        auto it = g_dc_cache_state.find(hdc);
+        if (it == g_dc_cache_state.end()) {
+            if (!tt::try_hash_insert_probe(g_dc_cache_state)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            it = g_dc_cache_state.emplace(hdc, dc_cache_entry{}).first;
+        }
+        auto &e = it->second;
         __atomic_store_n(&g_ddi_has_dc, 1u, __ATOMIC_RELEASE);
         e.obj = dc_obj;
         e.attrs_dirty = false;
@@ -2977,7 +3007,15 @@ static WINAPI BOOL tt_GdiSetServerAttr(HDC hdc, void *pAttr)
     prune_stale_gdi_map(g_dc_cache_state, G_DC);
     {
         tt::ScopedLock l(g_ddi_local_lock);
-        auto &e = g_dc_cache_state[hdc];
+        auto it = g_dc_cache_state.find(hdc);
+        if (it == g_dc_cache_state.end()) {
+            if (!tt::try_hash_insert_probe(g_dc_cache_state)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            it = g_dc_cache_state.emplace(hdc, dc_cache_entry{}).first;
+        }
+        auto &e = it->second;
         __atomic_store_n(&g_ddi_has_dc, 1u, __ATOMIC_RELEASE);
         e.obj = dc_obj;
         e.server_attr = pAttr;

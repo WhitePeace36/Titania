@@ -1142,7 +1142,15 @@ std::string canonical_db_key(const std::string &unix_path)
 bool db_lock_acquire(const std::string &key, bool write)
 {
     tt::ScopedLock lk(g_db_lock_mu);
-    DbLockCounts &c = g_db_locks[key];
+    auto it = g_db_locks.find(key);
+    if (it == g_db_locks.end()) {
+        size_t extra = 0;
+        if (!tt::checked_add(key.size(), (size_t)1u, &extra) ||
+            !tt::try_hash_insert_probe(g_db_locks, extra))
+            return false;
+        it = g_db_locks.emplace(key, DbLockCounts{}).first;
+    }
+    DbLockCounts &c = it->second;
     if (write) {
         if (c.readers > 0 || c.writers > 0) return false;
         c.writers++;

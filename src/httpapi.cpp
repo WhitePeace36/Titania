@@ -999,15 +999,19 @@ bool normalize_abs_path(const std::string &raw_path, std::string &norm_out)
 }
 
 /* Returns matched path length (> 0) if prefix matches req_path (without query), or 0 if no match. */
-size_t match_path_prefix(const std::string &prefix_lower, const std::string &req_path_lower)
+size_t match_path_prefix(const std::string &prefix_lower, const std::string &req_path)
 {
-    if (req_path_lower.empty() || req_path_lower[0] != '/') return 0;
+    if (req_path.empty() || req_path[0] != '/') return 0;
     if (prefix_lower == "/") return 1;
     /* prefix_lower ends with '/'; strip trailing slash for segment-boundary check */
     size_t base_len = prefix_lower.size() - 1;
-    if (req_path_lower.size() < base_len) return 0;
-    if (memcmp(req_path_lower.data(), prefix_lower.data(), base_len) != 0) return 0;
-    if (req_path_lower.size() == base_len || req_path_lower[base_len] == '/')
+    if (req_path.size() < base_len) return 0;
+    for (size_t i = 0; i < base_len; i++) {
+        unsigned char c = (unsigned char)req_path[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        if (c != (unsigned char)prefix_lower[i]) return 0;
+    }
+    if (req_path.size() == base_len || req_path[base_len] == '/')
         return prefix_lower.size();
     return 0;
 }
@@ -3023,7 +3027,7 @@ HttpUrlReg *route_request_locked(const HttpConn *conn, bool &matched_inactive)
 {
     matched_inactive = false;
     const std::string &req_host = conn->req_canon_host;
-    std::string req_path_lower = to_lower_ascii(conn->req_norm_path);
+    const std::string &req_path = conn->req_norm_path;
 
     HttpUrlReg *best = nullptr;
     int best_tier = -1;       /* 2 = '+', 1 = exact, 0 = '*' */
@@ -3043,7 +3047,7 @@ HttpUrlReg *route_request_locked(const HttpConn *conn, bool &matched_inactive)
             tier = 0;
         }
 
-        size_t plen = match_path_prefix(u->url.path_lower, req_path_lower);
+        size_t plen = match_path_prefix(u->url.path_lower, req_path);
         if (!plen) continue;
 
         if (tier > best_tier || (tier == best_tier && plen > best_plen)) {

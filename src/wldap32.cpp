@@ -3129,7 +3129,15 @@ static ULONG session_transact(LdapSession *s, ULONG msgid, const std::vector<uin
     } request{ s, msgid };
     ULONG rc = session_send_request_locked(s, msgid, wire, op, false, deadline, interval_ms);
     if (rc != LDAP_SUCCESS) return rc;
-    LdapWaiter &waiter = s->waiting[msgid];
+    auto wit = s->waiting.find(msgid);
+    if (wit == s->waiting.end()) {
+        if (!tt::try_alloc_probe(sizeof(decltype(s->waiting)::value_type) + 64u)) {
+            set_ldap_err(&s->pub, LDAP_NO_MEMORY);
+            return LDAP_NO_MEMORY;
+        }
+        wit = s->waiting.try_emplace(msgid).first;
+    }
+    LdapWaiter &waiter = wit->second;
 
     LDAPMessage_ *head = nullptr, *tail = nullptr;
     for (bool last = false; !last;) {

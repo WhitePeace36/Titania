@@ -495,9 +495,9 @@ static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszF
         return FALSE;
     }
     std::u16string res_str, file_str, cur_str;
-    if (!tt_read_guest_wstr(lpszFontRes, res_str, 32768) ||
-        !tt_read_guest_wstr(lpszFontFile, file_str, 32768) ||
-        !tt_read_guest_wstr(lpszCurrentPath, cur_str, 32768, true)) {
+    if (!tt_read_guest_wstr(lpszFontRes, res_str) ||
+        !tt_read_guest_wstr(lpszFontFile, file_str) ||
+        !tt_read_guest_wstr(lpszCurrentPath, cur_str, SIZE_MAX, true)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -547,9 +547,9 @@ static WINAPI BOOL tt_CreateScalableFontResourceA(DWORD fdwHidden, LPCSTR lpszFo
 {
     if (!lpszFontRes || !lpszFontFile) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ra, fa, pa;
-    if (!tt_read_guest_astr(lpszFontRes, ra, 32768) ||
-        !tt_read_guest_astr(lpszFontFile, fa, 32768) ||
-        !tt_read_guest_astr(lpszCurrentPath, pa, 32768, true)) {
+    if (!tt_read_guest_astr(lpszFontRes, ra) ||
+        !tt_read_guest_astr(lpszFontFile, fa) ||
+        !tt_read_guest_astr(lpszCurrentPath, pa, SIZE_MAX, true)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
@@ -726,8 +726,8 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
 static WINAPI HANDLE tt_GdiGetSpoolFileHandle(LPWSTR pwszPrinterName, void *pDevmode, LPWSTR pwszDocName)
 {
     std::u16string printer, doc;
-    if (!tt_read_guest_wstr(pwszPrinterName, printer, 32768, true) ||
-        !tt_read_guest_wstr(pwszDocName, doc, 32768, true)) {
+    if (!tt_read_guest_wstr(pwszPrinterName, printer, SIZE_MAX, true) ||
+        !tt_read_guest_wstr(pwszDocName, doc, SIZE_MAX, true)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return nullptr;
     }
@@ -898,7 +898,7 @@ static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buff
         return FALSE;
     }
     std::u16string name_s;
-    if (!tt_read_guest_wstr(name, name_s, 32768)) {
+    if (!tt_read_guest_wstr(name, name_s)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }

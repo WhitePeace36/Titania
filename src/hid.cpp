@@ -2445,7 +2445,9 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
                         *ev_ji = js[i];
                         ev_joy_id = js[i].id;
                         tt::ScopedLock l(devs_lock);
-                        evdev_joy_ids[di] = ev_joy_id;
+                        auto eit = evdev_joy_ids.find(di);
+                        if (eit != evdev_joy_ids.end()) eit->second = ev_joy_id;
+                        else if (tt::try_hash_insert_probe(evdev_joy_ids)) evdev_joy_ids.emplace(di, ev_joy_id);
                         break;
                     }
                 }

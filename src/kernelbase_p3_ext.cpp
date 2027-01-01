@@ -1951,7 +1951,42 @@ static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey
             if (tit->second.empty()) ctx->tree.erase(tit);
         }
     } else {
-        ctx->tree[tk][nk][lang] = std::move(payload);
+        using LangMap = std::map<WORD, ResBytes>;
+        using NameMap = std::map<ResIdKey, LangMap>;
+        constexpr size_t kTypeNode = sizeof(decltype(ctx->tree)::value_type) + 64u;
+        constexpr size_t kNameNode = sizeof(NameMap::value_type) + 64u;
+        constexpr size_t kLangNode = sizeof(LangMap::value_type) + 64u;
+        auto tit = ctx->tree.find(tk);
+        if (tit == ctx->tree.end()) {
+            if (!tt::try_alloc_probe(kTypeNode + kNameNode + kLangNode)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            tit = ctx->tree.emplace(std::move(tk), NameMap{}).first;
+            auto nit = tit->second.emplace(std::move(nk), LangMap{}).first;
+            nit->second.emplace(lang, std::move(payload));
+        } else {
+            auto nit = tit->second.find(nk);
+            if (nit == tit->second.end()) {
+                if (!tt::try_alloc_probe(kNameNode + kLangNode)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                nit = tit->second.emplace(std::move(nk), LangMap{}).first;
+                nit->second.emplace(lang, std::move(payload));
+            } else {
+                auto lit = nit->second.find(lang);
+                if (lit != nit->second.end()) {
+                    lit->second = std::move(payload);
+                } else {
+                    if (!tt::try_alloc_probe(kLangNode)) {
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                        return FALSE;
+                    }
+                    nit->second.emplace(lang, std::move(payload));
+                }
+            }
+        }
     }
     return TRUE;
 }
@@ -3079,14 +3114,39 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
         load_intl_reg_overrides_once();
     DWORD ulcid = tt_nls_lcid(tt_nls_user());
     bool is_user = (lcid == 0 || lcid == 0x0400u || lcid == ulcid);
+    uint64_t keys[3];
+    std::u16string vals[3];
+    int nkeys = 0;
+    keys[nkeys++] = ((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu);
+    if (is_user && lcid != 0x0400u)
+        keys[nkeys++] = ((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu);
+    if (is_user && lcid != ulcid)
+        keys[nkeys++] = ((uint64_t)ulcid << 32) | (uint64_t)(lctype & 0xFFFFu);
+    for (int i = 0; i < nkeys; i++) {
+        if (!tt::try_str_reserve(vals[i], wdata.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        vals[i] = wdata;
+    }
     {
         tt::ScopedLock lk(g_locale_ov_lock);
-        uint64_t key = ((uint64_t)lcid << 32) | (uint64_t)(lctype & 0xFFFFu);
-        g_locale_overrides[key] = wdata;
-        if (is_user && lcid != 0x0400u)
-            g_locale_overrides[((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu)] = wdata;
-        if (is_user && lcid != ulcid)
-            g_locale_overrides[((uint64_t)ulcid << 32) | (uint64_t)(lctype & 0xFFFFu)] = wdata;
+        size_t missing = 0;
+        for (int i = 0; i < nkeys; i++) {
+            if (g_locale_overrides.find(keys[i]) == g_locale_overrides.end()) missing++;
+        }
+        if (missing > 0) {
+            size_t extra_nodes = (missing - 1u) * (sizeof(decltype(g_locale_overrides)::value_type) + 64u);
+            if (!tt::try_hash_insert_probe(g_locale_overrides, extra_nodes)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+        }
+        for (int i = 0; i < nkeys; i++) {
+            auto it = g_locale_overrides.find(keys[i]);
+            if (it != g_locale_overrides.end()) it->second = std::move(vals[i]);
+            else g_locale_overrides.emplace(keys[i], std::move(vals[i]));
+        }
         __atomic_fetch_or(&g_override_lctype_mask, 1ULL << idx, __ATOMIC_RELEASE);
         __atomic_store_n(&g_locale_ov_state, 2, __ATOMIC_RELEASE);
     }

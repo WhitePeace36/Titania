@@ -238,9 +238,9 @@ static WINAPI DWORD tt_DsBindWithSpnExW(LPCWSTR domain_controller, LPCWSTR dns_d
     *ph_ds = nullptr;
 
     std::u16string tmp;
-    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 32768)) return ERR_NOACCESS_;
-    if (dns_domain && !tt_probe_copy_wstr(dns_domain, tmp, 32768)) return ERR_NOACCESS_;
-    if (spn && !tt_probe_copy_wstr(spn, tmp, 32768)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp)) return ERR_NOACCESS_;
+    if (dns_domain && !tt_probe_copy_wstr(dns_domain, tmp)) return ERR_NOACCESS_;
+    if (spn && !tt_probe_copy_wstr(spn, tmp)) return ERR_NOACCESS_;
 
     /* Standalone workstation: no Active Directory Domain Controller */
     return ERR_NO_SUCH_DOMAIN_;
@@ -270,8 +270,8 @@ static WINAPI DWORD tt_DsReadNgcKeyW(LPCWSTR domain_controller, LPCWSTR account,
         *pcb_key = 0u;
     }
     std::u16string tmp;
-    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 32768)) return ERR_NOACCESS_;
-    if (!tt_probe_copy_wstr(account, tmp, 32768)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp)) return ERR_NOACCESS_;
+    if (!tt_probe_copy_wstr(account, tmp)) return ERR_NOACCESS_;
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     return ERR_NO_SUCH_DOMAIN_;
 }
@@ -282,8 +282,8 @@ static WINAPI DWORD tt_DsWriteNgcKeyW(LPCWSTR domain_controller, LPCWSTR account
     SaveLastError save_le;
     if (!account) return ERR_INVALID_PARAMETER_;
     std::u16string tmp;
-    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp, 32768)) return ERR_NOACCESS_;
-    if (!tt_probe_copy_wstr(account, tmp, 32768)) return ERR_NOACCESS_;
+    if (domain_controller && !tt_probe_copy_wstr(domain_controller, tmp)) return ERR_NOACCESS_;
+    if (!tt_probe_copy_wstr(account, tmp)) return ERR_NOACCESS_;
     if (tmp.empty()) return ERR_INVALID_PARAMETER_;
     if (cb_key > 0u) {
         if (!pb_key) return ERR_INVALID_PARAMETER_;
@@ -1258,7 +1258,7 @@ static WINAPI NTSTATUS tt_OpenRegKey(HKEY *ph_key, const WCHAR *wsz_path,
     *ph_key = nullptr;
 
     std::u16string path;
-    if (!tt_probe_copy_wstr(wsz_path, path, 32768)) return ST_ACCESS_VIOLATION_;
+    if (!tt_probe_copy_wstr(wsz_path, path)) return ST_ACCESS_VIOLATION_;
     if (path.empty()) return ST_INVALID_PARAMETER_;
 
     std::u16string nt_path;
@@ -1504,7 +1504,7 @@ static BOOL check_appcompat_cache_impl(LPCWSTR app_name, HANDLE file_handle,
     }
     std::u16string name;
     if (app_name) {
-        if (!tt_probe_copy_wstr(app_name, name, 32768)) {
+        if (!tt_probe_copy_wstr(app_name, name)) {
             tt_set_last_error(ERR_NOACCESS_);
             return FALSE;
         }
@@ -1555,7 +1555,7 @@ static WINAPI BOOL tt_BaseUpdateAppcompatCache(LPCWSTR app_name, HANDLE file_han
         return FALSE;
     }
     std::u16string name;
-    if (!tt_probe_copy_wstr(app_name, name, 32768)) {
+    if (!tt_probe_copy_wstr(app_name, name)) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
@@ -1631,7 +1631,7 @@ static WINAPI ULONG_PTR tt_BaseDllMapResourceIdW(LPCWSTR lp_id)
 {
     if ((uintptr_t)lp_id < 0x10000u) return (ULONG_PTR)lp_id;
     std::u16string s;
-    if (!tt_probe_copy_wstr(lp_id, s, 32768)) {
+    if (!tt_probe_copy_wstr(lp_id, s)) {
         tt_set_last_error(ERR_NOACCESS_);
         return (ULONG_PTR)-1;
     }
@@ -1750,7 +1750,7 @@ static WINAPI WCHAR *tt_BaseGetProcessDllPath(LPCWSTR lp_path, const void *reser
     (void)reserved;
     std::u16string extra;
     if (lp_path) {
-        if (!tt_probe_copy_wstr(lp_path, extra, 32768)) {
+        if (!tt_probe_copy_wstr(lp_path, extra)) {
             tt_set_last_error(ERR_NOACCESS_);
             return nullptr;
         }
@@ -1775,7 +1775,7 @@ static WINAPI WCHAR *tt_BaseGetProcessExePath(LPCWSTR lp_name)
 {
     if (lp_name) {
         std::u16string tmp;
-        if (!tt_probe_copy_wstr(lp_name, tmp, 32768)) {
+        if (!tt_probe_copy_wstr(lp_name, tmp)) {
             tt_set_last_error(ERR_NOACCESS_);
             return nullptr;
         }
@@ -2121,7 +2121,7 @@ static WINAPI BOOL tt_GetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         return FALSE;
     }
     std::string name;
-    if (!tt_probe_copy_astr(attr_name, name, 32768)) {
+    if (!tt_probe_copy_astr(attr_name, name)) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }

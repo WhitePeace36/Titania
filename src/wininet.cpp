@@ -11433,8 +11433,8 @@ static WINAPI DWORD tt_AppCacheCreateAndCommitFile(void *h, const WCHAR *src_fil
     AppCacheHandleObj *obj = ac_get(h);
     if (!obj) return ERROR_INVALID_HANDLE;
     std::string sf, u;
-    if (!src_file || !inet_safe_wstr(src_file, sf, 4096) || sf.empty() ||
-        !url || !inet_safe_wstr(url, u, 4096) || u.empty() ||
+    if (!src_file || !inet_safe_wstr(src_file, sf, SIZE_MAX) || sf.empty() ||
+        !url || !inet_safe_wstr(url, u, SIZE_MAX) || u.empty() ||
         (hdr_len && (!hdrs || !tt_mem_readable(hdrs, hdr_len)))) {
         ac_release(obj); return ERROR_INVALID_PARAMETER;
     }

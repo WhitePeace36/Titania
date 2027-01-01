@@ -523,10 +523,18 @@ public:
     }
     HRESULT WINAPI BeginRegisterTopologyWorkQueuesWithMMCSS(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
+        std::u16string def_cls;
+        if (!tt::try_str_reserve(def_cls, 8u)) return E_OUTOFMEMORY;
+        def_cls.assign(u"Playback", 8u);
         {
             tt::ScopedLock l(lock_);
-            Entry &e = topo_queues_[0];
-            if (e.cls.empty()) e.cls = u"Playback";
+            auto it = topo_queues_.find(0);
+            if (it == topo_queues_.end()) {
+                if (!tt::try_alloc_probe(sizeof(decltype(topo_queues_)::value_type) + 64u)) return E_OUTOFMEMORY;
+                it = topo_queues_.emplace(0, Entry{}).first;
+            }
+            Entry &e = it->second;
+            if (e.cls.empty()) e.cls = std::move(def_cls);
             if (!e.task_id) e.task_id = next_task_id_++;
         }
         return fire_async(cb, state, nullptr, S_OK);

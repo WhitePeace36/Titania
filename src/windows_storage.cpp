@@ -3206,7 +3206,15 @@ struct StorageItemAccessListObj final : IStorageItemAccessList_ws {
         {
             tt::ScopedLock lk(mu);
             for (const auto &kv : entries) {
-                if (lower_u16(kv.second.path) == lp) { allowed = 1; break; }
+                const auto &p = kv.second.path;
+                if (p.size() != lp.size()) continue;
+                bool eq = true;
+                for (size_t i = 0; i < p.size(); i++) {
+                    char16_t c = p[i];
+                    if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+                    if (c != lp[i]) { eq = false; break; }
+                }
+                if (eq) { allowed = 1; break; }
             }
         }
         *value = allowed;

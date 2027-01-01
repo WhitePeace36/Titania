@@ -909,7 +909,7 @@ public:
         {
             tt::ScopedLock l(mu);
             cur_fmt = fmt;
-            snap.reserve(items.size());
+            if (!tt::try_vec_grow(snap, items.size())) return E_OUTOFMEMORY;
             for (ItemRef *r : items) { r->retain(); snap.push_back(r); }
         }
         struct SnapDrop {

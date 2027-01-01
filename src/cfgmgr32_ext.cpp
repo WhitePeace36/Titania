@@ -1601,8 +1601,9 @@ CONFIGRET get_hw_prof_flags_impl(const std::u16string &inst_id, ULONG profile, U
     if (inst_id.empty()) return CR_INVALID_DEVICE_ID;
     if (profile > MAX_CONFIG_VALUE) return CR_INVALID_DATA;
     ULONG eff_prof = profile ? profile : 1;
+    HwProfKey_ key{ eff_prof, upper_u16(inst_id) };
     tt::ScopedLock l(g_state_lock);
-    auto it = g_hwprof_flags.find({ eff_prof, upper_u16(inst_id) });
+    auto it = g_hwprof_flags.find(key);
     ULONG val = (it != g_hwprof_flags.end()) ? it->second : 0;
     l.unlock();
     *pulValue = val;
@@ -1617,8 +1618,8 @@ CONFIGRET set_hw_prof_flags_impl(const std::u16string &inst_id, ULONG config, UL
     if (config > MAX_CONFIG_VALUE) return CR_INVALID_DATA;
     if (ulValue & ~CSCONFIGFLAG_BITS) return CR_INVALID_DATA;
     ULONG eff_prof = config ? config : 1;
-    tt::ScopedLock l(g_state_lock);
     HwProfKey_ key{ eff_prof, upper_u16(inst_id) };
+    tt::ScopedLock l(g_state_lock);
     auto it = g_hwprof_flags.find(key);
     if (ulValue == 0) {
         if (it != g_hwprof_flags.end()) g_hwprof_flags.erase(it);

@@ -3492,12 +3492,21 @@ HRESULT ftm_marshal_interface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx
     }
     hr = write_all(st, &d, sizeof d);
     if (hr < 0) { itf_undo.end(); safe_release(itf); return hr; }
+    bool tracked = false;
     {
         tt::ScopedLock l(ftm_lock);
         ftm_sweep_dirty_locked();
-        auto &e = ftm_entries[{ itf, flags }];
-        e.count++;
+        FtmKey fk{ itf, flags };
+        auto it = ftm_entries.find(fk);
+        if (it != ftm_entries.end()) {
+            it->second.count++;
+            tracked = true;
+        } else if (tt::try_hash_insert_probe(ftm_entries)) {
+            ftm_entries.emplace(fk, FtmEntry{}).first->second.count++;
+            tracked = true;
+        }
     }
+    if (!tracked) { itf_undo.end(); safe_release(itf); return E_OUTOFMEMORY; }
     itf_undo.end();
     if (flags & MSHLFLAGS_TABLEWEAK) safe_release(itf);   /* the data holds a reference, except weak */
     return S_OK;

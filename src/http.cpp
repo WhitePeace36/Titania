@@ -1064,7 +1064,13 @@ struct RespTmoMap {
     void set(const tt_http_req *r, long ms)
     {
         pthread_mutex_lock(&mu);
-        if (ms > 0) map[r] = ms; else map.erase(r);
+        if (ms > 0) {
+            auto it = map.find(r);
+            if (it != map.end()) it->second = ms;
+            else if (tt::try_hash_insert_probe(map)) map.emplace(r, ms);
+        } else {
+            map.erase(r);
+        }
         pthread_mutex_unlock(&mu);
     }
     long get(const tt_http_req *r)
@@ -1090,8 +1096,13 @@ struct HttpProtoMap {
     void set_enabled(const tt_http_req *r, DWORD flags)
     {
         pthread_mutex_lock(&mu);
-        if (flags) map[r] = { flags, 0 };
-        else map.erase(r);
+        if (flags) {
+            auto it = map.find(r);
+            if (it != map.end()) it->second = { flags, 0 };
+            else if (tt::try_hash_insert_probe(map)) map.emplace(r, Entry{ flags, 0 });
+        } else {
+            map.erase(r);
+        }
         pthread_mutex_unlock(&mu);
     }
     DWORD get_enabled(const tt_http_req *r)
@@ -1107,7 +1118,7 @@ struct HttpProtoMap {
         pthread_mutex_lock(&mu);
         auto it = map.find(r);
         if (it != map.end()) it->second.used = used;
-        else if (used) map[r] = { 0u, used };
+        else if (used && tt::try_hash_insert_probe(map)) map.emplace(r, Entry{ 0u, used });
         pthread_mutex_unlock(&mu);
     }
     DWORD get_used(const tt_http_req *r)
@@ -1339,7 +1350,15 @@ struct HostSlots {
             bool c;
             { tt::ScopedLock rl(r->mu); c = r->cancel; }
             if (c || tt_process_only_exiter()) return 0;
-            Origin &o = origins[origin];
+            auto oit = origins.find(origin);
+            if (oit == origins.end()) {
+                size_t extra = 0;
+                if (!tt::checked_add(origin.size(), (size_t)1u, &extra) ||
+                    !tt::try_hash_insert_probe(origins, extra))
+                    return 0;
+                oit = origins.emplace(origin, Origin{}).first;
+            }
+            Origin &o = oit->second;
             if (o.active < limit) {
                 o.active++;
                 return 1;
@@ -1356,12 +1375,27 @@ struct HostSlots {
         Waiter *w = new (std::nothrow) Waiter{ r, limit };
         if (!w) return 0;
         w->owner = this;
+        if (!tt::try_str_reserve(w->origin, origin.size())) {
+            pthread_cond_destroy(&w->cv);
+            delete w;
+            return 0;
+        }
         w->origin = origin;
         tt::UnwindUndo waiter_undo(w, waiter_at_end, /*at_end=*/true);
         int rc = 0;
         {
             tt::ScopedLock lk(mu);
-            Origin &o = origins[origin];
+            auto oit = origins.find(origin);
+            if (oit == origins.end()) {
+                size_t extra = 0;
+                if (!tt::checked_add(origin.size(), (size_t)1u, &extra) ||
+                    !tt::try_hash_insert_probe(origins, extra)) {
+                    waiter_undo.end();
+                    goto oom_out;
+                }
+                oit = origins.emplace(origin, Origin{}).first;
+            }
+            Origin &o = oit->second;
             for (;;) {
                 bool c;
                 { tt::ScopedLock rl(r->mu); c = r->cancel; }
@@ -1389,6 +1423,7 @@ struct HostSlots {
             if (o.active == 0 && !o.head) origins.erase(origin);
             waiter_undo.end();
         }
+    oom_out:
         pthread_cond_destroy(&w->cv);
         delete w;
         if (rc < 0) {

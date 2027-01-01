@@ -1141,10 +1141,10 @@ template <unsigned V> HRESULT compile2_impl(const void *data, SIZE_T size, const
     auto *gst = new (std::nothrow) guest_include_state();
     if (!gst) return E_OUTOFMEMORY_;
     gst->inner = (inc && inc != STANDARD_INCLUDE) ? inc : nullptr;
-    if (!target || !tt_read_guest_astr(target, gst->target_copy, 256)) { delete gst; return E_INVALIDARG_; }
+    if (!target || !tt_read_guest_astr(target, gst->target_copy)) { delete gst; return E_INVALIDARG_; }
     if (!data) { delete gst; return size ? D3DERR_INVALIDCALL_ : E_FAIL_; }
-    if (file && !tt_read_guest_astr(file, gst->file_copy, 32768)) { delete gst; return E_INVALIDARG_; }
-    if (entry && !tt_read_guest_astr(entry, gst->entry_copy, 4096)) { delete gst; return E_INVALIDARG_; }
+    if (file && !tt_read_guest_astr(file, gst->file_copy)) { delete gst; return E_INVALIDARG_; }
+    if (entry && !tt_read_guest_astr(entry, gst->entry_copy)) { delete gst; return E_INVALIDARG_; }
     if (!snapshot_macros(defs, gst->def_strs, gst->def_copy)) { delete gst; return E_INVALIDARG_; }
     HRESULT snap_hr = E_INVALIDARG_;
     if (!snapshot_guest_bytes(data, size, gst->data_snap, &snap_hr)) { delete gst; return snap_hr; }
@@ -1216,7 +1216,7 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     auto *gst = new (std::nothrow) guest_include_state();
     if (!gst) return E_OUTOFMEMORY_;
     gst->inner = (inc && inc != STANDARD_INCLUDE) ? inc : nullptr;
-    if (file && !tt_read_guest_astr(file, gst->file_copy, 32768)) { delete gst; return E_INVALIDARG_; }
+    if (file && !tt_read_guest_astr(file, gst->file_copy)) { delete gst; return E_INVALIDARG_; }
     if (!snapshot_macros(defs, gst->def_strs, gst->def_copy)) { delete gst; return E_INVALIDARG_; }
     HRESULT snap_hr = E_INVALIDARG_;
     if (!snapshot_guest_bytes(d, n, gst->data_snap, &snap_hr)) { delete gst; return snap_hr; }
@@ -1521,7 +1521,7 @@ struct refl11 final : tt::Com<refl11, ShaderRefl> {
     {
         std::string nc;
         if (n) {
-            if (!tt_read_guest_astr(n, nc, 4096)) return in->GetConstantBufferByName("");
+            if (!tt_read_guest_astr(n, nc)) return in->GetConstantBufferByName("");
             n = nc.c_str();
         }
         ShaderReflCB *c = cb_named(n);
@@ -1538,7 +1538,7 @@ struct refl11 final : tt::Com<refl11, ShaderRefl> {
     HRESULT WINAPI GetResourceBindingDescByName(const char *n, void *d) override
     {
         std::string nc;
-        if (!d || !tt_mem_writable(d, BIND_DESC11) || !n || !tt_read_guest_astr(n, nc, 4096)) return E_INVALIDARG_;
+        if (!d || !tt_mem_writable(d, BIND_DESC11) || !n || !tt_read_guest_astr(n, nc)) return E_INVALIDARG_;
         shader_desc sd{};
         if (in->GetDesc(&sd) < 0) return E_FAIL_;
         for (UINT i = 0; i < sd.BoundResources; i++) {
@@ -1602,7 +1602,7 @@ struct refl11 final : tt::Com<refl11, ShaderRefl> {
     {
         std::string nc;
         if (n) {
-            if (!tt_read_guest_astr(n, nc, 4096)) return in->GetVariableByName("");
+            if (!tt_read_guest_astr(n, nc)) return in->GetVariableByName("");
             n = nc.c_str();
         }
         ShaderReflVar *v = var_named(n);
@@ -1705,7 +1705,7 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
     auto *ctx = new (std::nothrow) CompileFileCtx();
     if (!ctx) return E_OUTOFMEMORY;
     tt::UnwindUndo ctx_undo(ctx, [](void *p) { delete static_cast<CompileFileCtx *>(p); });
-    if (!tt_read_guest_wstr(file, ctx->wfile, 32768)) { ctx_undo.end(); delete ctx; return E_INVALIDARG_; }
+    if (!tt_read_guest_wstr(file, ctx->wfile)) { ctx_undo.end(); delete ctx; return E_INVALIDARG_; }
     DWORD e = 0;
     if (!read_file(ctx->wfile, ctx->src, &e)) { ctx_undo.end(); delete ctx; return hr_from_win32(e); }
     {
@@ -1839,7 +1839,7 @@ static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
     if (!file) return E_INVALIDARG_;
     if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     std::u16string wfile;
-    if (!tt_read_guest_wstr(file, wfile, 32768)) return E_INVALIDARG_;
+    if (!tt_read_guest_wstr(file, wfile)) return E_INVALIDARG_;
     tt::TryBuf data;
     DWORD e = 0;
     if (!read_file(wfile, data, &e)) return hr_from_win32(e);
@@ -1860,7 +1860,7 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
     if (!blob || !file) return E_INVALIDARG_;
     auto *wfile = new (std::nothrow) std::u16string();
     if (!wfile) return E_OUTOFMEMORY_;
-    if (!tt_read_guest_wstr(file, *wfile, 32768)) { delete wfile; return E_INVALIDARG_; }
+    if (!tt_read_guest_wstr(file, *wfile)) { delete wfile; return E_INVALIDARG_; }
     if (!tt_probe_com_slots(blob, { 3, 4 }, false)) { delete wfile; return E_INVALIDARG_; }
     void *ptr = nullptr;
     SIZE_T sz = 0;
@@ -2335,7 +2335,7 @@ static WINAPI HRESULT tt_D3DDisassembleRegion(const void *src, SIZE_T src_size, 
     }
     if (!src || src_size < 32) return E_INVALIDARG_;
     std::string cmt;
-    if (comments && !tt_read_guest_astr(comments, cmt, 65536)) return E_INVALIDARG_;
+    if (comments && !tt_read_guest_astr(comments, cmt)) return E_INVALIDARG_;
 
     DxbcBuf snap;
     if (snapshot_dxbc(src, src_size, snap, nullptr, E_INVALIDARG_) < 0) return E_INVALIDARG_;
@@ -2394,7 +2394,7 @@ bool tb_chr(tt::TryBuf &dst, char c) { return dst.append(&c, 1); }
 bool append_effect_str(tt::TryBuf &dst, const char *s, const char *fallback)
 {
     std::string out;
-    if (s && tt_read_guest_astr(s, out, 4096)) return dst.append(out.data(), out.size());
+    if (s && tt_read_guest_astr(s, out)) return dst.append(out.data(), out.size());
     return tb_str(dst, fallback);
 }
 
@@ -2595,7 +2595,7 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
                 !tb_chr(text, ' ') || !append_effect_str(text, vd.Name, "<unnamed>"))
                 return finish(E_OUTOFMEMORY_);
             std::string sem;
-            if (vd.Semantic && tt_read_guest_astr(vd.Semantic, sem, 4096) && !sem.empty()) {
+            if (vd.Semantic && tt_read_guest_astr(vd.Semantic, sem) && !sem.empty()) {
                 if (!tb_str(text, " : ") || !text.append(sem.data(), sem.size())) return finish(E_OUTOFMEMORY_);
             }
             if (!tb_str(text, ";\n")) return finish(E_OUTOFMEMORY_);

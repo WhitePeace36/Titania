@@ -3092,7 +3092,12 @@ static void placement_note_max_pos(tt_window *w, const RECT &wr, const RECT &mr)
     if (!w) return;
     pthread_mutex_lock(&placement_lock);
     if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&placement_lock); return; }
-    placement_extra &st = placement_map[w->hwnd];
+    auto it = placement_map.find(w->hwnd);
+    if (it == placement_map.end()) {
+        if (!tt::try_hash_insert_probe(placement_map)) { pthread_mutex_unlock(&placement_lock); return; }
+        it = placement_map.emplace(w->hwnd, placement_extra{}).first;
+    }
+    placement_extra &st = it->second;
     if (wr.left == mr.left && wr.top == mr.top && wr.right == mr.right && wr.bottom == mr.bottom) {
         st.has_max_pos = false;
     } else {
@@ -3116,7 +3121,11 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int 
     if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&placement_lock); return; }
     auto it = placement_map.find(w->hwnd);
     if (w->minimized) {
-        placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
+        if (it == placement_map.end()) {
+            if (!tt::try_hash_insert_probe(placement_map)) { pthread_mutex_unlock(&placement_lock); return; }
+            it = placement_map.emplace(w->hwnd, placement_extra{}).first;
+        }
+        placement_extra &st = it->second;
         if (!tt_is_child(w)) {
             st.min_pos = (POINT){ -32000, -32000 };
             st.has_min_pos = true;
@@ -3124,7 +3133,11 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int 
         }
         if (!was_min && !was_max) st.flags &= ~2u;   /* minimizing from normal clears WPF_RESTORETOMAXIMIZED */
     } else if (w->maximized) {
-        placement_extra &st = (it != placement_map.end()) ? it->second : placement_map[w->hwnd];
+        if (it == placement_map.end()) {
+            if (!tt::try_hash_insert_probe(placement_map)) { pthread_mutex_unlock(&placement_lock); return; }
+            it = placement_map.emplace(w->hwnd, placement_extra{}).first;
+        }
+        placement_extra &st = it->second;
         st.flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
         if (tt_is_child(w)) {
             RECT ins; frame_insets(w, &ins);
@@ -3214,33 +3227,45 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     if (wp.length != sizeof wp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     bool had_min_pos = false;
     bool destroyed = false;
+    bool oom = false;
     {
         pthread_mutex_lock(&placement_lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) {
             destroyed = true;
         } else {
-            placement_extra &st = placement_map[h];
-            had_min_pos = st.has_min_pos;
-            if (wp.flags & 1u /* WPF_SETMINPOSITION */) {
-                st.min_pos = wp.ptMinPosition;
-                st.has_min_pos = true;
-                if (tt_is_child(w)) st.flags |= 1u;
-                else st.flags &= ~1u;
-            } else {
-                st.flags &= ~1u;
-                st.has_min_pos = false;
+            auto it = placement_map.find(h);
+            if (it == placement_map.end()) {
+                if (!tt::try_hash_insert_probe(placement_map)) {
+                    oom = true;
+                } else {
+                    it = placement_map.emplace(h, placement_extra{}).first;
+                }
             }
-            if (tt_is_child(w)) {
-                st.max_pos = wp.ptMaxPosition;
-                st.has_max_pos = true;
-            } else if (w->maximized && !w->minimized && wp.showCmd == 3 /* SW_SHOWMAXIMIZED */) {
-                st.max_pos = wp.ptMaxPosition;
-                st.has_max_pos = (wp.ptMaxPosition.x != -1 || wp.ptMaxPosition.y != -1);
+            if (!oom) {
+                placement_extra &st = it->second;
+                had_min_pos = st.has_min_pos;
+                if (wp.flags & 1u /* WPF_SETMINPOSITION */) {
+                    st.min_pos = wp.ptMinPosition;
+                    st.has_min_pos = true;
+                    if (tt_is_child(w)) st.flags |= 1u;
+                    else st.flags &= ~1u;
+                } else {
+                    st.flags &= ~1u;
+                    st.has_min_pos = false;
+                }
+                if (tt_is_child(w)) {
+                    st.max_pos = wp.ptMaxPosition;
+                    st.has_max_pos = true;
+                } else if (w->maximized && !w->minimized && wp.showCmd == 3 /* SW_SHOWMAXIMIZED */) {
+                    st.max_pos = wp.ptMaxPosition;
+                    st.has_max_pos = (wp.ptMaxPosition.x != -1 || wp.ptMaxPosition.y != -1);
+                }
             }
         }
         pthread_mutex_unlock(&placement_lock);
     }
     if (destroyed) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (oom) { tt_set_last_error(8u /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     const RECT &r = wp.rcNormalPosition;
     if (!w->maximized && !w->minimized)
         tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);

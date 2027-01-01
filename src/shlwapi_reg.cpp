@@ -66,7 +66,7 @@ bool safe_to_w(const char *s, wstr &out)
     out.clear();
     if (!s) return true;
     std::string a;
-    if (!tt_read_guest_astr(s, a, 32768)) return false;
+    if (!tt_read_guest_astr(s, a)) return false;
     out = to_w(a.c_str());
     return true;
 }
@@ -220,7 +220,7 @@ HANDLE shell_key(DWORD flags, const WCHAR *sub, BOOL create)
     for (const char *c = subs[si]; *c; c++) path += (WCHAR)*c;
     if (sub) {
         std::u16string sub_s;
-        if (!tt_read_guest_wstr(sub, sub_s, 32768)) return nullptr;
+        if (!tt_read_guest_wstr(sub, sub_s)) return nullptr;
         if (!sub_s.empty()) { path += '\\'; path.append((const WCHAR *)sub_s.c_str(), sub_s.size()); }
     }
     HANDLE h = nullptr;
@@ -261,7 +261,7 @@ static WINAPI LONG tt_SHQueryValueExA(HANDLE k, const char *name, DWORD *res, DW
 static WINAPI LONG tt_SHSetValueW(HANDLE k, const WCHAR *sub, const WCHAR *v, DWORD t, const void *d, DWORD n)
 {
     std::u16string sub_s;
-    if (sub && !tt_read_guest_wstr(sub, sub_s, 32768)) return ERROR_INVALID_PARAMETER_;
+    if (sub && !tt_read_guest_wstr(sub, sub_s)) return ERROR_INVALID_PARAMETER_;
     Key key;
     LONG r = (sub && !sub_s.empty()) ? reg_create(k, (const WCHAR *)sub_s.c_str(), &key.h) : reg_open(k, nullptr, KEY_ALL_, &key.h);
     if (r) return r;
@@ -424,7 +424,7 @@ static WINAPI HRESULT tt_SKAllocValueW(DWORD flags, const WCHAR *sub, const WCHA
 static WINAPI BOOL tt_GetMIMETypeSubKeyW(const WCHAR *type, WCHAR *buf, DWORD len)
 {
     std::u16string type_s;
-    if (!type || !buf || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    if (!type || !buf || !tt_read_guest_wstr(type, type_s)) return FALSE;
     wstr k = mime_key((const WCHAR *)type_s.c_str());
     if (k.size() >= len) { if (len && tt_mem_writable(buf, sizeof(WCHAR))) *buf = 0; return FALSE; }
     if (!tt_probe_write_array(buf, k.size() + 1, sizeof(WCHAR))) return FALSE;
@@ -445,7 +445,7 @@ static WINAPI BOOL tt_GetMIMETypeSubKeyA(const char *type, char *buf, DWORD len)
 static WINAPI BOOL tt_RegisterMIMETypeForExtensionW(const WCHAR *ext, const WCHAR *type)
 {
     std::u16string ext_s, type_s;
-    if (!ext || !type || !tt_read_guest_wstr(ext, ext_s, 32768) || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    if (!ext || !type || !tt_read_guest_wstr(ext, ext_s) || !tt_read_guest_wstr(type, type_s)) return FALSE;
     return tt_SHSetValueW(HKCR_, (const WCHAR *)ext_s.c_str(), (const WCHAR *)u"Content Type", REG_SZ_,
                           (const WCHAR *)type_s.c_str(), (DWORD)(type_s.size() + 1) * 2) == ERROR_SUCCESS;
 }
@@ -458,7 +458,7 @@ static WINAPI BOOL tt_RegisterMIMETypeForExtensionA(const char *ext, const char 
 static WINAPI BOOL tt_UnregisterMIMETypeForExtensionW(const WCHAR *ext)
 {
     std::u16string ext_s;
-    if (!ext || !tt_read_guest_wstr(ext, ext_s, 32768)) return FALSE;
+    if (!ext || !tt_read_guest_wstr(ext, ext_s)) return FALSE;
     LONG r = tt_SHDeleteValueW(HKCR_, (const WCHAR *)ext_s.c_str(), (const WCHAR *)u"Content Type");
     return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND_;
 }
@@ -472,7 +472,7 @@ static WINAPI BOOL tt_UnregisterMIMETypeForExtensionA(const char *ext)
 static WINAPI BOOL tt_RegisterExtensionForMIMETypeW(const WCHAR *ext, const WCHAR *type)
 {
     std::u16string ext_s, type_s;
-    if (!ext || !type || !tt_read_guest_wstr(ext, ext_s, 32768) || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    if (!ext || !type || !tt_read_guest_wstr(ext, ext_s) || !tt_read_guest_wstr(type, type_s)) return FALSE;
     wstr k = mime_key((const WCHAR *)type_s.c_str());
     return tt_SHSetValueW(HKCR_, k.c_str(), (const WCHAR *)u"Extension", REG_SZ_,
                           (const WCHAR *)ext_s.c_str(), (DWORD)(ext_s.size() + 1) * 2) == ERROR_SUCCESS;
@@ -486,7 +486,7 @@ static WINAPI BOOL tt_RegisterExtensionForMIMETypeA(const char *ext, const char 
 static WINAPI BOOL tt_UnregisterExtensionForMIMETypeW(const WCHAR *type)
 {
     std::u16string type_s;
-    if (!type || !tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    if (!type || !tt_read_guest_wstr(type, type_s)) return FALSE;
     wstr k = mime_key((const WCHAR *)type_s.c_str());
     LONG r = tt_SHDeleteValueW(HKCR_, k.c_str(), (const WCHAR *)u"Extension");
     return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND_;
@@ -523,7 +523,7 @@ static WINAPI BOOL tt_MIME_GetExtensionW(const WCHAR *type, WCHAR *ext, int len)
     std::u16string type_s;
     if (!type || !ext || len < 2 || !tt_mem_writable(ext, sizeof(WCHAR))) return FALSE;
     *ext = 0;
-    if (!tt_read_guest_wstr(type, type_s, 32768)) return FALSE;
+    if (!tt_read_guest_wstr(type, type_s)) return FALSE;
     wstr e;
     if (!mime_get_extension_w((const WCHAR *)type_s.c_str(), e)) return FALSE;
     if (e.size() >= (size_t)len) return FALSE;

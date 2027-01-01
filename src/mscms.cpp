@@ -1528,18 +1528,27 @@ std::vector<std::string> collect_matching_profiles(const ENUMTYPEW_ &et)
         std::string dkey = lower_ascii(dev.c_str());
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_device_profiles.find(dkey);
-        if (it != g_device_profiles.end()) {
-            candidates = it->second;
+        if (it != g_device_profiles.end() && tt::try_vec_grow(candidates, it->second.size())) {
+            for (const auto &s : it->second) {
+                std::string cp;
+                if (!tt::try_str_reserve(cp, s.size())) break;
+                cp = s;
+                candidates.push_back(std::move(cp));
+            }
         }
     } else if (!dir.empty()) {
         DIR *d = opendir(dir.c_str());
         if (d) {
             for (struct dirent *de; (de = readdir(d)); ) {
                 if (de->d_name[0] == '.') continue;
-                std::string fn = de->d_name;
-                std::string lf = lower_ascii(fn);
-                if (lf.size() > 4 && (lf.ends_with(".icm") || lf.ends_with(".icc")))
-                    candidates.push_back(fn);
+                size_t len = strlen(de->d_name);
+                if (len > 4 && (!strcasecmp(de->d_name + len - 4, ".icm") || !strcasecmp(de->d_name + len - 4, ".icc"))) {
+                    std::string fn;
+                    if (tt::try_str_reserve(fn, len) && tt::try_vec_grow(candidates, candidates.size() + 1u)) {
+                        fn.assign(de->d_name, len);
+                        candidates.push_back(std::move(fn));
+                    }
+                }
             }
             closedir(d);
         }
@@ -2225,7 +2234,9 @@ static WINAPI BOOL tt_UninstallColorProfileW(LPCWSTR machine, LPCWSTR profile_na
         tt::ScopedLock lk(g_cms_lock);
         for (auto &kv : g_device_profiles) {
             auto &v = kv.second;
-            v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string &s) { return lower_ascii(s) == lbn; }), v.end());
+            v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string &s) {
+                return s.size() == lbn.size() && !strncasecmp(s.c_str(), lbn.c_str(), s.size());
+            }), v.end());
         }
     }
     if (delete_file) {
@@ -2315,7 +2326,9 @@ static WINAPI BOOL tt_DisassociateColorProfileFromDeviceW(LPCWSTR machine, LPCWS
     auto it = g_device_profiles.find(dkey);
     if (it != g_device_profiles.end()) {
         auto &v = it->second;
-        v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string &s) { return lower_ascii(s) == lbn; }), v.end());
+        v.erase(std::remove_if(v.begin(), v.end(), [&](const std::string &s) {
+            return s.size() == lbn.size() && !strncasecmp(s.c_str(), lbn.c_str(), s.size());
+        }), v.end());
     }
     return TRUE;
 }

@@ -2209,13 +2209,23 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             if (hr >= 0) sync_back_attr();
             return hr;
         }
+        std::u16string low = tt_u16_ascii_lower(nm);
+        if (low.empty()) return E_OUTOFMEMORY;
         auto box = VariantBox::copy_from(val);
         if (!box) return E_OUTOFMEMORY;
         std::shared_ptr<VariantBox> old;
         pthread_mutex_lock(&store_->mu_);
-        auto &slot = store_->expandos_[tt_u16_ascii_lower(nm)];
-        old = std::move(slot);
-        slot = std::move(box);
+        auto it = store_->expandos_.find(low);
+        if (it == store_->expandos_.end()) {
+            if (!tt::try_hash_insert_probe(store_->expandos_)) {
+                pthread_mutex_unlock(&store_->mu_);
+                return E_OUTOFMEMORY;
+            }
+            store_->expandos_.emplace(std::move(low), std::move(box));
+        } else {
+            old = std::move(it->second);
+            it->second = std::move(box);
+        }
         pthread_mutex_unlock(&store_->mu_);
         return S_OK;
     }
@@ -2231,13 +2241,15 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         if (!read_bstr_s(name, nm, &is_null) || is_null || nm.empty()) return E_INVALIDARG;
         std::u16string css = camel_to_css_name(nm);
         bool ie9 = is_ie9();
+        std::u16string low = tt_u16_ascii_lower(nm);
+        if (low.empty()) return E_OUTOFMEMORY;
         std::u16string sval;
         bool found = false;
         std::shared_ptr<VariantBox> exp;
         pthread_mutex_lock(&store_->mu_);
         found = store_->get_prop_locked(css, ie9, sval);
         if (!found) {
-            auto it = store_->expandos_.find(tt_u16_ascii_lower(nm));
+            auto it = store_->expandos_.find(low);
             if (it != store_->expandos_.end()) exp = it->second;
         }
         pthread_mutex_unlock(&store_->mu_);
@@ -2267,12 +2279,14 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         std::u16string nm;
         if (!read_bstr_s(name, nm, &is_null) || is_null || nm.empty()) return E_INVALIDARG;
         std::u16string css = camel_to_css_name(nm);
+        std::u16string low = tt_u16_ascii_lower(nm);
+        if (low.empty()) return E_OUTOFMEMORY;
         bool removed = false;
         std::shared_ptr<VariantBox> dropped;
         pthread_mutex_lock(&store_->mu_);
         removed = store_->remove_raw_locked(css);
         if (!removed) {
-            auto it = store_->expandos_.find(tt_u16_ascii_lower(nm));
+            auto it = store_->expandos_.find(low);
             if (it != store_->expandos_.end()) { dropped = std::move(it->second); store_->expandos_.erase(it); removed = true; }
         }
         pthread_mutex_unlock(&store_->mu_);

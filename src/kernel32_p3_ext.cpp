@@ -4911,6 +4911,12 @@ static BOOL add_console_alias_impl(std::u16string sorig, const std::u16string *t
     std::u16string sk = to_lower_u16(sorig);
     if (ek.empty() || sk.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 
+    std::u16string tcopy;
+    if (tstr) {
+        if (!tt::try_str_reserve(tcopy, tstr->size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        tcopy = *tstr;
+    }
+
     tt::ScopedLock lk(g_con_ext_lock);
     if (!tstr) {
         auto it = g_con_aliases.find(ek);
@@ -4920,7 +4926,27 @@ static BOOL add_console_alias_impl(std::u16string sorig, const std::u16string *t
         }
         return TRUE;
     }
-    g_con_aliases[ek][sk] = { std::move(sorig), *tstr };
+    auto eit = g_con_aliases.find(ek);
+    if (eit == g_con_aliases.end()) {
+        size_t inner_node = sizeof(std::map<std::u16string, std::pair<std::u16string, std::u16string>>::value_type) + 64u;
+        if (!tt::try_hash_insert_probe(g_con_aliases, inner_node)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        eit = g_con_aliases.emplace(std::move(ek), std::map<std::u16string, std::pair<std::u16string, std::u16string>>{}).first;
+        eit->second.emplace(std::move(sk), std::make_pair(std::move(sorig), std::move(tcopy)));
+        return TRUE;
+    }
+    auto sit = eit->second.find(sk);
+    if (sit != eit->second.end()) {
+        sit->second = { std::move(sorig), std::move(tcopy) };
+        return TRUE;
+    }
+    if (!tt::try_alloc_probe(sizeof(decltype(eit->second)::value_type) + 64u)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    eit->second.emplace(std::move(sk), std::make_pair(std::move(sorig), std::move(tcopy)));
     return TRUE;
 }
 

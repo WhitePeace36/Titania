@@ -297,7 +297,7 @@ DWORD name_validate_impl(LPCWSTR name, DWORD name_type, DWORD flags)
 {
     if (!name) return ERROR_INVALID_PARAMETER;
     std::u16string s;
-    if (!read_guest_wstr(name, s, 4096)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(name, s)) return ERROR_NOACCESS;
     if (s.empty()) return ERROR_INVALID_NAME;
 
     size_t max_len = 256;
@@ -337,7 +337,7 @@ DWORD name_canonicalize_impl(LPCWSTR name, LPWSTR outbuf, DWORD outbuf_len, DWOR
     DWORD vr = name_validate_impl(name, name_type, flags);
     if (vr != NERR_Success_) return vr;
     std::u16string s;
-    if (!read_guest_wstr(name, s, 4096)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(name, s)) return ERROR_NOACCESS;
     /* Uppercase unless password or LM2X_COMPATIBLE cleared for case-preserving types */
     if (name_type != 2 && name_type != 12) {
         if ((flags & INNL_LM2X_COMPATIBLE_) || name_type == 4 || name_type == 6 || name_type == 13)
@@ -359,7 +359,7 @@ LONG name_compare_impl(LPCWSTR name1, LPCWSTR name2, DWORD name_type, DWORD flag
     (void)flags;
     if (!name1 || !name2) return (LONG)ERROR_INVALID_PARAMETER;
     std::u16string s1, s2;
-    if (!read_guest_wstr(name1, s1, 4096) || !read_guest_wstr(name2, s2, 4096))
+    if (!read_guest_wstr(name1, s1) || !read_guest_wstr(name2, s2))
         return (LONG)ERROR_NOACCESS;
     if (name_type == 2 || name_type == 12) {
         if (s1 == s2) return 0;
@@ -376,7 +376,7 @@ DWORD path_type_impl(LPCWSTR path, LPDWORD path_type, DWORD flags)
     if (!tt_mem_writable(path_type, sizeof(DWORD))) return ERROR_NOACCESS;
     *path_type = 0;
     std::u16string p;
-    if (!read_guest_wstr(path, p, 4096)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(path, p)) return ERROR_NOACCESS;
     bool ok = false;
     DWORD pt = classify_path_type(p, &ok);
     *path_type = pt;
@@ -390,7 +390,7 @@ DWORD path_canonicalize_impl(LPCWSTR path, LPWSTR outbuf, DWORD outbuf_len, LPCW
     if (!path || !outbuf || !path_type) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(path_type, sizeof(DWORD))) return ERROR_NOACCESS;
     std::u16string p, pre;
-    if (!read_guest_wstr(path, p, 4096) || !read_guest_wstr(prefix, pre, 4096))
+    if (!read_guest_wstr(path, p) || !read_guest_wstr(prefix, pre))
         return ERROR_NOACCESS;
     if (p.empty()) return ERROR_INVALID_NAME;
     std::u16string combined;
@@ -447,7 +447,7 @@ LONG path_compare_impl(LPCWSTR path1, LPCWSTR path2, DWORD path_type, DWORD flag
     (void)path_type; (void)flags;
     if (!path1 || !path2) return (LONG)ERROR_INVALID_PARAMETER;
     std::u16string s1, s2, c1, c2;
-    if (!read_guest_wstr(path1, s1, 4096) || !read_guest_wstr(path2, s2, 4096))
+    if (!read_guest_wstr(path1, s1) || !read_guest_wstr(path2, s2))
         return (LONG)ERROR_NOACCESS;
     if (!canonicalize_path_string(s1, c1)) c1 = s1;
     if (!canonicalize_path_string(s2, c2)) c2 = s2;
@@ -468,7 +468,7 @@ DWORD list_canonicalize_impl(LPCWSTR list, LPCWSTR delimiters, LPWSTR outbuf, DW
         if (!tt_mem_writable(pathtypes, pt_bytes)) return ERROR_NOACCESS;
     }
     std::u16string src, delims;
-    if (!read_guest_wstr(list, src, 32768) || !read_guest_wstr(delimiters, delims, 256))
+    if (!read_guest_wstr(list, src) || !read_guest_wstr(delimiters, delims))
         return ERROR_NOACCESS;
     if (delims.empty()) delims = u" ,;\t";
 
@@ -582,7 +582,7 @@ static WINAPI BOOL tt_NetpIsUncComputerNameValid(LPCWSTR name)
 {
     if (!name) return FALSE;
     std::u16string s;
-    if (!read_guest_wstr(name, s, 512)) return FALSE;
+    if (!read_guest_wstr(name, s)) return FALSE;
     if (s.size() < 3 || s[0] != '\\' || s[1] != '\\') return FALSE;
     return name_validate_impl(reinterpret_cast<LPCWSTR>(s.c_str() + 2), 4, INNL_NO_WILDCARDS_) == NERR_Success_ ? TRUE : FALSE;
 }
@@ -591,7 +591,7 @@ static WINAPI BOOL tt_NetpIsRemoteNameValid(LPCWSTR name)
 {
     if (!name) return FALSE;
     std::u16string s;
-    if (!read_guest_wstr(name, s, 1024)) return FALSE;
+    if (!read_guest_wstr(name, s)) return FALSE;
     bool ok = false;
     DWORD pt = classify_path_type(s, &ok);
     return (ok && (pt & 0xF000u) == ITYPE_UNC_ && pt != ITYPE_UNC_COMPNAME_) ? TRUE : FALSE;
@@ -606,7 +606,7 @@ static WINAPI DWORD tt_NetpIsRemote(LPWSTR computer_name, LPDWORD local_or_remot
     *local_or_remote = 1; /* ISLOCAL */
     std::u16string cname;
     if (computer_name) {
-        if (!read_guest_wstr(computer_name, cname, 512)) return ERROR_NOACCESS;
+        if (!read_guest_wstr(computer_name, cname)) return ERROR_NOACCESS;
     }
     bool local = true;
     std::u16string stripped = cname;
@@ -757,10 +757,10 @@ static WINAPI DWORD tt_NetJoinDomain(LPCWSTR server, LPCWSTR domain, LPCWSTR acc
     if (!is_local_server(server, &err)) return err;
     if (!domain) return ERROR_INVALID_PARAMETER;
     std::u16string dom, ou, acct, pw;
-    if (!read_guest_wstr(domain, dom, 256) ||
-        !read_guest_wstr(account_ou, ou, 1024) ||
-        !read_guest_wstr(account, acct, 256) ||
-        !read_guest_wstr(password, pw, 256))
+    if (!read_guest_wstr(domain, dom) ||
+        !read_guest_wstr(account_ou, ou) ||
+        !read_guest_wstr(account, acct) ||
+        !read_guest_wstr(password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     if (dom.empty()) return ERROR_INVALID_PARAMETER;
@@ -781,7 +781,7 @@ static WINAPI DWORD tt_NetUnjoinDomain(LPCWSTR server, LPCWSTR account, LPCWSTR 
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string acct, pw;
-    if (!read_guest_wstr(account, acct, 256) || !read_guest_wstr(password, pw, 256))
+    if (!read_guest_wstr(account, acct) || !read_guest_wstr(password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     std::u16string jname;
@@ -801,9 +801,9 @@ static WINAPI DWORD tt_NetRenameMachineInDomain(LPCWSTR server, LPCWSTR new_mach
     if (!is_local_server(server, &err)) return err;
     if (!new_machine_name) return ERROR_INVALID_PARAMETER;
     std::u16string nm, acct, pw;
-    if (!read_guest_wstr(new_machine_name, nm, 256) ||
-        !read_guest_wstr(account, acct, 256) ||
-        !read_guest_wstr(password, pw, 256))
+    if (!read_guest_wstr(new_machine_name, nm) ||
+        !read_guest_wstr(account, acct) ||
+        !read_guest_wstr(password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     if (name_validate_impl(new_machine_name, 4, INNL_NO_WILDCARDS_) != NERR_Success_)
@@ -822,9 +822,9 @@ static WINAPI DWORD tt_NetValidateName(LPCWSTR server, LPCWSTR name, LPCWSTR acc
     if (!is_local_server(server, &err)) return err;
     if (!name) return 1780u /* RPC_X_NULL_REF_POINTER */;
     std::u16string nm, acct, pw;
-    if (!read_guest_wstr(name, nm, 256) ||
-        !read_guest_wstr(account, acct, 256) ||
-        !read_guest_wstr(password, pw, 256))
+    if (!read_guest_wstr(name, nm) ||
+        !read_guest_wstr(account, acct) ||
+        !read_guest_wstr(password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
 
@@ -881,9 +881,9 @@ static WINAPI DWORD tt_NetGetJoinableOUs(LPCWSTR server, LPCWSTR domain, LPCWSTR
     if (!is_local_server(server, &err)) return err;
     if (!domain) return ERROR_INVALID_PARAMETER;
     std::u16string dom, acct, pw;
-    if (!read_guest_wstr(domain, dom, 256) ||
-        !read_guest_wstr(account, acct, 256) ||
-        !read_guest_wstr(password, pw, 256))
+    if (!read_guest_wstr(domain, dom) ||
+        !read_guest_wstr(account, acct) ||
+        !read_guest_wstr(password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     if (dom.empty()) return ERROR_INVALID_PARAMETER;
@@ -897,9 +897,9 @@ static WINAPI DWORD tt_NetAddAlternateComputerName(LPCWSTR server, LPCWSTR alter
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string alt, acct, pw;
-    if (!read_guest_wstr(alternate_name, alt, 256) ||
-        !read_guest_wstr(domain_account, acct, 256) ||
-        !read_guest_wstr(domain_account_password, pw, 256))
+    if (!read_guest_wstr(alternate_name, alt) ||
+        !read_guest_wstr(domain_account, acct) ||
+        !read_guest_wstr(domain_account_password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     if (!valid_dns_hostname(alt) && name_validate_impl(alternate_name, 4, INNL_NO_WILDCARDS_) != NERR_Success_)
@@ -914,9 +914,9 @@ static WINAPI DWORD tt_NetRemoveAlternateComputerName(LPCWSTR server, LPCWSTR al
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string alt, acct, pw;
-    if (!read_guest_wstr(alternate_name, alt, 256) ||
-        !read_guest_wstr(domain_account, acct, 256) ||
-        !read_guest_wstr(domain_account_password, pw, 256))
+    if (!read_guest_wstr(alternate_name, alt) ||
+        !read_guest_wstr(domain_account, acct) ||
+        !read_guest_wstr(domain_account_password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     if (alt.empty()) return ERROR_INVALID_PARAMETER;
@@ -971,9 +971,9 @@ static WINAPI DWORD tt_NetSetPrimaryComputerName(LPCWSTR server, LPCWSTR primary
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string pn, acct, pw;
-    if (!read_guest_wstr(primary_name, pn, 256) ||
-        !read_guest_wstr(domain_account, acct, 256) ||
-        !read_guest_wstr(domain_account_password, pw, 256))
+    if (!read_guest_wstr(primary_name, pn) ||
+        !read_guest_wstr(domain_account, acct) ||
+        !read_guest_wstr(domain_account_password, pw))
         return ERROR_NOACCESS;
     if (!pw.empty()) explicit_bzero(&pw[0], pw.size() * sizeof(char16_t));
     if (!valid_dns_hostname(pn) && name_validate_impl(primary_name, 4, INNL_NO_WILDCARDS_) != NERR_Success_)
@@ -1207,10 +1207,10 @@ static WINAPI DWORD tt_NetDfsAdd(LPWSTR dfs_entry_path, LPWSTR server_name, LPWS
 {
     if (!dfs_entry_path || !server_name || !share_name) return ERROR_INVALID_PARAMETER;
     std::u16string path, srv, shr, cmt;
-    if (!read_guest_wstr(dfs_entry_path, path, 1024) ||
-        !read_guest_wstr(server_name, srv, 256) ||
-        !read_guest_wstr(share_name, shr, 256) ||
-        !read_guest_wstr(comment, cmt, 1024))
+    if (!read_guest_wstr(dfs_entry_path, path) ||
+        !read_guest_wstr(server_name, srv) ||
+        !read_guest_wstr(share_name, shr) ||
+        !read_guest_wstr(comment, cmt))
         return ERROR_NOACCESS;
     if (path.empty() || srv.empty() || shr.empty()) return ERROR_INVALID_PARAMETER;
 
@@ -1247,7 +1247,7 @@ static WINAPI DWORD tt_NetDfsEnum(LPWSTR dfs_name, DWORD level, DWORD prefmaxlen
     *buffer = nullptr;
     *entries_read = 0;
     std::u16string root;
-    if (!read_guest_wstr(dfs_name, root, 1024)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(dfs_name, root)) return ERROR_NOACCESS;
     if (level != 1 && level != 2 && level != 3 && level != 4 && level != 200 && level != 300)
         return ERR_INVALID_LEVEL_;
 
@@ -1313,9 +1313,9 @@ static WINAPI DWORD tt_NetDfsGetInfo(LPWSTR dfs_entry_path, LPWSTR server_name, 
     if (!tt_mem_writable(buffer, sizeof(LPBYTE))) return ERROR_NOACCESS;
     *buffer = nullptr;
     std::u16string path, srv, shr;
-    if (!read_guest_wstr(dfs_entry_path, path, 1024) ||
-        !read_guest_wstr(server_name, srv, 256) ||
-        !read_guest_wstr(share_name, shr, 256))
+    if (!read_guest_wstr(dfs_entry_path, path) ||
+        !read_guest_wstr(server_name, srv) ||
+        !read_guest_wstr(share_name, shr))
         return ERROR_NOACCESS;
     if (level != 1 && level != 2 && level != 3 && level != 4 && level != 100)
         return ERR_INVALID_LEVEL_;
@@ -1347,9 +1347,9 @@ static WINAPI DWORD tt_NetDfsSetInfo(LPWSTR dfs_entry_path, LPWSTR server_name, 
 {
     if (!dfs_entry_path || !buffer) return ERROR_INVALID_PARAMETER;
     std::u16string path, srv, shr;
-    if (!read_guest_wstr(dfs_entry_path, path, 1024) ||
-        !read_guest_wstr(server_name, srv, 256) ||
-        !read_guest_wstr(share_name, shr, 256))
+    if (!read_guest_wstr(dfs_entry_path, path) ||
+        !read_guest_wstr(server_name, srv) ||
+        !read_guest_wstr(share_name, shr))
         return ERROR_NOACCESS;
 
     DWORD parse_err = NERR_Success_;
@@ -1395,9 +1395,9 @@ static WINAPI DWORD tt_NetDfsRemove(LPWSTR dfs_entry_path, LPWSTR server_name, L
 {
     if (!dfs_entry_path) return ERROR_INVALID_PARAMETER;
     std::u16string path, srv, shr;
-    if (!read_guest_wstr(dfs_entry_path, path, 1024) ||
-        !read_guest_wstr(server_name, srv, 256) ||
-        !read_guest_wstr(share_name, shr, 256))
+    if (!read_guest_wstr(dfs_entry_path, path) ||
+        !read_guest_wstr(server_name, srv) ||
+        !read_guest_wstr(share_name, shr))
         return ERROR_NOACCESS;
 
     auto &es = ext_state();
@@ -1428,7 +1428,7 @@ static WINAPI DWORD tt_NetDfsRename(LPWSTR path, LPWSTR new_path)
 {
     if (!path || !new_path) return ERROR_INVALID_PARAMETER;
     std::u16string oldp, newp;
-    if (!read_guest_wstr(path, oldp, 1024) || !read_guest_wstr(new_path, newp, 1024))
+    if (!read_guest_wstr(path, oldp) || !read_guest_wstr(new_path, newp))
         return ERROR_NOACCESS;
     if (oldp.empty() || newp.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
@@ -1444,7 +1444,7 @@ static WINAPI DWORD tt_NetDfsMove(LPWSTR dfs_entry_path, LPWSTR dfs_new_entry_pa
 {
     if (!dfs_entry_path || !dfs_new_entry_path) return ERROR_INVALID_PARAMETER;
     std::u16string oldp, newp;
-    if (!read_guest_wstr(dfs_entry_path, oldp, 1024) || !read_guest_wstr(dfs_new_entry_path, newp, 1024))
+    if (!read_guest_wstr(dfs_entry_path, oldp) || !read_guest_wstr(dfs_new_entry_path, newp))
         return ERROR_NOACCESS;
     if (oldp.empty() || newp.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
@@ -1477,7 +1477,7 @@ static WINAPI DWORD tt_NetDfsManagerGetConfigInfo(LPWSTR server, LPWSTR local_vo
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string tmp;
-    if (!read_guest_wstr(local_volume, tmp, 1024) || !read_guest_wstr(share, tmp, 256))
+    if (!read_guest_wstr(local_volume, tmp) || !read_guest_wstr(share, tmp))
         return ERROR_NOACCESS;
     return ERR_NOT_FOUND_;
 }
@@ -1500,9 +1500,9 @@ static WINAPI DWORD tt_NetConfigSet(LPCWSTR server, LPCWSTR reserved1, LPCWSTR c
     if (!tt_mem_readable(buf, sizeof(CONFIG_INFO_0_))) return ERROR_NOACCESS;
     std::u16string comp, key, val;
     const auto *ci = (const CONFIG_INFO_0_ *)buf;
-    if (!read_guest_wstr(component, comp, 256) ||
-        !read_guest_wstr(ci->cfgi0_key, key, 256) ||
-        !read_guest_wstr(ci->cfgi0_data, val, 4096))
+    if (!read_guest_wstr(component, comp) ||
+        !read_guest_wstr(ci->cfgi0_key, key) ||
+        !read_guest_wstr(ci->cfgi0_data, val))
         return ERROR_NOACCESS;
     if (comp.empty() || key.empty()) return ERROR_INVALID_PARAMETER;
 
@@ -1537,7 +1537,7 @@ static WINAPI DWORD tt_NetConfigGet(LPCWSTR server, LPCWSTR component, LPCWSTR p
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string comp, param;
-    if (!read_guest_wstr(component, comp, 256) || !read_guest_wstr(parameter, param, 256))
+    if (!read_guest_wstr(component, comp) || !read_guest_wstr(parameter, param))
         return ERROR_NOACCESS;
     std::u16string ucomp = upper_u16(comp), uparam = upper_u16(param);
     std::u16string val;
@@ -1572,7 +1572,7 @@ static WINAPI DWORD tt_NetConfigGetAll(LPCWSTR server, LPCWSTR component, LPBYTE
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string comp;
-    if (!read_guest_wstr(component, comp, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(component, comp)) return ERROR_NOACCESS;
 
     std::u16string comp_u = upper_u16(comp);
     std::u16string multi;
@@ -1643,7 +1643,7 @@ static WINAPI DWORD tt_NetAlertRaise(LPCWSTR alert_event_name, LPVOID buffer, DW
 {
     if (!alert_event_name || !buffer || buffer_size < 16) return ERROR_INVALID_PARAMETER;
     std::u16string ev;
-    if (!read_guest_wstr(alert_event_name, ev, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(alert_event_name, ev)) return ERROR_NOACCESS;
     if (ev.empty()) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(buffer, buffer_size)) return ERROR_NOACCESS;
     return NERR_Success_;
@@ -1654,7 +1654,7 @@ static WINAPI DWORD tt_NetAlertRaiseEx(LPCWSTR alert_event_name, LPVOID variable
 {
     if (!alert_event_name || !service_name) return ERROR_INVALID_PARAMETER;
     std::u16string ev, svc;
-    if (!read_guest_wstr(alert_event_name, ev, 256) || !read_guest_wstr(service_name, svc, 256))
+    if (!read_guest_wstr(alert_event_name, ev) || !read_guest_wstr(service_name, svc))
         return ERROR_NOACCESS;
     if (ev.empty() || svc.empty()) return ERROR_INVALID_PARAMETER;
     if (variable_info_size > 0) {
@@ -1686,7 +1686,7 @@ static WINAPI DWORD tt_NetAuditWrite(DWORD type, LPBYTE buf, DWORD numbytes, LPC
     if (numbytes > 0 && !buf) return ERROR_INVALID_PARAMETER;
     if (numbytes > 0 && !tt_mem_readable(buf, numbytes)) return ERROR_NOACCESS;
     std::u16string svc;
-    if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(service, svc)) return ERROR_NOACCESS;
 
     auto rec = tt::try_make_shared<AuditRec>();
     if (!rec) return ERROR_NOT_ENOUGH_MEMORY;
@@ -1724,7 +1724,7 @@ static WINAPI DWORD tt_NetAuditRead(LPCWSTR server, LPCWSTR service, HLOG_ *audi
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string svc;
-    if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(service, svc)) return ERROR_NOACCESS;
 
     std::vector<std::shared_ptr<const AuditRec>> snap;
     {
@@ -1803,7 +1803,7 @@ static WINAPI DWORD tt_NetAuditClear(LPCWSTR server, LPCWSTR backupfile, LPCWSTR
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string bf, svc;
-    if (!read_guest_wstr(backupfile, bf, 1024) || !read_guest_wstr(service, svc, 256))
+    if (!read_guest_wstr(backupfile, bf) || !read_guest_wstr(service, svc))
         return ERROR_NOACCESS;
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
@@ -1817,7 +1817,7 @@ static WINAPI DWORD tt_NetErrorLogWrite(LPBYTE reserved1, DWORD code, LPCWSTR co
     if (reserved1 || reserved2) return ERROR_INVALID_PARAMETER;
     if (!component) return ERROR_INVALID_PARAMETER;
     std::u16string comp;
-    if (!read_guest_wstr(component, comp, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(component, comp)) return ERROR_NOACCESS;
     if (numbytes > 0 && (!buffer || !tt_mem_readable(buffer, numbytes)))
         return buffer ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
 
@@ -1968,7 +1968,7 @@ static WINAPI DWORD tt_NetErrorLogClear(LPCWSTR server, LPCWSTR backupfile, LPBY
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string bf;
-    if (!read_guest_wstr(backupfile, bf, 1024)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(backupfile, bf)) return ERROR_NOACCESS;
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
     es.errlogs.clear();
@@ -1986,7 +1986,7 @@ static WINAPI DWORD tt_NetMessageNameAdd(LPCWSTR servername, LPCWSTR msgname)
     DWORD err = 0;
     if (!is_local_server(servername, &err)) return err;
     std::u16string nm;
-    if (!read_guest_wstr(msgname, nm, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(msgname, nm)) return ERROR_NOACCESS;
     if (nm.empty() || nm.size() > 15) return ERROR_INVALID_NAME;
 
     std::u16string up = upper_u16(nm);
@@ -2007,7 +2007,7 @@ static WINAPI DWORD tt_NetMessageNameDel(LPCWSTR servername, LPCWSTR msgname)
     DWORD err = 0;
     if (!is_local_server(servername, &err)) return err;
     std::u16string nm;
-    if (!read_guest_wstr(msgname, nm, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(msgname, nm)) return ERROR_NOACCESS;
     if (nm.empty()) return NERR_NameNotFound_;
 
     auto &es = ext_state();
@@ -2108,7 +2108,7 @@ static WINAPI DWORD tt_NetMessageNameGetInfo(LPCWSTR servername, LPCWSTR msgname
     if (!is_local_server(servername, &err)) return err;
     if (level != 0 && level != 1) return ERR_INVALID_LEVEL_;
     std::u16string nm, found;
-    if (!read_guest_wstr(msgname, nm, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(msgname, nm)) return ERROR_NOACCESS;
     {
         auto &es = ext_state();
         tt::ScopedLock lk(es.mu);
@@ -2155,7 +2155,7 @@ static WINAPI DWORD tt_NetMessageBufferSend(LPCWSTR servername, LPCWSTR msgname,
     DWORD err = 0;
     if (!is_local_server(servername, &err)) return err;
     std::u16string to, from;
-    if (!read_guest_wstr(msgname, to, 256) || !read_guest_wstr(fromname, from, 256))
+    if (!read_guest_wstr(msgname, to) || !read_guest_wstr(fromname, from))
         return ERROR_NOACCESS;
     if (to.empty()) return ERROR_INVALID_PARAMETER;
     auto &es = ext_state();
@@ -2275,7 +2275,7 @@ static WINAPI DWORD tt_NetServiceGetInfo(LPCWSTR servername, LPCWSTR service, DW
     if (!is_local_server(servername, &err)) return err;
     if (level > 2) return ERR_INVALID_LEVEL_;
     std::u16string svc;
-    if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(service, svc)) return ERROR_NOACCESS;
     for (const auto &d : k_lm_services) {
         if (ieq_u16(svc, d.name) || ieq_u16(svc, d.display)) {
             std::vector<LmServiceDesc> one = { d };
@@ -2294,7 +2294,7 @@ static WINAPI DWORD tt_NetServiceControl(LPCWSTR servername, LPCWSTR service, DW
     DWORD err = 0;
     if (!is_local_server(servername, &err)) return err;
     std::u16string svc;
-    if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(service, svc)) return ERROR_NOACCESS;
     for (const auto &d : k_lm_services) {
         if (ieq_u16(svc, d.name) || ieq_u16(svc, d.display)) {
             std::vector<LmServiceDesc> one = { d };
@@ -2313,7 +2313,7 @@ static WINAPI DWORD tt_NetServiceInstall(LPCWSTR servername, LPCWSTR service, DW
     DWORD err = 0;
     if (!is_local_server(servername, &err)) return err;
     std::u16string svc;
-    if (!read_guest_wstr(service, svc, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(service, svc)) return ERROR_NOACCESS;
     return NERR_BadServiceName_;
 }
 
@@ -2403,7 +2403,7 @@ static WINAPI DWORD tt_DsValidateSubnetName(LPCWSTR subnet_name)
 {
     if (!subnet_name) return ERROR_INVALID_NAME;
     std::u16string s;
-    if (!read_guest_wstr(subnet_name, s, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(subnet_name, s)) return ERROR_NOACCESS;
     return ds_validate_subnet_u16(s);
 }
 
@@ -2418,7 +2418,7 @@ static WINAPI DWORD tt_DsGetForestTrustInformationW(LPCWSTR server_name, LPCWSTR
     DWORD err = 0;
     if (!is_local_server(server_name, &err)) return err;
     std::u16string dom;
-    if (!read_guest_wstr(trusted_domain_name, dom, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(trusted_domain_name, dom)) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -2431,7 +2431,7 @@ static WINAPI DWORD tt_DsMergeForestTrustInformationW(LPCWSTR domain_name,
         !tt_poke(merged_fti, (LSA_FOREST_TRUST_INFORMATION_ *)nullptr))
         return ERROR_NOACCESS;
     std::u16string dom;
-    if (!read_guest_wstr(domain_name, dom, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(domain_name, dom)) return ERROR_NOACCESS;
     if (dom.empty()) return ERROR_INVALID_PARAMETER;
 
     LSA_FOREST_TRUST_INFORMATION_ new_hdr{}, old_hdr{};
@@ -2655,7 +2655,7 @@ static WINAPI DWORD tt_DsDeregisterDnsHostRecords(LPWSTR server_name, LPWSTR dns
     DWORD err = 0;
     if (!is_local_server(server_name, &err)) return err;
     std::u16string tmp;
-    if (!read_guest_wstr(dns_domain_name, tmp, 256) || !read_guest_wstr(dns_host_name, tmp, 256))
+    if (!read_guest_wstr(dns_domain_name, tmp) || !read_guest_wstr(dns_host_name, tmp))
         return ERROR_NOACCESS;
     if (domain_guid && !tt_mem_readable(domain_guid, sizeof(NET_GUID_))) return ERROR_NOACCESS;
     if (dsa_guid && !tt_mem_readable(dsa_guid, sizeof(NET_GUID_))) return ERROR_NOACCESS;
@@ -2895,7 +2895,7 @@ static WINAPI LPSTR tt_NetpAllocStrFromStr(LPCSTR in_str)
 {
     if (!in_str) return nullptr;
     std::string s;
-    if (!read_guest_astr(in_str, s, 32768)) return nullptr;
+    if (!read_guest_astr(in_str, s)) return nullptr;
     LPVOID p = nullptr;
     if (buf_alloc((DWORD)(s.size() + 1), &p) != NERR_Success_) return nullptr;
     memcpy(p, s.data(), s.size());
@@ -2907,7 +2907,7 @@ static WINAPI LPSTR tt_NetpAllocStrFromWStr(LPCWSTR in_wstr)
 {
     if (!in_wstr) return nullptr;
     std::u16string w;
-    if (!read_guest_wstr(in_wstr, w, 32768)) return nullptr;
+    if (!read_guest_wstr(in_wstr, w)) return nullptr;
     std::string acp = tt_u16_to_acp(w);
     LPVOID p = nullptr;
     if (buf_alloc((DWORD)(acp.size() + 1), &p) != NERR_Success_) return nullptr;
@@ -2920,7 +2920,7 @@ static WINAPI LPWSTR tt_NetpAllocWStrFromStr(LPCSTR in_str)
 {
     if (!in_str) return nullptr;
     std::string s;
-    if (!read_guest_astr(in_str, s, 32768)) return nullptr;
+    if (!read_guest_astr(in_str, s)) return nullptr;
     std::u16string w = tt_acp_to_u16(s);
     size_t chars = 0, bytes = 0;
     if (!tt::checked_add(w.size(), (size_t)1, &chars) ||
@@ -2937,7 +2937,7 @@ static WINAPI LPWSTR tt_NetpAllocWStrFromWStr(LPCWSTR in_wstr)
 {
     if (!in_wstr) return nullptr;
     std::u16string w;
-    if (!read_guest_wstr(in_wstr, w, 32768)) return nullptr;
+    if (!read_guest_wstr(in_wstr, w)) return nullptr;
     size_t chars = 0, bytes = 0;
     if (!tt::checked_add(w.size(), (size_t)1, &chars) ||
         !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
@@ -3092,7 +3092,7 @@ static WINAPI DWORD tt_NetpStringToNetBiosName(LPSTR nb_name, LPCWSTR src_str, D
     if (!nb_name || !src_str) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(nb_name, 16)) return ERROR_NOACCESS;
     std::u16string w;
-    if (!read_guest_wstr(src_str, w, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(src_str, w)) return ERROR_NOACCESS;
     std::string acp = tt_u16_to_acp(upper_u16(w));
     memset(nb_name, pad ? (int)(pad & 0xFF) : ' ', 15);
     size_t n = std::min<size_t>(acp.size(), 15);
@@ -3125,9 +3125,9 @@ static WINAPI DWORD tt_NetpAllocConfigName(LPCWSTR database_name, LPCWSTR servic
     if (!tt_mem_writable(full_config_name, sizeof(LPWSTR))) return ERROR_NOACCESS;
     *full_config_name = nullptr;
     std::u16string db, svc, area;
-    if (!read_guest_wstr(database_name, db, 256) ||
-        !read_guest_wstr(service_name, svc, 256) ||
-        !read_guest_wstr(area_under_service, area, 256))
+    if (!read_guest_wstr(database_name, db) ||
+        !read_guest_wstr(service_name, svc) ||
+        !read_guest_wstr(area_under_service, area))
         return ERROR_NOACCESS;
     std::u16string path = u"System\\CurrentControlSet\\Services\\" + svc + u"\\";
     path += area.empty() ? u"Parameters" : area;
@@ -3151,7 +3151,7 @@ static WINAPI DWORD tt_NetpOpenConfigData(LPVOID *config_handle, LPCWSTR unc_ser
     DWORD err = 0;
     if (!is_local_server(unc_server, &err)) return err;
     std::u16string sec;
-    if (!read_guest_wstr(section_name, sec, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(section_name, sec)) return ERROR_NOACCESS;
     if (sec.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string sec_up = upper_u16(sec);
     uintptr_t h = 0;
@@ -3187,7 +3187,8 @@ static WINAPI DWORD tt_NetpGetConfigValue(LPVOID config_handle, LPCWSTR keyword,
     if (!tt_mem_writable(value_buf, sizeof(LPWSTR))) return ERROR_NOACCESS;
     *value_buf = nullptr;
     std::u16string kw;
-    if (!read_guest_wstr(keyword, kw, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(keyword, kw)) return ERROR_NOACCESS;
+    std::u16string ukw = upper_u16(kw);
     std::u16string val;
     {
         auto &es = ext_state();
@@ -3196,7 +3197,7 @@ static WINAPI DWORD tt_NetpGetConfigValue(LPVOID config_handle, LPCWSTR keyword,
         if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
         auto cit = es.config.find(hit->second);
         if (cit == es.config.end()) return NERR_CfgParamNotFound_;
-        auto pit = cit->second.find(upper_u16(kw));
+        auto pit = cit->second.find(ukw);
         if (pit == cit->second.end()) return NERR_CfgParamNotFound_;
         if (!tt::try_str_reset_resize(val, pit->second.size()))
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -3222,7 +3223,7 @@ static WINAPI DWORD tt_NetpGetConfigDword(LPVOID config_handle, LPCWSTR keyword,
     DWORD r = tt_NetpGetConfigValue(config_handle, keyword, &s);
     if (r != NERR_Success_) return (r == NERR_CfgParamNotFound_) ? (DWORD)NERR_Success_ : r;
     std::u16string w;
-    if (read_guest_wstr(s, w, 64)) {
+    if (read_guest_wstr(s, w)) {
         std::string u8 = u16_to_u8(w);
         *value_out = (DWORD)strtoul(u8.c_str(), nullptr, 0);
     }
@@ -3246,7 +3247,8 @@ static WINAPI DWORD tt_NetpGetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
     if (!tt_mem_writable(value_buf, sizeof(LPWSTR))) return ERROR_NOACCESS;
     *value_buf = nullptr;
     std::u16string kw;
-    if (!read_guest_wstr(keyword, kw, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(keyword, kw)) return ERROR_NOACCESS;
+    std::u16string ukw = upper_u16(kw);
     std::u16string val;
     {
         auto &es = ext_state();
@@ -3255,7 +3257,7 @@ static WINAPI DWORD tt_NetpGetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
         if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
         auto cit = es.config.find(hit->second);
         if (cit == es.config.end()) return NERR_CfgParamNotFound_;
-        auto pit = cit->second.find(upper_u16(kw));
+        auto pit = cit->second.find(ukw);
         if (pit == cit->second.end()) return NERR_CfgParamNotFound_;
         if (!tt::try_str_reset_resize(val, pit->second.size()))
             return ERROR_NOT_ENOUGH_MEMORY;
@@ -3280,17 +3282,46 @@ static WINAPI DWORD tt_NetpGetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
     return NERR_Success_;
 }
 
+static bool netp_config_set_locked(std::map<std::u16string, std::map<std::u16string, std::u16string>> &cfg,
+                                   const std::u16string &sec, std::u16string ukw, std::u16string val)
+{
+    using Inner = std::map<std::u16string, std::u16string>;
+    constexpr size_t kInnerNode = sizeof(Inner::value_type) + 64u;
+    auto cit = cfg.find(sec);
+    if (cit == cfg.end()) {
+        size_t sec_bytes = 0, need = 0;
+        if (__builtin_add_overflow(sec.size(), (size_t)1u, &sec_bytes) ||
+            __builtin_mul_overflow(sec_bytes, sizeof(char16_t), &sec_bytes) ||
+            __builtin_add_overflow(sizeof(std::pair<const std::u16string, Inner>) + 64u + kInnerNode, sec_bytes, &need) ||
+            !tt::try_alloc_probe(need))
+            return false;
+        cit = cfg.emplace(sec, Inner{}).first;
+        cit->second.emplace(std::move(ukw), std::move(val));
+        return true;
+    }
+    auto pit = cit->second.find(ukw);
+    if (pit != cit->second.end()) {
+        pit->second = std::move(val);
+        return true;
+    }
+    if (!tt::try_alloc_probe(kInnerNode)) return false;
+    cit->second.emplace(std::move(ukw), std::move(val));
+    return true;
+}
+
 static WINAPI DWORD tt_NetpSetConfigDword(LPVOID config_handle, LPCWSTR keyword, DWORD value)
 {
     if (!config_handle || !keyword) return ERROR_INVALID_PARAMETER;
     std::u16string kw;
-    if (!read_guest_wstr(keyword, kw, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(keyword, kw)) return ERROR_NOACCESS;
+    std::u16string ukw = upper_u16(kw);
+    std::u16string vstr = u8_to_u16(std::to_string(value));
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
     auto hit = es.cfg_handles.find((uintptr_t)config_handle);
     if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
-    es.config[hit->second][upper_u16(kw)] = u8_to_u16(std::to_string(value));
-    return NERR_Success_;
+    return netp_config_set_locked(es.config, hit->second, std::move(ukw), std::move(vstr))
+        ? (DWORD)NERR_Success_ : (DWORD)ERROR_NOT_ENOUGH_MEMORY;
 }
 
 static WINAPI DWORD tt_NetpSetConfigBool(LPVOID config_handle, LPCWSTR keyword, BOOL value)
@@ -3302,7 +3333,7 @@ static WINAPI DWORD tt_NetpSetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
 {
     if (!config_handle || !keyword) return ERROR_INVALID_PARAMETER;
     std::u16string kw, val;
-    if (!read_guest_wstr(keyword, kw, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(keyword, kw)) return ERROR_NOACCESS;
     if (array) {
         LPCWSTR cur = array;
         for (;;) {
@@ -3329,12 +3360,13 @@ static WINAPI DWORD tt_NetpSetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
             return ERROR_NOT_ENOUGH_MEMORY;
         val.push_back(0);
     }
+    std::u16string ukw = upper_u16(kw);
     auto &es = ext_state();
     tt::ScopedLock lk(es.mu);
     auto hit = es.cfg_handles.find((uintptr_t)config_handle);
     if (hit == es.cfg_handles.end()) return ERROR_INVALID_HANDLE;
-    es.config[hit->second][upper_u16(kw)] = std::move(val);
-    return NERR_Success_;
+    return netp_config_set_locked(es.config, hit->second, std::move(ukw), std::move(val))
+        ? (DWORD)NERR_Success_ : (DWORD)ERROR_NOT_ENOUGH_MEMORY;
 }
 
 /* NetpNetBios* helpers (use shared NCB_ with exact x64=96 / i386=64 layout) */
@@ -3522,7 +3554,7 @@ static WINAPI DWORD tt_NetpGetFileSecurity(LPCWSTR filename, DWORD req_info, LPV
     if (sd_len) *sd_len = 0;
     (void)req_info;
     std::u16string fn;
-    if (!filename || !read_guest_wstr(filename, fn, 1024)) return filename ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+    if (!filename || !read_guest_wstr(filename, fn)) return filename ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
     return ERROR_NOT_SUPPORTED;
 }
 
@@ -3530,7 +3562,7 @@ static WINAPI DWORD tt_NetpSetFileSecurity(LPCWSTR filename, DWORD sec_info, LPV
 {
     (void)sec_info; (void)sd;
     std::u16string fn;
-    if (!filename || !read_guest_wstr(filename, fn, 1024)) return filename ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+    if (!filename || !read_guest_wstr(filename, fn)) return filename ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
     return ERROR_NOT_SUPPORTED;
 }
 
@@ -3565,9 +3597,9 @@ static void netp_output_debug(const char *s)
 static WINAPI void tt_NetpAssertFailed(LPCSTR expr, LPCSTR file, DWORD line, LPCSTR msg)
 {
     std::string e_str, f_str, m_str;
-    if (expr && !read_guest_astr(expr, e_str, 512)) e_str = "<invalid>";
-    if (file && !read_guest_astr(file, f_str, 512)) f_str = "<invalid>";
-    if (msg  && !read_guest_astr(msg,  m_str, 512)) m_str = "<invalid>";
+    if (expr && !read_guest_astr(expr, e_str)) e_str = "<invalid>";
+    if (file && !read_guest_astr(file, f_str)) f_str = "<invalid>";
+    if (msg  && !read_guest_astr(msg,  m_str)) m_str = "<invalid>";
     char buf[512];
     snprintf(buf, sizeof(buf), "NetpAssertFailed: %s (%s:%lu) %s\n",
              e_str.c_str(), f_str.c_str(), (unsigned long)line, m_str.c_str());
@@ -3586,7 +3618,7 @@ static WINAPI void tt_NetpDbgDisplayServerInfo(DWORD level, LPVOID info)
     SERVER_INFO_100_HDR_ hdr{};
     memcpy(&hdr, info, sizeof(hdr));
     std::u16string wname;
-    std::string aname = (hdr.name && read_guest_wstr(hdr.name, wname, 256)) ? u16_to_u8(wname) : "<null>";
+    std::string aname = (hdr.name && read_guest_wstr(hdr.name, wname)) ? u16_to_u8(wname) : "<null>";
     char buf[384];
     snprintf(buf, sizeof(buf), "SERVER_INFO_%lu: platform=%lu name=%s\n",
              (unsigned long)level, (unsigned long)hdr.platform_id, aname.c_str());
@@ -3596,7 +3628,7 @@ static WINAPI void tt_NetpDbgDisplayServerInfo(DWORD level, LPVOID info)
 static CDECL void tt_NetpDbgPrint(LPCSTR fmt, ...)
 {
     std::string f_str;
-    if (!fmt || !read_guest_astr(fmt, f_str, 1024) || f_str.empty()) return;
+    if (!fmt || !read_guest_astr(fmt, f_str) || f_str.empty()) return;
     char buf[512] = {};
     tt_va_list ap;
     tt_va_start(ap, fmt);
@@ -3677,7 +3709,7 @@ static DWORD dfs_validate_common(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix
     if (!uid_guid || !tt_mem_readable(uid_guid, 16)) return uid_guid ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
     if (!prefix) return ERROR_INVALID_PARAMETER;
     std::u16string pfx;
-    if (!read_guest_wstr(prefix, pfx, 1024)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(prefix, pfx)) return ERROR_NOACCESS;
     if (pfx.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_NOT_SUPPORTED;
 }
@@ -3700,9 +3732,9 @@ static WINAPI DWORD tt_I_NetDfsCreateLocalPartition(LPCWSTR server, LPCWSTR shar
     (void)force;
     std::u16string tmp;
     if (!share_name) return ERROR_INVALID_PARAMETER;
-    if (!read_guest_wstr(share_name, tmp, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(share_name, tmp)) return ERROR_NOACCESS;
     if (tmp.empty()) return ERROR_INVALID_PARAMETER;
-    if (short_name && !read_guest_wstr(short_name, tmp, 256)) return ERROR_NOACCESS;
+    if (short_name && !read_guest_wstr(short_name, tmp)) return ERROR_NOACCESS;
     if (relation_info && !tt_mem_readable(relation_info, sizeof(DWORD))) return ERROR_NOACCESS;
     return dfs_validate_common(server, entry_uid, entry_prefix);
 }
@@ -3721,7 +3753,7 @@ static WINAPI DWORD tt_I_NetDfsIsThisADomainName(LPCWSTR name)
 {
     if (!name) return ERROR_INVALID_PARAMETER;
     std::u16string s;
-    if (!read_guest_wstr(name, s, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(name, s)) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
 }
 static WINAPI DWORD tt_I_NetDfsModifyPrefix(LPCWSTR server, LPVOID uid_guid, LPCWSTR prefix)
@@ -3747,7 +3779,7 @@ static WINAPI DWORD tt_I_NetGetDCList(LPCWSTR server, LPCWSTR domain, LPDWORD dc
     DWORD err = 0;
     if (!is_local_server(server, &err)) return err;
     std::u16string dom;
-    if (!read_guest_wstr(domain, dom, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(domain, dom)) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -3815,11 +3847,11 @@ static WINAPI LONG tt_I_NetServerReqChallenge(LPCWSTR primary_name, LPCWSTR comp
 
 /* NlBinding* cache helpers */
 static WINAPI DWORD tt_NlBindingAddServerToCache(LPCWSTR server, DWORD flags)
-{ (void)flags; std::u16string s; if (!server || !read_guest_wstr(server, s, 256)) return server ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER; return NERR_Success_; }
+{ (void)flags; std::u16string s; if (!server || !read_guest_wstr(server, s)) return server ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER; return NERR_Success_; }
 static WINAPI DWORD tt_NlBindingRemoveServerFromCache(LPCWSTR server, DWORD flags)
-{ (void)flags; std::u16string s; if (!server || !read_guest_wstr(server, s, 256)) return server ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER; return NERR_Success_; }
+{ (void)flags; std::u16string s; if (!server || !read_guest_wstr(server, s)) return server ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER; return NERR_Success_; }
 static WINAPI DWORD tt_NlBindingSetAuthInfo(LPCWSTR server, LPCWSTR domain, DWORD auth_level, DWORD auth_svc, LPVOID creds)
-{ (void)auth_level;(void)auth_svc;(void)creds; std::u16string s; if (!read_guest_wstr(server, s, 256) || !read_guest_wstr(domain, s, 256)) return ERROR_NOACCESS; return NERR_Success_; }
+{ (void)auth_level;(void)auth_svc;(void)creds; std::u16string s; if (!read_guest_wstr(server, s) || !read_guest_wstr(domain, s)) return ERROR_NOACCESS; return NERR_Success_; }
 
 /* Legacy Directory Replicator (NetRepl*, 15 exports) */
 static WINAPI DWORD tt_NetReplGetInfo(LPCWSTR s, DWORD l, LPBYTE *b)
@@ -3860,10 +3892,10 @@ static DWORD rpl_validate_req(LPVOID h, LPCWSTR s1, LPCWSTR s2 = nullptr, LPCWST
 {
     if (!h) return ERROR_INVALID_HANDLE;
     std::u16string tmp;
-    if (s1 && !read_guest_wstr(s1, tmp, 256)) return ERROR_NOACCESS;
-    if (s2 && !read_guest_wstr(s2, tmp, 256)) return ERROR_NOACCESS;
-    if (s3 && !read_guest_wstr(s3, tmp, 256)) return ERROR_NOACCESS;
-    if (s4 && !read_guest_wstr(s4, tmp, 256)) return ERROR_NOACCESS;
+    if (s1 && !read_guest_wstr(s1, tmp)) return ERROR_NOACCESS;
+    if (s2 && !read_guest_wstr(s2, tmp)) return ERROR_NOACCESS;
+    if (s3 && !read_guest_wstr(s3, tmp)) return ERROR_NOACCESS;
+    if (s4 && !read_guest_wstr(s4, tmp)) return ERROR_NOACCESS;
     return NERR_ServiceNotInstalled_;
 }
 
@@ -3976,9 +4008,9 @@ static WINAPI DWORD tt_DavAddConnection(HANDLE *conn_out, LPCWSTR remote_name, L
     if (conn_out && tt_mem_writable(conn_out, sizeof(HANDLE))) *conn_out = nullptr;
     if (!conn_out || !tt_mem_writable(conn_out, sizeof(HANDLE)) || !remote_name) return ERROR_INVALID_PARAMETER;
     std::u16string tmp;
-    if (!read_guest_wstr(remote_name, tmp, 1024) || tmp.empty()) return ERROR_INVALID_PARAMETER;
-    if (user_name && !read_guest_wstr(user_name, tmp, 256)) return ERROR_NOACCESS;
-    if (password && !read_guest_wstr(password, tmp, 256)) return ERROR_NOACCESS;
+    if (!read_guest_wstr(remote_name, tmp) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    if (user_name && !read_guest_wstr(user_name, tmp)) return ERROR_NOACCESS;
+    if (password && !read_guest_wstr(password, tmp)) return ERROR_NOACCESS;
     if (cert_size && (!client_cert || !tt_mem_readable(client_cert, cert_size))) return ERROR_NOACCESS;
     return ERROR_NOT_SUPPORTED;
 }
@@ -3996,14 +4028,14 @@ static WINAPI DWORD tt_DavGetExtendedError(HANDLE hFile, DWORD *ext_err, LPWSTR 
 }
 
 /* DS A/W wrappers delegating to existing implementations */
-static bool read_guest_astr(const char *s, std::string &out, size_t max_len) { return tt_read_guest_astr(s, out, max_len, true); }
+static bool read_guest_astr(const char *s, std::string &out, size_t max_len = SIZE_MAX) { return tt_read_guest_astr(s, out, max_len, true); }
 static WINAPI DWORD tt_DsAddressToSiteNamesA(const char *comp, DWORD cnt, void *addrs, char ***sites)
 {
     if (!sites) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_writable(sites, sizeof(char **))) return ERROR_NOACCESS;
     *sites = nullptr;
     std::string cs;
-    if (comp && !read_guest_astr(comp, cs, 256)) return ERROR_NOACCESS;
+    if (comp && !read_guest_astr(comp, cs)) return ERROR_NOACCESS;
     if (cnt == 0 || !addrs) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(addrs, sizeof(void *))) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
@@ -4014,7 +4046,7 @@ static WINAPI DWORD tt_DsAddressToSiteNamesExA(const char *comp, DWORD cnt, void
     if (!tt_mem_writable(sites, sizeof(char **)) || !tt_mem_writable(subnets, sizeof(char **))) return ERROR_NOACCESS;
     *sites = nullptr; *subnets = nullptr;
     std::string cs;
-    if (comp && !read_guest_astr(comp, cs, 256)) return ERROR_NOACCESS;
+    if (comp && !read_guest_astr(comp, cs)) return ERROR_NOACCESS;
     if (cnt == 0 || !addrs) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(addrs, sizeof(void *))) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
@@ -4022,8 +4054,8 @@ static WINAPI DWORD tt_DsAddressToSiteNamesExA(const char *comp, DWORD cnt, void
 static WINAPI DWORD tt_DsDeregisterDnsHostRecordsA(char *srv, char *dom, NET_GUID_ *dg, NET_GUID_ *dsag, char *host)
 {
     std::string tmp;
-    if ((srv && !read_guest_astr(srv, tmp, 256)) || (dom && !read_guest_astr(dom, tmp, 256)) ||
-        (host && !read_guest_astr(host, tmp, 256))) return ERROR_NOACCESS;
+    if ((srv && !read_guest_astr(srv, tmp)) || (dom && !read_guest_astr(dom, tmp)) ||
+        (host && !read_guest_astr(host, tmp))) return ERROR_NOACCESS;
     if (dg && !tt_mem_readable(dg, sizeof(NET_GUID_))) return ERROR_NOACCESS;
     if (dsag && !tt_mem_readable(dsag, sizeof(NET_GUID_))) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
@@ -4064,14 +4096,14 @@ static WINAPI DWORD tt_DsGetDcSiteCoverageA(const char *srv, PULONG cnt, char **
     if (!tt_mem_writable(cnt, sizeof(ULONG)) || !tt_mem_writable(sites, sizeof(char **))) return ERROR_NOACCESS;
     *cnt = 0; *sites = nullptr;
     std::string tmp;
-    if (srv && !read_guest_astr(srv, tmp, 256)) return ERROR_NOACCESS;
+    if (srv && !read_guest_astr(srv, tmp)) return ERROR_NOACCESS;
     return ERR_NO_SUCH_DOMAIN_;
 }
 static WINAPI DWORD tt_DsValidateSubnetNameA(const char *subnet)
 {
     if (!subnet) return 1212u /* ERROR_INVALID_DOMAINNAME */;
     std::string s;
-    if (!read_guest_astr(subnet, s, 256)) return ERROR_NOACCESS;
+    if (!read_guest_astr(subnet, s)) return ERROR_NOACCESS;
     return ds_validate_subnet_u16(tt_acp_to_u16(s));
 }
 

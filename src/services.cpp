@@ -1159,16 +1159,27 @@ int handles_fd(void) { static const int fd = open_handles_lock(); return fd; }
 /* a new handle to `name`; false: the service has just been removed */
 bool hold_service(const std::string &name)
 {
-    const std::string key = lower(name);
+    std::string key = lower(name);
+    const std::string cpath = conf_path(name);
+    const off_t hat = handles_at(key);
     tt::ScopedLock lk(g_svc_lock);
-    int &n = g_open_refs[key];
-    const bool busy = !n && !tt_byte_lock(handles_fd(), handles_at(key), F_RDLCK) && (errno == EAGAIN || errno == EACCES);
-    if (!n && (busy || access(conf_path(name).c_str(), F_OK))) {
-        if (!busy) tt_byte_lock(handles_fd(), handles_at(key), F_UNLCK);
-        g_open_refs.erase(key);
+    auto it = g_open_refs.find(key);
+    const int n = (it != g_open_refs.end()) ? it->second : 0;
+    const bool busy = !n && !tt_byte_lock(handles_fd(), hat, F_RDLCK) && (errno == EAGAIN || errno == EACCES);
+    if (!n && (busy || access(cpath.c_str(), F_OK))) {
+        if (!busy) tt_byte_lock(handles_fd(), hat, F_UNLCK);
+        if (it != g_open_refs.end()) g_open_refs.erase(it);
         return false;
     }
-    n++;
+    if (it != g_open_refs.end()) {
+        it->second++;
+        return true;
+    }
+    if (!tt::try_alloc_probe(sizeof(decltype(g_open_refs)::value_type) + 64u)) {
+        if (!n && !busy) tt_byte_lock(handles_fd(), hat, F_UNLCK);
+        return false;
+    }
+    g_open_refs.emplace(std::move(key), 1);
     return true;
 }
 /* DeleteService marks a service; it leaves the database once all handles to it are closed and it does not run (DeleteService's

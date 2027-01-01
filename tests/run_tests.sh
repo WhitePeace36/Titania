@@ -10946,6 +10946,7 @@ run "test_titania_h_p3_1440 (include/titania.h P3: GuestScratch i386 syscall-sta
 run "test_h70_p1_perf1_1440 (Hunt 70 Perf1: H70-PRF-01/02/03/04/08/10 + dcomp P3 0-spill, IMFAttributes zero-copy, MsgWaitOwner pool)" "TEST_H70_P1_PERF1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h70_p1_perf1_1440.exe
 run "test_h70_p2_perf2_1440 (Hunt 70 Domain-3 H70-PRF-05/06/07/09 + P3: UnwindUndo/RTWQ pools, cached builtin lookups, 0-spill ORPC/NLS/Console, core-OS __cxa_guard_acquire)" "TEST_H70_P2_PERF2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h70_p2_perf2_1440.exe
 run "test_h70_p2_wsi_1440 (Hunt 70 Domain-4 P2 H70-WSI-01..07 locked-STL OOM guards: audio_pw/audio, xaudio2, dsound, user32_rawinput/rawpads, d3dkmt, ddraw, winmm_mci)" "TEST_H70_P2_WSI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_AUDIO=null TITANIA_STRICT=1 prlimit --core=1 ../titania test_h70_p2_wsi_1440.exe
+run "test_h70_p0_stl_lim_1440 (Hunt 70 H70-AV-01 locked STL container/map/helper OOM guards + H70-LIM-01 unbounded string/buffer caps)" "TEST_H70_P0_STL_LIM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 prlimit --core=1 ../titania test_h70_p0_stl_lim_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

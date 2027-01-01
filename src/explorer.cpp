@@ -1399,12 +1399,20 @@ public:
             { tt::AppCall app; disp->AddRef(); }
             undo_ref.end();
         }
-        LONG cookie;
+        LONG cookie = 0;
+        bool pushed = false;
         {
             tt::ScopedLock l(g_sw_lock);
-            cookie = g_sw_next_cookie++;
-            if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
-            g_sw_entries.push_back({ cookie, hwnd, cls, ref, {} });
+            if (tt::try_vec_grow(g_sw_entries, g_sw_entries.size() + 1u)) {
+                cookie = g_sw_next_cookie++;
+                if (g_sw_next_cookie <= 0) g_sw_next_cookie = 1;
+                g_sw_entries.push_back({ cookie, hwnd, cls, ref, {} });
+                pushed = true;
+            }
+        }
+        if (!pushed) {
+            if (ref) ref->drop();
+            return E_OUTOFMEMORY;
         }
         if (!tt_poke_copy(c, &cookie, sizeof cookie)) {
             ExpDispRef *to_rel = nullptr;

@@ -4899,7 +4899,8 @@ public:
     {
         hnode_ = static_cast<void *>(acquire_node(hnode));
         pthread_mutex_lock(&g_uia_lock);
-        g_live_elements.insert(static_cast<IUIAutomationElement_ *>(this));
+        if (tt::try_hash_insert_probe(g_live_elements))
+            g_live_elements.insert(static_cast<IUIAutomationElement_ *>(this));
         pthread_mutex_unlock(&g_uia_lock);
     }
     ~ComElement()

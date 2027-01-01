@@ -3393,8 +3393,14 @@ static ext_imp_kmt_map *ext_fence_imp_kmts(void)
 static void ext_imp_kmt_add_locked(ext_imp_kmt_map *idx, UINT kmt_h, ext_obj_key key)
 {
     if (!kmt_h) return;
-    auto &v = (*idx)[kmt_h];
+    auto it = idx->find(kmt_h);
+    if (it == idx->end()) {
+        if (!tt::try_hash_insert_probe(*idx)) return;
+        it = idx->emplace(kmt_h, std::vector<ext_obj_key>{}).first;
+    }
+    auto &v = it->second;
     if (tt::try_vec_grow(v, v.size() + 1u)) v.push_back(key);
+    else if (v.empty()) idx->erase(it);
 }
 static void ext_imp_kmt_del_locked(ext_imp_kmt_map *idx, UINT kmt_h, ext_obj_key key)
 {
@@ -4405,14 +4411,34 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
                             (((meta.export_types & ~WIN32_MEM_D3D12_BITS) != 0) || meta.nv_export_types != 0));
             if (want_km) meta.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
         }
-        tt::ScopedLock l(vk_lock);
-        auto *m = ext_mem_exports();
-        ext_obj_key key{ dev, (uint64_t)mem_h };
-        auto [it, ins] = m->try_emplace(key);
-        if (!ins) ext_imp_kmt_del_locked(ext_mem_imp_kmts(), it->second.imp_kmt_handle, key);
-        else ext_mem_bloom.add_locked(key.handle);
-        it->second = std::move(meta);
-        ext_imp_kmt_add_locked(ext_mem_imp_kmts(), it->second.imp_kmt_handle, key);
+        bool tracked = false;
+        {
+            tt::ScopedLock l(vk_lock);
+            auto *m = ext_mem_exports();
+            ext_obj_key key{ dev, (uint64_t)mem_h };
+            auto it = m->find(key);
+            if (it == m->end()) {
+                if (tt::try_hash_insert_probe(*m)) {
+                    it = m->emplace(key, ext_export_meta{}).first;
+                    ext_mem_bloom.add_locked(key.handle);
+                    tracked = true;
+                }
+            } else {
+                ext_imp_kmt_del_locked(ext_mem_imp_kmts(), it->second.imp_kmt_handle, key);
+                tracked = true;
+            }
+            if (tracked) {
+                it->second = std::move(meta);
+                ext_imp_kmt_add_locked(ext_mem_imp_kmts(), it->second.imp_kmt_handle, key);
+            }
+        }
+        if (!tracked) {
+            if (meta.imp_fd_keep >= 0) { close(meta.imp_fd_keep); meta.imp_fd_keep = -1; }
+            if (meta.imp_nt_pin) { tt_object_handle_unpin(meta.imp_nt_pin); meta.imp_nt_pin = nullptr; }
+            if (auto dfn = __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)) { vk_nosuspend ns; dfn(dev, mem_h, NULL); }
+            zero_out();
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     } else {
         if (meta.imp_fd_keep >= 0) { close(meta.imp_fd_keep); meta.imp_fd_keep = -1; }
         if (meta.imp_nt_pin) { tt_object_handle_unpin(meta.imp_nt_pin); meta.imp_nt_pin = nullptr; }
@@ -4605,18 +4631,37 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if ((has_export_win32 || meta.export_types) && sem_h != VK_NULL_HANDLE) {
-        tt::ScopedLock l(vk_lock);
-        auto *m = ext_sem_exports();
-        ext_obj_key key{ dev, (uint64_t)sem_h };
-        auto [it, ins] = m->try_emplace(key);
-        bool had_sw = !ins && it->second.sw_sync != nullptr;
-        if (!ins) ext_imp_kmt_del_locked(ext_sem_imp_kmts(), it->second.imp_kmt_handle, key);
-        else ext_sem_bloom.add_locked(key.handle);
-        it->second = std::move(meta);
-        ext_imp_kmt_add_locked(ext_sem_imp_kmts(), it->second.imp_kmt_handle, key);
-        bool has_sw = it->second.sw_sync != nullptr;
-        if (!had_sw && has_sw) sw_sem_bloom.add_locked(key.handle);
-        else if (had_sw && !has_sw) sw_sem_bloom.remove_locked(key.handle);
+        bool tracked = false;
+        {
+            tt::ScopedLock l(vk_lock);
+            auto *m = ext_sem_exports();
+            ext_obj_key key{ dev, (uint64_t)sem_h };
+            auto it = m->find(key);
+            bool had_sw = false;
+            if (it == m->end()) {
+                if (tt::try_hash_insert_probe(*m)) {
+                    it = m->emplace(key, ext_export_meta{}).first;
+                    ext_sem_bloom.add_locked(key.handle);
+                    tracked = true;
+                }
+            } else {
+                had_sw = it->second.sw_sync != nullptr;
+                ext_imp_kmt_del_locked(ext_sem_imp_kmts(), it->second.imp_kmt_handle, key);
+                tracked = true;
+            }
+            if (tracked) {
+                it->second = std::move(meta);
+                ext_imp_kmt_add_locked(ext_sem_imp_kmts(), it->second.imp_kmt_handle, key);
+                bool has_sw = it->second.sw_sync != nullptr;
+                if (!had_sw && has_sw) sw_sem_bloom.add_locked(key.handle);
+                else if (had_sw && !has_sw) sw_sem_bloom.remove_locked(key.handle);
+            }
+        }
+        if (!tracked) {
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroySemaphore, __ATOMIC_ACQUIRE)) dfn(dev, sem_h, NULL);
+            zero_out();
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     }
     return r;
 }
@@ -4749,14 +4794,32 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
     if ((has_export_win32 || meta.export_types) && fence_h != VK_NULL_HANDLE) {
-        tt::ScopedLock l(vk_lock);
-        auto *m = ext_fence_exports();
-        ext_obj_key key{ dev, (uint64_t)fence_h };
-        auto [it, ins] = m->try_emplace(key);
-        if (!ins) ext_imp_kmt_del_locked(ext_fence_imp_kmts(), it->second.imp_kmt_handle, key);
-        else ext_fence_bloom.add_locked(key.handle);
-        it->second = std::move(meta);
-        ext_imp_kmt_add_locked(ext_fence_imp_kmts(), it->second.imp_kmt_handle, key);
+        bool tracked = false;
+        {
+            tt::ScopedLock l(vk_lock);
+            auto *m = ext_fence_exports();
+            ext_obj_key key{ dev, (uint64_t)fence_h };
+            auto it = m->find(key);
+            if (it == m->end()) {
+                if (tt::try_hash_insert_probe(*m)) {
+                    it = m->emplace(key, ext_export_meta{}).first;
+                    ext_fence_bloom.add_locked(key.handle);
+                    tracked = true;
+                }
+            } else {
+                ext_imp_kmt_del_locked(ext_fence_imp_kmts(), it->second.imp_kmt_handle, key);
+                tracked = true;
+            }
+            if (tracked) {
+                it->second = std::move(meta);
+                ext_imp_kmt_add_locked(ext_fence_imp_kmts(), it->second.imp_kmt_handle, key);
+            }
+        }
+        if (!tracked) {
+            if (auto dfn = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE)) dfn(dev, fence_h, NULL);
+            zero_out();
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
     }
     return r;
 }
@@ -5497,42 +5560,58 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
         bool old_nt_pinned = false;
         tt_object *old_imp_pin = nullptr;
         std::shared_ptr<kmt_sync_obj> old_sw_sync;
+        bool tracked = false;
         {
             tt::ScopedLock l(vk_lock);
             auto *m = ext_sem_exports();
             ext_obj_key key{ dev, (uint64_t)info_snap.semaphore };
-            auto [it, ins] = m->try_emplace(key);
-            if (ins) ext_sem_bloom.add_locked(key.handle);
-            auto &meta = it->second;
-            bool had_sw = meta.sw_sync != nullptr;
-            old_sw_sync = std::move(meta.sw_sync);
-            if (permanent) {
-                old_kmt = meta.kmt_handle;
-                old_imp_fd = meta.imp_fd_keep;
-                old_nt = meta.nt_obj;
-                old_nt_pinned = meta.nt_obj_pinned;
-                old_imp_pin = meta.imp_nt_pin;
-                meta.kmt_handle = 0;
-                meta.nt_obj = nullptr;
-                meta.nt_obj_pinned = false;
-                meta.nt_access = 0;
-                meta.imp_export_types = ht;
-                UINT new_imp_kmt = is_kmt ? (UINT)(uintptr_t)info_snap.handle : 0;
-                if (meta.imp_kmt_handle != new_imp_kmt) {
-                    ext_imp_kmt_del_locked(ext_sem_imp_kmts(), meta.imp_kmt_handle, key);
-                    meta.imp_kmt_handle = new_imp_kmt;
-                    ext_imp_kmt_add_locked(ext_sem_imp_kmts(), new_imp_kmt, key);
+            auto it = m->find(key);
+            if (it == m->end()) {
+                if (tt::try_hash_insert_probe(*m)) {
+                    it = m->emplace(key, ext_export_meta{}).first;
+                    ext_sem_bloom.add_locked(key.handle);
+                    tracked = true;
                 }
-                meta.imp_fd_keep = imp_fd_keep;
-                meta.imp_nt_pin = imp_nt_pin;
-                if (old_kmt && ext_transfer_kmt_locked(m, ext_sem_imp_kmts(), old_kmt)) old_kmt = 0;
+            } else {
+                tracked = true;
             }
-            meta.sw_sem = is_sw_sem;
-            meta.sw_sync = std::move(imp_sync);
-            meta.is_timeline = imp_is_timeline || (ht == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT);
-            bool has_sw = meta.sw_sync != nullptr;
-            if (!had_sw && has_sw) sw_sem_bloom.add_locked(key.handle);
-            else if (had_sw && !has_sw) sw_sem_bloom.remove_locked(key.handle);
+            if (tracked) {
+                auto &meta = it->second;
+                bool had_sw = meta.sw_sync != nullptr;
+                old_sw_sync = std::move(meta.sw_sync);
+                if (permanent) {
+                    old_kmt = meta.kmt_handle;
+                    old_imp_fd = meta.imp_fd_keep;
+                    old_nt = meta.nt_obj;
+                    old_nt_pinned = meta.nt_obj_pinned;
+                    old_imp_pin = meta.imp_nt_pin;
+                    meta.kmt_handle = 0;
+                    meta.nt_obj = nullptr;
+                    meta.nt_obj_pinned = false;
+                    meta.nt_access = 0;
+                    meta.imp_export_types = ht;
+                    UINT new_imp_kmt = is_kmt ? (UINT)(uintptr_t)info_snap.handle : 0;
+                    if (meta.imp_kmt_handle != new_imp_kmt) {
+                        ext_imp_kmt_del_locked(ext_sem_imp_kmts(), meta.imp_kmt_handle, key);
+                        meta.imp_kmt_handle = new_imp_kmt;
+                        ext_imp_kmt_add_locked(ext_sem_imp_kmts(), new_imp_kmt, key);
+                    }
+                    meta.imp_fd_keep = imp_fd_keep;
+                    meta.imp_nt_pin = imp_nt_pin;
+                    if (old_kmt && ext_transfer_kmt_locked(m, ext_sem_imp_kmts(), old_kmt)) old_kmt = 0;
+                }
+                meta.sw_sem = is_sw_sem;
+                meta.sw_sync = std::move(imp_sync);
+                meta.is_timeline = imp_is_timeline || (ht == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT);
+                bool has_sw = meta.sw_sync != nullptr;
+                if (!had_sw && has_sw) sw_sem_bloom.add_locked(key.handle);
+                else if (had_sw && !has_sw) sw_sem_bloom.remove_locked(key.handle);
+            }
+        }
+        if (!tracked) {
+            if (imp_fd_keep >= 0) close(imp_fd_keep);
+            if (imp_nt_pin) tt_object_handle_unpin(imp_nt_pin);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         if (old_imp_fd >= 0) close(old_imp_fd);
         ext_drop_nt_obj(old_nt, old_nt_pinned);
@@ -6000,32 +6079,48 @@ static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const Vk
         tt_object *old_nt = nullptr;
         bool old_nt_pinned = false;
         tt_object *old_imp_pin = nullptr;
+        bool tracked = false;
         {
             tt::ScopedLock l(vk_lock);
             auto *m = ext_fence_exports();
             ext_obj_key key{ dev, (uint64_t)info_snap.fence };
-            auto [it, ins] = m->try_emplace(key);
-            if (ins) ext_fence_bloom.add_locked(key.handle);
-            auto &meta = it->second;
-            old_kmt = meta.kmt_handle;
-            old_imp_fd = meta.imp_fd_keep;
-            old_nt = meta.nt_obj;
-            old_nt_pinned = meta.nt_obj_pinned;
-            old_imp_pin = meta.imp_nt_pin;
-            meta.kmt_handle = 0;
-            meta.nt_obj = nullptr;
-            meta.nt_obj_pinned = false;
-            meta.nt_access = 0;
-            meta.imp_export_types = ht;
-            UINT new_imp_kmt = is_kmt ? (UINT)(uintptr_t)info_snap.handle : 0;
-            if (meta.imp_kmt_handle != new_imp_kmt) {
-                ext_imp_kmt_del_locked(ext_fence_imp_kmts(), meta.imp_kmt_handle, key);
-                meta.imp_kmt_handle = new_imp_kmt;
-                ext_imp_kmt_add_locked(ext_fence_imp_kmts(), new_imp_kmt, key);
+            auto it = m->find(key);
+            if (it == m->end()) {
+                if (tt::try_hash_insert_probe(*m)) {
+                    it = m->emplace(key, ext_export_meta{}).first;
+                    ext_fence_bloom.add_locked(key.handle);
+                    tracked = true;
+                }
+            } else {
+                tracked = true;
             }
-            meta.imp_fd_keep = imp_fd_keep;
-            meta.imp_nt_pin = imp_nt_pin;
-            if (old_kmt && ext_transfer_kmt_locked(m, ext_fence_imp_kmts(), old_kmt)) old_kmt = 0;
+            if (tracked) {
+                auto &meta = it->second;
+                old_kmt = meta.kmt_handle;
+                old_imp_fd = meta.imp_fd_keep;
+                old_nt = meta.nt_obj;
+                old_nt_pinned = meta.nt_obj_pinned;
+                old_imp_pin = meta.imp_nt_pin;
+                meta.kmt_handle = 0;
+                meta.nt_obj = nullptr;
+                meta.nt_obj_pinned = false;
+                meta.nt_access = 0;
+                meta.imp_export_types = ht;
+                UINT new_imp_kmt = is_kmt ? (UINT)(uintptr_t)info_snap.handle : 0;
+                if (meta.imp_kmt_handle != new_imp_kmt) {
+                    ext_imp_kmt_del_locked(ext_fence_imp_kmts(), meta.imp_kmt_handle, key);
+                    meta.imp_kmt_handle = new_imp_kmt;
+                    ext_imp_kmt_add_locked(ext_fence_imp_kmts(), new_imp_kmt, key);
+                }
+                meta.imp_fd_keep = imp_fd_keep;
+                meta.imp_nt_pin = imp_nt_pin;
+                if (old_kmt && ext_transfer_kmt_locked(m, ext_fence_imp_kmts(), old_kmt)) old_kmt = 0;
+            }
+        }
+        if (!tracked) {
+            if (imp_fd_keep >= 0) close(imp_fd_keep);
+            if (imp_nt_pin) tt_object_handle_unpin(imp_nt_pin);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         if (old_imp_fd >= 0) close(old_imp_fd);
         ext_drop_nt_obj(old_nt, old_nt_pinned);

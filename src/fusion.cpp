@@ -3660,16 +3660,28 @@ public:
                 uint64_t seq = ++s_stage_seq;
                 char sname[64];
                 snprintf(sname, sizeof sname, "stage_%d_%llu", (int)getpid(), (unsigned long long)seq);
-                std::string win_dir = get_download_cache_win() + "\\" + sname;
+                std::string dl_cache = get_download_cache_win();
+                std::string win_dir;
+                size_t sname_len = strlen(sname);
+                if (!tt::try_str_reserve(win_dir, dl_cache.size() + 1u + sname_len)) return E_OUTOFMEMORY;
+                win_dir = dl_cache;
+                win_dir.push_back('\\');
+                win_dir.append(sname, sname_len);
                 char *unix_dir = tt_win_to_unix(win_dir.c_str());
                 if (!unix_dir) return E_FAIL;
                 bool ok = mkdir_p_unix(unix_dir);
                 if (!ok) { free(unix_dir); return E_FAIL; }
-                stage_dir_unix_ = unix_dir;
+                size_t ulen = strlen(unix_dir);
+                if (!tt::try_str_reserve(stage_dir_unix_, ulen)) { free(unix_dir); return E_OUTOFMEMORY; }
+                stage_dir_unix_.assign(unix_dir, ulen);
                 stage_dir_win_ = std::move(win_dir);
                 free(unix_dir);
             }
-            std::string file_unix = stage_dir_unix_ + "/" + name_u8;
+            std::string file_unix;
+            if (!tt::try_str_reserve(file_unix, stage_dir_unix_.size() + 1u + name_u8.size())) return E_OUTOFMEMORY;
+            file_unix = stage_dir_unix_;
+            file_unix.push_back('/');
+            file_unix.append(name_u8);
             fd = tt_open_eintr(file_unix.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
             if (fd < 0) return E_FAIL;
             if (!tt::try_vec_grow(staged_files_unix_, staged_files_unix_.size() + 1)) {
@@ -3677,12 +3689,25 @@ public:
                 unlink(file_unix.c_str());
                 return E_OUTOFMEMORY;
             }
-            staged_files_unix_.push_back(file_unix);
+            staged_files_unix_.push_back(std::move(file_unix));
             bool is_pe_ext = name_u8.size() >= 4 &&
                              (strcasecmp(name_u8.c_str() + name_u8.size() - 4, ".dll") == 0 ||
                               strcasecmp(name_u8.c_str() + name_u8.size() - 4, ".exe") == 0);
-            if (dwFormat == 1u /* STREAM_FORMAT_COMPLIB_MANIFEST */ || (manifest_win_path_.empty() && is_pe_ext))
-                manifest_win_path_ = tt_utf8_to_u16(stage_dir_win_ + "\\" + name_u8);
+            if (dwFormat == 1u /* STREAM_FORMAT_COMPLIB_MANIFEST */ || (manifest_win_path_.empty() && is_pe_ext)) {
+                std::string mw_u8;
+                if (tt::try_str_reserve(mw_u8, stage_dir_win_.size() + 1u + name_u8.size())) {
+                    mw_u8 = stage_dir_win_;
+                    mw_u8.push_back('\\');
+                    mw_u8.append(name_u8);
+                    if (WCHAR *mw = tt_u2w(mw_u8.c_str(), -1)) {
+                        size_t mn = 0;
+                        while (mw[mn]) mn++;
+                        if (tt::try_str_reserve(manifest_win_path_, mn))
+                            manifest_win_path_.assign((const char16_t *)mw, mn);
+                        free(mw);
+                    }
+                }
+            }
         }
 
         auto *stm = new (std::nothrow) FusionStagingStream(fd);
@@ -4002,19 +4027,20 @@ public:
             for (size_t i = 1; i < matches.size(); i++) {
                 if (query_match_better(matches[i], best)) best = matches[i];
             }
-            gac_path = best->gac_path_;
-            if (pAsmInfo && (dwFlags & QUERYASMINFO_FLAG_GETSIZE_)) {
-                std::string wp = tt_u16_to_utf8(gac_path);
-                if (char *up = tt_win_to_unix(wp.c_str())) {
-                    size_kb = calc_dir_size_kb(up);
-                    free(up);
-                }
-            }
+            if (tt::try_str_reserve(gac_path, best->gac_path_.size()))
+                gac_path = best->gac_path_;
         }
         pthread_mutex_unlock(&g_fusion_lock);
         for (auto *m : matches) m->Release();
 
         if (gac_path.empty()) return HR_FILE_NOT_FOUND;
+        if (pAsmInfo && (dwFlags & QUERYASMINFO_FLAG_GETSIZE_)) {
+            std::string wp = tt_u16_to_utf8(gac_path);
+            if (char *up = tt_win_to_unix(wp.c_str())) {
+                size_kb = calc_dir_size_kb(up);
+                free(up);
+            }
+        }
         if (!pAsmInfo) return S_OK;
 
         info.dwAssemblyFlags = ASSEMBLYINFO_FLAG_INSTALLED_;

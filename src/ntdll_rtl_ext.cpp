@@ -3382,8 +3382,16 @@ static WINAPI HANDLE tt_WinSqmStartSession(const void *guid, DWORD session_id, D
 {
     (void)guid; (void)session_id; (void)flags;
     pthread_mutex_lock(&g_sqm.lock);
-    ULONG id = g_sqm.next_id++;
-    g_sqm.sessions[id];
+    ULONG id = g_sqm.next_id;
+    auto it = g_sqm.sessions.find(id);
+    if (it == g_sqm.sessions.end()) {
+        if (!tt::try_alloc_probe(sizeof(decltype(g_sqm.sessions)::value_type) + 64u)) {
+            pthread_mutex_unlock(&g_sqm.lock);
+            return INVALID_HANDLE_VALUE;
+        }
+        g_sqm.sessions.emplace(id, std::map<DWORD, DWORD>{});
+    }
+    g_sqm.next_id++;
     pthread_mutex_unlock(&g_sqm.lock);
     return (HANDLE)(ULONG_PTR)id;
 }
@@ -3406,7 +3414,11 @@ static WINAPI void tt_WinSqmSetDWORD(HANDLE session, DWORD dp_id, DWORD val)
     ULONG id = (ULONG)(ULONG_PTR)session;
     pthread_mutex_lock(&g_sqm.lock);
     auto it = g_sqm.sessions.find(id);
-    if (it != g_sqm.sessions.end()) it->second[dp_id] = val;
+    if (it != g_sqm.sessions.end()) {
+        auto dit = it->second.find(dp_id);
+        if (dit != it->second.end()) dit->second = val;
+        else if (tt::try_alloc_probe(sizeof(decltype(it->second)::value_type) + 64u)) it->second.emplace(dp_id, val);
+    }
     pthread_mutex_unlock(&g_sqm.lock);
 }
 
@@ -3416,7 +3428,11 @@ static WINAPI void tt_WinSqmIncrementDWORD(HANDLE session, DWORD dp_id, DWORD in
     ULONG id = (ULONG)(ULONG_PTR)session;
     pthread_mutex_lock(&g_sqm.lock);
     auto it = g_sqm.sessions.find(id);
-    if (it != g_sqm.sessions.end()) it->second[dp_id] += inc;
+    if (it != g_sqm.sessions.end()) {
+        auto dit = it->second.find(dp_id);
+        if (dit != it->second.end()) dit->second += inc;
+        else if (tt::try_alloc_probe(sizeof(decltype(it->second)::value_type) + 64u)) it->second.emplace(dp_id, inc);
+    }
     pthread_mutex_unlock(&g_sqm.lock);
 }
 
@@ -3427,8 +3443,12 @@ static WINAPI void tt_WinSqmSetIfMaxDWORD(HANDLE session, DWORD dp_id, DWORD val
     pthread_mutex_lock(&g_sqm.lock);
     auto it = g_sqm.sessions.find(id);
     if (it != g_sqm.sessions.end()) {
-        DWORD &cur = it->second[dp_id];
-        if (val > cur) cur = val;
+        auto dit = it->second.find(dp_id);
+        if (dit != it->second.end()) {
+            if (val > dit->second) dit->second = val;
+        } else if (tt::try_alloc_probe(sizeof(decltype(it->second)::value_type) + 64u)) {
+            it->second.emplace(dp_id, val);
+        }
     }
     pthread_mutex_unlock(&g_sqm.lock);
 }

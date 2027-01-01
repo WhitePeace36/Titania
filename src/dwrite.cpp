@@ -6325,8 +6325,18 @@ static WINAPI __attribute__((noinline, cold)) const FallbackByFileMap *fallback_
     static const FallbackByFileMap *m = [d] {
         auto *p = new (storage) FallbackByFileMap();
         for (size_t k = 0; k < d->fonts.size(); k++) {
+            char idx_buf[32];
+            int idx_len = snprintf(idx_buf, sizeof idx_buf, "%d", d->fonts[k].index);
+            if (idx_len < 0) continue;
+            size_t key_len = 0;
+            if (__builtin_add_overflow(d->fonts[k].path.size(), (size_t)idx_len + 1u, &key_len)) continue;
+            std::string key;
+            if (!tt::try_str_reserve(key, key_len)) break;
+            key.append(d->fonts[k].path);
+            key.push_back('\n');
+            key.append(idx_buf, (size_t)idx_len);
             if (!tt::try_hash_insert_probe(*p)) break;
-            p->emplace(d->fonts[k].path + '\n' + std::to_string(d->fonts[k].index), (int)k);
+            p->emplace(std::move(key), (int)k);
         }
         return p;
     }();

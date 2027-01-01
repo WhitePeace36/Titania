@@ -945,22 +945,39 @@ public:
         std::vector<Node *> src_nodes;
         std::vector<Edge> edges;
         ULONGLONG tid = 0;
+        bool oom = false;
         {
             tt::CallLock tl(&t->lock_);
             tid = t->id_;
-            src_nodes = t->nodes_;
-            for (auto *n : src_nodes) n->grab_ref();
-            for (size_t i = 0; i < src_nodes.size(); i++) {
-                tt::ScopedLock ll(g_topo_link_lock);
-                for (size_t o = 0; o < src_nodes[i]->outputs_.size(); o++) {
-                    auto &lnk = src_nodes[i]->outputs_[o];
-                    if (!lnk.node) continue;
-                    for (size_t k = 0; k < src_nodes.size(); k++)
-                        if (src_nodes[k] == lnk.node) edges.push_back({ i, (DWORD)o, k, lnk.index });
+            if (!tt::try_vec_grow(src_nodes, t->nodes_.size())) {
+                oom = true;
+            } else {
+                src_nodes = t->nodes_;
+                for (auto *n : src_nodes) n->grab_ref();
+                for (size_t i = 0; i < src_nodes.size() && !oom; i++) {
+                    tt::ScopedLock ll(g_topo_link_lock);
+                    for (size_t o = 0; o < src_nodes[i]->outputs_.size() && !oom; o++) {
+                        auto &lnk = src_nodes[i]->outputs_[o];
+                        if (!lnk.node) continue;
+                        for (size_t k = 0; k < src_nodes.size(); k++) {
+                            if (src_nodes[k] == lnk.node) {
+                                if (!tt::try_vec_grow(edges, edges.size() + 1u)) { oom = true; break; }
+                                edges.push_back({ i, (DWORD)o, k, lnk.index });
+                            }
+                        }
+                    }
                 }
             }
         }
+        if (oom) {
+            for (auto *x : src_nodes) x->Release();
+            return E_OUTOFMEMORY;
+        }
         std::vector<Node *> clones;
+        if (!tt::try_vec_grow(clones, src_nodes.size())) {
+            for (auto *x : src_nodes) x->Release();
+            return E_OUTOFMEMORY;
+        }
         for (auto *n : src_nodes) {
             Node *c = Node::create(n->type_);
             if (!c) {
@@ -2899,6 +2916,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             for (const auto &s : sinks_) if (s.get() == sink) return E_INVALIDARG;
+            if (!tt::try_vec_grow(sinks_, sinks_.size() + 1u)) return E_OUTOFMEMORY;
             sinks_.push_back(next);
             src = source_;
             st = state_;

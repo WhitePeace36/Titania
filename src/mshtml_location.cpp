@@ -817,8 +817,10 @@ HRESULT tt_mshtml_create_location(IMshtmlDocumentHost *host, const GUID &iid, vo
             if (it != g_loc_cache.end() && it->second->try_addref()) {
                 dup = obj;
                 obj = it->second;
-            } else {
-                g_loc_cache[host] = obj;
+            } else if (it != g_loc_cache.end()) {
+                it->second = obj;
+            } else if (tt::try_hash_insert_probe(g_loc_cache)) {
+                g_loc_cache.emplace(host, obj);
             }
         }
         if (dup) dup->Release();

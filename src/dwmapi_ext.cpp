@@ -9,6 +9,7 @@
 #include "util/locked_copy.h"
 #include "util/com_box.h"
 #include "util/call_refs.h"
+#include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "user.h"
 #include "xwindow.h"
@@ -832,7 +833,9 @@ static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a
             w = it->second.w;
             h = it->second.h;
         }
-        g_dwm_surface_updates[hwnd]++;
+        auto sit = g_dwm_surface_updates.find(hwnd);
+        if (sit != g_dwm_surface_updates.end()) sit->second++;
+        else if (tt::try_hash_insert_probe(g_dwm_surface_updates)) g_dwm_surface_updates.emplace(hwnd, 1ull);
         dwm_sync_hwnd_live_locked();
     }
     if (tex_ref && tex_ref->tex) {

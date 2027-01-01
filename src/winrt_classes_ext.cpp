@@ -2483,9 +2483,49 @@ public:
                 }
                 cu = (uint32_t)u.size();
             } else {
-                std::string utf8 = tt_u16_to_utf8(u);
-                if (!append_bytes_locked(utf8.data(), utf8.size())) return E_OUTOFMEMORY;
-                cu = (uint32_t)utf8.size();
+                tt::TryBuf enc;
+                uint8_t chunk[512];
+                size_t ci = 0;
+                for (size_t i = 0; i < u.size(); i++) {
+                    uint32_t cp = (uint16_t)u[i];
+                    if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u.size()) {
+                        uint32_t lo = (uint16_t)u[i + 1];
+                        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            i++;
+                        } else {
+                            cp = 0xFFFDu;
+                        }
+                    } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+                        cp = 0xFFFDu;
+                    }
+                    if (ci + 4 > sizeof(chunk)) {
+                        if (!enc.append(chunk, ci)) return E_OUTOFMEMORY;
+                        ci = 0;
+                    }
+                    if (cp < 0x80u) {
+                        chunk[ci++] = (uint8_t)cp;
+                    } else if (cp < 0x800u) {
+                        chunk[ci++] = (uint8_t)(0xC0u | (cp >> 6));
+                        chunk[ci++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                    } else if (cp < 0x10000u) {
+                        chunk[ci++] = (uint8_t)(0xE0u | (cp >> 12));
+                        chunk[ci++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+                        chunk[ci++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                    } else {
+                        chunk[ci++] = (uint8_t)(0xF0u | (cp >> 18));
+                        chunk[ci++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+                        chunk[ci++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+                        chunk[ci++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+                    }
+                }
+                if (ci && !enc.append(chunk, ci)) return E_OUTOFMEMORY;
+                if (!can_append_locked(enc.size())) return E_OUTOFMEMORY;
+                cu = (uint32_t)enc.size();
+                if (enc.size()) {
+                    if (!buf_.size()) buf_.swap(enc);
+                    else if (!buf_.append(enc.data(), enc.size())) return E_OUTOFMEMORY;
+                }
             }
         }
         *codeUnitCount = cu;
@@ -24522,7 +24562,8 @@ static bool read_wstr_array(const WCHAR *const *arr, uint32_t count, std::vector
     if (!tt_probe_read_array(arr, count, sizeof(WCHAR *))) return false;
     for (uint32_t i = 0; i < count; i++) {
         std::u16string s;
-        if (!tt_read_guest_wstr(arr[i], s, 4096, false) || s.empty()) return false;
+        if (!tt_read_guest_wstr(arr[i], s, SIZE_MAX, false) || s.empty()) return false;
+        if (!tt::try_vec_grow(out, out.size() + 1u)) return false;
         out.push_back(std::move(s));
     }
     return true;
@@ -24592,11 +24633,12 @@ static bool create_shared_local_dir(const std::u16string &family, bool *has_loca
 
 static uint32_t query_pkg_reg_status(const std::u16string &sid, const std::u16string &full)
 {
+    std::u16string lfull = tt_u16_ascii_lower(full);
     bool registered = false;
     {
         tt::ScopedLock l(g_appx_mu);
         if (g_appx_state) {
-            auto it = g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            auto it = g_appx_state->packages.find(lfull);
             if (it != g_appx_state->packages.end() && it->second.registered) {
                 if (sid.empty() || it->second.users.empty()) {
                     registered = true;
@@ -24679,11 +24721,11 @@ static WINAPI HRESULT tt_xaml_InitializeXamlDiagnosticsEx(
     const WCHAR *wszTAPDllName, GUID tapClsid, const WCHAR *wszInitializationData)
 {
     std::u16string ep, diag_dll, tap_dll, init_data;
-    if (!tt_read_guest_wstr(endPointName, ep, 4096, false) || ep.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(endPointName, ep, SIZE_MAX, false) || ep.empty()) return E_INVALIDARG;
     if (pid == 0) return E_INVALIDARG;
-    if (!tt_read_guest_wstr(wszDllXamlDiagnostics, diag_dll, 4096, true)) return E_INVALIDARG;
-    if (!tt_read_guest_wstr(wszTAPDllName, tap_dll, 4096, false) || tap_dll.empty()) return E_INVALIDARG;
-    if (!tt_read_guest_wstr(wszInitializationData, init_data, 32768, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszDllXamlDiagnostics, diag_dll, SIZE_MAX, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszTAPDllName, tap_dll, SIZE_MAX, false) || tap_dll.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(wszInitializationData, init_data, SIZE_MAX, true)) return E_INVALIDARG;
     static constexpr GUID kZeroGuid{};
     if (memcmp(&tapClsid, &kZeroGuid, sizeof(GUID)) == 0) return E_INVALIDARG;
     auto get_pid = tt_winrt_ext::lookup_api<DWORD (WINAPI *)(void), "kernel32", "GetCurrentProcessId">();
@@ -24798,7 +24840,7 @@ static WINAPI HRESULT tt_RadioDeviceCreate(const WCHAR *deviceId, void *callback
 {
     if (!tt_probe_out_ptr((void **)radioHandle)) return E_POINTER;
     std::u16string id;
-    if (!tt_read_guest_wstr(deviceId, id, 1024, true)) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(deviceId, id, SIZE_MAX, true)) return E_INVALIDARG;
     uintptr_t h = 0;
     {
         tt::ScopedLock l(tt_winrt_ext::g_radio_mu);
@@ -24975,15 +25017,18 @@ static WINAPI HRESULT tt_appx_AppxGetPackageInstalledLocation(const WCHAR *packa
     if (!tt_probe_out_ptr((void **)installedLocation)) return E_POINTER;
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string lfull = tt_u16_ascii_lower(full);
     std::u16string path;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
-            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() &&
                 (it->second.staged || it->second.registered) &&
-                !it->second.install_location.empty())
+                !it->second.install_location.empty()) {
+                if (!tt::try_str_reserve(path, it->second.install_location.size())) return E_OUTOFMEMORY;
                 path = it->second.install_location;
+            }
         }
     }
     if (path.empty() && !tt_winrt_ext::lookup_kbase_pkg_path(full, path))
@@ -25005,6 +25050,7 @@ static WINAPI HRESULT tt_appx_AppxGetStagedPackageFullNameFromFamilyName(const W
         if (tt_winrt_ext::g_appx_state) {
             for (const auto &kv : tt_winrt_ext::g_appx_state->packages) {
                 if ((kv.second.staged || kv.second.registered) && tt_u16_ieq(kv.second.family_name, fam)) {
+                    if (!tt::try_str_reserve(found, kv.second.full_name.size())) return E_OUTOFMEMORY;
                     found = kv.second.full_name;
                     break;
                 }
@@ -25025,12 +25071,13 @@ static WINAPI HRESULT tt_appx_AppxIsStagedPackageStoreSigned(const WCHAR *packag
     *isStoreSigned = FALSE;
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string lfull = tt_u16_ascii_lower(full);
     bool found = false;
     bool store_signed = false;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
-            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
                 found = true;
                 store_signed = it->second.store_signed;
@@ -25066,12 +25113,13 @@ static WINAPI HRESULT tt_appx_GetPackageRegistrationStatusForUserAndDefaultAccou
     std::u16string sid, full;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string lfull = tt_u16_ascii_lower(full);
     uint32_t u_st = tt_winrt_ext::query_pkg_reg_status(sid, full);
     uint32_t def_st = 0u;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
-            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() &&
                 (it->second.staged || it->second.registered) && it->second.all_users_pbr)
                 def_st = 1u;
@@ -25098,17 +25146,26 @@ static WINAPI HRESULT tt_appx_GetMetadataRootForPackage(const WCHAR *packageFull
     if (!tt_probe_out_ptr((void **)metadataRoot)) return E_POINTER;
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string lfull = tt_u16_ascii_lower(full);
     std::u16string root;
+    bool append_meta = false;
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
-            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+            auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered)) {
-                if (!it->second.metadata_root.empty()) root = it->second.metadata_root;
-                else if (!it->second.install_location.empty()) root = it->second.install_location + u"\\AppxMetadata";
+                if (!it->second.metadata_root.empty()) {
+                    if (!tt::try_str_reserve(root, it->second.metadata_root.size())) return E_OUTOFMEMORY;
+                    root = it->second.metadata_root;
+                } else if (!it->second.install_location.empty()) {
+                    if (!tt::try_str_reserve(root, it->second.install_location.size())) return E_OUTOFMEMORY;
+                    root = it->second.install_location;
+                    append_meta = true;
+                }
             }
         }
     }
+    if (append_meta) root += u"\\AppxMetadata";
     if (root.empty()) {
         std::u16string path;
         if (!tt_winrt_ext::lookup_kbase_pkg_path(full, path))
@@ -25225,11 +25282,12 @@ static WINAPI HRESULT tt_appx_VerifyPackage(const WCHAR *packagePath, uint32_t f
 {
     if (flags & 0xFFFF0000u) return E_INVALIDARG;
     std::u16string path;
-    if (!tt_read_guest_wstr(packagePath, path, 4096, false) || path.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packagePath, path, SIZE_MAX, false) || path.empty()) return E_INVALIDARG;
+    std::u16string lpath = tt_u16_ascii_lower(path);
     {
         tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
         if (tt_winrt_ext::g_appx_state) {
-            auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(path));
+            auto it = tt_winrt_ext::g_appx_state->packages.find(lpath);
             if (it != tt_winrt_ext::g_appx_state->packages.end() && (it->second.staged || it->second.registered))
                 return S_OK;
         }
@@ -25245,7 +25303,7 @@ static WINAPI HRESULT tt_appx_AppxStagePackage(
     (void)deploymentOptions;
     std::u16string uri, vol;
     std::vector<std::u16string> deps;
-    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageUri, uri, SIZE_MAX, false) || uri.empty()) return E_INVALIDARG;
     if (!tt_winrt_ext::read_wstr_array(depUris, depCount, deps)) return E_INVALIDARG;
     if (!tt_read_guest_wstr(volumeKey, vol, 256, true)) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(uri);
@@ -25273,7 +25331,7 @@ static WINAPI HRESULT tt_appx_AppxRegisterPackage(
     (void)deploymentOptions;
     std::u16string path;
     std::vector<std::u16string> deps;
-    if (!tt_read_guest_wstr(manifestPath, path, 4096, false) || path.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(manifestPath, path, SIZE_MAX, false) || path.empty()) return E_INVALIDARG;
     if (!tt_winrt_ext::read_wstr_array(depPaths, depCount, deps)) return E_INVALIDARG;
     std::u16string key = tt_u16_ascii_lower(path);
     std::u16string fam = tt_winrt_ext::extract_family_name(path);
@@ -25361,9 +25419,10 @@ static WINAPI HRESULT tt_appx_AppxDestagePackage(const WCHAR *packageFullName)
 {
     std::u16string full;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
+    std::u16string lfull = tt_u16_ascii_lower(full);
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
-    if (tt_winrt_ext::g_appx_state->packages.erase(tt_u16_ascii_lower(full)) == 0)
+    if (tt_winrt_ext::g_appx_state->packages.erase(lfull) == 0)
         return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     return S_OK;
 }
@@ -25373,9 +25432,10 @@ static WINAPI HRESULT tt_appx_AppxRemovePackageForUserSid(const WCHAR *packageFu
     std::u16string full, sid;
     if (!tt_read_guest_wstr(packageFullName, full, 512, false) || full.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(userSid, sid, 256, true)) return E_INVALIDARG;
+    std::u16string lfull = tt_u16_ascii_lower(full);
     tt::ScopedLock l(tt_winrt_ext::g_appx_mu);
     if (!tt_winrt_ext::g_appx_state) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
-    auto it = tt_winrt_ext::g_appx_state->packages.find(tt_u16_ascii_lower(full));
+    auto it = tt_winrt_ext::g_appx_state->packages.find(lfull);
     if (it == tt_winrt_ext::g_appx_state->packages.end()) return tt_winrt_ext::HRESULT_ERROR_NOT_FOUND_;
     if (sid.empty()) {
         it->second.users.clear();
@@ -25662,7 +25722,7 @@ static WINAPI HRESULT tt_appx_GetApplicability(const WCHAR *packageUri, uint32_t
     if (!tt_probe_write_obj(applicability)) return E_POINTER;
     *applicability = 0u;
     std::u16string uri;
-    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageUri, uri, SIZE_MAX, false) || uri.empty()) return E_INVALIDARG;
     *applicability = tt_winrt_ext::eval_pkg_applicability(uri);
     return S_OK;
 }
@@ -25672,7 +25732,7 @@ static WINAPI HRESULT tt_appx_GetApplicability2(const WCHAR *packageUri, const W
     if (!tt_probe_write_obj(applicability)) return E_POINTER;
     *applicability = 0u;
     std::u16string uri, plat;
-    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageUri, uri, SIZE_MAX, false) || uri.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(targetPlatform, plat, 256, true)) return E_INVALIDARG;
     *applicability = tt_winrt_ext::eval_pkg_applicability(uri);
     return S_OK;
@@ -25691,7 +25751,7 @@ static WINAPI HRESULT tt_appx_GetApplicability5(
     *infoCount = 0u;
     if (flags & 0xFFFF0000u) return E_INVALIDARG;
     std::u16string uri, plat;
-    if (!tt_read_guest_wstr(packageUri, uri, 4096, false) || uri.empty()) return E_INVALIDARG;
+    if (!tt_read_guest_wstr(packageUri, uri, SIZE_MAX, false) || uri.empty()) return E_INVALIDARG;
     if (!tt_read_guest_wstr(targetPlatform, plat, 256, true)) return E_INVALIDARG;
     auto *info = (tt_winrt_ext::AppxApplicabilityInfo *)tt_CoTaskMemAlloc(sizeof(tt_winrt_ext::AppxApplicabilityInfo));
     if (!info) return E_OUTOFMEMORY;

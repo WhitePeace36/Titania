@@ -47,13 +47,19 @@ static std::string user_name() { return tt_user_name(); }
 static std::string full_name()
 {
     long sz = sysconf(_SC_GETPW_R_SIZE_MAX);
-    size_t cap = sz > 0 && sz <= 65536 ? (size_t)sz : 1024;
+    size_t cap = sz > 0 ? (size_t)sz : 1024u;
     struct passwd pwd, *p = nullptr;
-    std::vector<char> buf(cap);
+    std::vector<char> buf;
+    if (!tt::try_vec_grow(buf, cap)) return user_name();
+    buf.resize(cap);
     uid_t uid = getuid();
     int rc;
-    while ((rc = getpwuid_r(uid, &pwd, buf.data(), buf.size(), &p)) == ERANGE && buf.size() < 65536)
-        buf.resize(buf.size() * 2);
+    while ((rc = getpwuid_r(uid, &pwd, buf.data(), buf.size(), &p)) == ERANGE) {
+        size_t next = 0;
+        if (__builtin_mul_overflow(buf.size(), (size_t)2u, &next) || !tt::try_vec_grow(buf, next))
+            break;
+        buf.resize(next);
+    }
     if (!rc && p && p->pw_gecos && *p->pw_gecos) {
         std::string g = p->pw_gecos;
         size_t c = g.find(',');
