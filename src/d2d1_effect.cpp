@@ -257,15 +257,27 @@ static const EffectDesc *desc_of(const GUID &clsid)
 }
 
 /* ---- entries ---- */
-static std::vector<std::string> split(const std::string &s)
+static bool try_assign_str(std::string &dst, const char *src, size_t len)
 {
-    std::vector<std::string> r;
+    if (!tt::try_str_reserve(dst, len)) return false;
+    dst.assign(src, len);
+    return true;
+}
+static bool try_assign_str(std::string &dst, const std::string &src)
+{
+    return try_assign_str(dst, src.data(), src.size());
+}
+static bool try_split(const std::string &s, std::vector<std::string> &out)
+{
+    out.clear();
     for (size_t a = 0; a < s.size();) {
         size_t b = std::min(s.find('|', a), s.size());
-        r.push_back(s.substr(a, b - a));
+        std::string part;
+        if (!try_assign_str(part, s.data() + a, b - a) || !tt::try_vec_grow(out, out.size() + 1u)) return false;
+        out.push_back(std::move(part));
         a = b + 1;
     }
-    return r;
+    return true;
 }
 static UINT32 size_of(UINT32 type)
 {
@@ -284,32 +296,38 @@ static UINT32 size_of(UINT32 type)
 }
 static bool is_iface_prop(UINT32 type) { return type == T_IUNKNOWN || type == T_COLOR_CONTEXT; }
 static bool is_number(UINT32 type) { return type == T_UINT32 || type == T_BOOL || type == T_ENUM; }
-static Entry entry(UINT32 index, const char *name, UINT32 type, UINT32 value = 0)
+static bool try_make_entry(Entry &e, UINT32 index, const char *name, UINT32 type, UINT32 value = 0)
 {
-    Entry e;
-    e.index = index; e.name = name; e.type = type; e.size = size_of(type); e.u[0] = value;
-    return e;
+    e = Entry{};
+    e.index = index; e.type = type; e.size = size_of(type); e.u[0] = value;
+    return try_assign_str(e.name, name, strlen(name));
 }
-static Entry string_entry(UINT32 index, const std::string &name, const std::string &value)
+static bool try_make_string_entry(Entry &e, UINT32 index, const char *name, const char *value, size_t vlen)
 {
-    Entry e = entry(index, name.c_str(), T_STRING);
-    e.str = value;
-    return e;
+    return try_make_entry(e, index, name, T_STRING) && try_assign_str(e.str, value, vlen);
+}
+static bool try_make_string_entry(Entry &e, UINT32 index, const char *name, const char *value)
+{
+    return try_make_string_entry(e, index, name, value, strlen(value));
+}
+static bool try_make_string_entry(Entry &e, UINT32 index, const char *name, const std::string &value)
+{
+    return try_make_string_entry(e, index, name, value.data(), value.size());
 }
 /* def: which of the three values the table has: the default, the smallest, the largest */
-static void set_value(Entry &e, const Prop &p, int which)
+static bool try_set_value(Entry &e, const Prop &p, int which)
 {
     if (p.type == T_BLOB) {
         if (!strcmp(p.name, "KernelMatrix")) {
             static const float id3[9] = { 0, 0, 0, 0, 1, 0, 0, 0, 0 };
-            e.str.assign((const char *)id3, sizeof id3);
+            if (!try_assign_str(e.str, (const char *)id3, sizeof id3)) return false;
             e.size = sizeof id3;
         } else {
             static const float ramp2[2] = { 0.0f, 1.0f };
-            e.str.assign((const char *)ramp2, sizeof ramp2);
+            if (!try_assign_str(e.str, (const char *)ramp2, sizeof ramp2)) return false;
             e.size = sizeof ramp2;
         }
-        return;
+        return true;
     }
     for (int i = 0; i < 4; i++) {
         float v = which == 1 ? p.lo : which == 2 ? p.hi : p.def[i];
@@ -322,6 +340,7 @@ static void set_value(Entry &e, const Prop &p, int which)
         memset(e.b, 0, sizeof e.b);
         for (int i = 0; i < cols; i++) e.f[i * cols + i] = 1;
     }
+    return true;
 }
 static bool try_build_input_names(const std::vector<std::string> &names, UINT32 n, std::string &out, size_t extra_probe = 0)
 {
@@ -369,39 +388,49 @@ static bool try_build_input_names(const std::vector<std::string> &names, UINT32 
     out.swap(tmp);
     return true;
 }
-static std::string input_names(const EffectDesc &d, UINT32 n)
+static bool try_input_names(const EffectDesc &d, UINT32 n, std::string &out)
 {
-    std::string s;
-    try_build_input_names(split(d.input_names), n, s);
-    return s;
+    std::vector<std::string> parts;
+    return try_split(d.input_names, parts) && try_build_input_names(parts, n, out);
 }
 /* the properties of a new effect, at their defaults */
-static std::vector<Entry> effect_entries(const EffectDesc &d)
+static bool try_effect_entries(const EffectDesc &d, std::vector<Entry> &out)
 {
     std::vector<Entry> v;
-    v.reserve(d.count + 10);
+    if (!tt::try_vec_grow(v, (size_t)d.count + 10u)) return false;
+    Entry e;
     for (UINT32 i = 0; i < d.count; i++) {
         const Prop &p = d.props[i];
-        v.push_back(entry(i, p.name, p.type));
-        v.back().prop = &p;
-        v.back().ro = false;
-        set_value(v.back(), p, 0);
+        if (!try_make_entry(e, i, p.name, p.type) || !try_set_value(e, p, 0)) return false;
+        e.prop = &p;
+        e.ro = false;
+        v.push_back(std::move(e));
     }
-    v.push_back(entry(P_CLSID, "CLSID", T_CLSID));
-    v.back().id = d.clsid;
-    v.push_back(string_entry(P_DISPLAYNAME, "DisplayName", d.name));
-    v.push_back(string_entry(P_AUTHOR, "Author", "Microsoft Corporation"));
-    v.push_back(string_entry(P_CATEGORY, "Category", d.category));
-    v.push_back(string_entry(P_DESCRIPTION, "Description", d.description));
-    v.push_back(entry(P_INPUTS, "Inputs", T_ARRAY, d.inputs));
-    v.back().list = input_names(d, d.inputs);
-    v.push_back(entry(P_CACHED, "Cached", T_BOOL));
-    v.back().ro = false;
-    v.push_back(entry(P_PRECISION, "Precision", T_ENUM));
-    v.back().ro = false;
-    v.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, d.min));
-    v.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, d.max));
-    return v;
+    if (!try_make_entry(e, P_CLSID, "CLSID", T_CLSID)) return false;
+    e.id = d.clsid;
+    v.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_DISPLAYNAME, "DisplayName", d.name)) return false;
+    v.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_AUTHOR, "Author", "Microsoft Corporation")) return false;
+    v.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_CATEGORY, "Category", d.category)) return false;
+    v.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_DESCRIPTION, "Description", d.description)) return false;
+    v.push_back(std::move(e));
+    if (!try_make_entry(e, P_INPUTS, "Inputs", T_ARRAY, d.inputs) || !try_input_names(d, d.inputs, e.list)) return false;
+    v.push_back(std::move(e));
+    if (!try_make_entry(e, P_CACHED, "Cached", T_BOOL)) return false;
+    e.ro = false;
+    v.push_back(std::move(e));
+    if (!try_make_entry(e, P_PRECISION, "Precision", T_ENUM)) return false;
+    e.ro = false;
+    v.push_back(std::move(e));
+    if (!try_make_entry(e, P_MIN_INPUTS, "MinInputs", T_UINT32, d.min)) return false;
+    v.push_back(std::move(e));
+    if (!try_make_entry(e, P_MAX_INPUTS, "MaxInputs", T_UINT32, d.max)) return false;
+    v.push_back(std::move(e));
+    out.swap(v);
+    return true;
 }
 
 /* ---- ID2D1Properties ---- */
@@ -504,22 +533,32 @@ struct Bag final : tt::Com<Bag, PropsT<ID2D1Properties>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Properties }); }
 };
 /* the sub-properties of an effect's property */
-static void describe(Bag *b, const Entry &e)
+static bool describe(Bag *b, const Entry &e)
 {
     const Prop &p = *e.prop;
-    b->entries.push_back(string_entry(SP_DISPLAYNAME, "DisplayName", p.name));
-    b->entries.push_back(entry(SP_ISREADONLY, "IsReadOnly", T_BOOL, e.ro));
-    auto value = [&](UINT32 index, const char *name, int which) {
-        b->entries.push_back(entry(index, name, p.type));
-        set_value(b->entries.back(), p, which);
+    if (!tt::try_vec_grow(b->entries, b->entries.size() + 6u)) return false;
+    Entry en;
+    if (!try_make_string_entry(en, SP_DISPLAYNAME, "DisplayName", p.name)) return false;
+    b->entries.push_back(std::move(en));
+    if (!try_make_entry(en, SP_ISREADONLY, "IsReadOnly", T_BOOL, e.ro)) return false;
+    b->entries.push_back(std::move(en));
+    auto value = [&](UINT32 index, const char *name, int which) -> bool {
+        if (!try_make_entry(en, index, name, p.type) || !try_set_value(en, p, which)) return false;
+        b->entries.push_back(std::move(en));
+        return true;
     };
-    if (p.hi > p.lo) { value(SP_MIN, "Min", 1); value(SP_MAX, "Max", 2); }
-    value(SP_DEFAULT, "Default", 0);
+    if (p.hi > p.lo && (!value(SP_MIN, "Min", 1) || !value(SP_MAX, "Max", 2))) return false;
+    if (!value(SP_DEFAULT, "Default", 0)) return false;
     if (p.fields) {
-        b->entries.push_back(entry(SP_FIELDS, "Fields", T_ARRAY, (UINT32)split(p.fields).size()));
-        b->entries.back().list = p.fields;
-        b->entries.back().prop = &p;
+        std::vector<std::string> fields;
+        if (!try_split(p.fields, fields)) return false;
+        if (!try_make_entry(en, SP_FIELDS, "Fields", T_ARRAY, (UINT32)fields.size()) ||
+            !try_assign_str(en.list, p.fields, strlen(p.fields)))
+            return false;
+        en.prop = &p;
+        b->entries.push_back(std::move(en));
     }
+    return true;
 }
 template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties **out)
 {
@@ -530,29 +569,45 @@ template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties
     if (!out) return S_OK;   /* documented: only asks whether there are any */
     auto *b = new (std::nothrow) Bag();
     if (!b) return E_OUTOFMEMORY;
+    bool ok = true;
     if (e->type == T_ARRAY) {
         /* the inputs' names, or the fields of an enumeration, which have their value as a property */
-        for (const std::string &s : split(e->list)) {
-            b->entries.push_back(string_entry(b->own, std::to_string(b->own), s));
-            b->entries.back().prop = e->prop;
+        std::vector<std::string> items;
+        ok = try_split(e->list, items) && tt::try_vec_grow(b->entries, items.size() + 1u);
+        for (const std::string &s : items) {
+            if (!ok) break;
+            char idx_buf[16];
+            snprintf(idx_buf, sizeof idx_buf, "%u", b->own);
+            Entry en;
+            if (!try_make_string_entry(en, b->own, idx_buf, s)) { ok = false; break; }
+            en.prop = e->prop;
+            b->entries.push_back(std::move(en));
             b->own++;
         }
-        b->entries.push_back(entry(SP_ISREADONLY, "IsReadOnly", T_BOOL, TRUE));
+        if (ok) {
+            Entry en;
+            ok = try_make_entry(en, SP_ISREADONLY, "IsReadOnly", T_BOOL, TRUE);
+            if (ok) b->entries.push_back(std::move(en));
+        }
     } else if (e->type == T_STRING) {   /* one field */
-        b->entries.push_back(entry(0, "Index", T_UINT32, e->prop->first + e->index));
-        b->own = 1;
-    } else describe(b, *e);
+        Entry en;
+        ok = tt::try_vec_grow(b->entries, 1u) && try_make_entry(en, 0, "Index", T_UINT32, e->prop->first + e->index);
+        if (ok) { b->entries.push_back(std::move(en)); b->own = 1; }
+    } else ok = describe(b, *e);
+    if (!ok) { b->Release(); return E_OUTOFMEMORY; }
     ID2D1Properties *res = b;
     if (!tt_probe_poke_copy(out, &res, sizeof(res))) { b->Release(); return E_POINTER; }
     return S_OK;
 }
 
 /* ---- the effect ---- */
-Effect::Effect(Device *d, const EffectDesc &k) : dev(d), desc(k), inputs(k.inputs)
+Effect::Effect(Device *d, const EffectDesc &k) : dev(d), desc(k)
 {
     output.e = this;
-    entries = effect_entries(k);
-    own = k.count;
+    if (tt::try_vec_grow(inputs, k.inputs)) {
+        inputs.resize(k.inputs, nullptr);
+        if (try_effect_entries(k, entries)) own = k.count;
+    }
     dev->AddRef();
 }
 Effect::Effect(const Effect &o) : PropsT<ID2D1Effect>(o), dev(o.dev), desc(o.desc), inputs(o.inputs.size())
@@ -730,7 +785,15 @@ static bool value_ok(const Entry &e, const BYTE *v)
     if (is_number(p->type)) {
         UINT32 u;
         memcpy(&u, v, 4);
-        if (p->fields) return u >= p->first && u - p->first < split(p->fields).size();
+        if (p->fields) {
+            size_t n = 0, len = strlen(p->fields);
+            for (size_t a = 0; a < len; ) {
+                const char *q = strchr(p->fields + a, '|');
+                a = (q ? (size_t)(q - p->fields) : len) + 1;
+                n++;
+            }
+            return u >= p->first && u - p->first < n;
+        }
         return u >= p->lo && u <= p->hi;
     }
     for (UINT32 i = 0; i < e.size / 4; i++) {
@@ -896,11 +959,17 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
     if (old_unk) old_unk->Release();
     return hr;
 }
+static WINAPI __attribute__((noinline)) void effect_release_old_ms(tt::IUnknown *self_ref, ID2D1Image *old)
+{
+    tt::UnwindUndo self_u(self_ref, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::IUnknown *>(p)->Release(); });
+    old->Release();
+    self_u.end();
+    self_ref->Release();
+}
 void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
 {
-    tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
     /* Validate/unwrap and AddRef off FLock so delegating COM wrappers never deadlock or fail on t_flock_factory. */
-    ID2D1Image *next = img ? image_retain_or_qi(img) : nullptr;
+    ID2D1Image *next = img ? image_retain_or_qi_pinned(static_cast<ID2D1Effect *>(this), img) : nullptr;
     if (img && !next) return;
     ID2D1Image *old = nullptr;
     {
@@ -912,8 +981,9 @@ void Effect::SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate)
             inputs[i] = next;
             if (invalidate) { dirty_all = true; dirty.clear(); }
         }
+        if (old) __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
     }
-    if (old) old->Release();
+    if (old) effect_release_old_ms(static_cast<ID2D1Effect *>(this), old);
 }
 static void release_image_vec_unwind(void *p)
 {
@@ -939,7 +1009,8 @@ HRESULT Effect::SetInputCount(UINT32 n)
     std::vector<ID2D1Image *> *gone = nullptr;
     {
         std::string in_list;
-        if (!try_build_input_names(split(desc.input_names), n, in_list, need_in)) return E_OUTOFMEMORY;
+        std::vector<std::string> base_names;
+        if (!try_split(desc.input_names, base_names) || !try_build_input_names(base_names, n, in_list, need_in)) return E_OUTOFMEMORY;
         FLock l(dev->factory);
         if (frozen) return D2DERR_WRONG_STATE;
         if (n > inputs.capacity()) {
@@ -1202,11 +1273,11 @@ static UINT32 prop_type_from_str(const std::string &t)
     if (t == "colorcontext") return T_COLOR_CONTEXT;
     return T_UNKNOWN;
 }
-static void parse_prop_val(UINT32 type, const std::string &val, BYTE out[80], std::string &str_out)
+static bool parse_prop_val(UINT32 type, const std::string &val, BYTE out[80], std::string &str_out)
 {
     memset(out, 0, 80);
-    if (type == T_STRING) { str_out = val; return; }
-    if (val.empty()) return;
+    if (type == T_STRING) return try_assign_str(str_out, val);
+    if (val.empty()) return true;
     if (type == T_BOOL) {
         UINT32 b = (val == "true" || val == "1" || val == "TRUE") ? 1u : 0u;
         memcpy(out, &b, 4);
@@ -1234,17 +1305,26 @@ static void parse_prop_val(UINT32 type, const std::string &val, BYTE out[80], st
             p = end;
         }
     }
+    return true;
 }
 struct XmlTag {
     std::string name;
     std::vector<std::pair<std::string, std::string>> attrs;
     bool closing = false, self_closing = false;
     bool has(const char *k) const { for (const auto &a : attrs) if (a.first == k) return true; return false; }
-    std::string get(const char *k) const { for (const auto &a : attrs) if (a.first == k) return a.second; return {}; }
+    const std::string &get(const char *k) const
+    {
+        static const std::string empty;
+        for (const auto &a : attrs) if (a.first == k) return a.second;
+        return empty;
+    }
 };
-static bool next_xml_tag(const std::string &s, size_t &pos, XmlTag &t)
+static bool next_xml_tag(const std::string &s, size_t &pos, XmlTag &t, bool &oom)
 {
-    t = {};
+    t.name.clear();
+    t.attrs.clear();
+    t.closing = false;
+    t.self_closing = false;
     while (true) {
         size_t lt = s.find('<', pos);
         if (lt == std::string::npos) { pos = s.size(); return false; }
@@ -1259,8 +1339,8 @@ static bool next_xml_tag(const std::string &s, size_t &pos, XmlTag &t)
         while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
         size_t ns = i;
         while (i < s.size() && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '/' && s[i] != '>') i++;
-        t.name = s.substr(ns, i - ns);
-        if (t.name.empty()) { pos = s.size(); return false; }
+        if (i == ns) { pos = s.size(); return false; }
+        if (!try_assign_str(t.name, s.data() + ns, i - ns)) { oom = true; pos = s.size(); return false; }
         bool closed = false;
         while (i < s.size()) {
             while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
@@ -1269,22 +1349,30 @@ static bool next_xml_tag(const std::string &s, size_t &pos, XmlTag &t)
             if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '>') { t.self_closing = true; i += 2; closed = true; break; }
             size_t ks = i;
             while (i < s.size() && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '>' && s[i] != '/') i++;
-            std::string key = s.substr(ks, i - ks);
+            size_t klen = i - ks;
             while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
-            std::string val;
+            size_t vs = 0, vlen = 0;
             if (i < s.size() && s[i] == '=') {
                 i++;
                 while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
                 if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) { pos = s.size(); return false; }
                 char q = s[i++];
-                size_t vs = i;
+                vs = i;
                 while (i < s.size() && s[i] != q) i++;
                 if (i >= s.size()) { pos = s.size(); return false; }
-                val = s.substr(vs, i - vs);
+                vlen = i - vs;
                 i++;
             }
-            if (!key.empty()) t.attrs.push_back({ key, val });
-            else { pos = s.size(); return false; }
+            if (!klen) { pos = s.size(); return false; }
+            std::string key, val;
+            if (!try_assign_str(key, s.data() + ks, klen) ||
+                (vlen && !try_assign_str(val, s.data() + vs, vlen)) ||
+                !tt::try_vec_grow(t.attrs, t.attrs.size() + 1u)) {
+                oom = true;
+                pos = s.size();
+                return false;
+            }
+            t.attrs.push_back({ std::move(key), std::move(val) });
         }
         pos = i;
         return closed;
@@ -1299,15 +1387,17 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
     if (pi_end == std::string::npos) return E_INVALIDARG;
     pos = pi_end + 2;
 
+    bool oom = false;
     XmlTag root;
-    if (!next_xml_tag(xml, pos, root) || root.closing || root.name != "Effect") return E_INVALIDARG;
+    if (!next_xml_tag(xml, pos, root, oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (root.closing || root.name != "Effect") return E_INVALIDARG;
     bool have_name = false, have_author = false, have_cat = false, have_desc = false, have_inputs = false;
     bool have_min = false, have_max = false;
     int depth = 1;
     bool in_inputs = false;
     int open_prop_idx = -1;
     XmlTag t;
-    while (depth > 0 && next_xml_tag(xml, pos, t)) {
+    while (depth > 0 && next_xml_tag(xml, pos, t, oom)) {
         if (t.closing) {
             if (depth == 2 && t.name == "Inputs") in_inputs = false;
             if (depth == 2 && t.name == "Property") open_prop_idx = -1;
@@ -1322,17 +1412,19 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
                 if (!t.self_closing) { in_inputs = true; depth++; }
             } else if (t.name == "Property") {
                 if (!t.has("name") || !t.has("type")) return E_INVALIDARG;
-                std::string pn = t.get("name"), pt = t.get("type"), pv = t.get("value");
+                const std::string &pn = t.get("name"), &pt = t.get("type"), &pv = t.get("value");
                 UINT32 ty = prop_type_from_str(pt);
                 if (ty == T_UNKNOWN) return E_INVALIDARG;
-                if (pn == "DisplayName") { have_name = true; d.display_name = pv; }
-                else if (pn == "Author") { have_author = true; d.author = pv; }
-                else if (pn == "Category") { have_cat = true; d.category = pv; }
-                else if (pn == "Description") { have_desc = true; d.description = pv; }
+                if (pn == "DisplayName") { have_name = true; if (!try_assign_str(d.display_name, pv)) return E_OUTOFMEMORY; }
+                else if (pn == "Author") { have_author = true; if (!try_assign_str(d.author, pv)) return E_OUTOFMEMORY; }
+                else if (pn == "Category") { have_cat = true; if (!try_assign_str(d.category, pv)) return E_OUTOFMEMORY; }
+                else if (pn == "Description") { have_desc = true; if (!try_assign_str(d.description, pv)) return E_OUTOFMEMORY; }
                 else {
                     CustomProp cp;
-                    cp.name = pn; cp.type = ty; cp.size = size_of(ty);
-                    parse_prop_val(ty, pv, cp.init, cp.str);
+                    if (!try_assign_str(cp.name, pn)) return E_OUTOFMEMORY;
+                    cp.type = ty; cp.size = size_of(ty);
+                    if (!parse_prop_val(ty, pv, cp.init, cp.str) || !tt::try_vec_grow(d.props, d.props.size() + 1u))
+                        return E_OUTOFMEMORY;
                     d.props.push_back(std::move(cp));
                     if (!t.self_closing) open_prop_idx = (int)d.props.size() - 1;
                 }
@@ -1342,13 +1434,18 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
             }
         } else if (depth == 2) {
             if (in_inputs && t.name == "Input") {
-                d.input_names_vec.push_back(t.get("name"));
+                std::string in_name;
+                if (!try_assign_str(in_name, t.get("name")) ||
+                    !tt::try_vec_grow(d.input_names_vec, d.input_names_vec.size() + 1u))
+                    return E_OUTOFMEMORY;
+                d.input_names_vec.push_back(std::move(in_name));
             } else if (open_prop_idx >= 0 && t.name == "Property" && t.has("name") && t.has("type")) {
-                std::string sn = t.get("name"), st = t.get("type"), sv = t.get("value");
+                const std::string &sn = t.get("name"), &st = t.get("type"), &sv = t.get("value");
                 UINT32 sty = prop_type_from_str(st);
                 if (sty != T_UNKNOWN) {
                     CustomSubProp sp;
-                    sp.name = sn; sp.type = sty; sp.size = size_of(sty);
+                    if (!try_assign_str(sp.name, sn)) return E_OUTOFMEMORY;
+                    sp.type = sty; sp.size = size_of(sty);
                     if (sn == "DisplayName") sp.index = SP_DISPLAYNAME;
                     else if (sn == "IsReadOnly") sp.index = SP_ISREADONLY;
                     else if (sn == "Min") sp.index = SP_MIN;
@@ -1356,7 +1453,9 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
                     else if (sn == "Default") sp.index = SP_DEFAULT;
                     else if (sn == "Fields") sp.index = SP_FIELDS;
                     else sp.index = (UINT32)d.props[open_prop_idx].subs.size();
-                    parse_prop_val(sty, sv, sp.b, sp.str);
+                    if (!parse_prop_val(sty, sv, sp.b, sp.str) ||
+                        !tt::try_vec_grow(d.props[open_prop_idx].subs, d.props[open_prop_idx].subs.size() + 1u))
+                        return E_OUTOFMEMORY;
                     d.props[open_prop_idx].subs.push_back(std::move(sp));
                 }
             }
@@ -1365,6 +1464,7 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
             depth++;
         }
     }
+    if (oom) return E_OUTOFMEMORY;
     if (depth != 0 || !have_name || !have_author || !have_cat || !have_desc || !have_inputs) return E_INVALIDARG;
     UINT32 nin = (UINT32)d.input_names_vec.size();
     if (!have_min) d.min_inputs = nin;
@@ -2637,25 +2737,40 @@ public:
     EffectContextImpl *ectx = nullptr;
     TransformGraphImpl *graph = nullptr;
     struct ImgRef {
+        LONG refs = 1;
         ID2D1Image *img = nullptr;
         explicit ImgRef(ID2D1Image *p) : img(p) {}
-        ~ImgRef() { if (img) tt::com_release_safe(img); }
+        void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                ID2D1Image *p = img;
+                img = nullptr;
+                delete this;
+                if (p && !tt_unwind_ending) tt::com_release_safe(p);
+            }
+        }
+        static void unwind_release(void *p) { if (p && !tt_unwind_ending) static_cast<ImgRef *>(p)->release(); }
     };
-    static void drop_img_ref_box(void *p)
-    {
-        if (!p || tt_unwind_ending) return;
-        auto *box = static_cast<std::shared_ptr<ImgRef> *>(p);
-        std::shared_ptr<ImgRef> hold = std::move(*box);
-        delete box;
-    }
+    struct ImgPin {
+        ImgRef *p = nullptr;
+        tt::UnwindUndo undo;
+        __attribute__((always_inline)) explicit ImgPin(ImgRef *x = nullptr) : p(x), undo(x, ImgRef::unwind_release) {}
+        void adopt(ImgRef *x) { p = x; undo.held(x); }
+        ImgRef *detach() { undo.end(); ImgRef *r = p; p = nullptr; return r; }
+        void reset() { undo.end(); ImgRef *r = p; p = nullptr; if (r) r->release(); }
+        __attribute__((always_inline)) ~ImgPin() { reset(); }
+        ImgPin(const ImgPin &) = delete;
+        ImgPin &operator=(const ImgPin &) = delete;
+    };
     struct InputArray {
-        std::unique_ptr<std::shared_ptr<ImgRef>[]> p;
+        std::unique_ptr<ImgRef *[]> p;
         size_t n = 0;
         size_t size() const { return n; }
         bool empty() const { return n == 0; }
         void clear() { p.reset(); n = 0; }
-        std::shared_ptr<ImgRef> &operator[](size_t i) { return p[i]; }
-        const std::shared_ptr<ImgRef> &operator[](size_t i) const { return p[i]; }
+        ImgRef *&operator[](size_t i) { return p.get()[i]; }
+        ImgRef *operator[](size_t i) const { return p.get()[i]; }
     };
     InputArray inputs;
     std::vector<D2D1_RECT_F> dirty;
@@ -2665,42 +2780,54 @@ public:
     CustomEffect(Device *d, std::shared_ptr<CustomEffectDesc> cd, ID2D1EffectImpl_ *im, EffectContextImpl *ec, TransformGraphImpl *gr)
         : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr)
     {
-        if (!desc->input_names_vec.empty()) {
-            inputs.p = tt::try_make_unique<std::shared_ptr<ImgRef>[]>(desc->input_names_vec.size());
-            if (inputs.p) inputs.n = desc->input_names_vec.size();
-        }
         output.e = this;
         dev->AddRef();
-        own = (UINT32)desc->props.size();
-        entries.reserve(own + 10);
-        for (UINT32 i = 0; i < own; i++) {
+    }
+    bool init()
+    {
+        if (!desc->input_names_vec.empty()) {
+            inputs.p = tt::try_make_unique<ImgRef *[]>(desc->input_names_vec.size());
+            if (!inputs.p) return false;
+            inputs.n = desc->input_names_vec.size();
+        }
+        UINT32 prop_n = (UINT32)desc->props.size();
+        if (!tt::try_vec_grow(entries, (size_t)prop_n + 10u)) return false;
+        Entry e;
+        for (UINT32 i = 0; i < prop_n; i++) {
             const CustomProp &cp = desc->props[i];
-            Entry e = entry(i, cp.name.c_str(), cp.type);
+            if (!try_make_entry(e, i, cp.name.c_str(), cp.type) || !try_assign_str(e.str, cp.str)) return false;
             e.ro = false;
             e.size = cp.size;
             memcpy(e.b, cp.init, sizeof e.b);
-            e.str = cp.str;
             entries.push_back(std::move(e));
         }
-        entries.push_back(entry(P_CLSID, "CLSID", T_CLSID));
-        entries.back().id = desc->clsid;
-        entries.push_back(string_entry(P_DISPLAYNAME, "DisplayName", desc->display_name));
-        entries.push_back(string_entry(P_AUTHOR, "Author", desc->author));
-        entries.push_back(string_entry(P_CATEGORY, "Category", desc->category));
-        entries.push_back(string_entry(P_DESCRIPTION, "Description", desc->description));
-        entries.push_back(entry(P_INPUTS, "Inputs", T_ARRAY, (UINT32)desc->input_names_vec.size()));
-        std::string in_list;
-        for (size_t i = 0; i < desc->input_names_vec.size(); i++) {
-            if (i) in_list.push_back('|');
-            in_list += desc->input_names_vec[i];
-        }
-        entries.back().list = std::move(in_list);
-        entries.push_back(entry(P_CACHED, "Cached", T_BOOL));
-        entries.back().ro = false;
-        entries.push_back(entry(P_PRECISION, "Precision", T_ENUM));
-        entries.back().ro = false;
-        entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, desc->min_inputs));
-        entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, desc->max_inputs));
+        own = prop_n;
+        if (!try_make_entry(e, P_CLSID, "CLSID", T_CLSID)) return false;
+        e.id = desc->clsid;
+        entries.push_back(std::move(e));
+        if (!try_make_string_entry(e, P_DISPLAYNAME, "DisplayName", desc->display_name)) return false;
+        entries.push_back(std::move(e));
+        if (!try_make_string_entry(e, P_AUTHOR, "Author", desc->author)) return false;
+        entries.push_back(std::move(e));
+        if (!try_make_string_entry(e, P_CATEGORY, "Category", desc->category)) return false;
+        entries.push_back(std::move(e));
+        if (!try_make_string_entry(e, P_DESCRIPTION, "Description", desc->description)) return false;
+        entries.push_back(std::move(e));
+        if (!try_make_entry(e, P_INPUTS, "Inputs", T_ARRAY, (UINT32)desc->input_names_vec.size()) ||
+            !try_build_input_names(desc->input_names_vec, (UINT32)desc->input_names_vec.size(), e.list))
+            return false;
+        entries.push_back(std::move(e));
+        if (!try_make_entry(e, P_CACHED, "Cached", T_BOOL)) return false;
+        e.ro = false;
+        entries.push_back(std::move(e));
+        if (!try_make_entry(e, P_PRECISION, "Precision", T_ENUM)) return false;
+        e.ro = false;
+        entries.push_back(std::move(e));
+        if (!try_make_entry(e, P_MIN_INPUTS, "MinInputs", T_UINT32, desc->min_inputs)) return false;
+        entries.push_back(std::move(e));
+        if (!try_make_entry(e, P_MAX_INPUTS, "MaxInputs", T_UINT32, desc->max_inputs)) return false;
+        entries.push_back(std::move(e));
+        return true;
     }
     void publish()
     {
@@ -2748,8 +2875,10 @@ public:
                 ec->Release();
             }
             while (self->inputs.n) {
-                std::shared_ptr<ImgRef> item = std::move(self->inputs.p[--self->inputs.n]);
-                item.reset();
+                if (ImgRef *item = self->inputs.p[--self->inputs.n]) {
+                    self->inputs.p[self->inputs.n] = nullptr;
+                    item->release();
+                }
             }
             self->inputs.p.reset();
             if (Device *d = self->dev) {
@@ -2969,10 +3098,13 @@ public:
                 if (!b) return E_OUTOFMEMORY;
                 if (!tt::try_vec_grow(b->entries, cp.subs.size())) { b->Release(); return E_OUTOFMEMORY; }
                 for (const CustomSubProp &sp : cp.subs) {
-                    Entry se = entry(sp.index, sp.name.c_str(), sp.type);
+                    Entry se;
+                    if (!try_make_entry(se, sp.index, sp.name.c_str(), sp.type) || !try_assign_str(se.str, sp.str)) {
+                        b->Release();
+                        return E_OUTOFMEMORY;
+                    }
                     se.size = sp.size;
                     memcpy(se.b, sp.b, sizeof se.b);
-                    se.str = sp.str;
                     b->entries.push_back(std::move(se));
                 }
                 res = b;
@@ -3002,43 +3134,68 @@ public:
         if (g->n) {
             tt::UnwindUndo again(g, input_array_unwind);
             while (g->n) {
-                std::shared_ptr<ImgRef> item = std::move(g->p[--g->n]);
-                item.reset();
+                if (ImgRef *item = g->p[--g->n]) {
+                    g->p[g->n] = nullptr;
+                    item->release();
+                }
             }
             again.end();
         }
         delete g;
     }
+    [[gnu::noinline]] static WINAPI void release_old_input_ms(tt::IUnknown *self_ref, ImgRef *old)
+    {
+        tt::UnwindUndo self_u(self_ref, [](void *p) { if (p && !tt_unwind_ending) static_cast<tt::IUnknown *>(p)->Release(); });
+        old->release();
+        self_u.end();
+        self_ref->Release();
+    }
+    [[gnu::noinline]] static WINAPI void set_input_img_ms(CustomEffect *self, UINT32 i, ID2D1Image *img, BOOL invalidate)
+    {
+        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(self));
+        if (!tt_probe_com_iface(img, 3, true)) return;
+        ImgRef *next = new (std::nothrow) ImgRef(nullptr);
+        if (!next) return;
+        ImgPin next_pin(next);
+        { tt::AppCall ac; img->AddRef(); }
+        next->img = img;
+        ImgRef *old = nullptr;
+        {
+            FLock l(self->dev->factory);
+            if (i < self->inputs.size()) {
+                old = self->inputs[i];
+                self->inputs[i] = next_pin.detach();
+                self->pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
+                if (invalidate) { self->dirty_all = true; self->dirty.clear(); }
+            }
+        }
+        next_pin.reset();
+        if (old) old->release();
+    }
     void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL invalidate) override
     {
-        tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
-        auto *box = new (std::nothrow) std::shared_ptr<ImgRef>();
-        if (!box) return;
-        tt::UnwindUndo box_u(box, drop_img_ref_box);
         if (img) {
-            if (!tt_probe_com_iface(img, 3, true)) { box_u.end(); delete box; return; }
-            *box = tt::try_make_shared<ImgRef>(nullptr);
-            if (!*box) { box_u.end(); delete box; return; }
-            { tt::AppCall ac; img->AddRef(); }
-            (*box)->img = img;
+            set_input_img_ms(this, i, img, invalidate);
+            return;
         }
+        ImgRef *old = nullptr;
         {
             FLock l(dev->factory);
             if (i < inputs.size()) {
-                box->swap(inputs[i]);
+                old = inputs[i];
+                inputs[i] = nullptr;
                 pending_change |= 2u /* D2D1_CHANGE_TYPE_CONTEXT */;
                 if (invalidate) { dirty_all = true; dirty.clear(); }
+                if (old) __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
             }
         }
-        std::shared_ptr<ImgRef> drop = std::move(*box);
-        box_u.end();
-        delete box;
+        if (old) release_old_input_ms(static_cast<ID2D1Effect *>(this), old);
     }
     HRESULT WINAPI SetInputCount(UINT32 n) override
     {
         if (n < desc->min_inputs || n > desc->max_inputs) return E_INVALIDARG;
         size_t need_in = 0;
-        if (!tt::checked_mul((size_t)n, sizeof(std::shared_ptr<ImgRef>), &need_in)) return E_OUTOFMEMORY;
+        if (!tt::checked_mul((size_t)n, sizeof(ImgRef *), &need_in)) return E_OUTOFMEMORY;
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
         auto *gone = new (std::nothrow) InputArray();
         if (!gone) return E_OUTOFMEMORY;
@@ -3049,7 +3206,7 @@ public:
             if (!try_build_input_names(desc->input_names_vec, n, in_list, need_in)) { delete gone; return E_OUTOFMEMORY; }
             InputArray next_in;
             if (n) {
-                next_in.p = tt::try_make_unique<std::shared_ptr<ImgRef>[]>(n);
+                next_in.p = tt::try_make_unique<ImgRef *[]>(n);
                 if (!next_in.p) { delete gone; return E_OUTOFMEMORY; }
                 next_in.n = n;
             }
@@ -3057,7 +3214,7 @@ public:
             if (!ng) { delete gone; return E_OUTOFMEMORY; }
             FLock l(dev->factory);
             size_t keep = std::min<size_t>(n, inputs.size());
-            for (size_t i = 0; i < keep; i++) next_in[i] = std::move(inputs[i]);
+            for (size_t i = 0; i < keep; i++) { next_in[i] = inputs[i]; inputs[i] = nullptr; }
             *gone = std::move(inputs);
             inputs = std::move(next_in);
             if (Entry *e = find(P_INPUTS)) {
@@ -3075,8 +3232,10 @@ public:
         tt::UnwindUndo old_g_undo(old_g, detach_and_release_graph);
         tt::UnwindUndo gone_undo(gone, input_array_unwind);
         while (gone->n) {
-            std::shared_ptr<ImgRef> item = std::move(gone->p[--gone->n]);
-            item.reset();
+            if (ImgRef *item = gone->p[--gone->n]) {
+                gone->p[gone->n] = nullptr;
+                item->release();
+            }
         }
         gone_undo.end();
         delete gone;
@@ -3093,22 +3252,21 @@ public:
         if (!img || !tt_mem_writable(img, sizeof(*img))) return;
         tt::SelfPin<tt::IUnknown> self_pin(static_cast<ID2D1Effect *>(this));
         ID2D1Image *z = nullptr;
-        auto *ref_box = new (std::nothrow) std::shared_ptr<ImgRef>();
-        if (!ref_box) { (void)tt_probe_poke_copy(img, &z, sizeof z); return; }
-        tt::UnwindUndo ref_undo(ref_box, drop_img_ref_box);
+        ImgPin ref_pin;
         {
             FLock l(dev->factory);
-            if (i < inputs.size()) *ref_box = inputs[i];
+            if (i < inputs.size() && inputs[i]) {
+                inputs[i]->addref();
+                ref_pin.adopt(inputs[i]);
+            }
         }
-        ID2D1Image *res = (*ref_box && (*ref_box)->img) ? (*ref_box)->img : nullptr;
+        ID2D1Image *res = (ref_pin.p && ref_pin.p->img) ? ref_pin.p->img : nullptr;
         if (res) {
             { tt::AppCall ac; res->AddRef(); }
             if (!tt_probe_poke_copy(img, &res, sizeof res)) safe_guest_release(res);
         } else {
             (void)tt_probe_poke_copy(img, &z, sizeof z);
         }
-        ref_undo.end();
-        drop_img_ref_box(ref_box);
     }
     UINT32 WINAPI GetInputCount() override { FLock l(dev->factory); return (UINT32)inputs.size(); }
     void WINAPI GetOutput(ID2D1Image **img) override { if (!img || !tt_mem_writable(img, sizeof(*img))) return; AddRef(); *img = &output; }
@@ -3267,6 +3425,10 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     if (const EffectDesc *k = desc_of(g)) {
         auto *e = new (std::nothrow) Effect(d, *k);
         if (!e) return E_OUTOFMEMORY;
+        if (e->entries.size() < (size_t)k->count + 10u || e->inputs.size() != k->inputs) {
+            e->Release();
+            return E_OUTOFMEMORY;
+        }
         e->publish();
         if (!tt_poke(out, static_cast<tt::IUnknown *>(e))) { e->Release(); return E_POINTER; }
         return S_OK;
@@ -3315,6 +3477,7 @@ HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out, std::sha
     }
     impl_pin.detach();
     AdoptPin ce_pin(static_cast<ID2D1Effect *>(ce));
+    if (!ce->init()) return E_OUTOFMEMORY;
     { tt::AppCall ac; hr = impl->Initialize(ectx, graph); }
     if (FAILED(hr)) return hr;
     ce->publish();
@@ -3370,7 +3533,7 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
             if (!p) {
                 auto *b = new (std::nothrow) Bag();
                 if (!b) return E_OUTOFMEMORY;
-                b->entries = effect_entries(*d);
+                if (!try_effect_entries(*d, b->entries)) { b->Release(); return E_OUTOFMEMORY; }
                 b->own = d->count;
                 for (UINT32 i = 0; i < b->own; i++) memset(b->entries[i].b, 0, sizeof b->entries[i].b);
                 p = b;
@@ -3391,29 +3554,38 @@ HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
     auto *b = new (std::nothrow) Bag();
     if (!b) return E_OUTOFMEMORY;
     b->own = (UINT32)cd->props.size();
-    if (!tt::try_vec_grow(b->entries, (size_t)b->own + 10)) { b->Release(); return E_OUTOFMEMORY; }
+    if (!tt::try_vec_grow(b->entries, (size_t)b->own + 10u)) { b->Release(); return E_OUTOFMEMORY; }
+    Entry e;
     for (UINT32 i = 0; i < b->own; i++) {
-        Entry e = entry(i, cd->props[i].name.c_str(), cd->props[i].type);
+        if (!try_make_entry(e, i, cd->props[i].name.c_str(), cd->props[i].type)) { b->Release(); return E_OUTOFMEMORY; }
         e.size = cd->props[i].size;
         b->entries.push_back(std::move(e));
     }
-    b->entries.push_back(entry(P_CLSID, "CLSID", T_CLSID));
-    b->entries.back().id = cd->clsid;
-    b->entries.push_back(string_entry(P_DISPLAYNAME, "DisplayName", cd->display_name));
-    b->entries.push_back(string_entry(P_AUTHOR, "Author", cd->author));
-    b->entries.push_back(string_entry(P_CATEGORY, "Category", cd->category));
-    b->entries.push_back(string_entry(P_DESCRIPTION, "Description", cd->description));
-    b->entries.push_back(entry(P_INPUTS, "Inputs", T_ARRAY, (UINT32)cd->input_names_vec.size()));
-    std::string in_list;
-    for (size_t i = 0; i < cd->input_names_vec.size(); i++) {
-        if (i) in_list.push_back('|');
-        in_list += cd->input_names_vec[i];
+    if (!try_make_entry(e, P_CLSID, "CLSID", T_CLSID)) { b->Release(); return E_OUTOFMEMORY; }
+    e.id = cd->clsid;
+    b->entries.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_DISPLAYNAME, "DisplayName", cd->display_name)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_AUTHOR, "Author", cd->author)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_CATEGORY, "Category", cd->category)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_string_entry(e, P_DESCRIPTION, "Description", cd->description)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_entry(e, P_INPUTS, "Inputs", T_ARRAY, (UINT32)cd->input_names_vec.size()) ||
+        !try_build_input_names(cd->input_names_vec, (UINT32)cd->input_names_vec.size(), e.list)) {
+        b->Release();
+        return E_OUTOFMEMORY;
     }
-    b->entries.back().list = std::move(in_list);
-    b->entries.push_back(entry(P_CACHED, "Cached", T_BOOL));
-    b->entries.push_back(entry(P_PRECISION, "Precision", T_ENUM));
-    b->entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, cd->min_inputs));
-    b->entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, cd->max_inputs));
+    b->entries.push_back(std::move(e));
+    if (!try_make_entry(e, P_CACHED, "Cached", T_BOOL)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_entry(e, P_PRECISION, "Precision", T_ENUM)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_entry(e, P_MIN_INPUTS, "MinInputs", T_UINT32, cd->min_inputs)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
+    if (!try_make_entry(e, P_MAX_INPUTS, "MaxInputs", T_UINT32, cd->max_inputs)) { b->Release(); return E_OUTOFMEMORY; }
+    b->entries.push_back(std::move(e));
     tt::IUnknown *res = b;
     if (!tt_probe_poke_copy(out, &res, sizeof(res))) { b->Release(); return E_POINTER; }
     return S_OK;
@@ -3540,27 +3712,26 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
     bool passthrough = false;
     UINT32 passthrough_idx = 0;
     TransformGraphImpl::NodeRef *nr_raw = nullptr;
-    auto *pt_box = new (std::nothrow) std::shared_ptr<CustomEffect::ImgRef>();
-    if (!pt_box) return E_OUTOFMEMORY;
-    tt::UnwindUndo pt_undo(pt_box, CustomEffect::drop_img_ref_box);
+    CustomEffect::ImgPin pt_pin;
     {
         FLock l(ce->dev->factory);
         if (ce->graph) ce->graph->snapshot(&passthrough, &passthrough_idx, &nr_raw);
-        if (passthrough && passthrough_idx < ce->inputs.size()) *pt_box = ce->inputs[passthrough_idx];
+        if (passthrough && passthrough_idx < ce->inputs.size() && ce->inputs[passthrough_idx]) {
+            ce->inputs[passthrough_idx]->addref();
+            pt_pin.adopt(ce->inputs[passthrough_idx]);
+        }
     }
     NodePin nr_pin(nr_raw);
-    if (passthrough && *pt_box) {
+    if (passthrough && pt_pin.p) {
         D2D1_RECT_L_ ir{};
-        HRESULT hr = custom_input_rectl(h, (*pt_box)->img, &ir);
-        pt_undo.end();
-        CustomEffect::drop_img_ref_box(pt_box);
+        HRESULT hr = custom_input_rectl(h, pt_pin.p->img, &ir);
+        pt_pin.reset();
         if (FAILED(hr)) return hr;
         D2D1_RECT_F r = { (float)ir.left / (float)h.sx(), (float)ir.top / (float)h.sy(), (float)ir.right / (float)h.sx(), (float)ir.bottom / (float)h.sy() };
         if (!tt_probe_poke_copy(out, &r, sizeof(r))) return E_POINTER;
         return S_OK;
     }
-    pt_undo.end();
-    CustomEffect::drop_img_ref_box(pt_box);
+    pt_pin.reset();
     ID2D1Transform *tr = nullptr;
     HRESULT qi_hr = E_NOINTERFACE;
     if (nr_pin.p && nr_pin.p->node) {
@@ -3589,10 +3760,12 @@ HRESULT custom_effect_bounds(const EffectHost &h, tt::IUnknown *o, D2D1_RECT_F *
                 FLock l(ce->dev->factory);
                 copy_n = (UINT32)std::min<size_t>(n, ce->inputs.size());
                 if (copy_n) {
-                    inputs_box->p = tt::try_make_unique<std::shared_ptr<CustomEffect::ImgRef>[]>(copy_n);
+                    inputs_box->p = tt::try_make_unique<CustomEffect::ImgRef *[]>(copy_n);
                     if (!inputs_box->p) { in_undo.end(); CustomEffect::input_array_unwind(inputs_box); o_undo.end(); tt_heap_free(in_opaque); r_undo.end(); tt_heap_free(in_rects); return E_OUTOFMEMORY; }
                     inputs_box->n = copy_n;
-                    for (UINT32 i = 0; i < copy_n; i++) inputs_box->p[i] = ce->inputs[i];
+                    for (UINT32 i = 0; i < copy_n; i++) {
+                        if (CustomEffect::ImgRef *ir = ce->inputs[i]) { ir->addref(); inputs_box->p[i] = ir; }
+                    }
                 }
             }
             for (UINT32 i = 0; i < copy_n; i++) {
@@ -3657,24 +3830,23 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
     bool passthrough = false;
     UINT32 passthrough_idx = 0;
     TransformGraphImpl::NodeRef *nr0 = nullptr;
-    auto *pt_box = new (std::nothrow) std::shared_ptr<CustomEffect::ImgRef>();
-    if (!pt_box) return E_OUTOFMEMORY;
-    tt::UnwindUndo pt_undo(pt_box, CustomEffect::drop_img_ref_box);
+    CustomEffect::ImgPin pt_pin;
     {
         FLock l(ce->dev->factory);
         if (ce->graph) ce->graph->snapshot(&passthrough, &passthrough_idx, &nr0);
-        if (passthrough && passthrough_idx < ce->inputs.size()) *pt_box = ce->inputs[passthrough_idx];
+        if (passthrough && passthrough_idx < ce->inputs.size() && ce->inputs[passthrough_idx]) {
+            ce->inputs[passthrough_idx]->addref();
+            pt_pin.adopt(ce->inputs[passthrough_idx]);
+        }
     }
     bool has_out = nr0 && nr0->node;
     if (nr0) nr0->release();
     if (passthrough) {
-        if (*pt_box && (*pt_box)->img) dc->DrawImage((*pt_box)->img, &offset, rect, interp, composite);
-        pt_undo.end();
-        CustomEffect::drop_img_ref_box(pt_box);
+        if (pt_pin.p && pt_pin.p->img) dc->DrawImage(pt_pin.p->img, &offset, rect, interp, composite);
+        pt_pin.reset();
         return S_OK;
     }
-    pt_undo.end();
-    CustomEffect::drop_img_ref_box(pt_box);
+    pt_pin.reset();
     if (!has_out) return S_OK;
     D2D1_RECT_F bounds = {};
     HRESULT hr = custom_effect_bounds(h, o, &bounds);

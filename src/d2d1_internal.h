@@ -1019,23 +1019,39 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     std::vector<Cmd> cmds;
     std::vector<uint8_t> data;
     std::vector<tt::IUnknown *> batch_owners;  /* Titania Bitmap/GradientStops refs keeping cmds' SRVs/RTVs alive without guest AddRef under FLock */
-    pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER; /* leaf lock: submit_head/tail, active_submits, has_cmds, mask_retire */
+    pthread_mutex_t q_mu = PTHREAD_MUTEX_INITIALIZER; /* leaf lock: submit_head/tail, active_submits, has_cmds, mask_retire, batch_pool */
     tt::CallMutex ctx_mu; /* recursive unwind-safe lock serializing ctx on !own devices */
     SubmitBatch *submit_head = nullptr, *submit_tail = nullptr;
+    SubmitBatch *batch_pool = nullptr;
+    uint32_t batch_pool_n = 0;
     uint32_t active_submits = 0;
     bool has_cmds = false;
+    bool batch_oom = false;
+    Cmd oom_cmd_sink = {};
     std::vector<void *> mask_retire;           /* evicted mask textures/SRVs retired once active_submits == 0 && !has_cmds */
     int mask_x = 0, mask_y = 0, mask_h = 0;   /* shelf packing of this batch's masks */
-    void keep_owner(tt::IUnknown *o) { if (o) { o->AddRef(); batch_owners.push_back(o); } }
+    void keep_owner(tt::IUnknown *o)
+    {
+        if (!o || batch_oom) return;
+        if (!tt::try_vec_grow(batch_owners, batch_owners.size() + 1u)) { batch_oom = true; return; }
+        o->AddRef();
+        batch_owners.push_back(o);
+    }
     size_t push_data(const void *p, size_t n)
     {
-        size_t o = data.size();
-        data.resize(o + ((n + 15) & ~(size_t)15));
+        if (batch_oom) return 0;
+        size_t o = data.size(), pad = 0, need = 0;
+        if (!tt::checked_add(n, (size_t)15, &pad)) { batch_oom = true; return 0; }
+        pad &= ~(size_t)15;
+        if (!tt::checked_add(o, pad, &need) || !tt::try_vec_grow(data, need)) { batch_oom = true; return 0; }
+        data.resize(need);
         if (n) memcpy(data.data() + o, p, n);
         return o;
     }
     Cmd &record(UINT op, void *res = nullptr, void *srv = nullptr, void *samp = nullptr, void *mask_ = nullptr)
     {
+        if (batch_oom) return oom_cmd_sink;
+        if (!tt::try_vec_grow(cmds, cmds.size() + 1u)) { batch_oom = true; return oom_cmd_sink; }
         if (cmds.empty()) { tt::ScopedLock ql(q_mu); has_cmds = true; }
         Cmd c = {};
         c.op = op; c.res = res; c.srv = srv; c.samp = samp; c.mask = mask_;
@@ -1055,6 +1071,7 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
             has_cmds = false;
             if (active_submits == 0 && !mask_retire.empty()) retire.swap(mask_retire);
         }
+        batch_oom = false;
         mask_x = mask_y = mask_h = 0;
         bound = nullptr;
         for (tt::IUnknown *o : owners) o->Release();
@@ -1607,7 +1624,8 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
 /* an image Titania can draw: a bitmap, a command list or an effect */
 bool is_image(ID2D1Image *img);
 /* AddRef'd live Titania image (directly or unwrapped from a valid COM wrapper via IID_ID2D1Image off FLock) */
-ID2D1Image *image_retain_or_qi(ID2D1Image *img);
+WINAPI ID2D1Image *image_retain_or_qi(ID2D1Image *img);
+WINAPI ID2D1Image *image_retain_or_qi_pinned(tt::IUnknown *self, ID2D1Image *img);
 struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     ImageBrush(Factory *f, ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES &ip, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_IMAGE, p)
     { core.img = img; if (img) img->AddRef(); core.src = ip.sourceRectangle; core.exx = ip.extendModeX; core.exy = ip.extendModeY; core.interp = ip.interpolationMode; }

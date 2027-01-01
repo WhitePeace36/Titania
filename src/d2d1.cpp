@@ -142,7 +142,7 @@ HRESULT WINAPI TT_NOSP __attribute__((noinline)) d2d_qi_ms(tt::IUnknown *self, c
     for (size_t i = 0; !match && i < n_iids; i++) match = (gval == *iids[i]);
     if (!match) return E_NOINTERFACE;
     self->AddRef();
-    if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, static_cast<void *>(self))) { self->Release(); return E_POINTER; }
+    if (!tt_poke(out, static_cast<void *>(self))) { self->Release(); return E_POINTER; }
     if (QiScope *qs = t_qi_top.get(); __builtin_expect(qi_token_iid != nullptr && qs != nullptr, 0) && gval == *qi_token_iid) {
         qs->token = self;
         qs->net_refs = 1;
@@ -759,17 +759,38 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
         void *r = b->retire[b->retire_i++];
         if (r && !tt_unwind_ending) d3d::release(r);
     }
-    if (b->dev) {
-        Device *d = b->dev;
-        b->dev = nullptr;
-        if (!tt_unwind_ending) d->Release();
+    Device *d = b->dev;
+    b->dev = nullptr;
+    bool pooled = false;
+    if (d && !tt_unwind_ending && b->owner_i >= b->owners.size() && b->retire_i >= b->retire.size()) {
+        b->cmds.clear();
+        if (b->cmds.capacity() > 32768u) std::vector<Device::Cmd>().swap(b->cmds);
+        b->data.clear();
+        if (b->data.capacity() > (64u << 20)) std::vector<uint8_t>().swap(b->data);
+        b->owners.clear();
+        if (b->owners.capacity() > 16384u) std::vector<tt::IUnknown *>().swap(b->owners);
+        b->retire.clear();
+        if (b->retire.capacity() > 4096u) std::vector<void *>().swap(b->retire);
+        b->owner_i = 0;
+        b->retire_i = 0;
+        b->next = nullptr;
+        b->state_swapped = false;
+        b->counted = false;
+        tt::ScopedLock ql(d->q_mu);
+        if (d->batch_pool_n < 4u) {
+            b->next = d->batch_pool;
+            d->batch_pool = b;
+            d->batch_pool_n++;
+            pooled = true;
+        }
     }
     {
         tt::NoStop ns;
         again_end.end();
         again.end();
     }
-    delete b;
+    if (!pooled) delete b;
+    if (d && !tt_unwind_ending) d->Release();
 }
 static void submit_batch_cleanup(void *p) { submit_batch_cleanup_handoff(static_cast<SubmitBatch *>(p), nullptr, nullptr); }
 SubmitBatch *g_d2d_retired_batches = nullptr;
@@ -899,8 +920,24 @@ void d2d_drop_submit_queue(SubmitBatch *head)
     }
     self->cmds.clear();
     self->data.clear();
+    self->batch_oom = false;
     self->mask_x = self->mask_y = self->mask_h = 0;
     self->bound = nullptr;
+    {
+        SubmitBatch *pl = nullptr;
+        {
+            tt::ScopedLock ql(self->q_mu);
+            pl = self->batch_pool;
+            self->batch_pool = nullptr;
+            self->batch_pool_n = 0;
+        }
+        while (pl) {
+            SubmitBatch *nxt = pl->next;
+            pl->next = nullptr;
+            delete pl;
+            pl = nxt;
+        }
+    }
     while (!self->batch_owners.empty()) {
         tt::IUnknown *o = self->batch_owners.back();
         self->batch_owners.pop_back();
@@ -976,8 +1013,22 @@ void Device::submit()
         FLock l(factory);
         fx_work = 0;
         fx_bytes = 0;
-        if (!cmds.empty()) {
-            auto *b = new (std::nothrow) SubmitBatch();
+        if (batch_oom) {
+            drop_cmds();
+            tt::ScopedLock ql(q_mu);
+            need_drain = (submit_head != nullptr || active_submits > 0);
+        } else if (!cmds.empty()) {
+            SubmitBatch *b = nullptr;
+            {
+                tt::ScopedLock ql(q_mu);
+                if (batch_pool) {
+                    b = batch_pool;
+                    batch_pool = b->next;
+                    b->next = nullptr;
+                    batch_pool_n--;
+                }
+            }
+            if (!b) b = new (std::nothrow) SubmitBatch();
             if (!b) {
                 drop_cmds();
             } else {
@@ -1507,11 +1558,10 @@ static bool live_pin_image_direct(ID2D1Image *img)
         if (live_pin_raw(img, k, &e)) return true;
     return false;
 }
-ID2D1Image *image_retain_or_qi(ID2D1Image *img)
+static WINAPI __attribute__((noinline, cold)) ID2D1Image *image_retain_or_qi_slow(tt::IUnknown *self, ID2D1Image *img)
 {
-    if (!img) return nullptr;
-    if (live_pin_image_direct(img)) return img;
     if (t_flock_factory.get() || !tt_probe_com_iface(img, 3, true)) return nullptr;
+    tt::SelfPin<tt::IUnknown> self_pin(self);
     QiScope scope{ nullptr, nullptr, nullptr, 0 };
     struct QiBuf { GUID iid; void *raw; };
     auto *qb = (QiBuf *)tt_heap_alloc(sizeof(QiBuf), true);
@@ -1539,6 +1589,16 @@ ID2D1Image *image_retain_or_qi(ID2D1Image *img)
         static_cast<tt::IUnknown *>(raw)->Release();
     }
     return nullptr;
+}
+WINAPI ID2D1Image *image_retain_or_qi_pinned(tt::IUnknown *self, ID2D1Image *img)
+{
+    if (!img) return nullptr;
+    if (__builtin_expect(live_pin_image_direct(img), 1)) return img;
+    return image_retain_or_qi_slow(self, img);
+}
+WINAPI ID2D1Image *image_retain_or_qi(ID2D1Image *img)
+{
+    return image_retain_or_qi_pinned(nullptr, img);
 }
 ID2D1Brush *brush_clone(const BrushCore &c)
 {

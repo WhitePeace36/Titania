@@ -215,13 +215,14 @@ struct IccRgbModel {
 /* Standard sRGB ICC v2.1 profile for mscms custom<->sRGB CLUT conversion */
 static const BYTE *srgb_icc_v2_profile(UINT32 *out_sz)
 {
-    static const std::array<BYTE, 468> prof = [] {
+    static constexpr std::array<BYTE, 468> prof = []() constexpr {
         std::array<BYTE, 468> p{};
         auto w32 = [&](size_t o, uint32_t v) { p[o]=(BYTE)(v>>24); p[o+1]=(BYTE)(v>>16); p[o+2]=(BYTE)(v>>8); p[o+3]=(BYTE)v; };
         auto w16 = [&](size_t o, uint16_t v) { p[o]=(BYTE)(v>>8); p[o+1]=(BYTE)v; };
+        auto wbytes = [&](size_t o, const char *s, size_t n) { for (size_t k = 0; k < n; k++) p[o + k] = (BYTE)s[k]; };
         w32(0, (uint32_t)p.size());
-        memcpy(p.data() + 8, "\x02\x10\x00\x00mntrRGB XYZ ", 16);
-        memcpy(p.data() + 36, "acsp", 4);
+        wbytes(8, "\x02\x10\x00\x00mntrRGB XYZ ", 16);
+        wbytes(36, "acsp", 4);
         w32(68, 0x0000F6D6u); w32(72, 0x00010000u); w32(76, 0x0000D32Du);
         w32(128, 7);
         const char *tags[7] = { "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC" };
@@ -229,16 +230,16 @@ static const BYTE *srgb_icc_v2_profile(UINT32 *out_sz)
         const uint32_t szs[7]  = { 20,  20,  20,  20,  14,  14,  14 };
         for (int i = 0; i < 7; i++) {
             size_t t = 132 + (size_t)i * 12;
-            memcpy(p.data() + t, tags[i], 4); w32(t + 4, offs[i]); w32(t + 8, szs[i]);
+            wbytes(t, tags[i], 4); w32(t + 4, offs[i]); w32(t + 8, szs[i]);
         }
-        auto wxyz = [&](size_t o, uint32_t x, uint32_t y, uint32_t z) { memcpy(p.data() + o, "XYZ ", 4); w32(o + 8, x); w32(o + 12, y); w32(o + 16, z); };
+        auto wxyz = [&](size_t o, uint32_t x, uint32_t y, uint32_t z) { wbytes(o, "XYZ ", 4); w32(o + 8, x); w32(o + 12, y); w32(o + 16, z); };
         wxyz(216, 0x0000F351u, 0x00010000u, 0x000116CCu); /* D65 wtpt */
         wxyz(236, 0x00006FA2u, 0x000038F5u, 0x00000390u); /* sRGB D50 rXYZ */
         wxyz(256, 0x00006299u, 0x0000B785u, 0x000018DAu); /* sRGB D50 gXYZ */
         wxyz(276, 0x000024A0u, 0x00000F84u, 0x0000B6CFu); /* sRGB D50 bXYZ */
         for (int i = 0; i < 3; i++) {
             size_t o = 296 + (size_t)i * 16;
-            memcpy(p.data() + o, "curv", 4); w32(o + 8, 1); w16(o + 12, 0x0233u);
+            wbytes(o, "curv", 4); w32(o + 8, 1); w16(o + 12, 0x0233u);
         }
         return p;
     }();

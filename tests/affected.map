@@ -29821,3 +29821,13 @@ src/threadpool.cpp                     ^test_h77_p0_dlk_1440\b
 src/sync.cpp                           ^test_h77_p0_dlk_1440\b
 src/dshow_classes.cpp                  ^test_h77_p0_dlk_1440\b
 tests/test_h77_p0_dlk_1440.c           ^test_h77_p0_dlk_1440\b
+src/d3d10.cpp                          ^test_h77_p1_perf1_1440\b
+src/dsound_fx.cpp                      ^test_h77_p1_perf1_1440\b
+src/xaudio2_fx.cpp                     ^test_h77_p1_perf1_1440\b
+src/d2d1.cpp                           ^test_h77_p1_perf1_1440\b
+src/d2d1_internal.h                    ^test_h77_p1_perf1_1440\b
+src/d2d1_effect.cpp                    ^test_h77_p1_perf1_1440\b
+src/d2d1_effect_render.cpp             ^test_h77_p1_perf1_1440\b
+src/dxcore.cpp                         ^test_h77_p1_perf1_1440\b
+src/ws2_32_sock.cpp                    ^test_h77_p1_perf1_1440\b
+tests/test_h77_p1_perf1_1440.c         ^test_h77_p1_perf1_1440\b

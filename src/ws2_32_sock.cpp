@@ -4311,30 +4311,41 @@ static WINAPI TT_NOSP int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD 
 static WINAPI TT_NOSP int tt_WSARecv(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, WSAOV *ov, void *cb)
 { return wsa_recv_fast_entry<false>(h, bufs, n, recvd, flags, nullptr, nullptr, ov, cb); }
 
+static inline __attribute__((always_inline)) bool wsa_ov_readable_fast(const void *p, size_t n)
+{
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    uint8_t b;
+    if (__builtin_expect(!tt_peek_u8((const void *)a, &b), 0)) return false;
+    uintptr_t next = (a | 4095u) + 1u;
+    if (__builtin_expect(next <= last && next > a, 0))
+        if (!tt_peek_u8((const void *)next, &b)) return false;
+    return true;
+}
+static inline __attribute__((always_inline)) bool wsa_ov_writable_fast(void *p, size_t n)
+{
+    if (__builtin_expect(!p, 0)) return false;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (__builtin_expect(last < a, 0)) return false;
+    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
+    uintptr_t next = (a | 4095u) + 1u;
+    if (__builtin_expect(next <= last && next > a, 0))
+        if (!tt_touch_write_byte((void *)next)) return false;
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) int wsa_msg_err_cold(int e)
+{
+    set_wsa(e);
+    return SOCKET_ERROR;
+}
 /* WSARecvMsg: the datagram, its source and the control messages the options asked for (IP_PKTINFO,
  * IP_RECVTOS/ECN, IP_RECVTTL, their IPv6 forms, UDP coalescing); MSG_CTRUNC/MSG_TRUNC/MSG_BCAST/
  * MSG_MCAST in dwFlags (bug: Control.len was always 0) */
-WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb)
+static __attribute__((noinline)) int wsa_recvmsg_sync(sref &r, WSAMSG_ *m, WSAMSG_ &ms, int hf, void *name, DWORD *recvd, WSAOV *ov, void *cb)
 {
-    if (!m || !user_writable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* datagram and raw sockets only (Win11 26100) */
-    if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
-    if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
-    WSAMSG_ ms;
-    memcpy(&ms, m, sizeof ms);
-    if (ms.name && (ms.namelen < 0 || !from_ok(r.s, ms.name, &ms.namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (ms.Control.len && (!ms.Control.buf || !user_writable(ms.Control.buf, ms.Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    void *name = r.s->type == SOCK_STREAM ? nullptr : ms.name;   /* stream sockets ignore name, like WSARecvFrom */
-    int *namelen = name ? &m->namelen : nullptr;
-    int hf = host_rflags((int)ms.dwFlags);
-    if (ms.dwBufferCount > UINT32_MAX / sizeof(WSABUF)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (!ms.dwBufferCount || !ms.lpBuffers) { ms.lpBuffers = nullptr; ms.dwBufferCount = 0; }   /* Win11 26100 sweep162: 0-byte datagram receive */
-    if (ov && !r.s->sync_io)
-        return wsa_ok(submit_recv_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, hf, name, namelen, m, ov, cb, recvd));
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
-    /* (the WSAMSG is program memory another thread may change: snapshotted once above into ms) */
+    /* (the WSAMSG is program memory another thread may change: snapshotted once by caller into ms) */
     iov_list v; if (!v.set(r.s, ms.lpBuffers, ms.dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
     msghdr hm = {}; hm.msg_iov = v.n ? v.p : nullptr; hm.msg_iovlen = v.n;
@@ -4360,42 +4371,49 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (trunc || ctrunc) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
     return wsa_ok(0);
 }
+static WINAPI __attribute__((noinline)) int wsa_recvmsg_body(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* datagram and raw sockets only (Win11 26100) */
+    if ((!ov && !recvd) || (recvd && !user_writable(recvd, sizeof *recvd))) return fault();
+    if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (int e = recv_refused(r.s, r.fd, h)) { set_wsa(e); return SOCKET_ERROR; }
+    WSAMSG_ ms;
+    if (!tt_peek_copy(&ms, m, sizeof ms)) return fault();
+    if (ms.name && (ms.namelen < 0 || !from_ok(r.s, ms.name, &ms.namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (ms.Control.len && (!ms.Control.buf || !user_writable(ms.Control.buf, ms.Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    void *name = r.s->type == SOCK_STREAM ? nullptr : ms.name;   /* stream sockets ignore name, like WSARecvFrom */
+    int *namelen = name ? &m->namelen : nullptr;
+    int hf = host_rflags((int)ms.dwFlags);
+    if (ms.dwBufferCount > UINT32_MAX / sizeof(WSABUF)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (!ms.dwBufferCount || !ms.lpBuffers) { ms.lpBuffers = nullptr; ms.dwBufferCount = 0; }   /* Win11 26100 sweep162: 0-byte datagram receive */
+    if (ov && !r.s->sync_io)
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, hf, name, namelen, m, ov, cb, recvd));
+    return wsa_recvmsg_sync(r, m, ms, hf, name, recvd, ov, cb);
+}
+WINAPI TT_NOSP int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb)
+{
+    if (__builtin_expect(!m || !wsa_ov_writable_fast(m, sizeof *m), 0)) return wsa_msg_err_cold(WSAEFAULT);
+    return wsa_recvmsg_body(h, m, recvd, ov, cb);
+}
 /* WSASendMsg: with control messages (IP_PKTINFO/IPV6_PKTINFO pick the source, IP_ECN/IP_TOS,
  * IPV6_TCLASS, UDP_SEND_MSG_SIZE segmentation) */
-WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
+static __attribute__((noinline, cold)) int wsa_sendmsg_autobind_fault(sref &r)
 {
-    if (not_started()) return SOCKET_ERROR;
-    if (!m || !user_readable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    flags &= ~1u;   /* MSG_OOB means nothing without a stream: Windows sends the datagram (the host fails it) */
-    if (!ov && (!sent || !user_writable(sent, sizeof *sent))) {
-        /* Windows auto-binds an unbound datagram socket before validating lpNumberOfBytesSent. */
-        if (r.s->type == SOCK_DGRAM && unbound(r.s, r.fd)) {
-            sockaddr_storage any = {}; any.ss_family = (sa_family_t)r.s->family;
-            if (!bind(r.fd, (sockaddr *)&any, r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)))
-                mark_bound(r.s, r.fd);
-        }
-        return fault();
+    /* Windows auto-binds an unbound datagram socket before validating lpNumberOfBytesSent. */
+    if (r.s->type == SOCK_DGRAM && unbound(r.s, r.fd)) {
+        sockaddr_storage any = {}; any.ss_family = (sa_family_t)r.s->family;
+        if (!bind(r.fd, (sockaddr *)&any, r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)))
+            mark_bound(r.s, r.fd);
     }
-    if (sent && !user_writable(sent, sizeof *sent)) return fault();
-    WSAMSG_ ms;
-    memcpy(&ms, m, sizeof ms);
-    alignas(16) char ctl_stk[256];
-    std::vector<char> ctl_heap;
-    const char *ctl_data = nullptr; size_t ctl_len = 0;
-    if (ms.Control.len && (!ms.Control.buf || !user_readable(ms.Control.buf, ms.Control.len))) return fault();
-    if (ms.Control.buf && ms.Control.len && !ctl_from_win_buf(&ms, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    sockaddr_storage ss; socklen_t tl = 0;
-    if (ms.name && ms.namelen) { tl = addr_in(ms.name, ms.namelen, &ss); if (!tl) return fault(); }
-    if (!ms.dwBufferCount || !ms.lpBuffers) { set_wsa(send_connected(r.s, r.fd, tl) ? WSAEINVAL : WSAENOTCONN); return SOCKET_ERROR; }   /* Win11 26100 sweep162 arrays */
-    if (ov && !r.s->sync_io)
-        return wsa_ok(submit_send_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
+    return fault();
+}
+static __attribute__((noinline)) int wsa_sendmsg_sync(sref &r, const WSAMSG_ &ms, DWORD flags, DWORD *sent, WSAOV *ov, void *cb,
+                                                      const sockaddr_storage *ss, socklen_t tl, const char *ctl_data, size_t ctl_len)
+{
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v; if (!v.set(r.s, ms.lpBuffers, ms.dwBufferCount)) return SOCKET_ERROR;
-    ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len, true, ov != nullptr);
+    ssize_t k = do_sendmsg_raw(r, v.p, (int)v.n, tl ? (const sockaddr *)ss : nullptr, tl, (int)flags, ctl_data, ctl_len, true, ov != nullptr);
     if (k < 0) return fail();
     if (sent) {
         DWORD d = (DWORD)k;
@@ -4404,28 +4422,44 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (ov) complete_sync_ov(r.o.get(), ov, cb, 0, (DWORD)k);
     return wsa_ok(0);
 }
-static inline __attribute__((always_inline)) bool wsa_ov_readable_fast(const void *p, size_t n)
+static __attribute__((noinline)) int wsa_sendmsg_ctl(sref &r, WSAMSG_ &ms, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
 {
-    if (__builtin_expect(!p, 0)) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (__builtin_expect(last < a, 0)) return false;
-    uint8_t b;
-    if (__builtin_expect(!tt_peek_u8((const void *)a, &b), 0)) return false;
-    uintptr_t next = (a | 4095u) + 1u;
-    if (__builtin_expect(next <= last && next > a, 0))
-        if (!tt_peek_u8((const void *)next, &b)) return false;
-    return true;
+    alignas(16) char ctl_stk[256];
+    std::vector<char> ctl_heap;
+    const char *ctl_data = nullptr; size_t ctl_len = 0;
+    if (!ms.Control.buf || !user_readable(ms.Control.buf, ms.Control.len)) return fault();
+    if (!ctl_from_win_buf(&ms, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    sockaddr_storage ss; socklen_t tl = 0;
+    if (ms.name && ms.namelen) { tl = addr_in(ms.name, ms.namelen, &ss); if (!tl) return fault(); }
+    if (!ms.dwBufferCount || !ms.lpBuffers) { set_wsa(send_connected(r.s, r.fd, tl) ? WSAEINVAL : WSAENOTCONN); return SOCKET_ERROR; }   /* Win11 26100 sweep162 arrays */
+    if (ov && !r.s->sync_io)
+        return wsa_ok(submit_send_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
+    return wsa_sendmsg_sync(r, ms, flags, sent, ov, cb, &ss, tl, ctl_data, ctl_len);
 }
-static inline __attribute__((always_inline)) bool wsa_ov_writable_fast(void *p, size_t n)
+static WINAPI __attribute__((noinline)) int wsa_sendmsg_body(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
 {
-    if (__builtin_expect(!p, 0)) return false;
-    uintptr_t a = (uintptr_t)p, last = a + n - 1;
-    if (__builtin_expect(last < a, 0)) return false;
-    if (__builtin_expect(!tt_touch_write_byte((void *)a), 0)) return false;
-    uintptr_t next = (a | 4095u) + 1u;
-    if (__builtin_expect(next <= last && next > a, 0))
-        if (!tt_touch_write_byte((void *)next)) return false;
-    return true;
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
+    flags &= ~1u;   /* MSG_OOB means nothing without a stream: Windows sends the datagram (the host fails it) */
+    if (!ov && (!sent || !user_writable(sent, sizeof *sent))) return wsa_sendmsg_autobind_fault(r);
+    if (sent && !user_writable(sent, sizeof *sent)) return fault();
+    WSAMSG_ ms;
+    if (!tt_peek_copy(&ms, m, sizeof ms)) return fault();
+    if (ms.Control.len) return wsa_sendmsg_ctl(r, ms, flags, sent, ov, cb);
+    sockaddr_storage ss; socklen_t tl = 0;
+    if (ms.name && ms.namelen) { tl = addr_in(ms.name, ms.namelen, &ss); if (!tl) return fault(); }
+    if (!ms.dwBufferCount || !ms.lpBuffers) { set_wsa(send_connected(r.s, r.fd, tl) ? WSAEINVAL : WSAENOTCONN); return SOCKET_ERROR; }   /* Win11 26100 sweep162 arrays */
+    if (ov && !r.s->sync_io)
+        return wsa_ok(submit_send_ov(r.o.get(), r.s, ms.lpBuffers, ms.dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, nullptr, 0, ov, cb, sent));
+    return wsa_sendmsg_sync(r, ms, flags, sent, ov, cb, &ss, tl, nullptr, 0);
+}
+WINAPI TT_NOSP int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
+{
+    if (__builtin_expect(__atomic_load_n(&wsa_started, __ATOMIC_RELAXED) <= 0, 0)) return wsa_msg_err_cold(WSANOTINITIALISED);
+    if (__builtin_expect(!m || !wsa_ov_readable_fast(m, sizeof *m), 0)) return wsa_msg_err_cold(WSAEFAULT);
+    return wsa_sendmsg_body(h, m, flags, sent, ov, cb);
 }
 static WINAPI __attribute__((noinline, cold)) BOOL wsa_ov_err_cold(int e)
 {

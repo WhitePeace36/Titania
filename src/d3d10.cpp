@@ -2939,7 +2939,7 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, std::vector<Desc> &d
     }
     return S_OK;
 }
-HRESULT WINAPI TT_NOSP DsView::GetBackingStore(UINT idx, void *out)
+HRESULT WINAPI DsView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
     if (!out) return E_INVALIDARG;

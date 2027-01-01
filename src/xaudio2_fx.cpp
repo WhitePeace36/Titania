@@ -1232,9 +1232,8 @@ static WINAPI TT_NOSP __attribute__((noinline)) bool x3d_eval_guest_curve(const 
     return true;
 }
 
-static CDECL TT_NOSP void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
+static WINAPI __attribute__((noinline)) void x3d_calculate_body(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
 {
-    if (__builtin_expect(!handle || !l || !e || !dsp, 0)) return;
     if (__builtin_expect(!fx_probe_r(handle, sizeof(X3DHandle)) || !fx_probe_r(l, sizeof(*l)) ||
                          !fx_probe_r(e, sizeof(*e)) || !probe_w(dsp, sizeof(*dsp)), 0)) return;
     X3DHandle h;
@@ -1368,6 +1367,12 @@ static CDECL TT_NOSP void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDI
         }
     }
     if (flags & X3D_EMITTER_ANGLE) dsp->EmitterToListenerAngle = dist > 0 ? acos_(clamp(dot(norm(es.OrientFront), to_listener), -1, 1)) : 0;
+}
+
+static CDECL TT_NOSP void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
+{
+    if (__builtin_expect(!handle || !l || !e || !dsp, 0)) return;
+    x3d_calculate_body(handle, l, e, flags, dsp);
 }
 
 /* ------------------------------------------------------------------ exports */

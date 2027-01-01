@@ -768,6 +768,38 @@ struct DmoState {
     uint64_t held_gen = 0, next_held_gen = 0;
     std::vector<HeldPin> held_pins;
     PinTok inline_toks[4];
+    struct ScratchBuf { BYTE *p = nullptr; size_t cap = 0; } scratch_pool;
+    static constexpr size_t SCRATCH_POOL_MAX = 4u << 20;
+    [[gnu::noinline, gnu::cold]] static WINAPI bool scratch_grow(ScratchBuf *b, size_t n)
+    {
+        if (!tt::try_alloc_probe(n)) return false;
+        BYTE *np = (BYTE *)malloc(n);
+        if (!np) return false;
+        free(b->p);
+        b->p = np;
+        b->cap = n;
+        return true;
+    }
+    [[gnu::noinline, gnu::cold]] static WINAPI void scratch_free(BYTE *p) { free(p); }
+    void return_scratch(ScratchBuf &b)
+    {
+        if (!b.p) return;
+        BYTE *drop = nullptr;
+        if (b.cap <= SCRATCH_POOL_MAX) {
+            tt::UnwindLock l(m);
+            if (b.cap > scratch_pool.cap) {
+                drop = scratch_pool.p;
+                scratch_pool = b;
+            } else {
+                drop = b.p;
+            }
+            b = {};
+        } else {
+            drop = b.p;
+            b = {};
+        }
+        if (drop) scratch_free(drop);
+    }
     PinTok *alloc_pin_tok_locked(uint64_t g)   /* m held */
     {
         for (PinTok &t : inline_toks) {
@@ -799,7 +831,7 @@ struct DmoState {
             if (p.drop && p.buf) tt::com_release_safe(p.buf);
         }
     }
-    ~DmoState() = default;
+    ~DmoState() { free(scratch_pool.p); scratch_pool = {}; }
     bool pin_held_locked()   /* m held, held != nullptr */
     {
         for (HeldPin &p : held_pins) if (p.gen == held_gen) { p.pins++; return true; }
@@ -1148,14 +1180,8 @@ public:
         return hr;
     }
     /* copies what fits of the held input into the output buffer and processes it there */
-    HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) override
+    [[gnu::noinline]] HRESULT WINAPI process_output_body(DMO_OUTPUT_DATA_BUFFER *bufs)
     {
-        (void)flags;
-        if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
-        *status = 0;
-        if (count != 1) return E_INVALIDARG;
-        if (!bufs || !tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
-        bufs[0].dwStatus = 0;
         IMediaBuffer *in_buf = nullptr, *out_buf = bufs[0].pBuffer;
         uint64_t gen = 0;
         tt::CallRefs refs;
@@ -1210,7 +1236,7 @@ public:
         bool incomplete = false, set_len = false;
         DWORD new_dlen = dlen, run_n = 0;
         IMediaBuffer *rel_held = nullptr;
-        std::vector<BYTE> scratch;
+        DmoState::ScratchBuf scratch;
         for (;;) {
             DWORD snap_pos = 0, snap_n = 0;
             bool need_copy = false;
@@ -1227,8 +1253,10 @@ public:
                             DWORD n = dmax - dlen < left ? dmax - dlen : left;
                             n -= n % block;
                             if (!n && left >= block) { incomplete = true; hr = S_FALSE; }   /* no room */
-                            else if (n) { snap_pos = st->held_pos; snap_n = n; need_copy = true; }
-                            else {
+                            else if (n) {
+                                snap_pos = st->held_pos; snap_n = n; need_copy = true;
+                                if (!scratch.p && st->scratch_pool.p) { scratch = st->scratch_pool; st->scratch_pool = {}; }
+                            } else {
                                 st->held_pos += n;
                                 if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();
                                 else incomplete = true;
@@ -1251,9 +1279,8 @@ public:
                 hr = E_FAIL;
                 continue;
             }
-            if (!tt::try_vec_grow(scratch, snap_n)) { hr = E_OUTOFMEMORY; continue; }
-            scratch.resize(snap_n);
-            if (!tt_peek_copy(scratch.data(), src + snap_pos, snap_n)) {
+            if (scratch.cap < snap_n && !DmoState::scratch_grow(&scratch, snap_n)) { hr = E_OUTOFMEMORY; continue; }
+            if (!tt_peek_copy(scratch.p, src + snap_pos, snap_n)) {
                 hr = E_FAIL;
                 continue;
             }
@@ -1272,7 +1299,7 @@ public:
                     if (n != snap_n) {
                         retry = true;
                     } else {
-                        st->run(scratch.data(), n);
+                        st->run(scratch.p, n);
                         run_n = n;
                         st->held_pos += n;
                         if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();   /* used up (a partial frame is dropped) */
@@ -1291,15 +1318,26 @@ public:
             }
             if (!retry) break;
         }
-        if (run_n && !tt_poke_copy(dst + dlen, scratch.data(), run_n)) {
+        if (run_n && !tt_poke_copy(dst + dlen, scratch.p, run_n)) {
             hr = E_FAIL;
             set_len = false;
         }
+        st->return_scratch(scratch);
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
         DWORD st_inc = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
         if (incomplete && !tt_probe_poke_copy(&bufs[0].dwStatus, &st_inc, sizeof(st_inc))) return E_POINTER;
         if (set_len) { tt::AppCall a; out_buf->SetLength(new_dlen); }
         return hr;
+    }
+    HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) override
+    {
+        (void)flags;
+        static const DWORD zero = 0;
+        if (__builtin_expect(!status || !tt_probe_poke_copy(status, &zero, sizeof(zero)), 0)) return E_POINTER;
+        if (__builtin_expect(count != 1, 0)) return E_INVALIDARG;
+        if (__builtin_expect(!bufs || !tt_mem_writable(bufs, sizeof(*bufs)), 0)) return E_POINTER;
+        if (__builtin_expect(!tt_probe_poke_copy(&bufs[0].dwStatus, &zero, sizeof(zero)), 0)) return E_POINTER;
+        return process_output_body(bufs);
     }
     HRESULT WINAPI Lock(LONG) override { return S_OK; }
 };
@@ -1311,26 +1349,42 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
     ULONG WINAPI Release() override { return st->owner->Release(); }
-    HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME, DWORD flags) override
+    [[gnu::noinline]] HRESULT WINAPI process_body(ULONG size, BYTE *data, DWORD flags)
     {
-        if (flags & ~DMO_INPLACE_ZERO) return E_INVALIDARG;
-        if (size && !data) return E_POINTER;
-        std::vector<BYTE> tmp;
-        if (size) {
-            if (!tt_mem_writable(data, size)) return E_POINTER;
-            if (!tt::try_vec_grow(tmp, size)) return E_OUTOFMEMORY;
-            tmp.resize(size);
-            if (!(flags & DMO_INPLACE_ZERO)) {
-                if (!tt_peek_copy(tmp.data(), data, size)) return E_POINTER;
-            }
+        if (!size) {
+            tt::UnwindLock l(st->m);
+            return (!st->in_set || !st->out_set) ? DMO_E_TYPE_NOT_SET : S_OK;
         }
+        DmoState::ScratchBuf tmp;
         {
             tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
-            if (size) st->run(tmp.data(), size, flags & DMO_INPLACE_ZERO);   /* bug: the zero flag was ignored */
+            if (st->scratch_pool.p) { tmp = st->scratch_pool; st->scratch_pool = {}; }
         }
-        if (size && !tt_poke_copy(data, tmp.data(), size)) return E_POINTER;
-        return S_OK;
+        if (tmp.cap < size && !DmoState::scratch_grow(&tmp, size)) {
+            st->return_scratch(tmp);
+            return E_OUTOFMEMORY;
+        }
+        if (!(flags & DMO_INPLACE_ZERO) && !tt_peek_copy(tmp.p, data, size)) {
+            st->return_scratch(tmp);
+            return E_POINTER;
+        }
+        HRESULT hr = S_OK;
+        {
+            tt::UnwindLock l(st->m);
+            if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
+            else st->run(tmp.p, size, (flags & DMO_INPLACE_ZERO) != 0);   /* bug: the zero flag was ignored */
+        }
+        if (hr == S_OK && !tt_poke_copy(data, tmp.p, size)) hr = E_POINTER;
+        st->return_scratch(tmp);
+        return hr;
+    }
+    HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME, DWORD flags) override
+    {
+        if (__builtin_expect(flags & ~DMO_INPLACE_ZERO, 0)) return E_INVALIDARG;
+        if (__builtin_expect(size && !data, 0)) return E_POINTER;
+        if (__builtin_expect(size && !tt_mem_writable(data, size), 0)) return E_POINTER;
+        return process_body(size, data, flags);
     }
     HRESULT WINAPI Clone(IMediaObjectInPlace **out) override
     {

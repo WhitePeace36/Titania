@@ -179,7 +179,12 @@ class DXCoreAdapterImpl final : public dxcore_ifaces::IDXCoreAdapter {
         switch (property) {
         case DXCoreProp_InstanceLuid:                  *size = sizeof(DXCoreLuid); return S_OK;
         case DXCoreProp_DriverVersion:                 *size = sizeof(ULONGLONG); return S_OK;
-        case DXCoreProp_DriverDescription:             *size = strlen(ad_.name) + 1; return S_OK;
+        case DXCoreProp_DriverDescription: {
+            size_t n = 0;
+            while (n < sizeof(ad_.name) && ad_.name[n]) n++;
+            *size = n + 1;
+            return S_OK;
+        }
         case DXCoreProp_HardwareID:                    *size = sizeof(DXCoreHardwareID); return S_OK;
         case DXCoreProp_KmdModelVersion:               *size = sizeof(uint32_t); return S_OK;
         case DXCoreProp_ComputePreemptionGranularity:  *size = sizeof(uint16_t); return S_OK;
@@ -247,7 +252,7 @@ public:
         if (hr == S_OK) memcpy(bufferSize, &sz, sizeof sz);
         return hr;
     }
-    HRESULT WINAPI GetProperty(uint32_t property, size_t bufferSize, void *propertyData) override
+    HRESULT WINAPI TT_NOSP GetProperty(uint32_t property, size_t bufferSize, void *propertyData) override
     {
         if (!propertyData) return E_POINTER;
         size_t sz = 0;
@@ -255,8 +260,8 @@ public:
         if (hr != S_OK) return hr;
         /* Windows clears byte 0 of DriverDescription when a non-empty buffer is too small */
         if (property == DXCoreProp_DriverDescription && bufferSize > 0 && bufferSize < sz) {
-            if (!tt_mem_writable(propertyData, 1)) return E_POINTER;
-            *(char *)propertyData = 0;
+            uint8_t zero = 0;
+            if (!tt_probe_poke_copy(propertyData, &zero, 1)) return E_POINTER;
         }
         if (bufferSize < sz) return E_INVALIDARG;
         if (!tt_mem_writable(propertyData, sz)) return E_POINTER;
@@ -264,77 +269,62 @@ public:
         switch (property) {
         case DXCoreProp_InstanceLuid: {
             DXCoreLuid luid = { ad_.luid_low, ad_.luid_high };
-            memcpy(propertyData, &luid, sizeof luid);
-            break;
+            return tt_poke_copy(propertyData, &luid, sizeof luid) ? S_OK : E_POINTER;
         }
         case DXCoreProp_DriverVersion: {
             ULONGLONG ver = TT_DISPLAY_DRIVER_VERSION;
-            memcpy(propertyData, &ver, sizeof ver);
-            break;
+            return tt_poke_copy(propertyData, &ver, sizeof ver) ? S_OK : E_POINTER;
         }
         case DXCoreProp_DriverDescription:
-            memcpy(propertyData, ad_.name, sz);
-            break;
+            return tt_poke_copy(propertyData, ad_.name, sz) ? S_OK : E_POINTER;
         case DXCoreProp_HardwareID: {
             DXCoreHardwareID id = { ad_.ven, ad_.dev, ((uint32_t)ad_.sdev << 16) | ad_.sven, ad_.rev };
-            memcpy(propertyData, &id, sizeof id);
-            break;
+            return tt_poke_copy(propertyData, &id, sizeof id) ? S_OK : E_POINTER;
         }
         case DXCoreProp_KmdModelVersion: {
             uint32_t ver = 3100; /* KMT_DRIVERVERSION_WDDM_3_1 */
-            memcpy(propertyData, &ver, sizeof ver);
-            break;
+            return tt_poke_copy(propertyData, &ver, sizeof ver) ? S_OK : E_POINTER;
         }
         case DXCoreProp_ComputePreemptionGranularity:
         case DXCoreProp_GraphicsPreemptionGranularity: {
             uint16_t gran = 100; /* DMA_BUFFER_BOUNDARY */
-            memcpy(propertyData, &gran, sizeof gran);
-            break;
+            return tt_poke_copy(propertyData, &gran, sizeof gran) ? S_OK : E_POINTER;
         }
         case DXCoreProp_DedicatedAdapterMemory: {
             ULONGLONG v = ad_.vram_total;
-            memcpy(propertyData, &v, sizeof v);
-            break;
+            return tt_poke_copy(propertyData, &v, sizeof v) ? S_OK : E_POINTER;
         }
         case DXCoreProp_DedicatedSystemMemory: {
             ULONGLONG v = 0;
-            memcpy(propertyData, &v, sizeof v);
-            break;
+            return tt_poke_copy(propertyData, &v, sizeof v) ? S_OK : E_POINTER;
         }
         case DXCoreProp_SharedSystemMemory: {
             ULONGLONG v = ad_.shared_mem;
-            memcpy(propertyData, &v, sizeof v);
-            break;
+            return tt_poke_copy(propertyData, &v, sizeof v) ? S_OK : E_POINTER;
         }
         case DXCoreProp_AcgCompatible: {
             uint8_t b = 1;
-            memcpy(propertyData, &b, 1);
-            break;
+            return tt_poke_copy(propertyData, &b, 1) ? S_OK : E_POINTER;
         }
         case DXCoreProp_IsHardware: {
             uint8_t b = dxcore_is_hardware(ad_) ? 1 : 0;
-            memcpy(propertyData, &b, 1);
-            break;
+            return tt_poke_copy(propertyData, &b, 1) ? S_OK : E_POINTER;
         }
         case DXCoreProp_IsIntegrated: {
             uint8_t b = ad_.integrated ? 1 : 0;
-            memcpy(propertyData, &b, 1);
-            break;
+            return tt_poke_copy(propertyData, &b, 1) ? S_OK : E_POINTER;
         }
         case DXCoreProp_IsDetachable: {
             uint8_t b = 0;
-            memcpy(propertyData, &b, 1);
-            break;
+            return tt_poke_copy(propertyData, &b, 1) ? S_OK : E_POINTER;
         }
         case DXCoreProp_HardwareIDParts: {
             DXCoreHardwareIDParts parts = { ad_.ven, ad_.dev, ad_.sdev, ad_.sven, ad_.rev };
-            memcpy(propertyData, &parts, sizeof parts);
-            break;
+            return tt_poke_copy(propertyData, &parts, sizeof parts) ? S_OK : E_POINTER;
         }
         default:
             return DXGI_ERROR_INVALID_CALL;
         }
-        return S_OK;
     }
     BOOL WINAPI IsQueryStateSupported(uint32_t state) override
     {
@@ -767,16 +757,33 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetAdapterByLuid(const DXCoreLuid *adapterLUID, const GUID *riid, void **ppvAdapter) override
+    [[gnu::noinline, gnu::cold]] static WINAPI HRESULT get_adapter_by_luid_slow(DXCoreAdapterFactoryImpl *self, DXCoreLuid luid, bool iid_ok, DXCoreAdapterImpl **out)
     {
-        if (!ppvAdapter || !tt_mem_writable(ppvAdapter, sizeof(void *))) return E_POINTER;
-        *ppvAdapter = nullptr;
-        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
-        if (!adapterLUID || !tt_mem_readable(adapterLUID, sizeof(DXCoreLuid))) return E_INVALIDARG;
-        DXCoreLuid luid;
+        *out = nullptr;
+        std::vector<tt_display_adapter> sys_adapters;
+        tt_display_adapters(sys_adapters);
+        for (const auto &ad : sys_adapters) {
+            if (ad.luid_low == luid.LowPart && ad.luid_high == luid.HighPart) {
+                if (!iid_ok) return E_NOINTERFACE;
+                DXCoreAdapterImpl *found = nullptr;
+                {
+                    tt::ScopedLock cl(self->cache_lock_);
+                    found = self->get_or_create_adapter_locked(ad);
+                }
+                if (!found) return E_OUTOFMEMORY;
+                *out = found;
+                return S_OK;
+            }
+        }
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI TT_NOSP GetAdapterByLuid(const DXCoreLuid *adapterLUID, const GUID *riid, void **ppvAdapter) override
+    {
+        if (!ppvAdapter || !tt_mem_writable(ppvAdapter, sizeof(void *)) || !tt_poke_zero(ppvAdapter, sizeof(*ppvAdapter))) return E_POINTER;
         GUID g;
-        memcpy(&luid, adapterLUID, sizeof luid);
-        memcpy(&g, riid, sizeof g);
+        if (!riid || !tt_probe_peek_copy(&g, riid, sizeof g)) return E_POINTER;
+        DXCoreLuid luid;
+        if (!adapterLUID || !tt_probe_peek_copy(&luid, adapterLUID, sizeof luid)) return E_INVALIDARG;
         bool iid_ok = (g == IID_IUnknown) || (g == IID_IDXCoreAdapter);
 
         DXCoreAdapterImpl *found = nullptr;
@@ -791,22 +798,10 @@ public:
             }
         }
 
-        if (!found) {
-            std::vector<tt_display_adapter> sys_adapters;
-            tt_display_adapters(sys_adapters);
-            for (const auto &ad : sys_adapters) {
-                if (ad.luid_low == luid.LowPart && ad.luid_high == luid.HighPart) {
-                    if (!iid_ok) return E_NOINTERFACE;
-                    {
-                        tt::ScopedLock cl(cache_lock_);
-                        found = get_or_create_adapter_locked(ad);
-                    }
-                    if (!found) return E_OUTOFMEMORY;
-                    break;
-                }
-            }
+        if (__builtin_expect(!found, 0)) {
+            HRESULT hr = get_adapter_by_luid_slow(this, luid, iid_ok, &found);
+            if (hr != S_OK) return hr;
         }
-        if (!found) return E_INVALIDARG;
         void *iface = static_cast<dxcore_ifaces::IDXCoreAdapter *>(found);
         if (!tt_probe_poke_copy(ppvAdapter, &iface, sizeof iface)) {
             found->Release();
