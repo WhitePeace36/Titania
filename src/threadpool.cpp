@@ -1968,15 +1968,21 @@ static constexpr size_t ENV_V1_FIN  = offsetof(callback_env, FinalizationCallbac
 struct env_snap { callback_env e; uint8_t level; };
 static WINAPI __attribute__((noinline, cold)) void env_snapshot_partial(const callback_env *env, env_snap *out)
 {
-    if (tt_peek_copy(&out->e, env, ENV_V1_FIN)) { out->level = 3; return; }
-    if (tt_peek_copy(&out->e, env, ENV_V1_CORE)) { out->level = 2; return; }
-    if (tt_peek_copy(&out->e, env, sizeof(DWORD))) { out->level = 1; return; }
     out->level = 0;
+    if (!tt_peek_copy(&out->e.Version, &env->Version, sizeof(DWORD))) return;
+    out->level = 1;
+    if (out->e.Version != 1u && out->e.Version != 3u) return;
+    if (!tt_peek_copy(&out->e, env, ENV_V1_CORE)) return;
+    out->level = 2;
+    if (!tt_peek_copy(&out->e, env, ENV_V1_FIN)) return;
+    out->level = 3;
+    if (out->e.Version == 3u && tt_peek_copy(&out->e, env, sizeof(callback_env))) out->level = 4;
 }
 static inline void env_snapshot(const callback_env *env, env_snap *out)
 {
     if (!env) { out->level = 0; return; }
-    if (__builtin_expect(tt_peek_copy(&out->e, env, sizeof(callback_env)), 1)) { out->level = 4; return; }
+    if (__builtin_expect(((uintptr_t)env & 4095u) <= 4096u - sizeof(callback_env), 1) &&
+        tt_peek_copy(&out->e, env, sizeof(callback_env))) { out->level = 4; return; }
     env_snapshot_partial(env, out);
 }
 static WINAPI bool env_snap_valid(const env_snap &s)
@@ -3987,8 +3993,9 @@ static WINAPI void destroy_io(item_owner *o, bool plain)
 /* the TP_IO of h, or null with the Win32 error in *err (no SetLastError: ntdll's TpAllocIoCompletion shares it) */
 static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callback_env *env, DWORD *err)
 {
+    if (!cb || !tt_code_callable(cb)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
     env_snap s; env_snapshot(env, &s);
-    if (!cb || !tt_code_callable(cb) || !env_snap_valid(s)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
+    if (!env_snap_valid(s)) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
     void *mem = tt_heap_alloc(sizeof(tp_io), true);
     if (!mem) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
     tp_io *io = new (mem) tp_io();

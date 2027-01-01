@@ -2650,10 +2650,12 @@ static void test_io_pause_init(void)
                &test_io_pause_table[5], &test_io_pause_table[6], &test_io_pause_table[7], &test_io_pause_table[8], &test_io_pause_table[9],
                &test_io_pause_table[10], &test_io_pause_table[11], &test_io_pause_table[12], &test_io_pause_table[13], &test_io_pause_table[14]);
 }
-bool tt_test_io_pauses_on = [] {
+bool tt_test_io_pauses_on = false;
+__attribute__((constructor(101))) static void init_test_io_pauses_on(void)
+{
     const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-    return hooks && !strcmp(hooks, "1") && e != nullptr;
-}();
+    tt_test_io_pauses_on = hooks && !strcmp(hooks, "1") && e != nullptr;
+}
 static __attribute__((noinline, cold)) int test_io_pause_ms(int when)
 {
     pthread_once(&test_io_pause_once, test_io_pause_init);

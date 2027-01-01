@@ -2936,12 +2936,14 @@ static WINAPI TT_NOSP NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
     return ST_SUCCESS;
 }
 static WINAPI __attribute__((noinline, cold)) void timer_look_ms(tt_object *o) { extern void tt_timer_look(tt_object *o); tt_timer_look(o); }
-static WINAPI __attribute__((noinline, cold)) void query_timer_shared_ms(tt_object *o, bool *armed, bool *sig, int64_t *due)
+static WINAPI __attribute__((noinline)) int64_t mono_ns_ms(void) { return mono_ns(); }
+static WINAPI __attribute__((noinline, cold)) void query_timer_shared_ms(tt_object *o, bool *armed, bool *sig, int64_t *due, int64_t *now)
 {
     tt_obj_lock(o); tt_shobj_lock(o);
     tt_timer_state *ts = tt_tms(o);
     *armed = ts->armed; *sig = ts->signaled; *due = ts->due;
     tt_shobj_unlock(o); tt_obj_unlock(o);
+    *now = mono_ns();
 }
 /* TimerBasicInformation: { LARGE_INTEGER RemainingTime; BOOLEAN TimerState; } (16 bytes) */
 static WINAPI TT_NOSP NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -2969,10 +2971,12 @@ static WINAPI TT_NOSP NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULO
             armed = false; sig = s0; due = 0; got_local = true;
         }
     }
-    if (__builtin_expect(!got_local, 0)) query_timer_shared_ms(r.get(), &armed, &sig, &due);
+    int64_t now = 0;
+    if (__builtin_expect(got_local, 1)) now = mono_ns_ms();
+    else query_timer_shared_ms(r.get(), &armed, &sig, &due, &now);
     /* due time minus interrupt time; the due time of a timer that does not run (never set, expired, cancelled) is 0 (Windows 11
      * 26100, q1440.timer.*: "minus_the_uptime"; bug: 0 after it had expired or was cancelled) */
-    int64_t now = mono_ns(), left = (due - now) / 100;
+    int64_t left = (due - now) / 100;
     LONGLONG rem = !armed ? -(LONGLONG)(now / 100) : left > 0 ? left : 0;
     BYTE out9[9];
     memcpy(out9, &rem, sizeof rem);

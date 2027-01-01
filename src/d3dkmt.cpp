@@ -3079,7 +3079,7 @@ static WINAPI NTSTATUS tt_D3DKMTCloseAdapter(void *p)
 static void kmt_sync_mark_dead(kmt_state *st, const std::vector<std::shared_ptr<bool>> &dead_alives,
                                const std::vector<std::shared_ptr<kmt_sync_obj>> &dead_objs = {});
 
-static kmt_device *find_device_locked(kmt_state *st, UINT hDevice)
+static WINAPI kmt_device *find_device_locked(kmt_state *st, UINT hDevice)
 {
     if (!hDevice) return nullptr;
     auto it = st->devices.find(hDevice);

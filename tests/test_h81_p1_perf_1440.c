@@ -844,7 +844,7 @@ static void test_ntquery_and_threadpool(void)
         }
     }
 
-    /* Partial v1 TP_CALLBACK_ENVIRON right against PAGE_NOACCESS guard page (tests env_snapshot_partial) */
+    /* Partial v1 TP_CALLBACK_ENVIRON right against PAGE_GUARD page (must not consume PAGE_GUARD!) */
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     DWORD ps = si.dwPageSize ? si.dwPageSize : 4096;
@@ -852,16 +852,27 @@ static void test_ntquery_and_threadpool(void)
     CHECK(pages != NULL, "VirtualAlloc 2 pages failed");
     if (pages) {
         DWORD oldp = 0;
-        CHECK(VirtualProtect(pages + ps, ps, PAGE_NOACCESS, &oldp), "VirtualProtect guard page failed");
-        /* Place v1 struct so FinalizationCallback ends right at pages+ps (sizeof(TP_CALLBACK_ENVIRON) crosses into NOACCESS) */
+        CHECK(VirtualProtect(pages + ps, ps, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect PAGE_GUARD failed");
+        /* Place v1 struct so FinalizationCallback ends right at pages+ps (sizeof(TP_CALLBACK_ENVIRON) crosses into PAGE_GUARD) */
         size_t v1_fin_sz = offsetof(TP_CALLBACK_ENVIRON, FinalizationCallback) + sizeof(void *);
         TP_CALLBACK_ENVIRON *ev1 = (TP_CALLBACK_ENVIRON *)(pages + ps - v1_fin_sz);
         memset(ev1, 0, v1_fin_sz);
         ev1->Version = 1;
         XMM_BEGIN();
         BOOL ok_v1 = TrySubmitThreadpoolCallback(tp_simple_cb, (PVOID)30, ev1);
-        XMM_END("TrySubmitThreadpoolCallback(v1 page boundary)");
-        CHECK(ok_v1, "v1 TP_CALLBACK_ENVIRON at page boundary failed");
+        XMM_END("TrySubmitThreadpoolCallback(v1 PAGE_GUARD boundary)");
+        CHECK(ok_v1, "v1 TP_CALLBACK_ENVIRON at PAGE_GUARD boundary failed");
+        MEMORY_BASIC_INFORMATION mbi;
+        memset(&mbi, 0, sizeof(mbi));
+        CHECK(VirtualQuery(pages + ps, &mbi, sizeof(mbi)) && (mbi.Protect & PAGE_GUARD) != 0,
+              "v1 env_snapshot must not consume adjacent PAGE_GUARD (prot=0x%lx)", (unsigned long)mbi.Protect);
+
+        /* CreateThreadpoolIo with NULL cb and PAGE_GUARD env must fail without consuming guard page */
+        PTP_IO bad_io = CreateThreadpoolIo(INVALID_HANDLE_VALUE, NULL, NULL, (PTP_CALLBACK_ENVIRON)(pages + ps));
+        CHECK(bad_io == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CreateThreadpoolIo(NULL cb) must fail");
+        memset(&mbi, 0, sizeof(mbi));
+        CHECK(VirtualQuery(pages + ps, &mbi, sizeof(mbi)) && (mbi.Protect & PAGE_GUARD) != 0,
+              "CreateThreadpoolIo(NULL cb) must not consume guard_env PAGE_GUARD (prot=0x%lx)", (unsigned long)mbi.Protect);
         VirtualFree(pages, 0, MEM_RELEASE);
     }
 
