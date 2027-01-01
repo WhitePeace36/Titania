@@ -1827,8 +1827,11 @@ public:
     }
     HRESULT set_source(const WCHAR *url, IMFByteStream_ *bs)
     {
-        size_t ulen = 0;
-        if (url && !tt_safe_cwcsnlen(url, 32768, &ulen)) return E_POINTER;
+        std::u16string url_copy;
+        if (url) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(url, url_copy, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        }
         tt_mf_ifaces::ComRef<IMFByteStream_> *next = nullptr;
         if (bs) {
             if (!tt_probe_com_iface(bs, 3, true)) return E_INVALIDARG;
@@ -1836,7 +1839,6 @@ public:
             next = new (std::nothrow) tt_mf_ifaces::ComRef<IMFByteStream_>(bs, false);
             if (!next) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
         }
-        std::u16string url_copy = url ? std::u16string((const char16_t *)url, ulen) : std::u16string();
         tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
         HRESULT res = S_OK;
         {
@@ -1976,10 +1978,11 @@ public:
             }
         }
         if (!type) return S_OK;
-        size_t tlen = 0;
-        if (!tt_safe_cwcsnlen(type, 32768, &tlen)) return E_POINTER;
-        if (!tlen) return S_OK;
-        tt::U8 m(type);
+        std::u16string type_s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(type, type_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        if (type_s.empty()) return S_OK;
+        tt::U8 m((const WCHAR *)type_s.c_str());
         *answer = can_play(m);
         return S_OK;
     }
@@ -3256,17 +3259,19 @@ public:
         if (!supported || !tt_mem_writable(supported, sizeof(*supported))) return E_POINTER;
         *supported = FALSE;
         if (system) {
-            size_t slen = 0;
-            if (!tt_safe_cwcsnlen(system, 32768, &slen)) return E_POINTER;
-            if (slen > 0) {
-                tt::U8 ks(system);
+            std::u16string sys_s;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(system, sys_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+            if (!sys_s.empty()) {
+                tt::U8 ks((const WCHAR *)sys_s.c_str());
                 if (strcasecmp(ks, "org.w3.clearkey") != 0) return S_OK;
             }
         }
         if (!type) return E_INVALIDARG;
-        size_t tlen = 0;
-        if (!tt_safe_cwcsnlen(type, 32768, &tlen)) return E_POINTER;
-        tt::U8 m(type);
+        std::u16string type_s;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(type, type_s, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        tt::U8 m((const WCHAR *)type_s.c_str());
         *supported = Engine::can_play(m) != 0;
         return S_OK;
     }

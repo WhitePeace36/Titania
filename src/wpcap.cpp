@@ -16,6 +16,7 @@
 #include "util/file_save.h"
 #include "util/file_url.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/plain_lock.h"
 #include "util/readlink_str.h"
 #include "util/retire_drain.h"
@@ -1246,9 +1247,8 @@ static CDECL char *tt_pcap_lookupdev(char *errbuf)
 
 static CDECL int tt_pcap_lookupnet(const char *device, uint32_t *netp, uint32_t *maskp, char *errbuf)
 {
-    size_t dlen = 0;
-    if (!device || !tt_safe_strnlen(device, 1, 256, &dlen)) { set_err(errbuf, "invalid device"); return PCAP_ERROR; }
-    std::string dev_copy(device, dlen);
+    std::string dev_copy;
+    if (!device || !tt_peek_guest_astr(device, dev_copy)) { set_err(errbuf, "invalid device"); return PCAP_ERROR; }
     struct ifaddrs *ifap = nullptr;
     if (getifaddrs(&ifap) != 0) { set_err(errbuf, strerror(errno)); return PCAP_ERROR; }
     bool found = false;
@@ -1298,9 +1298,8 @@ static CDECL PcapHandle *tt_pcap_open_offline_with_tstamp_precision(const char *
         set_err(errbuf, "unsupported timestamp precision");
         return nullptr;
     }
-    size_t flen = 0;
-    if (!fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) { set_err(errbuf, "invalid filename"); return nullptr; }
-    std::string fcopy(fname, flen);
+    std::string fcopy;
+    if (!fname || !tt_peek_guest_astr(fname, fcopy)) { set_err(errbuf, "invalid filename"); return nullptr; }
     char *upath = tt_win_to_unix(fcopy.c_str());
     if (!upath) { set_err(errbuf, "invalid path"); return nullptr; }
     int fd;
@@ -1364,11 +1363,7 @@ static CDECL PcapHandle *tt_pcap_open_dead_with_tstamp_precision(int linktype, i
 static CDECL PcapHandle *tt_pcap_create(const char *source, char *errbuf)
 {
     std::string src;
-    if (source) {
-        size_t slen = 0;
-        if (!tt_safe_strnlen(source, 1, 1024, &slen)) { set_err(errbuf, "invalid source"); return nullptr; }
-        src.assign(source, slen);
-    }
+    if (source && !tt_peek_guest_astr(source, src)) { set_err(errbuf, "invalid source"); return nullptr; }
     PcapHandle *p = new (std::nothrow) PcapHandle();
     if (!p) { set_err(errbuf, "out of memory"); return nullptr; }
     p->device = source ? src : "any";
@@ -1399,11 +1394,7 @@ static CDECL PcapHandle *tt_pcap_create(const char *source, char *errbuf)
 static CDECL PcapHandle *tt_pcap_open_live(const char *source, int snaplen, int promisc, int to_ms, char *errbuf)
 {
     std::string src;
-    if (source) {
-        size_t slen = 0;
-        if (!tt_safe_strnlen(source, 1, 1024, &slen)) { set_err(errbuf, "invalid source"); return nullptr; }
-        src.assign(source, slen);
-    }
+    if (source && !tt_peek_guest_astr(source, src)) { set_err(errbuf, "invalid source"); return nullptr; }
     HostPcapApi &h = host_pcap();
     if (h.loaded && h.open_live) {
         char herr[PCAP_ERRBUF_SZ] = {};
@@ -1441,9 +1432,8 @@ static CDECL PcapHandle *tt_pcap_open_live(const char *source, int snaplen, int 
 static CDECL PcapHandle *tt_pcap_open(const char *source, int snaplen, int flags, int read_timeout, void *auth, char *errbuf)
 {
     (void)auth;
-    size_t slen = 0;
-    if (!source || !tt_safe_strnlen(source, 1, 4096, &slen)) { set_err(errbuf, "invalid source"); return nullptr; }
-    std::string src(source, slen);
+    std::string src;
+    if (!source || !tt_peek_guest_astr(source, src)) { set_err(errbuf, "invalid source"); return nullptr; }
     std::string file_path;
     bool is_file = false;
     if (tt_file_url_to_win_path_u8(src, &file_path, nullptr, &is_file) && is_file)
@@ -1973,11 +1963,7 @@ static CDECL int tt_pcap_compile(PcapHandle *p, win_bpf_program *fp, const char 
 {
     if (!p || !fp || !tt_mem_writable(fp, sizeof(win_bpf_program))) return PCAP_ERROR;
     std::string expr;
-    if (str) {
-        size_t slen = 0;
-        if (!tt_safe_strnlen(str, 1, 16384, &slen)) return PCAP_ERROR;
-        expr.assign(str, slen);
-    }
+    if (str && !tt_peek_guest_astr(str, expr)) return PCAP_ERROR;
     fp->bf_len = 0;
     fp->bf_insns = nullptr;
     HostPcapApi &h = host_pcap();
@@ -2251,9 +2237,8 @@ static CDECL int tt_pcap_loop(PcapHandle *p, int cnt, win_pcap_handler callback,
 
 static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
 {
-    size_t flen = 0;
-    if (!p || !fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) return nullptr;
-    std::string fcopy(fname, flen);
+    std::string fcopy;
+    if (!p || !fname || !tt_peek_guest_astr(fname, fcopy)) return nullptr;
     FILE *fp = nullptr;
     int e = 0;
     if (fcopy == "-") {
@@ -2360,9 +2345,8 @@ static CDECL int tt_pcap_stats(PcapHandle *p, win_pcap_stat *ps)
 
 static CDECL int tt_pcap_parsesrcstr(const char *source, int *type, char *host, char *port, char *name, char *errbuf)
 {
-    size_t slen = 0;
-    if (!source || !tt_safe_strnlen(source, 1, 2048, &slen)) { set_err(errbuf, "invalid source"); return PCAP_ERROR; }
-    std::string src(source, slen);
+    std::string src;
+    if (!source || !tt_peek_guest_astr(source, src)) { set_err(errbuf, "invalid source"); return PCAP_ERROR; }
     auto set_str = [](char *dst, const char *val) {
         if (dst && tt_mem_writable(dst, 256)) snprintf(dst, 256, "%s", val);
     };
@@ -2640,10 +2624,7 @@ static CDECL int tt_pcap_createsrcstr(char *source, int type, const char *host, 
     std::string shost, sport, sname;
     auto read_opt = [&](const char *s, std::string &dst) -> bool {
         if (!s) return true;
-        size_t n = 0;
-        if (!tt_safe_strnlen(s, 1, 1024, &n)) return false;
-        dst.assign(s, n);
-        return true;
+        return tt_peek_guest_astr(s, dst);
     };
     if (!read_opt(host, shost) || !read_opt(port, sport) || !read_opt(name, sname)) {
         set_err(errbuf, "invalid string argument");
@@ -2789,9 +2770,8 @@ static CDECL PcapDumper *tt_pcap_dump_hopen(PcapHandle *p, intptr_t osfd)
 
 static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fname)
 {
-    size_t flen = 0;
-    if (!is_live_pcap(p) || !fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) return nullptr;
-    std::string fcopy(fname, flen);
+    std::string fcopy;
+    if (!is_live_pcap(p) || !fname || !tt_peek_guest_astr(fname, fcopy)) return nullptr;
     if (fcopy == "-") return tt_pcap_dump_open(p, fname);
     char *upath = tt_win_to_unix(fcopy.c_str());
     if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
@@ -2856,9 +2836,8 @@ static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fna
 
 static CDECL uint8_t *tt_pcap_ether_aton(const char *s)
 {
-    size_t len = 0;
-    if (!s || !tt_safe_strnlen(s, 1, 64, &len)) return nullptr;
-    std::string copy(s, len);
+    std::string copy;
+    if (!s || !tt_peek_guest_astr(s, copy)) return nullptr;
     uint8_t mac[6];
     if (!parse_mac_str(copy.c_str(), mac)) return nullptr;
     auto *out = (uint8_t *)guest_malloc_bytes(6);
@@ -2902,9 +2881,8 @@ static CDECL win_pcap_etherent *tt_pcap_next_etherent(void *fp)
 
 static CDECL uint8_t *tt_pcap_ether_hostton(const char *name)
 {
-    size_t nlen = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &nlen)) return nullptr;
-    std::string target(name, nlen);
+    std::string target;
+    if (!name || !tt_peek_guest_astr(name, target)) return nullptr;
     FILE *fp = fopen("/etc/ethers", "re");
     if (!fp) return nullptr;
     std::string line;
@@ -3026,8 +3004,8 @@ static CDECL int tt_pcap_is_swapped(PcapHandle *p)
 static CDECL int tt_pcap_live_dump(PcapHandle *p, char *filename, int maxsize, int maxpacks)
 {
     (void)maxsize; (void)maxpacks;
-    size_t flen = 0;
-    if (!is_live_pcap(p) || !filename || !tt_safe_strnlen(filename, 1, 4096, &flen)) return PCAP_ERROR;
+    std::string fcopy;
+    if (!is_live_pcap(p) || !filename || !tt_peek_guest_astr(filename, fcopy)) return PCAP_ERROR;
     p->live_dump_active = false;
     snprintf(p->errbuf, sizeof(p->errbuf), "live kernel dump is not supported");
     return PCAP_ERROR;
@@ -3100,10 +3078,7 @@ static CDECL void tt_pcap_perror(PcapHandle *p, const char *prefix)
 {
     const char *err = tt_pcap_geterr(p);
     std::string pre;
-    if (prefix) {
-        size_t n = 0;
-        if (tt_safe_strnlen(prefix, 1, 1024, &n)) pre.assign(prefix, n);
-    }
+    if (prefix) (void)tt_peek_guest_astr(prefix, pre);
     if (!pre.empty()) fprintf(stderr, "%s: %s\n", pre.c_str(), err ? err : "");
     else fprintf(stderr, "%s\n", err ? err : "");
     fflush(stderr);
@@ -3112,10 +3087,10 @@ static CDECL void tt_pcap_perror(PcapHandle *p, const char *prefix)
 static CDECL uintptr_t tt_pcap_remoteact_accept_ex(const char *address, const char *port, const char *hostlist, char *connectinghost, void *auth, int uses_ssl, char *errbuf)
 {
     (void)auth; (void)uses_ssl;
-    size_t n = 0;
-    if (address && !tt_safe_strnlen(address, 1, 512, &n)) { set_err(errbuf, "invalid address"); return (uintptr_t)-1; }
-    if (port && !tt_safe_strnlen(port, 1, 64, &n)) { set_err(errbuf, "invalid port"); return (uintptr_t)-1; }
-    if (hostlist && !tt_safe_strnlen(hostlist, 1, 2048, &n)) { set_err(errbuf, "invalid hostlist"); return (uintptr_t)-1; }
+    std::string a_tmp, p_tmp, h_tmp;
+    if (address && !tt_peek_guest_astr(address, a_tmp)) { set_err(errbuf, "invalid address"); return (uintptr_t)-1; }
+    if (port && !tt_peek_guest_astr(port, p_tmp)) { set_err(errbuf, "invalid port"); return (uintptr_t)-1; }
+    if (hostlist && !tt_peek_guest_astr(hostlist, h_tmp)) { set_err(errbuf, "invalid hostlist"); return (uintptr_t)-1; }
     if (connectinghost && tt_mem_writable(connectinghost, 1)) connectinghost[0] = '\0';
     set_err(errbuf, "RPCAP active mode remote capture not supported");
     return (uintptr_t)-1;
@@ -3163,12 +3138,11 @@ static CDECL int tt_pcap_remoteact_list(char *hostlist, char sep, int size, char
 
 static CDECL int tt_pcap_remoteact_close(const char *host, char *errbuf)
 {
-    size_t n = 0;
-    if (!host || !tt_safe_strnlen(host, 1, 512, &n)) {
+    std::string target;
+    if (!host || !tt_peek_guest_astr(host, target)) {
         set_err(errbuf, "invalid host");
         return PCAP_ERROR;
     }
-    std::string target(host, n);
     {
         tt::ScopedLock l(g_pcap_lock);
         auto it = std::find(g_remoteact_hosts.begin(), g_remoteact_hosts.end(), target);

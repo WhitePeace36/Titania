@@ -3112,10 +3112,13 @@ struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
         auto *k = static_cast<ClockTimerKey *>(key);
         return k->try_addref() ? k : nullptr;
     }
-    ClockTimerKey()
+    ClockTimerKey() = default;
+    bool publish()
     {
         tt::ScopedLock l(g_mf_live_lock);
+        if (!tt::try_hash_insert_probe(g_live_timer_keys)) return false;
         g_live_timer_keys.insert(static_cast<tt::IUnknown *>(this));
+        return true;
     }
     ~ClockTimerKey()
     {
@@ -3524,6 +3527,7 @@ public:
         ClockTimerKey *k = new (std::nothrow) ClockTimerKey();
         if (!k) return E_OUTOFMEMORY;
         refs.hold(k);
+        if (!k->publish()) return E_OUTOFMEMORY;
         k->target = time;
         k->relative = (flags & 1u) != 0;
         if (!tt::ComBox<IMFAsyncCallback_>::retain(cb, k->cb) || !tt::ComBox<tt::IUnknown>::retain(state, k->state))

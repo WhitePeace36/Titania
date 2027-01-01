@@ -3537,7 +3537,8 @@ public:
 
         std::string name;
         if (snap.Name) {
-            if (!tt_probe_copy_astr(snap.Name, name, 32768)) return E_POINTER;
+            bool oom = false;
+            if (!tt_peek_guest_astr(snap.Name, name, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         }
 
         DsQueue *q = new (std::nothrow) DsQueue(snap, std::move(name), &custom_q_, static_cast<IDStorageFactory *>(this));
@@ -3559,8 +3560,8 @@ public:
 
         std::u16string wpath;
         DWORD perr = 0;
-        if (!tt_probe_copy_wstr_err(path, wpath, 32767, &perr))
-            return perr == 998u ? E_POINTER : E_INVALIDARG;
+        if (!tt_probe_copy_wstr_err(path, wpath, SIZE_MAX, &perr))
+            return perr == 8u ? E_OUTOFMEMORY : (perr == 998u ? E_POINTER : E_INVALIDARG);
         if (wpath.empty()) return E_INVALIDARG;
 
         std::string u8 = tt_u16_to_utf8(wpath);
@@ -3607,7 +3608,8 @@ public:
         if (capacity == 0) return E_INVALIDARG;
         if (name) {
             std::string nm;
-            if (!tt_probe_copy_astr(name, nm, 32768)) return E_POINTER;
+            bool oom = false;
+            if (!tt_peek_guest_astr(name, nm, false, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         }
         DsStatusArray *sa = DsStatusArray::create(capacity);
         if (!sa) return E_OUTOFMEMORY;

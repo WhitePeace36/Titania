@@ -1338,8 +1338,21 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
             if (providers[i].tag == 0 && providers[i].cb_active == 0) { slot = i; break; }
         }
         const ULONGLONG handle = slot == MAX_PROVIDERS ? 0 : ((ULONGLONG)tag << 32) | (slot + 1);
+        if (!handle) {
+            if (!tt_poke_copy(h, &handle, sizeof handle)) return ERROR_INVALID_PARAMETER;
+            return ERROR_NO_SYSTEM_RESOURCES;
+        }
+        if (cb) {
+            size_t need_cb = 0;
+            for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+                if (!sessions[s].active) continue;
+                for (const auto &e : sessions[s].enables) {
+                    if (e.provider_guid == g) need_cb++;
+                }
+            }
+            if (need_cb && !tt::try_vec_grow(pending, need_cb)) return ERROR_NOT_ENOUGH_MEMORY;
+        }
         if (!tt_poke_copy(h, &handle, sizeof handle)) return ERROR_INVALID_PARAMETER;
-        if (!handle) return ERROR_NO_SYSTEM_RESOURCES;
         providers_next_hint = (slot + 1) % MAX_PROVIDERS;
         if (slot + 1 > providers_hwm) providers_hwm = slot + 1;
         ProviderSlot &p = providers[slot];

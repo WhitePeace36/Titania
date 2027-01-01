@@ -1176,7 +1176,7 @@ static WINAPI BOOL tt_DefineDosDeviceW(DWORD flags, const WCHAR *dev_name, const
     if (!dev_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string dev_w, tgt_w;
     if (!tt_probe_copy_wstr(dev_name, dev_w)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (target_path && !tt_probe_copy_wstr(target_path, tgt_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (target_path && !tt_probe_copy_wstr(target_path, tgt_w)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return define_dos_device_impl(flags, dev_w, target_path ? &tgt_w : nullptr);
 }
 
@@ -1189,7 +1189,7 @@ static WINAPI BOOL tt_DefineDosDeviceA(DWORD flags, const char *dev_name, const 
     std::u16string dev_w = wptr_to_u16(wd.c_str());
     if (target_path) {
         std::string ts;
-        if (!tt_probe_copy_astr(target_path, ts, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_probe_copy_astr(target_path, ts)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt::A16 wt(ts.c_str());
         std::u16string tgt_w = wptr_to_u16(wt.c_str());
         return define_dos_device_impl(flags, dev_w, &tgt_w);
@@ -1618,7 +1618,7 @@ static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volum
 {
     std::u16string rp_w, lbl;
     DWORD err = ERROR_NOACCESS;
-    if (root_path && !tt_probe_copy_wstr_err(root_path, rp_w, 32768, &err, ERROR_PATH_NOT_FOUND)) { tt_set_last_error(err); return FALSE; }
+    if (root_path && !tt_probe_copy_wstr_err(root_path, rp_w, SIZE_MAX, &err, ERROR_PATH_NOT_FOUND)) { tt_set_last_error(err); return FALSE; }
     if (volume_name && !tt_probe_copy_wstr(volume_name, lbl)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
@@ -1629,7 +1629,7 @@ static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_
     if (root_path) {
         std::string rs;
         DWORD err = ERROR_NOACCESS;
-        if (!tt_probe_copy_astr_err(root_path, rs, 32768, &err)) { tt_set_last_error(err); return FALSE; }
+        if (!tt_probe_copy_astr_err(root_path, rs, SIZE_MAX, &err)) { tt_set_last_error(err); return FALSE; }
         tt::A16 wr(rs.c_str());
         rp_w = wptr_to_u16(wr.c_str());
     }
@@ -1703,9 +1703,9 @@ static WINAPI BOOL tt_MoveFileWithProgressW(const WCHAR *src, const WCHAR *dst, 
     if (!src) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::unique_ptr<MovePaths_> p(new (std::nothrow) MovePaths_{});
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    if (!tt_probe_copy_wstr(src, p->src, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_probe_copy_wstr(src, p->src)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (dst) {
-        if (!tt_probe_copy_wstr(dst, p->dst, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_probe_copy_wstr(dst, p->dst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         p->has_dst = true;
     }
     return move_file_with_progress_owned(std::move(p), prog, data, flags);
@@ -1719,12 +1719,12 @@ static WINAPI BOOL tt_MoveFileWithProgressA(const char *src, const char *dst, LP
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
         std::string ss;
-        if (!tt_probe_copy_astr(src, ss, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_probe_copy_astr(src, ss)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt::A16 ws(ss.c_str());
         p->src = wptr_to_u16(ws.c_str());
         if (dst) {
             std::string ds;
-            if (!tt_probe_copy_astr(dst, ds, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+            if (!tt_probe_copy_astr(dst, ds)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             tt::A16 wd(ds.c_str());
             p->dst = wptr_to_u16(wd.c_str());
             p->has_dst = true;

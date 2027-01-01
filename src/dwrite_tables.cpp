@@ -1313,9 +1313,14 @@ HRESULT dwrite_translate_color_run1(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *a
     {
         tt::ScopedLock l(d->lock);
         for (UINT16 g : r->glyphs) {
-            auto ins = r->layers.try_emplace(g);
-            TryVec<tt_dwrite_tables::Layer> &v = ins.first->second;
-            if (ins.second) {
+            auto lit = r->layers.find(g);
+            bool is_new = (lit == r->layers.end());
+            if (is_new) {
+                if (!tt::try_hash_insert_probe(r->layers)) return E_OUTOFMEMORY;
+                lit = r->layers.try_emplace(g).first;
+            }
+            TryVec<tt_dwrite_tables::Layer> &v = lit->second;
+            if (is_new) {
                 FT_LayerIterator it = {};
                 FT_UInt lg = 0, ci = 0;
                 while (FT_Get_Color_Glyph_Layer(d->face, g, &lg, &ci, &it)) {

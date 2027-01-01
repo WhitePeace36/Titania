@@ -887,7 +887,7 @@ static WINAPI BOOL tt_SetFileShortNameW(HANDLE file, LPCWSTR short_name)
     }
     std::u16string sn;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(short_name, sn, 32768, &perr)) {
+    if (!tt_probe_copy_wstr_err(short_name, sn, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -902,7 +902,7 @@ static WINAPI BOOL tt_SetFileShortNameA(HANDLE file, LPCSTR short_name)
     }
     std::string sn;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(short_name, sn, 32768, &perr)) {
+    if (!tt_probe_copy_astr_err(short_name, sn, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1130,8 +1130,10 @@ static WINAPI BOOL tt_ReplacePartitionUnit(LPWSTR target_part, LPWSTR spare_part
         return FALSE;
     }
     std::u16string s_target, s_spare;
-    if (!tt_probe_copy_wstr(target_part, s_target, 32767) || !tt_probe_copy_wstr(spare_part, s_spare, 32767)) {
-        tt_set_last_error(ERR_NOACCESS);
+    DWORD perr = 0;
+    if (!tt_probe_copy_wstr_err(target_part, s_target, SIZE_MAX, &perr) ||
+        !tt_probe_copy_wstr_err(spare_part, s_spare, SIZE_MAX, &perr)) {
+        tt_set_last_error(perr ? perr : ERR_NOACCESS);
         return FALSE;
     }
     if (s_target.size() >= 32767 || s_spare.size() >= 32767) {
@@ -1198,7 +1200,7 @@ static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
     }
     std::string name;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(attr_name, name, 32768, &perr)) {
+    if (!tt_probe_copy_astr_err(attr_name, name, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }

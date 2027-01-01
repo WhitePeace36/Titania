@@ -1107,9 +1107,10 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     if (!path) return E_FAIL;
     std::u16string wpath, wuser, wpass;
     tt_wipe_on_exit w_pass_guard{ wpass };
-    if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
-    if (user && !tt_read_guest_wstr(user, wuser, 4096)) return E_INVALIDARG;
-    if (password && !tt_read_guest_wstr(password, wpass, 4096)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, wpath, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (user && !tt_peek_guest_wstr(user, wuser, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+    if (password && !tt_peek_guest_wstr(password, wpass, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (wpath.empty()) return E_FAIL;
     size_t colon = wpath.find(u':');
     if (colon == std::u16string::npos || !colon) return E_FAIL;
@@ -1208,7 +1209,8 @@ static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void *
         return E_INVALIDARG;
     if (!path) return E_FAIL;
     std::u16string wpath;
-    if (!tt_read_guest_wstr(path, wpath, 32768)) return E_INVALIDARG;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, wpath, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
     if (wpath.empty()) return E_FAIL;
     size_t colon = wpath.find(u':');
     if (colon == std::u16string::npos || !colon || colon > 64) return E_FAIL;

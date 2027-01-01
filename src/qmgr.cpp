@@ -1791,7 +1791,9 @@ public:
             if (data_->type != 2 /* BG_JOB_TYPE_UPLOAD_REPLY */) return E_NOTIMPL;
             if (!data_->reply_ready && data_->state != BG_JOB_STATE_TRANSFERRED_ && data_->state != BG_JOB_STATE_ACKNOWLEDGED_)
                 return BG_E_INVALID_STATE_;
-            path = !data_->reply_tmp.empty() ? data_->reply_tmp : data_->reply_file;
+            const std::u16string &src_path = !data_->reply_tmp.empty() ? data_->reply_tmp : data_->reply_file;
+            if (!tt::try_str_reserve(path, src_path.size())) return E_OUTOFMEMORY;
+            path = src_path;
             rlen = data_->reply_bytes_transferred;
         }
         if (rlen == 0 || path.empty()) return S_OK;

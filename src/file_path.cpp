@@ -2317,16 +2317,15 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
     if (!in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
-    size_t in_len = 0;
-    if (!tt_safe_cwcsnlen(in, 32768, &in_len)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (!in_len) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     std::u16string in_snap;
-    if (!tt::try_str_reset_resize(in_snap, in_len)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-    if (!tt_peek_copy(in_snap.data(), in, in_len * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(in, in_snap, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS); return 0; }
+    if (in_snap.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     size_t fo = (size_t)-1, raw = 0;
     WCHAR *full = tt_rtl_full_alloc((const WCHAR *)in_snap.c_str(), &fo, &raw);
     if (!full) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     size_t flen = tt_wcslen(full), need = raw > flen ? raw : flen;
+    if (need >= UINT32_MAX || flen > UINT32_MAX) { free(full); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (need >= n || !buf) {
         free(full);
         if (file) {
@@ -2503,15 +2502,22 @@ static bool resolve_long_or_short_u8(const char *p, size_t wlen, bool want_short
 }
 static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
 {
-    size_t l = 0;
-    if (!s || !tt_safe_cwcsnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
-    char *u8 = tt_w2u(s, (int)l);
+    std::u16string snap;
+    bool oom = false;
+    if (!s || !tt_peek_guest_wstr(s, snap, false, &oom)) {
+        tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : (oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS));
+        return 0;
+    }
+    if (snap.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    size_t l = snap.size();
+    char *u8 = tt_w2u((const WCHAR *)snap.c_str(), (int)l);
     std::string res;
     bool ok = resolve_long_or_short_u8(u8, l, false, &res, true);
     free(u8);
     if (!ok) return 0;
     WCHAR *w = tt_u2w(res.c_str(), -1);
     size_t wl = w ? tt_wcslen(w) : l;
+    if (wl >= UINT32_MAX) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (wl >= n || !d) { free(w); return (DWORD)(wl + 1); }
     if (!tt_mem_writable(d, (wl + 1) * 2)) { free(w); tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (w) {
@@ -2519,9 +2525,7 @@ static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
         free(w);
         if (!copied) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     } else {
-        std::u16string tmp;
-        if (!tt::try_str_reset_resize(tmp, l + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        if (!tt_peek_copy(&tmp[0], s, (l + 1) * 2) || !tt_poke_copy(d, tmp.data(), (l + 1) * 2)) {
+        if (!tt_poke_copy(d, snap.c_str(), (l + 1) * 2)) {
             tt_set_last_error(ERROR_NOACCESS);
             return 0;
         }
@@ -2530,15 +2534,22 @@ static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
 }
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
 {
-    size_t l = 0;
-    if (!s || !tt_safe_cwcsnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
-    char *u8 = tt_w2u(s, (int)l);
+    std::u16string snap;
+    bool oom = false;
+    if (!s || !tt_peek_guest_wstr(s, snap, false, &oom)) {
+        tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : (oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS));
+        return 0;
+    }
+    if (snap.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    size_t l = snap.size();
+    char *u8 = tt_w2u((const WCHAR *)snap.c_str(), (int)l);
     std::string res;
     bool ok = resolve_long_or_short_u8(u8, l, true, &res, true);
     free(u8);
     if (!ok) return 0;
     WCHAR *w = tt_u2w(res.c_str(), -1);
     size_t wl = w ? tt_wcslen(w) : l;
+    if (wl >= UINT32_MAX) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     if (wl >= n || !d) { free(w); return (DWORD)(wl + 1); }
     if (!tt_mem_writable(d, (wl + 1) * 2)) { free(w); tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (w) {
@@ -2546,9 +2557,7 @@ static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
         free(w);
         if (!copied) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     } else {
-        std::u16string tmp;
-        if (!tt::try_str_reset_resize(tmp, l + 1)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
-        if (!tt_peek_copy(&tmp[0], s, (l + 1) * 2) || !tt_poke_copy(d, tmp.data(), (l + 1) * 2)) {
+        if (!tt_poke_copy(d, snap.c_str(), (l + 1) * 2)) {
             tt_set_last_error(ERROR_NOACCESS);
             return 0;
         }
@@ -4193,24 +4202,15 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
     tt::KeepErrno ke;
     if (level != 0 /* FindStreamInfoStandard */ || flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    size_t len = 0;
-    if (!tt_safe_cwcsnlen(path, 32768, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (!len) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    WCHAR sbuf[260];
-    WCHAR *snap = sbuf;
-    if (len + 1 > sizeof(sbuf) / sizeof(sbuf[0])) {
-        snap = (WCHAR *)malloc((len + 1) * sizeof(WCHAR));
-        if (!snap) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    }
-    if (!tt_peek_copy(snap, path, len * sizeof(WCHAR))) {
-        if (snap != sbuf) free(snap);
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    std::u16string snap;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(path, snap, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    snap[len] = 0;
-    char *u = tt_win_to_unix(tt::U8(snap));
-    if (snap != sbuf) free(snap);
+    if (snap.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    char *u = tt_win_to_unix(tt::U8((const WCHAR *)snap.c_str()));
     struct stat st;
     int r = u ? stat(u, &st) : -1, e = errno;
     if (r) { tt_set_last_error(u ? tt_path_error(u, e) : ERROR_PATH_NOT_FOUND); free(u); return INVALID_HANDLE_VALUE; }

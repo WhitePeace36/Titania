@@ -3235,6 +3235,7 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
         if (src->state_ == MediaSource::SHUTDOWN) hr = MF_E_SHUTDOWN;
         else if (!active || src->state_ == MediaSource::STOPPED) hr = MF_E_MEDIA_SOURCE_WRONGSTATE;
         else if (eos) hr = MF_E_END_OF_STREAM;
+        else if (!tt::try_deque_push_ok(requests)) hr = E_OUTOFMEMORY;
         else {
             requests.push_back({ token, src->thin_ });
             if (token) refs.give(token);

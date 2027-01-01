@@ -300,14 +300,16 @@ struct BoxedU16 {
     BoxedU16(const BoxedU16 &) = delete;
     BoxedU16 &operator=(const BoxedU16 &) = delete;
 };
-static std::u16string *snapshot_wstr_box(const WCHAR *w, size_t nlen, HRESULT *err)
+static std::u16string *snapshot_wstr_box(const WCHAR *w, HRESULT *err)
 {
-    size_t bytes = 0;
-    if (nlen && !tt::checked_mul(nlen, sizeof(WCHAR), &bytes)) { *err = E_OUTOFMEMORY; return nullptr; }
     auto *s = new (std::nothrow) std::u16string();
     if (!s) { *err = E_OUTOFMEMORY; return nullptr; }
-    if (nlen && !tt::try_str_reset_resize(*s, nlen)) { delete s; *err = E_OUTOFMEMORY; return nullptr; }
-    if (nlen && !tt_peek_copy(&(*s)[0], w, bytes)) { delete s; *err = E_INVALIDARG; return nullptr; }
+    bool oom = false;
+    if (!tt_peek_guest_wstr(w, *s, false, &oom)) {
+        delete s;
+        *err = oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        return nullptr;
+    }
     *err = S_OK;
     return s;
 }
@@ -2191,11 +2193,10 @@ public:
     }
     HRESULT WINAPI GetMetadataByName(const WCHAR *wname, PROPVARIANT *out) override
     {
-        size_t wlen = 0;
-        if (!wname || !tt_safe_cwcsnlen(wname, 32768, &wlen)) return E_INVALIDARG;
+        if (!wname) return E_INVALIDARG;
         if (out && !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         HRESULT snap_hr = S_OK;
-        std::u16string *qs = snapshot_wstr_box(wname, wlen, &snap_hr);
+        std::u16string *qs = snapshot_wstr_box(wname, &snap_hr);
         if (!qs) return snap_hr;
         BoxedU16 qbox(qs);
         const char16_t *p = qbox.p->c_str();
@@ -2701,9 +2702,12 @@ public:
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override { return copy_location(location, cch, s, actual); }
     HRESULT WINAPI GetMetadataByName(const WCHAR *name, PROPVARIANT *v) override
     {
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+        if (!name) return E_INVALIDARG;
         if (v && !tt_mem_writable(v, sizeof(*v))) return E_INVALIDARG;
+        HRESULT snap_hr = S_OK;
+        std::u16string *qs = snapshot_wstr_box(name, &snap_hr);
+        if (!qs) return snap_hr;
+        BoxedU16 qbox(qs);
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer || nested_reader) {
             QueryReader *qr = nullptr;
@@ -2726,17 +2730,16 @@ public:
             }
             tt::UnwindUndo qr_undo(qr, [](void *p) { ((QueryReader *)p)->Release(); });
             qr->as_writer = true;
-            HRESULT hr = qr->GetMetadataByName(name, v);
+            HRESULT hr = qr->GetMetadataByName((const WCHAR *)qbox.p->c_str(), v);
             qr_undo.end();
             qr->Release();
             return hr;
         }
         QwItem *hit = nullptr;
         {
-            std::u16string key((const char16_t *)name, nlen);
             tt::ScopedLock l(mu);
             for (auto *i : items)
-                if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)key.c_str())) {
+                if (!wcsicmp_((const WCHAR *)i->key.c_str(), (const WCHAR *)qbox.p->c_str())) {
                     hit = i; hit->retain(); break;
                 }
         }
@@ -2967,15 +2970,14 @@ public:
     }
     HRESULT WINAPI SetMetadataByName(const WCHAR *name, const PROPVARIANT *v) override
     {
-        size_t nlen = 0;
-        if (!name || !v || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+        if (!name || !v) return E_INVALIDARG;
         PROPVARIANT v_snap = {};
         if (!tt_peek_copy(&v_snap, v, sizeof(v_snap))) return E_INVALIDARG;
-        if (nlen == 0) return (HRESULT)0x88982F92u; /* WINCODEC_ERR_INVALIDQUERYCHARACTER (Win11 26100 S140-OPEN-11) */
         HRESULT snap_hr = S_OK;
-        std::u16string *qs = snapshot_wstr_box(name, nlen, &snap_hr);
+        std::u16string *qs = snapshot_wstr_box(name, &snap_hr);
         if (!qs) return snap_hr;
         BoxedU16 qbox(qs);
+        if (qbox.p->empty()) return (HRESULT)0x88982F92u; /* WINCODEC_ERR_INVALIDQUERYCHARACTER (Win11 26100 S140-OPEN-11) */
         if ((*qbox.p)[0] != u'/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));
         if (block_writer) {
@@ -3093,10 +3095,9 @@ public:
     }
     HRESULT WINAPI RemoveMetadataByName(const WCHAR *name) override
     {
-        size_t nlen = 0;
-        if (!name || !tt_safe_cwcsnlen(name, 32768, &nlen)) return E_INVALIDARG;
+        if (!name) return E_INVALIDARG;
         HRESULT snap_hr = S_OK;
-        std::u16string *qs = snapshot_wstr_box(name, nlen, &snap_hr);
+        std::u16string *qs = snapshot_wstr_box(name, &snap_hr);
         if (!qs) return snap_hr;
         BoxedU16 qbox(qs);
         SelfPin self_pin(static_cast<IWICMetadataQueryWriter_ *>(this));

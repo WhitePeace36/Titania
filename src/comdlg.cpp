@@ -96,10 +96,10 @@ static UINT pidl_size(const void *pidl) { return (UINT)tt_shell::pidl_size(pidl)
 
 static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
-    size_t len = 0;
-    if (!path || !tt_safe_cwcsnlen(path, 32768, &len)) return nullptr;
-    wstr local(len, 0);
-    if (len && !tt_peek_copy(&local[0], path, len * sizeof(WCHAR))) return nullptr;
+    std::u16string snap;
+    if (!path || !tt_peek_guest_wstr(path, snap)) return nullptr;
+    size_t len = snap.size();
+    wstr local((const WCHAR *)snap.data(), len);
     if (!len || (len >= 2 && local[0] == ':' && local[1] == ':')) {   /* "" = Desktop, "::{CLSID}" = a shell folder */
         void *pidl = nullptr;
         auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *, void **, ULONG, ULONG *))CDLG_API("shell32", "SHParseDisplayName");
@@ -357,7 +357,7 @@ wstr item_path(IShellItem_ *si)
     WCHAR *p = *p_sc.get();
     if (hr < 0 || !p) return wstr();
     std::u16string tmp;
-    bool ok = tt_read_guest_wstr(p, tmp, 65536, false);
+    bool ok = tt_peek_guest_wstr(p, tmp);
     tt_CoTaskMemFree(p);
     return ok ? wstr((const WCHAR *)tmp.data(), tmp.size()) : wstr();
 }
@@ -1129,10 +1129,10 @@ wstr str_in(const void *p, bool wide)
     if (!p) return wstr();
     if (wide) {
         std::u16string tmp;
-        return tt_read_guest_wstr((const WCHAR *)p, tmp, 65536, false) ? wstr((const WCHAR *)tmp.data(), tmp.size()) : wstr();
+        return tt_peek_guest_wstr((const WCHAR *)p, tmp) ? wstr((const WCHAR *)tmp.data(), tmp.size()) : wstr();
     }
     std::string tmp;
-    return tt_read_guest_astr((const char *)p, tmp, 65536, false) ? to_wa(tmp) : wstr();
+    return tt_peek_guest_astr((const char *)p, tmp) ? to_wa(tmp) : wstr();
 }
 /* Fallible guest string copy (returns 1 ok, 0 invalid/unreadable, -1 OOM) */
 static int try_peek_wstr_c(const WCHAR *p, wstr &dst, bool allow_null, size_t *out_len = nullptr)
@@ -2233,7 +2233,7 @@ protected:
     {
         if (!p) { out.clear(); return true; }
         std::u16string tmp;
-        if (!tt_read_guest_wstr(p, tmp, 65536, false)) return false;
+        if (!tt_peek_guest_wstr(p, tmp)) return false;
         out.assign((const WCHAR *)tmp.data(), tmp.size());
         return true;
     }

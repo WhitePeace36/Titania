@@ -18,7 +18,9 @@
 #include "util/ascii.h"
 #include "util/close_error.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include <climits>
 #include <new>
 #include <errno.h>
 #include <fcntl.h>
@@ -742,9 +744,10 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
 static WINAPI HANDLE tt_mmioOpenW(WCHAR *name, MMIOINFO_ *in, DWORD flags)
 {
     if (name) {
-        size_t len = 0;
-        if (!tt_safe_cwcsnlen(name, 32768, &len)) {
-            if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = MMSYSERR_INVALPARAM;
+        std::u16string snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, snap, false, &oom)) {
+            if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
             return nullptr;
         }
     }
@@ -752,14 +755,24 @@ static WINAPI HANDLE tt_mmioOpenW(WCHAR *name, MMIOINFO_ *in, DWORD flags)
 }
 static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
 {
+    WCHAR *w = nullptr;
     if (name) {
-        size_t len = 0;
-        if (!tt_safe_cstrnlen(name, 32768, &len)) {
-            if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = MMSYSERR_INVALPARAM;
+        std::string snap;
+        bool oom = false;
+        if (!tt_peek_guest_astr(name, snap, false, &oom)) {
+            if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
+            return nullptr;
+        }
+        if (snap.size() > (size_t)INT_MAX) {
+            if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = MMIOERR_OUTOFMEMORY;
+            return nullptr;
+        }
+        w = tt_acp2w(snap.c_str(), (int)snap.size());
+        if (!w) {
+            if (in && tt_mem_writable(in, sizeof(MMIOINFO_))) in->wErrorRet = MMIOERR_OUTOFMEMORY;
             return nullptr;
         }
     }
-    WCHAR *w = name ? tt_acp2w(name, -1) : nullptr;
     tt::UnwindUndo w_undo(w, free);
     HANDLE h = open_impl(w, name, false, in, flags);
     w_undo.end();
@@ -1274,22 +1287,26 @@ static UINT rename_file(const WCHAR *from, const WCHAR *to)
 static WINAPI UINT tt_mmioRenameW(const WCHAR *from, const WCHAR *to, const MMIOINFO_ *info, DWORD flags)
 {
     if (info && !tt_mem_readable(info, sizeof(MMIOINFO_))) return MMSYSERR_INVALPARAM;
-    size_t len = 0;
-    if (from && !tt_safe_cwcsnlen(from, 32768, &len)) return MMSYSERR_INVALPARAM;
-    if (to && !tt_safe_cwcsnlen(to, 32768, &len)) return MMSYSERR_INVALPARAM;
+    std::u16string from_s, to_s;
+    bool oom = false;
+    if (from && !tt_peek_guest_wstr(from, from_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
+    if (to && !tt_peek_guest_wstr(to, to_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
     LRESULT r = rename_proc(from, to, nullptr, nullptr, true, info, flags);
     if (r != -1) return (UINT)r;
-    return rename_file(from, to);
+    return rename_file(from ? (const WCHAR *)from_s.c_str() : nullptr, to ? (const WCHAR *)to_s.c_str() : nullptr);
 }
 static WINAPI UINT tt_mmioRenameA(const char *from, const char *to, const MMIOINFO_ *info, DWORD flags)
 {
     if (info && !tt_mem_readable(info, sizeof(MMIOINFO_))) return MMSYSERR_INVALPARAM;
-    size_t len = 0;
-    if (from && !tt_safe_cstrnlen(from, 32768, &len)) return MMSYSERR_INVALPARAM;
-    if (to && !tt_safe_cstrnlen(to, 32768, &len)) return MMSYSERR_INVALPARAM;
+    std::string from_s, to_s;
+    bool oom = false;
+    if (from && !tt_peek_guest_astr(from, from_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
+    if (to && !tt_peek_guest_astr(to, to_s, false, &oom)) return oom ? MMIOERR_OUTOFMEMORY : MMSYSERR_INVALPARAM;
     LRESULT r = rename_proc(nullptr, nullptr, from, to, false, info, flags);
     if (r != -1) return (UINT)r;
-    WCHAR *a = tt_acp2w(from, -1), *b = tt_acp2w(to, -1);
+    if ((from && from_s.size() > (size_t)INT_MAX) || (to && to_s.size() > (size_t)INT_MAX)) return MMIOERR_OUTOFMEMORY;
+    WCHAR *a = from ? tt_acp2w(from_s.c_str(), (int)from_s.size()) : nullptr;
+    WCHAR *b = to ? tt_acp2w(to_s.c_str(), (int)to_s.size()) : nullptr;
     r = rename_file(a, b);
     free(a); free(b);
     return (UINT)r;

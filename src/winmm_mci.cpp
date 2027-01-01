@@ -937,8 +937,19 @@ MCIERROR load_media(Device *d)
 {
 #ifdef TT_HAVE_FFMPEG
     if (!tt_av_load()) return MCIERR_CANNOT_LOAD_DRIVER;
-    std::vector<WCHAR> w = to_w(d->element), full(1024);
-    if (!K32(DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **), "GetFullPathNameW")(w.data(), 1024, full.data(), nullptr)) return MCIERR_FILE_NOT_FOUND;
+    std::vector<WCHAR> w = to_w(d->element), full;
+    auto gfp = K32(DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **), "GetFullPathNameW");
+    DWORD need = 1024;
+    for (;;) {
+        if (!tt::try_vec_grow(full, need)) return MCIERR_OUT_OF_MEMORY;
+        full.resize(need);
+        DWORD got = gfp(w.data(), need, full.data(), nullptr);
+        if (!got) return MCIERR_FILE_NOT_FOUND;
+        if (got < need) break;
+        DWORD next = got > need ? got : (need < UINT32_MAX ? need + 1u : 0u);
+        if (!next) return MCIERR_OUT_OF_MEMORY;
+        need = next;
+    }
     if (K32(DWORD (WINAPI *)(const WCHAR *), "GetFileAttributesW")(full.data()) == 0xFFFFFFFF) return MCIERR_FILE_NOT_FOUND;
     char *upath = tt_win_to_unix(from_w(full.data()).c_str());
     if (!upath) return MCIERR_FILE_NOT_FOUND;

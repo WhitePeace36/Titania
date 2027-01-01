@@ -1520,7 +1520,13 @@ static LONG WINAPI tt_SCardIntroduceReaderGroupA(SCARDCONTEXT_ hContext, LPCSTR 
         pthread_mutex_unlock(&g_scard_lock);
         return err;
     }
-    g_reader_groups.insert(grp);
+    if (g_reader_groups.find(grp) == g_reader_groups.end()) {
+        if (!tt::try_alloc_probe(sizeof(std::string) + 64u)) {
+            pthread_mutex_unlock(&g_scard_lock);
+            return SCARD_E_NO_MEMORY_;
+        }
+        g_reader_groups.insert(std::move(grp));
+    }
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;
 }
@@ -1536,7 +1542,13 @@ static LONG WINAPI tt_SCardIntroduceReaderGroupW(SCARDCONTEXT_ hContext, LPCWSTR
         pthread_mutex_unlock(&g_scard_lock);
         return err;
     }
-    g_reader_groups.insert(grp);
+    if (g_reader_groups.find(grp) == g_reader_groups.end()) {
+        if (!tt::try_alloc_probe(sizeof(std::string) + 64u)) {
+            pthread_mutex_unlock(&g_scard_lock);
+            return SCARD_E_NO_MEMORY_;
+        }
+        g_reader_groups.insert(std::move(grp));
+    }
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;
 }
@@ -1678,8 +1690,20 @@ static LONG add_reader_to_group_impl(SCARDCONTEXT_ hContext, const std::string &
         pthread_mutex_unlock(&g_scard_lock);
         return SCARD_E_UNKNOWN_READER_;
     }
-    g_reader_groups.insert(group);
-    it->second.groups.insert(group);
+    bool need_g = (g_reader_groups.find(group) == g_reader_groups.end());
+    bool need_r = (it->second.groups.find(group) == it->second.groups.end());
+    if (need_g || need_r) {
+        std::string g1, g2;
+        size_t need_nodes = (need_g ? 1u : 0u) + (need_r ? 1u : 0u);
+        if ((need_g && !tt::try_str_reserve(g1, group.size())) ||
+            (need_r && !tt::try_str_reserve(g2, group.size())) ||
+            !tt::try_alloc_probe(need_nodes * (sizeof(std::string) + 64u))) {
+            pthread_mutex_unlock(&g_scard_lock);
+            return SCARD_E_NO_MEMORY_;
+        }
+        if (need_g) { g1 = group; g_reader_groups.insert(std::move(g1)); }
+        if (need_r) { g2 = group; it->second.groups.insert(std::move(g2)); }
+    }
     pthread_mutex_unlock(&g_scard_lock);
     return SCARD_S_SUCCESS_;
 }

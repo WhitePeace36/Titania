@@ -319,7 +319,7 @@ static WINAPI HANDLE tt_OpenFileMappingFromApp(ULONG desired_access, BOOL inheri
 {
     std::u16string wname;
     DWORD err = 0;
-    if (!tt_probe_copy_wstr_err(name, wname, 32768, &err)) {
+    if (!tt_probe_copy_wstr_err(name, wname, SIZE_MAX, &err)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -890,7 +890,7 @@ static WINAPI BOOL tt_SetComputerNameExA(int type, const char *buf)
     }
     std::string abuf;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(buf, abuf, 256, &perr)) {
+    if (!tt_probe_copy_astr_err(buf, abuf, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -929,7 +929,7 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameExW(const WCHAR *hostname, WCHAR 
     }
     std::u16string whost;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(hostname, whost, 1024, &perr)) {
+    if (!tt_probe_copy_wstr_err(hostname, whost, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -968,7 +968,7 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameW(const WCHAR *hostname, WCHAR *c
     if (!hostname) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
     std::u16string whost;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(hostname, whost, 1024, &perr)) { tt_set_last_error(perr); return FALSE; }
+    if (!tt_probe_copy_wstr_err(hostname, whost, SIZE_MAX, &perr)) { tt_set_last_error(perr); return FALSE; }
     if (!valid_dns_label_for_netbios(whost)) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
     if (!size || !tt_probe_write(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string out = dns_hostname_to_netbios(whost, /*stop_at_dot=*/true);
@@ -993,7 +993,7 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
     if (!hostname) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
     std::string ahost;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(hostname, ahost, 1024, &perr)) {
+    if (!tt_probe_copy_astr_err(hostname, ahost, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -1792,7 +1792,7 @@ static bool res_id_from_w(LPCWSTR p, ResIdKey &out, DWORD *err)
         return true;
     }
     std::u16string s;
-    if (!tt_probe_copy_wstr_err(p, s, 256, err) || s.empty()) return false;
+    if (!tt_probe_copy_wstr_err(p, s, SIZE_MAX, err) || s.empty()) return false;
     for (char16_t &c : s) {
         if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
     }
@@ -1860,7 +1860,13 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     }
     close(fd);
 
-    size_t name_bytes = (wpath.size() + 1) * sizeof(char16_t);
+    size_t name_chars = 0, name_bytes = 0;
+    if (!tt::checked_add(wpath.size(), (size_t)1u, &name_chars) ||
+        !tt::checked_mul(name_chars, sizeof(char16_t), &name_bytes)) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     ctx->hglobal = tt_global_alloc(0x42 /* GHND */, 7 * sizeof(void *));
     ctx->hname = tt_global_alloc(0x42 /* GHND */, name_bytes);
     size_t hg_sz = 0, hn_sz = 0;
@@ -1895,7 +1901,7 @@ static WINAPI HANDLE tt_BeginUpdateResourceW(LPCWSTR file_name, BOOL delete_exis
 {
     std::u16string wpath;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(file_name, wpath, 32768, &perr) || wpath.empty()) {
+    if (!tt_probe_copy_wstr_err(file_name, wpath, SIZE_MAX, &perr) || wpath.empty()) {
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1906,7 +1912,7 @@ static WINAPI HANDLE tt_BeginUpdateResourceA(LPCSTR file_name, BOOL delete_exist
 {
     std::string apath;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(file_name, apath, 32768, &perr)) {
+    if (!tt_probe_copy_astr_err(file_name, apath, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return nullptr;
     }
@@ -2000,7 +2006,7 @@ static bool res_id_from_a(LPCSTR p, ResIdKey &out, DWORD *err)
         return true;
     }
     std::string a;
-    if (!tt_probe_copy_astr_err(p, a, 256, err) || a.empty()) return false;
+    if (!tt_probe_copy_astr_err(p, a, SIZE_MAX, err) || a.empty()) return false;
     tt::A16 w(a.c_str());
     std::u16string s = w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
     if (s.empty()) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
@@ -2713,7 +2719,7 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
     }
     std::u16string wpath;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(path, wpath, 32768, &perr) || wpath.empty()) {
+    if (!tt_probe_copy_wstr_err(path, wpath, SIZE_MAX, &perr) || wpath.empty()) {
         *size = 0;
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -2885,7 +2891,7 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
     /* H2: probe path, lang_len, and mui_path_len up front and fail with ERROR_NOACCESS if unwritable. */
     std::u16string p;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(path, p, 32768, &perr)) {
+    if (!tt_probe_copy_wstr_err(path, p, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -2935,7 +2941,12 @@ static WINAPI BOOL tt_GetFileMUIPath(DWORD flags, const WCHAR *path, WCHAR *lang
         }
     }
     if (mui_path_len) {
-        ULONG need = (ULONG)(candidate.size() + 1);
+        size_t need_sz = 0;
+        if (!tt::checked_add(candidate.size(), (size_t)1u, &need_sz) || need_sz > UINT32_MAX) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        ULONG need = (ULONG)need_sz;
         if (!mui_path || *mui_path_len < need) {
             *mui_path_len = need;
             need_more = true;
@@ -3032,11 +3043,38 @@ static void load_intl_reg_overrides_once(void)
     {
         tt::ScopedLock lk(g_locale_ov_lock);
         uint64_t mask = 0;
-        for (auto &kv : found) {
+        size_t missing = 0;
+        for (const auto &kv : found) {
             uint64_t key = ((uint64_t)0x0400u << 32) | (uint64_t)(kv.first & 0xFFFFu);
-            g_locale_overrides.try_emplace(key, std::move(kv.second));
-            int idx = intl_reg_index(kv.first & 0xFFFFu);
-            if (idx >= 0) mask |= (1ULL << idx);
+            if (g_locale_overrides.find(key) == g_locale_overrides.end()) missing++;
+        }
+        bool probe_ok = true;
+        if (missing > 0) {
+            size_t per = 0, need = 0, next_all = 0;
+            if (__builtin_add_overflow(sizeof(decltype(g_locale_overrides)::value_type), (size_t)64u, &per) ||
+                __builtin_mul_overflow(missing, per, &need) ||
+                __builtin_add_overflow(g_locale_overrides.size(), missing, &next_all)) {
+                probe_ok = false;
+            } else {
+                size_t bc = g_locale_overrides.bucket_count();
+                if (next_all >= bc) {
+                    size_t rbc = bc < 16u ? 16u : bc;
+                    if (next_all > rbc) rbc = next_all;
+                    size_t rb = 0;
+                    if (__builtin_mul_overflow(rbc, (size_t)(3u * sizeof(void *)), &rb) ||
+                        __builtin_add_overflow(need, rb, &need))
+                        probe_ok = false;
+                }
+                if (probe_ok && !tt::try_alloc_probe(need)) probe_ok = false;
+            }
+        }
+        if (probe_ok) {
+            for (auto &kv : found) {
+                uint64_t key = ((uint64_t)0x0400u << 32) | (uint64_t)(kv.first & 0xFFFFu);
+                g_locale_overrides.try_emplace(key, std::move(kv.second));
+                int idx = intl_reg_index(kv.first & 0xFFFFu);
+                if (idx >= 0) mask |= (1ULL << idx);
+            }
         }
         if (mask) __atomic_fetch_or(&g_override_lctype_mask, mask, __ATOMIC_RELEASE);
         int next = g_locale_overrides.empty() ? 1 : 2;
@@ -3173,7 +3211,7 @@ static WINAPI BOOL tt_SetLocaleInfoW(DWORD lcid, DWORD lctype, const WCHAR *data
 {
     std::u16string wdata;
     DWORD perr = 0;
-    if (!tt_probe_copy_wstr_err(data, wdata, 256, &perr)) {
+    if (!tt_probe_copy_wstr_err(data, wdata, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -3184,7 +3222,7 @@ static WINAPI BOOL tt_SetLocaleInfoA(DWORD lcid, DWORD lctype, const char *data)
 {
     std::string adata;
     DWORD perr = 0;
-    if (!tt_probe_copy_astr_err(data, adata, 256, &perr)) {
+    if (!tt_probe_copy_astr_err(data, adata, SIZE_MAX, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
@@ -3215,7 +3253,7 @@ static WINAPI int tt_SetCalendarInfoW(DWORD lcid, DWORD calid, DWORD caltype, co
 {
     std::u16string wdata;
     DWORD perr = 0;
-    if (!calid || !tt_probe_copy_wstr_err(data, wdata, 256, &perr)) {
+    if (!calid || !tt_probe_copy_wstr_err(data, wdata, SIZE_MAX, &perr)) {
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -3226,7 +3264,7 @@ static WINAPI int tt_SetCalendarInfoA(DWORD lcid, DWORD calid, DWORD caltype, co
 {
     std::string adata;
     DWORD perr = 0;
-    if (!calid || !tt_probe_copy_astr_err(data, adata, 256, &perr)) {
+    if (!calid || !tt_probe_copy_astr_err(data, adata, SIZE_MAX, &perr)) {
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return 0;
     }

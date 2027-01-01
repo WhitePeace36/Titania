@@ -3659,7 +3659,13 @@ static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD eve
     switch (event) {
     case COPYFILE_EVENT_SET_PRINTER_DATAEX_: {
         tt::ScopedLock lk(g_cms_lock);
-        (void)g_device_profiles[dkey];
+        if (g_device_profiles.find(dkey) == g_device_profiles.end()) {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_device_profiles)::value_type) + 64u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_device_profiles.emplace(std::move(dkey), std::vector<std::string>{});
+        }
         return TRUE;
     }
     case COPYFILE_EVENT_DELETE_PRINTER_:
@@ -3670,7 +3676,13 @@ static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD eve
     }
     case COPYFILE_EVENT_ADD_PRINTER_CONNECTION_: {
         tt::ScopedLock lk(g_cms_lock);
-        (void)g_device_profiles[dkey];
+        if (g_device_profiles.find(dkey) == g_device_profiles.end()) {
+            if (!tt::try_alloc_probe(sizeof(decltype(g_device_profiles)::value_type) + 64u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            g_device_profiles.emplace(std::move(dkey), std::vector<std::string>{});
+        }
         return TRUE;
     }
     case COPYFILE_EVENT_FILES_CHANGED_: {

@@ -3443,7 +3443,29 @@ static WINAPI SQLRETURN tt_SQLCopyDesc(SQLHDESC SourceDescHandle, SQLHDESC Targe
     dst->desc_bind_offset_ptr = src->desc_bind_offset_ptr;
     dst->desc_bind_type = src->desc_bind_type;
     dst->desc_rows_processed_ptr = src->desc_rows_processed_ptr;
-    dst->desc_recs = src->desc_recs;
+    if (dst != src) {
+        std::map<SQLSMALLINT, DescRecData> copy_recs;
+        for (const auto &kv : src->desc_recs) {
+            DescRecData rd{};
+            rd.type = kv.second.type;
+            rd.concise_type = kv.second.concise_type;
+            rd.length = kv.second.length;
+            rd.precision = kv.second.precision;
+            rd.scale = kv.second.scale;
+            rd.nullable = kv.second.nullable;
+            rd.unnamed = kv.second.unnamed;
+            rd.octet_length = kv.second.octet_length;
+            rd.data_ptr = kv.second.data_ptr;
+            rd.indicator_ptr = kv.second.indicator_ptr;
+            rd.octet_length_ptr = kv.second.octet_length_ptr;
+            if (!tt::try_str_reserve(rd.name, kv.second.name.size()) ||
+                !tt::try_alloc_probe(sizeof(decltype(copy_recs)::value_type) + 64u))
+                return push_diag(dst, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+            rd.name = kv.second.name;
+            copy_recs.emplace(kv.first, std::move(rd));
+        }
+        dst->desc_recs = std::move(copy_recs);
+    }
     return SQL_SUCCESS_;
 }
 
@@ -3703,7 +3725,13 @@ static WINAPI SQLRETURN tt_SQLSetDescRec(
     if (!d) return SQL_INVALID_HANDLE_;
     clear_diags(d);
     if (RecNumber <= 0) return push_diag(d, SQL_ERROR_, "07009", 0, u"Invalid descriptor index");
-    DescRecData &rec = d->desc_recs[RecNumber];
+    auto dit = d->desc_recs.find(RecNumber);
+    if (dit == d->desc_recs.end()) {
+        if (!tt::try_alloc_probe(sizeof(decltype(d->desc_recs)::value_type) + 64u))
+            return push_diag(d, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+        dit = d->desc_recs.emplace(RecNumber, DescRecData{}).first;
+    }
+    DescRecData &rec = dit->second;
     rec.type = Type;
     rec.concise_type = Type;
     rec.octet_length = Length;
@@ -3844,7 +3872,14 @@ static WINAPI SQLRETURN tt_SQLBindCol(
             if (!TargetValue && !StrLen_or_Ind) {
                 ard->desc_recs.erase(static_cast<SQLSMALLINT>(ColumnNumber));
             } else {
-                DescRecData &r = ard->desc_recs[static_cast<SQLSMALLINT>(ColumnNumber)];
+                SQLSMALLINT col = static_cast<SQLSMALLINT>(ColumnNumber);
+                auto dit = ard->desc_recs.find(col);
+                if (dit == ard->desc_recs.end()) {
+                    if (!tt::try_alloc_probe(sizeof(decltype(ard->desc_recs)::value_type) + 64u))
+                        return push_diag(st, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+                    dit = ard->desc_recs.emplace(col, DescRecData{}).first;
+                }
+                DescRecData &r = dit->second;
                 r.type = TargetType;
                 r.concise_type = TargetType;
                 r.data_ptr = TargetValue;
@@ -3879,7 +3914,14 @@ static WINAPI SQLRETURN tt_SQLBindParameter(
         clear_diags(st);
         if (ipar == 0) return push_diag(st, SQL_ERROR_, "07009", 0, u"Invalid descriptor index");
         if (OdbcHandle *apd = find_handle_locked(SQL_HANDLE_DESC_, st->apd)) {
-            DescRecData &r = apd->desc_recs[static_cast<SQLSMALLINT>(ipar)];
+            SQLSMALLINT pidx = static_cast<SQLSMALLINT>(ipar);
+            auto dit = apd->desc_recs.find(pidx);
+            if (dit == apd->desc_recs.end()) {
+                if (!tt::try_alloc_probe(sizeof(decltype(apd->desc_recs)::value_type) + 64u))
+                    return push_diag(st, SQL_ERROR_, "HY001", 0, u"[Microsoft][ODBC Driver Manager] Memory allocation error");
+                dit = apd->desc_recs.emplace(pidx, DescRecData{}).first;
+            }
+            DescRecData &r = dit->second;
             r.type = fCType;
             r.concise_type = fCType;
             r.length = cbColDef;

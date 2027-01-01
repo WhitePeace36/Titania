@@ -1374,17 +1374,22 @@ void *load_provider_from_reg(const std::string &guid_str, const char *stage,
 bool write_provider_reg(tt::RegSet &reg, const std::string &guid_str, const char *stage, const CRYPT_TRUST_REG_ENTRY_ &e)
 {
     std::u16string dll_s, fn_s;
+    bool doom = false, foom = false;
     if (e.cbStruct != sizeof(CRYPT_TRUST_REG_ENTRY_) ||
-        !tt_read_guest_wstr(e.pwszDLLName, dll_s, 32768) || dll_s.empty() ||
-        !tt_read_guest_wstr(e.pwszFunctionName, fn_s, 32768) || fn_s.empty()) {
+        !tt_peek_guest_wstr(e.pwszDLLName, dll_s, false, &doom) || dll_s.empty() ||
+        !tt_peek_guest_wstr(e.pwszFunctionName, fn_s, false, &foom) || fn_s.empty()) {
         /* Windows skips empty/unpopulated stage entries while setting LastError=ERROR_INVALID_PARAMETER */
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error((doom || foom) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return true;
     }
+    size_t dc = 0, db = 0, fc = 0, fb = 0;
+    if (!tt::checked_add(dll_s.size(), (size_t)1u, &dc) || !tt::checked_mul(dc, sizeof(WCHAR), &db) || db > UINT32_MAX ||
+        !tt::checked_add(fn_s.size(), (size_t)1u, &fc) || !tt::checked_mul(fc, sizeof(WCHAR), &fb) || fb > UINT32_MAX)
+        return fail(ERROR_NOT_ENOUGH_MEMORY);
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\") + stage + "\\" + guid_str);
     LONG r = reg.open((HANDLE)(ULONG_PTR)0x80000002, path);
-    if (!r) r = reg.set(u"$DLL", 1 /* REG_SZ */, dll_s.c_str(), (dll_s.size() + 1) * 2);
-    if (!r) r = reg.set(u"$Function", 1 /* REG_SZ */, fn_s.c_str(), (fn_s.size() + 1) * 2);
+    if (!r) r = reg.set(u"$DLL", 1 /* REG_SZ */, dll_s.c_str(), db);
+    if (!r) r = reg.set(u"$Function", 1 /* REG_SZ */, fn_s.c_str(), fb);
     return !r || fail((DWORD)r);
 }
 
@@ -1759,9 +1764,10 @@ static WINAPI LONG tt_OfficeCleanupPolicy(PROV_DATA *pd)
 static WINAPI BOOL tt_SoftpubLoadDefUsageCallData(const char *pszUsageOID, CRYPT_PROVIDER_DEFUSAGE_ *psDefUsage)
 {
     if (!pszUsageOID || !psDefUsage) return fail(ERROR_INVALID_PARAMETER);
-    size_t oid_len = 0;
-    if (!tt_safe_strnlen(pszUsageOID, 1, 256, &oid_len) || oid_len == 0 || oid_len >= 256)
-        return fail(ERROR_INVALID_PARAMETER);
+    std::string oid;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszUsageOID, oid, false, &oom) || oid.empty())
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(psDefUsage, sizeof *psDefUsage) || psDefUsage->cbStruct != sizeof *psDefUsage)
         return fail(ERROR_INVALID_PARAMETER);
     psDefUsage->pDefPolicyCallbackData = nullptr;
@@ -1772,9 +1778,10 @@ static WINAPI BOOL tt_SoftpubLoadDefUsageCallData(const char *pszUsageOID, CRYPT
 static WINAPI BOOL tt_SoftpubFreeDefUsageCallData(const char *pszUsageOID, CRYPT_PROVIDER_DEFUSAGE_ *psDefUsage)
 {
     if (!pszUsageOID || !psDefUsage) return fail(ERROR_INVALID_PARAMETER);
-    size_t oid_len = 0;
-    if (!tt_safe_strnlen(pszUsageOID, 1, 256, &oid_len) || oid_len == 0 || oid_len >= 256)
-        return fail(ERROR_INVALID_PARAMETER);
+    std::string oid;
+    bool oom = false;
+    if (!tt_peek_guest_astr(pszUsageOID, oid, false, &oom) || oid.empty())
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(psDefUsage, sizeof *psDefUsage) || psDefUsage->cbStruct != sizeof *psDefUsage)
         return fail(ERROR_INVALID_PARAMETER);
     psDefUsage->pDefPolicyCallbackData = nullptr;
@@ -2231,7 +2238,7 @@ static WINAPI BOOL tt_WTHelperCertIsSelfSigned(DWORD dwEncoding, CERT_INFO *pCer
         EXT ex{};
         if (!tt_peek_copy(&ex, &ci.rgExtension[i], sizeof ex)) return FALSE;
         std::string oid;
-        if (!ex.pszObjId || !tt_read_guest_astr(ex.pszObjId, oid, 256)) continue;
+        if (!ex.pszObjId || !tt_peek_guest_astr(ex.pszObjId, oid)) continue;
         if (oid == "2.5.29.35") { has_aki2 = true; aki2_val = ex.Value; }
         else if (oid == "2.5.29.1") { has_aki1 = true; aki1_val = ex.Value; }
         else if (oid == "2.5.29.14") { has_ski = true; ski_val = ex.Value; }
@@ -7201,8 +7208,10 @@ static WINAPI BOOL tt_WTHelperIsInRootStore(void *pProvData, const void *pCertCo
 static WINAPI BOOL tt_WTHelperCheckCertUsage(const void *pCertContext, const char *pszRequestedOID)
 {
     if (!pCertContext || !tt_mem_readable(pCertContext, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-    size_t n = 0;
-    if (!pszRequestedOID || !tt_safe_strnlen(pszRequestedOID, 1, 256, &n) || !n) return fail(ERROR_INVALID_PARAMETER);
+    std::string oid;
+    bool oom = false;
+    if (!pszRequestedOID || !tt_peek_guest_astr(pszRequestedOID, oid, false, &oom) || oid.empty())
+        return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
     return TRUE;
 }
 

@@ -422,11 +422,13 @@ static WINAPI MMRESULT tt_acmFormatChooseW(CHOOSE<WCHAR> *c)
     if (MMRESULT r = check_and_snap(c, snap)) return r;
     std::u16string title_snap, tpl_snap;
     if (snap.pszTitle) {
-        if (!tt_read_guest_wstr(snap.pszTitle, title_snap, 4096)) return INVALPARAM;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(snap.pszTitle, title_snap, false, &oom)) return oom ? NOMEM : INVALPARAM;
         snap.pszTitle = (const WCHAR *)title_snap.c_str();
     }
     if ((snap.fdwStyle & S_TEMPLATE) && !(snap.fdwStyle & S_TEMPLATEHANDLE) && (uintptr_t)snap.pszTemplateName >= 0x10000u) {
-        if (!tt_read_guest_wstr(snap.pszTemplateName, tpl_snap, 4096)) return INVALPARAM;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(snap.pszTemplateName, tpl_snap, false, &oom)) return oom ? NOMEM : INVALPARAM;
         snap.pszTemplateName = (const WCHAR *)tpl_snap.c_str();
     }
     MMRESULT r = format_choose(&snap, false);
@@ -449,7 +451,9 @@ static WINAPI MMRESULT tt_acmFormatChooseA(CHOOSE<char> *a)
     std::string atitle_snap, atpl_snap;
     WCHAR *title = nullptr;
     if (asnap.pszTitle) {
-        if (!tt_read_guest_astr(asnap.pszTitle, atitle_snap, 4096)) return INVALPARAM;
+        bool oom = false;
+        if (!tt_peek_guest_astr(asnap.pszTitle, atitle_snap, false, &oom)) return oom ? NOMEM : INVALPARAM;
+        if (atitle_snap.size() > (size_t)INT_MAX) return NOMEM;
         title = tt_acp2w(atitle_snap.c_str(), (int)atitle_snap.size());
         if (!title) return NOMEM;
     }
@@ -457,7 +461,8 @@ static WINAPI MMRESULT tt_acmFormatChooseA(CHOOSE<char> *a)
     const char *tname = nullptr;
     if ((asnap.fdwStyle & S_TEMPLATE) && !(asnap.fdwStyle & S_TEMPLATEHANDLE)) {
         if ((uintptr_t)asnap.pszTemplateName >= 0x10000u) {
-            if (!tt_read_guest_astr(asnap.pszTemplateName, atpl_snap, 4096)) { free(title); return INVALPARAM; }
+            bool oom = false;
+            if (!tt_peek_guest_astr(asnap.pszTemplateName, atpl_snap, false, &oom)) { free(title); return oom ? NOMEM : INVALPARAM; }
             tname = atpl_snap.c_str();
         } else {
             tname = asnap.pszTemplateName;

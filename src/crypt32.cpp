@@ -1269,36 +1269,59 @@ DWORD reg_refresh(store *s)
         changed = s->load_err != err;
         std::unordered_map<Sha1Key, std::vector<context *>, Sha1Hash> olds;
         auto key = [](context *c) { Sha1Key k; memcpy(k.b, data_sha1(c->d), 20); return k; };
-        for (context *c : s->items) olds[key(c)].push_back(c);
-        for (context *n : now->items) {
-            cert_idx_erase_locked(now, n);
-            auto &twins = olds[key(n)];
-            auto it = std::find_if(twins.begin(), twins.end(), [&](context *o) { return o->d->type == n->d->type && o->d->der == n->d->der; });
-            if (it == twins.end()) {
+        bool oom = false;
+        for (context *c : s->items) {
+            Sha1Key k = key(c);
+            auto oit = olds.find(k);
+            if (oit == olds.end()) {
+                if (!tt::try_hash_insert_probe(olds)) { oom = true; break; }
+                oit = olds.emplace(k, std::vector<context *>{}).first;
+            }
+            if (!tt::try_vec_grow(oit->second, oit->second.size() + 1u)) { oom = true; break; }
+            oit->second.push_back(c);
+        }
+        size_t total_items = 0;
+        if (!oom && (!tt::checked_add(s->items.size(), now->items.size(), &total_items) ||
+                     !tt::try_vec_grow(s->items, total_items) ||
+                     !tt::try_vec_grow(to_free, total_items) ||
+                     !tt::try_vec_grow(reindex, now->items.size())))
+            oom = true;
+        if (oom) {
+            err = ERROR_NOT_ENOUGH_MEMORY;
+        } else {
+            for (context *n : now->items) {
+                cert_idx_erase_locked(now, n);
+                auto oit = olds.find(key(n));
+                if (oit != olds.end()) {
+                    auto &twins = oit->second;
+                    auto it = std::find_if(twins.begin(), twins.end(), [&](context *o) { return o->d->type == n->d->type && o->d->der == n->d->der; });
+                    if (it != twins.end()) {
+                        /* a link's properties are those of a context elsewhere: not what was saved when it was added */
+                        if (!(*it)->link && take_props((*it)->p, n->p->list)) { reindex.push_back(ctx_addref(*it)); changed = true; }
+                        twins.erase(it);
+                        to_free.push_back(n);
+                        continue;
+                    }
+                }
                 n->st = s; n->seq = s->next_seq++;
                 fill_pub(n);   /* (its hCertStore) */
                 s->items.push_back(n);
                 cert_idx_insert_locked(s, n);
                 changed = true;
-                continue;
             }
-            /* a link's properties are those of a context elsewhere: not what was saved when it was added */
-            if (!(*it)->link && take_props((*it)->p, n->p->list)) { reindex.push_back(ctx_addref(*it)); changed = true; }
-            twins.erase(it);
-            to_free.push_back(n);
-        }
-        now->items.clear();
-        if (!err) {
-            for (auto &e : olds) for (context *c : e.second) {
-                cert_idx_erase_locked(s, c);
-                c->in_store = false;
-                if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
-                changed = true;
+            now->items.clear();
+            if (!err) {
+                for (auto &e : olds) for (context *c : e.second) {
+                    cert_idx_erase_locked(s, c);
+                    c->in_store = false;
+                    if (!__atomic_load_n(&c->ext, __ATOMIC_ACQUIRE)) to_free.push_back(c);
+                    changed = true;
+                }
+                std::erase_if(s->items, [](context *c) { return !c->in_store; });
             }
-            std::erase_if(s->items, [](context *c) { return !c->in_store; });
+            __atomic_store_n(&s->load_err, err, __ATOMIC_RELEASE);
+            if (changed) store_changed(s);
         }
-        __atomic_store_n(&s->load_err, err, __ATOMIC_RELEASE);
-        if (changed) store_changed(s);
     }
     now->hkey = nullptr;
     store_release(now);
@@ -2061,11 +2084,13 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             std::string name;
             if (id == 9 || id == 12) {
                 std::string ap;
-                if (!tt_read_guest_astr((const char *)rp.pvSystemStore, ap, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+                bool oom = false;
+                if (!tt_peek_guest_astr((const char *)rp.pvSystemStore, ap, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
                 name = tt::AU(ap.c_str()).c_str();
             } else {
                 std::u16string wp;
-                if (!tt_read_guest_wstr((const WCHAR *)rp.pvSystemStore, wp, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+                bool oom = false;
+                if (!tt_peek_guest_wstr((const WCHAR *)rp.pvSystemStore, wp, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
                 name = w2u((const WCHAR *)wp.c_str());
             }
             if (name.empty()) { *err = E_INVALIDARG_; return nullptr; }
@@ -2125,11 +2150,13 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         std::string name;
         if (id == 9 || id == 12) {
             std::string ap;
-            if (!tt_read_guest_astr((const char *)para, ap, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+            bool oom = false;
+            if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
             name = tt::AU(ap.c_str()).c_str();   /* A: the ANSI code page */
         } else {
             std::u16string wp;
-            if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+            bool oom = false;
+            if (!tt_peek_guest_wstr((const WCHAR *)para, wp, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
             name = w2u((const WCHAR *)wp.c_str());
         }
         if (!loc || loc > LOC_LM_ENT || loc == 3) { *err = is_sys_reg ? E_INVALIDARG_ : (DWORD)ERROR_FILE_NOT_FOUND; return nullptr; }
@@ -2151,7 +2178,8 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 14: {   /* CERT_STORE_PROV_PHYSICAL_W: "Name\\Physical" */
         if (!para || (flags & 0x80000000u /* RELOCATE */)) { *err = E_INVALIDARG_; return nullptr; }
         std::u16string wp;
-        if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { *err = E_INVALIDARG_; return nullptr; }
+        bool oom = false;
+        if (!tt_peek_guest_wstr((const WCHAR *)para, wp, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
         std::string full = w2u((const WCHAR *)wp.c_str());
         if (flags & OPEN_DELETE) {   /* that one key (Win11 26100) */
             size_t at = full.rfind('\\');
@@ -2229,11 +2257,13 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             std::string win;
             if (id == 7) {
                 std::string ap;
-                if (!tt_read_guest_astr((const char *)para, ap, 32768)) { store_release(s); *err = ERROR_INVALID_PARAMETER; return nullptr; }
+                bool oom = false;
+                if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) { store_release(s); *err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return nullptr; }
                 win = tt::AU(ap.c_str(), tt_file_cp()).c_str();
             } else {
                 std::u16string wp;
-                if (!tt_read_guest_wstr((const WCHAR *)para, wp, 32768)) { store_release(s); *err = ERROR_INVALID_PARAMETER; return nullptr; }
+                bool oom = false;
+                if (!tt_peek_guest_wstr((const WCHAR *)para, wp, false, &oom)) { store_release(s); *err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return nullptr; }
                 win = w2u((const WCHAR *)wp.c_str());
             }
             std::vector<WCHAR> wwin = u2w(win);
@@ -3337,11 +3367,13 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
         std::u16string wpath;
         if (to == 3) {
             std::string ap;
-            if (!tt_read_guest_astr((const char *)para, ap, 32768)) return fail(E_INVALIDARG_);
+            bool oom = false;
+            if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
             std::vector<WCHAR> wv = u2w(tt::AU(ap.c_str(), tt_file_cp()).c_str());
             if (wv.size() > 1) wpath.assign((const char16_t *)wv.data(), wv.size() - 1);
         } else {
-            if (!tt_read_guest_wstr((const WCHAR *)para, wpath, 32768)) return fail(E_INVALIDARG_);
+            bool oom = false;
+            if (!tt_peek_guest_wstr((const WCHAR *)para, wpath, false, &oom)) return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
         }
         DWORD err = wpath.empty() ? ERROR_PATH_NOT_FOUND : write_win_file((const WCHAR *)wpath.c_str(), d, false);
         if (err) return fail(err);

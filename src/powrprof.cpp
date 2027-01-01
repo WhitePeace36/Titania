@@ -1023,9 +1023,10 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
         return FALSE;
     }
     std::u16string name_str, desc_str;
-    if (!tt_read_guest_wstr(lpszName, name_str, 32768, true) ||
-        !tt_read_guest_wstr(lpszDescription, desc_str, 32768, true)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool noom = false, doom = false;
+    if (!tt_peek_guest_wstr(lpszName, name_str, true, &noom) ||
+        !tt_peek_guest_wstr(lpszDescription, desc_str, true, &doom)) {
+        tt_set_last_error((noom || doom) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     UINT in_id = 0;
@@ -1664,7 +1665,9 @@ static WINAPI DWORD tt_DevicePowerSetDeviceState(const WCHAR *desc, ULONG flags,
     constexpr DWORD kErrorNotFound = 1168u; /* ERROR_NOT_FOUND (Win11 26100 S149-OPEN-20) */
     if (!desc) return kErrorNotFound;
     std::u16string s;
-    if (!tt_read_guest_wstr(desc, s, 1024)) return ERROR_INVALID_PARAMETER;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(desc, s, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     if (s.empty() || (!tt_u16_ascii_ieq(s, "System ACPI Power Device") && !tt_u16_ascii_ieq(s, "ACPI\\PNP0C0C\\0")))
         return kErrorNotFound;
     constexpr ULONG SET_WAKE   = 0x00000001u; /* DEVICEPOWER_SET_WAKEENABLED */

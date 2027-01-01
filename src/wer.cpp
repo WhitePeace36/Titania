@@ -461,6 +461,11 @@ WCHAR *wer_out_alloc(size_t chars)
     WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, true);
     if (!w) return nullptr;
     pthread_mutex_lock(&wer_table_lock);
+    if (!tt::try_hash_insert_probe(wer_out_strings)) {
+        pthread_mutex_unlock(&wer_table_lock);
+        tt_heap_free(w);
+        return nullptr;
+    }
     wer_out_strings.insert(w);
     pthread_mutex_unlock(&wer_table_lock);
     return w;

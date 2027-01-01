@@ -1244,6 +1244,8 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
             id = next_id++;
             if (!id) id = next_id++;
         }
+        if (entries.find(id) == entries.end() && !tt::try_hash_insert_probe(entries))
+            return 0;
         entries[id] = data;
         return id;
     }
@@ -4658,7 +4660,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                             }
                         }
                         uint32_t id = gdi_mem_loader.add(data, pref_id);
-                        if (!ff->key.copy_from(&id, sizeof id)) { ff->Release(); return E_OUTOFMEMORY; }
+                        if (!id || !ff->key.copy_from(&id, sizeof id)) { ff->Release(); return E_OUTOFMEMORY; }
                         ff->loader = CallOutPtr<IDWriteFontFileLoader>(&gdi_mem_loader);
                         ff->mem_pin = std::move(data);
                         ff->publish();
@@ -4935,11 +4937,18 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     {
         if (!f || !tt_poke_zero(f, sizeof(*f))) return E_INVALIDARG;
         if (!path) return E_INVALIDARG;
-        size_t plen = 0;
-        if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
-        if (t && !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
-        ws norm((const char16_t *)path, plen);   /* the file and the key are the same name */
-        char *u = tt_w2u((const WCHAR *)norm.c_str(), (int)plen), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
+        ws norm;   /* the file and the key are the same name */
+        bool oom = false;
+        if (!tt_peek_guest_wstr(path, norm, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
+        FILETIME ft{};
+        if (t && !tt_peek_copy(&ft, t, sizeof(ft))) return E_INVALIDARG;
+        size_t nchars = 0, nbytes = 0, key_sz = 0;
+        if (norm.size() > (size_t)INT_MAX ||
+            !tt::checked_add(norm.size(), (size_t)1u, &nchars) ||
+            !tt::checked_mul(nchars, sizeof(WCHAR), &nbytes) ||
+            !tt::checked_add(nbytes, (size_t)8u, &key_sz))
+            return E_OUTOFMEMORY;
+        char *u = tt_w2u((const WCHAR *)norm.c_str(), (int)norm.size()), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
         std::string up = x ? x : ""; free(x);
         if (!t) {
             IDWriteFontFile *lf = up.empty() ? NULL : local_file(up);
@@ -4953,9 +4962,9 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         struct stat st;
         if (!up.empty() && stat(up.c_str(), &st) == 0) ff->unix_path = up;
         for (char16_t &c : norm) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (!ff->key.alloc(8 + (norm.size() + 1) * 2)) { ff->Release(); return E_OUTOFMEMORY; }
-        memcpy(ff->key.mut_data(), t, 8);
-        memcpy(ff->key.mut_data() + 8, norm.c_str(), (norm.size() + 1) * 2);
+        if (!ff->key.alloc(key_sz)) { ff->Release(); return E_OUTOFMEMORY; }
+        memcpy(ff->key.mut_data(), &ft, 8);
+        memcpy(ff->key.mut_data() + 8, norm.c_str(), nbytes);
         ff->publish();
         return dwrite_publish_com(f, static_cast<IDWriteFontFile *>(ff));
     }
@@ -6032,10 +6041,11 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
         UINT32 key_bytes = 0;
         {
             ws b, f;
+            bool foom = false, boom = false;
             if (!factory || !tt_probe_com_slots(factory, { 8 }) ||
-                !file_url || !tt_read_guest_wstr(file_url, f, 32768) || f.empty() ||
-                !tt_read_guest_wstr(base_url, b, 32768, true))
-                return E_INVALIDARG;
+                !file_url || !tt_peek_guest_wstr(file_url, f, false, &foom) || f.empty() ||
+                !tt_peek_guest_wstr(base_url, b, true, &boom))
+                return (foom || boom) ? E_OUTOFMEMORY : E_INVALIDARG;
             ws full;
             if (!b.empty()) {
                 if (f.find(u"://") != ws::npos) full = std::move(f);
@@ -6046,7 +6056,11 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
             } else {
                 full = std::move(f);
             }
-            key_bytes = (UINT32)((full.size() + 1) * 2);
+            size_t kchars = 0, kbytes = 0;
+            if (!tt::checked_add(full.size(), (size_t)1u, &kchars) ||
+                !tt::checked_mul(kchars, sizeof(WCHAR), &kbytes) || kbytes > UINT32_MAX)
+                return E_OUTOFMEMORY;
+            key_bytes = (UINT32)kbytes;
             key_buf = (WCHAR *)tt_heap_alloc(key_bytes, false);
             if (!key_buf) return E_OUTOFMEMORY;
             memcpy(key_buf, full.c_str(), key_bytes);
@@ -6212,9 +6226,10 @@ HRESULT dwrite_create_http_loader(const WCHAR *referrer_url, const WCHAR *extra_
 {
     if (!out || !tt_poke_zero(out, sizeof(*out))) return E_INVALIDARG;
     ws ref_s, hdr_s;
-    if (!tt_read_guest_wstr(referrer_url, ref_s, 32768, true) ||
-        !tt_read_guest_wstr(extra_headers, hdr_s, 32768, true))
-        return E_INVALIDARG;
+    bool room = false, hoom = false;
+    if (!tt_peek_guest_wstr(referrer_url, ref_s, true, &room) ||
+        !tt_peek_guest_wstr(extra_headers, hdr_s, true, &hoom))
+        return (room || hoom) ? E_OUTOFMEMORY : E_INVALIDARG;
     auto *l = new (std::nothrow) tt_dwrite::RemoteFontFileLoader();
     if (!l) return E_OUTOFMEMORY;
     l->referrer = std::move(ref_s);

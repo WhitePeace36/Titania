@@ -1772,6 +1772,7 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
     DWORD sender_id = 0;
     DWORD op = 0;
     bool found_session = false;
+    bool oom = false;
     {
         tt::ScopedLock l(s->mtx);
         if (!s->initialized) { delete state; return DPNERR_UNINITIALIZED_; }
@@ -1786,22 +1787,32 @@ static HRESULT dp8net_send_common(DP8NetObj *s, bool to_server_only, DWORD dpnid
                 if (e.owner != host_key) continue;
                 found_session = true;
                 if (to_server_only) {
-                    if (e.owner && e.owner != s && dp8net_try_addref(e.owner)) state->targets.push_back(e.owner);
+                    if (e.owner && e.owner != s) {
+                        if (!tt::try_vec_grow(state->targets, state->targets.size() + 1u)) { oom = true; break; }
+                        if (dp8net_try_addref(e.owner)) state->targets.push_back(e.owner);
+                    }
                 } else if (dpnid_target == 0 /* DPNID_ALL_PLAYERS_GROUP */) {
                     for (const auto &kv : e.peers) {
                         if (!kv.second) continue;
                         if (kv.second == s && (no_loopback || s->role == DP8Role::Server)) continue;
+                        if (!tt::try_vec_grow(state->targets, state->targets.size() + 1u)) { oom = true; break; }
                         if (dp8net_try_addref(kv.second)) state->targets.push_back(kv.second);
                     }
                 } else {
                     auto pit = e.peers.find(dpnid_target);
-                    if (pit != e.peers.end() && pit->second && dp8net_try_addref(pit->second)) {
-                        state->targets.push_back(pit->second);
+                    if (pit != e.peers.end() && pit->second) {
+                        if (!tt::try_vec_grow(state->targets, state->targets.size() + 1u)) { oom = true; break; }
+                        if (dp8net_try_addref(pit->second)) state->targets.push_back(pit->second);
                     }
                 }
                 break;
             }
         }
+    }
+    if (oom) {
+        for (DP8NetObj *t : state->targets) if (t) dp8net_Release(t);
+        delete state;
+        return E_OUTOFMEMORY;
     }
     if (!to_server_only && dpnid_target != 0 && state->targets.empty() && found_session) {
         delete state;

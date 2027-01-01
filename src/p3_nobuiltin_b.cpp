@@ -2162,8 +2162,7 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
         dup = tt::try_make_shared<ScHashObj>();
         if (!dup ||
             !tt::try_vec_grow(dup->hmac_key, h->hmac_key.size()) ||
-            !tt::try_vec_grow(dup->digest, h->digest.size()) ||
-            !tt::try_hash_insert_probe(g_sc_hashes))
+            !tt::try_vec_grow(dup->digest, h->digest.size()))
             return sc_fail(ERROR_OUTOFMEMORY_);
         dup->prov_handle = hProv;
         dup->algid = h->algid;
@@ -2182,6 +2181,8 @@ static WINAPI BOOL tt_sc_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD
             hh = g_sc_next_handle++;
             if (!hh) hh = g_sc_next_handle++;
         } while (g_sc_hashes.find(hh) != g_sc_hashes.end());
+        if (!tt::try_hash_insert_probe(g_sc_hashes))
+            return sc_fail(ERROR_OUTOFMEMORY_);
         g_sc_hashes.emplace(hh, dup);
     }
     if (!tt_poke_copy(phHash, &hh, sizeof(ULONG_PTR))) {

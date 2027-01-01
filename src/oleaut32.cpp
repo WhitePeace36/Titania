@@ -1666,8 +1666,20 @@ static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
     auto &st = sa_ref_state();
     {
         tt::ScopedLock l(st.lock);
-        st.descs[psa].extra_refs++;
-        if (data) st.datas[data].extra_refs++;
+        auto di = st.descs.find(psa);
+        auto ai = data ? st.datas.find(data) : st.datas.end();
+        size_t need_d = 0, need_a = 0, need = 0;
+        if ((di == st.descs.end() && !tt::hash_insert_probe_bytes(st.descs, &need_d)) ||
+            (data && ai == st.datas.end() && !tt::hash_insert_probe_bytes(st.datas, &need_a)) ||
+            !tt::checked_add(need_d, need_a, &need) ||
+            (need && !tt::try_alloc_probe(need)))
+            return E_OUTOFMEMORY;
+        if (di == st.descs.end()) di = st.descs.emplace(psa, SaRefEntry{}).first;
+        di->second.extra_refs++;
+        if (data) {
+            if (ai == st.datas.end()) ai = st.datas.emplace(data, SaRefEntry{}).first;
+            ai->second.extra_refs++;
+        }
         g_sa_pin_count.fetch_add(data ? 2u : 1u, std::memory_order_release);
     }
     if (data && !tt_poke(ppDataToRelease, data)) {

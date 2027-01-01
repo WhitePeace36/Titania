@@ -199,7 +199,9 @@ static WINAPI LONG tt_SHRegOpenUSKeyW(const WCHAR *path, DWORD sam, void *relati
         *out = nullptr;
     }
     std::u16string path_s;
-    if (path && !tt_read_guest_wstr(path, path_s, 65536)) return ERROR_INVALID_PARAMETER;
+    bool oom = false;
+    if (path && !tt_peek_guest_wstr(path, path_s, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     const WCHAR *pathp = path ? (const WCHAR *)path_s.c_str() : nullptr;
     USRef rel = us_acquire(relative);
     if (relative && !is_predef(relative) && !rel) return ERROR_INVALID_PARAMETER;
@@ -228,7 +230,9 @@ static WINAPI LONG tt_SHRegCreateUSKeyW(const WCHAR *path, DWORD sam, void *rela
     *out = nullptr;
     if ((flags & ~0xFu) || !(flags & 0xF)) return ERROR_INVALID_PARAMETER;
     std::u16string path_s;
-    if (path && !tt_read_guest_wstr(path, path_s, 65536)) return ERROR_INVALID_PARAMETER;
+    bool oom = false;
+    if (path && !tt_peek_guest_wstr(path, path_s, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     const WCHAR *pathp = path ? (const WCHAR *)path_s.c_str() : nullptr;
     USRef rel = us_acquire(relative);
     if (relative && !is_predef(relative) && !rel) return ERROR_INVALID_PARAMETER;
@@ -769,8 +773,14 @@ static WINAPI DWORD tt_SHRegSetPathW(HANDLE k, const WCHAR *sub, const WCHAR *va
     static void *sv_slot_;
     RegSetKeyValueW_t const sv = (RegSetKeyValueW_t)tt_cached_builtin(&sv_slot_, "advapi32", "RegSetKeyValueW");
     std::u16string p_s;
-    if (!path || !tt_read_guest_wstr(path, p_s, 32768)) return ERROR_INVALID_PARAMETER;
-    return sv(k, sub, value, REG_SZ_, (const WCHAR *)p_s.c_str(), (DWORD)(p_s.size() + 1) * 2);
+    bool oom = false;
+    if (!path || !tt_peek_guest_wstr(path, p_s, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    size_t chars = 0, bytes = 0;
+    if (!tt::checked_add(p_s.size(), (size_t)1u, &chars) ||
+        !tt::checked_mul(chars, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    return sv(k, sub, value, REG_SZ_, (const WCHAR *)p_s.c_str(), (DWORD)bytes);
 }
 static WINAPI DWORD tt_SHRegSetPathA(HANDLE k, const char *sub, const char *value, const char *path, DWORD flags)
 {
@@ -800,15 +810,17 @@ static WINAPI __attribute__((no_stack_protector)) HANDLE tt_SHRegDuplicateHKey(H
 static WINAPI LONG tt_SHRegGetCLSIDKeyW(const GUID *g, const WCHAR *value, BOOL user, BOOL create, DWORD sam, HANDLE *out)
 {
     if (!g || !out || !tt_mem_readable(g, sizeof(*g)) || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
-    size_t vlen = 0;
-    if (value && !tt_safe_wcsnlen(value, 32768, &vlen)) return ERROR_INVALID_PARAMETER;
+    std::u16string val_s;
+    bool oom = false;
+    if (value && !tt_peek_guest_wstr(value, val_s, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
     GUID gs{};
     memcpy(&gs, g, sizeof(gs));
     char gbuf[40], s[96];
     tt_guid_format_a(gs, gbuf, sizeof gbuf, true, true);
     snprintf(s, sizeof s, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CLSID\\%s", gbuf);
     std::u16string p = w(s);
-    if (value) { p += u"\\"; p.append((const char16_t *)value, vlen); }
+    if (value) { p += u"\\"; p += val_s; }
     HANDLE root = user ? HKCU_ : HKLM_;
     DWORD access = sam ? sam : 0x02000000u;
     return create ? reg_create()(root, (const WCHAR *)p.c_str(), 0, nullptr, 0, access, nullptr, out, nullptr)
@@ -818,9 +830,12 @@ static WINAPI LONG tt_SHRegGetCLSIDKeyA(const GUID *g, const char *value, BOOL u
 {
     std::u16string v;
     if (value) {
-        size_t n = 0;
-        if (!tt_safe_strnlen(value, 1, 32768, &n)) return ERROR_INVALID_PARAMETER;
-        WCHAR *x = tt_acp2w(value, (int)n);
+        std::string va;
+        bool oom = false;
+        if (!tt_peek_guest_astr(value, va, false, &oom))
+            return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+        if (va.size() > (size_t)INT_MAX) return ERROR_NOT_ENOUGH_MEMORY;
+        WCHAR *x = tt_acp2w(va.c_str(), (int)va.size());
         if (!x) return ERROR_NOT_ENOUGH_MEMORY;
         v.assign((const char16_t *)x);
         free(x);

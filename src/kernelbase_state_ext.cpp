@@ -1491,14 +1491,38 @@ static WINAPI BOOL tt_EnumerateStateContainerItems(HANDLE container, DWORD item_
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
         }
+        size_t total_items = 0;
+        if (filt & 1u) total_items += slot->node->values.size();
+        if (filt & 2u) {
+            if (__builtin_add_overflow(total_items, slot->node->children.size(), &total_items)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+        }
+        if (total_items && !tt::try_vec_grow(items, total_items)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         if (filt & 1u) {
             for (const auto &kv : slot->node->values) {
-                items.emplace_back(1u, kv.second.type, kv.second.data ? (UINT32)kv.second.data->size() : 0u, kv.second.orig_name);
+                std::u16string nm;
+                if (!tt::try_str_reserve(nm, kv.second.orig_name.size())) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                nm = kv.second.orig_name;
+                items.emplace_back(1u, kv.second.type, kv.second.data ? (UINT32)kv.second.data->size() : 0u, std::move(nm));
             }
         }
         if (filt & 2u) {
             for (const auto &kv : slot->node->children) {
-                items.emplace_back(2u, 0u, 0u, kv.second->orig_name);
+                std::u16string nm;
+                if (!tt::try_str_reserve(nm, kv.second->orig_name.size())) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+                nm = kv.second->orig_name;
+                items.emplace_back(2u, 0u, 0u, std::move(nm));
             }
         }
     }

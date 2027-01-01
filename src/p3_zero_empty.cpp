@@ -3096,7 +3096,15 @@ static WINAPI DWORD tt_svr_NetAccessGetUserPerms(char *pszServer, char *pszUgNam
     auto it = g_svrapi.access.find(res_lo);
     if (it != g_svrapi.access.end()) {
         for (const auto &a : it->second.acls) {
-            if (str_lower(a.first) == ug_lo) perms |= (unsigned short)a.second;
+            if (a.first.size() == ug_lo.size()) {
+                bool eq = true;
+                for (size_t i = 0; i < ug_lo.size(); ++i) {
+                    unsigned char c = (unsigned char)a.first[i];
+                    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+                    if (c != (unsigned char)ug_lo[i]) { eq = false; break; }
+                }
+                if (eq) perms |= (unsigned short)a.second;
+            }
         }
     }
     pthread_mutex_unlock(&g_svrapi.mu);

@@ -1592,10 +1592,12 @@ public:
     HRESULT status = E_PENDING_;
     static constexpr HRESULT E_PENDING_ = (HRESULT)0x8000000A;
     HostLookup() = default;
-    void publish()
+    bool publish()
     {
         tt::ScopedLock l(host_lookup_live_lock);
+        if (!tt::try_hash_insert_probe(live_host_lookups)) return false;
         live_host_lookups.insert(static_cast<tt::IUnknown *>(this));
+        return true;
     }
     void unreg()
     {
@@ -1678,7 +1680,7 @@ static WINAPI HRESULT tt_MFBeginGetHostByName(const WCHAR *name, IMFAsyncCallbac
     l->name.assign(reinterpret_cast<const WCHAR *>(host.data()),
                    reinterpret_cast<const WCHAR *>(host.data() + host.size()));
     l->name.push_back(0);
-    l->publish();
+    if (!l->publish()) { l->Release(); return E_OUTOFMEMORY; }
     IMFAsyncResult_ *r = nullptr;
     HRESULT hr = tt_mf_create_async_result(l, cb, state, &r);
     if (hr < 0) { l->Release(); return hr; }

@@ -13,6 +13,7 @@
 #include "util/com_slots.h"
 #include "util/com_box.h"
 #include "util/code_ptr.h"
+#include "util/guest_probe.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
 #include <memory>
@@ -654,12 +655,12 @@ static WINAPI DWORD tt_SHGetRestriction(const WCHAR *key, const WCHAR *sub, cons
     static const char16_t policies[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Policies";
     std::u16string key_s, sub_s, val_s;
     if (key) {
-        if (!tt_read_guest_wstr(key, key_s, 32768)) return 0;
+        if (!tt_peek_guest_wstr(key, key_s)) return 0;
     } else {
         key_s = policies;
     }
-    if (sub && !tt_read_guest_wstr(sub, sub_s, 32768)) return 0;
-    if (value && !tt_read_guest_wstr(value, val_s, 32768)) return 0;
+    if (sub && !tt_peek_guest_wstr(sub, sub_s)) return 0;
+    if (value && !tt_peek_guest_wstr(value, val_s)) return 0;
     std::u16string path = key_s;
     if (!sub_s.empty()) { path += u'\\'; path += sub_s; }
     auto get = ADV(RegGetValueW, LONG, HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
@@ -678,7 +679,7 @@ static WINAPI DWORD tt_SHRestrictionLookup(DWORD policy, const WCHAR *initial, c
 {
     if (!table || !cache) return 0;
     std::u16string init_s;
-    if (initial && !tt_read_guest_wstr(initial, init_s, 32768)) return 0;
+    if (initial && !tt_peek_guest_wstr(initial, init_s)) return 0;
     const WCHAR *initp = initial ? (const WCHAR *)init_s.c_str() : nullptr;
     for (size_t i = 0; i < 4096; i++, table++, cache++) {
         if (!tt_mem_readable(table, sizeof(*table))) return 0;

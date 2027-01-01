@@ -784,6 +784,26 @@ static pthread_mutex_t g_uianim_live_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, UIAnimationVariableImpl *> g_live_uianim_vars;
 static std::unordered_map<const void *, UIAnimationTransitionImpl *> g_live_uianim_trans;
 
+template <typename M>
+static bool uianim_probe_two_inserts(const M &m) noexcept
+{
+    size_t per = 0, need = 0, next_all = 0;
+    if (__builtin_add_overflow(sizeof(typename M::value_type), (size_t)64u, &per) ||
+        __builtin_mul_overflow((size_t)2u, per, &need) ||
+        __builtin_add_overflow(m.size(), (size_t)2u, &next_all))
+        return false;
+    size_t bc = m.bucket_count();
+    if (next_all >= bc) {
+        size_t rbc = bc < 16u ? 16u : bc;
+        if (next_all > rbc) rbc = next_all;
+        size_t rb = 0;
+        if (__builtin_mul_overflow(rbc, (size_t)(3u * sizeof(void *)), &rb) ||
+            __builtin_add_overflow(need, rb, &need))
+            return false;
+    }
+    return tt::try_alloc_probe(need);
+}
+
 struct IUIAnimationStoryboard_;
 struct IUIAnimationStoryboard2_;
 struct IUIAnimationVariable_;
@@ -1061,12 +1081,17 @@ public:
         : trans2_(this), kind_(k), final_val_(fin), duration_(dur < 0.0 ? 0.0 : dur), duration_known_(known)
     {
     }
-    void publish()
+    bool publish()
     {
         pthread_mutex_lock(&g_uianim_live_mu);
+        if (!uianim_probe_two_inserts(g_live_uianim_trans)) {
+            pthread_mutex_unlock(&g_uianim_live_mu);
+            return false;
+        }
         g_live_uianim_trans[static_cast<const void *>(static_cast<IUIAnimationTransition_ *>(this))] = this;
         g_live_uianim_trans[static_cast<const void *>(static_cast<IUIAnimationTransition2_ *>(&trans2_))] = this;
         pthread_mutex_unlock(&g_uianim_live_mu);
+        return true;
     }
 
     bool try_addref()
@@ -1443,10 +1468,6 @@ public:
           lower_bounds_(1, -std::numeric_limits<double>::max()),
           upper_bounds_(1,  std::numeric_limits<double>::max())
     {
-        pthread_mutex_lock(&g_uianim_live_mu);
-        g_live_uianim_vars[static_cast<const void *>(static_cast<IUIAnimationVariable_ *>(this))] = this;
-        g_live_uianim_vars[static_cast<const void *>(static_cast<IUIAnimationVariable2_ *>(&var2_))] = this;
-        pthread_mutex_unlock(&g_uianim_live_mu);
     }
 
     UIAnimationVariableImpl(const double *init, UINT dim)
@@ -1455,10 +1476,19 @@ public:
           lower_bounds_(dim, -std::numeric_limits<double>::max()),
           upper_bounds_(dim,  std::numeric_limits<double>::max())
     {
+    }
+
+    bool publish()
+    {
         pthread_mutex_lock(&g_uianim_live_mu);
+        if (!uianim_probe_two_inserts(g_live_uianim_vars)) {
+            pthread_mutex_unlock(&g_uianim_live_mu);
+            return false;
+        }
         g_live_uianim_vars[static_cast<const void *>(static_cast<IUIAnimationVariable_ *>(this))] = this;
         g_live_uianim_vars[static_cast<const void *>(static_cast<IUIAnimationVariable2_ *>(&var2_))] = this;
         pthread_mutex_unlock(&g_uianim_live_mu);
+        return true;
     }
 
     bool try_addref()
@@ -2211,6 +2241,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
             }
             auto *v = new (std::nothrow) UIAnimationVariableImpl(copy.data(), dim);
             if (!v) { pthread_mutex_unlock(&owner_->mu_); return E_OUTOFMEMORY; }
+            if (!v->publish()) { pthread_mutex_unlock(&owner_->mu_); v->Release(); return E_OUTOFMEMORY; }
             v->addref_internal(); /* internal table ref */
             owner_->vars_.push_back(v);
             pthread_mutex_unlock(&owner_->mu_);
@@ -2397,6 +2428,7 @@ public:
         }
         UIAnimationVariableImpl *v = new (std::nothrow) UIAnimationVariableImpl(initialValue);
         if (!v) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+        if (!v->publish()) { pthread_mutex_unlock(&mu_); v->Release(); return E_OUTOFMEMORY; }
         v->addref_internal(); /* internal table ref */
         vars_.push_back(v);
         pthread_mutex_unlock(&mu_);
@@ -2764,7 +2796,7 @@ public:
         if (!t) return E_OUTOFMEMORY;
         SelfRef t_g(t);
         t->set_custom(interpolator);
-        t->publish();
+        if (!t->publish()) return E_OUTOFMEMORY;
         if (!p2_poke(transition, static_cast<IUIAnimationTransition_ *>(t))) return E_POINTER;
         t_g.release();
         return S_OK;
@@ -2783,7 +2815,7 @@ class UIAnimationTransitionLibraryImpl final : public IUIAnimationTransitionLibr
         if (raw) {
             *raw = t;
         } else {
-            t->publish();
+            if (!t->publish()) { t->Release(); return E_OUTOFMEMORY; }
             IUIAnimationTransition_ *res = t;
             if (!tt_probe_poke_copy(out, &res, sizeof res)) { t->Release(); return E_POINTER; }
         }
@@ -2825,7 +2857,7 @@ public:
         HRESULT hr = make_t(UIA_T_DISCRETE, delay + hold, finalValue, t, true, &raw);
         if (hr == S_OK && raw) {
             raw->set_delay(delay);
-            raw->publish();
+            if (!raw->publish()) { raw->Release(); return E_OUTOFMEMORY; }
             IUIAnimationTransition_ *res = raw;
             if (!tt_probe_poke_copy(t, &res, sizeof res)) { raw->Release(); return E_POINTER; }
         }
@@ -2842,7 +2874,7 @@ public:
         HRESULT hr = make_t(UIA_T_LINEAR_SPEED, 0.0, finalValue, t, false, &raw);
         if (hr == S_OK && raw) {
             raw->set_speed(speed);
-            raw->publish();
+            if (!raw->publish()) { raw->Release(); return E_OUTOFMEMORY; }
             IUIAnimationTransition_ *res = raw;
             if (!tt_probe_poke_copy(t, &res, sizeof res)) { raw->Release(); return E_POINTER; }
         }
@@ -2861,7 +2893,7 @@ public:
         HRESULT hr = make_t(UIA_T_SIN_RANGE, duration, maxVal, t, true, &raw);
         if (hr == S_OK && raw) {
             raw->set_range(minVal, maxVal, period);
-            raw->publish();
+            if (!raw->publish()) { raw->Release(); return E_OUTOFMEMORY; }
             IUIAnimationTransition_ *res = raw;
             if (!tt_probe_poke_copy(t, &res, sizeof res)) { raw->Release(); return E_POINTER; }
         }

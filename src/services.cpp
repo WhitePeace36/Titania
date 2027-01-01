@@ -2777,7 +2777,18 @@ static bool shutdown_installed_services(bool (*session_alive)(void))
         for (const status &c : g_fail_commands) {
             if (seen_pids.count(c.pid)) continue;
             int pfd = pidfd_of(c);
-            if (pfd >= 0) { seen_pids.insert(c.pid); live.push_back({ "a failure command", c.pid, c.start, pfd }); }
+            if (pfd >= 0) {
+                std::string label;
+                if (!tt::try_str_reserve(label, 17u) ||
+                    !tt::try_vec_grow(live, live.size() + 1u) ||
+                    !tt::try_alloc_probe(sizeof(DWORD) + 64u)) {
+                    close(pfd);
+                    continue;
+                }
+                label = "a failure command";
+                seen_pids.insert(c.pid);
+                live.push_back({ std::move(label), c.pid, c.start, pfd });
+            }
         }
     }
     if (live.empty()) {
@@ -4092,17 +4103,25 @@ static std::string group_a(const char *g) { return a8(g); }
 static WINAPI BOOL tt_EnumServicesStatusExW(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const WCHAR *group)
 {
     if (level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    size_t glen = 0;
-    if (group && !tt_safe_cwcsnlen(group, 32768, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    std::string g = w8(group);
+    std::string g;
+    if (group) {
+        std::u16string gw;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(group, gw, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_ADDRESS_); return FALSE; }
+        g = w8((const WCHAR *)gw.c_str());
+    }
     return enum_services<WCHAR>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr);
 }
 static WINAPI BOOL tt_EnumServicesStatusExA(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const char *group)
 {
     if (level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    size_t glen = 0;
-    if (group && !tt_safe_cstrnlen(group, 32768, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    std::string g = group_a(group);
+    std::string g;
+    if (group) {
+        std::string ga;
+        bool oom = false;
+        if (!tt_peek_guest_astr(group, ga, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_ADDRESS_); return FALSE; }
+        g = group_a(ga.c_str());
+    }
     return enum_services<char>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr);
 }
 static WINAPI BOOL tt_EnumServicesStatusW(HANDLE scm, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume)
@@ -4454,27 +4473,31 @@ static void *register_handler(const std::string &name, handler_ex hex, handler_p
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx)
 {
-    size_t nl = 0;
-    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
-    return register_handler(w8(n), h, nullptr, ctx);
+    std::u16string nw;
+    bool oom = false;
+    if (n && !tt_peek_guest_wstr(n, nw, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_ADDRESS_); return nullptr; }
+    return register_handler(n ? w8((const WCHAR *)nw.c_str()) : std::string(), h, nullptr, ctx);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx)
 {
-    size_t nl = 0;
-    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
-    return register_handler(a8(n), h, nullptr, ctx);
+    std::string na;
+    bool oom = false;
+    if (n && !tt_peek_guest_astr(n, na, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_ADDRESS_); return nullptr; }
+    return register_handler(n ? a8(na.c_str()) : std::string(), h, nullptr, ctx);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain h)
 {
-    size_t nl = 0;
-    if (n && !tt_safe_cwcsnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
-    return register_handler(w8(n), nullptr, h, nullptr);
+    std::u16string nw;
+    bool oom = false;
+    if (n && !tt_peek_guest_wstr(n, nw, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_ADDRESS_); return nullptr; }
+    return register_handler(n ? w8((const WCHAR *)nw.c_str()) : std::string(), nullptr, h, nullptr);
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h)
 {
-    size_t nl = 0;
-    if (n && !tt_safe_cstrnlen(n, 32768, &nl)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return nullptr; }
-    return register_handler(a8(n), nullptr, h, nullptr);
+    std::string na;
+    bool oom = false;
+    if (n && !tt_peek_guest_astr(n, na, false, &oom)) { tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_ADDRESS_); return nullptr; }
+    return register_handler(n ? a8(na.c_str()) : std::string(), nullptr, h, nullptr);
 }
 static running *find_active_running(void *h)
 {
@@ -5079,8 +5102,12 @@ void tt_log_unsupported_driver(const std::string &image_path, const std::string 
     bool should_log = false;
     {
         tt::ScopedLock lk(g_drv_diag_lock);
-        if (g_drv_diag_logged.size() < MAX_DRV_DIAG_LOGGED && g_drv_diag_logged.insert(key).second)
+        if (g_drv_diag_logged.size() < MAX_DRV_DIAG_LOGGED &&
+            g_drv_diag_logged.find(key) == g_drv_diag_logged.end() &&
+            tt::try_alloc_probe(sizeof(std::string) + 64u)) {
+            g_drv_diag_logged.insert(std::move(key));
             should_log = true;
+        }
     }
     if (should_log) tt_log("unsupported kernel driver requested: %s\n", base.c_str());
 }

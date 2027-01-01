@@ -1635,7 +1635,11 @@ static WINAPI HRESULT tt_wiasCreateDrvItem(LONG lObjectFlags, BSTR bstrItemName,
     ctx->drv_item = drv;
     {
         tt::ScopedLock lk(g_wia_mu);
-        if (!tt::try_hash_insert_probe(g_wia_items) || !tt::try_hash_insert_probe(g_wia_drv_items)) {
+        size_t need_i = 0, need_d = 0, need = 0;
+        if (!tt::hash_insert_probe_bytes(g_wia_items, &need_i) ||
+            !tt::hash_insert_probe_bytes(g_wia_drv_items, &need_d) ||
+            !tt::checked_add(need_i, need_d, &need) ||
+            !tt::try_alloc_probe(need)) {
             lk.unlock();
             drv->Release();
             return E_OUTOFMEMORY;
@@ -2763,18 +2767,48 @@ static WINAPI HRESULT tt_wiasUpdateScanRect(BYTE *pWiasContext, WIA_PROPERTY_CON
     WiaItemCtx_ *ctx = wia_lookup_locked(pWiasContext);
     if (!ctx) return E_INVALIDARG;
     auto clamp = [](LONG v, LONG lo, LONG hi) { return v < lo ? lo : (v > hi ? hi : v); };
-    LONG xpos = clamp(ctx->props[WIA_IPS_XPOS_].lval, 0, lWidth - 1);
-    LONG ypos = clamp(ctx->props[WIA_IPS_YPOS_].lval, 0, lHeight - 1);
-    LONG xext = ctx->props[WIA_IPS_XEXTENT_].lval;
-    LONG yext = ctx->props[WIA_IPS_YEXTENT_].lval;
+    auto get_lval = [&](ULONG pid) -> LONG {
+        auto it = ctx->props.find(pid);
+        return it != ctx->props.end() ? it->second.lval : 0;
+    };
+    LONG xpos = clamp(get_lval(WIA_IPS_XPOS_), 0, lWidth - 1);
+    LONG ypos = clamp(get_lval(WIA_IPS_YPOS_), 0, lHeight - 1);
+    LONG xext = get_lval(WIA_IPS_XEXTENT_);
+    LONG yext = get_lval(WIA_IPS_YEXTENT_);
     if (xext <= 0 || xext > lWidth - xpos) xext = lWidth - xpos;
     if (yext <= 0 || yext > lHeight - ypos) yext = lHeight - ypos;
-    ctx->props[WIA_IPS_XPOS_].vt = 3;    ctx->props[WIA_IPS_XPOS_].lval = xpos;
-    ctx->props[WIA_IPS_YPOS_].vt = 3;    ctx->props[WIA_IPS_YPOS_].lval = ypos;
-    ctx->props[WIA_IPS_XEXTENT_].vt = 3; ctx->props[WIA_IPS_XEXTENT_].lval = xext;
-    ctx->props[WIA_IPS_YEXTENT_].vt = 3; ctx->props[WIA_IPS_YEXTENT_].lval = yext;
-    ctx->props[WIA_IPA_PIXELS_PER_LINE_].vt = 3; ctx->props[WIA_IPA_PIXELS_PER_LINE_].lval = xext;
-    ctx->props[WIA_IPA_NUMBER_OF_LINES_].vt = 3; ctx->props[WIA_IPA_NUMBER_OF_LINES_].lval = yext;
+    const ULONG pids[6] = {
+        WIA_IPS_XPOS_, WIA_IPS_YPOS_, WIA_IPS_XEXTENT_, WIA_IPS_YEXTENT_,
+        WIA_IPA_PIXELS_PER_LINE_, WIA_IPA_NUMBER_OF_LINES_
+    };
+    const LONG vals[6] = { xpos, ypos, xext, yext, xext, yext };
+    size_t missing = 0;
+    for (ULONG pid : pids) {
+        if (ctx->props.find(pid) == ctx->props.end()) missing++;
+    }
+    if (missing > 0) {
+        size_t per = 0, need = 0, next_all = 0;
+        if (__builtin_add_overflow(sizeof(decltype(ctx->props)::value_type), (size_t)64u, &per) ||
+            __builtin_mul_overflow(missing, per, &need) ||
+            __builtin_add_overflow(ctx->props.size(), missing, &next_all))
+            return E_OUTOFMEMORY;
+        size_t bc = ctx->props.bucket_count();
+        if (next_all >= bc) {
+            size_t rbc = bc < 16u ? 16u : bc;
+            if (next_all > rbc) rbc = next_all;
+            size_t rb = 0;
+            if (__builtin_mul_overflow(rbc, (size_t)(3u * sizeof(void *)), &rb) ||
+                __builtin_add_overflow(need, rb, &need))
+                return E_OUTOFMEMORY;
+        }
+        if (!tt::try_alloc_probe(need)) return E_OUTOFMEMORY;
+    }
+    for (size_t i = 0; i < 6; ++i) {
+        auto it = ctx->props.find(pids[i]);
+        if (it == ctx->props.end()) it = ctx->props.emplace(pids[i], WiaPropVal_{}).first;
+        it->second.vt = 3;
+        it->second.lval = vals[i];
+    }
     return S_OK;
 }
 

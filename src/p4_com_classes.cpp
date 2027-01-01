@@ -2980,6 +2980,7 @@ public:
         LONG idx = 0;
         {
             tt::ScopedLock l(lock_);
+            if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
             idx = (LONG)items_.size();
             items_.push_back(std::move(s));
         }
@@ -2998,10 +2999,21 @@ public:
         *retval = nullptr;
         auto *cp = new (std::nothrow) StringCollectionObj();
         if (!cp) return E_OUTOFMEMORY;
+        bool oom = false;
         {
             tt::ScopedLock l(lock_);
-            cp->items_ = items_;
+            if (!tt::try_vec_grow(cp->items_, items_.size())) {
+                oom = true;
+            } else {
+                for (const auto &it : items_) {
+                    std::u16string tmp;
+                    if (!tt::try_str_reserve(tmp, it.size())) { oom = true; break; }
+                    tmp = it;
+                    cp->items_.push_back(std::move(tmp));
+                }
+            }
         }
+        if (oom) { cp->Release(); return E_OUTOFMEMORY; }
         *retval = cp;
         return S_OK;
     }
@@ -3011,6 +3023,7 @@ public:
         if (!safe_read_wstr(value, &s, true)) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (index < 0 || (size_t)index > items_.size()) return E_INVALIDARG;
+        if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
         items_.insert(items_.begin() + index, std::move(s));
         return S_OK;
     }

@@ -1112,13 +1112,24 @@ void set_size(gdi_face_impl &f, int em, double xscale)
 /* a file at a size: shared, one more reference */
 gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_metrics = false, bool synth_bold = false, bool synth_italic = false, bool vertical = false, bool marlett_metrics = false, core_vdmx vdmx_kind = VDMX_NONE, const std::string &alias_family = {}, const std::string &alias_style = {})
 {
-    face_key k = { file, em, xscale, mono, tahoma_metrics, marlett_metrics, vdmx_kind, synth_bold, synth_italic, vertical, alias_family, alias_style };
+    face_key k = { file, em, xscale, mono, tahoma_metrics, marlett_metrics, vdmx_kind, synth_bold, synth_italic, vertical, {}, {} };
+    if (!tt::try_str_reserve(k.alias_family, alias_family.size()) ||
+        !tt::try_str_reserve(k.alias_style, alias_style.size()))
+        return nullptr;
+    k.alias_family = alias_family;
+    k.alias_style = alias_style;
     auto it = faces.find(k);
     if (it != faces.end()) { it->second->refs++; return it->second; }
     gdi_face *f = new (std::nothrow) gdi_face();
     if (!f) return nullptr;
     file->refs++;
     if (!impl_init(f->main, file)) { delete f; return nullptr; }
+    if (!tt::try_str_reserve(f->main.alias_family, alias_family.size()) ||
+        !tt::try_str_reserve(f->main.alias_style, alias_style.size()) ||
+        !tt::try_str_reserve(f->key.alias_family, alias_family.size()) ||
+        !tt::try_str_reserve(f->key.alias_style, alias_style.size())) {
+        impl_done(f->main); delete f; return nullptr;
+    }
     f->main.mono_render = mono;
     f->main.tahoma_metrics = tahoma_metrics;
     f->main.marlett_metrics = marlett_metrics;
@@ -1130,8 +1141,17 @@ gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_
     f->main.alias_style = alias_style;
     if (vertical) { tt::ScopedLock fl(file->mu); load_vert_subst(f->main.face, f->main.vert_subst); }
     set_size(f->main, em, xscale);
-    f->key = k; f->refs = 1;
-    faces[k] = f;
+    f->key.file = file; f->key.em = em; f->key.xscale = xscale; f->key.mono = mono;
+    f->key.tahoma_metrics = tahoma_metrics; f->key.marlett_metrics = marlett_metrics;
+    f->key.vdmx_kind = vdmx_kind; f->key.synth_bold = synth_bold; f->key.synth_italic = synth_italic;
+    f->key.vertical = vertical;
+    f->key.alias_family = alias_family;
+    f->key.alias_style = alias_style;
+    f->refs = 1;
+    if (!tt::try_alloc_probe(sizeof(decltype(faces)::value_type) + 64u)) {
+        impl_done(f->main); delete f; return nullptr;
+    }
+    faces.emplace(std::move(k), f);
     return f;
 }
 void release_face(gdi_face *f)
