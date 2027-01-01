@@ -837,39 +837,7 @@ struct Voice : Settings {
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
     Voice() { for (float &v : chvol) v = 1.0f; }
     /* Pre-size DSP buffers off the real-time audio thread for normal 10 ms quantum/channel counts. */
-    void presize_dsp(UINT32 out_r, bool has_fx)
-    {
-        UINT32 orate = out_r ? out_r : in_rate;
-        UINT32 in_q = in_rate / 100u + 4u;
-        UINT32 out_q = orate / 100u + 2u;
-        UINT32 mch = out_ch > in_ch ? out_ch : in_ch;
-        size_t sz = 0;
-        if (flags & XAUDIO2_VOICE_USEFILTER) {
-            if (fstate.size() < in_ch && tt::try_vec_grow(fstate, in_ch)) fstate.resize(in_ch);
-        }
-        if (kind == SOURCE) {
-            if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) a.reserve(sz);
-            if (has_fx && tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) b.reserve(sz);
-            if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) rs.fifo.reserve(sz);
-            if (fmt.tag == 2 && fmt.spb && tt::checked_mul((size_t)fmt.spb, (size_t)fmt.ch, &sz)) blockbuf.reserve(sz);
-            if (compressed(fmt)) {
-                size_t cframes = std::max<size_t>((size_t)in_rate / 10u, 8192u);
-                if (tt::checked_mul(cframes, (size_t)in_ch, &sz)) cache.reserve(sz);
-            }
-            if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) tmp.reserve(sz);
-        } else {
-            if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) in.reserve(sz);
-            if (has_fx && tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) { a.reserve(sz); b.reserve(sz); }
-            if (kind == SUBMIX) {
-                UINT32 tq = out_q > in_q ? out_q : in_q;
-                if (tt::checked_mul((size_t)tq, (size_t)mch, &sz)) tmp.reserve(sz);
-                if (orate != in_rate) {
-                    if (tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) rs.fifo.reserve(sz);
-                    if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) mix_buf.reserve(sz);
-                }
-            }
-        }
-    }
+    inline void presize_dsp(UINT32 out_r, bool has_fx);
 };
 inline void SendList::swap(std::vector<Send> &other)
 {
@@ -1259,6 +1227,7 @@ public:
     }
     bool reserve_snap(size_t n_sends, size_t n_mat)
     {
+        if (__atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE)) return true;
         return (n_sends <= snap_sends.capacity() || tt::try_vec_grow(snap_sends, n_sends)) &&
                (n_mat <= snap_mat.capacity() || tt::try_vec_grow(snap_mat, n_mat));
     }
@@ -1535,6 +1504,41 @@ public:
     bool decode(Voice *v, UINT32 need);
     UINT32 bytes_required(Voice *v, UINT32 need);
 };
+inline void Voice::presize_dsp(UINT32 out_r, bool has_fx)
+{
+    UINT32 orate = out_r ? out_r : in_rate;
+    UINT32 in_q = in_rate / 100u + 4u;
+    UINT32 out_q = orate / 100u + 2u;
+    UINT32 mch = out_ch > in_ch ? out_ch : in_ch;
+    size_t sz = 0;
+    if (flags & XAUDIO2_VOICE_USEFILTER) {
+        if (fstate.size() < in_ch && tt::try_vec_grow(fstate, in_ch)) fstate.resize(in_ch);
+    }
+    if (kind == SOURCE) {
+        if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) a.reserve(sz);
+        if (has_fx && tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) b.reserve(sz);
+        if (tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz)) rs.fifo.reserve(sz);
+        if (fmt.tag == 2 && fmt.spb && tt::checked_mul((size_t)fmt.spb, (size_t)fmt.ch, &sz)) blockbuf.reserve(sz);
+        if (compressed(fmt)) {
+            size_t cframes = std::max<size_t>((size_t)in_rate / 10u, 8192u);
+            if (tt::checked_mul(cframes, (size_t)in_ch, &sz)) cache.reserve(sz);
+        }
+        if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) tmp.reserve(sz);
+    } else {
+        if ((!e || !__atomic_load_n(&e->dsp_busy, __ATOMIC_ACQUIRE)) &&
+            tt::checked_mul((size_t)in_q, (size_t)in_ch, &sz))
+            in.reserve(sz);
+        if (has_fx && tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) { a.reserve(sz); b.reserve(sz); }
+        if (kind == SUBMIX) {
+            UINT32 tq = out_q > in_q ? out_q : in_q;
+            if (tt::checked_mul((size_t)tq, (size_t)mch, &sz)) tmp.reserve(sz);
+            if (orate != in_rate) {
+                if (tt::checked_mul((size_t)in_q, (size_t)mch, &sz)) rs.fifo.reserve(sz);
+                if (tt::checked_mul((size_t)out_q, (size_t)mch, &sz)) mix_buf.reserve(sz);
+            }
+        }
+    }
+}
 } // namespace tt_xa2
 
 #undef TT_XA2_CACHED_BUILTIN_

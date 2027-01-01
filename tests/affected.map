@@ -28726,3 +28726,8 @@ src/d2d1.cpp                           ^test_h70_p1_dlk_retire1_1440\b
 src/d2d1_target.cpp                    ^test_h70_p1_dlk_retire1_1440\b
 src/d3dkmt.cpp                         ^test_h70_p1_dlk_retire1_1440\b
 tests/test_h70_p1_dlk_retire1_1440.c   ^test_h70_p1_dlk_retire1_1440\b
+src/audio.cpp                          ^test_h70_p1_dlk_audio_1440\b
+src/xaudio2_internal.h                 ^test_h70_p1_dlk_audio_1440\b
+src/xaudio2.cpp                        ^test_h70_p1_dlk_audio_1440\b
+src/xaudio2_voice.cpp                  ^test_h70_p1_dlk_audio_1440\b
+tests/test_h70_p1_dlk_audio_1440.c     ^test_h70_p1_dlk_audio_1440\b
