@@ -20021,7 +20021,7 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
-    HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **g) override
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         if (Traits::is_property_set)
             return winrt_iids_out(c, g, { &IID_IPropertySet_, &Traits::iid_obs(), &Traits::iid_map(), &Traits::iid_iter_able() });

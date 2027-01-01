@@ -2838,7 +2838,9 @@ template <crt_dll D> void *wfsopen(const WCHAR *path, const WCHAR *mode, int sha
 template <crt_dll D> void *fsopen_a(const char *path, const char *mode, int share, bool ucrt, const char *asked = nullptr)
 {
     if (!path || !mode) { refuse<D>(EINVAL_); return nullptr; }
-    WCHAR *p = crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(path, -1) : tt_acp2w(path, -1), *m = tt_u2w(mode, -1);
+    WCHAR *p = crt_ctype_cp(nullptr, ucrt) == 65001 ? tt_u2w(path, -1) : tt_acp2w(path, -1);
+    WCHAR *m = p ? tt_u2w(mode, -1) : nullptr;
+    if (!p || !m) { free(p); free(m); errno = ENOMEM_; return nullptr; }
     void *f = wfsopen<D>(p, m, share, ucrt, asked);
     free(p); free(m);
     return f;
@@ -2940,6 +2942,7 @@ static CDECL void *tt__fdopen(int fd, const char *mode)
 {
     if (!mode) { fail_pmt(EINVAL_); return nullptr; }
     WCHAR *m = tt_u2w(mode, -1);
+    if (!m) { errno = ENOMEM_; return nullptr; }
     void *f = wfdopen_(fd, m, false);
     free(m);
     return f;
@@ -2948,6 +2951,7 @@ static CDECL void *ucrt__fdopen(int fd, const char *mode)
 {
     if (!mode) { fail_pmt(EINVAL_); return nullptr; }
     WCHAR *m = tt_u2w(mode, -1);
+    if (!m) { errno = ENOMEM_; return nullptr; }
     void *f = wfdopen_(fd, m, true);
     free(m);
     return f;

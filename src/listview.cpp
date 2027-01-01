@@ -3499,7 +3499,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return set_item(v, &c, m == 0x102E);
     }
     case 0x102F: {                                                                             /* LVM_SETITEMCOUNT */
-        if (!owner_data(v)) { v->items.reserve(std::min<size_t>(wp, 0x10000)); return TRUE; }   /* a hint: never std::terminate on a huge count */
+        if (!owner_data(v)) { (void)tt::try_vec_grow(v->items, std::min<size_t>(wp, 0x10000)); return TRUE; } /* a hint: never std::terminate on a huge count */
         int n = (int)wp, prev = v->od_count;
         /* Win11 comctl32 documented LVS_OWNERDATA limit (100,000,000 items; pinned by wave_974 & test_h13_w8d_ctl_con_1440) */
         if (n < 0 || n > 100000000) return FALSE;
@@ -3509,8 +3509,15 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         } else if (n < prev) {
             v->od_state.erase(v->od_state.lower_bound(n), v->od_state.end());
         } else if (n > prev) {
-            if (prev == 0 || v->od_state.empty()) v->od_state[0] = def;
-            else if (v->od_state.rbegin()->second != def) v->od_state[prev] = def;
+            if (prev == 0 || v->od_state.empty()) {
+                if (v->od_state.find(0) == v->od_state.end() &&
+                    !tt::try_alloc_probe(sizeof(std::pair<const int, UINT>) + 64u)) return FALSE;
+                v->od_state[0] = def;
+            } else if (v->od_state.rbegin()->second != def) {
+                if (v->od_state.find(prev) == v->od_state.end() &&
+                    !tt::try_alloc_probe(sizeof(std::pair<const int, UINT>) + 64u)) return FALSE;
+                v->od_state[prev] = def;
+            }
         }
         v->od_count = n; v->cached_list_cx = -1;
         if (v->focus >= n) v->focus = -1;

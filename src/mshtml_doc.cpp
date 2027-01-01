@@ -1289,15 +1289,18 @@ public:
         }
         HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) override
         {
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-            *pid = -1;
+            DISPID neg = -1;
+            if (!pid || !tt_mem_writable(pid, sizeof(DISPID)) || !tt_poke_copy(pid, &neg, sizeof(neg)))
+                return E_POINTER;
             if (!bstrName) return kDispEUnknown_dc;
             WCHAR *nm = bstrName;
             static const GUID kNull = {};
             if (GetIDsOfNames(kNull, &nm, 1, 0, pid) == S_OK) return S_OK;
             std::u16string s;
-            if (!tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), s, 256) || s.empty())
-                return kDispEUnknown_dc;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), s, false, &oom))
+                return oom ? E_OUTOFMEMORY : kDispEUnknown_dc;
+            if (s.empty()) return kDispEUnknown_dc;
             bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
             bool ensure = (grfdex & 0x2u /* fdexNameEnsure */) != 0;
             std::u16string lower = tt_u16_ascii_lower(s);
@@ -1308,7 +1311,7 @@ public:
             int eidx = e_->find_doc_expando_name_locked(s, lower, ci);
             if (eidx >= 0) hit_did = e_->doc_expandos_[(size_t)eidx].id;
             pthread_mutex_unlock(&e_->mu_);
-            if (hit_did != -1) { *pid = hit_did; return S_OK; }
+            if (hit_did != -1) return tt_poke_copy(pid, &hit_did, sizeof(hit_did)) ? S_OK : E_POINTER;
             bool found = false;
             void *el = nullptr;
             if (tt_mshtml_dom_get_element_by_id(e_->tree_, s, IID_IDispatch_dc, &el) >= 0 && el) {
@@ -1331,8 +1334,7 @@ public:
                     HRESULT ehr = e_->ensure_doc_expando_locked(s, lower, &did);
                     pthread_mutex_unlock(&e_->mu_);
                     if (ehr < 0) return ehr;
-                    *pid = did;
-                    return S_OK;
+                    return tt_poke_copy(pid, &did, sizeof(did)) ? S_OK : E_POINTER;
                 }
                 return kDispEUnknown_dc;
             }
@@ -1353,8 +1355,7 @@ public:
             }
             pthread_mutex_unlock(&e_->mu_);
             if (did < 0) return E_OUTOFMEMORY;
-            *pid = did;
-            return S_OK;
+            return tt_poke_copy(pid, &did, sizeof(did)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
         {
@@ -1365,8 +1366,10 @@ public:
         {
             if (!bstrName) return S_OK;
             std::u16string s;
-            if (!tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), s, 256) || s.empty())
-                return S_OK;
+            bool oom = false;
+            if (!tt_peek_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), s, false, &oom))
+                return oom ? E_OUTOFMEMORY : S_OK;
+            if (s.empty()) return S_OK;
             bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
             std::u16string lower = ci ? tt_u16_ascii_lower(s) : std::u16string{};
             if (ci && lower.empty()) return E_OUTOFMEMORY;

@@ -2207,11 +2207,10 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     WINDOWCOMPOSITIONATTRIBDATA_ d{};
     NTSTATUS pst = 0;
-    if (!pAttrData || !tt_probe_read_range(pAttrData, sizeof(d), &pst)) {
+    if (!pAttrData || !tt_probe_read_range(pAttrData, sizeof(d), &pst) || !tt_peek_copy(&d, pAttrData, sizeof(d))) {
         tt_set_last_error(pAttrData ? 998u /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(&d, pAttrData, sizeof(d));
     std::vector<uint8_t> payload;
     if (d.cbData > 0) {
         if (!d.pvData) {
@@ -2233,7 +2232,27 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
         }
     }
     tt::ScopedLock l(uext_lock);
-    g_comp_attrs[w->hwnd][d.Attrib] = std::move(payload);
+    auto wit = g_comp_attrs.find(w->hwnd);
+    if (wit == g_comp_attrs.end()) {
+        size_t inner_need = sizeof(std::pair<const DWORD, std::vector<uint8_t>>) + 64u + 16u * 3u * sizeof(void *);
+        if (!tt::try_hash_insert_probe(g_comp_attrs, inner_need)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        wit = g_comp_attrs.emplace(w->hwnd, std::unordered_map<DWORD, std::vector<uint8_t>>{}).first;
+        wit->second.emplace(d.Attrib, std::move(payload));
+    } else {
+        auto ait = wit->second.find(d.Attrib);
+        if (ait != wit->second.end()) {
+            ait->second = std::move(payload);
+        } else {
+            if (!tt::try_hash_insert_probe(wit->second)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            wit->second.emplace(d.Attrib, std::move(payload));
+        }
+    }
     uext_sync_hwnd_live_locked();
     return TRUE;
 }

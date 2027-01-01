@@ -1968,7 +1968,7 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return a_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *d) override { return a_->GetIDsOfNames(r, n, c, l, d); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return a_->Invoke(id, r, l, f, dp, vr, ei, ae); }
-        HRESULT WINAPI TT_NOSP GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
+        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
         {
             if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
             *pid = -1;
@@ -7133,13 +7133,24 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
+        if (!ids || !names || c == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)c, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)c, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < c; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
+        WCHAR *name0 = nullptr;
+        if (!tt_peek_copy(&name0, &names[0], sizeof(name0))) return E_POINTER;
         std::u16string nm;
-        if (!names[0] || !tt_read_guest_wstr(names[0], nm, 64)) return kDispEUnknown;
-        if (eq_ci_u16(nm, u"length")) { ids[0] = 1500; return S_OK; }
-        if (eq_ci_u16(nm, u"item"))   { ids[0] = 0; return S_OK; }
+        bool oom = false;
+        if (!name0 || !tt_peek_guest_wstr(name0, nm, false, &oom))
+            return oom ? E_OUTOFMEMORY : kDispEUnknown;
+        if (eq_ci_u16(nm, u"length")) { DISPID did = 1500; return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
+        if (eq_ci_u16(nm, u"item"))   { DISPID did = 0;    return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
         /* Numeric index lookup for IDispatchEx */
         if (!nm.empty() && nm.size() <= 9) {
             bool all_dig = true;
@@ -7150,7 +7161,10 @@ public:
             }
             if (all_dig) {
                 LONG len = 0; get_length(&len);
-                if (idx >= 0 && idx < len) { ids[0] = 0x100000 + idx; return S_OK; }
+                if (idx >= 0 && idx < len) {
+                    DISPID did = 0x100000 + idx;
+                    return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER;
+                }
             }
         }
         return kDispEUnknown;
@@ -7813,14 +7827,25 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLElementColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
+        if (!ids || !names || c == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)c, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)c, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < c; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
+        WCHAR *name0 = nullptr;
+        if (!tt_peek_copy(&name0, &names[0], sizeof(name0))) return E_POINTER;
         std::u16string nm;
-        if (!names[0] || !tt_read_guest_wstr(names[0], nm, 64)) return kDispEUnknown;
-        if (eq_ci_u16(nm, u"length")) { ids[0] = 1500; return S_OK; }
-        if (eq_ci_u16(nm, u"item"))   { ids[0] = 0; return S_OK; }
-        if (eq_ci_u16(nm, u"tags"))   { ids[0] = 1502; return S_OK; }
+        bool oom = false;
+        if (!name0 || !tt_peek_guest_wstr(name0, nm, false, &oom))
+            return oom ? E_OUTOFMEMORY : kDispEUnknown;
+        if (eq_ci_u16(nm, u"length")) { DISPID did = 1500; return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
+        if (eq_ci_u16(nm, u"item"))   { DISPID did = 0;    return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
+        if (eq_ci_u16(nm, u"tags"))   { DISPID did = 1502; return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
         return kDispEUnknown;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
@@ -8230,13 +8255,24 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLAttributeColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
+        if (!ids || !names || c == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)c, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)c, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < c; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
+        WCHAR *name0 = nullptr;
+        if (!tt_peek_copy(&name0, &names[0], sizeof(name0))) return E_POINTER;
         std::u16string nm;
-        if (!names[0] || !tt_read_guest_wstr(names[0], nm, 64)) return kDispEUnknown;
-        if (eq_ci_u16(nm, u"length")) { ids[0] = 1500; return S_OK; }
-        if (eq_ci_u16(nm, u"item"))   { ids[0] = 0; return S_OK; }
+        bool oom = false;
+        if (!name0 || !tt_peek_guest_wstr(name0, nm, false, &oom))
+            return oom ? E_OUTOFMEMORY : kDispEUnknown;
+        if (eq_ci_u16(nm, u"length")) { DISPID did = 1500; return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
+        if (eq_ci_u16(nm, u"item"))   { DISPID did = 0;    return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
         /* Numeric index lookup for IDispatchEx */
         if (!nm.empty() && nm.size() <= 9) {
             bool all_dig = true;
@@ -8247,7 +8283,10 @@ public:
             }
             if (all_dig) {
                 LONG len = 0; get_length(&len);
-                if (idx >= 0 && idx < len) { ids[0] = 0x100000 + idx; return S_OK; }
+                if (idx >= 0 && idx < len) {
+                    DISPID did = 0x100000 + idx;
+                    return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER;
+                }
             }
         }
         /* Named attribute lookup for IDispatchEx (returns IHTMLDOMAttribute via Invoke) */
@@ -8270,7 +8309,7 @@ public:
         }
         _tlk.unlock();
         if (hr < 0) return hr;
-        if (found_id != -1) { ids[0] = found_id; return S_OK; }
+        if (found_id != -1) return tt_poke_copy(&ids[0], &found_id, sizeof(found_id)) ? S_OK : E_POINTER;
         return kDispEUnknown;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
@@ -13595,13 +13634,24 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
+        if (!ids || !names || c == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)c, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)c, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < c; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
+        WCHAR *name0 = nullptr;
+        if (!tt_peek_copy(&name0, &names[0], sizeof(name0))) return E_POINTER;
         std::u16string nm;
-        if (!names[0] || !tt_read_guest_wstr(names[0], nm, 64)) return kDispEUnknown;
-        if (eq_ci_u16(nm, u"length")) { ids[0] = 1500; return S_OK; }
-        if (eq_ci_u16(nm, u"item"))   { ids[0] = 0; return S_OK; }
+        bool oom = false;
+        if (!name0 || !tt_peek_guest_wstr(name0, nm, false, &oom))
+            return oom ? E_OUTOFMEMORY : kDispEUnknown;
+        if (eq_ci_u16(nm, u"length")) { DISPID did = 1500; return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
+        if (eq_ci_u16(nm, u"item"))   { DISPID did = 0;    return tt_poke_copy(&ids[0], &did, sizeof(did)) ? S_OK : E_POINTER; }
         return kDispEUnknown;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override

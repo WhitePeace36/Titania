@@ -3659,14 +3659,11 @@ static const ExtThunkEntry *lookup_known_ext_entry(const char *name)
 
 static WINAPI void *tt_clGetExtensionFunctionAddress(const char *func_name)
 {
-    size_t len = 0;
-    if (!func_name || !tt_safe_strnlen(func_name, 1, 256, &len) || len == 0 || len >= 256)
+    std::string name;
+    if (!tt_peek_guest_astr(func_name, name) || name.empty())
         return nullptr;
 
-    char name[256];
-    if (!tt_probe_peek_copy(name, func_name, len)) return nullptr;
-    name[len] = '\0';
-    const ExtThunkEntry *entry = lookup_known_ext_entry(name);
+    const ExtThunkEntry *entry = lookup_known_ext_entry(name.c_str());
     if (!entry) return nullptr; /* Never expose raw SysV host pointers to guest PE code */
 
     /* clIcdGetPlatformIDsKHR is always implemented by our ICD loader bridge. */
@@ -3676,9 +3673,9 @@ static WINAPI void *tt_clGetExtensionFunctionAddress(const char *func_name)
     if (!cl_lib) return nullptr;
     void *host_fn = entry->load_fn(entry->host_slot);
     if (!host_fn && host_clGetExtensionFunctionAddress)
-        host_fn = host_clGetExtensionFunctionAddress(name);
+        host_fn = host_clGetExtensionFunctionAddress(name.c_str());
     if (!host_fn)
-        host_fn = dlsym(cl_lib, name);
+        host_fn = dlsym(cl_lib, name.c_str());
     if (!host_fn) return nullptr;
     entry->bind_fn(entry->host_slot, host_fn);
     return entry->win_fn;
@@ -3686,16 +3683,13 @@ static WINAPI void *tt_clGetExtensionFunctionAddress(const char *func_name)
 
 static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id platform, const char *func_name)
 {
-    size_t len = 0;
-    if (!func_name || !tt_safe_strnlen(func_name, 1, 256, &len) || len == 0 || len >= 256)
+    std::string name;
+    if (!tt_peek_guest_astr(func_name, name) || name.empty())
         return nullptr;
     if (!valid_cl_obj(platform))
         return nullptr;
 
-    char name[256];
-    if (!tt_probe_peek_copy(name, func_name, len)) return nullptr;
-    name[len] = '\0';
-    const ExtThunkEntry *entry = lookup_known_ext_entry(name);
+    const ExtThunkEntry *entry = lookup_known_ext_entry(name.c_str());
     if (!entry) return nullptr; /* Never expose raw SysV host pointers to guest PE code */
 
     /* clIcdGetPlatformIDsKHR is always implemented by our ICD loader bridge. */
@@ -3704,7 +3698,7 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     cl_ensure_host();
     if (!host_clGetExtensionFunctionAddressForPlatform)
         return nullptr;
-    void *plat_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name);
+    void *plat_fn = host_clGetExtensionFunctionAddressForPlatform(platform, name.c_str());
     if (!plat_fn) return nullptr;
 
     /* Per-platform EXT/KHR thunks dispatch via per-platform table so multi-ICD loaders
@@ -3717,7 +3711,7 @@ static WINAPI void *tt_clGetExtensionFunctionAddressForPlatform(cl_platform_id p
     /* Core/GL slots must hold only an ICD-loader-dispatched symbol from libOpenCL.so.1. */
     if (entry->load_fn(entry->host_slot))
         return entry->win_fn;
-    void *icd_fn = cl_lib ? dlsym(cl_lib, name) : nullptr;
+    void *icd_fn = cl_lib ? dlsym(cl_lib, name.c_str()) : nullptr;
     if (icd_fn) {
         entry->bind_fn(entry->host_slot, icd_fn);
         return entry->win_fn;

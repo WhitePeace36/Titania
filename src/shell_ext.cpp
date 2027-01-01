@@ -7300,21 +7300,19 @@ static const GUID exp_LIBID_Accessibility = { 0x1ea4dbf0u, 0x3c3bu, 0x11cfu, { 0
 
 static WINAPI HRESULT tt_CreateStdAccessibleProxyA(HWND hwnd, const char *pClassName, LONG idObject, const GUID *riid, void **ppvObject)
 {
-    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject)) return E_INVALIDARG_;
-    *ppvObject = nullptr;
+    if (!tt_probe_out_ptr(ppvObject)) return E_INVALIDARG_;
     if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG_;
     size_t len = 0;
-    if (pClassName && !tt_safe_strnlen(pClassName, 1, 256, &len)) return E_INVALIDARG_;
+    if (pClassName && !tt_safe_strnlen(pClassName, 1, SIZE_MAX, &len)) return E_INVALIDARG_;
     return tt_CreateStdAccessibleObject(hwnd, idObject, riid, ppvObject);
 }
 
 static WINAPI HRESULT tt_CreateStdAccessibleProxyW(HWND hwnd, const WCHAR *pClassName, LONG idObject, const GUID *riid, void **ppvObject)
 {
-    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject)) return E_INVALIDARG_;
-    *ppvObject = nullptr;
+    if (!tt_probe_out_ptr(ppvObject)) return E_INVALIDARG_;
     if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG_;
     size_t len = 0;
-    if (pClassName && !tt_safe_strnlen(pClassName, 2, 256, &len)) return E_INVALIDARG_;
+    if (pClassName && !tt_safe_strnlen(pClassName, 2, SIZE_MAX, &len)) return E_INVALIDARG_;
     return tt_CreateStdAccessibleObject(hwnd, idObject, riid, ppvObject);
 }
 

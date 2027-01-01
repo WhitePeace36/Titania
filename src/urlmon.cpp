@@ -1044,6 +1044,7 @@ bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_len = 0)
         if (!tb.append(chunk, take * sizeof(WCHAR))) return false;
         off += take;
     }
+    if (!tt::try_str_reserve(out, len)) return false;
     out.assign(reinterpret_cast<const char16_t *>(tb.data()), len);
     return true;
 }
@@ -1068,6 +1069,7 @@ bool read_guest_astr(const char *p, std::string &out, size_t max_len = 0)
         if (!tb.append(chunk, take)) return false;
         off += take;
     }
+    if (!tt::try_str_reserve(out, len)) return false;
     out.assign(reinterpret_cast<const char *>(tb.data()), len);
     return true;
 }
@@ -11956,19 +11958,26 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
         if (!tt::checked_mul(raw.size(), (size_t)3, &cap) || cap > (size_t)UINT32_MAX - 64) return E_OUTOFMEMORY_;
         cap += 32;
         if (cap < 64) cap = 64;
-        std::vector<WCHAR> tmp(cap);
+        std::vector<WCHAR> tmp;
+        if (!tt::try_vec_grow(tmp, cap)) return E_OUTOFMEMORY_;
+        tmp.resize(cap);
         DWORD n = (DWORD)tmp.size();
         DWORD saved_gle = tt_get_last_error();
         HRESULT hr = fn((const WCHAR *)raw.c_str(), tmp.data(), &n, 0);
         if (hr == E_POINTER && n > tmp.size()) {
-            if (n >= UINT32_MAX) { tt_set_last_error(saved_gle); return E_OUTOFMEMORY_; }
+            if (n >= UINT32_MAX || !tt::try_vec_grow(tmp, (size_t)n + 1)) {
+                tt_set_last_error(saved_gle);
+                return E_OUTOFMEMORY_;
+            }
             tmp.resize((size_t)n + 1);
             n = (DWORD)tmp.size();
             hr = fn((const WCHAR *)raw.c_str(), tmp.data(), &n, 0);
         }
         tt_set_last_error(saved_gle);
         if (FAILED(hr)) return hr;
-        std::u16string res((const char16_t *)tmp.data(), n);
+        std::u16string res;
+        if (!tt::try_str_reset_resize(res, n)) return E_OUTOFMEMORY_;
+        if (n) memcpy(res.data(), tmp.data(), (size_t)n * sizeof(WCHAR));
         HRESULT chr = copy_wstr_result(res, pszResult, cchResult, pcchResult);
         return FAILED(chr) ? chr : hr;
     }
@@ -14496,16 +14505,20 @@ public:
     }
 };
 
-static bool acp_to_u16_um(const char *s, std::u16string &out)
+static bool acp_to_u16_um(const char *s, std::u16string &out, bool *oom = nullptr)
 {
+    if (oom) *oom = false;
     std::string a;
-    if (!read_guest_astr(s, a)) return false;
+    if (!tt_peek_guest_astr(s, a, false, oom)) return false;
     if (a.empty()) { out.clear(); return true; }
     auto mb2wc = reinterpret_cast<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(UM_API("kernel32", "MultiByteToWideChar"));
     if (!mb2wc) return false;
     int need = mb2wc(0 /* CP_ACP */, 0, a.c_str(), (int)a.size(), nullptr, 0);
     if (need <= 0) return false;
-    out.resize((size_t)need);
+    if (!tt::try_str_reset_resize(out, (size_t)need)) {
+        if (oom) *oom = true;
+        return false;
+    }
     if (mb2wc(0, 0, a.c_str(), (int)a.size(), (WCHAR *)out.data(), need) <= 0) return false;
     return true;
 }
@@ -14567,7 +14580,8 @@ static WINAPI HRESULT tt_URLOpenBlockingStreamA(tt::IUnknown *pCaller, const cha
     if (!szURL) return E_INVALIDARG_;
     tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
-    if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
+    bool oom = false;
+    if (!acp_to_u16_um(szURL, *wurl, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
     return tt_URLOpenBlockingStreamW(pCaller, (const WCHAR *)wurl->c_str(), ppStream, dwReserved, lpfnCB);
 }
 
@@ -14588,7 +14602,8 @@ static WINAPI HRESULT tt_URLOpenStreamA(tt::IUnknown *pCaller, const char *szURL
     if (!szURL) return E_INVALIDARG_;
     tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
-    if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
+    bool oom = false;
+    if (!acp_to_u16_um(szURL, *wurl, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
     return tt_URLOpenStreamW(pCaller, (const WCHAR *)wurl->c_str(), dwReserved, lpfnCB);
 }
 
@@ -14609,7 +14624,8 @@ static WINAPI HRESULT tt_URLOpenPullStreamA(tt::IUnknown *pCaller, const char *s
     if (!szURL) return E_INVALIDARG_;
     tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
-    if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
+    bool oom = false;
+    if (!acp_to_u16_um(szURL, *wurl, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
     return tt_URLOpenPullStreamW(pCaller, (const WCHAR *)wurl->c_str(), dwReserved, lpfnCB);
 }
 
@@ -14630,7 +14646,8 @@ static WINAPI HRESULT tt_URLDownloadA(tt::IUnknown *pCaller, const char *szURL, 
     if (!szURL) return E_INVALIDARG_;
     tt::Box<std::u16string> wurl;
     if (!wurl) return E_OUTOFMEMORY_;
-    if (!acp_to_u16_um(szURL, *wurl)) return E_INVALIDARG_;
+    bool oom = false;
+    if (!acp_to_u16_um(szURL, *wurl, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
     return tt_URLDownloadW(pCaller, (const WCHAR *)wurl->c_str(), dwType, lpfnCB, dwReserved);
 }
 
@@ -14980,7 +14997,9 @@ static WINAPI HRESULT tt_URLDownloadToFileA(tt::IUnknown *pCaller, const char *s
     struct DlABufs { std::u16string wurl, wfile; };
     tt::Box<DlABufs> db;
     if (!db) return E_OUTOFMEMORY_;
-    if (!acp_to_u16_um(szURL, db->wurl) || !acp_to_u16_um(szFileName, db->wfile)) return E_INVALIDARG_;
+    bool oom = false;
+    if (!acp_to_u16_um(szURL, db->wurl, &oom) || !acp_to_u16_um(szFileName, db->wfile, &oom))
+        return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
     return tt_URLDownloadToFileW(pCaller, (const WCHAR *)db->wurl.c_str(), (const WCHAR *)db->wfile.c_str(), dwReserved, lpfnCB);
 }
 
@@ -15080,7 +15099,9 @@ static WINAPI HRESULT tt_URLDownloadToCacheFileA(tt::IUnknown *pCaller, const ch
     struct CacheABufs { std::u16string wurl, wpath; };
     tt::Box<CacheABufs> ab;
     if (!ab) return E_OUTOFMEMORY_;
-    if (!acp_to_u16_um(szURL, ab->wurl) || ab->wurl.empty()) return E_INVALIDARG_;
+    bool oom = false;
+    if (!acp_to_u16_um(szURL, ab->wurl, &oom)) return oom ? E_OUTOFMEMORY_ : E_INVALIDARG_;
+    if (ab->wurl.empty()) return E_INVALIDARG_;
     bool cached = false;
     HRESULT hr = url_download_to_cache_file_u16(pCaller, ab->wurl, ab->wpath, &cached, dwReserved, lpfnCB);
     if (FAILED(hr)) return hr;

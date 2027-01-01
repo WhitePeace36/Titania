@@ -2120,7 +2120,14 @@ static BOOL u8_SetCurrentDirectory(LPCSTR p)
     free(u);
     return r;
 }
-static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_SetCurrentDirectory(a); free(a); return r; }
+static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p)
+{
+    char *a = tt_w2u(p, -1);
+    if (p && !a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BOOL r = u8_SetCurrentDirectory(a);
+    free(a);
+    return r;
+}
 
 static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n || !buf) return l + 1;   /* no buffer: the size, whatever n says */ memcpy(buf, s, l + 1); return l; }
 /* a UTF-8 path from Titania's internals in a file function's ANSI (or OEM) buffer: its length, or the

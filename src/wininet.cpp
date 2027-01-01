@@ -4953,19 +4953,48 @@ static WINAPI DWORD tt_InternetSetCookieExA(const char *u, const char *n, const 
 template <class C> static BOOL get_cookie(bool url_null, const std::string &url, const std::string *name, C *out, DWORD *len, DWORD flags)
 {
     if (url_null || !len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (DWORD e = cookie_url_error(url)) { *len = 0; tt_set_last_error(e); return FALSE; }
+    DWORD zero = 0;
+    if (DWORD e = cookie_url_error(url)) { (void)tt_poke_copy(len, &zero, sizeof zero); tt_set_last_error(e); return FALSE; }
     std::string v = tt_http_get_cookies(tt_http_share_global(), url.c_str(), flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */,
                                         name ? name->c_str() : nullptr);
-    if (v.empty()) { *len = 0; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
-    std::vector<C> w;
-    if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
+    if (v.empty()) { (void)tt_poke_copy(len, &zero, sizeof zero); tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+    using Conv = std::conditional_t<sizeof(C) == 1, tt::UA, tt::U16>;
+    Conv conv(v.c_str());
+    const C *src = reinterpret_cast<const C *>(conv.c_str());
+    if (!src) { (void)tt_poke_copy(len, &zero, sizeof zero); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    size_t slen = 0;
+    if constexpr (sizeof(C) == 1) slen = strlen(conv.c_str());
+    else slen = tt_wcslen(conv.c_str());
+    size_t nchars = 0, nbytes = 0;
+    if (__builtin_add_overflow(slen, (size_t)1, &nchars) ||
+        !tt::checked_mul(nchars, sizeof(C), &nbytes) || nbytes > UINT32_MAX) {
+        (void)tt_poke_copy(len, &zero, sizeof zero);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     /* like InternetCreateUrl: the size asked for is in bytes (NUL included), the size returned with the
      * cookie in characters, here NUL included (Windows: "A=B" gives 4, from W 8 for a NULL buffer) */
-    if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(0); return TRUE; }
-    if (*len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(out, (w.size() + 1) * sizeof(C))) { *len = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
-    out[w.size()] = 0; *len = (DWORD)(w.size() + 1);
+    if (!out) {
+        DWORD need_b = (DWORD)nbytes;
+        if (!tt_poke_copy(len, &need_b, sizeof need_b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    DWORD cap = 0;
+    if (!tt_peek_copy(&cap, len, sizeof cap)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (cap < nchars) {
+        DWORD need_b = (DWORD)nbytes;
+        if (!tt_poke_copy(len, &need_b, sizeof need_b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(out, nbytes) || !tt_poke_copy(out, src, nbytes)) {
+        (void)tt_poke_copy(len, &zero, sizeof zero);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD out_c = (DWORD)nchars;
+    if (!tt_poke_copy(len, &out_c, sizeof out_c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
 }

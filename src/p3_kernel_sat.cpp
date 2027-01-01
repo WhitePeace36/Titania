@@ -4129,22 +4129,24 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
 {
     (void)flags; (void)params;
     std::u16string wpath;
+    bool oom = false;
     if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !handle || !tt_mem_writable(handle, sizeof(*handle)) ||
-        !tt_read_guest_wstr(path, wpath) || wpath.empty())
-        return ERROR_INVALID_PARAMETER;
+        !tt_peek_guest_wstr(path, wpath, false, &oom))
+        return oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER;
+    if (wpath.empty()) return ERROR_INVALID_PARAMETER;
     if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
     VIRTUAL_STORAGE_TYPE_ vt{};
-    memcpy(&vt, vtype, sizeof(vt));
+    if (!tt_probe_peek_copy(&vt, vtype, sizeof(vt))) return ERROR_NOACCESS;
     HANDLE inv = INVALID_HANDLE_VALUE;
     if (!tt_probe_poke_copy(handle, &inv, sizeof(inv))) return ERROR_NOACCESS;
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
-    char *up = tt_win_to_unix(u.c_str());
+    if (!u.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+    std::unique_ptr<char, decltype(&free)> up(tt_win_to_unix(u.c_str()), &free);
     if (!up) return ERROR_FILE_NOT_FOUND;
     /* Inspect VHD ("conectix" at EOF-512) or VHDX ("vhdxfile" at offset 0) */
     int fd;
-    do { fd = open(up, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    do { fd = open(up.get(), O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
     int saved_errno = errno;
-    free(up);
     if (fd < 0) return (saved_errno == ENOENT || saved_errno == ENOTDIR) ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED;
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -4164,14 +4166,12 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
 
     auto *obj = new (std::nothrow) VirtDiskObj();
     if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
+    size_t uplen = strlen(up.get());
+    if (!tt::try_str_reserve(obj->unix_path, uplen)) { delete obj; return ERROR_NOT_ENOUGH_MEMORY; }
+    obj->unix_path.assign(up.get(), uplen);
     obj->type = vt;
     if (obj->type.DeviceId == 0) obj->type.DeviceId = is_vhdx ? 3u : 2u;
     obj->win_path = std::move(wpath);
-    {
-        tt::U8 u2(reinterpret_cast<const WCHAR *>(obj->win_path.c_str()));
-        char *up2 = tt_win_to_unix(u2.c_str());
-        if (up2) { obj->unix_path = up2; free(up2); }
-    }
     obj->unique_id = uid;
     obj->virtual_size = vsize;
     obj->is_vhdx = is_vhdx;

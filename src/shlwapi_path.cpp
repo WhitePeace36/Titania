@@ -82,14 +82,14 @@ template <class C> static void WINAPI remove_args(C *p)
     if (*a) a[-1] = 0;                               /* the space before the arguments */
     else if (a > p && a[-1] == ' ') a[-1] = 0;       /* a trailing space and nothing after it */
 }
-template <class C> static BOOL WINAPI TT_NOSP is_root(const C *p)
+static BOOL WINAPI is_root(const char *p)
 {
-    if constexpr (sizeof(C) == 1) {
-        std::string tmp;
-        return tt_win_path_is_root<C, false>(no_trails(p, tmp)) ? TRUE : FALSE;
-    } else {
-        return tt_win_path_is_root<C, true>(p) ? TRUE : FALSE;
-    }
+    std::string tmp;
+    return tt_win_path_is_root<char, false>(no_trails(p, tmp)) ? TRUE : FALSE;
+}
+static BOOL WINAPI TT_NOSP is_root(const WCHAR *p)
+{
+    return tt_win_path_is_root<WCHAR, true>(p) ? TRUE : FALSE;
 }
 template <class C> static BOOL WINAPI is_relative(const C *p)
 {

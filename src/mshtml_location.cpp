@@ -137,7 +137,7 @@ struct LocDispExSub final : public IDispatchEx_loc {
     HRESULT WINAPI TT_NOSP GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
     HRESULT WINAPI TT_NOSP GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, nm, c, l, d); }
-    HRESULT WINAPI TT_NOSP Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
     HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
@@ -145,7 +145,7 @@ struct LocDispExSub final : public IDispatchEx_loc {
         WCHAR *nm = reinterpret_cast<WCHAR *>(bstrName);
         return o_->GetIDsOfNames(GUID{}, &nm, 1, 0, pid);
     }
-    HRESULT WINAPI TT_NOSP InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
+    HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
     {
         return o_->Invoke(id, GUID{}, lcid, wFlags, pdp, pvarRes, pei, nullptr);
     }
@@ -904,10 +904,17 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < cNames; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override

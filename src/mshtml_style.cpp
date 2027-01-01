@@ -3041,9 +3041,16 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
+        if (!ids || !names || c == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)c, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)c, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) || !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < c; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
         return kDispEUnknown_s;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override

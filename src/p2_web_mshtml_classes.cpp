@@ -5756,7 +5756,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
     struct SiteSub final : public IObjectWithSite_m {
         HtmlPopupObj *o_;
         explicit SiteSub(HtmlPopupObj *o) : o_(o) {}
-        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI SetSite(tt::IUnknown *s) override
@@ -5928,7 +5928,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
     struct PersistFileSub final : public IPersistFile_m {
         PersistentZoneIdentifierObj *o_;
         explicit PersistFileSub(PersistentZoneIdentifierObj *o) : o_(o) {}
-        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetClassID(GUID *pClassID) override
