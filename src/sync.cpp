@@ -5274,7 +5274,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 
 /* ------------------------------------------------------------------ sleep */
 
-static WINAPI __attribute__((noinline, noipa, used)) TT_NOSP DWORD ms_sched_yield(void) { sched_yield(); return 0; }
+static WINAPI __attribute__((noinline, noipa, used)) DWORD ms_sched_yield(void) { sched_yield(); return 0; }
 static WINAPI TT_NOSP __attribute__((noinline, cold)) DWORD sleep_ex_slow(DWORD ms, BOOL alertable)
 {
     if (!alertable && ms == 0) {
@@ -7709,7 +7709,7 @@ static cs_rtl_sem *cs_sem_get(CRITICAL_SECTION *cs)
     __atomic_fetch_add(&g_cs_sem_count, 1, __ATOMIC_RELEASE);
     return s;
 }
-TT_COLD_FN static TT_NOSP uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
+TT_COLD_FN static uintptr_t cs_delete_sem_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
     uint64_t h = cs_sem_hash(cs);

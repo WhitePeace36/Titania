@@ -3593,7 +3593,7 @@ static WINAPI DWORD tt_AllocateAndGetTcpTableFromStack(void **t, BOOL order, HAN
 { return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcpTable(b, s, order); }); }
 static WINAPI DWORD tt_AllocateAndGetUdpTableFromStack(void **t, BOOL order, HANDLE heap, DWORD flags)
 { return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdpTable(b, s, order); }); }
-static WINAPI TT_NOSP DWORD tt_AllocateAndGetTcpExTableFromStack(void **t, BOOL order, HANDLE heap, DWORD flags, DWORD family)
+static WINAPI DWORD tt_AllocateAndGetTcpExTableFromStack(void **t, BOOL order, HANDLE heap, DWORD flags, DWORD family)
 {
     if (!t || !tt_mem_writable(t, sizeof *t)) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;
@@ -6155,7 +6155,7 @@ static WINAPI DWORD tt_ConvertRemoteInterfaceLuidToIndex(const WCHAR *server, co
 
 /* ================================================================== Remaining iphlpapi exports (+118 -> 298/298) */
 
-static WINAPI TT_NOSP DWORD tt_ConvertStringToInterfacePhysicalAddress(const char *str, BYTE *addr)
+static WINAPI DWORD tt_ConvertStringToInterfacePhysicalAddress(const char *str, BYTE *addr)
 {
     if (!str || !addr || !tt_mem_writable(addr, 6)) return ERR_INVALID_PARAMETER;
     std::string snap;
@@ -6473,28 +6473,28 @@ static WINAPI DWORD tt_InternalGetIpNetTable(void **tbl, HANDLE heap, DWORD flag
 static WINAPI DWORD tt_InternalGetMulticastIpAddressTable(DWORD store, DWORD family, void **tbl) { (void)store; return tt_GetMulticastIpAddressTable((USHORT)family, tbl); }
 static WINAPI DWORD tt_InternalGetUnicastIpAddressTable(DWORD store, DWORD family, void **tbl) { (void)store; return tt_GetUnicastIpAddressTable((USHORT)family, tbl); }
 static WINAPI DWORD tt_InternalGetTcpTable(void **tbl, HANDLE heap, DWORD flags) { return tt_AllocateAndGetTcpTableFromStack(tbl, FALSE, heap, flags); }
-static WINAPI TT_NOSP DWORD tt_InternalGetTcpTable2(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetTcpTable2(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcpTable2(b, s, FALSE); }); }
 static WINAPI DWORD tt_InternalGetTcpTableEx(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, FALSE, AF_INET, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0); }); }
-static WINAPI TT_NOSP DWORD tt_InternalGetTcpTableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetTcpTableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, FALSE, AF_INET, 8 /* TCP_TABLE_OWNER_MODULE_ALL */, 0); }); }
 static WINAPI DWORD tt_InternalGetTcpTableWithOwnerPid(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, FALSE, AF_INET, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0); }); }
-static WINAPI TT_NOSP DWORD tt_InternalGetTcp6Table2(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetTcp6Table2(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcp6Table2(b, s, FALSE); }); }
 static WINAPI DWORD tt_InternalGetTcp6TableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, FALSE, WS_AF_INET6, 8 /* TCP_TABLE_OWNER_MODULE_ALL */, 0); }); }
-static WINAPI TT_NOSP DWORD tt_InternalGetTcp6TableWithOwnerPid(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetTcp6TableWithOwnerPid(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, FALSE, WS_AF_INET6, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0); }); }
 static WINAPI DWORD tt_InternalGetUdpTable(void **tbl, HANDLE heap, DWORD flags) { return tt_AllocateAndGetUdpTableFromStack(tbl, FALSE, heap, flags); }
 static WINAPI DWORD tt_InternalGetUdpTableEx(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedUdpTable(b, s, FALSE, AF_INET, 1 /* UDP_TABLE_OWNER_PID */, 0); }); }
-static WINAPI TT_NOSP DWORD tt_InternalGetUdpTableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetUdpTableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedUdpTable(b, s, FALSE, AF_INET, 2 /* UDP_TABLE_OWNER_MODULE */, 0); }); }
 static WINAPI DWORD tt_InternalGetUdpTableWithOwnerPid(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedUdpTable(b, s, FALSE, AF_INET, 1 /* UDP_TABLE_OWNER_PID */, 0); }); }
-static WINAPI TT_NOSP DWORD tt_InternalGetUdp6TableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetUdp6TableWithOwnerModule(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedUdpTable(b, s, FALSE, WS_AF_INET6, 2 /* UDP_TABLE_OWNER_MODULE */, 0); }); }
 static WINAPI DWORD tt_InternalGetUdp6TableWithOwnerPid(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedUdpTable(b, s, FALSE, WS_AF_INET6, 1 /* UDP_TABLE_OWNER_PID */, 0); }); }
@@ -7078,7 +7078,7 @@ static WINAPI DWORD tt_DeleteFlVirtualInterface(const void *row)
     return (g_fl_vifs && g_fl_vifs->erase(luid) > 0) ? NO_ERROR_ : 1168u /* ERROR_NOT_FOUND */;
 }
 static WINAPI DWORD tt_SetFlVirtualInterface(const void *row) { return tt_CreateFlVirtualInterface(row); }
-static WINAPI TT_NOSP DWORD tt_GetFlVirtualInterface(void *row)
+static WINAPI DWORD tt_GetFlVirtualInterface(void *row)
 {
     uint64_t luid = 0;
     if (!row || !tt_mem_writable(row, 64) || !tt_peek_copy(&luid, row, 8)) return ERR_INVALID_PARAMETER;
@@ -7110,11 +7110,11 @@ static WINAPI DWORD tt_InternalCreateOrRefIpForwardEntry2(DWORD store, void *row
 {
     return tt_InternalCreateIpForwardEntry2(store, row);
 }
-static WINAPI TT_NOSP DWORD tt_InternalGetBoundTcpEndpointTable(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetBoundTcpEndpointTable(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcpTable2(b, s, TRUE); }); }
 static WINAPI DWORD tt_InternalGetBoundTcp6EndpointTable(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcp6Table2(b, s, TRUE); }); }
-static WINAPI TT_NOSP DWORD tt_InternalGetUdpTable2(void **tbl, HANDLE heap, DWORD flags)
+static WINAPI DWORD tt_InternalGetUdpTable2(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdpTable(b, s, TRUE); }); }
 static WINAPI DWORD tt_InternalGetUdp6Table2(void **tbl, HANDLE heap, DWORD flags)
 { return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdp6Table(b, s, TRUE); }); }

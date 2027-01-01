@@ -391,7 +391,7 @@ static WINAPI TT_NOSP HRESULT tt_GetThemeBool(HANDLE hTheme, int iPartId, int iS
     }
 }
 
-static WINAPI TT_NOSP HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPCWSTR pszPropertyName, LPWSTR pszValueBuff, int cchMaxValChars)
+static WINAPI HRESULT tt_GetThemeDocumentationProperty(LPCWSTR pszThemeName, LPCWSTR pszPropertyName, LPWSTR pszValueBuff, int cchMaxValChars)
 {
     if (!pszThemeName || !pszPropertyName || !pszValueBuff) return UX_E_POINTER;
     size_t tlen = 0, plen = 0;
@@ -1033,7 +1033,7 @@ static const WCHAR k_imm_name2[] = { 'S','y','s','t','e','m','A','c','c','e','n'
 static const WCHAR *const k_imm_names[] = { k_imm_name0, k_imm_name1, k_imm_name2 };
 
 static WINAPI DWORD tt_uxtheme_ord94_GetImmersiveColorSetCount(void) { return 50u; }
-static WINAPI TT_NOSP UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const WCHAR *name)
+static WINAPI UINT tt_uxtheme_ord96_GetImmersiveColorTypeFromName(const WCHAR *name)
 {
     size_t len = 0;
     if (!name || !ux_peek_wstr_len(name, 256, &len) || len < 9 || len >= 256) return ~0u;

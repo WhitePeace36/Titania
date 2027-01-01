@@ -27,7 +27,6 @@ typedef HANDLE HKEY;
 namespace {
 
 constexpr unsigned MAX_PATH_ = 260;
-constexpr size_t MAX_DIFX_STR = 32768;
 
 constexpr DWORD ERR_SUCCESS = 0;
 constexpr DWORD ERR_FILE_NOT_FOUND = 2;
@@ -90,13 +89,13 @@ TT_DEFINE_CACHED_DLL_API(sp, "setupapi")
 
 bool probe_wstr(const WCHAR *s, ustr &out)
 {
-    return tt_read_guest_wstr(s, out, MAX_DIFX_STR, true);
+    return tt_peek_guest_wstr(s, out, true);
 }
 
 bool probe_astr(const char *s, ustr &out)
 {
     std::string a;
-    if (!tt_read_guest_astr(s, a, MAX_DIFX_STR, true)) { out.clear(); return false; }
+    if (!tt_peek_guest_astr(s, a, true)) { out.clear(); return false; }
     out = s ? ansi_to_u16(a.c_str()) : ustr();
     return true;
 }

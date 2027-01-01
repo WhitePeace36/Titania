@@ -657,7 +657,7 @@ static WINAPI DWORD tt_GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
     if (!tt_poke_copy(buf, tmp, (size_t)(need + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_NOACCESS, 0);
     return need;
 }
-static WINAPI TT_NOSP DWORD tt_GetLogicalDriveStringsA(DWORD len, char *buf)
+static WINAPI DWORD tt_GetLogicalDriveStringsA(DWORD len, char *buf)
 {
     WCHAR w[26 * 4 + 1]; DWORD n = tt_GetLogicalDriveStringsW(sizeof w / 2, w);
     if (len < n + 1) return n + 1;
@@ -894,7 +894,7 @@ static WINAPI DWORD tt_SearchPathA(const char *path, const char *file, const cha
 /* NeedCurrentDirectoryForExePath: whether CreateProcess/SearchPath may look in the current directory
  * for this executable name: always for names with a backslash, otherwise unless the
  * NoDefaultCurrentDirectoryInExePath variable exists (Node's child_process asks) */
-static WINAPI TT_NOSP BOOL tt_NeedCurrentDirectoryForExePathW(const WCHAR *name)
+static WINAPI BOOL tt_NeedCurrentDirectoryForExePathW(const WCHAR *name)
 {
     typedef DWORD (WINAPI *gev_fn)(const WCHAR *, WCHAR *, DWORD);
     K32(gev, gev_fn, "GetEnvironmentVariableW");
@@ -1900,7 +1900,7 @@ static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self, DWORD 
 }
 }   /* namespace */
 
-static WINAPI TT_NOSP DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flags, HANDLE *out)
+static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flags, HANDLE *out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     { HANDLE z = NULL; if (!tt_poke_copy(out, &z, sizeof z)) return ERROR_NOACCESS; }
@@ -3033,7 +3033,7 @@ static WINAPI TT_NOSP BOOL tt_Process32NextW(HANDLE h, PROCESSENTRY32W_ *pe)
     return TRUE;
 }
 static WINAPI BOOL tt_Process32FirstW(HANDLE h, PROCESSENTRY32W_ *pe) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->pi = 0; return tt_Process32NextW(h, pe); }
-static WINAPI TT_NOSP BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
+static WINAPI BOOL tt_Process32Next(HANDLE h, PROCESSENTRY32_ *pe)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -3070,7 +3070,7 @@ static WINAPI TT_NOSP BOOL tt_Module32NextW(HANDLE h, MODULEENTRY32W_ *me)
     return TRUE;
 }
 static WINAPI BOOL tt_Module32FirstW(HANDLE h, MODULEENTRY32W_ *me) { tt::Ref r; snapshot *s = snap(h, r); if (s) s->mi = 0; return tt_Module32NextW(h, me); }
-static WINAPI TT_NOSP BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
+static WINAPI BOOL tt_Module32Next(HANDLE h, MODULEENTRY32_ *me)
 {
     tt::Ref r; snapshot *s = snap(h, r);
     if (!s) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
@@ -7235,7 +7235,7 @@ static __attribute__((noinline)) WINAPI void *resolve_nt_create_thread_ex(void *
     return TT_BUILTIN_CACHED("ntdll", "NtCreateThreadEx");
 }
 /* Current or another same-architecture Titania process (via NtCreateThreadEx -> hbroker). */
-static WINAPI TT_NOSP HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
+static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
 {
     bool has_gaff = false;
     GROUP_AFFINITY_ gaff = {};
@@ -8437,7 +8437,7 @@ static WINAPI BOOL tt_DeleteProfileA(const char *lpSidString, const char *lpProf
     if (!lpSidString || !tt_mem_readable(lpSidString, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI TT_NOSP LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName(void *psidAppContainerSid,
+static WINAPI LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName(void *psidAppContainerSid,
     const WCHAR *pszRestrictedAppContainerName, void **ppsidRestrictedAppContainerSid)
 {
     if (!ppsidRestrictedAppContainerSid || !tt_mem_writable(ppsidRestrictedAppContainerSid, sizeof(void *)) ||

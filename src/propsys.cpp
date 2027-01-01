@@ -7400,7 +7400,7 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadPropertyKey(IPropertyBag_ps *bag, con
     if (hr < 0) return hr;
     return tt_PSPropertyKeyFromString(buf, val);
 }
-static WINAPI TT_NOSP HRESULT tt_PSPropertyBag_WritePropertyKey(IPropertyBag_ps *bag, const WCHAR *name, const PROPERTYKEY *val)
+static WINAPI HRESULT tt_PSPropertyBag_WritePropertyKey(IPropertyBag_ps *bag, const WCHAR *name, const PROPERTYKEY *val)
 {
     if (!val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
     WCHAR buf[128] = {};

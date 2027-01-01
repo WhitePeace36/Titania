@@ -2741,7 +2741,7 @@ static WINAPI TT_NOSP void tt_enum_from_ndr(RPC_MESSAGE_ *msg, unsigned int *tar
 }
 static WINAPI TT_NOSP void tt_float_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 4, 4); }
 static WINAPI TT_NOSP void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target) { scalar_from_ndr(msg, target, 8, 8); }
-static WINAPI TT_NOSP void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr, size_t elem)
+static WINAPI void array_from_ndr_impl(RPC_MESSAGE_ *msg, ULONG lo, ULONG hi, void *arr, size_t elem)
 {
     if (!msg || !arr || hi <= lo || !tt_mem_writable(&msg->Buffer, sizeof(msg->Buffer))) return;
     void *raw_buf = nullptr;
@@ -4731,7 +4731,7 @@ bool g_dedicated_thread_pool = false;
 bool g_disable_exc_filter = false;
 GUID g_dcom_app_id = {};
 }
-static WINAPI TT_NOSP LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if, void *ep_arr, ULONG num_ep,
+static WINAPI LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if, void *ep_arr, ULONG num_ep,
     ULONG idle_period, void *idle_cb, void *idle_ctx, void **out_group)
 {
     (void)if_arr; (void)ep_arr; (void)idle_period;
@@ -5308,7 +5308,7 @@ static WINAPI LONG tt_I_RpcSystemHandleTypeSpecificWork(void *handle, BYTE actua
     return RPC_S_OK_LOCAL;
 }
 static WINAPI LONG tt_I_RpcFwThisIsTheManager(void) { return RPC_S_OK_LOCAL; }
-static WINAPI TT_NOSP LONG tt_I_RpcGetDefaultSD(void **ppSD)
+static WINAPI LONG tt_I_RpcGetDefaultSD(void **ppSD)
 {
     void *nul = nullptr;
     if (!ppSD || !tt_probe_poke_copy(ppSD, &nul, sizeof nul)) return RPC_S_INVALID_ARG;

@@ -1649,7 +1649,7 @@ static WINAPI int nsp_remove_class(WS_GUID *prov, WS_GUID *id)
 { if (!nsp_ours(prov)) return SOCKET_ERROR; set_wsa(id ? WSATYPE_NOT_FOUND : WSAEINVAL); return SOCKET_ERROR; }
 static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wide);
 /* the class asked for comes in lpServiceClassInfo->lpServiceClassId; the answer replaces it */
-static WINAPI TT_NOSP int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
+static WINAPI int nsp_get_class_info(WS_GUID *prov, DWORD *len, void *info)
 {
     if (!nsp_ours(prov)) return SOCKET_ERROR;
     if (!len || !info || !user_readable(info, sizeof(WS_GUID *))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -1743,7 +1743,7 @@ static WINAPI int wsp_string_to_address(WCHAR *str, int af, void *pi, void *a, i
 { return wsp_ret(WSP_TO(WSAStringToAddressW, int (WINAPI *)(WCHAR *, int, void *, void *, int *))(str, af, pi, a, l), err); }
 typedef struct { WORD wVersion, wHighVersion; WCHAR szDescription[256]; } WS_WSPDATA;
 typedef struct { void *fn[15]; } WS_WSPUPCALLTABLE;   /* passed by value */
-static WINAPI TT_NOSP int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_INFOW_ *pi, WS_WSPUPCALLTABLE upcalls, void **table)
+static WINAPI int tt_WSPStartup(WORD ver, WS_WSPDATA *data, WSAPROTOCOL_INFOW_ *pi, WS_WSPUPCALLTABLE upcalls, void **table)
 {
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     (void)upcalls;   /* the sockets are file handles: nothing to create or post through ws2_32 */

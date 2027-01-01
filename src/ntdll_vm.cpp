@@ -1173,7 +1173,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_map_view_fail_ms(HANDLE
         TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
                  sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
 }
-static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_map_view_of_section_ms(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
+static WINAPI __attribute__((noinline)) NTSTATUS nt_map_view_of_section_ms(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
                                                                                    const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot, const void *ra)
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
@@ -1323,7 +1323,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_unmap_view_fail_ms(HAND
     if (tt_trace_budget(&unmap_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSection failures"))
         TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
 }
-static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_unmap_view_of_section_ms(HANDLE process, void *addr)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_unmap_view_of_section_ms(HANDLE process, void *addr)
 {
     NTSTATUS st = (process == (HANDLE)(LONG_PTR)-1)
         ? (tt_unmap_view_local(addr, false) ? ST_SUCCESS : tt_memory_unmap_refused(addr))
@@ -1351,7 +1351,7 @@ static WINAPI __attribute__((noinline, cold)) void trace_unmap_view_ex_fail_ms(H
     if (tt_trace_budget(&unmapex_fail_n[(unsigned)st % 64u], "NtUnmapViewOfSectionEx failures"))
         TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
 }
-static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS nt_unmap_view_of_section_ex_ms(HANDLE process, void *addr, ULONG flags)
+static WINAPI __attribute__((noinline)) NTSTATUS nt_unmap_view_of_section_ex_ms(HANDLE process, void *addr, ULONG flags)
 {
     NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER
                 : (flags & 2u) ? unmap_view_preserve(process, addr)

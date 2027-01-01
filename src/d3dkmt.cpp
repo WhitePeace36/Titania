@@ -2733,29 +2733,6 @@ static NTSTATUS kmt_validate_process(HANDLE h, bool require_query_info)
     return KMT_STATUS_SUCCESS;
 }
 
-/* Safely copy a NUL-terminated UTF-16 string from guest memory up to max_chars WCHARs
- * without faulting, probing page-by-page with tt_mem_readable. */
-static NTSTATUS kmt_read_wstr(const WCHAR *src, WCHAR *dst, size_t max_chars, size_t *out_len)
-{
-    if (!src) return KMT_STATUS_INVALID_PARAMETER;
-    uintptr_t a = (uintptr_t)src, ok_end = a;
-    size_t n = 0;
-    for (; n < max_chars; n++, a += sizeof(WCHAR)) {
-        if (a + sizeof(WCHAR) < a) return KMT_STATUS_INVALID_PARAMETER;
-        if (a + sizeof(WCHAR) > ok_end) {
-            uintptr_t pg_end = ((a + sizeof(WCHAR) - 1) | 4095u) + 1;
-            size_t probe = (pg_end > a) ? (pg_end - a) : sizeof(WCHAR);
-            if (!tt_mem_readable((const void *)a, probe)) return KMT_STATUS_INVALID_PARAMETER;
-            ok_end = pg_end ? pg_end : (a + probe);
-        }
-        WCHAR ch = 0;
-        if (!tt_peek_copy(&ch, (const void *)a, sizeof ch)) return KMT_STATUS_INVALID_PARAMETER;
-        dst[n] = ch;
-        if (!ch) { *out_len = n; return n ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER; }
-    }
-    return KMT_STATUS_INVALID_PARAMETER;
-}
-
 /* ---- adapter enumeration & open/close ---- */
 
 static NTSTATUS kmt_enum_adapters2_core(KMT_ENUMADAPTERS2 &d, std::vector<KMT_ADAPTERINFO> &out)
@@ -2992,12 +2969,14 @@ static WINAPI NTSTATUS tt_D3DKMTOpenAdapterFromDeviceName(void *p)
     if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
     if (!d.pDeviceName) return KMT_STATUS_INVALID_PARAMETER;
 
-    WCHAR wbuf[1025];
-    size_t wlen = 0;
-    if (NTSTATUS st = kmt_read_wstr(d.pDeviceName, wbuf, 1024, &wlen)) return st;
-    wbuf[wlen] = 0;
+    std::u16string wdev;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(d.pDeviceName, wdev, false, &oom))
+        return oom ? KMT_STATUS_NO_MEMORY : KMT_STATUS_INVALID_PARAMETER;
+    if (wdev.empty()) return KMT_STATUS_INVALID_PARAMETER;
+    if (wdev.size() > (size_t)INT_MAX) return KMT_STATUS_NO_MEMORY;
 
-    char *u_raw = tt_w2u(wbuf, (int)wlen);
+    char *u_raw = tt_w2u((const WCHAR *)wdev.c_str(), (int)wdev.size());
     if (!u_raw) return KMT_STATUS_NO_MEMORY;
     std::unique_ptr<char, decltype(&free)> u_guard(u_raw, &free);
     size_t ulen = strlen(u_raw);
@@ -4206,7 +4185,7 @@ static WINAPI __attribute__((noinline, cold)) NTSTATUS kmt_query_video_memory_in
     return tt_poke_copy(p, d, sizeof *d) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
 }
 
-static WINAPI TT_NOSP NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
+static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)
 {
     NTSTATUS pst = 0;
     if (__builtin_expect(!p || !tt_probe_write_range(p, sizeof(KMT_QUERYVIDEOMEMORYINFO), &pst), 0))

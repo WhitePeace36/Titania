@@ -7822,7 +7822,7 @@ static WINAPI BOOL tt_DnsStringToAddress(BYTE *addr, DWORD *addr_len, BOOL *is_v
     }
     return FALSE;
 }
-static WINAPI TT_NOSP WCHAR *tt_DnsWriteReverseNameStringForIpAddressW(WCHAR *buf, DWORD ip4)
+static WINAPI WCHAR *tt_DnsWriteReverseNameStringForIpAddressW(WCHAR *buf, DWORD ip4)
 {
     if (!buf || !tt_mem_writable(buf, 32 * sizeof(WCHAR))) return nullptr;
     char tmp[64] = {};
@@ -9508,7 +9508,7 @@ static WINAPI TT_NOSP void tt_Dns_InitializeMsgBuf(DnsMsgBuf_ *m)
     (void)tt_probe_poke_copy(&m->fSwapped, &zero_sw, sizeof zero_sw);
     (void)tt_poke_zero(m->MessageHead, sizeof m->MessageHead);
 }
-static WINAPI TT_NOSP void tt_Dns_InitializeMsgRemoteSockaddr(DnsMsgBuf_ *m, const void *sa)
+static WINAPI void tt_Dns_InitializeMsgRemoteSockaddr(DnsMsgBuf_ *m, const void *sa)
 {
     uint8_t sa_snap[16];
     if (!m || !sa || !tt_mem_writable(m->RemoteAddr, 32) || !tt_probe_peek_copy(sa_snap, sa, sizeof sa_snap)) return;
@@ -9649,14 +9649,14 @@ static WINAPI BYTE *tt_Dns_SkipToRecord(const BYTE *hdr, const BYTE *end, DWORD 
     }
     return (BYTE *)p;
 }
-static WINAPI TT_NOSP BYTE *tt_Dns_ReadRecordStructureFromPacket(const BYTE *pos, const BYTE *end, void *rr)
+static WINAPI BYTE *tt_Dns_ReadRecordStructureFromPacket(const BYTE *pos, const BYTE *end, void *rr)
 {
     if (!pos || !end || pos > end || (size_t)(end - pos) < 10u || !rr) return nullptr;
     BYTE tmp[10];
     if (!tt_probe_peek_copy(tmp, pos, 10) || !tt_probe_poke_copy(rr, tmp, 10)) return nullptr;
     return (BYTE *)(pos + 10);
 }
-static WINAPI TT_NOSP BYTE *tt_Dns_WriteRecordStructureToPacketEx(BYTE *pos, WORD type, WORD cls, DWORD ttl, WORD rdlen)
+static WINAPI BYTE *tt_Dns_WriteRecordStructureToPacketEx(BYTE *pos, WORD type, WORD cls, DWORD ttl, WORD rdlen)
 {
     if (!pos) return nullptr;
     BYTE tmp[10];

@@ -1501,9 +1501,9 @@ struct PvcStack {
 static thread_local PvcStack g_pvc_stack;
 static thread_local ULONG_PTR g_pvc_next_cookie = 1;
 
-static bool pvc_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 512)
+static bool pvc_read_wstr(const WCHAR *s, std::u16string &out)
 {
-    return tt_read_guest_wstr(s, out, max_cch);
+    return tt_peek_guest_wstr(s, out);
 }
 
 static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *packageFamilyName, HANDLE *context)
@@ -1822,7 +1822,7 @@ static WINAPI DWORD tt_DuplicateEncryptionInfoFileExt(const WCHAR *src, const WC
                                                       DWORD attr, const void *sa)
 {
     std::u16string s1, s2;
-    if (!pvc_read_wstr(src, s1, 4096) || !pvc_read_wstr(dst, s2, 4096)) return ERROR_INVALID_PARAMETER;
+    if (!pvc_read_wstr(src, s1) || !pvc_read_wstr(dst, s2)) return ERROR_INVALID_PARAMETER;
     static void *slot_;
     auto fn = (DWORD (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, DWORD, const void *))
         tt_cached_builtin(&slot_, "advapi32", "DuplicateEncryptionInfoFile");
@@ -1835,10 +1835,9 @@ static WINAPI DWORD tt_DuplicateEncryptionInfoFileExt(const WCHAR *src, const WC
 
 static WINAPI DWORD tt_GetEncryptedFileVersionExt(const WCHAR *file, DWORD *version)
 {
-    if (!version || !tt_mem_writable(version, sizeof(*version))) return ERROR_INVALID_PARAMETER;
-    *version = 0;
+    if (!version || !tt_poke(version, (DWORD)0)) return ERROR_INVALID_PARAMETER;
     std::u16string s;
-    if (!pvc_read_wstr(file, s, 4096) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!pvc_read_wstr(file, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     static void *gfa_slot_;
     auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&gfa_slot_, "kernel32", "GetFileAttributesW");
     if (gfa && gfa(file) == 0xFFFFFFFFu) return ERROR_FILE_NOT_FOUND;

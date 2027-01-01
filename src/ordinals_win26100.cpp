@@ -502,7 +502,7 @@ static bool ppc_find(const std::u16string &cand, DWORD flags, std::u16string &ou
 static WINAPI LONG ord_s32_PathProcessCommand(const WCHAR *src, WCHAR *buf, int cch, DWORD flags)
 {
     std::u16string snap;
-    if (!src || !tt_read_guest_wstr(src, snap, 0x8000)) return -1;
+    if (!src || !tt_peek_guest_wstr(src, snap)) return -1;
     const WCHAR *s = (const WCHAR *)snap.c_str();
     while (*s == ' ') s++;
     std::u16string prog, cand;

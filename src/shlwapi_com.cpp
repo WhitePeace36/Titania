@@ -208,7 +208,7 @@ static WINAPI HRESULT tt_IUnknown_QueryServiceForWebBrowserApp(IUnknown *obj, co
 {
     return tt_IUnknown_QueryService(obj, &IID_IWebBrowserApp_, iid, out);
 }
-static WINAPI TT_NOSP HRESULT tt_IUnknown_QueryServiceExec(IUnknown *obj, const GUID *sid, const GUID *group, DWORD id, DWORD opt, VARIANT *in, VARIANT *out)
+static WINAPI HRESULT tt_IUnknown_QueryServiceExec(IUnknown *obj, const GUID *sid, const GUID *group, DWORD id, DWORD opt, VARIANT *in, VARIANT *out)
 {
     void *t = nullptr;
     HRESULT hr = tt_IUnknown_QueryService(obj, sid, &IID_IOleCommandTarget_, &t);
@@ -219,7 +219,7 @@ static WINAPI TT_NOSP HRESULT tt_IUnknown_QueryServiceExec(IUnknown *obj, const 
     return call<HRESULT>(t, 4 /* Exec */, group, id, opt, in, out);
 }
 /* IUnknown_ProfferService: offer a service provider (or revoke the cookie's when it is NULL) */
-static WINAPI TT_NOSP HRESULT tt_IUnknown_ProfferService(IUnknown *obj, const GUID *sid, IUnknown *provider, DWORD *cookie)
+static WINAPI HRESULT tt_IUnknown_ProfferService(IUnknown *obj, const GUID *sid, IUnknown *provider, DWORD *cookie)
 {
     void *ps = nullptr;
     /* no object: E_FAIL from the service query, whatever the other arguments (Wine's ordinal.c) */
@@ -260,7 +260,7 @@ static WINAPI TT_NOSP HRESULT tt_IUnknown_GetWindow(IUnknown *obj, HWND *out)
     return E_FAIL;
 }
 /* IUnknown_EnableModeless: the first of these interfaces the object has, at its EnableModeless slot */
-static WINAPI TT_NOSP HRESULT tt_IUnknown_EnableModeless(IUnknown *obj, BOOL enable)
+static WINAPI HRESULT tt_IUnknown_EnableModeless(IUnknown *obj, BOOL enable)
 {
     if (!tt_probe_com_iface(obj, 3, true)) return E_FAIL;
     static const struct { const GUID *iid; int slot; } t[] = {
@@ -299,12 +299,12 @@ static WINAPI TT_NOSP HRESULT tt_IUnknown_GetClassID(IUnknown *obj, GUID *clsid)
     refs.hold(p, release_safe);
     return tt_probe_com_iface(p, 4, true) ? call<HRESULT>(p, 3 /* GetClassID */, clsid) : E_FAIL;
 }
-static WINAPI TT_NOSP HRESULT tt_IUnknown_Exec(IUnknown *obj, const GUID *group, DWORD id, DWORD opt, VARIANT *in, VARIANT *out)
+static WINAPI HRESULT tt_IUnknown_Exec(IUnknown *obj, const GUID *group, DWORD id, DWORD opt, VARIANT *in, VARIANT *out)
 {
     if (!obj) return E_FAIL;
     return qi_call(obj, IID_IOleCommandTarget_, 4 /* Exec */, group, id, opt, in, out);
 }
-static WINAPI TT_NOSP HRESULT tt_IUnknown_QueryStatus(IUnknown *obj, const GUID *group, ULONG n, void *cmds, void *text)
+static WINAPI HRESULT tt_IUnknown_QueryStatus(IUnknown *obj, const GUID *group, ULONG n, void *cmds, void *text)
 {
     if (!obj) return E_FAIL;
     return qi_call(obj, IID_IOleCommandTarget_, 3 /* QueryStatus */, group, n, cmds, text);
@@ -391,7 +391,7 @@ static WINAPI void tt_SHWeakReleaseInterface(IUnknown *outer, IUnknown **inner)
 }
 
 /* connection points */
-static WINAPI TT_NOSP HRESULT tt_ConnectToConnectionPoint(IUnknown *sink, const GUID *iid, BOOL connect, IUnknown *container, DWORD *cookie, void **out)
+static WINAPI HRESULT tt_ConnectToConnectionPoint(IUnknown *sink, const GUID *iid, BOOL connect, IUnknown *container, DWORD *cookie, void **out)
 {
     if (out) {
         if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -415,7 +415,7 @@ static WINAPI TT_NOSP HRESULT tt_ConnectToConnectionPoint(IUnknown *sink, const 
     }
     return hr;
 }
-static WINAPI TT_NOSP HRESULT tt_IConnectionPoint_SimpleInvoke(void *point, DISPID id, DISPPARAMS *params)
+static WINAPI HRESULT tt_IConnectionPoint_SimpleInvoke(void *point, DISPID id, DISPPARAMS *params)
 {
     if (!tt_probe_com_iface(point, 4, true)) return E_INVALIDARG;
     if (params && !tt_mem_readable(params, sizeof(*params))) return E_INVALIDARG;
@@ -425,7 +425,7 @@ static WINAPI TT_NOSP HRESULT tt_IConnectionPoint_SimpleInvoke(void *point, DISP
 }
 /* IConnectionPoint_InvokeWithCancel (#283): SimpleInvoke that stops once *cancel turns TRUE (a sink
  * sets it through the BOOL* the caller also handed it in the parameters) */
-static WINAPI TT_NOSP HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID id, DISPPARAMS *params, BOOL *cancel, void **cancel_obj)
+static WINAPI HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID id, DISPPARAMS *params, BOOL *cancel, void **cancel_obj)
 {
     (void)cancel_obj;
     if (!tt_probe_com_iface(point, 4, true)) return E_INVALIDARG;
@@ -450,7 +450,7 @@ static WINAPI HRESULT tt_IConnectionPoint_OnChanged(void *point, DISPID id)
         call<HRESULT>(s, 3 /* OnChanged */, id);
     });
 }
-static WINAPI TT_NOSP HRESULT tt_IUnknown_CPContainerOnChanged(IUnknown *container, DISPID id)
+static WINAPI HRESULT tt_IUnknown_CPContainerOnChanged(IUnknown *container, DISPID id)
 {
     if (!tt_probe_com_iface(container, 3, true)) return E_NOINTERFACE;
     void *point = nullptr;
@@ -644,13 +644,13 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadBOOL(IUnknown *bag, const WCHAR *name
     return hr;
 }
 /* #498: the value, or def when it cannot be read */
-static WINAPI TT_NOSP BOOL tt_SHPropertyBag_ReadBOOLOld(IUnknown *bag, const WCHAR *name, BOOL def)
+static WINAPI BOOL tt_SHPropertyBag_ReadBOOLOld(IUnknown *bag, const WCHAR *name, BOOL def)
 {
     BOOL b = FALSE;
     return failed(tt_SHPropertyBag_ReadBOOL(bag, name, &b)) ? def : b;
 }
 /* Delete: a VT_EMPTY write */
-static WINAPI TT_NOSP HRESULT tt_SHPropertyBag_Delete(IUnknown *bag, const WCHAR *name)
+static WINAPI HRESULT tt_SHPropertyBag_Delete(IUnknown *bag, const WCHAR *name)
 {
     if (!bag_ok(bag) || !name) return E_INVALIDARG;
     VARIANT v;
@@ -766,7 +766,7 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *na
     }
     return hr;
 }
-static WINAPI TT_NOSP HRESULT tt_SHPropertyBag_WriteStream(IUnknown *bag, const WCHAR *name, IUnknown *stm)
+static WINAPI HRESULT tt_SHPropertyBag_WriteStream(IUnknown *bag, const WCHAR *name, IUnknown *stm)
 {
     if (!bag_ok(bag) || !name || !stm) return E_INVALIDARG;
     VARIANT v;
@@ -828,7 +828,7 @@ static WINAPI HRESULT tt_SHPropertyBag_WriteRECTL(IUnknown *bag, const WCHAR *na
 /* SHSimulateDrop (#186): a drop without dragging. DragEnter with the effects allowed (link, move, copy unless
  * given); its HRESULT is ignored (Windows 11): when the target leaves an effect, Drop gets the caller's original
  * effects back and its HRESULT is returned, else DragLeave and TRUE (1). */
-static WINAPI TT_NOSP HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
+static WINAPI HRESULT tt_SHSimulateDrop(void *target, void *data, DWORD keys, const POINTL_ *pt, DWORD *effect)
 {
     if (!tt_probe_com_iface(target, 7, true)) return E_INVALIDARG;
     if (data && !tt_probe_com_iface(data, 3, true)) return E_INVALIDARG;
@@ -857,7 +857,7 @@ TT_GUID(IID_IRestrict_, 0xd12f26b1, 0xd90a, 0x11d0, 0x83, 0x0d, 0x00, 0xaa, 0x00
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 /* Windows 11 touches result before anything else (NULL faults) and answers E_NOTIMPL for a NULL object or
  * one without IServiceProvider; QueryService's failure comes back as is */
-static WINAPI TT_NOSP HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id, DWORD action, VARIANT *args, DWORD *result)
+static WINAPI HRESULT tt_IUnknown_HandleIRestrict(IUnknown *obj, const GUID *id, DWORD action, VARIANT *args, DWORD *result)
 {
     if (!result || !tt_mem_writable(result, sizeof *result)) {
         ULONG_PTR info[2] = { 1, (ULONG_PTR)result };
@@ -889,7 +889,7 @@ namespace {
 TT_GUID(IID_IQueryInfo_, 0x00021500, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IContextMenu_, 0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 }
-static WINAPI TT_NOSP HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
+static WINAPI HRESULT tt_SHIsExpandableFolder(void *folder, const void *pidl)
 {
     if (!tt_probe_com_iface(folder, 11, true) || !pidl || !tt_mem_readable(pidl, 2)) return E_INVALIDARG;
     void *qi = nullptr;
@@ -909,7 +909,7 @@ static WINAPI TT_NOSP HRESULT tt_SHIsExpandableFolder(void *folder, const void *
  * command's offset, as InvokeCommand takes it), or NULL: the menu's default item (CMF_DEFAULTONLY), whose menu ID
  * minus the first ID (1) is its offset (Wine passes the ID itself, one too high). No default item: E_FAIL. */
 namespace { struct CMINVOKECOMMANDINFO_ { DWORD cbSize, fMask; HWND hwnd; const char *verb, *params, *dir; int show; DWORD hotkey; HANDLE icon; }; }
-static WINAPI TT_NOSP HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pidl, const char *verb)
+static WINAPI HRESULT tt_SHInvokeCommand(HWND hwnd, void *folder, const void *pidl, const char *verb)
 {
     if (!tt_probe_com_iface(folder, 11, true)) return E_FAIL;
     if ((ULONG_PTR)verb >> 16 && !tt_peek_len(verb, nullptr)) return E_INVALIDARG;

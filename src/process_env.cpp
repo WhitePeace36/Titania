@@ -3233,7 +3233,7 @@ static bool peb_env_snapshot_locked(tt::TryBuf &out);
 static const WCHAR *peb_env_ptr_locked(void);
 
 /* Fault-safe bulk compare of guest WCHARs p[0..n) against host reference ref[0..n). */
-static WINAPI TT_NOSP __attribute__((noinline)) bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
+static WINAPI __attribute__((noinline)) bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
 {
     WCHAR chunk[512];
     size_t off = 0;
@@ -3338,7 +3338,7 @@ void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
     return env_set_wrlocked(name, nl, value, &fault);
 }
 
-static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out);
+static WINAPI bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out);
 
 /* returns malloc'd copy or NULL; reads live PEB->ProcessParameters->Environment first */
 char *tt_env_get(const char *name)
@@ -3843,7 +3843,7 @@ static WINAPI __attribute__((noinline)) bool env_peek_copy_ms(void *dst, const v
 /* Look up name in live PEB->ProcessParameters->Environment, in place: uses the version-tagged hash index when
  * PEB->Environment and EnvironmentVersion match, verifying live guest key bytes and reading live guest value bytes
  * via tt_peek_*, and falling back to full linear scan on any in-place guest edit or version mismatch. */
-static WINAPI TT_NOSP bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out)
+static WINAPI bool peb_env_get_w_sbo_locked(const WCHAR *name, size_t nl, WCHAR **val_out, WCHAR *sbuf, size_t scap, size_t *len_out)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = peb_params_locked();
     void *envp = nullptr;
@@ -4072,7 +4072,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_env_w_long_cold(LPCWSTR 
     if (w != vstack) free(w);
     return n;
 }
-static WINAPI TT_NOSP __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR kstack[128], vstack[256];

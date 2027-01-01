@@ -1617,8 +1617,8 @@ static WINAPI BOOL tt_SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx,
     if (st) { tt_set_last_error(st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED); return FALSE; }
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T mn, SIZE_T mx) { return tt_SetProcessWorkingSetSizeEx(h, mn, mx, 0); }
-static WINAPI TT_NOSP BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx) { DWORD f; return tt_GetProcessWorkingSetSizeEx(h, mn, mx, &f); }
+static WINAPI BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T mn, SIZE_T mx) { return tt_SetProcessWorkingSetSizeEx(h, mn, mx, 0); }
+static WINAPI BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx) { DWORD f; return tt_GetProcessWorkingSetSizeEx(h, mn, mx, &f); }
 
 /* ================================================================== number and currency formatting (en-US data) */
 

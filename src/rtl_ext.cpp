@@ -261,7 +261,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlUnicodeStringToInteger(const UNICODE_STRING
     return st;
 }
 static WINAPI NTSTATUS tt_RtlIntegerToChar(ULONG v, ULONG base, ULONG length, char *out) { return int_to_char(v, base, length, out); }
-static WINAPI TT_NOSP NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, ULONG length, char *out)
+static WINAPI NTSTATUS tt_RtlLargeIntegerToChar(const ULONGLONG *v, ULONG base, ULONG length, char *out)
 {
     ULONGLONG val = 0;
     NTSTATUS pst = 0;

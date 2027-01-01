@@ -3181,7 +3181,7 @@ static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *n
     return tt_user32::find_class_of(nw, instance, true, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
 }
 
-static WINAPI TT_NOSP INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *name)
+static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *name)
 {
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -3454,7 +3454,7 @@ static WINAPI ULONG tt_NtUserGetProcessDpiAwarenessContext(HANDLE process)
     return v;
 }
 
-static WINAPI TT_NOSP HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
+static WINAPI HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
 {
     if (!str || (uintptr_t)str > 0xFFFFu) return nullptr;
     W32_FN(HANDLE, "user32", GetPropW, HWND, const WCHAR *);
@@ -4066,7 +4066,7 @@ static WINAPI WORD tt_NtUserRegisterWindowMessage(UNICODE_STRING *name)
     return fn ? (WORD)fn(nw) : 0;
 }
 
-static WINAPI TT_NOSP HANDLE tt_NtUserRemoveProp(HWND hwnd, const WCHAR *str)
+static WINAPI HANDLE tt_NtUserRemoveProp(HWND hwnd, const WCHAR *str)
 {
     if (!str || (uintptr_t)str > 0xFFFFu) return nullptr;
     W32_FN(HANDLE, "user32", RemovePropW, HWND, const WCHAR *);
@@ -4222,7 +4222,7 @@ static WINAPI BOOL tt_NtUserSetProcessDpiAwarenessContext(ULONG awareness, ULONG
     return ok;
 }
 
-static WINAPI TT_NOSP BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
+static WINAPI BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
 {
     if (!str || (uintptr_t)str > 0xFFFFu) return FALSE;
     W32_FN(BOOL, "user32", SetPropW, HWND, const WCHAR *, HANDLE);

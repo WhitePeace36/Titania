@@ -1849,7 +1849,7 @@ static bool on_this_stack(uintptr_t a);
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
 #endif
-extern "C" WINAPI TT_NOSP __attribute__((noinline, cold)) void tt_pe_look(void)
+extern "C" WINAPI __attribute__((noinline, cold)) void tt_pe_look(void)
 {
     alignas(16) CONTEXT set;
     alignas(16) uint8_t ymmh[256];

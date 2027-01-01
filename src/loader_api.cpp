@@ -3339,7 +3339,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_module_file_name_w_heap_
     free(heap_path);
     return r;
 }
-static WINAPI TT_NOSP __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
+static WINAPI __attribute__((noinline)) DWORD get_module_file_name_w_ms(HMODULE h, LPWSTR buf, DWORD size)
 {
     /* Win11 26100 (S121-LC-43): validate hModule before checking size == 0; NULL resolves via live PEB->ImageBaseAddress */
     void *target = (void *)h;
@@ -4245,7 +4245,7 @@ static WCHAR *res_id_w(LPCSTR id, bool *faulted)
     return tt_acp2w(id, -1);
 }
 static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
-static WINAPI TT_NOSP BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
+static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
 {
     enum_a_ctx c = { fn, p, false, false };
     BOOL r = tt_EnumResourceTypesW(h, fn ? types_a_thunk : nullptr, (LONG_PTR)&c);

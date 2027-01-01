@@ -2892,9 +2892,9 @@ namespace {
 using HRESULT_W705 = LONG;
 static constexpr DWORD ERR_GEN_FAILURE_W705 = 31u;
 
-static bool kb_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 32768)
+static bool kb_read_wstr_w705(const WCHAR *s, std::u16string &out)
 {
-    return tt_read_guest_wstr(s, out, max_cch);
+    return tt_peek_guest_wstr(s, out);
 }
 
 /* ---- 1. Real in-process Windows IoRing engine (15 shared APIs) ---- */
@@ -4056,7 +4056,7 @@ static WINAPI HRESULT_W705 tt_WerUnregisterAdditionalProcess(DWORD pid)
 static WINAPI HRESULT_W705 tt_WerRegisterAppLocalDump(const WCHAR *localPath)
 {
     std::u16string s;
-    if (!kb_read_wstr_w705(localPath, s, 32768) || s.empty()) return (HRESULT_W705)0x80070057;
+    if (!kb_read_wstr_w705(localPath, s) || s.empty()) return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_wer_extra_lock);
     g_wer_local_dump = std::move(s);
     pthread_mutex_unlock(&g_wer_extra_lock);

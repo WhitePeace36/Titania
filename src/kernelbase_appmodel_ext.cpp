@@ -3135,14 +3135,14 @@ using INT32 = int32_t;
 static constexpr LONG ERR_APPMODEL_NO_PKG = 15700; /* APPMODEL_ERROR_NO_PACKAGE */
 static constexpr LONG ERR_NOT_FOUND_AM = 1168;
 
-static bool am_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 1024)
+static bool am_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = SIZE_MAX)
 {
-    return tt_read_guest_wstr(s, out, max_cch);
+    return max_cch == SIZE_MAX ? tt_peek_guest_wstr(s, out) : tt_read_guest_wstr(s, out, max_cch);
 }
 
-static bool am_read_astr(const char *s, std::string &out, size_t max_cch = 1024)
+static bool am_read_astr(const char *s, std::string &out, size_t max_cch = SIZE_MAX)
 {
-    return tt_read_guest_astr(s, out, max_cch);
+    return max_cch == SIZE_MAX ? tt_peek_guest_astr(s, out) : tt_read_guest_astr(s, out, max_cch);
 }
 
 static std::u16string am_ascii_to_u16(const std::string &s)
@@ -3306,10 +3306,10 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHA
     if (!depIdOut || !tt_mem_writable(depIdOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
     *depIdOut = nullptr;
     std::u16string fam;
-    if (!am_read_wstr(pkgFamilyName, fam, 256)) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(pkgFamilyName, fam)) return (HRESULT_W705)0x80070057;
     if (lifetimeKind == 1 || lifetimeKind == 2) {
         std::u16string artifact;
-        if (!am_read_wstr(lifetimeArtifact, artifact, 32768)) return (HRESULT_W705)0x80070057;
+        if (!am_read_wstr(lifetimeArtifact, artifact)) return (HRESULT_W705)0x80070057;
         if (!am_artifact_exists(lifetimeKind, artifact)) return (HRESULT_W705)0x8007078B;   /* HRESULT_FROM_WIN32(ERROR_CONTEXT_EXPIRED) */
     }
     std::u16string full = fam + u"_1.0.0.0_neutral__0000000000000", name, pid;
@@ -3372,7 +3372,7 @@ static WINAPI HRESULT_W705 tt_TryCreatePackageDependency2(HANDLE user, const WCH
 static WINAPI HRESULT_W705 tt_DeletePackageDependency(const WCHAR *depId)
 {
     std::u16string id;
-    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     tt::ScopedLock lk(g_pkgdep_lock);
     g_pkgdeps.erase(id);
     return 0;
@@ -3389,7 +3389,7 @@ static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 ran
         if (!tt_probe_poke_copy(pkgFullNameOut, &zw, sizeof zw)) return (HRESULT_W705)0x80070057;
     }
     std::u16string id;
-    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     std::u16string fn, fn_ctx;
     uintptr_t k = 0;
     {
@@ -3455,7 +3455,7 @@ static WINAPI HRESULT_W705 tt_GetResolvedPackageFullNameForPackageDependency(con
     if (!pkgFullNameOut || !tt_mem_writable(pkgFullNameOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
     *pkgFullNameOut = nullptr;
     std::u16string id;
-    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     std::u16string fn;
     {
         tt::ScopedLock lk(g_pkgdep_lock);
@@ -3503,7 +3503,7 @@ static WINAPI HRESULT_W705 tt_AddDependencyToProcessPackageGraph(const WCHAR *pk
 {
     (void)rank; (void)flags; (void)reserved;
     std::u16string fn;
-    if (!am_read_wstr(pkgFullName, fn, 256) || fn.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(pkgFullName, fn) || fn.empty()) return (HRESULT_W705)0x80070057;
     g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
     return 0;
 }
@@ -3511,7 +3511,7 @@ static WINAPI HRESULT_W705 tt_AddDependencyToProcessPackageGraph(const WCHAR *pk
 static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCHAR *depId, UINT32 count, const WCHAR *const *aliases)
 {
     std::u16string id;
-    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     if (count && !tt_probe_read_array(aliases, count, sizeof(WCHAR *)))
         return (HRESULT_W705)0x80070057;
     std::vector<std::u16string> parsed;
@@ -3519,7 +3519,7 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
         const WCHAR *ptr = nullptr;
         if (!tt_probe_read_val(&aliases[i], &ptr)) return (HRESULT_W705)0x80070057;
         std::u16string a;
-        if (am_read_wstr(ptr, a, 256) && !a.empty()) {
+        if (am_read_wstr(ptr, a) && !a.empty()) {
             if (!tt::try_vec_grow(parsed, parsed.size() + 1)) return (HRESULT_W705)0x8007000E;
             parsed.push_back(std::move(a));
         }
@@ -3538,7 +3538,7 @@ static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCH
 static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageFullName(const WCHAR *pkgFullName, UINT32 count, const WCHAR *const *aliases)
 {
     std::u16string fn;
-    if (!am_read_wstr(pkgFullName, fn, 256) || fn.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(pkgFullName, fn) || fn.empty()) return (HRESULT_W705)0x80070057;
     if (count && !tt_probe_read_array(aliases, count, sizeof(WCHAR *)))
         return (HRESULT_W705)0x80070057;
     return 0;
@@ -3567,7 +3567,7 @@ static WINAPI HRESULT_W705 tt_GetPackageDependencyInformation(const WCHAR *depId
     if (!clear(user) || !clear(pkgFamilyName) || !clear(minVer) || !clear(archs) || !clear(lifetimeKind) ||
         !clear(lifetimeArtifact) || !clear(options) || !clear(time)) return (HRESULT_W705)0x80070057;
     std::u16string id;
-    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     return (HRESULT_W705)0x80070490;
 }
 
@@ -3580,7 +3580,7 @@ static WINAPI HRESULT_W705 tt_GetProcessesUsingPackageDependency(const WCHAR *de
     if (!pids || !tt_mem_writable(pids, sizeof(DWORD *))) return (HRESULT_W705)0x80070057;
     *pids = nullptr;
     std::u16string id;
-    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(depId, id) || id.empty()) return (HRESULT_W705)0x80070057;
     return 0;
 }
 
@@ -3603,7 +3603,7 @@ static WINAPI LONG tt_VerifyPackagePublisher(const WCHAR *pub, DWORD flags)
 {
     (void)flags;
     std::u16string w;
-    if (!am_read_wstr(pub, w, 8192) || w.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(pub, w) || w.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -3611,7 +3611,7 @@ static WINAPI LONG tt_VerifyPackagePublisherA(const char *pub, DWORD flags)
 {
     (void)flags;
     std::string s;
-    if (!am_read_astr(pub, s, 8192) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_astr(pub, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 
@@ -3869,7 +3869,7 @@ static WINAPI LONG tt_GetPackageNameAliasesByPackageFullName(const WCHAR *fullNa
     if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
     (void)buf;
     std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(fullName, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
 static WINAPI LONG tt_GetPackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 *status)
@@ -3907,7 +3907,7 @@ static WINAPI LONG tt_GetPackageFamilyNameFromFilePath(const WCHAR *path, UINT32
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string s;
-    if (!am_read_wstr(path, s, 1024) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(path, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_APPMODEL_NO_PKG;
 }
 static WINAPI LONG tt_GetPackageFamilyNameFromProgId(const WCHAR *progId, UINT32 *pLen, WCHAR *out)
@@ -3915,7 +3915,7 @@ static WINAPI LONG tt_GetPackageFamilyNameFromProgId(const WCHAR *progId, UINT32
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string s;
-    if (!am_read_wstr(progId, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(progId, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
 static WINAPI HRESULT_W705 tt_GetPackagedDataForFile(const WCHAR *path, DWORD flags, void **dataOut, void *reserved)
@@ -3924,7 +3924,7 @@ static WINAPI HRESULT_W705 tt_GetPackagedDataForFile(const WCHAR *path, DWORD fl
     if (!dataOut || !tt_mem_writable(dataOut, sizeof(void *))) return (HRESULT_W705)0x80070057;
     *dataOut = nullptr;
     std::u16string s;
-    if (!am_read_wstr(path, s, 1024) || s.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(path, s) || s.empty()) return (HRESULT_W705)0x80070057;
     return (HRESULT_W705)0x80073D54; /* APPMODEL_ERROR_NO_PACKAGE */
 }
 static WINAPI void tt_ReleasePackagedDataForFile(void *data) { (void)data; }
@@ -3933,7 +3933,7 @@ static WINAPI HRESULT_W705 tt_CheckIsMSIXPackage(const WCHAR *fullName, BOOL *is
     if (!isMsix || !tt_mem_writable(isMsix, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
     *isMsix = FALSE;
     std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(fullName, s) || s.empty()) return (HRESULT_W705)0x80070057;
     return 0;
 }
 static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByAppUserModelId(const WCHAR *aumid, BOOL *isSys, void *reserved)
@@ -3942,7 +3942,7 @@ static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByAppUserModelId(const WCHAR *a
     if (!isSys || !tt_mem_writable(isSys, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
     *isSys = FALSE;
     std::u16string s;
-    if (!am_read_wstr(aumid, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(aumid, s) || s.empty()) return (HRESULT_W705)0x80070057;
     return 0;
 }
 static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByPackageFullName(const WCHAR *fullName, BOOL *isSys)
@@ -3950,7 +3950,7 @@ static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByPackageFullName(const WCHAR *
     if (!isSys || !tt_mem_writable(isSys, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
     *isSys = FALSE;
     std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(fullName, s) || s.empty()) return (HRESULT_W705)0x80070057;
     return 0;
 }
 static WINAPI HRESULT_W705 tt_AppXCheckPplSupport(const WCHAR *fullName, BOOL *supported)
@@ -3979,20 +3979,20 @@ static WINAPI LONG tt_PackageIsEffectiveSupportedUsersMultiple(const WCHAR *full
     if (!isMulti || !tt_mem_writable(isMulti, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     *isMulti = FALSE;
     std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(fullName, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_PackagePublisherAddUserIfNecessary(const WCHAR *pub, HANDLE user, DWORD flags)
 {
     (void)user; (void)flags;
     std::u16string s;
-    if (!am_read_wstr(pub, s, 512) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(pub, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_PackagePublisherIdFromPublisher(const WCHAR *pub, UINT32 *pLen, WCHAR *out)
 {
     std::u16string s;
-    if (!am_read_wstr(pub, s, 8192) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(pub, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     if (!pLen) return ERROR_INVALID_PARAMETER;
     UINT32 cap = 0;
     if (!tt_mem_writable(pLen, sizeof(UINT32)) || !tt_peek_copy(&cap, pLen, sizeof(cap))) return ERROR_NOACCESS;
@@ -4011,7 +4011,7 @@ static WINAPI LONG tt_PublisherFromPackageFullName(const WCHAR *fullName, UINT32
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(fullName, s) || s.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
 static WINAPI NTSTATUS tt_PsmGetAumidFromKey(const WCHAR *key, WCHAR *buf, ULONG *pcch)
@@ -4019,14 +4019,14 @@ static WINAPI NTSTATUS tt_PsmGetAumidFromKey(const WCHAR *key, WCHAR *buf, ULONG
     if (!pcch || !tt_mem_writable(pcch, sizeof(ULONG))) return (NTSTATUS)0xC000000D;
     *pcch = 0; (void)buf;
     std::u16string s;
-    if (!am_read_wstr(key, s, 256) || s.empty()) return (NTSTATUS)0xC000000D;
+    if (!am_read_wstr(key, s) || s.empty()) return (NTSTATUS)0xC000000D;
     return (NTSTATUS)0xC0000225;
 }
 static WINAPI NTSTATUS tt_PsmGetDynamicIdFromKey(const WCHAR *key, void *guidOut)
 {
     if (!guidOut || !tt_poke_zero(guidOut, 16)) return (NTSTATUS)0xC000000D;
     std::u16string s;
-    if (!am_read_wstr(key, s, 256) || s.empty()) return (NTSTATUS)0xC000000D;
+    if (!am_read_wstr(key, s) || s.empty()) return (NTSTATUS)0xC000000D;
     return (NTSTATUS)0xC0000225;
 }
 
@@ -4035,14 +4035,14 @@ static WINAPI LONG tt_AddExtensionProgId(const WCHAR *progId, const WCHAR *extCa
 {
     (void)flags;
     std::u16string a, b, c;
-    if (!am_read_wstr(progId, a, 256) || !am_read_wstr(extCat, b, 256) || !am_read_wstr(aumid, c, 256))
+    if (!am_read_wstr(progId, a) || !am_read_wstr(extCat, b) || !am_read_wstr(aumid, c))
         return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RemoveExtensionProgIds(const WCHAR *extCat)
 {
     std::u16string a;
-    if (!am_read_wstr(extCat, a, 256)) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(extCat, a)) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_ExtensionProgIdExists(const WCHAR *progId, BOOL *exists, DWORD flags)
@@ -4051,7 +4051,7 @@ static WINAPI LONG tt_ExtensionProgIdExists(const WCHAR *progId, BOOL *exists, D
     if (!exists || !tt_mem_writable(exists, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
     *exists = FALSE;
     std::u16string a;
-    if (!am_read_wstr(progId, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(progId, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_EnumerateExtensionNames(const WCHAR *extCat, UINT32 *count, WCHAR ***names,
@@ -4061,7 +4061,7 @@ static WINAPI LONG tt_EnumerateExtensionNames(const WCHAR *extCat, UINT32 *count
     if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
     if (names && tt_mem_writable(names, sizeof(WCHAR **))) *names = nullptr;
     std::u16string a;
-    if (!am_read_wstr(extCat, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(extCat, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_GetExtensionProgIds(const WCHAR *extCat, UINT32 *count, WCHAR ***progIds,
@@ -4071,7 +4071,7 @@ static WINAPI LONG tt_GetExtensionProgIds(const WCHAR *extCat, UINT32 *count, WC
     if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
     if (progIds && tt_mem_writable(progIds, sizeof(WCHAR **))) *progIds = nullptr;
     std::u16string a;
-    if (!am_read_wstr(extCat, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(extCat, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_GetExtensionApplicationUserModelId(const WCHAR *extCat, const WCHAR *extName,
@@ -4081,7 +4081,7 @@ static WINAPI LONG tt_GetExtensionApplicationUserModelId(const WCHAR *extCat, co
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a, b;
-    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256)) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(extCat, a) || !am_read_wstr(extName, b)) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
 static WINAPI LONG tt_GetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop,
@@ -4091,7 +4091,7 @@ static WINAPI LONG tt_GetExtensionProperty(const WCHAR *extCat, const WCHAR *ext
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a, b, c;
-    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256) || !am_read_wstr(prop, c, 256))
+    if (!am_read_wstr(extCat, a) || !am_read_wstr(extName, b) || !am_read_wstr(prop, c))
         return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
@@ -4107,7 +4107,7 @@ static WINAPI LONG tt_SetExtensionProperty(const WCHAR *extCat, const WCHAR *ext
 {
     (void)reserved1; (void)reserved2;
     std::u16string a, b, c, d;
-    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256) || !am_read_wstr(prop, c, 256) || !am_read_wstr(val, d, 1024))
+    if (!am_read_wstr(extCat, a) || !am_read_wstr(extName, b) || !am_read_wstr(prop, c) || !am_read_wstr(val, d))
         return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
@@ -4117,7 +4117,7 @@ static WINAPI LONG tt_GetProtocolAumid(const WCHAR *scheme, UINT32 *pLen, WCHAR 
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a;
-    if (!am_read_wstr(scheme, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(scheme, a) || a.empty()) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
 static WINAPI LONG tt_GetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, UINT32 *pLen, WCHAR *out,
@@ -4127,7 +4127,7 @@ static WINAPI LONG tt_GetProtocolProperty(const WCHAR *scheme, const WCHAR *prop
     if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
     (void)out;
     std::u16string a, b;
-    if (!am_read_wstr(scheme, a, 256) || !am_read_wstr(prop, b, 256)) return ERROR_INVALID_PARAMETER;
+    if (!am_read_wstr(scheme, a) || !am_read_wstr(prop, b)) return ERROR_INVALID_PARAMETER;
     return ERR_NOT_FOUND_AM;
 }
 static WINAPI LONG tt_SetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, const WCHAR *val,
@@ -4135,7 +4135,7 @@ static WINAPI LONG tt_SetProtocolProperty(const WCHAR *scheme, const WCHAR *prop
 {
     (void)reserved1; (void)reserved2;
     std::u16string a, b, c;
-    if (!am_read_wstr(scheme, a, 256) || !am_read_wstr(prop, b, 256) || !am_read_wstr(val, c, 1024))
+    if (!am_read_wstr(scheme, a) || !am_read_wstr(prop, b) || !am_read_wstr(val, c))
         return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }

@@ -5283,7 +5283,7 @@ static __attribute__((noinline, cold)) BOOL ov_wait_futex(OVERLAPPED_ *ov, DWORD
     tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+static WINAPI __attribute__((noinline, cold)) BOOL ov_wait_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
 {
     BOOL res;
     if (ov_wait_handle(h, ov, n, ms, alertable, &res)) return res;

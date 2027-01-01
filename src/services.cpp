@@ -139,22 +139,33 @@ FILE *fopen_regular_ro(const char *path)
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
 std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str() ? std::string(u.c_str()) : std::string(); }
-bool probe_w8(const WCHAR *w, std::string &out, bool allow_null = true, size_t max_chars = 32768)
+bool probe_w8(const WCHAR *w, std::string &out, bool allow_null = true)
 {
     out.clear();
     if (!w) return allow_null;
     std::u16string u16;
-    if (!tt_read_guest_wstr(w, u16, max_chars, false)) return false;
-    out = w8((const WCHAR *)u16.c_str(), (int)u16.size());
+    if (!tt_peek_guest_wstr(w, u16, false)) return false;
+    if (u16.size() > (size_t)INT_MAX) return false;
+    char *s = tt_w2u((const WCHAR *)u16.c_str(), (int)u16.size());
+    if (!s) return false;
+    size_t slen = strlen(s);
+    if (!tt::try_str_reserve(out, slen)) { free(s); return false; }
+    out.assign(s, slen);
+    free(s);
     return true;
 }
-bool probe_a8(const char *a, std::string &out, bool allow_null = true, size_t max_chars = 32768)
+bool probe_a8(const char *a, std::string &out, bool allow_null = true)
 {
     out.clear();
     if (!a) return allow_null;
     std::string raw;
-    if (!tt_read_guest_astr(a, raw, max_chars, false)) return false;
-    out = a8(raw.c_str());
+    if (!tt_peek_guest_astr(a, raw, false)) return false;
+    tt::AU u(raw.c_str());
+    const char *cs = u.c_str();
+    if (!cs) return false;
+    size_t slen = strlen(cs);
+    if (!tt::try_str_reserve(out, slen)) return false;
+    out.assign(cs, slen);
     return true;
 }
 bool probe_multi_sz_w(const WCHAR *p, std::string &out)

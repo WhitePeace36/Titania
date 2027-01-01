@@ -3339,7 +3339,7 @@ static HWND any_parent(HWND h)
     return foreign(h, &xi) ? (HWND)(uintptr_t)xi.parent : NULL;
 }
 static bool any_window(HWND h) { return tt_window_get(h) || tt_xwin_owner(h, NULL); }
-static WINAPI TT_NOSP __attribute__((noinline, cold)) BOOL is_child_slow(HWND p, HWND c)
+static WINAPI __attribute__((noinline, cold)) BOOL is_child_slow(HWND p, HWND c)
 {
     if ((!any_window(p) && p != tt_GetDesktopWindow()) || (!any_window(c) && c != tt_GetDesktopWindow())) {
         tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);

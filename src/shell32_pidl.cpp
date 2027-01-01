@@ -210,10 +210,11 @@ wstr base_of_path(const wstr &p)
     return pos == wstr::npos ? s : s.substr(pos + 1);
 }
 
-bool safe_read_wstr(const WCHAR *p, wstr &out, size_t max_chars = 32760)
+bool safe_read_wstr(const WCHAR *p, wstr &out)
 {
     std::u16string tmp;
-    if (!tt_read_guest_wstr(p, tmp, max_chars)) { out.clear(); return false; }
+    if (!tt_peek_guest_wstr(p, tmp)) { out.clear(); return false; }
+    if (!tt::try_str_reserve(out, tmp.size())) { out.clear(); return false; }
     out.assign(reinterpret_cast<const WCHAR *>(tmp.data()), tmp.size());
     return true;
 }

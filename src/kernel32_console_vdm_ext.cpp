@@ -1976,9 +1976,9 @@ struct K32_SA_W705 { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHan
 static constexpr DWORD ERR_NOT_FOUND_W705 = 1168u;
 static constexpr DWORD ERR_BAD_EXE_FMT_W705 = 193u;
 
-static bool k32_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 1024)
+static bool k32_read_wstr_w705(const WCHAR *s, std::u16string &out)
 {
-    return tt_read_guest_wstr(s, out, max_cch);
+    return tt_peek_guest_wstr(s, out);
 }
 
 /* ---- ActCtx *Worker (11) ---- */
@@ -2484,7 +2484,7 @@ static WINAPI BOOL tt_UnregisterWaitUntilOOBECompleted(void *waitHandle)
 static WINAPI HANDLE tt_OpenConsoleWStub(const WCHAR *name, DWORD access, BOOL inherit, DWORD shareMode)
 {
     std::u16string s;
-    if (!k32_read_wstr_w705(name, s, 64)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(uintptr_t)-1; }
+    if (!k32_read_wstr_w705(name, s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(uintptr_t)-1; }
     static void *s_; auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))
         tt_cached_builtin(&s_, "kernel32", "CreateFileW");
     if (!cf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return (HANDLE)(uintptr_t)-1; }

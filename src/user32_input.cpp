@@ -439,7 +439,7 @@ static UINT map_vk_ex_a(UINT c, UINT t, HANDLE l)
     return r;
 }
 static WINAPI __attribute__((noinline, cold)) UINT map_vk_ex_w_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_w(c, t, l); }
-static WINAPI TT_NOSP __attribute__((noinline, cold)) UINT map_vk_ex_a_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
+static WINAPI __attribute__((noinline, cold)) UINT map_vk_ex_a_slow(UINT c, UINT t, HANDLE l) { return map_vk_ex_a(c, t, l); }
 static inline UINT map_vk_fast(UINT c, UINT t, HANDLE l, bool ansi)
 {
     if (__builtin_expect(!tt_debug, 1)) {
@@ -848,7 +848,7 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
     }
     return nh;
 }
-static WINAPI TT_NOSP HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
+static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 {
     if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
     WCHAR w[16];

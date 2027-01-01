@@ -4792,7 +4792,7 @@ static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID *iid, 
     s_undo.end();
     return S_OK;
 }
-static WINAPI TT_NOSP HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID *iid, void **out)
+static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID *iid, void **out)
 {
     if (!st || (!is_memstream(st) && !valid_com_iface_ptr(st))) {
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
