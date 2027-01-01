@@ -6,6 +6,7 @@
  */
 #include "webservices_internal.h"
 #include "util/base64.h"
+#include "util/c_locale.h"
 #include "util/code_ptr.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
@@ -32,24 +33,7 @@
 
 namespace ws {
 
-static pthread_once_t ws_c_loc_once = PTHREAD_ONCE_INIT;
-static locale_t ws_c_loc_val = (locale_t)0;
-static bool ws_c_loc_ready = false;
-static void ws_c_loc_init(void)
-{
-    ws_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    __atomic_store_n(&ws_c_loc_ready, true, __ATOMIC_RELEASE);
-}
-[[gnu::noinline, gnu::cold]] static locale_t ws_c_loc_slow(void) noexcept
-{
-    pthread_once(&ws_c_loc_once, ws_c_loc_init);
-    return ws_c_loc_val;
-}
-static inline locale_t ws_c_num_loc() noexcept
-{
-    return __builtin_expect(__atomic_load_n(&ws_c_loc_ready, __ATOMIC_ACQUIRE), 1)
-           ? ws_c_loc_val : ws_c_loc_slow();
-}
+static inline locale_t ws_c_num_loc() noexcept { return tt_c_numeric_locale(); }
 
 static float ws_c_strtof(const char *s, char **end) noexcept
 {

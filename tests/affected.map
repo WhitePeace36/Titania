@@ -29915,4 +29915,5 @@ src/actctx.cpp                         ^test_h78_p1_perf2_1440\b
 src/crypto_ncrypt.inc                  ^test_h78_p1_perf2_1440\b
 src/crypto_ssl.inc                     ^test_h78_p1_perf2_1440\b
 src/xinput.cpp                         ^test_h78_p1_perf2_1440\b
+src/util/c_locale.h                    ^test_h78_p1_perf2_1440\b
 tests/test_h78_p1_perf2_1440.c         ^test_h78_p1_perf2_1440\b

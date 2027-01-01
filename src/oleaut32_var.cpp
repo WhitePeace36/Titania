@@ -11,6 +11,7 @@
  */
 #include "oaidl.h"
 #include "nls.h"
+#include "util/c_locale.h"
 #include "util/oleaut_decl.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
@@ -85,24 +86,7 @@ static WINAPI TT_NOSP bool oa_var_peek_copy(void *dst, const void *src, size_t n
 {
     return tt_peek_copy(dst, src, n);
 }
-static pthread_once_t oa_var_c_loc_once = PTHREAD_ONCE_INIT;
-static locale_t oa_var_c_loc_val = (locale_t)0;
-static bool oa_var_c_loc_ready = false;
-static void oa_var_c_loc_init(void)
-{
-    oa_var_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    __atomic_store_n(&oa_var_c_loc_ready, true, __ATOMIC_RELEASE);
-}
-[[gnu::noinline, gnu::cold]] static locale_t oa_var_c_loc_slow(void) noexcept
-{
-    pthread_once(&oa_var_c_loc_once, oa_var_c_loc_init);
-    return oa_var_c_loc_val;
-}
-static inline locale_t oa_var_c_num_loc() noexcept
-{
-    return __builtin_expect(__atomic_load_n(&oa_var_c_loc_ready, __ATOMIC_ACQUIRE), 1)
-           ? oa_var_c_loc_val : oa_var_c_loc_slow();
-}
+static inline locale_t oa_var_c_num_loc() noexcept { return tt_c_numeric_locale(); }
 __attribute__((format(printf, 3, 4)))
 static int oa_var_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {

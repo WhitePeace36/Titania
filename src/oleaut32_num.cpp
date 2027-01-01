@@ -9,6 +9,7 @@
  */
 #include "oleauto.h"
 #include "nls.h"
+#include "util/c_locale.h"
 #include "util/oleaut_decl.h"
 #include "util/filetime.h"
 #include <locale.h>
@@ -29,28 +30,10 @@ static TT_COLD_FN uintptr_t oa_num_set_gle_cold(uintptr_t err, uintptr_t)
     tt_set_last_error((DWORD)err);
     return 0;
 }
-static pthread_once_t oa_num_c_loc_once = PTHREAD_ONCE_INIT;
-static locale_t oa_num_c_loc_val = (locale_t)0;
-static bool oa_num_c_loc_ready = false;
-static void oa_num_c_loc_init(void)
-{
-    oa_num_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    __atomic_store_n(&oa_num_c_loc_ready, true, __ATOMIC_RELEASE);
-}
-[[gnu::noinline, gnu::cold]] static locale_t oa_num_c_loc_slow(void) noexcept
-{
-    pthread_once(&oa_num_c_loc_once, oa_num_c_loc_init);
-    return oa_num_c_loc_val;
-}
-static inline locale_t oa_num_c_num_loc(void) noexcept
-{
-    return __builtin_expect(__atomic_load_n(&oa_num_c_loc_ready, __ATOMIC_ACQUIRE), 1)
-           ? oa_num_c_loc_val : oa_num_c_loc_slow();
-}
 __attribute__((format(printf, 3, 4)))
 static int oa_num_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
-    locale_t loc = oa_num_c_num_loc();
+    locale_t loc = tt_c_numeric_locale();
     locale_t prev = loc ? uselocale(loc) : (locale_t)0;
     va_list ap;
     va_start(ap, fmt);

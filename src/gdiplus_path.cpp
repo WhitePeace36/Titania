@@ -73,7 +73,7 @@ struct IntPtsBuf {
         for (INT i = 0; i < n; i++) ptr[i] = { (REAL)p[i].X, (REAL)p[i].Y };
         return true;
     }
-    ~IntPtsBuf() { free(heap); }
+    ~IntPtsBuf() { if (heap) free(heap); }
     IntPtsBuf() = default;
     IntPtsBuf(const IntPtsBuf &) = delete;
     IntPtsBuf &operator=(const IntPtsBuf &) = delete;

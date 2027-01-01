@@ -15,6 +15,7 @@
  */
 #include "wmi_internal.h"
 #define TT_BL_CACHED(dll, name) ({ static void *tt_bl_slot_ = nullptr; tt_cached_builtin(&tt_bl_slot_, "" dll, "" name); })
+#include "util/c_locale.h"
 #include "util/call_refs.h"
 #include "util/fiber_tls.h"
 #include "util/com_box.h"
@@ -2751,24 +2752,7 @@ static bool wql_parse_u64(const std::string &val, unsigned long long &out)
     out = v;
     return true;
 }
-static pthread_once_t wmi_c_loc_once = PTHREAD_ONCE_INIT;
-static locale_t wmi_c_loc_val = (locale_t)0;
-static bool wmi_c_loc_ready = false;
-static void wmi_c_loc_init(void)
-{
-    wmi_c_loc_val = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
-    __atomic_store_n(&wmi_c_loc_ready, true, __ATOMIC_RELEASE);
-}
-[[gnu::noinline, gnu::cold]] static locale_t wmi_c_loc_slow(void) noexcept
-{
-    pthread_once(&wmi_c_loc_once, wmi_c_loc_init);
-    return wmi_c_loc_val;
-}
-static inline locale_t wmi_c_num_loc() noexcept
-{
-    return __builtin_expect(__atomic_load_n(&wmi_c_loc_ready, __ATOMIC_ACQUIRE), 1)
-           ? wmi_c_loc_val : wmi_c_loc_slow();
-}
+static inline locale_t wmi_c_num_loc() noexcept { return tt_c_numeric_locale(); }
 __attribute__((format(printf, 3, 4)))
 static int wmi_c_snprintf(char *buf, size_t sz, const char *fmt, ...) noexcept
 {
