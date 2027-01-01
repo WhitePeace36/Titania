@@ -1349,6 +1349,7 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
 
         Transaction *tx = new (std::nothrow) Transaction();
         if (!tx) {
+            l.unlock();
             close_win_handle(internal_ev);
             if (ev_ref) tt_handle_close_if(ev, ev_ref.get());
             return 14 /* ERROR_OUTOFMEMORY */;
@@ -1368,16 +1369,16 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
         (void)tt_probe_poke_copy(ph_event, &null_ev, sizeof(HANDLE));
         (void)tt_probe_poke_copy(ph_tx, &zero_tx, sizeof(DWORD));
         Transaction *drop = nullptr;
+        HANDLE ev_to_close = nullptr;
         {
             tt::ScopedLock l(tx_lock);
             if (active_tx == created.get()) {
                 active_tx->active = false;
-                close_win_handle(active_tx->owner_event);
-                active_tx->owner_event = nullptr;
-                drop = active_tx;
-                active_tx = nullptr;
+                ev_to_close = std::exchange(active_tx->owner_event, nullptr);
+                drop = std::exchange(active_tx, nullptr);
             }
         }
+        close_win_handle(ev_to_close);
         if (drop) drop->release();
         handle_close(h);
         if (ev_ref) tt_handle_close_if(ev, ev_ref.get());
@@ -1803,13 +1804,16 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
 static WINAPI UINT tt_MsiEndTransaction(DWORD state)
 {
     if (state != 0 /* ROLLBACK */ && state != 1 /* COMMIT */) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(tx_lock);
-    if (!active_tx) return E_INVALID_HANDLE_STATE;
-    active_tx->active = false;
-    close_win_handle(active_tx->owner_event);
-    active_tx->owner_event = nullptr;
-    Transaction *old = active_tx;
-    active_tx = nullptr;
+    HANDLE ev_to_close = nullptr;
+    Transaction *old = nullptr;
+    {
+        tt::ScopedLock l(tx_lock);
+        if (!active_tx) return E_INVALID_HANDLE_STATE;
+        active_tx->active = false;
+        ev_to_close = std::exchange(active_tx->owner_event, nullptr);
+        old = std::exchange(active_tx, nullptr);
+    }
+    close_win_handle(ev_to_close);
     old->release();
     return ERROR_SUCCESS;
 }

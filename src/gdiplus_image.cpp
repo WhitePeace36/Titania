@@ -783,9 +783,9 @@ static WINAPI GpStatus tt_GdipGetImageThumbnail(GpImage *img, UINT w, UINT h, Gp
             (GP_API("gdiplus", "GdipDrawImageRectRectI"))(g, img, 0, 0, (INT)w, (INT)h, 0, 0, (INT)sw, (INT)sh, UnitPixel, nullptr, nullptr, nullptr);
         reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *)>(GP_API("gdiplus", "GdipDeleteGraphics"))(g);
     }
-    if (st != Ok) { delete t; return st; }
+    if (st != Ok) { gp_bitmap_destroy(t); return st; }
     t->dpix = img->dpix; t->dpiy = img->dpiy;
-    if (!tt_probe_poke_copy(out, &t, sizeof t)) { delete t; return InvalidParameter; }
+    if (!tt_probe_poke_copy(out, &t, sizeof t)) { gp_bitmap_destroy(t); return InvalidParameter; }
     return Ok;
 }
 
@@ -941,7 +941,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
     for (UINT y = 0; y < h; y++) {
         UINT sy = bi.biHeight > 0 ? (h - 1u - y) : y;
         if (!tt_peek_copy(b->bits + (size_t)y * (size_t)b->stride, src + (size_t)sy * (size_t)stride, row_bytes)) {
-            delete b;
+            gp_bitmap_destroy(b);
             return InvalidParameter;
         }
     }
@@ -952,7 +952,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
         b->palflags = 0;
     }
     if (!tt_poke_copy(out, &b, sizeof(b))) {
-        delete b;
+        gp_bitmap_destroy(b);
         return InvalidParameter;
     }
     return Ok;
@@ -1051,7 +1051,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
             if (span_ok && tt_mem_readable((const void *)lo, (size_t)span)) {
                 st = gp_bitmap_new(d.dwWidth, d.dwHeight, fmt, &b);
                 if (st == Ok) {
-                    refs.hold(b, [](void *q) { delete (GpBitmap *)q; });
+                    refs.hold(b, [](void *q) { gp_bitmap_destroy((GpBitmap *)q); });
                     size_t row = wic_row_bytes(b->pf->bpp, b->w);
                     bool ok = true;
                     for (UINT y = 0; y < b->h; y++) {
@@ -1087,18 +1087,18 @@ static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, G
     GpStatus st = gp_bitmap_new(src->w, src->h, PF_32bppPARGB, &b);
     if (st != Ok) return st;
     st = gp_bitmap_read(src, GpRect{ 0, 0, (INT)src->w, (INT)src->h }, b->pf, b->bits, b->stride);
-    if (st != Ok) { delete b; return st; }
+    if (st != Ok) { gp_bitmap_destroy(b); return st; }
     b->dpix = g->dpix; b->dpiy = g->dpiy;   /* drawn 1:1 in device pixels */
     GpCachedBitmap *cb = new (std::nothrow) GpCachedBitmap{ b };
-    if (!cb) { delete b; return OutOfMemory; }
+    if (!cb) { gp_bitmap_destroy(b); return OutOfMemory; }
     gp_obj_reg(cb, GP_KIND_CACHEDBMP);
-    if (!tt_poke(out, cb)) { gp_obj_unreg(cb, GP_KIND_CACHEDBMP); delete b; delete cb; return InvalidParameter; }
+    if (!tt_poke(out, cb)) { gp_obj_unreg(cb, GP_KIND_CACHEDBMP); gp_bitmap_destroy(b); delete cb; return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDeleteCachedBitmap(GpCachedBitmap *c)
 {
     if (!gp_obj_unreg(c, GP_KIND_CACHEDBMP)) return InvalidParameter;
-    delete c->b;
+    gp_bitmap_destroy(c->b);
     delete c;
     return Ok;
 }
@@ -1278,15 +1278,15 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
         for (UINT i = 0; i < cnt; i++) if (!(nb->pal[i] >> 24)) { tidx = (INT)i; break; }
         wic_buf row, err;   /* malloc + INT stride cap: a wide 1 bpp bitmap's 32 bpp row is OutOfMemory, not a wrapped size */
         size_t en = 0;
-        if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) { delete nb; return OutOfMemory; }
+        if (b->w > 0x1fffffff || !row.alloc((size_t)b->w * 4)) { gp_bitmap_destroy(nb); return OutOfMemory; }
         const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
         UINT thr = !(alpha_threshold > 0) ? 0u : alpha_threshold >= 100 ? 255u : (UINT)(alpha_threshold * 255 / 100);
         bool diffuse = dither == DitherTypeErrorDiffusion;   /* err: the next row's error per channel */
-        if (diffuse && (!wic_alloc_size(b->w + 2ull, 6, sizeof(int), &en) || !err.alloc(en))) { delete nb; return OutOfMemory; }
+        if (diffuse && (!wic_alloc_size(b->w + 2ull, 6, sizeof(int), &en) || !err.alloc(en))) { gp_bitmap_destroy(nb); return OutOfMemory; }
         static const BYTE bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
         for (UINT y = 0; y < b->h; y++) {
             st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, bgra, row.p, (INT)row.n);
-            if (st != Ok) { delete nb; return st; }
+            if (st != Ok) { gp_bitmap_destroy(nb); return st; }
             BYTE *drow = nb->bits + (size_t)y * nb->stride;
             int *cur = diffuse ? (int *)err.p + (size_t)(y & 1) * (b->w + 2) * 3 : nullptr, *nxt = diffuse ? (int *)err.p + (size_t)((y + 1) & 1) * (b->w + 2) * 3 : nullptr;
             if (diffuse) memset(nxt, 0, ((size_t)b->w + 2) * 3 * sizeof(int));
@@ -1323,7 +1323,7 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
         }
     } else {
         st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, nb->pf, nb->bits, nb->stride);
-        if (st != Ok) { delete nb; return st; }
+        if (st != Ok) { gp_bitmap_destroy(nb); return st; }
     }
     /* the bitmap takes over the converted pixels (a caller's Scan0 is no longer referenced) */
     GpPxBuf *old_own = nullptr, *old_pbgra = nullptr;
@@ -1338,7 +1338,7 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
     }
     if (old_own) old_own->release();
     if (old_pbgra) old_pbgra->release();
-    delete nb;
+    gp_bitmap_destroy(nb);
     return Ok;
 }
 
@@ -1732,9 +1732,9 @@ static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, 
     GpStatus st = gp_bitmap_clone_area(src, rc, &b);
     if (st != Ok) return st;
     st = tt_GdipBitmapApplyEffect(b, e, nullptr, aux_flag, aux, auxsize);
-    if (st != Ok) { delete b; return st; }
+    if (st != Ok) { gp_bitmap_destroy(b); return st; }
     const INT orc[4] = { rc.X, rc.Y, rc.X + rc.Width, rc.Y + rc.Height };
-    if ((outrc && !tt_poke_copy(outrc, orc, sizeof orc)) || !tt_poke(out, b)) { delete b; return InvalidParameter; }
+    if ((outrc && !tt_poke_copy(outrc, orc, sizeof orc)) || !tt_poke(out, b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *src, GpMatrix *xform, Effect *e, void *attrs, INT unit)
@@ -1771,7 +1771,7 @@ static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *
     GpStatus st = reinterpret_cast<GpStatus (WINAPI *)(GpGraphics *, GpImage *, REAL, REAL, REAL, REAL, REAL, REAL, REAL, REAL, INT, void *, void *, void *)>
         (GP_API("gdiplus", "GdipDrawImageRectRect"))(g, tmp ? tmp : b, 0, 0, r.Width, r.Height, r.X, r.Y, r.Width, r.Height, unit, attrs, nullptr, nullptr);
     g->st.world = saved;
-    delete tmp;
+    gp_bitmap_destroy(tmp);
     return st;
 }
 

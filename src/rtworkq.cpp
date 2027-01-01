@@ -1411,9 +1411,45 @@ static void serial_step_pool_drain(void)
 /* Serial-queue bridge: executes one serial item on the serial queue's target queue, then
  * advances to the next queued item in priority-then-FIFO order. Holds a reference on `sq` and
  * owns `inner` until invoked or dropped. */
-class SerialStepCallback final : public tt::Com<SerialStepCallback, IMFAsyncCallback_> {
+class SerialStepCallback final : public IMFAsyncCallback_ {
+    LONG refs_ = 1;
     UserQueue *sq_;
     IMFAsyncResult_ *inner_;
+    static uintptr_t TT_COLD_FN __attribute__((no_stack_protector, visibility("hidden"))) destroy_cold(uintptr_t self_raw, uintptr_t)
+    {
+        /* If the target queue was shut down before Invoke ran, delete self first (100% host-only),
+         * then clear draining and guard sq_ unref so a guest SEH unwind inside drop->Release()
+         * cannot leak self, leak sq_, or stall destroy_queue. */
+        auto *self = reinterpret_cast<SerialStepCallback *>(self_raw);
+        UserQueue *sq = self->sq_;
+        IMFAsyncResult_ *drop = self->inner_;
+        self->sq_ = nullptr;
+        self->inner_ = nullptr;
+        delete self;
+        if (drop) {
+            tt::UnwindUndo q_u(nullptr, [](void *p) { if (p) unref_queue((UserQueue *)p); });
+            tt::UnwindUndo q_hu(nullptr, [](void *p) { if (p && tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
+            {
+                tt::ScopedLock l(sq->m);
+                sq->draining = false;
+                if (sq->dead) pthread_cond_broadcast(&sq->idle);
+                q_u.held(sq);
+                q_hu.held(sq);
+            }
+            if (tt_probe_com_slots(drop, { 2 }, false)) { tt::AppCall app; drop->Release(); }
+            bool last = false;
+            {
+                tt::NoSuspend ns;
+                q_hu.end();
+                q_u.end();
+                last = (__atomic_sub_fetch(&sq->refs, 1, __ATOMIC_ACQ_REL) == 0);
+            }
+            if (last) unref_queue_finish_last(sq);
+            return 0;
+        }
+        if (sq) unref_queue(sq);
+        return 0;
+    }
 public:
     static void *operator new(size_t n, const std::nothrow_t &) noexcept
     {
@@ -1439,37 +1475,21 @@ public:
     }
     SerialStepCallback(UserQueue *sq, IMFAsyncResult_ *inner) : sq_(sq), inner_(inner) {}
     void detach_inner() { inner_ = nullptr; }
-    ~SerialStepCallback()
+    ~SerialStepCallback() = default;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        /* If the target queue was shut down before Invoke ran, clear draining first and guard
-         * sq_ unref so a guest SEH unwind inside drop->Release() cannot leak sq_ or stall destroy_queue. */
-        UserQueue *sq = sq_;
-        if (inner_) {
-            IMFAsyncResult_ *drop = inner_;
-            inner_ = nullptr;
-            tt::UnwindUndo q_u(nullptr, [](void *p) { if (p) unref_queue((UserQueue *)p); });
-            tt::UnwindUndo q_hu(nullptr, [](void *p) { if (p && tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
-            {
-                tt::ScopedLock l(sq->m);
-                sq->draining = false;
-                if (sq->dead) pthread_cond_broadcast(&sq->idle);
-                q_u.held(sq);
-                q_hu.held(sq);
-            }
-            if (tt_probe_com_slots(drop, { 2 }, false)) { tt::AppCall app; drop->Release(); }
-            bool last = false;
-            {
-                tt::NoSuspend ns;
-                q_hu.end();
-                q_u.end();
-                last = (__atomic_sub_fetch(&sq->refs, 1, __ATOMIC_ACQ_REL) == 0);
-            }
-            if (last) unref_queue_finish_last(sq);
-            return;
-        }
-        unref_queue(sq);
+        HRESULT hr = tt_com_qi_check1(tt_refiid_ptr(iid), out, &IID_IMFAsyncCallback, true);
+        if (hr != S_OK) return hr;
+        AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IMFAsyncCallback_ *>(this), static_cast<IMFAsyncCallback_ *>(this));
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) return (ULONG)TT_COLD_CALL(destroy_cold, this, 0);
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override
     {
         if (flags) *flags = 0;

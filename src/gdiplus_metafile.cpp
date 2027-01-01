@@ -912,17 +912,17 @@ GpStatus new_metafile(HANDLE emf, const MetafileHeader_ &hdr, UINT mtype, GpBitm
     GpBitmap *b = nullptr;
     GpStatus st = gp_bitmap_new(w, h, PF_32bppPARGB, &b);
     if (st != Ok) return st;
-    if (emf && mtype <= MetafileTypeEmf && !render(emf, w, h, b->bits, b->stride)) { delete b; return OutOfMemory; }
+    if (emf && mtype <= MetafileTypeEmf && !render(emf, w, h, b->bits, b->stride)) { gp_bitmap_destroy(b); return OutOfMemory; }
     b->type = ImageTypeMetafile;
     b->raw = mtype <= MetafileTypeWmfPlaceable ? ImageFormatWMF : ImageFormatEMF;
     b->dpix = emf ? (REAL)(hdr.DpiX * (w / fw)) : hdr.DpiX;
     b->dpiy = emf ? (REAL)(hdr.DpiY * (h / fh)) : hdr.DpiY;
     b->flags = 0x2 /* HasAlpha */ | 0x40000 /* ReadOnly */;
     b->meta = new (std::nothrow) GpMeta();
-    if (!b->meta) { delete b; return OutOfMemory; }
+    if (!b->meta) { gp_bitmap_destroy(b); return OutOfMemory; }
     b->meta->emf = emf; b->meta->hdr = hdr; b->meta->mtype = mtype;
     b->meta->hdr.Type = mtype;
-    if (!tt_poke(out, b)) { b->meta->emf = nullptr; delete b; return InvalidParameter; }
+    if (!tt_poke(out, b)) { b->meta->emf = nullptr; gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 GpStatus from_emf(HANDLE emf, GpBitmap **out)
@@ -955,13 +955,13 @@ GpStatus from_wmf_bits(const BYTE *bits, UINT n, const WmfPlaceable_ *pl, GpBitm
         GpStatus st = new_metafile(emf, px, MetafileTypeWmfPlaceable, &b);
         if (st != Ok) { gdi().DeleteEnhMetaFile(emf); return st; }
         b->meta->hdr = h; b->meta->hdr.Type = MetafileTypeWmfPlaceable;
-        if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
+        if (!tt_poke(out, b)) { gp_bitmap_destroy(b); return InvalidParameter; }
         return Ok;
     }
     GpStatus st = new_metafile(emf, h, MetafileTypeWmf, &b);
     if (st != Ok) { gdi().DeleteEnhMetaFile(emf); return st; }
     b->raw = ImageFormatEMF;
-    if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
+    if (!tt_poke(out, b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 GpStatus from_bytes(const BYTE *p, size_t n, GpBitmap **out)
@@ -1073,7 +1073,7 @@ GpStatus flush_played_gdi(GpMeta *m)
     if (st != Ok) { gd.DeleteEnhMetaFile(e); return st; }
     /* Temporarily restore outer graphics state so GdipDrawImagePointsRect draws pic into dst cleanly */
     GpGraphics *g = m->play.g;
-    if (!gp_obj_valid(g, GP_KIND_GRAPHICS)) { delete pic; return InvalidParameter; }
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS)) { gp_bitmap_destroy(pic); return InvalidParameter; }
     GpState cur_st = g->st;
     GpMatrix cur_dcx = g->dc_xform;
     REAL cur_dx = g->dpix, cur_dy = g->dpiy;
@@ -1087,7 +1087,7 @@ GpStatus flush_played_gdi(GpMeta *m)
     if (gp_obj_valid(g, GP_KIND_GRAPHICS)) {
         g->st = cur_st; g->dc_xform = cur_dcx; g->dpix = cur_dx; g->dpiy = cur_dy;
     }
-    delete pic;
+    gp_bitmap_destroy(pic);
     return st;
 }
 
@@ -1983,7 +1983,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **o
     GpBitmap *res = nullptr;
     GpStatus st = from_bytes(v.bytes(), v.size(), &res);
     if (st != Ok) return st;
-    if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
+    if (!tt_poke(out, res)) { gp_bitmap_destroy(res); return InvalidParameter; }
     return Ok;
 }
 
@@ -2049,13 +2049,13 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
     GpStatus st = new_metafile(nullptr, h, mtype, &b);
     if (st != Ok) return st;
     HDC rec_dc = g.CreateEnhMetaFileW(ref, file, fr ? &frame : nullptr, desc);
-    if (!rec_dc) { delete b; return InvalidParameter; }
+    if (!rec_dc) { gp_bitmap_destroy(b); return InvalidParameter; }
     GpMeta *m = b->meta;
     m->recording = true; m->emf_type = type; m->have_frame = (fr != nullptr);
     m->rec_dc = rec_dc; m->frame = frame;
     m->rec_dpix = lpx > 0 ? (REAL)lpx : dpix; m->rec_dpiy = lpy > 0 ? (REAL)lpy : dpiy;
     if (stream) {
-        tt::UnwindUndo rec_undo(b, [](void *p) { delete (GpBitmap *)p; });
+        tt::UnwindUndo rec_undo(b, [](void *p) { gp_bitmap_destroy((GpBitmap *)p); });
         { tt::AppCall app; stream->AddRef(); }
         m->stream = stream;
     }
@@ -2066,7 +2066,7 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
         emit_ep(m, EmfPlusHeader, (type == EmfTypeEmfPlusDual) ? 1u : 0u, hb.v.data(), (UINT)hb.v.size());
     }
     b->flags &= ~0x40000u;
-    if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
+    if (!tt_poke(out, b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 static GpRectF rectf(const GpRect *r) { return GpRectF{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height }; }
@@ -2153,7 +2153,7 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlac
     GpStatus st = tt_GdipCreateMetafileFromWmf(wmf, FALSE, pl, &b);
     if (st != Ok) return st;
     MetafileHeader_ hdr = b->meta->hdr;
-    delete b;
+    gp_bitmap_destroy(b);
     return tt_probe_poke_copy(h, &hdr, sizeof hdr) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, MetafileHeader_ *h)
@@ -2164,7 +2164,7 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, Metaf
     GpStatus st = tt_GdipCreateMetafileFromFile(file, &b);
     if (st != Ok) return st;
     MetafileHeader_ hdr = b->meta->hdr;
-    delete b;
+    gp_bitmap_destroy(b);
     return tt_probe_poke_copy(h, &hdr, sizeof hdr) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromStream(IStream_ *s, MetafileHeader_ *h)
@@ -2174,7 +2174,7 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromStream(IStream_ *s, MetafileH
     GpStatus st = tt_GdipCreateMetafileFromStream(s, &b);
     if (st != Ok) return st;
     MetafileHeader_ hdr = b->meta->hdr;
-    delete b;
+    gp_bitmap_destroy(b);
     if (!tt_mem_writable(h, sizeof(*h)) || !tt_poke_copy(h, &hdr, sizeof(*h))) return InvalidParameter;
     return Ok;
 }
@@ -2235,8 +2235,8 @@ static GpStatus convert(GpImage *img, INT *failed, INT type, const WCHAR *desc, 
         gd.DeleteDC(ref);
         if (st != Ok) return st;
         gp_meta_end_recording(nb);
-        if (failed && !tt_poke(failed, (INT)FALSE)) { delete nb; return InvalidParameter; }
-        if (!tt_poke(out, nb)) { delete nb; return InvalidParameter; }
+        if (failed && !tt_poke(failed, (INT)FALSE)) { gp_bitmap_destroy(nb); return InvalidParameter; }
+        if (!tt_poke(out, nb)) { gp_bitmap_destroy(nb); return InvalidParameter; }
         return Ok;
     }
     HANDLE c = gd.CopyEnhMetaFileW(m->emf, nullptr);
@@ -2244,8 +2244,8 @@ static GpStatus convert(GpImage *img, INT *failed, INT type, const WCHAR *desc, 
     GpBitmap *nb = nullptr;
     GpStatus st = from_emf(c, &nb);
     if (st != Ok) { gd.DeleteEnhMetaFile(c); return st; }
-    if (failed && !tt_poke(failed, (INT)(type != EmfTypeEmfOnly))) { delete nb; return InvalidParameter; }
-    if (!tt_poke(out, nb)) { delete nb; return InvalidParameter; }
+    if (failed && !tt_poke(failed, (INT)(type != EmfTypeEmfOnly))) { gp_bitmap_destroy(nb); return InvalidParameter; }
+    if (!tt_poke(out, nb)) { gp_bitmap_destroy(nb); return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlus(const GpGraphics *g, GpImage *img, INT *failed, INT type, const WCHAR *desc, GpBitmap **out)
@@ -2260,9 +2260,9 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImag
     GpStatus st = convert(img, failed, type, desc, &res);
     if (st != Ok) return st;
     HANDLE f = gdi().CopyEnhMetaFileW(res->meta->emf, file);
-    if (!f) { delete res; return Win32Error; }
+    if (!f) { gp_bitmap_destroy(res); return Win32Error; }
     gdi().DeleteEnhMetaFile(f);
-    if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
+    if (!tt_poke(out, res)) { gp_bitmap_destroy(res); return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpImage *img, INT *failed, IStream_ *s, INT type, const WCHAR *desc, GpBitmap **out)
@@ -2277,17 +2277,17 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpIm
     size_t put = 0;
     HRESULT whr = E_FAIL;
     if (n && v.p && gdi().GetEnhMetaFileBits(res->meta->emf, n, v.p) == n) {
-        tt::UnwindUndo res_undo(res, [](void *p) { if (p && !tt_unwind_ending) delete (GpBitmap *)p; });
+        tt::UnwindUndo res_undo(res, [](void *p) { if (p && !tt_unwind_ending) gp_bitmap_destroy((GpBitmap *)p); });
         tt::UnwindUndo buf_undo(v.p, [](void *p) { if (p && !tt_unwind_ending) free(p); });
         whr = tt_istream_write_exact(s, v.p, n, &put);
         buf_undo.end();
         res_undo.end();
     }
     if (whr < 0 || put != n) {
-        delete res;
+        gp_bitmap_destroy(res);
         return (!v.p && n) || whr == E_OUTOFMEMORY ? OutOfMemory : Win32Error;
     }
-    if (!tt_poke(out, res)) { delete res; return InvalidParameter; }
+    if (!tt_poke(out, res)) { gp_bitmap_destroy(res); return InvalidParameter; }
     return Ok;
 }
 

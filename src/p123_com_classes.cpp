@@ -9524,14 +9524,7 @@ class DispenserManagerObj final : public IDispenserManager_ {
     LONG refs_ = 1;
     void *mta_cookie_ = nullptr;
 public:
-    ~DispenserManagerObj()
-    {
-        if (mta_cookie_) {
-            typedef HRESULT (WINAPI *dec_t)(void *);
-            if (auto dec = (dec_t)P123_API("ole32", "CoDecrementMTAUsage")) dec(mta_cookie_);
-            mta_cookie_ = nullptr;
-        }
-    }
+    ~DispenserManagerObj() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispenserManager_ });
@@ -9542,15 +9535,24 @@ public:
     {
         bool dead = false;
         ULONG r = 0;
+        void *cookie = nullptr;
         {
             tt::ScopedLock lk(g_dm_singleton_mu);
             r = (ULONG)__atomic_sub_fetch(&p->refs_, 1, __ATOMIC_ACQ_REL);
             if (!r) {
                 if (g_dm_singleton == p) g_dm_singleton = nullptr;
+                cookie = p->mta_cookie_;
+                p->mta_cookie_ = nullptr;
                 dead = true;
             }
         }
-        if (dead) delete p;
+        if (dead) {
+            delete p;
+            if (cookie) {
+                typedef HRESULT (WINAPI *dec_t)(void *);
+                if (auto dec = (dec_t)P123_API("ole32", "CoDecrementMTAUsage")) dec(cookie);
+            }
+        }
         return r;
     }
     ULONG WINAPI Release() override

@@ -832,11 +832,47 @@ public:
                 tt_retire_drain_mark(&quartz_drain_hook_);
             }
         }
-        static void drain_retired()
+        static void repush_retired(void *p)
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_RELAXED), 1)) return;
-            AsyncGate *list = __atomic_exchange_n(&retired_head, (AsyncGate *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { AsyncGate *n = list->next_retired; list->destroy_self(); list = n; }
+            auto *rem = static_cast<AsyncGate *>(p);
+            if (!rem) return;
+            AsyncGate *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            AsyncGate *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&quartz_drain_hook_);
+        }
+        static WINAPI __attribute__((noinline, cold)) void drain_retired_slow()
+        {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&quartz_drain_hook_);
+                return;
+            }
+            tt::UnwindUndo repush(nullptr, repush_retired, /*at_end=*/true);
+            AsyncGate *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (AsyncGate *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                AsyncGate *n = nullptr;
+                {
+                    tt::NoStop ns;
+                    n = list->next_retired;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
+                list->destroy_self();
+                list = n;
+            }
+            repush.end();
+        }
+        static inline void drain_retired()
+        {
+            if (__builtin_expect(__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_retired_slow();
         }
     };
     AsyncGate *async_gate_ = nullptr;     /* protected by lock_; lock order: lock_ -> gate->mu -> async_lock_ */
@@ -848,11 +884,47 @@ public:
         uint64_t tid = 0;
         ChangeToken *next_retired = nullptr;
         static inline ChangeToken *retired_head = nullptr;
-        static void drain_retired()
+        static void repush_retired(void *p)
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            ChangeToken *list = __atomic_exchange_n(&retired_head, (ChangeToken *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { ChangeToken *n = list->next_retired; delete list; list = n; }
+            auto *rem = static_cast<ChangeToken *>(p);
+            if (!rem) return;
+            ChangeToken *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            ChangeToken *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&quartz_drain_hook_);
+        }
+        static WINAPI __attribute__((noinline, cold)) void drain_retired_slow()
+        {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&quartz_drain_hook_);
+                return;
+            }
+            tt::UnwindUndo repush(nullptr, repush_retired, /*at_end=*/true);
+            ChangeToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (ChangeToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                ChangeToken *n = nullptr;
+                {
+                    tt::NoStop ns;
+                    n = list->next_retired;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
+                delete list;
+                list = n;
+            }
+            repush.end();
+        }
+        static inline void drain_retired()
+        {
+            if (__builtin_expect(__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_retired_slow();
         }
         void retire()
         {

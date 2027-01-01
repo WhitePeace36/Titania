@@ -245,19 +245,29 @@ GpBitmap::~GpBitmap()
     if (own_buf) own_buf->release();
     free(lock_tmp);
     if (pbgra_buf) pbgra_buf->release();
-    IWICBitmapDecoder_ *d = dec; dec = nullptr;
-    IStream_ *ss = src_stream; src_stream = nullptr;
-    GpEncHold *eh = enc_hold; enc_hold = nullptr;
-    gp_meta_free(meta);
-    meta = nullptr;
     pthread_mutex_destroy(&pbgra_mu);
-    tt::UnwindUndo eh_undo(eh, [](void *p) { if (p) static_cast<GpEncHold *>(p)->release(); });
-    tt::UnwindUndo ss_undo(ss, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
-    if (d) d->Release();
-    ss_undo.end();
-    if (ss) tt::com_release_safe(ss);
-    eh_undo.end();
-    if (eh) eh->release();
+}
+
+void gp_bitmap_destroy(GpBitmap *b)
+{
+    if (!b) return;
+    GpMeta *m = b->meta; b->meta = nullptr;
+    IWICBitmapDecoder_ *d = b->dec; b->dec = nullptr;
+    IStream_ *ss = b->src_stream; b->src_stream = nullptr;
+    GpEncHold *eh = b->enc_hold; b->enc_hold = nullptr;
+    delete b;
+    if (m || d || ss || eh) {
+        tt::UnwindUndo eh_undo(eh, [](void *p) { if (p) static_cast<GpEncHold *>(p)->release(); });
+        tt::UnwindUndo ss_undo(ss, [](void *p) { if (p) tt::com_release_safe((IStream_ *)p); });
+        tt::UnwindUndo dec_undo(d, [](void *p) { if (p) tt::com_release_safe((IWICBitmapDecoder_ *)p); });
+        if (m) gp_meta_free(m);
+        dec_undo.end();
+        if (d) d->Release();
+        ss_undo.end();
+        if (ss) tt::com_release_safe(ss);
+        eh_undo.end();
+        if (eh) eh->release();
+    }
 }
 
 /* ================================================================== pixel access */
@@ -431,7 +441,7 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
         /* Windows: a black and white palette for 1 bpp, GDI+ halftone palette for 4 and 8 bpp */
         gp_default_palette(fmt, b->pal, b->palflags);
     }
-    if (!out || !tt_probe_poke_copy(out, &b, sizeof b)) { delete b; return InvalidParameter; }
+    if (!out || !tt_probe_poke_copy(out, &b, sizeof b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 
@@ -682,11 +692,11 @@ GpStatus image_from_decoder(IWICBitmapDecoder_ *dec, GpBitmap **out)
     for (const gp_codec &c : codecs) if (*c.container == container) b->raw = *c.format;
     b->frames = n;
     GpStatus st = decode_frame(dec, 0, b);
-    if (st != Ok) { dec->Release(); delete b; return st; }
+    if (st != Ok) { dec->Release(); gp_bitmap_destroy(b); return st; }
     gp_read_props(dec, 0, b);
     if (n > 1) b->dec = dec;   /* for GdipImageSelectActiveFrame */
     else dec->Release();
-    if (!out || !tt_probe_poke_copy(out, &b, sizeof b)) { delete b; return InvalidParameter; }
+    if (!out || !tt_probe_poke_copy(out, &b, sizeof b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 
@@ -853,7 +863,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     if (is_indexed(fmt)) {
         gp_default_palette(fmt, b->pal, b->palflags);
     }
-    if (!tt_probe_poke_copy(out, &b, sizeof b)) { delete b; return InvalidParameter; }
+    if (!tt_probe_poke_copy(out, &b, sizeof b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 
@@ -967,7 +977,7 @@ static WINAPI GpStatus tt_GdipCloneBitmapAreaI(INT x, INT y, INT w, INT h, Pixel
     }
     st = gp_bitmap_read(src, GpRect{ x, y, w, h }, b->pf, b->bits, b->stride,
                         is_indexed(fmt) ? b->pal.data() : nullptr, is_indexed(fmt) ? (UINT)b->pal.size() : 0);
-    if (st != Ok) { delete b; return st; }
+    if (st != Ok) { gp_bitmap_destroy(b); return st; }
     b->dpix = src->dpix; b->dpiy = src->dpiy;
     *out = b;
     return Ok;
@@ -999,7 +1009,7 @@ static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img)
         if (__atomic_load_n(&((GpBitmap *)img)->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
         g_live_imgs->erase(img);
     }
-    delete (GpBitmap *)img;
+    gp_bitmap_destroy((GpBitmap *)img);
     return Ok;
 }
 
@@ -1411,13 +1421,13 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, G
     HDC dc = api<HDC (WINAPI *)(HDC), "gdi32", "CreateCompatibleDC">()(nullptr);
     int got = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT), "gdi32", "GetDIBits">()(dc, hbm, 0, (UINT)h, b->bits, &bi, 0);
     api<BOOL (WINAPI *)(HDC), "gdi32", "DeleteDC">()(dc);
-    if (got != h) { delete b; return GenericError; }
+    if (got != h) { gp_bitmap_destroy(b); return GenericError; }
     if (gp_bpp(fmt) <= 8) {
         b->pal.resize(1u << gp_bpp(fmt));
         for (size_t i = 0; i < b->pal.size(); i++) b->pal[i] = 0xff000000 | (bi.colors[i] & 0xffffff);   /* RGBQUAD: B, G, R */
         b->palflags = 0;
     }
-    if (!tt_poke(out, b)) { delete b; return InvalidParameter; }
+    if (!tt_poke(out, b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
@@ -1479,17 +1489,17 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
     if (st == Ok) {
         HDC dc = api<HDC (WINAPI *)(HDC), "gdi32", "CreateCompatibleDC">()(nullptr);
         if (!dc) {
-            delete b; b = nullptr; st = OutOfMemory;
+            gp_bitmap_destroy(b); b = nullptr; st = OutOfMemory;
         } else {
             auto get_di = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT), "gdi32", "GetDIBits">();
             BIH bi = { sizeof bi, (LONG)w, -(LONG)h, 1, 32, 0, 0, 0, 0, 0, 0 };
             if (get_di(dc, ii.hbmColor, 0, h, b->bits, &bi, 0) != (int)h) {
-                delete b; b = nullptr; st = GenericError;
+                gp_bitmap_destroy(b); b = nullptr; st = GenericError;
             } else if (ii.hbmMask) {
                 uint64_t mstride64 = 0, mbytes64 = 0;
                 if (tt_dib_size(w, h, 1, &mstride64, &mbytes64, 0x7fffffff)) {
                     if (!tt::try_alloc_probe((size_t)mbytes64)) {
-                        delete b; b = nullptr; st = OutOfMemory;
+                        gp_bitmap_destroy(b); b = nullptr; st = OutOfMemory;
                     } else {
                         UINT mstride = (UINT)mstride64;
                         std::vector<BYTE> mbits((size_t)mbytes64);
@@ -1512,7 +1522,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
     }
     del(ii.hbmColor);
     if (ii.hbmMask) del(ii.hbmMask);
-    if (st == Ok && !tt_poke(out, b)) { delete b; return InvalidParameter; }
+    if (st == Ok && !tt_poke(out, b)) { gp_bitmap_destroy(b); return InvalidParameter; }
     return st;
 }
 

@@ -1127,30 +1127,109 @@ struct MonProtSink final : IInternetProtocolSink_m {
 
     MonProtSink *next_retired_ = nullptr;
     static inline MonProtSink *retired_sinks_ = nullptr;
-    static void drain_retired_sinks()
+    static void retire_sink(MonProtSink *s)
     {
-        if (__builtin_expect(!__atomic_load_n(&retired_sinks_, __ATOMIC_ACQUIRE), 1)) return;
-        MonProtSink *list = __atomic_exchange_n(&retired_sinks_, (MonProtSink *)nullptr, __ATOMIC_ACQ_REL);
-        while (list) { MonProtSink *n = list->next_retired_; delete list; list = n; }
+        MonProtSink *h = __atomic_load_n(&retired_sinks_, __ATOMIC_RELAXED);
+        do { s->next_retired_ = h; }
+        while (!__atomic_compare_exchange_n(&retired_sinks_, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void repush_retired_sinks(void *p)
+    {
+        auto *rem = static_cast<MonProtSink *>(p);
+        if (!rem) return;
+        MonProtSink *tail = rem;
+        while (tail->next_retired_) tail = tail->next_retired_;
+        MonProtSink *h = __atomic_load_n(&retired_sinks_, __ATOMIC_RELAXED);
+        do { tail->next_retired_ = h; }
+        while (!__atomic_compare_exchange_n(&retired_sinks_, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void destroy(void *p)
+    {
+        auto *s = static_cast<MonProtSink *>(p);
+        if (!s) return;
+        IInternetProtocolEx_m *old = s->detach_proto_host();
+        delete s;
+        if (old && !tt_unwind_ending && probe_com_obj(old, 3)) { tt::AppCall app; old->Release(); }
+    }
+    static WINAPI __attribute__((noinline, cold)) void drain_retired_sinks_slow()
+    {
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+        tt::UnwindUndo repush(nullptr, repush_retired_sinks, /*at_end=*/true);
+        MonProtSink *list = nullptr;
+        {
+            tt::NoStop ns;
+            list = __atomic_exchange_n(&retired_sinks_, (MonProtSink *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
+        }
+        while (list) {
+            MonProtSink *n = nullptr;
+            {
+                tt::NoStop ns;
+                n = list->next_retired_;
+                repush.held(n);
+                list->next_retired_ = nullptr;
+            }
+            destroy(list);
+            list = n;
+        }
+        repush.end();
+    }
+    static inline void drain_retired_sinks()
+    {
+        if (__builtin_expect(__atomic_load_n(&retired_sinks_, __ATOMIC_ACQUIRE) != nullptr, 0))
+            drain_retired_sinks_slow();
     }
     void release_deferred()
     {
-        if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
-            MonProtSink *h = __atomic_load_n(&retired_sinks_, __ATOMIC_RELAXED);
-            do { next_retired_ = h; }
-            while (!__atomic_compare_exchange_n(&retired_sinks_, &h, this, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        }
+        if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0)
+            retire_sink(this);
     }
     struct ReadGuard {
         MonProtSink *sink;
         pid_t tid;
         ReadGuard *next_retired = nullptr;
         static inline ReadGuard *retired_head = nullptr;
-        static void drain_retired()
+        static void repush_retired(void *p)
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE), 1)) return;
-            ReadGuard *list = __atomic_exchange_n(&retired_head, (ReadGuard *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { ReadGuard *n = list->next_retired; delete list; list = n; }
+            auto *rem = static_cast<ReadGuard *>(p);
+            if (!rem) return;
+            ReadGuard *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            ReadGuard *h = __atomic_load_n(&retired_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&rd_drain_hook_);
+        }
+        static WINAPI __attribute__((noinline, cold)) void drain_retired_slow()
+        {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&rd_drain_hook_);
+                return;
+            }
+            tt::UnwindUndo repush(nullptr, repush_retired, /*at_end=*/true);
+            ReadGuard *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_head, (ReadGuard *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                ReadGuard *n = nullptr;
+                {
+                    tt::NoStop ns;
+                    n = list->next_retired;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
+                delete list;
+                list = n;
+            }
+            repush.end();
+        }
+        static inline void drain_retired()
+        {
+            if (__builtin_expect(__atomic_load_n(&retired_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_retired_slow();
         }
         static void retire(ReadGuard *g)
         {
@@ -1162,10 +1241,9 @@ struct MonProtSink final : IInternetProtocolSink_m {
     static inline tt_retire_drain_hook rd_drain_hook_ = {
         [] { ReadGuard::drain_retired(); }, nullptr, 0u, 0u
     };
-    MonProtSink() { drain_retired_sinks(); }
+    MonProtSink() = default;
     ~MonProtSink()
     {
-        detach_proto();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
     }
@@ -1180,7 +1258,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         lk2.unlock();
         if (drop && probe_com_obj(drop, 3)) { tt::AppCall app; drop->Release(); }
     }
-    void detach_proto()
+    IInternetProtocolEx_m *detach_proto_host()
     {
         IInternetProtocolEx_m *old = nullptr;
         tt::ScopedLock lk2(mu_);
@@ -1189,6 +1267,11 @@ struct MonProtSink final : IInternetProtocolSink_m {
         old = proto_;
         proto_ = nullptr;
         lk2.unlock();
+        return old;
+    }
+    void detach_proto()
+    {
+        IInternetProtocolEx_m *old = detach_proto_host();
         if (old && probe_com_obj(old, 3)) { tt::AppCall app; old->Release(); }
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -1202,7 +1285,17 @@ struct MonProtSink final : IInternetProtocolSink_m {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(r == 0, 0)) {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
+                retire_sink(this);
+            else
+                destroy(this);
+        }
+        return (ULONG)r;
+    }
     HRESULT WINAPI Switch(PROTOCOLDATA_m *pd) override
     {
         tt::ScopedLock lk2(mu_);
@@ -2403,11 +2496,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                             qhr = guest_qi_m(proto, IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex));
                             if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
                                 tt::UnwindUndo pex_u(pex, [](void *x) { tt::com_release_safe(static_cast<IInternetProtocolEx_m *>(x)); });
+                                MonProtSink::drain_retired_sinks();
                                 auto *sink = new (std::nothrow) MonProtSink();
                                 if (sink) {
                                     tt::UnwindUndo sink_u(sink, [](void *x) {
                                         auto *ms = static_cast<MonProtSink *>(x);
+                                        tt::UnwindUndo rel(ms, [](void *q) { static_cast<MonProtSink *>(q)->Release(); });
                                         ms->detach_proto();
+                                        rel.end();
                                         ms->Release();
                                     });
                                     sink->attach_proto(pex);
@@ -4248,11 +4344,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                             qhr = guest_qi_m(proto, IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex));
                             if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
                                 tt::UnwindUndo pex_u(pex, com_rel_m);
+                                MonProtSink::drain_retired_sinks();
                                 auto *sink = new (std::nothrow) MonProtSink();
                                 if (sink) {
                                     tt::UnwindUndo sink_u(sink, [](void *x) {
                                         auto *ms = static_cast<MonProtSink *>(x);
+                                        tt::UnwindUndo rel(ms, [](void *q) { static_cast<MonProtSink *>(q)->Release(); });
                                         ms->detach_proto();
+                                        rel.end();
                                         ms->Release();
                                     });
                                     sink->attach_proto(pex);
@@ -6602,23 +6701,87 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         PostToken *next_retired = nullptr;
         static inline PostToken *retired_plain_head = nullptr;
         static inline PostToken *retired_ref_head = nullptr;
-        static void drain_plain()
+        static void repush_plain(void *p)
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_plain_head, __ATOMIC_ACQUIRE), 1)) return;
-            PostToken *list = __atomic_exchange_n(&retired_plain_head, (PostToken *)nullptr, __ATOMIC_ACQ_REL);
-            while (list) { PostToken *n = list->next_retired; delete list; list = n; }
+            auto *rem = static_cast<PostToken *>(p);
+            if (!rem) return;
+            PostToken *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            PostToken *h = __atomic_load_n(&retired_plain_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_plain_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+            tt_retire_drain_mark(&proto_drain_hook_);
         }
-        static void drain_refs()
+        static void repush_refs(void *p)
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_ref_head, __ATOMIC_ACQUIRE), 1)) return;
-            PostToken *list = __atomic_exchange_n(&retired_ref_head, (PostToken *)nullptr, __ATOMIC_ACQ_REL);
+            auto *rem = static_cast<PostToken *>(p);
+            if (!rem) return;
+            PostToken *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            PostToken *h = __atomic_load_n(&retired_ref_head, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&retired_ref_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }
+        static WINAPI __attribute__((noinline, cold)) void drain_plain_slow()
+        {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+                tt_retire_drain_mark(&proto_drain_hook_);
+                return;
+            }
+            tt::UnwindUndo repush(nullptr, repush_plain, /*at_end=*/true);
+            PostToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_plain_head, (PostToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
             while (list) {
-                PostToken *n = list->next_retired;
+                PostToken *n = nullptr;
+                {
+                    tt::NoStop ns;
+                    n = list->next_retired;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
+                delete list;
+                list = n;
+            }
+            repush.end();
+        }
+        static inline void drain_plain()
+        {
+            if (__builtin_expect(__atomic_load_n(&retired_plain_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_plain_slow();
+        }
+        static WINAPI __attribute__((noinline, cold)) void drain_refs_slow()
+        {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+            tt::UnwindUndo repush(nullptr, repush_refs, /*at_end=*/true);
+            PostToken *list = nullptr;
+            {
+                tt::NoStop ns;
+                list = __atomic_exchange_n(&retired_ref_head, (PostToken *)nullptr, __ATOMIC_ACQ_REL);
+                repush.held(list);
+            }
+            while (list) {
+                PostToken *n = nullptr;
+                {
+                    tt::NoStop ns;
+                    n = list->next_retired;
+                    repush.held(n);
+                    list->next_retired = nullptr;
+                }
                 ProtocolObj *s = list->self;
                 delete list;
                 if (s) s->inner_release();
                 list = n;
             }
+            repush.end();
+        }
+        static inline void drain_refs()
+        {
+            if (__builtin_expect(__atomic_load_n(&retired_ref_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_refs_slow();
         }
         static void retire(PostToken *tok, bool with_ref)
         {
@@ -6660,9 +6823,8 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             do { tail->next_retired = h; }
             while (!__atomic_compare_exchange_n(&retired_ref_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
         }
-        static void drain_plain()
+        static WINAPI __attribute__((noinline, cold)) void drain_plain_slow()
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_plain_head, __ATOMIC_ACQUIRE), 1)) return;
             if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
                 tt_retire_drain_mark(&proto_drain_hook_);
                 return;
@@ -6675,9 +6837,10 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 repush.held(list);
             }
             while (list) {
-                StartToken *n = list->next_retired;
+                StartToken *n = nullptr;
                 {
                     tt::NoStop ns;
+                    n = list->next_retired;
                     repush.held(n);
                     list->next_retired = nullptr;
                 }
@@ -6688,10 +6851,14 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             }
             repush.end();
         }
-        static void drain_refs()
+        static inline void drain_plain()
         {
-            if (__builtin_expect(!__atomic_load_n(&retired_ref_head, __ATOMIC_ACQUIRE), 1)) return;
-            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+            if (__builtin_expect(__atomic_load_n(&retired_plain_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_plain_slow();
+        }
+        static WINAPI __attribute__((noinline, cold)) void drain_refs_slow()
+        {
+            if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
             tt::UnwindUndo repush(nullptr, repush_refs, /*at_end=*/true);
             StartToken *list = nullptr;
             {
@@ -6700,9 +6867,10 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 repush.held(list);
             }
             while (list) {
-                StartToken *n = list->next_retired;
+                StartToken *n = nullptr;
                 {
                     tt::NoStop ns;
+                    n = list->next_retired;
                     repush.held(n);
                     list->next_retired = nullptr;
                 }
@@ -6718,6 +6886,11 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 list = n;
             }
             repush.end();
+        }
+        static inline void drain_refs()
+        {
+            if (__builtin_expect(__atomic_load_n(&retired_ref_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+                drain_refs_slow();
         }
         static void retire(StartToken *tok, bool with_ref)
         {

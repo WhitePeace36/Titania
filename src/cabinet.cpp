@@ -2963,11 +2963,21 @@ struct CompObj {
 
     ~CompObj() {
         pthread_mutex_destroy(&cfg_lock);
-        void *s = scratch;
-        scratch = nullptr;
-        if (s && tt_code_callable((const void *)free_fn)) {
+    }
+};
+
+struct CompObjDeleter {
+    void operator()(CompObj *p) const noexcept
+    {
+        if (!p) return;
+        void *s = p->scratch;
+        p->scratch = nullptr;
+        PFN_COMPRESS_FREE_ ffn = p->free_fn;
+        void *ctx = p->alloc_ctx;
+        delete p;
+        if (s && tt_code_callable((const void *)ffn)) {
             tt::AppCall ac;
-            free_fn(alloc_ctx, s);
+            ffn(ctx, s);
         }
     }
 };
@@ -3066,7 +3076,7 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
         }
     }
 
-    auto obj = tt::try_make_shared<CompObj>();
+    auto obj = tt::try_wrap_shared<CompObj>(new (std::nothrow) CompObj(), CompObjDeleter{});
     if (!obj) {
         if (scratch && ffn && tt_code_callable((const void *)ffn)) {
             tt::AppCall ac;

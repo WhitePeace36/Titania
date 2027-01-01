@@ -1138,7 +1138,35 @@ struct LdapSession {
     ULONG sasl_max_sig = 16;
     ULONG sasl_sec_trailer = 16;
     std::vector<uint8_t> sasl_raw_in;
+    struct SaslCloseBag *sasl_bag = nullptr;
 };
+
+struct SaslCloseBag {
+    bool has_ctx = false;
+    bool has_cred = false;
+    LdapSecHandle ctx = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+    LdapSecHandle cred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+    SaslCloseBag *next_retired = nullptr;
+};
+
+struct StartTlsPending {
+    int fd = -1;
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    StartTlsPending *next_retired = nullptr;
+};
+static LdapSession *g_retired_sessions = nullptr;
+static StartTlsPending *g_retired_tls_pending = nullptr;
+static SaslCloseBag *g_retired_sasl_bags = nullptr;
+static inline void ldap_drain_retired_sessions();
+
+static void ldap_push_retired_sasl_bag(SaslCloseBag *bag)
+{
+    if (!bag) return;
+    SaslCloseBag *h = __atomic_load_n(&g_retired_sasl_bags, __ATOMIC_RELAXED);
+    do { bag->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sasl_bags, &h, bag, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
 
 StoredBind::StoredBind(const std::vector<uint8_t> &message, const LdapSession *s) : wire(message), hosts(s->conn_hosts), tls_server(s->ssl ? s->conn_server : std::string()) {}
 const std::vector<uint8_t> *StoredBind::bytes_for(const LdapSession *s) const
@@ -1160,17 +1188,20 @@ static void session_free_tls_locked(LdapSession *s)
 
 static void session_free_sasl_locked(LdapSession *s)
 {
-    typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
-    typedef LONG (WINAPI *free_cred_t)(LdapSecHandle *);
-    if (s->has_sspi_ctx) {
-        if (auto pDC = (del_ctx_t)TT_CACHED_FN("secur32", "DeleteSecurityContext"))
-            pDC(&s->sspi_ctx);
+    if (s->has_sspi_ctx || s->has_sspi_cred) {
+        SaslCloseBag *bag = s->sasl_bag;
+        s->sasl_bag = nullptr;
+        if (!bag) bag = new (std::nothrow) SaslCloseBag();
+        if (bag) {
+            bag->has_ctx = s->has_sspi_ctx;
+            bag->ctx = s->sspi_ctx;
+            bag->has_cred = s->has_sspi_cred;
+            bag->cred = s->sspi_cred;
+            bag->next_retired = nullptr;
+            ldap_push_retired_sasl_bag(bag);
+        }
         s->sspi_ctx = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
         s->has_sspi_ctx = false;
-    }
-    if (s->has_sspi_cred) {
-        if (auto pFC = (free_cred_t)TT_CACHED_FN("secur32", "FreeCredentialsHandle"))
-            pFC(&s->sspi_cred);
         s->sspi_cred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
         s->has_sspi_cred = false;
     }
@@ -1306,9 +1337,11 @@ static void session_release_locked(LdapSession *s)
     pthread_cond_broadcast(&s->cond);
 }
 
-static void session_destroy_final(LdapSession *s, bool flush_tls = true)
+static void session_destroy_final(LdapSession *s, bool flush_tls = true, bool drain_after = true)
 {
     session_close_transport_locked(s, flush_tls);
+    delete s->sasl_bag;
+    s->sasl_bag = nullptr;
     tt_heap_free(s->pub.ld_host);
     tt_heap_free(s->pub.ld_matched);
     tt_heap_free(s->pub.ld_error);
@@ -1318,6 +1351,7 @@ static void session_destroy_final(LdapSession *s, bool flush_tls = true)
     pthread_mutex_destroy(&s->lock);
     s->~LdapSession();
     tt_heap_free(s);
+    if (drain_after) ldap_drain_retired_sessions();
 }
 
 struct SessionRef {
@@ -1336,6 +1370,8 @@ struct SessionRef {
             s = nullptr;
             if (p->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
                 session_destroy_final(p);
+            else
+                ldap_drain_retired_sessions();
         }
     }
     explicit operator bool() const { return s != nullptr; }
@@ -1343,46 +1379,43 @@ struct SessionRef {
     LdapSession *get() const { return s; }
 };
 
-struct StartTlsPending {
-    int fd = -1;
-    SSL_CTX *ctx = nullptr;
-    SSL *ssl = nullptr;
-    StartTlsPending *next_retired = nullptr;
-};
-static LdapSession *g_retired_sessions = nullptr;
-static StartTlsPending *g_retired_tls_pending = nullptr;
-static void ldap_drain_retired_sessions();
-TT_RETIRE_DRAIN_HOOK(g_ldap_sess_drain_hook, ldap_drain_retired_sessions)
-
-static void ldap_drain_retired_sessions()
+static void ldap_repush_tls_pending(void *p)
 {
-    if (__builtin_expect(!__atomic_load_n(&g_retired_sessions, __ATOMIC_ACQUIRE) &&
-                         !__atomic_load_n(&g_retired_tls_pending, __ATOMIC_ACQUIRE), 1))
+    auto *rem = static_cast<StartTlsPending *>(p);
+    if (!rem) return;
+    StartTlsPending *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void ldap_repush_sessions(void *p)
+{
+    auto *rem = static_cast<LdapSession *>(p);
+    if (!rem) return;
+    LdapSession *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+static void ldap_repush_sasl_bags(void *p)
+{
+    auto *rem = static_cast<SaslCloseBag *>(p);
+    if (!rem) return;
+    SaslCloseBag *tail = rem;
+    while (tail->next_retired) tail = tail->next_retired;
+    SaslCloseBag *h = __atomic_load_n(&g_retired_sasl_bags, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_sasl_bags, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+}
+
+static WINAPI __attribute__((noinline, cold)) void ldap_drain_retired_sessions_slow()
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_ldap_sess_drain_hook);
-        return;
-    }
-    tt::UnwindUndo repush_tp(nullptr, [](void *p) {
-        auto *rem = static_cast<StartTlsPending *>(p);
-        if (!rem) return;
-        StartTlsPending *tail = rem;
-        while (tail->next_retired) tail = tail->next_retired;
-        StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_ldap_sess_drain_hook);
-    }, /*at_end=*/true);
-    tt::UnwindUndo repush_ls(nullptr, [](void *p) {
-        auto *rem = static_cast<LdapSession *>(p);
-        if (!rem) return;
-        LdapSession *tail = rem;
-        while (tail->next_retired) tail = tail->next_retired;
-        LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        tt_retire_drain_mark(&g_ldap_sess_drain_hook);
-    }, /*at_end=*/true);
+    tt::UnwindUndo repush_tp(nullptr, ldap_repush_tls_pending, /*at_end=*/true);
+    tt::UnwindUndo repush_ls(nullptr, ldap_repush_sessions, /*at_end=*/true);
     StartTlsPending *tp = nullptr;
     LdapSession *ls = nullptr;
     {
@@ -1414,9 +1447,75 @@ static void ldap_drain_retired_sessions()
             repush_ls.held(ls);
             cur->next_retired = nullptr;
         }
-        session_destroy_final(cur, /*flush_tls=*/false);
+        session_destroy_final(cur, /*flush_tls=*/false, /*drain_after=*/false);
     }
     repush_ls.end();
+    if (__atomic_load_n(&g_retired_sasl_bags, __ATOMIC_ACQUIRE) != nullptr) {
+        typedef LONG (WINAPI *del_ctx_t)(LdapSecHandle *);
+        typedef LONG (WINAPI *free_cred_t)(LdapSecHandle *);
+        tt::UnwindUndo repush_sb(nullptr, ldap_repush_sasl_bags, /*at_end=*/true);
+        tt::UnwindUndo cur_sb(nullptr, ldap_repush_sasl_bags, /*at_end=*/true);
+        SaslCloseBag *sb = nullptr;
+        {
+            tt::NoStop ns;
+            sb = __atomic_exchange_n(&g_retired_sasl_bags, (SaslCloseBag *)nullptr, __ATOMIC_ACQ_REL);
+            repush_sb.held(sb);
+        }
+        while (sb) {
+            SaslCloseBag *cur = sb;
+            {
+                tt::NoStop ns;
+                sb = cur->next_retired;
+                repush_sb.held(sb);
+                cur->next_retired = nullptr;
+                cur_sb.held(cur);
+            }
+            if (cur->has_ctx) {
+                LdapSecHandle ctx = cur->ctx;
+                bool hc = false;
+                {
+                    tt::NoStop ns;
+                    cur->has_ctx = false;
+                    hc = cur->has_cred;
+                    if (!hc) {
+                        cur_sb.held(nullptr);
+                        delete cur;
+                        cur = nullptr;
+                    }
+                }
+                if (auto pDC = (del_ctx_t)TT_CACHED_FN("secur32", "DeleteSecurityContext"))
+                    pDC(&ctx);
+            }
+            if (cur) {
+                bool hc = false;
+                LdapSecHandle cred = { (ULONG_PTR)-1, (ULONG_PTR)-1 };
+                {
+                    tt::NoStop ns;
+                    hc = cur->has_cred;
+                    cred = cur->cred;
+                    cur->has_cred = false;
+                    cur_sb.held(nullptr);
+                    delete cur;
+                    cur = nullptr;
+                }
+                if (hc) {
+                    if (auto pFC = (free_cred_t)TT_CACHED_FN("secur32", "FreeCredentialsHandle"))
+                        pFC(&cred);
+                }
+            }
+        }
+        cur_sb.end();
+        repush_sb.end();
+    }
+}
+
+static inline void ldap_drain_retired_sessions()
+{
+    if (__builtin_expect(
+            __atomic_load_n(&g_retired_sessions, __ATOMIC_ACQUIRE) != nullptr ||
+            __atomic_load_n(&g_retired_tls_pending, __ATOMIC_ACQUIRE) != nullptr ||
+            __atomic_load_n(&g_retired_sasl_bags, __ATOMIC_ACQUIRE) != nullptr, 0))
+        ldap_drain_retired_sessions_slow();
 }
 
 static void session_unref_at_end(void *p)
@@ -1428,7 +1527,6 @@ static void session_unref_at_end(void *p)
             LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
             do { ls->next_retired = h; }
             while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, ls, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&g_ldap_sess_drain_hook);
         } else {
             session_destroy_final(ls, /*flush_tls=*/false);
         }
@@ -1446,14 +1544,13 @@ static void start_tls_pending_unwind(void *p)
     StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
     do { tp->next_retired = h; }
     while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, tp, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_ldap_sess_drain_hook);
 }
 
 static SessionRef session_acquire_nodrain(LDAP_ *ld);
 [[gnu::noinline]] static SessionRef session_acquire(LDAP_ *ld);
 
 struct UnwindSessionRef {
-    struct Drain { [[gnu::always_inline]] Drain() { tt_undo_left(); } } drain_;
+    struct Drain { [[gnu::always_inline]] Drain() { tt_undo_left(); ldap_drain_retired_sessions(); } } drain_;
     SessionRef s;
     tt::UnwindUndo undo;
     __attribute__((always_inline)) explicit UnwindSessionRef(LDAP_ *ld)
@@ -1466,7 +1563,6 @@ struct UnwindSessionRef {
     __attribute__((always_inline)) ~UnwindSessionRef()
     {
         if (!s) return;
-        LdapSession *drop = nullptr;
         {
             tt::NoStop ns;
             undo.end();
@@ -1479,12 +1575,10 @@ struct UnwindSessionRef {
                     LdapSession *h = __atomic_load_n(&g_retired_sessions, __ATOMIC_RELAXED);
                     do { p->next_retired = h; }
                     while (!__atomic_compare_exchange_n(&g_retired_sessions, &h, p, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-                    tt_retire_drain_mark(&g_ldap_sess_drain_hook);
-                    drop = p;
                 }
             }
         }
-        if (drop) ldap_drain_retired_sessions();
+        ldap_drain_retired_sessions();
     }
     UnwindSessionRef(const UnwindSessionRef &) = delete;
     UnwindSessionRef &operator=(const UnwindSessionRef &) = delete;
@@ -1505,6 +1599,7 @@ static SessionRef session_acquire_nodrain(LDAP_ *ld)
 
 [[gnu::noinline]] static SessionRef session_acquire(LDAP_ *ld)
 {
+    ldap_drain_retired_sessions();
     if (!ld) return {};
     tt_undo_left();
     return session_acquire_nodrain(ld);
@@ -1522,6 +1617,7 @@ static void session_update_host_pub_locked(LdapSession *s)
 
 static LdapSession *session_create(const std::string &host, ULONG port, bool ssl, bool udp)
 {
+    ldap_drain_retired_sessions();
     static_assert(alignof(LdapSession) <= 16, "LdapSession must fit tt_heap_alloc 16B alignment");
     /* Allocate in < 2 GiB guest heap so &s->pub (LDAP*) is a valid non-LAA i386 guest pointer. */
     void *mem = tt_heap_alloc(sizeof(LdapSession), false);
@@ -4647,6 +4743,7 @@ static CDECL ULONG tt_ldap_connect(LDAP_ *ld, LDAP_TIMEVAL_ *timeout)
 /* C2: atomic remove from g_sessions + refcounted destruction */
 static CDECL ULONG tt_ldap_unbind(LDAP_ *ld)
 {
+    ldap_drain_retired_sessions();
     if (!ld) { set_ldap_err(nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     SessionRef owned;
     {
@@ -4678,6 +4775,7 @@ static CDECL ULONG tt_ldap_unbind_s(LDAP_ *ld) { return tt_ldap_unbind(ld); }
 
 static CDECL ULONG tt_ldap_startup(LDAP_VERSION_INFO_ *version, HANDLE *instance)
 {
+    ldap_drain_retired_sessions();
     if (version) {
         if (!probe_read(version, sizeof(*version)) || !probe_write(version, sizeof(*version))) {
             set_ldap_err(nullptr, LDAP_PARAM_ERROR);
@@ -5232,18 +5330,28 @@ static ULONG sspi_bind(LDAP_ *ld, LdapSession *s, const Char *dn, const void *cr
         (void)last_ctx_attr;
         bool enable_enc = want_encrypt || ((sspi_flags_snap & 0x10u /* ISC_REQ_CONFIDENTIALITY */) != 0);
         bool enable_sig = !enable_enc && (want_sign || ((sspi_flags_snap & 0x10000u /* ISC_REQ_INTEGRITY */) != 0));
-        tt::ScopedLock l(s->lock);
-        session_free_sasl_locked(s);
-        s->sspi_ctx = hctx;
-        s->sspi_cred = hcred;
-        s->has_sspi_ctx = true;
-        s->has_sspi_cred = have_cred;
-        s->sasl_wrap_encrypt = enable_enc;
-        s->sasl_wrap_sign = enable_sig;
-        s->sasl_max_sig = sz.cbMaxSignature ? sz.cbMaxSignature : 16u;
-        s->sasl_sec_trailer = sz.cbSecurityTrailer ? sz.cbSecurityTrailer : 16u;
-        have_ctx = false;
-        have_cred = false;
+        SaslCloseBag *new_bag = new (std::nothrow) SaslCloseBag();
+        if (!new_bag) {
+            final_rc = LDAP_NO_MEMORY;
+        } else {
+            {
+                tt::ScopedLock l(s->lock);
+                session_free_sasl_locked(s);
+                delete s->sasl_bag;
+                s->sasl_bag = new_bag;
+                s->sspi_ctx = hctx;
+                s->sspi_cred = hcred;
+                s->has_sspi_ctx = true;
+                s->has_sspi_cred = have_cred;
+                s->sasl_wrap_encrypt = enable_enc;
+                s->sasl_wrap_sign = enable_sig;
+                s->sasl_max_sig = sz.cbMaxSignature ? sz.cbMaxSignature : 16u;
+                s->sasl_sec_trailer = sz.cbSecurityTrailer ? sz.cbSecurityTrailer : 16u;
+                have_ctx = false;
+                have_cred = false;
+            }
+            ldap_drain_retired_sessions();
+        }
     }
 
     cleanup();
@@ -5831,7 +5939,6 @@ struct SessionExclusive {
             StartTlsPending *h = __atomic_load_n(&g_retired_tls_pending, __ATOMIC_RELAXED);
             do { tp->next_retired = h; }
             while (!__atomic_compare_exchange_n(&g_retired_tls_pending, &h, tp, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-            tt_retire_drain_mark(&g_ldap_sess_drain_hook);
             tp = nullptr;
             need_drain_tp = true;
             rc = LDAP_LOCAL_ERROR;

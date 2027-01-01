@@ -4955,93 +4955,168 @@ static void tp_drain_pin_free(bool force)
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
     int32_t cnt = __atomic_load_n(&g_tp_pin_free_count, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cnt <= 0 || (!force && cnt < TP_PIN_FREE_BATCH), 1)) return;
-    struct PinFreeBatch {
-        tp_pool *pools = nullptr;
-        item_owner *owners = nullptr;
-        cleanup_group *groups = nullptr;
-        timer_queue *tqueues = nullptr;
-        legacy_timer *ltimers = nullptr;
-        legacy_wait *lwaits = nullptr;
-    } batch;
-    auto repush_all = [](void *arg) {
-        auto *b = static_cast<PinFreeBatch *>(arg);
+    tt::UnwindUndo u_pools(nullptr, [](void *p) {
+        auto *rem = static_cast<tp_pool *>(p);
+        if (!rem) return;
         int32_t n = 0;
-        while (b->pools) { auto *x = b->pools->next_retired; tp_retire_push(retired_pools, b->pools); b->pools = x; n++; }
-        while (b->owners) { auto *x = b->owners->next_retired; tp_retire_push(retired_free_owners, b->owners); b->owners = x; n++; }
-        while (b->groups) { auto *x = b->groups->next_retired; tp_retire_push(retired_free_groups, b->groups); b->groups = x; n++; }
-        while (b->tqueues) { auto *x = b->tqueues->next_retired; tp_retire_push(retired_free_tqueues, b->tqueues); b->tqueues = x; n++; }
-        while (b->ltimers) { auto *x = b->ltimers->next_retired; tp_retire_push(retired_free_ltimers, b->ltimers); b->ltimers = x; n++; }
-        while (b->lwaits) { auto *x = b->lwaits->next_retired; tp_retire_push(retired_free_lwaits, b->lwaits); b->lwaits = x; n++; }
-        if (n) {
-            __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-            tt_retire_drain_mark(&g_tp_pool_drain_hook);
-        }
-    };
-    tt::UnwindUndo batch_u(&batch, repush_all, /*at_end=*/true);
+        tp_pool *tail = rem;
+        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
+        tp_pool *h = __atomic_load_n(&retired_pools, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_pools, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo u_owners(nullptr, [](void *p) {
+        auto *rem = static_cast<item_owner *>(p);
+        if (!rem) return;
+        int32_t n = 0;
+        item_owner *tail = rem;
+        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
+        item_owner *h = __atomic_load_n(&retired_free_owners, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_free_owners, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo u_groups(nullptr, [](void *p) {
+        auto *rem = static_cast<cleanup_group *>(p);
+        if (!rem) return;
+        int32_t n = 0;
+        cleanup_group *tail = rem;
+        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
+        cleanup_group *h = __atomic_load_n(&retired_free_groups, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_free_groups, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo u_tqueues(nullptr, [](void *p) {
+        auto *rem = static_cast<timer_queue *>(p);
+        if (!rem) return;
+        int32_t n = 0;
+        timer_queue *tail = rem;
+        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
+        timer_queue *h = __atomic_load_n(&retired_free_tqueues, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_free_tqueues, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo u_ltimers(nullptr, [](void *p) {
+        auto *rem = static_cast<legacy_timer *>(p);
+        if (!rem) return;
+        int32_t n = 0;
+        legacy_timer *tail = rem;
+        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
+        legacy_timer *h = __atomic_load_n(&retired_free_ltimers, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_free_ltimers, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tt::UnwindUndo u_lwaits(nullptr, [](void *p) {
+        auto *rem = static_cast<legacy_wait *>(p);
+        if (!rem) return;
+        int32_t n = 0;
+        legacy_wait *tail = rem;
+        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
+        legacy_wait *h = __atomic_load_n(&retired_free_lwaits, __ATOMIC_RELAXED);
+        do { tail->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_free_lwaits, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_tp_pool_drain_hook);
+    }, /*at_end=*/true);
+    tp_pool *pools = nullptr;
+    item_owner *owners = nullptr;
+    cleanup_group *groups = nullptr;
+    timer_queue *tqueues = nullptr;
+    legacy_timer *ltimers = nullptr;
+    legacy_wait *lwaits = nullptr;
     int32_t popped = 0;
     {
         tt::NoStop ns;
-        batch.pools   = __atomic_exchange_n(&retired_pools, (tp_pool *)nullptr, __ATOMIC_ACQ_REL);
-        batch.owners  = __atomic_exchange_n(&retired_free_owners, (item_owner *)nullptr, __ATOMIC_ACQ_REL);
-        batch.groups  = __atomic_exchange_n(&retired_free_groups, (cleanup_group *)nullptr, __ATOMIC_ACQ_REL);
-        batch.tqueues = __atomic_exchange_n(&retired_free_tqueues, (timer_queue *)nullptr, __ATOMIC_ACQ_REL);
-        batch.ltimers = __atomic_exchange_n(&retired_free_ltimers, (legacy_timer *)nullptr, __ATOMIC_ACQ_REL);
-        batch.lwaits  = __atomic_exchange_n(&retired_free_lwaits, (legacy_wait *)nullptr, __ATOMIC_ACQ_REL);
-        for (auto *x = batch.pools; x; x = x->next_retired) popped++;
-        for (auto *x = batch.owners; x; x = x->next_retired) popped++;
-        for (auto *x = batch.groups; x; x = x->next_retired) popped++;
-        for (auto *x = batch.tqueues; x; x = x->next_retired) popped++;
-        for (auto *x = batch.ltimers; x; x = x->next_retired) popped++;
-        for (auto *x = batch.lwaits; x; x = x->next_retired) popped++;
+        pools   = __atomic_exchange_n(&retired_pools, (tp_pool *)nullptr, __ATOMIC_ACQ_REL);
+        u_pools.held(pools);
+        owners  = __atomic_exchange_n(&retired_free_owners, (item_owner *)nullptr, __ATOMIC_ACQ_REL);
+        u_owners.held(owners);
+        groups  = __atomic_exchange_n(&retired_free_groups, (cleanup_group *)nullptr, __ATOMIC_ACQ_REL);
+        u_groups.held(groups);
+        tqueues = __atomic_exchange_n(&retired_free_tqueues, (timer_queue *)nullptr, __ATOMIC_ACQ_REL);
+        u_tqueues.held(tqueues);
+        ltimers = __atomic_exchange_n(&retired_free_ltimers, (legacy_timer *)nullptr, __ATOMIC_ACQ_REL);
+        u_ltimers.held(ltimers);
+        lwaits  = __atomic_exchange_n(&retired_free_lwaits, (legacy_wait *)nullptr, __ATOMIC_ACQ_REL);
+        u_lwaits.held(lwaits);
+        for (auto *x = pools; x; x = x->next_retired) popped++;
+        for (auto *x = owners; x; x = x->next_retired) popped++;
+        for (auto *x = groups; x; x = x->next_retired) popped++;
+        for (auto *x = tqueues; x; x = x->next_retired) popped++;
+        for (auto *x = ltimers; x; x = x->next_retired) popped++;
+        for (auto *x = lwaits; x; x = x->next_retired) popped++;
         if (popped) __atomic_fetch_sub(&g_tp_pin_free_count, popped, __ATOMIC_ACQ_REL);
     }
-    if (!popped) { batch_u.end(); return; }
+    if (!popped) {
+        u_lwaits.end(); u_ltimers.end(); u_tqueues.end(); u_groups.end(); u_owners.end(); u_pools.end();
+        return;
+    }
     tp_pin_drain(false);
-    if (batch.pools) {
+    if (pools) {
         pthread_mutex_lock(&pools_lock);
         if (live_pools) {
-            for (tp_pool *p = batch.pools; p; p = p->next_retired) {
+            for (tp_pool *p = pools; p; p = p->next_retired) {
                 for (auto it = live_pools->begin(); it != live_pools->end(); ++it)
                     if (*it == p) { live_pools->erase(it); break; }
             }
         }
         pthread_mutex_unlock(&pools_lock);
     }
-    while (batch.pools) {
+    while (pools) {
         tt::NoStop ns;
-        tp_pool *p = batch.pools; batch.pools = p->next_retired; p->next_retired = nullptr;
+        tp_pool *p = pools; pools = p->next_retired; p->next_retired = nullptr;
+        u_pools.held(pools);
         pthread_mutex_destroy(&p->lock);
         delete p;
     }
-    while (batch.owners) {
+    u_pools.end();
+    while (owners) {
         tt::NoStop ns;
-        item_owner *o = batch.owners; batch.owners = o->next_retired; o->next_retired = nullptr;
+        item_owner *o = owners; owners = o->next_retired; o->next_retired = nullptr;
+        u_owners.held(owners);
         o->free_mem(o);
     }
-    while (batch.groups) {
+    u_owners.end();
+    while (groups) {
         tt::NoStop ns;
-        cleanup_group *g = batch.groups; batch.groups = g->next_retired; g->next_retired = nullptr;
+        cleanup_group *g = groups; groups = g->next_retired; g->next_retired = nullptr;
+        u_groups.held(groups);
         pthread_cond_destroy(&g->disassoc_cv);
         pthread_mutex_destroy(&g->lock);
         delete g;
     }
-    while (batch.tqueues) {
+    u_groups.end();
+    while (tqueues) {
         tt::NoStop ns;
-        timer_queue *q = batch.tqueues; batch.tqueues = q->next_retired; q->next_retired = nullptr;
+        timer_queue *q = tqueues; tqueues = q->next_retired; q->next_retired = nullptr;
+        u_tqueues.held(tqueues);
         pthread_mutex_destroy(&q->lock);
         delete q;
     }
-    while (batch.ltimers) {
+    u_tqueues.end();
+    while (ltimers) {
         tt::NoStop ns;
-        legacy_timer *l = batch.ltimers; batch.ltimers = l->next_retired; l->next_retired = nullptr;
+        legacy_timer *l = ltimers; ltimers = l->next_retired; l->next_retired = nullptr;
+        u_ltimers.held(ltimers);
         delete l;
     }
-    while (batch.lwaits) {
+    u_ltimers.end();
+    while (lwaits) {
         tt::NoStop ns;
-        legacy_wait *l = batch.lwaits; batch.lwaits = l->next_retired; l->next_retired = nullptr;
+        legacy_wait *l = lwaits; lwaits = l->next_retired; l->next_retired = nullptr;
+        u_lwaits.held(lwaits);
         delete l;
     }
-    batch_u.end();
+    u_lwaits.end();
 }
 static_assert(offsetof(tp_pool, magic) == 0, "tp_pool magic at offset 0");
 static_assert(offsetof(item_owner, magic) == 0, "item_owner magic at offset 0");

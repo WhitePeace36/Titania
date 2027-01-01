@@ -499,15 +499,47 @@ struct FxParamsBox {
         }
     }
 };
-inline void drain_retired_fx_params()
+inline void repush_retired_fx_params(void *p)
 {
-    if (!__atomic_load_n(&g_fx_params_retire_head, __ATOMIC_ACQUIRE)) return;
-    FxParamsBox *list = __atomic_exchange_n(&g_fx_params_retire_head, (FxParamsBox *)nullptr, __ATOMIC_ACQ_REL);
+    auto *rem = static_cast<FxParamsBox *>(p);
+    if (!rem) return;
+    FxParamsBox *tail = rem;
+    while (tail->retired_next) tail = tail->retired_next;
+    FxParamsBox *h = __atomic_load_n(&g_fx_params_retire_head, __ATOMIC_RELAXED);
+    do { tail->retired_next = h; }
+    while (!__atomic_compare_exchange_n(&g_fx_params_retire_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_fx_params_retire_hook);
+}
+static WINAPI __attribute__((noinline, cold)) void drain_retired_fx_params_slow()
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_fx_params_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, repush_retired_fx_params, /*at_end=*/true);
+    FxParamsBox *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_fx_params_retire_head, (FxParamsBox *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
+    }
     while (list) {
-        FxParamsBox *next = list->retired_next;
+        FxParamsBox *next = nullptr;
+        {
+            tt::NoStop ns;
+            next = list->retired_next;
+            repush.held(next);
+            list->retired_next = nullptr;
+        }
         delete list;
         list = next;
     }
+    repush.end();
+}
+inline void drain_retired_fx_params()
+{
+    if (__builtin_expect(__atomic_load_n(&g_fx_params_retire_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+        drain_retired_fx_params_slow();
 }
 /* Unwind-safe pin for FxParamsBox (allow_appcall=false only when Engine::lock is still held). */
 struct FxParamsPin {

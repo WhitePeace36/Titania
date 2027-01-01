@@ -137,9 +137,11 @@ struct GpBitmap : GpImage {
     pthread_mutex_t pbgra_mu = PTHREAD_MUTEX_INITIALIZER;   /* pbgra/own replacement and refill */
     int busy = 0;             /* a Graphics on it handed out its HDC (GdipGetDC) */
     struct GpMeta *meta = nullptr;   /* ImageTypeMetafile: the EMF (src/gdiplus_metafile.cpp) */
-    ~GpBitmap();
     void dirty() { __atomic_store_n(&pbgra_valid, false, __ATOMIC_RELEASE); }
     GpPxSnap source_pbgra();   /* snap.p == NULL: out of memory */
+private:
+    ~GpBitmap();
+    friend void gp_bitmap_destroy(GpBitmap *b);
 };
 
 GpStatus gp_status(HRESULT hr);
@@ -174,6 +176,7 @@ static inline GpStatus gp_publish_obj(T **out, T *obj, uint8_t kind)
 /* metafiles (src/gdiplus_metafile.cpp) */
 GpMeta *gp_meta_clone(const GpMeta *m);
 void gp_meta_free(GpMeta *m);
+void gp_bitmap_destroy(GpBitmap *b);
 void gp_meta_end_recording(GpBitmap *b);
 bool gp_meta_recording(const GpBitmap *b);
 REAL gp_meta_rec_dpix(const GpBitmap *b);

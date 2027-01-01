@@ -4384,18 +4384,15 @@ HRESULT SurfIface::Flip(void *target, DWORD flags)
             wait_undo.end();
             tp.reset();
             for (int i = 0; i < intervals && now_ns() < due; i++) tt_vblank_wait(flip_mon, i ? now_ns() : wait_from);
-            tt::UnwindUndo pj_undo((void *)nullptr, [](void *p) { if (p) static_cast<PresentJob *>(p)->cancel(); });
+            drop_s_atomic();
             {
                 Guard g;
-                if (d->primary == r && !s->lost) {
+                if (d->primary == r && !d->primary->lost) {
                     d->last_flip = now_ns();
-                    pj = prepare_present(d, full_rect(s));
-                    pj_undo.held(&pj);
+                    pj = prepare_present(d, full_rect(d->primary));
                 }
             }
-            drop_s_atomic();
             drop_d_atomic();
-            pj_undo.end();
         }
     }
     drain_seh.end();

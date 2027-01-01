@@ -1719,7 +1719,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpG
     b->dpix = dpix;
     b->dpiy = dpiy;
     if (!tt_poke(out, b)) {
-        delete b;
+        gp_bitmap_destroy(b);
         return InvalidParameter;
     }
     return Ok;
@@ -3160,7 +3160,7 @@ static WINAPI TT_NOSP GpStatus new_texture(GpImage *img, const GpImageAttributes
         st = gp_bitmap_new((UINT)rc.Width, (UINT)rc.Height, PF_32bppPARGB, &copy);
         if (st != Ok) return st;
         st = gp_bitmap_read(src, rc, pf_pbgra(), copy->bits, copy->stride);
-        if (st != Ok) { delete copy; return st; }
+        if (st != Ok) { gp_bitmap_destroy(copy); return st; }
         FastAdj fadj;
         fadj.init(a->get(1));
         for (INT j = 0; j < rc.Height; j++) {
@@ -3172,7 +3172,7 @@ static WINAPI TT_NOSP GpStatus new_texture(GpImage *img, const GpImageAttributes
         st = gp_bitmap_clone_area(src, rc, &copy);
         if (st != Ok) return st;
     }
-    auto tex = tt::try_wrap_shared<GpBitmap>(copy);
+    auto tex = tt::try_wrap_shared<GpBitmap>(copy, gp_bitmap_destroy);
     if (!tex) return OutOfMemory;
     GpBrush *b = new (std::nothrow) GpBrush();
     if (!b) return OutOfMemory;
@@ -3208,7 +3208,7 @@ static WINAPI TT_NOSP GpStatus tt_GdipGetTextureImage(GpBrush *b, GpImage **out)
     if (!tt_poke(out, (GpImage *)nullptr)) return InvalidParameter;
     GpBitmap *c = nullptr;
     GpStatus st = gp_bitmap_clone_area(b->tex.get(), GpRect{ 0, 0, (INT)b->tex->w, (INT)b->tex->h }, &c);   /* the caller disposes it */
-    if (st == Ok && !tt_poke(out, static_cast<GpImage *>(c))) { delete c; return InvalidParameter; }
+    if (st == Ok && !tt_poke(out, static_cast<GpImage *>(c))) { gp_bitmap_destroy(c); return InvalidParameter; }
     return st;
 }
 static WINAPI GpStatus tt_GdipGetTextureWrapMode(GpBrush *b, INT *w) { if (!texture(b) || !w) return InvalidParameter; return tt_poke(w, b->wrap) ? Ok : InvalidParameter; }
