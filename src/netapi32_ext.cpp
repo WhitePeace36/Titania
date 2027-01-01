@@ -2896,8 +2896,10 @@ static WINAPI LPSTR tt_NetpAllocStrFromStr(LPCSTR in_str)
     if (!in_str) return nullptr;
     std::string s;
     if (!read_guest_astr(in_str, s)) return nullptr;
+    size_t bytes = 0;
+    if (!tt::checked_add(s.size(), (size_t)1, &bytes) || bytes > UINT32_MAX) return nullptr;
     LPVOID p = nullptr;
-    if (buf_alloc((DWORD)(s.size() + 1), &p) != NERR_Success_) return nullptr;
+    if (buf_alloc((DWORD)bytes, &p) != NERR_Success_) return nullptr;
     memcpy(p, s.data(), s.size());
     static_cast<char *>(p)[s.size()] = 0;
     return static_cast<LPSTR>(p);
@@ -2909,8 +2911,10 @@ static WINAPI LPSTR tt_NetpAllocStrFromWStr(LPCWSTR in_wstr)
     std::u16string w;
     if (!read_guest_wstr(in_wstr, w)) return nullptr;
     std::string acp = tt_u16_to_acp(w);
+    size_t bytes = 0;
+    if (!tt::checked_add(acp.size(), (size_t)1, &bytes) || bytes > UINT32_MAX) return nullptr;
     LPVOID p = nullptr;
-    if (buf_alloc((DWORD)(acp.size() + 1), &p) != NERR_Success_) return nullptr;
+    if (buf_alloc((DWORD)bytes, &p) != NERR_Success_) return nullptr;
     memcpy(p, acp.data(), acp.size());
     static_cast<char *>(p)[acp.size()] = 0;
     return static_cast<LPSTR>(p);
@@ -2924,7 +2928,7 @@ static WINAPI LPWSTR tt_NetpAllocWStrFromStr(LPCSTR in_str)
     std::u16string w = tt_acp_to_u16(s);
     size_t chars = 0, bytes = 0;
     if (!tt::checked_add(w.size(), (size_t)1, &chars) ||
-        !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
+        !tt::checked_mul(chars, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
         return nullptr;
     LPVOID p = nullptr;
     if (buf_alloc((DWORD)bytes, &p) != NERR_Success_) return nullptr;
@@ -2940,7 +2944,7 @@ static WINAPI LPWSTR tt_NetpAllocWStrFromWStr(LPCWSTR in_wstr)
     if (!read_guest_wstr(in_wstr, w)) return nullptr;
     size_t chars = 0, bytes = 0;
     if (!tt::checked_add(w.size(), (size_t)1, &chars) ||
-        !tt::checked_mul(chars, sizeof(WCHAR), &bytes))
+        !tt::checked_mul(chars, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
         return nullptr;
     LPVOID p = nullptr;
     if (buf_alloc((DWORD)bytes, &p) != NERR_Success_) return nullptr;

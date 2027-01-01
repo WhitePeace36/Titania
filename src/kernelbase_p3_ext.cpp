@@ -1915,7 +1915,7 @@ static WINAPI HANDLE tt_BeginUpdateResourceA(LPCSTR file_name, BOOL delete_exist
     return begin_update_resource_impl(wpath, delete_existing);
 }
 
-static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey &nk, WORD lang, void *data, DWORD cb)
+static BOOL update_resource_impl(HANDLE hupd, ResIdKey tk, ResIdKey nk, WORD lang, void *data, DWORD cb)
 {
     if (cb && (!data || !tt_probe_read(data, cb))) {
         tt_set_last_error(ERROR_NOACCESS);
@@ -2020,7 +2020,7 @@ static WINAPI BOOL tt_UpdateResourceW(HANDLE hupd, LPCWSTR type, LPCWSTR name, W
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return update_resource_impl(hupd, tk, nk, lang, data, cb);
+    return update_resource_impl(hupd, std::move(tk), std::move(nk), lang, data, cb);
 }
 
 static WINAPI BOOL tt_UpdateResourceA(HANDLE hupd, LPCSTR type, LPCSTR name, WORD lang, void *data, DWORD cb)
@@ -2031,7 +2031,7 @@ static WINAPI BOOL tt_UpdateResourceA(HANDLE hupd, LPCSTR type, LPCSTR name, WOR
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return update_resource_impl(hupd, tk, nk, lang, data, cb);
+    return update_resource_impl(hupd, std::move(tk), std::move(nk), lang, data, cb);
 }
 
 static bool stream_skip_zeros_fd(int dst_fd, uint64_t len)
@@ -3137,6 +3137,21 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
         }
         if (missing > 0) {
             size_t extra_nodes = (missing - 1u) * (sizeof(decltype(g_locale_overrides)::value_type) + 64u);
+            size_t bc = g_locale_overrides.bucket_count();
+            size_t next_all = 0;
+            if (__builtin_add_overflow(g_locale_overrides.size(), missing, &next_all)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            if (next_all >= bc && g_locale_overrides.size() + 1u < bc) {
+                size_t rbc = bc < 16u ? 16u : bc;
+                size_t rb = 0;
+                if (__builtin_mul_overflow(rbc, (size_t)(3u * sizeof(void *)), &rb) ||
+                    __builtin_add_overflow(extra_nodes, rb, &extra_nodes)) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
+            }
             if (!tt::try_hash_insert_probe(g_locale_overrides, extra_nodes)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;

@@ -3651,6 +3651,7 @@ public:
         std::string name_u8 = tt_u16_to_utf8(name_u16);
         if (!is_safe_path_component(name_u8)) return HR_INVALID_NAME;
 
+        std::string dl_cache = get_download_cache_win();
         int fd = -1;
         {
             tt::ScopedLock l(lock_);
@@ -3660,7 +3661,6 @@ public:
                 uint64_t seq = ++s_stage_seq;
                 char sname[64];
                 snprintf(sname, sizeof sname, "stage_%d_%llu", (int)getpid(), (unsigned long long)seq);
-                std::string dl_cache = get_download_cache_win();
                 std::string win_dir;
                 size_t sname_len = strlen(sname);
                 if (!tt::try_str_reserve(win_dir, dl_cache.size() + 1u + sname_len)) return E_OUTOFMEMORY;
@@ -4019,6 +4019,7 @@ public:
         std::vector<AssemblyNameImpl *> matches;
         std::u16string gac_path;
         uint64_t size_kb = 0;
+        bool oom = false;
 
         pthread_mutex_lock(&g_fusion_lock);
         collect_gac_assemblies(&flt, matches);
@@ -4027,12 +4028,15 @@ public:
             for (size_t i = 1; i < matches.size(); i++) {
                 if (query_match_better(matches[i], best)) best = matches[i];
             }
-            if (tt::try_str_reserve(gac_path, best->gac_path_.size()))
+            if (!tt::try_str_reserve(gac_path, best->gac_path_.size()))
+                oom = true;
+            else
                 gac_path = best->gac_path_;
         }
         pthread_mutex_unlock(&g_fusion_lock);
         for (auto *m : matches) m->Release();
 
+        if (oom) return E_OUTOFMEMORY;
         if (gac_path.empty()) return HR_FILE_NOT_FOUND;
         if (pAsmInfo && (dwFlags & QUERYASMINFO_FLAG_GETSIZE_)) {
             std::string wp = tt_u16_to_utf8(gac_path);

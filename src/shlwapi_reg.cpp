@@ -446,8 +446,12 @@ static WINAPI BOOL tt_RegisterMIMETypeForExtensionW(const WCHAR *ext, const WCHA
 {
     std::u16string ext_s, type_s;
     if (!ext || !type || !tt_read_guest_wstr(ext, ext_s) || !tt_read_guest_wstr(type, type_s)) return FALSE;
+    size_t chars = 0, bytes = 0;
+    if (__builtin_add_overflow(type_s.size(), (size_t)1, &chars) ||
+        __builtin_mul_overflow(chars, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
+        return FALSE;
     return tt_SHSetValueW(HKCR_, (const WCHAR *)ext_s.c_str(), (const WCHAR *)u"Content Type", REG_SZ_,
-                          (const WCHAR *)type_s.c_str(), (DWORD)(type_s.size() + 1) * 2) == ERROR_SUCCESS;
+                          (const WCHAR *)type_s.c_str(), (DWORD)bytes) == ERROR_SUCCESS;
 }
 static WINAPI BOOL tt_RegisterMIMETypeForExtensionA(const char *ext, const char *type)
 {
@@ -473,9 +477,13 @@ static WINAPI BOOL tt_RegisterExtensionForMIMETypeW(const WCHAR *ext, const WCHA
 {
     std::u16string ext_s, type_s;
     if (!ext || !type || !tt_read_guest_wstr(ext, ext_s) || !tt_read_guest_wstr(type, type_s)) return FALSE;
+    size_t chars = 0, bytes = 0;
+    if (__builtin_add_overflow(ext_s.size(), (size_t)1, &chars) ||
+        __builtin_mul_overflow(chars, sizeof(WCHAR), &bytes) || bytes > UINT32_MAX)
+        return FALSE;
     wstr k = mime_key((const WCHAR *)type_s.c_str());
     return tt_SHSetValueW(HKCR_, k.c_str(), (const WCHAR *)u"Extension", REG_SZ_,
-                          (const WCHAR *)ext_s.c_str(), (DWORD)(ext_s.size() + 1) * 2) == ERROR_SUCCESS;
+                          (const WCHAR *)ext_s.c_str(), (DWORD)bytes) == ERROR_SUCCESS;
 }
 static WINAPI BOOL tt_RegisterExtensionForMIMETypeA(const char *ext, const char *type)
 {
