@@ -14,12 +14,14 @@
 #include "titania.h"
 #include "com.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
+#include <atomic>
 #include <vector>
 
 namespace {
@@ -63,8 +65,42 @@ std::vector<Driver *> drivers;   /* includes instances being opened or closed: t
 Driver *retired_drivers = nullptr;
 ULONG_PTR next_handle = 0x1000;
 
+struct TaskStart {
+    void (CDECL *cb)(DWORD_PTR);   /* TASKCALLBACK is cdecl (mmddk.h) */
+    DWORD_PTR inst;
+    HANDLE ready = nullptr;
+    tt_object *ready_obj = nullptr;
+    HANDLE th = nullptr;
+    tt_object *th_obj = nullptr;
+    TaskStart *next_retired = nullptr;
+    std::atomic<int> refs{1};
+};
+TaskStart *retired_tasks = nullptr;
+
 void reap_retired_drivers();
 TT_RETIRE_DRAIN_HOOK(winmm_drv_retire_hook, reap_retired_drivers)
+void task_start_retire(void *p)
+{
+    auto *s = static_cast<TaskStart *>(p);
+    if (!s) return;
+    if (s->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        TaskStart *h = __atomic_load_n(&retired_tasks, __ATOMIC_RELAXED);
+        do { s->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&retired_tasks, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        tt_retire_drain_mark(&winmm_drv_retire_hook);
+    }
+}
+void repush_retired_tasks(void *p)
+{
+    auto *list = static_cast<TaskStart *>(p);
+    if (!list) return;
+    TaskStart *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    TaskStart *h = __atomic_load_n(&retired_tasks, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&retired_tasks, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&winmm_drv_retire_hook);
+}
 void repush_retired_drivers(void *p)
 {
     auto *rem = static_cast<Driver *>(p);
@@ -81,31 +117,77 @@ void repush_retired_drivers(void *p)
 
 void reap_retired_drivers()
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_drivers, __ATOMIC_ACQUIRE), 1)) return;
+    bool have_drv = __atomic_load_n(&retired_drivers, __ATOMIC_ACQUIRE) != nullptr;
+    bool have_tsk = __atomic_load_n(&retired_tasks, __ATOMIC_ACQUIRE) != nullptr;
+    if (__builtin_expect(!have_drv && !have_tsk, 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&winmm_drv_retire_hook);
         return;
     }
-    tt::UnwindUndo repush(nullptr, repush_retired_drivers, /*at_end=*/true);
-    Driver *list = nullptr;
-    {
-        tt::ScopedLock l(lock);
-        list = retired_drivers;
-        __atomic_store_n(&retired_drivers, (Driver *)nullptr, __ATOMIC_RELEASE);
-        repush.held(list);
+    if (have_drv) {
+        tt::UnwindUndo repush(nullptr, repush_retired_drivers, /*at_end=*/true);
+        Driver *list = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            list = retired_drivers;
+            __atomic_store_n(&retired_drivers, (Driver *)nullptr, __ATOMIC_RELEASE);
+            repush.held(list);
+        }
+        while (list) {
+            Driver *next = nullptr;
+            {
+                tt::NoStop ns;
+                next = list->next_retired;
+                repush.held(next);
+                list->next_retired = nullptr;
+            }
+            delete list;
+            list = next;
+        }
+        repush.end();
     }
-    while (list) {
-        Driver *next = nullptr;
+    if (have_tsk) {
+        tt::UnwindUndo repush(nullptr, repush_retired_tasks, /*at_end=*/true);
+        TaskStart *list = nullptr;
         {
             tt::NoStop ns;
-            next = list->next_retired;
-            repush.held(next);
-            list->next_retired = nullptr;
+            list = __atomic_exchange_n(&retired_tasks, (TaskStart *)nullptr, __ATOMIC_ACQ_REL);
+            repush.held(list);
         }
-        delete list;
-        list = next;
+        while (list) {
+            TaskStart *cur = list;
+            if (HANDLE th = cur->th) {
+                tt_object *th_obj = cur->th_obj;
+                cur->th = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_handle_close_if(th, th_obj);
+            }
+            if (tt_object *th_obj = cur->th_obj) {
+                cur->th_obj = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_object_release(th_obj);
+            }
+            if (HANDLE ready = cur->ready) {
+                tt_object *ready_obj = cur->ready_obj;
+                cur->ready = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_handle_close_if(ready, ready_obj);
+            }
+            if (tt_object *ready_obj = cur->ready_obj) {
+                cur->ready_obj = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_object_release(ready_obj);
+            }
+            {
+                tt::NoStop ns;
+                list = cur->next_retired;
+                cur->next_retired = nullptr;
+                repush.held(list);
+            }
+            delete cur;
+        }
+        repush.end();
     }
-    repush.end();
 }
 
 Driver *find(HANDLE h) { for (auto *d : drivers) if (d->h == h && d->ready && !d->closing) return d; return nullptr; }
@@ -399,35 +481,79 @@ static WINAPI BOOL tt_DriverCallback(DWORD_PTR cb, DWORD flags, HANDLE dev, DWOR
 }
 
 /* mmTask: a driver's worker thread that sleeps in mmTaskBlock until mmTaskSignal (a WM_USER thread message) */
-struct TaskStart { void (CDECL *cb)(DWORD_PTR); DWORD_PTR inst; HANDLE ready; };   /* TASKCALLBACK is cdecl (mmddk.h) */
 static WINAPI DWORD task_main(void *p)
 {
-    TaskStart s = *(TaskStart *)p;   /* the creator's copy lives until ready is set */
+    auto *s = static_cast<TaskStart *>(p);
+    tt::UnwindUndo s_undo(s, task_start_retire, /*at_end=*/true);
+    void (CDECL *cb)(DWORD_PTR) = s->cb;
+    DWORD_PTR inst = s->inst;
+    HANDLE ready = s->ready;
     char msg[48];
     /* the message queue exists before mmTaskCreate returns: a signal sent right after is not lost */
     api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT, UINT), "user32", "PeekMessageW">()(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
-    K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(s.ready);
-    if (!tt_code_executable((const void *)s.cb)) return 0;
+    K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(ready);
+    {
+        tt::NoStop ns;
+        s_undo.end();
+        task_start_retire(s);
+    }
+    reap_retired_drivers();
+    if (!tt_code_executable((const void *)cb)) return 0;
+    struct CallArg { void (CDECL *cb)(DWORD_PTR); DWORD_PTR inst; } arg{ cb, inst };
     DWORD code = 0;
-    tt_seh_guard([](void *arg) { TaskStart *ts = (TaskStart *)arg; ts->cb(ts->inst); }, &s, nullptr, nullptr, &code);
+    tt_seh_guard([](void *a) { auto *ca = (CallArg *)a; ca->cb(ca->inst); }, &arg, nullptr, nullptr, &code);
     return 0;
 }
 static WINAPI UINT tt_mmTaskCreate(void (CDECL *cb)(DWORD_PTR), HANDLE *out, DWORD_PTR inst)
 {
     if (!cb || !tt_mem_readable((const void *)cb, 1)) return TASKERR_OUTOFMEMORY;
     if (out && !tt_mem_writable(out, sizeof(*out))) return TASKERR_OUTOFMEMORY;
-    TaskStart s{ cb, inst, K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr) };
-    if (!s.ready) return TASKERR_OUTOFMEMORY;
-    auto close = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");
-    HANDLE t = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, task_main, &s, 0, nullptr);
-    if (t) {
-        HANDLE both[2] = { s.ready, t };   /* the thread ending early (process exit) must not hang us */
-        K32(DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD), "WaitForMultipleObjects")(2, both, FALSE, 0xFFFFFFFF);
+    reap_retired_drivers();
+    auto *s = new (std::nothrow) TaskStart{ cb, inst };
+    if (!s) return TASKERR_OUTOFMEMORY;
+    tt::UnwindUndo s_undo(nullptr, task_start_retire, /*at_end=*/true);
+    { tt::NoStop ns; s_undo.held(s); }
+    HANDLE ev = K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) {
+        { tt::NoStop ns; s_undo.end(); task_start_retire(s); }
+        reap_retired_drivers();
+        return TASKERR_OUTOFMEMORY;
     }
-    close(s.ready);
-    if (!t) return TASKERR_OUTOFMEMORY;
-    if (out) *out = t; else close(t);
-    return 0;
+    tt_object *ev_obj = tt_handle_get(ev, 0);
+    {
+        tt::NoStop ns;
+        s->ready = ev;
+        s->ready_obj = ev_obj;
+        s->refs.fetch_add(1, std::memory_order_acq_rel);
+    }
+    HANDLE t = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, task_main, s, 0, nullptr);
+    if (!t) {
+        {
+            tt::NoStop ns;
+            s_undo.end();
+            s->refs.fetch_sub(1, std::memory_order_acq_rel);
+            task_start_retire(s);
+        }
+        reap_retired_drivers();
+        return TASKERR_OUTOFMEMORY;
+    }
+    tt_object *t_obj = tt_handle_get(t, 0);
+    {
+        tt::NoStop ns;
+        s->th = t;
+        s->th_obj = t_obj;
+    }
+    HANDLE both[2] = { ev, t };   /* the thread ending early (process exit) must not hang us */
+    K32(DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD), "WaitForMultipleObjects")(2, both, FALSE, 0xFFFFFFFF);
+    bool ok = !out || tt_poke(out, t);
+    {
+        tt::NoStop ns;
+        if (out && ok) s->th = nullptr;
+        s_undo.end();
+        task_start_retire(s);
+    }
+    reap_retired_drivers();
+    return ok ? 0u : (UINT)TASKERR_OUTOFMEMORY;
 }
 static WINAPI void tt_mmTaskBlock(DWORD tid)
 {

@@ -2205,11 +2205,14 @@ HRESULT WINAPI PassThruSeeking::GetCurrentPosition(LONGLONG *c)
 {
     if (renderer_ && renderer_->track_current_position()) {
         if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-        tt::UnwindLock l(renderer_->lock_);
-        if (renderer_->have_cur_time_) {
-            *c = renderer_->cur_sample_start_;
-            return S_OK;
+        bool have = false;
+        LONGLONG pos = 0;
+        {
+            tt::UnwindLock l(renderer_->lock_);
+            have = renderer_->have_cur_time_;
+            if (have) pos = renderer_->cur_sample_start_;
         }
+        if (have) return tt_poke_copy(c, &pos, sizeof(pos)) ? S_OK : E_POINTER;
     }
     IMediaSeeking_ *s = up();
     if (!s) return E_NOTIMPL;

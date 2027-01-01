@@ -6063,7 +6063,10 @@ struct InMemoryFontFileLoader final : tt::Com<InMemoryFontFileLoader, IDWriteInM
         } else if (data_size) {
             uint8_t *raw = (uint8_t *)tt_heap_alloc(data_size, false);
             if (!raw) return E_OUTOFMEMORY;
-            memcpy(raw, data, data_size);
+            if (!tt_peek_copy(raw, data, data_size)) {
+                tt_heap_free(raw);
+                return E_INVALIDARG;
+            }
             buf->owned_ptr = raw;
             buf->owned_size = data_size;
         }

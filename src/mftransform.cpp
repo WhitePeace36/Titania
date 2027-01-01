@@ -1340,16 +1340,20 @@ class Transform final : public IMFTransform_ {
                 else { pos = mp3_pos_; chunk = len - pos; }
                 AVPacket *pkt = ensure_pkt();
                 if (pkt && av.av_new_packet(pkt, (int)chunk) >= 0) {
-                    memcpy(pkt->data, p + pos, chunk);
-                    LONGLONG ts = 0;
-                    HRESULT thr = E_FAIL;
-                    if (mp3_pos_ == 0) { tt::AppCall app; thr = raw_->GetSampleTime(&ts); }
-                    pkt->pts = thr >= 0 ? ts : AV_NOPTS_VALUE;
-                    int r = av.avcodec_send_packet(dec_, pkt);
-                    av.av_packet_unref(pkt);
-                    if (r != AVERROR(EAGAIN)) {
-                        mp3_pos_ = pos + chunk;
-                        sent = true;
+                    if (!tt_peek_copy(pkt->data, p + pos, chunk)) {
+                        av.av_packet_unref(pkt);
+                        mp3_pos_ = len;   /* dropped */
+                    } else {
+                        LONGLONG ts = 0;
+                        HRESULT thr = E_FAIL;
+                        if (mp3_pos_ == 0) { tt::AppCall app; thr = raw_->GetSampleTime(&ts); }
+                        pkt->pts = thr >= 0 ? ts : AV_NOPTS_VALUE;
+                        int r = av.avcodec_send_packet(dec_, pkt);
+                        av.av_packet_unref(pkt);
+                        if (r != AVERROR(EAGAIN)) {
+                            mp3_pos_ = pos + chunk;
+                            sent = true;
+                        }
                     }
                 }
             }
@@ -1382,25 +1386,29 @@ class Transform final : public IMFTransform_ {
             AVPacket *pkt = ensure_pkt();
             if (!tt_mem_readable(p, len)) sent = true;   /* dropped */
             else if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
-                if (len) memcpy(pkt->data, p, len);
-                LONGLONG ts = 0, dur = 0;
-                HRESULT thr, dhr;
-                { tt::AppCall app; thr = raw_->GetSampleTime(&ts); dhr = raw_->GetSampleDuration(&dur); }
-                pkt->pts = thr >= 0 ? ts : AV_NOPTS_VALUE;
-                if (dhr >= 0) pkt->duration = dur;
-                int r = av.avcodec_send_packet(dec_, pkt);
-                av.av_packet_unref(pkt);
-                sent = (r != AVERROR(EAGAIN));
-                if (r >= 0 && dec_->codec_id == AV_CODEC_ID_WMAV2) {
-                    if (wma_pkts_fed_ < 2) ++wma_pkts_fed_;
-                    /* FFmpeg wmav2 holds the final frame of a bit-reservoir superframe in last_superframe until the next packet;
-                     * snapshot the first zero-padded superframe packet so we can emit its complete final frame immediately like Windows. */
-                    bool bit_reservoir = dec_->extradata && dec_->extradata_size >= 6 && (dec_->extradata[4] & 0x10u);
-                    if (wma_pkts_fed_ == 1 && bit_reservoir && dec_->block_align >= 4 && dec_->block_align <= 65536 &&
-                        len == (DWORD)dec_->block_align && (p[0] & 0x0fu) >= 2 && p[len - 1] == 0 && p[len - 2] == 0)
-                        wma_first_pkt_.assign(p, p + len);
-                    else
-                        wma_first_pkt_.clear();
+                if (len && !tt_peek_copy(pkt->data, p, len)) {
+                    av.av_packet_unref(pkt);
+                    sent = true;   /* dropped */
+                } else {
+                    LONGLONG ts = 0, dur = 0;
+                    HRESULT thr, dhr;
+                    { tt::AppCall app; thr = raw_->GetSampleTime(&ts); dhr = raw_->GetSampleDuration(&dur); }
+                    pkt->pts = thr >= 0 ? ts : AV_NOPTS_VALUE;
+                    if (dhr >= 0) pkt->duration = dur;
+                    int r = av.avcodec_send_packet(dec_, pkt);
+                    sent = (r != AVERROR(EAGAIN));
+                    if (r >= 0 && dec_->codec_id == AV_CODEC_ID_WMAV2) {
+                        if (wma_pkts_fed_ < 2) ++wma_pkts_fed_;
+                        /* FFmpeg wmav2 holds the final frame of a bit-reservoir superframe in last_superframe until the next packet;
+                         * snapshot the first zero-padded superframe packet so we can emit its complete final frame immediately like Windows. */
+                        bool bit_reservoir = dec_->extradata && dec_->extradata_size >= 6 && (dec_->extradata[4] & 0x10u);
+                        if (wma_pkts_fed_ == 1 && bit_reservoir && dec_->block_align >= 4 && dec_->block_align <= 65536 &&
+                            len == (DWORD)dec_->block_align && (pkt->data[0] & 0x0fu) >= 2 && pkt->data[len - 1] == 0 && pkt->data[len - 2] == 0)
+                            wma_first_pkt_.assign(pkt->data, pkt->data + len);
+                        else
+                            wma_first_pkt_.clear();
+                    }
+                    av.av_packet_unref(pkt);
                 }
             }
             refs.undo(b);

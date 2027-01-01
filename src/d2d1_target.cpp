@@ -1883,7 +1883,12 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
             hr = d3d::map(rs->dev->ctx, rs->stg, d3d::MAP_READ, &m);
             if (SUCCEEDED(hr)) {
                 rs->mapped = true;
-                for (UINT y = 0; y < h; y++) memcpy(dst + (size_t)y * pitch, (BYTE *)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
+                for (UINT y = 0; y < h; y++) {
+                    if (!tt_poke_copy(dst + (size_t)y * pitch, (BYTE *)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4)) {
+                        hr = E_INVALIDARG;
+                        break;
+                    }
+                }
                 rs->mapped = false;
                 d3d::unmap(rs->dev->ctx, rs->stg);
             }
@@ -4044,7 +4049,7 @@ void WINAPI TT_NOSP DCFront::GetTarget(ID2D1Image **img)
     if (!img || !tt_mem_writable(img, sizeof *img)) return;
     ID2D1Image *v;
     { RTL; v = r->list ? (ID2D1Image *)r->list : r->target; if (v) v->AddRef(); }
-    *img = v;
+    if (!tt_poke(img, v) && v) v->Release();
 }
 void WINAPI TT_NOSP DCFront::SetRenderingControls(const D2D1_RENDERING_CONTROLS *c)
 {

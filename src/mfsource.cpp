@@ -2531,18 +2531,30 @@ public:
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
         if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-        tt::UnwindLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        *caps = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
-        return S_OK;
+        DWORD v = 0;
+        {
+            tt::UnwindLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            v = 4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) || !fmt_->pb ? 2 /* CAN_SEEK */ : 0);
+        }
+        return tt_poke(caps, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        tt::UnwindLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        return pd_->Clone(out);
+        if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IMFPresentationDescriptor_ *)nullptr)) return E_POINTER;
+        IMFPresentationDescriptor_ *tmp = nullptr;
+        HRESULT hr;
+        {
+            tt::UnwindLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            hr = pd_->Clone(&tmp);
+        }
+        if (hr < 0) return hr;
+        if (!tt_poke(out, tmp)) {
+            if (tmp) tmp->Release();
+            return E_POINTER;
+        }
+        return hr;
     }
     SourceStream *by_id(DWORD id)
     {

@@ -1015,22 +1015,16 @@ static DWORD WINAPI prio_thread(void *p)   /* SetThreadPriority(IDLE/HIGHEST) mu
     out[2] = linux_sched(GetCurrentThreadId()).nice; out[3] = linux_sched(kuser_updater_tid()).nice;
     return 0;
 }
-/* the thread that refreshes the page must not wait behind the program's threads (src/kuser.cpp);
+/* tt-kuser leaves Linux scheduling untouched (AGENTS.md / docs/DECISIONS.md);
  * Windows priority APIs (SetThreadPriority/SetPriorityClass) leave Linux scheduling/nice untouched (Topic 365) */
 static void test_kuser_updater_sched(void)
 {
-    char buf[256]; int maj = 0, min = 0;
     DWORD up = kuser_updater_tid();
     CHECK(up && up != ~0u);
     if (!up || up == ~0u) return;
     struct lsched me = linux_sched(GetCurrentThreadId()), u = linux_sched(up);
-    CHECK(u.nice != 99 && u.nice <= me.nice);
-    /* bug: it ran with the default slice (~3 ms), so a waking updater queued behind busy threads. The
-     * shortest slice (0.1 ms) needs Linux 6.12 and the kernel's own fair scheduler (not sched_ext) */
-    int ext = file_text("/sys/kernel/sched_ext/state", buf, sizeof buf) > 0 && strncmp(buf, "disabled", 8);
-    if (file_text("/proc/sys/kernel/osrelease", buf, sizeof buf) > 0) sscanf(buf, "%d.%d", &maj, &min);
-    if (u.slice >= 0 && !ext && (maj > 6 || (maj == 6 && min >= 12)) && (u.policy == 0 || u.policy == 3 || u.policy == 5)) CHECK(u.slice == 100000);
-    else printf("note: updater slice not checked (kernel %d.%d, sched_ext %d, policy %d, slice %lld)\n", maj, min, ext, u.policy, u.slice);
+    CHECK(u.nice != 99 && u.nice == me.nice && u.policy == me.policy);
+    if (u.slice >= 0 && me.slice >= 0) CHECK(u.slice == me.slice);
     int n[4] = { 99, 99, 99, 99 };
     HANDLE t = CreateThread(NULL, 0, prio_thread, n, 0, NULL);
     CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); CloseHandle(t);

@@ -5255,10 +5255,13 @@ HRESULT MixerControl9::SetAlpha(DWORD id, float alpha)
 HRESULT MixerControl9::GetAlpha(DWORD id, float *alpha)
 {
     if (!alpha || !tt_mem_writable(alpha, sizeof(*alpha))) return E_POINTER;
-    tt::UnwindLock l(r->lock_);
-    if (id >= r->streams_) return E_INVALIDARG;
-    *alpha = r->mix_alpha_[id];
-    return S_OK;
+    float v = 0.0f;
+    {
+        tt::UnwindLock l(r->lock_);
+        if (id >= r->streams_) return E_INVALIDARG;
+        v = r->mix_alpha_[id];
+    }
+    return tt_poke_copy(alpha, &v, sizeof(v)) ? S_OK : E_POINTER;
 }
 HRESULT MixerControl9::SetZOrder(DWORD id, DWORD z)
 {
@@ -5270,26 +5273,34 @@ HRESULT MixerControl9::SetZOrder(DWORD id, DWORD z)
 HRESULT MixerControl9::GetZOrder(DWORD id, DWORD *z)
 {
     if (!z || !tt_mem_writable(z, sizeof(*z))) return E_POINTER;
-    tt::UnwindLock l(r->lock_);
-    if (id >= r->streams_) return E_INVALIDARG;
-    *z = r->mix_z_[id];
-    return S_OK;
+    DWORD v = 0;
+    {
+        tt::UnwindLock l(r->lock_);
+        if (id >= r->streams_) return E_INVALIDARG;
+        v = r->mix_z_[id];
+    }
+    return tt_poke(z, v) ? S_OK : E_POINTER;
 }
 HRESULT MixerControl9::SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc)
 {
     if (!rc || !tt_mem_readable(rc, sizeof(*rc))) return E_POINTER;
+    VMR9NormalizedRect_ v{};
+    if (!tt_peek_copy(&v, rc, sizeof(v))) return E_POINTER;
     tt::UnwindLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
-    r->mix_rc_[id] = *rc;
+    r->mix_rc_[id] = v;
     return S_OK;
 }
 HRESULT MixerControl9::GetOutputRect(DWORD id, VMR9NormalizedRect_ *rc)
 {
     if (!rc || !tt_mem_writable(rc, sizeof(*rc))) return E_POINTER;
-    tt::UnwindLock l(r->lock_);
-    if (id >= r->streams_) return E_INVALIDARG;
-    *rc = r->mix_rc_[id];
-    return S_OK;
+    VMR9NormalizedRect_ v{};
+    {
+        tt::UnwindLock l(r->lock_);
+        if (id >= r->streams_) return E_INVALIDARG;
+        v = r->mix_rc_[id];
+    }
+    return tt_poke_copy(rc, &v, sizeof(v)) ? S_OK : E_POINTER;
 }
 HRESULT MixerControl9::SetBackgroundClr(DWORD clr) { tt::UnwindLock l(r->lock_); r->mix_bg_ = clr; return S_OK; }
 HRESULT MixerControl9::GetBackgroundClr(DWORD *clr)
@@ -5324,12 +5335,15 @@ HRESULT MixerControl9::GetProcAmpControl(DWORD id, void *ctrl)
 {
     if (!ctrl || !tt_mem_writable(ctrl, sizeof(VMR9ProcAmpControl_r_))) return E_POINTER;
     DWORD sz = 0;
-    memcpy(&sz, ctrl, sizeof(sz));
+    if (!tt_peek_copy(&sz, ctrl, sizeof(sz))) return E_POINTER;
     if (sz != sizeof(VMR9ProcAmpControl_r_)) return E_INVALIDARG;
-    tt::UnwindLock l(r->lock_);
-    if (id >= r->streams_) return E_INVALIDARG;
-    memcpy(ctrl, &r->procamp_[id], sizeof(VMR9ProcAmpControl_r_));
-    return S_OK;
+    VMR9ProcAmpControl_r_ v{};
+    {
+        tt::UnwindLock l(r->lock_);
+        if (id >= r->streams_) return E_INVALIDARG;
+        v = r->procamp_[id];
+    }
+    return tt_poke_copy(ctrl, &v, sizeof(v)) ? S_OK : E_POINTER;
 }
 HRESULT MixerControl9::GetProcAmpControlRange(DWORD id, void *rng)
 {

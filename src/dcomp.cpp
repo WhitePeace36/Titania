@@ -6851,7 +6851,7 @@ static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
     std::vector<uint8_t> wire;
     if (!tt::try_vec_grow(wire, bsz)) return E_OUTOFMEMORY;
     wire.resize(bsz);
-    memcpy(wire.data(), bp, bsz);
+    if (!tt_peek_copy(wire.data(), bp, bsz)) return E_INVALIDARG;
 
     uint32_t magic = tt_rd32_le(wire.data() + 0);
     uint32_t ver   = tt_rd32_le(wire.data() + 4);

@@ -1343,9 +1343,12 @@ public:
         HRESULT WINAPI GetCharacteristics(DWORD *caps) override
         {
             if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
-            UnwindLock l(r_->lock_);
-            *caps = 0x4 /* CAN_PAUSE */ | ((r_->fmt_ && r_->fmt_->pb && (r_->fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
-            return S_OK;
+            DWORD v = 0;
+            {
+                UnwindLock l(r_->lock_);
+                v = 0x4 /* CAN_PAUSE */ | ((r_->fmt_ && r_->fmt_->pb && (r_->fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
+            }
+            return tt_poke(caps, v) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
         {
@@ -1489,30 +1492,30 @@ public:
     {
         if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         const GUID *pattr = tt_refiid_ptr(attr);
-        if (!pattr || !tt_mem_readable(pattr, sizeof(GUID))) return E_POINTER;
-        GUID attr_snap = *pattr;
-        memset(value, 0, sizeof *value);
+        GUID attr_snap{};
+        if (!pattr || !tt_peek_copy(&attr_snap, pattr, sizeof(attr_snap))) return E_POINTER;
+        PROPVARIANT out{};
+        if (!tt_poke_copy(value, &out, sizeof(out))) return E_POINTER;
         std::string mime_copy;
+        bool ready = false;
         {
             UnwindLock l(lock_);
             if (index == MEDIASOURCE) {
                 if (tt_guid_eq(attr_snap, MF_PD_DURATION)) {
                     if (fmt_->duration == AV_NOPTS_VALUE) return MF_E_ATTRIBUTENOTFOUND;
-                    value->vt = VT_UI8; value->uhVal = (ULONGLONG)fmt_->duration * 10;
-                    return S_OK;
-                }
-                if (tt_guid_eq(attr_snap, MF_PD_TOTAL_FILE_SIZE)) {
+                    out.vt = VT_UI8; out.uhVal = (ULONGLONG)fmt_->duration * 10;
+                    ready = true;
+                } else if (tt_guid_eq(attr_snap, MF_PD_TOTAL_FILE_SIZE)) {
                     if (!has_file_size_) return MF_E_ATTRIBUTENOTFOUND;
-                    value->vt = VT_UI8; value->uhVal = file_size_;
-                    return S_OK;
-                }
-                if (tt_guid_eq(attr_snap, MF_PD_MIME_TYPE)) {
+                    out.vt = VT_UI8; out.uhVal = file_size_;
+                    ready = true;
+                } else if (tt_guid_eq(attr_snap, MF_PD_MIME_TYPE)) {
                     mime_copy = reader_mime_type(fmt_);
                     if (mime_copy.empty()) return MF_E_ATTRIBUTENOTFOUND;
                 } else if (tt_guid_eq(attr_snap, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
-                    value->vt = VT_UI4;
-                    value->ulVal = 0x4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
-                    return S_OK;
+                    out.vt = VT_UI4;
+                    out.ulVal = 0x4 /* CAN_PAUSE */ | ((fmt_->pb && (fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
+                    ready = true;
                 } else {
                     return MF_E_ATTRIBUTENOTFOUND;
                 }
@@ -1521,6 +1524,7 @@ public:
                 return MF_E_ATTRIBUTENOTFOUND;
             }
         }
+        if (ready) return tt_poke_copy(value, &out, sizeof(out)) ? S_OK : E_POINTER;
         WCHAR *w = tt_u2w(mime_copy.c_str(), -1);
         if (!w) return E_OUTOFMEMORY;
         size_t bytes = (tt_wcslen(w) + 1) * sizeof(WCHAR);
@@ -1528,8 +1532,12 @@ public:
         if (!co) { free(w); return E_OUTOFMEMORY; }
         memcpy(co, w, bytes);
         free(w);
-        value->vt = VT_LPWSTR;
-        value->pwszVal = co;
+        out.vt = VT_LPWSTR;
+        out.pwszVal = co;
+        if (!tt_poke_copy(value, &out, sizeof(out))) {
+            tt_CoTaskMemFree(co);
+            return E_POINTER;
+        }
         return S_OK;
     }
 
@@ -2196,7 +2204,11 @@ public:
         HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *st) override { return q_ ? q_->BeginGetEvent(cb, st) : E_FAIL; }
         HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return q_ ? q_->EndGetEvent(res, ev) : E_FAIL; }
         HRESULT WINAPI QueueEvent(DWORD t, const GUID &ext, HRESULT st, const PROPVARIANT *v) override { return q_ ? q_->QueueEventParamVar(t, ext, st, v) : E_FAIL; }
-        HRESULT WINAPI GetCharacteristics(DWORD *caps) override { if (!caps) return E_POINTER; *caps = 0x6 /* CAN_SEEK | CAN_PAUSE */; return S_OK; }
+        HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+        {
+            if (!caps || !tt_mem_writable(caps, sizeof(*caps)) || !tt_poke(caps, (DWORD)0x6 /* CAN_SEEK | CAN_PAUSE */)) return E_POINTER;
+            return S_OK;
+        }
         HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -2262,13 +2274,26 @@ public:
     }
     HRESULT WINAPI GetPresentationAttribute(DWORD idx, const GUID &attr, PROPVARIANT *out) override
     {
-        if (!out) return E_POINTER;
-        if (idx == MEDIASOURCE && tt_guid_eq(attr, MF_PD_DURATION)) {
-            out->vt = VT_UI8;
-            out->uhVal = (ULONGLONG)data_.size() * 10000000ull / avg_bps_;
-            return S_OK;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *pattr = tt_refiid_ptr(attr);
+        GUID attr_snap{};
+        if (!pattr || !tt_peek_copy(&attr_snap, pattr, sizeof(attr_snap))) return E_POINTER;
+        PROPVARIANT v{};
+        if (!tt_poke_copy(out, &v, sizeof(v))) return E_POINTER;
+        if (idx == MEDIASOURCE) {
+            if (tt_guid_eq(attr_snap, MF_PD_DURATION)) {
+                v.vt = VT_UI8;
+                v.uhVal = (ULONGLONG)data_.size() * 10000000ull / avg_bps_;
+                return tt_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
+            }
+            if (tt_guid_eq(attr_snap, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS)) {
+                v.vt = VT_UI4;
+                v.ulVal = 0x6 /* CAN_SEEK | CAN_PAUSE */;
+                return tt_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
+            }
+            return MF_E_ATTRIBUTENOTFOUND;
         }
-        if (match_stream(idx)) return native_->GetItem(attr, out);
+        if (match_stream(idx)) return native_->GetItem(attr_snap, out);
         return MF_E_ATTRIBUTENOTFOUND;
     }
 };

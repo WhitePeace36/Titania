@@ -1470,15 +1470,15 @@ public:
         AVPacket *pkt = av.av_packet_alloc();
         tt::UnwindUndo pkt_undo(pkt, [](void *x) { AVPacket *q = (AVPacket *)x; av.av_packet_free(&q); });
         if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
-            if (len) memcpy(pkt->data, p, len);
+            if (len && !tt_peek_copy(pkt->data, p, len)) hr = E_POINTER;
             UINT clean = 0;
             HRESULT chr = E_FAIL;
-            if (s->video) {
+            if (hr >= 0 && s->video) {
                 tt::StackGuid sg_cp(MFSampleExtension_CleanPoint);
                 if (!sg_cp) hr = E_OUTOFMEMORY;
                 else { tt::AppCall app; chr = smp->GetUINT32(sg_cp, &clean); }
             }
-            if (!s->video || (chr >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
+            if (hr >= 0 && (!s->video || (chr >= 0 && clean))) pkt->flags |= AV_PKT_FLAG_KEY;
             /* B-frames: the encoder's decode time (hardware MFTs set it), increasing; never after the PTS */
             UINT64 dt = 0;
             HRESULT dthr = E_FAIL;

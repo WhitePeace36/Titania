@@ -1460,7 +1460,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
         UINT active = 0;
         for (UINT i = 0; i < num_paths; i++) {
             DC_PATH p;
-            memcpy(&p, pbytes + (size_t)i * sizeof(DC_PATH), sizeof p);
+            if (!tt_peek_copy(&p, pbytes + (size_t)i * sizeof(DC_PATH), sizeof p)) return ERROR_NOACCESS;
             if (p.src.adapterId.LowPart != dc_luid.LowPart || p.src.adapterId.HighPart != dc_luid.HighPart ||
                 p.tgt.adapterId.LowPart != dc_luid.LowPart || p.tgt.adapterId.HighPart != dc_luid.HighPart)
                 return 31;   /* ERROR_GEN_FAILURE */
@@ -1484,7 +1484,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
                 if (di != 0xFFFFu) {
                     if (di >= num_modes) return ERROR_INVALID_PARAMETER;
                     DC_MODE dm;
-                    memcpy(&dm, mbytes + (size_t)di * sizeof(DC_MODE), sizeof dm);
+                    if (!tt_peek_copy(&dm, mbytes + (size_t)di * sizeof(DC_MODE), sizeof dm)) return ERROR_NOACCESS;
                     if (dm.infoType != 3 /* DESKTOP_IMAGE */ || dm.id != p.tgt.id ||
                         dm.adapterId.LowPart != dc_luid.LowPart || dm.adapterId.HighPart != dc_luid.HighPart)
                         return ERROR_INVALID_PARAMETER;
@@ -1493,7 +1493,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
             if (has_src) {
                 if (si >= num_modes) return ERROR_INVALID_PARAMETER;
                 DC_MODE sm;
-                memcpy(&sm, mbytes + (size_t)si * sizeof(DC_MODE), sizeof sm);
+                if (!tt_peek_copy(&sm, mbytes + (size_t)si * sizeof(DC_MODE), sizeof sm)) return ERROR_NOACCESS;
                 if (sm.infoType != 1 || sm.id != p.src.id ||
                     sm.adapterId.LowPart != dc_luid.LowPart || sm.adapterId.HighPart != dc_luid.HighPart)
                     return ERROR_INVALID_PARAMETER;
@@ -1510,7 +1510,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
             if (has_tgt) {
                 if (ti >= num_modes) return ERROR_INVALID_PARAMETER;
                 DC_MODE tm;
-                memcpy(&tm, mbytes + (size_t)ti * sizeof(DC_MODE), sizeof tm);
+                if (!tt_peek_copy(&tm, mbytes + (size_t)ti * sizeof(DC_MODE), sizeof tm)) return ERROR_NOACCESS;
                 if (tm.infoType != 2 || tm.id != p.tgt.id ||
                     tm.adapterId.LowPart != dc_luid.LowPart || tm.adapterId.HighPart != dc_luid.HighPart)
                     return ERROR_INVALID_PARAMETER;
@@ -1531,7 +1531,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
         UINT active = 0;
         for (UINT i = 0; i < num_paths; i++) {
             DC_PATH p;
-            memcpy(&p, pbytes + (size_t)i * sizeof(DC_PATH), sizeof p);
+            if (!tt_peek_copy(&p, pbytes + (size_t)i * sizeof(DC_PATH), sizeof p)) return ERROR_NOACCESS;
             if (p.src.adapterId.LowPart != dc_luid.LowPart || p.src.adapterId.HighPart != dc_luid.HighPart ||
                 p.tgt.adapterId.LowPart != dc_luid.LowPart || p.tgt.adapterId.HighPart != dc_luid.HighPart)
                 return 31;

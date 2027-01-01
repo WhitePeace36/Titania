@@ -5102,10 +5102,13 @@ HRESULT GraphConfigImpl::RemoveFilterFromCache(IBaseFilter_ *pFilter)
 HRESULT GraphConfigImpl::GetStartTime(REFERENCE_TIME *prtStart)
 {
     if (!prtStart || !tt_mem_writable(prtStart, sizeof(*prtStart))) return E_POINTER;
-    tt::UnwindLock l(g->lock_);
-    if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
-    *prtStart = g->start_;
-    return S_OK;
+    REFERENCE_TIME start = 0;
+    {
+        tt::UnwindLock l(g->lock_);
+        if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
+        start = g->start_;
+    }
+    return tt_poke_copy(prtStart, &start, sizeof(start)) ? S_OK : E_POINTER;
 }
 HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort)
 {
@@ -5156,13 +5159,15 @@ HRESULT GraphConfigImpl::SetFilterFlags(IBaseFilter_ *pFilter, DWORD dwFlags)
 HRESULT GraphConfigImpl::GetFilterFlags(IBaseFilter_ *pFilter, DWORD *pdwFlags)
 {
     if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
-    if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
-    *pdwFlags = 0;
-    tt::UnwindLock l(g->lock_);
-    Entry *e = g->find(pFilter);
-    if (!e) return VFW_E_NOT_IN_GRAPH;
-    *pdwFlags = e->flags;
-    return S_OK;
+    if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags)) || !tt_poke(pdwFlags, (DWORD)0)) return E_POINTER;
+    DWORD flags = 0;
+    {
+        tt::UnwindLock l(g->lock_);
+        Entry *e = g->find(pFilter);
+        if (!e) return VFW_E_NOT_IN_GRAPH;
+        flags = e->flags;
+    }
+    return tt_poke(pdwFlags, flags) ? S_OK : E_POINTER;
 }
 HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
 {

@@ -2682,7 +2682,14 @@ public:
                      tt::checked_add(rows_span, row_bytes, &need) &&
                      need <= size && need <= SIZE_MAX;
         if (hr >= 0 && (!p || !ok_dim || (uint64_t)stride < row_bytes || (h > 0 && !tt_mem_writable(p, (size_t)need)))) hr = E_FAIL;
-        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, praw + (size_t)y * (size_t)row_bytes, (size_t)row_bytes);
+        if (hr >= 0) {
+            for (UINT y = 0; y < h; y++) {
+                if (!tt_poke_copy(p + (size_t)y * stride, praw + (size_t)y * (size_t)row_bytes, (size_t)row_bytes)) {
+                    hr = E_POINTER;
+                    break;
+                }
+            }
+        }
         refs.undo(lk);
         pic_undo.end();
         pic.attach(praw, pn, pcap);

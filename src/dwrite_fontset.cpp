@@ -413,7 +413,10 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
             if (!tt_mem_readable(key, key_size)) return E_INVALIDARG;
             gkey = tt_heap_alloc(key_size, false);
             if (!gkey) return E_OUTOFMEMORY;
-            memcpy(gkey, key, key_size);
+            if (!tt_peek_copy(gkey, key, key_size)) {
+                tt_heap_free(gkey);
+                return E_INVALIDARG;
+            }
         }
         tt::UnwindUndo gkey_undo(gkey, [](void *p) { if (p) tt_heap_free(p); });
         HRESULT hr;
