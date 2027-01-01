@@ -4472,7 +4472,8 @@ public:
             }
         }
         if (oom) { delete c; return E_OUTOFMEMORY; }
-        *ppTrack = c;
+        IDirectMusicTrack8_ *res = c;
+        if (!tt_probe_poke_copy(ppTrack, &res, sizeof(res))) { delete c; return E_POINTER; }
         return S_OK;
     }
 
@@ -4488,7 +4489,10 @@ public:
         if (prtNext && !tt_mem_writable(prtNext, sizeof(REFERENCE_TIME))) return E_POINTER;
         MUSIC_TIME_ mtNext = 0;
         HRESULT hr = GetParam(rguidType, (MUSIC_TIME_)(rtTime / 10000), prtNext ? &mtNext : nullptr, pParam);
-        if (prtNext) *prtNext = (REFERENCE_TIME)mtNext * 10000;
+        if (prtNext) {
+            REFERENCE_TIME rt = (REFERENCE_TIME)mtNext * 10000;
+            if (!tt_probe_poke_copy(prtNext, &rt, sizeof(rt))) return E_POINTER;
+        }
         return hr;
     }
     HRESULT WINAPI SetParamEx(const GUID *rguidType, REFERENCE_TIME rtTime, void *pParam, void *, DWORD) override

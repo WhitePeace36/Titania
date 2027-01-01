@@ -2932,8 +2932,7 @@ public:
     }
     HRESULT WINAPI get__NewEnum(IUnknown **retval) override
     {
-        if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
-        *retval = nullptr;
+        if (!retval || !p4_poke(retval, (IUnknown *)nullptr)) return E_POINTER;
         std::vector<std::u16string> snap;
         {
             tt::ScopedLock l(lock_);
@@ -2946,7 +2945,7 @@ public:
             }
         }
         std::vector<VarBox> vars;
-        vars.reserve(snap.size());
+        if (!tt::try_vec_grow(vars, snap.size())) return E_OUTOFMEMORY;
         for (const auto &s : snap) {
             VARIANT v; tt_VariantInit(&v);
             v.vt = VT_BSTR;
@@ -2956,7 +2955,8 @@ public:
         }
         auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(vars));
         if (!en) return E_OUTOFMEMORY;
-        *retval = static_cast<IUnknown *>(en);
+        IUnknown *out_u = static_cast<IUnknown *>(en);
+        if (!p4_poke(retval, out_u)) { en->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *retval) override
@@ -5675,13 +5675,16 @@ public:
     }
     HRESULT WINAPI _NewEnum(IUnknown **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
-        *o = nullptr;
+        if (!o || !p4_poke(o, (IUnknown *)nullptr)) return E_POINTER;
         lazy_load_columns();
         std::vector<ComBox<ADOFieldObj>> snap;
-        pthread_mutex_lock(&mu_); snap = items_; pthread_mutex_unlock(&mu_);
+        {
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
+            snap.assign(items_.begin(), items_.end());
+        }
         std::vector<VarBox> vars;
-        vars.reserve(snap.size());
+        if (!tt::try_vec_grow(vars, snap.size())) return E_OUTOFMEMORY;
         for (auto &it : snap) {
             if (!it || !it->ptr) continue;
             VARIANT v; tt_VariantInit(&v);
@@ -5699,12 +5702,14 @@ public:
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, Field_ **o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof(Field_ *))) return E_POINTER;
-        *o = nullptr;
+        if (!o || !p4_poke(o, (Field_ *)nullptr)) return E_POINTER;
         lazy_load_columns();
-        pthread_mutex_lock(&mu_);
-        auto snap = items_;
-        pthread_mutex_unlock(&mu_);
+        std::vector<ComBox<ADOFieldObj>> snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
+            snap.assign(items_.begin(), items_.end());
+        }
         if (index.vt == VT_BSTR && index.bstrVal) {
             std::u16string want;
             if (!safe_read_wstr(index.bstrVal, &want, true)) return E_INVALIDARG;
@@ -10812,94 +10817,94 @@ public:
     }
     HRESULT WINAPI ReadText(LONG size, BSTR *str) override
     {
-        if (!str || !tt_mem_writable(str, sizeof(BSTR))) return E_POINTER;
-        *str = nullptr;
+        if (!str || !p4_poke(str, (BSTR)nullptr)) return E_POINTER;
         if (size < -2) return E_INVALIDARG;
         std::u16string result;
-        pthread_mutex_lock(&mu_);
-        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        if (type_ != 2) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
-        if (pos_ < buf_.size() && size != 0) {
-            if (is_utf8()) {
-                size_t start = pos_;
-                if (start == 0 && buf_.size() >= 3 && buf_[0] == 0xEF && buf_[1] == 0xBB && buf_[2] == 0xBF) {
-                    start = 3; pos_ = 3;
-                }
-                size_t end = buf_.size();
-                if (size == -2) { /* adReadLine */
-                    for (size_t i = start; i < buf_.size(); i++) {
-                        if (buf_[i] == '\n') { end = i; pos_ = i + 1; goto utf8_done; }
-                        if (buf_[i] == '\r') {
-                            end = i;
-                            pos_ = (i + 1 < buf_.size() && buf_[i + 1] == '\n') ? i + 2 : i + 1;
-                            goto utf8_done;
+        {
+            tt::ScopedLock lk(mu_);
+            if (state_ == 0) return AD_ERR_OBJECTCLOSED_;
+            if (type_ != 2) return AD_ERR_ILLEGALOPERATION_;
+            if (pos_ < buf_.size() && size != 0) {
+                if (is_utf8()) {
+                    size_t start = pos_;
+                    if (start == 0 && buf_.size() >= 3 && buf_[0] == 0xEF && buf_[1] == 0xBB && buf_[2] == 0xBF)
+                        start = 3;
+                    if (size == -2) { /* adReadLine */
+                        size_t end = buf_.size(), next_pos = buf_.size();
+                        for (size_t i = start; i < buf_.size(); i++) {
+                            if (buf_[i] == '\n') { end = i; next_pos = i + 1; break; }
+                            if (buf_[i] == '\r') {
+                                end = i;
+                                next_pos = (i + 1 < buf_.size() && buf_[i + 1] == '\n') ? i + 2 : i + 1;
+                                break;
+                            }
                         }
-                    }
-                    pos_ = buf_.size();
-                utf8_done:;
-                } else {
-                    std::u16string all = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(buf_.data() + start), buf_.size() - start));
-                    if (size == -1 || (size_t)size >= all.size()) {
-                        result = std::move(all);
-                        pos_ = buf_.size();
+                        if (!tt_utf8_to_u16(buf_.data() + start, end - start, result)) return E_OUTOFMEMORY;
+                        pos_ = next_pos;
                     } else {
-                        result = all.substr(0, (size_t)size);
-                        std::string enc = tt_u16_to_utf8(result);
-                        pos_ = std::min(buf_.size(), start + enc.size());
-                    }
-                    goto done_text;
-                }
-                result = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(buf_.data() + start), end - start));
-            } else if (is_ascii()) {
-                size_t start = pos_;
-                size_t end = buf_.size();
-                if (size == -2) {
-                    for (size_t i = start; i < buf_.size(); i++) {
-                        if (buf_[i] == '\n') { end = i; pos_ = i + 1; goto asc_done; }
-                        if (buf_[i] == '\r') {
-                            end = i;
-                            pos_ = (i + 1 < buf_.size() && buf_[i + 1] == '\n') ? i + 2 : i + 1;
-                            goto asc_done;
+                        std::u16string all;
+                        if (!tt_utf8_to_u16(buf_.data() + start, buf_.size() - start, all)) return E_OUTOFMEMORY;
+                        if (size == -1 || (size_t)size >= all.size()) {
+                            result = std::move(all);
+                            pos_ = buf_.size();
+                        } else {
+                            all.resize((size_t)size);
+                            result = std::move(all);
+                            int enc_len = tt_utf16_to_utf8(reinterpret_cast<const WCHAR *>(result.data()), (int)result.size(), nullptr, 0);
+                            if (enc_len < 0) return E_OUTOFMEMORY;
+                            pos_ = std::min(buf_.size(), start + (size_t)enc_len);
                         }
                     }
-                    pos_ = buf_.size();
-                asc_done:;
-                } else if (size >= 0) {
-                    size_t avail = buf_.size() - start;
-                    end = start + std::min(avail, (size_t)size);
-                    pos_ = end;
-                } else {
-                    pos_ = buf_.size();
-                }
-                for (size_t i = start; i < end; i++) result.push_back((char16_t)buf_[i]);
-            } else {
-                /* UTF-16LE */
-                if (pos_ == 0 && buf_.size() >= 2 && buf_[0] == 0xFF && buf_[1] == 0xFE) pos_ = 2;
-                size_t avail_chars = (buf_.size() - pos_) / 2;
-                if (size == -2) {
-                    while (pos_ + 1 < buf_.size()) {
-                        char16_t ch = (char16_t)(buf_[pos_] | (buf_[pos_ + 1] << 8));
-                        pos_ += 2;
-                        if (ch == u'\n') break;
-                        if (ch == u'\r') {
-                            if (pos_ + 1 < buf_.size() && buf_[pos_] == '\n' && buf_[pos_ + 1] == 0) pos_ += 2;
-                            break;
+                } else if (is_ascii()) {
+                    size_t start = pos_;
+                    size_t end = buf_.size(), next_pos = buf_.size();
+                    if (size == -2) {
+                        for (size_t i = start; i < buf_.size(); i++) {
+                            if (buf_[i] == '\n') { end = i; next_pos = i + 1; break; }
+                            if (buf_[i] == '\r') {
+                                end = i;
+                                next_pos = (i + 1 < buf_.size() && buf_[i + 1] == '\n') ? i + 2 : i + 1;
+                                break;
+                            }
                         }
-                        result.push_back(ch);
+                    } else if (size >= 0) {
+                        size_t avail = buf_.size() - start;
+                        end = start + std::min(avail, (size_t)size);
+                        next_pos = end;
                     }
+                    if (!tt::try_str_reset_resize(result, end - start)) return E_OUTOFMEMORY;
+                    for (size_t i = start; i < end; i++) result[i - start] = (char16_t)buf_[i];
+                    pos_ = next_pos;
                 } else {
-                    size_t want = (size == -1) ? avail_chars : std::min(avail_chars, (size_t)size);
-                    if (!tt::try_str_reset_resize(result, want)) {
-                        pthread_mutex_unlock(&mu_);
-                        return E_OUTOFMEMORY;
+                    /* UTF-16LE */
+                    size_t start = pos_;
+                    if (start == 0 && buf_.size() >= 2 && buf_[0] == 0xFF && buf_[1] == 0xFE) start = 2;
+                    size_t avail_chars = (buf_.size() - start) / 2;
+                    if (size == -2) {
+                        size_t cur = start, end_pos = start;
+                        while (cur + 1 < buf_.size()) {
+                            char16_t ch = (char16_t)(buf_[cur] | (buf_[cur + 1] << 8));
+                            cur += 2;
+                            if (ch == u'\n') break;
+                            if (ch == u'\r') {
+                                if (cur + 1 < buf_.size() && buf_[cur] == '\n' && buf_[cur + 1] == 0) cur += 2;
+                                break;
+                            }
+                            end_pos = cur;
+                        }
+                        size_t nchars = (end_pos - start) / 2;
+                        if (!tt::try_str_reset_resize(result, nchars)) return E_OUTOFMEMORY;
+                        if (nchars > 0) memcpy(&result[0], buf_.data() + start, nchars * 2);
+                        pos_ = cur;
+                    } else {
+                        size_t want = (size == -1) ? avail_chars : std::min(avail_chars, (size_t)size);
+                        if (!tt::try_str_reset_resize(result, want)) return E_OUTOFMEMORY;
+                        if (want > 0) memcpy(&result[0], buf_.data() + start, want * 2);
+                        pos_ = start + want * 2;
                     }
-                    if (want > 0) memcpy(&result[0], buf_.data() + pos_, want * 2);
-                    pos_ += want * 2;
                 }
             }
         }
-    done_text:
-        pthread_mutex_unlock(&mu_);
         return copy_bstr_out(result, str);
     }
     HRESULT WINAPI WriteText(BSTR data, LONG options) override
@@ -10907,45 +10912,52 @@ public:
         std::u16string text;
         if (!safe_read_wstr(data, &text, true)) return E_INVALIDARG;
         if (options != 0 && options != 1) return E_INVALIDARG; /* adWriteChar=0, adWriteLine=1 */
-        pthread_mutex_lock(&mu_);
-        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
-        if (type_ != 2) { pthread_mutex_unlock(&mu_); return AD_ERR_ILLEGALOPERATION_; }
+        tt::ScopedLock lk(mu_);
+        if (state_ == 0) return AD_ERR_OBJECTCLOSED_;
+        if (type_ != 2) return AD_ERR_ILLEGALOPERATION_;
         if (options == 1) {
+            size_t add = (line_sep_ == -1) ? 2 : 1;
+            size_t need_chars = 0;
+            if (!tt::checked_add(text.size(), add, &need_chars) || !tt::try_str_reserve(text, need_chars))
+                return E_OUTOFMEMORY;
             if (line_sep_ == -1) { text.push_back(u'\r'); text.push_back(u'\n'); }
             else if (line_sep_ == 10) text.push_back(u'\n');
             else text.push_back(u'\r');
         }
         std::vector<uint8_t> bytes;
         if (is_utf8()) {
-            std::string u = tt_u16_to_utf8(text);
-            bytes.assign(u.begin(), u.end());
+            std::string u;
+            if (!tt_u16_to_utf8(text, u)) return E_OUTOFMEMORY;
+            if (!u.empty()) {
+                if (!tt::try_vec_grow(bytes, u.size())) return E_OUTOFMEMORY;
+                const uint8_t *up = reinterpret_cast<const uint8_t *>(u.data());
+                bytes.assign(up, up + u.size());
+            }
         } else if (is_ascii()) {
-            bytes.reserve(text.size());
+            if (!tt::try_vec_grow(bytes, text.size())) return E_OUTOFMEMORY;
             for (char16_t c : text) bytes.push_back((uint8_t)(c & 0xFFu));
         } else {
-            if (pos_ == 0 && buf_.empty() && !text.empty()) {
-                bytes.resize(2 + text.size() * 2);
+            size_t text_bytes = 0, total_bytes = 0;
+            bool add_bom = (pos_ == 0 && buf_.empty() && !text.empty());
+            if (!tt::checked_mul(text.size(), (size_t)2, &text_bytes) ||
+                !tt::checked_add(text_bytes, add_bom ? (size_t)2 : (size_t)0, &total_bytes) ||
+                !tt::try_vec_grow(bytes, total_bytes))
+                return E_OUTOFMEMORY;
+            bytes.resize(total_bytes);
+            if (add_bom) {
                 bytes[0] = 0xFF;
                 bytes[1] = 0xFE;
-                memcpy(bytes.data() + 2, text.data(), text.size() * 2);
-            } else {
-                bytes.resize(text.size() * 2);
-                if (!text.empty()) memcpy(bytes.data(), text.data(), bytes.size());
+                memcpy(bytes.data() + 2, text.data(), text_bytes);
+            } else if (text_bytes) {
+                memcpy(bytes.data(), text.data(), text_bytes);
             }
         }
         size_t end_pos = 0;
-        if (!tt::checked_add(pos_, bytes.size(), &end_pos)) {
-            pthread_mutex_unlock(&mu_);
-            return E_OUTOFMEMORY;
-        }
-        if (!tt::try_vec_grow(buf_, end_pos)) {
-            pthread_mutex_unlock(&mu_);
-            return E_OUTOFMEMORY;
-        }
+        if (!tt::checked_add(pos_, bytes.size(), &end_pos)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(buf_, end_pos)) return E_OUTOFMEMORY;
         if (end_pos > buf_.size()) buf_.resize(end_pos, 0);
         if (!bytes.empty()) memcpy(buf_.data() + pos_, bytes.data(), bytes.size());
         pos_ = end_pos;
-        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Cancel() override { return S_OK; }
@@ -16039,23 +16051,32 @@ public:
         if (c > 32) return E_INVALIDARG;
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)c, sizeof(GUID), &bytes)) return E_INVALIDARG;
-        if (c > 0 && (!g || !tt_mem_readable(g, bytes))) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        if (c > 0) packet_props_.assign(g, g + c);
-        else packet_props_.clear();
-        pthread_mutex_unlock(&mu_);
+        std::vector<GUID> snap;
+        if (c > 0) {
+            if (!g) return E_INVALIDARG;
+            if (!tt::try_vec_grow(snap, (size_t)c)) return E_OUTOFMEMORY;
+            snap.resize((size_t)c);
+            if (!tt_probe_peek_copy(snap.data(), g, bytes)) return E_INVALIDARG;
+        }
+        tt::ScopedLock l(mu_);
+        packet_props_ = std::move(snap);
         return S_OK;
     }
     HRESULT WINAPI GetDesiredPacketDescription(ULONG *pc, GUID **pp) override
     {
-        if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !pp || !tt_mem_writable(pp, sizeof(GUID *))) return E_POINTER;
-        pthread_mutex_lock(&mu_); std::vector<GUID> snap = packet_props_; pthread_mutex_unlock(&mu_);
-        *pc = (ULONG)snap.size();
-        if (snap.empty()) { *pp = nullptr; return S_OK; }
+        if (!pc || !pp || !p4_poke(pc, (ULONG)0) || !p4_poke(pp, (GUID *)nullptr)) return E_POINTER;
+        std::vector<GUID> snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (!tt::try_vec_grow(snap, packet_props_.size())) return E_OUTOFMEMORY;
+            snap.assign(packet_props_.begin(), packet_props_.end());
+        }
+        ULONG cnt = (ULONG)snap.size();
+        if (snap.empty()) return p4_poke(pc, cnt) ? S_OK : E_POINTER;
         GUID *out = (GUID *)tt_CoTaskMemAlloc(snap.size() * sizeof(GUID));
         if (!out) return E_OUTOFMEMORY;
         memcpy(out, snap.data(), snap.size() * sizeof(GUID));
-        *pp = out;
+        if (!p4_poke(pc, cnt) || !p4_poke(pp, out)) { tt_CoTaskMemFree(out); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetPacketDescriptionData(ULONG, float *sx, float *sy, ULONG *pc, void **pp) override
@@ -23957,58 +23978,68 @@ public:
         if (!m) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs;
         std::vector<uint32_t> idx;
-        pthread_mutex_lock(&m->mu_);
-        vs.assign(m->verts_.begin(), m->verts_.end());
-        idx.assign(m->indices_.begin(), m->indices_.end());
-        pthread_mutex_unlock(&m->mu_);
-        std::string x = "xof 0302txt 0064\r\nMesh {\r\n ";
+        {
+            tt::ScopedLock l(m->mu_);
+            if (!tt::try_vec_grow(vs, m->verts_.size()) || !tt::try_vec_grow(idx, m->indices_.size()))
+                return E_OUTOFMEMORY;
+            vs.assign(m->verts_.begin(), m->verts_.end());
+            idx.assign(m->indices_.begin(), m->indices_.end());
+        }
+        std::string x;
+        auto append_x = [&](const char *s, size_t n) -> bool {
+            size_t need = 0;
+            if (!tt::checked_add(x.size(), n, &need) || !tt::try_str_reserve(x, need)) return false;
+            x.append(s, n);
+            return true;
+        };
+        static const char kHdr[] = "xof 0302txt 0064\r\nMesh {\r\n ";
+        if (!append_x(kHdr, sizeof(kHdr) - 1)) return E_OUTOFMEMORY;
         char buf[128];
-        snprintf(buf, sizeof(buf), "%zu;\r\n", vs.size()); x += buf;
+        int n = snprintf(buf, sizeof(buf), "%zu;\r\n", vs.size());
+        if (n < 0 || !append_x(buf, (size_t)std::min(n, (int)sizeof(buf) - 1))) return E_OUTOFMEMORY;
         for (size_t i = 0; i < vs.size(); i++) {
-            p4_c_snprintf(buf, sizeof(buf), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z, i + 1 < vs.size() ? "," : ";");
-            x += buf;
+            n = p4_c_snprintf(buf, sizeof(buf), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z, i + 1 < vs.size() ? "," : ";");
+            if (n < 0 || !append_x(buf, (size_t)std::min(n, (int)sizeof(buf) - 1))) return E_OUTOFMEMORY;
         }
         size_t nf = idx.size() / 3;
-        snprintf(buf, sizeof(buf), " %zu;\r\n", nf); x += buf;
+        n = snprintf(buf, sizeof(buf), " %zu;\r\n", nf);
+        if (n < 0 || !append_x(buf, (size_t)std::min(n, (int)sizeof(buf) - 1))) return E_OUTOFMEMORY;
         for (size_t i = 0; i < nf; i++) {
-            snprintf(buf, sizeof(buf), " 3;%u,%u,%u;%s\r\n", idx[i * 3], idx[i * 3 + 1], idx[i * 3 + 2], i + 1 < nf ? "," : ";");
-            x += buf;
+            n = snprintf(buf, sizeof(buf), " 3;%u,%u,%u;%s\r\n", idx[i * 3], idx[i * 3 + 1], idx[i * 3 + 2], i + 1 < nf ? "," : ";");
+            if (n < 0 || !append_x(buf, (size_t)std::min(n, (int)sizeof(buf) - 1))) return E_OUTOFMEMORY;
         }
-        x += "}\r\n";
+        if (!append_x("}\r\n", 3)) return E_OUTOFMEMORY;
         DWORD e = tt_save_file((const WCHAR *)fp.c_str(), x.data(), x.size());
         return e ? (HRESULT)(0x80070000u | e) : S_OK;   /* (inferred) */
     }
     HRESULT WINAPI LoadMeshFromXof(IUnknown *xof, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
-        *r = nullptr;
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
-        if (mat && tt_mem_writable(mat, sizeof(void *))) *mat = nullptr;
-        if (nmat && tt_mem_writable(nmat, sizeof(LONG))) *nmat = 0;
+        if (!r || !p4_poke(r, (IUnknown *)nullptr)) return E_POINTER;
+        if (adj) (void)p4_poke(adj, (IUnknown *)nullptr);
+        if (mat) (void)p4_poke(mat, (IUnknown *)nullptr);
+        if (nmat) (void)p4_poke(nmat, (LONG)0);
         if (!xof) return E_INVALIDARG;
         auto *m = new (std::nothrow) Dx8MeshObj(0x12);
         if (!m || !m->init(1, 3)) { if (m) m->Release(); return E_OUTOFMEMORY; }
         m->publish();
         IUnknown *res = static_cast<IUnknown *>(m);
-        if (!tt_poke_copy(r, &res, sizeof res)) { m->Release(); return E_POINTER; }
+        if (!p4_poke(r, res)) { m->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI TessellateNPatches(IUnknown *mesh, void *, float, VARIANT_BOOL, IUnknown **adj, IUnknown **r) override
     {
-        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (adj) (void)p4_poke(adj, (IUnknown *)nullptr);
         return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r);
     }
     HRESULT WINAPI BufferGetMaterial(IUnknown *buf, LONG idx, void *mat) override
     {
         auto b = dx8_acquire_buf(buf);
-        if (!b || idx < 0 || !mat || !tt_mem_writable(mat, 68)) return E_INVALIDARG;
-        memset(mat, 0, 68);
+        if (!b || idx < 0 || !mat || !p4_poke_zero(mat, 68)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI BufferGetTextureName(IUnknown *buf, LONG idx, BSTR *r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof(BSTR))) return E_POINTER;
-        *r = nullptr;
+        if (!r || !p4_poke(r, (BSTR)nullptr)) return E_POINTER;
         auto b = dx8_acquire_buf(buf);
         if (!b || idx < 0) return E_INVALIDARG;
         return copy_bstr_out(u"", r);
@@ -24021,15 +24052,20 @@ public:
         if (!tt::checked_mul((size_t)idx, (size_t)elem_sz, &off) ||
             !tt::checked_mul((size_t)count, (size_t)elem_sz, &len)) return E_INVALIDARG;
         if (len == 0) return S_OK;
-        if (!dst || !tt_mem_writable(dst, len)) return E_INVALIDARG;
+        if (!dst) return E_INVALIDARG;
         std::vector<uint8_t> snap;
-        bool ok = false;
-        pthread_mutex_lock(&b->mu_);
-        ok = (off <= b->size_ && len <= b->size_ - off);
-        if (ok) snap.assign(b->data_ + off, b->data_ + off + len);
-        pthread_mutex_unlock(&b->mu_);
-        if (ok) memcpy(dst, snap.data(), len);
-        return ok ? S_OK : E_INVALIDARG;
+        bool ok = false, oom = false;
+        {
+            tt::ScopedLock l(b->mu_);
+            ok = (off <= b->size_ && len <= b->size_ - off);
+            if (ok) {
+                if (!tt::try_vec_grow(snap, len)) oom = true;
+                else snap.assign(b->data_ + off, b->data_ + off + len);
+            }
+        }
+        if (oom) return E_OUTOFMEMORY;
+        if (!ok) return E_INVALIDARG;
+        return tt_probe_poke_copy(dst, snap.data(), len) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI BufferSetData(IUnknown *buf, LONG idx, LONG elem_sz, LONG count, void *src) override
     {
@@ -24039,35 +24075,38 @@ public:
         if (!tt::checked_mul((size_t)idx, (size_t)elem_sz, &off) ||
             !tt::checked_mul((size_t)count, (size_t)elem_sz, &len)) return E_INVALIDARG;
         if (len == 0) return S_OK;
-        if (!src || !tt_mem_readable(src, len)) return E_INVALIDARG;
+        if (!src) return E_INVALIDARG;
         size_t cur_sz = 0;
-        pthread_mutex_lock(&b->mu_);
-        cur_sz = b->size_;
-        pthread_mutex_unlock(&b->mu_);
+        {
+            tt::ScopedLock l(b->mu_);
+            cur_sz = b->size_;
+        }
         if (off > cur_sz || len > cur_sz - off) return E_INVALIDARG;
-        if (!tt::try_alloc_probe(len)) return E_OUTOFMEMORY;
-        std::vector<uint8_t> tmp(len);
-        memcpy(tmp.data(), src, len);
-        pthread_mutex_lock(&b->mu_);
+        std::vector<uint8_t> tmp;
+        if (!tt::try_vec_grow(tmp, len)) return E_OUTOFMEMORY;
+        tmp.resize(len);
+        if (!tt_probe_peek_copy(tmp.data(), src, len)) return E_INVALIDARG;
+        tt::ScopedLock l(b->mu_);
         bool ok = (off <= b->size_ && len <= b->size_ - off);
         if (ok) memcpy(b->data_ + off, tmp.data(), len);
-        pthread_mutex_unlock(&b->mu_);
         return ok ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI Intersect(IUnknown *mesh, void *ray_pos, void *ray_dir, LONG *hit, LONG *face_idx,
                              float *u_out, float *v_out, float *dist_out, LONG *count_hits, IUnknown **r) override
     {
-        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        if (r) (void)p4_poke(r, (IUnknown *)nullptr);
         auto m = dx8_acquire_mesh(mesh);
-        if (!m || !ray_pos || !ray_dir ||
-            !tt_mem_readable(ray_pos, sizeof(Dx8Vec3_)) || !tt_mem_readable(ray_dir, sizeof(Dx8Vec3_))) return E_INVALIDARG;
         Dx8Vec3_ ro{}, rd{};
-        memcpy(&ro, ray_pos, sizeof(ro)); memcpy(&rd, ray_dir, sizeof(rd));
+        if (!m || !ray_pos || !ray_dir ||
+            !tt_probe_peek_copy(&ro, ray_pos, sizeof(ro)) || !tt_probe_peek_copy(&rd, ray_dir, sizeof(rd))) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs; std::vector<uint32_t> idx;
-        pthread_mutex_lock(&m->mu_);
-        vs.assign(m->verts_.begin(), m->verts_.end());
-        idx.assign(m->indices_.begin(), m->indices_.end());
-        pthread_mutex_unlock(&m->mu_);
+        {
+            tt::ScopedLock l(m->mu_);
+            if (!tt::try_vec_grow(vs, m->verts_.size()) || !tt::try_vec_grow(idx, m->indices_.size()))
+                return E_OUTOFMEMORY;
+            vs.assign(m->verts_.begin(), m->verts_.end());
+            idx.assign(m->indices_.begin(), m->indices_.end());
+        }
         bool any = false; LONG best_f = -1, hits = 0; float best_t = 1e30f, bu = 0, bv = 0;
         for (size_t f = 0; f + 2 < idx.size(); f += 3) {
             uint32_t i0 = idx[f], i1 = idx[f + 1], i2 = idx[f + 2];
@@ -24091,54 +24130,57 @@ public:
                 if (t < best_t) { any = true; best_t = t; best_f = (LONG)(f / 3); bu = u; bv = v; }
             }
         }
-        if (hit && tt_mem_writable(hit, 4)) *hit = any ? 1 : 0;
-        if (face_idx && tt_mem_writable(face_idx, 4)) *face_idx = any ? best_f : 0;
-        if (u_out && tt_mem_writable(u_out, 4)) *u_out = bu;
-        if (v_out && tt_mem_writable(v_out, 4)) *v_out = bv;
-        if (dist_out && tt_mem_writable(dist_out, 4)) *dist_out = any ? best_t : 0.0f;
-        if (count_hits && tt_mem_writable(count_hits, 4)) *count_hits = hits;
+        if (hit) (void)p4_poke(hit, (LONG)(any ? 1 : 0));
+        if (face_idx) (void)p4_poke(face_idx, any ? best_f : (LONG)0);
+        if (u_out) (void)p4_poke(u_out, bu);
+        if (v_out) (void)p4_poke(v_out, bv);
+        if (dist_out) (void)p4_poke(dist_out, any ? best_t : 0.0f);
+        if (count_hits) (void)p4_poke(count_hits, hits);
         return S_OK;
     }
     HRESULT WINAPI SphereBoundProbe(void *center, float radius, void *ray_pos, void *ray_dir, VARIANT_BOOL *res) override
     {
-        if (!center || !ray_pos || !ray_dir || !res ||
-            !tt_mem_readable(center, sizeof(Dx8Vec3_)) || !tt_mem_readable(ray_pos, sizeof(Dx8Vec3_)) ||
-            !tt_mem_readable(ray_dir, sizeof(Dx8Vec3_)) || !tt_mem_writable(res, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
         Dx8Vec3_ c{}, ro{}, rd{};
-        memcpy(&c, center, sizeof(c)); memcpy(&ro, ray_pos, sizeof(ro)); memcpy(&rd, ray_dir, sizeof(rd));
+        if (!center || !ray_pos || !ray_dir || !res ||
+            !tt_probe_peek_copy(&c, center, sizeof(c)) || !tt_probe_peek_copy(&ro, ray_pos, sizeof(ro)) ||
+            !tt_probe_peek_copy(&rd, ray_dir, sizeof(rd))) return E_INVALIDARG;
         float ox = ro.x - c.x, oy = ro.y - c.y, oz = ro.z - c.z;
         float a = rd.x * rd.x + rd.y * rd.y + rd.z * rd.z;
         float b = 2.0f * (ox * rd.x + oy * rd.y + oz * rd.z);
         float cv = ox * ox + oy * oy + oz * oz - radius * radius;
         float disc = b * b - 4.0f * a * cv;
         bool hit = (a > 0.0f && disc >= 0.0f && ((-b + sqrtf(disc)) >= 0.0f));
-        *res = hit ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        VARIANT_BOOL out_v = hit ? VARIANT_TRUE : VARIANT_FALSE;
+        return p4_poke(res, out_v) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI ComputeBoundingSphereFromMesh(IUnknown *mesh, void *center, float *radius) override
     {
         auto m = dx8_acquire_mesh(mesh);
-        if (!m || !center || !radius ||
-            !tt_mem_writable(center, sizeof(Dx8Vec3_)) || !tt_mem_writable(radius, sizeof(float))) return E_INVALIDARG;
+        if (!m || !center || !radius) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs;
-        pthread_mutex_lock(&m->mu_); vs.assign(m->verts_.begin(), m->verts_.end()); pthread_mutex_unlock(&m->mu_);
+        {
+            tt::ScopedLock l(m->mu_);
+            if (!tt::try_vec_grow(vs, m->verts_.size())) return E_OUTOFMEMORY;
+            vs.assign(m->verts_.begin(), m->verts_.end());
+        }
         Dx8Vec3_ c{}; float r = 0.0f;
         dx8_compute_bsphere_pts(vs, &c, &r);
-        memcpy(center, &c, sizeof(c));
-        *radius = r;
+        if (!tt_probe_poke_copy(center, &c, sizeof(c)) || !p4_poke(radius, r)) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI ComputeBoundingBoxFromMesh(IUnknown *mesh, void *pmin, void *pmax) override
     {
         auto m = dx8_acquire_mesh(mesh);
-        if (!m || !pmin || !pmax ||
-            !tt_mem_writable(pmin, sizeof(Dx8Vec3_)) || !tt_mem_writable(pmax, sizeof(Dx8Vec3_))) return E_INVALIDARG;
+        if (!m || !pmin || !pmax) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs;
-        pthread_mutex_lock(&m->mu_); vs.assign(m->verts_.begin(), m->verts_.end()); pthread_mutex_unlock(&m->mu_);
+        {
+            tt::ScopedLock l(m->mu_);
+            if (!tt::try_vec_grow(vs, m->verts_.size())) return E_OUTOFMEMORY;
+            vs.assign(m->verts_.begin(), m->verts_.end());
+        }
         Dx8Vec3_ lo{}, hi{};
         dx8_compute_bbox_pts(vs, &lo, &hi);
-        memcpy(pmin, &lo, sizeof(lo));
-        memcpy(pmax, &hi, sizeof(hi));
+        if (!tt_probe_poke_copy(pmin, &lo, sizeof(lo)) || !tt_probe_poke_copy(pmax, &hi, sizeof(hi))) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI CreateSkinMesh(LONG nf, LONG nv, LONG, LONG, void *, IUnknown *dev, IUnknown **r) override { return CreateMesh(nf, nv, 0, nullptr, dev, r); }
@@ -24146,8 +24188,8 @@ public:
     HRESULT WINAPI CreateSkinMeshFromMesh(IUnknown *mesh, LONG, IUnknown **r) override { return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r); }
     HRESULT WINAPI LoadSkinMeshFromXof(IUnknown *xof, LONG opt, IUnknown *dev, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **bm, IUnknown **bo, IUnknown **r) override
     {
-        if (bm && tt_mem_writable(bm, sizeof(void *))) *bm = nullptr;
-        if (bo && tt_mem_writable(bo, sizeof(void *))) *bo = nullptr;
+        if (bm) (void)p4_poke(bm, (IUnknown *)nullptr);
+        if (bo) (void)p4_poke(bo, (IUnknown *)nullptr);
         return LoadMeshFromXof(xof, opt, dev, adj, mat, nmat, r);
     }
     HRESULT WINAPI CreatePolygon(IUnknown *, float len, LONG sides, IUnknown **adj, IUnknown **r) override

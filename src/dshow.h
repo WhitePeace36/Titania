@@ -15,6 +15,7 @@
 #include "util/call_refs.h"
 #include "util/com_box.h"
 #include "util/com_slots.h"
+#include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/sent_messages.h"
 #include "util/unwind_lock.h"
@@ -759,16 +760,18 @@ class BaseFilter : public IBaseFilter_ {
         explicit InnerUnk(BaseFilter *s) : self_(s) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-            *out = nullptr;
+            void *nul = nullptr;
+            if (!out || !tt_probe_poke_copy(out, &nul, sizeof(nul))) return E_POINTER;
             const GUID *piid = tt_refiid_ptr(iid);
-            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-            if (*piid == IID_IUnknown) {
+            GUID g{};
+            if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(g))) return E_POINTER;
+            if (g == IID_IUnknown) {
                 self_->inner_addref();
-                *out = static_cast<tt::IUnknown *>(this);
+                void *res = static_cast<tt::IUnknown *>(this);
+                if (!tt_probe_poke_copy(out, &res, sizeof(res))) { self_->inner_release(); return E_POINTER; }
                 return S_OK;
             }
-            return self_->inner_qi(*piid, out);
+            return self_->inner_qi(g, out);
         }
         ULONG WINAPI AddRef() override { return self_->inner_addref(); }
         ULONG WINAPI Release() override { return self_->inner_release(); }
@@ -1082,8 +1085,8 @@ public:
     IMediaSeeking_ *seeking_;
     PassThruPosition(tt::IUnknown *outer, IMediaSeeking_ *s) : outer_(outer), seeking_(s) {}
     DS_DELEGATE_UNKNOWN(outer_)
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */; return create_dispatch_typeinfo(IID_IMediaPosition, ti); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { UINT one = 1; return (n && tt_probe_poke_copy(n, &one, sizeof(one))) ? S_OK : E_POINTER; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { ITypeInfo *nul = nullptr; if (!ti || !tt_probe_poke_copy(ti, &nul, sizeof(nul))) return E_POINTER; if (i != 0) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */; return create_dispatch_typeinfo(IID_IMediaPosition, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI get_Duration(REFTIME *t) override;

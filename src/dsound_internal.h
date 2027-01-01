@@ -5,6 +5,7 @@
 #include "mmcss.h"
 #include "util/audio_keep.h"
 #include "util/com_box.h"
+#include "util/guest_probe.h"
 #include "util/known_wait.h"
 #include "util/nested_suspend.h"
 #include "util/try_alloc.h"
@@ -945,13 +946,25 @@ public:
     ~DSound() = default;
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        void *nul = nullptr;
+        if (!out || !tt_probe_poke_copy(out, &nul, sizeof(nul))) return E_INVALIDARG;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IDirectSound || (ds8 && *piid == IID_IDirectSound8)) { AddRef(); *out = this; return S_OK; }
-        if (*piid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
-        if (owner) return duplex_qi(owner, *piid, out);   /* the duplex object's other interfaces */
+        GUID g{};
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof(g))) return E_INVALIDARG;
+        if (g == IID_IDirectSound || (ds8 && g == IID_IDirectSound8)) {
+            AddRef();
+            void *res = this;
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { Release(); return E_INVALIDARG; }
+            return S_OK;
+        }
+        if (g == IID_IUnknown) {
+            tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_;
+            u->AddRef();
+            void *res = u;
+            if (!tt_probe_poke_copy(out, &res, sizeof(res))) { u->Release(); return E_INVALIDARG; }
+            return S_OK;
+        }
+        if (owner) return duplex_qi(owner, g, out);   /* the duplex object's other interfaces */
         return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer) override;

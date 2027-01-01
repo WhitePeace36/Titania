@@ -364,8 +364,8 @@ static inline bool read_hstring_u16(HSTRING h, std::u16string &out)
     if (len == 0) return true;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)len, sizeof(char16_t), &bytes)) return false;
-    if (!buf || !tt_mem_readable(buf, bytes)) return false;
-    out.assign((const char16_t *)buf, len);
+    if (!buf || !tt::try_str_reset_resize(out, len)) return false;
+    if (!tt_probe_peek_copy(&out[0], buf, bytes)) { out.clear(); return false; }
     return true;
 }
 
@@ -2535,12 +2535,11 @@ public:
                 }
             }
         }
-        *codeUnitCount = cu;
-        return S_OK;
+        return tt_probe_poke_copy(codeUnitCount, &cu, sizeof(cu)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI MeasureString(HSTRING value, uint32_t *codeUnitCount) override
     {
-        if (!tt_probe_write_obj(codeUnitCount)) return E_POINTER;
+        if (!codeUnitCount || !tt_mem_writable(codeUnitCount, sizeof(*codeUnitCount))) return E_POINTER;
         std::u16string u;
         if (!read_hstring_u16(value, u)) return E_INVALIDARG;
         int32_t enc = 0;
@@ -2549,8 +2548,24 @@ public:
             if (closed_) return RO_E_CLOSED_;
             enc = unicode_encoding_;
         }
-        *codeUnitCount = (enc == 1 || enc == 2) ? (uint32_t)u.size() : (uint32_t)tt_u16_to_utf8(u).size();
-        return S_OK;
+        size_t n = 0;
+        if (enc == 1 || enc == 2) {
+            n = u.size();
+        } else {
+            for (size_t i = 0; i < u.size(); i++) {
+                uint32_t cp = u[i];
+                if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < u.size()) {
+                    uint32_t lo = u[i + 1];
+                    if (lo >= 0xDC00u && lo <= 0xDFFFu) { n += 4; i++; continue; }
+                }
+                if (cp < 0x80u) n += 1;
+                else if (cp < 0x800u) n += 2;
+                else n += 3;
+            }
+        }
+        if (n > (size_t)UINT32_MAX) return E_OUTOFMEMORY;
+        uint32_t cu = (uint32_t)n;
+        return tt_probe_poke_copy(codeUnitCount, &cu, sizeof(cu)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI StoreAsync(IAsyncOperation_<uint32_t> **operation) override
     {

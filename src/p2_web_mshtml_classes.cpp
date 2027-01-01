@@ -2470,7 +2470,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                        tt_u16_ascii_ieq(st->new_url.substr(0, 6), "res://")) {
                 std::vector<uint8_t> res_bytes;
                 if (load_res_url_bytes(st->new_url, res_bytes) && !res_bytes.empty()) {
-                    st->rendered_utf8.assign(reinterpret_cast<const char *>(res_bytes.data()), res_bytes.size());
+                    if (!tt::try_str_reset_resize(st->rendered_utf8, res_bytes.size())) return E_OUTOFMEMORY;
+                    memcpy(&st->rendered_utf8[0], res_bytes.data(), res_bytes.size());
                     loaded_xmlview = true;
                 }
             } else if (!o_->is_xmlview_ && st->new_url.size() >= 7 &&
@@ -2537,15 +2538,29 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     }
                                     { tt::AppCall app; pex->Terminate(0); }
                                     sink->detach_proto();
-                                    tt::ScopedLock lk2(sink->mu_);
-                                    if (sink->body_.size()) {
-                                        st->rendered_utf8.assign(sink->body_.data(), sink->body_.size());
-                                        sink->body_ = tt::TryBuf{};
-                                        loaded_xmlview = true;
+                                    tt::TryBuf body_snap;
+                                    {
+                                        tt::ScopedLock lk2(sink->mu_);
+                                        body_snap.swap(sink->body_);
                                     }
-                                    lk2.unlock();
+                                    bool body_oom = false;
+                                    if (body_snap.size()) {
+                                        if (tt::try_str_reset_resize(st->rendered_utf8, body_snap.size())) {
+                                            memcpy(&st->rendered_utf8[0], body_snap.data(), body_snap.size());
+                                            loaded_xmlview = true;
+                                        } else {
+                                            body_oom = true;
+                                        }
+                                    }
                                     sink_u.end();
                                     sink->Release();
+                                    if (body_oom) {
+                                        pex_u.end(); tt::com_release_safe(pex);
+                                        proto_u.end(); tt::com_release_safe(proto);
+                                        uri_u.end(); tt::com_release_safe(uri);
+                                        sess_u.end(); tt::com_release_safe(sess);
+                                        return E_OUTOFMEMORY;
+                                    }
                                 }
                                 pex_u.end();
                                 tt::com_release_safe(pex);

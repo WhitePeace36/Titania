@@ -461,31 +461,30 @@ IDispatch *tt_mshtml_window_raw_dispatch(void *win);
 /* Shared QI & BSTR helpers */
 static inline bool mshtml_probe_qi(const GUID *piid, void **ppv, GUID *out_iid, HRESULT *err)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) { *err = E_POINTER; return false; }
-    *ppv = nullptr;
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *err = E_POINTER; return false; }
-    memcpy(out_iid, piid, sizeof(GUID));
+    void *nul = nullptr;
+    if (!ppv || !tt_probe_poke_copy(ppv, &nul, sizeof(nul))) { *err = E_POINTER; return false; }
+    if (!piid || !tt_probe_peek_copy(out_iid, piid, sizeof(GUID))) { *err = E_POINTER; return false; }
     return true;
 }
 
 static inline HRESULT mshtml_alloc_bstr(const std::u16string &s, BSTR *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-    *out = nullptr;
+    BSTR nul = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &nul, sizeof(nul))) return E_POINTER;
     BSTR b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
-    *out = b;
+    if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 
 static inline HRESULT mshtml_alloc_bstr_opt(const std::u16string &s, bool present, BSTR *out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER;
-    *out = nullptr;
+    BSTR nul = nullptr;
+    if (!out || !tt_probe_poke_copy(out, &nul, sizeof(nul))) return E_POINTER;
     if (!present) return S_OK;
     BSTR b = tt_alloc_bstr(s);
     if (!b) return E_OUTOFMEMORY;
-    *out = b;
+    if (!tt_probe_poke_copy(out, &b, sizeof(b))) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 
@@ -582,8 +581,7 @@ static inline bool mshtml_unwrap_byref(const VARIANT &in, VARIANT *out)
 static inline bool mshtml_snapshot_dispparams(const DISPPARAMS *pdp, UINT min_args,
                                               DISPPARAMS *out_dp, VARIANT (&out_args)[64])
 {
-    if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return false;
-    memcpy(out_dp, pdp, sizeof(DISPPARAMS));
+    if (!pdp || !tt_probe_peek_copy(out_dp, pdp, sizeof(DISPPARAMS))) return false;
     if (out_dp->cArgs < min_args) return false;
     if (out_dp->cArgs > 0) {
         size_t bytes = 0;
@@ -591,12 +589,13 @@ static inline bool mshtml_snapshot_dispparams(const DISPPARAMS *pdp, UINT min_ar
             !tt_mem_readable(out_dp->rgvarg, bytes))
             return false;
         if (out_dp->cArgs <= 64) {
-            memcpy(out_args, out_dp->rgvarg, bytes);
+            if (!tt_probe_peek_copy(out_args, out_dp->rgvarg, bytes)) return false;
         } else {
             /* Callers inspect at most the first arg (index 0) and trailing positional args (rgvarg[cArgs-1..cArgs-3]).
              * Preserve both by mapping [0] -> out_args[0] and the top 63 entries -> out_args[1..63] with cArgs = 64. */
-            out_args[0] = out_dp->rgvarg[0];
-            memcpy(out_args + 1, out_dp->rgvarg + (out_dp->cArgs - 63), 63 * sizeof(VARIANT));
+            if (!tt_probe_peek_copy(&out_args[0], out_dp->rgvarg, sizeof(VARIANT)) ||
+                !tt_probe_peek_copy(out_args + 1, out_dp->rgvarg + (out_dp->cArgs - 63), 63 * sizeof(VARIANT)))
+                return false;
             out_dp->cArgs = 64;
         }
     }

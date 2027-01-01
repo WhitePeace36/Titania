@@ -1145,9 +1145,10 @@ static HRESULT bytes_to_safearray_variant(const std::vector<uint8_t> &data, VARI
         memcpy(pv, data.data(), data.size());
         sa_unaccess(sa);
     }
-    tt_VariantInit(out);
-    out->vt = VT_ARRAY | VT_UI1;
-    out->parray = sa;
+    VARIANT v; tt_VariantInit(&v);
+    v.vt = VT_ARRAY | VT_UI1;
+    v.parray = sa;
+    if (!tt_probe_poke_copy(out, &v, sizeof(v))) { sa_destroy(sa); return E_POINTER; }
     return S_OK;
 }
 
@@ -2483,28 +2484,31 @@ public:
     HRESULT WINAPI get_ResponseText(BSTR *body) override
     {
         if (!body) return E_INVALIDARG;
-        if (!tt_mem_writable(body, sizeof(BSTR))) return E_POINTER;
-        *body = nullptr;
+        BSTR nul = nullptr;
+        if (!tt_probe_poke_copy(body, &nul, sizeof(nul))) return E_POINTER;
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock lk(mu_);
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
-            bytes = resp_body_;
+            if (!tt::try_vec_grow(bytes, resp_body_.size())) return E_OUTOFMEMORY;
+            bytes.assign(resp_body_.begin(), resp_body_.end());
         }
-        std::u16string u16 = tt_utf8_to_u16((const char *)bytes.data(), bytes.size());
+        std::u16string u16;
+        if (!tt_utf8_to_u16(bytes.data(), bytes.size(), u16)) return E_OUTOFMEMORY;
         return p123_poke_bstr(body, alloc_bstr_u16(u16));
     }
 
     HRESULT WINAPI get_ResponseBody(VARIANT *body) override
     {
         if (!body) return E_INVALIDARG;
-        if (!tt_mem_writable(body, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(body);
+        VARIANT empty; tt_VariantInit(&empty);
+        if (!tt_probe_poke_copy(body, &empty, sizeof(empty))) return E_POINTER;
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock lk(mu_);
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
-            bytes = resp_body_;
+            if (!tt::try_vec_grow(bytes, resp_body_.size())) return E_OUTOFMEMORY;
+            bytes.assign(resp_body_.begin(), resp_body_.end());
         }
         return bytes_to_safearray_variant(bytes, body);
     }
@@ -2512,13 +2516,14 @@ public:
     HRESULT WINAPI get_ResponseStream(VARIANT *body) override
     {
         if (!body) return E_INVALIDARG;
-        if (!tt_mem_writable(body, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(body);
+        VARIANT empty; tt_VariantInit(&empty);
+        if (!tt_probe_poke_copy(body, &empty, sizeof(empty))) return E_POINTER;
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock lk(mu_);
             if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
-            bytes = resp_body_;
+            if (!tt::try_vec_grow(bytes, resp_body_.size())) return E_OUTOFMEMORY;
+            bytes.assign(resp_body_.begin(), resp_body_.end());
         }
         auto mk_stm  = reinterpret_cast<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>(P123_API("ole32", "CreateStreamOnHGlobal"));
         if (!mk_stm) return E_UNEXPECTED_;
@@ -2536,8 +2541,13 @@ public:
             HRESULT hr = mk_stm(hg, TRUE, &stm);
             if (hr < 0) { tt_GlobalFree(hg); return hr; }
         }
-        body->vt = VT_UNKNOWN;
-        body->punkVal = static_cast<IUnknown *>(stm);
+        VARIANT v; tt_VariantInit(&v);
+        v.vt = VT_UNKNOWN;
+        v.punkVal = static_cast<IUnknown *>(stm);
+        if (!tt_probe_poke_copy(body, &v, sizeof(v))) {
+            tt::com_release_safe(static_cast<IUnknown *>(stm));
+            return E_POINTER;
+        }
         return S_OK;
     }
 

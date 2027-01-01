@@ -4410,10 +4410,8 @@ static bool ctl_read_wstr(const WCHAR *p, std::basic_string<WCHAR> &out, bool al
     if (!tt_peek_len(p, &len)) return false;
     size_t bytes = 0;
     if (!tt::checked_mul(len, sizeof(WCHAR), &bytes)) return false;
-    std::unique_ptr<WCHAR, decltype(&free)> tmp(len ? (WCHAR *)malloc(bytes) : nullptr, free);
-    if (len && !tmp) return false;
-    if (len && !tt_peek_copy(tmp.get(), p, bytes)) return false;
-    out.assign(tmp.get(), len);
+    if (!tt::try_str_reset_resize(out, len)) return false;
+    if (len && !tt_peek_copy(&out[0], p, bytes)) { out.clear(); return false; }
     return true;
 }
 
@@ -4817,9 +4815,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI AddFuncDesc(UINT index, FUNCDESC *fd) override
     {
         if (!fd) return E_INVALIDARG;
-        if (!tt_mem_readable(fd, sizeof(*fd))) return E_POINTER;
         FUNCDESC flocal{};
-        memcpy(&flocal, fd, sizeof(flocal));
+        if (!tt_probe_peek_copy(&flocal, fd, sizeof(flocal))) return E_POINTER;
         if (flocal.cParams < 0) return E_INVALIDARG;
         if (flocal.cParamsOpt < -1 || flocal.cParamsOpt > flocal.cParams) return E_INVALIDARG;
         if (flocal.cParams > 0 && !flocal.lprgelemdescParam) return E_INVALIDARG;
@@ -4945,10 +4942,11 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
                 HRESULT ghr;
                 { tt::AppCall app; ghr = base_ti->GetTypeAttr(&bta); }
                 if (ghr >= 0 && bta) {
-                    bool ok_bta = tt_mem_readable(bta, sizeof(TYPEATTR));
-                    int btk = ok_bta ? bta->typekind : -1;
-                    GUID bguid = ok_bta ? bta->guid : GUID{};
-                    WORD bwflags = ok_bta ? bta->wTypeFlags : 0;
+                    TYPEATTR bta_snap{};
+                    bool ok_bta = tt_probe_peek_copy(&bta_snap, bta, sizeof(bta_snap));
+                    int btk = ok_bta ? bta_snap.typekind : -1;
+                    GUID bguid = ok_bta ? bta_snap.guid : GUID{};
+                    WORD bwflags = ok_bta ? bta_snap.wTypeFlags : 0;
                     { tt::AppCall app; base_ti->ReleaseTypeAttr(bta); }
                     if (ok_bta) {
                         if (btk != 3 /* TKIND_INTERFACE */ && btk != 4 /* TKIND_DISPATCH */) {
@@ -4994,9 +4992,8 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI AddVarDesc(UINT index, VARDESC *vd) override
     {
         if (!vd) return E_INVALIDARG;
-        if (!tt_mem_readable(vd, sizeof(*vd))) return E_POINTER;
         VARDESC vlocal{};
-        memcpy(&vlocal, vd, sizeof(vlocal));
+        if (!tt_probe_peek_copy(&vlocal, vd, sizeof(vlocal))) return E_POINTER;
         if (vlocal.varkind < 0 || vlocal.varkind > 3) return E_INVALIDARG;
         int vk = vlocal.varkind;
         {
@@ -5014,9 +5011,10 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             ov_raw = new (std::nothrow) CtlOwnedVar();
             if (!ov_raw) return E_OUTOFMEMORY;
             if (vlocal.lpvarValue) {
-                if (!tt_mem_readable(vlocal.lpvarValue, sizeof(VARIANT))) { delete ov_raw; return E_POINTER; }
+                VARIANT vcopy{};
+                if (!tt_probe_peek_copy(&vcopy, vlocal.lpvarValue, sizeof(vcopy))) { delete ov_raw; return E_POINTER; }
                 tt::UnwindUndo ov_u(ov_raw, ctl_drop_var_holder<CtlOwnedVar>);
-                HRESULT hr = tt_VariantCopy(&ov_raw->v, vlocal.lpvarValue);
+                HRESULT hr = tt_VariantCopy(&ov_raw->v, &vcopy);
                 ov_u.end();
                 if (hr < 0) { ctl_drop_var_holder<CtlOwnedVar>(ov_raw); return hr; }
             }
@@ -5046,13 +5044,20 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI SetFuncAndParamNames(UINT index, WCHAR **rgszNames, UINT cNames) override
     {
         if (!rgszNames) return E_INVALIDARG;
-        if (!cNames || cNames > 1025u) return (HRESULT)0x8002802B;
+        if (!cNames) return (HRESULT)0x8002802B;
+        {
+            tt::ScopedLock l(lock);
+            if (index >= funcs.size()) return (HRESULT)0x8002802B;
+            size_t max_names = 1 + funcs[index].params.size();
+            if ((funcs[index].invkind == 4 || funcs[index].invkind == 8) && max_names > 1) max_names--;
+            if (cNames > max_names) return (HRESULT)0x8002802B;
+        }
         if (!tt_probe_read_array(rgszNames, cNames, sizeof(WCHAR *))) return E_POINTER;
         std::vector<std::pair<bool, std::basic_string<WCHAR>>> names_in;
         if (!tt::try_vec_grow(names_in, cNames)) return E_OUTOFMEMORY;
         for (UINT i = 0; i < cNames; i++) {
             const WCHAR *nm = nullptr;
-            memcpy(&nm, &rgszNames[i], sizeof(nm));
+            if (!tt_probe_peek_copy(&nm, rgszNames + i, sizeof(nm))) return E_POINTER;
             if (nm) {
                 std::basic_string<WCHAR> s;
                 if (!ctl_read_wstr(nm, s)) return E_INVALIDARG;

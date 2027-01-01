@@ -2472,8 +2472,7 @@ static WINAPI HRESULT tt_SetSocketMediaStreamingMode(BOOL value)
 /* windows.networking.hostname.dll C exports (6) */
 static WINAPI HRESULT tt_CreateHostNameFromString(const WCHAR *name, IHostName **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     std::u16string raw;
     if (!tt_read_guest_wstr(name, raw, 512)) return E_INVALIDARG;
     parsed_host ph;

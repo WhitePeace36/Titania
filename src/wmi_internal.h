@@ -8,6 +8,7 @@
 #pragma once
 #include "oleauto.h"
 #include "util/ascii.h"
+#include "util/guest_probe.h"
 #include "util/str_conv.h"
 #include "util/oleaut_decl.h"
 #include <ctype.h>
@@ -479,19 +480,17 @@ inline HRESULT make_bstr_safearray(const std::vector<std::u16string> &items, SAF
  * are probed, and each level is read once (what is checked is what is copied) */
 inline HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
 {
-    if (!dst || !src || !tt_mem_readable(src, sizeof(VARIANT))) return E_INVALIDARG;
+    if (!dst || !src) return E_INVALIDARG;
     VARIANT s;
-    memcpy(&s, src, sizeof s);
+    if (!tt_probe_peek_copy(&s, src, sizeof s)) return E_INVALIDARG;
     const VARIANT *slow = src;
     bool advance_slow = false;
     while (s.vt == (VT_VARIANT | VT_BYREF)) {
         const VARIANT *next = s.pvarVal;
-        if (!next || next == slow || !tt_mem_readable(next, sizeof(VARIANT))) return E_INVALIDARG;
-        memcpy(&s, next, sizeof s);
+        if (!next || next == slow || !tt_probe_peek_copy(&s, next, sizeof s)) return E_INVALIDARG;
         if (advance_slow) {
             VARIANT sv;
-            if (!tt_mem_readable(slow, sizeof(VARIANT))) return E_INVALIDARG;
-            memcpy(&sv, slow, sizeof sv);
+            if (!tt_probe_peek_copy(&sv, slow, sizeof sv)) return E_INVALIDARG;
             if (sv.vt != (VT_VARIANT | VT_BYREF) || !sv.pvarVal) return E_INVALIDARG;
             slow = sv.pvarVal;
             if (next == slow) return E_INVALIDARG;
@@ -502,15 +501,13 @@ inline HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
     if ((s.vt & ~VT_BYREF) == VT_BSTR) {   /* VariantCopy reads the length before the string */
         BSTR b = s.bstrVal;
         if (s.vt & VT_BYREF) {
-            if (!tt_mem_readable(s.byref, sizeof b)) return E_INVALIDARG;
-            memcpy(&b, s.byref, sizeof b);
+            if (!tt_probe_peek_copy(&b, s.byref, sizeof b)) return E_INVALIDARG;
             s.vt = VT_BSTR;
             s.bstrVal = b;
         }
         if (b) {
             UINT n;
-            if ((uintptr_t)b < 4 || !tt_mem_readable((const BYTE *)b - 4, 4)) return E_INVALIDARG;
-            memcpy(&n, (const BYTE *)b - 4, 4);
+            if ((uintptr_t)b < 4 || !tt_probe_peek_copy(&n, (const BYTE *)b - 4, 4)) return E_INVALIDARG;
             if (n > SIZE_MAX - sizeof(WCHAR) || !tt_mem_readable(b, (size_t)n + sizeof(WCHAR))) return E_INVALIDARG;
         }
     }

@@ -5412,9 +5412,13 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI SetWorkItemData(WORD cb, const BYTE *data) override
     {
         if (cb == 0 && data != nullptr) return E_INVALIDARG;
-        if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
         std::vector<BYTE> tmp;
-        if (cb) tmp.assign(data, data + cb);
+        if (cb) {
+            if (!data) return E_INVALIDARG;
+            if (!tt::try_vec_grow(tmp, cb)) return E_OUTOFMEMORY;
+            tmp.resize(cb);
+            if (!tt_probe_peek_copy(tmp.data(), data, cb)) return E_INVALIDARG;
+        }
         tt::ScopedLock l(mstask_lock);
         rec_->work_item_data = std::move(tmp);
         rec_->dirty = true;
@@ -5422,21 +5426,27 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     }
     HRESULT WINAPI GetWorkItemData(WORD *pcb, BYTE **pp) override
     {
-        if (!pcb || !pp || !tt_mem_writable(pcb, sizeof(WORD)) || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pcb = 0;
-        *pp = nullptr;
+        WORD z_cb = 0;
+        BYTE *z_p = nullptr;
+        if (!pcb || !pp || !tt_mem_writable(pcb, sizeof(WORD)) || !tt_probe_out_ptr((void **)pp)) return E_INVALIDARG;
+        if (!tt_probe_poke_copy(pcb, &z_cb, sizeof(z_cb))) return E_INVALIDARG;
         std::vector<BYTE> data;
         {
             tt::ScopedLock l(mstask_lock);
             if (!tt::try_vec_grow(data, rec_->work_item_data.size())) return E_OUTOFMEMORY;
             data.assign(rec_->work_item_data.begin(), rec_->work_item_data.end());
         }
-        *pcb = (WORD)data.size();
-        if (data.empty()) { *pp = nullptr; return S_OK; }
+        WORD sz = (WORD)data.size();
+        if (data.empty()) {
+            return (tt_probe_poke_copy(pcb, &sz, sizeof(sz)) && tt_probe_poke_copy(pp, &z_p, sizeof(z_p))) ? S_OK : E_INVALIDARG;
+        }
         BYTE *b = (BYTE *)tt_CoTaskMemAlloc(data.size());
         if (!b) return E_OUTOFMEMORY;
         memcpy(b, data.data(), data.size());
-        *pp = b;
+        if (!tt_probe_poke_copy(pcb, &sz, sizeof(sz)) || !tt_probe_poke_copy(pp, &b, sizeof(b))) {
+            tt_CoTaskMemFree(b);
+            return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetErrorRetryCount(WORD n) override { (void)n; return E_NOTIMPL; }
@@ -5444,7 +5454,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI SetErrorRetryInterval(WORD n) override { (void)n; return E_NOTIMPL; }
     HRESULT WINAPI GetErrorRetryInterval(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; return E_NOTIMPL; }
     HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f & 0x7FFFu; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->flags; } *f = v; return S_OK; }
+    HRESULT WINAPI GetFlags(DWORD *f) override { if (!f) return E_INVALIDARG; DWORD v = 0; { tt::ScopedLock l(mstask_lock); v = rec_->flags; } return tt_probe_poke_copy(f, &v, sizeof(v)) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetAccountInformation(const WCHAR *acct, const WCHAR *pwd) override
     { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = std::move(w); rec_->has_account = true; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetAccountInformation(WCHAR **pp) override
