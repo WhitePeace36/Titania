@@ -1035,9 +1035,10 @@ static WINAPI ws_protoent *tt_getprotobyname(const char *name)
 {
     if (not_started()) return nullptr;
     if (!name) { set_wsa(WSAEINVAL); return nullptr; }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(name, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
-    return proto_result(proto_find(name, 0));
+    std::string ns;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, ns, false, &oom)) { set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT); return nullptr; }
+    return proto_result(proto_find(ns.c_str(), 0));
 }
 static WINAPI ws_protoent *tt_getprotobynumber(int num) { if (not_started()) return nullptr; return proto_result(proto_find(nullptr, num)); }
 
@@ -1231,16 +1232,25 @@ static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
 {
     if (not_started()) return nullptr;
     if (!name) { set_wsa(proto ? WSANO_DATA : WSAEINVAL); return nullptr; }
-    size_t n = 0;
-    if (!tt_safe_cstrnlen(name, 256, &n) || (proto && !tt_safe_cstrnlen(proto, 256, &n))) { set_wsa(WSAEFAULT); return nullptr; }
-    return serv_result(name, 0, proto);
+    std::string ns, ps;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, ns, false, &oom) ||
+        (proto && !tt_peek_guest_astr(proto, ps, false, &oom))) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return nullptr;
+    }
+    return serv_result(ns.c_str(), 0, proto ? ps.c_str() : nullptr);
 }
 static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
 {
     if (not_started()) return nullptr;
-    size_t n = 0;
-    if (proto && !tt_safe_cstrnlen(proto, 256, &n)) { set_wsa(WSAEFAULT); return nullptr; }
-    return serv_result(nullptr, port, proto);   /* port in network byte order */
+    std::string ps;
+    bool oom = false;
+    if (proto && !tt_peek_guest_astr(proto, ps, false, &oom)) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return nullptr;
+    }
+    return serv_result(nullptr, port, proto ? ps.c_str() : nullptr);   /* port in network byte order */
 }
 
 /* WSAAsyncGetXByY: the lookup runs on a native thread; the result is copied into the caller's
@@ -2457,9 +2467,16 @@ static WINAPI int tt_WSAStringToAddressW(const WCHAR *str, int af, void *info, v
 {
     if (not_started()) return SOCKET_ERROR;
     if (!str) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    size_t sn = 0;
-    if (!tt_safe_cwcsnlen(str, 256, &sn) || !out || !len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    tt::A8 s(str);   /* Windows converts with the ANSI code page */
+    std::u16string sw;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(str, sw, false, &oom)) {
+        set_wsa(oom ? 8 /* WSA_NOT_ENOUGH_MEMORY */ : WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    if (!out || !len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (sw.size() > (size_t)INT_MAX) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    tt::A8 s((const WCHAR *)sw.c_str(), (int)sw.size());   /* Windows converts with the ANSI code page */
+    if (!s.c_str()) { set_wsa(8 /* WSA_NOT_ENOUGH_MEMORY */); return SOCKET_ERROR; }
     return tt_WSAStringToAddressA(s.c_str(), af, info, out, len);
 }
 

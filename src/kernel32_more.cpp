@@ -331,11 +331,17 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
 }
 static WINAPI DWORD tt_QueryDosDeviceA(const char *name, char *out, DWORD n)
 {
+    std::string name_a;
     if (name) {
-        size_t nlen = 0;
-        if (!tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
+        bool oom = false;
+        if (!tt_peek_guest_astr(name, name_a, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS_);
+            return 0;
+        }
+        if (name_a.size() > (size_t)INT_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     }
-    tt::A16 wname(name ? name : "");
+    tt::A16 wname(name ? name_a.c_str() : nullptr, name ? (int)name_a.size() : -1);
+    if (name && !wname.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     std::u16string w;
     if (!query_dos_device_u16(name ? wname.c_str() : nullptr, w)) return 0;
     const std::string a = tt_u16_to_acp(w.data(), w.size());

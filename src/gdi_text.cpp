@@ -154,16 +154,17 @@ std::string trunc_u16_utf8(const std::u16string &s, size_t max_wchars)
 {
     std::u16string t = s.size() > max_wchars ? s.substr(0, max_wchars) : s;
     tt::U8 u((const WCHAR *)t.c_str());
-    return u.c_str();
+    return u.c_str() ? std::string(u.c_str()) : std::string();
 }
 std::string trunc_utf8_wchars(const std::string &s, size_t max_wchars)
 {
     tt::U16 w(s.c_str());
+    if (!w.c_str()) return {};
     size_t len = tt_wcslen(w.c_str());
     if (len <= max_wchars) return s;
     std::u16string t((const char16_t *)w.c_str(), max_wchars);
     tt::U8 u((const WCHAR *)t.c_str());
-    return u.c_str();
+    return u.c_str() ? std::string(u.c_str()) : std::string();
 }
 /* Parse OpenType GSUB first 'vert' feature SingleSubst lookups for @-vertical fonts */
 void load_vert_subst(FT_Face face, std::unordered_map<uint16_t, uint16_t> &out)
@@ -1259,11 +1260,12 @@ const raster_strike *find_raster_strike(const WCHAR *face, LONG lf_height, LONG 
 gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
 {
     tt::U8 name(lf.lfFaceName);
+    const char *nm = name.c_str() ? name.c_str() : "";
     std::string path; int index = 0; mem_font *mem = nullptr;
     ft_file *file = nullptr;
     /* FontSubstitutes apply before matching (MS Shell Dlg -> Microsoft Sans Serif, Helvetica -> Arial) */
-    std::string want = substitute(name.c_str(), lf.lfCharSet, nullptr);
-    want = english_name(want.empty() ? name.c_str() : want);
+    std::string want = substitute(nm, lf.lfCharSet, nullptr);
+    want = english_name(want.empty() ? nm : want);
     bool vertical = !want.empty() && want[0] == '@';
     std::string lwant = lower(want);
     std::string base_want = vertical ? want.substr(1) : want;
@@ -2064,19 +2066,21 @@ static WINAPI __attribute__((noinline, cold)) int get_text_face_w_slow(HDC h, in
         std::string matched_fam = f->main.family;
         LONG req_weight = font->lf.lfWeight, req_height = font->lf.lfHeight;
         BYTE req_pitch = font->lf.lfPitchAndFamily;
-        const std::string asked = tt::U8(req_face).c_str(), english = english_name(asked);
+        tt::U8 asked_u8(req_face);
+        const std::string asked = asked_u8.c_str() ? asked_u8.c_str() : "", english = english_name(asked);
         if (english != asked) tt_utf8_to_utf16(english.c_str(), -1, req_face, 32);
         unsigned gen = font_generation;
         /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
          * "MS Shell Dlg", not its substitute), else the matched one (Win11 default fallback: Arial / MS Sans Serif) */
-        if (req_face[0] && (known_family(req_face) || !substitute(tt::U8(req_face).c_str(), req_cs, nullptr).empty()))
+        tt::U8 rf_u8(req_face);
+        if (req_face[0] && (known_family(req_face) || (rf_u8.c_str() && !substitute(rf_u8.c_str(), req_cs, nullptr).empty())))
             name = (const char16_t *)req_face;
         else if (req_face[0]) {
             if (req_weight == 0 && (req_pitch & 0xF0) == 0 && req_height < 0) name = u"MS Sans Serif";
             else if ((req_pitch & 0xF0) == 0x10 /* FF_ROMAN */) name = u"Times New Roman";
             else if ((req_pitch & 3) == 1 || (req_pitch & 0xF0) == 0x30 /* FF_MODERN */) name = u"Courier New";
             else name = u"Arial";
-        } else { tt::U16 w(matched_fam.c_str()); name = (const char16_t *)w.c_str(); }
+        } else { tt::U16 w(matched_fam.c_str()); if (w.c_str()) name = (const char16_t *)w.c_str(); }
         if (gen == font_generation && name.size() < 32) {
             if (gdi_dc *dc2 = gdi_get_dc(h); dc2 && dc2->s.font == font_h) {
                 if (gdi_font *f2 = static_cast<gdi_font *>(gdi_get(dc2->s.font, G_FONT)); f2 == font && !raster_font(f2)) {
@@ -5325,13 +5329,15 @@ static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf)
 {
     { tt::ScopedLock fl(f->main.file->mu); if (codepage_bits(f->main.face) & 0x80000000u) return false; }
     if (!lf.lfFaceName[0]) return lf.lfCharSet == 2 /* SYMBOL_CHARSET */;
-    return is_symbol_family(lower(tt::U8(lf.lfFaceName).c_str()));
+    tt::U8 u(lf.lfFaceName);
+    return u.c_str() && is_symbol_family(lower(u.c_str()));
 }
 /* a Windows OEM raster face (Terminal, OEM Fixed Font, or another raster face with OEM_CHARSET) always realizes OEM_CHARSET */
 static bool virtual_oem_font(const LOGFONTW_ &lf)
 {
     if (!lf.lfFaceName[0]) return lf.lfCharSet == 255 /* OEM_CHARSET */;
-    std::string l = lower(tt::U8(lf.lfFaceName).c_str());
+    tt::U8 u(lf.lfFaceName);
+    std::string l = u.c_str() ? lower(u.c_str()) : std::string();
     if (l == "terminal" || l == "oem fixed font") return true;
     return lf.lfCharSet == 255 /* OEM_CHARSET */ && is_raster_bitmap_face(lf.lfFaceName, nullptr);
 }
@@ -5364,6 +5370,7 @@ static bool known_family(const WCHAR *face)
 {
     pthread_once(&ft_once, ft_init);
     tt::U8 u(face);
+    if (!u.c_str()) return false;
     std::string l = lower_u(u.c_str());
     if (l.empty()) return false;
     if (is_core_font(l)) return true;
@@ -5406,7 +5413,7 @@ static WINAPI int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARA
     if (!out_box.v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     {
         std::string filter;
-        if (want && want->lfFaceName[0]) { tt::U8 f(want->lfFaceName); filter = lower_u(f.c_str()); }
+        if (want && want->lfFaceName[0]) { tt::U8 f(want->lfFaceName); if (f.c_str()) filter = lower_u(f.c_str()); }
         std::vector<enum_entry> &out = *out_box.v;
         gdi_guard g;
         filter = lower_u(english_name(filter));
@@ -5484,7 +5491,7 @@ static WINAPI int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARA
          * report under their requested name when queried directly */
         if (!filter.empty() && !matched) {
             tt::U8 name(want->lfFaceName);
-            if (metric_family(filter) != nullptr) {
+            if (!name.c_str()) {} else if (metric_family(filter) != nullptr) {
                 for (const enum_face &e : get_core_faces(filter, name.c_str())) push_charsets(out, e, charset, ex, nullptr);
             } else {
                 /* Check core font full names such as "Arial Bold", "Arial Bold Italic", "Arial Italic" */

@@ -10088,8 +10088,13 @@ public:
         if (!pbstrSRGS || !tt_mem_writable(pbstrSRGS, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrSRGS = nullptr;
         if (!d().has_srgs) return S_FALSE;
-        *pbstrSRGS = tt_alloc_bstr(d().srgs);
-        return *pbstrSRGS ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_alloc_bstr(d().srgs);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(pbstrSRGS, &b, sizeof(b))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 
     HRESULT WINAPI GetXML(BSTR *pbstrXML) override
@@ -10097,8 +10102,13 @@ public:
         if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(BSTR))) return E_INVALIDARG;
         *pbstrXML = nullptr;
         if (!d().has_xml) return S_FALSE;
-        *pbstrXML = tt_alloc_bstr(d().xml);
-        return *pbstrXML ? S_OK : E_OUTOFMEMORY;
+        BSTR b = tt_alloc_bstr(d().xml);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt_poke_copy(pbstrXML, &b, sizeof(b))) {
+            tt_SysFreeString(b);
+            return E_POINTER;
+        }
+        return S_OK;
     }
 };
 

@@ -583,12 +583,21 @@ static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *tar
 static WINAPI BOOLEAN tt_CreateSymbolicLinkA(const char *link, const char *target, DWORD flags)
 {
     if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t ln = 0, tn = 0;
-    if (!tt_safe_cstrnlen(link, 32768, &ln) || !tt_safe_cstrnlen(target, 32768, &tn)) {
-        tt_set_last_error(ERROR_NOACCESS);
+    std::string link_a, target_a;
+    bool oom = false;
+    if (!tt_peek_guest_astr(link, link_a, false, &oom) || !tt_peek_guest_astr(target, target_a, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
         return FALSE;
     }
-    WCHAR *l = tt_acp2w(link, -1), *t = tt_acp2w(target, -1); BOOLEAN r = tt_CreateSymbolicLinkW(l, t, flags); free(l); free(t); return r;
+    if (link_a.size() > (size_t)INT_MAX || target_a.size() > (size_t)INT_MAX) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR *l = tt_acp2w(link_a.c_str(), (int)link_a.size()), *t = tt_acp2w(target_a.c_str(), (int)target_a.size());
+    if (!l || !t) { free(l); free(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    BOOLEAN r = tt_CreateSymbolicLinkW(l, t, flags);
+    free(l); free(t);
+    return r;
 }
 /* "C:\\\0Z:\\\0\0" from the GetLogicalDrives mask */
 static WINAPI DWORD tt_GetLogicalDriveStringsW(DWORD len, WCHAR *buf)
@@ -8041,6 +8050,7 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
     if (cap_count && !caps) return (LONG)0x80070057u;
     *pp_sid = nullptr;
     tt::U8 u(name);
+    if (!u.c_str()) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     std::string key = u.c_str();
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
     std::string stored;
@@ -8066,7 +8076,7 @@ static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *
     std::u16string base = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local");
     std::u16string dir = base + u"\\Packages\\" + (const char16_t *)name;
     tt::U8 ud((const WCHAR *)dir.c_str());
-    char *up = tt_win_to_unix(ud.c_str());
+    char *up = ud.c_str() ? tt_win_to_unix(ud.c_str()) : nullptr;
     if (up) {
         for (char *c = up + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(up, 0755); *c = '/'; }
         mkdir(up, 0755);
@@ -8079,6 +8089,7 @@ static WINAPI LONG tt_DeleteAppContainerProfile(const WCHAR *name)
 {
     if (!name || !name[0]) return (LONG)0x80070057u;
     tt::U8 u(name);
+    if (!u.c_str()) return (LONG)0x8007000Eu; /* E_OUTOFMEMORY */
     std::string key = u.c_str();
     for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
     tt::ScopedLock lk(g_appcontainer_lock);

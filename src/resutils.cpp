@@ -1306,9 +1306,18 @@ static WINAPI DWORD tt_ResUtilSetBinaryValue(HKEY hkeyClusterKey, const WCHAR *p
         if (!copy) return ERROR_NOT_ENOUGH_MEMORY;
         if (cbNewValueSize) memcpy(copy, pbNewValue, cbNewValueSize);
         BYTE *old = nullptr;
+        DWORD old_sz = 0;
         if (!tt_peek_copy(&old, ppbOutValue, sizeof(old)) ||
-            (pcbOutValueSize && !tt_poke_copy(pcbOutValueSize, &cbNewValueSize, sizeof(cbNewValueSize))) ||
-            !tt_poke_copy(ppbOutValue, &copy, sizeof(copy))) {
+            (pcbOutValueSize && !tt_peek_copy(&old_sz, pcbOutValueSize, sizeof(old_sz)))) {
+            resutil_local_free(copy);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (pcbOutValueSize && !tt_poke_copy(pcbOutValueSize, &cbNewValueSize, sizeof(cbNewValueSize))) {
+            resutil_local_free(copy);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (!tt_poke_copy(ppbOutValue, &copy, sizeof(copy))) {
+            if (pcbOutValueSize) tt_poke_copy(pcbOutValueSize, &old_sz, sizeof(old_sz));
             resutil_local_free(copy);
             return ERROR_INVALID_PARAMETER;
         }
@@ -1395,9 +1404,18 @@ static WINAPI DWORD tt_ResUtilSetMultiSzValue(HKEY hkeyClusterKey, const WCHAR *
         if (!copy) return ERROR_NOT_ENOUGH_MEMORY;
         if (cbNewValueSize) memcpy(copy, pszNewValue, cbNewValueSize);
         WCHAR *old = nullptr;
+        DWORD old_sz = 0;
         if (!tt_peek_copy(&old, ppszOutValue, sizeof(old)) ||
-            (pcbOutValueSize && !tt_poke_copy(pcbOutValueSize, &cbNewValueSize, sizeof(cbNewValueSize))) ||
-            !tt_poke_copy(ppszOutValue, &copy, sizeof(copy))) {
+            (pcbOutValueSize && !tt_peek_copy(&old_sz, pcbOutValueSize, sizeof(old_sz)))) {
+            resutil_local_free(copy);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (pcbOutValueSize && !tt_poke_copy(pcbOutValueSize, &cbNewValueSize, sizeof(cbNewValueSize))) {
+            resutil_local_free(copy);
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (!tt_poke_copy(ppszOutValue, &copy, sizeof(copy))) {
+            if (pcbOutValueSize) tt_poke_copy(pcbOutValueSize, &old_sz, sizeof(old_sz));
             resutil_local_free(copy);
             return ERROR_INVALID_PARAMETER;
         }

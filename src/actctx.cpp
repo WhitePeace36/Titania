@@ -2354,11 +2354,13 @@ static bool ctx_sxs_make(actctx *c)
     fresh->generation = __atomic_load_n(&sxs_generation, __ATOMIC_ACQUIRE);
     static const WCHAR none[1] = { 0 };
     tt::U8 src(c->source ? c->source : none);
+    if (!src.c_str()) { delete fresh; return false; }
     char *u = tt_win_to_unix(src.c_str());
     std::string search_dir = dir_of(u);
     std::string adir_win;
     if (c->asm_dir && c->asm_dir[0]) {
         tt::U8 ad(c->asm_dir);
+        if (!ad.c_str()) { free(u); delete fresh; return false; }
         adir_win = ad.c_str();
         if (char *au = tt_win_to_unix(ad.c_str())) {
             search_dir = au;
