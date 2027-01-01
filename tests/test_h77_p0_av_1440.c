@@ -400,6 +400,11 @@ static void test_h77_p3_01_display(void *ro_page)
     BOOL bad = EnumDisplayDevicesW(NULL, 0, (DISPLAY_DEVICEW *)ro_page, 0);
     CHECK(!bad && GetLastError() == ERROR_NOACCESS,
           "EnumDisplayDevicesW(ro) -> ERROR_NOACCESS (bad=%d err=%lu)", bad, (unsigned long)GetLastError());
+
+    SetLastError(0);
+    bad = EnumDisplayDevicesA(NULL, 0, (DISPLAY_DEVICEA *)ro_page, 0);
+    CHECK(!bad && GetLastError() == ERROR_NOACCESS,
+          "EnumDisplayDevicesA(ro) -> ERROR_NOACCESS (bad=%d err=%lu)", bad, (unsigned long)GetLastError());
 }
 
 /* ---- 7. H77-PRF-07: default_xstate_config concurrent init ---- */

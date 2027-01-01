@@ -1132,7 +1132,7 @@ static const char kMonitorClass[] = "{4d36e96e-e325-11ce-bfc1-08002be10318}";
 static BOOL enum_display_devices_w_inner(LPCWSTR dev, DWORD idx, DISPLAY_DEVICEW *dd, bool full, DWORD flags)
 {
     char b[256];
-    if (dev && *dev) {   /* the monitor attached to a display */
+    if (dev) {   /* the monitor attached to a display */
         int mon = device_monitor(dev);
         if (mon < 0 || idx > 0) return FALSE;
         tt_display_mon m;
@@ -1206,7 +1206,10 @@ static WINAPI BOOL tt_EnumDisplayDevicesA(LPCSTR dev, DWORD idx, void *dd, DWORD
         tt_utf16_to_acp(w.DeviceString, -1, tmp.DeviceString, 128);
         tmp.StateFlags = w.StateFlags;
         if (full) { tt_utf16_to_acp(w.DeviceID, -1, tmp.DeviceID, 128); tt_utf16_to_acp(w.DeviceKey, -1, tmp.DeviceKey, 128); }
-        memcpy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD));
+        if (!tt_poke_copy((BYTE *)dd + sizeof(DWORD), (const BYTE *)&tmp + sizeof(DWORD), write_sz - sizeof(DWORD))) {
+            tt_set_last_error(ERROR_NOACCESS_);
+            return FALSE;
+        }
     }
     return TRUE;
 }
