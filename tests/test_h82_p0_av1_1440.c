@@ -429,9 +429,17 @@ static void test_rtl_multi_append(void *na_page)
     if (dst.ByteBuffer.Buffer && dst.ByteBuffer.Buffer != dst.ByteBuffer.StaticBuffer)
         HeapFree(GetProcessHeap(), 0, dst.ByteBuffer.Buffer);
 
-    /* Unmapped dst/srcs must fail with STATUS_ACCESS_VIOLATION */
+    /* Unmapped dst and wrapped/above-user-max ByteBuffer.Buffer must fail with STATUS_ACCESS_VIOLATION */
     st = pAppend((RTL_USTR_BUF_T *)na_page, 1, srcs);
     CHECK(st == (LONG)0xC0000005u, "RtlMultiAppendUnicodeStringBuffer(na_page dst) st=0x%08lx", (unsigned long)st);
+
+    memset(&dst, 0, sizeof(dst));
+    dst.ByteBuffer.Buffer = (BYTE *)(uintptr_t)-4;
+    dst.ByteBuffer.StaticBuffer = (BYTE *)(uintptr_t)-4;
+    dst.ByteBuffer.Size = 64;
+    dst.ByteBuffer.StaticSize = 64;
+    st = pAppend(&dst, 1, srcs);
+    CHECK(st == (LONG)0xC0000005u, "RtlMultiAppendUnicodeStringBuffer(wrap buf) st=0x%08lx", (unsigned long)st);
 }
 
 /* ---- H82-AV-14: _spawnl / _execl > 255 arguments (no E2BIG cap) ---- */

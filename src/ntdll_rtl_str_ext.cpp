@@ -445,6 +445,7 @@ static NTSTATUS multi_append_ustr_buf_impl(RTL_UNICODE_STRING_BUFFER_ *dst,
     BYTE *out = bb.Buffer;
     SIZE_T cap = bb.Size;
     if (!out || cap < total + sizeof(WCHAR)) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out, total + sizeof(WCHAR), &st)) return st;
     if (copy_orig && !tt_poke_copy(out, orig.data(), orig_len)) return ST_ACCESS_VIOLATION;
     if (!payload.empty() && !tt_poke_copy(out + orig_len, payload.data(), payload.size()))
         return ST_ACCESS_VIOLATION;
