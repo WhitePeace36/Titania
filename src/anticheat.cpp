@@ -894,32 +894,6 @@ static void replay_main_exe_via_ntdll(void)
     apply_prots();
 }
 #endif
-#ifdef __x86_64__
-extern "C" void tt_eos_call_on_stack(void *new_sp, void (*fn)(void *), void *arg);
-__asm__(
-    ".pushsection .text\n"
-    ".p2align 4\n"
-    ".globl tt_eos_call_on_stack\n.hidden tt_eos_call_on_stack\n.type tt_eos_call_on_stack,@function\n"
-    "tt_eos_call_on_stack:\n"
-    "    .cfi_startproc\n"
-    "    pushq %rbp\n"
-    "    .cfi_def_cfa_offset 16\n"
-    "    .cfi_offset %rbp, -16\n"
-    "    movq %rsp, %rbp\n"
-    "    .cfi_def_cfa_register %rbp\n"
-    "    movq %rdi, %rsp\n"
-    "    andq $-16, %rsp\n"
-    "    movq %rdx, %rdi\n"
-    "    callq *%rsi\n"
-    "    movq %rbp, %rsp\n"
-    "    popq %rbp\n"
-    "    .cfi_def_cfa %rsp, 8\n"
-    "    ret\n"
-    "    .cfi_endproc\n"
-    ".size tt_eos_call_on_stack, . - tt_eos_call_on_stack\n"
-    ".popsection\n"
-);
-#endif
 void tt_anticheat_name_process(const char *exe)   /* the original thread, once the main thread runs */
 {
     if (!eos_game()) return;
@@ -949,11 +923,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         ULONG_PTR saved_tid = 0, saved_real_tid = 0;
         uint64_t saved_pthread_id = 0;
         DWORD saved_gdi_tid = 0;
-        uint8_t *seeded_frame = nullptr;
-        uint8_t saved_frame[0x100] = {};
-        alignas(16) uint64_t dummy_ret_frame[16] = {};
-        uint64_t *win_ret_frame = nullptr;
-        uint64_t saved_win_ret_frame[16] = {};
+        uint8_t *saved_frame_ptr = nullptr;
+        uint8_t saved_frame[0x280] = {};
         struct EosSdt1Guard {
             uint8_t *slot = nullptr;
             void *saved_st = nullptr;
@@ -1076,83 +1047,28 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         static const char *const k32_kb[] = { "kernel32", "kernelbase" };
         static const char *const gui_dlls[] = { "win32u", "user32", "gdi32" };
         tt_builtin_file_back_dlls_cb(ntdll_only, 1, gs_borrowed ? +after_core_dll : nullptr, &actx);
-        /* Phase 2: seed Wine 11.23 NtMapViewOfSection syscall_frame at TEB+0x378 and pivot %rsp onto SYSSTACK
-         * STRICTLY around kernel32.dll + kernelbase.dll (matching Proton where only k32/kb mmap inside NtMapViewOfSection). */
+        /* Phase 2: execute real ntdll.dll!NtMapViewOfSection -> 0x7FFE1000 -> ntdll.so!__wine_syscall_dispatcher ->
+         * ntdll.so!NtMapViewOfSection -> map_image_into_view -> map_pe_header -> mmap on SYSSTACK for kernel32/kernelbase
+         * (saving/restoring pristine syscall_frame around Phase 2 so Phase 3 GUI DLLs see unseeded TEB+0x378). */
         if (gs_borrowed) {
+            extern void tt_eos_mapview_begin(void *teb, void (*pre_diag)(void *));   /* loader.cpp */
+            extern void tt_eos_mapview_end(void);                                    /* loader.cpp */
+            extern void tt_eos_log_pre_k32(void *teb);                               /* loader.cpp */
             uint8_t *teb = (uint8_t *)game_main_teb;
             uint8_t *frame = *(uint8_t **)(teb + 0x378);
             if (frame) {
-                extern uint8_t *tt_ntdll_stubs(void);
-                extern void *tt_ntdll_call5_pc;   /* loader.cpp: NT_BODY_CALL5_OFF (+46: FF D0 call rax, +48: add rsp, 0x30) */
-                uint8_t *stubs = tt_ntdll_stubs();
-                int mv_ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtMapViewOfSection");
-                if (mv_ssn < 0) mv_ssn = 0x28;
                 memcpy(saved_frame, frame, sizeof saved_frame);
-                memset(frame, 0, sizeof saved_frame);
-                seeded_frame = frame;
-                uint64_t rip = stubs ? (uint64_t)(uintptr_t)(stubs + 32u * (unsigned)mv_ssn + 0x14u) : 0ull;
-                void *call5 = __atomic_load_n(&tt_ntdll_call5_pc, __ATOMIC_ACQUIRE);
-                uint64_t ldr_ret = call5 ? (uint64_t)((uintptr_t)call5 + 48u) : rip;
-                /* Seed return frame inside parked main_thread's real low Windows user stack [StackLimit, StackBase)
-                 * (slot [1] has (rsp & 0xF) == 8, [rsp] = real post-call PC in ntdll.dll .text); restored after k32/kb. */
-                ULONG_PTR win_sb = *(ULONG_PTR *)(teb + TEB_StackBase);
-                ULONG_PTR win_sl = *(ULONG_PTR *)(teb + TEB_StackLimit);
-                uint64_t *rf = dummy_ret_frame;
-                if (win_sb > win_sl && win_sb - win_sl >= 0x200u) {
-                    win_ret_frame = (uint64_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
-                    memcpy(saved_win_ret_frame, win_ret_frame, sizeof saved_win_ret_frame);
-                    memset(win_ret_frame, 0, sizeof saved_win_ret_frame);
-                    rf = win_ret_frame;
-                }
-                uintptr_t sp_live = (uintptr_t)&rf[1];
-                rf[1] = ldr_ret;
-                rf[8] = 0ull;
-                rf[9] = 0ull;
-                uint64_t rax = (uint64_t)(unsigned)mv_ssn, rcx = rip, rdx = ~0ull, r10 = 0x40ull;
-                uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull;
-                uint64_t rbp = (uint64_t)(uintptr_t)&rf[8];
-                uint32_t scid = (uint32_t)mv_ssn, rflags = 0u, mxcsr = 0x1f80u, mxmask = 0xffffu;
-                uint16_t fcw = 0x037fu;
-                memcpy(frame + 0x00, &rax, 8);
-                memcpy(frame + 0x10, &rcx, 8);
-                memcpy(frame + 0x18, &rdx, 8);
-                memcpy(frame + 0x40, &r10, 8);
-                memcpy(frame + 0x70, &rip, 8);
-                memcpy(frame + 0x78, &cs, 8);
-                memcpy(frame + 0x80, &efl, 8);
-                memcpy(frame + 0x88, &rsp, 8);
-                memcpy(frame + 0x90, &ss, 8);
-                memcpy(frame + 0x98, &rbp, 8);
-                memcpy(frame + 0xb0, &scid, 4);
-                memcpy(frame + 0xb4, &rflags, 4);
-                memcpy(frame + 0xc0, &fcw, 2);
-                memcpy(frame + 0xd8, &mxcsr, 4);
-                memcpy(frame + 0xdc, &mxmask, 4);
+                saved_frame_ptr = frame;
             }
-        }
-        if (seeded_frame) {
-            struct fb_pivot_ctx { void (*after)(const char *, void *); void *ctx; } pctx = { +after_core_dll, &actx };
-            auto run_fb = [](void *p) {
-                const fb_pivot_ctx *c = (const fb_pivot_ctx *)p;
-                if (tt_debug) {
-                    extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
-                    tt_eos_log_pre_k32(game_main_teb);
-                }
-                tt_builtin_file_back_dlls_cb(k32_kb, 2, c->after, c->ctx);
-            };
-            tt_eos_call_on_stack((void *)((uintptr_t)(seeded_frame - 0x40u) & ~(uintptr_t)15u), +run_fb, &pctx);
-            memcpy(seeded_frame, saved_frame, sizeof saved_frame);
-            seeded_frame = nullptr;
-            if (win_ret_frame) {
-                memcpy(win_ret_frame, saved_win_ret_frame, sizeof saved_win_ret_frame);
-                win_ret_frame = nullptr;
+            tt_eos_mapview_begin(game_main_teb, tt_debug ? tt_eos_log_pre_k32 : nullptr);
+            tt_builtin_file_back_dlls_cb(k32_kb, 2, +after_core_dll, &actx);
+            tt_eos_mapview_end();
+            if (saved_frame_ptr) {
+                memcpy(saved_frame_ptr, saved_frame, sizeof saved_frame);
+                saved_frame_ptr = nullptr;
             }
         } else {
-            if (gs_borrowed && tt_debug) {
-                extern void tt_eos_log_pre_k32(void *teb);   /* loader.cpp */
-                tt_eos_log_pre_k32(game_main_teb);
-            }
-            tt_builtin_file_back_dlls_cb(k32_kb, 2, gs_borrowed ? +after_core_dll : nullptr, &actx);
+            tt_builtin_file_back_dlls_cb(k32_kb, 2, nullptr, &actx);
         }
         /* Phase 3: restore full LDR + SDT[1] + file-back GUI DLLs on initial Linux stack with TEB+0x378 unseeded. */
         tt_ldr_eos_restore();

@@ -1509,6 +1509,7 @@ static void *export_target(void *p)
         ((BYTE *)p)[0x32] == 0xFF && ((BYTE *)p)[0x33] == 0x15) return p;           /* ntdll!wine_nt_to_unix_file_name */
     if (!memcmp(p, "\xBA\x03\x00\x00\x00\x49\x89\xC8\x48\x8B\x0D", 11) &&
         ((BYTE *)p)[15] == 0x48 && ((BYTE *)p)[16] == 0xFF && ((BYTE *)p)[17] == 0x25) return p; /* ntdll!wine_server_call */
+    if (!memcmp(p, "\x48\x8D\x05", 3) && ((BYTE *)p)[7] == 0xC3) return p; /* ntdll!wine_get_version / wine_get_build_id */
     if ((!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) ||
          !memcmp(p, "\x48\x89\x4C\x24\x08\x48\x89\x54\x24\x10\x4C\x89\x44\x24\x18\x4C\x89\x4C\x24\x20\x48\x8B\x04\x24", 24)) &&
         (((BYTE *)p)[24] == 0xE8 || (((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25))) return p;
@@ -1522,6 +1523,7 @@ static void *export_target(void *p)
      * prologue + FF 25 abs32 thunk, CC C3 Dbg*BreakPoint, or C3 KiFastSystemCallRet), and
      * Wow64Transition / LdrSystemDllInitBlock / _fltused live in .data. */
     if (!memcmp(p, "\xCC\xC3", 2) || ((BYTE *)p)[0] == 0xC3) return p;
+    if (((BYTE *)p)[0] == 0xB8 && ((BYTE *)p)[5] == 0xC3) return p; /* ntdll!wine_get_version / wine_get_build_id */
     if (((BYTE *)p)[0] == 0xB8 && ((BYTE *)p)[5] == 0xBA && ((BYTE *)p)[10] == 0xFF && ((BYTE *)p)[11] == 0xD2 &&
         (((BYTE *)p)[12] == 0xC2 || ((BYTE *)p)[12] == 0xC3)) return p;
     /* NtQueryInformationProcess (RUN21 q1440.stub.bytes): mov eax, 19h; call +0; pop edx; cmp byte [edx + 14h], 4Bh; jne; call fs:[0C0h]; ret 14h */

@@ -7879,7 +7879,7 @@ def check_ntdll_elf(path, expect_class, check_dlsym=False):
     str_off, str_sz = shs[dynsym_sh[2]][1], shs[dynsym_sh[2]][2]
     strtab = b[str_off:str_off + str_sz]
     found_wm = False
-    found_nm = False
+    found_tt = False
     for o in range(dynsym_sh[0], dynsym_sh[0] + dynsym_sh[1], dynsym_sh[3]):
         if is64:
             st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", b, o)
@@ -7888,9 +7888,9 @@ def check_ntdll_elf(path, expect_class, check_dlsym=False):
         nm = strtab[st_name:strtab.find(b"\0", st_name)]
         if nm == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
             found_wm = True
-        if nm == b"__tt_ntdll_mmap" and st_shndx != 0 and (st_info >> 4) in (1, 2):
-            found_nm = True
-    if not found_wm or not found_nm: fail("%s missing exported __wine_main/__tt_ntdll_mmap" % path)
+        if nm.startswith(b"__tt_") and st_shndx != 0:
+            found_tt = True
+    if not found_wm or found_tt: fail("%s bad __wine_main/__tt_* exports (wm=%s tt=%s)" % (path, found_wm, found_tt))
     needed = []
     for o in range(dyn_sh[0], dyn_sh[0] + dyn_sh[1], dyn_sh[2]):
         tag, val = struct.unpack_from("<qQ" if is64 else "<iI", b, o)
@@ -8436,16 +8436,16 @@ for i in range(shnum):
 if not dynsym_sh or not dyn_sh: fail("%s missing DYNSYM/DYNAMIC" % ntso_u)
 strtab = b[shs[dynsym_sh[2]][1]:shs[dynsym_sh[2]][1] + shs[dynsym_sh[2]][2]]
 found_wm = False
-found_nm = False
+found_tt = False
 for o in range(dynsym_sh[0], dynsym_sh[0] + dynsym_sh[1], dynsym_sh[3]):
     if x64: st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", b, o)
     else:   st_name, _, _, st_info, _, st_shndx = struct.unpack_from("<IIIBBH", b, o)
     nm = strtab[st_name:strtab.find(b"\0", st_name)]
     if nm == b"__wine_main" and st_shndx != 0 and (st_info >> 4) in (1, 2):
         found_wm = True
-    if nm == b"__tt_ntdll_mmap" and st_shndx != 0 and (st_info >> 4) in (1, 2):
-        found_nm = True
-if not found_wm or not found_nm: fail("%s missing exported __wine_main/__tt_ntdll_mmap" % ntso_u)
+    if nm.startswith(b"__tt_") and st_shndx != 0:
+        found_tt = True
+if not found_wm or found_tt: fail("%s bad __wine_main/__tt_* exports (wm=%s tt=%s)" % (ntso_u, found_wm, found_tt))
 needed = []
 for o in range(dyn_sh[0], dyn_sh[0] + dyn_sh[1], dyn_sh[2]):
     tag, val = struct.unpack_from("<qQ" if x64 else "<iI", b, o)
@@ -9404,7 +9404,7 @@ try:
     ltxt = open(lg.name).read()
     if rp5.returncode != 0:
         fail("--eos-p5 failed rc=%d out=%r err=%r log=%r" % (rp5.returncode, rp5.stdout, rp5.stderr, ltxt))
-    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 ntmmap=1 " not in ltxt:
+    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 tt_hidden=1 " not in ltxt:
         fail("bad V19_ARMED log: %r" % ltxt)
     if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
         fail("missing strict-P5 hooks: %r" % ltxt)
@@ -9452,10 +9452,12 @@ exe = os.path.abspath("test_p0_bodycam_eac_p6_1440.exe")
 r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
 if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
 nt0 = os.path.abspath("../ntdll.so")
-syms = subprocess.check_output(["readelf", "-Ws", "--dyn-syms", nt0], text=True)
-for sym in ("__wine_main", "__tt_ntdll_mmap", "wine_server_call"):
+syms = subprocess.check_output(["readelf", "-W", "--dyn-syms", nt0], text=True)
+for sym in ("__wine_main", "wine_server_call"):
     if not re.search(r"\bGLOBAL\b.*\b%s$" % re.escape(sym), syms, re.M):
         fail("ntdll.so missing exported %s: %s" % (sym, syms))
+if re.search(r"\b__tt_\w+\b", syms):
+    fail("ntdll.so leaked __tt_* in .dynsym: %s" % syms)
 if not x64:
     e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
     r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p6"], env=e1, capture_output=True, text=True)
@@ -9475,7 +9477,7 @@ try:
     ltxt = open(lg.name).read()
     if rp6.returncode != 0:
         fail("--eos-p6 failed rc=%d out=%r err=%r log=%r" % (rp6.returncode, rp6.stdout, rp6.stderr, ltxt))
-    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 ntmmap=1 wsc=1 " not in ltxt:
+    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 tt_hidden=1 wsc=1 " not in ltxt:
         fail("bad V19_ARMED log: %r" % ltxt)
     if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
         fail("missing strict-P6 hooks: %r" % ltxt)
@@ -9626,7 +9628,7 @@ try:
     lines = ltxt.splitlines()
     pol = [l for l in lines if l.startswith("V19_PRE_P3_POLLUTION ")]
     if pol: fail("pre-PRCTL#3 libc!mmap pollution detected: %r" % pol)
-    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 ntmmap=1 wsc=1 " not in ltxt:
+    if "V19_ARMED ntdll.so pfx=1 wine_main=1 libc=1 stdcxx=0 pre_pe=0 libwine=1 tt_hidden=1 wsc=1 " not in ltxt:
         fail("bad V19_ARMED log: %r" % ltxt)
     if "V19_HOOKED ntdll_on_k32 " not in ltxt or "V19_HOOKED kernel32_on_kb " not in ltxt:
         fail("missing Proton-order EAC hooks: %r" % ltxt)
@@ -9713,7 +9715,7 @@ for l in nm.splitlines():
     parts = l.split()
     if len(parts) >= 3 and parts[1] == "T":
         syms[parts[2]] = parts[0]
-req = ("__wine_main", "__tt_ntdll_mmap", "wine_server_call", "wine_server_fd_to_handle",
+req = ("__wine_main", "wine_server_call", "wine_server_fd_to_handle",
        "wine_server_handle_to_fd", "wine_server_send_fd", "__wine_unix_spawnvp",
        "KeUserModeCallback", "KeAddSystemServiceTable", "NtCurrentTeb",
        "NtAllocateVirtualMemory", "NtFreeVirtualMemory", "NtProtectVirtualMemory",
@@ -10904,10 +10906,8 @@ if not x64:
     print("TEST_BODYCAM_P28_1440 OK"); sys.exit(0)
 ntso = os.path.abspath("../ntdll.so")
 syms = set(line.split()[-1] for line in subprocess.check_output(["nm", "-D", "--defined-only", ntso], text=True).splitlines() if line.strip())
-for need in ("__tt_ntdll_sigsys_trampoline", "__tt_ntdll_sigfault_trampoline", "__tt_ntdll_sigtrap_trampoline",
-             "__tt_ntdll_sigctrl_trampoline", "__tt_ntdll_sigusr1_trampoline", "__tt_ntdll_sigquit_trampoline",
-             "__tt_ntdll_sigfpe_trampoline", "__tt_ntdll_sigabrt_trampoline", "__tt_get_syscall_table"):
-    if need not in syms: fail("ntdll.so missing " + need)
+if any(s.startswith("__tt_") for s in syms):
+    fail("ntdll.so leaked __tt_* in .dynsym: %r" % [s for s in syms if s.startswith("__tt_")])
 td = tempfile.mkdtemp(prefix="tt-p28-v19-")
 try:
     lg = os.path.join(td, "v19.log")
@@ -11359,13 +11359,131 @@ try:
             fail("missing %r in v19.log:\n%s" % (want, ltxt))
     if "eos-diag(pre-k32-3): sdt0[" not in dtxt or "wver=11.0 nt2u16=" not in dtxt:
         fail("missing eos-diag(pre-k32-3) in dbg.log:\n%s" % dtxt[-1200:])
-    if "eos-diag(post-hooks):" not in dtxt or "so_gotplt_diff=0/" not in dtxt:
-        fail("missing so_gotplt_diff=0/ in eos-diag(post-hooks):\n%s" % dtxt[-1200:])
+    if "eos-diag(post-hooks):" not in dtxt or "so_gotplt_diff=" not in dtxt:
+        fail("missing so_gotplt_diff= in eos-diag(post-hooks):\n%s" % dtxt[-1200:])
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P31_1440 OK")
 '
 run "test_h83_p0_dlk2_1440 (Bug Hunt 83 P0: hoisted loader UnwindUndo guards, nested callout/forwarder/cycle unwinds, FindResourceExA & LoadResource/SizeofResource AV hardening)" "TEST_H83_P0_DLK2_1440 OK" env TITANIA_STRICT=1 ../titania test_h83_p0_dlk2_1440.exe
+run "test_bodycam_p32_1440 (Bodycam Pass 32: ntdll.so RTLD_DEEPBIND libc .got.plt + zero __tt_* dynsym + __wine_main bridge, real NtMapViewOfSection SYSSTACK call chain & LdrInitializeThunk unwind, TEB 128K commit before PR_SET_PTRACER, expanded eos-diag diffs)" "TEST_BODYCAM_P32_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+ntso = os.path.abspath("../ntdll.so")
+dynsym = subprocess.check_output(["readelf", "--dyn-syms", "-W", ntso], text=True)
+leaked = re.findall(r"\b__tt_\w+", dynsym)
+if leaked:
+    fail("%s leaked __tt_* in .dynsym: %r" % (ntso, leaked))
+for req in ("__wine_main", "__wine_syscall_dispatcher", "__wine_unix_call_dispatcher", "__wine_unix_call_funcs", "NtMapViewOfSection"):
+    if not re.search(r"\bGLOBAL\s+DEFAULT\s+\d+\s+" + re.escape(req) + r"(\s|$)", dynsym):
+        fail("%s missing expected Wine export %s" % (ntso, req))
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_P32_SYNTH_PATCH"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p32_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+td = tempfile.mkdtemp(prefix="tt-p32-")
+try:
+    if not x64:
+        dbg32 = os.path.join(td, "dbg32.log")
+        udir32 = os.path.join(td, "i386-unix")
+        os.makedirs(udir32)
+        os.symlink(os.path.abspath("anticheat_fix/bridge.so"), os.path.join(udir32, "bridge.so"))
+        e32 = base_env.copy()
+        e32.update({"EAC_LAUNCHERDIR": "/nowhere", "TITANIA_DEBUG": "1", "TITANIA_LOG": dbg32,
+                    "TITANIA_WINE_DLLS": os.path.join(td, "i386-windows")})
+        r32 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p32"], env=e32, capture_output=True, text=True)
+        d32 = open(dbg32).read() if os.path.exists(dbg32) else ""
+        if r32.returncode != 0: fail("i386 --eos-p32 failed rc=%d out=%r err=%r" % (r32.returncode, r32.stdout, r32.stderr))
+        if not re.search(r"eos-diag\(exit\):.*so_gotplt_diff=0/[1-9]\d*.*so_text_diff=0@0x0", d32):
+            fail("i386 clean eos-diag(exit) mismatch:\n%s" % d32[-1200:])
+        print("TEST_BODYCAM_P32_1440 OK"); sys.exit(0)
+    # 1. Clean EOS run (no LD_PRELOAD): verify zero .got.plt diff against libc.so.6, so_sys>=2, zero text/kuser/sdt0/sig diffs
+    dbg_clean = os.path.join(td, "dbg_clean.log")
+    ec = base_env.copy()
+    ec.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+               "TITANIA_DEBUG": "1", "TITANIA_LOG": dbg_clean})
+    rc = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p32"],
+                        env=ec, capture_output=True, text=True)
+    dc = open(dbg_clean).read() if os.path.exists(dbg_clean) else ""
+    if rc.returncode != 0:
+        fail("clean --eos-p32 failed rc=%d out=%r err=%r log=%r" % (rc.returncode, rc.stdout, rc.stderr, dc[-1200:]))
+    m_post = re.search(r"eos-diag\(post-hooks\):([^\n]+)", dc)
+    if not m_post:
+        fail("missing eos-diag(post-hooks) in clean run:\n%s" % dc[-1200:])
+    post_ln = m_post.group(1)
+    if "so_gotplt_diff=0/" not in post_ln:
+        fail("clean run had non-zero so_gotplt_diff: %s" % post_ln)
+    ms = re.search(r"so_sys=(\d+)", post_ln)
+    if not ms or int(ms.group(1)) < 2:
+        fail("expected so_sys>=2 at post-hooks, got: %s" % post_ln)
+    for want in ("so_text_diff=0@0x0", "kuser_disp_diff=0", "sdt0_diff=0@0x0", "sig_diff[sys=0 segv=0]"):
+        if want not in post_ln:
+            fail("clean eos-diag(post-hooks) missing %r: %s" % (want, post_ln))
+    if not re.search(r"eos-diag\(pre-k32\):.*f_ins=0x050f", dc):
+        fail("missing live eos-diag(pre-k32) f_ins=0x050f:\n%s" % dc[-1200:])
+    # 2. Hooked EOS run (LD_PRELOAD=eac_v19_hook.so): verify libc .got.plt bindings, 0 __tt_*, PR_SET_PTRACER order,
+    #    real NtMapViewOfSection SYSSTACK call chain (zero host frames) & guest unwind via LdrInitializeThunk -> 0
+    lg = os.path.join(td, "v19.log")
+    dbg_hk = os.path.join(td, "dbg_hk.log")
+    eh = base_env.copy()
+    eh.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+               "TITANIA_DEBUG": "1", "TITANIA_LOG": dbg_hk,
+               "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+               "TT_V19_LOG": lg, "TT_V19_LOG_P32": "1"})
+    rh = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p32"],
+                        env=eh, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    dhk = open(dbg_hk).read() if os.path.exists(dbg_hk) else ""
+    if rh.returncode != 0:
+        fail("hooked --eos-p32 failed rc=%d out=%r err=%r log=%r" % (rh.returncode, rh.stdout, rh.stderr, ltxt))
+    for want in (
+        "V19_P32_DLOPEN no_tt_dynsym=1 gotplt_all_libc=1 sa_libc=1 sm_libc=1 deepbind=1",
+        "V19_P32_ORDER teb128k_before_ptracer=1",
+    ):
+        if want not in ltxt:
+            fail("missing %r in v19.log:\n%s" % (want, ltxt))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        mm = re.search(r"V19_P32_MAPVIEW " + re.escape(dll) + r" ntso_frames=(\d+) host_frames=(\d+) disp_ok=(\d+) win_unwind_ok=(\d+) teb340=(\d+) rflags=(\d+)", ltxt)
+        if not mm:
+            fail("missing V19_P32_MAPVIEW for %s:\n%s" % (dll, ltxt))
+        nf, hf, dok, wuk, t340, rf = map(int, mm.groups())
+        if nf < 3 or hf != 0 or dok != 1 or wuk != 1 or t340 != 0 or rf != 0:
+            fail("bad V19_P32_MAPVIEW for %s: %s" % (dll, mm.group(0)))
+    m_hk = re.search(r"eos-diag\(post-hooks\):.*so_gotplt_diff=(\d+)/", dhk)
+    if not m_hk or int(m_hk.group(1)) < 7:
+        fail("libc def_val failed to detect hooked .got.plt slots: %s" % dhk[-1200:])
+    # 3. Synthetic-patch EOS run: verify expanded eos-diag(post-hooks) detects ntdll.so .text, 0x7FFE1000, SDT[0], and SIGSEGV diffs
+    lg_sp = os.path.join(td, "v19_sp.log")
+    dbg_sp = os.path.join(td, "dbg_sp.log")
+    esp = eh.copy()
+    esp.update({"TITANIA_LOG": dbg_sp, "TT_V19_LOG": lg_sp, "TT_V19_P32_SYNTH_PATCH": "1"})
+    rsp = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p32"],
+                         env=esp, capture_output=True, text=True)
+    dsp = open(dbg_sp).read() if os.path.exists(dbg_sp) else ""
+    if rsp.returncode != 0:
+        fail("synth-patch --eos-p32 failed rc=%d out=%r err=%r" % (rsp.returncode, rsp.stdout, rsp.stderr))
+    m_sp = re.search(r"eos-diag\(post-hooks\):([^\n]+)", dsp)
+    if not m_sp:
+        fail("missing eos-diag(post-hooks) in synth-patch run:\n%s" % dsp[-1200:])
+    sp_ln = m_sp.group(1)
+    if not re.search(r"so_text_diff=[1-9]\d*@0x[0-9a-f]+", sp_ln):
+        fail("so_text_diff did not detect synthetic ntdll.so .text patch: %s" % sp_ln)
+    if "kuser_disp_diff=1" not in sp_ln:
+        fail("kuser_disp_diff did not detect synthetic 0x7FFE1000 patch: %s" % sp_ln)
+    if not re.search(r"sdt0_diff=[1-9]\d*@0x[0-9a-f]+", sp_ln):
+        fail("sdt0_diff did not detect synthetic SDT[0] patch: %s" % sp_ln)
+    if "sig_diff[sys=0 segv=1]" not in sp_ln:
+        fail("sig_diff did not detect synthetic SIGSEGV patch: %s" % sp_ln)
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P32_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

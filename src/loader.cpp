@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "ntdll_bridge.h"
 #include "util/nested_suspend.h"
 #include "amd_gpu.h"
 #include "crt_o.h"
@@ -43,6 +44,9 @@
 #include <new>
 #include <sys/uio.h>
 #include <dlfcn.h>
+#ifdef __x86_64__
+#include <asm/prctl.h>
+#endif
 #include <elf.h>
 #include <link.h>
 #include <errno.h>
@@ -2518,12 +2522,13 @@ enum : uint32_t {
     NT_BODY_KUCB_OFF          = 0x340, /* 32-byte aligned x64 KiUserCallbackDispatcher: PEB/KCB prologue + jmp [ptrs+0x40] */
     NT_BODY_WINE_VER_OFF      = 0x360, /* 16-byte aligned wine_get_version: in-image lea rax,[rip+str]; ret (x64) / mov eax,imm; ret (i386) */
     NT_BODY_WINE_BID_OFF      = 0x370, /* 16-byte aligned wine_get_build_id: in-image lea rax,[rip+str]; ret (x64) / mov eax,imm; ret (i386) */
+    NT_BODY_MAPVIEW_OFF       = 0x380, /* 16-byte aligned x64 10-arg NtMapViewOfSection trampoline unwinding via LdrInitializeThunk+0x18 (107 bytes) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (K32_BTIT_LEN bytes) */
     K32_BTIT_LEN        = 55,
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_DBGBRK_OFF = 0x20,   /* kernelbase raise page: DebugBreak (2-byte nop; int3; ret) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
-    NT_UNWIND_RESERVE   = 192u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (188 bytes used, 16B aligned) */
+    NT_UNWIND_RESERVE   = 208u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (196 bytes used, 16B aligned) */
     NO_FIXUPS_LEN       = 12u,    /* no_fixups_block */
     RDATA_TAIL          = 16u + (TT_64 ? NT_UNWIND_RESERVE : 0u),   /* the end of .rdata: the UNWIND_INFO records, no_fixups_block */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
@@ -2809,6 +2814,9 @@ constexpr uint32_t KB_NTCALL_LEN = sizeof kb_ntcall_code;
 #endif
 void *tt_kb_nt_call_pc = nullptr;   /* src/nt_hook_call.h: kernelbase's mapped kb_ntcall_code, once placed */
 void *tt_ntdll_call5_pc = nullptr;  /* src/nt_hook_call.h: ntdll's mapped NT_BODY_CALL5_OFF trampoline, once placed */
+#ifdef __x86_64__
+void *tt_ntdll_mapview_pc = nullptr; /* ntdll's mapped NT_BODY_MAPVIEW_OFF 10-arg trampoline, once placed */
+#endif
 static tt::FiberVal<int> tl_in_ntdll_qip;
 static void qip_dec_undo(void *p) { if (p) tl_in_ntdll_qip.dec(); }
 NTSTATUS tt_ntdll_call5(void *fn, uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4)
@@ -4586,8 +4594,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *  +100 (68B): KB_RAISE_NTCALL_OFF (PrologSize=0x5c, FrameRegister=RBP: UWOP_SET_FPREG, 10x UWOP_SAVE_XMM128,
          *             UWOP_ALLOC_LARGE 0xa8, 8x UWOP_PUSH_NONVOL: kb_ntcall_code's prolog, MSVC's shape)
          *  +168 (8B): NT_BODY_CALL5_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x30 @19, UWOP_PUSH_NONVOL RBX @1)
-         *  +176 (12B): NT_BODY_NT2UNIX_OFF (PrologSize=8, FrameRegister=RBP: UWOP_ALLOC_SMALL 0x40 @8, UWOP_SET_FPREG @4, UWOP_PUSH_NONVOL RBP @1) */
-        static const uint8_t unwind_tbl[188] = {
+         *  +176 (12B): NT_BODY_NT2UNIX_OFF (PrologSize=8, FrameRegister=RBP: UWOP_ALLOC_SMALL 0x40 @8, UWOP_SET_FPREG @4, UWOP_PUSH_NONVOL RBP @1)
+         *  +188 (8B): NT_BODY_MAPVIEW_OFF (PrologSize=0x16: UWOP_ALLOC_SMALL 0x50 @0x16, UWOP_PUSH_NONVOL RBX @1) */
+        static const uint8_t unwind_tbl[196] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
@@ -4616,6 +4625,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x52, 0x01, 0x30,
             0x01, 0x08, 0x03, 0x05, 0x08, 0x72, 0x04, 0x03, 0x01, 0x50, 0x00, 0x00,
+            0x01, 0x16, 0x02, 0x00, 0x16, 0x92, 0x01, 0x30,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -4665,6 +4675,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_KUCB_OFF,     L.nt_body_rva + NT_BODY_KUCB_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 52u);
             pdata_add(L.nt_body_rva + NT_BODY_WINE_VER_OFF, L.nt_body_rva + NT_BODY_WINE_VER_OFF + 8u);
             pdata_add(L.nt_body_rva + NT_BODY_WINE_BID_OFF, L.nt_body_rva + NT_BODY_WINE_BID_OFF + 8u);
+            pdata_add(L.nt_body_rva + NT_BODY_MAPVIEW_OFF,  L.nt_body_rva + NT_BODY_MAPVIEW_OFF + 107u, L.unwind_rva + 188u);
         }
         if (L.u32_data) pdata_add(L.u32_kcb_rva, L.u32_kcb_rva + 6u);
         if (L.body) {
@@ -5782,6 +5793,41 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva, bool 
     int32_t wbid_disp = (int32_t)((int64_t)(data_rva + NT_DATA_WINE_BID_OFF) - ((int64_t)code_rva + NT_BODY_WINE_BID_OFF + 7));
     memcpy(wbid + 3, &wbid_disp, 4);
     memcpy(at + NT_BODY_WINE_BID_OFF, wbid, sizeof wbid);
+    /* 10-arg NtMapViewOfSection trampoline: saves host ret in rbx, writes LdrInitializeThunk+0x18 into [rsp+8],
+     * allocates 0x50B (16B aligned) so guest stack unwinds cleanly through ntdll.dll -> LdrInitializeThunk -> 0. */
+    uint8_t mapview_wrap[107] = {
+        0x53,                                               /* 0x00: push rbx */
+        0x48, 0x8B, 0x5C, 0x24, 0x08,                       /* 0x01: mov rbx, [rsp+8] */
+        0x48, 0x8D, 0x05, 0, 0, 0, 0,                       /* 0x06: lea rax, [rip + LdrInitializeThunk+0x18] */
+        0x48, 0x89, 0x44, 0x24, 0x08,                       /* 0x0D: mov [rsp+8], rax */
+        0x48, 0x83, 0xEC, 0x50,                             /* 0x12: sub rsp, 0x50 */
+        0x48, 0x89, 0xC8,                                   /* 0x16: mov rax, rcx (fn) */
+        0x4C, 0x8B, 0x52, 0x20,                             /* 0x19: mov r10, [rdx+0x20] (args[4]) */
+        0x4C, 0x89, 0x54, 0x24, 0x20,                       /* 0x1D: mov [rsp+0x20], r10 */
+        0x4C, 0x8B, 0x52, 0x28,                             /* 0x22: mov r10, [rdx+0x28] (args[5]) */
+        0x4C, 0x89, 0x54, 0x24, 0x28,                       /* 0x26: mov [rsp+0x28], r10 */
+        0x4C, 0x8B, 0x52, 0x30,                             /* 0x2B: mov r10, [rdx+0x30] (args[6]) */
+        0x4C, 0x89, 0x54, 0x24, 0x30,                       /* 0x2F: mov [rsp+0x30], r10 */
+        0x4C, 0x8B, 0x52, 0x38,                             /* 0x34: mov r10, [rdx+0x38] (args[7]) */
+        0x4C, 0x89, 0x54, 0x24, 0x38,                       /* 0x38: mov [rsp+0x38], r10 */
+        0x4C, 0x8B, 0x52, 0x40,                             /* 0x3D: mov r10, [rdx+0x40] (args[8]) */
+        0x4C, 0x89, 0x54, 0x24, 0x40,                       /* 0x41: mov [rsp+0x40], r10 */
+        0x4C, 0x8B, 0x52, 0x48,                             /* 0x46: mov r10, [rdx+0x48] (args[9]) */
+        0x4C, 0x89, 0x54, 0x24, 0x48,                       /* 0x4A: mov [rsp+0x48], r10 */
+        0x48, 0x8B, 0x0A,                                   /* 0x4F: mov rcx, [rdx+0x00] (args[0]) */
+        0x4C, 0x8B, 0x42, 0x10,                             /* 0x52: mov r8,  [rdx+0x10] (args[2]) */
+        0x4C, 0x8B, 0x4A, 0x18,                             /* 0x56: mov r9,  [rdx+0x18] (args[3]) */
+        0x48, 0x8B, 0x52, 0x08,                             /* 0x5A: mov rdx, [rdx+0x08] (args[1]) */
+        0xFF, 0xD0,                                         /* 0x5E: call rax */
+        0x48, 0x83, 0xC4, 0x50,                             /* 0x60: add rsp, 0x50 */
+        0x48, 0x89, 0x5C, 0x24, 0x08,                       /* 0x64: mov [rsp+8], rbx */
+        0x5B,                                               /* 0x69: pop rbx */
+        0xC3,                                               /* 0x6A: ret */
+    };
+    static_assert((NT_BODY_MAPVIEW_OFF & 15u) == 0 && NT_BODY_MAPVIEW_OFF + sizeof mapview_wrap <= 0x1000u, "mapview_wrap fits");
+    int32_t mv_ldr_disp = (int32_t)((int64_t)(NT_BODY_LDR_OFF + 0x18) - (int64_t)(NT_BODY_MAPVIEW_OFF + 0x0D));
+    memcpy(mapview_wrap + 9, &mv_ldr_disp, 4);
+    memcpy(at + NT_BODY_MAPVIEW_OFF, mapview_wrap, sizeof mapview_wrap);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -6454,6 +6500,57 @@ static long diff_core_text(const core_fb_record &r, uint32_t *first_rva)
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
+#ifdef __x86_64__
+extern void (*tt_unixlib_set_eos_map_req(void))(struct tt_eos_map_req *);                /* unixlib.cpp */
+extern bool tt_syscall_stubs_active(void);                                               /* syscall.cpp */
+extern bool tt_syscall_stubs_native(void);                                               /* syscall.cpp */
+static uintptr_t tt_ntdll_eat_addr(const char *sym);
+static void *g_eos_mapview_teb;
+static void (*g_eos_mapview_diag)(void *);
+void tt_eos_mapview_begin(void *teb, void (*pre_diag)(void *))
+{
+    g_eos_mapview_teb = teb;
+    g_eos_mapview_diag = pre_diag;
+}
+void tt_eos_mapview_end(void)
+{
+    g_eos_mapview_teb = nullptr;
+    g_eos_mapview_diag = nullptr;
+}
+extern "C" LONG tt_eos_invoke_mapview(void *win_rsp, void *win_rbp, void *tramp, void *nt_fn, const uint64_t args[10]);
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl tt_eos_invoke_mapview\n.hidden tt_eos_invoke_mapview\n.type tt_eos_invoke_mapview,@function\n"
+    "tt_eos_invoke_mapview:\n"
+    "    .cfi_startproc\n"
+    "    pushq %rbp\n"
+    "    pushq %rbx\n"
+    "    pushq %r12\n"
+    "    pushq %r13\n"
+    "    pushq %r14\n"
+    "    pushq %r15\n"
+    "    movq %rsp, %r12\n"
+    "    movq %rdx, %rax\n"
+    "    movq %r8,  %rdx\n"
+    "    movq %rdi, %rsp\n"
+    "    movq %rsi, %rbp\n"
+    "    callq *%rax\n"
+    "    movq %gs:0x30, %rcx\n"
+    "    movb $0, 0x340(%rcx)\n"
+    "    movq %r12, %rsp\n"
+    "    popq %r15\n"
+    "    popq %r14\n"
+    "    popq %r13\n"
+    "    popq %r12\n"
+    "    popq %rbx\n"
+    "    popq %rbp\n"
+    "    ret\n"
+    "    .cfi_endproc\n"
+    ".size tt_eos_invoke_mapview, . - tt_eos_invoke_mapview\n"
+    ".popsection\n"
+);
+#endif
 /* When ntdll.so is preloaded (EOS EAC), reserve [0, SizeOfImage) with PROT_READ|PROT_WRITE + MAP_FIXED_NOREPLACE
  * (matching Proton 11.0 virtual_map_image/map_view/anon_mmap_tryfixed, preserving live .data); map header and each
  * declared PE section (.text, .rdata, .pdata, .rsrc, .reloc, .data) individually from fd with RW|MAP_FIXED, restore
@@ -6530,6 +6627,87 @@ static bool file_back_map_sections(uint8_t *base, const builtin_layout &L, size_
     }
     if (data_len && saved_data)
         secs[nsecs++] = { (uint32_t)map_len, (uint32_t)data_len, PROT_READ | PROT_WRITE, true };
+
+#ifdef __x86_64__
+    /* EOS Phase 2 (kernel32.dll / kernelbase.dll): enter real ntdll.dll!NtMapViewOfSection -> 0x7FFE1000 ->
+     * ntdll.so!__wine_syscall_dispatcher -> ntdll.so!NtMapViewOfSection -> map_image_into_view -> map_pe_header -> mmap
+     * on SYSSTACK with a genuine Windows user-stack frame unwinding through LdrInitializeThunk -> 0. */
+    if (g_eos_mapview_teb) {
+        auto set_req = tt_unixlib_set_eos_map_req();
+        void *mv_tramp = __atomic_load_n(&tt_ntdll_mapview_pc, __ATOMIC_ACQUIRE);
+        void *mv_stub = (void *)tt_ntdll_eat_addr("NtMapViewOfSection");
+        uint8_t *teb = (uint8_t *)g_eos_mapview_teb;
+        ULONG_PTR win_sb = *(ULONG_PTR *)(teb + TEB_StackBase);
+        ULONG_PTR win_sl = *(ULONG_PTR *)(teb + TEB_StackLimit);
+        if (set_req && mv_tramp && mv_stub && tt_syscall_stubs_active() && !tt_syscall_stubs_native() &&
+            win_sb > win_sl && win_sb - win_sl >= 0x200u) {
+            tt_eos_map_req req{};
+            req.base = base;
+            req.map_len = map_len;
+            req.total_size = L.size;
+            req.txt_rva = LAZY_TEXT_AT;
+            req.txt_len = txt_len;
+            req.ro_rva = L.dir_rva;
+            req.ro_len = ro_len;
+            req.data_len = data_len;
+            req.fd = fd;
+            req.do_reserve = do_reserve ? 1 : 0;
+            req.hdr = hdr;
+            req.saved_data = saved_data.get();
+            req.iat_lo = iat_lo;
+            req.iat_vals = iat_vals;
+            req.iat_bytes = iat_bytes;
+            req.dir_rva = L.dir_rva;
+            req.dir_end = L.dir_end;
+            req.restore_eat_name = restore_eat_name;
+            req.nsecs = nsecs;
+            for (int i = 0; i < nsecs; i++) {
+                req.secs[i].rva = secs[i].rva;
+                req.secs[i].len = secs[i].len;
+                req.secs[i].prot = secs[i].prot;
+                req.secs[i].is_data = secs[i].is_data ? 1 : 0;
+            }
+            std::vector<tt_eos_saved_page> spages;
+            if (!saved_text.empty() && tt::try_vec_grow(spages, saved_text.size())) {
+                for (const auto &sp : saved_text) spages.push_back({ sp.rva, sp.bytes });
+                req.saved_pages = spages.data();
+                req.n_saved_pages = spages.size();
+            }
+            if (g_eos_mapview_diag) {
+                req.pre_mmap_diag = g_eos_mapview_diag;
+                req.diag_teb = teb;
+                g_eos_mapview_diag = nullptr;
+            }
+            uint8_t *win_buf = (uint8_t *)((uintptr_t)(win_sb - 0x200u) & ~(uintptr_t)15u);
+            uint8_t saved_win[0x200];
+            memcpy(saved_win, win_buf, sizeof saved_win);
+            memset(win_buf, 0, sizeof saved_win);
+            void *view_base = base;
+            SIZE_T view_size = L.size;
+            uint64_t mv_args[10] = {
+                (uint64_t)(uintptr_t)TT_EOS_MAP_MAGIC_HANDLE,
+                ~0ull,
+                (uint64_t)(uintptr_t)&view_base,
+                0ull, 0ull, 0ull,
+                (uint64_t)(uintptr_t)&view_size,
+                1ull, 0ull, 0x40ull
+            };
+            set_req(&req);
+            (void)tt_eos_invoke_mapview(win_buf + 0x180, win_buf + 0x1B0, mv_tramp, mv_stub, mv_args);
+            set_req(nullptr);
+            memcpy(win_buf, saved_win, sizeof saved_win);
+            if (req.executed) {
+                if (!req.ok && err_out) *err_out = req.err_out ? req.err_out : EIO;
+                return req.ok != 0;
+            }
+        }
+        if (g_eos_mapview_diag) {
+            auto diag_fn = g_eos_mapview_diag;
+            g_eos_mapview_diag = nullptr;
+            diag_fn(teb);
+        }
+    }
+#endif
 
     auto restore_anon = [&](size_t rva, size_t len, bool force_anon) -> bool {
         if (!len) return false;
@@ -7372,22 +7550,41 @@ void tt_eos_log_diag(const char *phase)
     int nt_p = __atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) ? 1 : 0;
     int kb_p = __atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) ? 1 : 0;
     extern long tt_unixlib_ntdll_gotplt_diff(size_t *total_out);   /* unixlib.cpp */
+    extern long tt_unixlib_ntdll_text_diff(uint32_t *first_off);   /* unixlib.cpp */
     size_t gp_tot = 0;
     long gp_diff = tt_unixlib_ntdll_gotplt_diff(&gp_tot);
+    uint32_t so_tx_off = 0;
+    long so_tx_diff = tt_unixlib_ntdll_text_diff(&so_tx_off);
 #ifdef __x86_64__
     uint32_t r_nt = 0, r_k32 = 0, r_kb = 0;
     long d_nt = diff_core_text(core_fb_paths[0], &r_nt);
     long d_k32 = diff_core_text(core_fb_paths[1], &r_k32);
     long d_kb = diff_core_text(core_fb_paths[2], &r_kb);
-    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) text_diff[nt=%ld@0x%x k32=%ld@0x%x kb=%ld@0x%x] so_gotplt_diff=%ld/%zu so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
+    extern void *tt_unixlib_syscall_dispatcher(void);              /* unixlib.cpp */
+    extern long tt_unixlib_ntdll_sdt0_diff(const void *teb_or_null, uint32_t *first_idx); /* unixlib.cpp */
+    extern void *tt_unixlib_sig_trampoline(int slot);              /* unixlib.cpp */
+    void *want_disp = tt_unixlib_syscall_dispatcher();
+    void *live_disp = nullptr;
+    int kuser_disp_diff = (want_disp && tt_peek_copy(&live_disp, (const void *)(uintptr_t)0x7FFE1000ull, sizeof live_disp) && live_disp != want_disp) ? 1 : 0;
+    unsigned long cur_gs = 0;
+    const void *cur_teb = (syscall(SYS_arch_prctl, ARCH_GET_GS, &cur_gs) == 0 && cur_gs) ? (const void *)(uintptr_t)cur_gs : nullptr;
+    uint32_t sdt0_idx = 0;
+    long sdt0_diff = tt_unixlib_ntdll_sdt0_diff(cur_teb, &sdt0_idx);
+    struct { void *handler; unsigned long flags; void *restorer; uint64_t mask; } ka_sys = {}, ka_segv = {};
+    void *tr_sys = tt_unixlib_sig_trampoline(0);
+    void *tr_segv = tt_unixlib_sig_trampoline(1);
+    int sig_sys_diff = (tr_sys && syscall(SYS_rt_sigaction, SIGSYS, NULL, &ka_sys, (size_t)8) == 0 && ka_sys.handler != tr_sys) ? 1 : 0;
+    int sig_segv_diff = (tr_segv && syscall(SYS_rt_sigaction, SIGSEGV, NULL, &ka_segv, (size_t)8) == 0 && ka_segv.handler != tr_segv) ? 1 : 0;
+    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) text_diff[nt=%ld@0x%x k32=%ld@0x%x kb=%ld@0x%x] so_gotplt_diff=%ld/%zu so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu so_text_diff=%ld@0x%x kuser_disp_diff=%d sdt0_diff=%ld@0x%x sig_diff[sys=%d segv=%d]\n",
            phase ? phase : "", cd, nt_p, kb_p, d_nt, r_nt, d_k32, r_k32, d_kb, r_kb, gp_diff, gp_tot,
            (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
-           (unsigned long long)c[3], (unsigned long long)c[4]);
+           (unsigned long long)c[3], (unsigned long long)c[4],
+           so_tx_diff, so_tx_off, kuser_disp_diff, sdt0_diff, sdt0_idx, sig_sys_diff, sig_segv_diff);
 #else
-    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) so_gotplt_diff=%ld/%zu so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
+    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) so_gotplt_diff=%ld/%zu so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu so_text_diff=%ld@0x%x\n",
            phase ? phase : "", cd, nt_p, kb_p, gp_diff, gp_tot,
            (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
-           (unsigned long long)c[3], (unsigned long long)c[4]);
+           (unsigned long long)c[3], (unsigned long long)c[4], so_tx_diff, so_tx_off);
 #endif
 }
 
@@ -8207,6 +8404,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                 tt_fast_peb_lock_relocate(data_pg + NT_DATA_PEBLOCK_OFF);
             }
             __atomic_store_n(&tt_ntdll_call5_pc, (void *)(at + NT_BODY_CALL5_OFF), __ATOMIC_RELEASE);
+#ifdef __x86_64__
+            __atomic_store_n(&tt_ntdll_mapview_pc, (void *)(at + NT_BODY_MAPVIEW_OFF), __ATOMIC_RELEASE);
+#endif
             __atomic_store_n(&nt_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);

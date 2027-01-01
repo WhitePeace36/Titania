@@ -5828,6 +5828,9 @@ int main(int argc, char **argv, char **envp)
             signal(SIGABRT, SIG_DFL); abort();
         }, NULL);
     }
+#if TT_64
+    if (tt_eos_teb_arena_reserved) eos_commit_main_teb_peb();
+#endif
     /* other processes of this user may read our memory (ReadProcessMemory: crash reporters,
      * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama
      * ptrace_scope 1 that otherwise works only from an ancestor */

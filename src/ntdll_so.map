@@ -1,0 +1,12 @@
+{
+    global:
+        Nt*;
+        Ps*;
+        Rtl*;
+        Ke*;
+        ntdll_*;
+        wine_server_*;
+        __wine_*;
+    local:
+        *;
+};

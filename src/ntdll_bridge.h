@@ -1,0 +1,88 @@
+#ifndef TITANIA_NTDLL_BRIDGE_H
+#define TITANIA_NTDLL_BRIDGE_H
+
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#define TT_NTDLL_BRIDGE_MAGIC  0x54544E54
+#define TT_NTDLL_BRIDGE_MAGIC2 ((uintptr_t)0x54544232u)
+
+#ifdef __x86_64__
+#define TT_EOS_MAP_MAGIC_HANDLE ((void *)(uintptr_t)0x5454454F534D4150ULL)
+#define TT_EOS_MAX_SECS 8
+
+struct tt_eos_map_sec {
+    uint32_t rva;
+    uint32_t len;
+    int prot;
+    int is_data;
+};
+
+struct tt_eos_saved_page {
+    uint32_t rva;
+    const uint8_t *bytes;
+};
+
+struct tt_eos_map_req {
+    uint8_t *base;
+    size_t map_len;
+    size_t total_size;
+    size_t txt_rva;
+    size_t txt_len;
+    size_t ro_rva;
+    size_t ro_len;
+    size_t data_len;
+    int fd;
+    int do_reserve;
+    const uint8_t *hdr;
+    const uint8_t *saved_data;
+    uint32_t iat_lo;
+    const void *iat_vals;
+    size_t iat_bytes;
+    uint32_t dir_rva;
+    uint32_t dir_end;
+    const char *restore_eat_name;
+    struct tt_eos_map_sec secs[TT_EOS_MAX_SECS];
+    int nsecs;
+    const struct tt_eos_saved_page *saved_pages;
+    size_t n_saved_pages;
+    void (*pre_mmap_diag)(void *teb);
+    void *diag_teb;
+    int executed;
+    int ok;
+    int err_out;
+};
+#endif
+
+struct tt_ntdll_bridge {
+    uint32_t size;
+    uint32_t ok;
+    void *(*nt_mmap)(void *, size_t, int, int, int, off_t);
+    int (*nt_mprotect)(void *, size_t, int);
+    int (*nt_munmap)(void *, size_t);
+    int (*nt_sigprocmask)(int, const sigset_t *, sigset_t *);
+    int (*nt_sigaltstack)(const stack_t *, stack_t *);
+    int (*nt_prctl)(int, unsigned long, unsigned long, unsigned long, unsigned long);
+    int (*nt_sigaction)(int, const struct sigaction *, struct sigaction *);
+    void (*get_counters)(uint64_t out[4]);
+    void (*set_diag_enabled)(int);
+    void (*set_ntdll_unix_call)(void *);
+#ifdef __x86_64__
+    long (*nt_arch_prctl)(int, unsigned long);
+    long (*nt_rt_sigaction)(int, const void *, void *, size_t);
+    void (*set_sigsys_handler)(void *);
+    void (*set_sig_handler)(int, void *);
+    void (*get_ucall_sites)(void *out[3]);
+    void (*init_syscall_tables)(void *const *, uint32_t, void *const *, uint32_t, void *, void *const *, void *const *, void *);
+    void (*register_win32u_sdt)(void);
+    void *(*get_syscall_table)(void);
+    void (*set_syscall_dispatcher)(void *);
+    void (*set_unix_call_dispatcher)(void *);
+    void (*set_eos_map_req)(struct tt_eos_map_req *);
+    void *sig_trampolines[8];
+#endif
+};
+
+#endif

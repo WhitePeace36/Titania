@@ -5,7 +5,9 @@
  * so EAC v1.9.0 sees libc!mmap return addresses strictly inside ntdll.so's r-x VMA.
  */
 #define _GNU_SOURCE
+#include "ntdll_bridge.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -29,48 +31,48 @@ static void *resolve_host(void **slot, const char *name, void *self)
     return fn;
 }
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-void *__tt_ntdll_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static void *__tt_ntdll_mmap(void *a, size_t n, int p, int f, int fd, off_t o)
 {
     void *r = mmap(a, n, p, f, fd, o);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_mprotect(void *a, size_t n, int p)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static int __tt_ntdll_mprotect(void *a, size_t n, int p)
 {
     int r = mprotect(a, n, p);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_munmap(void *a, size_t n)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static int __tt_ntdll_munmap(void *a, size_t n)
 {
     int r = munmap(a, n);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_sigprocmask(int how, const sigset_t *set, sigset_t *old)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static int __tt_ntdll_sigprocmask(int how, const sigset_t *set, sigset_t *old)
 {
     int r = sigprocmask(how, set, old);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_sigaltstack(const stack_t *ss, stack_t *old_ss)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static int __tt_ntdll_sigaltstack(const stack_t *ss, stack_t *old_ss)
 {
     int r = sigaltstack(ss, old_ss);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_prctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static int __tt_ntdll_prctl(int op, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5)
 {
     int r = prctl(op, a2, a3, a4, a5);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
@@ -78,15 +80,15 @@ int __tt_ntdll_prctl(int op, unsigned long a2, unsigned long a3, unsigned long a
 }
 
 #ifdef __x86_64__
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-long __tt_ntdll_arch_prctl(int code, unsigned long addr)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static long __tt_ntdll_arch_prctl(int code, unsigned long addr)
 {
     long r = syscall(SYS_arch_prctl, code, addr);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-long __tt_ntdll_rt_sigaction(int sig, const void *act, void *old, size_t sigsetsize)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static long __tt_ntdll_rt_sigaction(int sig, const void *act, void *old, size_t sigsetsize)
 {
     long r = syscall(SYS_rt_sigaction, sig, act, old, sigsetsize);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
@@ -94,8 +96,8 @@ long __tt_ntdll_rt_sigaction(int sig, const void *act, void *old, size_t sigsets
 }
 #endif
 
-__attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+__attribute__((used, noinline, optimize("no-optimize-sibling-calls")))
+static int __tt_ntdll_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
     int r = sigaction(sig, act, old);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
@@ -200,6 +202,297 @@ __attribute__((used, visibility("hidden"))) const uint8_t __tt_nt_tail_flags[TT_
 #define TT_WIN32U(name, a) extern void __tt_w32_stub_##name(void) __attribute__((visibility("hidden")));
 #include "win32u_table.inc"
 #undef TT_WIN32U
+__attribute__((used, visibility("hidden"))) uint8_t __tt_eos_map_active;
+__attribute__((used, visibility("hidden"))) struct tt_eos_map_req *__tt_eos_map_req_ptr;
+static void __tt_set_eos_map_req(struct tt_eos_map_req *req)
+{
+    if (req) {
+        __atomic_store_n(&__tt_eos_map_req_ptr, req, __ATOMIC_RELAXED);
+        __atomic_store_n(&__tt_eos_map_active, (uint8_t)1, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&__tt_eos_map_active, (uint8_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&__tt_eos_map_req_ptr, NULL, __ATOMIC_RELAXED);
+    }
+}
+static inline long nt_raw_sc6(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
+{
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8  __asm__("r8")  = a5;
+    register long r9  __asm__("r9")  = a6;
+    __asm__ __volatile__("syscall"
+                         : "=a"(ret)
+                         : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
+                         : "rcx", "r11", "memory");
+    return ret;
+}
+static inline void *nt_raw_mmap(void *a, size_t n, int prot, int flags, int fd, off_t off)
+{
+    long r = nt_raw_sc6(SYS_mmap, (long)(uintptr_t)a, (long)n, prot, flags, fd, (long)off);
+    return (r < 0 && r >= -4095) ? MAP_FAILED : (void *)(uintptr_t)r;
+}
+static inline int nt_raw_munmap(void *a, size_t n)
+{
+    long r = nt_raw_sc6(SYS_munmap, (long)(uintptr_t)a, (long)n, 0, 0, 0, 0);
+    return (r < 0 && r >= -4095) ? -1 : 0;
+}
+static inline int nt_raw_mprotect(void *a, size_t n, int prot)
+{
+    long r = nt_raw_sc6(SYS_mprotect, (long)(uintptr_t)a, (long)n, prot, 0, 0, 0);
+    return (r < 0 && r >= -4095) ? -1 : 0;
+}
+static ssize_t nt_raw_pread_eintr(int fd, void *buf, size_t len, off_t off)
+{
+    long r;
+    do {
+        r = nt_raw_sc6(SYS_pread64, fd, (long)(uintptr_t)buf, (long)len, (long)off, 0, 0);
+    } while (r == -EINTR);
+    return (r < 0 && r >= -4095) ? -1 : (ssize_t)r;
+}
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+static void nt_memcpy(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n >= 8u) {
+        uint64_t v;
+        __builtin_memcpy(&v, s, 8u);
+        __builtin_memcpy(d, &v, 8u);
+        d += 8u; s += 8u; n -= 8u;
+    }
+    while (n--) *d++ = *s++;
+}
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+static int nt_memcmp(const void *a, const void *b, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)a, *q = (const uint8_t *)b;
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != q[i]) return (int)p[i] - (int)q[i];
+    return 0;
+}
+__attribute__((optimize("no-tree-loop-distribute-patterns")))
+static size_t nt_strlen(const char *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+static int nt_ascii_ieq(const char *a, const char *b)
+{
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32u);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32u);
+        if (ca != cb) return 0;
+    }
+    return *a == *b;
+}
+static int nt_restore_anon(const struct tt_eos_map_req *req, size_t rva, size_t len, int force_anon)
+{
+    if (!len) return 0;
+    uint8_t *dst = req->base + rva;
+    int rw_ok = (!force_anon && nt_raw_mprotect(dst, len, PROT_READ | PROT_WRITE) == 0);
+    if (!rw_ok)
+        rw_ok = (nt_raw_mmap(dst, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)dst);
+    if (!rw_ok) return 0;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = nt_raw_pread_eintr(req->fd, dst + done, len - done, (off_t)(rva + done));
+        if (r <= 0) break;
+        done += (size_t)r;
+    }
+    return done == len;
+}
+static void nt_restore_eat(const struct tt_eos_map_req *req)
+{
+    if (!req->restore_eat_name) return;
+    uint32_t name_rva = 0;
+    /* offsetof(IMAGE_EXPORT_DIRECTORY, Name) == 12 */
+    nt_memcpy(&name_rva, req->base + req->dir_rva + 12u, sizeof name_rva);
+    size_t nlen = nt_strlen(req->restore_eat_name) + 1u;
+    if (name_rva >= req->dir_rva && name_rva <= req->dir_end &&
+        nlen <= (size_t)(req->dir_end - name_rva) &&
+        nt_memcmp(req->base + name_rva, req->restore_eat_name, nlen) != 0 &&
+        nt_ascii_ieq((const char *)(req->base + name_rva), req->restore_eat_name))
+        nt_memcpy(req->base + name_rva, req->restore_eat_name, nlen);
+}
+static void nt_restore_saved_pages(const struct tt_eos_map_req *req)
+{
+    for (size_t i = 0; i < req->n_saved_pages; i++) {
+        uint8_t *at = req->base + req->saved_pages[i].rva;
+        if (nt_raw_mprotect(at, 0x1000u, PROT_READ | PROT_WRITE) == 0) {
+            nt_memcpy(at, req->saved_pages[i].bytes, 0x1000u);
+            __builtin___clear_cache((char *)at, (char *)at + 0x1000u);
+            nt_raw_mprotect(at, 0x1000u, PROT_READ | PROT_EXEC);
+        }
+    }
+}
+__attribute__((used, noinline, noclone, optimize("no-optimize-sibling-calls")))
+static NTSTATUS map_pe_header(struct tt_eos_map_req *req) __asm__("map_pe_header");
+static NTSTATUS map_pe_header(struct tt_eos_map_req *req)
+{
+    uint8_t *const base = req->base;
+    uint8_t *const p_hdr = base;
+    uint8_t *const p_txt = base + req->txt_rva;
+    uint8_t *const p_ro  = base + req->ro_rva;
+    const size_t map_len = req->map_len;
+    const size_t txt_len = req->txt_len;
+    const size_t ro_len  = req->ro_len;
+    const size_t data_len = req->data_len;
+
+    if (req->do_reserve) {
+        size_t res_len = req->saved_data ? req->total_size : map_len;
+        int unmapped = (nt_raw_munmap(base, res_len) == 0);
+        void *res_p = mmap(base, res_len, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | (unmapped ? MAP_FIXED_NOREPLACE : MAP_FIXED), -1, 0);
+        if (res_p != base) {
+            int e = (res_p == MAP_FAILED) ? errno : EEXIST;
+            if (res_p != MAP_FAILED) nt_raw_munmap(res_p, res_len);
+            if (unmapped && e == EEXIST) {
+                res_p = mmap(base, res_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if (res_p != base) {
+                    e = (res_p == MAP_FAILED) ? errno : EEXIST;
+                    if (res_p != MAP_FAILED) nt_raw_munmap(res_p, res_len);
+                }
+            }
+            if (res_p != base) {
+                req->err_out = e;
+                if (nt_raw_mmap(base, res_len, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)base) {
+                    if (req->saved_data) nt_memcpy(base + map_len, req->saved_data, data_len);
+                    nt_memcpy(p_hdr, req->hdr, 0x1000u);
+                    nt_raw_mprotect(p_hdr, 0x1000u, PROT_READ);
+                    if (nt_restore_anon(req, req->txt_rva, map_len - req->txt_rva, 0)) {
+                        if (req->iat_lo && req->iat_vals && req->iat_bytes)
+                            nt_memcpy(base + req->iat_lo, req->iat_vals, req->iat_bytes);
+                        nt_restore_eat(req);
+                        if (req->n_saved_pages) nt_restore_saved_pages(req);
+                        nt_raw_mprotect(p_ro, ro_len, PROT_READ);
+                        nt_raw_mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+                    }
+                }
+                req->ok = 0;
+                return 0xC0000001u;
+            }
+        }
+        if (req->saved_data) nt_memcpy(base + map_len, req->saved_data, data_len);
+    }
+
+    void *hp = mmap(p_hdr, 0x1000u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, req->fd, 0);
+    if (hp != p_hdr) {
+        int e = (hp == MAP_FAILED) ? errno : EIO;
+        if (hp != MAP_FAILED) nt_raw_munmap(hp, 0x1000u);
+        req->err_out = e;
+        int hdr_ok = (req->do_reserve && nt_raw_mprotect(p_hdr, 0x1000u, PROT_READ | PROT_WRITE) == 0) ||
+                     (nt_raw_mmap(p_hdr, 0x1000u, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)p_hdr);
+        if (hdr_ok) {
+            nt_memcpy(p_hdr, req->hdr, 0x1000u);
+            nt_raw_mprotect(p_hdr, 0x1000u, PROT_READ);
+        }
+        if (req->do_reserve && nt_restore_anon(req, req->txt_rva, map_len - req->txt_rva, 0)) {
+            if (req->iat_lo && req->iat_vals && req->iat_bytes)
+                nt_memcpy(base + req->iat_lo, req->iat_vals, req->iat_bytes);
+            nt_restore_eat(req);
+            if (req->n_saved_pages) nt_restore_saved_pages(req);
+            nt_raw_mprotect(p_ro, ro_len, PROT_READ);
+            nt_raw_mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+        }
+        req->ok = 0;
+        return 0xC0000001u;
+    }
+
+    for (int i = 0; i < req->nsecs; i++) {
+        const struct tt_eos_map_sec *s = &req->secs[i];
+        void *sp = mmap(base + s->rva, s->len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, req->fd, (off_t)s->rva);
+        if (sp != base + s->rva) {
+            int e = (sp == MAP_FAILED) ? errno : EIO;
+            if (sp != MAP_FAILED) nt_raw_munmap(sp, s->len);
+            req->err_out = e;
+            if (s->is_data) {
+                if (nt_raw_mmap(base + map_len, data_len, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == (void *)(base + map_len))
+                    nt_memcpy(base + map_len, req->saved_data, data_len);
+                if (req->iat_lo && req->iat_vals && req->iat_bytes)
+                    nt_memcpy(base + req->iat_lo, req->iat_vals, req->iat_bytes);
+                nt_restore_eat(req);
+                nt_memcpy(p_hdr, req->hdr, 0x1000u);
+                if (req->n_saved_pages) nt_restore_saved_pages(req);
+                nt_raw_mprotect(p_hdr, 0x1000u, PROT_READ);
+                nt_raw_mprotect(p_ro, ro_len, PROT_READ);
+                if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) != 0) {
+                    if (nt_restore_anon(req, req->txt_rva, txt_len, 1)) {
+                        if (req->n_saved_pages) nt_restore_saved_pages(req);
+                        mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+                    }
+                }
+                req->ok = 0;
+                return 0xC0000001u;
+            }
+            nt_memcpy(p_hdr, req->hdr, 0x1000u);
+            nt_raw_mprotect(p_hdr, 0x1000u, PROT_READ);
+            int cur_ok = nt_restore_anon(req, s->rva, s->len, 1);
+            size_t tail_rva = (size_t)s->rva + s->len;
+            int has_tail = req->do_reserve && tail_rva < map_len;
+            int tail_ok = has_tail && nt_restore_anon(req, tail_rva, map_len - tail_rva, 0);
+            int rdata_rw = (i >= 2) || (i == 1 && cur_ok) || (i == 0 && tail_ok);
+            if (rdata_rw && req->iat_lo && req->iat_vals && req->iat_bytes)
+                nt_memcpy(base + req->iat_lo, req->iat_vals, req->iat_bytes);
+            if (rdata_rw) nt_restore_eat(req);
+            for (int j = 1; j < i; j++) nt_raw_mprotect(base + req->secs[j].rva, req->secs[j].len, PROT_READ);
+            if (i >= 1 && cur_ok) nt_raw_mprotect(base + s->rva, s->len, PROT_READ);
+            if (tail_ok) nt_raw_mprotect(base + tail_rva, map_len - tail_rva, PROT_READ);
+            if (i > 0 || cur_ok) {
+                if (req->n_saved_pages) nt_restore_saved_pages(req);
+                if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) != 0) {
+                    if (nt_restore_anon(req, req->txt_rva, txt_len, 1)) {
+                        if (req->n_saved_pages) nt_restore_saved_pages(req);
+                        mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+                    }
+                }
+            }
+            req->ok = 0;
+            return 0xC0000001u;
+        }
+        if (s->is_data && req->saved_data) nt_memcpy(base + map_len, req->saved_data, data_len);
+    }
+
+    if (req->iat_lo && req->iat_vals && req->iat_bytes)
+        nt_memcpy(base + req->iat_lo, req->iat_vals, req->iat_bytes);
+    nt_restore_eat(req);
+    if (nt_memcmp(p_hdr, req->hdr, 0x1000u) != 0) nt_memcpy(p_hdr, req->hdr, 0x1000u);
+    if (req->n_saved_pages) nt_restore_saved_pages(req);
+
+    mprotect(p_hdr, 0x1000u, PROT_READ);
+    int txt_ok = 1;
+    if (mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC) != 0) {
+        req->err_out = errno;
+        if (nt_restore_anon(req, req->txt_rva, txt_len, 1)) {
+            if (req->n_saved_pages) nt_restore_saved_pages(req);
+            mprotect(p_txt, txt_len, PROT_READ | PROT_EXEC);
+        }
+        txt_ok = 0;
+    }
+    if (data_len) mprotect(base + map_len, data_len, PROT_READ | PROT_WRITE);
+    for (int i = 0; i < req->nsecs; i++) {
+        if (req->secs[i].prot == PROT_READ) mprotect(base + req->secs[i].rva, req->secs[i].len, PROT_READ);
+    }
+    req->ok = txt_ok;
+    NTSTATUS st = txt_ok ? 0u : 0xC0000001u;
+    __asm__ __volatile__("" : "+r"(st) :: "memory");
+    return st;
+}
+__attribute__((used, noinline, noclone, optimize("no-optimize-sibling-calls")))
+static NTSTATUS map_image_into_view(struct tt_eos_map_req *req) __asm__("map_image_into_view");
+static NTSTATUS map_image_into_view(struct tt_eos_map_req *req)
+{
+    if (!req) return 0xC000000Du;
+    req->executed = 1;
+    if (req->pre_mmap_diag) req->pre_mmap_diag(req->diag_teb);
+    NTSTATUS st = map_pe_header(req);
+    __asm__ __volatile__("" : "+r"(st) :: "memory");
+    return st;
+}
 __asm__(
     ".pushsection .text\n"
 #define TT_SYSCALL(n, name, a) \
@@ -210,8 +503,34 @@ __asm__(
     ".hidden __tt_nt_stub_" #name "\n" \
     #name ":\n" \
     "__tt_nt_stub_" #name ":\n" \
+    ".ifc " #name ",NtMapViewOfSection\n" \
+    "    cmpb $0, __tt_eos_map_active(%rip)\n" \
+    "    jne 1f\n" \
+    "0:\n" \
+    ".endif\n" \
     "    movl $" #n ", %eax\n" \
     "    jmp __tt_nt_svc_common\n" \
+    ".ifc " #name ",NtMapViewOfSection\n" \
+    "1:\n" \
+    "    .cfi_startproc\n" \
+    "    movabsq $0x5454454F534D4150, %rax\n" \
+    "    cmpq %rax, %rcx\n" \
+    "    jne 0b\n" \
+    "    leaq __tt_sc_call_ret(%rip), %rax\n" \
+    "    cmpq (%rsp), %rax\n" \
+    "    jne 0b\n" \
+    "    pushq %rbp\n" \
+    "    .cfi_def_cfa_offset 16\n" \
+    "    .cfi_offset %rbp, -16\n" \
+    "    movq %rsp, %rbp\n" \
+    "    .cfi_def_cfa_register %rbp\n" \
+    "    movq __tt_eos_map_req_ptr(%rip), %rdi\n" \
+    "    callq map_image_into_view\n" \
+    "    popq %rbp\n" \
+    "    .cfi_def_cfa %rsp, 8\n" \
+    "    ret\n" \
+    "    .cfi_endproc\n" \
+    ".endif\n" \
     ".size " #name ", . - " #name "\n"
 #define TT_SYSCALL_NOSTUB(n, name, a) TT_SYSCALL(n, name, a)
 #include "syscall_table.inc"
@@ -268,14 +587,14 @@ __attribute__((used, visibility("hidden"), section(".data"))) uint8_t __tt_diag_
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_syscall_disp_hits;
 __attribute__((used, visibility("hidden"), aligned(64))) uint64_t __tt_unix_call_disp_hits;
 extern char __tt_ucall_call_site[], __tt_ucall_call_ret[], __tt_ucall_fallback[];
-void *__tt_get_syscall_table(void) { return (void *)__tt_wine_sdt; }
+static void *__tt_get_syscall_table(void) { return (void *)__tt_wine_sdt; }
 unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx);
-void __tt_register_win32u_sdt(void)
+static void __tt_register_win32u_sdt(void)
 {
     KeAddSystemServiceTable((void *)w32_service_table, NULL, TT_W32_NW32, (void *)__tt_w32_arg_table, 1u);
 }
-void __tt_init_syscall_tables(void *const *host_nt, uint32_t nt_cnt, void *const *host_w32, uint32_t w32_cnt,
-                              void *instr_fn, void *const *raw_nt, void *const *raw_w32, void *ensure_fn)
+static void __tt_init_syscall_tables(void *const *host_nt, uint32_t nt_cnt, void *const *host_w32, uint32_t w32_cnt,
+                                     void *instr_fn, void *const *raw_nt, void *const *raw_w32, void *ensure_fn)
 {
     __atomic_store_n(&__tt_host_nt_count, nt_cnt < TT_NT_NSYS ? nt_cnt : TT_NT_NSYS, __ATOMIC_RELEASE);
     __atomic_store_n(&__tt_host_w32_count, w32_cnt < TT_W32_NW32 ? w32_cnt : TT_W32_NW32, __ATOMIC_RELEASE);
@@ -286,18 +605,18 @@ void __tt_init_syscall_tables(void *const *host_nt, uint32_t nt_cnt, void *const
     __atomic_store_n(&__tt_host_nt_table, host_nt, __ATOMIC_RELEASE);
     __atomic_store_n(&__tt_host_w32_table, host_w32, __ATOMIC_RELEASE);
 }
-void __tt_set_diag_enabled(int on)
+static void __tt_set_diag_enabled(int on)
 {
     __atomic_store_n(&__tt_diag_enabled, on ? (uint8_t)1 : (uint8_t)0, __ATOMIC_RELEASE);
 }
-void __tt_get_ucall_sites(void *out[3])
+static void __tt_get_ucall_sites(void *out[3])
 {
     if (!out) return;
     out[0] = (void *)__tt_ucall_call_site;
     out[1] = (void *)__tt_ucall_call_ret;
     out[2] = (void *)__tt_ucall_fallback;
 }
-void __tt_set_syscall_dispatcher(void *fn)
+static void __tt_set_syscall_dispatcher(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_syscall_dispatch_target, fn, __ATOMIC_RELEASE);
 }
@@ -620,7 +939,7 @@ __asm__(
     ".size __tt_nt_svc_sysv, . - __tt_nt_svc_sysv\n"
     ".popsection\n"
 );
-void __tt_set_unix_call_dispatcher(void *fn)
+static void __tt_set_unix_call_dispatcher(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_unix_call_dispatch_target, fn, __ATOMIC_RELEASE);
 }
@@ -736,14 +1055,23 @@ __attribute__((used, visibility("hidden"))) void *__tt_sig_targets[8] = {
     (void *)uninit_sig_handler, (void *)uninit_sig_handler, (void *)uninit_sig_handler,
     (void *)uninit_sig_handler, (void *)uninit_sig_handler
 };
-void __tt_set_sig_handler(int slot, void *fn)
+static void __tt_set_sig_handler(int slot, void *fn)
 {
     if (slot >= 0 && slot < 8 && fn) __atomic_store_n(&__tt_sig_targets[slot], fn, __ATOMIC_RELEASE);
 }
-void __tt_set_sigsys_handler(void *fn) { __tt_set_sig_handler(0, fn); }
+static void __tt_set_sigsys_handler(void *fn) { __tt_set_sig_handler(0, fn); }
+extern char __tt_ntdll_sigsys_trampoline[]   __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigfault_trampoline[] __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigtrap_trampoline[]  __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigctrl_trampoline[]  __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigusr1_trampoline[]  __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigquit_trampoline[]  __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigfpe_trampoline[]   __attribute__((visibility("hidden")));
+extern char __tt_ntdll_sigabrt_trampoline[]  __attribute__((visibility("hidden")));
 #define TT_SIG_TRAMP(sym, off) \
     ".p2align 4\n" \
     ".globl " #sym "\n" \
+    ".hidden " #sym "\n" \
     ".type " #sym ",@function\n" \
     #sym ":\n" \
     "    .cfi_startproc\n" \
@@ -788,11 +1116,11 @@ void __wine_unix_call_dispatcher(void) {}
 static void *__tt_ntdll_ucall_target;
 static uint64_t ucall_hits_0xd;
 static uint64_t ucall_hits_total;
-void __tt_set_ntdll_unix_call(void *fn)
+static void __tt_set_ntdll_unix_call(void *fn)
 {
     if (fn) __atomic_store_n(&__tt_ntdll_ucall_target, fn, __ATOMIC_RELEASE);
 }
-void __tt_ntdll_get_counters(uint64_t out[4])
+static void __tt_ntdll_get_counters(uint64_t out[4])
 {
     if (!out) return;
     out[0] = __atomic_load_n(&ucall_hits_0xd, __ATOMIC_RELAXED);
@@ -920,7 +1248,48 @@ const char *__wine_dbg_strdup(const char *str)
 }
 
 /* ---- Wine unix / Rtl / server helpers ---- */
-void __wine_main(void) {}
+void __wine_main(int argc, char **argv, char **envp)
+{
+    if (argc == TT_NTDLL_BRIDGE_MAGIC && argv && (uintptr_t)envp == TT_NTDLL_BRIDGE_MAGIC2) {
+        struct tt_ntdll_bridge *b = (struct tt_ntdll_bridge *)(void *)argv;
+        if (b->size == sizeof(*b)) {
+            b->nt_mmap = __tt_ntdll_mmap;
+            b->nt_mprotect = __tt_ntdll_mprotect;
+            b->nt_munmap = __tt_ntdll_munmap;
+            b->nt_sigprocmask = __tt_ntdll_sigprocmask;
+            b->nt_sigaltstack = __tt_ntdll_sigaltstack;
+            b->nt_prctl = __tt_ntdll_prctl;
+            b->nt_sigaction = __tt_ntdll_sigaction;
+            b->get_counters = __tt_ntdll_get_counters;
+            b->set_ntdll_unix_call = __tt_set_ntdll_unix_call;
+#ifdef __x86_64__
+            b->set_diag_enabled = __tt_set_diag_enabled;
+            b->nt_arch_prctl = __tt_ntdll_arch_prctl;
+            b->nt_rt_sigaction = __tt_ntdll_rt_sigaction;
+            b->set_sigsys_handler = __tt_set_sigsys_handler;
+            b->set_sig_handler = __tt_set_sig_handler;
+            b->get_ucall_sites = __tt_get_ucall_sites;
+            b->init_syscall_tables = __tt_init_syscall_tables;
+            b->register_win32u_sdt = __tt_register_win32u_sdt;
+            b->get_syscall_table = __tt_get_syscall_table;
+            b->set_syscall_dispatcher = __tt_set_syscall_dispatcher;
+            b->set_unix_call_dispatcher = __tt_set_unix_call_dispatcher;
+            b->set_eos_map_req = __tt_set_eos_map_req;
+            b->sig_trampolines[0] = (void *)__tt_ntdll_sigsys_trampoline;
+            b->sig_trampolines[1] = (void *)__tt_ntdll_sigfault_trampoline;
+            b->sig_trampolines[2] = (void *)__tt_ntdll_sigtrap_trampoline;
+            b->sig_trampolines[3] = (void *)__tt_ntdll_sigctrl_trampoline;
+            b->sig_trampolines[4] = (void *)__tt_ntdll_sigusr1_trampoline;
+            b->sig_trampolines[5] = (void *)__tt_ntdll_sigquit_trampoline;
+            b->sig_trampolines[6] = (void *)__tt_ntdll_sigfpe_trampoline;
+            b->sig_trampolines[7] = (void *)__tt_ntdll_sigabrt_trampoline;
+#else
+            b->set_diag_enabled = NULL;
+#endif
+            b->ok = 1u;
+        }
+    }
+}
 int __wine_unix_spawnvp(char *const argv[], int wait) { (void)argv; (void)wait; return -1; }
 void __wine_dbg_ftrace(const char *fmt, ...) { (void)fmt; }
 unsigned int wine_server_call(void *r) { (void)r; return 0xC0000002u; }

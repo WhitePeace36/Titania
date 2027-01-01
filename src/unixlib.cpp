@@ -29,6 +29,7 @@
  */
 #include "stack_room.h"
 #include "titania.h"
+#include "ntdll_bridge.h"
 #include "nt_due.h"
 #include "seh_diag.h"
 #include "util/code_ptr.h"
@@ -265,12 +266,32 @@ using ntdll_sigaction_fn = int (*)(int, const struct sigaction *, struct sigacti
 using ntdll_set_sigsys_fn = void (*)(void *);
 using ntdll_set_sig_fn = void (*)(int, void *);
 using ntdll_get_counters_fn = void (*)(uint64_t[4]);
+#if defined(RTLD_DEEPBIND) && !defined(__SANITIZE_ADDRESS__)
+static constexpr int NTDLL_DLOPEN_FLAGS = RTLD_NOW | RTLD_DEEPBIND;
+#else
+static constexpr int NTDLL_DLOPEN_FLAGS = RTLD_NOW;
+#endif
 int shim_state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
 void *shim_handle;                   /* dlopen handle for ntdll.so (under libs_lock) */
 struct ntdll_gotplt_entry { uintptr_t slot_addr; void *init_val; void *def_val; };
 std::vector<ntdll_gotplt_entry> ntdll_gotplt_snap;
 const ntdll_gotplt_entry *ntdll_gotplt_ptr;
 size_t ntdll_gotplt_n;
+char ntdll_so_path[PATH_MAX];
+uintptr_t ntdll_so_rx_foff;
+size_t ntdll_so_rx_fsz;
+#ifdef __x86_64__
+using ntdll_set_eos_map_req_fn = void (*)(struct tt_eos_map_req *);
+ntdll_set_eos_map_req_fn shim_set_eos_map_req_fn;
+struct ntdll_sdt0_snap_t {
+    void *sdt;
+    void *const *st;
+    const uint8_t *at;
+    uintptr_t lim;
+    std::vector<void *> entries;
+} ntdll_sdt0_snap;
+size_t ntdll_sdt0_snap_n;
+#endif
 ntdll_mmap_fn shim_mmap_fn;          /* __tt_ntdll_mmap resolved from shim_handle */
 ntdll_mprotect_fn shim_mprotect_fn;  /* __tt_ntdll_mprotect resolved from shim_handle */
 ntdll_munmap_fn shim_munmap_fn;      /* __tt_ntdll_munmap resolved from shim_handle */
@@ -302,80 +323,159 @@ uint64_t g_ucall_disp_0xd_hits;
 void record_shim(void *h)
 {
     shim_handle = h;
-    auto fn = (ntdll_mmap_fn)dlsym(h, "__tt_ntdll_mmap");
+    tt_ntdll_bridge br = {};
+    br.size = sizeof br;
+    if (auto wine_main = (void (*)(int, char **, char **))dlsym(h, "__wine_main"))
+        wine_main(TT_NTDLL_BRIDGE_MAGIC, (char **)(void *)&br, (char **)TT_NTDLL_BRIDGE_MAGIC2);
+    auto fn = br.ok ? br.nt_mmap : nullptr;
     /* Publish ntdll.so RX bounds and .got.plt snapshot BEFORE publishing wrapper pointers so
      * concurrent threads calling sigaction/sigprocmask via ntdll.so always see tt_ntdll_so_rx_lo. */
     if (fn) {
         Dl_info di = {};
         if (dladdr((const void *)fn, &di) && di.dli_fbase) {
             struct phdr_scan {
-                uintptr_t fbase, rx_lo, rx_hi;
-                std::vector<ntdll_gotplt_entry> *snap;
-            } sc = { (uintptr_t)di.dli_fbase, 0, 0, &ntdll_gotplt_snap };
+                uintptr_t fbase, rx_lo, rx_hi, rx_foff;
+                size_t rx_fsz;
+                char path[PATH_MAX];
+                uintptr_t jmprel, symtab, strtab;
+                size_t pltrelsz;
+                ElfW(Sxword) pltrel;
+                uintptr_t libc_base, libc_rx_lo, libc_rx_hi;
+                const ElfW(Sym) *libc_syms;
+                const char *libc_strtab;
+                const uint32_t *libc_gnu;
+                const uint16_t *libc_versym;
+            } sc = {};
+            sc.fbase = (uintptr_t)di.dli_fbase;
             ntdll_gotplt_snap.clear();
             dl_iterate_phdr([](struct dl_phdr_info *info, size_t, void *data) -> int {
                 auto *s = (phdr_scan *)data;
-                if ((uintptr_t)info->dlpi_addr != s->fbase) return 0;
-                for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
-                    const ElfW(Phdr) &ph = info->dlpi_phdr[i];
-                    if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X)) {
-                        uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr);
-                        uintptr_t hi = lo + (uintptr_t)ph.p_memsz;
-                        if (!s->rx_lo || lo < s->rx_lo) s->rx_lo = lo;
-                        if (hi > s->rx_hi) s->rx_hi = hi;
-                    } else if (ph.p_type == PT_DYNAMIC) {
-                        const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + ph.p_vaddr);
-                        uintptr_t jmprel = 0, symtab = 0, strtab = 0;
-                        size_t pltrelsz = 0;
-                        ElfW(Sxword) pltrel = 0;
-                        auto fix_ptr = [&](uintptr_t p) -> uintptr_t {
-                            return (p && p < (uintptr_t)info->dlpi_addr) ? (uintptr_t)info->dlpi_addr + p : p;
-                        };
-                        for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
-                            if (d->d_tag == DT_JMPREL) jmprel = fix_ptr((uintptr_t)d->d_un.d_ptr);
-                            else if (d->d_tag == DT_PLTRELSZ) pltrelsz = (size_t)d->d_un.d_val;
-                            else if (d->d_tag == DT_PLTREL) pltrel = (ElfW(Sxword))d->d_un.d_val;
-                            else if (d->d_tag == DT_SYMTAB) symtab = fix_ptr((uintptr_t)d->d_un.d_ptr);
-                            else if (d->d_tag == DT_STRTAB) strtab = fix_ptr((uintptr_t)d->d_un.d_ptr);
+                auto fix_ptr = [&](uintptr_t p) -> uintptr_t {
+                    return (p && p < (uintptr_t)info->dlpi_addr) ? (uintptr_t)info->dlpi_addr + p : p;
+                };
+                if ((uintptr_t)info->dlpi_addr == s->fbase) {
+                    if (info->dlpi_name && info->dlpi_name[0])
+                        snprintf(s->path, sizeof s->path, "%s", info->dlpi_name);
+                    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+                        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+                        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X)) {
+                            uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr);
+                            uintptr_t hi = lo + (uintptr_t)ph.p_memsz;
+                            if (!s->rx_lo || lo < s->rx_lo) {
+                                s->rx_lo = lo;
+                                s->rx_foff = (uintptr_t)ph.p_offset;
+                                s->rx_fsz = (size_t)ph.p_filesz;
+                            }
+                            if (hi > s->rx_hi) s->rx_hi = hi;
+                        } else if (ph.p_type == PT_DYNAMIC) {
+                            const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + ph.p_vaddr);
+                            for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+                                if (d->d_tag == DT_JMPREL) s->jmprel = fix_ptr((uintptr_t)d->d_un.d_ptr);
+                                else if (d->d_tag == DT_PLTRELSZ) s->pltrelsz = (size_t)d->d_un.d_val;
+                                else if (d->d_tag == DT_PLTREL) s->pltrel = (ElfW(Sxword))d->d_un.d_val;
+                                else if (d->d_tag == DT_SYMTAB) s->symtab = fix_ptr((uintptr_t)d->d_un.d_ptr);
+                                else if (d->d_tag == DT_STRTAB) s->strtab = fix_ptr((uintptr_t)d->d_un.d_ptr);
+                            }
                         }
-                        if (jmprel && pltrelsz && symtab && strtab) {
-                            const ElfW(Sym) *syms = (const ElfW(Sym) *)symtab;
-                            const char *strs = (const char *)strtab;
-                            size_t esz = (pltrel == DT_REL) ? sizeof(ElfW(Rel)) : sizeof(ElfW(Rela));
-                            size_t n = pltrelsz / esz;
-                            for (size_t k = 0; k < n; k++) {
-                                uintptr_t roff = 0;
-                                unsigned long rsym = 0;
-                                if (pltrel == DT_REL) {
-                                    const ElfW(Rel) *r = (const ElfW(Rel) *)(jmprel + k * esz);
-                                    roff = (uintptr_t)r->r_offset;
-#ifdef __x86_64__
-                                    rsym = (unsigned long)ELF64_R_SYM(r->r_info);
-#else
-                                    rsym = (unsigned long)ELF32_R_SYM(r->r_info);
-#endif
-                                } else {
-                                    const ElfW(Rela) *r = (const ElfW(Rela) *)(jmprel + k * esz);
-                                    roff = (uintptr_t)r->r_offset;
-#ifdef __x86_64__
-                                    rsym = (unsigned long)ELF64_R_SYM(r->r_info);
-#else
-                                    rsym = (unsigned long)ELF32_R_SYM(r->r_info);
-#endif
-                                }
-                                uintptr_t slot_a = (uintptr_t)info->dlpi_addr + roff;
-                                void *init_v = nullptr;
-                                if (!tt_peek_copy(&init_v, (const void *)slot_a, sizeof init_v)) continue;
-                                const char *nm = strs + syms[rsym].st_name;
-                                void *def_v = (nm && *nm) ? dlsym(RTLD_DEFAULT, nm) : nullptr;
-                                if (tt::try_vec_grow(*s->snap, s->snap->size() + 1))
-                                    s->snap->push_back({ slot_a, init_v, def_v });
+                    }
+                    return 0;
+                }
+                const char *nm = info->dlpi_name ? info->dlpi_name : "";
+                const char *bn = strrchr(nm, '/');
+                bn = bn ? bn + 1 : nm;
+                if (!s->libc_gnu && !strncmp(bn, "libc.so", 7)) {
+                    s->libc_base = (uintptr_t)info->dlpi_addr;
+                    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+                        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+                        if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X)) {
+                            uintptr_t lo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr);
+                            uintptr_t hi = lo + (uintptr_t)ph.p_memsz;
+                            if (!s->libc_rx_lo || lo < s->libc_rx_lo) s->libc_rx_lo = lo;
+                            if (hi > s->libc_rx_hi) s->libc_rx_hi = hi;
+                        } else if (ph.p_type == PT_DYNAMIC) {
+                            const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)(info->dlpi_addr + ph.p_vaddr);
+                            for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+                                if (d->d_tag == DT_SYMTAB) s->libc_syms = (const ElfW(Sym) *)fix_ptr((uintptr_t)d->d_un.d_ptr);
+                                else if (d->d_tag == DT_STRTAB) s->libc_strtab = (const char *)fix_ptr((uintptr_t)d->d_un.d_ptr);
+                                else if (d->d_tag == DT_GNU_HASH) s->libc_gnu = (const uint32_t *)fix_ptr((uintptr_t)d->d_un.d_ptr);
+                                else if (d->d_tag == DT_VERSYM) s->libc_versym = (const uint16_t *)fix_ptr((uintptr_t)d->d_un.d_ptr);
                             }
                         }
                     }
                 }
-                return 1;
+                return 0;
             }, &sc);
+            auto find_libc_sym = [&](const char *name) -> void * {
+                if (!name || !*name || !sc.libc_syms || !sc.libc_strtab || !sc.libc_gnu || !sc.libc_gnu[0]) return nullptr;
+                uint32_t nbuckets = sc.libc_gnu[0], symoffset = sc.libc_gnu[1], bloom_size = sc.libc_gnu[2];
+                const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(sc.libc_gnu + 4) + bloom_size);
+                const uint32_t *chain = buckets + nbuckets;
+                uint32_t hash = 5381u;
+                for (const unsigned char *p = (const unsigned char *)name; *p; p++) hash = (hash << 5) + hash + *p;
+                uint32_t k = buckets[hash % nbuckets];
+                if (k < symoffset) return nullptr;
+                for (uint32_t guard = 0; guard < 0x100000u; k++, guard++) {
+                    uint32_t ch = chain[k - symoffset];
+                    if ((ch | 1u) == (hash | 1u)) {
+                        const ElfW(Sym) *sym = &sc.libc_syms[k];
+                        if (sym->st_shndx != SHN_UNDEF && !strcmp(sc.libc_strtab + sym->st_name, name) &&
+                            (!sc.libc_versym || !(sc.libc_versym[k] & 0x8000u))) {
+#ifdef __x86_64__
+                            unsigned stt = ELF64_ST_TYPE(sym->st_info);
+#else
+                            unsigned stt = ELF32_ST_TYPE(sym->st_info);
+#endif
+                            if (stt == STT_FUNC && sym->st_value)
+                                return (void *)(sc.libc_base + sym->st_value);
+                            if (stt == STT_GNU_IFUNC && sym->st_value) {
+                                uintptr_t res = sc.libc_base + sym->st_value;
+                                if (res >= sc.libc_rx_lo && res < sc.libc_rx_hi)
+                                    return ((void *(*)(void))res)();
+                            }
+                            return nullptr;
+                        }
+                    }
+                    if (ch & 1u) break;
+                }
+                return nullptr;
+            };
+            if (sc.jmprel && sc.pltrelsz && sc.symtab && sc.strtab) {
+                const ElfW(Sym) *syms = (const ElfW(Sym) *)sc.symtab;
+                const char *strs = (const char *)sc.strtab;
+                size_t esz = (sc.pltrel == DT_REL) ? sizeof(ElfW(Rel)) : sizeof(ElfW(Rela));
+                size_t n = sc.pltrelsz / esz;
+                for (size_t k = 0; k < n; k++) {
+                    uintptr_t roff = 0;
+                    unsigned long rsym = 0;
+                    if (sc.pltrel == DT_REL) {
+                        const ElfW(Rel) *r = (const ElfW(Rel) *)(sc.jmprel + k * esz);
+                        roff = (uintptr_t)r->r_offset;
+#ifdef __x86_64__
+                        rsym = (unsigned long)ELF64_R_SYM(r->r_info);
+#else
+                        rsym = (unsigned long)ELF32_R_SYM(r->r_info);
+#endif
+                    } else {
+                        const ElfW(Rela) *r = (const ElfW(Rela) *)(sc.jmprel + k * esz);
+                        roff = (uintptr_t)r->r_offset;
+#ifdef __x86_64__
+                        rsym = (unsigned long)ELF64_R_SYM(r->r_info);
+#else
+                        rsym = (unsigned long)ELF32_R_SYM(r->r_info);
+#endif
+                    }
+                    uintptr_t slot_a = sc.fbase + roff;
+                    void *init_v = nullptr;
+                    if (!tt_peek_copy(&init_v, (const void *)slot_a, sizeof init_v)) continue;
+                    const char *nm = strs + syms[rsym].st_name;
+                    void *def_v = find_libc_sym(nm);
+                    if (tt::try_vec_grow(ntdll_gotplt_snap, ntdll_gotplt_snap.size() + 1))
+                        ntdll_gotplt_snap.push_back({ slot_a, init_v, def_v });
+                }
+            }
+            if (sc.path[0]) snprintf(ntdll_so_path, sizeof ntdll_so_path, "%s", sc.path);
+            ntdll_so_rx_foff = sc.rx_foff;
+            ntdll_so_rx_fsz = sc.rx_fsz;
             if (sc.rx_lo && sc.rx_hi > sc.rx_lo) {
                 __atomic_store_n(&::tt_ntdll_so_rx_hi, sc.rx_hi, __ATOMIC_RELAXED);
                 __atomic_store_n(&::tt_ntdll_so_rx_lo, sc.rx_lo, __ATOMIC_RELEASE);
@@ -387,60 +487,69 @@ void record_shim(void *h)
         }
     }
     __atomic_store_n(&shim_mmap_fn, fn, __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_mprotect_fn, (ntdll_mprotect_fn)dlsym(h, "__tt_ntdll_mprotect"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_munmap_fn, (ntdll_munmap_fn)dlsym(h, "__tt_ntdll_munmap"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigprocmask_fn, (ntdll_sigprocmask_fn)dlsym(h, "__tt_ntdll_sigprocmask"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigaltstack_fn, (ntdll_sigaltstack_fn)dlsym(h, "__tt_ntdll_sigaltstack"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_prctl_fn, (ntdll_prctl_fn)dlsym(h, "__tt_ntdll_prctl"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_sigaction_fn, (ntdll_sigaction_fn)dlsym(h, "__tt_ntdll_sigaction"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_get_counters_fn, (ntdll_get_counters_fn)dlsym(h, "__tt_ntdll_get_counters"), __ATOMIC_RELEASE);
-    if (auto set_diag = (void (*)(int))dlsym(h, "__tt_set_diag_enabled"))
-        set_diag(tt_debug ? 1 : 0);
-    if (auto set_ucall = (void (*)(void *))dlsym(h, "__tt_set_ntdll_unix_call"))
-        set_ucall((void *)tt_ntdll_unix_call);
+    __atomic_store_n(&shim_mprotect_fn, br.ok ? br.nt_mprotect : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_munmap_fn, br.ok ? br.nt_munmap : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigprocmask_fn, br.ok ? br.nt_sigprocmask : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigaltstack_fn, br.ok ? br.nt_sigaltstack : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_prctl_fn, br.ok ? br.nt_prctl : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_sigaction_fn, br.ok ? br.nt_sigaction : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_get_counters_fn, br.ok ? br.get_counters : nullptr, __ATOMIC_RELEASE);
+    if (br.ok && br.set_diag_enabled) br.set_diag_enabled(tt_debug ? 1 : 0);
+    if (br.ok && br.set_ntdll_unix_call) br.set_ntdll_unix_call((void *)tt_ntdll_unix_call);
 #ifdef __x86_64__
-    if (auto get_sites = (void (*)(void *[3]))dlsym(h, "__tt_get_ucall_sites")) {
+    if (br.ok && br.get_ucall_sites) {
         void *s[3] = {};
-        get_sites(s);
+        br.get_ucall_sites(s);
         for (int i = 0; i < 3; i++) __atomic_store_n(&shim_ucall_sites[i], s[i], __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&shim_arch_prctl_fn, (ntdll_arch_prctl_fn)dlsym(h, "__tt_ntdll_arch_prctl"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_rt_sigaction_fn, (ntdll_rt_sigaction_fn)dlsym(h, "__tt_ntdll_rt_sigaction"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_set_sigsys_fn, (ntdll_set_sigsys_fn)dlsym(h, "__tt_set_sigsys_handler"), __ATOMIC_RELEASE);
-    __atomic_store_n(&shim_set_sig_fn, (ntdll_set_sig_fn)dlsym(h, "__tt_set_sig_handler"), __ATOMIC_RELEASE);
-    static const char *const tramp_names[8] = {
-        "__tt_ntdll_sigsys_trampoline", "__tt_ntdll_sigfault_trampoline",
-        "__tt_ntdll_sigtrap_trampoline", "__tt_ntdll_sigctrl_trampoline",
-        "__tt_ntdll_sigusr1_trampoline", "__tt_ntdll_sigquit_trampoline",
-        "__tt_ntdll_sigfpe_trampoline", "__tt_ntdll_sigabrt_trampoline"
-    };
+    __atomic_store_n(&shim_arch_prctl_fn, br.ok ? br.nt_arch_prctl : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_rt_sigaction_fn, br.ok ? br.nt_rt_sigaction : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_set_sigsys_fn, br.ok ? br.set_sigsys_handler : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_set_sig_fn, br.ok ? br.set_sig_handler : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&shim_set_eos_map_req_fn, br.ok ? br.set_eos_map_req : nullptr, __ATOMIC_RELEASE);
     for (int i = 0; i < 8; i++)
-        __atomic_store_n(&shim_sig_trampolines[i], dlsym(h, tramp_names[i]), __ATOMIC_RELEASE);
-    if (auto init_sc = (void (*)(void *const *, uint32_t, void *const *, uint32_t, void *, void *const *, void *const *, void *))dlsym(h, "__tt_init_syscall_tables")) {
+        __atomic_store_n(&shim_sig_trampolines[i], br.ok ? br.sig_trampolines[i] : nullptr, __ATOMIC_RELEASE);
+    if (br.ok && br.init_syscall_tables) {
         void *const *nt_tbl = nullptr, *const *w32_tbl = nullptr, *const *raw_nt = nullptr, *const *raw_w32 = nullptr;
         uint32_t nt_cnt = 0, w32_cnt = 0;
         void *instr_fn = nullptr;
         tt_syscall_get_dispatch_tables(&nt_tbl, &nt_cnt, &w32_tbl, &w32_cnt, &instr_fn, &raw_nt, &raw_w32);
-        init_sc(nt_tbl, nt_cnt, w32_tbl, w32_cnt, instr_fn, raw_nt, raw_w32, (void *)unixlib_ensure_teb);
+        br.init_syscall_tables(nt_tbl, nt_cnt, w32_tbl, w32_cnt, instr_fn, raw_nt, raw_w32, (void *)unixlib_ensure_teb);
     }
-    auto reg_w32 = (ntdll_reg_w32_sdt_fn)dlsym(h, "__tt_register_win32u_sdt");
+    auto reg_w32 = br.ok ? br.register_win32u_sdt : nullptr;
     __atomic_store_n(&shim_reg_w32_sdt_fn, reg_w32, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (reg_w32 && tt_win32u_sdt_registered()) reg_w32();
-    if (auto get_sdt = (void *(*)(void))dlsym(h, "__tt_get_syscall_table")) {
-        if (void *sdt = get_sdt())
+    if (br.ok && br.get_syscall_table) {
+        if (void *sdt = br.get_syscall_table()) {
             tt_syscall_set_wine_sdt(sdt);
+            struct sdt_desc { void *const *st; void *ct; uintptr_t lim; const uint8_t *at; };
+            sdt_desc d0 = {};
+            if (tt_peek_copy(&d0, sdt, sizeof d0) && d0.st && d0.lim && d0.lim <= 4096u) {
+                ntdll_sdt0_snap.entries.clear();
+                if (tt::try_vec_grow(ntdll_sdt0_snap.entries, (size_t)d0.lim)) {
+                    ntdll_sdt0_snap.entries.resize((size_t)d0.lim, nullptr);
+                    if (tt_peek_copy(ntdll_sdt0_snap.entries.data(), d0.st, (size_t)d0.lim * sizeof(void *))) {
+                        ntdll_sdt0_snap.sdt = sdt;
+                        ntdll_sdt0_snap.st = d0.st;
+                        ntdll_sdt0_snap.at = d0.at;
+                        ntdll_sdt0_snap.lim = d0.lim;
+                        __atomic_store_n(&ntdll_sdt0_snap_n, (size_t)d0.lim, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
     }
-    if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
-        set_disp((void *)tt_syscall_fast_dispatch);
+    if (br.ok && br.set_syscall_dispatcher) {
+        br.set_syscall_dispatcher((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {
             __atomic_store_n(&shim_syscall_dispatcher, disp, __ATOMIC_RELEASE);
             __atomic_store_n(&syscall_dispatcher_ptr, disp, __ATOMIC_RELEASE);
             tt_syscall_update_dispatcher(disp);
         }
     }
-    if (auto set_udisp = (void (*)(void *))dlsym(h, "__tt_set_unix_call_dispatcher")) {
-        set_udisp((void *)unix_call_dispatcher);
+    if (br.ok && br.set_unix_call_dispatcher) {
+        br.set_unix_call_dispatcher((void *)unix_call_dispatcher);
         if (void *udisp = dlsym(h, "__wine_unix_call_dispatcher")) {
             __atomic_store_n(&shim_unix_call_dispatcher, udisp, __ATOMIC_RELEASE);
             __atomic_store_n(&dispatcher_ptr, udisp, __ATOMIC_RELEASE);
@@ -460,7 +569,7 @@ bool load_shim()
     if (dir.empty()) return false;
     std::string shim = ntdll_shim_path(dir);
     if (shim.empty()) return false;
-    if (void *h = dlopen(shim.c_str(), RTLD_NOW)) {
+    if (void *h = dlopen(shim.c_str(), NTDLL_DLOPEN_FLAGS)) {
         record_shim(h);
     } else {
         shim_state = -1;
@@ -480,7 +589,7 @@ void tt_unixlib_preload_shim()
     if (dir.empty()) return;
     std::string shim = ntdll_shim_path(dir);
     if (shim.empty()) return;
-    if (void *h = dlopen(shim.c_str(), RTLD_NOW)) record_shim(h);
+    if (void *h = dlopen(shim.c_str(), NTDLL_DLOPEN_FLAGS)) record_shim(h);
 }
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t)
 {
@@ -540,6 +649,70 @@ long tt_unixlib_ntdll_gotplt_diff(size_t *total_out)
     }
     return diff;
 }
+long tt_unixlib_ntdll_text_diff(uint32_t *first_off)
+{
+    if (first_off) *first_off = 0;
+    uintptr_t lo = __atomic_load_n(&tt_ntdll_so_rx_lo, __ATOMIC_ACQUIRE);
+    size_t fsz = ntdll_so_rx_fsz;
+    if (!lo || !fsz || !ntdll_so_path[0]) return -1;
+    int fd;
+    do { fd = open(ntdll_so_path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    uint8_t dbuf[4096], lbuf[4096];
+    long diffs = 0;
+    for (size_t off = 0; off < fsz; ) {
+        size_t chunk = fsz - off > sizeof dbuf ? sizeof dbuf : (fsz - off);
+        ssize_t n;
+        do { n = pread(fd, dbuf, chunk, (off_t)(ntdll_so_rx_foff + off)); } while (n < 0 && errno == EINTR);
+        if (n <= 0) { close(fd); return -1; }
+        if (!tt_peek_copy(lbuf, (const uint8_t *)lo + off, (size_t)n)) { close(fd); return -1; }
+        for (ssize_t i = 0; i < n; i++) {
+            if (dbuf[i] != lbuf[i]) {
+                if (!diffs && first_off) *first_off = (uint32_t)(off + (size_t)i);
+                diffs++;
+            }
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    return diffs;
+}
+#ifdef __x86_64__
+void (*tt_unixlib_set_eos_map_req(void))(struct tt_eos_map_req *)
+{
+    return __atomic_load_n(&shim_set_eos_map_req_fn, __ATOMIC_ACQUIRE);
+}
+long tt_unixlib_ntdll_sdt0_diff(const void *teb_or_null, uint32_t *first_idx)
+{
+    if (first_idx) *first_idx = 0;
+    size_t n = __atomic_load_n(&ntdll_sdt0_snap_n, __ATOMIC_ACQUIRE);
+    if (!n) return -1;
+    void *sdt = ntdll_sdt0_snap.sdt;
+    if (teb_or_null) {
+        void *t370 = nullptr;
+        if (tt_peek_copy(&t370, (const uint8_t *)teb_or_null + 0x370, sizeof t370) && t370)
+            sdt = t370;
+    }
+    if (!sdt) return -1;
+    struct sdt_desc { void *const *st; void *ct; uintptr_t lim; const uint8_t *at; };
+    sdt_desc cur = {};
+    if (!tt_peek_copy(&cur, sdt, sizeof cur)) return -1;
+    long diffs = 0;
+    if (sdt != ntdll_sdt0_snap.sdt || cur.st != ntdll_sdt0_snap.st ||
+        cur.lim != ntdll_sdt0_snap.lim || cur.at != ntdll_sdt0_snap.at)
+        diffs++;
+    size_t lim = cur.lim < n ? (size_t)cur.lim : n;
+    for (size_t i = 0; i < lim; i++) {
+        void *live = nullptr;
+        if (!cur.st || !tt_peek_copy(&live, cur.st + i, sizeof live)) { diffs++; break; }
+        if (live != ntdll_sdt0_snap.entries[i]) {
+            if (!diffs && first_idx) *first_idx = (uint32_t)i;
+            diffs++;
+        }
+    }
+    return diffs;
+}
+#endif
 void (*tt_unixlib_set_sigsys_handler(void))(void *)
 {
     return __atomic_load_n(&shim_set_sigsys_fn, __ATOMIC_ACQUIRE);
