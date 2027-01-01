@@ -881,7 +881,7 @@ struct RT {
     /* FillGeometry/DrawGeometry through the mask cache: the coverage of an immutable geometry is
      * rasterised once per 2x2 transform, fractional offset and stroke, and drawn from its own
      * texture at any integer offset. false: not cacheable, draw it directly */
-    bool draw_cached(GeometryImpl *gi, ID2D1Brush *b, bool stroke_it, float width_, ID2D1StrokeStyle *style, ID2D1Brush *opacity_brush = nullptr)
+    bool draw_cached(GeometryImpl *gi, ID2D1Brush *b, bool stroke_it, float width_, ID2D1StrokeStyle *style, tt::UnwindUndo &tile_u, ID2D1Brush *opacity_brush = nullptr)
     {
         uint64_t id = geometry_id(gi);
         if (!id) return false;
@@ -991,26 +991,19 @@ struct RT {
                             if (ex2 == dev->masks.end() || ex2->second.seen || ex2->second.big) return false;
                             use = ex2->second;
                         }
-                        return draw_slot(use, ix, iy, b, opacity_brush);
+                        return draw_slot(use, ix, iy, b, opacity_brush, tile_u);
                     }
                     dev->mask_erase(ex);
                 }
             }
-            return draw_slot(dev->mask_insert(k, slot), ix, iy, b, opacity_brush);
+            return draw_slot(dev->mask_insert(k, slot), ix, iy, b, opacity_brush, tile_u);
         }
         dev->lru.splice(dev->lru.end(), dev->lru, it->second.pos);
-        return draw_slot(it->second, ix, iy, b, opacity_brush);
+        return draw_slot(it->second, ix, iy, b, opacity_brush, tile_u);
     }
-    bool draw_slot(MaskSlot sl, float ix, float iy, ID2D1Brush *b, ID2D1Brush *opacity_brush)
+    bool draw_slot(MaskSlot sl, float ix, float iy, ID2D1Brush *b, ID2D1Brush *opacity_brush, tt::UnwindUndo &tile_u)
     {
         if (sl.empty) return true;
-        ComPin self_pin(self);
-        tt::UnwindUndo tile_u((void *)nullptr, [](void *p) {
-            auto *rt = static_cast<RT *>(p);
-            if (!rt) return;
-            __atomic_store_n(&rt->opacity, false, __ATOMIC_RELEASE);
-            __atomic_sub_fetch(&rt->dev->tiles, 1, __ATOMIC_ACQ_REL);
-        }, /*at_end=*/true);
         {
             tt::NoStop ns;
             __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
@@ -1516,8 +1509,8 @@ struct RT {
     void WINAPI __attribute__((noipa)) fill_rounded_rect_locked(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b);
     void WINAPI __attribute__((noipa)) draw_ellipse_locked(const D2D1_ELLIPSE *e, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
     void WINAPI __attribute__((noipa)) fill_ellipse_locked(const D2D1_ELLIPSE *e, ID2D1Brush *b);
-    void WINAPI __attribute__((noipa)) draw_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s);
-    void WINAPI __attribute__((noipa)) fill_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, const BrushCore *bc, ID2D1Brush *opacity);
+    void WINAPI __attribute__((noipa)) draw_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s, tt::UnwindUndo &gi_u, tt::UnwindUndo &tile_u);
+    void WINAPI __attribute__((noipa)) fill_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, const BrushCore *bc, ID2D1Brush *opacity, tt::UnwindUndo &gi_u, tt::UnwindUndo &tile_u);
     void WINAPI __attribute__((noipa)) fill_mesh_locked(tt::IUnknown *mesh, ID2D1Brush *b);
     void WINAPI __attribute__((noinline, cold)) record_opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src);
     void WINAPI __attribute__((noinline, cold)) record_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src);
@@ -2281,21 +2274,24 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer1> {
     {
         static const Mat rot[4] = { { 1, 0, 0, 1, 0, 0 }, { 0, 1, -1, 0, 0, 0 }, { -1, 0, 0, -1, 0, 0 }, { 0, -1, 1, 0, 0, 0 } };
         if (angle > 3) return E_INVALIDARG;
-        FLock l(rt->factory);
-        Mat m = rot[(angle + (sideways ? 1 : 0)) & 3], saved = rt->xf;
-        if (!tt::try_vec_grow(saved_xfs, saved_xfs.size() + 1u)) return E_OUTOFMEMORY;
-        saved_xfs.push_back(saved);
-        m._31 = x - (m._11 * x + m._21 * y); m._32 = y - (m._12 * x + m._22 * y);
-        rt->xf = mul(m, saved);
-        tt::UnwindUndo xf_undo(this, [](void *p) {
+        tt::UnwindUndo xf_undo((void *)nullptr, [](void *p) {
             auto *tr = static_cast<TextRenderer *>(p);
+            if (!tr) return;
             FLock fl(tr->rt->factory);
             if (!tr->saved_xfs.empty()) {
                 tr->rt->xf = tr->saved_xfs.back();
                 tr->saved_xfs.pop_back();
             }
         });
+        FLock l(rt->factory);
+        Mat m = rot[(angle + (sideways ? 1 : 0)) & 3], saved = rt->xf;
+        if (!tt::try_vec_grow(saved_xfs, saved_xfs.size() + 1u)) return E_OUTOFMEMORY;
+        saved_xfs.push_back(saved);
+        m._31 = x - (m._11 * x + m._21 * y); m._32 = y - (m._12 * x + m._22 * y);
+        rt->xf = mul(m, saved);
+        xf_undo.held(this);
         HRESULT hr = draw();
+        xf_undo.end();
         if (!saved_xfs.empty()) {
             rt->xf = saved_xfs.back();
             saved_xfs.pop_back();
@@ -2880,31 +2876,31 @@ void WINAPI __attribute__((noipa)) RT::fill_ellipse_locked(const D2D1_ELLIPSE *e
     fill_path(p, b, aa == D2D1_ANTIALIAS_MODE_ALIASED);
 }
 
-void WINAPI __attribute__((noipa)) RT::draw_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
+void WINAPI __attribute__((noipa)) RT::draw_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s, tt::UnwindUndo &gi_u, tt::UnwindUndo &tile_u)
 {
     RT *r = this;
     RECORD(geometry(g, b, w, s));
     GeometryImpl *gi = geometry_impl(g);
     if (!gi) { set_error(E_INVALIDARG); return; }
-    tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
+    gi_u.held(gi);
     ID2D1Factory *gf = nullptr;
     g->GetFactory(&gf);
     bool same_f = (gf == factory);
     if (gf) gf->Release();
     if (!same_f) set_error(D2DERR_WRONG_FACTORY);
     else if (!can_draw()) {}
-    else if (!draw_cached(gi, b, true, w, s)) stroke_path(geometry_path(gi), b, w, s);
+    else if (!draw_cached(gi, b, true, w, s, tile_u)) stroke_path(geometry_path(gi), b, w, s);
     gi_u.end();
     geometry_release(gi);
 }
 
-void WINAPI __attribute__((noipa)) RT::fill_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, const BrushCore *bc, ID2D1Brush *opacity)
+void WINAPI __attribute__((noipa)) RT::fill_geometry_locked(ID2D1Geometry *g, ID2D1Brush *b, const BrushCore *bc, ID2D1Brush *opacity, tt::UnwindUndo &gi_u, tt::UnwindUndo &tile_u)
 {
     RT *r = this;
     RECORD(fill_geometry(g, b, opacity));
     GeometryImpl *gi = geometry_impl(g);
     if (!gi) { set_error(E_INVALIDARG); return; }
-    tt::UnwindUndo gi_u(gi, [](void *p) { geometry_release(static_cast<GeometryImpl *>(p)); });
+    gi_u.held(gi);
     ID2D1Factory *gf = nullptr;
     g->GetFactory(&gf);
     bool same_f = (gf == factory);
@@ -2912,7 +2908,7 @@ void WINAPI __attribute__((noipa)) RT::fill_geometry_locked(ID2D1Geometry *g, ID
     if (!same_f) set_error(D2DERR_WRONG_FACTORY);
     else if (!can_draw()) {}
     else if (opacity && bc && bc->kind != BR_BITMAP) set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
-    else if (!draw_cached(gi, b, false, 0, nullptr, opacity)) fill_path(geometry_path(gi), b, aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
+    else if (!draw_cached(gi, b, false, 0, nullptr, tile_u, opacity)) fill_path(geometry_path(gi), b, aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
     gi_u.end();
     geometry_release(gi);
 }
@@ -3290,12 +3286,22 @@ static HRESULT WINAPI __attribute__((noinline)) rt_create_mesh(RT *r, tt::IUnkno
     return create_mesh(r->factory, out);
 }
 
+static void draw_slot_tile_undo(void *p)
+{
+    auto *rt = static_cast<RT *>(p);
+    if (!rt) return;
+    __atomic_store_n(&rt->opacity, false, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&rt->dev->tiles, 1, __ATOMIC_ACQ_REL);
+}
+
 static void WINAPI TT_NOSP __attribute__((noinline)) rt_draw_geometry(RT *r, ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s)
 {
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
+    tt::UnwindUndo gi_u((void *)nullptr, [](void *p) { if (p) geometry_release(static_cast<GeometryImpl *>(p)); });
+    tt::UnwindUndo tile_u((void *)nullptr, draw_slot_tile_undo, /*at_end=*/true);
     RTL;
-    r->draw_geometry_locked(g, b, w, s);
+    r->draw_geometry_locked(g, b, w, s, gi_u, tile_u);
 }
 
 static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_geometry(RT *r, ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
@@ -3303,8 +3309,10 @@ static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_geometry(RT *r, ID2
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
     auto op_ = rt_pin_brush(opacity);
+    tt::UnwindUndo gi_u((void *)nullptr, [](void *p) { if (p) geometry_release(static_cast<GeometryImpl *>(p)); });
+    tt::UnwindUndo tile_u((void *)nullptr, draw_slot_tile_undo, /*at_end=*/true);
     RTL;
-    r->fill_geometry_locked(g, b, bp_.get(), opacity);
+    r->fill_geometry_locked(g, b, bp_.get(), opacity, gi_u, tile_u);
 }
 
 static void WINAPI TT_NOSP __attribute__((noinline)) rt_fill_mesh(RT *r, tt::IUnknown *mesh, ID2D1Brush *b)
@@ -4350,6 +4358,7 @@ void WINAPI DCFront::DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT
     D2D1_RECT_F dv, sv; D2D1_MATRIX_4X4_F pv;
     if (!rt_probe_opt(dst, dv, dst) || !rt_probe_opt(src, sv, src) || !rt_probe_opt(persp, pv, persp)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
+    tt::CallRefs fx_refs;
     RTL;
     if (interp > 5) { r->set_error(E_INVALIDARG); return; }
     RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
@@ -4383,7 +4392,6 @@ void WINAPI DCFront::DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT
     for (int i = 0; i < 4; i++)
         for (int j = 0; j < 4; j++)
             for (int k = 0; k < 4; k++) tot[i][j] += sd[i][k] * pm[k][j];
-    tt::CallRefs fx_refs;
     tt::IUnknown *crop_u = nullptr, *xf_u = nullptr, *op_u = nullptr;
     ID2D1Image *in_img = bmp;
     HRESULT hr = S_OK;
@@ -4630,10 +4638,10 @@ void WINAPI DCFront::DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *sty
 {
     ComPin pin(r->self);
     auto bp_ = rt_pin_brush(b);
+    tt::BoxVec<Poly> polys;
     RTL;
     RECORD(ink(ink, b, style));
     if (!r->can_draw()) return;
-    tt::BoxVec<Poly> polys;
     if (!polys.v) { r->set_error(E_OUTOFMEMORY); return; }
     HRESULT hr = ink_polys(ink, style, r->factory, r->dev_xf(), 0.2f, polys.v);
     if (FAILED(hr)) { r->set_error(hr); return; }
@@ -4644,6 +4652,7 @@ void WINAPI DCFront::DrawGradientMesh(tt::IUnknown *mesh)
 {
     ComPin self_pin(r->self);
     ComPin mesh_pin;
+    tt::BoxVec<Poly> polys;
     RTL;
     RECORD(gradient_mesh(mesh));
     if (!r->can_draw()) return;
@@ -4655,7 +4664,6 @@ void WINAPI DCFront::DrawGradientMesh(tt::IUnknown *mesh)
         if (FAILED(hr)) { r->set_error(hr); return; }
         if (pin) mesh_pin.pin(pin.get());
     }
-    tt::BoxVec<Poly> polys;
     if (!polys.v || !tt::try_vec_grow(*polys.v, 1)) { r->set_error(E_OUTOFMEMORY); return; }
     polys.v->resize(1);
     Mat m = r->dev_xf();
@@ -4722,6 +4730,26 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
         auto b = bitmap_of(bmp);
         if (b) { bm = b.get(); bm_pin.pin(static_cast<ID2D1Bitmap1 *>(bm)); }
     }
+    tt::BoxVec<Sprite> fallback_copy;
+    tt::UnwindUndo scratch_u((void *)nullptr, [](void *p) {
+        auto *rt = static_cast<RT *>(p);
+        if (!tt_unwind_ending && rt) {
+            FLock l(rt->factory);
+            rt->sprite_scratch.clear();
+            if (rt->sprite_scratch.capacity() > 4096) std::vector<Sprite>().swap(rt->sprite_scratch);
+            rt->sprite_scratch_busy = false;
+        }
+    });
+    tt::UnwindUndo xf_u((void *)nullptr, [](void *p) {
+        auto *rt = static_cast<RT *>(p);
+        if (!tt_unwind_ending && rt) {
+            FLock l(rt->factory);
+            if (!rt->sprite_saved_xfs.empty()) {
+                rt->xf = rt->sprite_saved_xfs.back();
+                rt->sprite_saved_xfs.pop_back();
+            }
+        }
+    });
     RTL;
     if (interp > 1 /* D2D1_BITMAP_INTERPOLATION_MODE_LINEAR */ || options > 1 /* D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE */) {
         r->set_error(E_INVALIDARG);
@@ -4750,7 +4778,6 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
         if (FAILED(hr)) { r->set_error(hr); return; }
     }
     const Sprite *sprites = nullptr;
-    tt::BoxVec<Sprite> fallback_copy;
     bool using_rt_scratch = false;
     /* Direct slice when FLock is never dropped during the loop (sampler cached + ST factory, or axis-aligned batch
      * that fits without hitting dev->full()); otherwise copy into RT's reusable scratch to stay safe across submit(). */
@@ -4788,25 +4815,8 @@ void WINAPI DCFront::DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n
     }
     Mat xf = r->xf;
     r->sprite_saved_xfs.push_back(xf);
-    tt::UnwindUndo scratch_u(using_rt_scratch ? r : nullptr, [](void *p) {
-        auto *rt = static_cast<RT *>(p);
-        if (!tt_unwind_ending && rt) {
-            FLock l(rt->factory);
-            rt->sprite_scratch.clear();
-            if (rt->sprite_scratch.capacity() > 4096) std::vector<Sprite>().swap(rt->sprite_scratch);
-            rt->sprite_scratch_busy = false;
-        }
-    });
-    tt::UnwindUndo xf_u(r, [](void *p) {
-        auto *rt = static_cast<RT *>(p);
-        if (!tt_unwind_ending && rt) {
-            FLock l(rt->factory);
-            if (!rt->sprite_saved_xfs.empty()) {
-                rt->xf = rt->sprite_saved_xfs.back();
-                rt->sprite_saved_xfs.pop_back();
-            }
-        }
-    });
+    if (using_rt_scratch) scratch_u.held(r);
+    xf_u.held(r);
     float kx = 96.f / bm->dpix, ky = 96.f / bm->dpiy;   /* source pixels to the bitmap's DIPs */
     bool want_clamp = (options & 1u) != 0 && interp != 0;
     for (UINT32 i = 0; i < n; i++) {
@@ -5127,6 +5137,7 @@ void WINAPI DCFront::BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2
     if (!img || mode > 25 /* D2D1_BLEND_MODE_DIVISION */ || interp > 5) { RTL; r->set_error(E_INVALIDARG); return; }
     D2D1_RECT_F lb;
     HRESULT lb_hr = this->GetImageLocalBounds(img, &lb);
+    tt::CallRefs brefs;
     RTL;
     if (r->list) { TT_FIXME("d2d1: BlendImage into a command list is not implemented\n"); r->set_error(E_NOTIMPL); return; }
     if (!r->can_draw()) return;
@@ -5143,7 +5154,6 @@ void WINAPI DCFront::BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2
     D2D1_SIZE_U size = { (UINT32)(x1 - x0), (UINT32)(y1 - y0) };
     D2D1_PIXEL_FORMAT f = { r->target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
     if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
-    tt::CallRefs brefs;
     Bitmap *dst = nullptr, *src = nullptr;
     tt::IUnknown *fx = nullptr;
     hr = bitmap_create(r->dev, size, nullptr, 0, r->target->pf, r->dpix, r->dpiy, 0, &dst);
@@ -5696,45 +5706,64 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw, const BrushSpace *s
         scratch->core.pool_max = 4;   /* its size changes with every texture */
         scratch->publish();
     }
-    ComPin self_pin(self);
-    ComPin scratch_pin(static_cast<ID2D1DeviceContext7 *>(scratch));
-    RT &s = scratch->core;
-    s.set_target(t);
-    s.outer = this;
-    s.dpix = space ? space->dpix : dpix; s.dpiy = space ? space->dpiy : dpiy; s.unit = space ? space->unit : unit;   /* for lists with pixel units */
-    s.error = S_OK;
-    s.drawing = true;
-    tt::UnwindUndo tile_guest_undo(&s, [](void *p) {
-        RT *st = (RT *)p;
-        FLock l(st->factory);
-        st->drawing = false;
-        st->set_target(nullptr);
-        st->outer = nullptr;
-    });
-    tt::UnwindUndo tile_end_undo((void *)nullptr, [](void *p) {
-        RT *st = (RT *)p;
-        if (!st) return;
-        __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
-        __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
-    }, /*at_end=*/true);
+    ContextObj *sc = scratch;
+    tt::IUnknown *self_r = self;
+    self_r->AddRef();
+    sc->AddRef();
+    HRESULT out_hr = S_OK;
     {
-        tt::NoStop ns;
-        __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
-        tile_end_undo.held(&s);
+        FUnlock unl(factory, /*defer_drain=*/true);
+        tt::UnwindUndo self_u(self_r, pin_release_v);
+        tt::UnwindUndo sc_u(static_cast<ID2D1DeviceContext7 *>(sc), pin_release_v);
+        tt::UnwindUndo tile_guest_undo((void *)nullptr, [](void *p) {
+            RT *st = (RT *)p;
+            if (!st) return;
+            FLock l(st->factory);
+            st->drawing = false;
+            st->set_target(nullptr);
+            st->outer = nullptr;
+        });
+        tt::UnwindUndo tile_end_undo((void *)nullptr, [](void *p) {
+            RT *st = (RT *)p;
+            if (!st) return;
+            __atomic_store_n(&st->drawing, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&st->outer, (RT *)nullptr, __ATOMIC_RELEASE);
+            __atomic_sub_fetch(&st->dev->tiles, 1, __ATOMIC_ACQ_REL);
+        }, /*at_end=*/true);
+        unl.drain();
+        {
+            FLock rl(factory);
+            RT &s = sc->core;
+            s.set_target(t);
+            s.outer = this;
+            s.dpix = space ? space->dpix : dpix; s.dpiy = space ? space->dpiy : dpiy; s.unit = space ? space->unit : unit;   /* for lists with pixel units */
+            s.error = S_OK;
+            s.drawing = true;
+            tile_guest_undo.held(&s);
+            {
+                tt::NoStop ns;
+                __atomic_add_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+                tile_end_undo.held(&s);
+            }
+            s.clear(nullptr);
+            draw(*sc);
+            s.set_target(nullptr);
+            tile_guest_undo.end();
+            {
+                tt::NoStop ns;
+                tile_end_undo.end();
+                __atomic_store_n(&s.drawing, false, __ATOMIC_RELEASE);
+                __atomic_store_n(&s.outer, (RT *)nullptr, __ATOMIC_RELEASE);
+                __atomic_sub_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
+            }
+            out_hr = s.error;
+        }
+        sc_u.end();
+        static_cast<ID2D1DeviceContext7 *>(sc)->Release();
+        self_u.end();
+        self_r->Release();
     }
-    s.clear(nullptr);
-    draw(*scratch);
-    s.set_target(nullptr);
-    tile_guest_undo.end();
-    {
-        tt::NoStop ns;
-        tile_end_undo.end();
-        __atomic_store_n(&s.drawing, false, __ATOMIC_RELEASE);
-        __atomic_store_n(&s.outer, (RT *)nullptr, __ATOMIC_RELEASE);
-        __atomic_sub_fetch(&dev->tiles, 1, __ATOMIC_ACQ_REL);
-    }
-    return s.error;
+    return out_hr;
 }
 HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky)
 {
@@ -5787,19 +5816,40 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush, const Br
         HRESULT hr = bitmap_create(dev, { x.n, y.n }, nullptr, 0, f, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &t);
         if (FAILED(hr)) { set_error(hr); return nullptr; }
     }
-    /* Hold t off tiles across on_texture() (which drops FLock in set_target(nullptr)) so no concurrent MT thread
+    /* Hold t off tiles across on_texture() (which drops FLock) so no concurrent MT thread
      * can evict, destroy, or steal t before we publish it back to tiles and return it to setup_brush. */
-    tt::UnwindUndo t_u(static_cast<ID2D1Bitmap1 *>(t), pin_release_v);
+    tt::IUnknown *self_r = self;
+    self_r->AddRef();
+    ID2D1Image *img = c.img;
+    img->AddRef();
     UINT32 u = space ? space->unit : unit;
     float dx = space ? space->dpix : dpix, dy = space ? space->dpiy : dpiy;
-    HRESULT hr = on_texture(t, [&](ContextObj &s) {
-        bool px = u == D2D1_UNIT_MODE_PIXELS;
-        double ux = px ? 1 : 96 / dx, uy = px ? 1 : 96 / dy;
-        s.core.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-c.src.left * x.k - x.first) * ux), (float)((-c.src.top * y.k - y.first) * uy) };
-        s.DrawImage(c.img, nullptr, nullptr, c.interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    }, space);
-    t_u.end();
-    if (FAILED(hr)) { pin_release(static_cast<ID2D1Bitmap1 *>(t)); set_error(hr); return nullptr; }
+    D2D1_RECT_F src_r = c.src;
+    UINT32 interp = c.interp;
+    HRESULT hr = S_OK;
+    {
+        FUnlock unl(factory, /*defer_drain=*/true);
+        tt::UnwindUndo self_u(self_r, pin_release_v);
+        tt::UnwindUndo img_u(img, pin_release_v);
+        tt::UnwindUndo t_u(static_cast<ID2D1Bitmap1 *>(t), pin_release_v);
+        unl.drain();
+        {
+            FLock rl(factory);
+            hr = on_texture(t, [&](ContextObj &s) {
+                bool px = u == D2D1_UNIT_MODE_PIXELS;
+                double ux = px ? 1 : 96 / dx, uy = px ? 1 : 96 / dy;
+                s.core.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-src_r.left * x.k - x.first) * ux), (float)((-src_r.top * y.k - y.first) * uy) };
+                s.DrawImage(img, nullptr, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            }, space);
+        }
+        t_u.end();
+        if (FAILED(hr)) static_cast<ID2D1Bitmap1 *>(t)->Release();
+        img_u.end();
+        img->Release();
+        self_u.end();
+        self_r->Release();
+    }
+    if (FAILED(hr)) { set_error(hr); return nullptr; }
     uint64_t tb = tile_bytes(t);
     tile_trim(tb, TILE_CACHE_MAX);
     if (!tt::try_vec_grow(tiles, tiles.size() + 1u)) {

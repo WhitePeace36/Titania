@@ -2226,6 +2226,8 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
+        tt::BoxVec<IBaseFilter_ *> visited;
+        tt::BoxVec<GUID> visited_clsids;
         UnwindLock l(lock_);
         if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         PIN_DIRECTION d;
@@ -2234,8 +2236,6 @@ public:
         if (qhr < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
         if (is_connected(out)) return VFW_E_ALREADY_CONNECTED;
         RenderResult r;
-        tt::BoxVec<IBaseFilter_ *> visited;
-        tt::BoxVec<GUID> visited_clsids;
         if (!visited.v || !visited_clsids.v) return E_OUTOFMEMORY;
         render_pin(out, &r, *visited.v, *visited_clsids.v, refs);
         return result_of(r);
@@ -2249,9 +2249,9 @@ public:
         tt::CallRefs frefs;
         AddRef();
         frefs.hold(this);
+        tt::BoxVec<FilterBox *> snap;
         UnwindLock l(lock_);
         IBaseFilter_ *self = pin_filter(pin);
-        tt::BoxVec<FilterBox *> snap;
         if (!snap.v || !tt::try_vec_grow(*snap.v, filters_.size())) return E_OUTOFMEMORY;
         for (auto &e : filters_) {
             if (e.box && e.f != self) {
@@ -2508,6 +2508,8 @@ public:
         tt::CallRefs refs;
         AddRef();
         refs.hold(this);
+        tt::BoxVec<IBaseFilter_ *> visited;
+        tt::BoxVec<GUID> visited_clsids;
         IBaseFilter_ *src = nullptr;
         HRESULT hr;
         {
@@ -2517,8 +2519,6 @@ public:
             if (hr < 0) return (hr == (HRESULT)0x80070002u || hr == (HRESULT)0x80070003u) ? VFW_E_NOT_FOUND : hr;
             refs.hold(src, release_com_safe_undo);
             RenderResult r;
-            tt::BoxVec<IBaseFilter_ *> visited;
-            tt::BoxVec<GUID> visited_clsids;
             if (!visited.v || !visited_clsids.v) { disconnect_all(src); RemoveFilter(src); return E_OUTOFMEMORY; }
             render_outputs(src, &r, *visited.v, *visited_clsids.v, refs);
             hr = result_of(r);

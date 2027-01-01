@@ -229,6 +229,8 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     if (reserved || !cb) return ST_INVALID_PARAMETER;
     if (!tt_code_callable((const void *)cb)) return ST_ACCESS_VIOLATION;
     ldr_enum_drain_retired();
+    tt::UnwindUndo w_seh((void *)nullptr, [](void *p) { if (p) ldr_enum_drain_retired(); }, /*at_end=*/false);
+    tt::UnwindUndo w_end((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
     tt::LoaderUnwindLock l;   /* (bug: an exception that left cb kept the lock, every other thread's next loader call hung) */
     uint8_t *peb = tt_current_peb();
     void *ldr_raw = nullptr;
@@ -237,8 +239,6 @@ static WINAPI NTSTATUS tt_LdrEnumerateLoadedModules(void *reserved, void (WINAPI
     /* Pin dynamic modules before invoking cb so re-entrant FreeLibrary inside cb cannot free LDR_DATA_TABLE_ENTRY mid-walk. */
     ldr_enum_walk *w = new (std::nothrow) ldr_enum_walk{ {}, {}, tt_loader::module_releases, false, false, nullptr };
     if (!w) return ST_NO_MEMORY;
-    tt::UnwindUndo w_seh((void *)nullptr, [](void *p) { if (p) ldr_enum_drain_retired(); }, /*at_end=*/false);
-    tt::UnwindUndo w_end((void *)nullptr, ldr_enum_retire_at_end, /*at_end=*/true);
     {
         tt::NoStop ns;
         __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* release_walk: over */

@@ -33,6 +33,7 @@
 #include "util/fd_pass.h"
 #include "util/keep_errno.h"
 #include "util/guest_probe.h"
+#include "util/unflocked_mmap.h"
 #include "util/nosuspend.h"
 #include "util/retire_obj.h"
 #include "util/retire_drain.h"
@@ -967,7 +968,7 @@ ns *ns_open(const std::string &base, bool create)
             close(fd);
             return NULL;
         }
-        void *m = mmap(NULL, sizeof(ns_page_ext), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void *m = tt::mmap_unflocked(fd, sizeof(ns_page_ext), PROT_READ | PROT_WRITE);
         lk(fd, F_OFD_SETLK, F_UNLCK, 0);
         tt_nosuspend_leave();
         if (m == MAP_FAILED) { close(fd); return NULL; }
@@ -7753,6 +7754,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 static BOOL wait_named_pipe_impl(const WCHAR *wname, DWORD timeout, bool use_default)
 {
     tt::U8 u(wname);
+    if (wname && !u.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     const char *name = u.c_str() ? strip_prefix(u) : NULL;
     if (!name) {
         if (pipe_dbg_budget(161)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) bad name -> err=161\n", u.c_str() ? u.c_str() : "", (unsigned)timeout); errno = se; }

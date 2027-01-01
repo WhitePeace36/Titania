@@ -880,7 +880,7 @@ static void fl_wait_end(tt_flocks *l, fl_kwait &w, uint64_t off, uint64_t len, i
     if (!w.excl) {   /* unlocked, not only closed: a child before its exec has the description too */
         struct flock fl = {};
         fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET;
-        fcntl(w.fd, F_OFD_SETLK, &fl);
+        while (fcntl(w.fd, F_OFD_SETLK, &fl) < 0 && errno == EINTR) {}
     }
     close(w.fd);
     w.fd = -1;
@@ -1459,7 +1459,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
                     if (!w->kw.excl) {
                         struct flock fl = {};
                         fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET;
-                        fcntl(w->kw.fd, F_OFD_SETLK, &fl);
+                        while (fcntl(w->kw.fd, F_OFD_SETLK, &fl) < 0 && errno == EINTR) {}
                     }
                     close(w->kw.fd);
                     w->kw.fd = -1;

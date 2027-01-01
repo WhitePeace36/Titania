@@ -366,7 +366,7 @@ struct StageLock {
         if (!p) return;
         tt::KeepErrno ke;
         int f = (int)(intptr_t)p - 1;
-        flock(f, LOCK_UN);
+        while (flock(f, LOCK_UN) < 0 && errno == EINTR) {}
         close(f);
     }
     tt::UnwindUndo gate_undo_;
@@ -398,7 +398,7 @@ struct StageLock {
         if (fd >= 0) {
             tt::NoStop ns;
             fd_undo_.end();
-            flock(fd, LOCK_UN);
+            while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
             close(fd);
             fd = -1;
         }

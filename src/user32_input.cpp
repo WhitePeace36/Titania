@@ -6,6 +6,7 @@
 #include "util/byte_lock.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
+#include "util/unflocked_mmap.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -1038,7 +1039,7 @@ static void shm_inp_init_once(void)
     int fd = tt_session_shm_name(name, sizeof name, "u32input5", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd < 0) { __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     if (!tt_fd_fill(fd, sizeof(shm_input_state))) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
-    void *p = mmap(nullptr, sizeof(shm_input_state), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *p = tt::mmap_unflocked(fd, sizeof(shm_input_state), PROT_READ | PROT_WRITE);
     if (p == MAP_FAILED) { close(fd); __atomic_store_n(&shm_inp_ptr, &shm_inp_fallback, __ATOMIC_RELEASE); return; }
     shm_input_state *t = (shm_input_state *)p;
     /* Take an independent OFD lock (separate from tt_session_shm_open's flock(LOCK_SH)):

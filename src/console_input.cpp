@@ -1047,17 +1047,16 @@ bool pump_locked(Read *r, bool there = false)   /* there: tt_tty_look said so al
     return !cancelled;
 }
 /* r's data, waiting for it. qlock held (not across the wait). false: *err */
-bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
+bool read_wait(Read *r, tt::UnwindUndo &undo, tt::UnwindUndo &sio_undo, DWORD *err)
 {
     if (!r->text) reads_keys = true;
     if (r->attempt()) return true;
-    tt::UnwindUndo sio_undo(nullptr, read_sio_undo, /*at_end=*/false);
     r->sio = new (std::nothrow) tt_sio_on(r->obj);
     if (!r->sio) { *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
     sio_undo.held(r);
     r->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (r->efd < 0) {
-        sio_undo.end();
+        sio_undo.held(nullptr);
         tt_sio_on *s = r->sio;
         r->sio = nullptr;
         delete s;
@@ -1084,7 +1083,7 @@ bool read_wait(Read *r, tt::UnwindUndo &undo, DWORD *err)
         readers_unlink(r);
         r->refs--;
     }
-    sio_undo.end();
+    sio_undo.held(nullptr);
     tt_sio_on *s = r->sio;
     r->sio = nullptr;
     delete s;
@@ -1373,13 +1372,14 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
         else if (bad) err = ERROR_NOACCESS;
         else {
             tt::UnwindUndo r_undo(nullptr, read_undo, true);
+            tt::UnwindUndo sio_undo(nullptr, read_sio_undo, /*at_end=*/false);
             QueueLock l;
             if (remove) {
                 auto *r = new (std::nothrow) EventRead(n, ansi);
                 if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
                 else {
                     r->obj = obj;
-                    if (read_wait(r, r_undo, &err) && !r->out.n) err = ERROR_INVALID_HANDLE;   /* the terminal was closed: as in every later call (bug: it waited for ever) */
+                    if (read_wait(r, r_undo, sio_undo, &err) && !r->out.n) err = ERROR_INVALID_HANDLE;   /* the terminal was closed: as in every later call (bug: it waited for ever) */
                     out = std::move(r->out);
                     delete r;
                 }
@@ -1684,9 +1684,9 @@ struct TextRead : Read {
         if (line_rem.empty() && ended && !headless()) { line_rem.swap(line_cur); line_init = 0; return true; }
         return !line_rem.empty();
     }
-    bool run(tt::UnwindUndo &undo, DWORD *err)
+    bool run(tt::UnwindUndo &undo, tt::UnwindUndo &sio_undo, DWORD *err)
     {
-        if (read_wait(this, undo, err)) return true;
+        if (read_wait(this, undo, sio_undo, err)) return true;
         /* what was typed stays for the next read. On purpose: conhost goes on with the cancelled read, which swallows the next
          * line (sweep148 con2.cancelled_line_read.*) */
         if (mode & ENABLE_LINE_INPUT) {
@@ -1763,12 +1763,13 @@ ssize_t tt_console_read_bytes(tt_object *o, void *buf, DWORD n, bool file)
     DWORD err = 0;
     {
         tt::UnwindUndo r_undo(nullptr, read_undo, true);
+        tt::UnwindUndo sio_undo(nullptr, read_sio_undo, /*at_end=*/false);
         QueueLock l;
         auto *r = new (std::nothrow) ByteRead(n);
         if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
         else {
             r->obj = o;
-            r->run(r_undo, &err);
+            r->run(r_undo, sio_undo, &err);
             s = std::move(r->out);
             delete r;
         }
@@ -1870,6 +1871,7 @@ int64_t tt_console_getch(bool wide, bool look)
 {
     if (!tt_console_attached()) return -2;
     tt::UnwindUndo r_undo(nullptr, read_undo, true);
+    tt::UnwindUndo sio_undo(nullptr, read_sio_undo, /*at_end=*/false);
     QueueLock l;
     if (headless() && q_empty() && ansi_rem.empty()) return -2;
     auto has_key = [](const INPUT_RECORD_ &r) { return r.EventType == KEY_EVENT && r.Event.Key.bKeyDown && (r.Event.Key.uChar.UnicodeChar || key_codes(r.Event.Key)); };
@@ -1903,7 +1905,7 @@ int64_t tt_console_getch(bool wide, bool look)
         DWORD err = 0;
         auto *r = new (std::nothrow) EventRead(1, !wide);
         if (!r) return -1;
-        bool ok = read_wait(r, r_undo, &err);
+        bool ok = read_wait(r, r_undo, sio_undo, &err);
         Records one = std::move(r->out);
         delete r;
         if (!ok || !one.n) return -1;
@@ -2057,13 +2059,14 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
     DWORD err = 0, state = 0;
     {
         tt::UnwindUndo r_undo(nullptr, read_undo, true);
+        tt::UnwindUndo sio_undo(nullptr, read_sio_undo, /*at_end=*/false);
         QueueLock l;
         auto *r = new (std::nothrow) WideRead(n, crc.dwCtrlWakeupMask);
         if (!r) { err = ERROR_NOT_ENOUGH_MEMORY; }
         else {
             r->obj = o.get();
             if ((r->mode & ENABLE_LINE_INPUT) && line_rem.empty() && line_cur.empty()) { line_init = init.size(); line_cur = std::move(init); }
-            r->run(r_undo, &err);
+            r->run(r_undo, sio_undo, &err);
             state = r->wake.state;
             out = std::move(r->out);
             delete r;

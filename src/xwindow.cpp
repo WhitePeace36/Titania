@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/unflocked_mmap.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <new>
@@ -235,7 +236,7 @@ static WINAPI __attribute__((noinline, cold)) bool table_ready_slow()
                 }
                 if (fd >= 0) {
                     tt_nosuspend_enter();
-                    p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the table is in use) */
+                    p = tt::mmap_unflocked(fd, size, PROT_READ | PROT_WRITE);   /* (fd stays open: its flock says the table is in use) */
                     if (p != MAP_FAILED) map_undo.held(p);
                     tt_nosuspend_leave();
                 }
@@ -2744,7 +2745,7 @@ static WINAPI __attribute__((noinline, cold)) bool wev_ready_slow()
         struct stat st;
         if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
             tt_fd_fill(fd, 4096))
-            p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the page is in use) */
+            p = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE);   /* (fd stays open: its flock says the page is in use) */
         if (fd >= 0 && p == MAP_FAILED) close(fd);
     }
     if (p == MAP_FAILED) { __atomic_store_n(&wev_state, -1, __ATOMIC_RELEASE); return false; }

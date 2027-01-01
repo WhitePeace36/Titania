@@ -30,6 +30,7 @@
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/unwind_undo.h"
+#include "util/unflocked_mmap.h"
 #include "nls.h"
 bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <errno.h>
@@ -491,7 +492,7 @@ static WINAPI __attribute__((noinline, cold)) shared_file *shared_map_slow()
         }
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size)) {
-            p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            p = tt::mmap_unflocked(fd, size, PROT_READ | PROT_WRITE);
             if (p != MAP_FAILED) {
                 tt::ScopedLock l(shared_init_lock);
                 shared_init_map = p;

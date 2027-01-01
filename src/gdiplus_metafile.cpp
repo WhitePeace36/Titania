@@ -2378,11 +2378,12 @@ static void unwind_enumerate(void *p)
     if (play_depth.get() >= 16) return GenericError;
     GpPointF ldst[3] = { dst[0], dst[1], dst[2] };
     GpRectF lsrc = *src;
-    GP_LOCK(g);
     int saved_depth = 0;
     tt::UnwindUndo depth_undo(
         [&] { return (void *)(uintptr_t)(saved_depth = play_depth.get()); },
         [](void *p) { play_depth.set((int)(uintptr_t)p); });
+    tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
+    GP_LOCK(g);
     struct DepthGuard {
         int saved; tt::UnwindUndo &u;
         DepthGuard(int s, tt::UnwindUndo &uu) : saved(s), u(uu) { play_depth.set(s + 1); }
@@ -2398,7 +2399,6 @@ static void unwind_enumerate(void *p)
     if (hsize < 88 || hsize > n) { tt_heap_free(bits); return GenericError; }
     bool is_ep = (m->hdr.Type == MetafileTypeEmfPlusOnly || m->hdr.Type == MetafileTypeEmfPlusDual);
     bool gdi_active = !is_ep;
-    tt::UnwindUndo enum_undo(nullptr, unwind_enumerate);
     bool expected = false;
     if (!__atomic_compare_exchange_n(&m->enumerating, &expected, true, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         tt_heap_free(bits);

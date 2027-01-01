@@ -25,6 +25,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/unflocked_mmap.h"
 #include <png.h>
 #include <algorithm>
 #include <atomic>
@@ -380,7 +381,7 @@ static void shm_cur_init_once(void)
         constexpr size_t base_sz = sizeof(shm_cursor_table) + SHM_PROC_INIT * sizeof(shm_proc_slot);
         size_t map_sz = (uint64_t)st.st_size > (uint64_t)base_sz ? (size_t)st.st_size : base_sz;
         if ((uint64_t)st.st_size < (uint64_t)map_sz && !tt_fd_fill(fd, map_sz)) return;
-        void *p = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void *p = tt::mmap_unflocked(fd, map_sz, PROT_READ | PROT_WRITE);
         if (p == MAP_FAILED) return;
         shm_cursor_table *t = (shm_cursor_table *)p;
         uint32_t expected = 0;
@@ -414,7 +415,7 @@ static void shm_cur_init_once(void)
                 size_t new_sz = sizeof(shm_cursor_table) + new_cap * sizeof(shm_proc_slot);
                 munmap(p, map_sz);
                 if (tt_fd_fill(fd, new_sz)) {
-                    p = mmap(nullptr, new_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    p = tt::mmap_unflocked(fd, new_sz, PROT_READ | PROT_WRITE);
                     if (p != MAP_FAILED) {
                         map_sz = new_sz;
                         t = (shm_cursor_table *)p;

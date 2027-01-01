@@ -545,6 +545,7 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
     ContextState *st = tt::try_alloc_probe(sizeof(ContextState) + q_chunk + 16u * sizeof(void *))
         ? new (std::nothrow) ContextState() : nullptr;
     if (!st) return nullptr;
+    HCTX h = nullptr;
     {
         tt::ScopedLock lk(g_wt_mu);
         if (!tt::try_vec_grow(g_contexts, g_contexts.size() + 1)) {
@@ -552,7 +553,8 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
             delete st;
             return nullptr;
         }
-        st->handle = (HCTX)(uintptr_t)(g_next_hctx++);
+        h = (HCTX)(uintptr_t)(g_next_hctx++);
+        st->handle = h;
         st->owner = hWnd;
         st->ctx = *lc;
         if (st->ctx.lcMsgBase == 0) st->ctx.lcMsgBase = WT_DEFBASE;
@@ -562,7 +564,7 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
         st->queue_cap = 50;
         g_contexts.push_back(st);
     }
-    return st->handle;
+    return h;
 }
 
 } // namespace tt_wintab

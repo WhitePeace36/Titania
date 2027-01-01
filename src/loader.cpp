@@ -13547,8 +13547,8 @@ static void process_attach_hooked_qip_run(void *)
     tt_actctx_thread_init();   /* the first thread */
     tt_undo_left();
     {
-        tt::LoaderUnwindLock lk;
         tt::UnwindUndo sf_undo((void *)nullptr, undo_snap_frame);
+        tt::LoaderUnwindLock lk;
         /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
          * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
         tls_snap_frame *sf = new (std::nothrow) tls_snap_frame;
@@ -13654,8 +13654,8 @@ static size_t ldr_walk_cap_locked()
     else tt_actctx_thread_ends();
     tt_undo_left();
     {
-        tt::LoaderUnwindLock lk;
         tt::UnwindUndo sf_undo((void *)nullptr, undo_snap_frame);
+        tt::LoaderUnwindLock lk;
         /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
          * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.
          * Walk PEB->Ldr->InInitializationOrderModuleList forward for DLL_THREAD_ATTACH and reverse for

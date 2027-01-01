@@ -38,6 +38,7 @@
 #include "util/host_name.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
+#include "util/unflocked_mmap.h"
 #include "util/io_threads.h"
 #include "util/k32_alloc.h"
 #include "util/owned_calls.h"
@@ -968,7 +969,7 @@ int get_clip_shm_fd(ClipShmGate &sl)
         const bool locked = st.st_size < (off_t)sizeof(ShmClipHdr) && sl.lock_ofd(fd, F_WRLCK);   /* (another process may write its first data) */
         const bool filled = tt_fd_fill(fd, sizeof(ShmClipHdr));
         if (locked) sl.unlock_ofd(fd);
-        void *p = filled ? mmap(nullptr, sizeof(ShmClipHdr), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+        void *p = filled ? tt::mmap_unflocked(fd, sizeof(ShmClipHdr), PROT_READ) : MAP_FAILED;
         if (p != MAP_FAILED) __atomic_store_n(&clip_shm_page, (const ShmClipHdr *)p, __ATOMIC_RELEASE);
     }
     return clip_shm_fd;
@@ -2222,12 +2223,24 @@ static void render_tid_undo_fn(void *p)
         if ((uintptr_t)clip_render_tids[i] == tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
 }
 static void render_flag_undo_fn(void *p) { if (p && !tt_unwind_ending) in_render_format.set(false); }
+static void rpid_undo_fn(void *p)
+{
+    uintptr_t v = (uintptr_t)p;
+    if (!v) return;
+    uint32_t prev = (uint32_t)((v - 1u) & 0xFFFFFFFFu);
+    shm_update_hdr([&](ShmClipHdr &hdr) { hdr.render_pid = prev; });
+}
+struct GetUndos {
+    tt::UnwindUndo &tid;
+    tt::UnwindUndo &flag;
+    tt::UnwindUndo &rpid;
+};
 /* formats derived from others: text from text, images from images */
-HANDLE synthesize(UINT want);
-HANDLE get(UINT fmt)
+HANDLE synthesize(UINT want, GetUndos &gu);
+HANDLE get(UINT fmt, GetUndos &gu)
 {
     clip_entry *e = find(fmt);
-    if (e && e->synthesized && !e->data) return synthesize(fmt);
+    if (e && e->synthesized && !e->data) return synthesize(fmt, gu);
     if (e) {
         if (!e->data && !e->mime.empty()) {
             std::string mime = e->mime;
@@ -2244,25 +2257,17 @@ HANDLE get(UINT fmt)
                 clip_get_oom = true;
                 return nullptr;
             }
-            tt::UnwindUndo render_tid_undo((void *)nullptr, render_tid_undo_fn, /*at_end=*/true);
-            tt::UnwindUndo render_flag_undo((void *)nullptr, render_flag_undo_fn);
             if (!remote) {
                 clip_render_tids.push_back(owner_tid);
-                render_tid_undo.held((void *)(uintptr_t)owner_tid);
+                gu.tid.held((void *)(uintptr_t)owner_tid);
             }
             in_render_format.set(true);
-            render_flag_undo.held((void *)1);
+            gu.flag.held((void *)1);
             pthread_mutex_unlock(&clip_lock);
             uint32_t prev_rpid = 0;
-            tt::UnwindUndo rpid_undo((void *)nullptr, [](void *p) {
-                uintptr_t v = (uintptr_t)p;
-                if (!v) return;
-                uint32_t prev = (uint32_t)((v - 1u) & 0xFFFFFFFFu);
-                shm_update_hdr([&](ShmClipHdr &hdr) { hdr.render_pid = prev; });
-            });
             if (remote) {
                 shm_update_hdr([&](ShmClipHdr &hdr) { prev_rpid = hdr.render_pid; hdr.render_pid = (uint32_t)xpid; });
-                rpid_undo.held((void *)(uintptr_t)(prev_rpid + 1u));
+                gu.rpid.held((void *)(uintptr_t)(prev_rpid + 1u));
             }
             struct RenderArg { HWND owner; UINT fmt; } ra = { owner, fmt };
             DWORD code = 0;
@@ -2270,13 +2275,13 @@ HANDLE get(UINT fmt)
                 RenderArg *r = (RenderArg *)a;
                 U32("SendMessageW", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))(r->owner, 0x0305 /* WM_RENDERFORMAT */, r->fmt, 0);
             }, &ra, nullptr, nullptr, &code);
-            rpid_undo.back();
-            rpid_undo.end();
+            gu.rpid.back();
+            gu.rpid.held(nullptr);
             if (remote) shm_update_hdr([&](ShmClipHdr &hdr) { hdr.render_pid = prev_rpid; });
             pthread_mutex_lock(&clip_lock);
-            render_flag_undo.end();
+            gu.flag.held(nullptr);
             in_render_format.set(false);
-            render_tid_undo.end();
+            gu.tid.held(nullptr);
             if (!remote) {
                 for (size_t i = clip_render_tids.size(); i-- > 0;)
                     if (clip_render_tids[i] == owner_tid) { clip_render_tids[i] = clip_render_tids.back(); clip_render_tids.pop_back(); break; }
@@ -2287,9 +2292,9 @@ HANDLE get(UINT fmt)
         }
         return e ? e->data : nullptr;
     }
-    return synthesize(fmt);
+    return synthesize(fmt, gu);
 }
-HANDLE synthesize(UINT want)
+HANDLE synthesize(UINT want, GetUndos &gu)
 {
     if (!clip_synth_ready && !find(want)) return nullptr;   /* a slot from the last CloseClipboard stays renderable */
     HANDLE out = nullptr;
@@ -2305,7 +2310,7 @@ HANDLE synthesize(UINT want)
         auto m2w = K32("MultiByteToWideChar", int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
         for (UINT from : order) {
             if (from == want || !real(from)) continue;
-            HANDLE src = get(from);
+            HANDLE src = get(from, gu);
             void *sp = src ? global_lock(src) : nullptr;
             if (!sp) continue;
             size_t sn = global_size(src);
@@ -2371,9 +2376,9 @@ HANDLE synthesize(UINT want)
     } else if (is_image(want)) {
         SharedBytes dib;
         bool from_v5 = false;
-        if (real(CF_DIB) && want != CF_DIB) dib = global_bytes_try(get(CF_DIB));
-        else if (real(CF_DIBV5) && want != CF_DIBV5) { dib = global_bytes_try(get(CF_DIBV5)); from_v5 = true; }
-        else if (real(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP));
+        if (real(CF_DIB) && want != CF_DIB) dib = global_bytes_try(get(CF_DIB, gu));
+        else if (real(CF_DIBV5) && want != CF_DIBV5) { dib = global_bytes_try(get(CF_DIBV5, gu)); from_v5 = true; }
+        else if (real(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP, gu));
         if (dib.empty()) return nullptr;
         if (want == CF_BITMAP) out = bitmap_of_dib(dib.data(), dib.size());
         else if (want == CF_DIB) {
@@ -2404,7 +2409,7 @@ HANDLE synthesize(UINT want)
             free(px);
         }
     } else if (want == CF_METAFILEPICT && real(CF_ENHMETAFILE)) {
-        HANDLE hemf = get(CF_ENHMETAFILE);
+        HANDLE hemf = get(CF_ENHMETAFILE, gu);
         if (!hemf) return nullptr;
         auto gwmf = G32("GetWinMetaFileBits", UINT (WINAPI *)(HANDLE, UINT, BYTE *, int, HDC));
         auto smf = G32("SetMetaFileBitsEx", HANDLE (WINAPI *)(UINT, const void *));
@@ -2434,7 +2439,7 @@ HANDLE synthesize(UINT want)
         }
         U32("ReleaseDC", int (WINAPI *)(HWND, HDC))(nullptr, dc);
     } else if (want == CF_ENHMETAFILE && real(CF_METAFILEPICT)) {
-        HANDLE hmfp = get(CF_METAFILEPICT);
+        HANDLE hmfp = get(CF_METAFILEPICT, gu);
         if (!hmfp) return nullptr;
         METAFILEPICT_ mp{};
         bool ok = false;
@@ -2710,13 +2715,17 @@ void render_delayed(void *p)
     if (!j) return;
     export_item x{ j->mime, 0, SharedBytes(), false, std::string() };
     tt_undo_left();
+    tt::UnwindUndo render_tid_undo((void *)nullptr, render_tid_undo_fn, /*at_end=*/true);
+    tt::UnwindUndo render_flag_undo((void *)nullptr, render_flag_undo_fn);
+    tt::UnwindUndo rpid_undo((void *)nullptr, rpid_undo_fn);
+    GetUndos gu{ render_tid_undo, render_flag_undo, rpid_undo };
     {
         tt::ScopedLock l(clip_lock);
         if (j->gen == export_gen) {
             bool found = false;
             for (export_item &e : exports) if (e.mime == j->mime) { x = e; found = true; break; }
             if (found && x.fmt) {
-                HANDLE h = get(x.fmt);
+                HANDLE h = get(x.fmt, gu);
                 UINT as;
                 if (h && j->gen == export_gen) { x.raw = raw_of(x.fmt, &as); x.fmt = as; }
             }
@@ -3494,12 +3503,16 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
 static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
 {
     tt_undo_left();
+    tt::UnwindUndo render_tid_undo((void *)nullptr, render_tid_undo_fn, /*at_end=*/true);
+    tt::UnwindUndo render_flag_undo((void *)nullptr, render_flag_undo_fn);
+    tt::UnwindUndo rpid_undo((void *)nullptr, rpid_undo_fn);
+    GetUndos gu{ render_tid_undo, render_flag_undo, rpid_undo };
     tt::ScopedLock l(clip_lock);
     DWORD me = cur_tid();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }
     sync_shm_clip(true, false);
     clip_get_oom = false;
-    HANDLE h = get(fmt);
+    HANDLE h = get(fmt, gu);
     if (!h) tt_set_last_error(clip_get_oom ? ERROR_NOT_ENOUGH_MEMORY : 1168 /* ERROR_NOT_FOUND */);
     return h;
 }

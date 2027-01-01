@@ -12,6 +12,7 @@
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/unflocked_mmap.h"
 #include "util/win_id.h"
 #include "nls.h"
 #include <limits.h>
@@ -625,7 +626,7 @@ static bool disp_shm_remap_locked(size_t min_slots)
         (uint64_t)st.st_size <= (uint64_t)SIZE_MAX)
         bytes = (size_t)st.st_size;
     if (!tt_fd_fill(disp_shm_fd, bytes)) return false;
-    void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, disp_shm_fd, 0);
+    void *p = tt::mmap_unflocked(disp_shm_fd, bytes, PROT_READ | PROT_WRITE);
     if (p == MAP_FAILED) return false;
     if (disp_shm_base) munmap(disp_shm_base, disp_shm_map_bytes);
     disp_shm_base = static_cast<uint8_t *>(p);
@@ -655,7 +656,7 @@ static void disp_shm_init_locked(void)
                         } else if (__atomic_load_n(&hdr->seq, __ATOMIC_RELAXED) == 0) {
                             __atomic_store_n(&hdr->seq, 2ull, __ATOMIC_RELEASE);
                         }
-                        void *hp = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+                        void *hp = tt::mmap_unflocked(fd, 4096, PROT_READ);
                         if (hp != MAP_FAILED)
                             __atomic_store_n(&disp_shm_hdr, static_cast<const disp_shm_table *>(hp), __ATOMIC_RELEASE);
                         disp_shm_flock(fd, F_UNLCK);

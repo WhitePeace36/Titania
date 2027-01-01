@@ -27,6 +27,7 @@
 #include "util/code_ptr.h"
 #include "util/win_id.h"
 #include "util/guest_copy.h"
+#include "util/unflocked_mmap.h"
 #include "util/io_threads.h"
 #include "util/plain_lock.h"
 #include "util/retire_drain.h"
@@ -176,7 +177,7 @@ page *map_page()
     if (fd >= 0) {
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, sizeof(page)))
-            p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            p = tt::mmap_unflocked(fd, sizeof(page), PROT_READ | PROT_WRITE);
         if (p == MAP_FAILED) { close(fd); fd = -1; }   /* (else open for good: its flock says the page is in use, xwindow.cpp's sweep) */
     }
     if (p != MAP_FAILED) {

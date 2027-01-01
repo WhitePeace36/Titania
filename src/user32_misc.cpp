@@ -11,6 +11,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
+#include "util/unflocked_mmap.h"
 #include "util/handle_rights.h"
 #include "util/host_clock.h"
 #include "util/muldiv64.h"
@@ -228,7 +229,7 @@ fg_ctrl_shm *fg_ctrl_map(void)
     if (fd >= 0) {
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, 4096))
-            m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            m = tt::mmap_unflocked(fd, 4096, PROT_READ | PROT_WRITE);
         if (m == MAP_FAILED) { close(fd); fd = -1; }
     }
     if (m != MAP_FAILED) {
