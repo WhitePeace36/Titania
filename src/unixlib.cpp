@@ -324,14 +324,14 @@ void record_shim(void *h)
         tt_syscall_get_dispatch_tables(&nt_tbl, &nt_cnt, &w32_tbl, &w32_cnt, &instr_fn, &raw_nt, &raw_w32);
         init_sc(nt_tbl, nt_cnt, w32_tbl, w32_cnt, instr_fn, raw_nt, raw_w32, (void *)unixlib_ensure_teb);
     }
-    if (auto get_sdt = (void *(*)(void))dlsym(h, "__tt_get_syscall_table")) {
-        if (void *sdt = get_sdt())
-            tt_syscall_set_wine_sdt(sdt);
-    }
     auto reg_w32 = (ntdll_reg_w32_sdt_fn)dlsym(h, "__tt_register_win32u_sdt");
     __atomic_store_n(&shim_reg_w32_sdt_fn, reg_w32, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (reg_w32 && tt_win32u_sdt_registered()) reg_w32();
+    if (auto get_sdt = (void *(*)(void))dlsym(h, "__tt_get_syscall_table")) {
+        if (void *sdt = get_sdt())
+            tt_syscall_set_wine_sdt(sdt);
+    }
     if (auto set_disp = (void (*)(void *))dlsym(h, "__tt_set_syscall_dispatcher")) {
         set_disp((void *)tt_syscall_fast_dispatch);
         if (void *disp = dlsym(h, "__wine_syscall_dispatcher")) {

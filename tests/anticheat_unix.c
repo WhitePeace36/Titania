@@ -1049,8 +1049,17 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                             sdt1_empty_ok = (!st1 && lim1 == 0 && !at1) ? 1 : 0;
                             uintptr_t lim0 = *(const uintptr_t *)(teb370 + 0x10);
                             const uint8_t *at0 = *(const uint8_t *const *)(teb370 + 0x18);
-                            if (at0 && lim0 > 0x28u && at0[0x0f] == 8u && at0[0x18] == 48u && at0[0x28] == 80u)
+                            if (at0 && lim0 > 0x28u && at0[0x0f] == 8u && at0[0x18] == 48u && at0[0x28] == 80u) {
                                 arg_mul8_ok = 1;
+                                void *nh = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;
+                                if (nh) {
+                                    unsigned int (*add_sdt)(void *, void *, unsigned int, void *, unsigned int) =
+                                        (unsigned int (*)(void *, void *, unsigned int, void *, unsigned int))dlsym(nh, "KeAddSystemServiceTable");
+                                    if (!add_sdt || add_sdt(*(void **)teb370, NULL, 1u, NULL, 2u) != 0u)
+                                        arg_mul8_ok = 0;
+                                    dlclose(nh);
+                                }
+                            }
                         }
                         uint8_t *nt = v19_find_ldr_base(gs, "ntdll.dll");
                         uint8_t *kued = nt ? find_export_named(nt, "KiUserExceptionDispatcher") : NULL;

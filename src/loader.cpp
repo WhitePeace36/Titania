@@ -7432,7 +7432,13 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
              (dl > 3 && dl < sizeof lname && !strcasecmp(dll + dl - 3, ".ax")))
         for (size_t i = 0; i < dl; i++) lname[i] = (char)tt_ascii_tolower((unsigned char)dll[i]);
     if (!lname[0]) return 0;
-    if (!strcmp(lname, "win32u")) tt_win32u_init();
+    if (!strcmp(lname, "win32u")) {
+        tt_win32u_init();
+#ifdef __x86_64__
+        extern void tt_win32u_register_sdt(void);
+        tt_win32u_register_sdt();
+#endif
+    }
     uint32_t rsrc_sz = (nt->OptionalHeader.NumberOfRvaAndSizes > DIR_RESOURCE &&
                         nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size <= size)
                        ? nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size : 0;

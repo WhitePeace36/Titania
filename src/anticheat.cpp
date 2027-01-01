@@ -961,20 +961,32 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         uint64_t saved_win_ret_frame[16] = {};
         struct EosSdt1Guard {
             uint8_t *slot = nullptr;
-            uint8_t saved[32] = {};
+            void *saved_st = nullptr;
+            void *saved_ct = nullptr;
+            uintptr_t saved_lim = 0;
+            void *saved_at = nullptr;
             void hide(void *sdt) {
                 if (!sdt) return;
                 uint8_t *s1 = (uint8_t *)sdt + 0x20u;
-                uintptr_t lim = 0;
-                memcpy(&lim, s1 + 0x10u, sizeof lim);
+                uintptr_t lim = __atomic_load_n((uintptr_t *)(s1 + 0x10u), __ATOMIC_ACQUIRE);
                 if (!lim) return;
-                memcpy(saved, s1, sizeof saved);
-                memset(s1, 0, sizeof saved);
+                memcpy(&saved_st, s1 + 0x00u, sizeof saved_st);
+                memcpy(&saved_ct, s1 + 0x08u, sizeof saved_ct);
+                saved_lim = lim;
+                memcpy(&saved_at, s1 + 0x18u, sizeof saved_at);
+                /* Zero service_limit first (release) so concurrent readers never see limit != 0 with NULL tables. */
+                __atomic_store_n((uintptr_t *)(s1 + 0x10u), (uintptr_t)0, __ATOMIC_RELEASE);
+                __atomic_store_n((void **)(s1 + 0x00u), (void *)nullptr, __ATOMIC_RELAXED);
+                __atomic_store_n((void **)(s1 + 0x08u), (void *)nullptr, __ATOMIC_RELAXED);
+                __atomic_store_n((void **)(s1 + 0x18u), (void *)nullptr, __ATOMIC_RELAXED);
                 slot = s1;
             }
             void restore() {
                 if (!slot) return;
-                memcpy(slot, saved, sizeof saved);
+                __atomic_store_n((void **)(slot + 0x00u), saved_st, __ATOMIC_RELAXED);
+                __atomic_store_n((void **)(slot + 0x08u), saved_ct, __ATOMIC_RELAXED);
+                __atomic_store_n((void **)(slot + 0x18u), saved_at, __ATOMIC_RELAXED);
+                __atomic_store_n((uintptr_t *)(slot + 0x10u), saved_lim, __ATOMIC_RELEASE);
                 slot = nullptr;
             }
             ~EosSdt1Guard() { restore(); }

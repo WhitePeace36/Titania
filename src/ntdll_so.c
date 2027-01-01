@@ -910,7 +910,7 @@ NTSTATUS ntdll_unmount_device(void *h) { (void)h; return 0xC0000002u; }
 unsigned int KeAddSystemServiceTable(void *f, void *c, unsigned int lim, void *a, unsigned int idx)
 {
 #ifdef __x86_64__
-    if (idx >= 4u || !f || !lim) return 0u;
+    if (idx >= 4u || !f || !lim || !a) return 0u;
     void *const *expected = NULL;
     if (!__atomic_compare_exchange_n(&__tt_wine_sdt[idx].service_table, &expected, (void *const *)f,
                                      0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
