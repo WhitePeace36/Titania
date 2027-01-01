@@ -1572,7 +1572,7 @@ struct Doc final : ID2D1SvgDocument {
     }
 };
 
-void WINAPI Elem::GetDocument(ID2D1SvgDocument **d)
+void WINAPI TT_NOSP Elem::GetDocument(ID2D1SvgDocument **d)
 {
     if (!d || !tt_mem_writable(d, sizeof *d)) return;
     ID2D1SvgDocument *res = nullptr;

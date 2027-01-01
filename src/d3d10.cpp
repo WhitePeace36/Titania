@@ -4915,11 +4915,11 @@ static WINAPI TT_NOSP HRESULT d3d10_sig_blob(void **slot, const char *fn, const 
     return ((blob_part_t)tt_cached_builtin(slot, "d3dcompiler_47", fn))(d, n, out);
 }
 #define D3DC_SIG_BLOB(name, d, n, out) ({ static void *tt_slot_ = nullptr; d3d10_sig_blob(&tt_slot_, "" name, d, n, out); })
-static WINAPI HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetInputSignatureBlob", d, n, out); }
-static WINAPI HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetOutputSignatureBlob", d, n, out); }
-static WINAPI HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE_T n, void **out)
+static WINAPI TT_NOSP HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetInputSignatureBlob", d, n, out); }
+static WINAPI TT_NOSP HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetOutputSignatureBlob", d, n, out); }
+static WINAPI TT_NOSP HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE_T n, void **out)
 { return D3DC_SIG_BLOB("D3DGetInputAndOutputSignatureBlob", d, n, out); }
-static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetDebugInfo", d, n, out); }
+static WINAPI TT_NOSP HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return D3DC_SIG_BLOB("D3DGetDebugInfo", d, n, out); }
 #undef D3DC_SIG_BLOB
 
 static WINAPI DWORD tt_D3D10GetVersion(void)

@@ -2636,8 +2636,10 @@ static void ndr_align_msg(RPC_MESSAGE_ *msg, size_t align)
 } /* anonymous namespace */
 
 /* ---- GlobalMutex* & MIDL_wchar* & NDRcopy ---- */
-static WINAPI void tt_GlobalMutexRequestExternal(void) { pthread_mutex_lock(&rpc_global_mu().mu); }
-static WINAPI void tt_GlobalMutexClearExternal(void) { pthread_mutex_unlock(&rpc_global_mu().mu); }
+[[maybe_unused]] static RpcMutexObj &(*const g_rpc_global_mu_keep_)() = &rpc_global_mu;
+static pthread_mutex_t g_rpc_ext_global_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static WINAPI TT_NOSP void tt_GlobalMutexRequestExternal(void) { tt_mutex_lock_ms(&g_rpc_ext_global_mu); }
+static WINAPI TT_NOSP void tt_GlobalMutexClearExternal(void) { tt_mutex_unlock_ms(&g_rpc_ext_global_mu); }
 
 static WINAPI TT_NOSP SIZE_T tt_MIDL_wchar_strlen(const WCHAR *s)
 {

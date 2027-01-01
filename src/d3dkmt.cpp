@@ -10338,7 +10338,8 @@ static WINAPI NTSTATUS tt_D3DKMTGetDWMVerticalBlankEvent(void *p)
     }
     if (ent.ad.num_sources > 0 && d.VidPnSourceId >= ent.ad.num_sources) return KMT_STATUS_INVALID_PARAMETER;
     typedef HANDLE (WINAPI *create_ev_t)(void *, BOOL, BOOL, const WCHAR *);
-    auto fn = (create_ev_t)tt_builtin_lookup("kernel32", "CreateEventW");
+    static void *create_ev_slot = nullptr;
+    auto fn = (create_ev_t)tt_cached_builtin(&create_ev_slot, "kernel32", "CreateEventW");
     if (!fn) return KMT_STATUS_UNSUCCESSFUL;
     HANDLE ev = fn(nullptr, FALSE, TRUE, nullptr);
     if (!ev) return KMT_STATUS_NO_MEMORY;
@@ -10436,7 +10437,8 @@ static WINAPI NTSTATUS tt_D3DKMTGetProcessList(void *p)
     }
     if (!kmt_probe_write(d.pProcessList, sizeof(HANDLE), &pst)) return pst;
     typedef HANDLE (WINAPI *open_proc_t)(DWORD, BOOL, DWORD);
-    auto fn = (open_proc_t)tt_builtin_lookup("kernel32", "OpenProcess");
+    static void *open_proc_slot = nullptr;
+    auto fn = (open_proc_t)tt_cached_builtin(&open_proc_slot, "kernel32", "OpenProcess");
     HANDLE hp = fn ? fn(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, tt_win_id(tt_self_pid())) : nullptr;
     if (!hp) return KMT_STATUS_UNSUCCESSFUL;
     tt::Ref hp_obj = tt::handle(hp, TT_OBJ_PROCESS);

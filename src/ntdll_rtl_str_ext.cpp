@@ -21,6 +21,9 @@
 #include <unistd.h>
 #include <vector>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 
@@ -757,7 +760,7 @@ static WINAPI NTSTATUS tt_RtlDosSearchPath_Ustr(ULONG flags, const UNICODE_STRIN
 
 /* ================================================================== String / NLS / Encoding exports */
 
-static WINAPI NTSTATUS tt_RtlValidateUnicodeString(ULONG flags, const UNICODE_STRING *str)
+static WINAPI TT_NOSP NTSTATUS tt_RtlValidateUnicodeString(ULONG flags, const UNICODE_STRING *str)
 {
     NTSTATUS st = ST_SUCCESS;
     if (flags != 0) return ST_INVALID_PARAMETER;
@@ -771,7 +774,7 @@ static WINAPI NTSTATUS tt_RtlValidateUnicodeString(ULONG flags, const UNICODE_ST
     return ST_SUCCESS;
 }
 
-static WINAPI void tt_RtlRunEncodeUnicodeString(BYTE *seed_ptr, UNICODE_STRING *str)
+static WINAPI TT_NOSP void tt_RtlRunEncodeUnicodeString(BYTE *seed_ptr, UNICODE_STRING *str)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!seed_ptr || !str) return;
@@ -793,7 +796,7 @@ static WINAPI void tt_RtlRunEncodeUnicodeString(BYTE *seed_ptr, UNICODE_STRING *
         p[i] ^= (BYTE)(p[i - 1] ^ seed);
 }
 
-static WINAPI void tt_RtlRunDecodeUnicodeString(BYTE seed, UNICODE_STRING *str)
+static WINAPI TT_NOSP void tt_RtlRunDecodeUnicodeString(BYTE seed, UNICODE_STRING *str)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!str) return;

@@ -3602,7 +3602,7 @@ static WINAPI TT_NOSP DWORD tt_AllocateAndGetTcpExTableFromStack(void **t, BOOL 
 
 /* ---- conversions */
 
-static WINAPI DWORD tt_ConvertLengthToIpv4Mask(ULONG len, ULONG *mask)
+static WINAPI TT_NOSP DWORD tt_ConvertLengthToIpv4Mask(ULONG len, ULONG *mask)
 {
     if (!mask) return ERR_INVALID_PARAMETER;
     ULONG v = len > 32 ? 0xFFFFFFFFu : (len ? htonl(0xFFFFFFFFu << (32 - len)) : 0u);

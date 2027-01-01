@@ -3070,7 +3070,7 @@ static WINAPI BOOLEAN tt_RtlDetectHeapLeaks(void) { return FALSE; }
 static WINAPI void tt_RtlFlushHeaps(void) {}
 static WINAPI NTSTATUS tt_RtlHeapTrkInitialize(void *p) { (void)p; return ST_SUCCESS; }
 
-static WINAPI ULONG tt_RtlMultipleAllocateHeap(HANDLE heap, ULONG flags, SIZE_T size, ULONG count, void **array)
+static WINAPI TT_NOSP ULONG tt_RtlMultipleAllocateHeap(HANDLE heap, ULONG flags, SIZE_T size, ULONG count, void **array)
 {
     if (!array || !count) return 0;
     size_t bytes = 0;
@@ -3090,7 +3090,7 @@ static WINAPI ULONG tt_RtlMultipleAllocateHeap(HANDLE heap, ULONG flags, SIZE_T 
     return done;
 }
 
-static WINAPI ULONG tt_RtlMultipleFreeHeap(HANDLE heap, ULONG flags, ULONG count, void **array)
+static WINAPI TT_NOSP ULONG tt_RtlMultipleFreeHeap(HANDLE heap, ULONG flags, ULONG count, void **array)
 {
     if (!array || !count) return 0;
     size_t bytes = 0;

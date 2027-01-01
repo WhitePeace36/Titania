@@ -1251,7 +1251,7 @@ static WINAPI BOOL tt_GetProcessIoCounters(HANDLE h, IO_COUNTERS *io)
     return TRUE;
 }
 /* FIRMWARE_TYPE: FirmwareTypeBios 1, FirmwareTypeUefi 2 */
-static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
+static WINAPI TT_NOSP BOOL tt_GetFirmwareType(DWORD *type)
 {
     if (!type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD v = tt_efi_is_uefi() ? 2u : 1u;

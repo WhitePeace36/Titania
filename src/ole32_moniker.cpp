@@ -37,6 +37,9 @@ using tt_stg::IStorage;
 typedef std::u16string ustr;
 
 #define api_raw(dll, n) ({ static void *tt_api_slot_; tt_cached_builtin(&tt_api_slot_, "" dll, "" n); })
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace {
 
@@ -2246,7 +2249,7 @@ class PointerMoniker final : public IMoniker {
     struct Marshal final : IMarshal_m {
         PointerMoniker *owner;
         explicit Marshal(PointerMoniker *o) : owner(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *cid) override
@@ -2358,7 +2361,7 @@ public:
         if (!r) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!zero_out(out)) return E_POINTER;
@@ -2406,7 +2409,7 @@ public:
         return hr;
     }
     HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override { return BindToObject(bc, left, iid, out); }
-    HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         AddRef();
@@ -2426,7 +2429,7 @@ public:
         if (only_if_not_generic) return MK_E_NEEDGENERIC;
         return make_composite(this, right, out);
     }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override
+    HRESULT WINAPI TT_NOSP Enum(BOOL, IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!zero_out(out)) return E_POINTER;
@@ -2439,7 +2442,7 @@ public:
         auto p = ours<PointerMoniker>(other);
         return p && p->obj_ == obj_ ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Hash(DWORD *out) override
+    HRESULT WINAPI TT_NOSP Hash(DWORD *out) override
     {
         if (!out || !pm_poke(out, (DWORD)(uintptr_t)obj_)) return E_POINTER;
         return S_OK;
@@ -2463,14 +2466,14 @@ public:
         }
         return MK_E_NOPREFIX;
     }
-    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!zero_out(out)) return E_POINTER;
         if (!other) return E_INVALIDARG;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
+    HRESULT WINAPI TT_NOSP GetDisplayName(IBindCtx *bc, IMoniker *, WCHAR **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!zero_out(out)) return E_POINTER;
@@ -2508,7 +2511,7 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI IsSystemMoniker(DWORD *out) override
+    HRESULT WINAPI TT_NOSP IsSystemMoniker(DWORD *out) override
     {
         if (!out || !pm_poke(out, (DWORD)MKSYS_POINTERMONIKER)) return E_POINTER;
         return S_OK;

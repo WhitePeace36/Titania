@@ -695,7 +695,7 @@ class XmlWriterOutputObj final : public tt::Com<XmlWriterOutputObj, tt::IUnknown
     struct OutputIface final : tt::IUnknown {
         XmlWriterOutputObj *parent;
         explicit OutputIface(XmlWriterOutputObj *p) : parent(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return parent->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return parent->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return parent->AddRef(); }
         ULONG WINAPI Release() override { return parent->Release(); }
     };
@@ -823,7 +823,7 @@ public:
         return live_owner(p) != nullptr;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;

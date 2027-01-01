@@ -524,11 +524,23 @@ struct GlobalState {
 static GlobalState g_state;
 static GlobalState &gstate() { return g_state; }
 
+[[gnu::noinline, gnu::cold]] static uint32_t ds_hw_threads_slow()
+{
+    long c = sysconf(_SC_NPROCESSORS_ONLN);
+    return c > 1 ? (uint32_t)c : 1u;
+}
+
 static inline uint32_t cpu_decomp_threads()
 {
     INT32 n = __atomic_load_n(&gstate().decomp_threads, __ATOMIC_ACQUIRE);
     if (n > 0) return (uint32_t)n;
-    return tt_gdeflate::DecompPool::hw_threads();
+    static std::atomic<uint32_t> s_hw{0};
+    uint32_t hw = s_hw.load(std::memory_order_acquire);
+    if (__builtin_expect(hw == 0, 0)) {
+        hw = ds_hw_threads_slow();
+        s_hw.store(hw, std::memory_order_release);
+    }
+    return hw;
 }
 
 /* Fallible RAII byte buffer (never aborts on OOM under -fno-exceptions) */

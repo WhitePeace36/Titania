@@ -1023,7 +1023,7 @@ static WINAPI HRESULT tt_MFGetMFTMerit(tt::IUnknown *mft, UINT cb_verifier, cons
 }
 
 /* MFAppendCollection(dest, src): undocumented; adds src's elements (references) to dest in order */
-static WINAPI HRESULT tt_MFAppendCollection(IMFCollection_ *dst, IMFCollection_ *src)
+static WINAPI TT_NOSP HRESULT tt_MFAppendCollection(IMFCollection_ *dst, IMFCollection_ *src)
 {
     if (!dst || !src) return E_POINTER;
     if (!tt_probe_com_iface(dst, 6, true) || !tt_probe_com_iface(src, 5, true)) return E_INVALIDARG;
@@ -1193,7 +1193,7 @@ static WINAPI __attribute__((no_stack_protector)) HRESULT tt_MFJoinIoPort(HANDLE
 }
 
 /* MFCreateSystemUnderlyingClock(&clock): undocumented; the system clock (the system time source's IMFClock) */
-static WINAPI HRESULT tt_MFCreateSystemUnderlyingClock(IMFClock_ **out)
+static WINAPI TT_NOSP HRESULT tt_MFCreateSystemUnderlyingClock(IMFClock_ **out)
 {
     if (!out) return E_POINTER;
     if (!tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
@@ -1699,7 +1699,7 @@ static WINAPI HRESULT tt_MFBeginGetHostByName(const WCHAR *name, IMFAsyncCallbac
     l->Release();
     return S_OK;
 }
-static WINAPI HRESULT tt_MFEndGetHostByName(IMFAsyncResult_ *result, void *addr, DWORD *cb)
+static WINAPI TT_NOSP HRESULT tt_MFEndGetHostByName(IMFAsyncResult_ *result, void *addr, DWORD *cb)
 {
     if (!result || !addr || !cb) return E_POINTER;
     if (!tt_mem_writable(cb, sizeof *cb)) return E_INVALIDARG;
@@ -2322,7 +2322,7 @@ template <class T> struct GuestObjRef {
 class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     struct Info final : IMFTranscodeSinkInfoProvider_ {
         TranscodeSinkActivate *owner;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI SetOutputFile(const WCHAR *path) override { return owner->set_file(path); }
@@ -3102,7 +3102,7 @@ public:
     }
 };
 
-HRESULT WINAPI Relay::Invoke(IMFAsyncResult_ *r)
+HRESULT WINAPI TT_NOSP Relay::Invoke(IMFAsyncResult_ *r)
 {
     if (!r || !tt_probe_com_iface(r, 3, true)) return E_INVALIDARG;
     IMFMediaEvent_ *ev = nullptr;
@@ -3717,7 +3717,7 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
             }
             return hr;
         }
-        HRESULT WINAPI Unlock2D() override { return o->Unlock(); }
+        HRESULT WINAPI TT_NOSP Unlock2D() override { return o->Unlock(); }
         HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override
         {
             if (!scanline0 || !pitch || !tt_mem_writable(scanline0, sizeof *scanline0) ||
@@ -3932,7 +3932,7 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI Unlock() override
+    HRESULT WINAPI TT_NOSP Unlock() override
     {
         tt::CallRefs refs;
         GuestObjRef<IMFMediaBuffer_> *ref = nullptr;
@@ -4016,7 +4016,7 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
         return qi(*piid, out, { &IID_IMFByteStream });
     }
-    HRESULT WINAPI GetCapabilities(DWORD *caps) override { return fwd([&](IMFByteStream_ *s) { return s->GetCapabilities(caps); }); }
+    HRESULT WINAPI TT_NOSP GetCapabilities(DWORD *caps) override { return fwd([&](IMFByteStream_ *s) { return s->GetCapabilities(caps); }); }
     HRESULT WINAPI GetLength(QWORD *len) override { return fwd([&](IMFByteStream_ *s) { return s->GetLength(len); }); }
     HRESULT WINAPI SetLength(QWORD len) override { return fwd([&](IMFByteStream_ *s) { return s->SetLength(len); }); }
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { return fwd([&](IMFByteStream_ *s) { return s->GetCurrentPosition(pos); }); }
@@ -4030,7 +4030,7 @@ public:
     HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *wr) override { return fwd([&](IMFByteStream_ *s) { return s->EndWrite(r, wr); }); }
     HRESULT WINAPI Seek(int origin, LONGLONG offset, DWORD flags, QWORD *pos) override { return fwd([&](IMFByteStream_ *s) { return s->Seek(origin, offset, flags, pos); }); }
     HRESULT WINAPI Flush() override { return fwd([&](IMFByteStream_ *s) { return s->Flush(); }); }
-    HRESULT WINAPI Close() override
+    HRESULT WINAPI TT_NOSP Close() override
     {
         /* Reusable: reset underlying stream position to 0 instead of closing it */
         tt::CallRefs refs;
@@ -4082,7 +4082,7 @@ public:
         *caps = caps_;
         return S_OK;
     }
-    HRESULT WINAPI GetLength(QWORD *len) override
+    HRESULT WINAPI TT_NOSP GetLength(QWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
         LONGLONG sz = 0;
@@ -4095,7 +4095,7 @@ public:
         *len = (QWORD)sz;
         return S_OK;
     }
-    HRESULT WINAPI SetLength(QWORD len) override
+    HRESULT WINAPI TT_NOSP SetLength(QWORD len) override
     {
         if (!(caps_ & 0x2u)) return E_ACCESSDENIED_;
         tt::ScopedLock l(lock_);
@@ -4109,7 +4109,7 @@ public:
         sfpe(h_, cur, nullptr, 0);
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
+    HRESULT WINAPI TT_NOSP GetCurrentPosition(QWORD *pos) override
     {
         if (!pos || !tt_mem_writable(pos, sizeof *pos)) return E_POINTER;
         LONGLONG cur = 0;
@@ -4129,7 +4129,7 @@ public:
         auto sfpe = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_mfx_fn("kernel32", "SetFilePointerEx");
         return (sfpe && sfpe(h_, (LONGLONG)pos, nullptr, 0)) ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI IsEndOfStream(BOOL *eos) override
+    HRESULT WINAPI TT_NOSP IsEndOfStream(BOOL *eos) override
     {
         if (!eos || !tt_mem_writable(eos, sizeof *eos)) return E_POINTER;
         QWORD pos = 0, len = 0;
@@ -4234,7 +4234,7 @@ public:
         ar->Release();
         return ahr;
     }
-    HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override
+    HRESULT WINAPI TT_NOSP EndRead(IMFAsyncResult_ *r, ULONG *got) override
     {
         if (!r || !tt_probe_com_iface(r, 8, true)) return E_INVALIDARG;
         if (!got || !tt_mem_writable(got, sizeof *got)) return E_POINTER;
@@ -4333,7 +4333,7 @@ public:
         return ahr;
     }
     HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *wr) override { return EndRead(r, wr); }
-    HRESULT WINAPI Seek(int origin, LONGLONG offset, DWORD, QWORD *pos) override
+    HRESULT WINAPI TT_NOSP Seek(int origin, LONGLONG offset, DWORD, QWORD *pos) override
     {
         if (pos && !tt_mem_writable(pos, sizeof *pos)) return E_POINTER;
         DWORD method = (origin == 0 /* msoBegin */) ? 0u : (origin == 1 /* msoCurrent */ ? 1u : 2u);
@@ -4933,7 +4933,7 @@ class StagingSurfaceWrapperObj final : public tt::Com<StagingSurfaceWrapperObj, 
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI Lock2D(BYTE **scan0, LONG *pitch) override { return o->lock_2d(scan0, pitch); }
-        HRESULT WINAPI Unlock2D() override { return o->Unlock(); }
+        HRESULT WINAPI TT_NOSP Unlock2D() override { return o->Unlock(); }
         HRESULT WINAPI GetScanline0AndPitch(BYTE **scan0, LONG *pitch) override { return o->lock_2d(scan0, pitch); }
         HRESULT WINAPI IsContiguousFormat(BOOL *c) override { if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER; *c = TRUE; return S_OK; }
         HRESULT WINAPI GetContiguousLength(DWORD *len) override { return o->GetMaxLength(len); }
@@ -5606,7 +5606,7 @@ static WINAPI HRESULT tt_MFCreateSourceResolverInternal(void **out)
     return fn ? fn(out) : E_NOTIMPL;
 }
 
-static WINAPI HRESULT tt_MFCombineSamples(void *dst, void *src, DWORD flags, DWORD *out_flags)
+static WINAPI TT_NOSP HRESULT tt_MFCombineSamples(void *dst, void *src, DWORD flags, DWORD *out_flags)
 {
     (void)flags;
     if (out_flags) {
@@ -5644,7 +5644,7 @@ static WINAPI HRESULT tt_MFCombineSamples(void *dst, void *src, DWORD flags, DWO
     return S_OK;
 }
 
-static WINAPI HRESULT tt_MFSplitSample(void *src, void *cb, DWORD flags, void *ctx)
+static WINAPI TT_NOSP HRESULT tt_MFSplitSample(void *src, void *cb, DWORD flags, void *ctx)
 {
     (void)flags;
     if (!src || !cb) return E_POINTER;

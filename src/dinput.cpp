@@ -567,7 +567,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     static WINAPI __attribute__((noinline, cold)) bool release_last(Effect *self, LONG *r);
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirectInputEffect }); }
-    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
+    HRESULT WINAPI TT_NOSP Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
     {
         (void)inst; (void)ver;
         if (!g) return DIERR_DEVICENOTREG;

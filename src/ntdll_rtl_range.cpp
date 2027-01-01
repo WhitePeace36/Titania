@@ -1429,15 +1429,15 @@ static WINAPI TT_NOSP void tt_RtlEndEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_
     if (en) (void)tt_poke_zero(en, sizeof *en);
 }
 
-static WINAPI BOOLEAN tt_RtlInitStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP BOOLEAN tt_RtlInitStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlInitEnumerationHashTable(ht, en); }
-static WINAPI HT_ENTRY_ *tt_RtlStronglyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlStronglyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlEnumerateEntryHashTable(ht, en); }
 static WINAPI TT_NOSP void tt_RtlEndStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { tt_RtlEndEnumerationHashTable(ht, en); }
-static WINAPI BOOLEAN tt_RtlInitWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP BOOLEAN tt_RtlInitWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlInitEnumerationHashTable(ht, en); }
-static WINAPI HT_ENTRY_ *tt_RtlWeaklyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+static WINAPI TT_NOSP HT_ENTRY_ *tt_RtlWeaklyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { return tt_RtlEnumerateEntryHashTable(ht, en); }
 static WINAPI TT_NOSP void tt_RtlEndWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
 { tt_RtlEndEnumerationHashTable(ht, en); }
@@ -1698,7 +1698,7 @@ static WINAPI char *tt_RtlEthernetAddressToStringA(const BYTE *addr, char *s)
     return p;
 }
 
-static WINAPI WCHAR *tt_RtlEthernetAddressToStringW(const BYTE *addr, WCHAR *s)
+static WINAPI TT_NOSP WCHAR *tt_RtlEthernetAddressToStringW(const BYTE *addr, WCHAR *s)
 {
     if (!addr || !s) return s;
     char tmp[24];

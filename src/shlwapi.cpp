@@ -966,7 +966,7 @@ struct Stream final : IStream_ {
         if (!s) { delete m; return nullptr; }
         return s;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) {
             tt::ScopedLock l(mb->m);
@@ -1293,7 +1293,7 @@ static WINAPI IStream_ *tt_SHOpenRegStream2A(HANDLE key, const char *sub, const 
  * do nothing, Read is E_NOTIMPL) */
 namespace {
 struct DummyStream final : IStream_ {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;

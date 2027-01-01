@@ -211,7 +211,7 @@ static HRESULT WINAPI ws_get_trust_level(int *l)
 }
 
 #define WS_INSPECTABLE_FWD(owner) \
-    HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return (owner)->QueryInterface(i, o); } \
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &i, void **o) override { return (owner)->QueryInterface(i, o); } \
     ULONG WINAPI AddRef() override { return (owner)->AddRef(); } \
     ULONG WINAPI TT_NOSP Release() override { return (owner)->Release(); } \
     HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return (owner)->GetIids(c, i); } \

@@ -16,6 +16,9 @@
 #include <string>
 #include <vector>
 #include <new>
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 
 namespace tt_comcat {
 struct CATEGORYINFO { GUID catid; DWORD lcid; WCHAR desc[128]; };
@@ -165,7 +168,7 @@ class CategoryMgr final : public ICatRegister, public ICatInformation {
         return enum_guids(Key(class_path(c, type), false).guids(), out);
     }
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI [[gnu::noinline]] TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -290,7 +293,7 @@ public:
     ResetEvent() : h_(TT_API("kernel32", "CreateEventW", HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))(nullptr, TRUE, FALSE, nullptr)) {}
     ~ResetEvent() { if (h_) TT_API("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE))(h_); }
     bool valid() const { return h_ != nullptr; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI [[gnu::noinline]] TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -317,7 +320,7 @@ public:
     }
     HRESULT WINAPI Signal() override { return TT_API("kernel32", "SetEvent", BOOL (WINAPI *)(HANDLE))(h_) ? S_OK : E_FAIL; }
     HRESULT WINAPI Reset() override { return TT_API("kernel32", "ResetEvent", BOOL (WINAPI *)(HANDLE))(h_) ? S_OK : E_FAIL; }
-    HRESULT WINAPI GetHandle(HANDLE *h) override { if (!h) return E_POINTER; HANDLE hv = h_; return tt_probe_poke_copy(h, &hv, sizeof hv) ? S_OK : E_POINTER; }
+    HRESULT WINAPI [[gnu::noinline]] TT_NOSP GetHandle(HANDLE *h) override { if (!h) return E_POINTER; HANDLE hv = h_; return tt_probe_poke_copy(h, &hv, sizeof hv) ? S_OK : E_POINTER; }
 };
 HRESULT create_reset_event(const GUID &iid, void **out)
 {

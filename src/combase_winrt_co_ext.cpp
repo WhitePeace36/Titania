@@ -348,7 +348,7 @@ struct MatchingRestrictedError final : IErrorInfo {
     }
 };
 
-HRESULT WINAPI MatchingRestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP MatchingRestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
 ULONG WINAPI MatchingRestrictedTearOff::AddRef() { return outer->AddRef(); }
 ULONG WINAPI MatchingRestrictedTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI MatchingRestrictedTearOff::GetErrorDetails(BSTR *desc, HRESULT *err, BSTR *rdesc, BSTR *sid)
@@ -893,7 +893,7 @@ struct CatalogHelperImpl final : IComCatalog_ {
     }
 };
 
-HRESULT WINAPI ComCatalogScmTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP ComCatalogScmTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI ComCatalogScmTearOff::AddRef() { return owner->AddRef(); }
 ULONG WINAPI ComCatalogScmTearOff::Release() { return owner->Release(); }
 HRESULT WINAPI TT_NOSP ComCatalogScmTearOff::GetClassInfo(DWORD flags, void *pUserToken, const GUID &clsid, const GUID &iid, void **ppv)

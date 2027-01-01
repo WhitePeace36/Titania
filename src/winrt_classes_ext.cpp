@@ -1146,8 +1146,9 @@ public:
         }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(CompletedAsyncOp *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_, &IID_IAsyncInfo_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(rt_name_, n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -1654,8 +1655,9 @@ public:
         }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(InspectableSnapshotIterator *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -8687,8 +8689,9 @@ class DeviceWatcherImpl final : public IDeviceWatcher_ {
             }
             rest_u.end();
         }
+        [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(Core *p) { destroy(p); }
         void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) destroy(this); }
+        void release() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) destroy_cold(this); }
         void release_deferred()
         {
             if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -9120,6 +9123,11 @@ public:
     {
         delete p;
         if (c) c->release();
+        drain_retired_all();
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI drain_retired_all_cold()
+    {
+        drain_retired_all();
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI wait_worker_cb_cold(Core *c)
     {
@@ -9136,7 +9144,6 @@ public:
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             destroy_cold(this, c);
-            drain_retired_all();
             return 0;
         }
         if (c) {
@@ -9144,7 +9151,7 @@ public:
                 wait_worker_cb_cold(c);
             c->release();
         }
-        drain_retired_all();
+        drain_retired_all_cold();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDeviceWatcher_ }); }
@@ -10831,8 +10838,9 @@ public:
         if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(GraphicsCaptureItemImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCaptureItem_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCaptureItem", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -11011,8 +11019,9 @@ public:
         if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(GraphicsCaptureSessionImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCaptureSession_, &IID_IGraphicsCaptureSession2_, &IID_IGraphicsCaptureSession3_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCaptureSession", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -11578,11 +11587,16 @@ public:
     {
         shutdown_and_drop(p);
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI drain_retired_pools_cold()
+    {
+        drain_retired_pools();
+    }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (!r) destroy_cold(this);
-        else drain_retired_pools();
+        else if (__builtin_expect(__atomic_load_n(&retired_pools_, __ATOMIC_ACQUIRE) != nullptr, 0))
+            drain_retired_pools_cold();
         return (ULONG)r;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3D11CaptureFramePool_, &IID_IClosable_ }); }
@@ -12389,8 +12403,9 @@ public:
         }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DeploymentAsyncOpImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IAsyncOpProg_DeployResult_pm_, &IID_IAsyncInfo_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.IAsyncOperationWithProgress", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -12648,8 +12663,9 @@ public:
         }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(InspectableVectorIteratorImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IIterator", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -12750,8 +12766,9 @@ public:
         if (id == iter_iid_) { AddRef(); *ppv = static_cast<IIterable_<tt::IInspectable *> *>(&iter_); return S_OK; }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(InspectableVectorViewImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &vec_iid_, &iter_iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Collections.IVectorView", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -15382,8 +15399,9 @@ public:
         if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(MediaPlayerImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IMediaPlayer_, &IID_IMediaPlayer2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.Playback.MediaPlayer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -16448,8 +16466,9 @@ public:
         if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
         return E_NOINTERFACE;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(SpeechRecognizerImpl *p) { destroy(p); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_cold(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechRecognizer_, &IID_ISpeechRecognizer2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -21127,11 +21146,16 @@ struct XmlDomLock {
     ~XmlDomLock() { pthread_mutex_destroy(&mu); }
     void addref() { if (!immortal) refs.fetch_add(1, std::memory_order_relaxed); }
     void release() { if (!immortal && refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this; }
+    [[gnu::noinline, gnu::cold]] static XmlDomLock *fallback_slow() {
+        alignas(XmlDomLock) static unsigned char buf[sizeof(XmlDomLock)];
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        pthread_once(&once, []() { new (buf) XmlDomLock(true); });
+        return reinterpret_cast<XmlDomLock *>(buf);
+    }
     static XmlDomLock *create() {
         auto *l = new (std::nothrow) XmlDomLock();
-        if (l) return l;
-        static XmlDomLock fb(true);
-        return &fb;
+        if (__builtin_expect(l != nullptr, 1)) return l;
+        return fallback_slow();
     }
 };
 static std::unordered_map<const void *, XmlDomNodeImpl *> &xml_live_map()

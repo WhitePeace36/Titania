@@ -4577,7 +4577,8 @@ static WINAPI UINT tt_GetWindowModuleFileNameW(HWND h, LPWSTR buf, UINT cap)
     if (!cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     typedef DWORD (WINAPI *gmfn_w_t)(HMODULE, LPWSTR, DWORD);
-    static const gmfn_w_t gmfn = (gmfn_w_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    static void *gmfn_slot = nullptr;
+    auto gmfn = (gmfn_w_t)tt_cached_builtin(&gmfn_slot, "kernel32", "GetModuleFileNameW");
     if (!gmfn) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
     return (UINT)gmfn(w->inst, buf, cap);
 }
@@ -4588,7 +4589,8 @@ static WINAPI UINT tt_GetWindowModuleFileNameA(HWND h, LPSTR buf, UINT cap)
     if (!cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     typedef DWORD (WINAPI *gmfn_a_t)(HMODULE, LPSTR, DWORD);
-    static const gmfn_a_t gmfn = (gmfn_a_t)tt_builtin_lookup("kernel32", "GetModuleFileNameA");
+    static void *gmfn_slot = nullptr;
+    auto gmfn = (gmfn_a_t)tt_cached_builtin(&gmfn_slot, "kernel32", "GetModuleFileNameA");
     if (!gmfn) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
     return (UINT)gmfn(w->inst, buf, cap);
 }

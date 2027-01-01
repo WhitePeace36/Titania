@@ -3705,8 +3705,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
         }
-        ULONG host_addref() override { return o_->AddRef(); }
-        ULONG host_release() override { return o_->Release(); }
+        ULONG WINAPI host_addref() override { return o_->AddRef(); }
+        ULONG WINAPI host_release() override { return o_->Release(); }
         bool host_try_addref() override { return o_->try_addref(); }
         void host_addref_inner() override { o_->inner_addref(); }
         void host_release_inner() override { o_->inner_release(); }
@@ -3728,7 +3728,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             lk2.unlock();
             o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
         }
-        HRESULT host_qi_doc(const GUID &iid, void **ppv) override { return o_->QueryInterface(iid, ppv); }
+        HRESULT WINAPI host_qi_doc(const GUID &iid, void **ppv) override { return o_->QueryInterface(iid, ppv); }
         ::IDispatch *host_raw_dispatch() override { return static_cast<::IDispatch *>(o_); }
         HRESULT host_query_service(const GUID &svc, const GUID &iid, void **ppv) override
         {
