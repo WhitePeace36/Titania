@@ -5650,17 +5650,37 @@ static void test_topic350_parity(void)
             CHECK(pNtOpenFile(&fh, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x20) == 0 && fh != NULL);
             if (fh) CloseHandle(fh);
         }
-        const WCHAR *bad_devs[] = {
-            L"\\Device\\Afd",
-            L"\\??\\GLOBALROOT\\Device\\Afd",
-            /* >8 GLOBALROOT hops must be rejected with STATUS_OBJECT_PATH_NOT_FOUND, never bypassing \Device\* */
-            L"\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\Device\\Afd",
-            L"\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
+        /* Win11 32-hop limit: <=31 GLOBALROOT hops + target (<=32 iterations) resolve cleanly
+         * (never bypassing \Device\*); >=32 GLOBALROOT hops (>32 iterations) return ST_PATH_NOT_FOUND */
+        static const WCHAR gr_hop[] = L"\\??\\GLOBALROOT";
+        const size_t gr_hop_len = sizeof gr_hop / sizeof gr_hop[0] - 1;
+        static const struct { int hops; const WCHAR *tail; NTSTATUS expect; } hop_cases[] = {
+            {  0, L"\\Device\\Afd", ST_NAME_NOT_FOUND },
+            {  1, L"\\Device\\Afd", ST_NAME_NOT_FOUND },
+            {  9, L"\\SystemRoot\\System32\\ntdll.dll", 0 },
+            { 31, L"\\SystemRoot\\System32\\ntdll.dll", 0 },
+            { 31, L"\\Device\\Afd", ST_NAME_NOT_FOUND },
+            { 32, L"\\Device\\Afd", ST_PATH_NOT_FOUND },
+            { 32, L"\\SystemRoot\\System32\\ntdll.dll", ST_PATH_NOT_FOUND },
+            { 33, L"\\SystemRoot\\System32\\ntdll.dll", ST_PATH_NOT_FOUND },
         };
-        for (size_t i = 0; i < sizeof bad_devs / sizeof bad_devs[0]; i++) {
-            USTR u; us(&u, bad_devs[i]);
+        for (size_t i = 0; i < sizeof hop_cases / sizeof hop_cases[0]; i++) {
+            WCHAR gr[1024];
+            size_t pos = 0;
+            for (int h = 0; h < hop_cases[i].hops; h++) {
+                memcpy(gr + pos, gr_hop, gr_hop_len * sizeof(WCHAR));
+                pos += gr_hop_len;
+            }
+            wcscpy(gr + pos, hop_cases[i].tail);
+            USTR u; us(&u, gr);
             OA oa = { sizeof oa, NULL, &u, 0x40, NULL, NULL };
-            CHECK(pNtQueryAttributesFile(&oa, fbi) == (i < 2 ? ST_NAME_NOT_FOUND : ST_PATH_NOT_FOUND));
+            memset(fbi, 0, sizeof fbi);
+            CHECK(pNtQueryAttributesFile(&oa, fbi) == hop_cases[i].expect);
+            if (hop_cases[i].expect == 0) {
+                HANDLE fh = NULL; IOSB io = { { 0 }, 0 };
+                CHECK(pNtOpenFile(&fh, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x20) == 0 && fh != NULL);
+                if (fh) CloseHandle(fh);
+            }
         }
         HANDLE wf = CreateFileW(L"\\\\?\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
                                 GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
