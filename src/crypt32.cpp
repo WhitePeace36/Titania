@@ -2140,7 +2140,11 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 std::string ap;
                 bool oom = false;
                 if (!tt_peek_guest_astr((const char *)rp.pvSystemStore, ap, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
-                name = tt::AU(ap.c_str()).c_str();
+                tt::AU au(ap.c_str());
+                if (!au.c_str()) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+                size_t alen = strlen(au.c_str());
+                if (!tt::try_str_reserve(name, alen)) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+                name.assign(au.c_str(), alen);
             } else {
                 std::u16string wp;
                 bool oom = false;
@@ -2206,7 +2210,11 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             std::string ap;
             bool oom = false;
             if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) { *err = oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_; return nullptr; }
-            name = tt::AU(ap.c_str()).c_str();   /* A: the ANSI code page */
+            tt::AU au(ap.c_str());   /* A: the ANSI code page */
+            if (!au.c_str()) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+            size_t alen = strlen(au.c_str());
+            if (!tt::try_str_reserve(name, alen)) { *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+            name.assign(au.c_str(), alen);
         } else {
             std::u16string wp;
             bool oom = false;
@@ -2313,7 +2321,11 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 std::string ap;
                 bool oom = false;
                 if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) { store_release(s); *err = oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return nullptr; }
-                win = tt::AU(ap.c_str(), tt_file_cp()).c_str();
+                tt::AU au(ap.c_str(), tt_file_cp());
+                if (!au.c_str()) { store_release(s); *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+                size_t alen = strlen(au.c_str());
+                if (!tt::try_str_reserve(win, alen)) { store_release(s); *err = ERROR_NOT_ENOUGH_MEMORY; return nullptr; }
+                win.assign(au.c_str(), alen);
             } else {
                 std::u16string wp;
                 bool oom = false;
@@ -3428,8 +3440,17 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
             std::string ap;
             bool oom = false;
             if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
-            std::vector<WCHAR> wv = u2w(tt::AU(ap.c_str(), tt_file_cp()).c_str());
-            if (wv.size() > 1) wpath.assign((const char16_t *)wv.data(), wv.size() - 1);
+            tt::AU au(ap.c_str(), tt_file_cp());
+            if (!au.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            std::string u8s;
+            size_t alen = strlen(au.c_str());
+            if (!tt::try_str_reserve(u8s, alen)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            u8s.assign(au.c_str(), alen);
+            std::vector<WCHAR> wv = u2w(u8s);
+            if (wv.size() > 1) {
+                if (!tt::try_str_reserve(wpath, wv.size() - 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                wpath.assign((const char16_t *)wv.data(), wv.size() - 1);
+            }
         } else {
             bool oom = false;
             if (!tt_peek_guest_wstr((const WCHAR *)para, wpath, false, &oom)) return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
@@ -3845,9 +3866,18 @@ void collect_store_cert_ders(store *s, std::vector<std::string> &out)
 {
     if (!s) return;
     tt::ScopedLock l(s->lock);
+    size_t add = 0;
+    for (context *c : s->items)
+        if (c && c->d && c->d->type == CT_CERT && !c->d->der.empty()) add++;
+    size_t need = 0;
+    if (!add || !tt::checked_add(out.size(), add, &need) || !tt::try_vec_grow(out, need)) return;
     for (context *c : s->items) {
-        if (c && c->d && c->d->type == CT_CERT && !c->d->der.empty())
-            out.emplace_back((const char *)c->d->der.data(), c->d->der.size());
+        if (c && c->d && c->d->type == CT_CERT && !c->d->der.empty()) {
+            std::string der;
+            if (!tt::try_str_reserve(der, c->d->der.size())) break;
+            der.assign((const char *)c->d->der.data(), c->d->der.size());
+            out.push_back(std::move(der));
+        }
     }
 }
 

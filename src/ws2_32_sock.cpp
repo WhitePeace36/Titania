@@ -522,15 +522,22 @@ bool deferred_has_any(tt_sock *s)
 void deferred_close_all(tt_sock *s)
 {
     int head_fd = -1;
-    std::deque<int> victim;
+    std::vector<int> victim;
     {
         tt::ScopedLock lk(g_deferred_mu);
         head_fd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL);
-        auto it = g_deferred_q.find(s->serial);
-        if (it != g_deferred_q.end()) {
-            victim = std::move(it->second);
-            g_deferred_overflow.fetch_sub(victim.size(), std::memory_order_release);
-            g_deferred_q.erase(it);
+        if (__builtin_expect(g_deferred_overflow.load(std::memory_order_acquire) != 0, 0)) {
+            auto it = g_deferred_q.find(s->serial);
+            if (it != g_deferred_q.end()) {
+                size_t n = it->second.size();
+                if (tt::try_vec_grow(victim, n)) {
+                    victim.assign(it->second.begin(), it->second.end());
+                } else {
+                    for (int fd : it->second) if (fd >= 0) close(fd);
+                }
+                g_deferred_overflow.fetch_sub(n, std::memory_order_release);
+                g_deferred_q.erase(it);
+            }
         }
     }
     if (head_fd >= 0) close(head_fd);

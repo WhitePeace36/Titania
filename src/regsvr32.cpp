@@ -44,8 +44,14 @@ void message(bool silent, UINT icon, const char *fmt, const char *dll, DWORD cod
 bool wow64_child(int argc, WCHAR **argv, const WCHAR *dll, DWORD *code)
 {
     char *args = nullptr; size_t len = 0;
-    for (int i = 1; i < argc; i++) if (argv[i][0] == '/' || argv[i][0] == '-') tt_append_arg(&args, &len, tt::U8(argv[i]).c_str());
-    tt_append_arg(&args, &len, tt::U8(dll).c_str());
+    for (int i = 1; i < argc; i++) if (argv[i][0] == '/' || argv[i][0] == '-') {
+        tt::U8 a(argv[i]);
+        if (!a.c_str()) { free(args); return false; }
+        tt_append_arg(&args, &len, a.c_str());
+    }
+    tt::U8 d(dll);
+    if (!d.c_str()) { free(args); return false; }
+    tt_append_arg(&args, &len, d.c_str());
     WCHAR *w = args ? tt_u2w(args, -1) : nullptr;
     const bool ok = w && tt_run_in_syswow64(u"regsvr32.exe", w, code);
     free(w); free(args);
@@ -71,7 +77,7 @@ int regsvr32_main()
             else if (opt_eq(a + 1, "n")) noreg = true;
             else if (opt_eq(a + 1, "c") || opt_eq(a + 1, "e")) {}   /* console output / no success box: obsolete */
             else if ((a[1] == 'i' || a[1] == 'I') && (!a[2] || a[2] == ':')) { install = true; if (a[2]) cmdline = a + 3; }
-            else { message(silent, 0x10, "Unrecognized flag: %s", tt::U8(a).c_str()); return 1; }
+            else { tt::U8 ua(a); message(silent, 0x10, "Unrecognized flag: %s", ua.c_str() ? ua.c_str() : ""); return 1; }
         } else dlls.push_back(a);
     }
     if (dlls.empty() || (noreg && !install)) {

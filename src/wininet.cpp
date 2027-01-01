@@ -651,9 +651,17 @@ std::string u8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u
 std::string a8(const char *s, int n = -1)
 {
     if (!s) return std::string();
-    std::string b = n < 0 ? std::string(s) : std::string(s, (size_t)n);
+    size_t len = n < 0 ? strlen(s) : (size_t)n;
+    std::string b;
+    if (!tt::try_str_reserve(b, len)) return std::string();
+    b.assign(s, len);
     tt::AU u(b.c_str());
-    return u.c_str();
+    if (!u.c_str()) return std::string();
+    size_t ulen = strlen(u.c_str());
+    std::string out;
+    if (!tt::try_str_reserve(out, ulen)) return std::string();
+    out.assign(u.c_str(), ulen);
+    return out;
 }
 bool try_alloc_probe(size_t bytes)
 {
@@ -878,7 +886,16 @@ template <class C> bool safe_secret(const C *p, std::string &out)
     return true;
 }
 /* UTF-8 as an A string */
-std::string ua8(const std::string &s) { tt::UA a(s.c_str()); return a.c_str(); }
+std::string ua8(const std::string &s)
+{
+    tt::UA a(s.c_str());
+    if (!a.c_str()) return std::string();
+    size_t alen = strlen(a.c_str());
+    std::string out;
+    if (!tt::try_str_reserve(out, alen)) return std::string();
+    out.assign(a.c_str(), alen);
+    return out;
+}
 /* process-wide INTERNET_OPTION_*_TIMEOUT and connection limits (InternetSetOption with a NULL handle); a new session
  * starts from these timeouts, a child handle from its parent's */
 static pthread_mutex_t g_opt_mu = PTHREAD_MUTEX_INITIALIZER;

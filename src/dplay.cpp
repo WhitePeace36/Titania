@@ -2773,9 +2773,9 @@ static HRESULT WINAPI dp4_Close(DP4Obj *s)
 }
 static bool dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
 {
-    if (!name_ptr || !tt_mem_readable(name_ptr, sizeof(DPNAME_))) return true;
+    if (!name_ptr) return true;
     DPNAME_ dn{};
-    memcpy(&dn, name_ptr, sizeof(dn));
+    if (!tt_peek_copy(&dn, name_ptr, sizeof(dn))) return true;
     if (ansi) {
         if (dn.lpszShortNameA) {
             std::string a;
@@ -3439,7 +3439,12 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
                 (payload_len - rep.nameOffset) >= 2) {
                 size_t name_off = off + sizeof(DP_SpHeader_) + (size_t)rep.nameOffset;
                 size_t avail = (payload_len - (size_t)rep.nameOffset) / 2;
-                for (size_t i = 0; i < avail && i < 255; i++) {
+                size_t max_chars = avail < 255 ? avail : 255;
+                if (!tt::try_vec_grow(cs.name_w, max_chars + 1u) || !tt::try_str_reserve(cs.name_a, max_chars)) {
+                    off += msg_len;
+                    continue;
+                }
+                for (size_t i = 0; i < max_chars; i++) {
                     WCHAR c = 0;
                     memcpy(&c, buf.get() + name_off + i * 2, 2);
                     if (!c) break;
@@ -3447,18 +3452,29 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
                     cs.name_a.push_back(c < 0x80 ? (char)c : '?');
                 }
             }
+            if (!tt::try_vec_grow(cs.name_w, cs.name_w.size() + 1u)) {
+                off += msg_len;
+                continue;
+            }
             cs.name_w.push_back(0);
 
-            bool dup = false;
+            DP4Obj::CachedSession *stored = nullptr;
             for (auto &ex : out) {
                 if (tt_guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
-                    ex = cs;
-                    dup = true;
+                    ex = std::move(cs);
+                    stored = &ex;
                     break;
                 }
             }
-            if (!dup) out.push_back(cs);
-            if (live_owner) dp4_merge_cache_entry(live_owner, cs);
+            if (!stored) {
+                if (!tt::try_vec_grow(out, out.size() + 1u)) {
+                    off += msg_len;
+                    continue;
+                }
+                out.push_back(std::move(cs));
+                stored = &out.back();
+            }
+            if (live_owner) dp4_merge_cache_entry(live_owner, *stored);
             off += msg_len;
         }
     }
@@ -4099,9 +4115,14 @@ static bool dp4_read_u16_nul(const uint8_t *base, size_t len, size_t &off, std::
         memcpy(&c, base + off, 2);
         off += 2;
         if (!c) {
-            if (!out_w.empty()) out_w.push_back(0);
+            if (!out_w.empty()) {
+                if (!tt::try_vec_grow(out_w, out_w.size() + 1u)) return false;
+                out_w.push_back(0);
+            }
             return true;
         }
+        if (!tt::try_vec_grow(out_w, out_w.size() + 1u) || !tt::try_str_reserve(out_a, out_a.size() + 1u))
+            return false;
         out_w.push_back(c);
         out_a.push_back(c < 0x80 ? (char)c : '?');
     }
@@ -4135,6 +4156,7 @@ static void dp4_parse_super_enum_players(DP4Obj *s, const uint8_t *payload, size
         if (!dp4_read_var_len(payload, len, off, (sp.infoMask >> 4) & 3u, &pd_len)) return false;
         if (pd_len > len - off) return false;
         if (pd_len > 0) {
+            if (!tt::try_vec_grow(dst.data, pd_len)) return false;
             dst.data.assign(payload + off, payload + off + pd_len);
             off += pd_len;
         }
@@ -4154,6 +4176,7 @@ static void dp4_parse_super_enum_players(DP4Obj *s, const uint8_t *payload, size
             uint32_t pcnt = 0;
             if (!dp4_read_var_len(payload, len, off, (sp.infoMask >> 6) & 3u, &pcnt)) return false;
             if ((uint64_t)pcnt * 4ull > (uint64_t)(len - off)) return false;
+            if (pcnt > 0 && !tt::try_vec_grow(dst.members, pcnt)) return false;
             for (uint32_t k = 0; k < pcnt; k++) {
                 uint32_t mid = 0;
                 memcpy(&mid, payload + off, 4);

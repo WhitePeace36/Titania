@@ -348,7 +348,16 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
             tt_cab &c = cc->c;
             cc->started[i] = true;
             const tt_cab_file &cf = c.files[i];
-            cc->disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
+            if (cf.attribs & 0x80) {
+                if (!tt::try_str_reserve(cc->disp_name, cf.name.size())) { abort = true; return; }
+                cc->disp_name = cf.name;
+            } else {
+                tt::UA ua(cf.name.c_str(), tt_file_cp());
+                if (!ua.c_str()) { abort = true; return; }
+                size_t ulen = strlen(ua.c_str());
+                if (!tt::try_str_reserve(cc->disp_name, ulen)) { abort = true; return; }
+                cc->disp_name.assign(ua.c_str(), ulen);
+            }
             auto *gm = (FDINOTIFICATION_ *)g_notif->reserve(sizeof(FDINOTIFICATION_), true);
             char *g_disp = g_s1->copy_a(cc->disp_name);
             cc->disp_name.clear();
@@ -379,7 +388,16 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
         }
         if (last && fh) {
             const tt_cab_file &cf = c.files[i];
-            cc->disp_name = (cf.attribs & 0x80) ? cf.name : std::string(tt::UA(cf.name.c_str(), tt_file_cp()).c_str());
+            if (cf.attribs & 0x80) {
+                if (!tt::try_str_reserve(cc->disp_name, cf.name.size())) { ctx.abort = true; return false; }
+                cc->disp_name = cf.name;
+            } else {
+                tt::UA ua(cf.name.c_str(), tt_file_cp());
+                if (!ua.c_str()) { ctx.abort = true; return false; }
+                size_t ulen = strlen(ua.c_str());
+                if (!tt::try_str_reserve(cc->disp_name, ulen)) { ctx.abort = true; return false; }
+                cc->disp_name.assign(ua.c_str(), ulen);
+            }
             auto *gm = (FDINOTIFICATION_ *)ctx.g_notif->reserve(sizeof(FDINOTIFICATION_), true);
             char *g_disp = ctx.g_s1->copy_a(cc->disp_name);
             cc->disp_name.clear();
@@ -1803,15 +1821,41 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     uint64_t filled_size = 0;
     if (do_fill) dest->FileSize = 0;
 
-    std::vector<bool> want(cab.files.size(), false);
-    std::vector<FILELIST_ *> nodes(cab.files.size(), nullptr);
-    std::vector<FILELIST_ *> fnodes(cab.files.size(), nullptr);
+    size_t nfiles = cab.files.size();
+    std::vector<bool> want;
+    std::vector<FILELIST_ *> nodes;
+    std::vector<FILELIST_ *> fnodes;
+    std::vector<std::string> acp_names;
+    const size_t want_bytes = ((nfiles / 64u) + 1u) * sizeof(unsigned long) + 64u;
+    if ((nfiles && !tt::try_alloc_probe(want_bytes)) ||
+        !tt::try_vec_grow(nodes, nfiles) ||
+        !tt::try_vec_grow(fnodes, nfiles) ||
+        !tt::try_vec_grow(acp_names, nfiles)) {
+        if (dst_dir_fd >= 0) close(dst_dir_fd);
+        close(cfd);
+        return (LONG)0x8007000E;
+    }
+    want.assign(nfiles, false);
+    nodes.assign(nfiles, nullptr);
+    fnodes.assign(nfiles, nullptr);
+    acp_names.resize(nfiles);
     bool any_want = false;
 
-    std::vector<std::string> acp_names(cab.files.size());
-    for (size_t i = 0; i < cab.files.size(); i++) {
+    for (size_t i = 0; i < nfiles; i++) {
         const std::string &nm = cab.files[i].name;
-        acp_names[i] = tt::UA(nm.c_str(), tt_file_cp()).c_str();
+        tt::UA ua(nm.c_str(), tt_file_cp());
+        if (!ua.c_str()) {
+            if (dst_dir_fd >= 0) close(dst_dir_fd);
+            close(cfd);
+            return (LONG)0x8007000E;
+        }
+        size_t ulen = strlen(ua.c_str());
+        if (!tt::try_str_reserve(acp_names[i], ulen)) {
+            if (dst_dir_fd >= 0) close(dst_dir_fd);
+            close(cfd);
+            return (LONG)0x8007000E;
+        }
+        acp_names[i].assign(ua.c_str(), ulen);
         const std::string &nm_a = acp_names[i];
         FILELIST_ *node = do_fill ? nullptr : flist_find(dest->FileList, nm_a.c_str());
         FILELIST_ *fnode = flist_find(dest->FilterList, nm_a.c_str());
@@ -1871,14 +1915,21 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
         return 0; /* S_OK */
     }
 
-    std::vector<int> out_fds(cab.files.size(), -1);
-    std::vector<bool> started(cab.files.size(), false);
+    std::vector<int> out_fds;
+    std::vector<uint8_t> started;
+    if (!tt::try_vec_grow(out_fds, nfiles) || !tt::try_vec_grow(started, nfiles)) {
+        if (dst_dir_fd >= 0) close(dst_dir_fd);
+        close(cfd);
+        return (LONG)0x8007000E;
+    }
+    out_fds.assign(nfiles, -1);
+    started.assign(nfiles, 0);
     size_t next_i = 0;
     bool io_fail = false, oom = false;
     int io_err = 0;
     bool ok = cab.extract([&](size_t idx, const uint8_t *data, size_t n, bool last) -> bool {
         if (!started[idx]) {
-            started[idx] = true;
+            started[idx] = 1;
             while (next_i <= idx) {
                 if (!visit_file(next_i++)) { oom = true; return false; }
             }
@@ -2069,6 +2120,7 @@ bool mszip_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::
     int zlevel = level ? 9 : 6;
     if (in_size == 0) {
         /* Valid empty MSZIP block: 'CK' + final empty raw deflate block */
+        if (!tt::try_vec_grow(out, out.size() + 4)) return false;
         out.push_back('C');
         out.push_back('K');
         out.push_back(0x03);
@@ -2082,8 +2134,13 @@ bool mszip_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::
         if (deflateInit2(&zs, zlevel, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK)
             return false;
         uLong bound = deflateBound(&zs, (uLong)chunk) + 16;
-        size_t base = out.size();
-        out.resize(base + 2 + bound);
+        size_t base = out.size(), need = 0;
+        if (!tt::checked_add(base, (size_t)2u, &need) || !tt::checked_add(need, (size_t)bound, &need) ||
+            !tt::try_vec_grow(out, need)) {
+            deflateEnd(&zs);
+            return false;
+        }
+        out.resize(need);
         uint8_t *dst = out.data() + base;
         dst[0] = 'C';
         dst[1] = 'K';
@@ -2873,11 +2930,14 @@ bool compress_buffer_mode(DWORD algo, uint32_t block_size, uint32_t level, const
         size_t chunk = std::min<size_t>(in_size - pos, eff_bs);
         if (!compress_raw_algo(algo, in + pos, chunk, level, blk)) return false;
         if (blk.size() > UINT32_MAX) return false;
+        size_t hdr_need = 0;
+        if (!tt::checked_add(out.size(), (size_t)8u, &hdr_need) || !tt::try_vec_grow(out, hdr_need)) return false;
         wr_le32(out, (uint32_t)chunk);
         wr_le32(out, (uint32_t)blk.size());
         if (!blk.empty()) {
-            size_t base = out.size();
-            out.resize(base + blk.size());
+            size_t base = out.size(), need = 0;
+            if (!tt::checked_add(base, blk.size(), &need) || !tt::try_vec_grow(out, need)) return false;
+            out.resize(need);
             memcpy(out.data() + base, blk.data(), blk.size());
         }
         pos += chunk;

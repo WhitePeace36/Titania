@@ -661,8 +661,18 @@ uint32_t tt_ws2::link_local_zone(const in6_addr &a, uint32_t want)
  * shortcut: a name another process bound, or a peer's /proc/self/fd one, comes back as its host path; tt_unix_to_win when a program needs it */
 static pthread_mutex_t un_lock = PTHREAD_MUTEX_INITIALIZER;
 struct UnBound { std::string host, win; };
-static std::unordered_map<int, UnBound> &un_fd_names() { static auto *m = new std::unordered_map<int, UnBound>(); return *m; }   /* (un_lock) */
-static std::unordered_map<std::string, std::string> &un_host_names() { static auto *m = new std::unordered_map<std::string, std::string>(); return *m; }   /* (un_lock) */
+static std::unordered_map<int, UnBound> &un_fd_names()
+{
+    alignas(std::unordered_map<int, UnBound>) static unsigned char storage[sizeof(std::unordered_map<int, UnBound>)];
+    static auto *m = new (storage) std::unordered_map<int, UnBound>();
+    return *m;
+}   /* (un_lock) */
+static std::unordered_map<std::string, std::string> &un_host_names()
+{
+    alignas(std::unordered_map<std::string, std::string>) static unsigned char storage[sizeof(std::unordered_map<std::string, std::string>)];
+    static auto *m = new (storage) std::unordered_map<std::string, std::string>();
+    return *m;
+}   /* (un_lock) */
 static uint32_t g_un_fd_count = 0;
 static void un_fd_clear(int fd)
 {

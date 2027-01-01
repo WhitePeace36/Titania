@@ -1738,7 +1738,8 @@ static WINAPI HRESULT tt_MFCreateEventQueue(IMFMediaEventQueue_ **out)
 {
     IMFMediaEventQueue_ *z = nullptr;
     if (!out || !tt_mem_writable(out, sizeof *out) || !tt_probe_poke_copy(out, &z, sizeof z)) return out ? E_POINTER : E_INVALIDARG;
-    EventQueue *q = new (std::nothrow) EventQueue;
+    constexpr size_t eq_probe = sizeof(EventQueue) + 512u + 32u * sizeof(void *);
+    EventQueue *q = tt::try_alloc_probe(eq_probe) ? new (std::nothrow) EventQueue : nullptr;
     if (!q) return E_OUTOFMEMORY;
     IMFMediaEventQueue_ *iface = q;
     if (!tt_probe_poke_copy(out, &iface, sizeof iface)) {

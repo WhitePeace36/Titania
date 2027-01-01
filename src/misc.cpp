@@ -349,18 +349,19 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
     if (!tt_mem_writable(path, 1)) return E_INVALIDARG;
     if ((csidl & 0xFF) > 0x3D) return E_INVALIDARG;   /* past CSIDL_COMPUTERSNEARME: no such CSIDL, Win11 leaves the buffer alone */
-    *path = 0;
+    char z0 = 0;
+    if (!tt_poke_copy(path, &z0, 1)) return E_INVALIDARG;
     bool redirected = false;
     if (!folder_path(csidl, p, sizeof p, f & 1, &redirected, tok)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     tt::UA a(p);   /* the ANSI code page */
+    if (!a.c_str()) return (LONG)0x8007000Eu;
     char out[MAX_PATH] = {};
     int n = snprintf(out, MAX_PATH, "%s", a.c_str());
     size_t len = (n >= 0 && n < MAX_PATH) ? (size_t)n + 1 : (size_t)MAX_PATH;
-    if (!tt_mem_writable(path, len)) return E_INVALIDARG;
-    memcpy(path, out, len);
+    if (!tt_poke_copy(path, out, len)) return E_INVALIDARG;
     tt_set_last_error(0);
     return S_OK;
 }
@@ -441,8 +442,8 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
 static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, DWORD f, LPCSTR subdir, LPSTR path)
 {
     if (path) {
-        if (!tt_mem_writable(path, MAX_PATH)) return E_INVALIDARG;
-        *path = 0;
+        char z0 = 0;
+        if (!tt_mem_writable(path, MAX_PATH) || !tt_poke_copy(path, &z0, 1)) return E_INVALIDARG;
     }
     std::u16string sub_w;
     const WCHAR *sub_ptr = nullptr;
@@ -464,12 +465,16 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, D
     LONG hr = tt_SHGetFolderPathAndSubDirW(h, csidl, tok, f, sub_ptr, path ? wpath : nullptr);
     if (path && wpath[0]) {
         tt::U8 u8(wpath);
+        if (!u8.c_str()) return (LONG)0x8007000Eu;
         tt::UA a(u8.c_str());
-        if (strlen(a.c_str()) + 1 > MAX_PATH) {
-            *path = 0;
+        if (!a.c_str()) return (LONG)0x8007000Eu;
+        size_t len = strlen(a.c_str()) + 1;
+        if (len > MAX_PATH) {
+            char z0 = 0;
+            (void)tt_poke_copy(path, &z0, 1);
             return (LONG)0x800700CEu;
         }
-        snprintf(path, MAX_PATH, "%s", a.c_str());
+        if (!tt_poke_copy(path, a.c_str(), len)) return E_INVALIDARG;
     }
     return hr;
 }

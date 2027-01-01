@@ -2596,7 +2596,9 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_allocate_work_queue(int type, D
     if (!queue) return E_POINTER;
     if (type < WQ_STANDARD || type > WQ_MULTITHREADED) return E_INVALIDARG;
     tt_guest_touch(queue, sizeof(*queue));   /* Win11 26100 raises C0000005 before creating a queue */
-    UserQueue *q = new (std::nothrow) UserQueue;
+    constexpr size_t uq_probe = sizeof(UserQueue) +
+        (sizeof(WorkEntry) > 512u ? sizeof(WorkEntry) : 512u) + 32u * sizeof(void *);
+    UserQueue *q = tt::try_alloc_probe(uq_probe) ? new (std::nothrow) UserQueue : nullptr;
     if (!q) return E_OUTOFMEMORY;
     q->type = type;
     if (type == WQ_WINDOW) {
@@ -2621,7 +2623,9 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_allocate_serial_work_queue(DWOR
     tt_guest_touch(queue, sizeof(*queue));   /* Win11 26100 raises C0000005 before locking target */
     HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
     if (hr < 0) return hr;
-    UserQueue *q = new (std::nothrow) UserQueue;
+    constexpr size_t uq_probe = sizeof(UserQueue) +
+        (sizeof(WorkEntry) > 512u ? sizeof(WorkEntry) : 512u) + 32u * sizeof(void *);
+    UserQueue *q = tt::try_alloc_probe(uq_probe) ? new (std::nothrow) UserQueue : nullptr;
     if (!q) { tt_rtwq_unlock_work_queue(target_queue); return E_OUTOFMEMORY; }
     q->type = WQ_SERIAL;
     q->target_id = target_queue;
@@ -2692,7 +2696,9 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_lock_shared_work_queue(const WC
             break;
         }
         if (!id) {
-            UserQueue *q = new (std::nothrow) UserQueue;
+            constexpr size_t uq_probe = sizeof(UserQueue) +
+                (sizeof(WorkEntry) > 512u ? sizeof(WorkEntry) : 512u) + 32u * sizeof(void *);
+            UserQueue *q = tt::try_alloc_probe(uq_probe) ? new (std::nothrow) UserQueue : nullptr;
             if (!q) { l.unlock(); free(cls); return E_OUTOFMEMORY; }
             q->type = WQ_MULTITHREADED;
             q->is_shared = true;

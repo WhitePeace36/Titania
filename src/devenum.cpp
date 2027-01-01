@@ -3548,10 +3548,12 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
             std::string cls_s = guid_str(c);
             for (char &ch : cls_s) if ((unsigned char)ch < 128) ch = (char)tolower((unsigned char)ch);
             tt::U16 wcls(cls_s.c_str());
-            reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "ClassGUID", 1 /* REG_SZ */, (const BYTE *)wcls.c_str(), (DWORD)((tt_wcslen(wcls) + 1) * sizeof(WCHAR)));
+            if (wcls.c_str())
+                reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "ClassGUID", 1 /* REG_SZ */, (const BYTE *)wcls.c_str(), (DWORD)((tt_wcslen(wcls) + 1) * sizeof(WCHAR)));
             if (!desc.empty()) {
                 tt::U16 wdesc(desc.c_str());
-                reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "DeviceDesc", 1 /* REG_SZ */, (const BYTE *)wdesc.c_str(), (DWORD)((tt_wcslen(wdesc) + 1) * sizeof(WCHAR)));
+                if (wdesc.c_str())
+                    reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "DeviceDesc", 1 /* REG_SZ */, (const BYTE *)wdesc.c_str(), (DWORD)((tt_wcslen(wdesc) + 1) * sizeof(WCHAR)));
             }
         }
     }
@@ -3717,7 +3719,8 @@ static BOOL register_devinfo_locked(DevSet *s, SP_DEVINFO_DATA *dev, bool has_du
             reg_delete_val(HKEY_LOCAL_MACHINE_, reg_path, "Phantom");
             for (char &ch : cls_s) if ((unsigned char)ch < 128) ch = (char)tolower((unsigned char)ch);
             tt::U16 wcls(cls_s.c_str());
-            reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "ClassGUID", 1 /* REG_SZ */, (const BYTE *)wcls.c_str(), (DWORD)((tt_wcslen(wcls) + 1) * sizeof(WCHAR)));
+            if (wcls.c_str())
+                reg_write_val(HKEY_LOCAL_MACHINE_, reg_path, "ClassGUID", 1 /* REG_SZ */, (const BYTE *)wcls.c_str(), (DWORD)((tt_wcslen(wcls) + 1) * sizeof(WCHAR)));
         }
     }
     return TRUE;
@@ -4627,7 +4630,8 @@ static WINAPI HANDLE tt_SetupDiCreateDevRegKeyW(HANDLE h, SP_DEVINFO_DATA *dev, 
         Info info; node_info(nd, info);
         std::string drv = guid_str(info.cls) + fmt("\\%04d", class_ordinal(ni));
         tt::U16 wdrv(drv.c_str());
-        reg_write_val(HKEY_LOCAL_MACHINE_, "SYSTEM\\CurrentControlSet\\Enum\\" + nd.id, "Driver", 1 /* REG_SZ */, (const BYTE *)wdrv.c_str(), (DWORD)((tt_wcslen(wdrv) + 1) * sizeof(WCHAR)));
+        if (wdrv.c_str())
+            reg_write_val(HKEY_LOCAL_MACHINE_, "SYSTEM\\CurrentControlSet\\Enum\\" + nd.id, "Driver", 1 /* REG_SZ */, (const BYTE *)wdrv.c_str(), (DWORD)((tt_wcslen(wdrv) + 1) * sizeof(WCHAR)));
     }
     install_inf_reg_section(inf, sect, key);
     return key;

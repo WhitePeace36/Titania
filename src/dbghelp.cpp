@@ -9129,7 +9129,7 @@ static WINAPI BOOL tt_SymGetSourceVarFromToken(HANDLE process, void *token, cons
     }
     tt::UA a(val.c_str(), tt_file_cp());
     const char *s = a.c_str();
-    if (!s) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t al = strlen(s);
     if (al + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_poke_copy(value, s, al + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -9156,6 +9156,7 @@ static WINAPI BOOL tt_SymGetSourceVarFromTokenW(HANDLE process, void *token, con
         if (!resolve_srcsrv_token_var(p, tok, vn, val)) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     }
     tt::U16 w(val.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t wl = tt_wcslen(w.c_str());
     if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_poke_copy(value, w.c_str(), (wl + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -9179,7 +9180,7 @@ static WINAPI BOOL tt_SymGetSourceFileFromToken(HANDLE process, void *token, con
     if (f.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     tt::UA a(f.c_str(), tt_file_cp());
     const char *s = a.c_str();
-    if (!s) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t al = strlen(s);
     if (al + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_poke_copy(file_path, s, al + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -9204,6 +9205,7 @@ static WINAPI BOOL tt_SymGetSourceFileFromTokenW(HANDLE process, void *token, co
     std::string f = (star == std::string::npos) ? tok : tok.substr(0, star);
     if (f.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     tt::U16 w(f.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t wl = tt_wcslen(w.c_str());
     if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_poke_copy(file_path, w.c_str(), (wl + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -9299,9 +9301,11 @@ static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WC
         t_tag = t.tag;
         t_name = t.name;
     }
+    tt::U16 wname(max_n > 0 ? t_name.c_str() : nullptr);
+    size_t wlen = 0;
     if (max_n > 0) {
-        tt::U16 wname(t_name.c_str());
-        size_t wlen = tt_wcslen(wname.c_str());
+        if (!wname.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        wlen = tt_wcslen(wname.c_str());
         size_t write_chars = std::min<size_t>(wlen, (size_t)(max_n - 1)) + 1;
         size_t write_bytes = 0;
         if (!tt::checked_mul(write_chars, sizeof(WCHAR), &write_bytes) ||
@@ -9324,8 +9328,6 @@ static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WC
         return FALSE;
     }
     if (max_n > 0) {
-        tt::U16 wname(t_name.c_str());
-        size_t wlen = tt_wcslen(wname.c_str());
         size_t copy = std::min<size_t>(wlen, (size_t)(max_n - 1));
         WCHAR nul = 0;
         if ((copy && !tt_poke_copy(si->Name, wname.c_str(), copy * sizeof(WCHAR))) ||
@@ -9601,13 +9603,16 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
         sym_tag = s.tag;
         sym_name = sym_display_name(s, *m, p->options);
     }
+    tt::U16 wname((sizeof(C) != 1 && max_n > 0) ? sym_name.c_str() : nullptr);
+    size_t wlen = 0;
     if (max_n > 0) {
         size_t slen = 0;
         if constexpr (sizeof(C) == 1) {
             slen = sym_name.size();
         } else {
-            tt::U16 wname(sym_name.c_str());
-            slen = tt_wcslen(wname.c_str());
+            if (!wname.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            wlen = tt_wcslen(wname.c_str());
+            slen = wlen;
         }
         size_t write_chars = std::min<size_t>(slen, (size_t)(max_n - 1)) + 1;
         size_t write_bytes = 0;
@@ -9641,8 +9646,6 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
                 return FALSE;
             }
         } else {
-            tt::U16 wname(sym_name.c_str());
-            size_t wlen = tt_wcslen(wname.c_str());
             size_t copy = std::min<size_t>(wlen, (size_t)(max_n - 1));
             WCHAR nul = 0;
             if ((copy && !tt_poke_copy(si->Name, wname.c_str(), copy * sizeof(WCHAR))) ||
@@ -9749,6 +9752,7 @@ static WINAPI BOOL tt_SymSrvGetFileIndexStringW(HANDLE process, const WCHAR *srv
     char tmp[96] = {};
     if (!symsrv_index_string(fa, tmp, sizeof tmp)) return FALSE;
     tt::U16 w(tmp);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     size_t wl = tt_wcslen(w.c_str());
     if (wl + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_poke_copy(index_out, w.c_str(), (wl + 1) * sizeof(WCHAR))) {

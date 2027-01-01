@@ -2288,7 +2288,9 @@ static HRESULT create_reader(const char *url, IMFByteStream_ *bs, IMFAttributes_
 {
 #ifdef TT_HAVE_FFMPEG
     if (tt_av_load()) {
-        SourceReader *r = new (std::nothrow) SourceReader;
+        constexpr size_t sr_probe = sizeof(SourceReader) +
+            (sizeof(ReadRequest) > 512u ? sizeof(ReadRequest) : 512u) + 32u * sizeof(void *);
+        SourceReader *r = tt::try_alloc_probe(sr_probe) ? new (std::nothrow) SourceReader : nullptr;
         if (!r) return E_OUTOFMEMORY;
         tt::CallRefs refs;
         refs.hold(r);

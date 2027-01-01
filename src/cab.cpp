@@ -100,7 +100,13 @@ bool tt_cab::open()
         f.size = rd32(r); f.offset = rd32(r + 4); f.folder = rd16(r + 8); f.date = rd16(r + 10); f.time = rd16(r + 12); f.attribs = rd16(r + 14);
         off += 16;
         if (!read_sz(*this, off, f.name)) { error = "truncated file name"; return false; }
-        if (!(f.attribs & 0x80 /* _A_NAME_IS_UTF */)) f.name = tt::AU(f.name.c_str(), tt_file_cp()).c_str();
+        if (!(f.attribs & 0x80 /* _A_NAME_IS_UTF */)) {
+            tt::AU u(f.name.c_str(), tt_file_cp());
+            if (!u.c_str()) { error = "out of memory"; return false; }
+            size_t ulen = strlen(u.c_str());
+            if (!tt::try_str_reserve(f.name, ulen)) { error = "out of memory"; return false; }
+            f.name.assign(u.c_str(), ulen);
+        }
     }
     folder_segs.clear();
     if (!tt::try_vec_grow(folder_segs, folders.size())) { error = "out of memory"; return false; }

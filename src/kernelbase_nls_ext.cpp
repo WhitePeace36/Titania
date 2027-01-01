@@ -3024,7 +3024,10 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
     if (flags.Required != 0) return (HRESULT_W705)0x80460001; /* IORING_E_REQUIRED_FLAG_NOT_SUPPORTED */
     if (version != 1 && version != 2 && version != 3 && version != 4 && version != 300 && version != 400)
         return (HRESULT_W705)0x80460003; /* IORING_E_VERSION_NOT_SUPPORTED */
-    IoRingObj *raw = new (std::nothrow) IoRingObj();
+    constexpr size_t ior_probe = sizeof(IoRingObj) +
+        (sizeof(IoRingSqe) > 512u ? sizeof(IoRingSqe) : 512u) +
+        (sizeof(IORING_CQE_W) > 512u ? sizeof(IORING_CQE_W) : 512u) + 2u * 32u * sizeof(void *);
+    IoRingObj *raw = tt::try_alloc_probe(ior_probe) ? new (std::nothrow) IoRingObj() : nullptr;
     if (!raw) return (HRESULT_W705)0x8007000E; /* E_OUTOFMEMORY */
     IoRingRef o(raw);
     o->version = version;

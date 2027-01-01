@@ -338,11 +338,27 @@ struct parser {
         if (p + l < e && (isalnum((unsigned char)p[l]) || p[l] == '_')) return false;
         p += l; return true;
     }
-    void put32(std::vector<BYTE> &v, DWORD x) { v.insert(v.end(), (BYTE *)&x, (BYTE *)&x + 4); }
+    void put32(std::vector<BYTE> &v, DWORD x)
+    {
+        size_t need = 0;
+        if (!tt::checked_add(v.size(), (size_t)4u, &need) || !tt::try_vec_grow(v, need)) { fail = true; return; }
+        v.insert(v.end(), (BYTE *)&x, (BYTE *)&x + 4);
+    }
     void put_utf16(std::vector<BYTE> &v, BYTE tok, const std::string &s)
     {
-        tt::U16 w(s.c_str()); size_t n = tt_wcslen(w.c_str());
-        v.push_back(tok); put32(v, (DWORD)(n * 2)); v.insert(v.end(), (const BYTE *)w.c_str(), (const BYTE *)w.c_str() + n * 2);
+        tt::U16 w(s.c_str());
+        if (!w.c_str()) { fail = true; return; }
+        size_t n = tt_wcslen(w.c_str()), b = 0, need = 0;
+        if (!tt::checked_mul(n, (size_t)2u, &b) || b > UINT32_MAX ||
+            !tt::checked_add(v.size(), (size_t)5u, &need) || !tt::checked_add(need, b, &need) ||
+            !tt::try_vec_grow(v, need)) {
+            fail = true;
+            return;
+        }
+        v.push_back(tok);
+        DWORD len32 = (DWORD)b;
+        v.insert(v.end(), (const BYTE *)&len32, (const BYTE *)&len32 + 4);
+        if (b) v.insert(v.end(), (const BYTE *)w.c_str(), (const BYTE *)w.c_str() + b);
     }
     /* one literal into v; false: not a literal */
     bool literal(std::vector<BYTE> &v)

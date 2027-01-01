@@ -843,7 +843,9 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
     std::u16string n_name;
     if (name && !probe_unicode_str(name, n_name, &st)) return st;
 
-    auto *n = new (std::nothrow) PcwNotifierObj();
+    constexpr size_t pcw_probe = sizeof(PcwNotifierObj) +
+        (sizeof(PcwNotifPacket) > 512u ? sizeof(PcwNotifPacket) : 512u) + 32u * sizeof(void *);
+    auto *n = tt::try_alloc_probe(pcw_probe) ? new (std::nothrow) PcwNotifierObj() : nullptr;
     if (!n) return ST_INSUFFICIENT_RESOURCES_;
     n->name = std::move(n_name);
     n->flags = 0u;

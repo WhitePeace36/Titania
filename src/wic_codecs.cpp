@@ -4112,7 +4112,8 @@ public:
 static pthread_mutex_t g_ci_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<GUID, IWICComponentInfo_ *>> &ci_cache()
 {
-    static auto *c = new std::vector<std::pair<GUID, IWICComponentInfo_ *>>();
+    alignas(std::vector<std::pair<GUID, IWICComponentInfo_ *>>) static unsigned char storage[sizeof(std::vector<std::pair<GUID, IWICComponentInfo_ *>>)];
+    static auto *c = new (storage) std::vector<std::pair<GUID, IWICComponentInfo_ *>>();
     return *c;
 }
 

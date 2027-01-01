@@ -1696,7 +1696,10 @@ static void watch_discard(tt_dirwatch *w)
 static tt_dirwatch *watch_build(const char *root, int fd, bool subtree, DWORD filter)
 {
     if (!start()) return nullptr;
-    tt_dirwatch *w = new (std::nothrow) tt_dirwatch();
+    constexpr size_t dw_probe = sizeof(tt_dirwatch) +
+        (sizeof(std::pair<DWORD, std::u16string>) > 512u ? sizeof(std::pair<DWORD, std::u16string>) : 512u) +
+        (sizeof(dw_req) > 512u ? sizeof(dw_req) : 512u) + 2u * 32u * sizeof(void *);
+    tt_dirwatch *w = tt::try_alloc_probe(dw_probe) ? new (std::nothrow) tt_dirwatch() : nullptr;
     if (!w) return nullptr;
     w->drain = tt::try_make_shared<dw_drain>();
     if (!w->drain) { delete w; return nullptr; }

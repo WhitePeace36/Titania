@@ -676,7 +676,10 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    auto *r = new (std::nothrow) rm_state();
+    constexpr size_t rm_probe = sizeof(rm_state) +
+        (sizeof(tt_ktm::KtmNotification) > 512u ? sizeof(tt_ktm::KtmNotification) : 512u) +
+        (sizeof(tt_ktm::KtmAsyncWaiter) > 512u ? sizeof(tt_ktm::KtmAsyncWaiter) : 512u) + 2u * 32u * sizeof(void *);
+    auto *r = tt::try_alloc_probe(rm_probe) ? new (std::nothrow) rm_state() : nullptr;
     if (!r) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

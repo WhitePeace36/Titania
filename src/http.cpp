@@ -429,7 +429,7 @@ struct tt_http_share_box {
     /* Shared multiplexing CURLM* for concurrent non-blocking strict-shared requests (HTTP/2 mux + 1 thread/box). */
     pthread_mutex_t mux_mu = PTHREAD_MUTEX_INITIALIZER;
     CURLM *mux_m = nullptr;
-    std::deque<tt_http_req *> mux_q;
+    std::vector<tt_http_req *> mux_q;
     bool mux_running = false;
     bool mux_stop = false;
 };
@@ -1057,7 +1057,12 @@ struct ChunkTrack {
         return res;
     }
 };
-ChunkTrack &chunk_track() { static ChunkTrack *p = new ChunkTrack; return *p; }
+ChunkTrack &chunk_track()
+{
+    alignas(ChunkTrack) static unsigned char storage[sizeof(ChunkTrack)];
+    static ChunkTrack *p = new (storage) ChunkTrack;
+    return *p;
+}
 struct RespTmoMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<const tt_http_req *, long> map;
@@ -1088,7 +1093,12 @@ struct RespTmoMap {
         pthread_mutex_unlock(&mu);
     }
 };
-RespTmoMap &resp_tmo() { static RespTmoMap *p = new RespTmoMap; return *p; }
+RespTmoMap &resp_tmo()
+{
+    alignas(RespTmoMap) static unsigned char storage[sizeof(RespTmoMap)];
+    static RespTmoMap *p = new (storage) RespTmoMap;
+    return *p;
+}
 struct HttpProtoMap {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     struct Entry { DWORD enabled = 0; DWORD used = 0; };
@@ -1136,7 +1146,12 @@ struct HttpProtoMap {
         pthread_mutex_unlock(&mu);
     }
 };
-HttpProtoMap &http_proto() { static HttpProtoMap *p = new HttpProtoMap; return *p; }
+HttpProtoMap &http_proto()
+{
+    alignas(HttpProtoMap) static unsigned char storage[sizeof(HttpProtoMap)];
+    static HttpProtoMap *p = new (storage) HttpProtoMap;
+    return *p;
+}
 void record_http_proto(CURL *h, const tt_http_req *r)
 {
     long hv = 0;
@@ -1515,8 +1530,9 @@ void HostSlots::drain_retired_waiters()
 static void http_drain_retired_waiters() { HostSlots::drain_retired_waiters(); }
 HostSlots &host_slots()
 {
+    alignas(HostSlots) static unsigned char storage[sizeof(HostSlots)];
     static HostSlots *p = [] {
-        HostSlots *h = new HostSlots;
+        HostSlots *h = new (storage) HostSlots;
         __atomic_store_n(&g_host_slots, h, __ATOMIC_RELEASE);
         return h;
     }();
@@ -2297,7 +2313,12 @@ struct EasyPool {
         for (CURL *h : drop) cu.easy_cleanup(h);
     }
 };
-EasyPool &easy_pool() { static EasyPool *p = new EasyPool; return *p; }
+EasyPool &easy_pool()
+{
+    alignas(EasyPool) static unsigned char storage[sizeof(EasyPool)];
+    static EasyPool *p = new (storage) EasyPool;
+    return *p;
+}
 
 /* Must run on a Windows thread (tt_http_start): refreshes libcurl's OpenSSL root/disallowed snapshot
  * whenever crypt32's TLS trust generation advances. Returns the effective TLS trust generation. */
@@ -2822,7 +2843,7 @@ void *mux_worker(void *arg)
     uint64_t idle_since = 0;
     constexpr uint64_t MUX_IDLE_MS = 30000;
     for (;;) {
-        std::deque<tt_http_req *> incoming;
+        std::vector<tt_http_req *> incoming;
         {
             tt::ScopedLock lk(box->mux_mu);
             if (!box->mux_q.empty()) incoming.swap(box->mux_q);
@@ -2840,9 +2861,7 @@ void *mux_worker(void *arg)
             }
         }
         if (!incoming.empty()) idle_since = 0;
-        while (!incoming.empty()) {
-            tt_http_req *r = incoming.front();
-            incoming.pop_front();
+        for (tt_http_req *r : incoming) {
             XferJob *job = new (std::nothrow) XferJob();
             if (!job) {
                 pthread_mutex_lock(&r->mu);
@@ -2974,7 +2993,7 @@ bool mux_try_submit(tt_http_req *r)
                 if (box->mux_m && cu.multi_setopt)
                     cu.multi_setopt(box->mux_m, CURLMOPT_PIPELINING, (long)CURLPIPE_MULTIPLEX);
             }
-            if (box->mux_m && tt::try_deque_push_ok(box->mux_q)) {
+            if (box->mux_m && tt::try_vec_grow(box->mux_q, box->mux_q.size() + 1u)) {
                 box->mux_q.push_back(r);
                 queued = true;
                 if (!box->mux_running) {
@@ -3000,7 +3019,7 @@ bool mux_try_submit(tt_http_req *r)
         pthread_attr_destroy(&a);
         if (e) {
             bool removed = false;
-            std::deque<tt_http_req *> stranded;
+            std::vector<tt_http_req *> stranded;
             {
                 tt::ScopedLock lk(box->mux_mu);
                 box->mux_running = false;
@@ -3030,16 +3049,40 @@ bool mux_try_submit(tt_http_req *r)
     return true;
 }
 
+template <typename T>
+static inline bool http_dq_empty(const std::unique_ptr<std::deque<T>> &q) noexcept
+{
+    return !q || q->empty();
+}
+template <typename T>
+static inline bool http_dq_push(std::unique_ptr<std::deque<T>> &q, T v)
+{
+    if (!q) {
+        constexpr size_t init_b = sizeof(std::deque<T>) + (sizeof(T) > 512u ? sizeof(T) : 512u) + 32u * sizeof(void *);
+        if (!tt::try_alloc_probe(init_b)) return false;
+        q.reset(new (std::nothrow) std::deque<T>());
+        if (!q) return false;
+    }
+    if (!tt::try_deque_push_ok(*q)) return false;
+    q->push_back(std::move(v));
+    return true;
+}
+
 /* Host transfer thread pool: avoids spawning/joining a 1 MiB pthread per HTTP request. */
 struct XferPool {
     static constexpr int MAX_IDLE = 16;
     static constexpr int IDLE_SEC = 30;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    std::deque<tt_http_req *> q;
+    std::unique_ptr<std::deque<tt_http_req *>> q;
     int idle = 0, claimed = 0, total = 0;
 };
-XferPool &xfer_pool() { static XferPool *p = new XferPool; return *p; }
+XferPool &xfer_pool()
+{
+    alignas(XferPool) static unsigned char storage[sizeof(XferPool)];
+    static XferPool *p = new (storage) XferPool;
+    return *p;
+}
 
 void *xfer_worker(void *)
 {
@@ -3049,7 +3092,7 @@ void *xfer_worker(void *)
         pthread_mutex_lock(&p.mu);
         struct timespec ts{};
         bool have_ts = false;
-        while (p.q.empty()) {
+        while (http_dq_empty(p.q)) {
             if (p.idle >= XferPool::MAX_IDLE) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
             if (!have_ts) {
                 clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -3059,10 +3102,10 @@ void *xfer_worker(void *)
             p.idle++;
             int rc = pthread_cond_clockwait(&p.cv, &p.mu, CLOCK_MONOTONIC, &ts);
             if (p.claimed > 0) p.claimed--; else p.idle--;
-            if (rc == ETIMEDOUT && p.q.empty()) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
+            if (rc == ETIMEDOUT && http_dq_empty(p.q)) { p.total--; pthread_mutex_unlock(&p.mu); return nullptr; }
         }
-        r = p.q.front();
-        p.q.pop_front();
+        r = p.q->front();
+        p.q->pop_front();
         pthread_mutex_unlock(&p.mu);
         transfer_one(r);
     }
@@ -3074,8 +3117,7 @@ static bool xfer_pool_submit(tt_http_req *r)
     tt::NoStop ns;
     {
         tt::ScopedLock lk(p.mu);
-        if (!tt::try_deque_push_ok(p.q)) return false;
-        p.q.push_back(r);
+        if (!http_dq_push(p.q, r)) return false;
         if (p.idle > 0) {
             p.idle--;
             p.claimed++;
@@ -3095,13 +3137,14 @@ static bool xfer_pool_submit(tt_http_req *r)
 
     tt::ScopedLock lk(p.mu);
     p.total--;
-    auto it = std::find(p.q.begin(), p.q.end(), r);
-    if (it == p.q.end()) return true;
+    if (!p.q) return true;
+    auto it = std::find(p.q->begin(), p.q->end(), r);
+    if (it == p.q->end()) return true;
     if (p.total > 0) {
         if (p.idle > 0) { p.idle--; p.claimed++; pthread_cond_signal(&p.cv); }
         return true;
     }
-    p.q.erase(it);
+    p.q->erase(it);
     return false;
 }
 bool xfer_submit(tt_http_req *r)
@@ -4324,14 +4367,19 @@ struct CbPool {
     static constexpr int IDLE_SEC = 30;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    std::deque<tt_http_worker *> q;
+    std::unique_ptr<std::deque<tt_http_worker *>> q;
     CbRescueNode *rescue_head = nullptr;
     CbRescueNode *retired_nodes = nullptr;
     CbWorkerState *retired_states = nullptr;
     bool need_respawn = false;
     int idle = 0, claimed = 0, total = 0;
 };
-CbPool &cb_pool() { static CbPool *p = new CbPool; return *p; }
+CbPool &cb_pool()
+{
+    alignas(CbPool) static unsigned char storage[sizeof(CbPool)];
+    static CbPool *p = new (storage) CbPool;
+    return *p;
+}
 static WINAPI DWORD cb_worker_main(void *);
 static bool schedule_worker(tt_http_worker *w);
 static void cb_drain_rescued(void);
@@ -4431,13 +4479,13 @@ static void cb_drain_rescued(void)
             cb_clear_stranded_worker(w);
         }
         if (respawn) {
-            std::deque<tt_http_worker *> stranded;
+            std::unique_ptr<std::deque<tt_http_worker *>> stranded;
             {
                 tt::ScopedLock lk(p.mu);
-                if (p.total == 0) stranded.swap(p.q);
+                if (p.total == 0) stranded = std::move(p.q);
                 respawn_u.held(nullptr);
             }
-            for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
+            if (stranded) for (tt_http_worker *w : *stranded) cb_clear_stranded_worker(w);
         }
         rescued_u.end();
         respawn_u.end();
@@ -4459,7 +4507,7 @@ static void cb_drain_rescued(void)
         bool do_spawn = false;
         {
             tt::ScopedLock lk(p.mu);
-            if (p.total == 0 && !p.q.empty()) {
+            if (p.total == 0 && !http_dq_empty(p.q)) {
                 p.total++;
                 respawn_u.held((void *)2);
                 do_spawn = true;
@@ -4481,14 +4529,14 @@ static void cb_drain_rescued(void)
                 }
             }
             if (!t) {
-                std::deque<tt_http_worker *> stranded;
+                std::unique_ptr<std::deque<tt_http_worker *>> stranded;
                 {
                     tt::ScopedLock lk(p.mu);
                     p.total--;
-                    if (p.total == 0) stranded.swap(p.q);
+                    if (p.total == 0) stranded = std::move(p.q);
                     respawn_u.held(nullptr);
                 }
-                for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
+                if (stranded) for (tt_http_worker *w : *stranded) cb_clear_stranded_worker(w);
             }
         }
     }
@@ -4547,7 +4595,7 @@ static void cb_worker_pool_undo(void *arg)
             else if (p.idle > 0) p.idle--;
         }
         if (p.total > 0) p.total--;
-        if (p.total == 0 && (!p.q.empty() || p.rescue_head)) {
+        if (p.total == 0 && (!http_dq_empty(p.q) || p.rescue_head)) {
             __atomic_store_n(&p.need_respawn, true, __ATOMIC_RELEASE);
         }
         if (rn) {
@@ -4585,13 +4633,13 @@ static WINAPI DWORD cb_worker_main(void *)
     CbPool &p = cb_pool();
     auto *st = new (std::nothrow) CbWorkerState;
     if (!st) {
-        std::deque<tt_http_worker *> stranded;
+        std::unique_ptr<std::deque<tt_http_worker *>> stranded;
         {
             tt::ScopedLock lk(p.mu);
             if (p.total > 0) p.total--;
-            if (p.total == 0) stranded.swap(p.q);
+            if (p.total == 0) stranded = std::move(p.q);
         }
-        for (tt_http_worker *w : stranded) cb_clear_stranded_worker(w);
+        if (stranded) for (tt_http_worker *w : *stranded) cb_clear_stranded_worker(w);
         return 0;
     }
     st->rnode = new (std::nothrow) CbRescueNode;
@@ -4603,7 +4651,7 @@ static WINAPI DWORD cb_worker_main(void *)
         {
             tt::ScopedLock lk(p.mu);
             int64_t deadline_ns = -1;
-            while (p.q.empty() && !p.rescue_head) {
+            while (http_dq_empty(p.q) && !p.rescue_head) {
                 if (p.idle >= CbPool::MAX_IDLE || tt_process_is_terminating()) {
                     p.total--;
                     pool_undo.held(nullptr);
@@ -4623,7 +4671,7 @@ static WINAPI DWORD cb_worker_main(void *)
                 bool waited = tt_cond_wait_look(&p.cv, &p.mu, deadline_ns);
                 st->in_wait = false;
                 if (p.claimed > 0) p.claimed--; else p.idle--;
-                if (!waited && p.q.empty() && !p.rescue_head) {
+                if (!waited && http_dq_empty(p.q) && !p.rescue_head) {
                     p.total--;
                     pool_undo.held(nullptr);
                     lk.unlock();
@@ -4639,8 +4687,8 @@ static WINAPI DWORD cb_worker_main(void *)
                 __atomic_store_n(&p.rescue_head, used_rn->next, __ATOMIC_RELAXED);
                 w = used_rn->w;
             } else {
-                w = p.q.front();
-                p.q.pop_front();
+                w = p.q->front();
+                p.q->pop_front();
             }
             st->active_w = w;
         }
@@ -4689,8 +4737,7 @@ static bool schedule_worker(tt_http_worker *w)
         tt::NoStop ns;
         {
             tt::ScopedLock lk(p.mu);
-            if (!tt::try_deque_push_ok(p.q)) return false;
-            p.q.push_back(w);
+            if (!http_dq_push(p.q, w)) return false;
             if (p.idle > 0) {
                 p.idle--;
                 p.claimed++;
@@ -4710,13 +4757,14 @@ static bool schedule_worker(tt_http_worker *w)
 
         tt::ScopedLock lk(p.mu);
         p.total--;
-        auto it = std::find(p.q.begin(), p.q.end(), w);
-        if (it == p.q.end()) return true;
+        if (!p.q) return true;
+        auto it = std::find(p.q->begin(), p.q->end(), w);
+        if (it == p.q->end()) return true;
         if (p.total > 0) {
             if (p.idle > 0) { p.idle--; p.claimed++; pthread_cond_signal(&p.cv); }
             return true;
         }
-        p.q.erase(it);
+        p.q->erase(it);
         return false;
     }
 }

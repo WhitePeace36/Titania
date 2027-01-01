@@ -3153,7 +3153,9 @@ public:
         { tt::AppCall app; hr = attrs->GetUnknown(k_cb, iid_notify, (void **)&cb); }
         if (hr < 0) return hr;   /* MF_E_ATTRIBUTENOTFOUND */
         if (!cb || !tt_probe_com_iface(cb, 4, true)) { tt::com_release_safe(cb); return E_INVALIDARG; }
-        Engine *e = new (std::nothrow) Engine;
+        constexpr size_t eng_probe = sizeof(Engine) +
+            (sizeof(Cmd) > 512u ? sizeof(Cmd) : 512u) + 32u * sizeof(void *);
+        Engine *e = tt::try_alloc_probe(eng_probe) ? new (std::nothrow) Engine : nullptr;
         if (!e) { tt::com_release_safe(cb); return E_OUTOFMEMORY; }
         tt::CallRefs refs;
         refs.hold(e, [](void *p) {

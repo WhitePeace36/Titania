@@ -3467,6 +3467,9 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
     if (has_name) {
         bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
         std::u16string key = part_norm_name(obj_name, ci);
+        std::u16string mp_name;
+        if (!tt::try_str_reserve(mp_name, obj_name.size())) return ST_NO_MEMORY;
+        mp_name.assign(obj_name);
         HANDLE out_h = nullptr;
         NTSTATUS out_st = ST_SUCCESS;
         tt_object *found_obj = nullptr;
@@ -3535,7 +3538,7 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
                 if (!mp) { tt_object_release(o); out_st = ST_NO_MEMORY; }
                 else {
                     mp->id = g_next_part_id++;
-                    mp->name = obj_name;
+                    mp->name = std::move(mp_name);
                     mp->owner = o;
                     o->u.custom.kind = PART_OBJ_KIND;
                     o->u.custom.data = mp;

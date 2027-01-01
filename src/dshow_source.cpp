@@ -1144,7 +1144,8 @@ public:
             for (; base[j]; j++) name[j] = (WCHAR)base[j];
             if (k) { name[j++] = ' '; name[j++] = (WCHAR)('0' + (k + 1) % 10); }
             name[j] = 0;
-            SplitOut *o = new (std::nothrow) SplitOut(this, (int)i, st, name);
+            constexpr size_t so_probe = sizeof(SplitOut) + 512u + 32u * sizeof(void *);
+            SplitOut *o = tt::try_alloc_probe(so_probe) ? new (std::nothrow) SplitOut(this, (int)i, st, name) : nullptr;
             if (!o || !tt::try_vec_grow(outs_, outs_.size() + 1u) || !tt::try_vec_grow(pins_, pins_.size() + 1u)) {
                 delete o;
                 for (auto *x : outs_) { x->reset(); delete x; }

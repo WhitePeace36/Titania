@@ -3643,7 +3643,9 @@ BOOL iterate_cabinet_in(const void *cab_in, bool wide, file_cb cb, void *ctx)
 {
     drain_retired_cab_states();
     tt::UnwindUndo st_undo(nullptr, cab_iter_unwind, /*at_end=*/true);
-    CabIterState *st = new (std::nothrow) CabIterState();
+    constexpr size_t cab_probe = sizeof(CabIterState) +
+        (sizeof(CabIterPending) > 512u ? sizeof(CabIterPending) : 512u) + 32u * sizeof(void *);
+    CabIterState *st = tt::try_alloc_probe(cab_probe) ? new (std::nothrow) CabIterState() : nullptr;
     if (!st) { set_error(ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     {
         tt::NoSuspend ns;

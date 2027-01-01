@@ -3988,7 +3988,9 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
     if (reserved) { raise_invalid_parameter(); tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* TpAllocPool raises */
     SIZE_T reserve = 0, commit = 0;
     if (tt_program_stack_now(&reserve, &commit)) { tt_set_last_error(193); return nullptr; }   /* ERROR_BAD_EXE_FORMAT */
-    tp_pool *p = new (std::nothrow) tp_pool();
+    constexpr size_t tp_probe = sizeof(tp_pool) +
+        (sizeof(job) > 512u ? sizeof(job) : 512u) + 32u * sizeof(void *);
+    tp_pool *p = tt::try_alloc_probe(tp_probe) ? new (std::nothrow) tp_pool() : nullptr;
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->stack_reserve = reserve; p->stack_commit = commit;   /* a new pool's workers get the program's stack sizes, as threads do */
     pthread_mutex_lock(&pools_lock);

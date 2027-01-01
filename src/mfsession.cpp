@@ -4071,7 +4071,8 @@ public:
                 return S_OK;
             }
         }
-        EventListener *l = new (std::nothrow) EventListener(anchor_, g, kind);
+        constexpr size_t el_probe = sizeof(EventListener) + 512u + 32u * sizeof(void *);
+        EventListener *l = tt::try_alloc_probe(el_probe) ? new (std::nothrow) EventListener(anchor_, g, kind) : nullptr;
         if (!l) return E_OUTOFMEMORY;
         listeners_.push_back(l);
         HRESULT bhr;

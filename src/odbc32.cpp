@@ -1188,7 +1188,9 @@ static OdbcHandle *alloc_handle_locked(SQLSMALLINT type, SQLHANDLE parent, SQLSM
     OdbcHandle *p = parent ? find_handle_any_locked(parent) : nullptr;
     if (p && !tt::try_vec_grow(p->children, p->children.size() + 1u))
         return nullptr;
-    std::unique_ptr<OdbcHandle> obj(new (std::nothrow) OdbcHandle());
+    constexpr size_t oh_probe = sizeof(OdbcHandle) +
+        (sizeof(DiagRec) > 512u ? sizeof(DiagRec) : 512u) + 32u * sizeof(void *);
+    std::unique_ptr<OdbcHandle> obj(tt::try_alloc_probe(oh_probe) ? new (std::nothrow) OdbcHandle() : nullptr);
     if (!obj) return nullptr;
     SQLHANDLE id = reinterpret_cast<SQLHANDLE>(g_next_handle_id + 16);
     if (type == SQL_HANDLE_STMT_) {

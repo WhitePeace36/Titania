@@ -2633,7 +2633,8 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         mshtml_drain_retired_send_guards();
         *p = nullptr;
-        auto *obj = new (std::nothrow) HtmlXhrObj(host_);
+        constexpr size_t xhr_probe = sizeof(HtmlXhrObj) + 512u + 32u * sizeof(void *);
+        auto *obj = tt::try_alloc_probe(xhr_probe) ? new (std::nothrow) HtmlXhrObj(host_) : nullptr;
         if (!obj) return E_OUTOFMEMORY;
         *p = obj;
         return S_OK;

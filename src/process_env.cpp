@@ -169,7 +169,8 @@ struct CiDirCache {
 };
 CiDirCache &ci_cache()
 {
-    static CiDirCache *c = new CiDirCache;   /* intentional leak: safe during process teardown */
+    alignas(CiDirCache) static unsigned char storage[sizeof(CiDirCache)];
+    static CiDirCache *c = new (storage) CiDirCache;   /* intentional leak: safe during process teardown */
     return *c;
 }
 static bool is_valid_8dot3_char(unsigned char c)
@@ -1948,7 +1949,8 @@ char *tt_unix_to_win(const char *up)
             bool have_dir = false;
             std::vector<dosdev_target> targets;
         };
-        static dosdev_cache &cache = *new dosdev_cache;
+        alignas(dosdev_cache) static unsigned char storage[sizeof(dosdev_cache)];
+        static dosdev_cache &cache = *new (storage) dosdev_cache;
         auto mono_coarse_ns = []() -> uint64_t {
             struct timespec ts{};
             clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
@@ -3251,6 +3253,7 @@ static void *env_set_wrlocked(const char *name, size_t nl, const char *value, bo
 }
 static bool env_set(const char *name, const char *value)
 {
+    if (!name) return true;
     void *evict;
     bool fault = false;
     {
@@ -4040,7 +4043,11 @@ static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
 {
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
     if (!*n || strchr(n + 1, '=')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!env_set(tt::AU(n), tt::AU(v))) tt_raise_av(true);
+    tt::AU un(n);
+    if (!un.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    tt::AU uv(v);
+    if (v && !uv.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!env_set(un.c_str(), v ? uv.c_str() : nullptr)) tt_raise_av(true);
     return TRUE;
 }
 static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v)
@@ -4048,7 +4055,10 @@ static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v)
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
     if (!*n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (const WCHAR *p = n + 1; *p; p++) if (*p == '=') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
+    char *a = tt_w2u(n, -1);
+    if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    char *b = v ? tt_w2u(v, -1) : nullptr;
+    if (v && !b) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     const bool ok = env_set(a, b);
     free(a); free(b);
     if (!ok) tt_raise_av(true);

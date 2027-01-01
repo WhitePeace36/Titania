@@ -2360,7 +2360,8 @@ struct RpcMutexObj {
 };
 RpcMutexObj &rpc_global_mu()
 {
-    static RpcMutexObj *m = new RpcMutexObj();
+    alignas(RpcMutexObj) static unsigned char storage[sizeof(RpcMutexObj)];
+    static RpcMutexObj *m = new (storage) RpcMutexObj();
     return *m;
 }
 void *g_obj_inq_fn = nullptr;

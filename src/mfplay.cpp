@@ -1353,7 +1353,8 @@ public:
 
     void drain_cmds()
     {
-        auto *drop = new (std::nothrow) std::deque<Cmd>();
+        constexpr size_t dq_b = sizeof(std::deque<Cmd>) + (sizeof(Cmd) > 512u ? sizeof(Cmd) : 512u) + 32u * sizeof(void *);
+        auto *drop = tt::try_alloc_probe(dq_b) ? new (std::nothrow) std::deque<Cmd>() : nullptr;
         if (drop) {
             tt::UnwindUndo u(drop, drain_cmd_deque);
             {
@@ -3059,9 +3060,11 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         PlayerPin self(this);
-        auto *drop_cmds = new (std::nothrow) std::deque<Cmd>();
+        constexpr size_t cmd_dq_b = sizeof(std::deque<Cmd>) + (sizeof(Cmd) > 512u ? sizeof(Cmd) : 512u) + 32u * sizeof(void *);
+        constexpr size_t ev_dq_b = sizeof(std::deque<QueuedEvent>) + (sizeof(QueuedEvent) > 512u ? sizeof(QueuedEvent) : 512u) + 32u * sizeof(void *);
+        auto *drop_cmds = tt::try_alloc_probe(cmd_dq_b) ? new (std::nothrow) std::deque<Cmd>() : nullptr;
         tt::UnwindUndo cmds_u(drop_cmds, drain_cmd_deque);
-        auto *drop_events = new (std::nothrow) std::deque<QueuedEvent>();
+        auto *drop_events = tt::try_alloc_probe(ev_dq_b) ? new (std::nothrow) std::deque<QueuedEvent>() : nullptr;
         tt::UnwindUndo evs_u(drop_events, drain_events_deque);
         auto *wcb_drop = new (std::nothrow) WcbDrop();
         tt::UnwindUndo wcb_u(wcb_drop, drain_wcb_drop);
@@ -3775,7 +3778,10 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
     HRESULT hr = startup ? startup(0x00020070u /* MF_VERSION */, 0) : S_OK;
     if (hr < 0) return hr;
 
-    MediaPlayer *player = new (std::nothrow) MediaPlayer(creationOptions, pCallback, hWnd, startup != nullptr);
+    constexpr size_t mp_probe = sizeof(MediaPlayer) +
+        (sizeof(QueuedEvent) > 512u ? sizeof(QueuedEvent) : 512u) +
+        (sizeof(Cmd) > 512u ? sizeof(Cmd) : 512u) + 2u * 32u * sizeof(void *);
+    MediaPlayer *player = tt::try_alloc_probe(mp_probe) ? new (std::nothrow) MediaPlayer(creationOptions, pCallback, hWnd, startup != nullptr) : nullptr;
     if (player && pCallback) refs.give(pCallback);
     if (!player) {
         if (startup) {

@@ -273,7 +273,8 @@ static pthread_mutex_t g_srv_lock = PTHREAD_MUTEX_INITIALIZER;
 struct DbgServerEntry { DWORD target_pid = 0; };
 static std::unordered_map<std::string, DbgServerEntry> &dbg_servers()
 {
-    static auto *m = new std::unordered_map<std::string, DbgServerEntry>();
+    alignas(std::unordered_map<std::string, DbgServerEntry>) static unsigned char storage[sizeof(std::unordered_map<std::string, DbgServerEntry>)];
+    static auto *m = new (storage) std::unordered_map<std::string, DbgServerEntry>();
     return *m;
 }
 

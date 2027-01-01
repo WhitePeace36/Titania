@@ -146,6 +146,7 @@ bool set_if(HANDLE k, const char *name, DWORD type, const void *data, DWORD size
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     tt::U16 n(name);
+    if (name && !n.c_str()) return false;
     BYTE cur[1024]; DWORD ct = 0, cs = sizeof cur;
     if (!TT_ADV("RegQueryValueExW", query_t)(k, n, NULL, &ct, cur, &cs) && ct == type && cs == size && !memcmp(cur, data, size)) return false;
     return !TT_ADV("RegSetValueExW", set_t)(k, n, 0, type, (const BYTE *)data, size);
@@ -153,21 +154,25 @@ bool set_if(HANDLE k, const char *name, DWORD type, const void *data, DWORD size
 void set_sz(HANDLE k, const char *name, const char *v)
 {
     tt::U16 w(v);
+    if (!w.c_str()) return;
     set_if(k, name, 1 /* REG_SZ */, (const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
 }
 void set_sz_if_missing(HANDLE k, const char *name, const char *v)
 {
     tt_reg_system reg_sys_;
     tt::U16 n(name);
+    if (name && !n.c_str()) return;
     DWORD ct = 0, cs = 0;
     if (!TT_ADV("RegQueryValueExW", query_t)(k, n, NULL, &ct, NULL, &cs) && ct == 1 /* REG_SZ */ && cs > 2) return;
     tt::U16 w(v);
+    if (!w.c_str()) return;
     TT_ADV("RegSetValueExW", set_t)(k, n, 0, 1 /* REG_SZ */, (const BYTE *)(const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
 }
 void set_dword_if_missing(HANDLE k, const char *name, DWORD v)
 {
     tt_reg_system reg_sys_;
     tt::U16 n(name);
+    if (name && !n.c_str()) return;
     DWORD ct = 0, cs = 0;
     if (!TT_ADV("RegQueryValueExW", query_t)(k, n, NULL, &ct, NULL, &cs) && ct == 4 /* REG_DWORD */ && cs == sizeof(DWORD)) return;
     TT_ADV("RegSetValueExW", set_t)(k, n, 0, 4 /* REG_DWORD */, (const BYTE *)&v, sizeof v);

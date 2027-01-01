@@ -6772,8 +6772,8 @@ struct EnumCache {
             hit = same ? same : victim;
             hit->ida = ida; hit->idb = idb; hit->ga = ga; hit->gb = gb;
             hit->items.clear();
-            const size_t need = a.size() + (b ? b->size() : 0);
-            if (!tt::try_vec_grow(hit->items, need)) {
+            size_t need = 0;
+            if (!tt::checked_add(a.size(), b ? b->size() : (size_t)0, &need) || !tt::try_vec_grow(hit->items, need)) {
                 hit->ida = 0;
                 if (count) *count = 0;
                 return nullptr;
@@ -10344,19 +10344,29 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
     if (watch_ev) tt_event_reset(watch_ev);
     if (done.io) { const ULONG_PTR pending[2] = { 0x103 /* STATUS_PENDING */, 0 }; copy_user(done.io, pending, sizeof pending); }
     if (thread) thread->reg_watches = 1;
+    bool watch_oom = false;
     {
         Key *wkey2 = second ? second : cr.on && cr.mach != key ? cr.mach : nullptr;
-        key_ref(key); key_ref(wkey2);
         tt::ScopedLock wl(watches_lock);
-        tt_object *wev = ev ? ev.release() : nullptr;
-        if (!wev && done.sync_st) {
-            wev = done.sync_st->own_obj;
-            if (wev) __atomic_add_fetch(&wev->refs, 1, __ATOMIC_ACQ_REL);
-            __atomic_add_fetch(&done.sync_st->refs, 1, __ATOMIC_ACQ_REL);
+        size_t next_sz = 0;
+        if (!tt::checked_add(watches.size(), (size_t)1u, &next_sz) || !tt::try_vec_grow(watches, next_sz)) {
+            watch_oom = true;
+        } else {
+            key_ref(key); key_ref(wkey2);
+            tt_object *wev = ev ? ev.release() : nullptr;
+            if (!wev && done.sync_st) {
+                wev = done.sync_st->own_obj;
+                if (wev) __atomic_add_fetch(&wev->refs, 1, __ATOMIC_ACQ_REL);
+                __atomic_add_fetch(&done.sync_st->refs, 1, __ATOMIC_ACQ_REL);
+            }
+            watches.push_back({ key, wkey2, subtree != FALSE, filter & 0xF, wev,
+                                cr.on && !second, key_births, o.get(), thread, done });
+            __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
         }
-        watches.push_back({ key, wkey2, subtree != FALSE, filter & 0xF, wev,
-                            cr.on && !second, key_births, o.get(), thread, done });
-        __atomic_store_n(&watches_n, (uint32_t)watches.size(), __ATOMIC_RELEASE);
+    }
+    if (watch_oom) {
+        if (done.io) { const ULONG_PTR st[2] = { (ULONG_PTR)0xC000009Au /* STATUS_INSUFFICIENT_RESOURCES */, 0 }; copy_user(done.io, st, sizeof st); }
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     start_watcher();
     return ERROR_SUCCESS;

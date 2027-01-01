@@ -1084,7 +1084,8 @@ struct AllocTracker {
 
 AllocTracker &alloc_tracker()
 {
-    static AllocTracker *t = new AllocTracker();
+    alignas(AllocTracker) static unsigned char storage[sizeof(AllocTracker)];
+    static AllocTracker *t = new (storage) AllocTracker();
     return *t;
 }
 
@@ -2189,8 +2190,9 @@ FwpEngine *g_fwp_engine = nullptr;
 
 FwpEngine &engine()
 {
+    alignas(FwpEngine) static unsigned char storage[sizeof(FwpEngine)];
     static FwpEngine *e = []() {
-        auto *p = new FwpEngine();
+        auto *p = new (storage) FwpEngine();
         __atomic_store_n(&g_fwp_engine, p, __ATOMIC_RELEASE);
         return p;
     }();

@@ -63,6 +63,7 @@ extern bool tt_dev_is_no_xattr(dev_t dev);
 extern void tt_dev_mark_no_xattr(dev_t dev);
 static int u8_access(const char *p, int m, bool ucrt)
 {
+    if (!p) return crt_dosmaperr(ERROR_NOT_ENOUGH_MEMORY);
     int saved = errno;
     char dev[8];
     if (int k = tt_path_device(p, dev)) return ucrt || k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(tt_device_error(p, TT_DEV_QUERY)) : 0;
@@ -104,11 +105,13 @@ static int u8_access(const char *p, int m, bool ucrt)
 /* the bits Windows was asked about: ucrtbase.dll refuses them, msvcrt.dll takes them (sweep396 misc.*, sweep324 p3._access m9) */
 static constexpr bool access_bits(int m, bool narrow) { return m == 1 || m == 8 || m == 9 || (narrow && (m == 3 || m == 5 || m == 7)); }
 template <bool ucrt> constexpr crt_dll ENDS = ucrt ? CRT_UCRT : CRT_MSVCRT;
-template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p || (D == CRT_UCRT && access_bits(m, false))) return crt_null<D>(); char *a = tt_w2u(p, -1); int r = u8_access(a, m, ucrt); free(a); return r; }
+template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p || (D == CRT_UCRT && access_bits(m, false))) return crt_null<D>(); char *a = tt_w2u(p, -1); if (!a) return crt_dosmaperr(ERROR_NOT_ENOUGH_MEMORY); int r = u8_access(a, m, ucrt); free(a); return r; }
 template <bool ucrt, crt_dll D = ENDS<ucrt>> static CDECL int tt__access(const char *p, int m)
 {
     if (!p || (D == CRT_UCRT && access_bits(m, true)) || (D != CRT_SHARED && m == -1)) return crt_null<D>();
-    return crt_ctype_cp(nullptr, ucrt) == 65001 ? u8_access(p, m, ucrt) : u8_access(tt::AU(p), m, ucrt);
+    if (crt_ctype_cp(nullptr, ucrt) == 65001) return u8_access(p, m, ucrt);
+    tt::AU a(p);
+    return a.c_str() ? u8_access(a.c_str(), m, ucrt) : crt_dosmaperr(ERROR_NOT_ENOUGH_MEMORY);
 }
 template <crt_dll D> static bool access_s_bad(const void *p, int m)   /* a mode without a recording: the handler, never the end */
 {

@@ -4033,11 +4033,16 @@ HRESULT WINAPI __attribute__((noinline)) build_analysis(const DWRITE_GLYPH_RUN_ 
     FLOAT *abuf = astack;
     DWRITE_GLYPH_OFFSET_ *obuf = ostack;
     if (n) {
-        size_t gid_bytes = (size_t)n * sizeof(UINT16);
-        size_t adv_bytes = run->glyphAdvances ? (size_t)n * sizeof(FLOAT) : 0;
-        size_t off_bytes = run->glyphOffsets ? (size_t)n * sizeof(DWRITE_GLYPH_OFFSET_) : 0;
+        size_t gid_bytes = 0, adv_bytes = 0, off_bytes = 0, total = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(UINT16), &gid_bytes) ||
+            (run->glyphAdvances && !tt::checked_mul((size_t)n, sizeof(FLOAT), &adv_bytes)) ||
+            (run->glyphOffsets && !tt::checked_mul((size_t)n, sizeof(DWRITE_GLYPH_OFFSET_), &off_bytes)) ||
+            !tt::checked_add(off_bytes, adv_bytes, &total) ||
+            !tt::checked_add(total, gid_bytes, &total))
+            return E_OUTOFMEMORY;
         if (n > CHUNK) {
-            heap.reset(new (std::nothrow) uint8_t[off_bytes + adv_bytes + gid_bytes]);
+            if (!tt::can_alloc_hw(total)) return E_OUTOFMEMORY;
+            heap.reset(new (std::nothrow) uint8_t[total]);
             if (!heap) return E_OUTOFMEMORY;
             uint8_t *p = heap.get();
             obuf = (DWRITE_GLYPH_OFFSET_ *)p; p += off_bytes;
@@ -6057,8 +6062,15 @@ struct RemoteFontFileLoader final : tt::Com<RemoteFontFileLoader, IDWriteRemoteF
             if (!b.empty()) {
                 if (f.find(u"://") != ws::npos) full = std::move(f);
                 else {
-                    if (b.back() != u'/' && f[0] != u'/') b.push_back(u'/');
-                    full = b + f;
+                    bool need_slash = (b.back() != u'/' && f[0] != u'/');
+                    size_t need = 0;
+                    if (!tt::checked_add(b.size(), (size_t)(need_slash ? 1u : 0u), &need) ||
+                        !tt::checked_add(need, f.size(), &need) ||
+                        !tt::try_str_reserve(full, need))
+                        return E_OUTOFMEMORY;
+                    full.assign(b);
+                    if (need_slash) full.push_back(u'/');
+                    full.append(f);
                 }
             } else {
                 full = std::move(f);

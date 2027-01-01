@@ -505,7 +505,8 @@ struct spooler_state {
 
 spooler_state &S()
 {
-    static spooler_state *st = new spooler_state();
+    alignas(spooler_state) static unsigned char storage[sizeof(spooler_state)];
+    static spooler_state *st = new (storage) spooler_state();
     return *st;
 }
 

@@ -1126,7 +1126,10 @@ static HRESULT create_handle(bool is_client, const WEB_SOCKET_PROPERTY *pPropert
     ParsedWsProps parsed;
     HRESULT hr = parse_properties(parsed, pProperties, ulPropertyCount);
     if (hr != WS_S_OK) return hr;
-    WsHandle *h = new (std::nothrow) WsHandle;
+    constexpr size_t ws_probe = sizeof(WsHandle) +
+        (sizeof(SendItem) > 512u ? sizeof(SendItem) : 512u) +
+        (sizeof(RecvReq) > 512u ? sizeof(RecvReq) : 512u) + 2u * 32u * sizeof(void *);
+    WsHandle *h = tt::try_alloc_probe(ws_probe) ? new (std::nothrow) WsHandle : nullptr;
     if (!h) return WS_E_OUTOFMEMORY;
     h->is_client = is_client;
     h->recv_buf_size = parsed.recv_buf_size;

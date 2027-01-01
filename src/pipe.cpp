@@ -8123,6 +8123,7 @@ static WINAPI BOOL tt_GetNamedPipeHandleStateW(HANDLE h, DWORD *state, DWORD *cu
         if (user) {
             if (q.user_err) { tt_set_last_error(q.user_err); return FALSE; }
             tt::U16 w(u.c_str());
+            if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             size_t l = tt_wcslen(w);
             if (l >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
             if (!tt_probe_poke_copy(user, w.c_str(), (l + 1) * 2)) { fault_addr = user; goto out; }
@@ -8149,6 +8150,7 @@ static WINAPI BOOL tt_GetNamedPipeHandleStateA(HANDLE h, DWORD *state, DWORD *cu
         if (user) {   /* the ANSI code page (bug: the UTF-8 name) */
             if (q.user_err) { tt_set_last_error(q.user_err); return FALSE; }
             tt::UA a(u.c_str());
+            if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             size_t n = strlen(a.c_str());
             if (n >= user_len) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
             if (!tt_probe_poke_copy(user, a.c_str(), n + 1)) { fault_addr = user; goto out; }

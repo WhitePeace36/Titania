@@ -4769,6 +4769,7 @@ static WINAPI SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bo
         std::string name = (c->explicit_empty_user || c->wdigest) ? c->user_name : (c->user_name.empty() ? capture_current_sam_user() : c->user_name);
         if (wide) {
             tt::U16 w(name.c_str());
+            if (!w.c_str()) return SEC_E_INSUFFICIENT_MEMORY;
             size_t cnt = tt_wcslen(w.c_str()) + 1;
             void *s = out_alloc(cnt * sizeof(WCHAR));
             if (!s) return SEC_E_INSUFFICIENT_MEMORY;

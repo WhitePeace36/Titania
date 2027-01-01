@@ -2811,7 +2811,9 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
 {
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     if (!tt_av_load()) return MF_E_TOPO_CODEC_NOT_FOUND;
-    Writer *w = new (std::nothrow) Writer;
+    constexpr size_t wr_probe = sizeof(Writer) +
+        (sizeof(Op) > 512u ? sizeof(Op) : 512u) + 32u * sizeof(void *);
+    Writer *w = tt::try_alloc_probe(wr_probe) ? new (std::nothrow) Writer : nullptr;
     if (!w) return E_OUTOFMEMORY;
     tt::CallRefs refs;
     refs.hold(w);

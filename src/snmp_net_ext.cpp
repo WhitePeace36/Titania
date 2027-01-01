@@ -2038,7 +2038,10 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     }
 
     void dispatch_incoming_probe(std::string_view datagram, const sockaddr_storage &src) {
-        auto *arena = new (std::nothrow) ProbeArena();
+        constexpr size_t pa_probe = sizeof(ProbeArena) + 6u * (512u + 32u * sizeof(void *)) +
+            sizeof(WSDXML_NAMESPACE_T) + sizeof(WSDXML_NAME_T) + sizeof(WSDXML_ELEMENT_T) +
+            sizeof(WSDXML_TEXT_T) + sizeof(WSD_NAME_LIST_T);
+        auto *arena = tt::try_alloc_probe(pa_probe) ? new (std::nothrow) ProbeArena() : nullptr;
         if (!arena) return;
         WSD_SOAP_MESSAGE_T soap{};
         WSD_APP_SEQUENCE_T appseq{};

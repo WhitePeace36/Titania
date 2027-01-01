@@ -3527,7 +3527,9 @@ static mailslot_core *mailslot_attach_core(int io_fd, mailslot_shm_hdr *hdr, con
         close(io_fd);
         return existing;
     }
-    auto *c = new (std::nothrow) mailslot_core();
+    constexpr size_t ms_probe = sizeof(mailslot_core) +
+        (sizeof(mailslot_pending) > 512u ? sizeof(mailslot_pending) : 512u) + 32u * sizeof(void *);
+    auto *c = tt::try_alloc_probe(ms_probe) ? new (std::nothrow) mailslot_core() : nullptr;
     if (!c) { munmap(hdr, 4096); close(io_fd); return nullptr; }
     if (!tt::try_str_reserve(c->key, key.size()) ||
         !tt::try_str_reserve(c->shm_path, shm_path.size())) {
@@ -4149,7 +4151,9 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
             return INVALID_HANDLE_VALUE;
         }
         tt_object *o = tt_object_new(TT_OBJ_FILE);
-        mailslot_core *c = new (std::nothrow) mailslot_core();
+        constexpr size_t ms_probe = sizeof(mailslot_core) +
+            (sizeof(mailslot_pending) > 512u ? sizeof(mailslot_pending) : 512u) + 32u * sizeof(void *);
+        mailslot_core *c = tt::try_alloc_probe(ms_probe) ? new (std::nothrow) mailslot_core() : nullptr;
         mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, -1, false, false, false, false };
         if (!o || !c || !mh) {
             delete mh; delete c; if (o) tt_object_release(o);

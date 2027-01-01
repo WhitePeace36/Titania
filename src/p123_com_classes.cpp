@@ -7136,7 +7136,8 @@ public:
     {
         if (!path || !tt_mem_writable(path, sizeof(void *))) return E_POINTER;
         *path = nullptr;
-        auto *cp = new (std::nothrow) PathnameObj();
+        constexpr size_t pn_probe = sizeof(PathnameObj) + 512u + 32u * sizeof(void *);
+        auto *cp = tt::try_alloc_probe(pn_probe) ? new (std::nothrow) PathnameObj() : nullptr;
         if (!cp) return E_OUTOFMEMORY;
         std::vector<std::u16string> elems_snap;
         bool oom = false;

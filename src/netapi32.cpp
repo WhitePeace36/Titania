@@ -1399,7 +1399,8 @@ struct NetState {
 
 static NetState &net_state()
 {
-    static NetState *s = new NetState();
+    alignas(NetState) static unsigned char storage[sizeof(NetState)];
+    static NetState *s = new (storage) NetState();
     return *s;
 }
 

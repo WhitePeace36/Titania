@@ -1384,7 +1384,8 @@ struct wlan_state {
 
 wlan_state &state()
 {
-    static wlan_state *s = new wlan_state();
+    alignas(wlan_state) static unsigned char storage[sizeof(wlan_state)];
+    static wlan_state *s = new (storage) wlan_state();
     return *s;
 }
 

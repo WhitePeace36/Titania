@@ -2339,7 +2339,11 @@ static WINAPI int tt_GetAddrInfoExA(const char *name, const char *service, DWORD
     int r = gai_ex(name ? n.c_str() : nullptr, service ? s.c_str() : nullptr, hints ? &hints_snap : nullptr, &w);
     if (r) { set_wsa(r); return r; }
     for (ws_addrinfoexw *a = w; a; a = a->ai_next)   /* each node owns its name: rewrite it in place as UTF-8 */
-        if (a->ai_canonname) { tt::A8 u(a->ai_canonname); snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str()); }
+        if (a->ai_canonname) {
+            tt::A8 u(a->ai_canonname);
+            if (!u.c_str()) { tt_FreeAddrInfoExW(w); set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
+            snprintf((char *)a->ai_canonname, (tt_wcslen(a->ai_canonname) + 1) * 2, "%s", u.c_str());
+        }
     *result = w;
     return 0;
 }

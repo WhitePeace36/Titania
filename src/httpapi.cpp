@@ -3701,7 +3701,9 @@ void accept_on_listener_locked(HttpListener *l)
         int one = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
-        auto *conn = new (std::nothrow) HttpConn();
+        constexpr size_t conn_probe = sizeof(HttpConn) + 3u * 512u +
+            (sizeof(TxSegment) > 512u ? sizeof(TxSegment) : 512u) + 4u * 32u * sizeof(void *);
+        auto *conn = tt::try_alloc_probe(conn_probe) ? new (std::nothrow) HttpConn() : nullptr;
         if (!conn) {
             close(cfd);
             continue;
@@ -5143,7 +5145,8 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
         if (!tt::try_vec_grow(g_queues, g_queues.size() + 1)) return ERR_OUTOFMEMORY;
         o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) return ERR_OUTOFMEMORY;
-        auto *q = new (std::nothrow) HttpQueue();
+        constexpr size_t queue_probe = sizeof(HttpQueue) + 3u * (512u + 32u * sizeof(void *));
+        auto *q = tt::try_alloc_probe(queue_probe) ? new (std::nothrow) HttpQueue() : nullptr;
         if (!q) {
             lk.unlock();
             tt_object_release(o);
@@ -5786,7 +5789,8 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
         if (!tt::try_vec_grow(g_queues, g_queues.size() + 1)) return ERR_OUTOFMEMORY;
         o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) return ERR_OUTOFMEMORY;
-        auto *q = new (std::nothrow) HttpQueue();
+        constexpr size_t queue_probe = sizeof(HttpQueue) + 3u * (512u + 32u * sizeof(void *));
+        auto *q = tt::try_alloc_probe(queue_probe) ? new (std::nothrow) HttpQueue() : nullptr;
         if (!q) {
             lk.unlock();
             tt_object_release(o);

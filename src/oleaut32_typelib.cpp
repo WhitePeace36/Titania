@@ -2999,39 +2999,65 @@ struct Reg {
     HANDLE root; const char *prefix;   /* HKCR, or HKCU\Software\Classes */
     DWORD view;                        /* 0, KEY_WOW64_32KEY or KEY_WOW64_64KEY */
     explicit Reg(bool user, DWORD v = 0) : root(user ? HKCU : HKCR), prefix(user ? "Software\\Classes\\" : ""), view(v) {}
-    std::basic_string<WCHAR> k(const char *sub) const { std::string s = std::string(prefix) + sub; return std::basic_string<WCHAR>(tt::U16(s.c_str()).c_str()); }
+    std::basic_string<WCHAR> k(const char *sub) const
+    {
+        size_t plen = strlen(prefix), slen = sub ? strlen(sub) : 0, need = 0;
+        std::string s;
+        if (!tt::checked_add(plen, slen, &need) || !tt::try_str_reserve(s, need)) return {};
+        s.assign(prefix, plen);
+        if (slen) s.append(sub, slen);
+        tt::U16 w(s.c_str());
+        if (!w.c_str()) return {};
+        size_t wlen = tt_wcslen(w.c_str());
+        std::basic_string<WCHAR> out;
+        if (!tt::try_str_reserve(out, wlen)) return {};
+        out.assign(w.c_str(), wlen);
+        return out;
+    }
     /* only_new: only when the key did not exist yet */
     bool set(const char *sub, const WCHAR *vname, const WCHAR *val, bool only_new = false) const
     {
+        auto ks = k(sub);
+        if (sub && *sub && ks.empty()) return false;
         HANDLE h; DWORD disp = 0;
-        if (API_FN("advapi32", "RegCreateKeyExW", create_t)(root, k(sub).c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, &disp)) return false;
+        if (API_FN("advapi32", "RegCreateKeyExW", create_t)(root, ks.c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, &disp)) return false;
         if (only_new && disp != 1 /* REG_CREATED_NEW_KEY */) { API_FN("advapi32", "RegCloseKey", close_t)(h); return true; }
         bool ok = !API_FN("advapi32", "RegSetValueExW", setv_t)(h, vname, 0, 1 /* REG_SZ */, val ? val : empty, (DWORD)((val ? tt_wcslen(val) : 0) + 1) * 2);
         API_FN("advapi32", "RegCloseKey", close_t)(h);
         return ok;
     }
-    bool set(const char *sub, const char *val) const { return set(sub, nullptr, tt::U16(val).c_str()); }
+    bool set(const char *sub, const char *val) const
+    {
+        tt::U16 w(val);
+        return (!val || w.c_str()) && set(sub, nullptr, w.c_str());
+    }
     bool get(const char *sub, WCHAR *out, DWORD bytes) const
     {
         out[0] = 0;
-        return !API_FN("advapi32", "RegGetValueW", getv_t)(root, k(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
+        auto ks = k(sub);
+        if (sub && *sub && ks.empty()) return false;
+        return !API_FN("advapi32", "RegGetValueW", getv_t)(root, ks.c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
     }
     bool get(const char *sub, std::basic_string<WCHAR> &out) const
     {
-        return reg_get_sz(root, k(sub).c_str(), 2u /* RRF_RT_REG_SZ */ | rrf_view(), out);
+        auto ks = k(sub);
+        if (sub && *sub && ks.empty()) return false;
+        return reg_get_sz(root, ks.c_str(), 2u /* RRF_RT_REG_SZ */ | rrf_view(), out);
     }
     DWORD rrf_view() const { return view == 0x200 ? 0x20000 : view == 0x100 ? 0x10000 : 0; }   /* RRF_SUBKEY_WOW64xxKEY */
     int subkeys(const char *sub) const   /* -1: no such key */
     {
+        auto ks = k(sub);
+        if (sub && *sub && ks.empty()) return -1;
         HANDLE h;
-        if (API_FN("advapi32", "RegOpenKeyExW", open_t)(root, k(sub).c_str(), 0, 0x20019 | view, &h)) return -1;
+        if (API_FN("advapi32", "RegOpenKeyExW", open_t)(root, ks.c_str(), 0, 0x20019 | view, &h)) return -1;
         int n = 0; WCHAR nm[256];
         for (;; n++) { DWORD l = 256; if (API_FN("advapi32", "RegEnumKeyExW", enum_t)(h, (DWORD)n, nm, &l, nullptr, nullptr, nullptr, nullptr)) break; }
         API_FN("advapi32", "RegCloseKey", close_t)(h);
         return n;
     }
-    void del(const char *sub) const { API_FN("advapi32", "RegDeleteKeyExW", delex_t)(root, k(sub).c_str(), view, 0); }
-    void del_tree(const char *sub) const { tt_reg_delete_tree(root, (const char16_t *)k(sub).c_str(), view); }
+    void del(const char *sub) const { auto ks = k(sub); if (ks.empty()) return; API_FN("advapi32", "RegDeleteKeyExW", delex_t)(root, ks.c_str(), view, 0); }
+    void del_tree(const char *sub) const { auto ks = k(sub); if (ks.empty()) return; tt_reg_delete_tree(root, (const char16_t *)ks.c_str(), view); }
 };
 void gstr(const GUID &g, char *b)
 {
@@ -3137,7 +3163,8 @@ HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, 
             snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid32", g); ok &= ri.set(key, ps);
             snprintf(key, sizeof key, "Interface\\%s\\TypeLib", g);
             ok &= ri.set(key, lib);
-            ok &= ri.set(key, version_w, tt::U16(ver).c_str());
+            tt::U16 wver(ver);
+            ok &= wver.c_str() && ri.set(key, version_w, wver.c_str());
         });
     }
     return ok ? S_OK : TYPE_E_REGISTRYACCESS;
@@ -3165,7 +3192,8 @@ static HRESULT unregister_typelib(const GUID *g, WORD ma, WORD mi, LCID lcid, in
                 char ig[40], ik[120]; WCHAR v[64];
                 gstr(iid, ig);
                 snprintf(ik, sizeof ik, "Interface\\%s\\TypeLib", ig);
-                if (!ri.get(ik, v, sizeof v) || !wieq(v, tt::U16(lib).c_str())) return;
+                tt::U16 wlib(lib);
+                if (!wlib.c_str() || !ri.get(ik, v, sizeof v) || !wieq(v, wlib.c_str())) return;
                 snprintf(ik, sizeof ik, "Interface\\%s\\ProxyStubClsid", ig); ri.del(ik);
                 snprintf(ik, sizeof ik, "Interface\\%s\\ProxyStubClsid32", ig); ri.del(ik);
                 snprintf(ik, sizeof ik, "Interface\\%s\\TypeLib", ig); ri.del(ik);
@@ -3197,12 +3225,14 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
     gstr(*g, lib);
     snprintf(k, sizeof k, "TypeLib\\%s", lib);
     HANDLE hk;
-    if (API_FN("advapi32", "RegOpenKeyExW", open_t)(HKCR, tt::U16(k).c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
+    tt::U16 wk(k);
+    if (!wk.c_str() || API_FN("advapi32", "RegOpenKeyExW", open_t)(HKCR, wk.c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
     long best_ma = -1, best_mi = -1;
     std::vector<std::u16string> versions;
     tt_reg_list_keys(hk, versions);
     for (const auto &name : versions) {
         tt::U8 a((const WCHAR *)name.c_str());
+        if (!a.c_str()) continue;
         char *e; unsigned long vma = strtoul(a.c_str(), &e, 16), vmi;
         if (*e != '.') continue;
         vmi = strtoul(e + 1, &e, 16);

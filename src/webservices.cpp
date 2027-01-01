@@ -760,7 +760,9 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
         }
     }
 
-    WS_ERROR *e = new (std::nothrow) WS_ERROR();
+    constexpr size_t err_probe = sizeof(WS_ERROR) +
+        (sizeof(WsErrorString) > 512u ? sizeof(WsErrorString) : 512u) + 32u * sizeof(void *);
+    WS_ERROR *e = tt::try_alloc_probe(err_probe) ? new (std::nothrow) WS_ERROR() : nullptr;
     if (!e) return E_OUTOFMEMORY;
     e->langId = langId;
     if (!ws_obj_try_register(e, MAGIC_ERROR)) { destroy_error(e); return E_OUTOFMEMORY; }

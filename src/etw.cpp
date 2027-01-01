@@ -1382,7 +1382,7 @@ static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *c
                         pc.match_any = e.match_any;
                         pc.match_all = e.match_all;
                         pc.session_handle = sessions[s].handle;
-                        pending.push_back(pc);
+                        if (tt::try_vec_grow(pending, pending.size() + 1u)) pending.push_back(pc);
                     }
                 }
             }
@@ -3150,7 +3150,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         tt_retire_drain_mark(&g_etw_ptu_drain_hook);
     }, true);
     tt::BoxVec<ConsumerBatch> batches_box;
-    if (!batches_box.v || !tt::try_vec_grow(*batches_box.v, count)) { delete ptu; return ERROR_NOT_ENOUGH_MEMORY; }
+    if (!batches_box.v || !tt::try_vec_grow(*batches_box.v, count) || !tt::try_vec_grow(ptu->cs, count)) { delete ptu; return ERROR_NOT_ENOUGH_MEMORY; }
     std::vector<ConsumerBatch> &batches = *batches_box.v;
     {
         tt::ScopedLock lock(etw_lock);
@@ -3160,9 +3160,19 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
         }
         for (ULONG i = 0; i < count; i++) {
             TraceConsumer *c = find_consumer_by_handle_locked(hcopy[i]);
+            ConsumerBatch b = {};
+            if (!tt::try_vec_grow(b.owned_logger_w, c->owned_logger_w.size()) ||
+                !tt::try_vec_grow(b.owned_logfile_w, c->owned_logfile_w.size()) ||
+                !tt::try_str_reserve(b.owned_logger_a, c->owned_logger_a.size()) ||
+                !tt::try_str_reserve(b.owned_logfile_a, c->owned_logfile_a.size())) {
+                for (TraceConsumer *rc_c : ptu->cs) rc_c->in_process--;
+                ptu->cs.clear();
+                batches.clear();
+                delete ptu;
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
             c->in_process++;
             ptu->cs.push_back(c);
-            ConsumerBatch b = {};
             b.consumer = c;
             b.session_handle = c->session_handle;
             b.process_mode = c->process_mode;
@@ -3170,10 +3180,10 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             b.buffer_cb = c->buffer_cb;
             b.event_cb = c->event_cb;
             b.context = c->context;
-            b.owned_logger_w = c->owned_logger_w;
-            b.owned_logfile_w = c->owned_logfile_w;
-            b.owned_logger_a = c->owned_logger_a;
-            b.owned_logfile_a = c->owned_logfile_a;
+            b.owned_logger_w.assign(c->owned_logger_w.begin(), c->owned_logger_w.end());
+            b.owned_logfile_w.assign(c->owned_logfile_w.begin(), c->owned_logfile_w.end());
+            b.owned_logger_a.assign(c->owned_logger_a);
+            b.owned_logfile_a.assign(c->owned_logfile_a);
             b.lf = c->logfile_copy;
             batches.push_back(std::move(b));
         }
