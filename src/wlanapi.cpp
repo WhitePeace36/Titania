@@ -1360,7 +1360,7 @@ struct wlan_state {
     bool listening = false;
     std::vector<wlan_if_snap> last_ifs;
     bool scan_worker_started = false;
-    std::deque<GUID> scan_queue;
+    std::vector<GUID> scan_queue;
     active_cb_rec *retired_cbs = nullptr;
 
     /* Global AutoConfig parameters */
@@ -1680,7 +1680,7 @@ DWORD WINAPI scan_worker_proc(void *)
             while (st.scan_queue.empty() && !tt_process_is_terminating()) tt_cond_wait_look(&st.scan_cond, &st.lock);
             if (st.scan_queue.empty()) { st.scan_worker_started = false; return 0; }
             guid = st.scan_queue.front();
-            st.scan_queue.pop_front();
+            st.scan_queue.erase(st.scan_queue.begin());
         }
         dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, WLAN_NOTIF_ACM_SCAN_COMPLETE, guid);
     }
@@ -1693,7 +1693,7 @@ void enqueue_scan_complete(const GUID &guid)
     bool need_spawn = false;
     {
         tt::ScopedLock l(st.lock);
-        if (!tt::try_deque_push_ok(st.scan_queue)) return;
+        if (!tt::try_vec_grow(st.scan_queue, st.scan_queue.size() + 1u)) return;
         st.scan_queue.push_back(guid);
         if (!st.scan_worker_started) {
             st.scan_worker_started = true;

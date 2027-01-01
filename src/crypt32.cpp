@@ -3442,14 +3442,12 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
             if (!tt_peek_guest_astr((const char *)para, ap, false, &oom)) return fail(oom ? ERROR_NOT_ENOUGH_MEMORY : E_INVALIDARG_);
             tt::AU au(ap.c_str(), tt_file_cp());
             if (!au.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            std::string u8s;
-            size_t alen = strlen(au.c_str());
-            if (!tt::try_str_reserve(u8s, alen)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-            u8s.assign(au.c_str(), alen);
-            std::vector<WCHAR> wv = u2w(u8s);
-            if (wv.size() > 1) {
-                if (!tt::try_str_reserve(wpath, wv.size() - 1)) return fail(ERROR_NOT_ENOUGH_MEMORY);
-                wpath.assign((const char16_t *)wv.data(), wv.size() - 1);
+            tt::U16 w(au.c_str());
+            if (!w.c_str()) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            size_t wlen = tt_wcslen(w.c_str());
+            if (wlen) {
+                if (!tt::try_str_reserve(wpath, wlen)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+                wpath.assign((const char16_t *)w.c_str(), wlen);
             }
         } else {
             bool oom = false;

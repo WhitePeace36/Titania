@@ -1163,8 +1163,18 @@ struct NetState {
     std::vector<std::u16string> emulated_names;
     std::u16string server_comment;
     /* Join, computer names, workstation config, and user modals */
-    std::u16string join_name = u"WORKGROUP";
+    std::u16string join_name;
+    bool           join_name_set = false;
     int            join_status = 2; /* NetSetupWorkgroupName */
+    bool copy_join_name(std::u16string &dst) const noexcept
+    {
+        if (join_name_set) return try_copy_u16(dst, join_name);
+        static constexpr char16_t kDef[] = u"WORKGROUP";
+        constexpr size_t n = sizeof(kDef) / sizeof(kDef[0]) - 1u;
+        if (!tt::try_str_reserve(dst, n)) return false;
+        dst.assign(kDef, n);
+        return true;
+    }
     std::u16string primary_computer_name;
     std::vector<std::u16string> alt_computer_names;
     std::u16string wksta_lanroot;
@@ -1519,7 +1529,7 @@ static WINAPI DWORD tt_NetGetJoinInformation(LPCWSTR server, LPWSTR *name, int *
     {
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
-        jname = st.join_name;
+        if (!st.copy_join_name(jname)) return ERROR_NOT_ENOUGH_MEMORY;
         jstatus = st.join_status;
     }
     size_t chars = 0, bytes = 0;
@@ -1562,7 +1572,7 @@ static WINAPI DWORD tt_NetWkstaGetInfo(LPCWSTR servername, DWORD level, LPBYTE *
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
         comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
-        wg = st.join_name;
+        if (!st.copy_join_name(wg)) return ERROR_NOT_ENOUGH_MEMORY;
         lanroot = st.wksta_lanroot;
     }
     FlatBuf fb;
@@ -1929,7 +1939,7 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
         {
             auto &st = net_state();
             tt::ScopedLock lk(st.mu);
-            if (!try_copy_u16(wg, st.join_name)) return ERROR_NOT_ENOUGH_MEMORY;
+            if (!st.copy_join_name(wg)) return ERROR_NOT_ENOUGH_MEMORY;
         }
         FlatBuf fb;
         fb.reserve_bytes(level == 502 ? 18 * sizeof(DWORD) : sizeof(SERVER_INFO_503_), 8);
@@ -2104,7 +2114,7 @@ static DWORD server_enum_impl(LPCWSTR servername, DWORD level, LPBYTE *bufptr, D
     {
         auto &st = net_state();
         tt::ScopedLock lk(st.mu);
-        join_name = st.join_name;
+        if (!st.copy_join_name(join_name)) return ERROR_NOT_ENOUGH_MEMORY;
         comp = st.primary_computer_name.empty() ? local_computer_u16() : st.primary_computer_name;
         comment = st.server_comment;
     }
@@ -6474,7 +6484,7 @@ void get_join_info(std::u16string &name_out, int &status_out)
 {
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
-    name_out = st.join_name;
+    if (!st.copy_join_name(name_out)) name_out.clear();
     status_out = st.join_status;
 }
 
@@ -6482,7 +6492,7 @@ void set_join_info(const std::u16string &name, int status)
 {
     auto &st = net_state();
     tt::ScopedLock lk(st.mu);
-    st.join_name = name;
+    if (try_copy_u16(st.join_name, name)) st.join_name_set = true;
     st.join_status = status;
 }
 

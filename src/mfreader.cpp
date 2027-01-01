@@ -4279,7 +4279,9 @@ static WINAPI HRESULT tt_MFCreateSourceReaderFromMediaSource(tt::IUnknown *sourc
         tt::CallRefs refs;
         refs.hold(ms, [](void *p) { tt::com_release_safe((IMFMediaSource_ *)p); });
         if (!tt_probe_com_iface(ms, 13, true)) return E_INVALIDARG;
-        GenericSourceReader *r = new (std::nothrow) GenericSourceReader();
+        constexpr size_t gsr_probe = sizeof(GenericSourceReader) +
+            (sizeof(ReadRequest) > 512u ? sizeof(ReadRequest) : 512u) + 32u * sizeof(void *);
+        GenericSourceReader *r = tt::try_alloc_probe(gsr_probe) ? new (std::nothrow) GenericSourceReader() : nullptr;
         if (!r) return E_OUTOFMEMORY;
         refs.hold(r);
         hr = r->init(ms, attrs);

@@ -6796,7 +6796,8 @@ public:
         if (!ieq(tt_u16_to_utf8(lang_u16), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         if (tp == WqlProbe::Oom) return WBEM_E_OUT_OF_MEMORY;
         if (!parse_wql(t, true).ok) return WBEM_E_UNPARSABLE_QUERY;
-        auto *en = new (std::nothrow) NotifEnumerator(this);
+        constexpr size_t ne_probe = sizeof(NotifEnumerator) + 512u + 32u * sizeof(void *);
+        auto *en = tt::try_alloc_probe(ne_probe) ? new (std::nothrow) NotifEnumerator(this) : nullptr;
         if (!en) return WBEM_E_OUT_OF_MEMORY;
         tt::ScopedLock lk2(async_lock_);
         if (!tt::try_vec_grow(notif_sinks_, notif_sinks_.size() + 1)) {

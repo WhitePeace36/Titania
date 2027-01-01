@@ -1826,7 +1826,8 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     std::vector<FILELIST_ *> nodes;
     std::vector<FILELIST_ *> fnodes;
     std::vector<std::string> acp_names;
-    const size_t want_bytes = ((nfiles / 64u) + 1u) * sizeof(unsigned long) + 64u;
+    constexpr size_t bits_per_word = sizeof(unsigned long) * 8u;
+    const size_t want_bytes = ((nfiles / bits_per_word) + 1u) * sizeof(unsigned long) + 64u;
     if ((nfiles && !tt::try_alloc_probe(want_bytes)) ||
         !tt::try_vec_grow(nodes, nfiles) ||
         !tt::try_vec_grow(fnodes, nfiles) ||

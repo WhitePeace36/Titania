@@ -3018,7 +3018,7 @@ struct Reg {
     bool set(const char *sub, const WCHAR *vname, const WCHAR *val, bool only_new = false) const
     {
         auto ks = k(sub);
-        if (sub && *sub && ks.empty()) return false;
+        if ((prefix[0] || (sub && *sub)) && ks.empty()) return false;
         HANDLE h; DWORD disp = 0;
         if (API_FN("advapi32", "RegCreateKeyExW", create_t)(root, ks.c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, &disp)) return false;
         if (only_new && disp != 1 /* REG_CREATED_NEW_KEY */) { API_FN("advapi32", "RegCloseKey", close_t)(h); return true; }
@@ -3035,20 +3035,20 @@ struct Reg {
     {
         out[0] = 0;
         auto ks = k(sub);
-        if (sub && *sub && ks.empty()) return false;
+        if ((prefix[0] || (sub && *sub)) && ks.empty()) return false;
         return !API_FN("advapi32", "RegGetValueW", getv_t)(root, ks.c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
     }
     bool get(const char *sub, std::basic_string<WCHAR> &out) const
     {
         auto ks = k(sub);
-        if (sub && *sub && ks.empty()) return false;
+        if ((prefix[0] || (sub && *sub)) && ks.empty()) return false;
         return reg_get_sz(root, ks.c_str(), 2u /* RRF_RT_REG_SZ */ | rrf_view(), out);
     }
     DWORD rrf_view() const { return view == 0x200 ? 0x20000 : view == 0x100 ? 0x10000 : 0; }   /* RRF_SUBKEY_WOW64xxKEY */
     int subkeys(const char *sub) const   /* -1: no such key */
     {
         auto ks = k(sub);
-        if (sub && *sub && ks.empty()) return -1;
+        if ((prefix[0] || (sub && *sub)) && ks.empty()) return -1;
         HANDLE h;
         if (API_FN("advapi32", "RegOpenKeyExW", open_t)(root, ks.c_str(), 0, 0x20019 | view, &h)) return -1;
         int n = 0; WCHAR nm[256];
@@ -3253,7 +3253,9 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
             char sub[64]; snprintf(sub, sizeof sub, "%lx.%lx\\%lx\\%s", best_ma, best_mi, (unsigned long)tries[t], plat);
             std::basic_string<WCHAR> val;
             bool oom = false;
-            if (reg_get_sz(hk, tt::U16(sub).c_str(), 2u /* RRF_RT_REG_SZ */, val, &oom) && !val.empty()) {
+            tt::U16 wsub(sub);
+            if (!wsub.c_str()) { hr = E_OUTOFMEMORY; break; }
+            if (reg_get_sz(hk, wsub.c_str(), 2u /* RRF_RT_REG_SZ */, val, &oom) && !val.empty()) {
                 BSTR b = tt_SysAllocString(val.c_str());
                 if (!b) { hr = E_OUTOFMEMORY; break; }
                 if (!tt_poke(path, b)) { tt_SysFreeString(b); hr = E_POINTER; break; }

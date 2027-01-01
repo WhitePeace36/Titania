@@ -6405,7 +6405,8 @@ static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSe
     *out = nullptr;
     if (!tt_mf_started()) return MF_E_SHUTDOWN;
     if (config && !tt_probe_com_iface(config, 33, true)) return E_INVALIDARG;
-    Session *s = new (std::nothrow) Session(config);
+    constexpr size_t sess_probe = sizeof(Session) + 2u * (512u + 32u * sizeof(void *));
+    Session *s = tt::try_alloc_probe(sess_probe) ? new (std::nothrow) Session(config) : nullptr;
     if (!s || !s->init_ok()) { if (s) s->Release(); return E_OUTOFMEMORY; }
     *out = s;
     return S_OK;

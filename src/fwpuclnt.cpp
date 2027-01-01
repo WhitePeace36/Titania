@@ -2090,12 +2090,22 @@ struct FwpEngine {
 
     FwpEngine()
     {
+        auto try_set_u16 = [](std::u16string &dst, const char16_t *src) -> bool {
+            size_t n = 0;
+            while (src[n]) n++;
+            if (!tt::try_str_reserve(dst, n)) return false;
+            dst.assign(src, n);
+            return true;
+        };
         /* Built-in standard Windows WFP providers */
         auto add_provider = [&](const GUID &g, const char16_t *nm, const char16_t *ds, const char16_t *svc) {
+            if (!tt::try_vec_grow(db.providers, db.providers.size() + 1u)) return;
             ProviderRec p;
-            p.key = g; p.has_name = true; p.name = nm;
-            p.has_desc = true; p.desc = ds;
-            if (svc) { p.has_svc = true; p.service_name = svc; }
+            p.key = g; p.has_name = true;
+            if (!try_set_u16(p.name, nm)) return;
+            p.has_desc = true;
+            if (!try_set_u16(p.desc, ds)) return;
+            if (svc) { p.has_svc = true; if (!try_set_u16(p.service_name, svc)) return; }
             p.flags = FWPM_PROVIDER_FLAG_PERSISTENT_;
             p.builtin = true;
             db.providers.push_back(std::move(p));
@@ -2106,20 +2116,23 @@ struct FwpEngine {
         add_provider(kProvMpsSvc, u"Microsoft Corporation", u"Windows Defender Firewall", u"mpssvc");
 
         /* Built-in universal sublayer */
-        SubLayerRec univ;
-        univ.key = FWPM_SUBLAYER_UNIVERSAL_GUID;
-        univ.has_name = true;
-        univ.name = u"Universal";
-        univ.has_desc = true;
-        univ.desc = u"Universal sublayer";
-        univ.weight = 0;
-        univ.builtin = true;
-        db.sublayers.push_back(std::move(univ));
+        if (tt::try_vec_grow(db.sublayers, db.sublayers.size() + 1u)) {
+            SubLayerRec univ;
+            univ.key = FWPM_SUBLAYER_UNIVERSAL_GUID;
+            univ.has_name = true;
+            univ.has_desc = true;
+            univ.weight = 0;
+            univ.builtin = true;
+            if (try_set_u16(univ.name, u"Universal") && try_set_u16(univ.desc, u"Universal sublayer"))
+                db.sublayers.push_back(std::move(univ));
+        }
 
         /* Built-in standard WFP layers */
         auto add_layer = [&](const GUID &g, UINT16 id, const char16_t *nm) {
+            if (!tt::try_vec_grow(layers, layers.size() + 1u)) return;
             LayerRec l;
-            l.key = g; l.layer_id = id; l.name = nm; l.desc = nm;
+            l.key = g; l.layer_id = id;
+            if (!try_set_u16(l.name, nm) || !try_set_u16(l.desc, nm)) return;
             layers.push_back(std::move(l));
         };
         add_layer(FWPM_LAYER_INBOUND_IPPACKET_V4_GUID,   0,  u"FWPM_LAYER_INBOUND_IPPACKET_V4");

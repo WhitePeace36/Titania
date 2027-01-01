@@ -11095,7 +11095,18 @@ TT_COM_CLASS(msi_MsiServerX3,                    CLSID_MsiServerX3_,            
 /* 6. activeds (3) */
 TT_COM_CLASS(activeds_DNWithBinary,              CLSID_DNWithBinary_,               create_simple<DNWithBinaryObj>);
 TT_COM_CLASS(activeds_DNWithString,              CLSID_DNWithString_,               create_simple<DNWithStringObj>);
-TT_COM_CLASS(activeds_Pathname,                  CLSID_Pathname_,                   create_simple<PathnameObj>);
+static HRESULT create_pathname(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    constexpr size_t pn_probe = sizeof(PathnameObj) + 512u + 32u * sizeof(void *);
+    PathnameObj *obj = tt::try_alloc_probe(pn_probe) ? new (std::nothrow) PathnameObj() : nullptr;
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+TT_COM_CLASS(activeds_Pathname,                  CLSID_Pathname_,                   create_pathname);
 
 /* 7. adsldp (3) */
 TT_COM_CLASS(adsldp_ADSystemInfo,                CLSID_ADSystemInfo_,               create_simple<ADSystemInfoObj>);
