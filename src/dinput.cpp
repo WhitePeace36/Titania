@@ -3106,7 +3106,7 @@ public:
         for (DWORD i = 0; i < af_snap.dwNumActions; i++) {
             DIACTION_T<C> a;
             uint8_t *slot = (uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a);
-            memcpy(&a, slot, sizeof(a));
+            if (!tt_peek_copy(&a, slot, sizeof(a))) return E_POINTER_;
             bool dirty = false;
             if (f & DIDBAM_INITIALIZE) {
                 a.dwFlags &= ~DIA_APPNOMAP;
@@ -3147,10 +3147,11 @@ public:
             crc = tt_crc32_update(crc, &app32, sizeof app32);
             crc = tt_crc32_update(crc, &a.dwSemantic, sizeof a.dwSemantic);
             crc = tt_crc32_update(crc, &a.dwFlags, sizeof a.dwFlags);
-            if (dirty) memcpy(slot, &a, sizeof(a));
+            if (dirty && !tt_poke_copy(slot, &a, sizeof(a))) return E_POINTER_;
         }
         DWORD out_crc = crc ? crc : 1u;
-        memcpy((uint8_t *)m + offsetof(DIACTIONFORMAT_T<C>, dwCRC), &out_crc, sizeof out_crc);
+        if (!tt_poke_copy((uint8_t *)m + offsetof(DIACTIONFORMAT_T<C>, dwCRC), &out_crc, sizeof out_crc))
+            return E_POINTER_;
         return mapped ? DI_OK : DI_NOEFFECT;
     }
     HRESULT WINAPI SetActionMap(void *m, const C *u, DWORD f) override

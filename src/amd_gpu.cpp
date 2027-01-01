@@ -32,6 +32,7 @@
 #include "util/poll_eintr.h"
 #include "util/runtime_exe.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <vulkan/vulkan.h>
 #include <dirent.h>
@@ -714,28 +715,35 @@ struct ShaderIntrinsics final : tt::Com<ShaderIntrinsics, IAmdExtD3DShaderIntrin
 struct Factory final : IAmdExtD3DFactory {   /* one static object, as the driver's own factory interface */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
+        GUID g;
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IAmdExtD3DFactory) {
+            void *self = this;
+            return tt_probe_poke_copy(out, &self, sizeof self) ? S_OK : E_POINTER;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI CreateInterface(tt::IUnknown *, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_IAmdExtD3DShaderIntrinsics) {
+        GUID g;
+        if (!piid || !tt_probe_peek_copy(&g, piid, sizeof g)) return E_POINTER;
+        if (g == IID_IAmdExtD3DShaderIntrinsics) {
             auto *s = new (std::nothrow) ShaderIntrinsics();
             if (!s) return E_OUTOFMEMORY;
-            *out = static_cast<IAmdExtD3DShaderIntrinsics *>(s);
+            void *sp = static_cast<IAmdExtD3DShaderIntrinsics *>(s);
+            if (!tt_probe_poke_copy(out, &sp, sizeof sp)) { delete s; return E_POINTER; }
             return S_OK;
         }
-        if (*piid == IID_IUnknown || *piid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
+        if (g == IID_IUnknown || g == IID_IAmdExtD3DFactory) {
+            void *self = this;
+            return tt_probe_poke_copy(out, &self, sizeof self) ? S_OK : E_POINTER;
+        }
         return E_NOINTERFACE;
     }
 };
@@ -763,8 +771,7 @@ static bool device_wmma_fp8(tt::IUnknown *dev)
 
 static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID *iid, void **out)
 {
-    void *nullp = nullptr;
-    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &nullp, sizeof nullp)) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     GUID g;
     if (!iid || !tt_peek_copy(&g, iid, sizeof g)) return E_POINTER;
     if (g == IID_IAmdExtFfxApi) {

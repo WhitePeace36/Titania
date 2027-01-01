@@ -1861,7 +1861,7 @@ static __attribute__((noinline)) BOOL get_pointer_type_body(UINT32 id, DWORD *ty
     if (fi >= 0) {
         DWORD pt = contact_pinfo(frame_ring[(size_t)fi].contacts[ci]).pointerType;
         pthread_mutex_unlock(&pointer_lock);
-        memcpy(type, &pt, sizeof pt);
+        if (!tt_poke(type, pt)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     pthread_mutex_unlock(&pointer_lock);
@@ -1909,8 +1909,7 @@ static __attribute__((noinline)) BOOL get_pointer_device_zero_dword_body(HANDLE 
     PointerDevice *d = find_device_locked(device);
     pthread_mutex_unlock(&pointer_lock);
     if (!d) return no_pointer();
-    DWORD zero = 0;
-    memcpy(out, &zero, sizeof zero);
+    if (!tt_poke(out, (DWORD)0)) return no_pointer();
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerDeviceInputSpace(HANDLE device, DWORD *pInputSpace)
@@ -2069,7 +2068,7 @@ static __attribute__((noinline)) BOOL get_pointer_cursor_id_body(UINT32 pointerI
     if (fi < 0) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
     UINT32 cid = frame_ring[(size_t)fi].contacts[ci].cursorId;
     pthread_mutex_unlock(&pointer_lock);
-    memcpy(cursorId, &cid, sizeof cid);
+    if (!tt_poke(cursorId, cid)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerCursorId(UINT32 pointerId, UINT32 *cursorId)
@@ -2448,7 +2447,7 @@ static WINAPI BOOL tt_UnregisterTouchWindow(HWND h)
 static WINAPI __attribute__((noinline, cold)) BOOL is_touch_window_xwin(HWND h, ULONG *flags)
 {
     if (tt_xwin_owner(h, NULL)) {
-        if (flags) { ULONG f = 0; memcpy(flags, &f, sizeof f); }
+        if (flags && !tt_poke(flags, (ULONG)0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return FALSE;
     }
     tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);

@@ -3283,24 +3283,33 @@ static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ 
         size_t span = 0;
         if (__builtin_add_overflow((size_t)s.cbmxctrl, sizeof(MIXERCONTROLW_), &span) || !tt_mem_writable(s.pamxctrl, span))
             return MMSYSERR_INVALPARAM;
-        for (int i = 0; i < 2; i++) fill_control(s.dwLineID, i, (MIXERCONTROLW_ *)((BYTE *)s.pamxctrl + (size_t)i * s.cbmxctrl));
+        for (int i = 0; i < 2; i++) {
+            MIXERCONTROLW_ c;
+            fill_control(s.dwLineID, i, &c);
+            if (!tt_poke_copy((BYTE *)s.pamxctrl + (size_t)i * s.cbmxctrl, &c, sizeof c))
+                return MMSYSERR_INVALPARAM;
+        }
         return MMSYSERR_NOERROR;
     }
     case 1: {  /* MIXER_GETLINECONTROLSF_ONEBYID: returns the line it belongs to */
         if (s.dwControlID > 3) return MIXERR_INVALCONTROL;
         if (!tt_mem_writable(s.pamxctrl, sizeof(MIXERCONTROLW_))) return MMSYSERR_INVALPARAM;
         DWORD line_id = s.dwControlID < 2 ? LINE_DEST : LINE_SRC;
-        lc->dwLineID = line_id;
-        fill_control(line_id, s.dwControlID & 1, s.pamxctrl);
-        lc->cControls = 1;
+        MIXERCONTROLW_ c;
+        fill_control(line_id, s.dwControlID & 1, &c);
+        if (!tt_poke(&lc->dwLineID, line_id) ||
+            !tt_poke_copy(s.pamxctrl, &c, sizeof c) ||
+            !tt_poke(&lc->cControls, (DWORD)1))
+            return MMSYSERR_INVALPARAM;
         return MMSYSERR_NOERROR;
     }
     default:  /* MIXER_GETLINECONTROLSF_ONEBYTYPE */
         if (s.dwLineID != LINE_DEST && s.dwLineID != LINE_SRC) return MIXERR_INVALLINE;
         if (s.dwControlID != CT_VOLUME && s.dwControlID != CT_MUTE) return MIXERR_INVALCONTROL;
         if (!tt_mem_writable(s.pamxctrl, sizeof(MIXERCONTROLW_))) return MMSYSERR_INVALPARAM;
-        fill_control(s.dwLineID, s.dwControlID == CT_MUTE, s.pamxctrl);
-        return MMSYSERR_NOERROR;
+        MIXERCONTROLW_ c;
+        fill_control(s.dwLineID, s.dwControlID == CT_MUTE, &c);
+        return tt_poke_copy(s.pamxctrl, &c, sizeof c) ? MMSYSERR_NOERROR : MMSYSERR_INVALPARAM;
     }
 }
 static WINAPI TT_NOSP MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ *a, DWORD flags)
@@ -3324,8 +3333,7 @@ static WINAPI TT_NOSP MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECON
         return MMSYSERR_INVALPARAM;
     if (!tt_poke(&a->dwLineID, w.dwLineID)) return MMSYSERR_INVALPARAM;
     for (DWORD i = 0; i < out_n; i++) {
-        MIXERCONTROLA_ c;
-        tt_poke_zero(&c, sizeof c);
+        MIXERCONTROLA_ c = {};
         c.cbStruct = sizeof c; c.dwControlID = wc[i].dwControlID; c.dwControlType = wc[i].dwControlType;
         c.fdwControl = wc[i].fdwControl; c.cMultipleItems = wc[i].cMultipleItems;
         w_to_a(c.szShortName, wc[i].szShortName, 16);
@@ -3345,8 +3353,7 @@ MMRESULT check_details(HANDLE obj, const MIXERCONTROLDETAILS_ *d, DWORD flags, U
     if (!d) return MMSYSERR_INVALPARAM;
     tt_guest_need(d, sizeof *d);
     MIXERCONTROLDETAILS_ s;
-    memcpy(&s, d, sizeof s);
-    asm volatile("" : "+m"(s));   /* prevent GCC from reloading fields from live guest *d */
+    if (!tt_peek_copy(&s, d, sizeof s)) return MMSYSERR_INVALPARAM;
     if (s.cbStruct < sizeof s) return MMSYSERR_INVALPARAM;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, m)) return r;
     if (s.dwControlID > 3) return MIXERR_INVALCONTROL;
@@ -3382,7 +3389,9 @@ static WINAPI MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAIL
     if (hr != S_OK) return MMSYSERR_ERROR;
     DWORD value = s.dwControlID & 1 ? (mute ? 1 : 0) : (DWORD)(vol * 65535.0f + 0.5f);
     DWORD nch = s.cChannels ? s.cChannels : 1;
-    for (DWORD i = 0; i < nch; i++) memcpy((BYTE *)s.paDetails + (size_t)i * s.cbDetails, &value, sizeof(value));
+    for (DWORD i = 0; i < nch; i++)
+        if (!tt_poke_copy((BYTE *)s.paDetails + (size_t)i * s.cbDetails, &value, sizeof(value)))
+            return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
@@ -3390,7 +3399,8 @@ static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAIL
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     if (!d) return MMSYSERR_INVALPARAM;
     tt_guest_need(d, sizeof *d);
-    if (d->cbStruct != sizeof *d) return MMSYSERR_INVALPARAM;
+    DWORD cb = 0;
+    if (!tt_peek_u32(&d->cbStruct, &cb) || cb != sizeof *d) return MMSYSERR_INVALPARAM;
     return tt_mixerGetControlDetailsW(obj, d, flags);   /* values carry no strings */
 }
 static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
@@ -3401,7 +3411,7 @@ static WINAPI MMRESULT tt_mixerSetControlDetails(HANDLE obj, MIXERCONTROLDETAILS
     if (MMRESULT r = check_details(obj, d, flags, &m, false, &s)) return r;
     if ((flags & 0xF) != 0) return MMSYSERR_INVALFLAG;
     DWORD value = 0;
-    memcpy(&value, s.paDetails, sizeof(value));   /* uniform: the first channel's value */
+    if (!tt_peek_copy(&value, s.paDetails, sizeof(value))) return MMSYSERR_INVALPARAM;   /* uniform: the first channel's value */
     if (!(s.dwControlID & 1) && value > 0xFFFF) return MMSYSERR_INVALPARAM;
     ISimpleAudioVolume_ *v = mixer_volume(m);
     if (!v) return MMSYSERR_NODRIVER;
