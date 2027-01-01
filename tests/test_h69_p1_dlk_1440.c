@@ -42,6 +42,7 @@ static pLdrUnlockLoaderLock g_ldr_unlock = NULL;
 
 typedef struct {
     HANDLE ready_ev;
+    HANDLE go_ev;
     volatile LONG acquired;
 } LdrWaitCtx;
 
@@ -50,6 +51,7 @@ static DWORD WINAPI ldr_waiter_proc(LPVOID arg)
     LdrWaitCtx *c = (LdrWaitCtx *)arg;
     ULONG_PTR cookie = 0;
     SetEvent(c->ready_ev);
+    if (WaitForSingleObject(c->go_ev, 5000) != WAIT_OBJECT_0) return 1;
     if (g_ldr_lock(0, NULL, &cookie) == 0) {
         InterlockedExchange(&c->acquired, 1);
         g_ldr_unlock(0, cookie);
@@ -66,18 +68,20 @@ static void test_dlk01_loader_lock(void)
     if (!g_ldr_lock || !g_ldr_unlock) return;
 
     for (int r = 0; r < 16; r++) {
-        ULONG_PTR cookie = 0;
-        LONG st = g_ldr_lock(0, NULL, &cookie);
-        CHECK(st == 0, "round %d: main LdrLockLoaderLock st=0x%lx", r, (unsigned long)st);
-
-        LdrWaitCtx c1 = { CreateEventA(NULL, TRUE, FALSE, NULL), 0 };
-        LdrWaitCtx c2 = { CreateEventA(NULL, TRUE, FALSE, NULL), 0 };
+        HANDLE go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        LdrWaitCtx c1 = { CreateEventA(NULL, TRUE, FALSE, NULL), go_ev, 0 };
+        LdrWaitCtx c2 = { CreateEventA(NULL, TRUE, FALSE, NULL), go_ev, 0 };
+        /* Spawn waiters before taking the loader lock so DLL_THREAD_ATTACH completes before they block on g_ldr_lock. */
         HANDLE t1 = CreateThread(NULL, 0, ldr_waiter_proc, &c1, 0, NULL);
         HANDLE t2 = CreateThread(NULL, 0, ldr_waiter_proc, &c2, 0, NULL);
-        CHECK(t1 && t2, "round %d: CreateThread", r);
-        if (t1 && t2) {
-            WaitForSingleObject(c1.ready_ev, 2000);
-            WaitForSingleObject(c2.ready_ev, 2000);
+        CHECK(go_ev && t1 && t2, "round %d: CreateThread", r);
+        if (go_ev && t1 && t2) {
+            CHECK(WaitForSingleObject(c1.ready_ev, 2000) == WAIT_OBJECT_0, "round %d: c1 ready", r);
+            CHECK(WaitForSingleObject(c2.ready_ev, 2000) == WAIT_OBJECT_0, "round %d: c2 ready", r);
+            ULONG_PTR cookie = 0;
+            LONG st = g_ldr_lock(0, NULL, &cookie);
+            CHECK(st == 0, "round %d: main LdrLockLoaderLock st=0x%lx", r, (unsigned long)st);
+            SetEvent(go_ev);
             Sleep(5);
             if ((r & 1) == 0) {
                 /* Even rounds: TerminateThread(t1) while blocked in CallMutex::lock_blocking_slow() */
@@ -105,10 +109,11 @@ static void test_dlk01_loader_lock(void)
             CloseHandle(t1);
             CloseHandle(t2);
         } else {
-            g_ldr_unlock(0, cookie);
-            if (t1) CloseHandle(t1);
-            if (t2) CloseHandle(t2);
+            if (go_ev) SetEvent(go_ev);
+            if (t1) { WaitForSingleObject(t1, 2000); CloseHandle(t1); }
+            if (t2) { WaitForSingleObject(t2, 2000); CloseHandle(t2); }
         }
+        if (go_ev) CloseHandle(go_ev);
         CloseHandle(c1.ready_ev);
         CloseHandle(c2.ready_ev);
     }
