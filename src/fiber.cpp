@@ -1255,7 +1255,7 @@ static __attribute__((noinline, cold)) void fiber_switch_pre_park_slow(
             uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
             uintptr_t fstep = tt_wine_frame_step(teb);
             uintptr_t min_pad = fstep + 0x100u;
-            if (cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + fstep + min_pad) {
+            if (teb378 <= tt_wine_frame_root && cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + fstep + min_pad) {
                 uintptr_t target = cur_sp - min_pad;
                 uintptr_t drop = ((teb378 - target + (fstep - 1u)) / fstep) * fstep;
                 if (drop && teb378 > tt_sys_stack_lo + fstep + drop && (teb378 - drop) + fstep <= cur_sp) {
@@ -1399,8 +1399,8 @@ extern "C" __attribute__((used)) void tt_fiber_switch_pre(tt_fiber *from, tt_fib
     if (tt_wine_frame_root) {
         teb378 = *(const uintptr_t *)(teb + 0x378);
         uintptr_t td = (to->parked_sys_owner == t->serial) ? to->wine_active_delta : 0u;
-        tt_wine_frame_base = (td && teb378 <= tt_wine_frame_root - td) ? (teb378 + td)
-                           : (td ? tt_wine_frame_root : teb378);
+        tt_wine_frame_base = (teb378 <= tt_wine_frame_root && td <= tt_wine_frame_root - teb378)
+                           ? (teb378 + td) : tt_wine_frame_root;
         to->wine_active_delta = 0;
     }
     /* the stack last, after every call but the stack switch itself (bug: tt_seh_fiber_swap, whose frame is larger than

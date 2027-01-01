@@ -4089,7 +4089,14 @@ void tt_suspended_peb_restore(void)
 
 /* as pthread_create, but without start_mask: the thread sets its processors itself (apply_pending), and its creator, often a pinned
  * render or job thread, pays nothing for it (bug: two system calls more, twice the time) */
-static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t) { touch_stack(1); Sud32AllowGuard sud_allow; return next_pthread_create(th, a, thread_trampoline, t); }
+static int start_trampoline(pthread_t *th, const pthread_attr_t *a, tt_thread *t)
+{
+    auto fn = __atomic_load_n(&next_pthread_create, __ATOMIC_ACQUIRE);
+    if (!fn) { load_blocked_calls(); fn = __atomic_load_n(&next_pthread_create, __ATOMIC_ACQUIRE); }
+    touch_stack(1);
+    Sud32AllowGuard sud_allow;
+    return fn(th, a, thread_trampoline, t);
+}
 /* Kill an unstarted child thread whose creator failed or unwound during sa!=NULL SD/handle setup.
  * Always called outside tt_nosuspend (direct fail path or retired-drain hook, never from at_end=true unwind). */
 static void thread_create_sd_kill_locked(tt_object *o)

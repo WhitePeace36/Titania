@@ -71,16 +71,42 @@ static LONG p31_ucall_outer(void *arg)
     return (LONG)0x14403131u;
 }
 
+__attribute__((noinline))
+static LONG raw_nt_close_ssn(uint32_t ssn, HANDLE h)
+{
+    LONG st;
+    register uint32_t r_eax __asm__("eax") = ssn;
+    register HANDLE r_r10 __asm__("r10") = h;
+    __asm__ volatile("syscall"
+                     : "=a"(st), "+r"(r_r10)
+                     : "0"(r_eax)
+                     : "rcx", "rdx", "r8", "r9", "r11", "memory");
+    return st;
+}
+
 static volatile LONG g_veh_hits = 0;
 static volatile uintptr_t g_veh_restore_sf = 0;
+static volatile uintptr_t g_veh_probe_hi_sf = 0;
+static volatile uint32_t g_veh_probe_ssn = 0;
+static volatile int g_veh_probe_have_ssn = 0;
+static volatile LONG g_veh_probe_raw_st = 0;
 static LONG CALLBACK p31_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
     g_veh_hits++;
+    uint8_t *teb = NULL;
+    __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
+    if (g_veh_probe_hi_sf && teb) {
+        *(volatile uintptr_t *)(teb + 0x378) = g_veh_probe_hi_sf;
+        g_veh_probe_hi_sf = 0;
+        g_veh_probe_raw_st = g_veh_probe_have_ssn
+            ? raw_nt_close_ssn(g_veh_probe_ssn, (HANDLE)(uintptr_t)0xdead0u) : (LONG)0xC0000008u;
+    }
     if (g_veh_restore_sf) {
-        uint8_t *teb = NULL;
-        __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
-        if (teb) *(volatile uintptr_t *)(teb + 0x378) = g_veh_restore_sf;
+        if (teb) {
+            *(volatile uintptr_t *)(teb + 0x378) = g_veh_restore_sf;
+            *(volatile uint8_t *)(teb + 0x340) = 1u;
+        }
         g_veh_restore_sf = 0;
     }
     ep->ContextRecord->Rip++;
@@ -119,15 +145,6 @@ static LONG p31_ucall_mutate_fstep(void *arg)
     /* Mutate TEB+0x328 mid-unixcall to verify exit compares entry stepped ptr (%r15), not re-read TEB+0x328 */
     if (teb) *(volatile uint32_t *)(teb + 0x328) = m->new_fstep;
     return (LONG)0x14403134u;
-}
-
-static LONG raw_nt_close_ssn(uint32_t ssn, HANDLE h)
-{
-    LONG st;
-    register uint32_t r_eax __asm__("eax") = ssn;
-    register HANDLE r_r10 __asm__("r10") = h;
-    __asm__ volatile("syscall" : "=a"(st) : "0"(r_eax), "r"(r_r10) : "rcx", "r11", "memory");
-    return st;
 }
 
 struct worker_p31_info {
@@ -358,6 +375,28 @@ static void check_x64_p31(HMODULE nt, int is_eos)
             CHECK(g_veh_hits == 1 && raw_st == (LONG)0xC0000008u,
                   "low TEB+0x378=%p crashed/failed: veh=%ld raw_st=%#lx",
                   (void *)bad_sf[i], (long)g_veh_hits, (unsigned long)raw_st);
+        }
+        /* High-clobbered TEB+0x378 above tt_wine_frame_root with TEB+0x340==0:
+         * tt_unix_call_pause must clamp tt_wine_frame_base <= tt_wine_frame_root so an inner
+         * SIGSYS with TEB+0x378 == hi_sf - frame_sz never dereferences hi_sf + 0xb4. */
+        {
+            const uintptr_t hi_sf = 0x00007FFFFF000000ULL;
+            g_veh_hits = 0;
+            g_veh_probe_have_ssn = have_ssn;
+            g_veh_probe_ssn = close_ssn;
+            g_veh_probe_hi_sf = hi_sf - frame_sz;
+            g_veh_probe_raw_st = 0;
+            g_veh_restore_sf = (uintptr_t)sframe0;
+            *(volatile uintptr_t *)(teb + 0x378) = hi_sf;
+            *(volatile uint8_t *)(teb + 0x340) = 0u;
+            __asm__ volatile("int3" ::: "memory");
+            *(volatile uintptr_t *)(teb + 0x378) = (uintptr_t)sframe0;
+            *(volatile uint8_t *)(teb + 0x340) = 1u;
+            g_veh_probe_hi_sf = 0;
+            g_veh_restore_sf = 0;
+            CHECK(g_veh_hits == 1 && g_veh_probe_raw_st == (LONG)0xC0000008u,
+                  "high TEB+0x378=%p crashed/failed: veh=%ld raw_st=%#lx",
+                  (void *)hi_sf, (long)g_veh_hits, (unsigned long)g_veh_probe_raw_st);
         }
         RemoveVectoredExceptionHandler(vh);
     }

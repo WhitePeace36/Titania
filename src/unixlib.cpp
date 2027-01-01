@@ -1105,7 +1105,7 @@ void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp, uintptr_t sys_sp)
         prev_teb378 = cur;
         prev_base = tt_wine_frame_base;
         uintptr_t slo = 0, shi = 0, prot_sp = 0;
-        if (tt_syscall_stack_bounds(&slo, &shi)) {
+        if (cur <= tt_wine_frame_root && tt_syscall_stack_bounds(&slo, &shi)) {
             if (sp >= slo && sp < cur) prot_sp = sp;
             if (sys_sp >= slo && sys_sp < cur && (!prot_sp || sys_sp < prot_sp)) prot_sp = sys_sp;
         }
@@ -1121,7 +1121,7 @@ void tt_unix_call_pause(uintptr_t slot[3], uintptr_t sp, uintptr_t sys_sp)
             }
         }
         lowered_teb378 = cur;
-        tt_wine_frame_base = cur;
+        tt_wine_frame_base = (cur <= tt_wine_frame_root) ? cur : tt_wine_frame_root;
         *(uint8_t *)(teb + 0x340) = 1u;
     }
     ucall_push(sp, 0, prev_teb378, prev_base, lowered_teb378, teb_addr, prev_sel);
