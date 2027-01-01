@@ -548,8 +548,7 @@ bool safe_copy_cstr(const char *src, char *dst, size_t cap)
 {
     if (!src || !cap) return false;
     for (size_t i = 0; i < cap - 1; i++) {
-        if (!tt_mem_readable(src + i, 1)) return false;
-        dst[i] = src[i];
+        if (!tt_peek_copy(dst + i, src + i, 1)) return false;
         if (!dst[i]) return true;
     }
     dst[cap - 1] = 0;
@@ -691,9 +690,10 @@ static CDECL int tt_agsInit(AGSContext **context, const void *config, void *gpu_
     CtxRef c = create(v, pub, &err);
     AGSContext *raw = c.get();
     if (!c) {
-        memcpy(context, &raw, sizeof raw);
+        (void)tt_poke_copy(context, &raw, sizeof raw);
         return err;
     }
+    bool ok = true;
     if (gpu_info && v == V403) {
         GPUInfo403 gi = {};
         /* the AMD GPU: AGS 4 describes one (bug: device 0, which is another vendor's dGPU beside an AMD iGPU) */
@@ -703,15 +703,20 @@ static CDECL int tt_agsInit(AGSContext **context, const void *config, void *gpu_
         gi.architectureVersion = d->architectureVersion; gi.adapterString = d->adapterString; gi.deviceId = d->deviceId;
         gi.revisionId = d->revisionId; gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
         gi.numCUs = d->numCUs; gi.coreClock = d->coreClock; gi.memoryClock = d->memoryClock; gi.teraFlops = d->teraFlops;
-        memcpy(gpu_info, &gi, sizeof gi);
+        ok = tt_poke_copy(gpu_info, &gi, sizeof gi);
     } else if (gpu_info) {
         GPUInfo511 gi = {};
         gi.major = (int)(pub >> 22); gi.minor = (int)(pub >> 12 & 0x3FF); gi.patch = (int)(pub & 0xFFF);
         gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
         gi.numDevices = c->ndev; gi.devices = c->devices;
-        memcpy(gpu_info, &gi, sizeof gi);
+        ok = tt_poke_copy(gpu_info, &gi, sizeof gi);
     }
-    memcpy(context, &raw, sizeof raw);
+    if (!ok || !tt_poke_copy(context, &raw, sizeof raw)) {
+        AGSContext *doomed = nullptr;
+        ctx_unregister(raw, &doomed);
+        if (doomed) destroy(doomed);
+        return rc(v, INVALID_ARGS);
+    }
     return 0;
 }
 
@@ -724,12 +729,12 @@ static CDECL int tt_agsDeInit(AGSContext *c)
     return 0;
 }
 
-static void gpu_info_600(AGSContext *c, void *gpu_info)
+static bool gpu_info_600(AGSContext *c, void *gpu_info)
 {
     GPUInfo600 gi = {};
     gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
     gi.numDevices = c->ndev; gi.devices = c->devices;
-    memcpy(gpu_info, &gi, sizeof gi);
+    return tt_poke_copy(gpu_info, &gi, sizeof gi);
 }
 static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContext **context, void *gpu_info)
 {
@@ -745,11 +750,15 @@ static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContex
     CtxRef c = create(v, (unsigned)ags_version, &err);
     AGSContext *raw = c.get();
     if (!c) {
-        memcpy(context, &raw, sizeof raw);
+        (void)tt_poke_copy(context, &raw, sizeof raw);
         return err;
     }
-    if (gpu_info) gpu_info_600(raw, gpu_info);
-    memcpy(context, &raw, sizeof raw);
+    if ((gpu_info && !gpu_info_600(raw, gpu_info)) || !tt_poke_copy(context, &raw, sizeof raw)) {
+        AGSContext *doomed = nullptr;
+        ctx_unregister(raw, &doomed);
+        if (doomed) destroy(doomed);
+        return rc(v, INVALID_ARGS);
+    }
     return 0;
 }
 static CDECL int tt_agsGetGPUInfo(AGSContext *c, void *gpu_info)
@@ -757,8 +766,7 @@ static CDECL int tt_agsGetGPUInfo(AGSContext *c, void *gpu_info)
     CtxRef r = ctx_acquire(c);
     if (!r || !gpu_info || r->ver < V600 || !tt_mem_writable(gpu_info, sizeof(GPUInfo600)))
         return rc(vc(r), INVALID_ARGS);
-    gpu_info_600(r.get(), gpu_info);
-    return 0;
+    return gpu_info_600(r.get(), gpu_info) ? 0 : rc(r->ver, INVALID_ARGS);
 }
 
 /* "X.Y.Z" against AGS_MAKE_VERSION(X, Y, Z) */
@@ -776,8 +784,8 @@ static CDECL int tt_agsGetTotalGPUCount(AGSContext *c, int *n)
 {
     CtxRef r = ctx_acquire(c);
     if (!r || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(r), INVALID_ARGS);
-    memcpy(n, &r->ndev, sizeof r->ndev);
-    return 0;
+    int cnt = r->ndev;
+    return tt_poke_copy(n, &cnt, sizeof cnt) ? 0 : rc(r->ver, INVALID_ARGS);
 }
 static CDECL int tt_agsGetGPUMemorySize(AGSContext *c, int index, long long *size)
 {
@@ -786,8 +794,7 @@ static CDECL int tt_agsGetGPUMemorySize(AGSContext *c, int index, long long *siz
         return rc(vc(r), INVALID_ARGS);
     const tt_gpu *g; tt_gpu_list(&g);
     long long sz = (long long)g[index].local_bytes;
-    memcpy(size, &sz, sizeof sz);
-    return 0;
+    return tt_poke_copy(size, &sz, sizeof sz) ? 0 : rc(r->ver, INVALID_ARGS);
 }
 static CDECL int tt_agsGetEyefinityConfigInfo(AGSContext *c, int, void *, int *, void *)
 {
@@ -799,8 +806,7 @@ static CDECL int tt_agsGetCrossfireGPUCount(AGSContext *c, int *n)
     CtxRef r = ctx_acquire(c);
     if (!r || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(r), INVALID_ARGS);
     int one = 1;   /* Crossfire off: one GPU renders */
-    memcpy(n, &one, sizeof one);
-    return 0;
+    return tt_poke_copy(n, &one, sizeof one) ? 0 : rc(r->ver, INVALID_ARGS);
 }
 static CDECL int tt_agsDriverExtensions_SetCrossfireMode(AGSContext *c, int)
 {
@@ -826,9 +832,8 @@ static CDECL int tt_agsSetDisplayMode(AGSContext *c, int device, int display, co
     if (display < 0 || display >= nd) return rc(r->ver, INVALID_ARGS);
     /* every version: int mode, then the chromaticities and luminances as doubles */
     struct Settings { int mode; DOUBLE red[2], green[2], blue[2], white[2], min_lum, max_lum, max_cll, max_fall; };
-    if (!tt_mem_readable(settings, sizeof(Settings))) return rc(r->ver, INVALID_ARGS);
     Settings sv;
-    memcpy(&sv, settings, sizeof sv);
+    if (!tt_peek_copy(&sv, settings, sizeof sv)) return rc(r->ver, INVALID_ARGS);
     const Settings *s = &sv;
     enum { SDR, PQ, SCRGB, GAMMA22, DOLBY } kind;
     if (r->ver == V500) {   /* SDR, scRGB, PQ, DolbyVision */
@@ -873,8 +878,7 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
     if (!tt_mem_writable(ret, rs)) return rc(cr->ver, INVALID_ARGS);
     tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     DX11Create cpv;
-    memcpy(&cpv, cp, sizeof cpv);
-    memset(ret, 0, rs);
+    if (!tt_peek_copy(&cpv, cp, sizeof cpv) || !tt_poke_zero(ret, rs)) return rc(cr->ver, INVALID_ARGS);
     tt::ComBoxNode<tt::IUnknown> *prev_node = nullptr;
     {
         AgsLock l;
@@ -979,7 +983,7 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     if (dev && !tt_probe_com_slots(dev, { 40 }, false)) return rc(cr->ver, INVALID_ARGS);
     tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     unsigned zero = 0;
-    memcpy(ext, &zero, sizeof zero);
+    if (!tt_poke_copy(ext, &zero, sizeof zero)) return rc(cr->ver, INVALID_ARGS);
     tt::ComBoxNode<tt::IUnknown> *old_node = nullptr;
     {
         AgsLock l;
@@ -1353,15 +1357,14 @@ static CDECL int tt_agsDriverExtensionsDX11_NumPendingAsyncCompileJobs(AGSContex
     CtxRef cr = ctx_acquire(c);
     if (!cr || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(cr), INVALID_ARGS);
     unsigned zero = 0;
-    memcpy(n, &zero, sizeof zero);
-    return 0;
+    return tt_poke_copy(n, &zero, sizeof zero) ? 0 : rc(cr->ver, INVALID_ARGS);
 }
 static CDECL int tt_agsDriverExtensionsDX11_GetMaxClipRects(AGSContext *c, unsigned *n)
 {
     CtxRef cr = ctx_acquire(c);
     if (!cr || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(cr), INVALID_ARGS);
     unsigned zero = 0;
-    memcpy(n, &zero, sizeof zero);
+    if (!tt_poke_copy(n, &zero, sizeof zero)) return rc(cr->ver, INVALID_ARGS);
     return rc(cr->ver, EXT_NOT_SUPPORTED);
 }
 /* driver features DXVK has no equivalent for (Crossfire resources, breadcrumbs, clip rects, multi-view, topologies) */
@@ -1375,9 +1378,8 @@ static CDECL int ags_dx11_create_not_supported(AGSContext *c, const void *, cons
 {
     CtxRef cr = ctx_acquire(c);
     if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return rc(vc(cr), INVALID_ARGS);
         void *nullp = nullptr;
-        memcpy(out, &nullp, sizeof nullp);
+        if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &nullp, sizeof nullp)) return rc(vc(cr), INVALID_ARGS);
     }
     return rc(vc(cr), cr ? EXT_NOT_SUPPORTED : INVALID_ARGS);
 }
@@ -1431,13 +1433,12 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     if (ep) {
         size_t esz = slot ? sizeof(DX12Ext) : offsetof(DX12Ext, uavSlot);
         if (!tt_mem_readable(ep, esz)) return rc(cr->ver, INVALID_ARGS);
-        if (slot) memcpy(&uav_slot, &ep->uavSlot, sizeof uav_slot);
+        if (slot && !tt_peek_copy(&uav_slot, &ep->uavSlot, sizeof uav_slot)) return rc(cr->ver, INVALID_ARGS);
     }
     tt::UnwindUndo cr_undo(cr.get(), ctx_ref_undo);
     DX12Create cpv;
-    memcpy(&cpv, cp, sizeof cpv);
     DX12Ret out = {};
-    memcpy(ret, &out, sizeof out);
+    if (!tt_peek_copy(&cpv, cp, sizeof cpv) || !tt_poke_copy(ret, &out, sizeof out)) return rc(cr->ver, INVALID_ARGS);
     auto create = (d3d12_create_t)tt_amd_native_proc("d3d12.dll", "D3D12CreateDevice");
     if (!create) return rc(cr->ver, MISSING_DLL);
     void *dev = nullptr;

@@ -140,9 +140,8 @@ static WINAPI TT_NOSP HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
 {
     if (__builtin_expect(f > 2 /* MONITOR_DEFAULTTONEAREST */, 0)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     NTSTATUS pst = 0;
-    if (__builtin_expect(!r || !tt_probe_read_range(r, sizeof *r, &pst), 0)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     RECT rr;
-    memcpy(&rr, r, sizeof rr);
+    if (__builtin_expect(!r || !tt_probe_read_range(r, sizeof *r, &pst) || !tt_peek_copy(&rr, r, sizeof rr), 0)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     return monitor_from_rect_inner(&rr, f);
 }
 static WINAPI TT_NOSP HMONITOR tt_MonitorFromPoint(POINT p, DWORD f)
@@ -865,13 +864,12 @@ static BOOL enum_display_settings_w(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD 
     WORD orig_sz = 0;
     size_t write_sz = disp_sz;
     if (clamp_dm_size) {
-        if (!tt_probe_read_range(&dm->dmSize, sizeof(WORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        orig_sz = dm->dmSize;
+        if (!tt_probe_read_range(&dm->dmSize, sizeof(WORD), &pst) || !tt_peek_copy(&orig_sz, &dm->dmSize, sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         if (orig_sz > 0 && orig_sz < disp_sz) write_sz = orig_sz;
     }
     if (!tt_probe_write_range(dm, write_sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (write_sz < disp_sz) tmp.dmSize = orig_sz;
-    memcpy(dm, &tmp, write_sz);
+    if (!tt_poke_copy(dm, &tmp, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
 static WINAPI __attribute__((noinline)) BOOL enum_display_settings_w_ms(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags, bool clamp_dm_size)
@@ -893,8 +891,7 @@ static WINAPI BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, 
     WORD orig_sz = 0;
     size_t write_sz = disp_sz;
     if (clamp_dm_size) {
-        if (!tt_probe_read_range(&dm->dmSize, sizeof(WORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        orig_sz = dm->dmSize;
+        if (!tt_probe_read_range(&dm->dmSize, sizeof(WORD), &pst) || !tt_peek_copy(&orig_sz, &dm->dmSize, sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         if (orig_sz > 0 && orig_sz < disp_sz) write_sz = orig_sz;
     }
     if (!tt_probe_write_range(dm, write_sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
@@ -904,7 +901,7 @@ static WINAPI BOOL enum_display_settings_a(LPCSTR dev, DWORD idx, DEVMODEA *dm, 
     tmp.dmDisplayOrientation = d.dmDisplayOrientation;
     tmp.dmFields = d.dmFields; tmp.dmPosition = d.dmPosition; tmp.dmBitsPerPel = d.dmBitsPerPel; tmp.dmPelsWidth = d.dmPelsWidth; tmp.dmPelsHeight = d.dmPelsHeight; tmp.dmDisplayFrequency = d.dmDisplayFrequency;
     if (write_sz < disp_sz) tmp.dmSize = orig_sz;
-    memcpy(dm, &tmp, write_sz);
+    if (!tt_poke_copy(dm, &tmp, write_sz)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD flags) { return enum_display_settings_a(dev, idx, dm, flags, true); }
@@ -1580,9 +1577,8 @@ static int dc_max_dpi_step(int idx)
 static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
 {
     NTSTATUS pst = 0;
-    if (!h || !tt_probe_read_range(h, sizeof *h, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }   /* ERROR_GEN_FAILURE */
     DC_HEADER hdr;
-    memcpy(&hdr, h, sizeof hdr);
+    if (!h || !tt_probe_read_range(h, sizeof *h, &pst) || !tt_peek_copy(&hdr, h, sizeof hdr)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }   /* ERROR_GEN_FAILURE */
     if (hdr.size < sizeof hdr) return 31;
     static const struct { UINT type, size; } sizes[] = {
         { (UINT)-3, 32 }, /* GET_SOURCE_DPI_SCALE */
@@ -1597,6 +1593,10 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     int n = tt_wl_monitor_count();
     if (hdr.type != 4 && hdr.id >= (UINT)n) return ERROR_INVALID_PARAMETER;
     uint8_t *body = (uint8_t *)(h + 1);
+    auto write_body = [&](const void *src, size_t len) -> LONG {
+        if (!tt_poke_copy(body, src, len)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+        return 0;
+    };
     tt_display_mon dm;
     if (hdr.type != 4) tt_display_monitor((int)hdr.id, &dm);
     switch (hdr.type) {
@@ -1606,22 +1606,19 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         if (cur_step < 0) cur_step = 0;
         if (cur_step > max_step) cur_step = max_step;
         int vals[3] = { 0, cur_step, max_step };
-        memcpy(body, vals, sizeof vals);
-        return 0;
+        return write_body(vals, sizeof vals);
     }
     case 1:   /* GET_SOURCE_NAME */
-        memcpy(body, tt_wl_monitor((int)hdr.id)->device, 64);
-        return 0;
+        return write_body(tt_wl_monitor((int)hdr.id)->device, 64);
     case 2: {   /* GET_TARGET_NAME */
-        struct T { UINT flags, outputTechnology; USHORT edidManufactureId, edidProductCodeId; UINT connectorInstance; WCHAR friendly[64]; WCHAR path[128]; } *t = (T *)body;
-        memset(t, 0, sizeof *t);
-        t->flags = (dm.edid_ok ? 4 /* edidIdsValid */ : 0) | (dm.name[0] ? 1 /* friendlyNameFromEdid */ : 0);
-        t->outputTechnology = (UINT)dm.otech;
-        if (dm.edid_ok) { t->edidManufactureId = dm.mfg_raw; t->edidProductCodeId = dm.product; }
-        t->connectorInstance = dm.conn_instance;
-        put_w(t->friendly, 64, dm.name);
-        put_w(t->path, 128, tt_devenum_iface_path(tt_display_monitor_id(dm)).c_str());
-        return 0;
+        struct T { UINT flags, outputTechnology; USHORT edidManufactureId, edidProductCodeId; UINT connectorInstance; WCHAR friendly[64]; WCHAR path[128]; } t = {};
+        t.flags = (dm.edid_ok ? 4 /* edidIdsValid */ : 0) | (dm.name[0] ? 1 /* friendlyNameFromEdid */ : 0);
+        t.outputTechnology = (UINT)dm.otech;
+        if (dm.edid_ok) { t.edidManufactureId = dm.mfg_raw; t.edidProductCodeId = dm.product; }
+        t.connectorInstance = dm.conn_instance;
+        put_w(t.friendly, 64, dm.name);
+        put_w(t.path, 128, tt_devenum_iface_path(tt_display_monitor_id(dm)).c_str());
+        return write_body(&t, sizeof t);
     }
     case 3: {   /* GET_TARGET_PREFERRED_MODE */
         /* the mode's 64-bit pixel rate aligns it to 8 (offset 32 from the header) on Win32 as well */
@@ -1633,8 +1630,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         memset(&out, 0, sizeof out);
         out.width = (UINT)w; out.height = (UINT)hh;
         out.mode = signal_of((int)hdr.id, w, hh);
-        memcpy(body, (const uint8_t *)&out + sizeof(DC_HEADER), sizeof(P) - sizeof(DC_HEADER));
-        return 0;
+        return write_body((const uint8_t *)&out + sizeof(DC_HEADER), sizeof(P) - sizeof(DC_HEADER));
     }
     case 4: {   /* GET_ADAPTER_NAME: Win11 emits GUID_DISPLAY_DEVICE_ARRIVAL ({1ca05180-...}) */
         tt_display_adapter a;
@@ -1642,16 +1638,17 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         std::string p = tt_devenum_iface_path(tt_display_adapter_id(a));
         size_t pos = p.rfind("#{");
         if (pos != std::string::npos) p.replace(pos, std::string::npos, "#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}");
-        put_w((WCHAR *)body, 128, p.c_str());
-        return 0;
+        WCHAR wpath[128] = {};
+        put_w(wpath, 128, p.c_str());
+        return write_body(wpath, sizeof wpath);
     }
-    case 6:   /* GET_TARGET_BASE_TYPE */
-        *(UINT *)body = (UINT)dm.otech;
-        return 0;
+    case 6: {   /* GET_TARGET_BASE_TYPE */
+        UINT v = (UINT)dm.otech;
+        return write_body(&v, sizeof v);
+    }
     case 7: {   /* GET_SUPPORT_VIRTUAL_RESOLUTION */
         UINT32 v = get_dc_flag(dc_disable_virt_res_set, hdr.id) ? 1u : 0u;
-        memcpy(body, &v, sizeof v);
-        return 0;
+        return write_body(&v, sizeof v);
     }
     case 9: {   /* GET_ADVANCED_COLOR_INFO */
         tt_display_hdr_info hi;
@@ -1660,20 +1657,17 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
                        (hi.hdr_enabled || hi.wcg_enabled ? 2u /* advancedColorEnabled */ : 0u) |
                        (hi.wcg_enabled && !hi.hdr_enabled ? 4u /* wideColorEnforced */ : 0u);
         UINT32 vals[3] = { flags, 0u /* DISPLAYCONFIG_COLOR_ENCODING_RGB */, hi.bpc ? hi.bpc : 8u };
-        memcpy(body, vals, sizeof vals);
-        return 0;
+        return write_body(vals, sizeof vals);
     }
     case 11: {   /* GET_SDR_WHITE_LEVEL: 1000 = 80 nits */
         tt_display_hdr_info hi;
         tt_display_monitor_hdr((int)hdr.id, &hi);
         ULONG level = hi.sdr_white_nits ? (ULONG)((uint64_t)hi.sdr_white_nits * 1000u / 80u) : 1000u;
-        memcpy(body, &level, sizeof level);
-        return 0;
+        return write_body(&level, sizeof level);
     }
     case 12: {   /* GET_MONITOR_SPECIALIZATION: none */
         UINT32 v = 0;
-        memcpy(body, &v, sizeof v);
-        return 0;
+        return write_body(&v, sizeof v);
     }
     case 15: {   /* GET_ADVANCED_COLOR_INFO_2 (Win11 24H2) */
         tt_display_hdr_info hi;
@@ -1686,8 +1680,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
                        (hi.wcg_enabled ? 0x80u /* wideColorUserEnabled */ : 0u);
         UINT32 mode = hi.hdr_enabled ? 2u /* HDR */ : (hi.wcg_enabled ? 1u /* WCG */ : 0u /* SDR */);
         UINT32 vals[4] = { flags, 0u /* RGB */, hi.bpc ? hi.bpc : 8u, mode };
-        memcpy(body, vals, sizeof vals);
-        return 0;
+        return write_body(vals, sizeof vals);
     }
     }
     return ERROR_INVALID_PARAMETER;
@@ -2561,12 +2554,11 @@ static WINAPI bool phys_map(HWND h, POINT *pt, bool to_phys)
     bool xw = !w && foreign(h, &xi);
     if (!w && !xw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     NTSTATUS pst = 0;
-    if (!pt || !tt_probe_write_range(pt, sizeof *pt, &pst)) {
+    POINT in_pt;
+    if (!pt || !tt_probe_write_range(pt, sizeof *pt, &pst) || !tt_peek_copy(&in_pt, pt, sizeof in_pt)) {
         tt_set_last_error(pt ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER);
         return false;
     }
-    POINT in_pt;
-    memcpy(&in_pt, pt, sizeof in_pt);
     RECT r = w ? w->rect : xi.window;
     if (w) {
         if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&r, x, y); }
@@ -2621,7 +2613,7 @@ static WINAPI bool phys_map(HWND h, POINT *pt, bool to_phys)
         if (in_pt.x < tr.left || in_pt.y < tr.top || in_pt.x > tr.right || in_pt.y > tr.bottom) return false;
         POINT out_pt;
         fwd(in_pt.x, in_pt.y, &out_pt.x, &out_pt.y);
-        memcpy(pt, &out_pt, sizeof out_pt);
+        if (!tt_poke_copy(pt, &out_pt, sizeof out_pt)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
     } else {
         RECT pr;
         fwd(r.left, r.top, &pr.left, &pr.top);
@@ -2629,7 +2621,7 @@ static WINAPI bool phys_map(HWND h, POINT *pt, bool to_phys)
         if (in_pt.x < pr.left || in_pt.y < pr.top || in_pt.x > pr.right || in_pt.y > pr.bottom) return false;
         POINT out_pt;
         inv(in_pt.x, in_pt.y, &out_pt.x, &out_pt.y);
-        memcpy(pt, &out_pt, sizeof out_pt);
+        if (!tt_poke_copy(pt, &out_pt, sizeof out_pt)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
     }
     return true;
 }

@@ -613,7 +613,7 @@ static std::vector<cpu_icd_dev_entry> *cpu_icd_devs(void)
             if (e.dev == dev) { wi = e.wait_idle; break; }
         }
     }
-    if (wi) { vk_nosuspend ns; wi(dev); }
+    if (wi) wi(dev);
 }
 static void tt_wrap_vkDestroyPipeline(VkDevice dev, VkPipeline pipeline, const VkAllocationCallbacks *a)
 {
@@ -3037,7 +3037,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
             }
         }
         if (!tracked) {
-            if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL);
+            { vk_nosuspend ns; if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL); }
             for (cb_wrap *w : ci_wraps) free(w);
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             tt_vk_failed(r);
@@ -3056,7 +3056,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                 }
             }
             if (removed) {
-                if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL);
+                { vk_nosuspend ns; if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) real_di(inst, NULL); }
                 {
                     tt::ScopedLock l(vk_lock);
                     if (live_instances()->empty()) dev_dispatch_reset_all_locked();
@@ -3096,7 +3096,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
         }
     }
     if (!removed) return;
-    if (real_di) real_di(i, NULL);
+    if (real_di) { vk_nosuspend ns; real_di(i, NULL); }
     /* Free ci->pNext debug callback wraps (and any un-destroyed messenger/report wraps for this instance)
      * AFTER host vkDestroyInstance finishes invoking create/destroy-time callbacks. */
     {
@@ -9224,7 +9224,7 @@ static __attribute__((noinline, cold)) VkResult wsi_unseen_present(VkQueue q, co
         return res;
     };
     VkResult r = wsi_lost_present(q, pi, false, VK_SUCCESS, false);
-    if (r == VK_SUCCESS) { vk_nosuspend ns; r = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE)(q); }   /* an image is given back only when nothing uses it any more */
+    if (r == VK_SUCCESS) r = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE)(q);   /* an image is given back only when nothing uses it any more */
     if (r != VK_SUCCESS) return write_res(r);
     __atomic_store_n(&wsi_any_unseen, true, __ATOMIC_RELAXED);
     VkDevice dev = VK_NULL_HANDLE;
@@ -10525,11 +10525,13 @@ static VkResult wsi_local_acquire(VkDevice dev, VkSwapchainKHR s, uint64_t timeo
         if (ai) {
             VkAcquireNextImageInfoKHR c = *ai;
             c.timeout = slice;
-            vk_nosuspend ns;
-            return __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, &c, idx);
+            auto fn = __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE);
+            if (slice == 0) { vk_nosuspend ns; return fn(dev, &c, idx); }
+            return fn(dev, &c, idx);
         }
-        vk_nosuspend ns;
-        return __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, slice, sem, fence, idx);
+        auto fn = __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE);
+        if (slice == 0) { vk_nosuspend ns; return fn(dev, s, slice, sem, fence, idx); }
+        return fn(dev, s, slice, sem, fence, idx);
     };
     const uint64_t slice_max = 50000000ull;   /* 50 ms */
     if (timeout <= slice_max || !wsi_swapchain_hwnd(s, dev)) return call(timeout);
@@ -11254,7 +11256,7 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
         (info.pNext && !vk_pnext_readable(info.pNext)))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     rswap_ref r = rswap_of(info.swapchain, dev);
-    if (!r) return real ? real(dev, &info) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (!r) { if (!real) return VK_ERROR_EXTENSION_NOT_PRESENT; vk_nosuspend ns; return real(dev, &info); }
     if (r->d && r->d->destroyed.load(std::memory_order_acquire)) return VK_ERROR_DEVICE_LOST;
     tt::guest_array<uint32_t, 64> idx_arr(info.imageIndexCount);
     if (info.imageIndexCount) {
@@ -11351,11 +11353,13 @@ static __attribute__((noinline)) VkResult wsi_local_wait_present_sysv(VkDevice d
         if (wi) {
             VkPresentWait2InfoKHR c = *wi;
             c.timeout = slice;
-            vk_nosuspend ns;
-            return __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, &c);
+            auto fn = __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE);
+            if (slice == 0) { vk_nosuspend ns; return fn(dev, s, &c); }
+            return fn(dev, s, &c);
         }
-        vk_nosuspend ns;
-        return __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, slice);
+        auto fn = __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE);
+        if (slice == 0) { vk_nosuspend ns; return fn(dev, s, id, slice); }
+        return fn(dev, s, id, slice);
     };
     if (wi) { timeout = wi->timeout; id = wi->presentId; }
     HWND hwnd = wsi_swapchain_hwnd(s, dev);
@@ -13593,9 +13597,10 @@ static VkResult vk_host_create_instance(const VkInstanceCreateInfo *ci, const Vk
             }
         }
         if (!tracked) {
-            if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance")) {
+            {
                 vk_nosuspend ns;
-                real_di(inst, a);
+                if (auto real_di = (PFN_vkDestroyInstance)host_gipa(inst, "vkDestroyInstance"))
+                    real_di(inst, a);
             }
             r = VK_ERROR_OUT_OF_HOST_MEMORY;
             tt_vk_failed(r);

@@ -610,7 +610,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             caps.fCaptureInitialized = TRUE;
         }
         pthread_mutex_unlock(&g_cap_lock);
-        memcpy((void *)lp, &caps, sizeof caps);
+        if (!tt_poke_copy((void *)lp, &caps, sizeof caps)) return FALSE;
         return connected ? TRUE : FALSE;
     }
     case WM_CAP_GET_STATUS_: {
@@ -635,8 +635,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             status.fCapturingNow = st->capturing ? TRUE : FALSE;
         }
         pthread_mutex_unlock(&g_cap_lock);
-        memcpy((void *)lp, &status, sizeof status);
-        return TRUE;
+        return tt_poke_copy((void *)lp, &status, sizeof status) ? TRUE : FALSE;
     }
     case WM_CAP_GET_VIDEOFORMAT_: {
         std::vector<uint8_t> fmt;
@@ -646,7 +645,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pthread_mutex_unlock(&g_cap_lock);
         if (!lp) return (LRESULT)fmt.size();
         if (wp < fmt.size() || !tt_mem_writable((void *)lp, fmt.size())) return 0;
-        if (!fmt.empty()) memcpy((void *)lp, fmt.data(), fmt.size());
+        if (!fmt.empty() && !tt_poke_copy((void *)lp, fmt.data(), fmt.size())) return 0;
         return (LRESULT)fmt.size();
     }
     case WM_CAP_SET_VIDEOFORMAT_: {
@@ -708,9 +707,8 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return st ? TRUE : FALSE;
     }
     case WM_CAP_SET_SCROLL_: {
-        if (!lp || !tt_mem_readable((const void *)lp, sizeof(POINT_))) return FALSE;
         POINT_ pt {};
-        memcpy(&pt, (const void *)lp, sizeof pt);
+        if (!lp || !tt_peek_copy(&pt, (const void *)lp, sizeof pt)) return FALSE;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) st->scroll = pt;
@@ -718,10 +716,9 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return st ? TRUE : FALSE;
     }
     case WM_CAP_SET_SEQUENCE_SETUP_: {
-        if (wp < sizeof(CAPTUREPARMS_) || !lp || !tt_mem_readable((const void *)lp, sizeof(CAPTUREPARMS_)))
-            return FALSE;
         CAPTUREPARMS_ p {};
-        memcpy(&p, (const void *)lp, sizeof p);
+        if (wp < sizeof(CAPTUREPARMS_) || !lp || !tt_peek_copy(&p, (const void *)lp, sizeof p))
+            return FALSE;
         pthread_mutex_lock(&g_cap_lock);
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) st->parms = p;
@@ -736,8 +733,7 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CapWindowState *st = get_or_create_state_locked(hwnd);
         if (st) p = st->parms;
         pthread_mutex_unlock(&g_cap_lock);
-        memcpy((void *)lp, &p, sizeof p);
-        return TRUE;
+        return tt_poke_copy((void *)lp, &p, sizeof p) ? TRUE : FALSE;
     }
     case WM_CAP_FILE_SET_CAPTURE_FILEA_: {
         std::string as;
@@ -778,10 +774,9 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pthread_mutex_unlock(&g_cap_lock);
         size_t n = std::min(ws.size(), max_chars - 1);
         if (!tt_mem_writable((void *)lp, (n + 1) * sizeof(WCHAR))) return FALSE;
-        WCHAR *dst = (WCHAR *)lp;
-        if (n) memcpy(dst, ws.data(), n * sizeof(WCHAR));
-        dst[n] = 0;
-        return TRUE;
+        WCHAR nul = 0;
+        if (n && !tt_poke_copy((void *)lp, ws.data(), n * sizeof(WCHAR))) return FALSE;
+        return tt_poke_copy((WCHAR *)lp + n, &nul, sizeof nul) ? TRUE : FALSE;
     }
     case WM_CAP_SET_CALLBACK_ERRORA_:
     case WM_CAP_SET_CALLBACK_ERRORW_:

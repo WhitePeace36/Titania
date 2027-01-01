@@ -409,8 +409,9 @@ static CDECL int tt_ADL2_Graphics_Versions_Get(void *ctx, ADLVersionsInfo *v)
     if (!h.c) return h.err;
     if (!v) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(v, sizeof *v)) return ADL_ERR_INVALID_PARAM;
-    versions(v->strDriverVer, v->strCatalystVersion, nullptr, v->strCatalystWebLink);
-    return ADL_OK;
+    ADLVersionsInfo out = {};
+    versions(out.strDriverVer, out.strCatalystVersion, nullptr, out.strCatalystWebLink);
+    return tt_poke_copy(v, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Graphics_Versions_Get(ADLVersionsInfo *v) { return tt_ADL2_Graphics_Versions_Get(nullptr, v); }
 static CDECL int tt_ADL2_Graphics_VersionsX2_Get(void *ctx, ADLVersionsInfoX2 *v)
@@ -419,8 +420,9 @@ static CDECL int tt_ADL2_Graphics_VersionsX2_Get(void *ctx, ADLVersionsInfoX2 *v
     if (!h.c) return h.err;
     if (!v) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(v, sizeof *v)) return ADL_ERR_INVALID_PARAM;
-    versions(v->strDriverVer, v->strCatalystVersion, v->strCrimsonVersion, v->strCatalystWebLink);
-    return ADL_OK;
+    ADLVersionsInfoX2 out = {};
+    versions(out.strDriverVer, out.strCatalystVersion, out.strCrimsonVersion, out.strCatalystWebLink);
+    return tt_poke_copy(v, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Graphics_VersionsX2_Get(ADLVersionsInfoX2 *v) { return tt_ADL2_Graphics_VersionsX2_Get(nullptr, v); }
 /* the driver of one GPU (hybrid systems may run two): one driver here */
@@ -431,8 +433,9 @@ static CDECL int tt_ADL2_Graphics_VersionsX3_Get(void *ctx, int i, ADLVersionsIn
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!v) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(v, sizeof *v)) return ADL_ERR_INVALID_PARAM;
-    versions(v->strDriverVer, v->strCatalystVersion, v->strCrimsonVersion, v->strCatalystWebLink);
-    return ADL_OK;
+    ADLVersionsInfoX2 out = {};
+    versions(out.strDriverVer, out.strCatalystVersion, out.strCrimsonVersion, out.strCatalystWebLink);
+    return tt_poke_copy(v, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 
 static uint64_t adl_mono_ms(void)
@@ -652,8 +655,8 @@ static CDECL int tt_ADL2_Graphics_Platform_Get(void *ctx, int *platform)
     if (!h.c) return h.err;
     if (!platform) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(platform, sizeof *platform)) return ADL_ERR_INVALID_PARAM;
-    *platform = has_battery() ? 1 : 0;
-    return ADL_OK;
+    int v = has_battery() ? 1 : 0;
+    return tt_poke_copy(platform, &v, sizeof v) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Graphics_Platform_Get(int *platform) { return tt_ADL2_Graphics_Platform_Get(nullptr, platform); }
 
@@ -664,8 +667,8 @@ static CDECL int tt_ADL2_Adapter_NumberOfAdapters_Get(void *ctx, int *n)
     if (!h.c) return h.err;
     if (!n) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(n, sizeof *n)) return ADL_ERR_INVALID_PARAM;
-    *n = (int)h.c->adapters.size();
-    return ADL_OK;
+    int cnt = (int)h.c->adapters.size();
+    return tt_poke_copy(n, &cnt, sizeof cnt) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_NumberOfAdapters_Get(int *n) { return tt_ADL2_Adapter_NumberOfAdapters_Get(nullptr, n); }
 
@@ -699,7 +702,11 @@ static CDECL int tt_ADL2_Adapter_AdapterInfo_Get(void *ctx, ADLAdapterInfo *out,
     int n = (int)h.c->adapters.size();
     if (size < (int)sizeof *out * n || size <= 0) return ADL_ERR_INVALID_PARAM_SIZE;
     if (n && !tt_mem_writable(out, sizeof *out * (size_t)n)) return ADL_ERR_INVALID_PARAM;
-    for (int i = 0; i < n; i++) adapter_info(h.c, i, &out[i]);
+    for (int i = 0; i < n; i++) {
+        ADLAdapterInfo item;
+        adapter_info(h.c, i, &item);
+        if (!tt_poke_copy(&out[i], &item, sizeof item)) return ADL_ERR_INVALID_PARAM;
+    }
     return ADL_OK;
 }
 static CDECL int tt_ADL_Adapter_AdapterInfo_Get(ADLAdapterInfo *out, int size) { return tt_ADL2_Adapter_AdapterInfo_Get(nullptr, out, size); }
@@ -719,7 +726,11 @@ static CDECL int tt_ADL2_Adapter_AdapterInfoX2_Get(void *ctx, ADLAdapterInfo **o
         return ADL_ERR;
     }
     if (!tt_poke_copy(out, &buf, sizeof buf)) return ADL_ERR_INVALID_PARAM;
-    for (int i = 0; i < n; i++) adapter_info(h.c, i, &buf[i]);
+    for (int i = 0; i < n; i++) {
+        ADLAdapterInfo item;
+        adapter_info(h.c, i, &item);
+        if (!tt_poke_copy(&buf[i], &item, sizeof item)) return ADL_ERR_INVALID_PARAM;
+    }
     return ADL_OK;
 }
 static CDECL int tt_ADL_Adapter_AdapterInfoX2_Get(ADLAdapterInfo **out) { return tt_ADL2_Adapter_AdapterInfoX2_Get(nullptr, out); }
@@ -731,8 +742,8 @@ static CDECL int tt_ADL2_Adapter_Active_Get(void *ctx, int i, int *active)
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!active) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(active, sizeof *active)) return ADL_ERR_INVALID_PARAM;
-    *active = 1;   /* every display source listed has its monitor; GPUs without monitors count as active too */
-    return ADL_OK;
+    int one = 1;   /* every display source listed has its monitor; GPUs without monitors count as active too */
+    return tt_poke_copy(active, &one, sizeof one) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_Active_Get(int i, int *active) { return tt_ADL2_Adapter_Active_Get(nullptr, i, active); }
 
@@ -744,9 +755,9 @@ static CDECL int tt_ADL2_Adapter_ASICFamilyType_Get(void *ctx, int i, int *type,
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!type || !valids) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(type, sizeof *type) || !tt_mem_writable(valids, sizeof *valids)) return ADL_ERR_INVALID_PARAM;
-    *type = gpu_of(h.c, i).integrated ? 0x2 | 0x20 : 0x1;
-    *valids = 0xAF;
-    return ADL_OK;
+    int tv = gpu_of(h.c, i).integrated ? 0x2 | 0x20 : 0x1;
+    int vv = 0xAF;
+    return (tt_poke_copy(type, &tv, sizeof tv) && tt_poke_copy(valids, &vv, sizeof vv)) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_ASICFamilyType_Get(int i, int *type, int *valids) { return tt_ADL2_Adapter_ASICFamilyType_Get(nullptr, i, type, valids); }
 
@@ -759,8 +770,8 @@ static CDECL int tt_ADL2_Adapter_ObservedClockInfo_Get(void *ctx, int i, int *co
     if (!core || !mem) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(core, sizeof *core) || !tt_mem_writable(mem, sizeof *mem)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    *core = g.core_mhz; *mem = g.mem_mhz;
-    return ADL_OK;
+    int c_mhz = g.core_mhz, m_mhz = g.mem_mhz;
+    return (tt_poke_copy(core, &c_mhz, sizeof c_mhz) && tt_poke_copy(mem, &m_mhz, sizeof m_mhz)) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_ObservedClockInfo_Get(int i, int *core, int *mem) { return tt_ADL2_Adapter_ObservedClockInfo_Get(nullptr, i, core, mem); }
 
@@ -774,14 +785,14 @@ static CDECL int tt_ADL2_Adapter_Graphic_Core_Info_Get(void *ctx, int i, ADLGrap
     if (!tt_mem_writable(info, sizeof *info)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;   /* radeon (not amdgpu) kernel driver: nothing to read */
-    memset(info, 0, sizeof *info);
+    ADLGraphicCoreInfo out = {};
     bool rdna = g.asic_family >= TT_ASIC_RDNA;
-    info->iGCGen = rdna ? 3 : g.asic_family >= TT_ASIC_GCN1 ? 2 : 1;
-    info->iNumCUs = rdna ? g.num_wgp : g.num_cu;
-    info->iNumPEsPerCU = rdna ? 128 : 64;
-    info->iNumSIMDs = info->iNumCUs * 4;   /* GCN: 4 SIMD16 per CU; RDNA: 2 SIMD32 per CU, 4 per WGP */
-    info->iNumROPs = g.num_rops;
-    return ADL_OK;
+    out.iGCGen = rdna ? 3 : g.asic_family >= TT_ASIC_GCN1 ? 2 : 1;
+    out.iNumCUs = rdna ? g.num_wgp : g.num_cu;
+    out.iNumPEsPerCU = rdna ? 128 : 64;
+    out.iNumSIMDs = out.iNumCUs * 4;   /* GCN: 4 SIMD16 per CU; RDNA: 2 SIMD32 per CU, 4 per WGP */
+    out.iNumROPs = g.num_rops;
+    return tt_poke_copy(info, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL2_Adapter_MemoryInfo_Get(void *ctx, int i, ADLMemoryInfo *mi)
 {
@@ -791,11 +802,11 @@ static CDECL int tt_ADL2_Adapter_MemoryInfo_Get(void *ctx, int i, ADLMemoryInfo 
     if (!mi) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(mi, sizeof *mi)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    memset(mi, 0, sizeof *mi);
-    mi->iMemorySize = (long long)g.local_bytes;
-    snprintf(mi->strMemoryType, sizeof mi->strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
-    mi->iMemoryBandwidth = g.mem_bandwidth;   /* MB/s */
-    return ADL_OK;
+    ADLMemoryInfo out = {};
+    out.iMemorySize = (long long)g.local_bytes;
+    snprintf(out.strMemoryType, sizeof out.strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
+    out.iMemoryBandwidth = g.mem_bandwidth;   /* MB/s */
+    return tt_poke_copy(mi, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_MemoryInfo_Get(int i, ADLMemoryInfo *mi) { return tt_ADL2_Adapter_MemoryInfo_Get(nullptr, i, mi); }
 /* VRAM in use (MB): the kernel's count */
@@ -808,8 +819,8 @@ static CDECL int tt_ADL2_Adapter_VRAMUsage_Get(void *ctx, int i, int *mb)
     if (!tt_mem_writable(mb, sizeof *mb)) return ADL_ERR_INVALID_PARAM;
     long long used = adl_vram_used_cached(gpu_of(h.c, i));
     if (used < 0) return ADL_ERR_NOT_SUPPORTED;
-    *mb = (int)(used >> 20);
-    return ADL_OK;
+    int v = (int)(used >> 20);
+    return tt_poke_copy(mb, &v, sizeof v) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 /* the memory size in MB the driver uses (the dedicated memory) */
 static CDECL int tt_ADL2_Adapter_DedicatedVRAMUsage_Get(void *ctx, int i, int *mb) { return tt_ADL2_Adapter_VRAMUsage_Get(ctx, i, mb); }
@@ -833,9 +844,9 @@ static CDECL int tt_ADL_Display_MVPUStatus_Get(int i, ADLMVPUStatus *s)
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!s) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(s, sizeof *s)) return ADL_ERR_INVALID_PARAM;
-    memset(s, 0, sizeof *s);
-    s->iSize = sizeof *s;   /* no multi-GPU group active */
-    return ADL_OK;
+    ADLMVPUStatus out = {};
+    out.iSize = sizeof out;   /* no multi-GPU group active */
+    return tt_poke_copy(s, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 
 /* ---- displays */
@@ -858,8 +869,8 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
     if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(out, sizeof *out)) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     size_t count = count_displays(h.c, i, -1);
-    *n = 0;
-    *out = nullptr;
+    int zero_n = 0; ADLDisplayInfo *null_out = nullptr;
+    if (!tt_poke_copy(n, &zero_n, sizeof zero_n) || !tt_poke_copy(out, &null_out, sizeof null_out)) return ADL_ERR_INVALID_PARAM;
     if (!count) return ADL_OK;
     size_t bytes = sizeof(ADLDisplayInfo) * count;
     ADLDisplayInfo *buf = (ADLDisplayInfo *)adl_call_alloc(h.alloc, bytes);
@@ -869,13 +880,12 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
         return ADL_ERR;
     }
     if (!tt_poke_copy(out, &buf, sizeof buf)) return ADL_ERR_INVALID_PARAM;
-    memset(buf, 0, bytes);
     size_t k = 0;
     for (size_t a = 0; a < h.c->adapters.size(); a++) {
         if ((i >= 0 && (size_t)i != a) || h.c->adapters[a].display < 0) continue;
         const Adapter &ad = h.c->adapters[a];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLDisplayInfo &o = buf[k++];
+        ADLDisplayInfo o = {};
         o.displayID = { ad.display, ad.display, (int)a, (int)a };
         o.iDisplayControllerIndex = ad.display;
         snprintf(o.strDisplayName, sizeof o.strDisplayName, "%s", d.name);
@@ -885,6 +895,7 @@ static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDi
         o.iDisplayOutputType = 4;     /* ADL_DOT_DIGITAL */
         o.iDisplayInfoValue = 1 | 2;  /* DISPLAYCONNECTED | DISPLAYMAPPED */
         o.iDisplayInfoMask = o.iDisplayInfoValue;
+        if (!tt_poke_copy(&buf[k++], &o, sizeof o)) return ADL_ERR_INVALID_PARAM;
     }
     int cnt = (int)count;
     if (!tt_poke_copy(n, &cnt, sizeof cnt)) return ADL_ERR_INVALID_PARAM;
@@ -903,7 +914,10 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     size_t count = count_displays(h.c, i, -1);
-    *nmaps = *ntargets = 0; *maps = nullptr; *targets = nullptr;
+    int zero_n = 0; ADLDisplayMap *null_m = nullptr; ADLDisplayTarget *null_t = nullptr;
+    if (!tt_poke_copy(nmaps, &zero_n, sizeof zero_n) || !tt_poke_copy(ntargets, &zero_n, sizeof zero_n) ||
+        !tt_poke_copy(maps, &null_m, sizeof null_m) || !tt_poke_copy(targets, &null_t, sizeof null_t))
+        return ADL_ERR_INVALID_PARAM;
     if (!count) return ADL_OK;
     int n = (int)count;
     /* each block the program's allocator gave stays in its out-pointer, for the program to free, even when the
@@ -916,14 +930,13 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         return ADL_ERR;
     }
     if (!tt_poke_copy(maps, &mbuf, sizeof mbuf)) return ADL_ERR_INVALID_PARAM;
-    memset(mbuf, 0, mbytes);
     /* Populate mbuf BEFORE the second guest allocator callback so mbuf is never written after it. */
     int k = 0;
     for (size_t a = 0; a < h.c->adapters.size(); a++) {
         if ((i >= 0 && (size_t)i != a) || h.c->adapters[a].display < 0) continue;
         const Adapter &ad = h.c->adapters[a];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLDisplayMap &m = mbuf[k];
+        ADLDisplayMap m = {};
         m.iDisplayMapIndex = k;
         m.displayMode.iAdapterIndex = (int)a;
         m.displayMode.displayID = { ad.display, ad.display, (int)a, (int)a };
@@ -936,6 +949,7 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         m.iFirstDisplayTargetArrayIndex = k;
         m.iDisplayMapMask = 0xF;
         m.iDisplayMapValue = 4;            /* ADL_DISPLAY_DISPLAYMAP_MANNER_SINGLE */
+        if (!tt_poke_copy(&mbuf[k], &m, sizeof m)) return ADL_ERR_INVALID_PARAM;
         k++;
     }
     size_t tbytes = sizeof(ADLDisplayTarget) * count;
@@ -946,15 +960,15 @@ static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nma
         return ADL_ERR;
     }
     if (!tt_poke_copy(targets, &tbuf, sizeof tbuf)) return ADL_ERR_INVALID_PARAM;
-    memset(tbuf, 0, tbytes);
     k = 0;
     for (size_t a = 0; a < h.c->adapters.size(); a++) {
         if ((i >= 0 && (size_t)i != a) || h.c->adapters[a].display < 0) continue;
         const Adapter &ad = h.c->adapters[a];
-        ADLDisplayTarget &t = tbuf[k];
+        ADLDisplayTarget t = {};
         t.displayID = { ad.display, ad.display, (int)a, (int)a };
         t.iDisplayMapIndex = k;
         t.iDisplayTargetMask = t.iDisplayTargetValue = 1;   /* ADL_DISPLAY_DISPLAYTARGET_PREFERRED */
+        if (!tt_poke_copy(&tbuf[k], &t, sizeof t)) return ADL_ERR_INVALID_PARAM;
         k++;
     }
     if (!tt_poke_copy(nmaps, &n, sizeof n) || !tt_poke_copy(ntargets, &n, sizeof n)) return ADL_ERR_INVALID_PARAM;
@@ -972,31 +986,31 @@ static CDECL int tt_ADL2_Display_DDCInfo2_Get(void *ctx, int i, int display, ADL
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
     const tt_gpu_display &d = h.c->displays[(size_t)display];
-    memset(info, 0, sizeof *info);
-    info->ulSize = sizeof *info;
-    info->ulSupportsDDC = 1;
-    info->ulManufacturerID = d.mfg; info->ulProductID = d.product; info->ulSerialID = (int)d.serial;
-    snprintf(info->cDisplayName, sizeof info->cDisplayName, "%s", d.name);
-    info->ulMaxHResolution = d.max_w; info->ulMaxVResolution = d.max_h; info->ulMaxRefresh = (int)(d.max_hz + 0.5f);
-    info->ulPTMCx = d.max_w; info->ulPTMCy = d.max_h; info->ulPTMRefreshRate = (int)(d.max_hz + 0.5f);
-    info->iPanelPixelFormat = 0x4;                     /* RGB888 */
-    info->iSupportedTransferFunction = 0x1 | 0x10;     /* sRGB, linear */
-    info->iSupportedColorSpace = 0x1;                  /* sRGB */
+    ADLDDCInfo2 out = {};
+    out.ulSize = sizeof out;
+    out.ulSupportsDDC = 1;
+    out.ulManufacturerID = d.mfg; out.ulProductID = d.product; out.ulSerialID = (int)d.serial;
+    snprintf(out.cDisplayName, sizeof out.cDisplayName, "%s", d.name);
+    out.ulMaxHResolution = d.max_w; out.ulMaxVResolution = d.max_h; out.ulMaxRefresh = (int)(d.max_hz + 0.5f);
+    out.ulPTMCx = d.max_w; out.ulPTMCy = d.max_h; out.ulPTMRefreshRate = (int)(d.max_hz + 0.5f);
+    out.iPanelPixelFormat = 0x4;                     /* RGB888 */
+    out.iSupportedTransferFunction = 0x1 | 0x10;     /* sRGB, linear */
+    out.iSupportedColorSpace = 0x1;                  /* sRGB */
     if (d.hdr10) {
-        info->iSupportedHDR = 1;
-        info->iPanelPixelFormat |= 0x8;                /* RGB101010 */
-        info->iSupportedTransferFunction |= 0x4;       /* PQ */
-        info->iSupportedColorSpace |= 0x8;             /* BT.2020 */
+        out.iSupportedHDR = 1;
+        out.iPanelPixelFormat |= 0x8;                /* RGB101010 */
+        out.iSupportedTransferFunction |= 0x4;       /* PQ */
+        out.iSupportedColorSpace |= 0x8;             /* BT.2020 */
     }
     auto c = [](double v) { return (int)(v * 10000 + 0.5); };
-    info->iNativeDisplayChromaticityRedX = c(d.red[0]); info->iNativeDisplayChromaticityRedY = c(d.red[1]);
-    info->iNativeDisplayChromaticityGreenX = c(d.green[0]); info->iNativeDisplayChromaticityGreenY = c(d.green[1]);
-    info->iNativeDisplayChromaticityBlueX = c(d.blue[0]); info->iNativeDisplayChromaticityBlueY = c(d.blue[1]);
-    info->iNativeDisplayChromaticityWhitePointX = c(d.white[0]); info->iNativeDisplayChromaticityWhitePointY = c(d.white[1]);
-    info->ulMinLuminanceData = (int)(d.min_lum * 10000 + 0.5);   /* 1/10000 nit */
-    info->ulMaxLuminanceData = (int)(d.max_lum + 0.5);
-    info->ulAvgLuminanceData = (int)(d.max_full_frame_lum + 0.5);
-    return ADL_OK;
+    out.iNativeDisplayChromaticityRedX = c(d.red[0]); out.iNativeDisplayChromaticityRedY = c(d.red[1]);
+    out.iNativeDisplayChromaticityGreenX = c(d.green[0]); out.iNativeDisplayChromaticityGreenY = c(d.green[1]);
+    out.iNativeDisplayChromaticityBlueX = c(d.blue[0]); out.iNativeDisplayChromaticityBlueY = c(d.blue[1]);
+    out.iNativeDisplayChromaticityWhitePointX = c(d.white[0]); out.iNativeDisplayChromaticityWhitePointY = c(d.white[1]);
+    out.ulMinLuminanceData = (int)(d.min_lum * 10000 + 0.5);   /* 1/10000 nit */
+    out.ulMaxLuminanceData = (int)(d.max_lum + 0.5);
+    out.ulAvgLuminanceData = (int)(d.max_full_frame_lum + 0.5);
+    return tt_poke_copy(info, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Display_DDCInfo2_Get(int i, int display, ADLDDCInfo2 *info) { return tt_ADL2_Display_DDCInfo2_Get(nullptr, i, display, info); }
 
@@ -1083,8 +1097,7 @@ static CDECL int tt_ADL2_OverdriveN_Temperature_Get(void *ctx, int i, int type, 
     if (type != 1 /* ODNTemperatureType_Core */) return ADL_ERR_NOT_SUPPORTED;
     int mc = temperature_mc(gpu_of(h.c, i));
     if (mc < 0) return ADL_ERR_NOT_SUPPORTED;
-    *t = mc;
-    return ADL_OK;
+    return tt_poke_copy(t, &mc, sizeof mc) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL2_Overdrive5_Temperature_Get(void *ctx, int i, int controller, ADLTemperature *t)
 {
@@ -1096,8 +1109,7 @@ static CDECL int tt_ADL2_Overdrive5_Temperature_Get(void *ctx, int i, int contro
     if (controller) return ADL_ERR_INVALID_PARAM;   /* one thermal controller */
     int mc = temperature_mc(gpu_of(h.c, i));
     if (mc < 0) return ADL_ERR_NOT_SUPPORTED;
-    t->iTemperature = mc;
-    return ADL_OK;
+    return tt_poke_copy(&t->iTemperature, &mc, sizeof mc) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Overdrive5_Temperature_Get(int i, int controller, ADLTemperature *t) { return tt_ADL2_Overdrive5_Temperature_Get(nullptr, i, controller, t); }
 /* load and current clocks (10 kHz units) */
@@ -1111,14 +1123,14 @@ static CDECL int tt_ADL2_Overdrive5_CurrentActivity_Get(void *ctx, int i, ADLPMA
     const tt_gpu &g = gpu_of(h.c, i);
     AdlActivitySnap snap = adl_activity_cached(g);
     if (snap.busy < 0) return ADL_ERR_NOT_SUPPORTED;
-    memset(a, 0, sizeof *a);
-    a->iSize = sizeof *a;
-    a->iEngineClock = (snap.s_ok && snap.s_cur >= 0 ? snap.s_cur : g.core_mhz) * 100;
-    a->iMemoryClock = (snap.m_ok && snap.m_cur >= 0 ? snap.m_cur : g.mem_mhz) * 100;
-    a->iActivityPercent = (int)snap.busy;
-    a->iCurrentBusLanes = (int)snap.cur_link;
-    a->iMaximumBusLanes = (int)adl_max_link_width_cached(g, snap.cur_link);
-    return ADL_OK;
+    ADLPMActivity out = {};
+    out.iSize = sizeof out;
+    out.iEngineClock = (snap.s_ok && snap.s_cur >= 0 ? snap.s_cur : g.core_mhz) * 100;
+    out.iMemoryClock = (snap.m_ok && snap.m_cur >= 0 ? snap.m_cur : g.mem_mhz) * 100;
+    out.iActivityPercent = (int)snap.busy;
+    out.iCurrentBusLanes = (int)snap.cur_link;
+    out.iMaximumBusLanes = (int)adl_max_link_width_cached(g, snap.cur_link);
+    return tt_poke_copy(a, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Overdrive5_CurrentActivity_Get(int i, ADLPMActivity *a) { return tt_ADL2_Overdrive5_CurrentActivity_Get(nullptr, i, a); }
 
@@ -1131,7 +1143,9 @@ static CDECL int tt_ADL2_Overdrive_Caps(void *ctx, int i, int *supported, int *e
     if (!supported || !enabled || !version) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(supported, sizeof *supported) || !tt_mem_writable(enabled, sizeof *enabled) || !tt_mem_writable(version, sizeof *version))
         return ADL_ERR_INVALID_PARAM;
-    *supported = *enabled = *version = 0;
+    int zero = 0;
+    if (!tt_poke_copy(supported, &zero, sizeof zero) || !tt_poke_copy(enabled, &zero, sizeof zero) || !tt_poke_copy(version, &zero, sizeof zero))
+        return ADL_ERR_INVALID_PARAM;
     return ADL_ERR_NOT_SUPPORTED;
 }
 static CDECL int tt_ADL_Overdrive_Caps(int i, int *s, int *e, int *v) { return tt_ADL2_Overdrive_Caps(nullptr, i, s, e, v); }
@@ -1144,16 +1158,16 @@ static CDECL int tt_ADL_Display_ODClockInfo_Get(int i, ADLAdapterODClockInfo *ci
     if (!ci) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(ci, sizeof *ci)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    memset(ci, 0, sizeof *ci);
-    ci->iSize = sizeof *ci;
-    ci->iFlags = 2;   /* ADL_DL_CLOCKINFO_FLAG_ALWAYSFULLSCREEN3D */
+    ADLAdapterODClockInfo out = {};
+    out.iSize = sizeof out;
+    out.iFlags = 2;   /* ADL_DL_CLOCKINFO_FLAG_ALWAYSFULLSCREEN3D */
     auto fill = [](ADLODClockSetting &s, int mhz) {
         s.iDefaultClock = s.iCurrentClock = s.iMaxClock = s.iMinClock = s.iRequestedClock = mhz * 100;
         s.iStepClock = 500;
     };
-    fill(ci->sMemoryClock, g.mem_mhz);
-    fill(ci->sEngineClock, g.core_mhz);
-    return ADL_OK;
+    fill(out.sMemoryClock, g.mem_mhz);
+    fill(out.sEngineClock, g.core_mhz);
+    return tt_poke_copy(ci, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 /* the driver's performance log device: not available */
 static CDECL int tt_ADL2_Device_PMLog_Device_Create(void *ctx, int i, unsigned *dev)
@@ -1161,7 +1175,8 @@ static CDECL int tt_ADL2_Device_PMLog_Device_Create(void *ctx, int i, unsigned *
     Held h(ctx);
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
-    if (dev && tt_mem_writable(dev, sizeof *dev)) *dev = 0;
+    unsigned zero = 0;
+    if (dev && tt_mem_writable(dev, sizeof *dev)) (void)tt_poke_copy(dev, &zero, sizeof zero);
     return ADL_ERR_NOT_SUPPORTED;
 }
 
@@ -1174,12 +1189,12 @@ static CDECL int tt_ADL2_Adapter_Primary_Get(void *ctx, int *primary)
     if (!primary) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(primary, sizeof *primary)) return ADL_ERR_INVALID_PARAM;
     if (h.c->adapters.empty()) return ADL_ERR;
-    *primary = 0;
+    int idx = 0;
     for (size_t a = 0; a < h.c->adapters.size(); a++) {
         int d = h.c->adapters[a].display;
-        if (d >= 0 && h.c->displays[(size_t)d].primary) { *primary = (int)a; break; }
+        if (d >= 0 && h.c->displays[(size_t)d].primary) { idx = (int)a; break; }
     }
-    return ADL_OK;
+    return tt_poke_copy(primary, &idx, sizeof idx) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_Primary_Get(int *primary) { return tt_ADL2_Adapter_Primary_Get(nullptr, primary); }
 
@@ -1192,8 +1207,8 @@ static CDECL int tt_ADL2_Adapter_AdapterInfoX4_Get(void *ctx, int i, int *n, ADL
     if (!tt_mem_writable(out, sizeof *out) || (n && !tt_mem_writable(n, sizeof *n))) return ADL_ERR_INVALID_PARAM;
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     int first = i == -1 ? 0 : i, count = i == -1 ? (int)h.c->adapters.size() : 1;
-    *out = nullptr;
-    if (n) *n = 0;
+    ADLAdapterInfoX2 *null_out = nullptr; int zero_n = 0;
+    if (!tt_poke_copy(out, &null_out, sizeof null_out) || (n && !tt_poke_copy(n, &zero_n, sizeof zero_n))) return ADL_ERR_INVALID_PARAM;
     if (!count) return ADL_OK;
     size_t bytes = sizeof(ADLAdapterInfoX2) * (size_t)count;
     ADLAdapterInfoX2 *buf = (ADLAdapterInfoX2 *)adl_call_alloc(h.alloc, bytes);
@@ -1204,10 +1219,11 @@ static CDECL int tt_ADL2_Adapter_AdapterInfoX4_Get(void *ctx, int i, int *n, ADL
     }
     if (!tt_poke_copy(out, &buf, sizeof buf)) return ADL_ERR_INVALID_PARAM;
     for (int k = 0; k < count; k++) {
-        ADLAdapterInfoX2 &o = buf[k];
+        ADLAdapterInfoX2 o = {};
         adapter_info(h.c, first + k, &o.info);
         o.info.iSize = sizeof o;
         o.iInfoMask = o.iInfoValue = 0;
+        if (!tt_poke_copy(&buf[k], &o, sizeof o)) return ADL_ERR_INVALID_PARAM;
     }
     if (n && !tt_poke_copy(n, &count, sizeof count)) return ADL_ERR_INVALID_PARAM;
     return ADL_OK;
@@ -1223,16 +1239,16 @@ static CDECL int tt_ADL2_Adapter_MemoryInfo2_Get(void *ctx, int i, ADLMemoryInfo
     if (!mi) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(mi, sizeof *mi)) return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    memset(mi, 0, sizeof *mi);
-    mi->iMemorySize = (long long)g.local_bytes;
-    snprintf(mi->strMemoryType, sizeof mi->strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
-    mi->iMemoryBandwidth = g.mem_bandwidth;
-    mi->iHyperMemorySize = (long long)g.shared_bytes;
+    ADLMemoryInfo2 out = {};
+    out.iMemorySize = (long long)g.local_bytes;
+    snprintf(out.strMemoryType, sizeof out.strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
+    out.iMemoryBandwidth = g.mem_bandwidth;
+    out.iHyperMemorySize = (long long)g.shared_bytes;
     long long vis = adl_vis_vram_total_cached(g);
-    if (vis < 0 || vis > mi->iMemorySize) vis = mi->iMemorySize;
-    mi->iVisibleMemorySize = vis;
-    mi->iInvisibleMemorySize = mi->iMemorySize - vis;
-    return ADL_OK;
+    if (vis < 0 || vis > out.iMemorySize) vis = out.iMemorySize;
+    out.iVisibleMemorySize = vis;
+    out.iInvisibleMemorySize = out.iMemorySize - vis;
+    return tt_poke_copy(mi, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Adapter_MemoryInfo2_Get(int i, ADLMemoryInfo2 *mi) { return tt_ADL2_Adapter_MemoryInfo2_Get(nullptr, i, mi); }
 
@@ -1248,9 +1264,10 @@ static CDECL int tt_ADL_Adapter_ObservedGameClockInfo_Get(void *ctx, int i, int 
         !tt_mem_writable(boost, sizeof *boost) || !tt_mem_writable(mem, sizeof *mem))
         return ADL_ERR_INVALID_PARAM;
     const tt_gpu &g = gpu_of(h.c, i);
-    *base = *game = *boost = g.core_mhz;
-    *mem = g.mem_mhz;
-    return ADL_OK;
+    int c_mhz = g.core_mhz, m_mhz = g.mem_mhz;
+    return (tt_poke_copy(base, &c_mhz, sizeof c_mhz) && tt_poke_copy(game, &c_mhz, sizeof c_mhz) &&
+            tt_poke_copy(boost, &c_mhz, sizeof c_mhz) && tt_poke_copy(mem, &m_mhz, sizeof m_mhz))
+           ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 
 /* ---- more display information */
@@ -1264,7 +1281,8 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
     if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (display < -1 || display >= (int)h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
     size_t count = count_displays(h.c, i, display);
-    *n = 0; *modes = nullptr;
+    int zero_n = 0; ADLMode *null_m = nullptr;
+    if (!tt_poke_copy(n, &zero_n, sizeof zero_n) || !tt_poke_copy(modes, &null_m, sizeof null_m)) return ADL_ERR_INVALID_PARAM;
     if (!count) return display == -1 ? ADL_OK : ADL_ERR_INVALID_DISPLAY_IDX;
     size_t mbytes = sizeof(ADLMode) * count;
     ADLMode *mbuf = (ADLMode *)adl_call_alloc(h.alloc, mbytes);
@@ -1274,14 +1292,13 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
         return ADL_ERR;
     }
     if (!tt_poke_copy(modes, &mbuf, sizeof mbuf)) return ADL_ERR_INVALID_PARAM;
-    memset(mbuf, 0, mbytes);
     size_t k = 0;
     for (size_t a = 0; a < h.c->adapters.size(); a++) {
         int disp = h.c->adapters[a].display;
         if ((i >= 0 && (size_t)i != a) || disp < 0 || (display != -1 && disp != display)) continue;
         const Adapter &ad = h.c->adapters[a];
         const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
-        ADLMode &m = mbuf[k++];
+        ADLMode m = {};
         m.iAdapterIndex = (int)a;
         m.displayID = { ad.display, ad.display, (int)a, (int)a };
         m.iXPos = d.x; m.iYPos = d.y; m.iXRes = d.w; m.iYRes = d.h;
@@ -1290,6 +1307,7 @@ static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n
         m.iOrientation = 0;
         m.iModeMask = 0xFF;
         m.iModeValue = 0x02 | 0x04 | 0x40;   /* COLOURFORMAT_8888, ORIENTATION_SUPPORTED_000, REFRESHRATE_ROUNDED; progressive */
+        if (!tt_poke_copy(&mbuf[k++], &m, sizeof m)) return ADL_ERR_INVALID_PARAM;
     }
     int cnt = (int)count;
     if (!tt_poke_copy(n, &cnt, sizeof cnt)) return ADL_ERR_INVALID_PARAM;
@@ -1308,20 +1326,20 @@ static CDECL int tt_ADL2_Display_FreeSync_Cap(void *ctx, int i, int display, ADL
     if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
     const tt_gpu_display &d = h.c->displays[(size_t)display];
     bool gpu = gpu_of(h.c, i).amdgpu;
-    memset(caps, 0, sizeof *caps);
-    caps->iCaps = 0x10 | 0x20;                                  /* NOCFXORCFXSUPPORTED, NOGENLOCKORGENLOCKSUPPORTED */
-    if (gpu) caps->iCaps |= 0x2;                                /* GPUSUPPORTED */
+    ADLFreeSyncCap out = {};
+    out.iCaps = 0x10 | 0x20;                                  /* NOCFXORCFXSUPPORTED, NOGENLOCKORGENLOCKSUPPORTED */
+    if (gpu) out.iCaps |= 0x2;                                /* GPUSUPPORTED */
     if (d.vrr) {
-        caps->iCaps |= 0x4;                                     /* DISPLAYSUPPORTED */
-        caps->iMinRefreshRateInMicroHz = (int)(d.vrr_min_hz * 1e6f + 0.5f);
-        caps->iMaxRefreshRateInMicroHz = (int)(d.vrr_max_hz * 1e6f + 0.5f);
+        out.iCaps |= 0x4;                                     /* DISPLAYSUPPORTED */
+        out.iMinRefreshRateInMicroHz = (int)(d.vrr_min_hz * 1e6f + 0.5f);
+        out.iMaxRefreshRateInMicroHz = (int)(d.vrr_max_hz * 1e6f + 0.5f);
     }
     if (gpu && d.vrr) {
-        caps->iCaps |= 0x1;                                     /* SUPPORTED */
-        if (d.hz >= d.vrr_min_hz - 0.5f && d.hz <= d.vrr_max_hz + 0.5f) caps->iCaps |= 0x8;   /* CURRENTMODESUPPORTED */
-        caps->ucLabelIndex = 1;                                 /* ADL_FREESYNC_LABEL_FREESYNC */
+        out.iCaps |= 0x1;                                     /* SUPPORTED */
+        if (d.hz >= d.vrr_min_hz - 0.5f && d.hz <= d.vrr_max_hz + 0.5f) out.iCaps |= 0x8;   /* CURRENTMODESUPPORTED */
+        out.ucLabelIndex = 1;                                 /* ADL_FREESYNC_LABEL_FREESYNC */
     }
-    return ADL_OK;
+    return tt_poke_copy(caps, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Display_FreeSync_Cap(int i, int display, ADLFreeSyncCap *caps) { return tt_ADL2_Display_FreeSync_Cap(nullptr, i, display, caps); }
 
@@ -1334,8 +1352,8 @@ static CDECL int tt_ADL2_Display_SLSMapIndex_Get(void *ctx, int i, int ntargets,
     if (!targets || !index) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(index, sizeof *index)) return ADL_ERR_INVALID_PARAM;
     if (ntargets <= 0) return ADL_ERR_INVALID_PARAM;
-    *index = -1;
-    return ADL_OK;
+    int neg = -1;
+    return tt_poke_copy(index, &neg, sizeof neg) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Display_SLSMapIndex_Get(int i, int ntargets, ADLDisplayTarget *targets, int *index) { return tt_ADL2_Display_SLSMapIndex_Get(nullptr, i, ntargets, targets, index); }
 
@@ -1347,9 +1365,9 @@ static CDECL int tt_ADL2_Display_SourceContentAttribute_Set(void *ctx, int i, in
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!a) return ADL_ERR_NULL_POINTER;
-    if (!tt_mem_readable(a, sizeof *a)) return ADL_ERR_INVALID_PARAM;
+    ADLSourceContentAttributes snap = {};
+    if (!tt_peek_copy(&snap, a, sizeof snap)) return ADL_ERR_INVALID_PARAM;
     if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
-    ADLSourceContentAttributes snap = *a;
     a = &snap;
     enum { TF_sRGB = 0x1, TF_PQ2084 = 0x4, TF_LINEAR_0_125 = 0x20, TF_GAMMA_22 = 0x80, CS_sRGB = 0x1, CS_BT709 = 0x4, CS_BT2020 = 0x8, CS_scRGB = 0x40 };
     UINT cs;
@@ -1382,8 +1400,8 @@ static CDECL int tt_ADL2_ApplicationProfiles_HitListsX3_Get(void *ctx, int type,
     if (!n || !list) return ADL_ERR_NULL_POINTER;
     if (!tt_mem_writable(n, sizeof *n) || !tt_mem_writable(list, sizeof *list)) return ADL_ERR_INVALID_PARAM;
     if (type < 0 || type > 4 /* ADL_PX40_MRU .. ADL_MMD_PROFILED */) return ADL_ERR_INVALID_PARAM;
-    *n = 0; *list = nullptr;
-    return ADL_OK;
+    int zero_n = 0; void *null_l = nullptr;
+    return (tt_poke_copy(n, &zero_n, sizeof zero_n) && tt_poke_copy(list, &null_l, sizeof null_l)) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 
 /* ---- Overdrive 6: the clock ranges and the current state (10 kHz units), read-only (no customisation) */
@@ -1410,13 +1428,13 @@ static CDECL int tt_ADL2_Overdrive6_Capabilities_Get(void *ctx, int i, ADLOD6Cap
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
     AdlActivitySnap snap = adl_activity_cached(g);
     Clocks c = clocks_from_snap(g, snap);
-    memset(caps, 0, sizeof *caps);
-    if (snap.busy >= 0) caps->iCapabilities = 0x4;   /* ADL_OD6_CAPABILITY_GPU_ACTIVITY_MONITOR */
-    caps->iSupportedStates = 0x1;                    /* ADL_OD6_SUPPORTEDSTATE_PERFORMANCE */
-    caps->iNumberOfPerformanceLevels = 2;
-    caps->sEngineClockRange = { c.s_lo * 100, c.s_hi * 100, 100 };
-    caps->sMemoryClockRange = { c.m_lo * 100, c.m_hi * 100, 100 };
-    return ADL_OK;
+    ADLOD6Capabilities out = {};
+    if (snap.busy >= 0) out.iCapabilities = 0x4;   /* ADL_OD6_CAPABILITY_GPU_ACTIVITY_MONITOR */
+    out.iSupportedStates = 0x1;                    /* ADL_OD6_SUPPORTEDSTATE_PERFORMANCE */
+    out.iNumberOfPerformanceLevels = 2;
+    out.sEngineClockRange = { c.s_lo * 100, c.s_hi * 100, 100 };
+    out.sMemoryClockRange = { c.m_lo * 100, c.m_hi * 100, 100 };
+    return tt_poke_copy(caps, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Overdrive6_Capabilities_Get(int i, ADLOD6Capabilities *caps) { return tt_ADL2_Overdrive6_Capabilities_Get(nullptr, i, caps); }
 /* the performance state's two levels (lowest, highest); the caller sets iNumberOfPerformanceLevels to the levels
@@ -1427,23 +1445,23 @@ static CDECL int tt_ADL2_Overdrive6_StateInfo_Get(void *ctx, int i, int type, AD
     if (!h.c) return h.err;
     if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
     if (!info) return ADL_ERR_NULL_POINTER;
-    if (!tt_mem_writable(info, sizeof *info)) return ADL_ERR_INVALID_PARAM;
+    int room = 0;
+    if (!tt_mem_writable(info, sizeof *info) || !tt_peek_copy(&room, &info->iNumberOfPerformanceLevels, sizeof room)) return ADL_ERR_INVALID_PARAM;
     if (type == 2 || type == 5) return ADL_ERR_NOT_SUPPORTED;   /* the power-saving state */
     if (type != 1 && type != 3 && type != 4) return ADL_ERR_INVALID_PARAM;   /* DEFAULT_PERFORMANCE, CURRENT, CUSTOM_PERFORMANCE */
     const tt_gpu &g = gpu_of(h.c, i);
     if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
-    int room = info->iNumberOfPerformanceLevels;
     if (room < 1) return ADL_ERR_INVALID_PARAM_SIZE;
     int n = room < 2 ? room : 2;
     size_t need_bytes = offsetof(ADLOD6StateInfo, aLevels) + (size_t)n * sizeof(ADLOD6PerformanceLevel);
     if (!tt_mem_writable(info, need_bytes)) return ADL_ERR_INVALID_PARAM;
     Clocks c = clocks_from_snap(g, adl_activity_cached(g));
-    info->iNumberOfPerformanceLevels = n;
-    info->iExtValue = info->iExtMask = 0;
-    ADLOD6PerformanceLevel *lv = (ADLOD6PerformanceLevel *)((uint8_t *)info + offsetof(ADLOD6StateInfo, aLevels));   /* room levels */
-    lv[0] = { c.s_lo * 100, c.m_lo * 100 };
-    if (n > 1) lv[1] = { c.s_hi * 100, c.m_hi * 100 };
-    return ADL_OK;
+    struct { ADLOD6StateInfo hdr; ADLOD6PerformanceLevel extra; } out = {};
+    out.hdr.iNumberOfPerformanceLevels = n;
+    out.hdr.iExtValue = out.hdr.iExtMask = 0;
+    ADLOD6PerformanceLevel lvs[2] = { { c.s_lo * 100, c.m_lo * 100 }, { c.s_hi * 100, c.m_hi * 100 } };
+    memcpy((uint8_t *)&out + offsetof(ADLOD6StateInfo, aLevels), lvs, (size_t)n * sizeof(ADLOD6PerformanceLevel));
+    return tt_poke_copy(info, &out, need_bytes) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Overdrive6_StateInfo_Get(int i, int type, ADLOD6StateInfo *info) { return tt_ADL2_Overdrive6_StateInfo_Get(nullptr, i, type, info); }
 static CDECL int tt_ADL2_Overdrive6_CurrentStatus_Get(void *ctx, int i, ADLOD6CurrentStatus *st)
@@ -1458,14 +1476,14 @@ static CDECL int tt_ADL2_Overdrive6_CurrentStatus_Get(void *ctx, int i, ADLOD6Cu
     AdlActivitySnap snap = adl_activity_cached(g);
     if (snap.busy < 0) return ADL_ERR_NOT_SUPPORTED;
     Clocks c = clocks_from_snap(g, snap);
-    memset(st, 0, sizeof *st);
-    st->iEngineClock = c.s_cur * 100;
-    st->iMemoryClock = c.m_cur * 100;
-    st->iActivityPercent = (int)snap.busy;
-    st->iCurrentPerformanceLevel = c.s_cur * 2 > c.s_lo + c.s_hi ? 1 : 0;   /* the nearer of the two levels */
-    st->iCurrentBusLanes = (int)snap.cur_link;
-    st->iMaximumBusLanes = (int)adl_max_link_width_cached(g, snap.cur_link);
-    return ADL_OK;
+    ADLOD6CurrentStatus out = {};
+    out.iEngineClock = c.s_cur * 100;
+    out.iMemoryClock = c.m_cur * 100;
+    out.iActivityPercent = (int)snap.busy;
+    out.iCurrentPerformanceLevel = c.s_cur * 2 > c.s_lo + c.s_hi ? 1 : 0;   /* the nearer of the two levels */
+    out.iCurrentBusLanes = (int)snap.cur_link;
+    out.iMaximumBusLanes = (int)adl_max_link_width_cached(g, snap.cur_link);
+    return tt_poke_copy(st, &out, sizeof out) ? ADL_OK : ADL_ERR_INVALID_PARAM;
 }
 static CDECL int tt_ADL_Overdrive6_CurrentStatus_Get(int i, ADLOD6CurrentStatus *st) { return tt_ADL2_Overdrive6_CurrentStatus_Get(nullptr, i, st); }
 

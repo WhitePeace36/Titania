@@ -1,6 +1,7 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
 #include "util/guest_array.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "util/byte_lock.h"
@@ -358,18 +359,22 @@ WINAPI SHORT tt_user32::tt_GetKeyState(int vk)
     }
     return get_key_state_slow(vk);
 }
+static WINAPI __attribute__((noinline, cold)) BOOL get_keyboard_state_noqueue(BYTE *s)
+{
+    BYTE tmp[256];
+    for (int i = 0; i < 256; i++) tmp[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
+    if (!tt_poke_copy(s, tmp, 256)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_GetKeyboardState(BYTE *s)
 {
     NTSTATUS pst = 0;
     if (!s || !tt_probe_write_range(s, 256, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
-    if (!q || q == &dead_queue) {
-        for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED) & 1;
-        return TRUE;
-    }
+    if (!q || q == &dead_queue) return get_keyboard_state_noqueue(s);
     /* Win11 26100 (sweep131 / ce4c553a2): GetKeyboardState reads sync_keys only; it must not pull key_async_seq before GetKeyState. */
-    memcpy(s, q->sync_keys, 256);
+    if (!tt_poke_copy(s, q->sync_keys, 256)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetKeyboardState(const BYTE *s)
@@ -378,7 +383,7 @@ static WINAPI BOOL tt_SetKeyboardState(const BYTE *s)
     if (!s || !tt_probe_read_range(s, 256, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct tt_msgq *q = my_queue();
     if (q == &dead_queue) return TRUE;
-    memcpy(q->sync_keys, s, 256);
+    if (!tt_peek_copy(q->sync_keys, s, 256)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     for (int i = 0; i < 256; i++)
         __atomic_store_n(&q->sync_key_seq[i], __atomic_load_n(&key_async_seq[i], __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     return TRUE;
@@ -512,7 +517,7 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     const key_name *t = ext ? key_names_ext : key_names;
     size_t nt = ext ? sizeof key_names_ext / sizeof *key_names_ext : sizeof key_names / sizeof *key_names;
     for (size_t i = 0; i < nt; i++) if (t[i].scan == scan) { name = de ? t[i].de : t[i].en; break; }
-    WCHAR out[64]; int len = 0;
+    WCHAR out[65]; int len = 0;
     if (name) len = tt_utf8_to_utf16(name, -1, out, 64) - 1;
     else if (!ext) {
         /* a key that types something: its character in this layout */
@@ -525,10 +530,9 @@ static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
     }
     if (len < 0) len = 0;
     int copy = (!name && len == 1 && n == 1) ? 1 : (len > n - 1 ? n - 1 : len);
+    if (copy < n) out[copy] = 0;
     size_t write_n = (size_t)(copy < n ? copy + 1 : copy);
-    if (!tt_probe_write_range(buf, write_n * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memcpy(buf, out, (size_t)copy * sizeof(WCHAR));
-    if (copy < n) buf[copy] = 0;
+    if (!tt_probe_write_range(buf, write_n * sizeof(WCHAR), &pst) || !tt_poke_copy(buf, out, write_n * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (__builtin_expect(tt_debug >= 1, 0)) log_key_name_text(lp, hkl, out, copy);
     return copy;
 }
@@ -731,21 +735,27 @@ static WINAPI __attribute__((noinline)) int kbd_list_effective(int n, HANDLE *ou
     if (n < 0) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     int copy_n = std::min(n, eff_n);
     if (copy_n > 0) {
+        size_t bytes = (size_t)copy_n * sizeof(HANDLE);
         if (probe_guest) {
             NTSTATUS pst = 0;
-            if (!tt_probe_write_range(out, (size_t)copy_n * sizeof(HANDLE), &pst)) {
+            if (!tt_probe_write_range(out, bytes, &pst) || !tt_poke_copy(out, eff.p, bytes)) {
                 tt_set_last_error(ERROR_NOACCESS);
                 return 0;
             }
+        } else {
+            memcpy(out, eff.p, bytes);
         }
-        memcpy(out, eff.p, (size_t)copy_n * sizeof(HANDLE));
     }
     return copy_n;
 }
 static WINAPI TT_NOSP int tt_GetKeyboardLayoutList(int n, HANDLE *l)
 {
     int r = kbd_list_effective(n, l);
-    if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayoutList", (DWORD)n, (r > 0 && n > 0 && l) ? l[0] : NULL, r);
+    if (__builtin_expect(tt_debug >= 1, 0)) {
+        HANDLE h0 = NULL;
+        if (r > 0 && n > 0 && l) tt_peek_copy(&h0, l, sizeof h0);
+        log_get_kbd_layout("GetKeyboardLayoutList", (DWORD)n, h0, r);
+    }
     return r;
 }
 extern "C" {
@@ -897,23 +907,32 @@ static WINAPI __attribute__((noinline)) int to_unicode_ex_core(UINT vk, UINT sca
     if (n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* no room at all (Windows) */
     if (!st || !buf) return 0;
     NTSTATUS pst = 0;
-    if (probe_guest && (!tt_probe_read_range(st, 256, &pst) || !tt_probe_write_range(buf, sizeof(WCHAR), &pst))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return 0;
-    }
-    if (scan & 0x8000) { buf[0] = 0; return 0; }   /* a key release */
-    WCHAR c[2], out[3]; bool dead = false;
-    int k = tt_kbd_vk_chars(l ? l : tt_user_thread_hkl(), vk, st, c, &dead), m = 0;
-    if (k <= 0) { buf[0] = 0; return 0; }
-    bool keep = flags & 4;
-    if (dead && !tu_dead) {
-        int wr = n > 1 ? 2 : 1;
-        if (probe_guest && !tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) {
+    BYTE st_snap[256];
+    if (probe_guest) {
+        if (!tt_probe_read_range(st, 256, &pst) || !tt_peek_copy(st_snap, st, 256) || !tt_probe_write_range(buf, sizeof(WCHAR), &pst)) {
             tt_set_last_error(ERROR_NOACCESS);
             return 0;
         }
-        buf[0] = c[0];
-        if (n > 1) buf[1] = 0;
+        st = st_snap;
+    }
+    auto write_buf = [&](const WCHAR *src, int cnt) -> bool {
+        if (!probe_guest) { memcpy(buf, src, (size_t)cnt * sizeof(WCHAR)); return true; }
+        if (!tt_probe_write_range(buf, (size_t)cnt * sizeof(WCHAR), &pst) || !tt_poke_copy(buf, src, (size_t)cnt * sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return false;
+        }
+        return true;
+    };
+    const WCHAR nul = 0;
+    if (scan & 0x8000) { write_buf(&nul, 1); return 0; }   /* a key release */
+    WCHAR c[2], out[4]; bool dead = false;
+    int k = tt_kbd_vk_chars(l ? l : tt_user_thread_hkl(), vk, st, c, &dead), m = 0;
+    if (k <= 0) { write_buf(&nul, 1); return 0; }
+    bool keep = flags & 4;
+    if (dead && !tu_dead) {
+        WCHAR tmp[2] = { c[0], 0 };
+        int wr = n > 1 ? 2 : 1;
+        if (!write_buf(tmp, wr)) return 0;
         if (!keep) tu_dead = c[0];
         return -1;
     }
@@ -926,13 +945,9 @@ static WINAPI __attribute__((noinline)) int to_unicode_ex_core(UINT vk, UINT sca
     } else for (int i = 0; i < k; i++) out[m++] = c[i];
     int w = m < n ? m : n;
     int wr = w < n ? w + 1 : w;
-    if (probe_guest && !tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return 0;
-    }
+    if (w < n) out[w] = 0;
+    if (!write_buf(out, wr)) return 0;
     if (clear_dead) tu_dead = 0;
-    memcpy(buf, out, (size_t)w * sizeof(WCHAR));
-    if (w < n) buf[w] = 0;
     return w;
 }
 int tt_user32::to_unicode_ex_impl(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
@@ -2597,12 +2612,18 @@ typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURS
 static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
 {
     NTSTATUS pst = 0;
-    if (!ci || !tt_probe_read_range(ci, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0;
+    if (!ci || !tt_probe_read_range(ci, sizeof(DWORD), &pst) || !tt_peek_u32(&ci->cbSize, &cb)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (cb != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_write_range(ci, sizeof *ci, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    ci->flags = (__atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE) >= 0 && !__atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE)) ? 1 : 0;
-    ci->hCursor = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
-    ci->ptScreenPos = cursor_pos_get();
+    DWORD flags = (__atomic_load_n(&show_cursor_count, __ATOMIC_ACQUIRE) >= 0 && !__atomic_load_n(&tt_user32_system_cursor_hidden, __ATOMIC_ACQUIRE)) ? 1 : 0;
+    HCURSOR hc = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
+    POINT pt = cursor_pos_get();
+    if (!tt_poke(&ci->flags, flags) || !tt_poke(&ci->hCursor, hc) ||
+        !tt_poke(&ci->ptScreenPos.x, pt.x) || !tt_poke(&ci->ptScreenPos.y, pt.y)) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are DDBs (CreateDIBitmap) or DIB sections
@@ -2973,13 +2994,14 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
     }
     NTSTATUS pst = 0;
     size_t buf_bytes = 0;
+    MOUSEMOVEPOINT_ in_pt;
     if (!lppt || (!lpptBuf && nBufPoints) || !tt_probe_read_range(lppt, sizeof *lppt, &pst) ||
+        !tt_peek_copy(&in_pt, lppt, sizeof in_pt) ||
         !tt::checked_mul((size_t)nBufPoints, sizeof *lpptBuf, &buf_bytes) ||
         (nBufPoints && !tt_probe_write_range(lpptBuf, buf_bytes, &pst))) {
         tt_set_last_error(ERROR_NOACCESS);
         return -1;
     }
-    MOUSEMOVEPOINT_ in_pt = *lppt;
     if (resolution != GMMP_USE_DISPLAY_POINTS_ && resolution != GMMP_USE_HIGH_RESOLUTION_POINTS_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
@@ -3042,6 +3064,7 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
     int avail = (int)cnt - match;
     int ring_avail = MMOVE_RING - match;
     int out_n = ring_avail < nBufPoints ? ring_avail : nBufPoints;
+    MOUSEMOVEPOINT_ out_pts[MMOVE_RING];
     for (int i = 0; i < out_n; i++) {
         if (i < avail) {
             MOUSEMOVEPOINT_ pt = snap[match + i];
@@ -3052,10 +3075,14 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
                 pt.x &= 0xFFFF;
                 pt.y &= 0xFFFF;
             }
-            lpptBuf[i] = pt;
+            out_pts[i] = pt;
         } else {
-            lpptBuf[i] = {};
+            out_pts[i] = {};
         }
+    }
+    if (out_n > 0 && !tt_poke_copy(lpptBuf, out_pts, (size_t)out_n * sizeof out_pts[0])) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return -1;
     }
     return out_n;
 }
@@ -3068,12 +3095,12 @@ static WINAPI __attribute__((noinline)) BOOL tt_GetCurrentInputMessageSource(INP
         return FALSE;
     }
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(src, sizeof *src, &pst)) {
+    if (!tt_probe_write_range(src, sizeof *src, &pst) ||
+        !tt_poke(&src->deviceType, cur_input_src_device) ||
+        !tt_poke(&src->originId, cur_input_src_origin)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    src->deviceType = cur_input_src_device;
-    src->originId = cur_input_src_origin;
     return TRUE;
 }
 

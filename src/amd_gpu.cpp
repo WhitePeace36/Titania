@@ -763,11 +763,10 @@ static bool device_wmma_fp8(tt::IUnknown *dev)
 
 static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_POINTER;
+    void *nullp = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke_copy(out, &nullp, sizeof nullp)) return E_POINTER;
     GUID g;
-    memcpy(&g, iid, sizeof g);
+    if (!iid || !tt_peek_copy(&g, iid, sizeof g)) return E_POINTER;
     if (g == IID_IAmdExtFfxApi) {
         const bool wmma_fp8 = device_wmma_fp8(outer);
         auto *f = new (std::nothrow) amd_ifaces::FfxApi();
@@ -786,7 +785,10 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
         tt::AppCall app;
         return outer->QueryInterface(g, out);   /* VKD3D-Proton's device */
     }
-    if (g == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
+    if (g == IID_IAmdExtD3DFactory) {
+        void *fp = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory);
+        return tt_poke_copy(out, &fp, sizeof fp) ? S_OK : E_POINTER;
+    }
     {
         static pthread_mutex_t unk_mu = PTHREAD_MUTEX_INITIALIZER;
         static GUID seen[16];

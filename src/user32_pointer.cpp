@@ -610,16 +610,17 @@ static void collect_pointer_history_locked(UINT32 pointerId, DWORD query_type, s
     }
 }
 
-static void copy_contact_to_buf(const FrameContact &c, DWORD query_type, uint8_t *dst)
+static bool copy_contact_to_buf(const FrameContact &c, DWORD query_type, uint8_t *dst)
 {
     if (query_type == PT_POINTER_) {
         const POINTER_INFO_ &pi = contact_pinfo(c);
-        memcpy(dst, &pi, sizeof pi);
+        return tt_poke_copy(dst, &pi, sizeof pi);
     } else if (query_type == PT_TOUCH_ || query_type == PT_TOUCHPAD_) {
-        memcpy(dst, &c.data.touchInfo, sizeof c.data.touchInfo);
+        return tt_poke_copy(dst, &c.data.touchInfo, sizeof c.data.touchInfo);
     } else if (query_type == PT_PEN_) {
-        memcpy(dst, &c.data.penInfo, sizeof c.data.penInfo);
+        return tt_poke_copy(dst, &c.data.penInfo, sizeof c.data.penInfo);
     }
+    return true;
 }
 
 static size_t elem_size_for(DWORD query_type)
@@ -923,7 +924,7 @@ static __attribute__((noinline)) BOOL query_single_pointer_body(UINT32 id, DWORD
     if (fi < 0) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
     snap = frame_ring[(size_t)fi].contacts[ci];
     pthread_mutex_unlock(&pointer_lock);
-    copy_contact_to_buf(snap, query_type, (uint8_t *)out);
+    if (!copy_contact_to_buf(snap, query_type, (uint8_t *)out)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL query_single_pointer(UINT32 id, DWORD query_type, void *out)
@@ -935,9 +936,8 @@ static WINAPI TT_NOSP BOOL query_single_pointer(UINT32 id, DWORD query_type, voi
 static WINAPI BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *entriesCount, void *out)
 {
     if (!id || !entriesCount) return no_pointer();
-    if (!tt_mem_writable(entriesCount, sizeof *entriesCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 cap = 0;
-    memcpy(&cap, entriesCount, sizeof cap);
+    if (!tt_mem_writable(entriesCount, sizeof *entriesCount) || !tt_peek_copy(&cap, entriesCount, sizeof cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (cap && !out) return no_pointer();
     size_t esz = elem_size_for(query_type);
     if (out && cap) {
@@ -964,17 +964,16 @@ static WINAPI BOOL query_pointer_history(UINT32 id, DWORD query_type, UINT32 *en
     }
     pthread_mutex_unlock(&pointer_lock);
     for (size_t i = 0; i < snap.size(); i++)
-        copy_contact_to_buf(snap[i], query_type, (uint8_t *)out + i * esz);
-    memcpy(entriesCount, &avail, sizeof avail);
+        if (!copy_contact_to_buf(snap[i], query_type, (uint8_t *)out + i * esz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_poke_copy(entriesCount, &avail, sizeof avail)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
 static WINAPI BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *pointerCount, void *out)
 {
     if (!id || !pointerCount) return no_pointer();
-    if (!tt_mem_writable(pointerCount, sizeof *pointerCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 cap = 0;
-    memcpy(&cap, pointerCount, sizeof cap);
+    if (!tt_mem_writable(pointerCount, sizeof *pointerCount) || !tt_peek_copy(&cap, pointerCount, sizeof cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (cap && !out) return no_pointer();
     size_t esz = elem_size_for(query_type);
     if (out && cap) {
@@ -996,12 +995,12 @@ static WINAPI BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *poin
     }
     if (!out) {
         pthread_mutex_unlock(&pointer_lock);
-        memcpy(pointerCount, &needed, sizeof needed);
+        if (!tt_poke_copy(pointerCount, &needed, sizeof needed)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     if (cap < needed) {
         pthread_mutex_unlock(&pointer_lock);
-        memcpy(pointerCount, &needed, sizeof needed);
+        if (!tt_poke_copy(pointerCount, &needed, sizeof needed)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
@@ -1015,18 +1014,18 @@ static WINAPI BOOL query_pointer_frame(UINT32 id, DWORD query_type, UINT32 *poin
     }
     pthread_mutex_unlock(&pointer_lock);
     for (UINT32 i = 0; i < needed; i++)
-        copy_contact_to_buf(snap[i], query_type, (uint8_t *)out + i * esz);
-    memcpy(pointerCount, &needed, sizeof needed);
+        if (!copy_contact_to_buf(snap[i], query_type, (uint8_t *)out + i * esz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_poke_copy(pointerCount, &needed, sizeof needed)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
 static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UINT32 id, DWORD query_type, UINT32 *entriesCount, UINT32 *pointerCount, void *out)
 {
-    if (!tt_mem_writable(entriesCount, sizeof *entriesCount) ||
-        !tt_mem_writable(pointerCount, sizeof *pointerCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 ecap = 0, pcap = 0;
-    memcpy(&ecap, entriesCount, sizeof ecap);
-    memcpy(&pcap, pointerCount, sizeof pcap);
+    if (!tt_mem_writable(entriesCount, sizeof *entriesCount) ||
+        !tt_mem_writable(pointerCount, sizeof *pointerCount) ||
+        !tt_peek_copy(&ecap, entriesCount, sizeof ecap) ||
+        !tt_peek_copy(&pcap, pointerCount, sizeof pcap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if ((ecap || pcap) && !out) return no_pointer();
     size_t esz = elem_size_for(query_type);
     if (out && ecap && pcap) {
@@ -1117,14 +1116,14 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
     UINT32 avail_entries = (UINT32)rows.size();
     if (!out) {
         pthread_mutex_unlock(&pointer_lock);
-        memcpy(entriesCount, &avail_entries, sizeof avail_entries);
-        memcpy(pointerCount, &max_ptrs, sizeof max_ptrs);
+        if (!tt_poke_copy(entriesCount, &avail_entries, sizeof avail_entries) ||
+            !tt_poke_copy(pointerCount, &max_ptrs, sizeof max_ptrs)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     if (pcap < max_ptrs) {
         pthread_mutex_unlock(&pointer_lock);
-        memcpy(entriesCount, &avail_entries, sizeof avail_entries);
-        memcpy(pointerCount, &max_ptrs, sizeof max_ptrs);
+        if (!tt_poke_copy(entriesCount, &avail_entries, sizeof avail_entries) ||
+            !tt_poke_copy(pointerCount, &max_ptrs, sizeof max_ptrs)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
@@ -1143,9 +1142,9 @@ static WINAPI __attribute__((noinline)) BOOL query_pointer_frame_history_body(UI
     }
     pthread_mutex_unlock(&pointer_lock);
     for (size_t idx = 0; idx < flat.size(); idx++)
-        copy_contact_to_buf(flat[idx], query_type, (uint8_t *)out + idx * esz);
-    memcpy(entriesCount, &avail_entries, sizeof avail_entries);
-    memcpy(pointerCount, &max_ptrs, sizeof max_ptrs);
+        if (!copy_contact_to_buf(flat[idx], query_type, (uint8_t *)out + idx * esz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!tt_poke_copy(entriesCount, &avail_entries, sizeof avail_entries) ||
+        !tt_poke_copy(pointerCount, &max_ptrs, sizeof max_ptrs)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
@@ -1648,19 +1647,18 @@ static WINAPI BOOL tt_IsMouseInPointerEnabled(void)
 static __attribute__((noinline)) BOOL get_pointer_devices_body(UINT32 *deviceCount, void *pointerDevices)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(deviceCount, sizeof *deviceCount, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     UINT32 cap = 0;
-    memcpy(&cap, deviceCount, sizeof cap);
+    if (!tt_probe_write_range(deviceCount, sizeof *deviceCount, &pst) || !tt_peek_copy(&cap, deviceCount, sizeof cap)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     std::vector<PointerDevice> snap = pointer_devices;
     pthread_mutex_unlock(&pointer_lock);
     UINT32 total = (UINT32)snap.size();
     if (!pointerDevices) {
-        memcpy(deviceCount, &total, sizeof total);
+        if (!tt_poke_copy(deviceCount, &total, sizeof total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         return TRUE;
     }
     if (cap < total) {
-        memcpy(deviceCount, &total, sizeof total);
+        if (!tt_poke_copy(deviceCount, &total, sizeof total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
@@ -1671,9 +1669,9 @@ static __attribute__((noinline)) BOOL get_pointer_devices_body(UINT32 *deviceCou
     for (UINT32 i = 0; i < total; i++) {
         POINTER_DEVICE_INFO_ di;
         fill_device_info(snap[i], &di);
-        memcpy((uint8_t *)pointerDevices + i * sizeof(POINTER_DEVICE_INFO_), &di, sizeof di);
+        if (!tt_poke_copy((uint8_t *)pointerDevices + i * sizeof(POINTER_DEVICE_INFO_), &di, sizeof di)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     }
-    memcpy(deviceCount, &total, sizeof total);
+    if (!tt_poke_copy(deviceCount, &total, sizeof total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerDevices(UINT32 *deviceCount, void *pointerDevices)
@@ -1691,7 +1689,7 @@ static __attribute__((noinline)) BOOL get_pointer_device_body(HANDLE device, voi
     POINTER_DEVICE_INFO_ di;
     fill_device_info(*d, &di);
     pthread_mutex_unlock(&pointer_lock);
-    memcpy(pointerDevice, &di, sizeof di);
+    if (!tt_poke_copy(pointerDevice, &di, sizeof di)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerDevice(HANDLE device, void *pointerDevice)
@@ -1709,22 +1707,21 @@ static __attribute__((noinline)) BOOL get_pointer_device_properties_body(HANDLE 
     pthread_mutex_unlock(&pointer_lock);
 
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(propertyCount, sizeof *propertyCount, &pst)) {
+    UINT32 cap = 0;
+    if (!tt_probe_write_range(propertyCount, sizeof *propertyCount, &pst) || !tt_peek_copy(&cap, propertyCount, sizeof cap)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    UINT32 cap = 0;
-    memcpy(&cap, propertyCount, sizeof cap);
 
     std::vector<POINTER_DEVICE_PROPERTY_> props;
     build_device_properties(snap, props);
     UINT32 total = (UINT32)props.size();
     if (!pointerProperties) {
-        memcpy(propertyCount, &total, sizeof total);
+        if (!tt_poke_copy(propertyCount, &total, sizeof total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         return TRUE;
     }
     if (cap < total) {
-        memcpy(propertyCount, &total, sizeof total);
+        if (!tt_poke_copy(propertyCount, &total, sizeof total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
@@ -1732,8 +1729,11 @@ static __attribute__((noinline)) BOOL get_pointer_device_properties_body(HANDLE 
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    if (total) memcpy(pointerProperties, props.data(), total * sizeof(POINTER_DEVICE_PROPERTY_));
-    memcpy(propertyCount, &total, sizeof total);
+    if (total && !tt_poke_copy(pointerProperties, props.data(), total * sizeof(POINTER_DEVICE_PROPERTY_))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (!tt_poke_copy(propertyCount, &total, sizeof total)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerDeviceProperties(HANDLE device, UINT32 *propertyCount, void *pointerProperties)
@@ -1764,8 +1764,7 @@ static __attribute__((noinline)) BOOL get_pointer_device_rects_body(HANDLE devic
         int64_t vx = (int64_t)sys_virt.right - (int64_t)sys_virt.left;
         int64_t vy = (int64_t)sys_virt.bottom - (int64_t)sys_virt.top;
         RECT dev_r = { 0, 0, clamp_i32((vx * 2540) / (int64_t)dpi), clamp_i32((vy * 2540) / (int64_t)dpi) };
-        memcpy(pointerDeviceRect, &dev_r, sizeof dev_r);
-        memcpy(displayRect, &disp_r, sizeof disp_r);
+        if (!tt_poke_copy(pointerDeviceRect, &dev_r, sizeof dev_r) || !tt_poke_copy(displayRect, &disp_r, sizeof disp_r)) return no_pointer();
         return TRUE;
     }
     pthread_mutex_lock(&pointer_lock);
@@ -1776,8 +1775,7 @@ static __attribute__((noinline)) BOOL get_pointer_device_rects_body(HANDLE devic
 
     RECT dev_r = {}, disp_r = {};
     compute_device_rects(snap, &dev_r, &disp_r);
-    memcpy(pointerDeviceRect, &dev_r, sizeof dev_r);
-    memcpy(displayRect, &disp_r, sizeof disp_r);
+    if (!tt_poke_copy(pointerDeviceRect, &dev_r, sizeof dev_r) || !tt_poke_copy(displayRect, &disp_r, sizeof disp_r)) return no_pointer();
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerDeviceRects(HANDLE device, RECT *pointerDeviceRect, RECT *displayRect)
@@ -1788,9 +1786,8 @@ static WINAPI TT_NOSP BOOL tt_GetPointerDeviceRects(HANDLE device, RECT *pointer
 
 static __attribute__((noinline)) BOOL get_pointer_device_cursors_body(HANDLE device, UINT32 *cursorCount, void *deviceCursors)
 {
-    if (!tt_mem_writable(cursorCount, sizeof *cursorCount)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 cap = 0;
-    memcpy(&cap, cursorCount, sizeof cap);
+    if (!tt_mem_writable(cursorCount, sizeof *cursorCount) || !tt_peek_copy(&cap, cursorCount, sizeof cap)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     PointerDevice *d = find_device_locked(device);
     if (!d) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
@@ -1799,11 +1796,11 @@ static __attribute__((noinline)) BOOL get_pointer_device_cursors_body(HANDLE dev
     pthread_mutex_unlock(&pointer_lock);
 
     if (!deviceCursors) {
-        memcpy(cursorCount, &total, sizeof total);
+        if (!tt_poke_copy(cursorCount, &total, sizeof total)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         return TRUE;
     }
     if (cap < total) {
-        memcpy(cursorCount, &total, sizeof total);
+        if (!tt_poke_copy(cursorCount, &total, sizeof total)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
         return FALSE;
     }
@@ -1815,9 +1812,9 @@ static __attribute__((noinline)) BOOL get_pointer_device_cursors_body(HANDLE dev
     }
     for (UINT32 i = 0; i < total; i++) {
         POINTER_DEVICE_CURSOR_INFO_ ci = { start_id + i, i == 0 ? POINTER_DEVICE_CURSOR_TYPE_TIP_ : POINTER_DEVICE_CURSOR_TYPE_ERASER_ };
-        memcpy((uint8_t *)deviceCursors + i * sizeof(ci), &ci, sizeof ci);
+        if (!tt_poke_copy((uint8_t *)deviceCursors + i * sizeof(ci), &ci, sizeof ci)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
-    memcpy(cursorCount, &total, sizeof total);
+    if (!tt_poke_copy(cursorCount, &total, sizeof total)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPointerDeviceCursors(HANDLE device, UINT32 *cursorCount, void *deviceCursors)
@@ -1969,9 +1966,8 @@ static WINAPI BOOL tt_GetPointerFrameTimes(UINT32 pointerId, UINT32 entriesCount
 
 static __attribute__((noinline)) BOOL mit_synthesize_touch_body(const void *pTouchInput)
 {
-    if (!tt_mem_readable(pTouchInput, sizeof(POINTER_TOUCH_INFO_))) return no_pointer();
     POINTER_TOUCH_INFO_ pti = {};
-    memcpy(&pti, pTouchInput, sizeof pti);
+    if (!tt_peek_copy(&pti, pTouchInput, sizeof pti)) return no_pointer();
     if (pti.pointerInfo.pointerType != PT_TOUCH_) return no_pointer();
     pthread_mutex_lock(&pointer_lock);
     if (!touch_inj_ready) {
@@ -2485,11 +2481,11 @@ static WINAPI BOOL tt_GetTouchInputInfo(HANDLE hTouchInput, UINT cInputs, void *
         UINT n = cInputs < (UINT)inputs.size() ? cInputs : (UINT)inputs.size();
         size_t bytes = 0;
         if (n && (!tt::checked_mul((size_t)n, sizeof(TOUCHINPUT_), &bytes) ||
-                  !tt_mem_writable(pInputs, bytes))) {
+                  !tt_mem_writable(pInputs, bytes) ||
+                  !tt_poke_copy(pInputs, inputs.data(), bytes))) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
-        if (n) memcpy(pInputs, inputs.data(), bytes);
         return TRUE;
     }
     pthread_mutex_unlock(&pointer_lock);
@@ -2598,10 +2594,9 @@ static WINAPI BOOL tt_RegisterPointerInputTargetEx(HWND h, DWORD type, BOOL obse
 /* ---- Gestures ---- */
 static __attribute__((noinline)) BOOL get_gesture_info_body(HANDLE hGestureInfo, void *pGestureInfo)
 {
-    if (!tt_mem_writable(pGestureInfo, sizeof(GESTUREINFO_)))
-        return no_pointer();
     UINT cb = 0;
-    memcpy(&cb, pGestureInfo, sizeof cb);
+    if (!tt_mem_writable(pGestureInfo, sizeof(GESTUREINFO_)) || !tt_peek_copy(&cb, pGestureInfo, sizeof cb))
+        return no_pointer();
     if (cb != sizeof(GESTUREINFO_))
         return no_pointer();
     if (!hGestureInfo)
@@ -2618,7 +2613,7 @@ static __attribute__((noinline)) BOOL get_gesture_info_body(HANDLE hGestureInfo,
     }
     pthread_mutex_unlock(&gesture_lock);
     if (!found) return no_touch_handle();
-    memcpy(pGestureInfo, &snap, sizeof(GESTUREINFO_));
+    if (!tt_poke_copy(pGestureInfo, &snap, sizeof(GESTUREINFO_))) return no_pointer();
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetGestureInfo(HANDLE hGestureInfo, void *pGestureInfo)
@@ -2650,8 +2645,8 @@ static WINAPI __attribute__((noinline)) BOOL get_gesture_extra_args_body(HANDLE 
     }
     pthread_mutex_unlock(&gesture_lock);
     if (!found) return no_touch_handle();
-    if (!extra.empty())
-        memcpy(pExtraArgs, extra.data(), extra.size());
+    if (!extra.empty() && !tt_poke_copy(pExtraArgs, extra.data(), extra.size()))
+        return no_pointer();
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetGestureExtraArgs(HANDLE hGestureInfo, UINT cbExtraArgs, BYTE *pExtraArgs)

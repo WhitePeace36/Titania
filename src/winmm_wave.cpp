@@ -916,7 +916,7 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, U
     c.dwFormats = 0x000FFFFF;                                                          /* WAVE_FORMAT_1M08 ... WAVE_FORMAT_96S16 */
     c.wChannels = 2;
     c.dwSupport = 0x4 | 0x8 | 0x20;                                                    /* VOLUME | LRVOLUME | SAMPLEACCURATE */
-    memcpy(caps, &c, copy_sz);
+    if (!tt_poke_copy(caps, &c, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI TT_NOSP MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, UINT size)
@@ -933,7 +933,7 @@ static WINAPI TT_NOSP MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ 
     tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
     a.szPname[31] = 0;
     a.dwFormats = w.dwFormats; a.wChannels = w.wChannels; a.dwSupport = w.dwSupport;
-    memcpy(caps, &a, copy_sz);
+    if (!tt_poke_copy(caps, &a, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
@@ -1658,7 +1658,7 @@ static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UIN
     else dev_name(eCapture_, (UINT)id, c.szPname);
     c.dwFormats = 0x000FFFFF;                                                          /* WAVE_FORMAT_1M08 ... WAVE_FORMAT_96S16 */
     c.wChannels = 2;
-    if (copy_n) memcpy(caps, &c, copy_n);
+    if (copy_n && !tt_poke_copy(caps, &c, copy_n)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI TT_NOSP MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UINT size)
@@ -1675,7 +1675,7 @@ static WINAPI TT_NOSP MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *c
     tt_utf16_to_acp(w.szPname, -1, a.szPname, 32);
     a.szPname[31] = 0;
     a.dwFormats = w.dwFormats; a.wChannels = w.wChannels;
-    if (copy_n) memcpy(caps, &a, copy_n);
+    if (copy_n && !tt_poke_copy(caps, &a, copy_n)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
@@ -3005,7 +3005,7 @@ static WINAPI MMRESULT tt_mixerGetDevCapsW(UINT_PTR id, MIXERCAPSW_ *caps, UINT 
     c.vDriverVersion = 0x0100;
     if (m < nout) dev_name(eRender_, m, c.szPname); else dev_name(eCapture_, m - nout, c.szPname);
     c.cDestinations = 1;
-    memcpy(caps, &c, copy_sz);
+    if (!tt_poke_copy(caps, &c, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI TT_NOSP MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *caps, UINT size)
@@ -3020,7 +3020,7 @@ static WINAPI TT_NOSP MMRESULT tt_mixerGetDevCapsA(UINT_PTR id, MIXERCAPSA_ *cap
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     w_to_a(a.szPname, w.szPname, 32);
     a.fdwSupport = w.fdwSupport; a.cDestinations = w.cDestinations;
-    memcpy(caps, &a, copy_sz);
+    if (!tt_poke_copy(caps, &a, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 
@@ -3322,15 +3322,17 @@ static WINAPI TT_NOSP MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECON
     size_t need = 0;
     if (__builtin_mul_overflow((size_t)out_n, sizeof(MIXERCONTROLA_), &need) || !tt_mem_writable(sa.pamxctrl, need))
         return MMSYSERR_INVALPARAM;
-    a->dwLineID = w.dwLineID;
+    if (!tt_poke(&a->dwLineID, w.dwLineID)) return MMSYSERR_INVALPARAM;
     for (DWORD i = 0; i < out_n; i++) {
-        MIXERCONTROLA_ &c = sa.pamxctrl[i];
+        MIXERCONTROLA_ c;
+        tt_poke_zero(&c, sizeof c);
         c.cbStruct = sizeof c; c.dwControlID = wc[i].dwControlID; c.dwControlType = wc[i].dwControlType;
         c.fdwControl = wc[i].fdwControl; c.cMultipleItems = wc[i].cMultipleItems;
         w_to_a(c.szShortName, wc[i].szShortName, 16);
         w_to_a(c.szName, wc[i].szName, 64);
         memcpy(c.Bounds, wc[i].Bounds, sizeof c.Bounds);
         memcpy(c.Metrics, wc[i].Metrics, sizeof c.Metrics);
+        if (!tt_poke_copy(&sa.pamxctrl[i], &c, sizeof c)) return MMSYSERR_INVALPARAM;
     }
     return MMSYSERR_NOERROR;
 }

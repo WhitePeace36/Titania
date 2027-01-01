@@ -312,35 +312,27 @@ static UINT wt_copy_str(bool wide, const char *s, LPVOID out)
     if (wide) {
         UINT bytes = (UINT)(len * sizeof(WCHAR));
         if (out) {
-            if (!tt_mem_writable(out, bytes)) return 0;
-            WCHAR *w = (WCHAR *)out;
-            for (size_t i = 0; i < len; i++) w[i] = (WCHAR)(unsigned char)s[i];
+            std::u16string tmp;
+            if (!tt::try_str_reset_resize(tmp, len)) return 0;
+            for (size_t i = 0; i < len; i++) tmp[i] = (char16_t)(unsigned char)s[i];
+            if (!tt_mem_writable(out, bytes) || !tt_poke_copy(out, tmp.data(), bytes)) return 0;
         }
         return bytes;
     }
-    if (out) {
-        if (!tt_mem_writable(out, len)) return 0;
-        memcpy(out, s, len);
-    }
+    if (out && (!tt_mem_writable(out, len) || !tt_poke_copy(out, s, len))) return 0;
     return (UINT)len;
 }
 
 template <typename T>
 static UINT wt_copy_val(const T &v, LPVOID out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, sizeof(T))) return 0;
-        memcpy(out, &v, sizeof(T));
-    }
+    if (out && (!tt_mem_writable(out, sizeof(T)) || !tt_poke_copy(out, &v, sizeof(T)))) return 0;
     return (UINT)sizeof(T);
 }
 
 static UINT wt_copy_raw(const void *src, size_t bytes, LPVOID out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, bytes)) return 0;
-        memcpy(out, src, bytes);
-    }
+    if (out && (!tt_mem_writable(out, bytes) || !tt_poke_copy(out, src, bytes))) return 0;
     return (UINT)bytes;
 }
 
@@ -580,17 +572,17 @@ static WINAPI UINT tt_WTInfoW(UINT wCategory, UINT nIndex, LPVOID lpOutput) { re
 
 static WINAPI HCTX tt_WTOpenA(HWND hWnd, LOGCONTEXTA *lpLogCtx, BOOL fEnable)
 {
-    if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTA))) return nullptr;
+    LOGCONTEXTA a{};
+    if (!lpLogCtx || !tt_peek_copy(&a, lpLogCtx, sizeof(a))) return nullptr;
     LOGCONTEXTW w{};
-    ctx_a_to_w(*lpLogCtx, w);
+    ctx_a_to_w(a, w);
     return wt_open_impl(hWnd, &w, fEnable);
 }
 
 static WINAPI HCTX tt_WTOpenW(HWND hWnd, LOGCONTEXTW *lpLogCtx, BOOL fEnable)
 {
-    if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTW))) return nullptr;
     LOGCONTEXTW w{};
-    memcpy(&w, lpLogCtx, sizeof(w));
+    if (!lpLogCtx || !tt_peek_copy(&w, lpLogCtx, sizeof(w))) return nullptr;
     return wt_open_impl(hWnd, &w, fEnable);
 }
 
@@ -623,8 +615,7 @@ static WINAPI BOOL tt_WTGetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
     }
     LOGCONTEXTA a{};
     ctx_w_to_a(w, a);
-    if (!tt_mem_writable(lpLogCtx, sizeof(a))) return FALSE;
-    memcpy(lpLogCtx, &a, sizeof(a));
+    if (!tt_mem_writable(lpLogCtx, sizeof(a)) || !tt_poke_copy(lpLogCtx, &a, sizeof(a))) return FALSE;
     return TRUE;
 }
 
@@ -638,16 +629,14 @@ static WINAPI BOOL tt_WTGetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
         if (!st) return FALSE;
         w = st->ctx;
     }
-    if (!tt_mem_writable(lpLogCtx, sizeof(w))) return FALSE;
-    memcpy(lpLogCtx, &w, sizeof(w));
+    if (!tt_mem_writable(lpLogCtx, sizeof(w)) || !tt_poke_copy(lpLogCtx, &w, sizeof(w))) return FALSE;
     return TRUE;
 }
 
 static WINAPI BOOL tt_WTSetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
 {
-    if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTA))) return FALSE;
     LOGCONTEXTA a{};
-    memcpy(&a, lpLogCtx, sizeof(a));
+    if (!lpLogCtx || !tt_peek_copy(&a, lpLogCtx, sizeof(a))) return FALSE;
     LOGCONTEXTW w{};
     ctx_a_to_w(a, w);
     tt::ScopedLock lk(g_wt_mu);
@@ -659,9 +648,8 @@ static WINAPI BOOL tt_WTSetA(HCTX hCtx, LOGCONTEXTA *lpLogCtx)
 
 static WINAPI BOOL tt_WTSetW(HCTX hCtx, LOGCONTEXTW *lpLogCtx)
 {
-    if (!lpLogCtx || !tt_mem_readable(lpLogCtx, sizeof(LOGCONTEXTW))) return FALSE;
     LOGCONTEXTW w{};
-    memcpy(&w, lpLogCtx, sizeof(w));
+    if (!lpLogCtx || !tt_peek_copy(&w, lpLogCtx, sizeof(w))) return FALSE;
     tt::ScopedLock lk(g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) return FALSE;
@@ -729,16 +717,14 @@ static WINAPI BOOL tt_WTSave(HCTX hCtx, LPVOID lpData)
         if (!st) return FALSE;
         blob = { WTSAVE_MAGIC, st->ctx };
     }
-    if (!tt_mem_writable(lpData, sizeof(blob))) return FALSE;
-    memcpy(lpData, &blob, sizeof(blob));
+    if (!tt_mem_writable(lpData, sizeof(blob)) || !tt_poke_copy(lpData, &blob, sizeof(blob))) return FALSE;
     return TRUE;
 }
 
 static WINAPI HCTX tt_WTRestore(HWND hWnd, LPVOID lpSaveInfo, BOOL fEnable)
 {
-    if (!lpSaveInfo || !tt_mem_readable(lpSaveInfo, sizeof(SavedCtxBlob))) return nullptr;
     SavedCtxBlob blob{};
-    memcpy(&blob, lpSaveInfo, sizeof(blob));
+    if (!lpSaveInfo || !tt_peek_copy(&blob, lpSaveInfo, sizeof(blob))) return nullptr;
     if (blob.magic != WTSAVE_MAGIC) return nullptr;
     return wt_open_impl(hWnd, &blob.ctx, fEnable);
 }
@@ -1009,14 +995,8 @@ static WINAPI BOOL tt_WTMgrCsrButtonMap(HMGR hMgr, UINT wCursor, BYTE *lpLogBtns
 {
     if (wCursor >= 3) return FALSE;
     BYTE log_map[32] = {}, sys_map[32] = {};
-    if (lpLogBtns) {
-        if (!tt_mem_readable(lpLogBtns, sizeof(log_map))) return FALSE;
-        memcpy(log_map, lpLogBtns, sizeof(log_map));
-    }
-    if (lpSysBtns) {
-        if (!tt_mem_readable(lpSysBtns, sizeof(sys_map))) return FALSE;
-        memcpy(sys_map, lpSysBtns, sizeof(sys_map));
-    }
+    if (lpLogBtns && !tt_peek_copy(log_map, lpLogBtns, sizeof(log_map))) return FALSE;
+    if (lpSysBtns && !tt_peek_copy(sys_map, lpSysBtns, sizeof(sys_map))) return FALSE;
     tt::ScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpLogBtns) memcpy(g_cursors[wCursor].log_btn_map, log_map, sizeof(log_map));
@@ -1040,14 +1020,8 @@ static WINAPI BOOL tt_WTMgrCsrPressureBtnMarksEx(HMGR hMgr, UINT wCursor, UINT *
 {
     if (wCursor >= 3) return FALSE;
     UINT nmarks[2] = {}, tmarks[2] = {};
-    if (lpNMarks) {
-        if (!tt_mem_readable(lpNMarks, sizeof(nmarks))) return FALSE;
-        memcpy(nmarks, lpNMarks, sizeof(nmarks));
-    }
-    if (lpTMarks) {
-        if (!tt_mem_readable(lpTMarks, sizeof(tmarks))) return FALSE;
-        memcpy(tmarks, lpTMarks, sizeof(tmarks));
-    }
+    if (lpNMarks && !tt_peek_copy(nmarks, lpNMarks, sizeof(nmarks))) return FALSE;
+    if (lpTMarks && !tt_peek_copy(tmarks, lpTMarks, sizeof(tmarks))) return FALSE;
     tt::ScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpNMarks) memcpy(g_cursors[wCursor].np_marks, nmarks, sizeof(nmarks));
@@ -1059,14 +1033,8 @@ static WINAPI BOOL tt_WTMgrCsrPressureResponse(HMGR hMgr, UINT wCursor, UINT *lp
 {
     if (wCursor >= 3) return FALSE;
     UINT nresp[32] = {}, tresp[32] = {};
-    if (lpNResp) {
-        if (!tt_mem_readable(lpNResp, sizeof(nresp))) return FALSE;
-        memcpy(nresp, lpNResp, sizeof(nresp));
-    }
-    if (lpTResp) {
-        if (!tt_mem_readable(lpTResp, sizeof(tresp))) return FALSE;
-        memcpy(tresp, lpTResp, sizeof(tresp));
-    }
+    if (lpNResp && !tt_peek_copy(nresp, lpNResp, sizeof(nresp))) return FALSE;
+    if (lpTResp && !tt_peek_copy(tresp, lpTResp, sizeof(tresp))) return FALSE;
     tt::ScopedLock lk(g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) return FALSE;
     if (lpNResp) memcpy(g_cursors[wCursor].np_resp, nresp, sizeof(nresp));

@@ -2306,7 +2306,7 @@ static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, U
     if (!resolve((HANDLE)id, &dev)) return MMSYSERR_BADDEVICEID;
     MIDIOUTCAPSW_ c;
     fill_caps(dev, &c);
-    memcpy(caps, &c, copy_sz);
+    if (!tt_poke_copy(caps, &c, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI TT_NOSP MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ *caps, UINT size)
@@ -2320,7 +2320,7 @@ static WINAPI TT_NOSP MMRESULT tt_midiOutGetDevCapsA(UINT_PTR id, MIDIOUTCAPSA_ 
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion;
     for (int i = 0; i < 32; i++) a.szPname[i] = (char)w.szPname[i];   /* ASCII names */
     a.wTechnology = w.wTechnology; a.wVoices = w.wVoices; a.wNotes = w.wNotes; a.wChannelMask = w.wChannelMask; a.dwSupport = w.dwSupport;
-    memcpy(caps, &a, copy_sz);
+    if (!tt_poke_copy(caps, &a, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
@@ -2563,7 +2563,7 @@ static WINAPI MMRESULT tt_midiInGetDevCapsW(UINT_PTR id, MIDIINCAPSW_ *caps, UIN
     if (!resolve_in((HANDLE)id, &dev)) return MMSYSERR_BADDEVICEID;
     MIDIINCAPSW_ c;
     fill_in_caps(dev, &c);
-    memcpy(caps, &c, copy_sz);
+    if (!tt_poke_copy(caps, &c, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiInGetDevCapsA(UINT_PTR id, MIDIINCAPSA_ *caps, UINT size)
@@ -2576,7 +2576,7 @@ static WINAPI MMRESULT tt_midiInGetDevCapsA(UINT_PTR id, MIDIINCAPSA_ *caps, UIN
     MIDIINCAPSA_ a = {};
     a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion; a.dwSupport = w.dwSupport;
     for (int i = 0; i < 32; i++) a.szPname[i] = (char)w.szPname[i];
-    memcpy(caps, &a, copy_sz);
+    if (!tt_poke_copy(caps, &a, copy_sz)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
@@ -2987,7 +2987,8 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT 
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
     if (!t || size != sizeof(MMTIME_) || !tt_mem_writable(t, sizeof(MMTIME_))) return MMSYSERR_INVALPARAM;
-    MMTIME_ local = *t;
+    MMTIME_ local = {};
+    if (!tt_peek_copy(&local, t, sizeof local)) return MMSYSERR_INVALPARAM;
     Stream *s = o->strm;
     {
         tt::ScopedLock l(s->lock);
@@ -3015,7 +3016,7 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamPosition(HANDLE h, MMTIME_ *t, UINT 
         default: local.wType = TIME_MS; local.u.ms = (DWORD)ms; break;
         }
     }
-    *t = local;
+    if (!tt_poke_copy(t, &local, sizeof local)) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;
 }
 static WINAPI TT_NOSP MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD prop)
@@ -3026,9 +3027,8 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD
     bool set = prop & MIDIPROP_SET, get = prop & MIDIPROP_GET;
     DWORD what = prop & ~(MIDIPROP_SET | MIDIPROP_GET);
     if (!data || set == get || (what != MIDIPROP_TEMPO && what != MIDIPROP_TIMEDIV)) return MMSYSERR_INVALPARAM;
-    if (get ? !tt_mem_writable(data, sizeof(MIDIPROP_)) : !tt_mem_readable(data, sizeof(MIDIPROP_))) return MMSYSERR_INVALPARAM;
     MIDIPROP_ local = {};
-    memcpy(&local, data, sizeof local);
+    if ((get && !tt_mem_writable(data, sizeof(MIDIPROP_))) || !tt_peek_copy(&local, data, sizeof local)) return MMSYSERR_INVALPARAM;
     if (local.cbStruct != sizeof(MIDIPROP_)) return MMSYSERR_INVALPARAM;
     Stream *s = o->strm;
     {
@@ -3047,7 +3047,7 @@ static WINAPI TT_NOSP MMRESULT tt_midiStreamProperty(HANDLE h, BYTE *data, DWORD
             }
         }
     }
-    if (get) memcpy(data, &local, sizeof local);
+    if (get && !tt_poke_copy(data, &local, sizeof local)) return MMSYSERR_INVALPARAM;
     pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;
 }

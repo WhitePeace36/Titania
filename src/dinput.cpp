@@ -3074,7 +3074,7 @@ public:
         }
         for (DWORD i = 0; i < af_snap.dwNumActions; i++) {
             DIACTION_T<C> a;
-            memcpy(&a, (const uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a), sizeof(a));
+            if (!tt_peek_copy(&a, (const uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a), sizeof(a))) return E_POINTER_;
             if (!a.dwSemantic) return DIERR_INVALIDPARAM;
         }
         if (!tt_probe_write_range((uint8_t *)m + offsetof(DIACTIONFORMAT_T<C>, dwCRC), sizeof(DWORD), &pst))
@@ -3443,6 +3443,8 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (sz == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~DIEP_ALLPARAMS) return DIERR_INVALIDPARAM;
     if (!tt_probe_write_range(e, sz, &pst)) return E_POINTER_;
+    DIEFFECT_ out = {};
+    if (!tt_peek_copy(&out, e, sz)) return E_POINTER_;
     DIEFFECT_ snap_p;
     DWORD snap_axes[4]; LONG snap_dirs[4];
     DIENVELOPE_ snap_env; bool snap_has_env;
@@ -3456,49 +3458,55 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
         snap_spec_sz = specific_size;
         if (snap_spec_sz) memcpy(snap_spec, specific, snap_spec_sz);
     }
-    if (flags & DIEP_DURATION) e->dwDuration = snap_p.dwDuration;
-    if (flags & DIEP_SAMPLEPERIOD) e->dwSamplePeriod = snap_p.dwSamplePeriod;
-    if (flags & DIEP_GAIN) e->dwGain = snap_p.dwGain;
-    if (flags & DIEP_TRIGGERBUTTON) e->dwTriggerButton = snap_p.dwTriggerButton;
-    if (flags & DIEP_TRIGGERREPEATINTERVAL) e->dwTriggerRepeatInterval = snap_p.dwTriggerRepeatInterval;
-    if (flags & DIEP_STARTDELAY) e->dwStartDelay = snap_p.dwStartDelay;
+    if (flags & DIEP_DURATION) out.dwDuration = snap_p.dwDuration;
+    if (flags & DIEP_SAMPLEPERIOD) out.dwSamplePeriod = snap_p.dwSamplePeriod;
+    if (flags & DIEP_GAIN) out.dwGain = snap_p.dwGain;
+    if (flags & DIEP_TRIGGERBUTTON) out.dwTriggerButton = snap_p.dwTriggerButton;
+    if (flags & DIEP_TRIGGERREPEATINTERVAL) out.dwTriggerRepeatInterval = snap_p.dwTriggerRepeatInterval;
+    if (flags & DIEP_STARTDELAY) out.dwStartDelay = snap_p.dwStartDelay;
     if (flags & (DIEP_AXES | DIEP_DIRECTION)) {
-        DWORD cap = e->cAxes;
-        e->cAxes = snap_p.cAxes;
-        if (cap < snap_p.cAxes) return DIERR_MOREDATA;
+        DWORD cap = out.cAxes;
+        out.cAxes = snap_p.cAxes;
+        if (cap < snap_p.cAxes) return tt_poke_copy(e, &out, sz) ? DIERR_MOREDATA : E_POINTER_;
         if ((flags & DIEP_AXES) && snap_p.cAxes) {
-            if (!e->rgdwAxes) return DIERR_INVALIDPARAM;
-            if (!tt_probe_write_range(e->rgdwAxes, snap_p.cAxes * 4, &pst)) return E_POINTER_;
-            memcpy(e->rgdwAxes, snap_axes, snap_p.cAxes * 4);
+            if (!out.rgdwAxes) return DIERR_INVALIDPARAM;
+            if (!tt_probe_write_range(out.rgdwAxes, snap_p.cAxes * 4, &pst) ||
+                !tt_poke_copy(out.rgdwAxes, snap_axes, snap_p.cAxes * 4))
+                return E_POINTER_;
         }
         if (flags & DIEP_DIRECTION) {
-            DWORD coords = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
+            DWORD coords = out.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
             if (!coords) return DIERR_INVALIDPARAM;
-            if (snap_p.cAxes && !e->rglDirection) return DIERR_INVALIDPARAM;
-            if (snap_p.cAxes && !tt_probe_write_range(e->rglDirection, snap_p.cAxes * 4, &pst)) return E_POINTER_;
-            e->dwFlags = (e->dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (snap_p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
-            if (snap_p.cAxes) memcpy(e->rglDirection, snap_dirs, snap_p.cAxes * 4);
+            if (snap_p.cAxes && !out.rglDirection) return DIERR_INVALIDPARAM;
+            if (snap_p.cAxes && !tt_probe_write_range(out.rglDirection, snap_p.cAxes * 4, &pst)) return E_POINTER_;
+            out.dwFlags = (out.dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (snap_p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
+            if (snap_p.cAxes && !tt_poke_copy(out.rglDirection, snap_dirs, snap_p.cAxes * 4)) return E_POINTER_;
         }
     }
     if (flags & DIEP_ENVELOPE) {
-        if (!snap_has_env) e->lpEnvelope = nullptr;
-        else if (e->lpEnvelope) {
-            if (!tt_probe_write_range(e->lpEnvelope, sizeof(DIENVELOPE_), &pst)) return E_POINTER_;
-            DWORD s = e->lpEnvelope->dwSize;
-            *e->lpEnvelope = snap_env;
-            e->lpEnvelope->dwSize = s;
+        if (!snap_has_env) out.lpEnvelope = nullptr;
+        else if (out.lpEnvelope) {
+            DWORD s = 0;
+            if (!tt_probe_write_range(out.lpEnvelope, sizeof(DIENVELOPE_), &pst) ||
+                !tt_peek_copy(&s, &out.lpEnvelope->dwSize, sizeof s))
+                return E_POINTER_;
+            DIENVELOPE_ env_out = snap_env;
+            env_out.dwSize = s;
+            if (!tt_poke_copy(out.lpEnvelope, &env_out, sizeof env_out)) return E_POINTER_;
         }
     }
     if (flags & DIEP_TYPESPECIFICPARAMS) {
-        DWORD cap = e->cbTypeSpecificParams;
-        e->cbTypeSpecificParams = snap_spec_sz;
-        if (cap < snap_spec_sz) return DIERR_MOREDATA;
+        DWORD cap = out.cbTypeSpecificParams;
+        out.cbTypeSpecificParams = snap_spec_sz;
+        if (cap < snap_spec_sz) return tt_poke_copy(e, &out, sz) ? DIERR_MOREDATA : E_POINTER_;
         if (snap_spec_sz) {
-            if (!e->lpvTypeSpecificParams) return DIERR_INVALIDPARAM;
-            if (!tt_probe_write_range(e->lpvTypeSpecificParams, snap_spec_sz, &pst)) return E_POINTER_;
-            memcpy(e->lpvTypeSpecificParams, snap_spec, snap_spec_sz);
+            if (!out.lpvTypeSpecificParams) return DIERR_INVALIDPARAM;
+            if (!tt_probe_write_range(out.lpvTypeSpecificParams, snap_spec_sz, &pst) ||
+                !tt_poke_copy(out.lpvTypeSpecificParams, snap_spec, snap_spec_sz))
+                return E_POINTER_;
         }
     }
+    if (!tt_poke_copy(e, &out, sz)) return E_POINTER_;
     return DI_OK;
 }
 HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
@@ -3510,9 +3518,8 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     if (sz != sizeof(DIEFFECT_) && sz != EFFECT_DX5) return DIERR_INVALIDPARAM;
     if (sz == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~(DIEP_ALLPARAMS | DIEP_START | DIEP_NORESTART | DIEP_NODOWNLOAD)) return DIERR_INVALIDPARAM;
-    if (!tt_probe_read_range(e, sz, &pst)) return E_POINTER_;
     DIEFFECT_ in = {};
-    memcpy(&in, e, sz);
+    if (!tt_probe_read_range(e, sz, &pst) || !tt_peek_copy(&in, e, sz)) return E_POINTER_;
     DIENVELOPE_ in_env = {};
     if ((flags & DIEP_ENVELOPE) && in.lpEnvelope) {
         if (!tt_probe_read_val(in.lpEnvelope, &in_env, &pst)) return E_POINTER_;
@@ -3523,8 +3530,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     if (flags & DIEP_AXES) {
         if (!in.cAxes || in.cAxes > 2 || !in.rgdwAxes || !(in.dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS)))
             return DIERR_INVALIDPARAM;
-        if (!tt_probe_read_range(in.rgdwAxes, in.cAxes * 4, &pst)) return E_POINTER_;
-        memcpy(in_axes, in.rgdwAxes, in.cAxes * 4);
+        if (!tt_probe_read_range(in.rgdwAxes, in.cAxes * 4, &pst) || !tt_peek_copy(in_axes, in.rgdwAxes, in.cAxes * 4)) return E_POINTER_;
     }
     DWORD cur_axes = 0;
     if (!(flags & DIEP_AXES) && (flags & (DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS))) {
@@ -3537,8 +3543,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         DWORD c = in.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
         if (!c || (c & (c - 1)) || !naxes_pre || naxes_pre > 2 || !in.rglDirection || (c == DIEFF_POLAR && naxes_pre != 2))
             return DIERR_INVALIDPARAM;
-        if (!tt_probe_read_range(in.rglDirection, naxes_pre * 4, &pst)) return E_POINTER_;
-        memcpy(in_dirs, in.rglDirection, naxes_pre * 4);
+        if (!tt_probe_read_range(in.rglDirection, naxes_pre * 4, &pst) || !tt_peek_copy(in_dirs, in.rglDirection, naxes_pre * 4)) return E_POINTER_;
     }
     BYTE in_spec[sizeof specific] = {};
     if (flags & DIEP_TYPESPECIFICPARAMS) {
@@ -3547,8 +3552,9 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         if (!in.lpvTypeSpecificParams || in.cbTypeSpecificParams > sizeof specific ||
             (in.cbTypeSpecificParams != want && !cond_one))
             return DIERR_INVALIDPARAM;
-        if (!tt_probe_read_range(in.lpvTypeSpecificParams, in.cbTypeSpecificParams, &pst)) return E_POINTER_;
-        memcpy(in_spec, in.lpvTypeSpecificParams, in.cbTypeSpecificParams);
+        if (!tt_probe_read_range(in.lpvTypeSpecificParams, in.cbTypeSpecificParams, &pst) ||
+            !tt_peek_copy(in_spec, in.lpvTypeSpecificParams, in.cbTypeSpecificParams))
+            return E_POINTER_;
     }
     bool was_playing = false, nodl = false, excl = false;
     {
@@ -4650,18 +4656,22 @@ public:
         if (!jp) return DIERR_OUTOFMEMORY;
         if (tst == TT_PROBE_STR_TOO_LONG || !joy_of_type((const WCHAR *)tstr.c_str(), jp.get())) return DIERR_NOTFOUND;
         const tt_joy_info &j = *jp;
-        if (flags & DITC_REGHWSETTINGS) joy_hw_settings(j, &info->hws_flags, &info->hws_buttons);
-        if (flags & DITC_CLSIDCONFIG) info->clsidConfig = GUID{};
-        if (flags & DITC_DISPLAYNAME) copy_name(info->wszDisplayName, j.name[0] ? j.name : "Game Controller", 256);
-        if (flags & DITC_CALLOUT) info->wszCallout[0] = 0;
+        std::unique_ptr<DIJOYTYPEINFO_> tmp(new (std::nothrow) DIJOYTYPEINFO_{});
+        if (!tmp) return DIERR_OUTOFMEMORY;
+        if (!tt_peek_copy(tmp.get(), info, sz)) return E_POINTER_;
+        if (flags & DITC_REGHWSETTINGS) joy_hw_settings(j, &tmp->hws_flags, &tmp->hws_buttons);
+        if (flags & DITC_CLSIDCONFIG) tmp->clsidConfig = GUID{};
+        if (flags & DITC_DISPLAYNAME) copy_name(tmp->wszDisplayName, j.name[0] ? j.name : "Game Controller", 256);
+        if (flags & DITC_CALLOUT) tmp->wszCallout[0] = 0;
         if (flags & DITC_HARDWAREID) {
             char h[64];
             snprintf(h, sizeof h, "HID\\VID_%04X&PID_%04X", j.vendor, j.product);
-            copy_name(info->wszHardwareId, h, 256);
+            copy_name(tmp->wszHardwareId, h, 256);
         }
-        if (flags & DITC_FLAGS1) info->dwFlags1 = 0;
-        if (flags & DITC_FLAGS2) info->dwFlags2 = 0;
-        if (flags & DITC_MAPFILE) info->wszMapFile[0] = 0;
+        if (flags & DITC_FLAGS1) tmp->dwFlags1 = 0;
+        if (flags & DITC_FLAGS2) tmp->dwFlags2 = 0;
+        if (flags & DITC_MAPFILE) tmp->wszMapFile[0] = 0;
+        if (!tt_poke_copy(info, tmp.get(), sz)) return E_POINTER_;
         return DI_OK;
     }
     HRESULT WINAPI SetTypeInfo(const WCHAR *, const DIJOYTYPEINFO_ *, DWORD, WCHAR *) override { return DIERR_NOTACQUIRED; }
