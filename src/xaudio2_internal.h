@@ -510,7 +510,7 @@ inline void repush_retired_fx_params(void *p)
     while (!__atomic_compare_exchange_n(&g_fx_params_retire_head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     tt_retire_drain_mark(&g_fx_params_retire_hook);
 }
-static WINAPI __attribute__((noinline, cold)) void drain_retired_fx_params_slow()
+inline WINAPI __attribute__((noinline, cold)) void drain_retired_fx_params_slow()
 {
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
         tt_retire_drain_mark(&g_fx_params_retire_hook);

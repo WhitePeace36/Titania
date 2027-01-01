@@ -4950,83 +4950,36 @@ static WINAPI BOOL tt_DeleteTimerQueue(HANDLE queue) { return tt_DeleteTimerQueu
 /* a registered wait: its waiter re-arms it when it fires unless WT_EXECUTEONLYONCE (bug, audit2 10.7: the callback
  * re-armed it, racing with UnregisterWait), so as on Windows a new signal can queue a callback while one runs */
 struct legacy_wait { alignas(8) uint64_t magic; wait_state *w; WAITORTIMER cb; void *ctx; legacy_wait *next_retired = nullptr; };
+template <class T, T **Head>
+static void tp_repush_pin_free_list(void *p)
+{
+    auto *rem = static_cast<T *>(p);
+    if (!rem) return;
+    int32_t n = 0;
+    T *tail = rem;
+    for (;;) {
+        n++;
+        if (!tail->next_retired) break;
+        tail = tail->next_retired;
+    }
+    T *h = __atomic_load_n(Head, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(Head, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_tp_pool_drain_hook);
+}
+
 static void tp_drain_pin_free(bool force)
 {
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
     int32_t cnt = __atomic_load_n(&g_tp_pin_free_count, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cnt <= 0 || (!force && cnt < TP_PIN_FREE_BATCH), 1)) return;
-    tt::UnwindUndo u_pools(nullptr, [](void *p) {
-        auto *rem = static_cast<tp_pool *>(p);
-        if (!rem) return;
-        int32_t n = 0;
-        tp_pool *tail = rem;
-        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
-        tp_pool *h = __atomic_load_n(&retired_pools, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_pools, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_tp_pool_drain_hook);
-    }, /*at_end=*/true);
-    tt::UnwindUndo u_owners(nullptr, [](void *p) {
-        auto *rem = static_cast<item_owner *>(p);
-        if (!rem) return;
-        int32_t n = 0;
-        item_owner *tail = rem;
-        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
-        item_owner *h = __atomic_load_n(&retired_free_owners, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_free_owners, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_tp_pool_drain_hook);
-    }, /*at_end=*/true);
-    tt::UnwindUndo u_groups(nullptr, [](void *p) {
-        auto *rem = static_cast<cleanup_group *>(p);
-        if (!rem) return;
-        int32_t n = 0;
-        cleanup_group *tail = rem;
-        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
-        cleanup_group *h = __atomic_load_n(&retired_free_groups, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_free_groups, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_tp_pool_drain_hook);
-    }, /*at_end=*/true);
-    tt::UnwindUndo u_tqueues(nullptr, [](void *p) {
-        auto *rem = static_cast<timer_queue *>(p);
-        if (!rem) return;
-        int32_t n = 0;
-        timer_queue *tail = rem;
-        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
-        timer_queue *h = __atomic_load_n(&retired_free_tqueues, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_free_tqueues, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_tp_pool_drain_hook);
-    }, /*at_end=*/true);
-    tt::UnwindUndo u_ltimers(nullptr, [](void *p) {
-        auto *rem = static_cast<legacy_timer *>(p);
-        if (!rem) return;
-        int32_t n = 0;
-        legacy_timer *tail = rem;
-        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
-        legacy_timer *h = __atomic_load_n(&retired_free_ltimers, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_free_ltimers, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_tp_pool_drain_hook);
-    }, /*at_end=*/true);
-    tt::UnwindUndo u_lwaits(nullptr, [](void *p) {
-        auto *rem = static_cast<legacy_wait *>(p);
-        if (!rem) return;
-        int32_t n = 0;
-        legacy_wait *tail = rem;
-        for (;;) { n++; if (!tail->next_retired) break; tail = tail->next_retired; }
-        legacy_wait *h = __atomic_load_n(&retired_free_lwaits, __ATOMIC_RELAXED);
-        do { tail->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&retired_free_lwaits, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-        __atomic_fetch_add(&g_tp_pin_free_count, n, __ATOMIC_RELEASE);
-        tt_retire_drain_mark(&g_tp_pool_drain_hook);
-    }, /*at_end=*/true);
+    tt::UnwindUndo u_pools(nullptr, tp_repush_pin_free_list<tp_pool, &retired_pools>, /*at_end=*/true);
+    tt::UnwindUndo u_owners(nullptr, tp_repush_pin_free_list<item_owner, &retired_free_owners>, /*at_end=*/true);
+    tt::UnwindUndo u_groups(nullptr, tp_repush_pin_free_list<cleanup_group, &retired_free_groups>, /*at_end=*/true);
+    tt::UnwindUndo u_tqueues(nullptr, tp_repush_pin_free_list<timer_queue, &retired_free_tqueues>, /*at_end=*/true);
+    tt::UnwindUndo u_ltimers(nullptr, tp_repush_pin_free_list<legacy_timer, &retired_free_ltimers>, /*at_end=*/true);
+    tt::UnwindUndo u_lwaits(nullptr, tp_repush_pin_free_list<legacy_wait, &retired_free_lwaits>, /*at_end=*/true);
     tp_pool *pools = nullptr;
     item_owner *owners = nullptr;
     cleanup_group *groups = nullptr;
