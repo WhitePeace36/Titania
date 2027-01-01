@@ -2771,50 +2771,79 @@ static HRESULT WINAPI dp4_Close(DP4Obj *s)
     s->cur_players = 0;
     return DP_OK_;
 }
-static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
+static bool dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
 {
-    if (!name_ptr || !tt_mem_readable(name_ptr, sizeof(DPNAME_))) return;
+    if (!name_ptr || !tt_mem_readable(name_ptr, sizeof(DPNAME_))) return true;
     DPNAME_ dn{};
     memcpy(&dn, name_ptr, sizeof(dn));
     if (ansi) {
         if (dn.lpszShortNameA) {
             std::string a;
-            if (tt_peek_guest_astr(dn.lpszShortNameA, a, false)) {
-                dst.short_name = a;
-                for (unsigned char c : a) dst.short_name_w.push_back((WCHAR)c);
-                if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
+            bool oom = false;
+            if (!tt_peek_guest_astr(dn.lpszShortNameA, a, false, &oom)) { if (oom) return false; }
+            else {
+                size_t wn = 0;
+                if (!a.empty()) {
+                    if (!tt::checked_add(a.size(), (size_t)1u, &wn) || !tt::try_vec_grow(dst.short_name_w, wn))
+                        return false;
+                    for (unsigned char c : a) dst.short_name_w.push_back((WCHAR)c);
+                    dst.short_name_w.push_back(0);
+                }
+                dst.short_name = std::move(a);
             }
         }
         if (dn.lpszLongNameA) {
             std::string a;
-            if (tt_peek_guest_astr(dn.lpszLongNameA, a, false)) {
-                dst.long_name = a;
-                for (unsigned char c : a) dst.long_name_w.push_back((WCHAR)c);
-                if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
+            bool oom = false;
+            if (!tt_peek_guest_astr(dn.lpszLongNameA, a, false, &oom)) { if (oom) return false; }
+            else {
+                size_t wn = 0;
+                if (!a.empty()) {
+                    if (!tt::checked_add(a.size(), (size_t)1u, &wn) || !tt::try_vec_grow(dst.long_name_w, wn))
+                        return false;
+                    for (unsigned char c : a) dst.long_name_w.push_back((WCHAR)c);
+                    dst.long_name_w.push_back(0);
+                }
+                dst.long_name = std::move(a);
             }
         }
     } else {
         if (dn.lpszShortName) {
             std::u16string w;
-            if (tt_peek_guest_wstr(dn.lpszShortName, w, false)) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(dn.lpszShortName, w, false, &oom)) { if (oom) return false; }
+            else if (!w.empty()) {
+                size_t wn = 0;
+                if (!tt::checked_add(w.size(), (size_t)1u, &wn) ||
+                    !tt::try_vec_grow(dst.short_name_w, wn) ||
+                    !tt::try_str_reserve(dst.short_name, w.size()))
+                    return false;
                 for (char16_t c : w) {
                     dst.short_name_w.push_back((WCHAR)c);
                     dst.short_name.push_back(c < 0x80 ? (char)c : '?');
                 }
-                if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
+                dst.short_name_w.push_back(0);
             }
         }
         if (dn.lpszLongName) {
             std::u16string w;
-            if (tt_peek_guest_wstr(dn.lpszLongName, w, false)) {
+            bool oom = false;
+            if (!tt_peek_guest_wstr(dn.lpszLongName, w, false, &oom)) { if (oom) return false; }
+            else if (!w.empty()) {
+                size_t wn = 0;
+                if (!tt::checked_add(w.size(), (size_t)1u, &wn) ||
+                    !tt::try_vec_grow(dst.long_name_w, wn) ||
+                    !tt::try_str_reserve(dst.long_name, w.size()))
+                    return false;
                 for (char16_t c : w) {
                     dst.long_name_w.push_back((WCHAR)c);
                     dst.long_name.push_back(c < 0x80 ? (char)c : '?');
                 }
-                if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
+                dst.long_name_w.push_back(0);
             }
         }
     }
+    return true;
 }
 
 static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void *data, DWORD sz, DWORD flags, bool ansi)
@@ -2827,7 +2856,7 @@ static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void
     if (!pid || !tt_mem_writable(pid, 4)) return DPERR_INVALIDPARAMS_;
     DPPlayer g;
     g.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
-    dp_read_name(name_ptr, ansi, g);
+    if (!dp_read_name(name_ptr, ansi, g)) return E_OUTOFMEMORY;
     HRESULT hr = dp_copy_guest_bytes(data, sz, g.data, E_POINTER);
     if (hr < 0) return hr;
     DWORD id = 0;
@@ -2874,7 +2903,7 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
     p.is_local = true;
     p.is_sysplayer = false;
     p.event = hEvent;
-    dp_read_name(name_ptr, ansi, p);
+    if (!dp_read_name(name_ptr, ansi, p)) return E_OUTOFMEMORY;
     HRESULT hr = dp_copy_guest_bytes(data, sz, p.data, E_POINTER);
     if (hr < 0) return hr;
 
@@ -3499,13 +3528,23 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     std::vector<uint16_t> pw_u16;
     if (ansi && req_sd.lpszPasswordA) {
         std::string a;
-        if (tt_peek_guest_astr(req_sd.lpszPasswordA, a, false) && !a.empty()) {
+        bool oom = false;
+        if (!tt_peek_guest_astr(req_sd.lpszPasswordA, a, false, &oom)) { if (oom) return E_OUTOFMEMORY; }
+        else if (!a.empty()) {
+            size_t need = 0;
+            if (!tt::checked_add(a.size(), (size_t)1u, &need) || !tt::try_vec_grow(pw_u16, need))
+                return E_OUTOFMEMORY;
             for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
             pw_u16.push_back(0);
         }
     } else if (!ansi && req_sd.lpszPassword) {
         std::u16string w;
-        if (tt_peek_guest_wstr(req_sd.lpszPassword, w, false) && !w.empty()) {
+        bool oom = false;
+        if (!tt_peek_guest_wstr(req_sd.lpszPassword, w, false, &oom)) { if (oom) return E_OUTOFMEMORY; }
+        else if (!w.empty()) {
+            size_t need = 0;
+            if (!tt::checked_add(w.size(), (size_t)1u, &need) || !tt::try_vec_grow(pw_u16, need))
+                return E_OUTOFMEMORY;
             for (char16_t c : w) pw_u16.push_back((uint16_t)c);
             pw_u16.push_back(0);
         }
@@ -4894,13 +4933,26 @@ static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi
         std::vector<uint16_t> pw_u16;
         if (ansi && req.lpszPasswordA) {
             std::string a;
-            if (tt_peek_guest_astr(req.lpszPasswordA, a, false))
+            bool oom = false;
+            if (!tt_peek_guest_astr(req.lpszPasswordA, a, false, &oom)) { if (oom) return E_OUTOFMEMORY; }
+            else {
+                size_t need = 0;
+                if (!tt::checked_add(a.size(), (size_t)1u, &need) || !tt::try_vec_grow(pw_u16, need))
+                    return E_OUTOFMEMORY;
                 for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
+            }
         } else if (!ansi && req.lpszPassword) {
             std::u16string w;
-            if (tt_peek_guest_wstr(req.lpszPassword, w, false))
+            bool oom = false;
+            if (!tt_peek_guest_wstr(req.lpszPassword, w, false, &oom)) { if (oom) return E_OUTOFMEMORY; }
+            else {
+                size_t need = 0;
+                if (!tt::checked_add(w.size(), (size_t)1u, &need) || !tt::try_vec_grow(pw_u16, need))
+                    return E_OUTOFMEMORY;
                 for (char16_t c : w) pw_u16.push_back((uint16_t)c);
+            }
         }
+        if (!tt::try_vec_grow(pw_u16, pw_u16.size() + 1u)) return E_OUTOFMEMORY;
         pw_u16.push_back(0);
         HRESULT hr = dp4_open_join_wire(s, match, pw_u16);
         if (hr != DP_OK_) return hr;

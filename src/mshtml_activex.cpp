@@ -1488,7 +1488,9 @@ class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shar
                                 std::u16string nm;
                                 if (tt_peek_guest_wstr(fnm, nm, false)) {
                                     for (char16_t &c2 : nm) if (c2 >= u'A' && c2 <= u'Z') c2 = (char16_t)(c2 + 32);
-                                    local_map[nm] = fd->memid;
+                                    auto it = local_map.find(nm);
+                                    if (it != local_map.end()) it->second = fd->memid;
+                                    else if (tt::try_hash_insert_probe(local_map)) local_map.emplace(std::move(nm), fd->memid);
                                 }
                                 tt_SysFreeString(fnm);
                             }

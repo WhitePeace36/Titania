@@ -211,16 +211,32 @@ NTSTATUS nt_to_unix(const std::string &nt_in, UINT disposition, std::string &out
  * plain DOS normalization would strip trailing dots/spaces (e.g. "R.E.M."). */
 static std::string host_to_win_u8(const std::string &host, bool nt_form)
 {
-    std::string p = host;
+    std::string p;
+    if (!tt::try_str_reserve(p, host.size())) return {};
+    p = host;
     if (p.empty() || p[0] != '/') {
         char *cwd = getcwd(nullptr, 0);
         if (!cwd) return {};
-        p = std::string(cwd) + "/" + p;
+        size_t clen = strlen(cwd), need = 0;
+        std::string joined;
+        if (!tt::checked_add(clen, (size_t)1u, &need) ||
+            !tt::checked_add(need, p.size(), &need) ||
+            !tt::try_str_reserve(joined, need)) {
+            free(cwd);
+            return {};
+        }
+        joined.assign(cwd, clen);
+        joined.push_back('/');
+        joined.append(p);
         free(cwd);
+        p = std::move(joined);
     }
     char *w = tt_unix_to_win(p.c_str());
     if (!w) return {};
-    std::string plain = w;
+    size_t wlen = strlen(w);
+    std::string plain;
+    if (!tt::try_str_reserve(plain, wlen)) { free(w); return {}; }
+    plain.assign(w, wlen);
     free(w);
     auto leads_back = [&](const std::string &cand) -> bool {
         char *back = tt_win_to_unix(cand.c_str());
@@ -228,17 +244,36 @@ static std::string host_to_win_u8(const std::string &host, bool nt_form)
         free(back);
         return same;
     };
+    auto make_prefixed = [](const char *pfx, size_t pfx_len, const std::string &s, std::string &out) -> bool {
+        size_t need = 0;
+        if (!tt::checked_add(pfx_len, s.size(), &need) || !tt::try_str_reserve(out, need)) return false;
+        out.assign(pfx, pfx_len);
+        out.append(s);
+        return true;
+    };
     /* On i386, C:\windows\system32 redirects to SysWOW64 unless addressed via Sysnative (exempt dirs stay). */
     if (!TT_64 && plain.size() >= 19 &&
         !strncasecmp(plain.c_str() + 1, ":\\windows\\system32", 18) &&
         (plain.size() == 19 || plain[19] == '\\')) {
-        std::string sysnat = plain.substr(0, 11) + "Sysnative" + plain.substr(19);
-        if (!leads_back(plain) && (leads_back(sysnat) || leads_back("\\\\?\\" + sysnat)))
+        std::string sysnat, v_sysnat;
+        size_t sn_need = 0;
+        if (!tt::checked_add((size_t)20u, plain.size() - 19u, &sn_need) ||
+            !tt::try_str_reserve(sysnat, sn_need))
+            return {};
+        sysnat.assign(plain, 0, 11);
+        sysnat.append("Sysnative", 9);
+        sysnat.append(plain, 19, std::string::npos);
+        if (!leads_back(plain) && (leads_back(sysnat) || (make_prefixed("\\\\?\\", 4, sysnat, v_sysnat) && leads_back(v_sysnat))))
             plain = std::move(sysnat);
     }
-    if (nt_form) return std::string("\\??\\") + plain;
+    if (nt_form) {
+        std::string nt;
+        if (!make_prefixed("\\??\\", 4, plain, nt)) return {};
+        return nt;
+    }
     if (leads_back(plain)) return plain;
-    std::string verb = std::string("\\\\?\\") + plain;
+    std::string verb;
+    if (!make_prefixed("\\\\?\\", 4, plain, verb)) return {};
     if (leads_back(verb)) return verb;
     /* Fallback when parent directory does not yet exist: use \\?\ if any segment ends in '.' or ' ' */
     for (size_t i = 0; i < plain.size(); i++) {

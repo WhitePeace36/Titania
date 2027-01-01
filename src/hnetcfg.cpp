@@ -1489,8 +1489,9 @@ struct FwState {
 
     FwState() { for (auto &p : profiles) p.init_defaults(); }
 
-    std::u16string make_reg_id_locked()
+    bool make_reg_id_locked(std::u16string &out)
     {
+        if (!tt::try_str_reserve(out, 38u)) return false;
         uint8_t b[16] = {};
         if (!tt_getrandom_full(b, sizeof b, 0)) {
             uint64_t a = next_id++ * 0x9E3779B97F4A7C15ULL;
@@ -1501,9 +1502,12 @@ struct FwState {
         b[6] = (uint8_t)((b[6] & 0x0Fu) | 0x40u); /* RFC 4122 v4 */
         b[8] = (uint8_t)((b[8] & 0x3Fu) | 0x80u);
         char buf[64];
-        snprintf(buf, sizeof buf, "{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
-        return u16_from_ascii(buf);
+        int n = snprintf(buf, sizeof buf, "{%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        if (n <= 0 || !tt::try_str_reserve(out, (size_t)n)) return false;
+        out.clear();
+        for (int i = 0; i < n; i++) out.push_back((char16_t)(unsigned char)buf[i]);
+        return true;
     }
 
     RuleData *find_rule_locked(bool restriction, uint64_t id)
@@ -2172,11 +2176,13 @@ public:
                 }
             }
             if (!replaced) {
-                if (!tt::try_vec_grow(vec, vec.size() + 1u)) return E_OUTOFMEMORY;
                 std::u16string rid;
+                if (!is_restriction_ && (!tt::try_str_reserve(rid, 38u) || !tt::try_str_reserve(reg_id, 38u)))
+                    return E_OUTOFMEMORY;
+                if (!tt::try_vec_grow(vec, vec.size() + 1u)) return E_OUTOFMEMORY;
                 if (!is_restriction_) {
-                    rid = st.make_reg_id_locked();
-                    if (!tt::try_str_reserve(reg_id, rid.size())) return E_OUTOFMEMORY;
+                    if (!st.make_reg_id_locked(rid) || !tt::try_str_reserve(reg_id, rid.size()))
+                        return E_OUTOFMEMORY;
                     reg_id = rid;
                 }
                 rd.id = st.next_id++;
@@ -2197,19 +2203,29 @@ public:
         {
             tt::ScopedLock g(st.lock);
             auto &vec = vec_locked(st);
-            for (auto it = vec.begin(); it != vec.end(); ) {
-                if (ieq_u16(it->name.val, target)) {
-                    if (!tt::try_vec_grow(removed, removed.size() + 1u)) return E_OUTOFMEMORY;
-                    removed.push_back(std::move(*it));
-                    it = vec.erase(it);
-                } else {
-                    ++it;
+            size_t match_cnt = 0;
+            for (const auto &r : vec) if (ieq_u16(r.name.val, target)) match_cnt++;
+            if (match_cnt) {
+                if (!tt::try_vec_grow(removed, match_cnt)) return E_OUTOFMEMORY;
+                for (auto it = vec.begin(); it != vec.end(); ) {
+                    if (ieq_u16(it->name.val, target)) {
+                        removed.push_back(std::move(*it));
+                        it = vec.erase(it);
+                    } else {
+                        ++it;
+                    }
                 }
             }
         }
-        if (!is_restriction_) {
+        if (!is_restriction_ && !removed.empty()) {
             std::vector<std::u16string> ids;
-            for (const auto &r : removed) ids.push_back(r.reg_id);
+            if (!tt::try_vec_grow(ids, removed.size())) return E_OUTOFMEMORY;
+            for (const auto &r : removed) {
+                std::u16string rid;
+                if (!tt::try_str_reserve(rid, r.reg_id.size())) return E_OUTOFMEMORY;
+                rid = r.reg_id;
+                ids.push_back(std::move(rid));
+            }
             st.persist_rules(ids);
         }
         return S_OK;
