@@ -957,7 +957,9 @@ static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void 
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     std::vector<sockaddr_storage> servers;
     if (extra && !extract_ip4_servers(extra, servers)) return ERROR_INVALID_PARAMETER;
-    return (LONG)query_to(tt::U8(name), type, opts, CS_UNICODE, out, servers.empty() ? nullptr : &servers);
+    tt::U8 nu(name);
+    if (!nu.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+    return (LONG)query_to(nu.c_str(), type, opts, CS_UNICODE, out, servers.empty() ? nullptr : &servers);
 }
 /* the ANSI form: the name and the strings of the records in the ANSI code page (bug: UTF-8; host
  * names are mostly ASCII, but an IDN name or a TXT record in UTF-8 reached the caller as such) */
@@ -971,7 +973,9 @@ static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *
     if (out && !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     std::vector<sockaddr_storage> servers;
     if (extra && !extract_ip4_servers(extra, servers)) return ERROR_INVALID_PARAMETER;
-    return (LONG)query_to(tt::AU(name), type, opts, CS_ANSI, out, servers.empty() ? nullptr : &servers);
+    tt::AU nu(name);
+    if (!nu.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
+    return (LONG)query_to(nu.c_str(), type, opts, CS_ANSI, out, servers.empty() ? nullptr : &servers);
 }
 /* Forward declarations for tracked info frees & registration policy queries */
 struct DNS_SERVER_INFORMATION_ {

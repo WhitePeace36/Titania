@@ -451,7 +451,9 @@ static WINAPI BOOL tt_AppendMenuW(HMENU h, UINT flags, UINT_PTR id, LPCWSTR text
 static WINAPI BOOL tt_AppendMenuA(HMENU h, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_AppendMenuW(h, flags, id, (LPCWSTR)text);
-    tt::A16 w(text); return tt_AppendMenuW(h, flags, id, w.c_str());
+    tt::A16 w(text);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return tt_AppendMenuW(h, flags, id, w.c_str());
 }
 static WINAPI BOOL tt_InsertMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
 {
@@ -465,7 +467,9 @@ static WINAPI BOOL tt_InsertMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
 static WINAPI BOOL tt_InsertMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_InsertMenuW(h, pos, flags, id, (LPCWSTR)text);
-    tt::A16 w(text); return tt_InsertMenuW(h, pos, flags, id, w.c_str());
+    tt::A16 w(text);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return tt_InsertMenuW(h, pos, flags, id, w.c_str());
 }
 static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
 {
@@ -3235,7 +3239,9 @@ static WINAPI int tt_GetMenuStringA(HMENU h, UINT pos, LPSTR buf, int n, UINT fl
 static WINAPI BOOL tt_ModifyMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCSTR text)
 {
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_ModifyMenuW(h, pos, flags, id, (LPCWSTR)text);
-    tt::A16 w(text); return tt_ModifyMenuW(h, pos, flags, id, w.c_str());
+    tt::A16 w(text);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return tt_ModifyMenuW(h, pos, flags, id, w.c_str());
 }
 
 TT_EXPORTS("user32", menu,

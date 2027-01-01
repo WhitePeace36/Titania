@@ -429,25 +429,6 @@ static bool tmpnam_next(int kind, std::string &out)
         if (name_free(out)) return true;
     }
 }
-template <class C> static void put_name(C *d, const std::string &n, bool ucrt = false)
-{
-    if constexpr (sizeof(C) == 1) {
-        if (crt_ctype_cp(nullptr, ucrt) == 65001) { memcpy(d, n.c_str(), n.size() + 1); return; }
-        tt::UA a(n.c_str());
-        const char *ap = a.c_str() ? a.c_str() : "";
-        memcpy(d, ap, strlen(ap) + 1);   /* the ANSI code page */
-    }
-    else { int w = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0); tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, w); }
-}
-template <class C> static size_t name_len(const std::string &n, bool ucrt = false)
-{
-    if constexpr (sizeof(C) == 1) {
-        if (crt_ctype_cp(nullptr, ucrt) == 65001) return n.size();
-        tt::UA a(n.c_str());
-        return a.c_str() ? strlen(a.c_str()) : 0;
-    }
-    return (size_t)tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0) - 1;
-}
 struct extra_crt_tls { char tn_a[2][262]; WCHAR tn_w[2][262]; WCHAR werr[128]; WCHAR pwerr[256]; };
 static pthread_key_t extra_crt_key;
 static pthread_once_t extra_crt_key_once = PTHREAD_ONCE_INIT;
@@ -466,25 +447,56 @@ template <class C> static C *tmpnam_impl(C *buf, int kind)
 {
     std::string n;
     if (!tmpnam_next(kind | (sizeof(C) == 1 ? 0 : TN_WIDE), n)) return nullptr;
-    C *d = buf;
-    if (!d) {
-        extra_crt_tls *t = extra_crt_get();
-        if (!t) return nullptr;
-        if constexpr (sizeof(C) == 1) d = (C *)t->tn_a[kind >= TN_UCRT];
-        else d = (C *)t->tn_w[kind >= TN_UCRT];
-        if (name_len<C>(n, kind >= TN_UCRT) >= 262) return nullptr;
+    const bool ucrt = kind >= TN_UCRT;
+    if constexpr (sizeof(C) == 1) {
+        const bool u8cp = crt_ctype_cp(nullptr, ucrt) == 65001;
+        tt::UA a(u8cp ? nullptr : n.c_str());
+        const char *src = u8cp ? n.c_str() : a.c_str();
+        if (!src) return nullptr;
+        size_t len = strlen(src);
+        C *d = buf;
+        if (!d) {
+            extra_crt_tls *t = extra_crt_get();
+            if (!t || len >= 262) return nullptr;
+            d = (C *)t->tn_a[ucrt];
+        }
+        memcpy(d, src, len + 1);
+        return d;
+    } else {
+        int wn = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0);
+        if (wn <= 0) return nullptr;
+        C *d = buf;
+        if (!d) {
+            extra_crt_tls *t = extra_crt_get();
+            if (!t || wn > 262) return nullptr;
+            d = (C *)t->tn_w[ucrt];
+        }
+        tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)d, wn);
+        return d;
     }
-    put_name(d, n, kind >= TN_UCRT);
-    return d;
 }
 template <class C> static int tmpnam_s_impl(C *buf, size_t size, int kind)
 {
     if (!buf || !size) return invalid(EINVAL_);
     std::string n;
     if (!tmpnam_next(kind | (sizeof(C) == 1 ? 0 : TN_WIDE), n)) { buf[0] = 0; return fail(EEXIST_); }
-    if (name_len<C>(n, kind >= TN_UCRT) + 1 > size) { buf[0] = 0; return invalid(ERANGE_); }
-    put_name(buf, n, kind >= TN_UCRT);
-    return 0;
+    const bool ucrt = kind >= TN_UCRT;
+    if constexpr (sizeof(C) == 1) {
+        const bool u8cp = crt_ctype_cp(nullptr, ucrt) == 65001;
+        tt::UA a(u8cp ? nullptr : n.c_str());
+        const char *src = u8cp ? n.c_str() : a.c_str();
+        if (!src) { buf[0] = 0; return fail(12 /* ENOMEM */); }
+        size_t len = strlen(src);
+        if (len + 1 > size) { buf[0] = 0; return invalid(ERANGE_); }
+        memcpy(buf, src, len + 1);
+        return 0;
+    } else {
+        int wn = tt_utf8_to_utf16(n.c_str(), -1, nullptr, 0);
+        if (wn <= 0) { buf[0] = 0; return fail(12 /* ENOMEM */); }
+        if ((size_t)wn > size) { buf[0] = 0; return invalid(ERANGE_); }
+        tt_utf8_to_utf16(n.c_str(), -1, (WCHAR *)buf, wn);
+        return 0;
+    }
 }
 static CDECL char *tt_tmpnam(char *b) { return tmpnam_impl(b, TN_MS); }
 static CDECL WCHAR *tt__wtmpnam(WCHAR *b) { return tmpnam_impl(b, TN_MS); }
@@ -521,10 +533,12 @@ template <bool U = false> static CDECL char *tt__tempnam(const char *dir, const 
     const bool u8cp = crt_ctype_cp(nullptr, U) == 65001;
     std::string n;
     tt::AU d(u8cp ? nullptr : dir), p(u8cp ? nullptr : prefix);   /* the ANSI code page */
+    if (!u8cp && ((dir && !d.c_str()) || (prefix && !p.c_str()))) { errno = 12 /* ENOMEM */; return nullptr; }
     if (!tempnam_u8(u8cp ? dir : (const char *)d, u8cp ? prefix : (const char *)p, n, false)) return nullptr;
     errno = saved;
     tt::UA a(u8cp ? nullptr : n.c_str());
     const char *out = u8cp ? n.c_str() : a.c_str();
+    if (!out) { errno = 12 /* ENOMEM */; return nullptr; }
     size_t l = strlen(out);
     CRT(malloc, void *(CDECL *)(size_t));
     char *r = (char *)malloc_(l + 1);
@@ -546,7 +560,10 @@ template <bool U = false, class C> static bool templ_free(const C *t)
 {
     const int saved = errno;   /* the program's stays (sweep420 o.*mktemp*, old.msvcrt.*mktemp*) */
     bool r;
-    if constexpr (sizeof(C) == 1) r = name_free(crt_ctype_cp(nullptr, U) == 65001 ? (const char *)t : tt::AU((const char *)t).c_str());
+    if constexpr (sizeof(C) == 1) {
+        if (crt_ctype_cp(nullptr, U) == 65001) r = name_free((const char *)t);
+        else { tt::AU a((const char *)t); r = a.c_str() ? name_free(a.c_str()) : false; }
+    }
     else r = name_free(u8((const WCHAR *)t));
     errno = saved;
     return r;

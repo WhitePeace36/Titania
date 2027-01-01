@@ -6696,6 +6696,7 @@ bool tt_job_set_sd(tt_object *o, const std::vector<BYTE> &sd)
 static HANDLE create_job(void *sa, const WCHAR *name)
 {
     tt::U8 n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = NULL;
     NTSTATUS st = job_create(&h, n, sa, tt_sa_inherit(sa), true, JOB_ACCESS_ALL);
     if (st == J_OBJECT_NAME_EXISTS) { tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
@@ -6708,6 +6709,7 @@ static HANDLE open_job(DWORD access, BOOL inherit, const WCHAR *name)
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return NULL; }
     tt::U8 n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     HANDLE h = NULL;
     NTSTATUS st = job_open(&h, n, inherit != 0, access);
     if (st) { tt_set_last_error(job_error(st)); return NULL; }
@@ -6719,7 +6721,13 @@ static HANDLE open_job(DWORD access, BOOL inherit, const WCHAR *name)
 static TT_TRACE_NI WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
 { HANDLE h = create_job(sa, name); TRACE_JOB("CreateJobObjectW", name, JOB_ACCESS_ALL, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name)
-{ tt::A16 n(name); HANDLE h = create_job(sa, n); TRACE_JOB("CreateJobObjectA", n, JOB_ACCESS_ALL, h, true); return h; }
+{
+    tt::A16 n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = create_job(sa, n);
+    TRACE_JOB("CreateJobObjectA", n, JOB_ACCESS_ALL, h, true);
+    return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name)
 { HANDLE h = open_job(access, inherit, name); TRACE_JOB("OpenJobObjectW", name, access, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)

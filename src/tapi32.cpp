@@ -391,8 +391,8 @@ size_t tapi_str_bytes(const std::string &s)
 {
     if constexpr (!Wide) return s.size() + 1;
     else {
-        tt::U16 w(s.c_str());
-        return ((w.c_str() ? tt_wcslen(w.c_str()) : 0) + 1) * sizeof(WCHAR);
+        int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+        return (size_t)(n > 0 ? n : 1) * sizeof(WCHAR);
     }
 }
 
@@ -406,10 +406,15 @@ void tapi_write_str(BYTE *base, DWORD &off, const std::string &s, DWORD &out_sz,
         out_off = off;
         off += sz;
     } else {
-        tt::U16 w(s.c_str());
-        const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u"";
-        DWORD sz = (DWORD)((tt_wcslen(wp) + 1) * sizeof(WCHAR));
-        memcpy(base + off, wp, sz);
+        int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+        if (n > 0) {
+            tt_utf8_to_utf16(s.c_str(), -1, (WCHAR *)(base + off), n);
+        } else {
+            n = 1;
+            WCHAR z = 0;
+            memcpy(base + off, &z, sizeof(WCHAR));
+        }
+        DWORD sz = (DWORD)((size_t)n * sizeof(WCHAR));
         out_sz = sz;
         out_off = off;
         off += sz;

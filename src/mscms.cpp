@@ -1525,6 +1525,7 @@ std::vector<std::string> collect_matching_profiles(const ENUMTYPEW_ &et)
     std::vector<std::string> candidates;
     if ((et.dwFields & ET_DEVICENAME_) && et.pDeviceName) {
         tt::U8 dev(et.pDeviceName);
+        if (!dev.c_str()) return candidates;
         std::string dkey = lower_ascii(dev.c_str());
         tt::ScopedLock lk(g_cms_lock);
         auto it = g_device_profiles.find(dkey);

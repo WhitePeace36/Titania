@@ -138,7 +138,7 @@ FILE *fopen_regular_ro(const char *path)
 }
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
-std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str(); }
+std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str() ? std::string(u.c_str()) : std::string(); }
 bool probe_w8(const WCHAR *w, std::string &out, bool allow_null = true, size_t max_chars = 32768)
 {
     out.clear();
@@ -210,6 +210,7 @@ bool probe_multi_sz_a(const char *p, std::string &out)
         p += step;
     }
 }
+bool ua_try(const std::string &u, std::string &out) { tt::UA a(u.c_str()); if (!a.c_str()) return false; out = a.c_str(); return true; }
 std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str() ? std::string(a.c_str()) : std::string(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
 
@@ -1123,7 +1124,8 @@ std::string system_expand(const std::string &in, bool nested = false)
             v.resize(32768);   /* (the longest there is) */
             DWORD cb = (DWORD)(v.size() * sizeof(WCHAR));
             auto get = SVC_ADV("RegGetValueW", LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
-            if (!get || get(HKLM, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", tt::U16(n.c_str()).c_str(),
+            tt::U16 wn(n.c_str());
+            if (!get || !wn.c_str() || get(HKLM, (const WCHAR *)u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", wn.c_str(),
                             nested ? 0x10000002 : 0x10000006 /* RRF_NOEXPAND, REG_SZ, REG_EXPAND_SZ */, &type, v.data(), &cb)) type = 0;
         }
         if (type) out += type == 2 /* REG_EXPAND_SZ */ ? system_expand(w8(v.data()), true) : w8(v.data());
@@ -1722,8 +1724,17 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
     for (int k = 0; k < 5; k++) {
         size_t a = 0, wchars = 0;   /* each part of a list on its own: UTF-16, or the ANSI code page for the A call */
         while (a <= strs[k].size()) { size_t e = strs[k].find('\0', a); std::string part = strs[k].substr(a, e == std::string::npos ? std::string::npos : e - a);
-            if (sizeof(C) == 1) { std::string x = ua(part); enc[k].insert(enc[k].end(), x.begin(), x.end()); tt::U16 w(part.c_str()); if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; } wchars += tt_wcslen(w.c_str()) + 1; }
-            else { tt::U16 w(part.c_str()); for (const WCHAR *q = w.c_str(); q && *q; q++) enc[k].push_back((C)*q); }
+            if constexpr (sizeof(C) == 1) {
+                std::string x;
+                if (!ua_try(part, x)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                enc[k].insert(enc[k].end(), x.begin(), x.end());
+                int wn = tt_utf8_to_utf16(part.c_str(), -1, nullptr, 0);
+                wchars += (size_t)(wn > 0 ? wn : 1);
+            } else {
+                tt::U16 w(part.c_str());
+                if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                for (const WCHAR *q = w.c_str(); *q; q++) enc[k].push_back((C)*q);
+            }
             if (e == std::string::npos) break; enc[k].push_back(0); a = e + 1; }
         enc[k].push_back(0);
         if (k == 2) { enc[k].push_back(0); wchars++; }
@@ -1746,14 +1757,22 @@ static WINAPI BOOL tt_QueryServiceConfigA(HANDLE h, BYTE *buf, DWORD size, DWORD
 /* QueryServiceConfig2(A/W): the levels Windows knows (others ERROR_INVALID_LEVEL, checked first),
  * then a NULL size pointer (ERROR_INVALID_ADDRESS); the description's size counts its characters as
  * UTF-16 in the A call too, as Windows does; an empty description is a NULL pointer. */
+static size_t utf16_len(const std::string &s)
+{
+    int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
+    return (size_t)(n > 0 ? n : 1);
+}
+static void write_utf16_str(WCHAR *p, const std::string &s, size_t n)
+{
+    if (tt_utf8_to_utf16(s.c_str(), -1, p, (int)n) <= 0) p[0] = 0;
+}
 template <class C> static C *put_text(BYTE *&p, const std::string &s)
 {
     C *r = (C *)p;
-    if (sizeof(C) == 1) { std::string a = ua(s); memcpy(p, a.c_str(), a.size() + 1); p += a.size() + 1; }
-    else { tt::U16 w(s.c_str()); const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u""; size_t n = tt_wcslen(wp) + 1; memcpy(p, wp, n * 2); p += n * 2; }
+    if constexpr (sizeof(C) == 1) { memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; }
+    else { size_t n = utf16_len(s); write_utf16_str((WCHAR *)p, s, n); p += n * 2; }
     return r;
 }
-static size_t utf16_len(const std::string &s) { tt::U16 w(s.c_str()); return (w.c_str() ? tt_wcslen(w.c_str()) : 0) + 1; }
 /* the real layouts (bug: their x64 alignment padding was left out, 36/20 bytes for 40/24, and the
  * upper half of lpsaActions was not written) */
 struct failure_actions_ { DWORD reset; void *reboot, *command; DWORD count; void *actions; };
@@ -1903,16 +1922,37 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     }
     const size_t P = sizeof(void *);
     size_t total;
-    auto text_bytes = [](const std::string &t) {   /* 0: a NULL pointer */
-        size_t utf16_bytes = t.empty() ? 0 : utf16_len(t) * 2;
-        return sizeof(C) == 1 && utf16_bytes ? std::max(utf16_bytes, ua(t).size() + 1) : utf16_bytes;
+    std::string desc_s, reboot_s, cmd_s;
+    std::vector<std::string> priv_s;
+    auto prep_text = [](const std::string &t, std::string &out, size_t &bytes) -> bool {   /* 0: a NULL pointer */
+        if (t.empty()) { out.clear(); bytes = 0; return true; }
+        size_t utf16_bytes = utf16_len(t) * 2;
+        if constexpr (sizeof(C) == 1) {
+            if (!ua_try(t, out)) return false;
+            bytes = std::max(utf16_bytes, out.size() + 1);
+        } else {
+            out = t;
+            bytes = utf16_bytes;
+        }
+        return true;
     };
     std::vector<sc_action> acts = actions_of(v);
     switch (level) {
-    case 1: total = P + text_bytes(v.description); break;                                      /* SERVICE_DESCRIPTION */
-    case 2:                                                                                    /* SERVICE_FAILURE_ACTIONS */
-        total = sizeof(failure_actions_) + acts.size() * sizeof(sc_action) + text_bytes(v.fail_reboot) + text_bytes(v.fail_command);
+    case 1: {
+        size_t tb = 0;
+        if (!prep_text(v.description, desc_s, tb)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        total = P + tb;
         break;
+    }                                                                                          /* SERVICE_DESCRIPTION */
+    case 2: {                                                                                  /* SERVICE_FAILURE_ACTIONS */
+        size_t rb = 0, cb = 0;
+        if (!prep_text(v.fail_reboot, reboot_s, rb) || !prep_text(v.fail_command, cmd_s, cb)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        total = sizeof(failure_actions_) + acts.size() * sizeof(sc_action) + rb + cb;
+        break;
+    }
     case 3: case 4: case 5: case 7: case 9: case 12: total = 4; break;                         /* delayed auto-start, failure flag, SID type, preshutdown, preferred node, launch protected */
     case 11: total = 1; break;                                                                 /* runlevel (Windows 26100: classified.tsv wave_937.c:299) */
     case 6: {                                                                                  /* SERVICE_REQUIRED_PRIVILEGES_INFO: a double-NUL list */
@@ -1922,7 +1962,14 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
             if (e > a) {
                 std::string seg = p.substr(a, e - a);
                 wn += utf16_len(seg);
-                if (sizeof(C) == 1) an += ua(seg).size() + 1;
+                if constexpr (sizeof(C) == 1) {
+                    std::string aseg;
+                    if (!ua_try(seg, aseg)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                    an += aseg.size() + 1;
+                    priv_s.push_back(std::move(aseg));
+                } else {
+                    priv_s.push_back(std::move(seg));
+                }
             }
             a = e + 1;
         }
@@ -1937,15 +1984,15 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     if (level != 8) *need = (DWORD)total;   /* Win11 10.0.26100 leaves *need unchanged on level 8 success */
     BYTE *p = buf;
     switch (level) {
-    case 1: { BYTE *q = buf + P; *(C **)buf = v.description.empty() ? nullptr : put_text<C>(q, v.description); break; }
+    case 1: { BYTE *q = buf + P; *(C **)buf = desc_s.empty() ? nullptr : put_text<C>(q, desc_s); break; }
     case 2: {
         failure_actions_ f = {};
         BYTE *q = buf + sizeof f;
         memset(buf, 0, total);
         f.reset = v.fail_reset; f.count = (DWORD)acts.size();
         if (!acts.empty()) { f.actions = q; memcpy(q, acts.data(), acts.size() * sizeof(sc_action)); q += acts.size() * sizeof(sc_action); }
-        if (!v.fail_reboot.empty()) f.reboot = put_text<C>(q, v.fail_reboot);
-        if (!v.fail_command.empty()) f.command = put_text<C>(q, v.fail_command);
+        if (!reboot_s.empty()) f.reboot = put_text<C>(q, reboot_s);
+        if (!cmd_s.empty()) f.command = put_text<C>(q, cmd_s);
         memcpy(buf, &f, sizeof f);
         break;
     }
@@ -1959,8 +2006,7 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
     case 8: { std::vector<BYTE> t = unpack_triggers(v.triggers, buf); memcpy(buf, t.data(), t.size()); break; }
     case 6: {
         BYTE *q = buf + P; *(C **)buf = (C *)q;
-        std::string pr = v.privileges; size_t a = 0;
-        while (a < pr.size()) { size_t e = pr.find(';', a); if (e == std::string::npos) e = pr.size(); if (e > a) put_text<C>(q, pr.substr(a, e - a)); a = e + 1; }
+        for (const std::string &seg : priv_s) put_text<C>(q, seg);
         if (sizeof(C) == 1) *q = 0; else *(WCHAR *)q = 0;
         break;
     }
@@ -3936,12 +3982,13 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
     }
     std::vector<C> o;   /* UTF-16, or the ANSI code page for the A call (bug: UTF-8 bytes widened one by one) */
     if constexpr (sizeof(C) == 1) {
-        std::string a = ua(r);
+        std::string a;
+        if (!ua_try(r, a)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         o.assign(a.begin(), a.end());
         /* Windows GetServiceDisplayNameA / GetServiceKeyNameA report needed size in UTF-16 bytes
          * (2 * wlen) on insufficient buffer and leave *len unchanged on success (advapi32:service). */
-        tt::U16 w(r.c_str());
-        DWORD wbytes = (DWORD)(tt_wcslen(w.c_str()) * 2);
+        int wn = tt_utf8_to_utf16(r.c_str(), -1, nullptr, 0);
+        DWORD wbytes = (DWORD)((wn > 1 ? wn - 1 : 0) * 2);
         if (!out || cur_len < o.size() + 1) {
             if (!tt_poke_copy(len, &wbytes, sizeof wbytes)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
@@ -3956,7 +4003,9 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
         }
         return TRUE;
     } else {
-        tt::U16 w(r.c_str()); o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str()));
+        tt::U16 w(r.c_str());
+        if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str()));
     }
     if (!out || cur_len < o.size() + 1) {
         if (out && cur_len > 0) {
@@ -3989,14 +4038,15 @@ static WINAPI BOOL tt_GetServiceKeyNameA(HANDLE scm, const char *n, char *out, D
  * (ERROR_SERVICE_DOES_NOT_EXIST). What does not fit: ERROR_MORE_DATA, *need the bytes the rest takes
  * (in UTF-16 sizes for the A calls too, as Windows reports), *resume where to go on. The array comes
  * first, the strings after the entries that fit. */
+static size_t wlen(const std::string &s) { return utf16_len(s); }
 template <class C> static void put_str(C *&p, const std::string &s, C **slot)
 {
     *slot = p;
-    if (sizeof(C) == 1) { std::string a = ua(s); memcpy(p, a.c_str(), a.size() + 1); p += a.size() + 1; return; }
-    tt::U16 w(s.c_str()); const WCHAR *wp = w.c_str() ? w.c_str() : (const WCHAR *)u""; size_t n = tt_wcslen(wp) + 1;
-    memcpy(p, wp, n * sizeof(C)); p += n;
+    if constexpr (sizeof(C) == 1) { memcpy(p, s.c_str(), s.size() + 1); p += s.size() + 1; return; }
+    size_t n = wlen(s);
+    write_utf16_str((WCHAR *)p, s, n);
+    p += n;
 }
-static size_t wlen(const std::string &s) { tt::U16 w(s.c_str()); return (w.c_str() ? tt_wcslen(w.c_str()) : 0) + 1; }
 /* Resume handles this process was given: the position the list had reached, and the last service returned (its name;
  * the handle is the position plus a multiple of 65536 when that stands for another name already). The next call goes on after
  * that name (bug: at the position: a service deleted or created in between was left out or given twice). Entries are refcounted
@@ -4081,10 +4131,25 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
     size_t entry = ((ex ? 2 * P + 36 : 2 * P + 28) + P - 1) & ~(P - 1);   /* ENUM_SERVICE_STATUS(_PROCESS) */
     DWORD in_resume = resume ? *resume : 0;
     size_t start = resume ? resume_start(in_resume, pick) : 0;
-    auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
+    std::vector<std::pair<std::string, std::string>> ansi_pick;
+    if constexpr (sizeof(C) == 1) {
+        ansi_pick.reserve(pick.size() > start ? pick.size() - start : 0);
+        for (size_t i = start; i < pick.size(); i++) {
+            std::string na, da;
+            if (!ua_try(pick[i].name, na) || !ua_try(pick[i].display, da)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            ansi_pick.emplace_back(std::move(na), std::move(da));
+        }
+    }
+    auto clen_pair = [&](size_t i) -> size_t {
+        if constexpr (sizeof(C) == 1) return ansi_pick[i - start].first.size() + 1 + ansi_pick[i - start].second.size() + 1;
+        else return wlen(pick[i].name) + wlen(pick[i].display);
+    };
     size_t used = 0, n = 0;
     for (size_t i = start; i < pick.size(); i++) {
-        size_t add = entry + (clen(pick[i].name) + clen(pick[i].display)) * sizeof(C);
+        size_t add = entry + clen_pair(i) * sizeof(C);
         if (!buf || used + add > size) break;
         used += add; n++;
     }
@@ -4093,8 +4158,13 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
         for (size_t k = 0; k < n; k++) {
             const view &v = pick[start + k];
             BYTE *e = buf + entry * k;
-            put_str(str, v.name, (C **)e);
-            put_str(str, v.display, (C **)(e + P));
+            if constexpr (sizeof(C) == 1) {
+                put_str(str, ansi_pick[k].first, (C **)e);
+                put_str(str, ansi_pick[k].second, (C **)(e + P));
+            } else {
+                put_str(str, v.name, (C **)e);
+                put_str(str, v.display, (C **)(e + P));
+            }
             DWORD *st = (DWORD *)(e + 2 * P);
             fill_status(v.st, st);
             if (ex) { st[7] = status_pid(v); st[8] = 0; }
@@ -4105,7 +4175,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
         size_t rest = 0;
         for (size_t i = start + n; i < pick.size(); i++) {
             size_t utf16_b = (wlen(pick[i].name) + wlen(pick[i].display)) * 2;
-            size_t text_b = sizeof(C) == 1 ? std::max(utf16_b, clen(pick[i].name) + clen(pick[i].display)) : utf16_b;
+            size_t text_b = sizeof(C) == 1 ? std::max(utf16_b, clen_pair(i)) : utf16_b;
             rest += entry + text_b;
         }
         *need = (DWORD)rest;
@@ -4728,7 +4798,14 @@ template <class C> static BOOL query_lock_status(HANDLE scm, QSLS_<C> *out, DWOR
             dur = now > active_db_lock_since ? (DWORD)(now - active_db_lock_since) : 0;
         }
     }
-    size_t str_chars = sizeof(C) == 1 ? ua(owner).size() + 1 : wlen(owner);
+    std::string owner_out = owner;
+    size_t str_chars = 0;
+    if constexpr (sizeof(C) == 1) {
+        if (!ua_try(owner, owner_out)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        str_chars = owner_out.size() + 1;
+    } else {
+        str_chars = wlen(owner);
+    }
     size_t req = sizeof(QSLS_<C>) + str_chars * sizeof(C);
     *needed = (DWORD)req;
     if (!out || size < req) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
@@ -4736,7 +4813,7 @@ template <class C> static BOOL query_lock_status(HANDLE scm, QSLS_<C> *out, DWOR
     out->fIsLocked = locked ? 1u : 0u;
     out->dwLockDuration = dur;
     C *str = (C *)((BYTE *)out + sizeof(QSLS_<C>));
-    put_str(str, owner, &out->lpLockOwner);
+    put_str(str, owner_out, &out->lpLockOwner);
     return TRUE;
 }
 static WINAPI BOOL tt_QueryServiceLockStatusW(HANDLE scm, QSLS_<WCHAR> *out, DWORD size, DWORD *needed) { return query_lock_status<WCHAR>(scm, out, size, needed); }
@@ -4770,11 +4847,23 @@ template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BY
     std::sort(pick.begin(), pick.end(), [](const view &a, const view &b) { return strcasecmp(a.name.c_str(), b.name.c_str()) < 0; });
     const size_t P = sizeof(void *);
     size_t entry = ((2 * P + 28) + P - 1) & ~(P - 1);
-    auto clen = [](const std::string &s) { return sizeof(C) == 1 ? ua(s).size() + 1 : wlen(s); };
+    std::vector<std::pair<std::string, std::string>> ansi_pick;
+    if constexpr (sizeof(C) == 1) {
+        ansi_pick.reserve(pick.size());
+        for (const view &v : pick) {
+            std::string na, da;
+            if (!ua_try(v.name, na) || !ua_try(v.display, da)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            ansi_pick.emplace_back(std::move(na), std::move(da));
+        }
+    }
     size_t req = 0;
-    for (const view &v : pick) {
+    for (size_t i = 0; i < pick.size(); i++) {
+        const view &v = pick[i];
         size_t utf16_b = (wlen(v.name) + wlen(v.display)) * 2;
-        size_t text_b = sizeof(C) == 1 ? std::max(utf16_b, clen(v.name) + clen(v.display)) : utf16_b;
+        size_t text_b = sizeof(C) == 1 ? std::max(utf16_b, ansi_pick[i].first.size() + 1 + ansi_pick[i].second.size() + 1) : utf16_b;
         req += entry + text_b;
     }
     if (pick.empty()) return TRUE;
@@ -4787,8 +4876,13 @@ template <class C> static BOOL enum_dependent_services(HANDLE h, DWORD state, BY
     for (size_t k = 0; k < pick.size(); k++) {
         const view &v = pick[k];
         BYTE *e = buf + entry * k;
-        put_str(str, v.name, (C **)e);
-        put_str(str, v.display, (C **)(e + P));
+        if constexpr (sizeof(C) == 1) {
+            put_str(str, ansi_pick[k].first, (C **)e);
+            put_str(str, ansi_pick[k].second, (C **)(e + P));
+        } else {
+            put_str(str, v.name, (C **)e);
+            put_str(str, v.display, (C **)(e + P));
+        }
         fill_status(v.st, (DWORD *)(e + 2 * P));
     }
     *count = (DWORD)pick.size();

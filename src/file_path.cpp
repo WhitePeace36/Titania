@@ -2569,9 +2569,11 @@ static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
     size_t l = 0;
     if (!s || !tt_safe_cstrnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
     tt::AU u8(s, tt_file_cp());
+    if (!u8.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     std::string res;
     if (!resolve_long_or_short_u8(u8, l, false, &res, false)) return 0;
     tt::UA a(res.c_str(), tt_file_cp());
+    if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     size_t al = strlen(a);
     if (al >= n || !d) return (DWORD)(al + 1);
     if (!tt_mem_writable(d, al + 1) || !tt_poke_copy(d, a, al + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
@@ -3745,7 +3747,7 @@ static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct sta
 {
     fill_find_meta(fd, name, st, m);
     if (tt_cp_is_utf8(tt_file_cp())) snprintf(fd->cFileName, MAX_PATH, "%s", name);
-    else { tt::A16 w(name, -1, 65001); int k = tt_utf16_to_mb(tt_file_cp(), w, -1, fd->cFileName, MAX_PATH); if (k < 0) fd->cFileName[MAX_PATH - 1] = 0; }
+    else { tt::A16 w(name, -1, 65001); int k = w.c_str() ? tt_utf16_to_mb(tt_file_cp(), w, -1, fd->cFileName, MAX_PATH) : -1; if (k < 0) fd->cFileName[MAX_PATH - 1] = 0; }
 }
 static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st, find_meta &m)
 {
@@ -4463,13 +4465,17 @@ static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPST
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
-    HANDLE h = u8_CreateFileMapping(file, sa, prot, hi, lo, tt::AU(name));
+    tt::AU nu(name);
+    if (name && !nu.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_CreateFileMapping(file, sa, prot, hi, lo, nu.c_str());
     if (__builtin_expect(tt_debug, 0)) tt_trace_objA("CreateFileMappingA", name, 0, h, true, __builtin_return_address(0));
     return h;
 }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name)
 {
-    HANDLE h = u8_OpenFileMapping(access, inherit, tt::AU(name));
+    tt::AU nu(name);
+    if (name && !nu.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = u8_OpenFileMapping(access, inherit, nu.c_str());
     if (__builtin_expect(tt_debug, 0)) tt_trace_objA("OpenFileMappingA", name, access, h, false, __builtin_return_address(0));
     return h;
 }

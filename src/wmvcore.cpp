@@ -1793,6 +1793,7 @@ public:
     void add_string(const char *name, const char *v)
     {
         tt::U16 w(v ? v : "");
+        if (!w.c_str()) return;
         add_attr(name, T_STRING, w.c_str(), (tt_wcslen(w.c_str()) + 1) * sizeof(WCHAR));
     }
 

@@ -768,7 +768,9 @@ public:
                     return oom ? E_OUTOFMEMORY : DSERR_INVALIDPARAM;
                 if (a.size() > (size_t)INT32_MAX - 1u) return DSERR_INVALIDPARAM;
                 int n = k32().MultiByteToWideChar(0, 0, a.c_str(), -1, nullptr, 0);
-                name.resize(n > 0 ? n : 1);
+                size_t want = n > 0 ? (size_t)n : 1u;
+                if (!tt::try_vec_grow(name, want)) return E_OUTOFMEMORY;
+                name.resize(want, 0);
                 if (n > 0) k32().MultiByteToWideChar(0, 0, a.c_str(), -1, name.data(), n);
             } else {
                 WaveMapW wm;
@@ -778,6 +780,9 @@ public:
                 bool oom = false;
                 if (!wm.DeviceName || !tt_peek_guest_wstr(wm.DeviceName, w, false, &oom))
                     return oom ? E_OUTOFMEMORY : DSERR_INVALIDPARAM;
+                size_t want = 0;
+                if (!tt::checked_add(w.size(), (size_t)1u, &want) || !tt::try_vec_grow(name, want))
+                    return E_OUTOFMEMORY;
                 name.assign(w.begin(), w.end());
                 name.push_back(0);
             }

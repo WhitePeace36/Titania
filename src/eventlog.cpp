@@ -913,6 +913,7 @@ static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup)
         return FALSE;
     }
     tt::A16 b(bsnap.c_str());
+    if (!b.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return clear_log(h, (const char16_t *)b.c_str());
 }
 

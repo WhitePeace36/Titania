@@ -981,6 +981,11 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
         return TRUE;
     }
     tt::A16 w(sub ? apath.c_str() : "");
+    if (!w.c_str()) {
+        if (len) *len = 0;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) {
         if (len) *len = 0;
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);

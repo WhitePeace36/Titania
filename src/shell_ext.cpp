@@ -409,6 +409,7 @@ static int host_open(const std::u16string &arg, int depth)
         tt_uri_auto_sync_if_enabled();
     }
     tt::U8 a8((const WCHAR *)encode_url(arg).c_str());
+    if (!a8.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
     return xdg_open(a8.c_str()) ? 0 : 1155;
 }
 /* system32\hostopen.exe (builtin_programs.cpp): the program Titania's default handlers run */

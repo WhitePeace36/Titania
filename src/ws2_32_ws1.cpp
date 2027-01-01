@@ -328,6 +328,7 @@ static WINAPI BOOL tt_WSAConnectByNameW(SOCKET h, const WCHAR *node, const WCHAR
     std::u16string nw, sw;
     if (!tt_peek_guest_wstr(node, nw) || !tt_peek_guest_wstr(service, sw)) { set_wsa(WSAEFAULT); return FALSE; }
     tt::U8 n(reinterpret_cast<const WCHAR *>(nw.c_str())), s(reinterpret_cast<const WCHAR *>(sw.c_str()));
+    if (!n.c_str() || !s.c_str()) { set_wsa(WSAENOBUFS); return FALSE; }
     return connect_by_name(h, n.c_str(), s.c_str(), llen, laddr, rlen, raddr, tv);
 }
 
@@ -881,12 +882,30 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
         acc = a & ~size_t(7u);
         return acc <= UINT32_MAX;
     };
+    struct AnsiEntry { std::string name, comment, locale, machine; };
+    std::vector<AnsiEntry> ansi_found;
+    if (!wide) {
+        if (!tt::try_vec_grow(ansi_found, found.size())) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        auto to_ansi = [](const std::string &s, std::string &dst) -> bool {
+            if (s.empty()) return true;
+            tt::UA a(s.c_str());
+            if (!a.c_str()) return false;
+            dst = a.c_str();
+            return true;
+        };
+        for (const auto &e : found) {
+            AnsiEntry ae;
+            if (!to_ansi(e.name, ae.name) || !to_ansi(e.comment, ae.comment) ||
+                !to_ansi(e.locale, ae.locale) || !to_ansi(e.machine, ae.machine)) {
+                set_wsa(WSAENOBUFS);
+                return SOCKET_ERROR;
+            }
+            ansi_found.push_back(std::move(ae));
+        }
+    }
     auto str_bytes = [&](const std::string &s) -> size_t {
         if (s.empty()) return 0;
-        if (!wide) {
-            tt::UA a(s.c_str());
-            return (a.c_str() ? strlen(a.c_str()) : 0) + 1;
-        }
+        if (!wide) return s.size() + 1;
         int n = tt_utf8_to_utf16(s.c_str(), -1, nullptr, 0);
         return n > 0 ? (size_t)n * 2 : 2;
     };
@@ -895,12 +914,17 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
         set_wsa(WSAENOBUFS);
         return SOCKET_ERROR;
     }
-    for (const auto &e : found) {
+    for (size_t i = 0; i < found.size(); i++) {
+        const auto &e = found[i];
+        const std::string &nm = wide ? e.name : ansi_found[i].name;
+        const std::string &cm = wide ? e.comment : ansi_found[i].comment;
+        const std::string &lc = wide ? e.locale : ansi_found[i].locale;
+        const std::string &mc = wide ? e.machine : ansi_found[i].machine;
         if (!add_aligned8(need, sizeof(WS_GUID)) ||
-            !add_aligned8(need, str_bytes(e.name)) ||
-            !add_aligned8(need, str_bytes(e.comment)) ||
-            !add_aligned8(need, str_bytes(e.locale)) ||
-            !add_aligned8(need, str_bytes(e.machine))) {
+            !add_aligned8(need, str_bytes(nm)) ||
+            !add_aligned8(need, str_bytes(cm)) ||
+            !add_aligned8(need, str_bytes(lc)) ||
+            !add_aligned8(need, str_bytes(mc))) {
             set_wsa(WSAENOBUFS);
             return SOCKET_ERROR;
         }
@@ -944,11 +968,9 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
             tt_utf8_to_utf16(s.c_str(), -1, (WCHAR *)p, (int)(b / 2));
             return p;
         } else {
-            tt::UA a(s.c_str());
-            const char *ap = a.c_str() ? a.c_str() : "";
-            size_t b = strlen(ap) + 1;
+            size_t b = s.size() + 1;
             uint8_t *p = alloc_in(b);
-            memcpy(p, ap, b);
+            memcpy(p, s.c_str(), b);
             return p;
         }
     };
@@ -959,13 +981,13 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
         auto *gp = (WS_GUID *)alloc_in(sizeof(WS_GUID));
         *gp = e.type;
         si.lpServiceType = gp;
-        si.lpServiceName = put_str(e.name);
-        si.lpComment = put_str(e.comment);
-        si.lpLocale = put_str(e.locale);
+        si.lpServiceName = put_str(wide ? e.name : ansi_found[i].name);
+        si.lpComment = put_str(wide ? e.comment : ansi_found[i].comment);
+        si.lpLocale = put_str(wide ? e.locale : ansi_found[i].locale);
         si.dwDisplayHint = e.display_hint;
         si.dwVersion = e.version;
         si.dwTime = e.time;
-        si.lpMachineName = put_str(e.machine);
+        si.lpMachineName = put_str(wide ? e.machine : ansi_found[i].machine);
         if (!e.addrs.empty()) {
             size_t asz = offsetof(WS_SERVICE_ADDRESSES_, Addresses) + e.addrs.size() * sizeof(WS_SERVICE_ADDRESS_);
             auto *sa = (WS_SERVICE_ADDRESSES_ *)alloc_in(asz);

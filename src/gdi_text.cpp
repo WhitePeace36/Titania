@@ -680,7 +680,8 @@ std::string english_name(const std::string &name)
     const size_t at = !name.empty() && name[0] == '@';
     if (name.size() == at || !(name[at] & 0x80)) return name;
     const std::string own = name.substr(at);
-    const char *en = tt_ea_english((const char16_t *)tt::U16(own.c_str()).c_str());
+    tt::U16 own_w(own.c_str());
+    const char *en = own_w.c_str() ? tt_ea_english((const char16_t *)own_w.c_str()) : nullptr;
     if (!en || (installed_family(own, true) && !installed_family(en, true))) return name;
     return (at ? "@" : "") + std::string(en);
 }
@@ -3728,7 +3729,7 @@ static WINAPI __attribute__((noinline)) UINT get_outline_text_metrics_w_impl(HDC
         }
         need = fill_outline_text_metrics_locked(dc, font, f, is_sys, n, out && n, &o, &tail);
     }
-    if (!out || !n) return need;
+    if (!need || !out || !n) return need;
     if (!host_out && !tt_mem_writable(out, std::min<size_t>(n, need))) return unwritable();
     UINT ret = std::min<UINT>(n, need);
     if (host_out) {
@@ -6483,7 +6484,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
     std::string names[4] = { str(w->otmpFamilyName), str(w->otmpFaceName), str(w->otmpStyleName), str(w->otmpFullName) };   /* with their terminators */
     UINT need = (UINT)sizeof(OTMA_);
     for (auto &s : names) need += (UINT)std::max<size_t>(s.size(), 1);
-    if (!out || !n) return need;
+    if (!need || !out || !n) return need;
     if (!tt_mem_writable(out, std::min<size_t>(n, need))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     OTMA_ a = {};
     UINT ret = std::min<UINT>(n, need);

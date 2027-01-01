@@ -142,6 +142,7 @@ static WINAPI BOOLEAN tt_GetUserNameExW(int fmt, WCHAR *buf, ULONG *size)
     if (fmt < 0 || fmt > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
     tt::U16 w(s.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG n = (ULONG)tt_wcslen(w.c_str());
     if (!buf || *size < n + 1) { *size = n + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     if (!tt_mem_writable(buf, (size_t)(n + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -155,7 +156,9 @@ static WINAPI BOOLEAN tt_GetUserNameExA(int fmt, char *buf, ULONG *size)
     if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (fmt < 0 || fmt > 14) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_name_ex(fmt, &s)) { tt_set_last_error(1332); return FALSE; }
-    s = tt::UA(s.c_str()).c_str();   /* the ANSI code page (bug: the UTF-8 name) */
+    tt::UA a(s.c_str());   /* the ANSI code page (bug: the UTF-8 name) */
+    if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    s = a.c_str();
     if (!buf || *size < s.size() + 1) { *size = (ULONG)s.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     if (!tt_mem_writable(buf, s.size() + 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memcpy(buf, s.c_str(), s.size() + 1);
@@ -190,6 +193,7 @@ static WINAPI BOOLEAN tt_GetComputerObjectNameW(int fmt, WCHAR *buf, ULONG *size
     DWORD err = 0;
     if (!computer_object_name_ex(fmt, &s, &err)) { tt_set_last_error(err); return FALSE; }
     tt::U16 w(s.c_str());
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG need = (ULONG)tt_wcslen(w.c_str()) + 1;
     if (!buf || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -203,7 +207,9 @@ static WINAPI BOOLEAN tt_GetComputerObjectNameA(int fmt, char *buf, ULONG *size)
     std::string s;
     DWORD err = 0;
     if (!computer_object_name_ex(fmt, &s, &err)) { tt_set_last_error(err); return FALSE; }
-    s = tt::UA(s.c_str()).c_str();
+    tt::UA a(s.c_str());
+    if (!a.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    s = a.c_str();
     ULONG need = (ULONG)s.size() + 1;
     if (!buf || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -701,6 +707,7 @@ static WINAPI LONG tt_LsaCallAuthenticationPackage(HANDLE h, ULONG pkg, void *su
             };
             SessionSid sid = current_user_sid();
             tt::U16 wu(user_name().c_str()), wd(computer_name().c_str());
+            if (!wu.c_str() || !wd.c_str()) return ST_NO_MEMORY_;
             size_t ulen = tt_wcslen(wu.c_str()), dlen = tt_wcslen(wd.c_str());
             size_t off_sid = 0, off_u = 0;
             if (!align8_checked(sizeof(MsvUserInfoResp), &off_sid) || !align8_checked(off_sid + sid.len, &off_u))
@@ -799,6 +806,7 @@ static WINAPI LONG tt_LsaGetLogonSessionData(const LsaLuid *luid, SecLogonSessio
     SessionSid sid    = is_user ? current_user_sid() : local_system_sid();
 
     tt::U16 wu(uname.c_str()), wd(dom.c_str()), wp(pkg.c_str()), ws(srv.c_str());
+    if (!wu.c_str() || !wd.c_str() || !wp.c_str() || !ws.c_str()) return ST_NO_MEMORY_;
     size_t lu = tt_wcslen(wu.c_str()), ld = tt_wcslen(wd.c_str()), lp = tt_wcslen(wp.c_str()), ls = tt_wcslen(ws.c_str());
     size_t off_sid = 0, off_u = 0;
     if (!align8_checked(sizeof(SecLogonSessionData), &off_sid) || !align8_checked(off_sid + sid.len, &off_u))
@@ -987,6 +995,7 @@ static WINAPI LONG tt_LsaLogonUser(HANDLE h, void *origin, int type, ULONG pkg, 
     std::string srv_u8 = computer_name();
     std::string fn_u8 = full_name();
     tt::U16 wsrv(srv_u8.c_str()), wfull(fn_u8.c_str());
+    if (!wsrv.c_str() || !wfull.c_str()) { pClose(new_tok); return ST_NO_MEMORY_; }
     size_t lsrv = tt_wcslen(wsrv.c_str()), lfull = tt_wcslen(wfull.c_str());
     size_t off_srv = 0, off_full = 0, off_empty = 0, total = 0;
     if (!align8_checked(sizeof(MsvInteractiveProfile), &off_srv) ||
