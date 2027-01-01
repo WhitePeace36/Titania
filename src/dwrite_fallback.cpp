@@ -426,14 +426,14 @@ bool map_work_pool_try_push(MapWork *w)
 void map_work_release(void *p)
 {
     auto *w = static_cast<MapWork *>(p);
-    if (!w) return;
-    if (!tt_unwind_ending) w->trim_oversized();
+    if (!w || tt_unwind_ending) return;
+    w->trim_oversized();
     bool pushed = false;
     {
         tt::NoStop ns;
         pushed = map_work_pool_try_push(w);
     }
-    if (!pushed && !tt_unwind_ending) delete w;
+    if (!pushed) delete w;
 }
 
 HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteFontCollection *base_coll, const WCHAR *base_family,
@@ -461,7 +461,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
 
     tt::SelfPin<FontFallback> self_pin(this);
     tt::CallRefs refs;
-    tt::UnwindUndo wk_undo(nullptr, map_work_release, true);
+    tt::UnwindUndo wk_undo(nullptr, map_work_release);
     MapWork *wk = nullptr;
     {
         tt::NoStop ns;
@@ -475,11 +475,11 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         tt::UnwindUndo &u;
         ~MapWorkGuard()
         {
-            u.end();
             w->trim_oversized();
             bool pushed;
             {
                 tt::NoStop ns;
+                u.end();
                 pushed = map_work_pool_try_push(w);
             }
             if (!pushed) delete w;
