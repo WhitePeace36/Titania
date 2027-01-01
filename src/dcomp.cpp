@@ -5215,7 +5215,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
             if (item_drop_pool_n < 8 && stale->capacity() <= 256) item_drop_pool[item_drop_pool_n++] = stale;
             else delete stale;
         } else {
-            while (!t->scratch_items.empty()) {
+            while (!t->dead && !t->presenting && !t->claims && !t->scratch_items.empty()) {
                 Item it = t->scratch_items.back();
                 t->scratch_items.pop_back();
                 pthread_mutex_unlock(&lock);
@@ -5379,7 +5379,7 @@ void *compose_with(Target *t, ComNode *dev_node, const Ctx &c, ComNode **other, 
         }
         pthread_mutex_lock(&lock);
         if (drop) {
-            if (t->scratch_items.empty() && t->scratch_items.capacity() < drop->capacity())
+            if (!t->dead && !t->presenting && t->scratch_items.empty() && t->scratch_items.capacity() < drop->capacity())
                 t->scratch_items.swap(*drop);
             if (item_drop_pool_n < 8 && drop->capacity() <= 256) item_drop_pool[item_drop_pool_n++] = drop;
             else delete drop;

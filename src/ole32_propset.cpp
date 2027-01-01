@@ -24,9 +24,11 @@
 #include "util/filetime.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/io_threads.h"
 #include "util/istream_read.h"
 #include "util/oleaut_decl.h"
 #include "util/peek_len.h"
+#include "util/plain_lock.h"
 #include "util/try_shared.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -1008,6 +1010,55 @@ public:
     std::vector<Section> others;     /* the stream's other sections, kept */
     size_t index = 0;                /* where ours goes among them */
     tt::CallMutex lock;
+    pthread_mutex_t io_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
+    uint64_t io_owner = 0;
+    unsigned io_depth = 0;
+
+    static void io_gate_undo(void *arg)
+    {
+        auto *self = static_cast<PropStg *>(arg);
+        if (!self) return;
+        tt::PlainLock l(self->io_mu);
+        if (self->io_depth && --self->io_depth == 0) {
+            self->io_owner = 0;
+            pthread_cond_broadcast(&self->io_cv);
+        }
+    }
+    struct IoGate {
+        PropStg *p;
+        bool reentrant = false;
+        tt::UnwindUndo u;
+        __attribute__((always_inline)) explicit IoGate(PropStg *s) : p(nullptr), u(nullptr, io_gate_undo, /*at_end=*/true)
+        {
+            uint64_t me = tt_cur_fiber_id_get();
+            pthread_mutex_lock(&s->io_mu);
+            while (s->io_depth && s->io_owner != me && !tt_process_only_exiter())
+                tt_cond_wait_look(&s->io_cv, &s->io_mu);
+            if (!s->io_depth || s->io_owner == me) {
+                reentrant = (s->io_depth > 0);
+                s->io_owner = me;
+                s->io_depth++;
+                p = s;
+                u.held(s);
+            }
+            pthread_mutex_unlock(&s->io_mu);
+        }
+        __attribute__((always_inline)) ~IoGate()
+        {
+            if (!p) return;
+            pthread_mutex_lock(&p->io_mu);
+            u.end();
+            if (p->io_depth && --p->io_depth == 0) {
+                p->io_owner = 0;
+                pthread_cond_broadcast(&p->io_cv);
+            }
+            pthread_mutex_unlock(&p->io_mu);
+        }
+        bool ok() const { return p != nullptr; }
+        IoGate(const IoGate &) = delete;
+        IoGate &operator=(const IoGate &) = delete;
+    };
 
     static bool try_fold_name(const ustr &n, ustr &r)
     {
@@ -1389,23 +1440,30 @@ public:
         if (hr >= 0) dirty = false;
         return hr;
     }
-    /* Build under lock, write to stm completely off-lock so Box/UnwindUndo/guest IStream calls never run under CallLock. */
+    /* Serialize stream I/O via IoGate (acquired off lock, with at_end=true UnwindUndo off lock/io_mu)
+     * and loop while dirty so concurrent commits/unbuffered writes never interleave or lose newer writes. */
     [[nodiscard]] HRESULT flush_dirty()
     {
-        std::vector<uint8_t> raw;
-        uint64_t gen;
-        {
-            tt::CallLock l(&lock);
-            if (!dirty) return S_OK;
-            build_stream_locked(raw);
-            gen = dirty_gen;
+        IoGate gate(this);
+        if (!gate.ok()) return (HRESULT)0x80004004u /* E_ABORT */;
+        if (gate.reentrant) return S_OK;
+        for (;;) {
+            std::vector<uint8_t> raw;
+            uint64_t gen;
+            {
+                tt::CallLock l(&lock);
+                if (!dirty) return S_OK;
+                build_stream_locked(raw);
+                gen = dirty_gen;
+            }
+            HRESULT hr = write_stream_unlocked(raw);
+            if (hr < 0) return hr;
+            {
+                tt::CallLock l(&lock);
+                if (dirty_gen == gen) { dirty = false; return S_OK; }
+                if (!dirty) return S_OK;
+            }
         }
-        HRESULT hr = write_stream_unlocked(raw);
-        if (hr >= 0) {
-            tt::CallLock l(&lock);
-            if (dirty_gen == gen) dirty = false;
-        }
-        return hr;
     }
     HRESULT put(const uint8_t *p, size_t n)
     {
@@ -1908,12 +1966,15 @@ public:
         if (reverted()) return cfb::STG_E_REVERTED;
         tt::Box<tt::TryBuf> raw_b;
         if (!raw_b) return cfb::STG_E_INSUFFICIENTMEMORY;
-        HRESULT read_hr = read_stream_unlocked(*raw_b);
         HRESULT hr = S_OK;
         {
+            IoGate gate(this);
+            if (!gate.ok()) return (HRESULT)0x80004004u /* E_ABORT */;
+            HRESULT read_hr = read_stream_unlocked(*raw_b);
             tt::CallLock l(&lock);
             if (!tt::try_vec_grow(*to_clear_b.v, props.size())) return E_OUTOFMEMORY;
             dirty = false;
+            dirty_gen++;
             have_ctime = have_atime = have_mtime = false;
             ctime = atime = mtime = {};
             if (read_hr < 0) {

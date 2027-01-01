@@ -15,6 +15,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <ole2.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -274,6 +275,8 @@ static void test_terminate_thread_and_sysv_locks(void)
 /* =========================================================================
  * 4. H84-DLK-09: ole32_storage LockBytesBacking (foreign ILockBytes) + ole32_propset PropStg
  * ========================================================================= */
+static jmp_buf g_seh_jb;
+
 typedef struct {
     ILockBytes iface;
     LONG refs;
@@ -307,7 +310,7 @@ static HRESULT WINAPI mlb_read_at(ILockBytes *This, ULARGE_INTEGER off, void *pv
     m->reads++;
     if (m->unwind_on_read) {
         m->unwind_on_read = 0;
-        __builtin_longjmp(g_jb, 1);
+        longjmp(g_seh_jb, 1);
     }
     if (pcbRead) *pcbRead = 0;
     if (off.QuadPart >= m->len) return S_OK;
@@ -373,14 +376,36 @@ static ILockBytesVtbl g_mlb_vtbl = {
     mlb_lock, mlb_unlock, mlb_stat
 };
 
-static void read_stream_helper(void *arg)
+static void read_stream_seh_helper(IStream *stm)
 {
-    IStream *stm = (IStream *)arg;
     LARGE_INTEGER z = {{0, 0}};
     IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
     unsigned char buf[128];
     ULONG got = 0;
     IStream_Read(stm, buf, sizeof(buf), &got);
+}
+
+typedef struct {
+    IPropertyStorage *pstg;
+    DWORD base;
+} PropRaceArg;
+
+static DWORD WINAPI prop_race_worker(void *arg)
+{
+    PropRaceArg *a = (PropRaceArg *)arg;
+    PROPSPEC ps = {0}; ps.ulKind = PRSPEC_PROPID; ps.propid = 2;
+    for (DWORD i = 0; i < 20; i++) {
+        PROPVARIANT pv = {0}; pv.vt = VT_UI4; pv.ulVal = a->base + i;
+        HRESULT hr = IPropertyStorage_WriteMultiple(a->pstg, 1, &ps, &pv, 2);
+        CHECK(SUCCEEDED(hr), "concurrent WriteMultiple hr=%#lx", (unsigned long)hr);
+        hr = IPropertyStorage_Commit(a->pstg, STGC_DEFAULT);
+        CHECK(SUCCEEDED(hr), "concurrent Commit hr=%#lx", (unsigned long)hr);
+        if ((i & 3u) == 3u) {
+            hr = IPropertyStorage_Revert(a->pstg);
+            CHECK(SUCCEEDED(hr), "concurrent Revert hr=%#lx", (unsigned long)hr);
+        }
+    }
+    return 0;
 }
 
 static void test_ole32_storage_and_propset(void)
@@ -439,8 +464,10 @@ static void test_ole32_storage_and_propset(void)
                 CHECK(SUCCEEDED(hr) && stm != NULL, "OpenStream hr=%#lx", (unsigned long)hr);
                 if (SUCCEEDED(hr) && stm) {
                     mlb->unwind_on_read = 1;
-                    int jumped = run_with_bare_jump(read_stream_helper, stm);
-                    CHECK(jumped == 1, "expected bare jump during foreign ILockBytes ReadAt");
+                    int jumped = 0;
+                    if (!setjmp(g_seh_jb)) read_stream_seh_helper(stm);
+                    else jumped = 1;
+                    CHECK(jumped == 1, "expected longjmp unwind during foreign ILockBytes ReadAt");
 
                     LARGE_INTEGER z = {{0, 0}};
                     IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
@@ -498,6 +525,19 @@ static void test_ole32_storage_and_propset(void)
                     leave_stale_undo();
                     hr = IPropertyStorage_Stat(pstg, &sps);
                     CHECK(SUCCEEDED(hr) && IsEqualGUID(&sps.fmtid, &fmtid), "PropStg Stat hr=%#lx", (unsigned long)hr);
+
+                    /* Concurrent WriteMultiple/Commit/Revert must serialize stm I/O and leave readable committed state. */
+                    PropRaceArg ra1 = { pstg, 0x1000u }, ra2 = { pstg, 0x2000u };
+                    HANDLE t1 = CreateThread(NULL, 0, prop_race_worker, &ra1, 0, NULL);
+                    HANDLE t2 = CreateThread(NULL, 0, prop_race_worker, &ra2, 0, NULL);
+                    if (t1) { CHECK(WaitForSingleObject(t1, 10000) == WAIT_OBJECT_0, "prop_race t1 timeout"); CloseHandle(t1); }
+                    if (t2) { CHECK(WaitForSingleObject(t2, 10000) == WAIT_OBJECT_0, "prop_race t2 timeout"); CloseHandle(t2); }
+                    CHECK(SUCCEEDED(IPropertyStorage_Commit(pstg, STGC_DEFAULT)), "post-race Commit failed");
+                    CHECK(SUCCEEDED(IPropertyStorage_Revert(pstg)), "post-race Revert failed");
+                    PROPVARIANT post = {0};
+                    CHECK(SUCCEEDED(IPropertyStorage_ReadMultiple(pstg, 1, &ps, &post)) && post.vt == VT_UI4 &&
+                          ((post.ulVal >= 0x1000u && post.ulVal < 0x1020u) || (post.ulVal >= 0x2000u && post.ulVal < 0x2020u)),
+                          "post-race ReadMultiple bad value vt=%u val=%#lx", (unsigned)post.vt, (unsigned long)post.ulVal);
 
                     IPropertyStorage_Release(pstg);
                 }
