@@ -3409,7 +3409,15 @@ public:
             LONG ver = 0;
             snapshot_filter_boxes(boxes.v, &ver);
             std::vector<IBaseFilter_ *> fs;
-            if (!tt::try_vec_grow(fs, boxes.v.size())) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(fs, boxes.v.size())) {
+                tt::CallLock l(&lock_);
+                if (state_ == State_Running && !started_) {
+                    set_state(State_Paused);
+                    tt::ScopedLock al(async_lock_);
+                    if (want_ == State_Running && run_gen_ == gen) want_ = State_Paused;
+                }
+                return E_OUTOFMEMORY;
+            }
             for (auto *b : boxes.v) fs.push_back(b->f);
             cued = all_cued(fs, 0);
         }

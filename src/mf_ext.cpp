@@ -3369,7 +3369,6 @@ class ProxyLocator final : public tt::Com<ProxyLocator, IMFNetProxyLocator_> {
         while (len < 1023 && buf[len]) len++;
         const char16_t *s = (const char16_t *)buf;
         size_t gen_pos = 0, gen_len = 0;
-        bool has_gen = false;
         size_t pos = 0;
         while (pos <= len) {   /* "proto=host:port" entries separated by ';', or one generic proxy */
             size_t end = pos;
@@ -3377,7 +3376,7 @@ class ProxyLocator final : public tt::Com<ProxyLocator, IMFNetProxyLocator_> {
             size_t eq = pos;
             while (eq < end && s[eq] != u'=') eq++;
             if (eq == end) {
-                if (!has_gen) { gen_pos = pos; gen_len = end - pos; has_gen = true; }
+                if (!gen_len && end > pos) { gen_pos = pos; gen_len = end - pos; }
             } else {
                 size_t plen = eq - pos;
                 if (plen == protocol_.size()) {
@@ -3397,7 +3396,7 @@ class ProxyLocator final : public tt::Com<ProxyLocator, IMFNetProxyLocator_> {
             }
             pos = end + 1;
         }
-        if (has_gen) {
+        if (gen_len) {
             if (!tt::try_str_reserve(*out, gen_len)) return false;
             out->assign(s + gen_pos, gen_len);
         }

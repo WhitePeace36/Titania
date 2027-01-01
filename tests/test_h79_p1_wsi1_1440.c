@@ -651,6 +651,18 @@ static void test_mf_proxy_locator(void)
         cch = 128;
         hr = loc->lpVtbl->GetCurrentProxy(loc, buf, &cch);
         CHECK(hr == S_OK && buf[0] == 0, "GetCurrentProxy direct empty");
+        /* Leading empty ';' segment must not shadow a generic fallback proxy */
+        if (hk) {
+            const WCHAR *gen_val = L";127.0.0.1:9090";
+            RegSetValueExW(hk, L"ProxyServer", 0, REG_SZ, (const BYTE *)gen_val, (DWORD)((wcslen(gen_val) + 1) * sizeof(WCHAR)));
+            CHECK(loc->lpVtbl->FindFirstProxy(loc, L"example.com", L"http://example.com/", FALSE) == S_OK,
+                  "FindFirstProxy generic after leading ';'");
+            cch = 128;
+            buf[0] = 0;
+            hr = loc->lpVtbl->GetCurrentProxy(loc, buf, &cch);
+            CHECK(hr == S_OK && wcscmp(buf, L"127.0.0.1:9090") == 0,
+                  "GetCurrentProxy parsed generic after ';' (hr=0x%08lx)", (unsigned long)hr);
+        }
         loc->lpVtbl->Release(loc);
     }
 

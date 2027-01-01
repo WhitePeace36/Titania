@@ -1130,8 +1130,8 @@ public:
         rav->splitter = this;
         fmt_->pb = io_;
         fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
-        tt::UnwindUndo open_undo_end(rav, open_unwind_end, /*at_end=*/true);
         tt::UnwindUndo open_undo_seh(rav, open_unwind_seh, /*at_end=*/false);
+        tt::UnwindUndo open_undo_end(rav, open_unwind_end, /*at_end=*/true);
         if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { open_undo_end.end(); open_undo_seh.end(); delete rav; fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
         if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { open_undo_end.end(); open_undo_seh.end(); delete rav; close(); return VFW_E_UNSUPPORTED_STREAM; }
         open_undo_end.end();

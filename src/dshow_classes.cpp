@@ -3102,6 +3102,7 @@ static DeviceMonikerImpl *make_filter_moniker(const GUID &cat, const GUID &targe
     std::u16string cls_s = guid_to_u16(target_clsid);
     std::u16string disp = (is_cm ? u"@device:cm:" : u"@device:sw:") + cat_s + u"\\" + cls_s;
     std::vector<PropEntry> props;
+    if (!tt::try_vec_grow(props, 3u + extra.size())) return nullptr;
     props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
     props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
     props.push_back({ u"Description", VT_BSTR, friendly, 0 });
@@ -3357,10 +3358,11 @@ public:
 
         std::vector<DeviceMonikerImpl *> list;
         auto push_or_oom = [&](DeviceMonikerImpl *m) -> bool {
-            if (!m) return true;
-            if (try_push_moniker(list, m)) return true;
-            release_monikers(list);
-            return false;
+            if (!m || !try_push_moniker(list, m)) {
+                release_monikers(list);
+                return false;
+            }
+            return true;
         };
         if (cat == CLSID_AudioRendererCategory) {
             purge_auto_cm_keys_for_cat(cat);
