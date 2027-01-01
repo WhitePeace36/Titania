@@ -1029,6 +1029,12 @@ static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lps
         tt_set_last_error((noom || doom) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    size_t nc = 0, nb = 0, dc = 0, db = 0;
+    if (!tt::checked_add(name_str.size(), (size_t)1u, &nc) || !tt::checked_mul(nc, sizeof(WCHAR), &nb) || nb > UINT32_MAX ||
+        !tt::checked_add(desc_str.size(), (size_t)1u, &dc) || !tt::checked_mul(dc, sizeof(WCHAR), &db) || db > UINT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     UINT in_id = 0;
     memcpy(&in_id, puiID, sizeof in_id);
     POWER_POLICY_ policy{};
@@ -1192,11 +1198,19 @@ static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
     }
     if (oom) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (auto &s : box->snapshot) {
-        size_t nbytes = (s.name.size() + 1) * sizeof(WCHAR);
-        size_t dbytes = (s.desc.size() + 1) * sizeof(WCHAR);
-        size_t name_off = (sizeof(POWER_POLICY_) + 15u) & ~(size_t)15u;
-        size_t desc_off = name_off + ((nbytes + 15u) & ~(size_t)15u);
-        BYTE *gb = (BYTE *)tt_heap_alloc(desc_off + dbytes, true);
+        size_t nchars = 0, nbytes = 0, dchars = 0, dbytes = 0, nalign = 0, desc_off = 0, total = 0;
+        const size_t name_off = (sizeof(POWER_POLICY_) + 15u) & ~(size_t)15u;
+        if (!tt::checked_add(s.name.size(), (size_t)1u, &nchars) ||
+            !tt::checked_mul(nchars, sizeof(WCHAR), &nbytes) || nbytes > UINT32_MAX ||
+            !tt::checked_add(s.desc.size(), (size_t)1u, &dchars) ||
+            !tt::checked_mul(dchars, sizeof(WCHAR), &dbytes) || dbytes > UINT32_MAX ||
+            !tt::checked_add(nbytes, (size_t)15u, &nalign) ||
+            !tt::checked_add(name_off, nalign & ~(size_t)15u, &desc_off) ||
+            !tt::checked_add(desc_off, dbytes, &total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        BYTE *gb = (BYTE *)tt_heap_alloc(total, true);
         if (!gb) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         box->gbuf = gb;
         auto *gpol = (POWER_POLICY_ *)gb;

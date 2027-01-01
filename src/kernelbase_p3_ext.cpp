@@ -3100,6 +3100,7 @@ extern "C" int tt_nls_get_locale_override(DWORD lcid, DWORD user_lcid, DWORD lct
     if (it == g_locale_overrides.end() && lcid == user_lcid)
         it = g_locale_overrides.find(((uint64_t)0x0400u << 32) | (uint64_t)(lctype & 0xFFFFu));
     if (it == g_locale_overrides.end()) return -1;
+    if (it->second.size() > (size_t)INT32_MAX) return -1;
     int n = (int)it->second.size();
     if (buf && cap > 0) {
         int copy = n < cap - 1 ? n : cap - 1;
@@ -3126,8 +3127,12 @@ static void write_intl_reg_override(DWORD lctype, const std::u16string &val)
         if (pCreate((HKEY)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */,
                     (LPCWSTR)u"Control Panel\\International", 0, nullptr, 0,
                     0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
-            pSet(hk, (LPCWSTR)rname, 0, 1 /* REG_SZ */,
-                 (const BYTE *)val.c_str(), (DWORD)((val.size() + 1) * sizeof(WCHAR)));
+            size_t chars = 0, bytes = 0;
+            if (tt::checked_add(val.size(), (size_t)1u, &chars) &&
+                tt::checked_mul(chars, sizeof(WCHAR), &bytes) && bytes <= UINT32_MAX) {
+                pSet(hk, (LPCWSTR)rname, 0, 1 /* REG_SZ */,
+                     (const BYTE *)val.c_str(), (DWORD)bytes);
+            }
             pClose(hk);
         }
     }
@@ -3145,6 +3150,13 @@ static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
     int idx = intl_reg_index(lctype);
     if (idx < 0) {
         tt_set_last_error(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
+    size_t wchars = 0, wbytes = 0;
+    if (wdata.size() > (size_t)INT32_MAX ||
+        !tt::checked_add(wdata.size(), (size_t)1u, &wchars) ||
+        !tt::checked_mul(wchars, sizeof(WCHAR), &wbytes) || wbytes > UINT32_MAX) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
     /* Ensure registry overrides are loaded before storing so we don't clobber or miss siblings */

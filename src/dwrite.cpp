@@ -4946,7 +4946,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (norm.size() > (size_t)INT_MAX ||
             !tt::checked_add(norm.size(), (size_t)1u, &nchars) ||
             !tt::checked_mul(nchars, sizeof(WCHAR), &nbytes) ||
-            !tt::checked_add(nbytes, (size_t)8u, &key_sz))
+            !tt::checked_add(nbytes, (size_t)8u, &key_sz) ||
+            key_sz > UINT32_MAX)
             return E_OUTOFMEMORY;
         char *u = tt_w2u((const WCHAR *)norm.c_str(), (int)norm.size()), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
         std::string up = x ? x : ""; free(x);
