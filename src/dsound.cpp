@@ -738,7 +738,11 @@ void Device::release()
 }
 
 WINAPI void DSound::iface_up_slow() { duplex_iface_up(owner); }
-WINAPI void DSound::iface_down_slow() { if (owner) duplex_iface_down(owner); else delete this; }
+WINAPI void DSound::iface_down_slow()
+{
+    if (owner) duplex_iface_down(owner);
+    else { delete this; ds_drain_retired_mta_cookies(); }
+}
 
 DsMtaCookieNode *g_ds_retired_mta_cookies = nullptr;
 /* Drained strictly from unlocked DirectSound entry points (never inside TT_RETIRE_DRAIN_HOOK,
@@ -762,15 +766,16 @@ WINAPI __attribute__((noinline, cold)) void ds_drain_retired_mta_cookies_slow(vo
     auto dec = (dec_t)tt_cached_builtin(&dec_slot_, "ole32", "CoDecrementMTAUsage");
     while (list) {
         DsMtaCookieNode *cur = list;
+        /* Keep cur at head of repush until dec() returns: CoDecrementMTAUsage tombstones monotonic
+         * cookie IDs atomically, so re-driving an already-taken cookie after unwind is an idempotent no-op. */
+        if (dec && cur->cookie) dec(cur->cookie);
         {
             tt::NoStop ns;
             list = cur->next;
             cur->next = nullptr;
             repush.held(list);
         }
-        void *c = cur->cookie;
         delete cur;
-        if (dec && c) dec(c);
     }
     repush.end();
 }

@@ -7,6 +7,7 @@
 #include "util/guest_probe.h"
 #include "util/unwind_undo.h"
 #include <new>
+#include <utility>
 
 
 namespace tt_ds {
@@ -442,7 +443,7 @@ public:
     DSoundCapture *dsc = nullptr;
     ~FullDuplex() { delete ds; delete dsc; }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
-    void iface_down() { if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    void iface_down() { if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) { delete this; ds_drain_retired_mta_cookies(); } }
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
@@ -492,6 +493,7 @@ public:
             if (rb8) ((IDirectSoundBuffer *)rb8)->Release();
             if (cb8) ((IDirectSoundCaptureBuffer *)cb8)->Release();
             delete r; delete c;
+            ds_drain_retired_mta_cookies();
             return hr;
         }
         IDirectSoundBuffer *rb_out = (IDirectSoundBuffer *)rb8;
@@ -504,6 +506,7 @@ public:
             rb_out->Release();
             cb_out->Release();
             delete r; delete c;
+            ds_drain_retired_mta_cookies();
             return E_INVALIDARG;
         }
         return DS_OK_;
@@ -530,19 +533,20 @@ HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out)
 /* ------------------------------------------------------------------ COM classes */
 
 /* dsound's class factories answer a NULL result pointer with DSERR_INVALIDPARAM (Wine's propset.c) */
-template <class T> HRESULT make(T *o, const GUID &iid, void **out)
+template <class T, class... Args> HRESULT make(const GUID &iid, void **out, Args &&...args)
 {
     ds_drain_retired_mta_cookies();
-    if (!tt_probe_out_ptr(out)) { if (o) o->Release(); return E_INVALIDARG; }
+    if (!tt_probe_out_ptr(out)) return E_INVALIDARG;
+    T *o = new (std::nothrow) T(std::forward<Args>(args)...);
     if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
 }
-HRESULT create_ds(const GUID &iid, void **out) { return make(new (std::nothrow) DSound(false), iid, out); }
-HRESULT create_ds8(const GUID &iid, void **out) { return make(new (std::nothrow) DSound(true), iid, out); }
-HRESULT create_dsc(const GUID &iid, void **out) { return make(new (std::nothrow) DSoundCapture(), iid, out); }
-HRESULT create_fd(const GUID &iid, void **out) { return make(new (std::nothrow) FullDuplex(), iid, out); }
+HRESULT create_ds(const GUID &iid, void **out) { return make<DSound>(iid, out, false); }
+HRESULT create_ds8(const GUID &iid, void **out) { return make<DSound>(iid, out, true); }
+HRESULT create_dsc(const GUID &iid, void **out) { return make<DSoundCapture>(iid, out); }
+HRESULT create_fd(const GUID &iid, void **out) { return make<FullDuplex>(iid, out); }
 
 /* ------------------------------------------------------------------ DirectSoundPrivate */
 
@@ -861,7 +865,7 @@ public:
         }
     }
 };
-HRESULT create_priv(const GUID &iid, void **out) { return make(new (std::nothrow) PrivateProps(), iid, out); }
+HRESULT create_priv(const GUID &iid, void **out) { return make<PrivateProps>(iid, out); }
 
 /* CLSID_DirectSoundPrivate is not registered: only dsound's DllGetClassObject hands out its factory,
  * CoCreateInstance says REGDB_E_CLASSNOTREG (Wine's Windows-verified dsound.c/dsound8.c) */

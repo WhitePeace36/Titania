@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <setjmp.h>
 
 static int g_fails = 0;
 #define CHECK(c, ...) do { \
@@ -106,6 +107,22 @@ static volatile LONG g_disallow_revoke = 0;
 static volatile LONG g_sentinel_rel_calls = 0;
 static volatile LONG g_sentinel_rel_tid = 0;
 static volatile LONG g_sentinel_wrong_ctx = 0;
+static volatile LONG g_sentinel_raise_seh = 0;
+
+static jmp_buf g_veh_jb;
+static volatile LONG g_veh_armed = 0;
+static DWORD g_veh_tid = 0;
+#define MY_TEST_SEH_CODE 0xE0701440u
+
+static LONG CALLBACK test_seh_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != MY_TEST_SEH_CODE)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (GetCurrentThreadId() != g_veh_tid || !InterlockedCompareExchange(&g_veh_armed, 0, 0))
+        return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedExchange(&g_veh_armed, 0);
+    longjmp(g_veh_jb, 1);
+}
 
 typedef struct {
     const IClassFactoryVtbl *lpVtbl;
@@ -136,7 +153,12 @@ static ULONG WINAPI sentinel_release(IClassFactory *iface)
         (LONG)tid == InterlockedCompareExchange(&g_unrelated_tid, 0, 0)) {
         InterlockedIncrement(&g_sentinel_wrong_ctx);
     }
-    return (ULONG)InterlockedDecrement(&((SentinelCF *)iface)->refs);
+    ULONG r = (ULONG)InterlockedDecrement(&((SentinelCF *)iface)->refs);
+    if (InterlockedCompareExchange(&g_sentinel_raise_seh, 0, 0) != 0) {
+        InterlockedExchange(&g_sentinel_raise_seh, 0);
+        RaiseException(MY_TEST_SEH_CODE, 0, 0, NULL);
+    }
+    return r;
 }
 static HRESULT WINAPI sentinel_create(IClassFactory *iface, IUnknown *outer, REFIID iid, void **out)
 {
@@ -516,6 +538,79 @@ int main(void)
                   "case2: MTA usage leaked after normal DS release (hr=%#lx apt=%d qual=%d)",
                   (unsigned long)hr, apt, qual);
         }
+    }
+
+    /* Case 3: Guest SEH/longjmp inside CoDecrementMTAUsage -> tt_com_revoke_apartment(0)
+     * during IDirectSound8::Release() (after ~DSound() and delete this have completed):
+     * must not leak/corrupt DSound or double-decrement when the re-pushed already-taken
+     * cookie node is drained on a subsequent DirectSound call; also verify IUnknown tear-off
+     * Release() -> DSound::iface_down_slow() drains synchronously. */
+    {
+        PVOID veh = AddVectoredExceptionHandler(1, test_seh_veh);
+        CHECK(veh != NULL, "case3: AddVectoredExceptionHandler failed");
+
+        InterlockedExchange(&g_sentinel_rel_calls, 0);
+        InterlockedExchange(&g_sentinel_rel_tid, 0);
+        InterlockedExchange(&g_sentinel_wrong_ctx, 0);
+        InterlockedExchange(&g_disallow_revoke, 0);
+
+        IDirectSound8 *ds = NULL;
+        HRESULT hr = pDirectSoundCreate8(NULL, &ds, NULL);
+        CHECK(hr == DS_OK && ds != NULL, "case3: DirectSoundCreate8 hr=%#lx", (unsigned long)hr);
+        if (hr == DS_OK && ds) {
+            DWORD sent_cookie = 0;
+            hr = pCoRegisterClassObject(&MY_CLSID_SENTINEL, (IUnknown *)&g_sentinel_cf,
+                                        CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &sent_cookie);
+            CHECK(hr == S_OK, "case3: CoRegisterClassObject(Sentinel) hr=%#lx", (unsigned long)hr);
+
+            InterlockedExchange(&g_sentinel_raise_seh, 1);
+            int caught = 0;
+            g_veh_tid = GetCurrentThreadId();
+            if (!setjmp(g_veh_jb)) {
+                InterlockedExchange(&g_veh_armed, 1);
+                IDirectSound8_Release(ds);
+                InterlockedExchange(&g_veh_armed, 0);
+            } else {
+                caught = 1;
+            }
+            CHECK(caught == 1, "case3: expected SEH during Release drain");
+            CHECK(InterlockedCompareExchange(&g_sentinel_rel_calls, 0, 0) == 1,
+                  "case3: sentinel release count=%ld expected=1", (long)g_sentinel_rel_calls);
+
+            int apt = -1, qual = -1;
+            hr = pCoGetApartmentType(&apt, &qual);
+            CHECK(hr == CO_E_NOTINITIALIZED,
+                  "case3: expected CO_E_NOTINITIALIZED after SEH unwind (hr=%#lx apt=%d qual=%d)",
+                  (unsigned long)hr, apt, qual);
+
+            /* Re-drain re-pushed already-taken cookie node via GetDeviceID: idempotent no-op, no crash. */
+            GUID gid;
+            memset(&gid, 0, sizeof(gid));
+            hr = pGetDeviceID(&MY_DSDEVID_DefaultPlayback, &gid);
+            CHECK(hr == DS_OK, "case3: post-SEH GetDeviceID hr=%#lx", (unsigned long)hr);
+
+            /* Verify TearOff<IUnknown, DSound>::Release() -> DSound::iface_down_slow() drains cleanly. */
+            IDirectSound8 *ds_unk = NULL;
+            hr = pDirectSoundCreate8(NULL, &ds_unk, NULL);
+            CHECK(hr == DS_OK && ds_unk != NULL, "case3: second DirectSoundCreate8 hr=%#lx", (unsigned long)hr);
+            if (hr == DS_OK && ds_unk) {
+                IUnknown *unk = NULL;
+                hr = IDirectSound8_QueryInterface(ds_unk, &MY_IID_IUnknown, (void **)&unk);
+                CHECK(hr == S_OK && unk != NULL, "case3: QI IUnknown hr=%#lx", (unsigned long)hr);
+                IDirectSound8_Release(ds_unk);
+                apt = -1; qual = -1;
+                hr = pCoGetApartmentType(&apt, &qual);
+                CHECK(hr == S_OK && apt == MY_APTTYPE_MTA && qual == MY_APTTYPEQUALIFIER_IMPLICIT_MTA,
+                      "case3: MTA should stay alive while IUnknown tear-off ref is held (hr=%#lx)", (unsigned long)hr);
+                if (unk) IUnknown_Release(unk);
+                apt = -1; qual = -1;
+                hr = pCoGetApartmentType(&apt, &qual);
+                CHECK(hr == CO_E_NOTINITIALIZED,
+                      "case3: TearOff<IUnknown, DSound>::Release did not drain MTA (hr=%#lx apt=%d qual=%d)",
+                      (unsigned long)hr, apt, qual);
+            }
+        }
+        if (veh) RemoveVectoredExceptionHandler(veh);
     }
 
     CloseHandle(g_ev_in_mixer);

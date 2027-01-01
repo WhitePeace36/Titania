@@ -940,7 +940,6 @@ public:
     }
     ~DSound()
     {
-        ds_drain_retired_mta_cookies();
         void *cookie = mta_cookie;
         mta_cookie = nullptr;
         auto drop_mta = [](void *c) {
@@ -964,12 +963,9 @@ public:
             dev->release();
         }
         if (node) {
-            {
-                tt::NoStop ns;
-                undo_mta.end();
-                ds_retire_mta_cookie_push(node);
-            }
-            ds_drain_retired_mta_cookies();
+            tt::NoStop ns;
+            undo_mta.end();
+            ds_retire_mta_cookie_push(node);
         } else {
             undo_mta_oom.end();
             drop_mta(cookie);
