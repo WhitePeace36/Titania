@@ -13,7 +13,7 @@
 
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
 
-static bool probe_sd_hdr(const SD_ *sd, BYTE *rev, WORD *ctrl, void *parts[4])
+[[gnu::noinline]] static WINAPI bool probe_sd_hdr(const SD_ *sd, BYTE *rev, WORD *ctrl, void *parts[4])
 {
     BYTE hdr[4];
     if (!sd || !tt_peek_copy(hdr, sd, 4)) return false;
@@ -39,7 +39,7 @@ void tt_sec::sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, vo
     probe_sd_hdr(sd, &rev, &ctrl, p);
     if (owner) *owner = p[0]; if (group) *group = p[1]; if (sacl) *sacl = p[2]; if (dacl) *dacl = p[3];
 }
-static BOOL sd_put_acl_part(BOOL *present, BOOL pres, void **out, void *val, BOOL *defaulted, BOOL def)
+[[gnu::noinline]] static WINAPI BOOL sd_put_acl_part(BOOL *present, BOOL pres, void **out, void *val, BOOL *defaulted, BOOL def)
 {
     if (!tt_mem_writable(present, sizeof *present) || !tt_mem_writable(defaulted, sizeof *defaulted) ||
         (pres && !tt_mem_writable(out, sizeof *out))) {

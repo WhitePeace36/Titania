@@ -5856,7 +5856,7 @@ static NTSTATUS thread_languages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
     WORD l = tt_GetThreadUILanguage();
     return ui_languages(f, THREAD_FLAGS, num, buf, size, &l, 1);
 }
-static WINAPI TT_NOSP BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
+static WINAPI BOOL tt_GetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
 {
     if (buf && size && !*size) { NTSTATUS st = thread_languages(f, num, nullptr, size); return ui_result(st ? st : (NTSTATUS)0xC0000023); }
     return ui_result(thread_languages(f, num, buf, size));
@@ -5877,7 +5877,7 @@ static WINAPI BOOL tt_GetProcessPreferredUILanguages(DWORD f, ULONG *num, WCHAR 
 }
 static WINAPI TT_NOSP NTSTATUS tt_RtlGetSystemPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME | MUI_MACHINE_LANGUAGE_SETTINGS, num, buf, size, &l, 1); }
 static WINAPI TT_NOSP NTSTATUS tt_RtlGetUserPreferredUILanguages(DWORD f, ULONG unk, ULONG *num, WCHAR *buf, ULONG *size) { (void)unk; WORD l = ui_langid(); return ui_languages(f, MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME, num, buf, size, &l, 1); }
-static WINAPI TT_NOSP NTSTATUS tt_RtlGetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
+static WINAPI NTSTATUS tt_RtlGetThreadPreferredUILanguages(DWORD f, ULONG *num, WCHAR *buf, ULONG *size)
 {
     if (buf && size && !*size) { NTSTATUS st = thread_languages(f, num, nullptr, size); return st ? st : (NTSTATUS)0xC0000023; }
     return thread_languages(f, num, buf, size);
@@ -8384,7 +8384,7 @@ static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE recipient, const
 }
 static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { return power_unregister(h, false); }
 /* flags: DEVICE_NOTIFY_WINDOW_HANDLE 0, DEVICE_NOTIFY_CALLBACK 2 (recipient: DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) */
-static WINAPI TT_NOSP HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags)
+static WINAPI HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags)
 {
     if ((flags != 0 && flags != 2) || (flags == 2 && !recipient)) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     tt_power_subscribe sub;

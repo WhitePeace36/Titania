@@ -99,7 +99,7 @@ static inline WCHAR upcase_w(WCHAR c)
     return tt_upcase16(c);
 }
 
-static bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS *st)
+[[gnu::noinline]] static WINAPI bool probe_acl_snap(const ACL_ *acl, bool write, ACL_ *hdr_out, NTSTATUS *st)
 {
     if (!acl) { *st = ST_INVALID_ACL; return false; }
     if (write ? !tt_probe_write_range((void *)acl, sizeof(ACL_), st)

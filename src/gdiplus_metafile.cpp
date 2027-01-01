@@ -2365,7 +2365,7 @@ static void unwind_enumerate(void *p)
     __atomic_sub_fetch(&b->busy, 1, __ATOMIC_ACQ_REL);
     tt_heap_free(bits);
 }
-static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
+[[gnu::noinline]] static WINAPI GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT count, const GpRectF *src, INT unit, EnumProc cb, void *user, const GpImageAttributes *ia)
 {
     tt_undo_left();
     static tt::FiberVal<int> play_depth;

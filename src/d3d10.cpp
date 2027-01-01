@@ -1089,7 +1089,7 @@ struct ShaderView final : VarMixin<ID3D10EffectShaderVariable_> {
 struct BlendView final : VarMixin<ID3D10EffectBlendVariable_> {
     BlendView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
     HRESULT WINAPI GetBlendState(UINT index, void **s) override;
-    HRESULT WINAPI TT_NOSP GetBackingStore(UINT index, void *d) override;
+    HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
 };
 struct DsView final : VarMixin<ID3D10EffectDepthStencilVariable_> {
     DsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
@@ -2795,7 +2795,7 @@ static WINAPI void apply_sampler_dyn(const EffectImpl *fx, size_t pos, D3D10_SAM
     }
 }
 
-HRESULT WINAPI TT_NOSP BlendView::GetBackingStore(UINT idx, void *out)
+HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
     if (!out) return E_INVALIDARG;

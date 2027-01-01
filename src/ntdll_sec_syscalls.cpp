@@ -631,7 +631,7 @@ void *nt_heap_alloc(SIZE_T bytes)
 }
 
 /* the header, read once, of an ACL that is valid and readable as far as it says */
-bool acl_header(const ACL_ *acl, ACL_ &hdr, NTSTATUS *pst)
+[[gnu::noinline]] WINAPI bool acl_header(const ACL_ *acl, ACL_ &hdr, NTSTATUS *pst)
 {
     if (!tt_probe_read_range(acl, sizeof hdr, pst)) return false;
     if (!tt_peek_copy(&hdr, acl, sizeof hdr)) {

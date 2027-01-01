@@ -29750,16 +29750,13 @@ src/ntdll_sec_syscalls.cpp             ^test_h76_p1_perf_1440\b
 src/security_aclapi.cpp                ^test_h76_p1_perf_1440\b
 src/combase_winrt_co_ext.cpp           ^test_h76_p1_perf_1440\b
 src/mfplat.cpp                         ^test_h76_p1_perf_1440\b
-src/mf_ext_asf.cpp                     ^test_h76_p1_perf_1440\b
 src/kernel32_ext.cpp                   ^test_h76_p1_perf_1440\b
 src/kernel32_nls_cal_ext.cpp           ^test_h76_p1_perf_1440\b
 src/gdi_opm_icm_dpi.cpp                ^test_h76_p1_perf_1440\b
 src/gdiplus_metafile.cpp               ^test_h76_p1_perf_1440\b
 src/gdiplus_draw.cpp                   ^test_h76_p1_perf_1440\b
-src/propsys.cpp                        ^test_h76_p1_perf_1440\b
 src/iphlpapi.cpp                       ^test_h76_p1_perf_1440\b
 src/nsi.cpp                            ^test_h76_p1_perf_1440\b
-src/rpc_rt.cpp                         ^test_h76_p1_perf_1440\b
 src/http.cpp                           ^test_h76_p1_perf_1440\b
 src/kernel32_sysinfo.cpp               ^test_h76_p1_perf_1440\b
 src/process_env.cpp                    ^test_h76_p1_perf_1440\b
