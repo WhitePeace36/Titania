@@ -4,6 +4,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/byte_lock.h"
 #include "util/try_alloc.h"
 #include "util/win_id.h"
@@ -135,7 +136,7 @@ void tt_user32::update_pointer_mode(void)
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor; so is a clip to one
      * pixel (SDL's relative mouse mode), the cursor cannot move. Warp-initiated locks stay separate from clip locks so
      * ClipCursor(NULL) always releases a clip-initiated lock even while the cursor remains hidden (e.g. in-engine cursor). */
-    tt::ScopedLock apply_lock(pointer_mode_apply_lock);
+    tt::SysvScopedLock apply_lock(pointer_mode_apply_lock);
     bool wl_locked = false;
     for (int pass = 0; pass < 8; pass++) {
         RECT cr;
@@ -143,7 +144,7 @@ void tt_user32::update_pointer_mode(void)
         HWND act;
         uint64_t gen;
         {
-            tt::ScopedLock il(input_state_lock);
+            tt::SysvScopedLock il(input_state_lock);
             hidden = cursor_hidden();
             act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
             if (!hidden || !act) lock_from_warp = false;
@@ -187,7 +188,7 @@ void tt_user32::update_pointer_mode(void)
         POINT cur = {};
         if (!lock) {
             {
-                tt::ScopedLock il(input_state_lock);
+                tt::SysvScopedLock il(input_state_lock);
                 if (pm_gen != gen) stale = true;
                 else {
                     need_unlock = pointer_locked || wl_locked;
@@ -208,7 +209,7 @@ void tt_user32::update_pointer_mode(void)
                 }
                 bool late_move = false;
                 {
-                    tt::ScopedLock il(input_state_lock);
+                    tt::SysvScopedLock il(input_state_lock);
                     if (pm_gen != gen) stale = true;
                     else {
                         if (!moved && pointer_locked && locked_moved) { late_move = true; cur = cursor_pos_get(); }
@@ -224,7 +225,7 @@ void tt_user32::update_pointer_mode(void)
                 wl_locked = false;
             } else {
                 {
-                    tt::ScopedLock il(input_state_lock);
+                    tt::SysvScopedLock il(input_state_lock);
                     if (pm_gen != gen) stale = true;
                     else set_pointer_locked(false);
                 }
@@ -235,7 +236,7 @@ void tt_user32::update_pointer_mode(void)
         }
         bool converged = false;
         {
-            tt::ScopedLock il(input_state_lock);
+            tt::SysvScopedLock il(input_state_lock);
             if (pm_gen == gen &&
                 __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == act &&
                 cursor_hidden() == hidden &&
@@ -269,7 +270,7 @@ void tt_user32::update_pointer_mode(void)
     if (wl_locked) {
         bool still_locked;
         {
-            tt::ScopedLock il(input_state_lock);
+            tt::SysvScopedLock il(input_state_lock);
             still_locked = pointer_locked;
         }
         if (!still_locked) tt_wl_pointer_unlock_nowarp();
@@ -290,7 +291,7 @@ bool tt_user_deactivation_waits(HWND h)
 void tt_user_dinput_exclusive_mouse(bool on)
 {
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         dinput_exclusive_mouse = on;
         pointer_mode_cache_invalidate_locked();
     }
@@ -300,7 +301,7 @@ void tt_user_dinput_exclusive_mouse(bool on)
 void tt_user_dinput_exclusive_mouse_lost(HWND h)
 {
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         dinput_exclusive_mouse = false;
         pointer_mode_cache_invalidate_locked();
     }
@@ -573,7 +574,7 @@ static WINAPI __attribute__((noinline, cold)) HANDLE thread_hkl_get_slow(uint64_
 {
     HANDLE found = nullptr;
     {
-        tt::ScopedLock g(thread_hkl_lock);
+        tt::SysvScopedLock g(thread_hkl_lock);
         for (const auto &e : thread_hkls) if (e.first == ser) { found = e.second; break; }
     }
     if (found && !tt_kbd_exists_raw(found) && !tt_imm_is_installed_hkl(found)) found = nullptr;
@@ -602,7 +603,7 @@ void tt_user32::kbd_thread_exit(tt_thread *t)
 {
     if (!t || !__atomic_load_n(&thread_hkls_n, __ATOMIC_ACQUIRE)) return;
     uint64_t ser = t->serial;
-    tt::ScopedLock g(thread_hkl_lock);
+    tt::SysvScopedLock g(thread_hkl_lock);
     for (size_t i = 0; i < thread_hkls.size(); i++) {
         if (thread_hkls[i].first == ser) {
             thread_hkls[i] = thread_hkls.back();
@@ -614,7 +615,7 @@ void tt_user32::kbd_thread_exit(tt_thread *t)
 }
 static WINAPI __attribute__((noinline)) void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
 {
-    tt::ScopedLock g(thread_hkl_lock);
+    tt::SysvScopedLock g(thread_hkl_lock);
     if (for_process) {
         thread_hkls.clear();
         __atomic_store_n(&thread_hkls_n, (size_t)0, __ATOMIC_RELEASE);
@@ -658,7 +659,7 @@ void tt_user_on_keymap_changed(HANDLE old_active, HANDLE new_active, const HANDL
     uint64_t fser = (f && f->thread) ? f->thread->serial : 0;
     HANDLE focus_prev = old_active, focus_now = new_active;
     {
-        tt::ScopedLock g(thread_hkl_lock);
+        tt::SysvScopedLock g(thread_hkl_lock);
         if (fser) {
             for (const auto &e : thread_hkls)
                 if (e.first == fser) { focus_prev = e.second; break; }
@@ -720,7 +721,7 @@ static WINAPI __attribute__((noinline)) int kbd_list_effective(int n, HANDLE *ou
     if (raw_n > 0 && !eff.p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     int eff_n = 0;
     {
-        tt::ScopedLock g(thread_hkl_lock);
+        tt::SysvScopedLock g(thread_hkl_lock);
         for (int i = 0; i < raw_n; i++) {
             HANDLE h = raw[i];
             for (const auto &p : kbd_replaced) {
@@ -799,7 +800,7 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
     HANDLE h = tt_kbd_load(n, (activate && for_proc) ? f : (f & ~0x1u));
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     {
-        tt::ScopedLock g(thread_hkl_lock);
+        tt::SysvScopedLock g(thread_hkl_lock);
         kbd_replaced.erase(std::remove_if(kbd_replaced.begin(), kbd_replaced.end(), [&](const auto &e) {
             return e.first == h;
         }), kbd_replaced.end());
@@ -852,7 +853,7 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
         int raw_n = kbd_list_raw_all(raw_sbo, 32, raw_ov, &raw);
         bool still_present = false;
         for (int i = 0; i < raw_n; i++) if (raw[i] == hkl) { still_present = true; break; }
-        tt::ScopedLock g(thread_hkl_lock);
+        tt::SysvScopedLock g(thread_hkl_lock);
         bool updated = false;
         for (auto it = kbd_replaced.begin(); it != kbd_replaced.end(); ) {
             if (it->second == hkl) {
@@ -887,7 +888,7 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
 {
     bool ok = tt_imm_unload_hkl(l) || tt_kbd_unload(l);
     if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock g(thread_hkl_lock);
+    tt::SysvScopedLock g(thread_hkl_lock);
     kbd_replaced.erase(std::remove_if(kbd_replaced.begin(), kbd_replaced.end(), [&](const auto &e) {
         return e.first == l || e.second == l;
     }), kbd_replaced.end());
@@ -1029,7 +1030,7 @@ static void shm_inp_atexit(void)
     uint64_t fg = __atomic_load_n(&t->fg_packed, __ATOMIC_ACQUIRE);
     if ((uint32_t)(fg >> 32) == me)
         __atomic_compare_exchange_n(&t->fg_packed, &fg, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-    tt::ScopedLock wl(shm_watch_lock);
+    tt::SysvScopedLock wl(shm_watch_lock);
     if (my_watch_slot >= 0) {
         uint64_t bit = 1ull << my_watch_slot;
         for (int k = 0; k < SHM_WATCH_KINDS; k++)
@@ -1168,7 +1169,7 @@ static void shm_clip_write(bool active, const RECT &r, uint32_t only_if_owner = 
 {
     shm_input_state *t = shm_inp_get();
     if (!t) return;
-    tt::ScopedLock cl(shm_clip_write_lock);
+    tt::SysvScopedLock cl(shm_clip_write_lock);
     uint32_t my_pid = tt_self_pid();
     bool locked = shm_pid_lock_acquire(&t->clip_lock_pid, my_pid);
     if (locked) {
@@ -1229,7 +1230,7 @@ static void shm_clip_sync_local(void)
     bool shm_ca = false;
     RECT shm_cr = {};
     if (!shm_clip_read(&shm_ca, &shm_cr)) return;
-    tt::ScopedLock il(input_state_lock);
+    tt::SysvScopedLock il(input_state_lock);
     bool clip_diff = (clip_active != shm_ca) || (shm_ca && memcmp(&clip_rect, &shm_cr, sizeof shm_cr) != 0);
     clip_active = shm_ca;
     if (shm_ca) {
@@ -1275,7 +1276,7 @@ static POINT shm_cur_sync_local(void)
     LONG x = (LONG)(int32_t)(uint32_t)packed;
     LONG y = (LONG)(int32_t)(uint32_t)(packed >> 32);
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         vcur_x = (double)x; vcur_y = (double)y;
         cursor_pos_store(x, y);
         __atomic_store_n(&local_cur_seq, s, __ATOMIC_RELEASE);
@@ -1327,7 +1328,7 @@ bool tt_shm_tray_token_publish(const char *tok, size_t len, int64_t until_ns)
     if (!tok || len == 0 || len >= sizeof(((shm_input_state *)0)->tray_tok)) return false;
     shm_input_state *t = shm_inp_get();
     if (!t) return false;
-    tt::ScopedLock tl(shm_tray_tok_lock);
+    tt::SysvScopedLock tl(shm_tray_tok_lock);
     uint32_t my_pid = tt_self_pid();
     bool locked = shm_pid_lock_acquire(&t->tray_tok_lock_pid, my_pid);
     if (locked) {
@@ -1446,7 +1447,7 @@ void tt_shm_watch_set(int kind, bool on)
     shm_input_state *t = shm_inp_get();
     if (!t) return;
     uint32_t bitflag = 1u << kind;
-    tt::ScopedLock wl(shm_watch_lock);
+    tt::SysvScopedLock wl(shm_watch_lock);
     bool was = (my_watch_flags & bitflag) != 0;
     if (was == on) return;
     uint32_t me = tt_self_pid();
@@ -1712,7 +1713,7 @@ void tt_user_set_cursor_pos_hint(int x, int y)
     }
     LONG cx, cy;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         vcur_x = wx;
         vcur_y = wy;
         clamp_clip();
@@ -1741,7 +1742,7 @@ static tt_window *cursor_root(POINT pt, bool geom_only)
     bool locked;
     tt_window *pw;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         locked = pointer_locked;
         pw = pointer_window;
     }
@@ -1771,7 +1772,7 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo, uint32_t tc
     bool was_locked, moved;
     tt_window *pw;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         if (have_shm_clip) {
             bool clip_diff = (clip_active != shm_ca) || (shm_ca && memcmp(&clip_rect, &shm_cr, sizeof shm_cr) != 0);
             clip_active = shm_ca;
@@ -1823,7 +1824,7 @@ static BOOL set_cursor_pos_impl(int x, int y, RECT v, uint32_t topo, uint32_t tc
         if (hidden && act) {
             bool engage = false;
             {
-                tt::ScopedLock il(input_state_lock);
+                tt::SysvScopedLock il(input_state_lock);
                 act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
                 hidden = cursor_hidden();
                 if (!pointer_locked && hidden && act) {
@@ -1954,7 +1955,7 @@ static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
         tt_window *pw = nullptr;
         shm_cur_sync_local(); /* sync cross-process cursor before clamping so an already-in-bounds cursor is preserved */
         {
-            tt::ScopedLock il(input_state_lock);
+            tt::SysvScopedLock il(input_state_lock);
             changed = !clip_active || memcmp(&clip_rect, &c, sizeof c) != 0;
             clip_rect = c; clip_active = true;
             if (changed) pointer_mode_cache_invalidate_locked();
@@ -1992,7 +1993,7 @@ static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
         HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
         bool skip_mode = false;
         {
-            tt::ScopedLock il(input_state_lock);
+            tt::SysvScopedLock il(input_state_lock);
             changed = clip_active || lock_from_warp;
             clip_active = false;
             lock_from_warp = false;
@@ -2016,7 +2017,7 @@ static WINAPI __attribute__((noinline)) BOOL clip_cursor_slow(const RECT *r)
     bool was_locked = false;
     tt_window *pw = nullptr;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
             old = cursor_pos_get();
             clamp_clip();
@@ -2127,7 +2128,7 @@ void tt_user32::clip_cursor_reset(void)
 {
     bool had = false;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         if (clip_active) {
             clip_active = false;
             pointer_mode_cache_invalidate_locked();
@@ -2143,7 +2144,7 @@ void tt_user32::clip_cursor_reset(void)
 void tt_user32::clip_cursor_reset_owned(void)
 {
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         if (clip_active) {
             clip_active = false;
             pointer_mode_cache_invalidate_locked();
@@ -2156,7 +2157,7 @@ static WINAPI __attribute__((noinline)) BOOL get_clip_cursor_slow(RECT *r, bool 
     bool ca = false;
     RECT cr = {};
     if (!have_shm) {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         ca = clip_active;
         cr = clip_rect;
     }
@@ -2270,7 +2271,7 @@ static bool queue_owns_cursor(DWORD tid)
     if (tt_xembed_pointer_inside()) return true;
     tt_window *pw = nullptr;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         pw = pointer_window;
     }
     if (pw && !pw->destroyed && pw->thread && same_input_queue(tid, (DWORD)pw->thread->tid)) return true;
@@ -2284,7 +2285,7 @@ void tt_user32::cursor_on_attach(DWORD from, DWORD to)
     tid_list_sbo tids(to);
     bool has_from = false;
     for (DWORD x : tids) if (x == from) { has_from = true; break; }
-    tt::ScopedLock cl(cursor_state_lock);
+    tt::SysvScopedLock cl(cursor_state_lock);
     HCURSOR fc = DEFAULT_THREAD_CURSOR;
     uint64_t fg = 0;
     bool fset = false;
@@ -2310,13 +2311,13 @@ void tt_user32::cursor_thread_exit(DWORD tid)
 {
     if (!tid) return;
     if (tls_cursor_tid == tid) { tls_cursor_tid = 0; tls_cursor_apply_epoch = 0; }
-    tt::ScopedLock cl(cursor_state_lock);
+    tt::SysvScopedLock cl(cursor_state_lock);
     thread_cursors.erase(tid);
 }
 HCURSOR tt_current_cursor(uint64_t *gen)
 {
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
-    tt::ScopedLock cl(cursor_state_lock);
+    tt::SysvScopedLock cl(cursor_state_lock);
     thread_cursor_state *s = find_tcs_locked(tid, false);
     HCURSOR c = s ? s->cursor : DEFAULT_THREAD_CURSOR;
     *gen = s ? s->gen : 0;
@@ -2339,7 +2340,7 @@ static __attribute__((noinline, cold)) void log_cursor_change(HCURSOR c, int sho
 static void cursor_reapply_run(void *)
 {
     {
-        tt::ScopedLock lk(cursor_apply_lock);
+        tt::SysvScopedLock lk(cursor_apply_lock);
         cursor_applied = (HCURSOR)(intptr_t)-1;
         cursor_applied_gen = 0;
         cursor_applied_epoch = 0;
@@ -2353,7 +2354,7 @@ void tt_user_cursor_reapply(void)
     /* on a window thread of ours, not racing its SetCursor (review 104b R4) */
     tt_window *w;
     {
-        tt::ScopedLock il(input_state_lock);
+        tt::SysvScopedLock il(input_state_lock);
         w = pointer_window;
     }
     if (!w) w = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED));
@@ -2363,7 +2364,7 @@ static int queue_show_count_for(DWORD tid)
 {
     tid_list_sbo tids(tid);
     int total = 0;
-    tt::ScopedLock cl(cursor_state_lock);
+    tt::SysvScopedLock cl(cursor_state_lock);
     for (DWORD x : tids) {
         if (thread_cursor_state *s = find_tcs_locked(x, false)) total += s->show_delta;
     }
@@ -2378,7 +2379,7 @@ void tt_user32::sync_queue_cursor_state(DWORD tid)
     HCURSOR tc = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
     bool has_tc = false;
     {
-        tt::ScopedLock cl(cursor_state_lock);
+        tt::SysvScopedLock cl(cursor_state_lock);
         if (thread_cursor_state *s = find_tcs_locked(tid, false); s && s->cursor_set) {
             tc = s->cursor;
             has_tc = true;
@@ -2393,7 +2394,7 @@ static HCURSOR set_cursor_apply(HCURSOR c, bool reapply, uint32_t *out_apply_ep,
     uint32_t apply_ep = 0;
     bool visible = false;
     {
-        tt::ScopedLock lk(cursor_apply_lock);
+        tt::SysvScopedLock lk(cursor_apply_lock);
         o = __atomic_load_n(&current_cursor, __ATOMIC_ACQUIRE);
         if (reapply) {
             c = o;
@@ -2464,7 +2465,7 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
         int total = 0;
         uint32_t ep;
         {
-            tt::ScopedLock cl(cursor_state_lock);
+            tt::SysvScopedLock cl(cursor_state_lock);
             for (DWORD x : tids) {
                 if (thread_cursor_state *s = find_tcs_locked(x, true)) {
                     s->cursor = c;
@@ -2506,7 +2507,7 @@ static WINAPI __attribute__((noinline)) HCURSOR set_cursor_slow(HCURSOR c)
     uint64_t prev_gen = 0;
     uint32_t ep;
     {
-        tt::ScopedLock cl(cursor_state_lock);
+        tt::SysvScopedLock cl(cursor_state_lock);
         if (thread_cursor_state *s = find_tcs_locked(tid, false)) { prev = s->cursor; prev_gen = s->gen; }
         if (!is_sys && !live_gen && c != prev) {
             cl.unlock();
@@ -2555,7 +2556,7 @@ static WINAPI __attribute__((noinline, cold)) HCURSOR get_cursor_slow(void)
     HCURSOR c;
     uint32_t ep;
     {
-        tt::ScopedLock cl(cursor_state_lock);
+        tt::SysvScopedLock cl(cursor_state_lock);
         thread_cursor_state *s = find_tcs_locked(tid, false);
         c = s ? s->cursor : DEFAULT_THREAD_CURSOR;
         ep = __atomic_load_n(&g_cursor_shared_epoch, __ATOMIC_RELAXED);
@@ -2585,7 +2586,7 @@ static WINAPI int tt_ShowCursor(BOOL show)
     int delta = show ? 1 : -1;
     int total = 0;
     {
-        tt::ScopedLock cl(cursor_state_lock);
+        tt::SysvScopedLock cl(cursor_state_lock);
         if (thread_cursor_state *me = find_tcs_locked(tid, true))
             me->show_delta += delta;
         for (DWORD x : tids) {
@@ -2971,7 +2972,7 @@ static uint32_t mmove_count;  /* number of valid points in ring (0..MMOVE_RING) 
 void tt_user32::mouse_move_record(LONG x, LONG y, ULONG_PTR extra)
 {
     DWORD t = msg_time();
-    tt::ScopedLock ml(mmove_lock);
+    tt::SysvScopedLock ml(mmove_lock);
     mmove_ring[mmove_head] = { (int)x, (int)y, t, extra };
     mmove_head = (mmove_head + 1u) % MMOVE_RING;
     if (mmove_count < MMOVE_RING) mmove_count++;
@@ -3013,7 +3014,7 @@ static WINAPI int tt_GetMouseMovePointsEx(UINT cbSize, MOUSEMOVEPOINT_ *lppt, MO
     MOUSEMOVEPOINT_ snap[MMOVE_RING];
     uint32_t cnt = 0;
     {
-        tt::ScopedLock ml(mmove_lock);
+        tt::SysvScopedLock ml(mmove_lock);
         if (mmove_count == 0) {
             POINT cur = cursor_pos_get();
             mmove_ring[0] = { (int)cur.x, (int)cur.y, msg_time(), 0 };

@@ -638,8 +638,8 @@ static WINAPI UINT tt_GetEnhMetaFilePixelFormat(HANDLE hemf, UINT cbBuffer, void
     EMH_ hdr = {};
     if (!pGh || !pGh(hemf, sizeof hdr, &hdr)) return (UINT)-1;
     if (hdr.cbPixelFormat == 0) return 0;
-    if (ppfd && cbBuffer >= hdr.cbPixelFormat && tt_mem_writable(ppfd, hdr.cbPixelFormat))
-        memset(ppfd, 0, hdr.cbPixelFormat);
+    if (ppfd && cbBuffer >= hdr.cbPixelFormat)
+        (void)tt_poke_zero(ppfd, hdr.cbPixelFormat);
     return hdr.cbPixelFormat;
 }
 
@@ -694,11 +694,12 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
     /* Windows takes any dmSize from the end of dmDriverExtra on (40) and answers a DEVMODEW cut at the same field:
      * dmSize grows by the 32 extra bytes of each name present (Wine gdi32:dc test_GdiConvertToDevmodeW) */
     const size_t min_a = offsetof(DEVMODEA_, dmFields), form_end = offsetof(DEVMODEA_, dmFormName) + 32;
-    if (!a || !tt_mem_readable(a, min_a)) return nullptr;
-    const WORD size_a = a->dmSize, extra = a->dmDriverExtra;   /* read once: another thread may change them after the checks */
+    DEVMODEA_ in_a = {};
+    if (!a || !tt_peek_copy(&in_a, a, min_a)) return nullptr;
+    const WORD size_a = in_a.dmSize, extra = in_a.dmDriverExtra;
     if (size_a < min_a) return nullptr;
     size_t avail = std::min<size_t>(size_a, sizeof(DEVMODEA_));
-    if (!tt_mem_readable(a, avail)) return nullptr;
+    if (avail > min_a && !tt_peek_copy((char *)&in_a + min_a, (const char *)a + min_a, avail - min_a)) return nullptr;
     typedef HANDLE (WINAPI *gph_t)(void);
     typedef void *(WINAPI *ha_t)(HANDLE, DWORD, SIZE_T);
     static void *s1, *s2;
@@ -710,22 +711,22 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
     size_t total = std::max(wsize, sizeof(DEVMODEW_)) + extra;
     DEVMODEW_ *w = (DEVMODEW_ *)pHa(pGph(), 8 /* HEAP_ZERO_MEMORY */, total);
     if (!w) return nullptr;
-    std::u16string dev = acp_to_u16(std::string(a->dmDeviceName, strnlen(a->dmDeviceName, 32)).c_str());
+    std::u16string dev = acp_to_u16(std::string(in_a.dmDeviceName, strnlen(in_a.dmDeviceName, 32)).c_str());
     size_t dc = std::min(dev.size(), (size_t)31);
     if (dc) memcpy(w->dmDeviceName, dev.data(), dc * sizeof(WCHAR));
     /* the fields between the two names have the same layout in both: copy what dmSize covers */
-    memcpy(&w->dmSpecVersion, &a->dmSpecVersion, std::min(avail, (size_t)offsetof(DEVMODEA_, dmFormName)) - 32);
+    memcpy(&w->dmSpecVersion, &in_a.dmSpecVersion, std::min(avail, (size_t)offsetof(DEVMODEA_, dmFormName)) - 32);
     w->dmSize = (WORD)wsize; w->dmDriverExtra = extra;
     if (avail >= form_end) {
-        if (a->dmFields & 0x10000 /* DM_FORMNAME */) {
-            std::u16string fm = acp_to_u16(std::string(a->dmFormName, strnlen(a->dmFormName, 32)).c_str());
+        if (in_a.dmFields & 0x10000 /* DM_FORMNAME */) {
+            std::u16string fm = acp_to_u16(std::string(in_a.dmFormName, strnlen(in_a.dmFormName, 32)).c_str());
             size_t fc = std::min(fm.size(), (size_t)31);
             if (fc) memcpy(w->dmFormName, fm.data(), fc * sizeof(WCHAR));
         }
-        memcpy(&w->dmLogPixels, &a->dmLogPixels, avail - offsetof(DEVMODEA_, dmLogPixels));
+        memcpy(&w->dmLogPixels, &in_a.dmLogPixels, avail - offsetof(DEVMODEA_, dmLogPixels));
     }
-    if (extra && tt_mem_readable((const char *)a + size_a, extra))
-        memcpy((char *)w + wsize, (const char *)a + size_a, extra);   /* private data follows dmSize */
+    if (extra && !tt_peek_copy((char *)w + wsize, (const char *)a + size_a, extra))
+        memset((char *)w + wsize, 0, extra);   /* private data follows dmSize */
     return w;
 }
 
@@ -799,8 +800,8 @@ static WINAPI BOOL tt_GdiGetDevmodeForPage(HANDLE SpoolFileHandle, DWORD dwPageN
         if (it == spool_table.end()) return FALSE;
         dm = it->second->devmode_bytes.empty() ? nullptr : it->second->devmode_bytes.data();
     }
-    if (pCurrDM && tt_mem_writable(pCurrDM, sizeof(void *))) *pCurrDM = dm;
-    if (pLastDM && tt_mem_writable(pLastDM, sizeof(void *))) *pLastDM = dm;
+    if (pCurrDM) (void)tt_poke(pCurrDM, dm);
+    if (pLastDM) (void)tt_poke(pLastDM, dm);
     return TRUE;
 }
 
@@ -814,9 +815,9 @@ static WINAPI DWORD tt_GdiGetSpoolMessage(void *ptr, DWORD data2, void *ptr3, DW
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (data2 >= sizeof(DWORD)) {
-        DWORD zero = 0;
-        memcpy(ptr, &zero, sizeof zero);
+    if (data2 >= sizeof(DWORD) && !tt_poke((uint32_t *)ptr, 0u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
     }
     tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
     return 0;

@@ -781,9 +781,9 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case 0x024B /* WM_POINTERACTIVATE */: return 1 /* PA_ACTIVATE */;
     case 0x0317 /* WM_PRINT */: return defwndproc_print(h, w, wp, lp);
     case WM_WINDOWPOSCHANGING: {
-        if (w && lp && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
-            WINDOWPOS *pos = (WINDOWPOS *)lp;
-            if (!(pos->flags & SWP_NOSIZE) && !w->message_only &&
+        WINDOWPOS pos;
+        if (w && lp && tt_peek_copy(&pos, (const void *)lp, sizeof pos)) {
+            if (!(pos.flags & SWP_NOSIZE) && !w->message_only &&
                 ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
                 RECT maxr = monitor_rect(window_monitor(w));
                 if (w->parent && tt_is_child(w)) {
@@ -797,21 +797,21 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                                    default_min_track(w->style, w->exstyle, max_ins),
                                    { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) } };
                 send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
-                if (tt_window *w2 = tt_window_get(h); w2 && !w2->minimized && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
+                if (tt_window *w2 = tt_window_get(h); w2 && !w2->minimized && tt_peek_copy(&pos, (const void *)lp, sizeof pos)) {
                     tool_min_track(w2->style, w2->exstyle, &mmi.ptMinTrackSize);
-                    if (pos->cx > mmi.ptMaxTrackSize.x) pos->cx = mmi.ptMaxTrackSize.x;
-                    if (pos->cy > mmi.ptMaxTrackSize.y) pos->cy = mmi.ptMaxTrackSize.y;
-                    if (pos->cx < mmi.ptMinTrackSize.x) pos->cx = mmi.ptMinTrackSize.x;
-                    if (pos->cy < mmi.ptMinTrackSize.y) pos->cy = mmi.ptMinTrackSize.y;
+                    if (pos.cx > mmi.ptMaxTrackSize.x) pos.cx = mmi.ptMaxTrackSize.x;
+                    if (pos.cy > mmi.ptMaxTrackSize.y) pos.cy = mmi.ptMaxTrackSize.y;
+                    if (pos.cx < mmi.ptMinTrackSize.x) pos.cx = mmi.ptMinTrackSize.x;
+                    if (pos.cy < mmi.ptMinTrackSize.y) pos.cy = mmi.ptMinTrackSize.y;
+                    (void)tt_poke_copy((void *)lp, &pos, sizeof pos);
                 }
             }
         }
         return 0;
     }
     case WM_WINDOWPOSCHANGED: {
-        if (w && lp && tt_mem_readable((const void *)lp, sizeof(WINDOWPOS))) {
-            WINDOWPOS pos;
-            memcpy(&pos, (const void *)lp, sizeof pos);
+        WINDOWPOS pos;
+        if (w && lp && tt_peek_copy(&pos, (const void *)lp, sizeof pos)) {
             /* the client area's changes (SWP_NOCLIENTMOVE/SWP_NOCLIENTSIZE), as Windows: not the window's */
             if (!(pos.flags & 0x1000 /* SWP_NOCLIENTMOVE */)) {
                 LPARAM mv_lp = (LPARAM)(((w->rect.top + w->client.top) << 16) | ((w->rect.left + w->client.left) & 0xFFFF));

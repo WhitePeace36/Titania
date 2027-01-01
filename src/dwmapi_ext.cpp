@@ -199,12 +199,11 @@ static WINAPI LONG tt_DwmUnregisterThumbnail(HANDLE hThumbnailId)
     return DWM_S_OK;
 }
 
-static WINAPI LONG tt_DwmUpdateThumbnailProperties(HANDLE hThumbnailId, const DWM_THUMBNAIL_PROPERTIES_ *ptnProperties)
+static __attribute__((noinline)) LONG dwm_update_thumbnail_props_slow(HANDLE hThumbnailId, const DWM_THUMBNAIL_PROPERTIES_ *ptnProperties)
 {
-    if (!hThumbnailId || !ptnProperties || !tt_mem_readable(ptnProperties, sizeof(DWM_THUMBNAIL_PROPERTIES_)))
-        return DWM_E_INVALIDARG;
     DWM_THUMBNAIL_PROPERTIES_ in;
-    memcpy(&in, ptnProperties, sizeof in);
+    if (!tt_peek_copy(&in, ptnProperties, sizeof in))
+        return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
     auto it = thumbs.find(hThumbnailId);
     if (it == thumbs.end()) return DWM_E_INVALIDARG;
@@ -217,6 +216,12 @@ static WINAPI LONG tt_DwmUpdateThumbnailProperties(HANDLE hThumbnailId, const DW
     if (f & 0x08u /* DWM_TNP_VISIBLE */) dst.fVisible = in.fVisible;
     if (f & 0x10u /* DWM_TNP_SOURCECLIENTAREAONLY */) dst.fSourceClientAreaOnly = in.fSourceClientAreaOnly;
     return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmUpdateThumbnailProperties(HANDLE hThumbnailId, const DWM_THUMBNAIL_PROPERTIES_ *ptnProperties)
+{
+    if (!hThumbnailId || !ptnProperties) return DWM_E_INVALIDARG;
+    return dwm_update_thumbnail_props_slow(hThumbnailId, ptnProperties);
 }
 
 static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, const POINT *pptClient, DWORD dwSITFlags)
@@ -443,18 +448,17 @@ DWM_COLORIZATION_PARAMS_ g_dwm_color_params = { 0xFF336699u, 0xFF336699u, 50u, 1
 
 static WINAPI TT_NOSP LONG tt_DwmpGetColorizationParameters(DWM_COLORIZATION_PARAMS_ *params)
 {
-    if (!params || !tt_mem_writable(params, sizeof(*params))) return DWM_E_INVALIDARG;
+    if (!params) return DWM_E_INVALIDARG;
     DWM_COLORIZATION_PARAMS_ snap = tt::locked_copy(dwm_lock, g_dwm_color_params);
-    memcpy(params, &snap, sizeof snap);
+    if (!tt_poke_copy(params, &snap, sizeof snap)) return DWM_E_INVALIDARG;
     return DWM_S_OK;
 }
 
 static WINAPI TT_NOSP LONG tt_DwmpSetColorizationParameters(const DWM_COLORIZATION_PARAMS_ *params, UINT unknown)
 {
     (void)unknown;
-    if (!params || !tt_mem_readable(params, sizeof(*params))) return DWM_E_INVALIDARG;
     DWM_COLORIZATION_PARAMS_ in;
-    memcpy(&in, params, sizeof in);
+    if (!params || !tt_peek_copy(&in, params, sizeof in)) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
     g_dwm_color_params = in;
     return DWM_S_OK;
@@ -462,8 +466,7 @@ static WINAPI TT_NOSP LONG tt_DwmpSetColorizationParameters(const DWM_COLORIZATI
 
 static WINAPI LONG tt_DwmpDxgiIsThreadDesktopComposited(BOOL *pfIsComposited)
 {
-    if (!pfIsComposited || !tt_mem_writable(pfIsComposited, sizeof(BOOL))) return DWM_E_INVALIDARG;
-    *pfIsComposited = TRUE;
+    if (!pfIsComposited || !tt_poke((uint32_t *)pfIsComposited, (uint32_t)TRUE)) return DWM_E_INVALIDARG;
     return DWM_S_OK;
 }
 

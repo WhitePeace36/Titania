@@ -369,18 +369,19 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncOpBool) {
-            AddRef(); *out = static_cast<IAsyncOpBool_ *>(this); return S_OK;
-        }
-        if (g == IID_IAsyncInfo) {
-            AddRef(); *out = static_cast<IAsyncInfo_ *>(&info); return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncOpBool)
+            iface = static_cast<IAsyncOpBool_ *>(this);
+        else if (g == IID_IAsyncInfo)
+            iface = static_cast<IAsyncInfo_ *>(&info);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
@@ -517,18 +518,19 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncOpProgBuf) {
-            AddRef(); *out = static_cast<IAsyncOpProgBuf_ *>(this); return S_OK;
-        }
-        if (g == IID_IAsyncInfo) {
-            AddRef(); *out = static_cast<IAsyncInfo_ *>(&info); return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncOpProgBuf)
+            iface = static_cast<IAsyncOpProgBuf_ *>(this);
+        else if (g == IID_IAsyncInfo)
+            iface = static_cast<IAsyncInfo_ *>(&info);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
@@ -710,18 +712,19 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncOpProgU32) {
-            AddRef(); *out = static_cast<IAsyncOpProgU32_ *>(this); return S_OK;
-        }
-        if (g == IID_IAsyncInfo) {
-            AddRef(); *out = static_cast<IAsyncInfo_ *>(&info); return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncOpProgU32)
+            iface = static_cast<IAsyncOpProgU32_ *>(this);
+        else if (g == IID_IAsyncInfo)
+            iface = static_cast<IAsyncInfo_ *>(&info);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
@@ -927,18 +930,19 @@ struct PositionedInputStream final : IInputStream_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IInputStream) {
-            AddRef(); *out = static_cast<IInputStream_ *>(this); return S_OK;
-        }
-        if (g == IID_IClosable) {
-            AddRef(); *out = static_cast<IClosable_ *>(&closable); return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IInputStream)
+            iface = static_cast<IInputStream_ *>(this);
+        else if (g == IID_IClosable)
+            iface = static_cast<IClosable_ *>(&closable);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
@@ -1078,18 +1082,19 @@ struct PositionedOutputStream final : IOutputStream_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IOutputStream) {
-            AddRef(); *out = static_cast<IOutputStream_ *>(this); return S_OK;
-        }
-        if (g == IID_IClosable) {
-            AddRef(); *out = static_cast<IClosable_ *>(&closable); return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IOutputStream)
+            iface = static_cast<IOutputStream_ *>(this);
+        else if (g == IID_IClosable)
+            iface = static_cast<IClosable_ *>(&closable);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
@@ -1378,18 +1383,20 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IRandomAccessStream) {
-            AddRef(); *out = static_cast<IRandomAccessStream_ *>(this); return S_OK;
-        }
-        if (g == IID_IInputStream) { AddRef(); *out = static_cast<IInputStream_ *>(&input); return S_OK; }
-        if (g == IID_IOutputStream) { AddRef(); *out = static_cast<IOutputStream_ *>(&output); return S_OK; }
-        if (g == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&closable); return S_OK; }
-        return E_NOINTERFACE;
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IRandomAccessStream)
+            iface = static_cast<IRandomAccessStream_ *>(this);
+        else if (g == IID_IInputStream) iface = static_cast<IInputStream_ *>(&input);
+        else if (g == IID_IOutputStream) iface = static_cast<IOutputStream_ *>(&output);
+        else if (g == IID_IClosable) iface = static_cast<IClosable_ *>(&closable);
+        else return E_NOINTERFACE;
+        AddRef();
+        if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+        return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
     ULONG WINAPI Release() override
@@ -1822,12 +1829,16 @@ struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
     ~SyncCompletedWaiter() { if (ev) K32(CloseHandle, BOOL, HANDLE)(ev); }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
-        if (g == IID_IUnknown || g == IID_IAgileObject) { AddRef(); *out = this; return S_OK; }
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IAgileObject) {
+            void *iface = this;
+            AddRef();
+            if (!tt_poke(out, iface)) { Release(); return E_POINTER; }
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)(refs.fetch_add(1, std::memory_order_acq_rel) + 1); }
@@ -1956,13 +1967,18 @@ struct StreamOverRas final : IStream_ {
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-        GUID g; memcpy(&g, p, sizeof g);
+        GUID g;
+        if (!p || !tt_peek_copy(&g, p, sizeof g)) return E_INVALIDARG;
         if (g == IID_IUnknown || g == IID_ISequentialStream || g == IID_IStream_) {
-            AddRef(); *out = static_cast<IStream_ *>(this); return S_OK;
+            void *iface = static_cast<IStream_ *>(this);
+            AddRef();
+            if (__builtin_expect(!tt_poke(out, iface), 0)) {
+                __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+                return E_POINTER;
+            }
+            return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -2494,12 +2510,10 @@ static WINAPI HRESULT tt_RevokeScaleChangeNotifications(int displayDevice, DWORD
 /* ================================================================== WinRT stream interop */
 static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, int options, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
     if (!stream || !tt_probe_com_iface(stream, 14, true)) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     GUID iid;
-    memcpy(&iid, riid, sizeof iid);
+    if (!riid || !tt_peek_copy(&iid, riid, sizeof iid)) return E_INVALIDARG;
     if (options != 0 /* BSOS_DEFAULT */ && options != 1 /* BSOS_PREFERDESTINATIONSTREAM */) return E_INVALIDARG;
 
     auto *obj = RandomAccessStreamObj::create(stream, true, true, true);
@@ -2540,12 +2554,10 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
 
 static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt_poke(ppv, (void *)nullptr)) return E_POINTER;
     if (!ras) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     GUID iid;
-    memcpy(&iid, riid, sizeof iid);
+    if (!riid || !tt_peek_copy(&iid, riid, sizeof iid)) return E_INVALIDARG;
 
     RandomAccessStreamObj *own = find_own_ras(ras);
     if (own) {
@@ -2670,7 +2682,7 @@ static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_
 {
     if (error_info) {
         BYTE hdr[16];
-        if (tt_mem_readable(error_info, sizeof hdr)) memcpy(hdr, error_info, sizeof hdr);
+        (void)tt_peek_copy(hdr, error_info, sizeof hdr);
     }
     auto &fs = feature_state();
     tt::ScopedLock g(fs.mu);

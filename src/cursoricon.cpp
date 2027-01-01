@@ -1045,12 +1045,10 @@ template <class E> int pick_entry(const E *e, int n, int cx, int cy, bool cursor
 }
 } // namespace
 
-static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int cx, int cy, UINT flags)
+static __attribute__((noinline)) int lookup_icon_id_from_dir_ex_slow(const BYTE *dir, BOOL icon, int cx, int cy, UINT flags)
 {
-    NTSTATUS pst = 0;
-    if (!dir || !tt_probe_read_range(dir, sizeof(icondir), &pst)) return 0;
     icondir hdr;
-    memcpy(&hdr, dir, sizeof(hdr));
+    if (!tt_peek_copy(&hdr, dir, sizeof(hdr))) return 0;
     /* Windows 26100 ignores hdr.type (p13.res.icon.lookup_bad_type: 5; p8r5 mut_ico_dir: type=1 with fIcon=FALSE);
      * only hdr.reserved != 0 or hdr.count == 0 is refused. */
     if (hdr.reserved || !hdr.count) return 0;
@@ -1058,15 +1056,24 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
     if (!cy) cy = metric(icon ? 12 : 14);
     bool mono = flags & LR_MONOCHROME;
     if (hdr.type != 2) {
-        const grpiconentry *e = (const grpiconentry *)(dir + sizeof(icondir));
-        if (!tt_probe_read_range(e, (size_t)hdr.count * sizeof *e, &pst)) return 0;
-        int i = pick_entry(e, hdr.count, cx, cy, false, mono);
-        return i >= 0 ? e[i].id : 0;
+        std::vector<grpiconentry> entries;
+        if (!tt::try_vec_grow(entries, hdr.count)) return 0;
+        entries.resize(hdr.count);
+        if (!tt_peek_copy(entries.data(), dir + sizeof(icondir), entries.size() * sizeof(grpiconentry))) return 0;
+        int i = pick_entry(entries.data(), hdr.count, cx, cy, false, mono);
+        return i >= 0 ? entries[i].id : 0;
     }
-    const grpcursorentry *e = (const grpcursorentry *)(dir + sizeof(icondir));
-    if (!tt_probe_read_range(e, (size_t)hdr.count * sizeof *e, &pst)) return 0;
-    int i = pick_entry(e, hdr.count, cx, cy, true, mono);
-    return i >= 0 ? e[i].id : 0;
+    std::vector<grpcursorentry> entries;
+    if (!tt::try_vec_grow(entries, hdr.count)) return 0;
+    entries.resize(hdr.count);
+    if (!tt_peek_copy(entries.data(), dir + sizeof(icondir), entries.size() * sizeof(grpcursorentry))) return 0;
+    int i = pick_entry(entries.data(), hdr.count, cx, cy, true, mono);
+    return i >= 0 ? entries[i].id : 0;
+}
+static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int cx, int cy, UINT flags)
+{
+    if (!dir) return 0;
+    return lookup_icon_id_from_dir_ex_slow(dir, icon, cx, cy, flags);
 }
 static WINAPI int tt_LookupIconIdFromDirectory(const BYTE *dir, BOOL icon) { return tt_LookupIconIdFromDirectoryEx(dir, icon, 0, 0, 0); }
 
@@ -1549,9 +1556,8 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return nullptr;
     }
-    if (!tt_mem_readable(ii, sizeof *ii)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
     ICONINFO_ info;
-    memcpy(&info, ii, sizeof info);
+    if (!tt_peek_copy(&info, ii, sizeof info)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
     if (!info.hbmMask || !bitmap_size(info.hbmMask, &mw, &mh, &mbpp)) {
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, info.fIcon != 0, 0, 0, 0, 0, "bad-mask");
         if (info.hbmMask) tt_set_last_error(ERROR_INVALID_PARAMETER_);   /* no mask: NULL, LastError untouched (Windows) */
@@ -2219,20 +2225,20 @@ void tt_cursoricon_exe_icons(void (*cb)(int w, int h, const uint32_t *px, void *
         LPCWSTR gname = gc.name.empty() ? (LPCWSTR)(uintptr_t)gc.id : gc.name.c_str();
         DWORD gsize = 0;
         const BYTE *grp = resource(mod, gname, (LPCWSTR)(uintptr_t)14, &gsize);
-        if (grp && gsize >= sizeof(icondir) && tt_mem_readable(grp, gsize)) {
-            icondir hdr;
-            memcpy(&hdr, grp, sizeof hdr);
+        icondir hdr;
+        if (grp && gsize >= sizeof(icondir) && tt_peek_copy(&hdr, grp, sizeof hdr)) {
             if (!hdr.reserved && hdr.type == 1 && hdr.count > 0) {
                 size_t max_entries = (gsize - sizeof(icondir)) / sizeof(grpiconentry);
                 size_t cnt = std::min<size_t>(hdr.count, max_entries);
                 struct cand { grpiconentry e; int bpp; };
                 std::vector<cand> cands;
-                cands.reserve(cnt);
-                for (size_t i = 0; i < cnt; i++) {
-                    grpiconentry e;
-                    memcpy(&e, grp + sizeof(icondir) + i * sizeof(grpiconentry), sizeof e);
-                    int bpp = e.bpp ? e.bpp : (e.colors == 2 ? 1 : e.colors == 16 ? 4 : 8);
-                    cands.push_back({ e, bpp });
+                if (tt::try_vec_grow(cands, cnt)) {
+                    for (size_t i = 0; i < cnt; i++) {
+                        grpiconentry e;
+                        if (!tt_peek_copy(&e, grp + sizeof(icondir) + i * sizeof(grpiconentry), sizeof e)) break;
+                        int bpp = e.bpp ? e.bpp : (e.colors == 2 ? 1 : e.colors == 16 ? 4 : 8);
+                        cands.push_back({ e, bpp });
+                    }
                 }
                 std::stable_sort(cands.begin(), cands.end(), [](const cand &a, const cand &b) {
                     if (a.bpp != b.bpp) return a.bpp > b.bpp;

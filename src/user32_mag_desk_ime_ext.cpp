@@ -565,7 +565,10 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
         }
         if (pData) {
             DWORD val = (DWORD)active;
-            memcpy(pData, &val, sizeof(val));
+            if (!tt_poke_copy(pData, &val, sizeof(val))) {
+                tt_set_last_error(U32_ERR_NOACCESS);
+                return FALSE;
+            }
         }
         return TRUE;
     }
@@ -578,12 +581,11 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             g_mag_input_dst = {};
             return TRUE;
         }
-        if (!tt_probe_read(pData, sizeof(MagInputXform_))) {
+        MagInputXform_ in{};
+        if (!tt_peek_copy(&in, pData, sizeof(in))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
-        MagInputXform_ in{};
-        memcpy(&in, pData, sizeof(in));
         {
             tt::ScopedLock l(g_u32_mag_lock);
             g_mag_input_xform_enabled = (in.enabled != FALSE);
@@ -598,10 +600,6 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
         }
-        if (!tt_probe_write(pData, sizeof(MagInputXform_))) {
-            tt_set_last_error(U32_ERR_NOACCESS);
-            return FALSE;
-        }
         MagInputXform_ out{};
         {
             tt::ScopedLock l(g_u32_mag_lock);
@@ -609,7 +607,10 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             out.src = g_mag_input_src;
             out.dst = g_mag_input_dst;
         }
-        memcpy(pData, &out, sizeof(out));
+        if (!tt_poke_copy(pData, &out, sizeof(out))) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
         return TRUE;
     }
     if (pData && !tt_probe_read(pData, sizeof(DWORD))) {
@@ -653,7 +654,10 @@ static WINAPI BOOL tt_GetMagnificationDesktopColorEffect(MAGCOLOREFFECT_U32_ *pE
         tt::ScopedLock l(g_u32_mag_lock);
         copy = g_mag_color_effect;
     }
-    memcpy(pEffect, &copy, sizeof(copy));
+    if (!tt_poke_copy(pEffect, &copy, sizeof(copy))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -661,11 +665,10 @@ static WINAPI BOOL tt_SetMagnificationDesktopColorEffect(const MAGCOLOREFFECT_U3
 {
     MAGCOLOREFFECT_U32_ eff = mag_identity_color();
     if (pEffect) {
-        if (!tt_probe_read(pEffect, sizeof(MAGCOLOREFFECT_U32_))) {
+        if (!tt_peek_copy(&eff, pEffect, sizeof(eff))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
-        memcpy(&eff, pEffect, sizeof(eff));
         if (!color_effect_finite(eff)) {
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return FALSE;
@@ -698,9 +701,15 @@ static WINAPI BOOL tt_GetMagnificationDesktopMagnification(double *pScale, int *
         xoff = g_mag_xoff;
         yoff = g_mag_yoff;
     }
-    memcpy(pScale, &scale, sizeof(scale));
-    memcpy(pxOffset, &xoff, sizeof(xoff));
-    memcpy(pyOffset, &yoff, sizeof(yoff));
+    uint64_t scale_bits = 0;
+    memcpy(&scale_bits, &scale, sizeof(scale_bits));
+    if (!tt_poke((uint32_t *)pScale, (uint32_t)scale_bits) ||
+        !tt_poke((uint32_t *)pScale + 1, (uint32_t)(scale_bits >> 32)) ||
+        !tt_poke((uint32_t *)pxOffset, (uint32_t)xoff) ||
+        !tt_poke((uint32_t *)pyOffset, (uint32_t)yoff)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -741,7 +750,10 @@ static WINAPI BOOL tt_GetMagnificationDesktopSamplingMode(DWORD *pMode)
         tt_set_last_error(U32_ERR_NOT_SUPPORTED);
         return FALSE;
     }
-    memcpy(pMode, &mode, sizeof(mode));
+    if (!tt_poke(pMode, mode)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -805,25 +817,25 @@ static WINAPI BOOL tt_GetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         if (dwInfoType == MAG_CTX_SOURCE_) {
             if (cbSize < sizeof(RECT)) { tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER); return FALSE; }
             RECT z{};
-            memcpy(pBuffer, &z, sizeof(z));
+            if (!tt_poke_copy(pBuffer, &z, sizeof(z))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
             return TRUE;
         }
         if (dwInfoType == MAG_CTX_TRANSFORM_) {
             if (cbSize < sizeof(MAGTRANSFORM_U32_)) { tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER); return FALSE; }
             MAGTRANSFORM_U32_ id = mag_identity_transform();
-            memcpy(pBuffer, &id, sizeof(id));
+            if (!tt_poke_copy(pBuffer, &id, sizeof(id))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
             return TRUE;
         }
         if (dwInfoType == MAG_CTX_COLOREFFECT_) {
             if (cbSize < sizeof(MAGCOLOREFFECT_U32_)) { tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER); return FALSE; }
             MAGCOLOREFFECT_U32_ id = mag_identity_color();
-            memcpy(pBuffer, &id, sizeof(id));
+            if (!tt_poke_copy(pBuffer, &id, sizeof(id))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
             return TRUE;
         }
         if (dwInfoType == MAG_CTX_SMOOTHING_) {
             if (cbSize < sizeof(DWORD)) { tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER); return FALSE; }
             DWORD zero = 0;
-            memcpy(pBuffer, &zero, sizeof(zero));
+            if (!tt_poke_copy(pBuffer, &zero, sizeof(zero))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
             return TRUE;
         }
         tt_set_last_error(U32_ERR_NOT_FOUND);
@@ -833,7 +845,10 @@ static WINAPI BOOL tt_GetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
         tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    memcpy(pBuffer, out.data(), out.size());
+    if (!tt_poke_copy(pBuffer, out.data(), out.size())) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -934,11 +949,13 @@ static WINAPI BOOL tt_SetMagnificationDesktopMagnifierOffsetsDWMUpdated(const vo
     bool has_pt = false;
     if (pOffsets) {
         if ((uintptr_t)pOffsets >= 0x10000u) {
-            if (!tt_probe_read(pOffsets, sizeof(POINT))) {
+            uint32_t px = 0, py = 0;
+            if (!tt_peek_u32(pOffsets, &px) || !tt_peek_u32((const BYTE *)pOffsets + 4, &py)) {
                 tt_set_last_error(U32_ERR_NOACCESS);
                 return FALSE;
             }
-            memcpy(&pt, pOffsets, sizeof(pt));
+            pt.x = (LONG)px;
+            pt.y = (LONG)py;
             has_pt = true;
         }
     }
@@ -1060,24 +1077,40 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
     out_data.cReasons = (int)selected.size();
     out_data.cReasonCapacity = (int)selected.size();
     out_data.cMaxReasons = MAX_NUM_REASONS_;
-    memcpy(pData, &out_data, sizeof(out_data));
+    if (!tt_poke_copy(pData, &out_data, sizeof(out_data))) {
+        std::vector<void *> rollback_items;
+        {
+            tt::ScopedLock l(g_u32_shutdown_lock);
+            auto it = g_reason_allocs.find((void *)arr);
+            if (it != g_reason_allocs.end()) {
+                rollback_items = std::move(it->second);
+                g_reason_allocs.erase(it);
+            }
+        }
+        for (void *prev : rollback_items) tt_LocalFree(prev);
+        tt_LocalFree(arr);
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
 static WINAPI void tt_DestroyReasons(REASONDATA_U32_ *pData)
 {
     if (!pData) return;
-    if (!tt_probe_read(pData, sizeof(REASONDATA_U32_)) || !tt_probe_write(pData, sizeof(REASONDATA_U32_))) {
+    REASONDATA_U32_ data{};
+    if (!tt_probe_write(pData, sizeof(REASONDATA_U32_)) || !tt_peek_copy(&data, pData, sizeof(data))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return;
     }
-    REASONDATA_U32_ data{};
-    memcpy(&data, pData, sizeof(data));
     void *arr = (void *)data.rgReasons;
     data.rgReasons = nullptr;
     data.cReasons = 0;
     data.cReasonCapacity = 0;
-    memcpy(pData, &data, sizeof(data));
+    if (!tt_poke_copy(pData, &data, sizeof(data))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return;
+    }
     if (!arr) return;
 
     std::vector<void *> tracked_items;
@@ -1225,12 +1258,11 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(pReason, sizeof(SHUTDOWN_REASON_HDR_))) {
+    SHUTDOWN_REASON_HDR_ hdr{};
+    if (!tt_peek_copy(&hdr, pReason, sizeof(hdr))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    SHUTDOWN_REASON_HDR_ hdr{};
-    memcpy(&hdr, pReason, sizeof(hdr));
     if (hdr.cbSize < sizeof(SHUTDOWN_REASON_HDR_) || hdr.cbSize > 4096u) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -1245,7 +1277,10 @@ static WINAPI BOOL tt_RecordShutdownReason(const void *pReason)
     rec.code = hdr.dwReasonCode;
     if (hdr.cbSize >= sizeof(SHUTDOWN_REASON_FULL_)) {
         SHUTDOWN_REASON_FULL_ full{};
-        memcpy(&full, pReason, sizeof(full));
+        if (!tt_peek_copy(&full, pReason, sizeof(full))) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
         full.szComment[MAX_REASON_COMMENT_LEN_ - 1] = 0;
         full.szBugID[MAX_REASON_BUGID_LEN_ - 1] = 0;
         rec.comment.assign((const char16_t *)full.szComment);
@@ -1470,7 +1505,10 @@ static WINAPI BOOL tt_GetWinStationInfo(void *pInfo)
             flags |= 0x0002u; /* WSF_LOCKED */
         }
     }
-    memcpy(pInfo, &flags, sizeof(flags));
+    if (!tt_poke_copy(pInfo, &flags, sizeof(flags))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1584,20 +1622,21 @@ static WINAPI NTSTATUS tt_UnregisterSessionPort(void)
 static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName)
 {
     if (!pDesktopName) return U32_STATUS_INVALID_PARAMETER;
-    if (!tt_probe_read(pDesktopName, sizeof(UNICODE_STRING_U32_)) ||
-        !tt_probe_write(pDesktopName, sizeof(UNICODE_STRING_U32_))) {
+    UNICODE_STRING_U32_ u{};
+    if (!tt_probe_write(pDesktopName, sizeof(UNICODE_STRING_U32_)) ||
+        !tt_peek_copy(&u, pDesktopName, sizeof(u))) {
         return U32_STATUS_ACCESS_VIOLATION;
     }
-    UNICODE_STRING_U32_ u{};
-    memcpy(&u, pDesktopName, sizeof(u));
     if ((u.Length & 1u) != 0 || (u.MaximumLength & 1u) != 0 || u.Length > u.MaximumLength) {
         return U32_STATUS_INVALID_PARAMETER;
     }
     std::u16string req;
     if (u.Length > 0) {
         if (!u.Buffer) return U32_STATUS_INVALID_PARAMETER;
-        if (!tt_probe_read(u.Buffer, u.Length)) return U32_STATUS_ACCESS_VIOLATION;
-        req.assign((const char16_t *)u.Buffer, u.Length / sizeof(WCHAR));
+        size_t req_chars = u.Length / sizeof(WCHAR);
+        if (!tt::try_str_reserve(req, req_chars)) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+        req.resize(req_chars);
+        if (!tt_peek_copy(req.data(), u.Buffer, u.Length)) return U32_STATUS_ACCESS_VIOLATION;
         while (!req.empty() && req.back() == 0) req.pop_back();
     }
 
@@ -1649,13 +1688,19 @@ static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName
     if (!tt_probe_write(u.Buffer, write_bytes)) {
         return U32_STATUS_ACCESS_VIOLATION;
     }
-    if (need_bytes > 0) memcpy(u.Buffer, resolved.data(), need_bytes);
+    if (need_bytes > 0 && !tt_poke_copy(u.Buffer, resolved.data(), need_bytes)) {
+        return U32_STATUS_ACCESS_VIOLATION;
+    }
     if (write_nul) {
         WCHAR nul = 0;
-        memcpy((BYTE *)u.Buffer + need_bytes, &nul, sizeof(nul));
+        if (!tt_poke_copy((BYTE *)u.Buffer + need_bytes, &nul, sizeof(nul))) {
+            return U32_STATUS_ACCESS_VIOLATION;
+        }
     }
     u.Length = (USHORT)need_bytes;
-    memcpy(pDesktopName, &u, sizeof(u));
+    if (!tt_poke_copy(pDesktopName, &u, sizeof(u))) {
+        return U32_STATUS_ACCESS_VIOLATION;
+    }
     return U32_STATUS_SUCCESS;
 }
 
@@ -1752,7 +1797,7 @@ static WINAPI NTSTATUS tt__UserTestTokenForInteractive(HANDLE hToken, LUID_U32_ 
     if (pAuthId) {
         LUID_U32_ auth{};
         memcpy(&auth, stats + 8, sizeof(auth));
-        memcpy(pAuthId, &auth, sizeof(auth));
+        if (!tt_poke_copy(pAuthId, &auth, sizeof(auth))) return U32_STATUS_ACCESS_VIOLATION;
     }
     return U32_STATUS_SUCCESS;
 }
@@ -1857,7 +1902,10 @@ static WINAPI BOOL tt_IMPGetIMEW(HWND hWnd, IMEPROW_U32_ *lpIme)
             copy = g_default_ime;
         }
     }
-    memcpy(lpIme, &copy, sizeof(copy));
+    if (!tt_poke_copy(lpIme, &copy, sizeof(copy))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1891,7 +1939,10 @@ static WINAPI BOOL tt_IMPGetIMEA(HWND hWnd, IMEPROA_U32_ *lpIme)
     }
     IMEPROA_U32_ out{};
     ime_w_to_a(copy, out);
-    memcpy(lpIme, &out, sizeof(out));
+    if (!tt_poke_copy(lpIme, &out, sizeof(out))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1909,12 +1960,11 @@ static WINAPI BOOL tt_IMPSetIMEW(HWND hWnd, const IMEPROW_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(lpIme, sizeof(IMEPROW_U32_))) {
+    IMEPROW_U32_ in{};
+    if (!tt_peek_copy(&in, lpIme, sizeof(in))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    IMEPROW_U32_ in{};
-    memcpy(&in, lpIme, sizeof(in));
     in.szDescription[49] = 0;
     in.szName[79] = 0;
     in.szOptions[29] = 0;
@@ -1955,12 +2005,11 @@ static WINAPI BOOL tt_IMPSetIMEA(HWND hWnd, const IMEPROA_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(lpIme, sizeof(IMEPROA_U32_))) {
+    IMEPROA_U32_ ina{};
+    if (!tt_peek_copy(&ina, lpIme, sizeof(ina))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    IMEPROA_U32_ ina{};
-    memcpy(&ina, lpIme, sizeof(ina));
     IMEPROW_U32_ inw{};
     ime_a_to_w(ina, inw);
     {
@@ -1992,12 +2041,11 @@ static WINAPI BOOL tt_IMPQueryIMEW(IMEPROW_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(lpIme, sizeof(IMEPROW_U32_)) || !tt_probe_write(lpIme, sizeof(IMEPROW_U32_))) {
+    IMEPROW_U32_ query{};
+    if (!tt_probe_write(lpIme, sizeof(IMEPROW_U32_)) || !tt_peek_copy(&query, lpIme, sizeof(query))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    IMEPROW_U32_ query{};
-    memcpy(&query, lpIme, sizeof(query));
     query.szName[79] = 0;
 
     IMEPROW_U32_ match{};
@@ -2021,7 +2069,10 @@ static WINAPI BOOL tt_IMPQueryIMEW(IMEPROW_U32_ *lpIme)
         tt_set_last_error(U32_ERR_NOT_FOUND);
         return FALSE;
     }
-    memcpy(lpIme, &match, sizeof(match));
+    if (!tt_poke_copy(lpIme, &match, sizeof(match))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2031,12 +2082,11 @@ static WINAPI BOOL tt_IMPQueryIMEA(IMEPROA_U32_ *lpIme)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(lpIme, sizeof(IMEPROA_U32_)) || !tt_probe_write(lpIme, sizeof(IMEPROA_U32_))) {
+    IMEPROA_U32_ qa{};
+    if (!tt_probe_write(lpIme, sizeof(IMEPROA_U32_)) || !tt_peek_copy(&qa, lpIme, sizeof(qa))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    IMEPROA_U32_ qa{};
-    memcpy(&qa, lpIme, sizeof(qa));
     IMEPROW_U32_ qw{};
     ime_a_to_w(qa, qw);
 
@@ -2063,7 +2113,10 @@ static WINAPI BOOL tt_IMPQueryIMEA(IMEPROA_U32_ *lpIme)
     }
     IMEPROA_U32_ out{};
     ime_w_to_a(match, out);
-    memcpy(lpIme, &out, sizeof(out));
+    if (!tt_poke_copy(lpIme, &out, sizeof(out))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2075,12 +2128,11 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
         g_lpk_hooks_installed = false;
         return;
     }
-    if (!tt_probe_read(pHooks, sizeof(LPK_HOOKS_U32_))) {
+    LPK_HOOKS_U32_ copy{};
+    if (!tt_peek_copy(&copy, pHooks, sizeof(copy))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return;
     }
-    LPK_HOOKS_U32_ copy{};
-    memcpy(&copy, pHooks, sizeof(copy));
     void *const fn_ptrs[3] = {
         copy.lpfnLpkTabbedTextOut,
         copy.lpfnLpkPSMTextOut,
@@ -2230,13 +2282,20 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
             return 0;
         }
         if (nMBCount != -1) out[written] = 0;
-        memcpy(ppUnicodeString, &out, sizeof(out));
+        if (!tt_poke_copy(ppUnicodeString, &out, sizeof(out))) {
+            tt_LocalFree(out);
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
         return written;
     }
 
     if (nUnicodeCount == 0) return needed;
     LPWSTR dst = nullptr;
-    memcpy(&dst, ppUnicodeString, sizeof(dst));
+    if (!tt_peek_copy(&dst, ppUnicodeString, sizeof(dst))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return 0;
+    }
     if (!dst) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
@@ -2330,13 +2389,20 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
             return 0;
         }
         if (nUnicodeCount != -1) out[written] = 0;
-        memcpy(ppMBString, &out, sizeof(out));
+        if (!tt_poke_copy(ppMBString, &out, sizeof(out))) {
+            tt_LocalFree(out);
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
         return written;
     }
 
     if (nMBCount == 0) return needed;
     LPSTR dst = nullptr;
-    memcpy(&dst, ppMBString, sizeof(dst));
+    if (!tt_peek_copy(&dst, ppMBString, sizeof(dst))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return 0;
+    }
     if (!dst) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;

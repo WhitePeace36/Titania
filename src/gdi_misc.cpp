@@ -2,6 +2,7 @@
 #include "gdi_internal.h"
 #include "gamma.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/peek_len.h"
@@ -955,41 +956,39 @@ static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, vo
 }
 static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name)
 {
-    if (!n || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
+    uint32_t cap = 0;
+    if (!n || !tt_mem_writable(n, sizeof *n) || !tt_peek_u32(n, &cap)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     {
         gdi_shared_guard_ms sg;
         if (!(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     static const char16_t path[] = u"C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
     static_assert(sizeof(char16_t) == sizeof(WCHAR), "WCHAR size");
-    const DWORD need = (DWORD)(sizeof path / sizeof path[0]);
-    if (!name || *n < need) {
-        *n = need;
+    const uint32_t need = (uint32_t)(sizeof path / sizeof path[0]);
+    if (!name || cap < need) {
+        if (!tt_poke((uint32_t *)n, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(name, sizeof path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(name, path, sizeof path);
-    *n = need;
+    if (!tt_poke_copy(name, path, sizeof path) || !tt_poke((uint32_t *)n, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
 {
-    if (!n || !tt_mem_writable(n, sizeof *n)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
+    uint32_t cap = 0;
+    if (!n || !tt_mem_writable(n, sizeof *n) || !tt_peek_u32(n, &cap)) { tt_set_last_error(n ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return FALSE; }
     {
         gdi_shared_guard_ms sg;
         if (!(sg ? gdi_get_shared(h, G_DC) : gdi_get_locked_raw(h, G_DC))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     }
     static const char path[] = "C:\\windows\\system32\\spool\\drivers\\color\\sRGB Color Space Profile.icm";
-    const DWORD need = (DWORD)sizeof path;
-    if (!name || *n < need) {
-        *n = need;
+    const uint32_t need = (uint32_t)sizeof path;
+    if (!name || cap < need) {
+        if (!tt_poke((uint32_t *)n, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(name, sizeof path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(name, path, sizeof path);
-    *n = need;
+    if (!tt_poke_copy(name, path, sizeof path) || !tt_poke((uint32_t *)n, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static std::unordered_map<HDC, int> gdi_icm_modes;

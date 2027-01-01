@@ -1941,8 +1941,7 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
         if (index == GCS_CURSORPOS || index == GCS_DELTASTART) return imcc_scalar;
         if (!buf || !len) return (LONG)imcc_bytes.size();
         size_t n = imcc_bytes.size() < len ? imcc_bytes.size() : len;
-        if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
-        if (n) memcpy(buf, imcc_bytes.data(), n);
+        if (n && !tt_poke_copy(buf, imcc_bytes.data(), n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
         return (LONG)n;
     }
     std::string bytes;
@@ -1972,8 +1971,7 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
     if (!buf || !len) return (LONG)bytes.size();
     bool is_str_idx = (index == GCS_COMPSTR || index == GCS_COMPREADSTR || index == GCS_RESULTSTR || index == GCS_RESULTREADSTR);
     size_t n = bytes.size() < len ? bytes.size() : len;
-    if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
-    if (n) memcpy(buf, bytes.data(), n);
+    if (n && !tt_poke_copy(buf, bytes.data(), n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
     /* Win11: ImmGetCompositionStringA fills what fits but returns 0 when the buffer is smaller than the ANSI string */
     if (ansi && is_str_idx && len < bytes.size()) return 0;
     return (LONG)n;
@@ -2132,7 +2130,7 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
 {
     imc_ref c = ctx_of(himc);
     if (!c || !cand || !tt_mem_writable(cand, sizeof(CANDIDATEFORM_))) return FALSE;
-    if (index == 4) { c.reset(); memset(cand, 0, sizeof *cand); return TRUE; }   /* Win11 quirk tested by imm32:imm32 L6130 */
+    if (index == 4) { c.reset(); return tt_poke_zero(cand, sizeof *cand) ? TRUE : FALSE; }   /* Win11 quirk tested by imm32:imm32 L6130 */
     if (index > 3) return FALSE;
     CANDIDATEFORM_ out;
     {
@@ -2141,8 +2139,7 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
     }
     c.reset();
     if (out.dwIndex == (DWORD)-1) return FALSE;
-    *cand = out;
-    return TRUE;
+    return tt_poke_copy(cand, &out, sizeof out) ? TRUE : FALSE;
 }
 struct CANDIDATEINFO_IMM_ {
     DWORD dwSize;
@@ -2286,11 +2283,10 @@ static DWORD candidate_list(void *himc, DWORD index, void *buf, DWORD len, bool 
     DWORD need = (DWORD)out.size();
     if (!buf || len == 0) return need;
     if (len < need) return 0;
-    if (!tt_mem_writable(buf, need)) {
+    if (!tt_poke_copy(buf, out.data(), need)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    memcpy(buf, out.data(), need);
     return need;
 }
 static WINAPI DWORD tt_ImmGetCandidateListW(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len, true); }
@@ -2347,12 +2343,13 @@ static WINAPI UINT tt_ImmGetIMEFileNameW(void *hkl, WCHAR *buf, UINT n)
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) name = it->second.filename;
     }
-    if (name.empty()) { if (buf && n && tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0; return 0; }
+    if (name.empty()) { if (buf && n) { WCHAR z = 0; (void)tt_poke_copy(buf, &z, sizeof z); } return 0; }
     if (!buf || n == 0) return (UINT)name.size();
     UINT copy = (UINT)std::min(name.size(), (size_t)(n - 1));
-    if (!tt_mem_writable(buf, ((size_t)copy + 1) * sizeof(WCHAR))) return 0;
-    memcpy(buf, name.data(), copy * sizeof(WCHAR));
-    buf[copy] = 0;
+    WCHAR nul = 0;
+    if (!tt_mem_writable(buf, ((size_t)copy + 1) * sizeof(WCHAR)) ||
+        (copy && !tt_poke_copy(buf, name.data(), copy * sizeof(WCHAR))) ||
+        !tt_poke_copy(buf + copy, &nul, sizeof(WCHAR))) return 0;
     return copy;
 }
 struct ime_mod_guard {
@@ -3024,12 +3021,12 @@ static UINT copy_u16_to_acp_buf(const WCHAR *w, size_t wlen, char *buf, UINT n)
     std::string a = to_acp(std::u16string((const char16_t *)w, wlen));
     if (!buf || n == 0) return (UINT)a.size();
     if (n == 1) {
-        if (tt_mem_writable(buf, 1)) buf[0] = 0;
+        char z = 0;
+        (void)tt_poke_copy(buf, &z, 1);
         return 0;
     }
     if ((size_t)n > a.size()) {
-        if (!tt_mem_writable(buf, a.size() + 1)) return 0;
-        memcpy(buf, a.data(), a.size() + 1);
+        if (!tt_poke_copy(buf, a.data(), a.size() + 1)) return 0;
         return (UINT)a.size();
     }
     char stack_tmp[512];
@@ -3038,11 +3035,9 @@ static UINT copy_u16_to_acp_buf(const WCHAR *w, size_t wlen, char *buf, UINT n)
     tt_utf16_to_acp_cut(w, wlen, tmp, n);
     size_t len = strnlen(tmp, (size_t)n - 1);
     UINT ret = 0;
-    if (tt_mem_writable(buf, len + 1)) {
-        memcpy(buf, tmp, len);
-        buf[len] = 0;
+    char nul = 0;
+    if (tt_mem_writable(buf, len + 1) && (!len || tt_poke_copy(buf, tmp, len)) && tt_poke_copy(buf + len, &nul, 1))
         ret = (UINT)len;
-    }
     if (tmp != stack_tmp) free(tmp);
     return ret;
 }
@@ -3180,14 +3175,15 @@ static WINAPI UINT tt_ImmGetDescriptionW(void *hkl, LPWSTR lpszDescription, UINT
 {
     std::u16string desc = ime_description_for(hkl);
     if (desc.empty()) {
-        if (lpszDescription && uBufLen && tt_mem_writable(lpszDescription, sizeof(WCHAR))) lpszDescription[0] = 0;
+        if (lpszDescription && uBufLen) { WCHAR z = 0; (void)tt_poke_copy(lpszDescription, &z, sizeof z); }
         return 0;
     }
     if (!lpszDescription || uBufLen == 0) return (UINT)desc.size();
     UINT copy = (UINT)std::min(desc.size(), (size_t)(uBufLen - 1));
-    if (!tt_mem_writable(lpszDescription, ((size_t)copy + 1) * sizeof(WCHAR))) return 0;
-    memcpy(lpszDescription, desc.data(), copy * sizeof(WCHAR));
-    lpszDescription[copy] = 0;
+    WCHAR nul = 0;
+    if (!tt_mem_writable(lpszDescription, ((size_t)copy + 1) * sizeof(WCHAR)) ||
+        (copy && !tt_poke_copy(lpszDescription, desc.data(), copy * sizeof(WCHAR))) ||
+        !tt_poke_copy(lpszDescription + copy, &nul, sizeof(WCHAR))) return 0;
     return copy;
 }
 
@@ -3688,11 +3684,11 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleW(void *hkl, UINT nItem, STYLEBUFW_
     }
     if (!real_ime(hkl)) return 0;
     if (nItem == 0 || !lpStyleBuf) return 1;
-    if (!tt_mem_writable(lpStyleBuf, sizeof(STYLEBUFW_))) return 0;
-    lpStyleBuf[0].dwStyle = 1 /* IME_REGWORD_STYLE_EUDC */;
+    STYLEBUFW_ sb{};
+    sb.dwStyle = 1 /* IME_REGWORD_STYLE_EUDC */;
     static const WCHAR nm[] = { 'G','e','n','e','r','a','l',0 };
-    memcpy(lpStyleBuf[0].szDescription, nm, sizeof nm);
-    return 1;
+    memcpy(sb.szDescription, nm, sizeof nm);
+    return tt_poke_copy(lpStyleBuf, &sb, sizeof sb) ? 1 : 0;
 }
 static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_ *lpStyleBuf)
 {
@@ -3729,10 +3725,10 @@ static WINAPI UINT tt_ImmGetRegisterWordStyleA(void *hkl, UINT nItem, STYLEBUFA_
     }
     if (!real_ime(hkl)) return 0;
     if (nItem == 0 || !lpStyleBuf) return 1;
-    if (!tt_mem_writable(lpStyleBuf, sizeof(STYLEBUFA_))) return 0;
-    lpStyleBuf[0].dwStyle = 1;
-    memcpy(lpStyleBuf[0].szDescription, "General", 8);
-    return 1;
+    STYLEBUFA_ sb{};
+    sb.dwStyle = 1;
+    memcpy(sb.szDescription, "General", 8);
+    return tt_poke_copy(lpStyleBuf, &sb, sizeof sb) ? 1 : 0;
 }
 
 static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData, bool wide, bool *handled)
@@ -3762,9 +3758,10 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
                 size_t copy = std::min(w.size(), max_chars - 1);
                 if (copy > 0 && copy < w.size() && (w[copy - 1] & 0xFC00u) == 0xD800u) copy--;
                 size_t bytes = (copy + 1) * sizeof(WCHAR);
+                WCHAR nul = 0;
                 if (tt_mem_writable(lpData, bytes)) {
-                    if (copy) memcpy(lpData, w.data(), copy * sizeof(WCHAR));
-                    ((WCHAR *)lpData)[copy] = 0;
+                    if (!copy || tt_poke_copy(lpData, w.data(), copy * sizeof(WCHAR)))
+                        (void)tt_poke_copy((WCHAR *)lpData + copy, &nul, sizeof(WCHAR));
                 }
             }
             return r;
@@ -3779,7 +3776,7 @@ static LRESULT call_ime_escape(void *hkl, void *himc, UINT uEscape, void *lpData
                 char out[260];
                 tt_utf16_to_acp_cut(wbuf, wlen, out, max_chars);
                 size_t bytes = strlen(out) + 1;
-                if (tt_mem_writable(lpData, bytes)) memcpy(lpData, out, bytes);
+                (void)tt_poke_copy(lpData, out, bytes);
             }
             return r;
         }
@@ -4286,9 +4283,8 @@ static bool valid_imr_request(WPARAM wParam, LPARAM lParam)
     case 5 /* IMR_CONFIRMRECONVERTSTRING */:
     case 7 /* IMR_DOCUMENTFEED */: {
         if (!lParam) return true;
-        if (!tt_mem_readable((const void *)lParam, sizeof(DWORD))) return false;
         DWORD cb = 0;
-        memcpy(&cb, (const void *)lParam, sizeof cb);
+        if (!tt_peek_copy(&cb, (const void *)lParam, sizeof cb)) return false;
         return cb >= 32u /* sizeof(RECONVERTSTRING) */;
     }
     default:
@@ -5378,10 +5374,7 @@ static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode
     void *p = tt_GlobalLock(hmem);
     if (!p) return 0;
     if (tt_mem_writable(p, sizeof(IMESTRUCT_HDR_))) {
-        IMESTRUCT_HDR_ hdr = {};
-        memcpy(&hdr, p, sizeof(hdr));
-        hdr.wParam = 1u; /* IME_RS_ERROR: legacy Win3.1 IME subfunction unsupported */
-        memcpy(p, &hdr, sizeof(hdr));
+        (void)tt_poke((WPARAM *)((BYTE *)p + offsetof(IMESTRUCT_HDR_, wParam)), (WPARAM)1u);
     }
     tt_GlobalUnlock(hmem);
     return 0;
@@ -5651,7 +5644,7 @@ static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc)
             if (copy.hm) copy.pClose(copy.hm);
         });
         written = tt_ImmGetImeMenuItemsW(himc, 0, 0, nullptr, (BYTE *)view + sizeof(DWORD), (DWORD)items_bytes);
-        memcpy(view, &written, sizeof(DWORD));
+        (void)tt_poke_copy(view, &written, sizeof(DWORD));
         map_guard.end();
         delete mc;
     }

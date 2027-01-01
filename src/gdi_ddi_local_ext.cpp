@@ -566,15 +566,43 @@ bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &
 template <class T>
 T read_off(const void *base, size_t off)
 {
-    T v{};
-    memcpy(&v, (const uint8_t *)base + off, sizeof(T));
-    return v;
+    const uint8_t *p = (const uint8_t *)base + off;
+    if constexpr (std::is_pointer_v<T> || std::is_same_v<T, ULONG_PTR> || std::is_same_v<T, uintptr_t>) {
+        void *raw = nullptr;
+        (void)tt_peek_ptr(p, &raw);
+        T v{};
+        memcpy(&v, &raw, sizeof(T));
+        return v;
+    } else if constexpr (std::is_same_v<T, DWORD> || std::is_same_v<T, ULONG> || std::is_same_v<T, LONG> ||
+                         std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>) {
+        uint32_t raw = 0;
+        (void)tt_peek_u32(p, &raw);
+        T v{};
+        memcpy(&v, &raw, sizeof(T));
+        return v;
+    } else {
+        T v{};
+        (void)tt_peek_copy(&v, p, sizeof(T));
+        return v;
+    }
 }
 
 template <class T>
 void write_off(void *base, size_t off, T v)
 {
-    memcpy((uint8_t *)base + off, &v, sizeof(T));
+    uint8_t *p = (uint8_t *)base + off;
+    if constexpr (std::is_pointer_v<T> || std::is_same_v<T, ULONG_PTR> || std::is_same_v<T, uintptr_t>) {
+        void *raw = nullptr;
+        memcpy(&raw, &v, sizeof(T));
+        (void)tt_poke((void **)p, raw);
+    } else if constexpr (std::is_same_v<T, DWORD> || std::is_same_v<T, ULONG> || std::is_same_v<T, LONG> ||
+                         std::is_same_v<T, uint32_t> || std::is_same_v<T, int32_t>) {
+        uint32_t raw = 0;
+        memcpy(&raw, &v, sizeof(T));
+        (void)tt_poke((uint32_t *)p, raw);
+    } else {
+        (void)tt_poke_copy(p, &v, sizeof(T));
+    }
 }
 
 /* ---- Helper: lookup custom handle with expected kind ---- */
@@ -783,7 +811,7 @@ static WINAPI BOOL tt_GdiEntry2(void *pDirectDrawGlobal, void *pHalInfo,
     DWORD vram_used = (DWORD)std::min<uint64_t>(ad.vram_used, vram_total);
     DWORD vram_free = vram_total - vram_used;
 
-    memset(pHalInfo, 0, DDHALINFO_SIZE_);
+    if (!tt_poke_zero(pHalInfo, DDHALINFO_SIZE_)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     write_off<DWORD>(pHalInfo, 0, (DWORD)DDHALINFO_SIZE_);
 
     VIDMEMINFO_ABI_ vmi = {};
@@ -801,7 +829,10 @@ static WINAPI BOOL tt_GdiEntry2(void *pDirectDrawGlobal, void *pHalInfo,
     vmi.dwTextureAlign = 4u;
     vmi.dwZBufferAlign = 4u;
     vmi.dwAlphaAlign = 4u;
-    memcpy((uint8_t *)pHalInfo + DDHALINFO_OFF_VMIDATA_, &vmi, sizeof vmi);
+    if (!tt_poke_copy((uint8_t *)pHalInfo + DDHALINFO_OFF_VMIDATA_, &vmi, sizeof vmi)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
 
     DDCORECAPS_ABI_ caps = {};
     caps.dwSize = sizeof(DDCORECAPS_ABI_);
@@ -809,25 +840,28 @@ static WINAPI BOOL tt_GdiEntry2(void *pDirectDrawGlobal, void *pHalInfo,
     caps.dwVidMemTotal = vram_total;
     caps.dwVidMemFree = vram_free;
     caps.ddsCaps = DDSCAPS_OFFSCREENPLAIN_ | DDSCAPS_PRIMARYSURFACE_ | DDSCAPS_FLIP_ | DDSCAPS_BACKBUFFER_;
-    memcpy((uint8_t *)pHalInfo + DDHALINFO_OFF_DDCAPS_, &caps, sizeof caps);
+    if (!tt_poke_copy((uint8_t *)pHalInfo + DDHALINFO_OFF_DDCAPS_, &caps, sizeof caps)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
 
     write_off<DWORD>(pHalInfo, DDHALINFO_OFF_FREQ_, hz);
     write_off<DWORD>(pHalInfo, DDHALINFO_OFF_DWFLAGS_, DDHALINFO_ISPRIMARYDISPLAY_);
 
     if (pDDCallbacks) {
-        memset(pDDCallbacks, 0, DDHAL_DDCALLBACKS_SIZE_);
+        if (!tt_poke_zero(pDDCallbacks, DDHAL_DDCALLBACKS_SIZE_)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         write_off<DWORD>(pDDCallbacks, 0, (DWORD)DDHAL_DDCALLBACKS_SIZE_);
     }
     if (pDDSurfaceCallbacks) {
-        memset(pDDSurfaceCallbacks, 0, DDHAL_SURFCB_SIZE_);
+        if (!tt_poke_zero(pDDSurfaceCallbacks, DDHAL_SURFCB_SIZE_)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         write_off<DWORD>(pDDSurfaceCallbacks, 0, (DWORD)DDHAL_SURFCB_SIZE_);
     }
     if (pDDPaletteCallbacks) {
-        memset(pDDPaletteCallbacks, 0, DDHAL_PALCB_SIZE_);
+        if (!tt_poke_zero(pDDPaletteCallbacks, DDHAL_PALCB_SIZE_)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         write_off<DWORD>(pDDPaletteCallbacks, 0, (DWORD)DDHAL_PALCB_SIZE_);
     }
     if (pD3dBufferCallbacks) {
-        memset(pD3dBufferCallbacks, 0, DDHAL_EXEBUFCB_SIZE_);
+        if (!tt_poke_zero(pD3dBufferCallbacks, DDHAL_EXEBUFCB_SIZE_)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         write_off<DWORD>(pD3dBufferCallbacks, 0, (DWORD)DDHAL_EXEBUFCB_SIZE_);
     }
     return TRUE;
@@ -1033,11 +1067,10 @@ static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
     PALETTEENTRY_GDI_ pal_snap[256] = {};
     bool has_pal = false;
     if (pColorTable) {
-        if (!tt_probe_read_range(pColorTable, sizeof pal_snap, &pst)) {
-            tt_set_last_error(nt_probe_to_win32(pst));
+        if (!tt_probe_read_range(pColorTable, sizeof pal_snap, &pst) || !tt_peek_copy(pal_snap, pColorTable, sizeof pal_snap)) {
+            tt_set_last_error(pst ? nt_probe_to_win32(pst) : ERROR_NOACCESS);
             return nullptr;
         }
-        memcpy(pal_snap, pColorTable, sizeof pal_snap);
         has_pal = true;
     }
 
@@ -1559,7 +1592,10 @@ static WINAPI BOOL tt_GdiEntry15(void *pDDraw, HDC hdc, void *lpGammaRamp)
         return FALSE;
     }
     WORD ramp[3 * 256];
-    memcpy(ramp, lpGammaRamp, sizeof ramp);
+    if (!tt_peek_copy(ramp, lpGammaRamp, sizeof ramp)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     for (int i = 0; i < 3 * 256; i++) {
         if ((ramp[i] >> 8) != (i & 255)) {
             tt_set_last_error(ERROR_NOT_SUPPORTED);
@@ -2063,8 +2099,12 @@ static WINAPI UINT tt_GdiWinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, v
     hdr.nCount = non_empty ? 1u : 0u;
     hdr.nRgnSize = non_empty ? (DWORD)sizeof(RECT) : 0u;
     hdr.rcBound = non_empty ? eff : RECT{ 0, 0, 0, 0 };
-    memcpy(prd, &hdr, sizeof hdr);
-    if (non_empty) memcpy((uint8_t *)prd + sizeof hdr, &eff, sizeof eff);
+    if (!tt_poke_copy(prd, &hdr, sizeof hdr) ||
+        (non_empty && !tt_poke_copy((uint8_t *)prd + sizeof hdr, &eff, sizeof eff))) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
 
     {
         tt::ScopedLock l(g_ddi_local_lock);
@@ -2240,7 +2280,10 @@ static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
-    memcpy(src.get(), lpBits, cbBits);
+    if (!tt_peek_copy(src.get(), lpBits, cbBits)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return nullptr;
+    }
 
     BIH hdr = {};
     memcpy(&hdr, src.get(), sizeof hdr);
@@ -3303,7 +3346,7 @@ static WINAPI void tt_EngQueryLocalTime(void *ptf)
     SYS_TM_ st{};
     if (fn) fn(&st);
     ENG_TF_ tf{ st.y, st.mo, st.d, st.h, st.mi, st.s, st.ms, st.dow };
-    memcpy(ptf, &tf, sizeof tf);
+    (void)tt_poke_copy(ptf, &tf, sizeof tf);
 }
 
 static WINAPI HANDLE tt_EngLoadModule(const WCHAR *name)
@@ -3315,7 +3358,7 @@ static WINAPI HANDLE tt_EngLoadModule(const WCHAR *name)
 }
 static WINAPI void *tt_EngFindResource(HANDLE h, int id, int type, ULONG *size_out)
 {
-    if (size_out && tt_mem_writable(size_out, sizeof(ULONG))) *size_out = 0;
+    if (size_out) (void)tt_poke((uint32_t *)size_out, 0u);
     if (!h) return nullptr;
     static void *s_fr, *s_lr, *s_lk, *s_sz;
     auto pFr = eng_fn<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>(&s_fr, "kernel32", "FindResourceW");
@@ -3589,9 +3632,8 @@ ULONG eng_fmt_bpp(ULONG fmt)
 
 bool eng_validate_surf(void *pso, bool write, EngSurfView &v)
 {
-    if (!pso || !tt_mem_readable(pso, sizeof(EngSurfObj))) return false;
     EngSurfObj s{};
-    memcpy(&s, pso, sizeof s);
+    if (!pso || !tt_peek_copy(&s, pso, sizeof s)) return false;
     ULONG bpp = eng_fmt_bpp(s.iBitmapFormat);
     if (!bpp || s.cx <= 0 || s.cy <= 0 || !s.pvScan0 || s.lDelta == INT32_MIN) return false;
     uint64_t row_bits = 0, row_bytes = 0;
@@ -3622,15 +3664,13 @@ bool eng_validate_surf(void *pso, bool write, EngSurfView &v)
 
 bool eng_clip_rect(const EngSurfView &dst, void *pco, const RECT *in_rc, RECT &out)
 {
-    if (!in_rc || !tt_mem_readable(in_rc, sizeof(RECT))) return false;
-    memcpy(&out, in_rc, sizeof out);
+    if (!in_rc || !tt_peek_copy(&out, in_rc, sizeof out)) return false;
     if (out.left < 0) out.left = 0;
     if (out.top < 0) out.top = 0;
     if (out.right > dst.cx) out.right = dst.cx;
     if (out.bottom > dst.cy) out.bottom = dst.cy;
-    if (pco && tt_mem_readable(pco, sizeof(EngClipObj))) {
-        EngClipObj co{};
-        memcpy(&co, pco, sizeof co);
+    EngClipObj co{};
+    if (pco && tt_peek_copy(&co, pco, sizeof co)) {
         if (co.iDComplexity != 0 /* DC_TRIVIAL */) {
             if (out.left < co.rclBounds.left) out.left = co.rclBounds.left;
             if (out.top < co.rclBounds.top) out.top = co.rclBounds.top;
@@ -3686,9 +3726,8 @@ struct EngXlateSnap {
 EngXlateSnap eng_snap_xlate(void *pxlo)
 {
     EngXlateSnap snap{};
-    if (!pxlo || !tt_mem_readable(pxlo, sizeof(EngXlateObj_))) return snap;
     EngXlateObj_ x{};
-    memcpy(&x, pxlo, sizeof x);
+    if (!pxlo || !tt_peek_copy(&x, pxlo, sizeof x)) return snap;
     size_t bytes = 0;
     if (x.cEntries && x.pulXlate && tt::checked_mul((size_t)x.cEntries, sizeof(ULONG), &bytes) &&
         tt_mem_readable(x.pulXlate, bytes)) {
@@ -3770,10 +3809,8 @@ bool eng_stretch_impl(void *d_p, void *s_p, void *co, void *xlo, const RECT *rd_
 {
     EngSurfView dst{}, src{};
     if (!eng_validate_surf(d_p, true, dst) || !eng_validate_surf(s_p, false, src)) return false;
-    if (!rd_p || !rs_p || !tt_mem_readable(rd_p, sizeof(RECT)) || !tt_mem_readable(rs_p, sizeof(RECT))) return false;
     RECT rd{}, rs{};
-    memcpy(&rd, rd_p, sizeof rd);
-    memcpy(&rs, rs_p, sizeof rs);
+    if (!rd_p || !rs_p || !tt_peek_copy(&rd, rd_p, sizeof rd) || !tt_peek_copy(&rs, rs_p, sizeof rs)) return false;
     int64_t dw = (int64_t)rd.right - (int64_t)rd.left;
     int64_t dh = (int64_t)rd.bottom - (int64_t)rd.top;
     int64_t sw = (int64_t)rs.right - (int64_t)rs.left;
@@ -3784,7 +3821,8 @@ bool eng_stretch_impl(void *d_p, void *s_p, void *co, void *xlo, const RECT *rd_
     RECT clip{};
     if (!eng_clip_rect(dst, co, &norm_d, clip)) return false;
     if (clip.left >= clip.right || clip.top >= clip.bottom) return true;
-    uint32_t pat = (bo && tt_mem_readable(bo, sizeof(ULONG))) ? *(const ULONG *)bo : 0u;
+    uint32_t pat = 0u;
+    if (bo) (void)tt_peek_copy(&pat, bo, sizeof pat);
     uint8_t rop3 = (uint8_t)(rop4 & 0xFFu);
     EngXlateSnap xlate = eng_snap_xlate(xlo);
     int64_t adw = dw < 0 ? -dw : dw;
@@ -3815,12 +3853,10 @@ static WINAPI BOOL tt_EngCopyBits(void *psoDest, void *psoSrc, void *pco, void *
 {
     EngSurfView dst{}, src{};
     if (!eng_validate_surf(psoDest, true, dst) || !eng_validate_surf(psoSrc, false, src)) return FALSE;
-    if (!prclDest || !pptlSrc || !tt_mem_readable(prclDest, sizeof(RECT)) || !tt_mem_readable(pptlSrc, sizeof(POINT)))
-        return FALSE;
     RECT rd{};
     POINT ps{};
-    memcpy(&rd, prclDest, sizeof rd);
-    memcpy(&ps, pptlSrc, sizeof ps);
+    if (!prclDest || !pptlSrc || !tt_peek_copy(&rd, prclDest, sizeof rd) || !tt_peek_copy(&ps, pptlSrc, sizeof ps))
+        return FALSE;
     RECT clip{};
     if (!eng_clip_rect(dst, pco, &rd, clip)) return FALSE;
     if (clip.left >= clip.right || clip.top >= clip.bottom) return TRUE;
@@ -3853,9 +3889,8 @@ static WINAPI BOOL tt_EngBitBlt(void *d, void *s, void *m, void *co, void *xlo, 
     (void)pbo;
     EngSurfView dst{}, src{}, mask{};
     if (!eng_validate_surf(d, true, dst)) return FALSE;
-    if (!rd_p || !tt_mem_readable(rd_p, sizeof(RECT))) return FALSE;
     RECT rd{}, clip{};
-    memcpy(&rd, rd_p, sizeof rd);
+    if (!rd_p || !tt_peek_copy(&rd, rd_p, sizeof rd)) return FALSE;
     if (!eng_clip_rect(dst, co, &rd, clip)) return FALSE;
     if (clip.left >= clip.right || clip.top >= clip.bottom) return TRUE;
 
@@ -3873,9 +3908,10 @@ static WINAPI BOOL tt_EngBitBlt(void *d, void *s, void *m, void *co, void *xlo, 
     }
     EngXlateSnap xlate = eng_snap_xlate(xlo);
     POINT ps{ 0, 0 }, pm{ 0, 0 };
-    if (ps_p && tt_mem_readable(ps_p, sizeof(POINT))) memcpy(&ps, ps_p, sizeof ps);
-    if (pm_p && tt_mem_readable(pm_p, sizeof(POINT))) memcpy(&pm, pm_p, sizeof pm);
-    uint32_t pat = (bo && tt_mem_readable(bo, sizeof(ULONG))) ? *(const ULONG *)bo : 0u;
+    if (ps_p) (void)tt_peek_copy(&ps, ps_p, sizeof ps);
+    if (pm_p) (void)tt_peek_copy(&pm, pm_p, sizeof pm);
+    uint32_t pat = 0u;
+    if (bo) (void)tt_peek_copy(&pat, bo, sizeof pat);
     int64_t ox = (int64_t)ps.x - (int64_t)rd.left;
     int64_t oy = (int64_t)ps.y - (int64_t)rd.top;
     int64_t mx = (int64_t)pm.x - (int64_t)rd.left;
@@ -3927,16 +3963,13 @@ static WINAPI BOOL tt_EngAlphaBlend(void *d, void *s, void *co, void *xlo, const
 {
     EngSurfView dst{}, src{};
     if (!eng_validate_surf(d, true, dst) || !eng_validate_surf(s, false, src)) return FALSE;
-    if (!rd_p || !rs_p || !ba || !tt_mem_readable(rd_p, sizeof(RECT)) ||
-        !tt_mem_readable(rs_p, sizeof(RECT)) || !tt_mem_readable(ba, 4u))
-        return FALSE;
     BYTE bf[4]{};
-    memcpy(bf, ba, 4);
+    RECT rd{}, rs{}, clip{};
+    if (!rd_p || !rs_p || !ba || !tt_peek_copy(&rd, rd_p, sizeof rd) ||
+        !tt_peek_copy(&rs, rs_p, sizeof rs) || !tt_peek_copy(bf, ba, 4))
+        return FALSE;
     uint32_t sca = bf[2];
     bool src_alpha = (bf[3] & 1u /* AC_SRC_ALPHA */) != 0;
-    RECT rd{}, rs{}, clip{};
-    memcpy(&rd, rd_p, sizeof rd);
-    memcpy(&rs, rs_p, sizeof rs);
     int64_t dw = (int64_t)rd.right - (int64_t)rd.left;
     int64_t dh = (int64_t)rd.bottom - (int64_t)rd.top;
     int64_t sw = (int64_t)rs.right - (int64_t)rs.left;
@@ -3977,10 +4010,8 @@ static WINAPI BOOL tt_EngTransparentBlt(void *d, void *s, void *co, void *xlo, c
     (void)res;
     EngSurfView dst{}, src{};
     if (!eng_validate_surf(d, true, dst) || !eng_validate_surf(s, false, src)) return FALSE;
-    if (!rd_p || !rs_p || !tt_mem_readable(rd_p, sizeof(RECT)) || !tt_mem_readable(rs_p, sizeof(RECT))) return FALSE;
     RECT rd{}, rs{}, clip{};
-    memcpy(&rd, rd_p, sizeof rd);
-    memcpy(&rs, rs_p, sizeof rs);
+    if (!rd_p || !rs_p || !tt_peek_copy(&rd, rd_p, sizeof rd) || !tt_peek_copy(&rs, rs_p, sizeof rs)) return FALSE;
     int64_t dw = (int64_t)rd.right - (int64_t)rd.left;
     int64_t dh = (int64_t)rd.bottom - (int64_t)rd.top;
     int64_t sw = (int64_t)rs.right - (int64_t)rs.left;
@@ -4155,10 +4186,9 @@ static WINAPI const WCHAR *tt_EngGetPrinterDataFileName(HANDLE hdev) { (void)hde
 static WINAPI BOOL tt_EngQueryEMFInfo(HANDLE hdev, void *pEmfInfo)
 {
     (void)hdev;
-    if (!pEmfInfo || !tt_mem_writable(pEmfInfo, sizeof(DWORD))) return FALSE;
-    DWORD sz = 0;
-    memcpy(&sz, pEmfInfo, sizeof sz);
-    if (sz >= 8u && tt_mem_writable(pEmfInfo, sz)) { memset((BYTE *)pEmfInfo + 4, 0, sz - 4); return TRUE; }
+    uint32_t sz = 0;
+    if (!pEmfInfo || !tt_mem_writable(pEmfInfo, sizeof(DWORD)) || !tt_peek_u32(pEmfInfo, &sz)) return FALSE;
+    if (sz >= 8u && tt_poke_zero((BYTE *)pEmfInfo + 4, sz - 4)) return TRUE;
     return FALSE;
 }
 
@@ -4170,24 +4200,25 @@ static WINAPI void *tt_BRUSHOBJ_pvAllocRbrush(void *pbo, ULONG cj)
     BYTE *slot = (BYTE *)pbo + offsetof(BRUSHOBJ_, pvRbrush);
     if (!tt_mem_writable(slot, sizeof(void *))) return nullptr;
     void *mem = tt_heap_alloc(cj, true);
-    if (mem) memcpy(slot, &mem, sizeof mem);
+    if (mem && !tt_poke((void **)slot, mem)) {
+        tt_heap_free(mem);
+        return nullptr;
+    }
     return mem;
 }
 static WINAPI void *tt_BRUSHOBJ_pvGetRbrush(void *pbo)
 {
     if (!pbo) return nullptr;
     const BYTE *slot = (const BYTE *)pbo + offsetof(BRUSHOBJ_, pvRbrush);
-    if (!tt_mem_readable(slot, sizeof(void *))) return nullptr;
     void *mem = nullptr;
-    memcpy(&mem, slot, sizeof mem);
+    if (!tt_peek_ptr(slot, &mem)) return nullptr;
     return mem;
 }
 static WINAPI ULONG tt_BRUSHOBJ_ulGetBrushColor(void *pbo)
 {
-    if (!pbo || !tt_mem_readable(pbo, sizeof(ULONG))) return 0xFFFFFFFFu;
-    ULONG clr = 0;
-    memcpy(&clr, pbo, sizeof clr);
-    return clr;
+    uint32_t clr = 0;
+    if (!pbo || !tt_peek_u32(pbo, &clr)) return 0xFFFFFFFFu;
+    return (ULONG)clr;
 }
 
 static WINAPI ULONG tt_CLIPOBJ_cEnumStart(void *pco, BOOL bAll, ULONG iType, ULONG iDir, ULONG cLimit)
@@ -4235,25 +4266,23 @@ static WINAPI void *tt_FONTOBJ_pQueryGlyphAttrs(void *pfo, ULONG iMode) { (void)
 static WINAPI void *tt_FONTOBJ_pfdg(void *pfo) { (void)pfo; return nullptr; }
 static WINAPI void *tt_FONTOBJ_pifi(void *pfo) { (void)pfo; return nullptr; }
 static WINAPI void *tt_FONTOBJ_pvTrueTypeFontFile(void *pfo, ULONG *pcjFile)
-{ (void)pfo; if (pcjFile && tt_mem_writable(pcjFile, sizeof(ULONG))) *pcjFile = 0; return nullptr; }
+{ (void)pfo; if (pcjFile) (void)tt_poke((uint32_t *)pcjFile, 0u); return nullptr; }
 static WINAPI void *tt_FONTOBJ_pxoGetXform(void *pfo) { (void)pfo; return nullptr; }
 static WINAPI void tt_FONTOBJ_vGetInfo(void *pfo, ULONG cjSize, void *pfi)
-{ (void)pfo; if (pfi && cjSize && tt_mem_writable(pfi, cjSize)) memset(pfi, 0, cjSize); }
+{ (void)pfo; if (pfi && cjSize) (void)tt_poke_zero(pfi, cjSize); }
 
 static WINAPI LONG tt_HT_Get8BPPFormatPalette(void *pPaletteEntry, USHORT r, USHORT g, USHORT b)
 {
     (void)r; (void)g; (void)b;
     if (!pPaletteEntry) return 216;
     if (!tt_mem_writable(pPaletteEntry, 216u * 4u)) return 0;
-    BYTE *p = (BYTE *)pPaletteEntry;
+    uint32_t *dst = (uint32_t *)pPaletteEntry;
     int idx = 0;
     for (int ri = 0; ri < 6; ri++)
         for (int gi = 0; gi < 6; gi++)
             for (int bi = 0; bi < 6; bi++, idx++) {
-                p[idx * 4 + 0] = (BYTE)(ri * 51);
-                p[idx * 4 + 1] = (BYTE)(gi * 51);
-                p[idx * 4 + 2] = (BYTE)(bi * 51);
-                p[idx * 4 + 3] = 0;
+                uint32_t v = (uint32_t)(ri * 51) | ((uint32_t)(gi * 51) << 8) | ((uint32_t)(bi * 51) << 16);
+                if (!tt_poke(dst + idx, v)) return 0;
             }
     return 216;
 }
@@ -4265,20 +4294,20 @@ static WINAPI LONG tt_HT_Get8BPPMaskPalette(void *pPaletteEntry, BOOL use8bpp, B
 
 static WINAPI void tt_PATHOBJ_vEnumStart(void *ppo) { (void)ppo; }
 static WINAPI BOOL tt_PATHOBJ_bEnum(void *ppo, void *ppd)
-{ (void)ppo; if (ppd && tt_mem_writable(ppd, sizeof(PATHDATA_))) memset(ppd, 0, sizeof(PATHDATA_)); return FALSE; }
+{ (void)ppo; if (ppd) (void)tt_poke_zero(ppd, sizeof(PATHDATA_)); return FALSE; }
 static WINAPI void tt_PATHOBJ_vEnumStartClipLines(void *ppo, void *pco, void *pso, void *pla)
 { (void)ppo; (void)pco; (void)pso; (void)pla; }
 static WINAPI BOOL tt_PATHOBJ_bEnumClipLines(void *ppo, ULONG cb, void *pcl)
-{ (void)ppo; if (pcl && cb && tt_mem_writable(pcl, cb)) memset(pcl, 0, cb); return FALSE; }
+{ (void)ppo; if (pcl && cb) (void)tt_poke_zero(pcl, cb); return FALSE; }
 static WINAPI void tt_PATHOBJ_vGetBounds(void *ppo, void *prectfx)
-{ (void)ppo; if (prectfx && tt_mem_writable(prectfx, 16)) memset(prectfx, 0, 16); }
+{ (void)ppo; if (prectfx) (void)tt_poke_zero(prectfx, 16); }
 
 static WINAPI void tt_STROBJ_vEnumStart(void *pstro) { (void)pstro; }
 static WINAPI BOOL tt_STROBJ_bEnum(void *pstro, ULONG *pc, void **ppgpos)
 {
     (void)pstro;
-    if (pc && tt_mem_writable(pc, sizeof(ULONG))) *pc = 0;
-    if (ppgpos && tt_mem_writable(ppgpos, sizeof(void *))) *ppgpos = nullptr;
+    if (pc) (void)tt_poke((uint32_t *)pc, 0u);
+    if (ppgpos) (void)tt_poke(ppgpos, (void *)nullptr);
     return FALSE;
 }
 static WINAPI BOOL tt_STROBJ_bEnumPositionsOnly(void *pstro, ULONG *pc, void **ppgpos)
@@ -4287,8 +4316,8 @@ static WINAPI BOOL tt_STROBJ_bGetAdvanceWidths(void *pstro, ULONG iFirst, ULONG 
 {
     (void)pstro; (void)iFirst;
     size_t bytes = 0;
-    if (pptqD && c && tt::checked_mul((size_t)c, (size_t)16u, &bytes) && tt_mem_writable(pptqD, bytes))
-        memset(pptqD, 0, bytes);
+    if (pptqD && c && tt::checked_mul((size_t)c, (size_t)16u, &bytes))
+        (void)tt_poke_zero(pptqD, bytes);
     return FALSE;
 }
 static WINAPI DWORD tt_STROBJ_dwGetCodePage(void *pstro)
@@ -4303,9 +4332,9 @@ static WINAPI ULONG tt_XFORMOBJ_iGetXform(void *pxo, void *pxform)
 {
     (void)pxo;
     struct XF_ { float eM11, eM12, eM21, eM22, eDx, eDy; };
-    if (pxform && tt_mem_writable(pxform, sizeof(XF_))) {
+    if (pxform) {
         XF_ id{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-        memcpy(pxform, &id, sizeof id);
+        (void)tt_poke_copy(pxform, &id, sizeof id);
     }
     return 0 /* GX_IDENTITY */;
 }
@@ -4314,9 +4343,7 @@ static WINAPI BOOL tt_XFORMOBJ_bApplyXform(void *pxo, ULONG iMode, ULONG cPoints
     (void)pxo; (void)iMode;
     size_t bytes = 0;
     if (!pvIn || !pvOut || !cPoints || !tt::checked_mul((size_t)cPoints, (size_t)8u, &bytes)) return FALSE;
-    if (!tt_mem_readable(pvIn, bytes) || !tt_mem_writable(pvOut, bytes)) return FALSE;
-    memmove(pvOut, pvIn, bytes);   /* identity transform */
-    return TRUE;
+    return tt_copy_guest(pvOut, pvIn, bytes) ? TRUE : FALSE;   /* identity transform */
 }
 
 static WINAPI ULONG tt_XLATEOBJ_cGetPalette(void *pxlo, ULONG iPal, ULONG cPal, ULONG *pPal)

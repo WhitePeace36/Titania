@@ -4228,16 +4228,16 @@ static WINAPI TT_NOSP HWND tt_GetLastActivePopup(HWND h)
 static WINAPI __attribute__((noinline, cold)) DWORD get_window_thread_process_id_cold(HWND h, DWORD *pid)
 {
     if (tt_window *w = tt_window_get(h); w && !w->thread) {
-        if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
+        if (pid) {
             DWORD p = tt_win_id(1);
-            memcpy(pid, &p, sizeof p);
+            (void)tt_poke_copy(pid, &p, sizeof p);
         }
         return tt_win_id(1);
     }
     if (h == tt_GetDesktopWindow() || h == message_window()) {
-        if (pid && tt_mem_writable(pid, sizeof(DWORD))) {
+        if (pid) {
             DWORD p = tt_win_id(tt_self_pid());
-            memcpy(pid, &p, sizeof p);
+            (void)tt_poke_copy(pid, &p, sizeof p);
         }
         return tt_win_id(tt_ensure_thread()->tid);
     }

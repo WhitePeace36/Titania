@@ -18,6 +18,7 @@
 #include "util/ascii.h"
 #include "util/box_vec.h"
 #include "util/code_ptr.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/dib.h"
 #include "util/endian.h"
@@ -2041,8 +2042,7 @@ static WINAPI TT_NOSP BOOL tt_GetTextMetricsA(HDC h, void *out)
     char_range cr = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
     bool is_raster = false;
     if (!get_text_metrics_w(h, &w, nullptr, &is_raster, &cr)) return FALSE;
-    if (!out || !tt_mem_writable(out, 53)) { tt_raise_av(true, out); return FALSE; }
-    uint8_t *o = (uint8_t *)out;
+    uint8_t o[53];
     memcpy(o, &w, 44);
     if (is_raster) {
         o[44] = (BYTE)w.tmFirstChar; o[45] = (BYTE)w.tmLastChar; o[46] = (BYTE)w.tmDefaultChar; o[47] = (BYTE)w.tmBreakChar;
@@ -2050,6 +2050,7 @@ static WINAPI TT_NOSP BOOL tt_GetTextMetricsA(HDC h, void *out)
         o[44] = cr.first_a; o[45] = cr.last_a; o[46] = (BYTE)cr.def; o[47] = (BYTE)cr.brk;
     }
     memcpy(o + 48, &w.tmItalic, 5);
+    if (!out || !tt_poke_copy(out, o, sizeof o)) { tt_raise_av(true, out); return FALSE; }
     return TRUE;
 }
 static bool known_family(const WCHAR *face);
@@ -2136,7 +2137,8 @@ static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
     char b[256]; tt_utf16_to_acp(w, -1, b, sizeof b);
     if (!out) return (int)strlen(b) + 1;
     int c = std::min<int>(n - 1, (int)strlen(b));
-    memcpy(out, b, (size_t)c); out[c] = 0;
+    char nul = 0;
+    if ((c && !tt_poke_copy(out, b, (size_t)c)) || !tt_poke_copy(out + c, &nul, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return c;
 }
 static WINAPI bool gdi_has_dc(HDC h, bool set_inv_handle)
@@ -2379,13 +2381,11 @@ static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int
         int wfit = 0; SIZE lsz{};
         if (!extent_host(h, w.p, wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? ldx.p : nullptr, &lsz)) return FALSE;
         tt_set_last_error(0);
-        if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
-        *sz = lsz;
-        if (fit) { if (!tt_mem_writable(fit, sizeof *fit)) return FALSE; *fit = wfit; }
+        if (!tt_poke_copy(sz, &lsz, sizeof lsz)) return FALSE;
+        if (fit && !tt_poke_copy(fit, &wfit, sizeof wfit)) return FALSE;
         if (dx && wl) {
             size_t dxb = 0;
-            if (!tt::checked_mul((size_t)wl, sizeof *dx, &dxb) || !tt_mem_writable(dx, dxb)) return FALSE;
-            memcpy(dx, ldx.p, dxb);
+            if (!tt::checked_mul((size_t)wl, sizeof *dx, &dxb) || !tt_poke_copy(dx, ldx.p, dxb)) return FALSE;
         }
         return TRUE;
     }
@@ -2395,8 +2395,7 @@ static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int
     int wfit = 0; SIZE lsz{};
     if (!extent_host(h, w.p, wl, false, fit ? max : -1, fit ? &wfit : nullptr, dx ? wdx.p : nullptr, &lsz)) return FALSE;
     tt_set_last_error(0);
-    if (!tt_mem_writable(sz, sizeof *sz)) return FALSE;
-    *sz = lsz;
+    if (!tt_poke_copy(sz, &lsz, sizeof lsz)) return FALSE;
     int chars = fit ? wfit : wl, i = 0, j = 0;   /* i: UTF-16 units, j: bytes */
     while (i < chars && j < n) {
         int nb;
@@ -2412,14 +2411,10 @@ static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int
         if (dx) for (int b = 0; b < nb; b++) ldx.p[j + b] = wdx.p[(size_t)(i + nu - 1)];
         i += nu; j += nb;
     }
-    if (fit) {
-        if (!tt_mem_writable(fit, sizeof *fit)) return FALSE;
-        *fit = j;
-    }
+    if (fit && !tt_poke_copy(fit, &j, sizeof j)) return FALSE;
     if (dx) {
         size_t dxb = 0;
-        if (!tt::checked_mul((size_t)n, sizeof *dx, &dxb) || !tt_mem_writable(dx, dxb)) return FALSE;
-        memcpy(dx, ldx.p, dxb);
+        if (!tt::checked_mul((size_t)n, sizeof *dx, &dxb) || !tt_poke_copy(dx, ldx.p, dxb)) return FALSE;
     }
     return TRUE;
 }
@@ -3149,21 +3144,19 @@ static WINAPI TT_NOSP BOOL tt_GdiRealizationInfo(HDC h, DWORD *info)
     NTSTATUS st = 0;
     if (!info || !tt_probe_write_range(info, 3 * sizeof(DWORD), &st) || !realization(h, &flags, &id, &face)) return FALSE;
     const DWORD out[3] = { flags, 1, id };   /* (the second: a cache number) */
-    memcpy(info, out, sizeof out);
-    return TRUE;
+    return tt_poke_copy(info, out, sizeof out);
 }
 static WINAPI BOOL tt_GetFontRealizationInfo(HDC h, void *info)
 {
     struct { DWORD size, flags, cache_num, instance_id, file_count; WORD face_index, simulations; } out = {};
     NTSTATUS st = 0;
-    if (!info || !tt_probe_read_val((const DWORD *)info, &out.size, &st)) return FALSE;
+    if (!info || !tt_peek_copy(&out.size, info, sizeof out.size)) return FALSE;
     if (out.size != 16 && out.size != 24) return FALSE;
     if (!tt_probe_write_range(info, out.size, &st)) return FALSE;
     int face;
     if (!realization(h, &out.flags, &out.instance_id, &face, &out.simulations)) return FALSE;
     out.cache_num = 1; out.file_count = 1; out.face_index = (WORD)face;
-    memcpy(info, &out, out.size);
-    return TRUE;
+    return tt_poke_copy(info, &out, out.size);
 }
 /* the open font file GetFontRealizationInfo named; NULL: the last error is set. GDI lock (shared or exclusive) held */
 static WINAPI ft_file *instance_file(DWORD id)
@@ -3177,9 +3170,9 @@ static WINAPI ft_file *instance_file(DWORD id)
 static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, SIZE_T *needed)
 {
     NTSTATUS pst = 0;
-    if (needed && !tt_probe_write_range(needed, sizeof *needed, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    SIZE_T z = 0;
+    if (needed && !tt_poke_copy(needed, &z, sizeof z)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (info && size && !tt_probe_write_range(info, size, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (needed) *needed = 0;
     std::string path;
     struct { uint64_t time, size; } out = {};
     bool found = false;
@@ -3212,10 +3205,15 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
     }
     static const WCHAR none[1] = { 0 };
     const size_t bytes = (w ? tt_wcslen(w) + 1 : 1) * sizeof(WCHAR), need = sizeof out + bytes;
-    if (needed) *needed = need;
-    const bool fits = info && size >= need;
-    if (fits) { memcpy(info, &out, sizeof out); memcpy((uint8_t *)info + sizeof out, w ? w : none, bytes); }
-    else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    if (needed && !tt_poke_copy(needed, &need, sizeof need)) { free(w); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    bool fits = info && size >= need;
+    if (fits) {
+        if (!tt_poke_copy(info, &out, sizeof out) ||
+            !tt_poke_copy((uint8_t *)info + sizeof out, w ? w : none, bytes)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            fits = false;
+        }
+    } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     free(w);
     return fits;
 }
@@ -3571,9 +3569,10 @@ static WINAPI TT_NOSP DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
 static WINAPI TT_NOSP BOOL tt_GetRasterizerCaps(void *st, UINT n)
 {
     UINT copy = std::min<UINT>(n, 6);
-    if (!st || !tt_mem_writable(st, copy ? copy : 1)) return FALSE;
-    if (copy) { WORD v[3] = { 6, 3 /* TT_AVAILABLE | TT_ENABLED */, 0 }; memcpy(st, v, copy); }
-    return TRUE;
+    if (!st) return FALSE;
+    if (!copy) return tt_mem_writable(st, 1);
+    WORD v[3] = { 6, 3 /* TT_AVAILABLE | TT_ENABLED */, 0 };
+    return tt_poke_copy(st, v, copy);
 }
 
 /* OUTLINETEXTMETRICW */
@@ -5942,6 +5941,7 @@ static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res)
 }
 static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name) { return tt_RemoveFontResourceExA(name, 0, nullptr); }
 /* private to the process and never enumerated */
+static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h);
 static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, DWORD *count)
 {
     if (!data || !size || !count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -5954,12 +5954,17 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     mem->buf = (uint8_t *)malloc(size);
     if (!mem->buf) { delete mem; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    memcpy(mem->buf, data, size);
+    if (!tt_peek_copy(mem->buf, data, size)) { delete mem; tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     mem->len = size;
     uintptr_t id = 0;
     int added = add_faces(nullptr, mem, false, true, &id);   /* (its faces own mem from there on) */
     if (!added) { delete mem; tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
-    *count = (DWORD)added;
+    DWORD added_dw = (DWORD)added;
+    if (!tt_poke_copy(count, &added_dw, sizeof added_dw)) {
+        tt_RemoveFontMemResourceEx((HANDLE)id);
+        tt_set_last_error(ERROR_INVALID_DATA);
+        return nullptr;
+    }
     return (HANDLE)id;
 }
 static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h)
@@ -6520,8 +6525,11 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
         *ptrs[i] = (at + bytes <= n) ? (char *)(uintptr_t)at : nullptr;
         if (names[i].empty()) tail.push_back('\0'); else tail += names[i];
     }
-    memcpy(out, &a, std::min<size_t>(n, sizeof a));
-    if (n > sizeof a) memcpy((uint8_t *)out + sizeof a, tail.data(), std::min<size_t>(n - sizeof a, tail.size()));
+    if (!tt_poke_copy(out, &a, std::min<size_t>(n, sizeof a)) ||
+        (n > sizeof a && !tt_poke_copy((uint8_t *)out + sizeof a, tail.data(), std::min<size_t>(n - sizeof a, tail.size())))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     return ret;
 }
 static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, GCP_RESULTSA_ *r, DWORD flags)
@@ -6531,8 +6539,7 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
     if (!tt_mem_readable(s, (size_t)n)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     GCP_RESULTSA_ ra{};
     if (r) {
-        if (!tt_mem_writable(r, sizeof *r)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-        memcpy(&ra, r, sizeof ra);
+        if (!tt_mem_writable(r, sizeof *r) || !tt_peek_copy(&ra, r, sizeof ra)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         if (!ra.nGlyphs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Win11 26100 sweep312: 0, GLE 87, nothing written */
         if (ra.lpOutString && !tt_mem_writable(ra.lpOutString, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     }
@@ -6555,10 +6562,10 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
         if (ra.lpOutString) {
             std::string aout = w_to_acp((const char16_t *)outw.p, (int)std::min<UINT>(rw.nGlyphs, (UINT)w.size()));
             size_t copy_n = std::min<size_t>(aout.size(), ra.nGlyphs);
-            if (copy_n && !tt_mem_writable(ra.lpOutString, copy_n)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-            if (copy_n) memcpy(ra.lpOutString, aout.data(), copy_n);
+            if (copy_n && !tt_poke_copy(ra.lpOutString, aout.data(), copy_n)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         }
-        r->nGlyphs = rw.nGlyphs; r->nMaxFit = rw.nMaxFit;
+        if (!tt_poke_copy(&r->nGlyphs, &rw.nGlyphs, sizeof rw.nGlyphs) ||
+            !tt_poke_copy(&r->nMaxFit, &rw.nMaxFit, sizeof rw.nMaxFit)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     }
     return ret;
 }

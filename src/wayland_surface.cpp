@@ -3,6 +3,7 @@
 #include "user_focus.h"
 #include "gamma.h"
 #include "util/keep_errno.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include <cmath>
 #include <new>
@@ -172,7 +173,7 @@ static uint32_t *pend_alloc(size_t bytes)
     }
     uint32_t *hit = nullptr;
     {
-        tt::ScopedLock l(pend_pool_mu);
+        tt::SysvScopedLock l(pend_pool_mu);
         for (int i = pend_pool_n - 1; i >= 0; i--) {
             if (pend_pool[i].bytes == bytes) {
                 hit = pend_pool[i].px;
@@ -206,7 +207,7 @@ static void pend_free(uint32_t *px, size_t bytes)
     uint32_t *evicted[PEND_POOL_SLOTS];
     int evict_n = 0;
     {
-        tt::ScopedLock l(pend_pool_mu);
+        tt::SysvScopedLock l(pend_pool_mu);
         size_t budget = pend_pool_budget(bytes);
         while (pend_pool_n >= PEND_POOL_SLOTS ||
                (pend_pool_n > 0 && (bytes > budget || pend_pool_bytes > budget - bytes))) {

@@ -202,20 +202,20 @@ bool copy_wstr_trunc(LPWSTR dst, int cch, const std::u16string &s)
 {
     if (!dst || cch <= 0) return false;
     size_t n = std::min(s.size(), (size_t)(cch - 1));
+    WCHAR nul = 0;
     if (!tt_mem_writable(dst, (n + 1) * sizeof(WCHAR))) return false;
-    if (n) memcpy(dst, s.data(), n * sizeof(WCHAR));
-    dst[n] = 0;
-    return true;
+    if (n && !tt_poke_copy(dst, s.data(), n * sizeof(WCHAR))) return false;
+    return tt_poke_copy(dst + n, &nul, sizeof(WCHAR));
 }
 
 bool copy_astr_trunc(LPSTR dst, int cch, const std::string &s)
 {
     if (!dst || cch <= 0) return false;
     size_t n = std::min(s.size(), (size_t)(cch - 1));
+    char nul = 0;
     if (!tt_mem_writable(dst, n + 1)) return false;
-    if (n) memcpy(dst, s.data(), n);
-    dst[n] = 0;
-    return true;
+    if (n && !tt_poke_copy(dst, s.data(), n)) return false;
+    return tt_poke_copy(dst + n, &nul, 1);
 }
 
 } // namespace
@@ -1089,11 +1089,10 @@ static WINAPI BOOL tt_PaintMonitor(HMONITOR hMonitor, HDC hdc, const RECT *lprcC
     }
     RECT rc = {};
     if (lprcClip) {
-        if (!tt_mem_readable(lprcClip, sizeof(RECT))) {
+        if (!tt_peek_copy(&rc, lprcClip, sizeof(RECT))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        memcpy(&rc, lprcClip, sizeof(RECT));
     } else {
         typedef int (WINAPI *gcb_t)(HDC, RECT *);
         static void *s1;
@@ -1135,7 +1134,8 @@ static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LP
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (!pati || !tt_mem_writable(pati, sizeof(ALTTABINFO_)) || pati->cbSize != sizeof(ALTTABINFO_)) {
+    ALTTABINFO_ ati = {};
+    if (!pati || !tt_mem_writable(pati, sizeof(ALTTABINFO_)) || !tt_peek_copy(&ati, pati, sizeof(ALTTABINFO_)) || ati.cbSize != sizeof(ALTTABINFO_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1151,19 +1151,23 @@ static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LP
             return TRUE;
         }, (LPARAM)&items);
     }
-    pati->cItems = (int)items.size();
-    pati->cColumns = std::min<int>(7, std::max<int>(1, pati->cItems));
-    pati->cRows = pati->cItems ? (pati->cItems + pati->cColumns - 1) / pati->cColumns : 0;
-    pati->iColFocus = 0;
-    pati->iRowFocus = 0;
-    pati->cxItem = 43;
-    pati->cyItem = 43;
-    pati->ptStart = { 0, 0 };
+    ati.cItems = (int)items.size();
+    ati.cColumns = std::min<int>(7, std::max<int>(1, ati.cItems));
+    ati.cRows = ati.cItems ? (ati.cItems + ati.cColumns - 1) / ati.cColumns : 0;
+    ati.iColFocus = 0;
+    ati.iRowFocus = 0;
+    ati.cxItem = 43;
+    ati.cyItem = 43;
+    ati.ptStart = { 0, 0 };
+    if (!tt_poke_copy(pati, &ati, sizeof(ALTTABINFO_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (pszItemText && cchItemText > 0) {
         HWND target = (iItem >= 0 && (size_t)iItem < items.size()) ? items[(size_t)iItem] : hwnd;
         int cch = cchItemText > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)cchItemText;
         if (target && (tt_window_get(target) || tt_xwin_owner(target, NULL))) tt_InternalGetWindowText(target, pszItemText, cch);
-        else if (tt_mem_writable(pszItemText, sizeof(WCHAR))) pszItemText[0] = 0;
+        else { WCHAR z = 0; (void)tt_poke_copy(pszItemText, &z, sizeof(WCHAR)); }
     }
     return TRUE;
 }
@@ -1217,12 +1221,11 @@ static WINAPI DWORD tt_GetListBoxInfo(HWND hwnd)
 
 static WINAPI BOOL tt_GetProcessDefaultLayout(DWORD *pdwDefaultLayout)
 {
-    if (!pdwDefaultLayout || !tt_mem_writable(pdwDefaultLayout, sizeof(DWORD))) {
+    DWORD v = __atomic_load_n(&g_proc_default_layout, __ATOMIC_ACQUIRE);
+    if (!pdwDefaultLayout || !tt_poke((uint32_t *)pdwDefaultLayout, (uint32_t)v)) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    DWORD v = __atomic_load_n(&g_proc_default_layout, __ATOMIC_ACQUIRE);
-    memcpy(pdwDefaultLayout, &v, sizeof v);
     return TRUE;
 }
 
@@ -2466,7 +2469,7 @@ static WINAPI UINT tt_UserRealizePalette(HDC hdc)
 
 static WINAPI BOOL tt_UserRegisterWowHandlers(const void *in, void *out)
 {
-    if (!in || !out || !tt_mem_readable(in, sizeof(void *)) || !tt_mem_writable(out, sizeof(void *))) {
+    if (!in || !out || !tt_mem_readable(in, sizeof(void *)) || !tt_poke((void **)out, (void *)nullptr)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2474,8 +2477,6 @@ static WINAPI BOOL tt_UserRegisterWowHandlers(const void *in, void *out)
         tt::ScopedLock l(uext_lock);
         g_wow_handlers = in;
     }
-    void *zero = nullptr;
-    memcpy(out, &zero, sizeof zero);
     return TRUE;
 }
 
@@ -2524,7 +2525,7 @@ static WINAPI BOOL tt_IsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (!pfIntercept || !tt_mem_writable(pfIntercept, sizeof(BOOL))) {
+    if (!pfIntercept) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2533,7 +2534,10 @@ static WINAPI BOOL tt_IsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
         tt::ScopedLock l(uext_lock);
         val = g_intercept_windows.count(hwnd) ? TRUE : FALSE;
     }
-    memcpy(pfIntercept, &val, sizeof val);
+    if (!tt_poke((uint32_t *)pfIntercept, (uint32_t)val)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 

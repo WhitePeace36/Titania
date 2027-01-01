@@ -710,9 +710,7 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
 
     for (auto &pc : obs_copies) {
         size_t n = pc.payload.size() < (size_t)pc.guest_cap ? pc.payload.size() : (size_t)pc.guest_cap;
-        if (n > 0 && tt_probe_write(pc.guest_buf, n)) {
-            memcpy(pc.guest_buf, pc.payload.data(), n);
-        }
+        if (n > 0) (void)tt_poke_copy(pc.guest_buf, pc.payload.data(), n);
         signal_pinned_event(pc.ev);
         release_pinned_event(pc.ev);
     }
@@ -1012,11 +1010,10 @@ static WINAPI NTSTATUS tt_RIMObserveNextInput(HANDLE hObserver)
     if (has_pkt) {
         if (dst && cap > 0 && !payload.empty()) {
             size_t n = payload.size() < (size_t)cap ? payload.size() : (size_t)cap;
-            if (!tt_probe_write(dst, n)) {
+            if (!tt_poke_copy(dst, payload.data(), n)) {
                 release_pinned_event(ev);
                 return RIM_STATUS_ACCESS_VIOLATION;
             }
-            memcpy(dst, payload.data(), n);
         }
         signal_pinned_event(ev);
     }
@@ -1067,36 +1064,36 @@ static WINAPI NTSTATUS tt_RIMReadInput(
     tt_object_release(o);
 
     if (too_small) {
-        if (pcbBytesRead) memcpy(pcbBytesRead, &need_bytes, sizeof need_bytes);
+        if (pcbBytesRead && !tt_poke_copy(pcbBytesRead, &need_bytes, sizeof need_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
         if (pAsyncIoStatus) {
             RIM_IO_STATUS_BLOCK_ iosb = {};
             iosb.Status = RIM_STATUS_BUFFER_TOO_SMALL;
             iosb.Information = need_bytes;
-            memcpy(pAsyncIoStatus, &iosb, sizeof iosb);
+            if (!tt_poke_copy(pAsyncIoStatus, &iosb, sizeof iosb)) return RIM_STATUS_ACCESS_VIOLATION;
         }
         return RIM_STATUS_BUFFER_TOO_SMALL;
     }
 
     if (found) {
         DWORD n = (DWORD)pkt_data.size();
-        if (n > 0) memcpy(pBuffer, pkt_data.data(), n);
-        if (pcbBytesRead) memcpy(pcbBytesRead, &n, sizeof n);
+        if (n > 0 && !tt_poke_copy(pBuffer, pkt_data.data(), n)) return RIM_STATUS_ACCESS_VIOLATION;
+        if (pcbBytesRead && !tt_poke_copy(pcbBytesRead, &n, sizeof n)) return RIM_STATUS_ACCESS_VIOLATION;
         if (pAsyncIoStatus) {
             RIM_IO_STATUS_BLOCK_ iosb = {};
             iosb.Status = RIM_STATUS_SUCCESS;
             iosb.Information = n;
-            memcpy(pAsyncIoStatus, &iosb, sizeof iosb);
+            if (!tt_poke_copy(pAsyncIoStatus, &iosb, sizeof iosb)) return RIM_STATUS_ACCESS_VIOLATION;
         }
         return RIM_STATUS_SUCCESS;
     }
 
     DWORD zero = 0;
-    if (pcbBytesRead) memcpy(pcbBytesRead, &zero, sizeof zero);
+    if (pcbBytesRead && !tt_poke_copy(pcbBytesRead, &zero, sizeof zero)) return RIM_STATUS_ACCESS_VIOLATION;
     if (pAsyncIoStatus) {
         RIM_IO_STATUS_BLOCK_ iosb = {};
         iosb.Status = RIM_STATUS_PENDING;
         iosb.Information = 0;
-        memcpy(pAsyncIoStatus, &iosb, sizeof iosb);
+        if (!tt_poke_copy(pAsyncIoStatus, &iosb, sizeof iosb)) return RIM_STATUS_ACCESS_VIOLATION;
         return RIM_STATUS_PENDING;
     }
     return RIM_STATUS_SUCCESS;
@@ -1148,7 +1145,7 @@ static WINAPI NTSTATUS tt_RIMAreSiblingDevices(HANDLE hDevice1, HANDLE hDevice2,
     } else if (d1.vid != 0 && d1.vid == d2.vid && d1.pid == d2.pid && d1.is_injected == d2.is_injected) {
         sib = TRUE;
     }
-    memcpy(pbAreSiblings, &sib, sizeof sib);
+    if (!tt_poke_copy(pbAreSiblings, &sib, sizeof sib)) return RIM_STATUS_ACCESS_VIOLATION;
     return RIM_STATUS_SUCCESS;
 }
 
@@ -1185,7 +1182,7 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
     if (dwIoControlCode == IOCTL_HID_GET_COLLECTION_INFORMATION_) {
         DWORD need = (DWORD)sizeof(HID_COLLECTION_INFORMATION_);
         if (nOutBufferSize < need) {
-            if (lpBytesReturned) memcpy(lpBytesReturned, &need, sizeof need);
+            if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &need, sizeof need)) return RIM_STATUS_ACCESS_VIOLATION;
             return RIM_STATUS_BUFFER_TOO_SMALL;
         }
         HID_COLLECTION_INFORMATION_ ci = {};
@@ -1194,8 +1191,8 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
         ci.VendorID = dev.vid;
         ci.ProductID = dev.pid;
         ci.VersionNumber = dev.version;
-        memcpy(lpOutBuffer, &ci, sizeof ci);
-        if (lpBytesReturned) memcpy(lpBytesReturned, &need, sizeof need);
+        if (!tt_poke_copy(lpOutBuffer, &ci, sizeof ci)) return RIM_STATUS_ACCESS_VIOLATION;
+        if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &need, sizeof need)) return RIM_STATUS_ACCESS_VIOLATION;
         return RIM_STATUS_SUCCESS;
     }
 
@@ -1220,17 +1217,17 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
         if (oom) return RIM_STATUS_INSUFFICIENT_RESOURCES;
         if (!found) {
             DWORD zero = 0;
-            if (lpBytesReturned) memcpy(lpBytesReturned, &zero, sizeof zero);
+            if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &zero, sizeof zero)) return RIM_STATUS_ACCESS_VIOLATION;
             return RIM_STATUS_NOT_SUPPORTED;
         }
         if (feat.size() > nOutBufferSize) {
             DWORD need = (DWORD)feat.size();
-            if (lpBytesReturned) memcpy(lpBytesReturned, &need, sizeof need);
+            if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &need, sizeof need)) return RIM_STATUS_ACCESS_VIOLATION;
             return RIM_STATUS_BUFFER_TOO_SMALL;
         }
         if (!tt_poke_copy(lpOutBuffer, feat.data(), feat.size())) return RIM_STATUS_ACCESS_VIOLATION;
         DWORD written = (DWORD)feat.size();
-        if (lpBytesReturned) memcpy(lpBytesReturned, &written, sizeof written);
+        if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &written, sizeof written)) return RIM_STATUS_ACCESS_VIOLATION;
         return RIM_STATUS_SUCCESS;
     }
 
@@ -1251,7 +1248,7 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
             if (oom) return RIM_STATUS_INSUFFICIENT_RESOURCES;
         }
         DWORD zero = 0;
-        if (lpBytesReturned) memcpy(lpBytesReturned, &zero, sizeof zero);
+        if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &zero, sizeof zero)) return RIM_STATUS_ACCESS_VIOLATION;
         return RIM_STATUS_SUCCESS;
     }
 
@@ -1269,17 +1266,17 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
         if (oom) return RIM_STATUS_INSUFFICIENT_RESOURCES;
         if (rep.empty()) {
             DWORD zero = 0;
-            if (lpBytesReturned) memcpy(lpBytesReturned, &zero, sizeof zero);
+            if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &zero, sizeof zero)) return RIM_STATUS_ACCESS_VIOLATION;
             return RIM_STATUS_SUCCESS;
         }
         if (rep.size() > nOutBufferSize) {
             DWORD need = (DWORD)rep.size();
-            if (lpBytesReturned) memcpy(lpBytesReturned, &need, sizeof need);
+            if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &need, sizeof need)) return RIM_STATUS_ACCESS_VIOLATION;
             return RIM_STATUS_BUFFER_TOO_SMALL;
         }
         if (!tt_poke_copy(lpOutBuffer, rep.data(), rep.size())) return RIM_STATUS_ACCESS_VIOLATION;
         DWORD written = (DWORD)rep.size();
-        if (lpBytesReturned) memcpy(lpBytesReturned, &written, sizeof written);
+        if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &written, sizeof written)) return RIM_STATUS_ACCESS_VIOLATION;
         return RIM_STATUS_SUCCESS;
     }
 
@@ -1294,42 +1291,39 @@ static WINAPI NTSTATUS tt_RIMDeviceIoControl(
             tt_object_release(inj_o);
         }
         DWORD zero = 0;
-        if (lpBytesReturned) memcpy(lpBytesReturned, &zero, sizeof zero);
+        if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &zero, sizeof zero)) return RIM_STATUS_ACCESS_VIOLATION;
         return RIM_STATUS_SUCCESS;
     }
 
     DWORD zero = 0;
-    if (lpBytesReturned) memcpy(lpBytesReturned, &zero, sizeof zero);
+    if (lpBytesReturned && !tt_poke_copy(lpBytesReturned, &zero, sizeof zero)) return RIM_STATUS_ACCESS_VIOLATION;
     return RIM_STATUS_NOT_SUPPORTED;
 }
 
 static NTSTATUS rim_get_preparsed_common(HANDLE hDevice, void *pPreparsedData, DWORD *pcbPreparsedData)
 {
     if (!pcbPreparsedData) return RIM_STATUS_INVALID_PARAMETER;
-    if (!tt_probe_write(pcbPreparsedData, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
+    DWORD cap = 0;
+    if (!tt_probe_write(pcbPreparsedData, sizeof(DWORD)) || !tt_peek_copy(&cap, pcbPreparsedData, sizeof cap))
+        return RIM_STATUS_ACCESS_VIOLATION;
 
     ResolvedDevInfo dev = resolve_device_info(hDevice, pPreparsedData != nullptr);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
     if (dev.oom) return RIM_STATUS_INSUFFICIENT_RESOURCES;
 
     DWORD need = (DWORD)dev.preparsed_size;
-    DWORD cap = 0;
-    memcpy(&cap, pcbPreparsedData, sizeof cap);
 
     if (!pPreparsedData) {
-        memcpy(pcbPreparsedData, &need, sizeof need);
-        return RIM_STATUS_SUCCESS;
+        return tt_poke_copy(pcbPreparsedData, &need, sizeof need) ? RIM_STATUS_SUCCESS : RIM_STATUS_ACCESS_VIOLATION;
     }
     if (cap < need) {
-        memcpy(pcbPreparsedData, &need, sizeof need);
-        return RIM_STATUS_BUFFER_TOO_SMALL;
+        return tt_poke_copy(pcbPreparsedData, &need, sizeof need) ? RIM_STATUS_BUFFER_TOO_SMALL : RIM_STATUS_ACCESS_VIOLATION;
     }
     if (need > 0) {
         if (!tt_probe_write(pPreparsedData, need) || !tt_poke_copy(pPreparsedData, dev.preparsed.data(), need))
             return RIM_STATUS_ACCESS_VIOLATION;
     }
-    memcpy(pcbPreparsedData, &need, sizeof need);
-    return RIM_STATUS_SUCCESS;
+    return tt_poke_copy(pcbPreparsedData, &need, sizeof need) ? RIM_STATUS_SUCCESS : RIM_STATUS_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_RIMGetDevicePreparsedData(
@@ -1371,8 +1365,7 @@ static NTSTATUS rim_get_properties_common(HANDLE hDevice, void *pProperties)
     props.wProductId = dev.pid;
     props.wVersionNumber = dev.version;
     props.rcPhysical = dev.physical_rect;
-    memcpy(pProperties, &props, sizeof props);
-    return RIM_STATUS_SUCCESS;
+    return tt_poke_copy(pProperties, &props, sizeof props) ? RIM_STATUS_SUCCESS : RIM_STATUS_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_RIMGetDeviceProperties(HANDLE hRim, HANDLE hDevice, void *pProperties)
@@ -1402,8 +1395,7 @@ static WINAPI NTSTATUS tt_RIMGetPhysicalDeviceRect(HANDLE hRim, HANDLE hDevice, 
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
 
-    memcpy(pRect, &dev.physical_rect, sizeof(RECT));
-    return RIM_STATUS_SUCCESS;
+    return tt_poke_copy(pRect, &dev.physical_rect, sizeof(RECT)) ? RIM_STATUS_SUCCESS : RIM_STATUS_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_RIMGetSourceProcessId(HANDLE hRim, HANDLE hDevice, DWORD *pdwProcessId)
@@ -1419,8 +1411,7 @@ static WINAPI NTSTATUS tt_RIMGetSourceProcessId(HANDLE hRim, HANDLE hDevice, DWO
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
 
     DWORD pid = dev.source_pid ? dev.source_pid : current_pid();
-    memcpy(pdwProcessId, &pid, sizeof pid);
-    return RIM_STATUS_SUCCESS;
+    return tt_poke_copy(pdwProcessId, &pid, sizeof pid) ? RIM_STATUS_SUCCESS : RIM_STATUS_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_RIMOnPnpNotification(HANDLE hRim)
@@ -1477,13 +1468,12 @@ static WINAPI NTSTATUS tt_RIMOnTimerNotification(HANDLE hRim)
 static WINAPI NTSTATUS tt_RIMQueryDevicePath(HANDLE hDevice, UNICODE_STRING_ *pDevicePath)
 {
     if (!pDevicePath) return RIM_STATUS_INVALID_PARAMETER;
-    if (!tt_probe_write(pDevicePath, sizeof(UNICODE_STRING_))) return RIM_STATUS_ACCESS_VIOLATION;
+    UNICODE_STRING_ us = {};
+    if (!tt_probe_write(pDevicePath, sizeof(UNICODE_STRING_)) || !tt_peek_copy(&us, pDevicePath, sizeof us))
+        return RIM_STATUS_ACCESS_VIOLATION;
 
     ResolvedDevInfo dev = resolve_device_info(hDevice);
     if (!dev.valid) return RIM_STATUS_INVALID_HANDLE;
-
-    UNICODE_STRING_ us = {};
-    memcpy(&us, pDevicePath, sizeof us);
 
     std::vector<WCHAR> wpath(dev.path_ascii.size() + 1u, 0);
     for (size_t i = 0; i < dev.path_ascii.size(); i++)
@@ -1494,17 +1484,12 @@ static WINAPI NTSTATUS tt_RIMQueryDevicePath(HANDLE hDevice, UNICODE_STRING_ *pD
 
     if (!us.Buffer || us.MaximumLength < str_bytes) {
         us.Length = (USHORT)str_bytes;
-        memcpy(pDevicePath, &us, sizeof us);
-        return RIM_STATUS_BUFFER_TOO_SMALL;
+        return tt_poke_copy(pDevicePath, &us, sizeof us) ? RIM_STATUS_BUFFER_TOO_SMALL : RIM_STATUS_ACCESS_VIOLATION;
     }
     size_t copy_bytes = (us.MaximumLength >= str_bytes + sizeof(WCHAR)) ? (str_bytes + sizeof(WCHAR)) : str_bytes;
-    if (copy_bytes > 0) {
-        if (!tt_probe_write(us.Buffer, copy_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
-        memcpy(us.Buffer, wpath.data(), copy_bytes);
-    }
+    if (copy_bytes > 0 && !tt_poke_copy(us.Buffer, wpath.data(), copy_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
     us.Length = (USHORT)str_bytes;
-    memcpy(pDevicePath, &us, sizeof us);
-    return RIM_STATUS_SUCCESS;
+    return tt_poke_copy(pDevicePath, &us, sizeof us) ? RIM_STATUS_SUCCESS : RIM_STATUS_ACCESS_VIOLATION;
 }
 
 static WINAPI NTSTATUS tt_RIMSetExtendedDeviceProperty(HANDLE hDevice, const void *pProperty, DWORD cbProperty)
@@ -1582,12 +1567,11 @@ static WINAPI BOOL tt_InitializeGenericHidInjection(const void *pDeviceInfo, HAN
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(pDeviceInfo, sizeof(INJ_GENERIC_HID_INFO_)) || !tt_probe_write(phDevice, sizeof(HANDLE))) {
+    INJ_GENERIC_HID_INFO_ info = {};
+    if (!tt_peek_copy(&info, pDeviceInfo, sizeof info) || !tt_probe_write(phDevice, sizeof(HANDLE))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    INJ_GENERIC_HID_INFO_ info = {};
-    memcpy(&info, pDeviceInfo, sizeof info);
     if (info.usUsagePage == 0) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -1611,7 +1595,11 @@ static WINAPI BOOL tt_InitializeGenericHidInjection(const void *pDeviceInfo, HAN
 
     HANDLE h = alloc_inj_device_handle(d);
     if (!h) return FALSE;
-    memcpy(phDevice, &h, sizeof h);
+    if (!tt_poke_copy(phDevice, &h, sizeof h)) {
+        tt_handle_close(h);
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1675,7 +1663,11 @@ static WINAPI BOOL tt_InitializeInputDeviceInjection(
 
     HANDLE h = alloc_inj_device_handle(d);
     if (!h) return FALSE;
-    memcpy(phDevice, &h, sizeof h);
+    if (!tt_poke_copy(phDevice, &h, sizeof h)) {
+        tt_handle_close(h);
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1774,7 +1766,11 @@ static BOOL init_pointer_injection_common(
 
     HANDLE h = alloc_inj_device_handle(d);
     if (!h) return FALSE;
-    memcpy(phDevice, &h, sizeof h);
+    if (!tt_poke_copy(phDevice, &h, sizeof h)) {
+        tt_handle_close(h);
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2058,7 +2054,7 @@ static WINAPI BOOL tt_InjectPointerInput(HANDLE hDevice, const void *pPointerInf
     if (ok) {
         BYTE hdr[16] = {};
         size_t copy_n = bytes < sizeof(hdr) ? bytes : sizeof(hdr);
-        memcpy(hdr, pPointerInfo, copy_n);
+        if (!tt_peek_copy(hdr, pPointerInfo, copy_n)) memset(hdr, 0, sizeof(hdr));
         DWORD rim_type = (ptype == PT_PEN_) ? RIM_INPUT_PEN_ :
                          (ptype == PT_TOUCHPAD_ ? RIM_INPUT_TOUCHPAD_ : RIM_INPUT_TOUCH_);
         fanout_injected_packet(hDevice, rim_type, up, u, hdr, copy_n);
@@ -2134,7 +2130,8 @@ static WINAPI BOOL tt_GetExtendedPointerDeviceProperty(HANDLE hDevice, void *pPr
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_write(pProperty, sizeof(EXT_PTR_PROP_))) {
+    EXT_PTR_PROP_ prop = {};
+    if (!tt_probe_write(pProperty, sizeof(EXT_PTR_PROP_)) || !tt_peek_copy(&prop, pProperty, sizeof prop)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -2143,9 +2140,6 @@ static WINAPI BOOL tt_GetExtendedPointerDeviceProperty(HANDLE hDevice, void *pPr
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
         return FALSE;
     }
-
-    EXT_PTR_PROP_ prop = {};
-    memcpy(&prop, pProperty, sizeof prop);
 
     bool found = false;
     pthread_mutex_lock(&g_rim_lock);
@@ -2160,7 +2154,10 @@ static WINAPI BOOL tt_GetExtendedPointerDeviceProperty(HANDLE hDevice, void *pPr
     if (!found) {
         prop.dwValue = 0u;
     }
-    memcpy(pProperty, &prop, sizeof prop);
+    if (!tt_poke_copy(pProperty, &prop, sizeof prop)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2190,7 +2187,10 @@ static WINAPI BOOL tt_GetInputLocaleInfo(HANDLE hkl, WCHAR *pwszLayoutName)
         }
         out[8] = 0;
     }
-    memcpy(pwszLayoutName, out, sizeof out);
+    if (!tt_poke_copy(pwszLayoutName, out, sizeof out)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2270,7 +2270,10 @@ static WINAPI BOOL tt_InputSpaceRegionFromPoint(
             break;
         }
     }
-    memcpy(pRegionRect, &found, sizeof found);
+    if (!tt_poke_copy(pRegionRect, &found, sizeof found)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

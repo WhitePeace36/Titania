@@ -917,7 +917,10 @@ static WINAPI BOOL tt_CheckProcessForClipboardAccess(DWORD dwProcessId, BOOL *pb
     }
     if (!pid_is_live(dwProcessId)) {
         BOOL allowed = FALSE;
-        memcpy(pbAllowed, &allowed, sizeof(allowed));
+        if (!tt_poke_copy(pbAllowed, &allowed, sizeof(allowed))) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -932,7 +935,10 @@ static WINAPI BOOL tt_CheckProcessForClipboardAccess(DWORD dwProcessId, BOOL *pb
     if (fg && pWtpid) pWtpid(fg, &fg_pid);
     tt_set_last_error(saved_err);
     BOOL allowed = (fg && fg_pid == dwProcessId) ? TRUE : FALSE;
-    memcpy(pbAllowed, &allowed, sizeof(allowed));
+    if (!tt_poke_copy(pbAllowed, &allowed, sizeof(allowed))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -957,7 +963,14 @@ static WINAPI NTSTATUS tt_GetClipboardAccessToken(HANDLE *phToken, DWORD dwDesir
     if (!ok) {
         return err == U32_ERR_ACCESS_DENIED ? U32_STATUS_ACCESS_DENIED : U32_STATUS_INSUFFICIENT_RESOURCES;
     }
-    memcpy(phToken, &tok, sizeof(tok));
+    if (!tt_poke_copy(phToken, &tok, sizeof(tok))) {
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        static void *s_ch = nullptr;
+        auto pCh = u32_fn<ch_t>(&s_ch, "kernel32", "CloseHandle");
+        if (pCh) pCh(tok);
+        tt_set_last_error(saved_err);
+        return U32_STATUS_ACCESS_VIOLATION;
+    }
     return U32_STATUS_SUCCESS;
 }
 
@@ -999,7 +1012,10 @@ static WINAPI BOOL tt_GetClipboardMetadata(UINT uFormat, void *pMetadata)
         md.dwFlags = 1u;
         if (!md.dwOwnerPid) md.dwOwnerPid = current_pid();
     }
-    memcpy(pMetadata, &md, need);
+    if (!tt_poke_copy(pMetadata, &md, need)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1333,7 +1349,10 @@ static WINAPI NTSTATUS tt_ConsoleControl(DWORD Command, void *ConsoleInformation
             break;
         }
         CONSOLE_FOREGROUND_U32_ cf{};
-        memcpy(&cf, ConsoleInformation, sizeof(cf));
+        if (!tt_peek_copy(&cf, ConsoleInformation, sizeof(cf))) {
+            status = U32_STATUS_ACCESS_VIOLATION;
+            break;
+        }
         if (cf.hProcess && cf.hProcess != (HANDLE)(LONG_PTR)-1) {
             if ((intptr_t)cf.hProcess < 0) {
                 status = U32_STATUS_INVALID_HANDLE;
@@ -1358,7 +1377,10 @@ static WINAPI NTSTATUS tt_ConsoleControl(DWORD Command, void *ConsoleInformation
             break;
         }
         CONSOLE_WINDOW_OWNER_U32_ cwo{};
-        memcpy(&cwo, ConsoleInformation, sizeof(cwo));
+        if (!tt_peek_copy(&cwo, ConsoleInformation, sizeof(cwo))) {
+            status = U32_STATUS_ACCESS_VIOLATION;
+            break;
+        }
         if (cwo.hwnd) {
             tt_window *w = get_live_window(cwo.hwnd);
             if (!w) {
@@ -1394,7 +1416,10 @@ static WINAPI NTSTATUS tt_ConsoleControl(DWORD Command, void *ConsoleInformation
             break;
         }
         CONSOLE_END_TASK_U32_ cet{};
-        memcpy(&cet, ConsoleInformation, sizeof(cet));
+        if (!tt_peek_copy(&cet, ConsoleInformation, sizeof(cet))) {
+            status = U32_STATUS_ACCESS_VIOLATION;
+            break;
+        }
         if (cet.hwnd && !valid_wnd_or_foreign(cet.hwnd, nullptr, nullptr)) {
             status = U32_STATUS_INVALID_HANDLE;
             break;
@@ -1546,7 +1571,10 @@ static WINAPI BOOL tt_QuerySendMessage(MSG *pMsg)
     if (!tt_user_query_active_sent(&active)) {
         return FALSE;
     }
-    memcpy(pMsg, &active, sizeof(active));
+    if (!tt_poke_copy(pMsg, &active, sizeof(active))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1599,12 +1627,11 @@ static WINAPI BOOL tt_ServerSetFunctionPointers(const void *pFnTable)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_probe_read(pFnTable, sizeof(void *))) {
+    void *first_entry = nullptr;
+    if (!tt_peek_ptr(pFnTable, &first_entry)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    const void *first_entry = nullptr;
-    memcpy(&first_entry, pFnTable, sizeof(first_entry));
     if (first_entry && !tt_probe_read(first_entry, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
@@ -1678,7 +1705,10 @@ static WINAPI BOOL tt_DdeGetQualityOfService(HWND hwndClient, HWND hwndServer, v
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    memcpy(pqos, &qos, sizeof(qos));
+    if (!tt_poke_copy(pqos, &qos, sizeof(qos))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1742,7 +1772,10 @@ static WINAPI BOOL tt_DrawFrame(HDC hdc, RECT *lprc, int clFrame, DWORD cmd)
         return FALSE;
     }
     RECT rc{};
-    memcpy(&rc, lprc, sizeof(rc));
+    if (!tt_peek_copy(&rc, lprc, sizeof(rc))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     if (clFrame == 0 || rc.right <= rc.left || rc.bottom <= rc.top) {
         return TRUE;
     }
@@ -2077,13 +2110,11 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
         return 0;
     }
     /* SoftModalMessageBox always requires a full MSGBOXDATA structure. */
-    if (!tt_probe_read(pMsgBoxData, sizeof(MSGBOXDATA_U32_))) {
+    MSGBOXDATA_U32_ ext{};
+    if (!tt_peek_copy(&ext, pMsgBoxData, sizeof(ext))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
-
-    MSGBOXDATA_U32_ ext{};
-    memcpy(&ext, pMsgBoxData, sizeof(ext));
     const MSGBOXPARAMSW_U32_ &mbp = ext.mbp;
     if (mbp.cbSize < sizeof(MSGBOXPARAMSW_U32_)) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);

@@ -17,6 +17,7 @@
 #include "wayland_internal.h"
 #include "monitor_list.h"
 #include "util/keep_errno.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include <deque>
@@ -116,7 +117,7 @@ WINAPI __attribute__((no_stack_protector)) uint32_t tt_wl_monitor_gen(void)
 /* under tt_wl_lock: the outputs as their events left them are the list from now on. One whose size has not come yet is not there */
 static void mon_publish(void)
 {
-    tt::ScopedLock lk(mon_lock);
+    tt::SysvScopedLock lk(mon_lock);
     const mon_list &old = mon_cur();
     mon_list &l = mon_ring[(mon_gen + 1) % 16];
     int need = 0;
@@ -146,7 +147,7 @@ static void mon_publish(void)
 }
 void tt_wl_monitor_emulate(int i, int w, int h, int bpp)
 {
-    tt::ScopedLock lk(mon_lock);
+    tt::SysvScopedLock lk(mon_lock);
     const mon_list &old = mon_cur();
     if (old.n <= 0 || !old.m) return;
     if (i < 0 || i >= old.n) i = 0;
@@ -778,7 +779,7 @@ static pthread_mutex_t pres_clock_mu = PTHREAD_MUTEX_INITIALIZER;
 static __attribute__((noinline, cold)) int64_t pres_clock_refresh(clockid_t clk)
 {
     tt::KeepErrno keep_errno;
-    tt::ScopedLock lk(pres_clock_mu);
+    tt::SysvScopedLock lk(pres_clock_mu);
     int64_t now_mono = mono_ns();
     int64_t sbias = tt_suspend_bias_ns_at(now_mono);
     uint32_t s = __atomic_load_n(&pres_clock_cache.seq, __ATOMIC_RELAXED);
@@ -1459,7 +1460,7 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
         /* 0x01: tight CLOCK_MONOTONIC_RAW bracket populates seqlock cache */
         pres_clock_test_span_ns = 0;
         {
-            tt::ScopedLock lk(pres_clock_mu);
+            tt::SysvScopedLock lk(pres_clock_mu);
             pres_clock_cache.seq = 0;
         }
         (void)tt_wl_pres_clock_mono_offset_ns(CLOCK_MONOTONIC_RAW);
@@ -1471,7 +1472,7 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
         const int64_t sentinel_off = 0x123456789LL;
         int64_t now = mono_ns();
         {
-            tt::ScopedLock lk(pres_clock_mu);
+            tt::SysvScopedLock lk(pres_clock_mu);
             pres_clock_cache.clk = CLOCK_MONOTONIC_RAW;
             pres_clock_cache.off_ns = sentinel_off;
             pres_clock_cache.mono_ns = now - 100000000LL;   /* expired (> 50 ms) */
@@ -1487,7 +1488,7 @@ uint32_t tt_wl_test_hotplug(int op, int w, int h)
             bits |= 0x02u;
         /* 0x04: preempted first sample with no previous cache does not poison cache */
         {
-            tt::ScopedLock lk(pres_clock_mu);
+            tt::SysvScopedLock lk(pres_clock_mu);
             pres_clock_cache.seq = 0;
         }
         pres_clock_test_span_ns = PRES_CLOCK_MAX_SPAN_NS + 50000LL;

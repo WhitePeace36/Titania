@@ -98,7 +98,7 @@ static inline uint32_t thread_mask_for_self(const tt_thread *me)
 {
     uint64_t g = __atomic_load_n(&hook_gen, __ATOMIC_ACQUIRE);
     if (__builtin_expect(tls_hook_gen == g, 1)) return tls_hook_mask;
-    tt::ScopedRdLock rlk(hook_rw);
+    tt::SysvScopedRdLock rlk(hook_rw);
     g = __atomic_load_n(&hook_gen, __ATOMIC_ACQUIRE);
     uint32_t tm = 0;
     for (tt_hook *h = hook_list; h; h = h->next) {
@@ -299,7 +299,7 @@ static LRESULT call_hooks_cwp(int id, int code, WPARAM wp, LPARAM lp, bool unico
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h;
     {
-        tt::ScopedRdLock rlk(hook_rw);
+        tt::SysvScopedRdLock rlk(hook_rw);
         h = hook_hold_locked(hook_list, id, me);
         if (h) h_undo.held(h);
     }
@@ -314,7 +314,7 @@ __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h;
     {
-        tt::ScopedRdLock rlk(hook_rw);
+        tt::SysvScopedRdLock rlk(hook_rw);
         h = hook_hold_locked(hook_list, id, me);
         if (h) h_undo.held(h);
     }
@@ -375,7 +375,7 @@ static LRESULT ll_run(tt_sent *s)
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *h = NULL;
     {
-        tt::ScopedRdLock rlk(hook_rw);
+        tt::SysvScopedRdLock rlk(hook_rw);
         h = hook_list;
         while (h && (h->handle != (HANDLE)s->cb_data || (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) & HOOK_DEAD))) h = h->next;
         if (h) { __atomic_add_fetch(&h->state, 1u, __ATOMIC_ACQ_REL); __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE); h_undo.held(h); }   /* (before the call: it may not return) */
@@ -515,7 +515,7 @@ static bool ll_call(int id, UINT msg, const void *data)
         tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
         tt_hook *h;
         {
-            tt::ScopedRdLock rlk(hook_rw);
+            tt::SysvScopedRdLock rlk(hook_rw);
             h = hook_hold_locked(hook_list, id, NULL);
             if (h) h_undo.held(h);
         }
@@ -523,7 +523,7 @@ static bool ll_call(int id, UINT msg, const void *data)
     }
     tt_hook *h;
     {
-        tt::ScopedRdLock rlk(hook_rw);
+        tt::SysvScopedRdLock rlk(hook_rw);
         h = hook_hold_locked(hook_list, id, NULL);
     }
     return h && ll_invoke(h, 0 /* HC_ACTION */, msg, data, nullptr) != 0;
@@ -591,7 +591,7 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
     }
     bool pushed = false;
     {
-        tt::ScopedLock l(ll_lock);
+        tt::SysvScopedLock l(ll_lock);
         if ((__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & mask) || remote) {
             if (!ll_queue) {
                 if (!new_q) return false;
@@ -632,7 +632,7 @@ static tt_thread *thread_by_id(DWORD tid, bool pin = true)
 {
     tt_thread *t;
     {
-        tt::ScopedRdLock rlk(tt_threads_lock);
+        tt::SysvScopedRdLock rlk(tt_threads_lock);
         t = tt_threads;
         while (t && ((DWORD)t->tid != tid || t->finished)) t = t->next;
         if (t && pin) tt_thread_ref(t);
@@ -734,20 +734,26 @@ static __attribute__((noinline)) LRESULT call_next_cwp(tt_hook *n, int code, WPA
                                                        bool unicode, const void *src, size_t sz, bool is_copydata,
                                                        tt::UnwindUndo *h_undo)
 {
-    size_t csz = (n->id == WH_CALLWNDPROC_) ? sizeof(CWPSTRUCT_) : sizeof(CWPRETSTRUCT_);
-    if (!tt_mem_readable((const void *)lp, csz)) return hook_invoke(n, code, wp, lp, unicode, nullptr, 0, false, h_undo);
     alignas(16) uint8_t next_buf[CWP_BUF_SZ];
-    memcpy(next_buf, src, sz);
-    if (is_copydata && sz >= sizeof(COPYDATASTRUCT_)) {
-        COPYDATASTRUCT_ *cds = (COPYDATASTRUCT_ *)next_buf;
-        if (cds->lpData) cds->lpData = next_buf + sizeof(COPYDATASTRUCT_);
-    }
+    auto prep_next_buf = [&]() {
+        memcpy(next_buf, src, sz);
+        if (is_copydata && sz >= sizeof(COPYDATASTRUCT_)) {
+            COPYDATASTRUCT_ *cds = (COPYDATASTRUCT_ *)next_buf;
+            if (cds->lpData) cds->lpData = next_buf + sizeof(COPYDATASTRUCT_);
+        }
+    };
     if (n->id == WH_CALLWNDPROC_) {
-        CWPSTRUCT_ c; memcpy(&c, (const void *)lp, sizeof c);
+        CWPSTRUCT_ c;
+        if (!tt_peek_copy(&c, (const void *)lp, sizeof c))
+            return hook_invoke(n, code, wp, lp, unicode, nullptr, 0, false, h_undo);
+        prep_next_buf();
         c.lParam = (LPARAM)next_buf;
         return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata, h_undo);
     }
-    CWPRETSTRUCT_ c; memcpy(&c, (const void *)lp, sizeof c);
+    CWPRETSTRUCT_ c;
+    if (!tt_peek_copy(&c, (const void *)lp, sizeof c))
+        return hook_invoke(n, code, wp, lp, unicode, nullptr, 0, false, h_undo);
+    prep_next_buf();
     c.lParam = (LPARAM)next_buf;
     return hook_invoke(n, code, wp, (LPARAM)&c, unicode, src, sz, is_copydata, h_undo);
 }
@@ -759,7 +765,7 @@ static WINAPI __attribute__((noinline)) LRESULT call_next_hook_chain(const hook_
     tt::UnwindUndo h_undo((void *)nullptr, hook_put_plain, /*at_end=*/true);
     tt_hook *n;
     {
-        tt::ScopedRdLock rlk(hook_rw);
+        tt::SysvScopedRdLock rlk(hook_rw);
         n = hook_hold_locked(cur->next, cur->id, me);
         if (n) h_undo.held(n);
     }
@@ -770,7 +776,12 @@ static WINAPI __attribute__((noinline)) LRESULT call_next_hook_chain(const hook_
             return call_next_cwp(n, code, wp, lp, f->unicode, f->cwp_src, f->cwp_sz, f->cwp_copydata, &h_undo);
         return hook_invoke(n, code, wp, lp, f->unicode, nullptr, 0, false, &h_undo);
     }
-    if (n->owner != me && !tt_mem_readable((const void *)lp, n->id == WH_KEYBOARD_LL_ ? sizeof(KBDLLHOOKSTRUCT_) : sizeof(MSLLHOOKSTRUCT_))) { hook_put_disarm(n, &h_undo); return 0; }
+    if (n->owner != me) {
+        union { KBDLLHOOKSTRUCT_ kb; MSLLHOOKSTRUCT_ ms; } tmp;
+        size_t lsz = n->id == WH_KEYBOARD_LL_ ? sizeof tmp.kb : sizeof tmp.ms;
+        if (!tt_peek_copy(&tmp, (const void *)lp, lsz)) { hook_put_disarm(n, &h_undo); return 0; }
+        return ll_invoke(n, code, wp, &tmp, &h_undo);
+    }
     return ll_invoke(n, code, wp, (const void *)lp, &h_undo);
 }
 [[gnu::noinline]] static WINAPI TT_NOSP LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
@@ -842,8 +853,8 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         if (!wp || (size_t)wp > CWP_BUF_SZ / text_csz) return false;
         text_cap = (size_t)wp; sz = text_cap * text_csz; copy_out = is_gettext = true; break;
     case 0x00C4u: {
-        if (!tt_mem_readable((const void *)lp, sizeof(WORD))) { *out_res = 0; return true; }
-        WORD cap = 0; memcpy(&cap, (const void *)lp, sizeof cap);
+        WORD cap = 0;
+        if (!tt_peek_copy(&cap, (const void *)lp, sizeof cap)) { *out_res = 0; return true; }
         if (!cap) { *out_res = 0; return true; }
         if ((size_t)cap > CWP_BUF_SZ / text_csz) return false;
         text_cap = cap; sz = text_cap * text_csz; if (sz < sizeof(WORD)) sz = sizeof(WORD);
@@ -884,16 +895,16 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
     bool lb_ownerdraw_bin = false;
 
     if (is_getsel) {
-        if (wp && tt_mem_readable((const void *)wp, sizeof(DWORD))) memcpy(&wp_tmp, (const void *)wp, sizeof(DWORD));
-        if (lp && tt_mem_readable((const void *)lp, sizeof(DWORD))) memcpy(&lp_tmp, (const void *)lp, sizeof(DWORD));
+        if (wp) (void)tt_peek_copy(&wp_tmp, (const void *)wp, sizeof(DWORD));
+        if (lp) (void)tt_peek_copy(&lp_tmp, (const void *)lp, sizeof(DWORD));
         eff_wp = (WPARAM)&wp_tmp;
         sz = sizeof(DWORD);
         memcpy(buf, &lp_tmp, sz);
         memcpy(clean, &lp_tmp, sz);
         eff_lp = lp ? (LPARAM)buf : 0;
     } else if (is_copydata) {
-        if (!tt_mem_readable((const void *)lp, sizeof(COPYDATASTRUCT_))) { *out_res = 0; return true; }
-        COPYDATASTRUCT_ cds{}; memcpy(&cds, (const void *)lp, sizeof cds);
+        COPYDATASTRUCT_ cds{};
+        if (!tt_peek_copy(&cds, (const void *)lp, sizeof cds)) { *out_res = 0; return true; }
         size_t extra = (cds.lpData && cds.cbData) ? (size_t)cds.cbData : 1u;
         if (extra > CWP_BUF_SZ - sizeof(COPYDATASTRUCT_)) return false;
         if (cds.lpData && cds.cbData && !tt_mem_readable(cds.lpData, cds.cbData)) { *out_res = 0; return true; }
@@ -901,7 +912,7 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         if (!ensure_bufs(sz, false)) return false;
         memset(buf, 0, sz);
         if (cds.lpData) {
-            if (cds.cbData) memcpy(buf + sizeof(COPYDATASTRUCT_), cds.lpData, cds.cbData);
+            if (cds.cbData && !tt_peek_copy(buf + sizeof(COPYDATASTRUCT_), cds.lpData, cds.cbData)) { *out_res = 0; return true; }
             cds.lpData = buf + sizeof(COPYDATASTRUCT_);
         }
         memcpy(buf, &cds, sizeof cds);
@@ -932,7 +943,7 @@ static __attribute__((noinline)) bool cwp_marshal_call(tt_window *w, UINT m, WPA
         if (copy_out && !tt_mem_writable((void *)lp, sz)) { *out_res = 0; return true; }
         if (!ensure_bufs(sz, false)) return false;
         memset(buf, 0, sz);
-        if (copy_in) memcpy(buf, (const void *)lp, sz);
+        if (copy_in && !tt_peek_copy(buf, (const void *)lp, sz)) { *out_res = 0; return true; }
         if (is_emline) { WORD cap = (WORD)text_cap; memcpy(buf, &cap, sizeof cap); }
         if (is_cbi && sizeof(void *) == 4) { DWORD cbs = (DWORD)sz; memcpy(buf, &cbs, sizeof cbs); }
         memcpy(clean, buf, sz);
@@ -1028,7 +1039,7 @@ static bool thread_sent_hooked(tt_thread *me)
     if (__atomic_load_n(&global_hook_mask, __ATOMIC_ACQUIRE) & sent_bits) return true;
     if (tt_thread_has_teb() && tt_current() == me)
         return (thread_mask_for_self(me) & sent_bits) != 0;
-    tt::ScopedRdLock rlk(hook_rw);
+    tt::SysvScopedRdLock rlk(hook_rw);
     for (tt_hook *h = hook_list; h; h = h->next) {
         if (!(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD) && (h->id == WH_CALLWNDPROC_ || h->id == WH_CALLWNDPROCRET_) &&
             (!h->target || h->target == me)) return true;

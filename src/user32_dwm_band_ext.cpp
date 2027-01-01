@@ -469,11 +469,10 @@ static WINAPI HWND tt_CreateWindowIndirect(const void *pParam)
         return nullptr;
     }
     CREATESTRUCTW cs{};
-    if (!tt_probe_read(pParam, sizeof(CREATESTRUCTW))) {
+    if (!tt_peek_copy(&cs, pParam, sizeof(cs))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return nullptr;
     }
-    memcpy(&cs, pParam, sizeof(cs));
     if (!probe_window_strings((const WCHAR *)cs.lpszClass, (const WCHAR *)cs.lpszName)) return nullptr;
     typedef HWND (WINAPI *fn_t)(DWORD, const WCHAR *, const WCHAR *, DWORD,
                                 int, int, int, int, HWND, HMENU, HINSTANCE, void *);
@@ -523,7 +522,10 @@ static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
         auto it = g_window_bands.find(w);
         if (it != g_window_bands.end()) band = it->second;
     }
-    memcpy(pdwBand, &band, sizeof(band));
+    if (!tt_poke_copy(pdwBand, &band, sizeof(band))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -540,11 +542,10 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
         return FALSE;
     }
     WINDOWCOMPOSITIONATTRIBDATA_ d{};
-    if (!tt_probe_read(pAttrData, sizeof(d))) {
+    if (!tt_peek_copy(&d, pAttrData, sizeof(d))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    memcpy(&d, pAttrData, sizeof(d));
     if (d.Attrib == 0u || d.Attrib > 64u) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -566,21 +567,32 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
             return FALSE;
         }
         if (d.cbData > 0u) {
-            memset(d.pvData, 0, d.cbData);
-            if (!stored.empty()) memcpy(d.pvData, stored.data(), stored.size());
+            if (!tt_poke_zero(d.pvData, d.cbData) ||
+                (!stored.empty() && !tt_poke_copy(d.pvData, stored.data(), stored.size()))) {
+                tt_set_last_error(U32_ERR_NOACCESS);
+                return FALSE;
+            }
         }
         return TRUE;
     }
-    if (d.cbData > 0u) memset(d.pvData, 0, d.cbData);
+    if (d.cbData > 0u && !tt_poke_zero(d.pvData, d.cbData)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    bool poke_ok = true;
     if (d.Attrib == 1u /* WCA_NCRENDERING_ENABLED */ && d.cbData >= sizeof(BOOL)) {
         BOOL on = TRUE;
-        memcpy(d.pvData, &on, sizeof(on));
+        poke_ok = tt_poke_copy(d.pvData, &on, sizeof(on));
     } else if (d.Attrib == 8u /* WCA_EXTENDED_FRAME_BOUNDS */ && d.cbData >= sizeof(RECT)) {
         RECT r = w ? w->rect : xi.window;
-        memcpy(d.pvData, &r, sizeof(r));
+        poke_ok = tt_poke_copy(d.pvData, &r, sizeof(r));
     } else if (d.Attrib == 14u /* WCA_CLOAKED */ && d.cbData >= sizeof(DWORD)) {
         DWORD cloaked = 0u;
-        memcpy(d.pvData, &cloaked, sizeof(cloaked));
+        poke_ok = tt_poke_copy(d.pvData, &cloaked, sizeof(cloaked));
+    }
+    if (!poke_ok) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
     }
     return TRUE;
 }
@@ -596,23 +608,22 @@ static WINAPI BOOL tt_GetWindowCompositionInfo(HWND hwnd, void *pCompInfo)
         return FALSE;
     }
     DWORD first = 0u;
-    if (!tt_probe_read(pCompInfo, sizeof(DWORD))) {
+    if (!tt_peek_copy(&first, pCompInfo, sizeof(first))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    memcpy(&first, pCompInfo, sizeof(first));
     size_t sz = (first >= 8u && first <= 1024u) ? (size_t)first : (2u * sizeof(DWORD));
-    if (!tt_probe_write(pCompInfo, sz)) {
-        tt_set_last_error(U32_ERR_NOACCESS);
-        return FALSE;
-    }
-    memset(pCompInfo, 0, sz);
+    BYTE out_buf[1024] = {};
     DWORD composited = __atomic_load_n(&g_dwm_composited, __ATOMIC_RELAXED) ? 1u : 0u;
     if (first >= 8u && first <= 1024u) {
-        memcpy(pCompInfo, &first, sizeof(first));
-        memcpy((BYTE *)pCompInfo + sizeof(DWORD), &composited, sizeof(composited));
+        memcpy(out_buf, &first, sizeof(first));
+        memcpy(out_buf + sizeof(DWORD), &composited, sizeof(composited));
     } else {
-        memcpy(pCompInfo, &composited, sizeof(composited));
+        memcpy(out_buf, &composited, sizeof(composited));
+    }
+    if (!tt_poke_copy(pCompInfo, out_buf, sz)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
     }
     return TRUE;
 }
@@ -645,7 +656,10 @@ static WINAPI BOOL tt_GetWindowMinimizeRect(HWND hwnd, RECT *lprc)
     out.top = (mh > bar_h) ? (LONG)((int64_t)m.bottom - bar_h) : m.top;
     out.right = (mw > btn_w) ? (LONG)((int64_t)m.left + btn_w) : m.right;
     out.bottom = m.bottom;
-    memcpy(lprc, &out, sizeof(out));
+    if (!tt_poke_copy(lprc, &out, sizeof(out))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -980,25 +994,25 @@ static WINAPI BOOL tt_DwmGetDxSharedSurface(HWND hwnd, HANDLE *phSurface, LUID_ 
     }
     if (phSurface) {
         HANDLE h = nullptr;
-        memcpy(phSurface, &h, sizeof(h));
+        if (!tt_poke_copy(phSurface, &h, sizeof(h))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
     }
     if (pAdapterLuid) {
         tt_display_adapter a = {};
         tt_display_adapter_info(&a);
         LUID_ luid{ a.luid_low, a.luid_high };
-        memcpy(pAdapterLuid, &luid, sizeof(luid));
+        if (!tt_poke_copy(pAdapterLuid, &luid, sizeof(luid))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
     }
     if (pFmtWindow) {
         ULONG fmt = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
-        memcpy(pFmtWindow, &fmt, sizeof(fmt));
+        if (!tt_poke_copy(pFmtWindow, &fmt, sizeof(fmt))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
     }
     if (pPresentFlags) {
         ULONG pf = 0u;
-        memcpy(pPresentFlags, &pf, sizeof(pf));
+        if (!tt_poke_copy(pPresentFlags, &pf, sizeof(pf))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
     }
     if (pWin32kUpdateId) {
         ULONGLONG uid = __atomic_add_fetch(&g_dwm_update_id, 1u, __ATOMIC_RELAXED);
-        memcpy(pWin32kUpdateId, &uid, sizeof(uid));
+        if (!tt_poke_copy(pWin32kUpdateId, &uid, sizeof(uid))) { tt_set_last_error(U32_ERR_NOACCESS); return FALSE; }
     }
     return TRUE;
 }
@@ -1109,11 +1123,10 @@ static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pV
     U32_GUID_ req_id{};
     bool has_req = false;
     if (pVisualId) {
-        if (!tt_probe_read(pVisualId, sizeof(req_id))) {
+        if (!tt_peek_copy(&req_id, pVisualId, sizeof(req_id))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return FALSE;
         }
-        memcpy(&req_id, pVisualId, sizeof(req_id));
         has_req = true;
     }
     size_t bytes = (size_t)cPoints * sizeof(POINT);
@@ -1136,12 +1149,25 @@ static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pV
         }
     }
     if (bytes > 0u) {
+        std::vector<POINT> pts;
+        if (!tt::try_vec_grow(pts, cPoints)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        pts.resize(cPoints);
+        if (!tt_peek_copy(pts.data(), pPtsIn, bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
         LONG ox = 0, oy = 0;
         tt_user32::client_origin(w, &ox, &oy);
-        if (pPtsIn != pPtsOut) memmove(pPtsOut, pPtsIn, bytes);
         for (UINT i = 0; i < cPoints; i++) {
-            pPtsOut[i].x = (LONG)((uint32_t)pPtsOut[i].x + (uint32_t)ox);
-            pPtsOut[i].y = (LONG)((uint32_t)pPtsOut[i].y + (uint32_t)oy);
+            pts[i].x = (LONG)((uint32_t)pts[i].x + (uint32_t)ox);
+            pts[i].y = (LONG)((uint32_t)pts[i].y + (uint32_t)oy);
+        }
+        if (!tt_poke_copy(pPtsOut, pts.data(), bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
         }
     }
     return TRUE;
@@ -1181,7 +1207,10 @@ static WINAPI int tt_MapVisualRelativePoints(HWND hwndFrom, const U32_GUID_ *pVi
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
-        if (pPtsIn != pPtsOut) memmove(pPtsOut, pPtsIn, bytes);
+        if (pPtsIn != pPtsOut && !tt_copy_guest(pPtsOut, pPtsIn, bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
     }
     if (cPoints == 0u) {
         tt_set_last_error(0u);
@@ -1324,10 +1353,13 @@ static WINAPI BOOL tt_GetProcessUIContextInformation(HANDLE hProcess, void *pInf
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    PROCESS_UICONTEXT_INFORMATION_ info{};
-    info.Context = 0u; /* PROCESS_UICONTEXT_DESKTOP */
-    info.Flags = tt_user32_restriction_exemption_enabled() ? 2u /* PROCESS_UIF_RESTRICTIONS_DISABLED */ : 0u;
-    memcpy(pInfo, &info, sizeof(info));
+    uint32_t ctx = 0u; /* PROCESS_UICONTEXT_DESKTOP */
+    uint32_t flags = tt_user32_restriction_exemption_enabled() ? 2u /* PROCESS_UIF_RESTRICTIONS_DISABLED */ : 0u;
+    static_assert(sizeof(PROCESS_UICONTEXT_INFORMATION_) == 8u);
+    if (!tt_poke((uint32_t *)pInfo, ctx) || !tt_poke((uint32_t *)pInfo + 1, flags)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1352,7 +1384,10 @@ static WINAPI BOOL tt_GetSuppressedWindowActions(HWND hwnd, DWORD *pdwActions)
         auto it = g_suppressed_actions.find(w);
         if (it != g_suppressed_actions.end()) actions = it->second;
     }
-    memcpy(pdwActions, &actions, sizeof(actions));
+    if (!tt_poke((uint32_t *)pdwActions, (uint32_t)actions)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
     return TRUE;
 }
 

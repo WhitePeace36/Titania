@@ -2058,10 +2058,10 @@ static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWO
         return FALSE;
     }
     std::vector<BYTE> out = user_obj_query_sd(stored, desktop, w);
-    *needed = (DWORD)out.size();
-    if (!sd || len < (DWORD)out.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_probe_write_range(sd, out.size(), &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    memcpy(sd, out.data(), out.size());
+    DWORD out_sz = (DWORD)out.size();
+    if (!tt_poke_copy(needed, &out_sz, sizeof out_sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!sd || len < out_sz) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_poke_copy(sd, out.data(), out.size())) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd)
@@ -2570,8 +2570,7 @@ static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void 
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     DWORD cb = 0;
     if (s) {
-        if (!tt_mem_writable(s, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memcpy(&cb, s, 4);
+        if (!tt_mem_writable(s, 8) || !tt_peek_copy(&cb, s, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     if (a > 2 || (a == 0 && m != 0) || (s && cb != 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD ext = 0;
@@ -3286,9 +3285,8 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
     tt_xwin_info xi = {};
     if (!w && !is_desk && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!wi) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!tt_mem_writable(wi, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DWORD in_cb = 0;
-    memcpy(&in_cb, wi, 4);
+    if (!tt_mem_writable(wi, 60) || !tt_peek_copy(&in_cb, wi, 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     uint8_t *b = ((uint8_t*)wi);
     RECT wr, cr;
     DWORD style, exstyle, status;
@@ -3327,7 +3325,7 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
         atom, 0x0400u
     };
     static_assert(sizeof(WINDOWINFO_) == 60, "WINDOWINFO size");
-    memcpy(b + 4, (const uint8_t *)&info + 4, sizeof(info) - 4);
+    if (!tt_poke_copy(b + 4, (const uint8_t *)&info + 4, sizeof(info) - 4)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (in_cb != 60u) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return TRUE;
 }
@@ -3335,11 +3333,10 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti)
 {
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!ti || !tt_mem_writable(ti, 44)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    DWORD cb = 0;
-    memcpy(&cb, ti, 4);
+    uint32_t cb = 0;
+    if (!ti || !tt_mem_writable(ti, 44) || !tt_peek_u32(ti, &cb)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (cb != 44) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memset((uint8_t *)ti + 4, 0, 40);
+    if (!tt_poke_zero((uint8_t *)ti + 4, 40)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return TRUE;
 }
 /* hit-testing: window rects are screen coordinates for top-level windows and parent-client ones for children */
@@ -4492,8 +4489,9 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
     tid = tt_linux_id(tid);
     NTSTATUS pst = 0;
     if (!gi) { tt_set_last_error(tid ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
-    if (!tt_probe_read_range(gi, sizeof(DWORD), &pst)) { tt_set_last_error(tid && !thread_exists(tid) ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
-    if (gi->cbSize != sizeof *gi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD in_cb = 0;
+    if (!tt_peek_copy(&in_cb, gi, sizeof(DWORD))) { tt_set_last_error(tid && !thread_exists(tid) ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS_); return FALSE; }
+    if (in_cb != sizeof *gi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_write_range(gi, sizeof *gi, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     HWND act_h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *act = tt_window_get(act_h);
@@ -4506,9 +4504,14 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
             uint32_t fg_tid = 0;
             HWND fg = tt_wnf_foreground_window(&fg_pid, &fg_tid);
             if (fg && fg_pid && (!tid || fg_tid == tid)) {
-                memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
-                gi->hwndActive = fg;
-                gi->hwndFocus = (HWND)(uintptr_t)tt_hbroker_window_focus(fg_pid, (uint32_t)(uintptr_t)fg);
+                GUITHREADINFO_ out{};
+                out.cbSize = in_cb;
+                out.hwndActive = fg;
+                out.hwndFocus = (HWND)(uintptr_t)tt_hbroker_window_focus(fg_pid, (uint32_t)(uintptr_t)fg);
+                if (!tt_poke_copy((char *)gi + sizeof(DWORD), (const char *)&out + sizeof(DWORD), sizeof out - sizeof(DWORD))) {
+                    tt_set_last_error(ERROR_NOACCESS_);
+                    return FALSE;
+                }
                 return TRUE;
             }
         }
@@ -4516,16 +4519,21 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
         return FALSE;
     }
     auto mine = [&](HWND h) -> HWND { tt_window *w = tt_window_get(h); return w && w->thread && same_input_queue(tid, (DWORD)w->thread->tid) ? h : NULL; };
-    memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
-    gi->hwndActive = mine(act_h);
-    gi->hwndFocus = mine(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
-    gi->hwndCapture = mine(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE));
+    GUITHREADINFO_ out{};
+    out.cbSize = in_cb;
+    out.hwndActive = mine(act_h);
+    out.hwndFocus = mine(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
+    out.hwndCapture = mine(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE));
     extern DWORD tt_menu_gui_flags(DWORD tid);
-    gi->flags |= tt_menu_gui_flags(tid);
+    out.flags |= tt_menu_gui_flags(tid);
     HWND ch; RECT cr; bool vis;
     if (tid == (DWORD)tt_current()->tid && tt_caret_info(&ch, &cr, &vis)) {
-        gi->hwndCaret = ch; gi->rcCaret = cr;
-        if (vis) gi->flags |= 0x1 /* GUI_CARETBLINKING */;
+        out.hwndCaret = ch; out.rcCaret = cr;
+        if (vis) out.flags |= 0x1 /* GUI_CARETBLINKING */;
+    }
+    if (!tt_poke_copy((char *)gi + sizeof(DWORD), (const char *)&out + sizeof(DWORD), sizeof out - sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS_);
+        return FALSE;
     }
     return TRUE;
 }
@@ -4869,9 +4877,18 @@ static UINT real_get_window_class_w_sysv(HWND h, LPWSTR buf, UINT n, bool host_b
         }
     }
     UINT cp = (UINT)len < n - 1 ? (UINT)len : n - 1;
-    if (!host_buf && !tt_mem_writable(buf, (size_t)(cp + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(buf, src, cp * sizeof(WCHAR));
-    buf[cp] = 0;
+    if (host_buf) {
+        memcpy(buf, src, cp * sizeof(WCHAR));
+        buf[cp] = 0;
+    } else {
+        WCHAR nul = 0;
+        if (!tt_mem_writable(buf, (size_t)(cp + 1) * sizeof(WCHAR)) ||
+            (cp && !tt_poke_copy(buf, src, cp * sizeof(WCHAR))) ||
+            !tt_poke_copy(buf + cp, &nul, sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
     return cp;
 }
 
@@ -4886,8 +4903,8 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n == 1) {
-        if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        buf[0] = 0;
+        char nul = 0;
+        if (!tt_poke_copy(buf, &nul, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
@@ -4900,19 +4917,25 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
     if (!tt_mem_writable(buf, (size_t)(cp + 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     char *s = tt_w2acp(w, -1);
     if (!s) return 0;
-    memcpy(buf, s, cp);
-    buf[cp] = 0;
+    char nul = 0;
+    bool ok = (!cp || tt_poke_copy(buf, s, cp)) && tt_poke_copy(buf + cp, &nul, 1);
     free(s);
+    if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return cp;
 }
 /* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */
 static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags, HANDLE layout)
 {
     if (!out || !tt_mem_writable(out, sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    if (!state || !tt_mem_readable(state, 256)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    BYTE state_snap[256];
+    if (!state || !tt_peek_copy(state_snap, state, sizeof state_snap)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR w[4];
-    int n = to_unicode_ex_impl(vk, scan, state, w, 4, flags, layout);
-    if (n < 0) { *out = w[0] < 0x80 ? w[0] : 0; return n; }   /* a dead key */
+    int n = to_unicode_ex_impl(vk, scan, state_snap, w, 4, flags, layout);
+    if (n < 0) {
+        WORD v = w[0] < 0x80 ? w[0] : 0;
+        if (!tt_poke_copy(out, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        return n;
+    }   /* a dead key */
     if (n == 0) return 0;
     typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     int got = 0; BYTE b[2] = { 0, 0 };
@@ -4925,7 +4948,8 @@ static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out,
             if (k == 1 && !lossy) b[got++] = (BYTE)tmp[0];
         }
     }
-    *out = (WORD)(b[0] | (b[1] << 8));
+    WORD v = (WORD)(b[0] | (b[1] << 8));
+    if (!tt_poke_copy(out, &v, sizeof v)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     return got;
 }
 static WINAPI int tt_ToAscii(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags) { return tt_ToAsciiEx(vk, scan, state, out, flags, NULL); }
@@ -5016,26 +5040,27 @@ static WINAPI TT_NOSP BOOL tt_EvaluateProximityToRect(const RECT *controlBoundin
     }
     POINT pt = inp.point;
     TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ eval = {};
+    auto commit_eval = [&]() -> BOOL {
+        if (!tt_poke_copy(pProximityEvaluation, &eval, sizeof eval)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        return TRUE;
+    };
     if (box.left == box.right || box.top == box.bottom) {
         eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
         eval.adjustedPoint = pt;
-        memcpy(pProximityEvaluation, &eval, sizeof eval);
-        return TRUE;
+        return commit_eval();
     }
     if (pt.x >= box.left && pt.x < box.right &&
         pt.y >= box.top && pt.y < box.bottom) {
         eval.score = TOUCH_HIT_TESTING_PROXIMITY_CLOSEST_;
         eval.adjustedPoint = pt;
-        memcpy(pProximityEvaluation, &eval, sizeof eval);
-        return TRUE;
+        return commit_eval();
     }
     RECT tb = inp.nonOccludedBoundingBox;
     if (tb.left >= tb.right || tb.top >= tb.bottom) tb = inp.boundingBox;
     if (tb.left >= tb.right || tb.top >= tb.bottom) {
         eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
         eval.adjustedPoint = pt;
-        memcpy(pProximityEvaluation, &eval, sizeof eval);
-        return TRUE;
+        return commit_eval();
     }
     LONG ix0 = tb.left > box.left ? tb.left : box.left;
     LONG iy0 = tb.top > box.top ? tb.top : box.top;
@@ -5044,8 +5069,7 @@ static WINAPI TT_NOSP BOOL tt_EvaluateProximityToRect(const RECT *controlBoundin
     if (ix0 >= ix1 || iy0 >= iy1) {
         eval.score = TOUCH_HIT_TESTING_PROXIMITY_FARTHEST_;
         eval.adjustedPoint = pt;
-        memcpy(pProximityEvaluation, &eval, sizeof eval);
-        return TRUE;
+        return commit_eval();
     }
     POINT adj = {
         pt.x < ix0 ? ix0 : (pt.x >= ix1 ? ix1 - 1 : pt.x),
@@ -5055,8 +5079,7 @@ static WINAPI TT_NOSP BOOL tt_EvaluateProximityToRect(const RECT *controlBoundin
     double dy = (double)((int64_t)adj.y - (int64_t)pt.y);
     eval.score = proximity_score(sqrt(dx * dx + dy * dy), tb);
     eval.adjustedPoint = adj;
-    memcpy(pProximityEvaluation, &eval, sizeof eval);
-    return TRUE;
+    return commit_eval();
 }
 
 static bool point_in_polygon(double x, double y, const POINT *v, UINT32 n)   /* even-odd rule */
@@ -5185,7 +5208,7 @@ static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SI
         }
     }
     RECT res = { (LONG)x, (LONG)y, (LONG)(x + w < INT_MAX ? x + w : INT_MAX), (LONG)(y + h < INT_MAX ? y + h : INT_MAX) };   /* larger than the desktop */
-    memcpy(out, &res, sizeof res);
+    if (!tt_poke_copy(out, &res, sizeof res)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 /* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY is on; Win11 26100 (S145-RP-14) fails ERROR_NOT_SUPPORTED. */
