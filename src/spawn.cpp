@@ -6763,7 +6763,13 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name)
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name)
 { HANDLE h = open_job(access, inherit, name); TRACE_JOB("OpenJobObjectW", name, access, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
-{ tt::A16 n(name); HANDLE h = open_job(access, inherit, n); TRACE_JOB("OpenJobObjectA", n, access, h, false); return h; }
+{
+    tt::A16 n(name);
+    if (name && !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = open_job(access, inherit, n);
+    TRACE_JOB("OpenJobObjectA", n, access, h, false);
+    return h;
+}
 static DWORD spawn_job_error(NTSTATUS st) { return job_error(st); }
 /* TerminateJobObject has ended pid, or does so now: what it creates does not get in any more (bug: it did, and nobody ended it) */
 static bool job_ends_member_locked(const job *j, pid_t pid)
@@ -7200,6 +7206,7 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
             return (NTSTATUS)0xC0000061u;   /* STATUS_PRIVILEGE_NOT_HELD */
     }
     tt::U8 name(n.empty() ? NULL : (const WCHAR *)n.c_str());
+    if (!n.empty() && !name.c_str()) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     bool inherit = poa.present && (poa.local_oa.Attributes & J_OBJ_INHERIT);
     struct { DWORD len; void *sd; BOOL inh; } sa = { sizeof sa, poa.present ? poa.local_oa.SecurityDescriptor : NULL, inherit ? TRUE : FALSE };
     HANDLE h = NULL;
@@ -7224,6 +7231,7 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
     std::u16string n;
     if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, true)) return st;
     tt::U8 name((const WCHAR *)n.c_str());
+    if (!name.c_str()) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     HANDLE h = NULL;
     NTSTATUS st = job_open(&h, name, (poa.local_oa.Attributes & J_OBJ_INHERIT) != 0, access);
     if (st == J_SUCCESS) {

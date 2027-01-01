@@ -1495,28 +1495,34 @@ bool bd_add(void **bd, uint32_t type, const void *data, uint32_t size, bool reje
         tt::ScopedLock l(g_bd_lock);
         bd_head *h = (bd_head *)cur;
         uintptr_t h_key = (uintptr_t)h;
-        if (!g_bds.count(h_key) || !tt_mem_readable(h, sizeof(bd_head))) return false;
-        const uint32_t cur_magic = __atomic_load_n(&h->magic, __ATOMIC_RELAXED);
-        const uint32_t cur_total = __atomic_load_n(&h->total, __ATOMIC_RELAXED);
+        if (!g_bds.count(h_key)) return false;
+        bd_head hdr = {};
+        if (!tt_peek_copy(&hdr, h, sizeof hdr)) return false;
+        const uint32_t cur_magic = hdr.magic;
+        const uint32_t cur_total = hdr.total;
         uint64_t new_total = (uint64_t)cur_total + add;
         if (cur_magic != BD_MAGIC || cur_total < sizeof(bd_head) ||
-            new_total > (uint64_t)UINT32_MAX || new_total > (uint64_t)SIZE_MAX ||
-            !tt_mem_readable(h, cur_total)) return false;
+            new_total > (uint64_t)UINT32_MAX || new_total > (uint64_t)SIZE_MAX) return false;
+        bd_head *n = (bd_head *)malloc((size_t)new_total);
+        if (!n) return false;
+        if (!tt_peek_copy(n, h, cur_total) || n->magic != BD_MAGIC || n->total != cur_total) {
+            free(n);
+            return false;
+        }
         if (reject_dup_label) {
-            const uint8_t *p = (const uint8_t *)(h + 1), *end = (const uint8_t *)h + cur_total;
+            const uint8_t *p = (const uint8_t *)(n + 1), *end = (const uint8_t *)n + cur_total;
             while ((size_t)(end - p) >= sizeof(bd_entry)) {
                 bd_entry e;
                 memcpy(&e, p, sizeof e);
                 size_t avail = (size_t)(end - p) - sizeof(bd_entry);
                 uint64_t epad = ((uint64_t)e.size + 3u) & ~3ull;
-                if (e.size > avail || epad > avail) return false;
-                if (e.type == BD_LABEL) return false;
+                if (e.size > avail || epad > avail || e.type == BD_LABEL) {
+                    free(n);
+                    return false;
+                }
                 p += sizeof(bd_entry) + (size_t)epad;
             }
         }
-        bd_head *n = (bd_head *)malloc((size_t)new_total);
-        if (!n) return false;
-        memcpy(n, h, cur_total);
         bd_entry *e = (bd_entry *)((uint8_t *)n + cur_total);
         e->type = type; e->size = size;
         if (padded) memset(e + 1, 0, (size_t)padded);
@@ -1930,7 +1936,10 @@ static WINAPI BOOL bd_add_sid(HANDLE *bd, void *sid, uint32_t type)
         tt_set_last_error(type == BD_LABEL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    *bd = b;
+    if (!tt_poke_copy(bd, &b, sizeof b)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_AddSIDToBoundaryDescriptor(HANDLE *bd, void *sid) { return bd_add_sid(bd, sid, BD_SID); }
@@ -1940,9 +1949,21 @@ static WINAPI BOOL tt_AddIntegrityLabelToBoundaryDescriptor(HANDLE *bd, void *si
 static WINAPI HANDLE tt_CreatePrivateNamespaceW(void *sa, void *bd, LPCWSTR alias) { return pns_open(sa, bd, alias, true); }
 static WINAPI HANDLE tt_OpenPrivateNamespaceW(void *bd, LPCWSTR alias) { return pns_open(NULL, bd, alias, false); }
 static WINAPI HANDLE tt_CreatePrivateNamespaceA(void *sa, void *bd, LPCSTR alias)
-{ WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL; HANDLE h = pns_open(sa, bd, w, true); free(w); return h; }
+{
+    WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL;
+    if (alias && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = pns_open(sa, bd, w, true);
+    free(w);
+    return h;
+}
 static WINAPI HANDLE tt_OpenPrivateNamespaceA(void *bd, LPCSTR alias)
-{ WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL; HANDLE h = pns_open(NULL, bd, w, false); free(w); return h; }
+{
+    WCHAR *w = alias ? tt_acp2w(alias, -1) : NULL;
+    if (alias && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = pns_open(NULL, bd, w, false);
+    free(w);
+    return h;
+}
 /* PRIVATE_NAMESPACE_FLAG_DESTROY (1): nobody can open it any more (a new CreatePrivateNamespace makes another
  * one); the handles open on it and the objects in it stay */
 static void pns_forget(pns *n)

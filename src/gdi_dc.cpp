@@ -421,6 +421,7 @@ static WINAPI HDC tt_CreateDCA(LPCSTR driver, LPCSTR device, LPCSTR out, const v
 {
     (void)out;
     tt::A16 a(driver), b(device);
+    if ((driver && !a.c_str()) || (device && !b.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return create_dc(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, dm, false);
 }
 static WINAPI HDC tt_CreateICW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { (void)out; return create_dc(driver, device, dm, true, true); }
@@ -428,6 +429,7 @@ static WINAPI HDC tt_CreateICA(LPCSTR driver, LPCSTR device, LPCSTR out, const v
 {
     (void)out;
     tt::A16 a(driver), b(device);
+    if ((driver && !a.c_str()) || (device && !b.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return create_dc(driver ? a.c_str() : nullptr, device ? b.c_str() : nullptr, dm, false, true);
 }
 extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *vert_res, DWORD *horz_size, DWORD *vert_size);

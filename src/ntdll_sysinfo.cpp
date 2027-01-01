@@ -1366,6 +1366,7 @@ static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const
         return 0;
     }
     tt::A16 nw(ns.c_str()), gw(gs.c_str());
+    if (!nw.c_str() || !gw.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return fw_get(nw, gw, buf, size, attrs);
 }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableA(const char *name, const char *guid, void *buf, DWORD size) { return tt_GetFirmwareEnvironmentVariableExA(name, guid, buf, size, NULL); }
@@ -1414,6 +1415,7 @@ static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char 
         return FALSE;
     }
     tt::A16 nw(ns.c_str()), gw(gs.c_str());
+    if (!nw.c_str() || !gw.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return fw_set(nw, gw, v, s);
 }
 static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExW(const WCHAR *n, const WCHAR *g, void *v, DWORD s, DWORD a) { (void)a; return fw_set(n, g, v, s); }

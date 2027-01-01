@@ -2955,8 +2955,22 @@ public:
         tt::UnwindUndo end_ref_undo((void *)src, worker_unref_end, /*at_end=*/true);
         tt::UnwindUndo ref_undo((void *)src, worker_unref_seh, /*at_end=*/false);
         tt::UnwindUndo w_undo((void *)src, worker_leave, /*at_end=*/true);
+        if (!tt::try_alloc_probe(((sizeof(SourceStream::SampleReq) > 512u ? sizeof(SourceStream::SampleReq) : 512u) + 16u * sizeof(void *)))) {
+            {
+                tt::UnwindLock l(src->lock_);
+                src->worker_ = false;
+                w_undo.end();
+            }
+            ref_undo.end();
+            end_ref_undo.end();
+            src->unref();
+            return;
+        }
+        DeliverDrop drop;
         for (;;) {
-            DeliverDrop drop;
+            drop.token = nullptr;
+            drop.smp = nullptr;
+            drop.reqs.clear();
             bool done = false;
             {
                 tt::UnwindLock iol(src->io_lock_);

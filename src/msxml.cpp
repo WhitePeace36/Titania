@@ -1012,7 +1012,17 @@ static HRESULT msx_dispex_next(const tt::DispTable *tbl, DWORD grfdex, DISPID id
     }
     return S_FALSE;
 }
-std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
+std::string utf8(const WCHAR *w)
+{
+    if (!w) return {};
+    char *u = tt_w2u(w, -1);
+    if (!u) return {};
+    std::string s;
+    size_t n = strlen(u);
+    if (tt::try_str_reserve(s, n)) s.assign(u, n);
+    free(u);
+    return s;
+}
 const xmlChar *X(const std::string &s) { return (const xmlChar *)s.c_str(); }
 HRESULT str_out(BSTR *out, BSTR v) { if (!out || !tt_probe_poke_copy(out, &v, sizeof(v))) { tt_SysFreeString(v); return E_INVALIDARG; } return S_OK; }
 static inline HRESULT msx_poke_bstr(BSTR *out, BSTR b, HRESULT bad = E_POINTER)
@@ -1040,9 +1050,11 @@ static bool safe_utf8(const WCHAR *w, std::string *out)
     if (tmp.empty()) { out->clear(); return true; }
     char *u = tt_w2u((const WCHAR *)tmp.c_str(), (int)tmp.size());
     if (!u) return false;
-    out->assign(u);
+    size_t n = strlen(u);
+    bool ok = tt::try_str_reserve(*out, n);
+    if (ok) out->assign(u, n);
     free(u);
-    return true;
+    return ok;
 }
 static bool read_guest_bstr(BSTR d, std::u16string &out, bool *oom = nullptr)
 {
@@ -5344,8 +5356,10 @@ struct NodeList final : IXMLDOMSelection {
         bool oom = false;
         {
             LOCK;
-            c = live ? new (std::nothrow) NodeList(cur_doc(), owner_node, owner_unk)
-                     : new (std::nothrow) NodeList(doc, is_selection);
+            constexpr size_t nl_probe = sizeof(NodeList) + ((sizeof(NodeUnk *) > 512u ? sizeof(NodeUnk *) : 512u) + 16u * sizeof(void *));
+            c = !tt::try_alloc_probe(nl_probe) ? nullptr
+                : live ? new (std::nothrow) NodeList(cur_doc(), owner_node, owner_unk)
+                       : new (std::nothrow) NodeList(doc, is_selection);
             if (!c) return E_OUTOFMEMORY;
             if (!tt::try_str_reserve(c->sel_expr, sel_expr.size()) ||
                 !tt::try_str_reserve(c->sel_lang_ovr, sel_lang_ovr.size()) ||
@@ -6840,7 +6854,8 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
         std::vector<IXMLDOMNode *> items;
         Document *d = nullptr;
         { LOCK; d = cur_doc(); collect_dtd_items_locked((xmlDtdPtr)node, d, items); }
-        auto *l = new (std::nothrow) NodeList(d, false);
+        constexpr size_t nl_probe = sizeof(NodeList) + ((sizeof(NodeUnk *) > 512u ? sizeof(NodeUnk *) : 512u) + 16u * sizeof(void *));
+        auto *l = tt::try_alloc_probe(nl_probe) ? new (std::nothrow) NodeList(d, false) : nullptr;
         if (!l) { for (auto *n : items) n->Release(); return E_OUTOFMEMORY; }
         l->raw_items = std::move(items);
         return msx_poke_com(out, l);
@@ -8463,6 +8478,9 @@ HRESULT NodeList::reeval_locked(std::vector<NodeUnk *> &drop)
     d->sel_lang = std::move(saved_lang);
     d->sel_ns = std::move(saved_ns);
     if (hr < 0) return hr;
+    if (!tt::try_vec_grow(drop, drop.size() + item_unks.size()) ||
+        !tt::try_deque_push_n_ok(item_unks, v.size()))
+        return E_OUTOFMEMORY;
     for (auto *u : item_unks) if (u) drop.push_back(u);
     item_unks.clear();
     for (xmlNodePtr n : v) {

@@ -1287,7 +1287,9 @@ HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name) { return tt_LoadMenuW(inst
 static WINAPI HMENU tt_LoadMenuA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadMenuW(inst, (LPCWSTR)name);
-    tt::A16 w(name); return tt_LoadMenuW(inst, w.c_str());
+    tt::A16 w(name);
+    if (!w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    return tt_LoadMenuW(inst, w.c_str());
 }
 static WINAPI HMENU tt_LoadMenuIndirectW(const void *t) { return t ? menu_from_template(t, 1 << 20) : nullptr; }
 

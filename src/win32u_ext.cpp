@@ -2945,6 +2945,7 @@ static WINAPI HWND tt_NtUserCreateWindowEx(DWORD ex_style, UNICODE_STRING *class
     if (!w32_probe_us(window_name, false, wbuf, &ww)) return nullptr;
     if (ansi) {
         tt::A8 ca(c_atom ? nullptr : cw), wa(ww);
+        if ((!c_atom && cw && !ca.c_str()) || (ww && !wa.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         const char *ca_p = c_atom ? (const char *)cw : ca.c_str();
         W32_FN(HWND, "user32", CreateWindowExA, DWORD, const char *, const char *, DWORD, INT, INT, INT, INT, HWND, HMENU, HINSTANCE, void *);
         return fn ? fn(ex_style, ca_p, wa.c_str(), style, x, y, cx, cy, parent, menu, instance, params) : nullptr;
@@ -3157,6 +3158,7 @@ static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *n
     tt_class c;
     if (ansi) {
         tt::A8 na(is_atom ? nullptr : nw);
+        if (!is_atom && nw && !na.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         const char *na_p = is_atom ? (const char *)nw : na.c_str();
         W32_FN(BOOL, "user32", GetClassInfoExA, HINSTANCE, const char *, W32_WNDCLASSEXA *);
         if (!fn || !fn(instance, na_p, (W32_WNDCLASSEXA *)&local_wc)) return 0;
@@ -4032,10 +4034,13 @@ static WINAPI WORD tt_NtUserRegisterClassExWOW(const W32_WNDCLASSEXW *wc, UNICOD
         wca.hCursor = copy.hCursor;
         wca.hbrBackground = copy.hbrBackground;
         wca.hIconSm = copy.hIconSm;
-        tt::A8 ca((uintptr_t)copy.lpszClassName > 0xFFFFu ? copy.lpszClassName : nullptr);
-        wca.lpszClassName = (uintptr_t)copy.lpszClassName <= 0xFFFFu ? (const char *)copy.lpszClassName : ca.c_str();
-        tt::A8 ma((uintptr_t)copy.lpszMenuName > 0xFFFFu ? copy.lpszMenuName : nullptr);
-        wca.lpszMenuName = (uintptr_t)copy.lpszMenuName <= 0xFFFFu ? (const char *)copy.lpszMenuName : ma.c_str();
+        const bool cls_str = (uintptr_t)copy.lpszClassName > 0xFFFFu;
+        const bool menu_str = (uintptr_t)copy.lpszMenuName > 0xFFFFu;
+        tt::A8 ca(cls_str ? copy.lpszClassName : nullptr);
+        tt::A8 ma(menu_str ? copy.lpszMenuName : nullptr);
+        if ((cls_str && !ca.c_str()) || (menu_str && !ma.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        wca.lpszClassName = cls_str ? ca.c_str() : (const char *)copy.lpszClassName;
+        wca.lpszMenuName = menu_str ? ma.c_str() : (const char *)copy.lpszMenuName;
         W32_FN(WORD, "user32", RegisterClassExA, const W32_WNDCLASSEXA *);
         return fn ? fn(&wca) : 0;
     }

@@ -379,6 +379,7 @@ static bool resolve_trustee_sid_a(const TRUSTEE_A_E *t, sid_buf &out)
     std::string ab;
     if (!name || !tt_peek_guest_astr(name, ab) || ab.empty()) return false;
     tt::A16 wname(ab.c_str());
+    if (!wname.c_str()) return false;
     TRUSTEE_W_E tw{};
     tw.TrusteeForm = 1;
     tw.ptstrName = (WCHAR *)wname.c_str();

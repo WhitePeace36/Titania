@@ -1208,41 +1208,88 @@ public:
                 hr = E_FAIL;
         }
         bool incomplete = false, set_len = false;
-        DWORD new_dlen = dlen;
+        DWORD new_dlen = dlen, run_n = 0;
         IMediaBuffer *rel_held = nullptr;
-        {
-            tt::UnwindLock l(st->m);
-            if (hr == S_OK) {
-                if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
-                else if (st->held != in_buf || st->held_gen != gen) hr = S_FALSE;
-                else {
-                    DWORD block = st->in.nBlockAlign;
-                    if (!block) hr = E_FAIL;
+        std::vector<BYTE> scratch;
+        for (;;) {
+            DWORD snap_pos = 0, snap_n = 0;
+            bool need_copy = false;
+            {
+                tt::UnwindLock l(st->m);
+                if (hr == S_OK) {
+                    if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
+                    else if (st->held != in_buf || st->held_gen != gen) hr = S_FALSE;
                     else {
-                        DWORD left = slen > st->held_pos ? slen - st->held_pos : 0;
-                        DWORD n = dmax - dlen < left ? dmax - dlen : left;
-                        n -= n % block;
-                        if (!n && left >= block) { incomplete = true; hr = S_FALSE; }   /* no room */
-                        else if (n && (!tt_mem_readable(src + st->held_pos, n) || !tt_mem_writable(dst + dlen, n))) hr = E_FAIL;
+                        DWORD block = st->in.nBlockAlign;
+                        if (!block) hr = E_FAIL;
                         else {
-                            if (n) {
-                                memmove(dst + dlen, src + st->held_pos, n);
-                                st->run(dst + dlen, n);
+                            DWORD left = slen > st->held_pos ? slen - st->held_pos : 0;
+                            DWORD n = dmax - dlen < left ? dmax - dlen : left;
+                            n -= n % block;
+                            if (!n && left >= block) { incomplete = true; hr = S_FALSE; }   /* no room */
+                            else if (n) { snap_pos = st->held_pos; snap_n = n; need_copy = true; }
+                            else {
+                                st->held_pos += n;
+                                if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();
+                                else incomplete = true;
+                                new_dlen = dlen;
+                                set_len = true;
                             }
-                            st->held_pos += n;
-                            if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();   /* used up (a partial frame is dropped) */
-                            else incomplete = true;
-                            new_dlen = dlen + n;
-                            set_len = true;
                         }
                     }
                 }
+                if (!need_copy) {
+                    rel_held = st->unpin_held_locked(gen);
+                    DmoState::free_pin_tok_locked(pin_scope.tok);
+                    pin_scope.tok = nullptr;
+                    pin_undo.held(nullptr);
+                    pin_undo.end();
+                }
             }
-            rel_held = st->unpin_held_locked(gen);
-            DmoState::free_pin_tok_locked(pin_scope.tok);
-            pin_scope.tok = nullptr;
-            pin_undo.held(nullptr);
-            pin_undo.end();
+            if (!need_copy) break;
+            if (!tt::try_vec_grow(scratch, snap_n)) { hr = E_OUTOFMEMORY; continue; }
+            scratch.resize(snap_n);
+            if (!tt_peek_copy(scratch.data(), src + snap_pos, snap_n) || !tt_mem_writable(dst + dlen, snap_n)) {
+                hr = E_FAIL;
+                continue;
+            }
+            bool retry = false;
+            {
+                tt::UnwindLock l(st->m);
+                if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
+                else if (st->held != in_buf || st->held_gen != gen) hr = S_FALSE;
+                else if (st->held_pos != snap_pos || !st->in.nBlockAlign) {
+                    retry = true;
+                } else {
+                    DWORD block = st->in.nBlockAlign;
+                    DWORD left = slen > st->held_pos ? slen - st->held_pos : 0;
+                    DWORD n = dmax - dlen < left ? dmax - dlen : left;
+                    n -= n % block;
+                    if (n != snap_n) {
+                        retry = true;
+                    } else {
+                        st->run(scratch.data(), n);
+                        run_n = n;
+                        st->held_pos += n;
+                        if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();   /* used up (a partial frame is dropped) */
+                        else incomplete = true;
+                        new_dlen = dlen + n;
+                        set_len = true;
+                    }
+                }
+                if (!retry) {
+                    rel_held = st->unpin_held_locked(gen);
+                    DmoState::free_pin_tok_locked(pin_scope.tok);
+                    pin_scope.tok = nullptr;
+                    pin_undo.held(nullptr);
+                    pin_undo.end();
+                }
+            }
+            if (!retry) break;
+        }
+        if (run_n && !tt_poke_copy(dst + dlen, scratch.data(), run_n)) {
+            hr = E_FAIL;
+            set_len = false;
         }
         if (rel_held) refs.hold(rel_held, [](void *p) { tt::AppCall a; ((IMediaBuffer *)p)->Release(); });
         DWORD st_inc = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
@@ -1263,10 +1310,22 @@ public:
     HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME, DWORD flags) override
     {
         if (flags & ~DMO_INPLACE_ZERO) return E_INVALIDARG;
-        if (size && (!data || !tt_mem_writable(data, size))) return E_POINTER;
-        tt::UnwindLock l(st->m);
-        if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
-        st->run(data, size, flags & DMO_INPLACE_ZERO);   /* bug: the zero flag was ignored */
+        if (size && !data) return E_POINTER;
+        std::vector<BYTE> tmp;
+        if (size) {
+            if (!tt::try_vec_grow(tmp, size)) return E_OUTOFMEMORY;
+            tmp.resize(size);
+            if (!(flags & DMO_INPLACE_ZERO)) {
+                if (!tt_peek_copy(tmp.data(), data, size)) return E_POINTER;
+            }
+            if (!tt_mem_writable(data, size)) return E_POINTER;
+        }
+        {
+            tt::UnwindLock l(st->m);
+            if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
+            if (size) st->run(tmp.data(), size, flags & DMO_INPLACE_ZERO);   /* bug: the zero flag was ignored */
+        }
+        if (size && !tt_poke_copy(data, tmp.data(), size)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI Clone(IMediaObjectInPlace **out) override

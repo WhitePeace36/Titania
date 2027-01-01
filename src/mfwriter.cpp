@@ -966,8 +966,10 @@ public:
             if (ghr < 0 || !ss) continue;
             if (!tt_probe_com_iface(ss, 13, true)) { tt::com_release_safe(ss); continue; }
             srefs.hold(ss, [](void *p) { tt::com_release_safe(static_cast<IMFStreamSink_ *>(p)); });
-            Stream *s = new (std::nothrow) Stream;
+            constexpr size_t st_probe = sizeof(Stream) + ((sizeof(IMFSample_ *) > 512u ? sizeof(IMFSample_ *) : 512u) + 16u * sizeof(void *));
+            Stream *s = tt::try_alloc_probe(st_probe) ? new (std::nothrow) Stream : nullptr;
             if (!s) return E_OUTOFMEMORY;
+            if (!tt::try_vec_grow(streams_, streams_.size() + 1u)) { delete s; return E_OUTOFMEMORY; }
             s->sink = ss;
             srefs.give(ss);
             streams_.push_back(s);
@@ -2006,7 +2008,8 @@ public:
             if (ss) refs.hold(ss, [](void *p) { tt::com_release_safe(static_cast<IMFStreamSink_ *>(p)); });
             if (!ss || !tt_probe_com_iface(ss, 13, true)) return E_INVALIDARG;
         }
-        Stream *s = new (std::nothrow) Stream;
+        constexpr size_t st_probe = sizeof(Stream) + ((sizeof(IMFSample_ *) > 512u ? sizeof(IMFSample_ *) : 512u) + 16u * sizeof(void *));
+        Stream *s = tt::try_alloc_probe(st_probe) ? new (std::nothrow) Stream : nullptr;
         if (!s) return E_OUTOFMEMORY;
         s->video = video;
         s->sink = ss;

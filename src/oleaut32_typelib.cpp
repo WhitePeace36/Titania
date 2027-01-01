@@ -162,21 +162,23 @@ struct Reader {
     }
     const WCHAR *keep(const char *a, size_t len)
     {
-        L.strs.push_back(widen(a, len));
+        std::basic_string<WCHAR> w;
+        if (!widen(a, len, w) || !tt::try_deque_push_ok(L.strs)) { oom = true; return nullptr; }
+        L.strs.push_back(std::move(w));
         return L.strs.back().c_str();
     }
     /* the library's ANSI text as UTF-16 */
-    static std::basic_string<WCHAR> widen(const char *a, size_t len)
+    static bool widen(const char *a, size_t len, std::basic_string<WCHAR> &w)
     {
-        std::basic_string<WCHAR> w;
+        w.clear();
         typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
         mb_t mb = API_FN("kernel32", "MultiByteToWideChar", mb_t);
         if (len && mb) {
-            w.resize(len);
+            if (!tt::try_str_reset_resize(w, len)) return false;
             int k = mb(0 /* CP_ACP */, 0, a, (int)len, &w[0], (int)len);
             w.resize(k > 0 ? (size_t)k : 0);
         }
-        return w;
+        return true;
     }
     USHORT last_hash = 0;   /* the stored hash of the last name() */
     const WCHAR *name(int32_t off)
@@ -339,7 +341,8 @@ struct Reader {
             if (len < 0) return true;   /* a NULL string */
             if (!seg(S_CUSTDATA, (int64_t)v + 6, len)) return false;
             /* converted here, not kept: value() also runs on a shared library from any thread (review 110-2 F8) */
-            std::basic_string<WCHAR> w = widen((const char *)(bytes() + at + 6), (size_t)len);
+            std::basic_string<WCHAR> w;
+            if (!widen((const char *)(bytes() + at + 6), (size_t)len, w)) { oom = true; return false; }
             out->bstrVal = tt_alloc_bstr(w.c_str(), tt_wcslen(w.c_str()));
             return true;
         }
@@ -2918,7 +2921,11 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
         }
     }
     if (!tl) {
-        tl = new (std::nothrow) TypeLibImpl;
+        constexpr size_t tl_probe = sizeof(TypeLibImpl) +
+            ((sizeof(TYPEDESC) > 512u ? sizeof(TYPEDESC) : 512u) + 16u * sizeof(void *)) +
+            ((sizeof(std::vector<uint8_t>) > 512u ? sizeof(std::vector<uint8_t>) : 512u) + 16u * sizeof(void *)) +
+            ((sizeof(std::basic_string<WCHAR>) > 512u ? sizeof(std::basic_string<WCHAR>) : 512u) + 16u * sizeof(void *));
+        tl = tt::try_alloc_probe(tl_probe) ? new (std::nothrow) TypeLibImpl : nullptr;
         if (!tl) return E_OUTOFMEMORY;
         HRESULT hr = file_bytes(full.c_str(), res, tl->L.d);
         Reader rd(tl->L);

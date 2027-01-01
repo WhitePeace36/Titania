@@ -178,7 +178,18 @@ inline uint16_t rd16(const uint8_t *p) { return tt_rd16_le(p); }
 inline uint32_t rd32(const uint8_t *p) { return tt_rd32_le(p); }
 inline void wr16(uint8_t *p, uint16_t v) { tt_wr16_le(p, v); }
 inline void wr32(uint8_t *p, uint32_t v) { tt_wr32_le(p, v); }
-std::u16string u16(const char *s) { WCHAR *w = tt_u2w(s, -1); std::u16string r((const char16_t *)w); free(w); return r; }
+static bool try_u16(const char *s, std::u16string &out)
+{
+    out.clear();
+    if (!s || !*s) return true;
+    WCHAR *w = tt_u2w(s, -1);
+    if (!w) return false;
+    size_t n = tt_wcslen(w);
+    bool ok = tt::try_str_reserve(out, n);
+    if (ok) out.assign((const char16_t *)w, n);
+    free(w);
+    return ok;
+}
 
 /* the handle now names what is at path: an O_PATH link, or (open_flags) the new directory or file */
 pthread_mutex_t rebind_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -272,18 +283,20 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     std::string lpath, rsub, rprint;
     uint32_t rflags = 0;
     if (tt_handle_name(o, &lpath) && has_ls && tt_link_rtarget_get(lpath.c_str(), &ls, &rflags, &rsub, &rprint)) {
-        sub = u16(rsub.c_str());
-        print = u16(rprint.c_str());
+        if (!try_u16(rsub.c_str(), sub) || !try_u16(rprint.c_str(), print)) return (NTSTATUS)0xC0000017;
         flags = rflags;
     } else if (t[0] == '/') {   /* absolute: the Windows path it names ("Z:\..." outside the drives) */
         char *w = tt_unix_to_win(t);
-        print = u16(w ? w : t);
+        bool ok = try_u16(w ? w : t, print);
         free(w);
-        sub = u"\\??\\" + print;
+        if (!ok || !tt::try_str_reserve(sub, print.size() + 4)) return (NTSTATUS)0xC0000017;
+        sub = u"\\??\\";
+        sub += print;
     } else {
         junction = false;
         for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
-        print = sub = u16(t);
+        if (!try_u16(t, print) || !tt::try_str_reserve(sub, print.size())) return (NTSTATUS)0xC0000017;
+        sub = print;
         flags = 1;   /* SYMLINK_FLAG_RELATIVE */
     }
     /* a junction as mklink /J makes it: SubstituteName then PrintName, each NUL-terminated, no Flags; a symlink as
@@ -291,7 +304,8 @@ NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
     ULONG ps = (ULONG)print.size() * 2, ss = (ULONG)sub.size() * 2;
     ULONG names = ps + ss + (junction ? 4 : 0), fixed = junction ? 8 : 12, data = fixed + names, total = 8 + data;
     if (data > 0xFFFF) return ST_DATA_INVALID;
-    std::string buf(total, '\0');
+    std::string buf;
+    if (!tt::try_str_reset_resize(buf, total)) return (NTSTATUS)0xC0000017;
     uint8_t *b = (uint8_t *)&buf[0];
     wr32(b, junction ? TAG_MOUNT_POINT : TAG_SYMLINK); wr16(b + 4, (uint16_t)data); wr16(b + 6, 0);
     if (junction) {

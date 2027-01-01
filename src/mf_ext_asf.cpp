@@ -2595,6 +2595,7 @@ public:
     {
         ContentInfo *c = our_content_info(ci);
         if (!c) return E_INVALIDARG;
+        if (!tt::try_alloc_probe(((sizeof(MuxCore::Packet) > 512u ? sizeof(MuxCore::Packet) : 512u) + 16u * sizeof(void *)))) { c->Release(); return E_OUTOFMEMORY; }
         MuxCore m;
         HRESULT hr = m.init(c);
         c->Release();
@@ -4249,7 +4250,9 @@ WINAPI __attribute__((noinline)) HRESULT create_asf_sink(IMFByteStream_ *bs, boo
     { tt::AppCall app; ghr = bs->GetCurrentPosition(&base); }
     if (ghr < 0) base = 0;
     if (!tt::com_addref_safe(bs)) return E_INVALIDARG;
-    AsfSink *s = new (std::nothrow) AsfSink(bs, base, streaming);
+    constexpr size_t sink_probe = sizeof(AsfSink) + ((sizeof(MuxCore::Packet) > 512u ? sizeof(MuxCore::Packet) : 512u) + 16u * sizeof(void *)) +
+        ((sizeof(std::vector<uint8_t>) > 512u ? sizeof(std::vector<uint8_t>) : 512u) + 16u * sizeof(void *));
+    AsfSink *s = tt::try_alloc_probe(sink_probe) ? new (std::nothrow) AsfSink(bs, base, streaming) : nullptr;
     if (!s) { tt::com_release_safe(bs); return E_OUTOFMEMORY; }
     if (!s->init_ok()) { s->Release(); return E_OUTOFMEMORY; }
     if (streaming) s->mark_broadcast();
@@ -4502,7 +4505,8 @@ static WINAPI HRESULT tt_MFCreateASFSplitter(IMFASFSplitter_ **out)
 {
     if (!out) return E_INVALIDARG;
     if (!probe_out_ptr((void **)out)) return E_POINTER;
-    Splitter *s = new (std::nothrow) Splitter;
+    constexpr size_t sp_probe = sizeof(Splitter) + ((sizeof(uint8_t) > 512u ? sizeof(uint8_t) : 512u) + 16u * sizeof(void *));
+    Splitter *s = tt::try_alloc_probe(sp_probe) ? new (std::nothrow) Splitter : nullptr;
     if (!s) return E_OUTOFMEMORY;
     IMFASFSplitter_ *res = s;
     if (!tt_poke_copy(out, &res, sizeof res)) { s->Release(); return E_POINTER; }
@@ -4512,7 +4516,8 @@ static WINAPI HRESULT tt_MFCreateASFMultiplexer(IMFASFMultiplexer_ **out)
 {
     if (!out) return E_INVALIDARG;
     if (!probe_out_ptr((void **)out)) return E_POINTER;
-    Multiplexer *m = new (std::nothrow) Multiplexer;
+    constexpr size_t mux_probe = sizeof(Multiplexer) + ((sizeof(MuxCore::Packet) > 512u ? sizeof(MuxCore::Packet) : 512u) + 16u * sizeof(void *));
+    Multiplexer *m = tt::try_alloc_probe(mux_probe) ? new (std::nothrow) Multiplexer : nullptr;
     if (!m) return E_OUTOFMEMORY;
     IMFASFMultiplexer_ *res = m;
     if (!tt_poke_copy(out, &res, sizeof res)) { m->Release(); return E_POINTER; }

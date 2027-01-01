@@ -179,7 +179,17 @@ NTSTATUS_ win32_to_status(DWORD e)
     default: return (NTSTATUS_)tt_sa_status(e, (NTSTATUS)ST_UNSUCCESSFUL);
     }
 }
-std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
+std::string utf8(const std::u16string &s)
+{
+    if (s.empty() || s.size() > (size_t)INT_MAX) return {};
+    char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size());
+    if (!u) return {};
+    std::string r;
+    size_t n = strlen(u);
+    if (tt::try_str_reserve(r, n)) r.assign(u, n);
+    free(u);
+    return r;
+}
 static const char *w16_to_u8_sbo(const std::u16string &s, char *sbo, size_t cap, char **heap_out)
 {
     *heap_out = nullptr;
@@ -194,9 +204,11 @@ static const char *w16_to_u8_sbo(const std::u16string &s, char *sbo, size_t cap,
 }
 std::u16string wide(const std::string &s)
 {
+    if (s.empty() || s.size() > (size_t)INT_MAX) return {};
     int n = tt_wtf8_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
     if (n <= 0) return {};
-    std::u16string r((size_t)n, u'\0');
+    std::u16string r;
+    if (!tt::try_str_reset_resize(r, (size_t)n)) return {};
     tt_wtf8_to_utf16(s.c_str(), (int)s.size(), (WCHAR *)r.data(), n);
     return r;
 }

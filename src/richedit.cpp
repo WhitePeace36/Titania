@@ -1386,10 +1386,14 @@ void push_undo_range(re *e, int lo, int hi, int ins_len, bool typing, std::vecto
     rec.anchor = e->anchor;
     rec.caret = e->caret;
     ole_slice_copy(e, lo, hi, rec.ole_objs);
-    e->undo.push_back(std::move(rec));
-    while ((int)e->undo.size() > e->undo_limit) {
-        re_ole_detach_vec(e->undo.front().ole_objs, dead);
-        e->undo.pop_front();
+    if (tt::try_deque_push_ok(e->undo)) {
+        e->undo.push_back(std::move(rec));
+        while ((int)e->undo.size() > e->undo_limit) {
+            re_ole_detach_vec(e->undo.front().ole_objs, dead);
+            e->undo.pop_front();
+        }
+    } else {
+        re_ole_detach_vec(rec.ole_objs, dead);
     }
     re_ole_detach_snaps(e->redo, dead);
     if (!dead_out) re_ole_release_items(local_dead);
@@ -1419,10 +1423,14 @@ void push_undo_full_move(re *e, std::vector<re_ole_item> *dead_out)
     rec.caret = e->caret;
     rec.ole_objs = std::move(e->ole_objs);
     e->ole_pos.clear();
-    e->undo.push_back(std::move(rec));
-    while ((int)e->undo.size() > e->undo_limit) {
-        re_ole_detach_vec(e->undo.front().ole_objs, *dead_out);
-        e->undo.pop_front();
+    if (tt::try_deque_push_ok(e->undo)) {
+        e->undo.push_back(std::move(rec));
+        while ((int)e->undo.size() > e->undo_limit) {
+            re_ole_detach_vec(e->undo.front().ole_objs, *dead_out);
+            e->undo.pop_front();
+        }
+    } else {
+        re_ole_detach_vec(rec.ole_objs, *dead_out);
     }
     re_ole_detach_snaps(e->redo, *dead_out);
 }
@@ -2410,7 +2418,13 @@ bool do_undo(re *e, bool redo)
         inv.anchor = e->anchor;
         inv.caret = e->caret;
         inv.ole_objs = std::move(e->ole_objs);
-        to.push_back(std::move(inv));
+        if (tt::try_deque_push_ok(to)) {
+            to.push_back(std::move(inv));
+        } else {
+            std::vector<re_ole_item> dead;
+            re_ole_detach_vec(inv.ole_objs, dead);
+            re_ole_release_items(dead);
+        }
         e->d = std::move(s.full_doc);
         e->ole_objs = std::move(s.ole_objs);
         ole_pos_rebuild(e);
@@ -2478,7 +2492,13 @@ bool do_undo(re *e, bool redo)
         d.end_cf = s.old_end_cf <= max_cf ? s.old_end_cf : 0;
         d.end_pf = s.old_end_pf <= max_pf ? s.old_end_pf : 0;
         tom_on_replace(e, pos, pos + cur_len, old_len);
-        to.push_back(std::move(inv));
+        if (tt::try_deque_push_ok(to)) {
+            to.push_back(std::move(inv));
+        } else {
+            std::vector<re_ole_item> dead;
+            re_ole_detach_vec(inv.ole_objs, dead);
+            re_ole_release_items(dead);
+        }
     }
     e->layout_gen++;
     e->typing = false;
@@ -9086,7 +9106,8 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
         if (!tt_peek_ptr(outer, &ovt) || !ovt || !tt_mem_readable(ovt, sizeof(re_IUnknownVtbl))) return (LONG)0x80070057;
     }
     re_ITextHost *th = (re_ITextHost *)host;
-    text_services *s = new (std::nothrow) text_services();
+    constexpr size_t ts_probe = sizeof(text_services) + 2u * ((sizeof(undo_rec) > 512u ? sizeof(undo_rec) : 512u) + 16u * sizeof(void *));
+    text_services *s = tt::try_alloc_probe(ts_probe) ? new (std::nothrow) text_services() : nullptr;
     if (!s) return (LONG)0x8007000E; /* E_OUTOFMEMORY */
     s->inner_unk.lpVtbl = &ts_inner_vtbl;
     s->ts_iface.lpVtbl = &ts_vtbl;

@@ -1301,9 +1301,10 @@ struct MonProtSink final : IInternetProtocolSink_m {
     }
     HRESULT WINAPI Switch(PROTOCOLDATA_m *pd) override
     {
+        PROTOCOLDATA_m snap = {};
+        bool ok = pd && tt_peek_copy(&snap, pd, sizeof(snap));
         tt::ScopedLock lk2(mu_);
-        if (pd && tt_mem_readable(pd, sizeof(PROTOCOLDATA_m))) switch_pd_ = *pd;
-        else switch_pd_ = {};
+        switch_pd_ = ok ? snap : PROTOCOLDATA_m{};
         has_switch_ = true;
         pthread_cond_broadcast(&cv_);
         lk2.unlock();

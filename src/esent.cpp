@@ -2077,6 +2077,7 @@ static WINAPI LONG tt_JetCreateInstanceA(ULONG_PTR *pinstance, const char *szIns
     std::string name_a;
     if (!tt_read_guest_astr(szInstanceName, name_a)) return JET_errInvalidParameter;
     tt::A16 w(name_a.c_str());
+    if (!w.c_str()) return JET_errOutOfMemory;
     return tt_JetCreateInstanceW(pinstance, w.c_str());
 }
 

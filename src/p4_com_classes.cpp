@@ -16629,7 +16629,7 @@ public:
         pthread_mutex_lock(&mu_);
         for (ULONG i = 0; i < count; i++) {
             ULONGLONG bit = (evs[i].eEventId < 64) ? (1ULL << evs[i].eEventId) : 0ULL;
-            if ((queued_interest_ & bit) != 0)
+            if ((queued_interest_ & bit) != 0 && tt::try_deque_push_ok(queue_))
                 queue_.push_back(evs[i]);
             if ((interest_ & bit) != 0)
                 should_notify = true;
@@ -22857,7 +22857,8 @@ public:
         ComBox<ISpVoice_> v;
         pthread_mutex_lock(&mu_); v = voice_; pthread_mutex_unlock(&mu_);
         if (!v || !v->ptr) {
-            auto *nv = new (std::nothrow) SpVoiceObj();
+            constexpr size_t sv_probe = sizeof(SpVoiceObj) + ((sizeof(SPEVENT_) > 512u ? sizeof(SPEVENT_) : 512u) + 16u * sizeof(void *));
+            auto *nv = tt::try_alloc_probe(sv_probe) ? new (std::nothrow) SpVoiceObj() : nullptr;
             if (!nv) return E_OUTOFMEMORY;
             ComBox<ISpVoice_> box = adopt_com(static_cast<ISpVoice_ *>(nv));
             if (!box) return E_OUTOFMEMORY;
@@ -23077,7 +23078,8 @@ public:
     HRESULT WINAPI CreateRecoContext(IUnknown **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER;
-        auto *ctx = new (std::nothrow) SpRecoContextObj(static_cast<ISpRecognizer_ *>(this));
+        constexpr size_t rc_probe = sizeof(SpRecoContextObj) + ((sizeof(SPEVENT_) > 512u ? sizeof(SPEVENT_) : 512u) + 16u * sizeof(void *));
+        auto *ctx = tt::try_alloc_probe(rc_probe) ? new (std::nothrow) SpRecoContextObj(static_cast<ISpRecognizer_ *>(this)) : nullptr;
         if (!ctx) { *c = nullptr; return E_OUTOFMEMORY; }
         *c = static_cast<IUnknown *>(ctx);
         return S_OK;
@@ -24457,7 +24459,18 @@ static HRESULT create_sp_res_mgr(const GUID &i, void **o)
 }
 static HRESULT create_sp_shared_reco(const GUID &i, void **o) { return create_com_obj<SpSharedRecognizerObj>(i, o); }
 static HRESULT create_sp_stream(const GUID &i, void **o) { return create_sp_stream_live(i, o, false); }
-static HRESULT create_sp_voice(const GUID &i, void **o) { return create_com_obj<SpVoiceObj>(i, o); }
+static HRESULT create_sp_voice(const GUID &i, void **o)
+{
+    HRESULT hr = S_OK;
+    const GUID *riid = tt_refiid_ptr(i);
+    if (!probe_qi_args(riid, o, &hr)) return hr;
+    constexpr size_t sv_probe = sizeof(SpVoiceObj) + ((sizeof(SPEVENT_) > 512u ? sizeof(SPEVENT_) : 512u) + 16u * sizeof(void *));
+    auto *obj = tt::try_alloc_probe(sv_probe) ? new (std::nothrow) SpVoiceObj() : nullptr;
+    if (!obj) return E_OUTOFMEMORY;
+    hr = obj->QueryInterface(*riid, o);
+    obj->Release();
+    return hr;
+}
 
 /* dx8vb (2) */
 static HRESULT create_d3dx8(const GUID &i, void **o) { return create_com_obj<D3DX8Obj>(i, o); }

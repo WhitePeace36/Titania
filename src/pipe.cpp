@@ -6396,15 +6396,23 @@ ssize_t tt_pipe_raw_read(int fd, void *buf, size_t n, bool *rest)
         struct Init {
             static WINAPI __attribute__((noinline, cold)) tt_pipe *run()
             {
+                static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
                 alignas(tt_pipe) static unsigned char storage[sizeof(tt_pipe)];
-                static tt_pipe *s = [] { tt_pipe *q = new (storage) tt_pipe(); q->message = q->shared = true; return q; }();
-                __atomic_store_n(&g_raw_fallback, s, __ATOMIC_RELEASE);
+                tt::ScopedLock l(mu);
+                tt_pipe *s = __atomic_load_n(&g_raw_fallback, __ATOMIC_RELAXED);
+                if (!s) {
+                    if (!tt::try_alloc_probe(((sizeof(xpw_deferred *) > 512u ? sizeof(xpw_deferred *) : 512u) + 16u * sizeof(void *)))) return nullptr;
+                    s = new (storage) tt_pipe();
+                    s->message = s->shared = true;
+                    __atomic_store_n(&g_raw_fallback, s, __ATOMIC_RELEASE);
+                }
                 return s;
             }
         };
         return Init::run();
     };
     tt_pipe *p = (live && live->u.file.pipe) ? live->u.file.pipe : get_fallback();
+    if (!p) { errno = ENOMEM; return -1; }
     DWORD want = n > 0x7FFFFFFFu ? 0x7FFFFFFFu : (DWORD)n;
     struct RdPendGuard {
         tt_pipe *p;
@@ -7006,7 +7014,8 @@ static HANDLE create_named_pipe_impl(const WCHAR *wname, DWORD open_mode, DWORD 
                 err = 1450;
             } else {
                 o = tt_object_new(TT_OBJ_FILE);
-                p = o ? new (std::nothrow) tt_pipe() : nullptr;
+                constexpr size_t pipe_probe = sizeof(tt_pipe) + ((sizeof(xpw_deferred *) > 512u ? sizeof(xpw_deferred *) : 512u) + 16u * sizeof(void *));
+                p = (o && tt::try_alloc_probe(pipe_probe)) ? new (std::nothrow) tt_pipe() : nullptr;
                 if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
             }
         }
@@ -7081,6 +7090,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
     tt::A16 w(name);
+    if (name && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return tt_CreateNamedPipeW(w, om, pm, mi, os, is, to, sa);
 }
 /* a client came first: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it has gone again (the server
@@ -7358,7 +7368,8 @@ static HANDLE pipe_open_dir(DWORD access, bool overlapped, bool inherit, bool de
     DWORD granted = tt_file_access(access | 0x00100080u);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    tt_pipe *p = new (std::nothrow) tt_pipe();
+    constexpr size_t pipe_probe = sizeof(tt_pipe) + ((sizeof(xpw_deferred *) > 512u ? sizeof(xpw_deferred *) : 512u) + 16u * sizeof(void *));
+    tt_pipe *p = tt::try_alloc_probe(pipe_probe) ? new (std::nothrow) tt_pipe() : nullptr;
     if (!p) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     p->dir = true;
     p->dir_dev = dev_only;
@@ -7518,7 +7529,9 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         /* both ends are here, unless the server's was given to another process while it listened (bug: a write above the quota waited for a
          * reader in this process, for ever) */
         if (!given && __atomic_load_n(&sl->server_pid, __ATOMIC_ACQUIRE) == (uint32_t)tt_self_pid()) {
-            pipe_conn *new_conn = new (std::nothrow) pipe_conn();
+            constexpr size_t conn_probe = sizeof(pipe_conn) +
+                2u * (((sizeof(pipe_pw *) > 512u ? sizeof(pipe_pw *) : 512u) + 16u * sizeof(void *)) + ((sizeof(pipe_pr *) > 512u ? sizeof(pipe_pr *) : 512u) + 16u * sizeof(void *)));
+            pipe_conn *new_conn = tt::try_alloc_probe(conn_probe) ? new (std::nothrow) pipe_conn() : nullptr;
             if (new_conn) {
                 new_conn->gen = gen;
                 auto it = n->conns.find(slot);
@@ -7545,7 +7558,8 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     o->u.file.fd = -1;
     o->u.file.overlapped = (flags & 0x40000000) != 0;
     o->u.file.access = granted;
-    tt_pipe *p = new (std::nothrow) tt_pipe();
+    constexpr size_t pipe_probe = sizeof(tt_pipe) + ((sizeof(xpw_deferred *) > 512u ? sizeof(xpw_deferred *) : 512u) + 16u * sizeof(void *));
+    tt_pipe *p = tt::try_alloc_probe(pipe_probe) ? new (std::nothrow) tt_pipe() : nullptr;
     if (!p) {
         close(s);
         if (stashed_conn) conn_unref(stashed_conn);
@@ -7630,7 +7644,12 @@ static BOOL wait_named_pipe_impl(const WCHAR *wname, DWORD timeout, bool use_def
     return ok;
 }
 static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout) { return wait_named_pipe_impl(wname, timeout, timeout == 0); }
-static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout) { tt::A16 w(name); return tt_WaitNamedPipeW(w, timeout); }
+static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout)
+{
+    tt::A16 w(name);
+    if (name && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    return tt_WaitNamedPipeW(w, timeout);
+}
 
 /* ================================================================== I/O (file.cpp's ReadFile/WriteFile) */
 
@@ -8601,6 +8620,7 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
 static WINAPI BOOL tt_CallNamedPipeA(const char *name, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, DWORD timeout)
 {
     tt::A16 w(name);
+    if (name && !w.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return tt_CallNamedPipeW(w, in, in_len, out, out_len, read, timeout);
 }
 
@@ -9003,7 +9023,8 @@ tt_object *tt_pipe_inherited(int fd, const char *packed, uint32_t flags, bool ov
     f[6] = s;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     if (!o) return NULL;   /* (tt_object_import closes fd) */
-    tt_pipe *p = new (std::nothrow) tt_pipe();
+    constexpr size_t pipe_probe = sizeof(tt_pipe) + ((sizeof(xpw_deferred *) > 512u ? sizeof(xpw_deferred *) : 512u) + 16u * sizeof(void *));
+    tt_pipe *p = tt::try_alloc_probe(pipe_probe) ? new (std::nothrow) tt_pipe() : nullptr;
     if (!p) { tt_object_release(o); return NULL; }   /* (tt_object_import closes fd) */
     int conn_fd = fd, bundled_inst_fd = -1, bundled_rioc_fd = -1;
     if (flags & 64) {

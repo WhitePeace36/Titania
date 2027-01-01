@@ -3965,6 +3965,8 @@ static DsFactory *g_factory_singleton = nullptr;
 
 [[gnu::noinline, gnu::cold]] static WINAPI DsFactory *singleton_factory_slow()
 {
+    constexpr size_t fac_probe = sizeof(DsFactory) + ((sizeof(void *) > 512u ? sizeof(void *) : 512u) + 16u * sizeof(void *));
+    if (!tt::try_alloc_probe(fac_probe)) return nullptr;
     tt::ScopedLock l(gstate().lock);
     DsFactory *cur = __atomic_load_n(&g_factory_singleton, __ATOMIC_RELAXED);
     if (!cur) {

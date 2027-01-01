@@ -8157,7 +8157,8 @@ static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
 {
     AsyncState::drain_retired_states();
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    AsyncState *st = new (std::nothrow) AsyncState;
+    constexpr size_t st_probe = sizeof(AsyncState) + ((sizeof(Op) > 512u ? sizeof(Op) : 512u) + 16u * sizeof(void *));
+    AsyncState *st = tt::try_alloc_probe(st_probe) ? new (std::nothrow) AsyncState : nullptr;
     if (!st) return E_OUTOFMEMORY;
     AsyncReader *r = new (std::nothrow) AsyncReader(st);
     if (!r) { st->unref(); return E_OUTOFMEMORY; }

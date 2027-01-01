@@ -1214,6 +1214,12 @@ static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
         return FALSE;
     }
     tt::A16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
+    if ((a->lpVerb && !verb.c_str()) || (a->lpFile && !file.c_str()) || (a->lpParameters && !par.c_str()) ||
+        (a->lpDirectory && !dir.c_str()) || (a->lpClass && !cls.c_str())) {
+        a->hInstApp = (HINSTANCE)8;   /* SE_ERR_OOM */
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     SEIW w = {};
     w.cbSize = sizeof w; w.fMask = a->fMask; w.hwnd = a->hwnd; w.nShow = a->nShow; w.lpIDList = a->lpIDList;
     w.lpVerb = a->lpVerb ? verb.c_str() : nullptr; w.lpFile = a->lpFile ? file.c_str() : nullptr;
@@ -1226,6 +1232,10 @@ static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR par, LPCSTR dir, int show)
 {
     tt::A16 o(op), f(file), p(par), d(dir);
+    if ((op && !o.c_str()) || (file && !f.c_str()) || (par && !p.c_str()) || (dir && !d.c_str())) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (HINSTANCE)8;   /* SE_ERR_OOM */
+    }
     return tt_ShellExecuteW(h, op ? o.c_str() : nullptr, file ? f.c_str() : nullptr, par ? p.c_str() : nullptr, dir ? d.c_str() : nullptr, show);
 }
 

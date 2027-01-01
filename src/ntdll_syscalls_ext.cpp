@@ -1528,7 +1528,9 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
         return tt_poke_copy(out, &nul, sizeof nul) ? ST_OK : ST_ACCESS_VIOLATION;
     }
 
-    auto server_comm = tt::try_make_shared<PortChannel>();
+    constexpr size_t pc_probe = sizeof(PortChannel) + tt::detail::kTrySharedCtrlSize +
+        ((sizeof(PortMsg) > 512u ? sizeof(PortMsg) : 512u) + 16u * sizeof(void *));
+    auto server_comm = tt::try_alloc_probe(pc_probe) ? tt::try_make_shared<PortChannel>() : std::shared_ptr<PortChannel>{};
     if (!server_comm) {
         reject_client();
         return ST_NO_MEMORY;
@@ -1974,7 +1976,9 @@ static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port,
         return tt_poke_copy(out, &nul, sizeof nul) ? ST_OK : ST_ACCESS_VIOLATION;
     }
 
-    auto server_comm = tt::try_make_shared<PortChannel>();
+    constexpr size_t pc_probe = sizeof(PortChannel) + tt::detail::kTrySharedCtrlSize +
+        ((sizeof(PortMsg) > 512u ? sizeof(PortMsg) : 512u) + 16u * sizeof(void *));
+    auto server_comm = tt::try_alloc_probe(pc_probe) ? tt::try_make_shared<PortChannel>() : std::shared_ptr<PortChannel>{};
     if (!server_comm) {
         reject_client();
         return ST_NO_MEMORY;

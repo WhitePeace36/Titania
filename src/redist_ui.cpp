@@ -546,6 +546,7 @@ bool hook_env(const char *name, std::string &v)
 
 int redist_ui_main()
 {
+    if (!tt::try_alloc_probe(((sizeof(std::string) > 512u ? sizeof(std::string) : 512u) + 16u * sizeof(void *)))) return 1;
     Ui u;
     ui = &u;
     std::string v;
@@ -555,7 +556,7 @@ int redist_ui_main()
         for (size_t s = 0; s <= v.size();) {
             size_t c = v.find(',', s);
             if (c == std::string::npos) c = v.size();
-            if (c > s) u.answers.push_back(v.substr(s, c - s));
+            if (c > s && tt::try_deque_push_ok(u.answers)) u.answers.push_back(v.substr(s, c - s));
             s = c + 1;
         }
     int argc = 0;

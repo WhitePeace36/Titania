@@ -1950,31 +1950,45 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         auto &elems = arena.elems;
         auto &texts = arena.texts;
         auto &nlists = arena.nlists;
+        bool oom = false;
         auto keep_w = [&](const std::string &u8) -> const WCHAR * {
-            strs.push_back(tt_utf8_to_u16(u8));
+            if (oom) return nullptr;
+            std::u16string w = tt_utf8_to_u16(u8);
+            if (!u8.empty() && w.empty()) { oom = true; return nullptr; }
+            if (!tt::try_deque_push_ok(strs)) { oom = true; return nullptr; }
+            strs.push_back(std::move(w));
             return reinterpret_cast<const WCHAR *>(strs.back().c_str());
         };
         auto make_name = [&](const std::string &pref, const std::string &local) -> WSDXML_NAME_T * {
+            if (oom) return nullptr;
             auto it = ns_map.find(pref);
             std::string uri = (it != ns_map.end()) ? it->second : "";
-            nss.push_back(WSDXML_NAMESPACE_T{ keep_w(uri), keep_w(pref), nullptr, 0, 0 });
-            names.push_back(WSDXML_NAME_T{ &nss.back(), const_cast<WCHAR *>(keep_w(local)) });
+            const WCHAR *w_uri = keep_w(uri);
+            const WCHAR *w_pref = keep_w(pref);
+            const WCHAR *w_local = keep_w(local);
+            if (oom || !tt::try_deque_push_ok(nss) || !tt::try_deque_push_ok(names)) { oom = true; return nullptr; }
+            nss.push_back(WSDXML_NAMESPACE_T{ w_uri, w_pref, nullptr, 0, 0 });
+            names.push_back(WSDXML_NAME_T{ &nss.back(), const_cast<WCHAR *>(w_local) });
             return &names.back();
         };
         auto make_any_elem = [&](const WsdSimpleXmlNode &n) -> WSDXML_ELEMENT_T * {
+            if (oom || !tt::try_deque_push_ok(elems)) { oom = true; return nullptr; }
             elems.push_back(WSDXML_ELEMENT_T{});
             WSDXML_ELEMENT_T *e = &elems.back();
             e->Node.Type = 0;
             e->Node.Parent = nullptr;
             e->Node.Next = nullptr;
             e->Name = make_name(n.prefix, n.local);
+            if (oom) return nullptr;
             if (!n.text.empty()) {
+                const WCHAR *wt = keep_w(n.text);
+                if (oom || !tt::try_deque_push_ok(texts)) { oom = true; return nullptr; }
                 texts.push_back(WSDXML_TEXT_T{});
                 WSDXML_TEXT_T *t = &texts.back();
                 t->Node.Type = 1;
                 t->Node.Parent = e;
                 t->Node.Next = nullptr;
-                t->Text = const_cast<WCHAR *>(keep_w(n.text));
+                t->Text = const_cast<WCHAR *>(wt);
                 e->FirstChild = &t->Node;
             }
             return e;
@@ -1997,9 +2011,11 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                 if (mit != ch.attrs.end()) appseq.MessageNumber = strtoull(mit->second.c_str(), nullptr, 10);
             } else if (ch.local != "RelatesTo" && ch.local != "ReplyTo" && ch.local != "From" && ch.local != "FaultTo") {
                 WSDXML_ELEMENT_T *ae = make_any_elem(ch);
+                if (!ae) return false;
                 if (!hdr_any_head) hdr_any_head = hdr_any_tail = ae;
                 else { hdr_any_tail->Node.Next = &ae->Node; hdr_any_tail = ae; }
             }
+            if (oom) return false;
         }
         if (has_appseq) soap.Header.AppSequence = &appseq;
         soap.Header.AnyHeaders = hdr_any_head;
@@ -2020,15 +2036,19 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                     size_t c = tok.find(':');
                     std::string tp = (c != std::string::npos) ? tok.substr(0, c) : "";
                     std::string tl = (c != std::string::npos) ? tok.substr(c + 1) : tok;
-                    nlists.push_back(WSD_NAME_LIST_T{ nullptr, make_name(tp, tl) });
+                    WSDXML_NAME_T *nm = make_name(tp, tl);
+                    if (oom || !tt::try_deque_push_ok(nlists)) return false;
+                    nlists.push_back(WSD_NAME_LIST_T{ nullptr, nm });
                     if (!t_head) t_head = t_tail = &nlists.back();
                     else { t_tail->Next = &nlists.back(); t_tail = &nlists.back(); }
                 }
             } else if (ch.local != "Scopes") {
                 WSDXML_ELEMENT_T *ae = make_any_elem(ch);
+                if (!ae) return false;
                 if (!b_any_head) b_any_head = b_any_tail = ae;
                 else { b_any_tail->Node.Next = &ae->Node; b_any_tail = ae; }
             }
+            if (oom) return false;
         }
         probe.Types = t_head;
         probe.Scopes = nullptr;

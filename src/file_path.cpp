@@ -4486,7 +4486,9 @@ static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPST
 {
     if (!dir || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     tt::AU d(dir, FCP), p(pre, FCP);
+    if (!d.c_str() || (pre && !p.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     tt::U16 dw(d), pw(p);
+    if (!dw.c_str() || (pre && !pw.c_str())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     WCHAR o[MAX_PATH];
     bool created;
     UINT r = u16_GetTempFileName(dw, pw, unique, o, &created);

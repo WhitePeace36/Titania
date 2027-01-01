@@ -763,6 +763,7 @@ static HANDLE open_handle_a(const char *server, const char *name)
         return NULL;
     }
     tt::A16 s(server ? ssnap.c_str() : nullptr), n(nsnap.c_str());
+    if ((server && !s.c_str()) || !n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return open_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)n.c_str());
 }
 static WINAPI HANDLE tt_RegisterEventSourceW(const WCHAR *server, const WCHAR *source) { return open_handle((const char16_t *)server, (const char16_t *)source); }
@@ -946,6 +947,7 @@ static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
         return FALSE;
     }
     tt::A16 b(bsnap.c_str());
+    if (!b.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return backup_log(h, (const char16_t *)b.c_str());
 }
 
@@ -1016,6 +1018,7 @@ static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file
         return NULL;
     }
     tt::A16 s(server ? ssnap.c_str() : nullptr), f(fsnap.c_str());
+    if ((server && !s.c_str()) || !f.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     return open_backup_handle(server ? (const char16_t *)s.c_str() : nullptr, (const char16_t *)f.c_str());
 }
 
