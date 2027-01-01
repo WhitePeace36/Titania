@@ -4979,7 +4979,7 @@ public:
         }
         return hr;
     }
-    HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
+    HRESULT WINAPI TT_NOSP GetPresentationClock(IMFPresentationClock_ **clock) override
     {
         if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
         if (kind_ != ARCHIVE_MPEG4) *clock = nullptr;

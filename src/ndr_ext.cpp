@@ -16,6 +16,10 @@
 #include "util/builtin_api.h"
 #include "util/code_ptr.h"
 #include "util/com_slots.h"
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/stack_room.h"
@@ -2414,7 +2418,7 @@ static WINAPI void tt_NdrConvert(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt)
 }
 
 struct CorrInfo_ { uint8_t *mem; ULONG size; ULONG flags; };
-static WINAPI void tt_NdrCorrelationInitialize(MIDL_STUB_MESSAGE_ *m, void *mem, ULONG size, ULONG flags)
+static WINAPI TT_NOSP void tt_NdrCorrelationInitialize(MIDL_STUB_MESSAGE_ *m, void *mem, ULONG size, ULONG flags)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return;
     bool has_mem = mem && size >= sizeof(CorrInfo_);
@@ -2433,20 +2437,20 @@ static WINAPI void tt_NdrCorrelationInitialize(MIDL_STUB_MESSAGE_ *m, void *mem,
     }
     (void)tt_probe_poke_copy(&m->pCorrInfo, &pcorr, sizeof(pcorr));
 }
-static WINAPI void tt_NdrCorrelationPass(MIDL_STUB_MESSAGE_ *m)
+static WINAPI TT_NOSP void tt_NdrCorrelationPass(MIDL_STUB_MESSAGE_ *m)
 {
     void *ci = nullptr;
     if (!m || !tt_probe_peek_copy(&ci, &m->pCorrInfo, sizeof(ci))) return;
     (void)ci;
 }
-static WINAPI void tt_NdrCorrelationFree(MIDL_STUB_MESSAGE_ *m)
+static WINAPI TT_NOSP void tt_NdrCorrelationFree(MIDL_STUB_MESSAGE_ *m)
 {
     if (!m || !tt_mem_writable(m, sizeof(*m))) return;
     void *z = nullptr;
     (void)tt_probe_poke_copy(&m->pCorrInfo, &z, sizeof(z));
 }
 
-static WINAPI LONG tt_NdrGetUserMarshalInfo(ULONG *pFlags, ULONG info_level, NDR_USER_MARSHAL_INFO_ *info)
+static WINAPI TT_NOSP LONG tt_NdrGetUserMarshalInfo(ULONG *pFlags, ULONG info_level, NDR_USER_MARSHAL_INFO_ *info)
 {
     if (!pFlags || !info || !tt_mem_writable(info, sizeof(*info))) return RPC_S_INVALID_ARG;
     if (info_level != 1) return RPC_S_INVALID_ARG;
@@ -2484,7 +2488,7 @@ static WINAPI LONG tt_NdrGetUserMarshalInfo(ULONG *pFlags, ULONG info_level, NDR
     return RPC_S_OK;
 }
 
-static WINAPI LONG tt_NdrMapCommAndFaultStatus(MIDL_STUB_MESSAGE_ *m, ULONG *comm, ULONG *fault, LONG status)
+static WINAPI TT_NOSP LONG tt_NdrMapCommAndFaultStatus(MIDL_STUB_MESSAGE_ *m, ULONG *comm, ULONG *fault, LONG status)
 {
     (void)m;
     bool is_comm = false;

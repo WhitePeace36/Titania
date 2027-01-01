@@ -16,6 +16,10 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "winrt.h"
 #include "com.h"
 #include "ndr.h"
@@ -538,7 +542,7 @@ static WINAPI void tt_HSTRING_UserFree64(ULONG *flags, HSTRING *ph)
 
 /* ================================================================== 5 Shared combase ∩ ole32 */
 
-static WINAPI HRESULT tt_CoQueryAuthenticationServices(DWORD *pcAuthSvc, SOLE_AUTHENTICATION_SERVICE_ **asAuthSvc)
+static WINAPI TT_NOSP HRESULT tt_CoQueryAuthenticationServices(DWORD *pcAuthSvc, SOLE_AUTHENTICATION_SERVICE_ **asAuthSvc)
 {
     NTSTATUS st = 0;
     if (!pcAuthSvc || !asAuthSvc ||

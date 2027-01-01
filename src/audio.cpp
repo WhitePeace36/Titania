@@ -1486,8 +1486,8 @@ public:
         if (__builtin_expect(virt_, 0)) return heard_virt_ms();
         return clock_.heard(now, rate_, quantum_);
     }
-    uint64_t total_frames(uint64_t *time) override { return clock_.total_since_start(time); }
-    uint64_t read_time() override
+    uint64_t TT_NOSP total_frames(uint64_t *time) override { return clock_.total_since_start(time); }
+    uint64_t TT_NOSP read_time() override
     {
         uint64_t t, n = clock_.total(&t);
         return t + (int64_t)(r_ - n) * 10000000 / (int)rate_;
@@ -4206,29 +4206,31 @@ public:
         }
         return release_last_owned_cold(this);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_tearoff_cold(SessionControl *self, int which, void **out)
     {
-        GUID g{};
-        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-        if (g == IID_IAudioMeterInformation) {
-            SessionRef s(cur_session());
+        SessionRef s(self->cur_session());
+        if (which == 0) {
             auto *p = new (std::nothrow) Meter(s->dev, s);
             if (!p) return E_OUTOFMEMORY;
             return tt_com_qi_publish_ref(out, static_cast<IAudioMeterInformation *>(p), static_cast<IAudioMeterInformation *>(p));
         }
-        /* Windows' session control from GetService also answers for the session volumes */
-        if (g == IID_ISimpleAudioVolume) {
-            SessionRef s(cur_session());
-            auto *p = new (std::nothrow) SimpleVolume(s, owner_);
+        if (which == 1) {
+            auto *p = new (std::nothrow) SimpleVolume(s, self->owner_);
             if (!p) return E_OUTOFMEMORY;
             return tt_com_qi_publish_ref(out, static_cast<ISimpleAudioVolume *>(p), static_cast<ISimpleAudioVolume *>(p));
         }
-        if (g == IID_IChannelAudioVolume) {
-            SessionRef s(cur_session());
-            auto *p = new (std::nothrow) ChannelVolume(s, owner_);
-            if (!p) return E_OUTOFMEMORY;
-            return tt_com_qi_publish_ref(out, static_cast<IChannelAudioVolume *>(p), static_cast<IChannelAudioVolume *>(p));
-        }
+        auto *p = new (std::nothrow) ChannelVolume(s, self->owner_);
+        if (!p) return E_OUTOFMEMORY;
+        return tt_com_qi_publish_ref(out, static_cast<IChannelAudioVolume *>(p), static_cast<IChannelAudioVolume *>(p));
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        if (__builtin_expect(g == IID_IAudioMeterInformation, 0)) return qi_tearoff_cold(this, 0, out);
+        /* Windows' session control from GetService also answers for the session volumes */
+        if (__builtin_expect(g == IID_ISimpleAudioVolume, 0)) return qi_tearoff_cold(this, 1, out);
+        if (__builtin_expect(g == IID_IChannelAudioVolume, 0)) return qi_tearoff_cold(this, 2, out);
         return qi(g, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
     HRESULT WINAPI GetState(int *st) override

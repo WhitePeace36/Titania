@@ -16,6 +16,10 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <climits>
 #include <new>
 #include <unordered_set>
@@ -416,7 +420,7 @@ static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
     return S_OK;
 }
 /* SHGetThreadRef: the calling thread's reference, AddRef'd */
-static WINAPI HRESULT tt_SHGetThreadRef(IUnknown **out)
+static WINAPI TT_NOSP HRESULT tt_SHGetThreadRef(IUnknown **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     HRESULT hr = get_thread_ref(out);

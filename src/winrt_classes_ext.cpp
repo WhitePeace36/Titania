@@ -10534,7 +10534,7 @@ class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
         HRESULT WINAPI TT_NOSP QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
-        HRESULT WINAPI GetInterface(const GUID &iid, void **out) override
+        HRESULT WINAPI TT_NOSP GetInterface(const GUID &iid, void **out) override
         {
             if (!tt_probe_out_ptr(out)) return E_POINTER;
             GUID g; if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
@@ -10758,7 +10758,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3D11CaptureFrame_, &IID_IDirect3D11CaptureFrame2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.Direct3D11CaptureFrame", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_Surface(IDirect3DSurface_wgc_ **v) override
+    HRESULT WINAPI TT_NOSP get_Surface(IDirect3DSurface_wgc_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         WgcSurfaceImpl *s = nullptr;
@@ -16502,7 +16502,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_ISpeechRecognizer_, &IID_ISpeechRecognizer2_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_CurrentLanguage(ILanguage_ **v) override
+    HRESULT WINAPI TT_NOSP get_CurrentLanguage(ILanguage_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         if (lang_) {
@@ -23887,7 +23887,7 @@ TT_WINRT_CLASS(MediaControl,                    u"Windows.Media.MediaControl",  
  * ============================================================================ */
 
 static WINAPI HRESULT tt_winrt_ext_DllCanUnloadNow(void) { return S_FALSE; }
-static WINAPI HRESULT tt_winrt_ext_DllGetClassObject(const GUID *c, const GUID *i, void **p) { return dll_get_class_object_none(c, i, p); }
+static WINAPI TT_NOSP HRESULT tt_winrt_ext_DllGetClassObject(const GUID *c, const GUID *i, void **p) { return dll_get_class_object_none(c, i, p); }
 static WINAPI HRESULT tt_winrt_ext_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_winrt_ext_DllUnregisterServer(void) { return S_OK; }
 

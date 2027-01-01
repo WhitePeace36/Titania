@@ -39,6 +39,7 @@
 #include <limits.h>
 #include <math.h>
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
@@ -228,24 +229,62 @@ const ScriptInfo SCRIPTS[] = {   /* Zzzz first: scripts Windows does not know an
     { "Tutg", 341,  8, 0x0020, RCC|UWD|DISC, { "tutg" } },
 };
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* the entry of an ICU script code, nullptr for a value that is no script */
-const ScriptInfo *script_info(UINT16 script)
+struct ScriptIndex {
+    INT16 *entries;
+    size_t size;
+};
+static std::atomic<const ScriptIndex *> g_script_idx{ nullptr };
+
+[[gnu::noinline, gnu::cold]] static const ScriptInfo *WINAPI script_info_slow(UINT16 script)
 {
-    static const std::vector<INT16> index = [] {
-        std::vector<INT16> v((size_t)u_getIntPropertyMaxValue(UCHAR_SCRIPT) + 1, 0);
-        for (size_t sc = 0; sc < v.size(); sc++) {
-            const char *name = uscript_getShortName((UScriptCode)sc);
-            for (size_t i = 0; name && i < sizeof SCRIPTS / sizeof *SCRIPTS; i++)
-                if (!strcmp(SCRIPTS[i].iso, name)) { v[sc] = (INT16)i; break; }
+    const ScriptIndex *idx = g_script_idx.load(std::memory_order_acquire);
+    if (!idx) {
+        int32_t max_sc = u_getIntPropertyMaxValue(UCHAR_SCRIPT);
+        size_t n = max_sc >= 0 ? (size_t)max_sc + 1u : 0u;
+        if (n > (size_t)USCRIPT_INHERITED) {
+            auto *tbl = static_cast<ScriptIndex *>(malloc(sizeof(ScriptIndex)));
+            auto *arr = static_cast<INT16 *>(calloc(n, sizeof(INT16)));
+            if (tbl && arr) {
+                for (size_t sc = 0; sc < n; sc++) {
+                    const char *name = uscript_getShortName((UScriptCode)sc);
+                    for (size_t i = 0; name && i < sizeof SCRIPTS / sizeof *SCRIPTS; i++)
+                        if (!strcmp(SCRIPTS[i].iso, name)) { arr[sc] = (INT16)i; break; }
+                }
+                /* Windows' script ids 0 and 1 are Unknown and Common: AnalyzeScript reports runs of only Common
+                 * characters as 0 (USCRIPT_COMMON) and no-visual runs as 1 (USCRIPT_INHERITED), as Windows does */
+                arr[USCRIPT_COMMON] = 0;
+                arr[USCRIPT_INHERITED] = 1;
+                tbl->entries = arr;
+                tbl->size = n;
+                const ScriptIndex *expected = nullptr;
+                if (g_script_idx.compare_exchange_strong(expected, tbl, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    idx = tbl;
+                } else {
+                    free(arr);
+                    free(tbl);
+                    idx = expected;
+                }
+            } else {
+                free(arr);
+                free(tbl);
+            }
         }
-        /* Windows' script ids 0 and 1 are Unknown and Common: AnalyzeScript reports runs of only Common
-         * characters as 0 (USCRIPT_COMMON) and no-visual runs as 1 (USCRIPT_INHERITED), as Windows does */
-        v[USCRIPT_COMMON] = 0;
-        v[USCRIPT_INHERITED] = 1;
-        return v;
-    }();
-    if (script < index.size()) return &SCRIPTS[index[script]];
+    }
+    if (idx && script < idx->size) return &SCRIPTS[idx->entries[script]];
     return uscript_getShortName((UScriptCode)script) ? &SCRIPTS[0] : nullptr;
+}
+
+static inline const ScriptInfo *script_info(UINT16 script)
+{
+    const ScriptIndex *idx = g_script_idx.load(std::memory_order_acquire);
+    if (__builtin_expect(idx != nullptr && script < idx->size, 1))
+        return &SCRIPTS[idx->entries[script]];
+    return script_info_slow(script);
 }
 
 constexpr UINT32 ot_tag(const char *s) { return s[0] ? (UINT32)(uint8_t)s[0] << 24 | (uint8_t)s[1] << 16 | (uint8_t)s[2] << 8 | (uint8_t)s[3] : 0; }
@@ -744,10 +783,11 @@ HRESULT WINAPI DWriteTextAnalyzer2::GetGlyphOrientationTransform(int angle, BOOL
     return GetGlyphOrientationTransform(angle, sideways, 0, 0, m);
 }
 
-HRESULT WINAPI DWriteTextAnalyzer2::GetScriptProperties(DWRITE_SCRIPT_ANALYSIS_ sa, DWRITE_SCRIPT_PROPERTIES_ *props)
+HRESULT WINAPI TT_NOSP DWriteTextAnalyzer2::GetScriptProperties(DWRITE_SCRIPT_ANALYSIS_ sa, DWRITE_SCRIPT_PROPERTIES_ *props)
 {
+    if (!props || !tt_mem_writable(props, sizeof *props)) return E_INVALIDARG;
     const ScriptInfo *si = script_info(sa.script);
-    if (!props || !tt_mem_writable(props, sizeof *props) || !si) return E_INVALIDARG;
+    if (!si) return E_INVALIDARG;
     *props = {};
     props->isoScriptCode = (UINT32)(uint8_t)si->iso[0] | (uint8_t)si->iso[1] << 8 | (uint8_t)si->iso[2] << 16 | (UINT32)(uint8_t)si->iso[3] << 24;
     props->isoScriptNumber = si->number;

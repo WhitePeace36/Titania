@@ -16,6 +16,10 @@
 #include "com.h"
 #include <pthread.h>
 #include <memory>
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <unordered_map>
 #include <unordered_set>
 
@@ -128,7 +132,7 @@ static WINAPI LONG tt_DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x
     return DWM_E_COMPOSITIONDISABLED;
 }
 
-static WINAPI LONG tt_DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsConnected, DWORD *pDwGeneration)
+static WINAPI TT_NOSP LONG tt_DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsConnected, DWORD *pDwGeneration)
 {
     if (!pfIsRemoting && !pfIsConnected && !pDwGeneration) return DWM_E_INVALIDARG;
     if ((pfIsRemoting && !tt_mem_writable(pfIsRemoting, sizeof(BOOL))) ||
@@ -437,7 +441,7 @@ static_assert(sizeof(DWM_COLORIZATION_PARAMS_) == 28);
 DWM_COLORIZATION_PARAMS_ g_dwm_color_params = { 0xFF336699u, 0xFF336699u, 50u, 10u, 50u, 50u, TRUE };
 } /* anonymous namespace */
 
-static WINAPI LONG tt_DwmpGetColorizationParameters(DWM_COLORIZATION_PARAMS_ *params)
+static WINAPI TT_NOSP LONG tt_DwmpGetColorizationParameters(DWM_COLORIZATION_PARAMS_ *params)
 {
     if (!params || !tt_mem_writable(params, sizeof(*params))) return DWM_E_INVALIDARG;
     DWM_COLORIZATION_PARAMS_ snap = tt::locked_copy(dwm_lock, g_dwm_color_params);
@@ -445,7 +449,7 @@ static WINAPI LONG tt_DwmpGetColorizationParameters(DWM_COLORIZATION_PARAMS_ *pa
     return DWM_S_OK;
 }
 
-static WINAPI LONG tt_DwmpSetColorizationParameters(const DWM_COLORIZATION_PARAMS_ *params, UINT unknown)
+static WINAPI TT_NOSP LONG tt_DwmpSetColorizationParameters(const DWM_COLORIZATION_PARAMS_ *params, UINT unknown)
 {
     (void)unknown;
     if (!params || !tt_mem_readable(params, sizeof(*params))) return DWM_E_INVALIDARG;

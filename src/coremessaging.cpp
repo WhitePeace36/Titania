@@ -250,7 +250,7 @@ class ShutdownDeferralObj final : public IDeferral_CM {
     struct ClosableTearOff final : IClosable_CM {
         ShutdownDeferralObj *outer;
         explicit ClosableTearOff(ShutdownDeferralObj *o) : outer(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return outer->GetIids(c, i); }
@@ -3365,7 +3365,7 @@ static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, .
     }
     return S_OK;
 }
-static CDECL HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...)
+static CDECL TT_NOSP HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...)
 {
     if (!a1) return E_INVALIDARG;
     if (!tt_mem_readable(a1, sizeof(DWORD))) return E_POINTER;

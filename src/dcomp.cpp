@@ -1836,14 +1836,28 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
     LONG refs = 1;
     void *factory;
     explicit FactoryMedia(void *f) : factory(f) {}
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_zero(FactoryMedia *self)
+    {
+        void *f = self->factory;
+        delete self;
+        if (f) { tt::AppCall app; rel(f); }
+    }
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_delegate_cold(FactoryMedia *self, const GUID *iid, void **out)
+    {
+        /* Delegate IID_IUnknown and all other interfaces to the wrapped DXGI factory for COM identity. */
+        factory_qi_t q = __atomic_load_n(&dxvk_factory_qi, __ATOMIC_ACQUIRE);
+        if (!q || !self->factory) return E_NOINTERFACE;
+        tt::AppCall app;
+        return q(self->factory, *iid, out);
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { void *f = factory; delete this; if (f) { tt::AppCall app; rel(f); } }
+        if (__builtin_expect(!r, 0)) destroy_zero(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)NULL)) return E_POINTER;
         GUID gid;
@@ -1856,11 +1870,7 @@ struct FactoryMedia final : IDXGIFactoryMedia_ {
             }
             return S_OK;
         }
-        /* Delegate IID_IUnknown and all other interfaces to the wrapped DXGI factory for COM identity. */
-        factory_qi_t q = __atomic_load_n(&dxvk_factory_qi, __ATOMIC_ACQUIRE);
-        if (!q || !factory) return E_NOINTERFACE;
-        tt::AppCall app;
-        return q(factory, iid, out);
+        return qi_delegate_cold(this, &iid, out);
     }
     HRESULT WINAPI CreateSwapChainForCompositionSurfaceHandle(tt::IUnknown *device, HANDLE hSurface, const SwapDesc1 *d, void *output, void **out) override
     {
@@ -6632,7 +6642,7 @@ struct DCompEffectObj final : IDCompEffectBlob {
         tt::ScopedLock l(g_dcomp_eff_mu);
         g_dcomp_eff_objs.erase(static_cast<IDCompEffectBlob *>(this));
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         GUID gid;
@@ -6681,7 +6691,7 @@ struct DCompSerBlob final : IDCompEffectBlob {
     GuestBlobBuf data_;
 
     explicit DCompSerBlob(GuestBlobBuf &&d) : data_(std::move(d)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
         GUID gid;

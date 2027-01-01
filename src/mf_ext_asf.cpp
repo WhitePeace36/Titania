@@ -3593,7 +3593,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
     bool unreg_done_ = false;
     struct ClockSink final : IMFClockStateSink_ {
         AsfSink *owner;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { owner->clock_event(MEStreamSinkStarted, true); return S_OK; }
@@ -3605,7 +3605,7 @@ class AsfSink final : public IMFFinalizableMediaSink_ {
     /* tear-off preserving COM identity, symmetry and lifetime for IID_IMFASFContentInfo */
     struct ContentInfoTearOff final : IMFASFContentInfo_ {
         AsfSink *owner;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI GetHeaderSize(IMFMediaBuffer_ *s, QWORD *sz) override { return owner->ci_->GetHeaderSize(s, sz); }

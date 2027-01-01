@@ -250,8 +250,8 @@ FaceData::~FaceData()
 namespace {
 typedef std::u16string ws;
 ws W(const char *s) { WCHAR *w = tt_u2w(s ? s : "", -1); ws r((const char16_t *)w); free(w); return r; }
-ws W(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }
-bool ieq(const ws &a, const ws &b) { return tt_u16_ieq(a, b); }
+std::u16string_view WV(const WCHAR *s) { return s ? std::u16string_view(reinterpret_cast<const char16_t *>(s)) : std::u16string_view(); }
+bool ieq(std::u16string_view a, std::u16string_view b) { return tt_u16_ieq(a, b); }
 HRESULT WINAPI TT_NOSP copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
     if (!buf || size < s.size() + 1) {
@@ -718,7 +718,16 @@ struct FamilyEntry { ws name; std::vector<int> fonts; };
 struct CollectionData {
     std::vector<FontEntry> fonts;
     std::vector<FamilyEntry> families;
-    std::unordered_map<ws, int> family_map;
+    struct U16Hash {
+        using is_transparent = void;
+        size_t operator()(std::u16string_view s) const noexcept { return std::hash<std::u16string_view>{}(s); }
+        size_t operator()(const ws &s) const noexcept { return std::hash<std::u16string_view>{}(s); }
+    };
+    struct U16Eq {
+        using is_transparent = void;
+        bool operator()(std::u16string_view a, std::u16string_view b) const noexcept { return a == b; }
+    };
+    std::unordered_map<ws, int, U16Hash, U16Eq> family_map;
     std::unordered_map<FaceKey, int, FaceKeyHash> file_map;
     void group(void)
     {
@@ -741,12 +750,57 @@ struct CollectionData {
             if (!fonts[i].path.empty()) file_map.emplace(FaceKey{ fonts[i].path, fonts[i].index }, (int)i);
         }
     }
-    int find_family(const ws &n) const
+    [[gnu::noinline, gnu::cold]] int find_family_heap(std::u16string_view n) const
     {
-        auto it = family_map.find(lower_ascii_ws(n));
-        if (it == family_map.end())   /* an East Asian font by the name in its own language */
-            if (const char *en = tt_ea_english(n)) it = family_map.find(lower_ascii_ws(W(en)));
+        ws low;
+        if (!tt::try_str_reserve(low, n.size())) return -1;
+        low.resize(n.size());
+        for (size_t i = 0; i < n.size(); i++) {
+            char16_t c = n[i];
+            low[i] = (c >= u'A' && c <= u'Z') ? (char16_t)(c + (u'a' - u'A')) : c;
+        }
+        auto it = family_map.find(std::u16string_view(low));
         return it == family_map.end() ? -1 : it->second;
+    }
+    int find_family_lower(std::u16string_view n) const
+    {
+        char16_t buf[64];
+        size_t len = n.size();
+        if (__builtin_expect(len <= sizeof(buf) / sizeof(buf[0]), 1)) {
+            for (size_t i = 0; i < len; i++) {
+                char16_t c = n[i];
+                buf[i] = (c >= u'A' && c <= u'Z') ? (char16_t)(c + (u'a' - u'A')) : c;
+            }
+            auto it = family_map.find(std::u16string_view(buf, len));
+            return it == family_map.end() ? -1 : it->second;
+        }
+        return find_family_heap(n);
+    }
+    [[gnu::noinline, gnu::cold]] int find_family_ea(std::u16string_view n) const
+    {
+        const char *en = tt_ea_english(n);
+        if (!en) return -1;
+        char16_t ebuf[64];
+        size_t elen = strlen(en);
+        if (elen <= sizeof(ebuf) / sizeof(ebuf[0])) {
+            bool ascii = true;
+            for (size_t i = 0; i < elen; i++) {
+                unsigned char c = (unsigned char)en[i];
+                if (c >= 0x80u) { ascii = false; break; }
+                ebuf[i] = (c >= 'A' && c <= 'Z') ? (char16_t)(c + ('a' - 'A')) : (char16_t)c;
+            }
+            if (ascii) {
+                auto it = family_map.find(std::u16string_view(ebuf, elen));
+                return it == family_map.end() ? -1 : it->second;
+            }
+        }
+        return find_family_lower(W(en));
+    }
+    int find_family(std::u16string_view n) const
+    {
+        int fi = find_family_lower(n);
+        if (__builtin_expect(fi < 0, 0)) fi = find_family_ea(n);
+        return fi;
     }
 };
 
@@ -967,7 +1021,7 @@ struct LocalizedStrings final : tt::Com<LocalizedStrings, IDWriteLocalizedString
     {
         if (!index || !exists) return E_INVALIDARG;
         *exists = FALSE; *index = 0xFFFFFFFF;
-        ws l = W(locale);
+        std::u16string_view l = WV(locale);
         for (size_t i = 0; i < items.size(); i++) if (ieq(items[i].first, l)) { *index = (UINT32)i; *exists = TRUE; break; }
         return S_OK;
     }
@@ -3768,7 +3822,7 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
     HRESULT WINAPI FindFamilyName(const WCHAR *name, UINT32 *index, BOOL *exists) override
     {
         if (!name || !index || !exists) return E_INVALIDARG;
-        int i = data->find_family(W(name));
+        int i = data->find_family(WV(name));
         *index = i < 0 ? 0xFFFFFFFF : (UINT32)i; *exists = i >= 0;
         return S_OK;
     }
@@ -3855,7 +3909,7 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection3> {
         if (!fontlist) return E_INVALIDARG;
         *fontlist = NULL;
         if (!family_name || (num_values && !axis_values)) return E_INVALIDARG;
-        int fi = data->find_family(W(family_name));
+        int fi = data->find_family(WV(family_name));
         if (fi < 0) {
             auto *l = new (std::nothrow) FontListObj();
             if (!l) return E_OUTOFMEMORY;

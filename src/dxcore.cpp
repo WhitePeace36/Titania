@@ -15,6 +15,10 @@
 #include <unordered_set>
 #include <vector>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 #define DXGI_ERROR_INVALID_CALL ((HRESULT)0x887A0001)
 #define DXGI_ERROR_UNSUPPORTED  ((HRESULT)0x887A0004)
 
@@ -198,7 +202,7 @@ public:
     const tt_display_adapter &info() const { return ad_; }
     void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -224,7 +228,7 @@ public:
         return dxcore_release_adapter(this);
     }
     BOOL WINAPI IsValid() override { return TRUE; }
-    BOOL WINAPI IsAttributeSupported(const GUID *attribute) override
+    BOOL WINAPI TT_NOSP IsAttributeSupported(const GUID *attribute) override
     {
         if (!attribute || !tt_mem_readable(attribute, sizeof(GUID))) return FALSE;
         GUID g;
@@ -434,7 +438,7 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -458,7 +462,7 @@ public:
         }
         return dxcore_release_list(this);
     }
-    HRESULT WINAPI GetAdapter(uint32_t index, const GUID *riid, void **ppvAdapter) override
+    HRESULT WINAPI TT_NOSP GetAdapter(uint32_t index, const GUID *riid, void **ppvAdapter) override
     {
         if (!ppvAdapter || !tt_mem_writable(ppvAdapter, sizeof(void *))) return E_POINTER;
         *ppvAdapter = nullptr;
@@ -656,7 +660,7 @@ public:
         return rem;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -929,7 +933,7 @@ static WINAPI __attribute__((noinline, cold)) ULONG dxcore_release_list(DXCoreAd
     return f ? f->release_list(l) : 0;
 }
 
-static WINAPI HRESULT tt_DXCoreCreateAdapterFactory(const GUID *riid, void **ppvFactory)
+static WINAPI TT_NOSP HRESULT tt_DXCoreCreateAdapterFactory(const GUID *riid, void **ppvFactory)
 {
     if (!ppvFactory || !tt_mem_writable(ppvFactory, sizeof(void *))) return E_POINTER;
     *ppvFactory = nullptr;

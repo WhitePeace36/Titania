@@ -7,6 +7,10 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* ------------------------------------------------------------------ descriptor parts (absolute or self-relative) */
 
 static bool probe_sd_hdr(const SD_ *sd, BYTE *rev, WORD *ctrl, void *parts[4])
@@ -77,7 +81,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **s
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     return sd_put_acl_part(present, (ctrl & 0x10u) != 0, sacl, parts[2], defaulted, (ctrl & 0x20u) != 0);
 }
-static WINAPI BOOL tt_GetSecurityDescriptorOwner(SD_ *sd, void **owner, BOOL *defaulted)
+static WINAPI TT_NOSP BOOL tt_GetSecurityDescriptorOwner(SD_ *sd, void **owner, BOOL *defaulted)
 {
     if (!sd || !owner || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};
@@ -85,7 +89,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorOwner(SD_ *sd, void **owner, BOOL *de
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     return sd_put_sid_part(owner, parts[0], defaulted, (ctrl & 1u) != 0);
 }
-static WINAPI BOOL tt_GetSecurityDescriptorGroup(SD_ *sd, void **group, BOOL *defaulted)
+static WINAPI TT_NOSP BOOL tt_GetSecurityDescriptorGroup(SD_ *sd, void **group, BOOL *defaulted)
 {
     if (!sd || !group || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE rev = 0; WORD ctrl = 0; void *parts[4] = {};
@@ -93,7 +97,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorGroup(SD_ *sd, void **group, BOOL *de
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     return sd_put_sid_part(group, parts[1], defaulted, (ctrl & 2u) != 0);
 }
-static WINAPI BOOL tt_GetSecurityDescriptorControl(SD_ *sd, WORD *control, DWORD *rev)
+static WINAPI TT_NOSP BOOL tt_GetSecurityDescriptorControl(SD_ *sd, WORD *control, DWORD *rev)
 {
     if (!sd || !control || !rev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE r = 0; WORD c = 0;
@@ -105,7 +109,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorControl(SD_ *sd, WORD *control, DWORD
     if (!tt_poke_copy(control, &c, sizeof c) || !tt_poke(rev, (DWORD)r)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits)
+static WINAPI TT_NOSP BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits)
 {
     /* only the inheritance bits (and 0x40/0x80, RM bits Windows lets through) change; asking for any
      * other bit, in the mask or among the bits to set, is ERROR_INVALID_PARAMETER (bug: everything
@@ -751,31 +755,31 @@ TT_ASSERT64(sizeof(TRUSTEE_W_) == 32 && sizeof(EXPLICIT_ACCESS_W_) == 48, "aclap
 enum { TRUSTEE_IS_SID = 0, TRUSTEE_IS_NAME = 1 };
 enum { NOT_USED_ACCESS, GRANT_ACCESS, SET_ACCESS, DENY_ACCESS, REVOKE_ACCESS, SET_AUDIT_SUCCESS, SET_AUDIT_FAILURE };
 
-static WINAPI void tt_BuildTrusteeWithSidW(TRUSTEE_W_ *t, void *sid)
+static WINAPI TT_NOSP void tt_BuildTrusteeWithSidW(TRUSTEE_W_ *t, void *sid)
 {
     TRUSTEE_W_ tmp = { NULL, 0, TRUSTEE_IS_SID, 0, (WCHAR *)sid };
     if (t && tt_mem_writable(t, sizeof tmp)) tt_poke_copy(t, &tmp, sizeof tmp);
 }
-static WINAPI void tt_BuildTrusteeWithNameW(TRUSTEE_W_ *t, WCHAR *name)
+static WINAPI TT_NOSP void tt_BuildTrusteeWithNameW(TRUSTEE_W_ *t, WCHAR *name)
 {
     TRUSTEE_W_ tmp = { NULL, 0, TRUSTEE_IS_NAME, 0, name };
     if (t && tt_mem_writable(t, sizeof tmp)) tt_poke_copy(t, &tmp, sizeof tmp);
 }
-static WINAPI void tt_BuildExplicitAccessWithNameW(EXPLICIT_ACCESS_W_ *e, WCHAR *name, DWORD perms, int mode, DWORD inherit)
+static WINAPI TT_NOSP void tt_BuildExplicitAccessWithNameW(EXPLICIT_ACCESS_W_ *e, WCHAR *name, DWORD perms, int mode, DWORD inherit)
 {
     EXPLICIT_ACCESS_W_ tmp = { perms, mode, inherit, { NULL, 0, TRUSTEE_IS_NAME, 0, name } };
     if (e && tt_mem_writable(e, sizeof tmp)) tt_poke_copy(e, &tmp, sizeof tmp);
 }
-static WINAPI int tt_GetTrusteeFormW(TRUSTEE_W_ *t) { TRUSTEE_W_ tmp{}; return (t && tt_peek_copy(&tmp, t, sizeof tmp)) ? tmp.TrusteeForm : 2 /* TRUSTEE_BAD_FORM */; }
-static WINAPI WCHAR *tt_GetTrusteeNameW(TRUSTEE_W_ *t) { TRUSTEE_W_ tmp{}; return (t && tt_peek_copy(&tmp, t, sizeof tmp)) ? tmp.ptstrName : NULL; }
+static WINAPI TT_NOSP int tt_GetTrusteeFormW(TRUSTEE_W_ *t) { TRUSTEE_W_ tmp{}; return (t && tt_peek_copy(&tmp, t, sizeof tmp)) ? tmp.TrusteeForm : 2 /* TRUSTEE_BAD_FORM */; }
+static WINAPI TT_NOSP WCHAR *tt_GetTrusteeNameW(TRUSTEE_W_ *t) { TRUSTEE_W_ tmp{}; return (t && tt_peek_copy(&tmp, t, sizeof tmp)) ? tmp.ptstrName : NULL; }
 /* the A forms: TRUSTEE_A has the same layout with a char * name */
-static WINAPI void tt_BuildTrusteeWithSidA(TRUSTEE_W_ *t, void *sid) { tt_BuildTrusteeWithSidW(t, sid); }
-static WINAPI void tt_BuildTrusteeWithNameA(TRUSTEE_W_ *t, char *name) { tt_BuildTrusteeWithNameW(t, (WCHAR *)name); }
-static WINAPI void tt_BuildExplicitAccessWithNameA(EXPLICIT_ACCESS_W_ *e, char *name, DWORD perms, int mode, DWORD inherit) { tt_BuildExplicitAccessWithNameW(e, (WCHAR *)name, perms, mode, inherit); }
-static WINAPI int tt_GetTrusteeFormA(TRUSTEE_W_ *t) { return tt_GetTrusteeFormW(t); }
-static WINAPI char *tt_GetTrusteeNameA(TRUSTEE_W_ *t) { return (char *)tt_GetTrusteeNameW(t); }
-static WINAPI int tt_GetTrusteeTypeW(TRUSTEE_W_ *t) { TRUSTEE_W_ tmp{}; return (t && tt_peek_copy(&tmp, t, sizeof tmp)) ? tmp.TrusteeType : 0 /* TRUSTEE_IS_UNKNOWN */; }
-static WINAPI int tt_GetTrusteeTypeA(TRUSTEE_W_ *t) { return tt_GetTrusteeTypeW(t); }
+static WINAPI TT_NOSP void tt_BuildTrusteeWithSidA(TRUSTEE_W_ *t, void *sid) { tt_BuildTrusteeWithSidW(t, sid); }
+static WINAPI TT_NOSP void tt_BuildTrusteeWithNameA(TRUSTEE_W_ *t, char *name) { tt_BuildTrusteeWithNameW(t, (WCHAR *)name); }
+static WINAPI TT_NOSP void tt_BuildExplicitAccessWithNameA(EXPLICIT_ACCESS_W_ *e, char *name, DWORD perms, int mode, DWORD inherit) { tt_BuildExplicitAccessWithNameW(e, (WCHAR *)name, perms, mode, inherit); }
+static WINAPI TT_NOSP int tt_GetTrusteeFormA(TRUSTEE_W_ *t) { return tt_GetTrusteeFormW(t); }
+static WINAPI TT_NOSP char *tt_GetTrusteeNameA(TRUSTEE_W_ *t) { return (char *)tt_GetTrusteeNameW(t); }
+static WINAPI TT_NOSP int tt_GetTrusteeTypeW(TRUSTEE_W_ *t) { TRUSTEE_W_ tmp{}; return (t && tt_peek_copy(&tmp, t, sizeof tmp)) ? tmp.TrusteeType : 0 /* TRUSTEE_IS_UNKNOWN */; }
+static WINAPI TT_NOSP int tt_GetTrusteeTypeA(TRUSTEE_W_ *t) { return tt_GetTrusteeTypeW(t); }
 /* the SID a trustee names: a SID, "CURRENT_USER", or an account name */
 static bool trustee_sid(const TRUSTEE_W_ *trustee, sid_buf &out)
 {

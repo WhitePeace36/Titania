@@ -1422,14 +1422,22 @@ private:
     bool cmd_open_ = false;
     DsBuf fp_scratch_;
 
+    [[gnu::noinline, gnu::cold]] static DWORD gpu_wait_ms_slow()
+    {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        const char *m = getenv("TT_TEST_DS_GPU_WAIT_MS");
+        int v = (h && h[0] == '1' && m) ? atoi(m) : 0;
+        return v > 0 ? (DWORD)v : 30000u;
+    }
+
     static DWORD gpu_wait_ms()
     {
-        static const DWORD ms = []() -> DWORD {
-            const char *h = getenv("TITANIA_TEST_HOOKS");
-            const char *m = getenv("TT_TEST_DS_GPU_WAIT_MS");
-            int v = (h && h[0] == '1' && m) ? atoi(m) : 0;
-            return v > 0 ? (DWORD)v : 30000u;
-        }();
+        static std::atomic<DWORD> s_ms{ 0 };
+        DWORD ms = s_ms.load(std::memory_order_acquire);
+        if (__builtin_expect(ms == 0, 0)) {
+            ms = gpu_wait_ms_slow();
+            s_ms.store(ms, std::memory_order_release);
+        }
         return ms;
     }
 

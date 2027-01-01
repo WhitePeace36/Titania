@@ -14,6 +14,10 @@
 #include <fcntl.h>
 #include <openssl/sha.h>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 /* ------------------------------------------------------------------ SDDL */
 
 
@@ -682,7 +686,7 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
 
 /* ------------------------------------------------------------------ security descriptors and ACLs */
 /* absolute SECURITY_DESCRIPTOR (x64): Revision, Sbz1, Control, Owner, Group, Sacl, Dacl */
-WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev)
+WINAPI TT_NOSP BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev)
 {
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     SD_ z{};
@@ -775,7 +779,7 @@ static BOOL sd_commit(SD_ *sd, const SD_ &snap)
     if (!tt_poke_copy(sd, &snap, sizeof snap)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dacl, BOOL defaulted)
+static WINAPI TT_NOSP BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dacl, BOOL defaulted)
 {
     SD_ snap;
     if (!sd_peek_settable(sd, snap)) return FALSE;
@@ -784,10 +788,10 @@ static WINAPI BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dac
     snap.Dacl = present ? dacl : NULL;
     return sd_commit(sd, snap);
 }
-static WINAPI BOOL tt_SetSecurityDescriptorOwner(SD_ *sd, void *owner, BOOL def) { SD_ snap; if (!sd_peek_settable(sd, snap)) return FALSE; snap.Owner = owner; snap.Control = (WORD)((snap.Control & ~1u) | (def ? 1 : 0)); return sd_commit(sd, snap); }
-static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) { SD_ snap; if (!sd_peek_settable(sd, snap)) return FALSE; snap.Group = grp; snap.Control = (WORD)((snap.Control & ~2u) | (def ? 2 : 0)); return sd_commit(sd, snap); }
-static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { SD_ snap; if (!sd_peek_settable(sd, snap)) return FALSE; snap.Sacl = present ? sacl : NULL; snap.Control = (WORD)((snap.Control & ~0x30u) | (present ? 0x10 : 0) | (present && def ? 0x20 : 0)); return sd_commit(sd, snap); }
-WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
+static WINAPI TT_NOSP BOOL tt_SetSecurityDescriptorOwner(SD_ *sd, void *owner, BOOL def) { SD_ snap; if (!sd_peek_settable(sd, snap)) return FALSE; snap.Owner = owner; snap.Control = (WORD)((snap.Control & ~1u) | (def ? 1 : 0)); return sd_commit(sd, snap); }
+static WINAPI TT_NOSP BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) { SD_ snap; if (!sd_peek_settable(sd, snap)) return FALSE; snap.Group = grp; snap.Control = (WORD)((snap.Control & ~2u) | (def ? 2 : 0)); return sd_commit(sd, snap); }
+static WINAPI TT_NOSP BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { SD_ snap; if (!sd_peek_settable(sd, snap)) return FALSE; snap.Sacl = present ? sacl : NULL; snap.Control = (WORD)((snap.Control & ~0x30u) | (present ? 0x10 : 0) | (present && def ? 0x20 : 0)); return sd_commit(sd, snap); }
+WINAPI TT_NOSP BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
 {
     if (len < sizeof(ACL_)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!acl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -894,7 +898,7 @@ static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD p
 }
 /* looks at no size: an ACE is there when it starts inside the ACL; the pointer says where the walk ended even when it
  * does not (sweep182, q1440.ace.GetAce.*) */
-static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
+static WINAPI TT_NOSP BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
 {
     ACL_ hdr;
     if (!acl || !tt_peek_copy(&hdr, acl, sizeof hdr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

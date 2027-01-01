@@ -4935,19 +4935,22 @@ public:
         if (__builtin_expect(!r, 0)) { destroy_cold(this); return 0; }
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_wic_cold(WicDecoderProxyObj *self, const GUID *piid, void **out)
+    {
+        if (!self->fac_) return E_NOINTERFACE;
+        tt::CallRefs refs;
+        self->fac_->grab();
+        refs.hold(self->fac_, [](void *q) { static_cast<GuestObjRef<tt::IUnknown> *>(q)->drop(); });
+        return with_sg(*piid, [&](const GUID &g) { tt::AppCall app; return self->fac_->ptr->QueryInterface(g, out); });
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
-        if (*piid == tt_mfx_iface::IID_IWICImagingFactory_mfx || *piid == tt_mfx_iface::IID_IWICImagingFactory2_mfx) {
-            if (!fac_) return E_NOINTERFACE;
-            tt::CallRefs refs;
-            fac_->grab();
-            refs.hold(fac_, [](void *q) { static_cast<GuestObjRef<tt::IUnknown> *>(q)->drop(); });
-            return with_sg(*piid, [&](const GUID &g) { tt::AppCall app; return fac_->ptr->QueryInterface(g, out); });
-        }
+        if (__builtin_expect(*piid == tt_mfx_iface::IID_IWICImagingFactory_mfx || *piid == tt_mfx_iface::IID_IWICImagingFactory2_mfx, 0))
+            return qi_wic_cold(this, piid, out);
         return qi(*piid, out, { &IID_IMFAttributes });
     }
 };
@@ -5214,7 +5217,7 @@ class SocketByteStream final : public tt::Com<SocketByteStream, IMFByteStream_> 
     struct ProxyTearOff final : IMFNetProxyLocator_ {
         SocketByteStream *o;
         explicit ProxyTearOff(SocketByteStream *owner) : o(owner) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
         ULONG WINAPI Release() override { return o->Release(); }
         HRESULT WINAPI FindFirstProxy(const WCHAR *h, const WCHAR *u, BOOL r) override { ProxyLocator *p = o->ensure_proxy(); return p ? p->FindFirstProxy(h, u, r) : E_OUTOFMEMORY; }
@@ -5244,18 +5247,21 @@ public:
         if (proxy_) proxy_->Release();
         pthread_mutex_destroy(&lock_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_proxy_cold(SocketByteStream *self, void **out)
+    {
+        if (!self->ensure_proxy()) return E_OUTOFMEMORY;
+        self->AddRef();
+        *out = static_cast<IMFNetProxyLocator_ *>(&self->proxy_iface_);
+        return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof *piid)) return E_INVALIDARG;
-        if (*piid == IID_IMFNetProxyLocator) {
-            if (!ensure_proxy()) return E_OUTOFMEMORY;
-            AddRef();
-            *out = static_cast<IMFNetProxyLocator_ *>(&proxy_iface_);
-            return S_OK;
-        }
+        if (__builtin_expect(*piid == IID_IMFNetProxyLocator, 0))
+            return qi_proxy_cold(this, out);
         return qi(*piid, out, { &IID_IMFByteStream });
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override

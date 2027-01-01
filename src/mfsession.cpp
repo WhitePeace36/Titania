@@ -3638,29 +3638,35 @@ public:
         return S_OK;
     }
 };
-HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI TT_NOSP PresentationClock::QueryInterface(const GUID &iid, void **out)
 {
+    struct Cold {
+        [[gnu::noinline, gnu::cold]] static HRESULT WINAPI tearoff(PresentationClock *self, int which, void **out)
+        {
+            if (which == 0) {
+                Rate *r = new (std::nothrow) Rate(self);
+                if (!r) return E_OUTOFMEMORY;
+                if (!tt_poke(out, static_cast<void *>(static_cast<IMFRateControl_ *>(r)))) { r->Release(); return E_POINTER; }
+                return S_OK;
+            }
+            if (which == 1) {
+                Timer *tm = new (std::nothrow) Timer(self);
+                if (!tm) return E_OUTOFMEMORY;
+                if (!tt_poke(out, static_cast<void *>(static_cast<IMFTimer_ *>(tm)))) { tm->Release(); return E_POINTER; }
+                return S_OK;
+            }
+            ShutdownObj *sd = new (std::nothrow) ShutdownObj(self);
+            if (!sd) return E_OUTOFMEMORY;
+            if (!tt_poke(out, static_cast<void *>(static_cast<IMFShutdown_ *>(sd)))) { sd->Release(); return E_POINTER; }
+            return S_OK;
+        }
+    };
     if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER;
     GUID g{};
     if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
-    if (g == IID_IMFRateControl) {
-        Rate *r = new (std::nothrow) Rate(this);
-        if (!r) return E_OUTOFMEMORY;
-        if (!tt_poke(out, static_cast<void *>(static_cast<IMFRateControl_ *>(r)))) { r->Release(); return E_POINTER; }
-        return S_OK;
-    }
-    if (g == IID_IMFTimer_) {
-        Timer *tm = new (std::nothrow) Timer(this);
-        if (!tm) return E_OUTOFMEMORY;
-        if (!tt_poke(out, static_cast<void *>(static_cast<IMFTimer_ *>(tm)))) { tm->Release(); return E_POINTER; }
-        return S_OK;
-    }
-    if (g == IID_IMFShutdown) {
-        ShutdownObj *sd = new (std::nothrow) ShutdownObj(this);
-        if (!sd) return E_OUTOFMEMORY;
-        if (!tt_poke(out, static_cast<void *>(static_cast<IMFShutdown_ *>(sd)))) { sd->Release(); return E_POINTER; }
-        return S_OK;
-    }
+    if (__builtin_expect(g == IID_IMFRateControl, 0)) return Cold::tearoff(this, 0, out);
+    if (__builtin_expect(g == IID_IMFTimer_, 0)) return Cold::tearoff(this, 1, out);
+    if (__builtin_expect(g == IID_IMFShutdown, 0)) return Cold::tearoff(this, 2, out);
     return qi(g, out, { &IID_IMFClock, &IID_IMFPresentationClock, &IID_TtPresentationClock });
 }
 }   /* namespace */
@@ -6300,30 +6306,34 @@ public:
     }
 };
 
-HRESULT WINAPI Session::QueryInterface(const GUID &iid, void **out)
+[[gnu::noinline, gnu::cold]] static HRESULT WINAPI session_qi_tearoff_cold(Session *self, int which, void **out)
+{
+    if (which == 0) {
+        SessionServices *sv = new (std::nothrow) SessionServices(self);
+        if (!sv) return E_OUTOFMEMORY;
+        *out = static_cast<IMFGetService_ *>(sv);
+        return S_OK;
+    }
+    if (which == 1) {
+        SessionRate *r = new (std::nothrow) SessionRate(self);
+        if (!r) return E_OUTOFMEMORY;
+        *out = static_cast<IMFRateControl_ *>(r);
+        return S_OK;
+    }
+    SessionRateSupport *rs = new (std::nothrow) SessionRateSupport(self);
+    if (!rs) return E_OUTOFMEMORY;
+    *out = static_cast<IMFRateSupport_ *>(rs);
+    return S_OK;
+}
+HRESULT WINAPI TT_NOSP Session::QueryInterface(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (*piid == IID_IMFGetService) {
-        SessionServices *sv = new (std::nothrow) SessionServices(this);
-        if (!sv) return E_OUTOFMEMORY;
-        *out = static_cast<IMFGetService_ *>(sv);
-        return S_OK;
-    }
-    if (*piid == IID_IMFRateControl) {
-        SessionRate *r = new (std::nothrow) SessionRate(this);
-        if (!r) return E_OUTOFMEMORY;
-        *out = static_cast<IMFRateControl_ *>(r);
-        return S_OK;
-    }
-    if (*piid == IID_IMFRateSupport) {
-        SessionRateSupport *rs = new (std::nothrow) SessionRateSupport(this);
-        if (!rs) return E_OUTOFMEMORY;
-        *out = static_cast<IMFRateSupport_ *>(rs);
-        return S_OK;
-    }
+    if (__builtin_expect(*piid == IID_IMFGetService, 0)) return session_qi_tearoff_cold(this, 0, out);
+    if (__builtin_expect(*piid == IID_IMFRateControl, 0)) return session_qi_tearoff_cold(this, 1, out);
+    if (__builtin_expect(*piid == IID_IMFRateSupport, 0)) return session_qi_tearoff_cold(this, 2, out);
     return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSession });
 }
 HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid, void **out)

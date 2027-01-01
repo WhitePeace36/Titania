@@ -332,6 +332,7 @@ struct AsyncNotifyPool {
 struct AsyncRpcReactor {
     int epfd = -1;
     int wake_efd = -1;
+    uint32_t kicked = 0;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     AsyncCall *add_head = nullptr;
     AsyncCall *add_tail = nullptr;
@@ -354,6 +355,7 @@ void async_sys_atfork_child()
 void async_reactor_wake(AsyncRpcReactor *r)
 {
     if (!r || r->wake_efd < 0) return;
+    if (__atomic_exchange_n(&r->kicked, 1u, __ATOMIC_SEQ_CST)) return;
     uint64_t one = 1;
     while (write(r->wake_efd, &one, sizeof(one)) < 0 && errno == EINTR) {}
 }
@@ -740,6 +742,7 @@ void *async_rpc_reactor_main(void *arg)
         if (woke) {
             uint64_t v = 0;
             while (read(r->wake_efd, &v, sizeof(v)) > 0) {}
+            __atomic_store_n(&r->kicked, 0u, __ATOMIC_SEQ_CST);
 
             AsyncCall *added = nullptr;
             pthread_mutex_lock(&r->mu);
@@ -1191,7 +1194,7 @@ static AsyncCall *async_find_ref(RPC_ASYNC_STATE_ *as)
     return ac;
 }
 
-static WINAPI LONG tt_RpcAsyncInitializeHandle(RPC_ASYNC_STATE_ *as, unsigned int size)
+static WINAPI TT_NOSP LONG tt_RpcAsyncInitializeHandle(RPC_ASYNC_STATE_ *as, unsigned int size)
 {
     async_drain_retired();
     if (!as || size != sizeof(RPC_ASYNC_STATE_) || !tt_mem_writable(as, size)) return RPC_S_INVALID_ARG;
@@ -1396,7 +1399,7 @@ static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
     }
     return RPC_S_OK_LOCAL;
 }
-static WINAPI LONG tt_RpcInitializeAsyncHandle(RPC_ASYNC_STATE_ *as, unsigned int size) { return tt_RpcAsyncInitializeHandle(as, size); }
+static WINAPI TT_NOSP LONG tt_RpcInitializeAsyncHandle(RPC_ASYNC_STATE_ *as, unsigned int size) { return tt_RpcAsyncInitializeHandle(as, size); }
 static WINAPI LONG tt_RpcGetAsyncCallStatus(RPC_ASYNC_STATE_ *as) { return tt_RpcAsyncGetCallStatus(as); }
 static WINAPI LONG tt_RpcCompleteAsyncCall(RPC_ASYNC_STATE_ *as, void *reply) { return tt_RpcAsyncCompleteCall(as, reply); }
 static WINAPI LONG tt_RpcAbortAsyncCall(RPC_ASYNC_STATE_ *as, ULONG code) { return tt_RpcAsyncAbortCall(as, code); }
@@ -3073,7 +3076,7 @@ static WINAPI LONG tt_RpcErrorAddRecord(const RPC_EXTENDED_ERROR_INFO_ *info)
     return RPC_S_OK_LOCAL;
 }
 static WINAPI void tt_RpcErrorClearInformation(void) { t_ee_records.clear(); }
-static WINAPI LONG tt_RpcErrorNumberOfRecords(RPC_ERROR_ENUM_HANDLE_ *h, int *n)
+static WINAPI TT_NOSP LONG tt_RpcErrorNumberOfRecords(RPC_ERROR_ENUM_HANDLE_ *h, int *n)
 {
     if (!h || !n || !tt_mem_readable(h, sizeof(*h)) || !tt_mem_writable(n, sizeof(int))) return RPC_S_INVALID_ARG;
     RPC_ERROR_ENUM_HANDLE_ snap{};
@@ -3088,7 +3091,7 @@ static WINAPI LONG tt_RpcErrorNumberOfRecords(RPC_ERROR_ENUM_HANDLE_ *h, int *n)
     *n = count;
     return RPC_S_OK_LOCAL;
 }
-static WINAPI LONG tt_RpcErrorResetEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
+static WINAPI TT_NOSP LONG tt_RpcErrorResetEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 {
     if (!h || !tt_mem_writable(h, sizeof(*h))) return RPC_S_INVALID_ARG;
     RPC_ERROR_ENUM_HANDLE_ snap{};
@@ -3239,7 +3242,7 @@ static WINAPI LONG tt_RpcNsBindingInqEntryNameA(void *binding, ULONG syntax, cha
     if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
     return 1735 /* RPC_S_NO_ENTRY_NAME */;
 }
-static WINAPI LONG tt_RpcObjectInqType(const GUID *obj_uuid, GUID *type_uuid)
+static WINAPI TT_NOSP LONG tt_RpcObjectInqType(const GUID *obj_uuid, GUID *type_uuid)
 {
     if (!type_uuid || !tt_mem_writable(type_uuid, sizeof(GUID))) return RPC_S_INVALID_ARG;
     memset(type_uuid, 0, sizeof(GUID));

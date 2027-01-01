@@ -4427,6 +4427,7 @@ pthread_once_t g_xpw_atfork_once = PTHREAD_ONCE_INIT;
 int g_xpw_state = 0;                 /* 0 = stopped, 1 = starting, 2 = running (atomic) */
 int g_xpw_epfd = -1;
 int g_xpw_wake_fd = -1;              /* atomic: persistent eventfd waking shared epoll reactor */
+uint32_t g_xpw_kicked = 0;           /* atomic: coalescing gate for wake_fd writes */
 uint32_t g_xpw_side_dirty = 0;       /* atomic: side_wake signalled while xpw_side_waiters > 0 */
 xpw_op *g_xpw_pend_head = nullptr;   /* intrusive FIFO queue guarded by g_xpw_mu */
 xpw_op *g_xpw_pend_tail = nullptr;
@@ -4434,7 +4435,8 @@ xpw_op *g_xpw_pend_tail = nullptr;
 static inline void xpw_reactor_wake()
 {
     int wfd = __atomic_load_n(&g_xpw_wake_fd, __ATOMIC_ACQUIRE);
-    if (wfd >= 0) pipe_efd_signal(wfd);
+    if (wfd >= 0 && !__atomic_exchange_n(&g_xpw_kicked, 1u, __ATOMIC_SEQ_CST))
+        pipe_efd_signal(wfd);
 }
 void xpw_reactor_wake_side()
 {
@@ -4450,6 +4452,7 @@ void xpw_atfork_child()
     if (g_xpw_epfd >= 0) { close(g_xpw_epfd); g_xpw_epfd = -1; }
     if (g_xpw_wake_fd >= 0) { close(g_xpw_wake_fd); g_xpw_wake_fd = -1; }
     __atomic_store_n(&g_xpw_state, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_xpw_kicked, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&xpw_side_waiters, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_xpw_side_dirty, 0u, __ATOMIC_RELEASE);
     g_xpw_pend_head = g_xpw_pend_tail = nullptr;
@@ -4795,6 +4798,7 @@ void *xpw_reactor_thread(void *arg)
             uint64_t tag = evs[i].data.u64;
             if (tag == 1u) {
                 pipe_efd_drain(ctx.wake_fd);
+                __atomic_store_n(&g_xpw_kicked, 0u, __ATOMIC_SEQ_CST);
                 got_wake = true;
             } else if (tag == 2u) {
                 got_side_ino = true;
@@ -4916,7 +4920,6 @@ bool xpw_reactor_submit(xpw_op *op)
             if (rc != 0) return false;
         }
     }
-    int wfd = -1;
     {
         tt::ScopedLock l(g_xpw_mu);
         if (g_xpw_state != 2) return false;
@@ -4924,9 +4927,8 @@ bool xpw_reactor_submit(xpw_op *op)
         if (g_xpw_pend_tail) g_xpw_pend_tail->pend_next = op;
         else g_xpw_pend_head = op;
         g_xpw_pend_tail = op;
-        wfd = g_xpw_wake_fd;
     }
-    if (wfd >= 0) pipe_efd_signal(wfd);
+    xpw_reactor_wake();
     return true;
 }
 } // namespace

@@ -1003,61 +1003,75 @@ public:
     }
 };
 
-HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
+[[gnu::noinline, gnu::cold]] static HRESULT WINAPI decoder_qi_tearoff_cold(Decoder *self, bool is_dds_qi, void **o)
 {
-    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
-    *o = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    GUID g{};
-    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
-    if (g == IID_IWICMetadataBlockReader) {
+    if (!is_dds_qi) {
         std::vector<IWICMetadataReader_ *> blocks;
         bool ok = false;
         {
-            tt::ScopedLock l(lock);
-            if (init) ok = be->decoder_meta(blocks);
+            tt::ScopedLock l(self->lock);
+            if (self->init) ok = self->be->decoder_meta(blocks);
         }
         if (ok) {
-            auto *br = wic_block_reader(this, *codec->container, std::move(blocks));
+            auto *br = wic_block_reader(self, *self->codec->container, std::move(blocks));
             if (!br) return E_OUTOFMEMORY;
             void *iface = br;
             if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { br->Release(); return E_POINTER; }
             return S_OK;
         }
+        return E_NOINTERFACE;
     }
-    if (g == IID_IWICDdsDecoder && be->is_dds()) {
-        auto *dt = new (std::nothrow) DdsDecoderTearoff(this);
+    if (self->be->is_dds()) {
+        auto *dt = new (std::nothrow) DdsDecoderTearoff(self);
         if (!dt) return E_OUTOFMEMORY;
         void *iface = dt;
         if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { dt->Release(); return E_POINTER; }
         return S_OK;
     }
-    return qi(g, o, { &IID_IWICBitmapDecoder });
+    return E_NOINTERFACE;
 }
-HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
+HRESULT WINAPI TT_NOSP Decoder::QueryInterface(const GUID &iid, void **o)
 {
     if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
     *o = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     GUID g{};
     if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
-    if (g == IID_IWICMetadataBlockReader) {
+    if (__builtin_expect(g == IID_IWICMetadataBlockReader, 0)) return decoder_qi_tearoff_cold(this, false, o);
+    if (__builtin_expect(g == IID_IWICDdsDecoder, 0)) return decoder_qi_tearoff_cold(this, true, o);
+    return qi(g, o, { &IID_IWICBitmapDecoder });
+}
+[[gnu::noinline, gnu::cold]] static HRESULT WINAPI frame_qi_tearoff_cold(Frame *self, bool is_dds_qi, void **o)
+{
+    if (!is_dds_qi) {
         std::vector<IWICMetadataReader_ *> blocks;
-        if (dec->be->frame_meta(index, blocks)) {
-            auto *br = wic_block_reader(this, *dec->codec->container, std::move(blocks));
+        if (self->dec->be->frame_meta(self->index, blocks)) {
+            auto *br = wic_block_reader(self, *self->dec->codec->container, std::move(blocks));
             if (!br) return E_OUTOFMEMORY;
             void *iface = br;
             if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { br->Release(); return E_POINTER; }
             return S_OK;
         }
+        return E_NOINTERFACE;
     }
-    if (g == IID_IWICDdsFrameDecode && dec->be->is_dds()) {
-        auto *df = new (std::nothrow) DdsFrame(this);
+    if (self->dec->be->is_dds()) {
+        auto *df = new (std::nothrow) DdsFrame(self);
         if (!df) return E_OUTOFMEMORY;
         void *iface = df;
         if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { df->Release(); return E_POINTER; }
         return S_OK;
     }
+    return E_NOINTERFACE;
+}
+HRESULT WINAPI TT_NOSP Frame::QueryInterface(const GUID &iid, void **o)
+{
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    *o = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    GUID g{};
+    if (!tt_probe_read_guid(piid, &g)) return E_POINTER;
+    if (__builtin_expect(g == IID_IWICMetadataBlockReader, 0)) return frame_qi_tearoff_cold(this, false, o);
+    if (__builtin_expect(g == IID_IWICDdsFrameDecode, 0)) return frame_qi_tearoff_cold(this, true, o);
     return qi(g, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
 }
 }
@@ -2637,18 +2651,24 @@ public:
     }
 };
 
-HRESULT WINAPI Encoder::QueryInterface(const GUID &iid, void **o)
+[[gnu::noinline, gnu::cold]] static HRESULT WINAPI encoder_qi_dds_cold(Encoder *self, void **o)
+{
+    if (!self->is_dds()) return E_NOINTERFACE;
+    auto *et = new (std::nothrow) DdsEncoderTearoff(self);
+    if (!et) return E_OUTOFMEMORY;
+    void *iface = et;
+    if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { et->Release(); return E_POINTER; }
+    return S_OK;
+}
+HRESULT WINAPI TT_NOSP Encoder::QueryInterface(const GUID &iid, void **o)
 {
     if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     GUID g{};
     if (!tt_probe_read_guid(piid, &g)) { *o = nullptr; return E_POINTER; }
-    if (g == IID_IWICDdsEncoder && is_dds()) {
-        auto *et = new (std::nothrow) DdsEncoderTearoff(this);
-        if (!et) return E_OUTOFMEMORY;
-        void *iface = et;
-        if (!tt_probe_poke_copy(o, &iface, sizeof(iface))) { et->Release(); return E_POINTER; }
-        return S_OK;
+    if (__builtin_expect(g == IID_IWICDdsEncoder, 0)) {
+        *o = nullptr;
+        return encoder_qi_dds_cold(this, o);
     }
     return qi(g, o, { &IID_IWICBitmapEncoder });
 }

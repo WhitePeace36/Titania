@@ -28,6 +28,10 @@
 #include <memory>
 #include <unordered_map>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 namespace {
 
 constexpr NTSTATUS_S ST_OK                    = 0;
@@ -717,7 +721,7 @@ ULONG_PTR sid_hash_val(const std::vector<BYTE> &s)
 } // namespace
 
 /* CDECL varargs (NTAPIV on Windows i386!) */
-static CDECL NTSTATUS_S tt_RtlInitializeSidEx(void *sid, const BYTE *auth, BYTE sub_count, ...)
+static CDECL TT_NOSP NTSTATUS_S tt_RtlInitializeSidEx(void *sid, const BYTE *auth, BYTE sub_count, ...)
 {
     NTSTATUS pst = 0;
     if (!sid || !auth || sub_count > 15) return ST_INVALID_PARAMETER;
@@ -1470,7 +1474,7 @@ static WINAPI NTSTATUS_S tt_RtlAddScopedPolicyIDAce(ACL_ *acl, ULONG ace_rev, UL
     return st == ST_BUFFER_TOO_SMALL ? ST_ALLOTTED_SPACE_EXCEEDED : st;
 }
 
-static WINAPI void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, ULONG *index)
+static WINAPI TT_NOSP void *tt_RtlFindAceByType(const ACL_ *acl, BYTE ace_type, ULONG *index)
 {
     NTSTATUS pst = 0;
     ACL_ hdr;
@@ -2104,7 +2108,7 @@ static WINAPI NTSTATUS_S tt_RtlQueryPackageIdentityEx(HANDLE tok, WCHAR *pkg_ful
     return ST_NOT_FOUND_S;
 }
 
-static WINAPI NTSTATUS_S tt_RtlAppxIsFileOwnedByTrustedInstaller(HANDLE file, BOOLEAN *owned)
+static WINAPI TT_NOSP NTSTATUS_S tt_RtlAppxIsFileOwnedByTrustedInstaller(HANDLE file, BOOLEAN *owned)
 {
     (void)file;
     NTSTATUS pst = 0;
@@ -2185,7 +2189,7 @@ static WINAPI void tt_RtlDeleteBoundaryDescriptor(void *bd)
     }
 }
 
-static WINAPI NTSTATUS_S tt_RtlQueryProtectedPolicy(const GUID *guid, ULONG_PTR *val)
+static WINAPI TT_NOSP NTSTATUS_S tt_RtlQueryProtectedPolicy(const GUID *guid, ULONG_PTR *val)
 {
     NTSTATUS pst = 0;
     if (!guid || !val) return ST_INVALID_PARAMETER;

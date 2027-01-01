@@ -2024,7 +2024,7 @@ public:
     std::shared_ptr<std::vector<STATPROPSETSTG_>> items;
     size_t at = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSETSTG }); }
-    HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) override
+    HRESULT WINAPI TT_NOSP Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) override
     {
         ULONG zero = 0;
         if (fetched && (!tt_mem_writable(fetched, sizeof(*fetched)) || !tt_probe_poke_copy(fetched, &zero, sizeof(zero))))

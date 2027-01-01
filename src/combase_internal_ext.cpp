@@ -386,10 +386,23 @@ struct StdIdentityHandler final : tt::IUnknown {
         return created;
     }
 
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_outer_cold(StdIdentityHandler *self, void *res, void **out)
+    {
+        tt::IUnknown *out_unk = self->outer;
+        if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
+        tt::SelfPin pin(self);
+        { tt::AppCall app; out_unk->AddRef(); }
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) {
+            tt_com_safe_release(out_unk);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+
     /* Non-delegating IUnknown (returned directly to aggregator when outer != nullptr).
      * Under COM aggregation rules, ONLY IID_IUnknown returns non-delegating this when outer != nullptr;
      * IID_IStdIdentity_ and IID_IMarshal_ return the delegating tear-off AddRef'd via outer. */
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID giid{};
@@ -404,19 +417,9 @@ struct StdIdentityHandler final : tt::IUnknown {
             void *res = (giid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
-            if (outer) {
-                tt::IUnknown *out_unk = outer;
-                if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
-                tt::SelfPin pin(this);
-                { tt::AppCall app; out_unk->AddRef(); }
-                if (!tt_probe_poke_copy(out, &res, sizeof res)) {
-                    tt_com_safe_release(out_unk);
-                    return E_POINTER;
-                }
-            } else {
-                AddRef();
-                if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            }
+            if (outer) return qi_outer_cold(this, res, out);
+            AddRef();
+            if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -455,18 +458,21 @@ static StdIdentityHandler *acquire_std_id(tt::IUnknown *pStdId)
     return nullptr;
 }
 
-HRESULT WINAPI StdIdentityMarshalTearOff::QueryInterface(const GUID &iid, void **out)
+[[gnu::noinline, gnu::cold]] static HRESULT WINAPI stdid_tear_qi_outer_cold(StdIdentityHandler *owner, tt::IUnknown *out_unk, const GUID *giid, void **out)
+{
+    if (!tt::com_outer_slot_ok(out_unk, 0)) return E_FAIL;
+    tt::SelfPin pin(owner);
+    tt::AppCall app;
+    return out_unk->QueryInterface(*giid, out);
+}
+
+HRESULT WINAPI TT_NOSP StdIdentityMarshalTearOff::QueryInterface(const GUID &iid, void **out)
 {
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID giid{};
     if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
     tt::IUnknown *out_unk = owner->outer;
-    if (out_unk) {
-        if (!tt::com_outer_slot_ok(out_unk, 0)) return E_FAIL;
-        tt::SelfPin pin(owner);
-        tt::AppCall app;
-        return out_unk->QueryInterface(giid, out);
-    }
+    if (out_unk) return stdid_tear_qi_outer_cold(owner, out_unk, &giid, out);
     return owner->QueryInterface(giid, out);
 }
 
@@ -650,7 +656,20 @@ struct AggIdHandler final : tt::IUnknown {
         return created;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_outer_cold(AggIdHandler *self, void *res, void **out)
+    {
+        tt::IUnknown *out_unk = self->outer;
+        if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
+        tt::SelfPin pin(self);
+        { tt::AppCall app; out_unk->AddRef(); }
+        if (!tt_probe_poke_copy(out, &res, sizeof res)) {
+            tt_com_safe_release(out_unk);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID giid{};
@@ -665,19 +684,9 @@ struct AggIdHandler final : tt::IUnknown {
             void *res = (giid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
-            if (outer) {
-                tt::IUnknown *out_unk = outer;
-                if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
-                tt::SelfPin pin(this);
-                { tt::AppCall app; out_unk->AddRef(); }
-                if (!tt_probe_poke_copy(out, &res, sizeof res)) {
-                    tt_com_safe_release(out_unk);
-                    return E_POINTER;
-                }
-            } else {
-                AddRef();
-                if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
-            }
+            if (outer) return qi_outer_cold(this, res, out);
+            AddRef();
+            if (!tt_probe_poke_copy(out, &res, sizeof res)) { Release(); return E_POINTER; }
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -799,18 +808,21 @@ static void unpin_agg_id_unwind(void *p)
     if (retired) tt_retire_drain_mark(&g_agg_id_drain_hook);
 }
 
-HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
+[[gnu::noinline, gnu::cold]] static HRESULT WINAPI aggid_tear_qi_outer_cold(AggIdHandler *owner, tt::IUnknown *out_unk, const GUID *giid, void **out)
+{
+    if (!tt::com_outer_slot_ok(out_unk, 0)) return E_FAIL;
+    tt::SelfPin pin(owner);
+    tt::AppCall app;
+    return out_unk->QueryInterface(*giid, out);
+}
+
+HRESULT WINAPI TT_NOSP AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
 {
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID giid{};
     if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
     tt::IUnknown *out_unk = owner->outer;
-    if (out_unk) {
-        if (!tt::com_outer_slot_ok(out_unk, 0)) return E_FAIL;
-        tt::SelfPin pin(owner);
-        tt::AppCall app;
-        return out_unk->QueryInterface(giid, out);
-    }
+    if (out_unk) return aggid_tear_qi_outer_cold(owner, out_unk, &giid, out);
     return owner->QueryInterface(giid, out);
 }
 
@@ -1810,7 +1822,7 @@ static WINAPI HRESULT tt_InternalCompleteObjRef(OBJREF_ *objref, const OXID_INFO
     return S_OK;
 }
 
-static WINAPI void tt_InternalFreeObjRef(OBJREF_ *objref)
+static WINAPI TT_NOSP void tt_InternalFreeObjRef(OBJREF_ *objref)
 {
     NTSTATUS st = 0;
     /* Probe only the common 24-byte header (never over-probe past compact OBJREF_STANDARD/CUSTOM) */

@@ -1452,7 +1452,17 @@ template <class C> class DeviceT final : public IDirectInputDevice8T<C> {
 public:
     explicit DeviceT(Device *v) : v_(v) {}
     Device *impl() const { return v_; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_other_face_cold(Device *v, bool is_w, void **out)
+    {
+        void *res = is_w
+            ? (void *)lazy_slot(&v->w, [&]() { return new (std::nothrow) DeviceT<WCHAR>(v); }, [](DeviceT<WCHAR> *p) { delete p; })
+            : (void *)lazy_slot(&v->a, [&]() { return new (std::nothrow) DeviceT<char>(v); }, [](DeviceT<char> *p) { delete p; });
+        if (!res) return E_OUTOFMEMORY;
+        v->addref();
+        if (!tt_poke(out, res)) { ((tt::IUnknown *)res)->Release(); return E_POINTER_; }
+        return S_OK;
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -1477,13 +1487,7 @@ public:
                 if (!tt_poke(out, (void *)this)) { Release(); return E_POINTER_; }
                 return S_OK;
             }
-            void *res = is_w
-                ? (void *)lazy_slot(&v_->w, [&]() { return new (std::nothrow) DeviceT<WCHAR>(v_); }, [](DeviceT<WCHAR> *p) { delete p; })
-                : (void *)lazy_slot(&v_->a, [&]() { return new (std::nothrow) DeviceT<char>(v_); }, [](DeviceT<char> *p) { delete p; });
-            if (!res) return E_OUTOFMEMORY;
-            v_->addref();
-            if (!tt_poke(out, res)) { ((tt::IUnknown *)res)->Release(); return E_POINTER_; }
-            return S_OK;
+            return qi_other_face_cold(v_, is_w, out);
         }
         return E_NOINTERFACE;
     }
@@ -3905,7 +3909,7 @@ public:
     explicit DInputBase(DInput *s) : s_(s) {}
     ULONG WINAPI AddRef() override { return s_->inner.AddRef(); }
     ULONG WINAPI __attribute__((no_stack_protector)) Release() override { return s_->inner.Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return s_->inner.QueryInterface(iid, out);
     }
@@ -4159,22 +4163,48 @@ ULONG WINAPI __attribute__((no_stack_protector)) DInput::InnerUnk::Release()
     if (__builtin_expect(!r, 0)) destroy_zero(s);
     return (ULONG)r;
 }
-HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
+static inline bool di_guid_eq(const GUID &a, const GUID &b)
+{
+    uint64_t a0, a1, b0, b1;
+    memcpy(&a0, (const char *)&a, 8);
+    memcpy(&a1, (const char *)&a + 8, 8);
+    memcpy(&b0, (const char *)&b, 8);
+    memcpy(&b1, (const char *)&b + 8, 8);
+    return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+}
+[[gnu::noinline, gnu::cold]] static void *WINAPI dinput_inner_alloc_slot_cold(DInput *s, void **slot, int which)
+{
+    if (which == 4)
+        return lazy_slot(&s->jc, [&]() { return new_joyconfig(s); }, delete_joyconfig);
+    return lazy_slot(slot, [&]() -> void * {
+        if (which == 0) return new (std::nothrow) DInput8T<WCHAR>(s);
+        if (which == 1) return new (std::nothrow) DInput8T<char>(s);
+        if (which == 2) return new (std::nothrow) DInput7T<WCHAR>(s);
+        return new (std::nothrow) DInput7T<char>(s);
+    }, [which](void *p) {
+        if (which == 0) delete (DInput8T<WCHAR> *)p;
+        else if (which == 1) delete (DInput8T<char> *)p;
+        else if (which == 2) delete (DInput7T<WCHAR> *)p;
+        else delete (DInput7T<char> *)p;
+    });
+}
+HRESULT WINAPI TT_NOSP DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
 {
     const GUID *piid = tt_refiid_ptr(iid);
     GUID riid;
     if (!piid || !out || !tt_peek_copy(&riid, piid, sizeof riid) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
     if (!tt_poke(out, (void *)nullptr)) return E_POINTER_;
     void **slot = nullptr; int which = -1;
-    if (riid == IID_IUnknown) {
+    if (di_guid_eq(riid, IID_IUnknown)) {
         slot = s_->di8 ? &s_->w8 : &s_->w7; which = s_->di8 ? 0 : 2;
-    } else if (riid == IID_IDirectInput8W) { slot = &s_->w8; which = 0; }
-    else if (riid == IID_IDirectInput8A) { slot = &s_->a8; which = 1; }
-    else if (riid == IID_IDirectInputW || riid == IID_IDirectInput2W || riid == IID_IDirectInput7W) { slot = &s_->w7; which = 2; }
-    else if (riid == IID_IDirectInputA || riid == IID_IDirectInput2A || riid == IID_IDirectInput7A) { slot = &s_->a7; which = 3; }
-    else if (riid == IID_IDirectInputJoyConfig8) {
+    } else if (di_guid_eq(riid, IID_IDirectInput8W)) { slot = &s_->w8; which = 0; }
+    else if (di_guid_eq(riid, IID_IDirectInput8A)) { slot = &s_->a8; which = 1; }
+    else if (di_guid_eq(riid, IID_IDirectInputW) || di_guid_eq(riid, IID_IDirectInput2W) || di_guid_eq(riid, IID_IDirectInput7W)) { slot = &s_->w7; which = 2; }
+    else if (di_guid_eq(riid, IID_IDirectInputA) || di_guid_eq(riid, IID_IDirectInput2A) || di_guid_eq(riid, IID_IDirectInput7A)) { slot = &s_->a7; which = 3; }
+    else if (di_guid_eq(riid, IID_IDirectInputJoyConfig8)) {
         if (!s_->di8) return E_NOINTERFACE;
-        void *jc = lazy_slot(&s_->jc, [&]() { return new_joyconfig(s_); }, delete_joyconfig);
+        void *jc = __atomic_load_n(&s_->jc, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!jc, 0)) jc = dinput_inner_alloc_slot_cold(s_, &s_->jc, 4);
         if (!jc) return E_OUTOFMEMORY;
         ((tt::IUnknown *)jc)->AddRef();
         if (!tt_poke(out, jc)) { ((tt::IUnknown *)jc)->Release(); return E_POINTER_; }
@@ -4182,17 +4212,8 @@ HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
     }
     if (!slot) return E_NOINTERFACE;
     if ((which < 2 && !s_->di8) || (which >= 2 && s_->di8)) return E_NOINTERFACE;
-    void *res = lazy_slot(slot, [&]() -> void * {
-        if (which == 0) return new (std::nothrow) DInput8T<WCHAR>(s_);
-        if (which == 1) return new (std::nothrow) DInput8T<char>(s_);
-        if (which == 2) return new (std::nothrow) DInput7T<WCHAR>(s_);
-        return new (std::nothrow) DInput7T<char>(s_);
-    }, [which](void *p) {
-        if (which == 0) delete (DInput8T<WCHAR> *)p;
-        else if (which == 1) delete (DInput8T<char> *)p;
-        else if (which == 2) delete (DInput7T<WCHAR> *)p;
-        else delete (DInput7T<char> *)p;
-    });
+    void *res = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!res, 0)) res = dinput_inner_alloc_slot_cold(s_, slot, which);
     if (!res) return E_OUTOFMEMORY;
     ((tt::IUnknown *)res)->AddRef();
     if (!tt_poke(out, res)) { ((tt::IUnknown *)res)->Release(); return E_POINTER_; }
@@ -4232,7 +4253,15 @@ template <class C> class DevShellT final : public IDirectInputDevice8T<C> {
     IDirectInputDevice8T<C> *in() const { return (IDirectInputDevice8T<C> *)__atomic_load_n(&s_->in[W], __ATOMIC_ACQUIRE); }
 public:
     explicit DevShellT(DevShell *s) : s_(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static void *WINAPI alloc_shell_face_cold(DevShell *s, int want)
+    {
+        return lazy_slot(&s->face[want], [&]() -> void * {
+            return want ? (void *)new (std::nothrow) DevShellT<WCHAR>(s) : (void *)new (std::nothrow) DevShellT<char>(s);
+        }, [want](void *p) {
+            if (want) delete (DevShellT<WCHAR> *)p; else delete (DevShellT<char> *)p;
+        });
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (void *)nullptr)) return E_POINTER_;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -4244,11 +4273,8 @@ public:
         else if (riid == IID_IDirectInputDeviceW || riid == IID_IDirectInputDevice2W || riid == IID_IDirectInputDevice7W) want = 1;
         else if (riid == IID_IDirectInputDeviceA || riid == IID_IDirectInputDevice2A || riid == IID_IDirectInputDevice7A) want = 0;
         if (want < 0) return E_NOINTERFACE;
-        void *res = lazy_slot(&s_->face[want], [&]() -> void * {
-            return want ? (void *)new (std::nothrow) DevShellT<WCHAR>(s_) : (void *)new (std::nothrow) DevShellT<char>(s_);
-        }, [want](void *p) {
-            if (want) delete (DevShellT<WCHAR> *)p; else delete (DevShellT<char> *)p;
-        });
+        void *res = __atomic_load_n(&s_->face[want], __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!res, 0)) res = alloc_shell_face_cold(s_, want);
         if (!res) return E_OUTOFMEMORY;
         AddRef();
         if (!tt_poke(out, res)) { Release(); return E_POINTER_; }
@@ -4474,7 +4500,7 @@ class JoyConfig8 final : public IDirectInputJoyConfig8_ {
     DInput *s_;
 public:
     explicit JoyConfig8(DInput *s) : s_(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         return s_->inner.QueryInterface(iid, out);
     }

@@ -2416,7 +2416,7 @@ public:
         if (!pm_poke(out, static_cast<IMoniker *>(this))) { Release(); return E_POINTER; }
         return MK_S_REDUCED_TO_SELF;
     }
-    HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_if_not_generic, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP ComposeWith(IMoniker *right, BOOL only_if_not_generic, IMoniker **out) override
     {
         if (!out || !zero_out(out)) return E_POINTER;
         if (!right) return E_INVALIDARG;
@@ -2454,7 +2454,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         return anti_create(1, out);
     }
-    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    HRESULT WINAPI TT_NOSP CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!zero_out(out)) return E_POINTER;

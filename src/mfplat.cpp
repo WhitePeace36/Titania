@@ -231,17 +231,20 @@ public:
         return (ULONG)r;
     }
     ~MediaType() = default;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_format_cold(MediaType *self, bool is_video, void **out)
+    {
+        GUID major;
+        if (self->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (is_video ? MFMediaType_Video : MFMediaType_Audio)))
+            return E_NOINTERFACE;
+        self->AddRef();
+        return tt_com_qi_publish_ref(out, static_cast<IMFFormatMediaType_ *>(self), static_cast<IMFFormatMediaType_ *>(self));
+    }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
-        if (g == IID_IMFVideoMediaType || g == IID_IMFAudioMediaType) {
-            GUID major;
-            if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (g == IID_IMFVideoMediaType ? MFMediaType_Video : MFMediaType_Audio)))
-                return E_NOINTERFACE;
-            AddRef();
-            return tt_com_qi_publish_ref(out, static_cast<IMFFormatMediaType_ *>(this), static_cast<IMFFormatMediaType_ *>(this));
-        }
+        if (__builtin_expect(g == IID_IMFVideoMediaType || g == IID_IMFAudioMediaType, 0))
+            return qi_format_cold(this, g == IID_IMFVideoMediaType, out);
         return qi(g, out, { &IID_IMFAttributes, &IID_IMFMediaType });
     }
     const void *WINAPI GetFormat() override;

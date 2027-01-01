@@ -2497,7 +2497,7 @@ static WINAPI BOOL tt_AllocateAndInitializeSid(const BYTE *auth, BYTE count, DWO
     return TRUE;
 }
 static WINAPI void *tt_FreeSid(void *s) { tt_heap_free(s); return NULL; }
-static WINAPI BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count)
+static WINAPI TT_NOSP BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count)
 {
     if (!s || !auth || count > 15) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD sl = 8u + 4u * count;
@@ -2973,7 +2973,7 @@ NTSTATUS_S tt_sec::nt_filter_token_impl(HANDLE existing, ULONG flags, const void
 /* RtlAddProcessTrustLabelAce: validates type (SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE = 0x14),
  * access mask (SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK = 0x00FFFFFF), SID, ACL revision/integrity
  * and remaining capacity, then appends a SYSTEM_PROCESS_TRUST_LABEL_ACE. */
-static WINAPI NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWORD flags, void *sid, DWORD type, DWORD mask)
+static WINAPI TT_NOSP NTSTATUS_S tt_RtlAddProcessTrustLabelAce(ACL_ *acl, DWORD rev, DWORD flags, void *sid, DWORD type, DWORD mask)
 {
     if (type != 0x14u /* SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE */) return (NTSTATUS_S)0xC000000D;
     if (mask & ~0x00FFFFFFu /* SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK */) return (NTSTATUS_S)0xC000000D;

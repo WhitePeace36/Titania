@@ -288,7 +288,7 @@ struct MatchingRestrictedError final : IErrorInfo {
 
     MatchingRestrictedError() { tear.outer = this; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -591,8 +591,23 @@ struct AggStdMarshalInner final : tt::IUnknown {
         delete self;
     }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(AggStdMarshalInner *self) { destroy(self); }
+    [[gnu::noinline, gnu::cold]] static HRESULT WINAPI qi_marshal_cold(AggStdMarshalInner *self, void **out)
+    {
+        tt::IUnknown *out_unk = self->outer;
+        if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
+        self->AddRef();
+        tt::CallRefs pin;
+        pin.hold(static_cast<tt::IUnknown *>(self));
+        void *res = static_cast<void *>(&self->marshal_iface);
+        { tt::AppCall app; out_unk->AddRef(); }
+        if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
+            tt_com_safe_release(out_unk);
+            return E_POINTER;
+        }
+        return S_OK;
+    }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -603,20 +618,7 @@ struct AggStdMarshalInner final : tt::IUnknown {
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (*piid == IID_IMarshal_) {
-            tt::IUnknown *out_unk = outer;
-            if (!tt::com_outer_slot_ok(out_unk, 1)) return E_FAIL;
-            AddRef();
-            tt::CallRefs pin;
-            pin.hold(static_cast<tt::IUnknown *>(this));
-            void *res = static_cast<void *>(&marshal_iface);
-            { tt::AppCall app; out_unk->AddRef(); }
-            if (!tt_probe_poke_copy(out, &res, sizeof(res))) {
-                tt_com_safe_release(out_unk);
-                return E_POINTER;
-            }
-            return S_OK;
-        }
+        if (*piid == IID_IMarshal_) return qi_marshal_cold(this, out);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -715,8 +717,9 @@ struct DeactivationCookieImpl final : tt::IUnknown {
         }
         delete self;
     }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_ms(DeactivationCookieImpl *self) { destroy(self); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -740,10 +743,10 @@ struct DeactivationCookieImpl final : tt::IUnknown {
         }
         return false;
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) destroy(this);
+        if (__builtin_expect(r == 0, 0)) destroy_ms(this);
         return (ULONG)r;
     }
 };
@@ -775,7 +778,7 @@ struct CatalogHelperImpl final : IComCatalog_ {
 
     CatalogHelperImpl() { scm_tear.owner = this; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);

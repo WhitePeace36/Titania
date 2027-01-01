@@ -386,7 +386,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlValidSid(const void *sid)
     return TRUE;
 }
 
-static WINAPI NTSTATUS tt_RtlInitializeSid(void *sid, const BYTE *auth, BYTE count)
+static WINAPI TT_NOSP NTSTATUS tt_RtlInitializeSid(void *sid, const BYTE *auth, BYTE count)
 {
     NTSTATUS st = ST_SUCCESS;
     if (count > 15) return ST_INVALID_PARAMETER;
@@ -627,7 +627,7 @@ static WINAPI TT_NOSP BOOLEAN tt_RtlEqualLuid(const LUID_ *a, const LUID_ *b)
     return (va.lo == vb.lo && va.hi == vb.hi) ? TRUE : FALSE;
 }
 
-static WINAPI void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR_ *src, LUID_ATTR_ *dst)
+static WINAPI TT_NOSP void tt_RtlCopyLuidAndAttributesArray(ULONG count, const LUID_ATTR_ *src, LUID_ATTR_ *dst)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!count || !src || !dst) return;
@@ -829,7 +829,7 @@ static WINAPI NTSTATUS tt_RtlGetAce(ACL_ *acl, DWORD idx, void **ace)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlQueryInformationAcl(ACL_ *acl, void *info, DWORD len, DWORD cls)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryInformationAcl(ACL_ *acl, void *info, DWORD len, DWORD cls)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!acl || !info) return ST_INVALID_PARAMETER;
@@ -1029,7 +1029,7 @@ static WINAPI NTSTATUS tt_RtlCopySecurityDescriptor(const SD_ *src, SD_ *dst)
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetControlSecurityDescriptor(const SD_ *sd, WORD *ctrl, DWORD *rev)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetControlSecurityDescriptor(const SD_ *sd, WORD *ctrl, DWORD *rev)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};
@@ -1059,7 +1059,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlSetControlSecurityDescriptor(SD_ *sd, WORD 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **dacl, BOOLEAN *defaulted)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **dacl, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};
@@ -1099,7 +1099,7 @@ static WINAPI NTSTATUS tt_RtlSetDaclSecurityDescriptor(SD_ *sd, BOOLEAN present,
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **sacl, BOOLEAN *defaulted)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **sacl, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};
@@ -1139,7 +1139,7 @@ static WINAPI NTSTATUS tt_RtlSetSaclSecurityDescriptor(SD_ *sd, BOOLEAN present,
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetOwnerSecurityDescriptor(const SD_ *sd, void **owner, BOOLEAN *defaulted)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetOwnerSecurityDescriptor(const SD_ *sd, void **owner, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};
@@ -1172,7 +1172,7 @@ static WINAPI NTSTATUS tt_RtlSetOwnerSecurityDescriptor(SD_ *sd, void *owner, BO
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlGetGroupSecurityDescriptor(const SD_ *sd, void **group, BOOLEAN *defaulted)
+static WINAPI TT_NOSP NTSTATUS tt_RtlGetGroupSecurityDescriptor(const SD_ *sd, void **group, BOOLEAN *defaulted)
 {
     if (!sd) return ST_INVALID_PARAMETER;
     SD_ cur = {};
@@ -1813,7 +1813,7 @@ static WINAPI TT_NOSP NTSTATUS tt_RtlSetAttributesSecurityDescriptor(SD_ *sd, WO
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlSetInformationAcl(ACL_ *acl, const void *info, ULONG len, ULONG cls)
+static WINAPI TT_NOSP NTSTATUS tt_RtlSetInformationAcl(ACL_ *acl, const void *info, ULONG len, ULONG cls)
 {
     NTSTATUS st = ST_SUCCESS;
     ACL_ hdr = {};
