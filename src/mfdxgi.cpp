@@ -578,7 +578,7 @@ static WINAPI __attribute__((noinline, cold)) void tex_pool_drain_retired_slow(v
     rest_u.end();
 }
 void tt_mf_texture_pool_drain_retired(void) { tex_pool_drain_retired(); }
-TtTexturePool *tt_mf_texture_pool_create(void) { tex_pool_drain_retired(); return new (std::nothrow) TtTexturePool; }
+TtTexturePool *tt_mf_texture_pool_create(void) { return new (std::nothrow) TtTexturePool; }
 void tt_mf_texture_pool_pin(TtTexturePool *p) { if (p) p->ref(); }
 void tt_mf_texture_pool_unpin(TtTexturePool *p) { if (p) p->unref(); tex_pool_drain_retired(); }
 bool tt_mf_texture_pool_unpin_nostop(TtTexturePool *p)

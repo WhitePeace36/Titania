@@ -3703,7 +3703,6 @@ struct Target final : Obj<IDCompTarget, DCompKind::Target> {
         junk_u.end();
         if (junk) target_junk_drop_seh(junk);
         else fallback.release();
-        dcomp_drain_retired_chains();
     }
     /* the D3D11 device of what it shows, host-pinned; NULL: nothing yet. (The first content's; compose finds out if another's
      * is the first one visible.) */

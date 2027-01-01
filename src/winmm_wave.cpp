@@ -1022,9 +1022,8 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     callback(w, WOM_OPEN, 0);
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
+static WINAPI MMRESULT wave_out_close_impl(HANDLE h)
 {
-    drain_ps_orphans();
     /* Fast path: avoid transiently flipping WAVE_SLOT_CLOSING (causing concurrent callers to see
      * MMSYSERR_INVALHANDLE) when buffers are visibly still queued. */
     {
@@ -1106,6 +1105,11 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     fire_cb(cb, WOM_CLOSE, 0);
     return MMSYSERR_NOERROR;
 }
+static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
+{
+    drain_ps_orphans();
+    return wave_out_close_impl(h);
+}
 static WINAPI TT_NOSP MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
     if (!hdr || size < sizeof(WAVEHDR_)) return MMSYSERR_INVALPARAM;
@@ -1174,9 +1178,8 @@ static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
     return MMSYSERR_NOERROR;
 }
 /* stop, return every queued header (WHDR_DONE, WOM_DONE) and set the position back to 0 */
-static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
+static WINAPI MMRESULT wave_out_reset_impl(HANDLE h)
 {
-    drain_ps_orphans();
     auto *done = new (std::nothrow) std::vector<WAVEHDR_ *>();
     if (!done) return MMSYSERR_NOMEM;
     tt::UnwindUndo done_undo(done, [](void *p) { delete static_cast<std::vector<WAVEHDR_ *> *>(p); });
@@ -1209,6 +1212,11 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
     done_undo.end();
     delete done;
     return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
+{
+    drain_ps_orphans();
+    return wave_out_reset_impl(h);
 }
 static WINAPI MMRESULT tt_waveOutBreakLoop(HANDLE h)
 {
@@ -2079,10 +2087,10 @@ void player_finish_cleanup(player *p, bool from_play, tt::UnwindUndo *exit_undo 
     }
     pthread_cond_broadcast(&ps_cv);
     if (wo) {
-        tt_waveOutReset(wo);
+        wave_out_reset_impl(wo);
         if (__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_PREPARED)
             tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
-        tt_waveOutClose(wo);
+        wave_out_close_impl(wo);
     }
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     if (done) close_h(done);
@@ -2579,7 +2587,7 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
             tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr);
             tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr);
             while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
-                if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); break; }
+                if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { wave_out_reset_impl(wo); break; }
             tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
         } else {
             size_t max_chunk = 0x40000000u - (0x40000000u % p->fmt->nBlockAlign);
@@ -2593,7 +2601,7 @@ WINAPI BOOL play(player *p, tt::UnwindUndo *handoff = nullptr)
                     tt_waveOutPrepareHeader(wo, &p->hdr, sizeof p->hdr);
                     tt_waveOutWrite(wo, &p->hdr, sizeof p->hdr);
                     while (!(__atomic_load_n(&p->hdr.dwFlags, __ATOMIC_ACQUIRE) & WHDR_DONE))
-                        if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { tt_waveOutReset(wo); stopped = true; break; }
+                        if (wait_multi(2, hs, FALSE, 0xFFFFFFFF) == 1) { wave_out_reset_impl(wo); stopped = true; break; }
                     tt_waveOutUnprepareHeader(wo, &p->hdr, sizeof p->hdr);
                     off += n;
                 }

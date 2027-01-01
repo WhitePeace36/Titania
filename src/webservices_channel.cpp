@@ -485,9 +485,8 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
     return S_OK;
 }
 
-void WINAPI WsFreeMessage(WS_MESSAGE *message) {
+static void ws_free_message_nodrain(WS_MESSAGE *message) {
     ws_drain_retired_msg_uses();
-    ws_drain_retired();
     {
         tt::ScopedLock l(g_links);
         if (!valid_message(message) || message->freed || message->retired || message_left_to_call_locked(message)) return;
@@ -495,6 +494,11 @@ void WINAPI WsFreeMessage(WS_MESSAGE *message) {
         message_gone_locked(message);
     }
     delete message;
+}
+
+void WINAPI WsFreeMessage(WS_MESSAGE *message) {
+    ws_free_message_nodrain(message);
+    ws_drain_retired();
 }
 
 HRESULT WINAPI WsResetMessage(WS_MESSAGE *message, WS_ERROR *error) {
@@ -3560,8 +3564,7 @@ HRESULT WINAPI WsCreateMessageForChannel(WS_CHANNEL *channel, const WS_MESSAGE_P
     return WsCreateMessage(channel->envelopeVersion, channel->addressingVersion, properties, propertyCount, message, error);
 }
 
-void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
-    ws_drain_retired();
+static void ws_free_channel_nodrain(WS_CHANNEL *channel) {
     ChannelRef pin(channel);
     if (!pin) return;
     bool destroyNow = false;
@@ -3572,6 +3575,11 @@ void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
     channel_close_socket_locked(channel);
     channel_forget_messages_locked(channel);
     channel->freed = true;
+}
+
+void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
+    ws_free_channel_nodrain(channel);
+    ws_drain_retired();
 }
 
 HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
@@ -4476,8 +4484,7 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
     return WS_E_NOT_SUPPORTED;
 }
 
-HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
-    ws_drain_retired();
+static HRESULT ws_close_channel_nodrain(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!channel) return E_INVALIDARG;
     ChannelRef cref(channel);
     if (!cref) return E_INVALIDARG;
@@ -4496,6 +4503,11 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
         channel->state = WS_CHANNEL_STATE_CLOSED;
     }
     return S_OK;
+}
+
+HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
+    ws_drain_retired();
+    return ws_close_channel_nodrain(channel, asyncContext, error);
 }
 
 /* test hook (test_ws_rows_1440.exe shutdown): time for another thread to send before the end record */
@@ -6185,8 +6197,7 @@ static void destroy_listener(WS_LISTENER *listener) {
     if (freeCb && inst && tt_code_callable((const void *)freeCb)) { tt::AppCall app; freeCb(inst); }
 }
 
-void WINAPI WsFreeListener(WS_LISTENER *listener) {
-    ws_drain_retired();
+static void ws_free_listener_nodrain(WS_LISTENER *listener) {
     ListenerRef pin(listener);
     if (!pin) return;
     bool destroyNow = false;
@@ -6195,6 +6206,11 @@ void WINAPI WsFreeListener(WS_LISTENER *listener) {
     listener->closing = true;
     listener_wake(listener);
     listener_wait_idle_locked(listener);
+}
+
+void WINAPI WsFreeListener(WS_LISTENER *listener) {
+    ws_free_listener_nodrain(listener);
+    ws_drain_retired();
 }
 
 HRESULT WINAPI WsGetListenerProperty(WS_LISTENER *listener, WS_LISTENER_PROPERTY_ID id,
@@ -6792,7 +6808,7 @@ struct WS_SERVICE_PROXY {
     std::unordered_set<ULONG> abandonedCalls;
 
     ~WS_SERVICE_PROXY() {
-        if (channel && !channelFreed) WsFreeChannel(channel);
+        if (channel && !channelFreed) ws_free_channel_nodrain(channel);
         pthread_mutex_destroy(&lock);
     }
 };
@@ -6968,14 +6984,17 @@ static void destroy_proxy(WS_SERVICE_PROXY *serviceProxy) {
 using ProxyRef = WsObjRef<WS_SERVICE_PROXY, MAGIC_PROXY, destroy_proxy>;
 
 void WINAPI WsFreeServiceProxy(WS_SERVICE_PROXY *serviceProxy) {
-    ProxyRef pin(serviceProxy);
-    if (!pin) return;
-    bool destroyNow = false;
-    if (!ws_obj_begin_free(serviceProxy, MAGIC_PROXY, &destroyNow)) return;
-    if (serviceProxy->channel) {
-        serviceProxy->channelFreed = true;
-        WsFreeChannel(serviceProxy->channel);
+    {
+        ProxyRef pin(serviceProxy);
+        if (pin) {
+            bool destroyNow = false;
+            if (ws_obj_begin_free(serviceProxy, MAGIC_PROXY, &destroyNow) && serviceProxy->channel) {
+                serviceProxy->channelFreed = true;
+                ws_free_channel_nodrain(serviceProxy->channel);
+            }
+        }
     }
+    ws_drain_retired();
 }
 
 HRESULT WINAPI WsOpenServiceProxy(WS_SERVICE_PROXY *serviceProxy, const WS_ENDPOINT_ADDRESS *address,
@@ -7412,7 +7431,7 @@ struct WS_SERVICE_HOST {
 
     ~WS_SERVICE_HOST() {
         for (auto *e : endpoints) {
-            if (e->listener) WsFreeListener(e->listener);
+            if (e->listener) ws_free_listener_nodrain(e->listener);
             delete e;
         }
         pthread_mutex_destroy(&lock);
@@ -7858,13 +7877,13 @@ static void accept_channel_cleanup_fields(AcceptChannelGuard *g) {
         pthread_mutex_destroy(&g->ctx.cancelLock);
     }
     if (g->opHeap) { auto *x = g->opHeap; g->opHeap = nullptr; WsFreeHeap(x); }
-    if (g->outMsg) { auto *x = g->outMsg; g->outMsg = nullptr; WsFreeMessage(x); }
-    if (g->inMsg)  { auto *x = g->inMsg;  g->inMsg = nullptr;  WsFreeMessage(x); }
+    if (g->outMsg) { auto *x = g->outMsg; g->outMsg = nullptr; ws_free_message_nodrain(x); }
+    if (g->inMsg)  { auto *x = g->inMsg;  g->inMsg = nullptr;  ws_free_message_nodrain(x); }
     if (g->ch) {
         auto *x = g->ch;
         g->ch = nullptr;
-        WsCloseChannel(x, nullptr, nullptr);
-        WsFreeChannel(x);
+        ws_close_channel_nodrain(x, nullptr, nullptr);
+        ws_free_channel_nodrain(x);
     }
 }
 
