@@ -1672,6 +1672,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
 HRESULT WINAPI StreamSink::Flush()
 {
     std::vector<Item> dropped;
+    size_t rem_drain = 0;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
@@ -1679,10 +1680,11 @@ HRESULT WINAPI StreamSink::Flush()
             dropped.push_back(std::move(sink->items_.front()));
             sink->items_.pop_front();
         }
+        rem_drain = sink->items_.size();
         sink->wake();
     }
     sink->drop_items(dropped, E_ABORT_);
-    for (;;) {
+    while (rem_drain--) {
         Item rem{};
         bool got = false;
         {
@@ -1712,7 +1714,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
     tt::ComBox<IMFTimer_> t;
     tt::ComBox<tt::IUnknown> k;
     std::vector<Item> dropped;
-    bool seek_draining = false;
+    size_t rem_drain = 0;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
@@ -1733,7 +1735,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
                 dropped.push_back(std::move(sink->items_.front()));
                 sink->items_.pop_front();
             }
-            seek_draining = !sink->items_.empty();
+            rem_drain = sink->items_.size();
             if (sink->timer_active_) {
                 t = sink->timer_;
                 k.swap(sink->timer_key_);
@@ -1774,7 +1776,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
         else prop_clear(&i.context);
     }
     dropped.clear();
-    while (seek_draining) {
+    while (rem_drain--) {
         Item rem{};
         bool got = false;
         {
@@ -1799,6 +1801,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
     tt::ComBox<IMFTimer_> t;
     tt::ComBox<tt::IUnknown> k;
     std::vector<Item> dropped;
+    size_t rem_drain = 0;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
@@ -1814,6 +1817,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
             dropped.push_back(std::move(sink->items_.front()));
             sink->items_.pop_front();
         }
+        rem_drain = sink->items_.size();
         sink->outstanding_ = 0;
         if (sink->timer_active_) {
             t = sink->timer_;
@@ -1831,7 +1835,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         else sink->marker_done(i, E_ABORT_);
     }
     dropped.clear();
-    for (;;) {
+    while (rem_drain--) {
         Item rem{};
         bool got = false;
         {

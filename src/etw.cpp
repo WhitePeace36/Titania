@@ -4459,7 +4459,7 @@ static WINAPI ULONG tt_WmiFileHandleToInstanceNameW(HANDLE h, HANDLE file, ULONG
 /* ---- Win11 modern ETW consumer APIs (sechost.dll) sharing consumers[] ---- */
 static std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
 
-static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCHAR> &name_w, bool is_logger)
+static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, std::vector<WCHAR> &&name_w, bool is_logger)
 {
     tt::ScopedLock lock(etw_lock);
     reap_consumer_slots_locked();
@@ -4493,8 +4493,8 @@ static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCH
     c.is_wide = true;
     c.is_buffer_stream = buffer_stream;
     c.process_mode = ETW_PROC_EVENT_RECORD | (is_logger ? ETW_PROC_REAL_TIME : 0u);
-    if (is_logger) c.owned_logger_w = name_w;
-    else c.owned_logfile_w = name_w;
+    if (is_logger) c.owned_logger_w = std::move(name_w);
+    else c.owned_logfile_w = std::move(name_w);
     tt_set_last_error(ERROR_SUCCESS);
     return ch;
 }
@@ -4514,7 +4514,7 @@ static WINAPI ULONG64 tt_OpenTraceFromFile(const WCHAR *file, const void *opts, 
     }
     fw.assign(fs.begin(), fs.end());
     fw.push_back(0);
-    return etw_alloc_consumer_slot(false, fw, false);
+    return etw_alloc_consumer_slot(false, std::move(fw), false);
 }
 
 static WINAPI ULONG64 tt_OpenTraceFromRealTimeLogger(const WCHAR *logger, const void *opts, const void *ctx)
@@ -4537,7 +4537,7 @@ static WINAPI ULONG64 tt_OpenTraceFromRealTimeLogger(const WCHAR *logger, const 
     }
     lw.assign(ls.begin(), ls.end());
     lw.push_back(0);
-    return etw_alloc_consumer_slot(false, lw, true);
+    return etw_alloc_consumer_slot(false, std::move(lw), true);
 }
 
 static WINAPI ULONG64 tt_OpenTraceFromRealTimeLoggerWithAllocationOptions(const WCHAR *logger, const void *opts,
@@ -4551,7 +4551,7 @@ static WINAPI ULONG64 tt_OpenTraceFromBufferStream(const void *opts, void *free_
 {
     (void)opts; (void)free_cb; (void)ctx;
     std::vector<WCHAR> empty;
-    return etw_alloc_consumer_slot(true, empty, false);
+    return etw_alloc_consumer_slot(true, std::move(empty), false);
 }
 
 static WINAPI ULONG tt_ProcessTraceAddBufferToBufferStream(ULONG64 handle, const void *buf, ULONG len)

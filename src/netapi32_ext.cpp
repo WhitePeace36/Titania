@@ -1675,22 +1675,6 @@ static WINAPI DWORD tt_NetAlertRaiseEx(LPCWSTR alert_event_name, LPVOID variable
     return NERR_Success_;
 }
 
-template <class D>
-static bool netext_deque_push_probe(const D &d) noexcept
-{
-    using T = typename D::value_type;
-    const size_t chunk_bytes = sizeof(T) > 512u ? sizeof(T) : 512u;
-    const size_t per_chunk = sizeof(T) < 512u ? (512u / sizeof(T)) : 1u;
-    const size_t chunks = d.size() / per_chunk + 2u;
-    size_t map_bytes = 0, need = 0;
-    if (!tt::checked_add(chunks, (size_t)8u, &map_bytes) ||
-        !tt::checked_mul(map_bytes, (size_t)4u * sizeof(void *), &map_bytes) ||
-        !tt::checked_add(chunk_bytes, map_bytes, &need) ||
-        !tt::checked_add(need, (size_t)128u, &need))
-        return false;
-    return tt::try_alloc_probe(need);
-}
-
 static WINAPI DWORD tt_NetAuditWrite(DWORD type, LPBYTE buf, DWORD numbytes, LPCWSTR service, LPBYTE reserved)
 {
     if (reserved != nullptr) return ERROR_INVALID_PARAMETER;

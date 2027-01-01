@@ -6393,20 +6393,23 @@ private:
                 live_pmsgs_.erase(np);
                 nq.push_back(np);
             }
+            for (DMUS_NOTIFICATION_PMSG_ *np : notif_queue_) live_pmsgs_.erase(np);
+            bool need_drain = !notif_queue_.empty();
             if (free_guest_pmsgs) pmsgs.swap(live_pmsgs_);
-        }
-        for (DMUS_NOTIFICATION_PMSG_ *np : nq) free_pmsg_raw(np);
-        nq.clear();
-        for (;;) {
-            DMUS_NOTIFICATION_PMSG_ *np = nullptr;
-            {
-                tt::ScopedLock l(mtx_);
-                if (notif_queue_.empty()) break;
-                np = notif_queue_.front();
-                notif_queue_.pop_front();
-                live_pmsgs_.erase(np);
+            l.unlock();
+            for (DMUS_NOTIFICATION_PMSG_ *np : nq) free_pmsg_raw(np);
+            nq.clear();
+            while (need_drain) {
+                DMUS_NOTIFICATION_PMSG_ *np = nullptr;
+                {
+                    tt::ScopedLock l2(mtx_);
+                    if (notif_queue_.empty()) break;
+                    np = notif_queue_.front();
+                    notif_queue_.pop_front();
+                    live_pmsgs_.erase(np);
+                }
+                free_pmsg_raw(np);
             }
-            free_pmsg_raw(np);
         }
         for (const auto &kv : pmsgs) free_pmsg_raw(kv.first);
         /* All ComRefs destroy here outside mtx_ */

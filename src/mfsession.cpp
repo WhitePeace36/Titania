@@ -3473,6 +3473,9 @@ void PresentationClock::reschedule_timers()
                     drops.push_back(k);
                     it = timers_.erase(it);
                     continue;
+                } else {
+                    ++it;
+                    continue;
                 }
             }
             if (!k->relative) {
@@ -5515,7 +5518,7 @@ public:
                     IMFSample_ *x = b.early.front();
                     b.early.pop_front();
                     if (tt::try_vec_grow(early, early.size() + 1u)) early.push_back(x);
-                    else tt::com_release_safe(x);
+                    else { if (b.source_pending) b.source_pending--; tt::com_release_safe(x); }
                 }
                 bool eos = b.early_eos;
                 b.early_eos = false;
