@@ -2202,9 +2202,10 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
         uintptr_t ucall_slot[3];
         uint8_t *veh_teb = (tt_wine_frame_base && tt_thread_has_teb()) ? tt_teb() : nullptr;
         uintptr_t veh_teb378 = veh_teb ? *(const uintptr_t *)(veh_teb + 0x378) : 0u;
+        uintptr_t veh_fstep = (veh_teb && *(const uint32_t *)(veh_teb + 0x328)) ? (uintptr_t)*(const uint32_t *)(veh_teb + 0x328) : 0x300u;
         bool ucall_paused = __builtin_expect(
             tt_unix_call_depth != 0 ||
-            (veh_teb && ((veh_teb378 && veh_teb378 < tt_wine_frame_base && (*(const uint32_t *)(veh_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0) ||
+            (veh_teb && ((veh_teb378 && veh_teb378 < tt_wine_frame_base && (*(const uint32_t *)(veh_teb378 + veh_fstep + 0xb4u) & 0x20000u) != 0) ||
                          *(const uint8_t *)(veh_teb + 0x340) == 0u)), 0);
         if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
         LONG rr = (tramp && kued_ret_slot)
@@ -2247,9 +2248,10 @@ static void __attribute__((noreturn)) continue_execution(CONTEXT *ctx, EXCEPTION
     uintptr_t ucall_slot[3];
     uint8_t *cur_teb = (tt_wine_frame_base && tt_thread_has_teb()) ? tt_teb() : nullptr;
     uintptr_t cur_teb378 = cur_teb ? *(const uintptr_t *)(cur_teb + 0x378) : 0u;
+    uintptr_t cur_fstep = (cur_teb && *(const uint32_t *)(cur_teb + 0x328)) ? (uintptr_t)*(const uint32_t *)(cur_teb + 0x328) : 0x300u;
     bool ucall_paused = __builtin_expect(
         tt_unix_call_depth != 0 ||
-        (cur_teb && ((cur_teb378 && cur_teb378 < tt_wine_frame_base && (*(const uint32_t *)(cur_teb378 + 0x300u + 0xb4u) & 0x20000u) != 0) ||
+        (cur_teb && ((cur_teb378 && cur_teb378 < tt_wine_frame_base && (*(const uint32_t *)(cur_teb378 + cur_fstep + 0xb4u) & 0x20000u) != 0) ||
                      *(const uint8_t *)(cur_teb + 0x340) == 0u)), 0);
     if (__builtin_expect(ucall_paused, 0)) tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot, ctx ? (uintptr_t)ctx->Rsp : 0u);
     ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))__atomic_load_n(&tt_instr_continue, __ATOMIC_ACQUIRE))(ctx, FALSE);

@@ -7297,6 +7297,66 @@ void tt_eos_log_pre_k32(void *teb)
         if ((size_t)n2 >= sizeof line2) line2[sizeof line2 - 2] = '\n';
         tt_process::tt_log_write_raw(line2, len2);
     }
+    uintptr_t sdt0_st = 0, sdt0_lim = 0, sdt0_at = 0, sdt1_lim = 0;
+    unsigned int sdt0_at_mv = 0xffu;
+    int mv_ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtMapViewOfSection");
+    if (mv_ssn < 0) mv_ssn = 0x28;
+    if (teb370) {
+        (void)tt_peek_copy(&sdt0_st, (const uint8_t *)(uintptr_t)teb370 + 0x00, sizeof sdt0_st);
+        (void)tt_peek_copy(&sdt0_lim, (const uint8_t *)(uintptr_t)teb370 + 0x10, sizeof sdt0_lim);
+        (void)tt_peek_copy(&sdt0_at, (const uint8_t *)(uintptr_t)teb370 + 0x18, sizeof sdt0_at);
+        (void)tt_peek_copy(&sdt1_lim, (const uint8_t *)(uintptr_t)teb370 + 0x30, sizeof sdt1_lim);
+        uint8_t mv_b = 0xffu;
+        if (sdt0_at && (uintptr_t)mv_ssn < sdt0_lim &&
+            tt_peek_copy(&mv_b, (const uint8_t *)sdt0_at + (unsigned)mv_ssn, 1))
+            sdt0_at_mv = mv_b;
+    }
+    uintptr_t teb08 = 0, teb10 = 0, teb3a0 = 0, teb3a8 = 0;
+    uint32_t teb328 = 0;
+    if (teb) {
+        (void)tt_peek_copy(&teb08, (const uint8_t *)teb + 0x08, sizeof teb08);
+        (void)tt_peek_copy(&teb10, (const uint8_t *)teb + 0x10, sizeof teb10);
+        (void)tt_peek_copy(&teb328, (const uint8_t *)teb + 0x328, sizeof teb328);
+        (void)tt_peek_copy(&teb3a0, (const uint8_t *)teb + 0x3A0, sizeof teb3a0);
+        (void)tt_peek_copy(&teb3a8, (const uint8_t *)teb + 0x3A8, sizeof teb3a8);
+    }
+    uint64_t nt_imgb = 0;
+    uint32_t nt_ep = 0;
+    if (nt_base) {
+        const IMAGE_NT_HEADERS_N *nt = builtin_nt(nt_base);
+        nt_imgb = nt->OptionalHeader.ImageBase;
+        nt_ep = nt->OptionalHeader.AddressOfEntryPoint;
+    }
+    char wver[32] = "-";
+    uintptr_t wv_addr = tt_ntdll_eat_addr("wine_get_version");
+    if (wv_addr) {
+        uint8_t wb[8] = {};
+        if (tt_peek_copy(wb, (const void *)wv_addr, sizeof wb) &&
+            wb[0] == 0x48 && wb[1] == 0x8D && wb[2] == 0x05 && wb[7] == 0xC3) {
+            int32_t disp = 0;
+            memcpy(&disp, wb + 3, 4);
+            uintptr_t saddr = (uintptr_t)((intptr_t)(wv_addr + 7u) + (intptr_t)disp);
+            char sb[32] = {};
+            if (tt_peek_copy(sb, (const void *)saddr, sizeof sb - 1)) {
+                size_t k = 0;
+                while (k < sizeof sb - 1 && sb[k] >= 0x20 && sb[k] < 0x7f) { wver[k] = sb[k]; k++; }
+                if (k) wver[k] = '\0';
+            }
+        }
+    }
+    char nt2u16[33];
+    hex_n(tt_ntdll_eat_addr("wine_nt_to_unix_file_name"), 16, nt2u16);
+    char line3[768];
+    int n3 = snprintf(line3, sizeof line3,
+        "eos-diag(pre-k32-3): sdt0[st=0x%lx lim=0x%lx at=0x%lx at[0x%x]=%u] sdt1_lim=0x%lx teb[08=0x%lx 10=0x%lx 328=0x%x 3a0=0x%lx 3a8=0x%lx] nt_imgb=0x%llx nt_ep=0x%x wver=%s nt2u16=%s\n",
+        (unsigned long)sdt0_st, (unsigned long)sdt0_lim, (unsigned long)sdt0_at, (unsigned)mv_ssn, sdt0_at_mv,
+        (unsigned long)sdt1_lim, (unsigned long)teb08, (unsigned long)teb10, (unsigned)teb328,
+        (unsigned long)teb3a0, (unsigned long)teb3a8, (unsigned long long)nt_imgb, (unsigned)nt_ep, wver, nt2u16);
+    if (n3 > 0) {
+        size_t len3 = (size_t)n3 < sizeof line3 ? (size_t)n3 : sizeof line3 - 1;
+        if ((size_t)n3 >= sizeof line3) line3[sizeof line3 - 2] = '\n';
+        tt_process::tt_log_write_raw(line3, len3);
+    }
 #else
     (void)teb;
 #endif
@@ -7311,18 +7371,21 @@ void tt_eos_log_diag(const char *phase)
     uint32_t cd = __atomic_load_n(&chain_done, __ATOMIC_ACQUIRE);
     int nt_p = __atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE) ? 1 : 0;
     int kb_p = __atomic_load_n(&tt_kernelbase_patched, __ATOMIC_ACQUIRE) ? 1 : 0;
+    extern long tt_unixlib_ntdll_gotplt_diff(size_t *total_out);   /* unixlib.cpp */
+    size_t gp_tot = 0;
+    long gp_diff = tt_unixlib_ntdll_gotplt_diff(&gp_tot);
 #ifdef __x86_64__
     uint32_t r_nt = 0, r_k32 = 0, r_kb = 0;
     long d_nt = diff_core_text(core_fb_paths[0], &r_nt);
     long d_k32 = diff_core_text(core_fb_paths[1], &r_k32);
     long d_kb = diff_core_text(core_fb_paths[2], &r_kb);
-    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) text_diff[nt=%ld@0x%x k32=%ld@0x%x kb=%ld@0x%x] so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
-           phase ? phase : "", cd, nt_p, kb_p, d_nt, r_nt, d_k32, r_k32, d_kb, r_kb,
+    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) text_diff[nt=%ld@0x%x k32=%ld@0x%x kb=%ld@0x%x] so_gotplt_diff=%ld/%zu so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
+           phase ? phase : "", cd, nt_p, kb_p, d_nt, r_nt, d_k32, r_k32, d_kb, r_kb, gp_diff, gp_tot,
            (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
            (unsigned long long)c[3], (unsigned long long)c[4]);
 #else
-    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
-           phase ? phase : "", cd, nt_p, kb_p,
+    tt_log("eos-diag(%s): chain=0x%x(nt=%d kb=%d) so_gotplt_diff=%ld/%zu so_ucall[0xd=%llu all=%llu] disp_0xd=%llu so_sys=%llu so_udisp=%llu\n",
+           phase ? phase : "", cd, nt_p, kb_p, gp_diff, gp_tot,
            (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
            (unsigned long long)c[3], (unsigned long long)c[4]);
 #endif

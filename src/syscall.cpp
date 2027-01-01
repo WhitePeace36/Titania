@@ -1494,15 +1494,21 @@ static void *real_sigact;
 static struct sigaction hact[_NSIG];   /* host libraries' actions (the handler is read by host_sig_entry) */
 static int hact_lock;
 extern "C" char __ehdr_start[], etext[];
+extern "C" { __attribute__((visibility("hidden"), used)) void *tt_real_sigact_ptr; }
 static int real_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
-    return ((sigaction_fn)real_ctx_fn(&real_sigact, "sigaction"))(sig, act, old);
+    void *fn = __atomic_load_n(&real_sigact, __ATOMIC_ACQUIRE);
+    if (!fn) fn = real_ctx_fn(&real_sigact, "sigaction");
+    if (fn && !__atomic_load_n(&tt_real_sigact_ptr, __ATOMIC_RELAXED))
+        __atomic_store_n(&tt_real_sigact_ptr, fn, __ATOMIC_RELEASE);
+    return ((sigaction_fn)fn)(sig, act, old);
 }
 /* (a fork while another thread held hact_lock: the child's only thread would spin on it in its first sigaction) */
 static void hact_unlock_child(void) { __atomic_store_n(&hact_lock, 0, __ATOMIC_RELAXED); }
 __attribute__((constructor)) static void load_sig_fns(void)
 {
-    real_ctx_fn(&real_sigact, "sigaction");
+    void *fn = real_ctx_fn(&real_sigact, "sigaction");
+    __atomic_store_n(&tt_real_sigact_ptr, fn, __ATOMIC_RELEASE);
     pthread_atfork(NULL, NULL, hact_unlock_child);
 }
 static bool own_code(const void *ra) { return in_span((uintptr_t)ra, __ehdr_start, etext); }
@@ -1654,9 +1660,18 @@ static int host_sigaction(int sig, const struct sigaction *act, struct sigaction
     errno = e;
     return r;
 }
+extern "C" {
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_lo;   /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_hi;   /* unixlib.cpp */
+bool tt_unixlib_is_ntdll_code(const void *pc);   /* unixlib.cpp */
+__attribute__((visibility("hidden"), used, noinline)) int tt_sigaction_dispatch(int sig, const struct sigaction *act, struct sigaction *old, const void *ra) noexcept
+{
+    return (own_code(ra) || tt_unixlib_is_ntdll_code(ra)) ? real_sigaction(sig, act, old) : host_sigaction(sig, act, old);
+}
+}
 static int any_sigaction(const void *ra, int sig, const struct sigaction *act, struct sigaction *old)
 {
-    return own_code(ra) ? real_sigaction(sig, act, old) : host_sigaction(sig, act, old);
+    return (own_code(ra) || tt_unixlib_is_ntdll_code(ra)) ? real_sigaction(sig, act, old) : host_sigaction(sig, act, old);
 }
 /* signal (BSD: SA_RESTART, sig blocked in it) and System V's (one shot, not blocked) on top */
 static sighandler_t any_signal(const void *ra, int sig, sighandler_t h, int flags, bool self_mask)
@@ -1674,10 +1689,40 @@ extern "C" {
 extern sighandler_t bsd_signal(int, sighandler_t) noexcept;
 extern sighandler_t __sysv_signal(int, sighandler_t) noexcept;
 extern int __sigaction(int, const struct sigaction *, struct sigaction *) noexcept;
-__attribute__((visibility("default"), noinline, noclone)) int sigaction(int sig, const struct sigaction *act, struct sigaction *old) noexcept
-{
-    return any_sigaction(__builtin_return_address(0), sig, act, old);
-}
+/* True tail-jump for own_code / ntdll.so callers (immune to -mincoming-stack-boundary=3) so libc/hook sees ntdll.so RA. */
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl sigaction\n"
+    ".type sigaction,@function\n"
+    "sigaction:\n"
+    "    .cfi_startproc\n"
+    "    movq (%rsp), %rcx\n"
+    "    leaq __ehdr_start(%rip), %rax\n"
+    "    cmpq %rax, %rcx\n"
+    "    jb .Ltt_sa_ntdll\n"
+    "    leaq etext(%rip), %rax\n"
+    "    cmpq %rax, %rcx\n"
+    "    jb .Ltt_sa_real\n"
+    ".Ltt_sa_ntdll:\n"
+    "    movq tt_ntdll_so_rx_lo(%rip), %rax\n"
+    "    testq %rax, %rax\n"
+    "    jz .Ltt_sa_slow\n"
+    "    cmpq %rax, %rcx\n"
+    "    jb .Ltt_sa_slow\n"
+    "    cmpq tt_ntdll_so_rx_hi(%rip), %rcx\n"
+    "    jae .Ltt_sa_slow\n"
+    ".Ltt_sa_real:\n"
+    "    movq tt_real_sigact_ptr(%rip), %rax\n"
+    "    testq %rax, %rax\n"
+    "    jz .Ltt_sa_slow\n"
+    "    jmpq *%rax\n"
+    ".Ltt_sa_slow:\n"
+    "    jmp tt_sigaction_dispatch\n"
+    "    .cfi_endproc\n"
+    ".size sigaction, . - sigaction\n"
+    ".popsection\n"
+);
 __attribute__((visibility("default"), noinline, noclone)) int __sigaction(int sig, const struct sigaction *act, struct sigaction *old) noexcept
 {
     return any_sigaction(__builtin_return_address(0), sig, act, old);
@@ -2005,8 +2050,11 @@ __attribute__((visibility("hidden"))) extern __thread uintptr_t tt_wine_frame_ba
 {
     if (__builtin_expect(tt_unix_call_depth > 0, 0)) return false;
     if (__builtin_expect(tt_wine_frame_base && tt_thread_has_teb(), 0)) {
-        uintptr_t cur = *(const uintptr_t *)(tt_teb() + 0x378);
-        if (__builtin_expect(cur < tt_wine_frame_base && (*(const uint32_t *)(cur + 0x300u + 0xb4u) & 0x20000u) != 0, 0))
+        uint8_t *teb = tt_teb();
+        uintptr_t cur = *(const uintptr_t *)(teb + 0x378);
+        uint32_t fsz = *(const uint32_t *)(teb + 0x328);
+        uintptr_t fstep = fsz ? (uintptr_t)fsz : 0x300u;
+        if (__builtin_expect(cur < tt_wine_frame_base && (*(const uint32_t *)(cur + fstep + 0xb4u) & 0x20000u) != 0, 0))
             return false;
     }
     if (__builtin_expect(eos_sud_passthrough, 0)) return in_pe_image_cached(site);
@@ -2212,14 +2260,14 @@ static void sud_init(const char *exe)
     extern bool tt_anticheat_eos_process(void);
     eos_sud_passthrough = (exe && (!e || strcmp(e, "1") != 0) && tt_anticheat_eos_process());
     extern bool tt_anticheat_eos_game(void);
-    extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *);
+    extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *);
     extern void (*tt_unixlib_set_sigsys_handler(void))(void *);
     extern void *tt_unixlib_sigsys_trampoline(void);
     auto nt_sigact = tt_unixlib_ntdll_sigaction();
     auto set_sigsys = tt_unixlib_set_sigsys_handler();
     void *sigsys_tramp = tt_unixlib_sigsys_trampoline();
     auto do_sigact = [&](int sig, const struct sigaction *act, struct sigaction *old) -> int {
-        return nt_sigact ? nt_sigact(sig, act, old, real_ctx_fn(&real_sigact, "sigaction"))
+        return nt_sigact ? nt_sigact(sig, act, old)
                          : real_sigaction(sig, act, old);
     };
     struct sigaction sa;
@@ -2337,7 +2385,7 @@ extern "C" void *tt_ctrl_signal_entry(void);                               /* ke
 extern "C" bool tt_ctrl_signal_ignored(int sig);                           /* kernel32_more.cpp */
 void tt_syscall_eos_register_sigsys(void)
 {
-    extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *, void *);
+    extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *);
     extern long (*tt_unixlib_ntdll_rt_sigaction(void))(int, const void *, void *, size_t);
     extern void (*tt_unixlib_set_sig_handler(void))(int, void *);
     extern void *tt_unixlib_sig_trampoline(int slot);
@@ -2345,9 +2393,8 @@ void tt_syscall_eos_register_sigsys(void)
     auto nt_sigact = tt_unixlib_ntdll_sigaction();
     auto nt_rt_sigact = tt_unixlib_ntdll_rt_sigaction();
     auto set_sig = tt_unixlib_set_sig_handler();
-    void *real_sa = real_ctx_fn(&real_sigact, "sigaction");
     auto do_sa = [&](int sig, const struct sigaction *act, struct sigaction *old = nullptr) {
-        if (nt_sigact) nt_sigact(sig, act, old, real_sa);
+        if (nt_sigact) nt_sigact(sig, act, old);
         else real_sigaction(sig, act, old);
     };
     void *fault_fn = nullptr, *trap_fn = nullptr;

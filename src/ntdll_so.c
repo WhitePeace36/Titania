@@ -46,10 +46,25 @@ int __tt_ntdll_mprotect(void *a, size_t n, int p)
 }
 
 __attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_sigprocmask(int how, const sigset_t *set, sigset_t *old, void *real_fn)
+int __tt_ntdll_munmap(void *a, size_t n)
 {
-    typedef int (*sigprocmask_fn)(int, const sigset_t *, sigset_t *);
-    int r = real_fn ? ((sigprocmask_fn)real_fn)(how, set, old) : sigprocmask(how, set, old);
+    int r = munmap(a, n);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+int __tt_ntdll_sigprocmask(int how, const sigset_t *set, sigset_t *old)
+{
+    int r = sigprocmask(how, set, old);
+    __asm__ __volatile__("" : "+r"(r) :: "memory");
+    return r;
+}
+
+__attribute__((noinline, optimize("no-optimize-sibling-calls")))
+int __tt_ntdll_sigaltstack(const stack_t *ss, stack_t *old_ss)
+{
+    int r = sigaltstack(ss, old_ss);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
@@ -80,10 +95,9 @@ long __tt_ntdll_rt_sigaction(int sig, const void *act, void *old, size_t sigsets
 #endif
 
 __attribute__((noinline, optimize("no-optimize-sibling-calls")))
-int __tt_ntdll_sigaction(int sig, const struct sigaction *act, struct sigaction *old, void *real_fn)
+int __tt_ntdll_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
 {
-    typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
-    int r = ((sigaction_fn)real_fn)(sig, act, old);
+    int r = sigaction(sig, act, old);
     __asm__ __volatile__("" : "+r"(r) :: "memory");
     return r;
 }
@@ -446,7 +460,13 @@ __asm__(
     "    je .Lsvc_instr\n"
     "    movq %rsp, %r15\n"
     "    movl $0x10000, 0xb4(%r14)\n"
-    "    leaq -0x300(%r14), %r10\n"
+    "    movl 0x328(%r13), %eax\n"
+    "    testl %eax, %eax\n"
+    "    jnz .Lsvc_fsz_in\n"
+    "    movl $0x300, %eax\n"
+    ".Lsvc_fsz_in:\n"
+    "    movq %r14, %r10\n"
+    "    subq %rax, %r10\n"
     "    movq %r10, 0x378(%r13)\n"
     "    movb $1, 0x340(%r13)\n"
     "    movq 0x88(%r14), %r10\n"
@@ -471,7 +491,13 @@ __asm__(
     "3:  callq *%r11\n"
     "    movq %gs:0x30, %r13\n"
     "    movl $0, 0xb4(%r14)\n"
-    "    leaq -0x300(%r14), %r10\n"
+    "    movl 0x328(%r13), %r11d\n"
+    "    testl %r11d, %r11d\n"
+    "    jnz .Lsvc_fsz_out\n"
+    "    movl $0x300, %r11d\n"
+    ".Lsvc_fsz_out:\n"
+    "    movq %r14, %r10\n"
+    "    subq %r11, %r10\n"
     "    cmpq %r10, 0x378(%r13)\n"
     "    jne 4f\n"
     "    movq %r14, 0x378(%r13)\n"
@@ -636,7 +662,12 @@ __asm__(
     "    movb $0, 0x340(%r13)\n"
     "    ldmxcsr 0x33c(%r13)\n"
     "    movq %rcx, %r14\n"
-    "    subq $0x300, %rcx\n"
+    "    movl 0x328(%r13), %eax\n"
+    "    testl %eax, %eax\n"
+    "    jnz .Luc_fsz_in\n"
+    "    movl $0x300, %eax\n"
+    ".Luc_fsz_in:\n"
+    "    subq %rax, %rcx\n"
     "    movq %rcx, 0x378(%r13)\n"
     "    movl %edx, %edx\n"
     "    cmpq $14, %rdx\n"
@@ -647,7 +678,13 @@ __asm__(
     "    callq *(%r10,%rdx,8)\n"
     "__tt_ucall_call_ret:\n"
     "    movq %gs:0x30, %r13\n"
-    "    leaq -0x300(%r14), %rcx\n"
+    "    movl 0x328(%r13), %r11d\n"
+    "    testl %r11d, %r11d\n"
+    "    jnz .Luc_fsz_ret\n"
+    "    movl $0x300, %r11d\n"
+    ".Luc_fsz_ret:\n"
+    "    movq %r14, %rcx\n"
+    "    subq %r11, %rcx\n"
     "    cmpq %rcx, 0x378(%r13)\n"
     "    jne 7f\n"
     "    movq %r14, 0x378(%r13)\n"
@@ -679,7 +716,13 @@ __asm__(
     "    jmpq *0x70(%rcx)\n"
     "__tt_ucall_fallback:\n"
     "    movq %gs:0x30, %r13\n"
-    "    leaq -0x300(%r14), %rcx\n"
+    "    movl 0x328(%r13), %r11d\n"
+    "    testl %r11d, %r11d\n"
+    "    jnz .Luc_fsz_fb\n"
+    "    movl $0x300, %r11d\n"
+    ".Luc_fsz_fb:\n"
+    "    movq %r14, %rcx\n"
+    "    subq %r11, %rcx\n"
     "    cmpq %rcx, 0x378(%r13)\n"
     "    jne 6f\n"
     "    movq %r14, 0x378(%r13)\n"

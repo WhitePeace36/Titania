@@ -605,17 +605,12 @@ extern int (*tt_unixlib_ntdll_prctl(void))(int, unsigned long, unsigned long, un
 #ifdef __x86_64__
 extern "C" void *(*tt_unixlib_ntdll_mmap(void))(void *, size_t, int, int, int, off_t);   /* unixlib.cpp */
 extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);                      /* unixlib.cpp */
-extern int (*tt_unixlib_ntdll_sigprocmask(void))(int, const sigset_t *, sigset_t *, void *); /* unixlib.cpp */
+extern int (*tt_unixlib_ntdll_sigprocmask(void))(int, const sigset_t *, sigset_t *); /* unixlib.cpp */
 static void eos_sigprocmask(int how, const sigset_t *set, sigset_t *old)
 {
     if (auto nt_sm = tt_unixlib_ntdll_sigprocmask()) {
-        static void *real_sigpm;
-        void *fn = __atomic_load_n(&real_sigpm, __ATOMIC_ACQUIRE);
-        if (!fn) {
-            fn = dlsym(RTLD_NEXT, "sigprocmask");
-            if (fn) __atomic_store_n(&real_sigpm, fn, __ATOMIC_RELEASE);
-        }
-        if (fn) { nt_sm(how, set, old, fn); return; }
+        nt_sm(how, set, old);
+        return;
     }
     pthread_sigmask(how, set, old);
 }
@@ -1116,7 +1111,8 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 uint64_t rax = (uint64_t)(unsigned)mv_ssn, rcx = rip, rdx = ~0ull, r10 = 0x40ull;
                 uint64_t cs = 0x33ull, efl = 0x202ull, rsp = (uint64_t)sp_live, ss = 0x2bull;
                 uint64_t rbp = (uint64_t)(uintptr_t)&rf[8];
-                uint32_t scid = (uint32_t)mv_ssn, rflags = 0u, mxcsr = 0x1f80u;
+                uint32_t scid = (uint32_t)mv_ssn, rflags = 0u, mxcsr = 0x1f80u, mxmask = 0xffffu;
+                uint16_t fcw = 0x037fu;
                 memcpy(frame + 0x00, &rax, 8);
                 memcpy(frame + 0x10, &rcx, 8);
                 memcpy(frame + 0x18, &rdx, 8);
@@ -1129,7 +1125,9 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 memcpy(frame + 0x98, &rbp, 8);
                 memcpy(frame + 0xb0, &scid, 4);
                 memcpy(frame + 0xb4, &rflags, 4);
+                memcpy(frame + 0xc0, &fcw, 2);
                 memcpy(frame + 0xd8, &mxcsr, 4);
+                memcpy(frame + 0xdc, &mxmask, 4);
             }
         }
         if (seeded_frame) {

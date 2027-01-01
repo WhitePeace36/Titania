@@ -769,6 +769,9 @@ static uint64_t peb_affinity_mask64(int n)
     return (1ull << n) - 1ull;
 }
 #endif
+#if TT_64
+static bool eos_commit_main_teb_peb(void);
+#endif
 static void peb_init(void)
 {
 #if !TT_64
@@ -783,8 +786,7 @@ static void peb_init(void)
     }
 #else
     extern bool tt_eos_teb_arena_reserved;
-    if (tt_eos_teb_arena_reserved &&
-        tt_eos_mprotect((void *)(uintptr_t)0x7FFDF000u, PEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
+    if (tt_eos_teb_arena_reserved && eos_commit_main_teb_peb()) {
         tt_peb = (uint8_t *)(uintptr_t)0x7FFDF000u;
     } else {
         tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -1892,22 +1894,34 @@ static inline thread_teb_host *thread_teb_host_of(tt_thread *t) { return (thread
 #if TT_64
 extern bool tt_eos_teb_arena_reserved;   /* kernel32_vm.cpp: [0x7FDE0000, 0x7FFE0000) PROT_NONE */
 static constexpr uintptr_t EOS_TEB_ARENA_LO  = 0x7FDE0000u;
-static constexpr uintptr_t EOS_TEB_SLOTS_HI  = 0x7FFDE000u;   /* 1 guard page [0x7FFDE000, 0x7FFDF000) below PEB at 0x7FFDF000 */
 static constexpr uintptr_t EOS_TEB_MAIN_ADDR = 0x7FFC0000u;   /* 64 KiB-aligned main TEB (matching Proton) */
-static constexpr unsigned  EOS_TEB_SLOTS     = (unsigned)((EOS_TEB_SLOTS_HI - EOS_TEB_ARENA_LO) / TEB_SIZE);   /* 255 slots */
+static constexpr uintptr_t EOS_TEB_MAIN_END  = 0x7FFE0000u;   /* 128 KiB contiguous RW main TEB + PEB block */
 static constexpr unsigned  EOS_TEB_LO_SLOTS  = (unsigned)((EOS_TEB_MAIN_ADDR - EOS_TEB_ARENA_LO) / TEB_SIZE) + 1u;   /* 241 slots: [0x7FDE0000..0x7FFC0000] */
-static_assert(EOS_TEB_SLOTS == 255u && EOS_TEB_ARENA_LO + (uintptr_t)EOS_TEB_SLOTS * TEB_SIZE == EOS_TEB_SLOTS_HI);
-static_assert((EOS_TEB_MAIN_ADDR & 0xFFFFu) == 0u && EOS_TEB_LO_SLOTS == 241u);
+static constexpr unsigned  EOS_TEB_SLOTS     = EOS_TEB_LO_SLOTS;   /* slot 0 = 0x7FFC0000; workers strictly < 0x7FFC0000; overflow -> tt_vm_mmap_user */
+static_assert(EOS_TEB_SLOTS == 241u && EOS_TEB_ARENA_LO + (uintptr_t)(EOS_TEB_SLOTS - 1u) * TEB_SIZE == EOS_TEB_MAIN_ADDR);
+static_assert((EOS_TEB_MAIN_ADDR & 0xFFFFu) == 0u && EOS_TEB_MAIN_END - EOS_TEB_MAIN_ADDR == 0x20000u);
 static inline uintptr_t eos_teb_slot_addr(unsigned si)
 {
-    return si < EOS_TEB_LO_SLOTS ? (EOS_TEB_MAIN_ADDR - (uintptr_t)si * TEB_SIZE)
-                                 : (EOS_TEB_MAIN_ADDR + (uintptr_t)(si - EOS_TEB_LO_SLOTS + 1u) * TEB_SIZE);
+    return EOS_TEB_MAIN_ADDR - (uintptr_t)si * TEB_SIZE;
 }
 static inline int eos_teb_addr_slot(uintptr_t a)
 {
-    if (a < EOS_TEB_ARENA_LO || a >= EOS_TEB_SLOTS_HI || (a & (TEB_SIZE - 1u)) != 0u) return -1;
-    return a <= EOS_TEB_MAIN_ADDR ? (int)((EOS_TEB_MAIN_ADDR - a) / TEB_SIZE)
-                                  : (int)(EOS_TEB_LO_SLOTS + (a - EOS_TEB_MAIN_ADDR) / TEB_SIZE - 1u);
+    if (a < EOS_TEB_ARENA_LO || a > EOS_TEB_MAIN_ADDR || (a & (TEB_SIZE - 1u)) != 0u) return -1;
+    return (int)((EOS_TEB_MAIN_ADDR - a) / TEB_SIZE);
+}
+static bool eos_main_teb_peb_committed;
+static bool eos_commit_main_teb_peb(void)
+{
+    if (__atomic_load_n(&eos_main_teb_peb_committed, __ATOMIC_ACQUIRE)) return true;
+    extern int (*tt_unixlib_ntdll_mprotect(void))(void *, size_t, int);
+    auto nt_mprot = tt_unixlib_ntdll_mprotect();
+    int rc = nt_mprot ? nt_mprot((void *)EOS_TEB_MAIN_ADDR, EOS_TEB_MAIN_END - EOS_TEB_MAIN_ADDR, PROT_READ | PROT_WRITE)
+                      : tt_eos_mprotect((void *)EOS_TEB_MAIN_ADDR, EOS_TEB_MAIN_END - EOS_TEB_MAIN_ADDR, PROT_READ | PROT_WRITE);
+    if (rc != 0) return false;
+    __atomic_store_n(&eos_main_teb_peb_committed, true, __ATOMIC_RELEASE);
+    extern void tt_vm_gen_bump(void);
+    tt_vm_gen_bump();
+    return true;
 }
 static pthread_mutex_t eos_teb_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t eos_teb_used[4];
@@ -1939,7 +1953,9 @@ static uint8_t *eos_teb_slot_alloc(void)
     tt_nosuspend_leave();
     if (si >= 0) {
         uint8_t *teb = (uint8_t *)eos_teb_slot_addr((unsigned)si);
-        if (tt_eos_mprotect(teb, TEB_SIZE, PROT_READ | PROT_WRITE) == 0) {
+        bool ok = (si == 0) ? eos_commit_main_teb_peb()
+                            : (tt_eos_mprotect(teb, TEB_SIZE, PROT_READ | PROT_WRITE) == 0);
+        if (ok) {
             if (__builtin_expect(need_zero, 0)) memset(teb, 0, TEB_SIZE);
             extern void tt_vm_gen_bump(void);
             tt_vm_gen_bump();
@@ -1953,7 +1969,7 @@ static uint8_t *eos_teb_slot_alloc(void)
         tt_nosuspend_leave();
         return NULL;
     }
-    /* No artificial thread limit: overflow cleanly outside the 2 MiB arena once all 255 slots are busy. */
+    /* No artificial thread limit: overflow cleanly outside the arena once all 241 slots are busy. */
     void *p = tt_vm_mmap_user(TEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return p == MAP_FAILED ? NULL : (uint8_t *)p;
 }
@@ -1973,7 +1989,7 @@ static void eos_teb_slot_free(uint8_t *teb)
         unsigned si = (unsigned)slot;
         if (si < EOS_TEB_SLOTS) {
             bool cleared = (madvise(teb, TEB_SIZE, MADV_DONTNEED) == 0);
-            if (tt_eos_mprotect(teb, TEB_SIZE, PROT_NONE) != 0) cleared = false;
+            if (si != 0u && tt_eos_mprotect(teb, TEB_SIZE, PROT_NONE) != 0) cleared = false;
             tt_vm_gen_bump();
             tt_nosuspend_enter();
             pthread_mutex_lock(&eos_teb_lock);
@@ -2226,7 +2242,9 @@ static tt_thread *thread_alloc(void)
     *(uint64_t *)(wframe + 0x78) = 0x33ull;
     *(uint64_t *)(wframe + 0x80) = 0x202ull;
     *(uint64_t *)(wframe + 0x90) = 0x2bull;
+    *(uint16_t *)(wframe + 0xc0) = 0x037fu;
     *(uint32_t *)(wframe + 0xd8) = 0x1f80u;
+    *(uint32_t *)(wframe + 0xdc) = 0xffffu;
     *(void **)(t->teb + 0x378) = wframe;
     *(void **)(t->teb + 0x3A8) = blk + SYSSTACK_GUARD;
 #endif
@@ -3292,6 +3310,61 @@ TT_PAGE_CALLS(X)
 #else
 #define TT_UNBLOCK_SIGSYS(m) sigdelset(&(m), SIGSYS)
 #endif
+#ifdef __x86_64__
+extern "C" {
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_lo;   /* unixlib.cpp */
+__attribute__((visibility("hidden"))) extern uintptr_t tt_ntdll_so_rx_hi;   /* unixlib.cpp */
+__attribute__((visibility("hidden"), used)) int (*tt_next_sigprocmask_ptr)(int, const sigset_t *, sigset_t *);
+__attribute__((visibility("hidden"), used, noinline)) int tt_sigprocmask_slow(int how, const sigset_t *set, sigset_t *old) noexcept
+{
+    sigset_t most;
+    if (!next_sigprocmask) load_blocked_calls();
+    tt_next_sigprocmask_ptr = next_sigprocmask;
+    touch_stack(1);
+    if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; }
+    return next_sigprocmask(how, set, old);
+}
+__attribute__((constructor)) static void init_sigprocmask_ptr(void)
+{
+    if (!next_sigprocmask) load_blocked_calls();
+    __atomic_store_n(&tt_next_sigprocmask_ptr, next_sigprocmask, __ATOMIC_RELEASE);
+}
+}
+/* True tail-jump for ntdll.so callers (immune to -mincoming-stack-boundary=3 realignment) so libc/hook sees ntdll.so RA. */
+__asm__(
+    ".pushsection .text\n"
+    ".p2align 4\n"
+    ".globl sigprocmask\n"
+    ".type sigprocmask,@function\n"
+    "sigprocmask:\n"
+    "    .cfi_startproc\n"
+    "    movq (%rsp), %rcx\n"
+    "    movq tt_ntdll_so_rx_lo(%rip), %rax\n"
+    "    testq %rax, %rax\n"
+    "    jz .Ltt_sp_slow\n"
+    "    cmpq %rax, %rcx\n"
+    "    jb .Ltt_sp_slow\n"
+    "    cmpq tt_ntdll_so_rx_hi(%rip), %rcx\n"
+    "    jae .Ltt_sp_slow\n"
+    "    movq tt_next_sigprocmask_ptr(%rip), %rax\n"
+    "    testq %rax, %rax\n"
+    "    jz .Ltt_sp_slow\n"
+    "    jmpq *%rax\n"
+    ".Ltt_sp_slow:\n"
+    "    jmp tt_sigprocmask_slow\n"
+    "    .cfi_endproc\n"
+    ".size sigprocmask, . - sigprocmask\n"
+    ".popsection\n"
+);
+extern "C" __attribute__((visibility("default"))) int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) noexcept
+{
+    sigset_t most;
+    if (!next_pthread_sigmask) load_blocked_calls();
+    touch_stack(1);
+    if (set && how != SIG_UNBLOCK) { most = *set; sigdelset(&most, SIGSEGV); set = &most; }
+    return next_pthread_sigmask(how, set, old);
+}
+#else
 #define X(name) \
     extern "C" __attribute__((visibility("default"))) int name(int how, const sigset_t *set, sigset_t *old) noexcept \
     { \
@@ -3303,6 +3376,7 @@ TT_PAGE_CALLS(X)
     }
 TT_MASK_CALLS(X)
 #undef X
+#endif
 #undef TT_UNBLOCK_SIGSYS
 /* for tests/test_process_start_1440.c, from every position of a program's stack: 0 for done, or the number of processors */
 static WINAPI LONG tt_TitaniaStackCallTest(DWORD which)
@@ -5743,7 +5817,11 @@ int main(int argc, char **argv, char **envp)
         struct sigaction sa_pipe = {};
         sa_pipe.sa_handler = SIG_IGN;
         sigemptyset(&sa_pipe.sa_mask);
-        sigaction(SIGPIPE, &sa_pipe, NULL);   /* a write to a closed pipe or socket fails with an error, as on Windows */
+        extern bool tt_anticheat_eos_game(void);
+        extern int (*tt_unixlib_ntdll_sigaction(void))(int, const struct sigaction *, struct sigaction *);
+        auto nt_sa = tt_anticheat_eos_game() ? tt_unixlib_ntdll_sigaction() : nullptr;
+        if (nt_sa) nt_sa(SIGPIPE, &sa_pipe, NULL);
+        else sigaction(SIGPIPE, &sa_pipe, NULL);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     }
 #ifdef __x86_64__
     {
@@ -5752,7 +5830,9 @@ int main(int argc, char **argv, char **envp)
             /* Match Proton [665]: install a signal altstack on TID==PID right after PRCTL #2 -> SIGPIPE (SIGSYS uses SA_ONSTACK). */
             alignas(16) static unsigned char eos_orig_altstack[64 * 1024];
             stack_t ss = { eos_orig_altstack, 0, sizeof eos_orig_altstack };
-            sigaltstack(&ss, NULL);
+            extern int (*tt_unixlib_ntdll_sigaltstack(void))(const stack_t *, stack_t *);
+            if (auto nt_alt = tt_unixlib_ntdll_sigaltstack()) nt_alt(&ss, NULL);
+            else sigaltstack(&ss, NULL);
         }
     }
 #endif

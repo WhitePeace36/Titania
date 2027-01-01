@@ -243,8 +243,11 @@ static uintptr_t find_active_wine_svc_frame(
     uintptr_t cur_sp, bool on_sys, uintptr_t teb378, uintptr_t sys_lo,
     uintptr_t *gsp_out, uintptr_t *ghi_out)
 {
-    if (!tt_wine_frame_root || !sys_lo || teb378 >= tt_wine_frame_root ||
-        teb378 < sys_lo || (tt_wine_frame_root - teb378) % 0x300u != 0)
+    if (!tt_wine_frame_root || !sys_lo || teb378 >= tt_wine_frame_root || teb378 < sys_lo)
+        return 0;
+    uint32_t fsz = *(const uint32_t *)(tt_teb() + 0x328);
+    uintptr_t fstep = fsz ? (uintptr_t)fsz : 0x300u;
+    if ((tt_wine_frame_root - teb378) % fstep != 0)
         return 0;
     uintptr_t glo = (uintptr_t)TEB_FIELD(void *, TEB_DeallocationStack);
     if (!glo) glo = (uintptr_t)TEB_FIELD(void *, TEB_StackLimit);
@@ -252,7 +255,7 @@ static uintptr_t find_active_wine_svc_frame(
     uintptr_t ghi = (uintptr_t)TEB_FIELD(void *, TEB_StackBase);
     bool in_teb_stack = (glo && ghi > glo && (on_sys || (cur_sp >= glo && cur_sp <= ghi)));
     uintptr_t best_f = 0, max_gsp = 0;
-    for (uintptr_t f = teb378 + 0x300u; f <= tt_wine_frame_root; f += 0x300u) {
+    for (uintptr_t f = teb378 + fstep; f <= tt_wine_frame_root; f += fstep) {
         if ((*(const uint32_t *)(f + 0xb4u) & 0x10000u) == 0) continue; /* not a live __tt_nt_svc_common frame */
         uintptr_t gsp = *(const uintptr_t *)(f + 0x88u);
         bool on_same;
@@ -1250,10 +1253,12 @@ static __attribute__((noinline, cold)) void fiber_switch_pre_park_slow(
         if (on_sys && tt_wine_frame_root && tt_sys_stack_lo) {
             uint8_t *teb = tt_teb();
             uintptr_t teb378 = *(const uintptr_t *)(teb + 0x378);
+            uint32_t fsz = *(const uint32_t *)(teb + 0x328);
+            uintptr_t fstep = fsz ? (uintptr_t)fsz : 0x300u;
             if (cur_sp >= tt_sys_stack_lo && cur_sp < teb378 && cur_sp > tt_sys_stack_lo + 0x900u) {
                 uintptr_t target = cur_sp - 0x500u;
-                uintptr_t drop = ((teb378 - target + 0x2FFu) / 0x300u) * 0x300u;
-                if (drop && teb378 > tt_sys_stack_lo + 0x400u + drop && (teb378 - drop) + 0x300u <= cur_sp) {
+                uintptr_t drop = ((teb378 - target + (fstep - 1u)) / fstep) * fstep;
+                if (drop && teb378 > tt_sys_stack_lo + 0x400u + drop && (teb378 - drop) + fstep <= cur_sp) {
                     *(uintptr_t *)(teb + 0x378) = teb378 - drop;
                     p->teb378_drop = (uint32_t)drop;
                     p->lowered_teb378 = teb378 - drop;

@@ -11289,6 +11289,72 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_AUDIO_EXIT_CUTOUT_1440 OK")
 '
+run "test_bodycam_p31_1440 (Bodycam Pass 31: ntdll.so 8-sym lazy PLT/GOT + sigaction/sigprocmask/sigaltstack routing, dynamic TEB+0x328 frame step, 128 KiB RW main TEB/PEB [0x7FFC0000, 0x7FFE0000) & workers < 0x7FFC0000, XSAVE FCW/MxCsr_Mask, eos-diag pre-k32-3 + gotplt diff)" "TEST_BODYCAM_P31_1440 OK" python3 -I -c '
+import os, re, shutil, signal, subprocess, sys, tempfile
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+x64 = b"x86-64" in subprocess.check_output(["../titania", "--version"])
+def fail(m): print("FAIL: " + m); sys.exit(1)
+ntso = os.path.abspath("../ntdll.so")
+rel = subprocess.check_output(["readelf", "-rW", ntso], text=True)
+if x64:
+    m = re.search(r"Relocation section .\x27?\.rela\.plt\x27?.*?(?=\n\n|\Z)", rel, re.S)
+    plt_blk = m.group(0) if m else ""
+    for sym in ("mmap", "mprotect", "munmap", "prctl", "sigaction", "sigprocmask", "sigaltstack", "syscall"):
+        if not re.search(r"R_X86_64_JUMP_SLOT\s+[0-9a-fA-F]+\s+" + sym + r"(@|\s|$)", plt_blk):
+            fail("build/ntdll.so .rela.plt missing JUMP_SLOT for %s:\n%s" % (sym, plt_blk))
+else:
+    for sym in ("mmap64", "mprotect", "munmap", "prctl", "sigaction", "sigprocmask", "sigaltstack"):
+        if not re.search(r"R_386_JUMP_SLOT\s+[0-9a-fA-F]+\s+" + sym + r"(@|\s|$)", rel):
+            fail("build32/ntdll.so .rel.plt missing JUMP_SLOT for %s" % sym)
+base_env = os.environ.copy()
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31"):
+    base_env.pop(k, None)
+base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
+exe = os.path.abspath("test_bodycam_p31_1440.exe")
+r0 = subprocess.run([os.path.abspath("../titania"), exe, "--normal"], env=base_env, capture_output=True, text=True)
+if r0.returncode != 0: fail("--normal failed rc=%d out=%r err=%r" % (r0.returncode, r0.stdout, r0.stderr))
+if not x64:
+    e1 = base_env.copy(); e1["EAC_LAUNCHERDIR"] = "/nowhere"
+    r1 = subprocess.run([os.path.abspath("../titania"), exe, "--eos-p31"], env=e1, capture_output=True, text=True)
+    if r1.returncode != 0: fail("i386 --eos-p31 failed rc=%d out=%r err=%r" % (r1.returncode, r1.stdout, r1.stderr))
+    print("TEST_BODYCAM_P31_1440 OK"); sys.exit(0)
+td = tempfile.mkdtemp(prefix="tt-p31-v19-")
+try:
+    lg = os.path.join(td, "v19.log")
+    dbg = os.path.join(td, "dbg.log")
+    ep31 = base_env.copy()
+    ep31.update({"TITANIA_ANTICHEAT": "1", "EAC_LAUNCHERDIR": "/nowhere", "TITANIA_BUNDLED": "0",
+                 "TITANIA_DEBUG": "1", "TITANIA_LOG": dbg,
+                 "LD_PRELOAD": os.path.abspath("anticheat_fix/eac_v19_hook.so"),
+                 "TT_V19_LOG": lg, "TT_V19_LOG_P31": "1"})
+    rp31 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"), exe, "--eos-p31"],
+                          env=ep31, capture_output=True, text=True)
+    ltxt = open(lg).read() if os.path.exists(lg) else ""
+    dtxt = open(dbg).read() if os.path.exists(dbg) else ""
+    if rp31.returncode != 0:
+        fail("--eos-p31 failed rc=%d out=%r err=%r log=%r" % (rp31.returncode, rp31.stdout, rp31.stderr, ltxt))
+    for want in (
+        "V19_P31_ELF plt8_ok=1 gotplt_rw_ok=1 no_bind_now=1",
+        "V19_P31_TEB128K addr=0x7ffc0000 len=0x20000 prot=3 caller_ntso=1",
+        "V19_P31_SIGALTSTACK caller_ntso=1",
+        "V19_P31_SIGACTION sig=13 caller_ntso=1 handler_ntso=1",
+        "V19_P31_SIGACTION sig=11 caller_ntso=1 handler_ntso=1",
+        "V19_P31_SIGACTION sig=31 caller_ntso=1 handler_ntso=1",
+        "V19_SIGPROCMASK how=1 mask=0x10012a07 caller_ntso=1",
+        "V19_P31 kernel32.dll fcw=0x37f mxcsr=0x1f80 mxmask=0xffff got_sa_hit=1 got_sm_hit=1",
+        "V19_P31 kernelbase.dll fcw=0x37f mxcsr=0x1f80 mxmask=0xffff got_sa_hit=1 got_sm_hit=1",
+    ):
+        if want not in ltxt:
+            fail("missing %r in v19.log:\n%s" % (want, ltxt))
+    if "eos-diag(pre-k32-3): sdt0[" not in dtxt or "wver=11.0 nt2u16=" not in dtxt:
+        fail("missing eos-diag(pre-k32-3) in dbg.log:\n%s" % dtxt[-1200:])
+    if "eos-diag(post-hooks):" not in dtxt or "so_gotplt_diff=0/" not in dtxt:
+        fail("missing so_gotplt_diff=0/ in eos-diag(post-hooks):\n%s" % dtxt[-1200:])
+finally:
+    shutil.rmtree(td, ignore_errors=True)
+print("TEST_BODYCAM_P31_1440 OK")
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

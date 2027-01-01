@@ -267,6 +267,10 @@ static int (*v_real_prctl)(int, unsigned long, unsigned long, unsigned long, uns
 static int (*v_real_munmap)(void *, size_t);
 static int (*v_real_mprotect)(void *, size_t, int);
 static int (*v_real_sigprocmask)(int, const sigset_t *, sigset_t *);
+static int (*v_real_sigaction)(int, const struct sigaction *, struct sigaction *);
+static int (*v_real_sigaltstack)(const stack_t *, stack_t *);
+static void **v19_got_sigaction;
+static void **v19_got_sigprocmask;
 static int v19_armed, v19_pre_pe, v19_prctl3, v19_ntdll_hdr, v19_k32_hdr, v19_main_exe_hdr;
 static uintptr_t v19_ntso_rx_lo, v19_ntso_rx_hi;
 static void *v19_ntso_ucall, *v19_ntso_scall, *v19_ntso_ufuncs;
@@ -285,6 +289,8 @@ __attribute__((constructor)) static void v19_init(void)
     v_real_munmap = (int (*)(void *, size_t))dlsym(RTLD_NEXT, "munmap");
     v_real_mprotect = (int (*)(void *, size_t, int))dlsym(RTLD_NEXT, "mprotect");
     v_real_sigprocmask = (int (*)(int, const sigset_t *, sigset_t *))dlsym(RTLD_NEXT, "sigprocmask");
+    v_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    v_real_sigaltstack = (int (*)(const stack_t *, stack_t *))dlsym(RTLD_NEXT, "sigaltstack");
 }
 static void v19_log_line(const char *logp, const char *line)
 {
@@ -384,6 +390,9 @@ static int v19_patch_nt_stub(uint8_t *fn, void *dst_fn)
 struct v19_phdr_res {
     int found, has_pfx, has_libc, has_stdcxx, has_textrel, is_libwine, has_symbolic;
     uintptr_t rx_lo, rx_hi;
+    int p31_plt8_ok, p31_gotplt_rw_ok, p31_no_bind_now;
+    void **got_sigaction;
+    void **got_sigprocmask;
 };
 static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *data)
 {
@@ -393,8 +402,10 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
     if (nl < 21 || strcmp(info->dlpi_name + nl - 21, "/x86_64-unix/ntdll.so") != 0) return 0;
     struct v19_phdr_res *r = (struct v19_phdr_res *)data;
     r->found = 1;
+    r->p31_no_bind_now = 1;
     if (nl >= 30 && strcmp(info->dlpi_name + nl - 30, "/lib/wine/x86_64-unix/ntdll.so") == 0)
         r->is_libwine = 1;
+    uintptr_t rw_lo = 0, rw_hi = 0, relro_end = 0;
     for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
         const Elf64_Phdr *ph = &info->dlpi_phdr[i];
         if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
@@ -404,18 +415,36 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
             if (!r->rx_lo || lo < r->rx_lo) r->rx_lo = lo;
             if (hi > r->rx_hi) r->rx_hi = hi;
         }
+        if (ph->p_type == PT_LOAD && (ph->p_flags & (PF_R | PF_W)) == (PF_R | PF_W)) {
+            rw_lo = (uintptr_t)(info->dlpi_addr + ph->p_vaddr);
+            rw_hi = rw_lo + (uintptr_t)ph->p_memsz;
+        }
+        if (ph->p_type == PT_GNU_RELRO)
+            relro_end = (uintptr_t)(info->dlpi_addr + ph->p_vaddr + ph->p_memsz);
+    }
+    for (Elf64_Half i = 0; i < info->dlpi_phnum; i++) {
+        const Elf64_Phdr *ph = &info->dlpi_phdr[i];
         if (ph->p_type == PT_DYNAMIC) {
             const Elf64_Dyn *dyn = (const Elf64_Dyn *)(info->dlpi_addr + ph->p_vaddr);
             const char *strtab = NULL;
+            const Elf64_Sym *symtab = NULL;
+            const Elf64_Rela *jmprel = NULL;
+            size_t pltrelsz = 0;
             for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
-                if (d->d_tag == DT_STRTAB) {
-                    uintptr_t p = (uintptr_t)d->d_un.d_ptr;
-                    strtab = (const char *)(p < (uintptr_t)info->dlpi_addr ? (uintptr_t)info->dlpi_addr + p : p);
-                }
+                uintptr_t p = (uintptr_t)d->d_un.d_ptr;
+                uintptr_t fp = (p && p < (uintptr_t)info->dlpi_addr) ? (uintptr_t)info->dlpi_addr + p : p;
+                if (d->d_tag == DT_STRTAB) strtab = (const char *)fp;
+                else if (d->d_tag == DT_SYMTAB) symtab = (const Elf64_Sym *)fp;
+                else if (d->d_tag == DT_JMPREL) jmprel = (const Elf64_Rela *)fp;
+                else if (d->d_tag == DT_PLTRELSZ) pltrelsz = (size_t)d->d_un.d_val;
                 if (d->d_tag == DT_TEXTREL || (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_TEXTREL)))
                     r->has_textrel = 1;
                 if (d->d_tag == DT_SYMBOLIC || (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_SYMBOLIC)))
                     r->has_symbolic = 1;
+                if (d->d_tag == DT_BIND_NOW ||
+                    (d->d_tag == DT_FLAGS && (d->d_un.d_val & DF_BIND_NOW)) ||
+                    (d->d_tag == DT_FLAGS_1 && (d->d_un.d_val & DF_1_NOW)))
+                    r->p31_no_bind_now = 0;
             }
             for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
                 if (d->d_tag == DT_NEEDED && strtab) {
@@ -423,6 +452,28 @@ static int v19_check_ntdll_phdr(struct dl_phdr_info *info, size_t size, void *da
                     if (!strcmp(nm, "libc.so.6")) r->has_libc = 1;
                     if (strstr(nm, "libstdc++")) r->has_stdcxx = 1;
                 }
+            }
+            if (jmprel && pltrelsz && symtab && strtab) {
+                static const char *const want8[8] = {
+                    "mmap", "mprotect", "munmap", "prctl",
+                    "sigaction", "sigprocmask", "sigaltstack", "syscall"
+                };
+                unsigned mask = 0;
+                int all_rw = 1;
+                size_t n = pltrelsz / sizeof(Elf64_Rela);
+                for (size_t k = 0; k < n; k++) {
+                    if (ELF64_R_TYPE(jmprel[k].r_info) != R_X86_64_JUMP_SLOT) continue;
+                    uintptr_t slot_a = (uintptr_t)info->dlpi_addr + (uintptr_t)jmprel[k].r_offset;
+                    if (!rw_lo || slot_a < rw_lo || slot_a + 8u > rw_hi || (relro_end && slot_a < relro_end))
+                        all_rw = 0;
+                    const char *nm = strtab + symtab[ELF64_R_SYM(jmprel[k].r_info)].st_name;
+                    for (unsigned wi = 0; wi < 8u; wi++)
+                        if (!strcmp(nm, want8[wi])) mask |= (1u << wi);
+                    if (!strcmp(nm, "sigaction")) r->got_sigaction = (void **)slot_a;
+                    else if (!strcmp(nm, "sigprocmask")) r->got_sigprocmask = (void **)slot_a;
+                }
+                r->p31_plt8_ok = (mask == 0xFFu) ? 1 : 0;
+                r->p31_gotplt_rw_ok = (n >= 8u && all_rw) ? 1 : 0;
             }
         }
     }
@@ -449,8 +500,17 @@ void *dlopen(const char *path, int flags)
                 const uint8_t *b = (const uint8_t *)tramps[ti];
                 if (!b || (b[0] == 0xFF && b[1] == 0x25) || b[0] == 0xE9) non_ff25 = 0;
             }
-            struct v19_phdr_res pr = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+            struct v19_phdr_res pr;
+            memset(&pr, 0, sizeof pr);
             dl_iterate_phdr(v19_check_ntdll_phdr, &pr);
+            if (getenv("TT_V19_LOG_P31")) {
+                __atomic_store_n(&v19_got_sigaction, pr.got_sigaction, __ATOMIC_RELEASE);
+                __atomic_store_n(&v19_got_sigprocmask, pr.got_sigprocmask, __ATOMIC_RELEASE);
+                char p31l[192];
+                snprintf(p31l, sizeof p31l, "V19_P31_ELF plt8_ok=%d gotplt_rw_ok=%d no_bind_now=%d\n",
+                         pr.p31_plt8_ok, pr.p31_gotplt_rw_ok, pr.p31_no_bind_now);
+                v19_log_line(logp, p31l);
+            }
             if (getenv("TT_V19_LOG_LDR")) {
                 char dline[256];
                 snprintf(dline, sizeof dline, "V19_DLOPEN_NTSO flags=0x%x global=%d now=%d symbolic=%d\n",
@@ -729,7 +789,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                     v19_log_line(logp, line);
                     p10_gate = hdr_sig && nt_sig && ldr_ep_ok;
                 }
-                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29") || getenv("TT_V19_LOG_P30")) && hdr_ok && orig && p3 && gs_ok) {
+                if ((getenv("TT_V19_LOG_P25") || getenv("TT_V19_LOG_P26") || getenv("TT_V19_LOG_P27") || getenv("TT_V19_LOG_P28") || getenv("TT_V19_LOG_P29") || getenv("TT_V19_LOG_P30") || getenv("TT_V19_LOG_P31")) && hdr_ok && orig && p3 && gs_ok) {
                     uint8_t *wf = *(uint8_t **)(gs + 0x378);
                     unsigned long long cs = 0, ss = 0, efl = 0, rip = 0, rsp = 0, rbp = 0, rax = 0, rcx = 0, rdx = 0, r10 = 0;
                     unsigned int scid = 0;
@@ -1080,6 +1140,73 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                  dll, teb_64k_ok, teb328_ok, teb3a0_ok, teb3a8_ok, win_stk_ok, sdt1_empty_ok, arg_mul8_ok, kued_wine_ok);
                         v19_log_line(logp, line);
                     }
+                    if (getenv("TT_V19_LOG_P31") && (!strcmp(dll, "kernel32.dll") || !strcmp(dll, "kernelbase.dll"))) {
+                        uint16_t fcw = 0;
+                        uint32_t mxcsr = 0, mxmask = 0;
+                        if (wf) {
+                            memcpy(&fcw, wf + 0xc0, 2);
+                            memcpy(&mxcsr, wf + 0xd8, 4);
+                            memcpy(&mxmask, wf + 0xdc, 4);
+                        }
+                        int got_sa_hit = 0, got_sm_hit = 0;
+                        if (!strcmp(dll, "kernel32.dll")) {
+                            void *nh = v_real_dlopen ? v_real_dlopen("ntdll.so", RTLD_NOLOAD | RTLD_NOW) : NULL;
+                            if (nh) {
+                                int (*nt_sa)(int, const struct sigaction *, struct sigaction *) =
+                                    (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(nh, "__tt_ntdll_sigaction");
+                                int (*nt_sm)(int, const sigset_t *, sigset_t *) =
+                                    (int (*)(int, const sigset_t *, sigset_t *))dlsym(nh, "__tt_ntdll_sigprocmask");
+                                void **gsa = __atomic_load_n(&v19_got_sigaction, __ATOMIC_ACQUIRE);
+                                void **gsm = __atomic_load_n(&v19_got_sigprocmask, __ATOMIC_ACQUIRE);
+                                static int (*orig_gsa)(int, const struct sigaction *, struct sigaction *);
+                                static int (*orig_gsm)(int, const sigset_t *, sigset_t *);
+                                static volatile int sa_cnt, sm_cnt;
+                                if (nt_sa && gsa) {
+                                    sa_cnt = 0;
+                                    orig_gsa = (int (*)(int, const struct sigaction *, struct sigaction *))*gsa;
+                                    struct sigaction osa;
+                                    memset(&osa, 0, sizeof osa);
+                                    /* Probe live GOT.PLT dispatch for __tt_ntdll_sigaction */
+                                    extern int v19_p31_got_sa_probe(int, const struct sigaction *, struct sigaction *);
+                                    (void)v19_p31_got_sa_probe;
+                                    if (orig_gsa) {
+                                        /* Use a local helper via file-scope probe wrapper defined below */
+                                        extern int (*v19_p31_orig_sa)(int, const struct sigaction *, struct sigaction *);
+                                        extern volatile int v19_p31_sa_hits;
+                                        v19_p31_orig_sa = orig_gsa;
+                                        v19_p31_sa_hits = 0;
+                                        *gsa = (void *)v19_p31_got_sa_probe;
+                                        if (nt_sa(SIGUSR2, NULL, &osa) == 0 && v19_p31_sa_hits == 1) got_sa_hit = 1;
+                                        *gsa = (void *)orig_gsa;
+                                    }
+                                }
+                                if (nt_sm && gsm) {
+                                    sm_cnt = 0;
+                                    orig_gsm = (int (*)(int, const sigset_t *, sigset_t *))*gsm;
+                                    sigset_t oset;
+                                    sigemptyset(&oset);
+                                    extern int v19_p31_got_sm_probe(int, const sigset_t *, sigset_t *);
+                                    extern int (*v19_p31_orig_sm)(int, const sigset_t *, sigset_t *);
+                                    extern volatile int v19_p31_sm_hits;
+                                    if (orig_gsm) {
+                                        v19_p31_orig_sm = orig_gsm;
+                                        v19_p31_sm_hits = 0;
+                                        *gsm = (void *)v19_p31_got_sm_probe;
+                                        if (nt_sm(SIG_SETMASK, NULL, &oset) == 0 && v19_p31_sm_hits == 1) got_sm_hit = 1;
+                                        *gsm = (void *)orig_gsm;
+                                    }
+                                }
+                                (void)sa_cnt; (void)sm_cnt;
+                                dlclose(nh);
+                            }
+                        } else {
+                            got_sa_hit = 1;
+                            got_sm_hit = 1;
+                        }
+                        snprintf(line, sizeof line, "V19_P31 %s fcw=0x%x mxcsr=0x%x mxmask=0x%x got_sa_hit=%d got_sm_hit=%d\n",
+                                 dll, (unsigned)fcw, (unsigned)mxcsr, (unsigned)mxmask, got_sa_hit, got_sm_hit);
+                        v19_log_line(logp, line);
+                    }
                 }
                 if (hdr_ok && orig && p3 && pidfile && gs_ok && p5_gate && p6_gate && p10_gate) {
                     if (!strcmp(dll, "ntdll.dll")) __atomic_store_n(&v19_ntdll_hdr, 1, __ATOMIC_RELEASE);
@@ -1301,6 +1428,11 @@ int mprotect(void *addr, size_t len, int prot)
                      orig, (unsigned long)(uintptr_t)addr, (unsigned long)len, prot);
             v19_log_line(logp, line);
             v19_in_hook = 0;
+        } else if (logp && !p3 && orig && caller_ntso && getenv("TT_V19_LOG_P31") &&
+                   addr == (void *)0x7FFC0000ULL && len == 0x20000u && prot == (PROT_READ | PROT_WRITE)) {
+            v19_in_hook = 1;
+            v19_log_line(logp, "V19_P31_TEB128K addr=0x7ffc0000 len=0x20000 prot=3 caller_ntso=1\n");
+            v19_in_hook = 0;
         } else if (logp && p3 && orig) {
             uintptr_t res_addr = __atomic_load_n(&v19_res_addr, __ATOMIC_ACQUIRE);
             size_t res_len = __atomic_load_n(&v19_res_len, __ATOMIC_ACQUIRE);
@@ -1320,6 +1452,67 @@ int mprotect(void *addr, size_t len, int prot)
                 v19_log_line(logp, line);
                 v19_in_hook = 0;
             }
+        }
+    }
+    return r;
+}
+int (*v19_p31_orig_sa)(int, const struct sigaction *, struct sigaction *);
+int (*v19_p31_orig_sm)(int, const sigset_t *, sigset_t *);
+volatile int v19_p31_sa_hits;
+volatile int v19_p31_sm_hits;
+int v19_p31_got_sa_probe(int sig, const struct sigaction *act, struct sigaction *old)
+{
+    v19_p31_sa_hits++;
+    return v19_p31_orig_sa ? v19_p31_orig_sa(sig, act, old) : -1;
+}
+int v19_p31_got_sm_probe(int how, const sigset_t *set, sigset_t *old)
+{
+    v19_p31_sm_hits++;
+    return v19_p31_orig_sm ? v19_p31_orig_sm(how, set, old) : -1;
+}
+int sigaction(int sig, const struct sigaction *act, struct sigaction *oldact)
+{
+    uintptr_t retaddr = (uintptr_t)__builtin_return_address(0);
+    if (!v_real_sigaction) v_real_sigaction = (int (*)(int, const struct sigaction *, struct sigaction *))dlsym(RTLD_NEXT, "sigaction");
+    int r = v_real_sigaction ? v_real_sigaction(sig, act, oldact) : -1;
+    if (r == 0 && act && !v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
+        syscall(SYS_gettid) == getpid() && getenv("TT_V19_LOG_P31") &&
+        (sig == SIGSYS || sig == SIGSEGV || sig == SIGPIPE)) {
+        const char *logp = getenv("TT_V19_LOG");
+        if (logp) {
+            v19_in_hook = 1;
+            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+            int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+            uintptr_t h = (uintptr_t)((act->sa_flags & SA_SIGINFO) ? (void *)act->sa_sigaction : (void *)act->sa_handler);
+            int handler_ntso = (sig == SIGPIPE) ? (h == (uintptr_t)SIG_IGN ? 1 : 0)
+                                                : ((rx_lo && h >= rx_lo && h < rx_hi) ? 1 : 0);
+            char line[128];
+            snprintf(line, sizeof line, "V19_P31_SIGACTION sig=%d caller_ntso=%d handler_ntso=%d\n",
+                     sig, caller_ntso, handler_ntso);
+            v19_log_line(logp, line);
+            v19_in_hook = 0;
+        }
+    }
+    return r;
+}
+int sigaltstack(const stack_t *ss, stack_t *old_ss)
+{
+    uintptr_t retaddr = (uintptr_t)__builtin_return_address(0);
+    if (!v_real_sigaltstack) v_real_sigaltstack = (int (*)(const stack_t *, stack_t *))dlsym(RTLD_NEXT, "sigaltstack");
+    int r = v_real_sigaltstack ? v_real_sigaltstack(ss, old_ss) : -1;
+    if (r == 0 && ss && !v19_in_hook && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE) &&
+        syscall(SYS_gettid) == getpid() && getenv("TT_V19_LOG_P31")) {
+        const char *logp = getenv("TT_V19_LOG");
+        if (logp) {
+            v19_in_hook = 1;
+            uintptr_t rx_lo = __atomic_load_n(&v19_ntso_rx_lo, __ATOMIC_ACQUIRE);
+            uintptr_t rx_hi = __atomic_load_n(&v19_ntso_rx_hi, __ATOMIC_ACQUIRE);
+            int caller_ntso = (rx_lo && retaddr >= rx_lo && retaddr < rx_hi) ? 1 : 0;
+            char line[96];
+            snprintf(line, sizeof line, "V19_P31_SIGALTSTACK caller_ntso=%d\n", caller_ntso);
+            v19_log_line(logp, line);
+            v19_in_hook = 0;
         }
     }
     return r;
