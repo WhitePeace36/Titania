@@ -5726,8 +5726,18 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, const std::vec
             return J_NO_MEMORY;
         }
     }
-    void *m = mmap(nullptr, sizeof(job_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    /* H81-DLK-03: map via a separate un-locked OFD so vma->vm_file never pins fd's F_OFD_SETLK past exit_files(). */
+    int mfd = -1;
+    {
+        char pbuf[40];
+        snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", fd);
+        do { mfd = open(pbuf, O_RDWR | O_CLOEXEC); } while (mfd < 0 && errno == EINTR);
+    }
+    void *m = mmap(nullptr, sizeof(job_shm), PROT_READ | PROT_WRITE, MAP_SHARED, mfd >= 0 ? mfd : fd, 0);
+    int map_err = m == MAP_FAILED ? errno : 0;
+    if (mfd >= 0) close(mfd);
     if (m == MAP_FAILED) {
+        errno = map_err;
         ofd_guard.unlock();
         close(fd);
         return create ? J_NO_MEMORY : J_OBJECT_NAME_NOT_FOUND;

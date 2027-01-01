@@ -4647,12 +4647,8 @@ static void msctf_drain_retired_tms(void)
     }
     while (cur) {
         ThreadMgrImpl *next = nullptr;
-        tt::UnwindUndo cur_u(nullptr, [](void *q) {
-            if (!q) return;
-            auto *tm = static_cast<ThreadMgrImpl *>(q);
-            if (tt_unwind_ending) { msctf_repush_retired_tms(tm); return; }
-            tm->Release();
-        }, /*at_end=*/true);
+        /* H81-DLK-02: at_end=true undo runs under tt_nosuspend >= 1 — keep strictly host-only (no guest Release). */
+        tt::UnwindUndo cur_u(nullptr, msctf_repush_retired_tms, /*at_end=*/true);
         {
             tt::NoStop ns;
             next = cur->retired_next_;

@@ -1058,14 +1058,12 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         cmds.push_back(c);
         return cmds.back();
     }
-    void drop_cmds()
+    void drop_cmds(std::vector<tt::IUnknown *> &owners, std::vector<void *> &retire)
     {
         cmds.clear();
         data.clear();
         if (data.capacity() > (64u << 20)) data.shrink_to_fit();
-        std::vector<tt::IUnknown *> owners;
         owners.swap(batch_owners);
-        std::vector<void *> retire;
         {
             tt::ScopedLock ql(q_mu);
             has_cmds = false;
@@ -1074,8 +1072,6 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         batch_oom = false;
         mask_x = mask_y = mask_h = 0;
         bound = nullptr;
-        for (tt::IUnknown *o : owners) o->Release();
-        for (void *p : retire) d3d::release(p);
     }
     void setup_pipeline();
     bool opacity_pipeline();
@@ -1111,13 +1107,24 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
         void *srv = it->second.srv, *tex = it->second.tex;
         bool defer = false;
         if (srv || tex) {
-            tt::ScopedLock ql(q_mu);
-            if (has_cmds || active_submits > 0) {
-                size_t need = mask_retire.size() + (srv ? 1u : 0u) + (tex ? 1u : 0u);
-                if (!tt::try_vec_grow(mask_retire, need)) return false;
-                if (srv) mask_retire.push_back(srv);
-                if (tex) mask_retire.push_back(tex);
-                defer = true;
+            size_t cnt = (srv ? 1u : 0u) + (tex ? 1u : 0u);
+            {
+                tt::ScopedLock ql(q_mu);
+                if (has_cmds || active_submits > 0) {
+                    if (!tt::try_vec_grow(mask_retire, mask_retire.size() + cnt)) return false;
+                    if (srv) mask_retire.push_back(srv);
+                    if (tex) mask_retire.push_back(tex);
+                    defer = true;
+                }
+            }
+            /* H81-DLK-04: under FLock, defer guest D3D11 releases to dropped_faces (drained off-lock). */
+            if (!defer) {
+                if (Factory *f = t_flock_factory.get()) {
+                    if (!tt::try_vec_grow(f->dropped_faces, f->dropped_faces.size() + cnt)) return false;
+                    if (srv) f->dropped_faces.push_back(static_cast<tt::IUnknown *>(srv));
+                    if (tex) f->dropped_faces.push_back(static_cast<tt::IUnknown *>(tex));
+                    defer = true;
+                }
             }
         }
         mask_bytes -= it->second.bytes();
@@ -1243,11 +1250,14 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     void WINAPI FlushDeviceContexts(ID2D1Bitmap *) override;
     HRESULT WINAPI GetDxgiDevice(tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(out))) return E_POINTER;
         if (own) return D2DERR_INVALID_CALL;   /* Windows: a device a render target made for itself does not hand its device out */
         tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
-        return d3d::qi(dev, IID_IDXGIDevice_, (void **)out);
+        void *res = nullptr;
+        HRESULT hr = d3d::qi(dev, IID_IDXGIDevice_, &res);
+        if (FAILED(hr)) return hr;
+        if (!d2d_poke_ptr_ms(out, res)) { d3d::release(res); return E_POINTER; }
+        return hr;
     }
     /* shortcut: only kept (colour glyphs are not drawn); Windows does not document its default, this is the mask cache's budget */
     UINT64 color_glyph_cache = MASK_CACHE_BYTES;
@@ -1304,8 +1314,7 @@ struct ColorContext final : Com<ColorContext, ID2D1ColorContext1> {
     {
         if (n < profile_size) return D2DERR_INSUFFICIENT_BUFFER;
         if (!profile_size) return S_OK;
-        if (!out || !tt_mem_writable(out, profile_size)) return E_INVALIDARG;
-        memcpy(out, profile.get(), profile_size);
+        if (!d2d_poke_copy_ms(out, profile.get(), profile_size)) return E_INVALIDARG;
         return S_OK;
     }
     UINT32 WINAPI GetColorContextType() override { return type; }
@@ -1313,8 +1322,7 @@ struct ColorContext final : Com<ColorContext, ID2D1ColorContext1> {
     HRESULT WINAPI GetSimpleColorProfile(D2D1_SIMPLE_COLOR_PROFILE *p) override
     {
         if (type != D2D1_COLOR_CONTEXT_TYPE_SIMPLE) return D2DERR_INVALID_PROPERTY;   /* documented */
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_INVALIDARG;
-        *p = simple;
+        if (!d2d_poke_copy_ms(p, &simple, sizeof(simple))) return E_INVALIDARG;
         return S_OK;
     }
 };
@@ -1365,12 +1373,15 @@ struct Bitmap final : Com<Bitmap, ID2D1Bitmap1> {
     UINT32 WINAPI GetOptions() override { return options; }
     HRESULT WINAPI GetSurface(tt::IUnknown **s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
-        *s = nullptr;
+        if (!tt_probe_out_ptr(reinterpret_cast<void **>(s))) return E_POINTER;
         if (wic_target) return E_FAIL;
         if (!tex || dev->own) return D2DERR_INVALID_CALL;
         tt::SelfPin<ID2D1Bitmap1> self_pin(static_cast<ID2D1Bitmap1 *>(this));
-        return d3d::qi(tex, IID_IDXGISurface_, (void **)s);
+        void *res = nullptr;
+        HRESULT hr = d3d::qi(tex, IID_IDXGISurface_, &res);
+        if (FAILED(hr)) return hr;
+        if (!d2d_poke_ptr_ms(s, res)) { d3d::release(res); return E_POINTER; }
+        return hr;
     }
     HRESULT WINAPI Map(UINT32 opts, D2D1_MAPPED_RECT *m) override;
     HRESULT WINAPI Unmap() override;
@@ -1694,16 +1705,15 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
     void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(factory, reinterpret_cast<void **>(f)); }
     void WINAPI TT_NOSP GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return;
+        if (!o) return;
         D2D1_DRAWING_STATE_DESCRIPTION v;
         { FLock l(factory); memcpy(&v, &d, sizeof v); }
-        memcpy(o, &v, sizeof v);
+        d2d_poke_copy_ms(o, &v, sizeof v);
     }
     void WINAPI TT_NOSP SetDescription(const D2D1_DRAWING_STATE_DESCRIPTION *i) override
     {
-        if (!i || !tt_mem_readable(i, sizeof *i)) return;
         D2D1_DRAWING_STATE_DESCRIPTION v;
-        memcpy(&v, i, sizeof v);
+        if (!d2d_peek_copy_ms(&v, i, sizeof v)) return;
         FLock l(factory);
         memcpy(&d, &v, sizeof v);
     }
@@ -1739,18 +1749,17 @@ struct StateBlock final : Com<StateBlock, ID2D1DrawingStateBlock1> {
         delete box;
         tmp.reset();
     }
-    void WINAPI GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override
+    void WINAPI TT_NOSP GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override
     {
-        if (!o || !tt_mem_writable(o, sizeof *o)) return;
+        if (!o) return;
         D2D1_DRAWING_STATE_DESCRIPTION1 v;
         { FLock l(factory); v = d; }
-        *o = v;
+        d2d_poke_copy_ms(o, &v, sizeof v);
     }
     void WINAPI TT_NOSP SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override
     {
-        if (!i || !tt_mem_readable(i, sizeof *i)) return;
         D2D1_DRAWING_STATE_DESCRIPTION1 v;
-        memcpy(&v, i, sizeof v);
+        if (!d2d_peek_copy_ms(&v, i, sizeof v)) return;
         FLock l(factory);
         d = v;
     }
@@ -1825,6 +1834,7 @@ struct CommandList final : Com<CommandList, ID2D1CommandList> {
     CommandList(Device *d, const void *o) : dev(d), owner(o) { dev->AddRef(); }
     void publish() { live_reg_obj(static_cast<ID2D1CommandList *>(this), this, this, ObjKind::CommandList); }
     void unpublish() { live_unreg(static_cast<ID2D1CommandList *>(this)); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p);
     ~CommandList();
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {

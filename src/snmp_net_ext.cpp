@@ -2871,29 +2871,27 @@ public:
     {}
     ~WsdDeviceHostImpl()
     {
-        auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
-        if (v && tt::try_vec_grow(*v, services_.size())) {
-            for (auto &kv : services_) if (kv.second) v->push_back(kv.second);
-            services_.clear();
-        } else {
-            delete v;
-            v = nullptr;
-        }
-        tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
-        ctx_ = nullptr;
         pthread_mutex_destroy(&mu_);
-        tt::UnwindUndo u_v(v, drain_wsd_nodes);
-        if (c) c->release();
-        u_v.end();
-        if (v) drain_wsd_nodes(v);
-        else {
-            while (!services_.empty()) {
-                auto it = services_.begin();
-                tt::ComBoxNode<IWSDUnknown> *n = it->second;
-                services_.erase(it);
-                if (n) n->release();
-            }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<WsdDeviceHostImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (auto *c = self->ctx_) {
+            self->ctx_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            c->release();
         }
+        while (!self->services_.empty()) {
+            auto it = self->services_.begin();
+            tt::ComBoxNode<IWSDUnknown> *n = it->second;
+            self->services_.erase(it);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (n) n->release();
+        }
+        retry.end();
+        delete self;
     }
     HRESULT WINAPI QueryInterface(const GUID_WSD *riid, void **ppv) override
     {
@@ -2909,23 +2907,7 @@ public:
     ULONG WINAPI Release() override
     {
         ULONG r = --ref_;
-        if (!r) TT_COM_COLD({
-            auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
-            if (v && tt::try_vec_grow(*v, services_.size())) {
-                for (auto &kv : services_) if (kv.second) v->push_back(kv.second);
-                services_.clear();
-            } else {
-                delete v;
-                v = nullptr;
-            }
-            tt::ComBoxNode<IWSDXMLContextObj> *c = ctx_;
-            ctx_ = nullptr;
-            delete this;
-            tt::UnwindUndo u_v(v, drain_wsd_nodes);
-            if (c) c->release();
-            u_v.end();
-            if (v) drain_wsd_nodes(v);
-        });
+        if (!r) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI Init(const WCHAR *pszLocalId, IWSDXMLContextObj *pContext,

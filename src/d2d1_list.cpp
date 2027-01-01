@@ -25,7 +25,6 @@ static tt::FiberObj<std::vector<tt::IUnknown *>> tl_cmdlist_pending;
 static void cmdlist_drain(CommandList *self)
 {
     if (!self->refs.empty() || (!tl_cmdlist_draining.get() && tl_cmdlist_pending.peek() && !tl_cmdlist_pending.peek()->empty())) {
-        FUnlock u(self->dev ? self->dev->factory : nullptr);
         if (tl_cmdlist_draining.get()) {
             if (auto *pending = tl_cmdlist_pending.get();
                 pending && tt::try_vec_grow(*pending, pending->size() + self->refs.size())) {
@@ -68,32 +67,38 @@ static void cmdlist_drain(CommandList *self)
     }
     if (Device *d = self->dev) {
         self->dev = nullptr;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         d->Release();
     }
 }
 
-static void cmdlist_unwind(void *p)
+void CommandList::destroy(void *p)
 {
     auto *self = static_cast<CommandList *>(p);
     if (!self) return;
-    if (!tt_unwind_ending) {
-        tt::UnwindUndo retry(self, cmdlist_unwind);
+    self->unpublish();
+    if (tt_unwind_ending) {
+        delete self;
+        return;
+    }
+    /* H81-DLK-04: pin & unlock any held FLock across BOTH refs drain and dev->Release()
+     * (and before constructing UnwindUndo) so Device::destroy never runs under Factory::lock. */
+    Factory *f = t_flock_factory.get();
+    if (f) f->AddRef();
+    {
+        FUnlock u(f);
+        tt::UnwindUndo f_u(f, [](void *q) { if (q && !tt_unwind_ending) static_cast<Factory *>(q)->Release(); });
+        tt::UnwindUndo retry(self, destroy);
         cmdlist_drain(self);
         retry.end();
+        f_u.end();
     }
+    if (f) pin_release(static_cast<ID2D1Factory8 *>(f));
     delete self;
 }
 
 CommandList::~CommandList()
 {
-    if (dev) {
-        live_unreg(static_cast<ID2D1CommandList *>(this));
-        if (!tt_unwind_ending) {
-            tt::UnwindUndo retry(this, cmdlist_unwind);
-            cmdlist_drain(this);
-            retry.end();
-        }
-    }
     while (!blocks.empty()) {
         void *b = blocks.back();
         blocks.pop_back();
@@ -102,13 +107,16 @@ CommandList::~CommandList()
 }
 HRESULT WINAPI CommandList::Close()
 {
-    FLock l(dev->factory);
-    if (closed) return D2DERR_WRONG_STATE;
-    balance();
-    closed = true;
-    AddRef();   /* the target's reference may be the last one */
-    if (attached) rt_detach_list(attached);
-    HRESULT hr = error;
+    HRESULT hr;
+    {
+        FLock l(dev->factory);
+        if (closed) return D2DERR_WRONG_STATE;
+        balance();
+        closed = true;
+        AddRef();   /* the target's reference may be the last one */
+        if (attached) rt_detach_list(attached);
+        hr = error;
+    }
     Release();
     return hr;
 }

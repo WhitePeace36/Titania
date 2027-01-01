@@ -94,7 +94,7 @@ struct Effect final : PropsT<ID2D1Effect> {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return e->AddRef(); }
         ULONG WINAPI Release() override { return e->Release(); }
-        void WINAPI GetFactory(ID2D1Factory **f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return; *f = e->dev->factory; e->dev->factory->AddRef(); }
+        void WINAPI TT_NOSP GetFactory(ID2D1Factory **f) override { d2d_get_iface_ms(e->dev->factory, reinterpret_cast<void **>(f)); }
     } output;
     LONG refs = 1;
     Device *dev;

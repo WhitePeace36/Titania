@@ -10053,36 +10053,52 @@ class ScriptDispatchObj final : public IDispatchEx_ {
 
     ~ScriptDispatchObj()
     {
-        const void *self_key = static_cast<const void *>(static_cast<IDispatchEx_ *>(this));
+        pthread_mutex_destroy(&mu_);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ScriptDispatchObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        const void *self_key = static_cast<const void *>(static_cast<IDispatchEx_ *>(self));
         {
             LiveSdShard &sh = live_sd_shard(self_key);
             tt::ScopedWrLock lk(sh.lock);
             sh.set.erase(self_key);
         }
-        if (vbs_tracked_ && state_) {
-            pthread_mutex_lock(&state_->mu);
-            leave_live_locked(state_->vbs_live_instances);
-            pthread_mutex_unlock(&state_->mu);
+        if (self->vbs_tracked_ && self->state_) {
+            self->vbs_tracked_ = 0;
+            tt::ScopedLock lk(self->state_->mu);
+            self->leave_live_locked(self->state_->vbs_live_instances);
         }
-        if (js_tracked_ && state_) {
-            pthread_mutex_lock(&state_->mu);
-            leave_live_locked(state_->js_live_objects);
-            pthread_mutex_unlock(&state_->mu);
+        if (self->js_tracked_ && self->state_) {
+            self->js_tracked_ = 0;
+            tt::ScopedLock lk(self->state_->mu);
+            self->leave_live_locked(self->state_->js_live_objects);
         }
-        if (state_) state_->global_scope.clear_if(this);
-        std::vector<Prop> trash;
-        ComBox<ScriptDispatchObj> tp, te, tc, ta;
-        ComBox<IEnumVARIANT_> tev;
-        VarBox pv, ecv;
-        trash.swap(props_);
-        tp.swap(proto_);
-        te.swap(eval_scope_);
-        tc.swap(closure_scope_);
-        ta.swap(args_alias_);
-        tev.swap(enum_var_);
-        pv.swap(prim_val_);
-        ecv.swap(enum_cur_);
-        pthread_mutex_destroy(&mu_);
+        if (self->state_) self->state_->global_scope.clear_if(self);
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->props_.empty()) {
+            Prop &pr = self->props_.back();
+            if (VarHolder *vh = pr.val.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vh->release(); }
+            if (auto *fn = pr.prop_let_fn.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); fn->release(); }
+            if (auto *fn = pr.prop_set_fn.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); fn->release(); }
+            self->props_.pop_back();
+        }
+        if (auto *n = self->proto_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->eval_scope_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->closure_scope_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->args_alias_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (auto *n = self->enum_var_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); n->release(); }
+        if (VarHolder *vh = self->prim_val_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vh->release(); }
+        if (VarHolder *vh = self->enum_cur_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vh->release(); }
+        if (self->state_) {
+            std::shared_ptr<ScriptRuntimeState> st = std::move(self->state_);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            st.reset();
+        }
+        retry.end();
+        delete self;
     }
 
     int find_prop_locked(const std::u16string &nm, bool ci) const
@@ -11048,39 +11064,41 @@ public:
         }
         if (s_release_nested_ > 0) --s_release_nested_;
     }
+    [[gnu::noinline, gnu::cold]] static void release_zero(ScriptDispatchObj *self)
+    {
+        if (s_release_nested_ > 1 && tt_stack_ends(SCRIPT_STACK_KEEP)) {
+            __atomic_store_n(&self->refs_, 1, __ATOMIC_RELEASE);
+            self->next_waiting_ = s_release_waiting_;
+            s_release_waiting_ = self;
+            return;
+        }
+        tt::UnwindUndo nested_undo((void *)1, release_unwind);
+        s_release_nested_++;
+        bool alive = false;
+        if (__atomic_load_n(&self->vbs_tracked_, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&self->vbs_terminated_, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&self->refs_, 1, __ATOMIC_RELEASE);
+            self->run_vbs_terminate();
+            if (__atomic_sub_fetch(&self->refs_, 1, __ATOMIC_ACQ_REL) != 0) alive = true;
+        }
+        if (!alive) destroy(self);
+        nested_undo.back();
+        while (s_release_nested_ == 1 && s_release_waiting_) {
+            ScriptDispatchObj *o = s_release_waiting_;
+            s_release_waiting_ = o->next_waiting_;
+            o->next_waiting_ = nullptr;
+            o->Release();
+        }
+        nested_undo.back();
+        nested_undo.end();
+        if (s_release_nested_ > 0) --s_release_nested_;
+    }
     ULONG WINAPI Release() override
     {
         /* The end of an object ends those that only it has: a list of any length goes here one in the other. Near the end of the stack
          * the next one waits, with its last reference, for the outermost of these calls. */
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            if (s_release_nested_ > 1 && tt_stack_ends(SCRIPT_STACK_KEEP)) {
-                __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
-                next_waiting_ = s_release_waiting_;
-                s_release_waiting_ = this;
-                return 0;
-            }
-            tt::UnwindUndo nested_undo((void *)1, release_unwind);
-            s_release_nested_++;
-            bool alive = false;
-            if (__atomic_load_n(&vbs_tracked_, __ATOMIC_ACQUIRE) &&
-                !__atomic_load_n(&vbs_terminated_, __ATOMIC_ACQUIRE)) {
-                __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
-                run_vbs_terminate();
-                if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) != 0) alive = true;
-            }
-            if (!alive) delete this;
-            nested_undo.back();
-            while (s_release_nested_ == 1 && s_release_waiting_) {
-                ScriptDispatchObj *o = s_release_waiting_;
-                s_release_waiting_ = o->next_waiting_;
-                o->next_waiting_ = nullptr;
-                o->Release();
-            }
-            nested_undo.back();
-            nested_undo.end();
-            if (s_release_nested_ > 0) --s_release_nested_;
-        }
+        if (!r) TT_COM_COLD(release_zero(this));
         return (ULONG)r;
     }
 

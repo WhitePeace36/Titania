@@ -5619,10 +5619,25 @@ class DSOControlObj final : public IDSOControl {
     BOOL java_compat_ = FALSE;
     ~DSOControlObj()
     {
-        tt::ComBoxNode<IUnknown> *d = doc_;
-        doc_ = nullptr;
         pthread_mutex_destroy(&mu_);
-        if (d) d->release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DSOControlObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (auto *d = self->doc_) {
+            self->doc_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            d->release();
+        }
+        if (IUnknown *o = self->owner_.p) {
+            self->owner_.p = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt::com_release_safe(o);
+        }
+        retry.end();
+        delete self;
     }
 public:
     explicit DSOControlObj(IUnknown *doc_owner = nullptr)
@@ -5640,7 +5655,12 @@ public:
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }

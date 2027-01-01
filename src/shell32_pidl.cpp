@@ -11,6 +11,7 @@
 #include "util/try_alloc.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/istream_read.h"
 #include "util/unwind_undo.h"
@@ -2099,12 +2100,37 @@ class CIDLDataObject final : public tt::Com<CIDLDataObject, IDataObject_s32> {
             return *this;
         }
     };
+    LONG own_refs_ = 1;
     std::vector<Extra> extra_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     static void release_extra_resources(Extra &e)
     {
         if (e.unk) { auto *u = e.unk; e.unk = nullptr; u->release(); }
         if (e.gdi) { auto *g = e.gdi; e.gdi = nullptr; g->release(); }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<CIDLDataObject *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->extra_.empty()) {
+            Extra &e = self->extra_.back();
+            if (e.unk) {
+                auto *u = e.unk;
+                e.unk = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                u->release();
+            }
+            if (e.gdi) {
+                auto *g = e.gdi;
+                e.gdi = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                g->release();
+            }
+            self->extra_.pop_back();
+        }
+        retry.end();
+        delete self;
     }
 public:
     CIDLDataObject(std::vector<uint8_t> folder, std::vector<std::vector<uint8_t>> items)
@@ -2120,8 +2146,15 @@ public:
     }
     ~CIDLDataObject()
     {
-        for (Extra &e : extra_) release_extra_resources(e);
         pthread_mutex_destroy(&lock_);
+    }
+
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDataObject_s32 }); }

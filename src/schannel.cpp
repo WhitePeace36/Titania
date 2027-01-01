@@ -3527,6 +3527,13 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     const SecBuffer *tin = tin_i >= 0 ? &in_s.bufs[tin_i] : nullptr;
     std::vector<uint8_t> tok;
     bool tok_ok = copy_token(tin, tok);
+    /* H81-DLK-01: declare UnwindUndo before CtxLock (tt_nosuspend == 0) so tt_undo_grow never runs under lock. */
+    tt::UnwindUndo rev_undo((void *)nullptr, [](void *v) {
+        if (!v) return;
+        sch_ctx *x = (sch_ctx *)v;
+        { tt::PlainLock pl(x->lock); x->revoking = false; }
+        pthread_cond_broadcast(&x->rev_cond);
+    }, /*at_end=*/true);
     CtxLock l(c.get());
     size_t extra = 0;
     SECURITY_STATUS st = SEC_E_OK;
@@ -3604,12 +3611,6 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 if (e == SSL_ERROR_WANT_RETRY_VERIFY) {   /* schannel_verify_cb: the lists may take 15 s, nobody waits for the lock meanwhile */
                     const std::vector<std::string> ders = tt_tls_sent_certs(c->ssl);
                     const DWORD rev = c->revocation;
-                    tt::UnwindUndo rev_undo((void *)nullptr, [](void *v) {
-                        if (!v) return;
-                        sch_ctx *x = (sch_ctx *)v;
-                        { tt::PlainLock pl(x->lock); x->revoking = false; }
-                        pthread_cond_broadcast(&x->rev_cond);
-                    }, /*at_end=*/true);
                     c->revoking = true;
                     rev_undo.held(c.get());
                     l.unlock();

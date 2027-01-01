@@ -4562,6 +4562,7 @@ bool eval_com_condition(void *hnode, IUIAutomationCondition_ *cond, int depth)
 
 class ComCacheRequest final : public tt::Com<ComCacheRequest, IUIAutomationCacheRequest_> {
 public:
+    LONG own_refs_ = 1;
     mutable pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<int> props;
     std::vector<int> patterns;
@@ -4578,10 +4579,28 @@ public:
         : filter_(tt::ComBoxNode<IUIAutomationCondition_>::adopt(f)) {}
     ~ComCacheRequest()
     {
-        auto *old = filter_;
-        filter_ = nullptr;
         pthread_mutex_destroy(&mu_);
-        if (old) old->release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<ComCacheRequest *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (auto *old = self->filter_) {
+            self->filter_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            old->release();
+        }
+        retry.end();
+        delete self;
+    }
+
+    ULONG WINAPI __attribute__((no_stack_protector)) AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI __attribute__((no_stack_protector)) Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

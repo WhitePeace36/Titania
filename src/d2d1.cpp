@@ -652,9 +652,11 @@ bool Device::opacity_pipeline()
     if (ps_op && cb_op) return true;
     bool need_ps = !ps_op, need_cb = !cb_op;
     void *nps = nullptr, *ncb = nullptr;
-    tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
+    AddRef();
     {
         FUnlock unl(factory);
+        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this),
+                              [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
         tt::UnwindUndo ps_u(nullptr, d3d::rel_unwind), cb_u(nullptr, d3d::rel_unwind);
         if (need_ps) {
             if (SUCCEEDED(d3d::create_ps(dev, d2d1_ps_op, sizeof d2d1_ps_op, &nps)) && nps) ps_u.held(nps);
@@ -667,15 +669,32 @@ bool Device::opacity_pipeline()
         }
         cb_u.end();
         ps_u.end();
+        self_u.end();
     }
+    pin_release(static_cast<ID2D1Device7 *>(this));
     void *drop_ps = nullptr, *drop_cb = nullptr;
     if (nps) { if (!ps_op) ps_op = nps; else drop_ps = nps; }
     if (ncb) { if (!cb_op) cb_op = ncb; else drop_cb = ncb; }
     if (drop_ps || drop_cb) {
-        tt::UnwindUndo cb_ru(drop_cb, d3d::rel_unwind);
-        if (drop_ps) d3d::release(drop_ps);
-        cb_ru.end();
-        if (drop_cb) d3d::release(drop_cb);
+        size_t cnt = (drop_ps ? 1u : 0u) + (drop_cb ? 1u : 0u);
+        Factory *fl = t_flock_factory.get();
+        if (fl && tt::try_vec_grow(fl->dropped_faces, fl->dropped_faces.size() + cnt)) {
+            if (drop_ps) fl->dropped_faces.push_back(static_cast<tt::IUnknown *>(drop_ps));
+            if (drop_cb) fl->dropped_faces.push_back(static_cast<tt::IUnknown *>(drop_cb));
+        } else {
+            AddRef();
+            {
+                FUnlock unl(fl);
+                tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this),
+                                      [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
+                tt::UnwindUndo cb_ru(drop_cb, d3d::rel_unwind);
+                if (drop_ps) d3d::release(drop_ps);
+                cb_ru.end();
+                if (drop_cb) d3d::release(drop_cb);
+                self_u.end();
+            }
+            pin_release(static_cast<ID2D1Device7 *>(this));
+        }
     }
     return ps_op && cb_op;
 }
@@ -691,11 +710,15 @@ UINT Device::composite_blend(UINT32 mode)
     d3d::BLEND_DESC b = {};
     b.RenderTarget[0] = { TRUE, f[mode][0], f[mode][1], 1 /* ADD */, invert_mode ? (UINT)ZERO : f[mode][0], invert_mode ? (UINT)ONE : f[mode][1], 1, 0xf };
     void *nb = nullptr;
-    tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
+    AddRef();
     {
         FUnlock unl(factory);
+        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this),
+                              [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
         if (FAILED(d3d::create_blend(dev, &b, &nb))) nb = nullptr;
+        self_u.end();
     }
+    pin_release(static_cast<ID2D1Device7 *>(this));
     if (nb) { if (!blend[5 + mode]) blend[5 + mode] = nb; else d3d::release(nb); }
     return blend[5 + mode] ? (5 + mode) : 0;
 }
@@ -1006,15 +1029,41 @@ void WINAPI Device::FlushDeviceContexts(ID2D1Bitmap *)
     }
     d2d_drain_retired_batches();
 }
+/* H81-DLK-04: off-lock re-arming drain for Device::drop_cmds owners & retired mask textures. */
+struct DropDrain {
+    std::vector<tt::IUnknown *> owners;
+    std::vector<void *> retire;
+    size_t oi = 0, ri = 0;
+};
+static void drop_drain_run(void *p)
+{
+    auto *dr = static_cast<DropDrain *>(p);
+    if (!dr) return;
+    if (!tt_unwind_ending && (dr->oi < dr->owners.size() || dr->ri < dr->retire.size())) {
+        tt::UnwindUndo u(dr, drop_drain_run);
+        while (dr->oi < dr->owners.size()) {
+            tt::IUnknown *o = dr->owners[dr->oi++];
+            if (o) tt::com_release_safe(o);
+        }
+        while (dr->ri < dr->retire.size()) {
+            void *r = dr->retire[dr->ri++];
+            if (r) d3d::release(r);
+        }
+        u.end();
+    }
+    delete dr;
+}
 void Device::submit()
 {
     bool need_drain = false;
+    std::vector<tt::IUnknown *> drop_owners;
+    std::vector<void *> drop_retire;
     {
         FLock l(factory);
         fx_work = 0;
         fx_bytes = 0;
         if (batch_oom) {
-            drop_cmds();
+            drop_cmds(drop_owners, drop_retire);
             tt::ScopedLock ql(q_mu);
             need_drain = (submit_head != nullptr || active_submits > 0);
         } else if (!cmds.empty()) {
@@ -1030,7 +1079,7 @@ void Device::submit()
             }
             if (!b) b = new (std::nothrow) SubmitBatch();
             if (!b) {
-                drop_cmds();
+                drop_cmds(drop_owners, drop_retire);
             } else {
                 b->cmds.swap(cmds);
                 b->data.swap(data);
@@ -1053,15 +1102,27 @@ void Device::submit()
             need_drain = (submit_head != nullptr || active_submits > 0);
         }
     }
-    if (!need_drain) {
+    if (!need_drain && drop_owners.empty() && drop_retire.empty()) {
         d2d_drain_retired_batches();
         return;
     }
-    tt::SelfPin<ID2D1Device7> dev_pin(static_cast<ID2D1Device7 *>(this));
+    AddRef();
     {
         FUnlock unl(factory);
+        tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(this),
+                             [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
+        if (__builtin_expect(!drop_owners.empty() || !drop_retire.empty(), 0)) {
+            if (auto *dr = new (std::nothrow) DropDrain()) {
+                dr->owners.swap(drop_owners);
+                dr->retire.swap(drop_retire);
+                drop_drain_run(dr);
+            } else {
+                for (tt::IUnknown *o : drop_owners) if (o) tt::com_release_safe(o);
+                for (void *r : drop_retire) if (r) d3d::release(r);
+            }
+        }
         d2d_drain_retired_batches();
-        for (;;) {
+        for (; need_drain;) {
             SubmitBatch *b = nullptr;
             tt::UnwindUndo bu(nullptr, submit_batch_cleanup);
             tt::UnwindUndo bu_end(nullptr, submit_batch_retire_at_end, /*at_end=*/true);
@@ -1157,7 +1218,9 @@ void Device::submit()
             }
             submit_batch_cleanup_handoff(b, &bu_end, &bu);
         }
+        dev_u.end();
     }
+    pin_release(static_cast<ID2D1Device7 *>(this));
 }
 void *Device::sampler(bool linear, UINT ex, UINT ey)
 {
@@ -1166,11 +1229,15 @@ void *Device::sampler(bool linear, UINT ex, UINT ey)
     static const UINT addr[4] = { 3 /* CLAMP */, 1 /* WRAP */, 2 /* MIRROR */, 4 /* BORDER */ };
     d3d::SAMPLER_DESC d = { linear ? 0x15u : 0u, addr[ex], addr[ey], 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 0 };
     void *ns = nullptr;
-    tt::SelfPin<ID2D1Device7> self_pin(static_cast<ID2D1Device7 *>(this));
+    AddRef();
     {
         FUnlock unl(factory);
+        tt::UnwindUndo self_u(static_cast<ID2D1Device7 *>(this),
+                              [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
         if (FAILED(d3d::create_sampler(dev, &d, &ns))) ns = nullptr;
+        self_u.end();
     }
+    pin_release(static_cast<ID2D1Device7 *>(this));
     if (ns) { if (!samplers[linear][ex][ey]) samplers[linear][ex][ey] = ns; else d3d::release(ns); }
     return samplers[linear][ex][ey];
 }

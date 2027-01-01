@@ -517,7 +517,7 @@ struct RT {
     }
     void set_list(CommandList *l)
     {
-        if (CommandList *old = swap_list(l)) old->Release();
+        if (CommandList *old = swap_list(l)) pin_release(static_cast<ID2D1CommandList *>(old));
     }
     void sync_list() { list->sync({ aa, blend, unit, text_aa, tag1, tag2, xf, params.get() }); }
     /* the commands recorded next draw into this target */
@@ -938,10 +938,11 @@ struct RT {
                 d3d::SUBRESOURCE_DATA init = { mkb.v->data(), (UINT)mk.w, 0 };
                 Device *d = dev;
                 d->AddRef();
-                tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
                 bool ok = false;
                 {
                     FUnlock unl(factory);
+                    tt::UnwindUndo dev_u(static_cast<ID2D1Device7 *>(d),
+                                         [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
                     tt::UnwindUndo tex_u(nullptr, d3d::rel_unwind);
                     if (SUCCEEDED(d3d::create_tex2d(d->dev, &td, &init, &slot.tex)) && slot.tex) {
                         tex_u.held(slot.tex);
@@ -954,20 +955,39 @@ struct RT {
                             slot.tex = slot.srv = nullptr;
                         }
                     }
+                    dev_u.end();
                 }
-                dev_u.end();
-                d->Release();
+                pin_release(static_cast<ID2D1Device7 *>(d));
                 if (!ok) return false;
                 slot.x0 = mk.x0; slot.y0 = mk.y0; slot.w = mk.w; slot.h = mk.h;
                 auto ex = dev->masks.find(k);
                 if (ex != dev->masks.end()) {
                     if (!ex->second.seen && !ex->second.big) {
-                        tt::UnwindUndo tex_ru(slot.tex, d3d::rel_unwind);
-                        d3d::release(slot.srv);
-                        tex_ru.end();
-                        d3d::release(slot.tex);
                         dev->lru.splice(dev->lru.end(), dev->lru, ex->second.pos);
-                        return draw_slot(ex->second, ix, iy, b, opacity_brush);
+                        MaskSlot use = ex->second;
+                        /* H81-DLK-04: never call guest D3D11 Release or construct UnwindUndo under FLock. */
+                        Factory *fl = t_flock_factory.get();
+                        if (fl && tt::try_vec_grow(fl->dropped_faces, fl->dropped_faces.size() + 2u)) {
+                            fl->dropped_faces.push_back(static_cast<tt::IUnknown *>(slot.srv));
+                            fl->dropped_faces.push_back(static_cast<tt::IUnknown *>(slot.tex));
+                        } else {
+                            d->AddRef();
+                            {
+                                FUnlock unl(fl);
+                                tt::UnwindUndo dev_ru(static_cast<ID2D1Device7 *>(d),
+                                                      [](void *p) { if (p && !tt_unwind_ending) static_cast<ID2D1Device7 *>(p)->Release(); });
+                                tt::UnwindUndo tex_ru(slot.tex, d3d::rel_unwind);
+                                d3d::release(slot.srv);
+                                tex_ru.end();
+                                d3d::release(slot.tex);
+                                dev_ru.end();
+                            }
+                            pin_release(static_cast<ID2D1Device7 *>(d));
+                            auto ex2 = dev->masks.find(k);
+                            if (ex2 == dev->masks.end() || ex2->second.seen || ex2->second.big) return false;
+                            use = ex2->second;
+                        }
+                        return draw_slot(use, ix, iy, b, opacity_brush);
                     }
                     dev->mask_erase(ex);
                 }

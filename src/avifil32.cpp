@@ -3870,14 +3870,23 @@ public:
 
     ~EditableStreamImpl()
     {
-        EditSegVec to_release;
-        {
-            tt::ScopedLock lk(mutex_);
-            to_release.swap(segs_);
-        }
-        release_segs(to_release);
         pthread_mutex_destroy(&mutex_);
         __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
+    }
+
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<EditableStreamImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->segs_.empty()) {
+            tt::ComBoxNode<IAVIStream_> *src = self->segs_.back().src;
+            self->segs_.truncate(self->segs_.size() - 1);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (src) src->unpin();
+        }
+        retry.end();
+        delete self;
     }
 
     HRESULT init_from_source(IAVIStream_ *src)
@@ -3966,7 +3975,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 
