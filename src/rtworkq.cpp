@@ -175,7 +175,7 @@ static uint32_t g_ar_secret_ready = 0;
 static pthread_mutex_t g_ar_secret_mu = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI __attribute__((noinline, cold)) const ArSecret *ar_secret_init_cold(void)
 {
-    tt::ScopedLock l(g_ar_secret_mu);
+    tt::SysvScopedLock l(g_ar_secret_mu);
     if (!__atomic_load_n(&g_ar_secret_ready, __ATOMIC_RELAXED)) {
         ArSecret r = { 0x9e3779b97f4a7c15ull, 0xbf58476d1ce4e5b9ull };
         uint64_t rnd[2] = {};
@@ -340,7 +340,7 @@ struct NodePool {
     {
         T *p = nullptr;
         {
-            tt::ScopedLock l(m);
+            tt::SysvScopedLock l(m);
             if (head) {
                 p = head;
                 head = p->free_next;
@@ -354,7 +354,7 @@ struct NodePool {
     {
         if (!p) return;
         {
-            tt::ScopedLock l(m);
+            tt::SysvScopedLock l(m);
             if (cnt < Cap) {
                 p->free_next = head;
                 head = p;
@@ -368,7 +368,7 @@ struct NodePool {
     {
         T *h = nullptr;
         {
-            tt::ScopedLock l(m);
+            tt::SysvScopedLock l(m);
             h = head;
             head = nullptr;
             cnt = 0;
@@ -654,7 +654,7 @@ public:
         if (!op) return nullptr;
         bool ok = false;
         {
-            tt::ScopedLock l(mmcss_op_live_lock);
+            tt::SysvScopedLock l(mmcss_op_live_lock);
             if (tt::try_hash_insert_probe(live_mmcss_ops)) {
                 live_mmcss_ops.insert(static_cast<tt::IUnknown *>(op));
                 ok = true;
@@ -665,7 +665,7 @@ public:
     }
     void unreg()
     {
-        tt::ScopedLock l(mmcss_op_live_lock);
+        tt::SysvScopedLock l(mmcss_op_live_lock);
         live_mmcss_ops.erase(static_cast<tt::IUnknown *>(this));
     }
     ~MmcssOp() { unreg(); }
@@ -701,7 +701,7 @@ public:
 MmcssOp *acquire_own_mmcss_op(tt::IUnknown *obj)
 {
     if (!obj) return nullptr;
-    tt::ScopedLock l(mmcss_op_live_lock);
+    tt::SysvScopedLock l(mmcss_op_live_lock);
     if (!live_mmcss_ops.count(obj)) return nullptr;
     MmcssOp *op = static_cast<MmcssOp *>(obj);
     return op->try_addref() ? op : nullptr;
@@ -911,7 +911,7 @@ static uint32_t g_w32_ready = 0;
 static pthread_mutex_t g_w32_mu = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI __attribute__((noinline, cold)) const Win32 *w32_init_cold(void)
 {
-    tt::ScopedLock l(g_w32_mu);
+    tt::SysvScopedLock l(g_w32_mu);
     if (!__atomic_load_n(&g_w32_ready, __ATOMIC_RELAXED)) {
         g_w32_val = {
             (decltype(Win32::CreateEventW))RTWQ_CACHED_BUILTIN("kernel32", "CreateEventW"),
@@ -1449,7 +1449,7 @@ class SerialStepCallback final : public IMFAsyncCallback_ {
             tt::UnwindUndo q_u(nullptr, [](void *p) { if (p) unref_queue((UserQueue *)p); });
             tt::UnwindUndo q_hu(nullptr, [](void *p) { if (p && tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
             {
-                tt::ScopedLock l(sq->m);
+                tt::SysvScopedLock l(sq->m);
                 sq->draining = false;
                 if (sq->dead) pthread_cond_broadcast(&sq->idle);
                 q_u.held(sq);
@@ -1581,7 +1581,7 @@ public:
         }, true);
         bool dead, pushed = false;
         {
-            tt::ScopedLock l(sq_->m);
+            tt::SysvScopedLock l(sq_->m);
             dead = sq_->dead;
             if (!dead) {
                 sq_->running++;
@@ -1778,7 +1778,7 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
     tt_undo_left_below();
     bool last = false;
     {
-        tt::ScopedLock l(q->m);
+        tt::SysvScopedLock l(q->m);
         while (q->running > count_skippable_runners_locked(q->runners) && !tt_process_is_shutting_down())
             tt::cond_wait_answering(&q->idle, &q->m);
         q_host_undo.end();
@@ -1887,7 +1887,7 @@ static uint32_t g_tp_ready = 0;
 static pthread_mutex_t g_tp_mu = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI __attribute__((noinline, cold)) const Tp *tp_init_cold(void)
 {
-    tt::ScopedLock l(g_tp_mu);
+    tt::SysvScopedLock l(g_tp_mu);
     if (!__atomic_load_n(&g_tp_ready, __ATOMIC_RELAXED)) {
         g_tp_val = {
             (decltype(Tp::create_timer))RTWQ_CACHED_BUILTIN("kernel32", "CreateThreadpoolTimer"),
@@ -1920,7 +1920,7 @@ DWORD alloc_timed_seq(void)
 
 bool take_item(TimedItem *it)
 {
-    tt::ScopedLock l(timed_lock);
+    tt::SysvScopedLock l(timed_lock);
     for (size_t i = 0; i < timed_items.size(); i++)
         if (timed_items[i] == it) { timed_items[i] = timed_items.back(); timed_items.pop_back(); return true; }
     return false;
@@ -2114,7 +2114,7 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
     tp().disassociate(inst);
     bool pushed = false;
     {
-        tt::ScopedLock l(timed_lock);
+        tt::SysvScopedLock l(timed_lock);
         pushed = runner_push_locked(active_periodic_runners, run_id, my_fid, my_tid);
         if (pushed) active_undo.held((void *)run_id);
     }
@@ -2148,7 +2148,7 @@ WINAPI void periodic_cb(void *inst, void *ctx, void *)
         if (com_ok) { com_undo.end(); rtwq_com_mta_leave((void *)1); }
     }
     if (pushed) {
-        tt::ScopedLock l(timed_lock);
+        tt::SysvScopedLock l(timed_lock);
         runner_pop_locked(active_periodic_runners, run_id);
         active_undo.held((void *)(uintptr_t)1u);
     }
@@ -2191,7 +2191,7 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
 {
     TimedItem *it = nullptr;
     {
-        tt::ScopedLock l(timed_lock);
+        tt::SysvScopedLock l(timed_lock);
         for (size_t i = 0; i < timed_items.size(); i++)
             if (match(timed_items[i], key)) { it = timed_items[i]; timed_items[i] = timed_items.back(); timed_items.pop_back(); break; }
     }
@@ -2232,7 +2232,7 @@ void cancel_all_timed_items(void)
         tt::Box<std::vector<TimedItem *>, drop_all_timed_items> all;
         if (all) {
             {
-                tt::ScopedLock l(timed_lock);
+                tt::SysvScopedLock l(timed_lock);
                 all->swap(timed_items);
             }
             drop_all_timed_items(all.p);
@@ -2240,7 +2240,7 @@ void cancel_all_timed_items(void)
             for (;;) {
                 TimedItem *it = nullptr;
                 {
-                    tt::ScopedLock l(timed_lock);
+                    tt::SysvScopedLock l(timed_lock);
                     if (timed_items.empty()) break;
                     it = timed_items.back();
                     timed_items.pop_back();
@@ -2254,7 +2254,7 @@ void cancel_all_timed_items(void)
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
     tt_undo_left_below();
     tt::UnwindUndo pw_undo(nullptr, [](void *p) { if (p) __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST); }, true);
-    tt::ScopedLock l(timed_lock);
+    tt::SysvScopedLock l(timed_lock);
     __atomic_add_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST);
     pw_undo.held((void *)1);
     while (__atomic_load_n(&active_periodic, __ATOMIC_SEQ_CST) > count_skippable_runners_locked(active_periodic_runners) && !tt_process_is_shutting_down())
@@ -2277,7 +2277,7 @@ DWORD next_deadline_seq = 1;
 bool valid_queue_id(DWORD queue)
 {
     if (queue <= 7) return true;
-    tt::ScopedRdLock l(queues_lock);
+    tt::SysvScopedRdLock l(queues_lock);
     return find_queue_locked(queue) != nullptr;
 }
 
@@ -2337,7 +2337,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_startup(void)
         tt_mutex_unlock_plain(&platform_lock_m);
     }, true);
     {
-        tt::ScopedLock l(platform_lock_m);
+        tt::SysvScopedLock l(platform_lock_m);
         if (!in_platform_transition.get()) {
             pid_t me = tt_current()->tid;
             while (platform_shutting_down && !tt_process_is_shutting_down()) {
@@ -2382,7 +2382,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_startup(void)
         tr_undo.back();
         in_platform_transition.set(prev_tr);
         if (set_starting) {
-            tt::ScopedLock l(platform_lock_m);
+            tt::SysvScopedLock l(platform_lock_m);
             platform_starting_up = false;
             platform_start_tid = 0;
             pthread_cond_broadcast(&platform_cv);
@@ -2407,7 +2407,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
         tt_mutex_unlock_plain(&platform_lock_m);
     }, true);
     {
-        tt::ScopedLock l(platform_lock_m);
+        tt::SysvScopedLock l(platform_lock_m);
         if (!in_platform_transition.get()) {
             pid_t me = tt_current()->tid;
             while ((platform_shutting_down || (platform_starting_up && startup_count == 1)) && !tt_process_is_shutting_down()) {
@@ -2458,13 +2458,13 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
         }
         bool still_down = false;
         {
-            tt::ScopedLock l(platform_lock_m);
+            tt::SysvScopedLock l(platform_lock_m);
             still_down = (startup_count == 0);
         }
         if (still_down) {
             cancel_all_timed_items();
             {
-                tt::ScopedLock al(aux_lock);
+                tt::SysvScopedLock al(aux_lock);
                 join_entries.clear();
                 deadline_entries.clear();
             }
@@ -2472,7 +2472,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
                 tt::Box<std::vector<UserQueue *>, destroy_remaining_queues> remaining;
                 bool batched = false;
                 {
-                    tt::ScopedWrLock l(queues_lock);
+                    tt::SysvScopedWrLock l(queues_lock);
                     size_t n = user_queues.size();
                     if (remaining && (!n || tt::try_vec_grow(*remaining, n))) {
                         for (auto &kv : user_queues) remaining->push_back(kv.second);
@@ -2493,7 +2493,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
                     for (;;) {
                         UserQueue *q = nullptr;
                         {
-                            tt::ScopedWrLock l(queues_lock);
+                            tt::SysvScopedWrLock l(queues_lock);
                             if (user_queues.empty()) break;
                             auto it = user_queues.begin();
                             q = it->second;
@@ -2522,7 +2522,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_shutdown(void)
         tr_undo.back();
         in_platform_transition.set(prev_tr);
         if (set_shutting) {
-            tt::ScopedLock l(platform_lock_m);
+            tt::SysvScopedLock l(platform_lock_m);
             platform_shutting_down = false;
             platform_shut_tid = 0;
             pthread_cond_broadcast(&platform_cv);
@@ -2715,7 +2715,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_lock_shared_work_queue(const WC
     if (!mmcss && taskid) { free(cls); return E_INVALIDARG; }
     DWORD id = 0;
     {
-        tt::ScopedWrLock l(queues_lock);
+        tt::SysvScopedWrLock l(queues_lock);
         for (auto &kv : user_queues) {
             UserQueue *q = kv.second;
             if (!q->is_shared || q->shared_priority != priority || !wcs_ieq(q->shared_class, cls)) continue;
@@ -2837,7 +2837,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_put_waiting_work_item(HANDLE ev
         if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
     }
     {
-        tt::ScopedLock l(timed_lock);
+        tt::SysvScopedLock l(timed_lock);
         if (!platform_active()) {
             l.unlock();
             if (it->tp) tp().close_wait(it->tp);
@@ -2881,7 +2881,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_add_periodic_callback(RTWQPERIO
     if (!it->tp) { it->mem_refs = 1; release_periodic(it); return E_OUTOFMEMORY; }
     LONGLONG due = -10 * 10000;
     {
-        tt::ScopedLock l(timed_lock);
+        tt::SysvScopedLock l(timed_lock);
         if (!platform_active()) {
             l.unlock();
             tp().close_timer(it->tp);
@@ -2921,7 +2921,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_join_work_queue(DWORD queue, HA
     HANDLE tok = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(aux_lock);
+        tt::SysvScopedLock l(aux_lock);
         if (!tt::try_vec_grow(join_entries, join_entries.size() + 1)) {
             oom = true;
         } else {
@@ -2936,7 +2936,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_join_work_queue(DWORD queue, HA
     if (!tt_poke(cookie, tok)) {
         bool removed = false;
         {
-            tt::ScopedLock l(aux_lock);
+            tt::SysvScopedLock l(aux_lock);
             for (size_t i = join_entries.size(); i-- > 0;) {
                 if (join_entries[i].cookie == tok && join_entries[i].queue == queue) {
                     join_entries[i] = join_entries.back();
@@ -2959,7 +2959,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_unjoin_work_queue(DWORD queue, 
     if (!valid_queue_id(queue)) return queue < 0x10000u ? RTWQ_E_NOT_FOUND : RTWQ_E_INVALID_WORKQUEUE;
     bool found = false;
     {
-        tt::ScopedLock l(aux_lock);
+        tt::SysvScopedLock l(aux_lock);
         for (size_t i = 0; i < join_entries.size(); i++) {
             if (join_entries[i].queue == queue && join_entries[i].cookie == cookie) {
                 join_entries[i] = join_entries.back();
@@ -2980,7 +2980,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_get_work_queue_mmcss_class(DWOR
     if (!length) return E_POINTER;
     WCHAR tmp[MMCSS_CLASS_MAX];
     {
-        tt::ScopedRdLock l(queues_lock);
+        tt::SysvScopedRdLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, true);
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
         copy_wstr_trunc(tmp, MMCSS_CLASS_MAX, info->cls);
@@ -3173,7 +3173,7 @@ WINAPI TT_NOSP __attribute__((noinline)) HRESULT tt_rtwq_register_platform_with_
 
 WINAPI __attribute__((noinline)) HRESULT tt_rtwq_unregister_platform_from_mmcss(void)
 {
-    tt::ScopedWrLock l(queues_lock);
+    tt::SysvScopedWrLock l(queues_lock);
     if (platform_mmcss_refs <= 0) return (HRESULT)0xC00D36B6u; /* MF_E_NOT_INITIALIZED */
     if (--platform_mmcss_refs > 0) return platform_active() ? S_OK : RTWQ_E_SHUTDOWN;
     platform_mmcss = {};
@@ -3222,7 +3222,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_set_deadline(DWORD queue_id, LO
 WINAPI __attribute__((noinline)) HRESULT tt_rtwq_cancel_deadline(HANDLE request)
 {
     if (!request) return E_INVALIDARG;
-    tt::ScopedLock l(aux_lock);
+    tt::SysvScopedLock l(aux_lock);
     for (size_t i = 0; i < deadline_entries.size(); i++) {
         if (deadline_entries[i].handle == request) {
             deadline_entries[i] = deadline_entries.back();
@@ -3251,7 +3251,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_register_platform_events(IRtwqP
 {
     if (!events) return E_POINTER;
     {
-        tt::ScopedLock l(platform_lock_m);
+        tt::SysvScopedLock l(platform_lock_m);
         if (startup_count > 0) return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED: platform already started */
     }
     if (!tt_probe_com_slots(events, { 1, 2, 3, 4, 5 }, false)) return E_INVALIDARG;
@@ -3261,7 +3261,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_register_platform_events(IRtwqP
     bool started = false;
     bool oom = false;
     {
-        tt::ScopedLock l(platform_lock_m);
+        tt::SysvScopedLock l(platform_lock_m);
         if (startup_count > 0) {
             started = true;
         } else {
@@ -3283,7 +3283,7 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_unregister_platform_events(IRtw
     if (!events) return E_POINTER;
     PlatformEvBox *drop = nullptr;
     {
-        tt::ScopedLock l(platform_lock_m);
+        tt::SysvScopedLock l(platform_lock_m);
         for (size_t i = 0; i < platform_events.size(); i++) {
             if (platform_events[i]->ptr == events) {
                 drop = platform_events[i];

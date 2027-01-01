@@ -27,6 +27,7 @@
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/stack_sizes.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
@@ -2223,10 +2224,11 @@ static WINAPI __attribute__((noinline, cold)) void timer_cancel_queued_ms(item_o
 /* set (SetThreadpoolTimer, a cancelling wait): cancels what was set before, an expiry too whose callback has not begun. -> whether there was
  * something to cancel (sweep404 cancel.*, race.*, fired.*): TRUE to one of several callers, and never followed by that callback (SHE-2); a
  * one-shot timer has nothing from the start of its callback on (SHE-3), a periodic one always. Null: the callback on its way still comes */
-static void timer_arm_sysv(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
+template <class LockT>
+static __attribute__((always_inline)) inline void timer_arm_impl(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
 {
     uint64_t cancel_gen = 0;
-    tt_mutex_lock_ms(&t_lock);
+    LockT l(t_lock);
     if (set) {
         uint64_t cur = __atomic_load_n(&t->owner->due_gen, __ATOMIC_ACQUIRE);
         bool due = false;
@@ -2243,7 +2245,7 @@ static void timer_arm_sysv(timer_entry *t, int64_t due_ns, DWORD period, bool ar
     if (!armed || t->dead) {
         t->armed = false; __atomic_store_n(&t->is_set, false, __ATOMIC_RELEASE); t->due_ft = 0;
         if (t->heap_idx >= 0) theap_remove(timers, t);
-        tt_mutex_unlock_ms(&t_lock);
+        l.unlock();
         if (__builtin_expect(cancel_gen != 0, 0)) {
             /* Drop t_lock before jobs_remove (PH1-ION-08): cancel_gen bounds removal to pre-cancel expiries. */
             timer_cancel_queued_ms(t->owner, cancel_gen);
@@ -2264,16 +2266,20 @@ static void timer_arm_sysv(timer_entry *t, int64_t due_ns, DWORD period, bool ar
         ok = false;
     }
     bool wake = ok && !timers.empty() && timers[0]->due_ns < old_root;
-    tt_mutex_unlock_ms(&t_lock);
+    l.unlock();
     if (wake) pthread_cond_signal(&t_cond);
     if (__builtin_expect(cancel_gen != 0, 0))
         timer_cancel_queued_ms(t->owner, cancel_gen);
+}
+static void timer_arm_sysv(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
+{
+    timer_arm_impl<tt::SysvScopedLock>(t, due_ns, period, armed, due_ft, set);
 }
 /* false: no thread can be made (bug: it was taken for started, and no pool timer of the process fired from then on) */
 bool timer_thread_start(void)
 {
     if (__atomic_load_n(&timer_thread_started, __ATOMIC_ACQUIRE)) return true;
-    tt::ScopedLock l(t_lock);
+    tt::SysvScopedLock l(t_lock);
     if (!timer_thread_started) {
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         __atomic_store_n(&timer_thread_started, !pthread_create(&th, &a, timer_main, nullptr), __ATOMIC_RELEASE); pthread_attr_destroy(&a);
@@ -2443,7 +2449,7 @@ typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
 /* a waiter with waits, or with handles of waits given up meanwhile, whose thread could not be made: marked started, for waiter_start */
 waiter *waiter_unstarted(void)
 {
-    tt::ScopedLock l(wq_lock);
+    tt::SysvScopedLock l(wq_lock);
     if (waiters) for (waiter *t : *waiters) if (!t->started && !t->spawning && (t->n || !t->stale.empty() || t->stale_head)) { t->started = true; return t; }
     return nullptr;
 }
@@ -2732,7 +2738,7 @@ void waiter_start(waiter *t, tt::UnwindUndo *ext_su)
     }
     if (th) return;
     {
-        tt::ScopedLock l(wq_lock);
+        tt::SysvScopedLock l(wq_lock);
         su->end();
         t->started = false;
     }
@@ -3005,7 +3011,7 @@ void tt_tp_tick(void)
     int64_t now = pool_now_ns();
     if (now - __atomic_load_n(&last, __ATOMIC_RELAXED) < INJECT_NS / 2) return;
     __atomic_store_n(&last, now, __ATOMIC_RELAXED);
-    tt::ScopedLock l(pools_lock);
+    tt::SysvScopedLock l(pools_lock);
     if (!inject_round(true)) { tp_test_hold(100); __atomic_store_n(&tt_tp_starved, false, __ATOMIC_RELEASE); }
 }
 
@@ -3178,7 +3184,7 @@ struct SimplePairPool {
                 tt_mutex_unlock_plain(&mu);
             }
         } else {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (head) { p = head; head = p->free_next; cnt--; }
         }
         return p ? p : (simple_pair *)malloc(sizeof *p);
@@ -3195,7 +3201,7 @@ struct SimplePairPool {
             return;
         }
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (cnt < CAP) { p->free_next = head; head = p; cnt++; return; }
         }
         free(p);
@@ -3542,7 +3548,7 @@ static WINAPI TT_NOSP tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, v
 static WINAPI BOOL tt_IsThreadpoolTimerSet(tp_timer *t);
 static WINAPI __attribute__((noinline)) void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0, bool *set = nullptr)
 {
-    timer_arm_sysv(t, due_ns, period, armed, due_ft, set);
+    timer_arm_impl<tt::ScopedLock>(t, due_ns, period, armed, due_ft, set);
 }
 static WINAPI __attribute__((noinline)) BOOL set_timer_ex_pinned_ms(tp_timer *t, bool has_due, bool due_ok, int64_t at, DWORD period)
 {
@@ -3871,7 +3877,7 @@ struct LegacyIoPool {
                 tt_mutex_unlock_plain(&mu);
             }
         } else {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (head) { p = head; head = p->free_next; cnt--; }
         }
         if (!p) p = new (std::nothrow) legacy_io_packet{};
@@ -3890,7 +3896,7 @@ struct LegacyIoPool {
             return;
         }
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (cnt < CAP) { p->free_next = head; head = p; cnt++; return; }
         }
         delete p;
@@ -4743,7 +4749,7 @@ static tp_pool *timer_thread_pool(void)
         p->max = 1;
         tp_reg(p, TP_KIND_POOL);
         {
-            tt::ScopedLock l(pools_lock);
+            tt::SysvScopedLock l(pools_lock);
             if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
             if (live_pools && tt::try_vec_grow(*live_pools, live_pools->size() + 1u)) live_pools->push_back(p);
         }

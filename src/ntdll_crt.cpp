@@ -194,18 +194,24 @@ static CDECL TT_NOSP char *tt__strupr(char *s)
     for (char *p = s; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32;
     return s;
 }
-static CDECL int tt__strlwr_s(char *s, size_t len)
+static CDECL TT_NOSP int tt__strlwr_s(char *s, size_t len)
 {
+    TT_LEAF();
     if (!s) return 22;
-    if (strnlen(s, len) == len) { *s = 0; return 22; }
-    tt__strlwr(s);
+    size_t n = 0;
+    while (n < len && s[n]) n++;
+    if (n == len) { *s = 0; return 22; }
+    for (size_t i = 0; i < n; i++) if (s[i] >= 'A' && s[i] <= 'Z') s[i] += 32;
     return 0;
 }
-static CDECL int tt__strupr_s(char *s, size_t len)
+static CDECL TT_NOSP int tt__strupr_s(char *s, size_t len)
 {
+    TT_LEAF();
     if (!s) return 22;
-    if (strnlen(s, len) == len) { *s = 0; return 22; }
-    tt__strupr(s);
+    size_t n = 0;
+    while (n < len && s[n]) n++;
+    if (n == len) { *s = 0; return 22; }
+    for (size_t i = 0; i < n; i++) if (s[i] >= 'a' && s[i] <= 'z') s[i] -= 32;
     return 0;
 }
 

@@ -741,7 +741,7 @@ void *async_rpc_reactor_main(void *arg)
 
         if (woke) {
             uint64_t v = 0;
-            while (read(r->wake_efd, &v, sizeof(v)) > 0) {}
+            while (read(r->wake_efd, &v, sizeof(v)) < 0 && errno == EINTR) {}
             __atomic_store_n(&r->kicked, 0u, __ATOMIC_SEQ_CST);
 
             AsyncCall *added = nullptr;

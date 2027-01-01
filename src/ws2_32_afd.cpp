@@ -24,6 +24,7 @@
 #include "util/open_eintr.h"
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include "nt_due.h"
 #include "nt_io.h"
@@ -414,18 +415,18 @@ static void detach_poll(afd_poll *p)
     }
     if (!p->owner_detached) {
         afd_owner_shard &sh = owner_shards[owner_shard_idx(p->owner)];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         owner_unlink_locked(sh, p);
         p->owner_detached = true;
     }
     if (p->cancel_on_exit && !p->issuer_detached) {
         afd_issuer_shard &sh = issuer_shards[issuer_shard_idx(p->issuer)];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         issuer_unlink_locked(sh, p);
         p->issuer_detached = true;
     }
     if (p->deadline && !p->timer_detached) {
-        tt::ScopedLock l(timer_lock);
+        tt::SysvScopedLock l(timer_lock);
         timed_erase_locked(p);
         p->timer_detached = true;
     }
@@ -438,7 +439,7 @@ static size_t afd_poll_pool_n = 0;
 static afd_poll *afd_poll_alloc()
 {
     {
-        tt::ScopedLock l(afd_pool_lock);
+        tt::SysvScopedLock l(afd_pool_lock);
         if (afd_poll_pool) {
             afd_poll *p = afd_poll_pool;
             afd_poll_pool = p->owner_next;
@@ -452,7 +453,7 @@ static void afd_poll_recycle(afd_poll *p)
 {
     afd_poll *to_free = p;
     {
-        tt::ScopedLock l(afd_pool_lock);
+        tt::SysvScopedLock l(afd_pool_lock);
         if (afd_poll_pool_n < AFD_POOL_MAX) {
             p->owner_next = afd_poll_pool;
             afd_poll_pool = p;
@@ -604,7 +605,7 @@ int64_t tt_ws2::afd_timeouts_ns(std::vector<afd_poll *> &out)
         uint64_t d = next - now;
         return d > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)d;
     }
-    tt::ScopedLock l(timer_lock);
+    tt::SysvScopedLock l(timer_lock);
     bool oom = false;
     while (!timed_heap.empty() && timed_heap[0]->deadline <= now) {
         if (!tt::try_vec_grow(out, out.size() + 1u)) { oom = true; break; }
@@ -635,7 +636,7 @@ void tt_afd_thread_exit(uint64_t issuer_serial)
     }
     afd_poll *out_head = nullptr;
     {
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         size_t b = issuer_bucket_idx(issuer_serial);
         for (afd_poll *p = sh.buckets[b], *nx; p; p = nx) {
             nx = p->issuer_next;
@@ -655,7 +656,7 @@ static void afd_cancel_owner(tt_object *o, void *ov, tt_thread *only, afd_poll *
 {
     afd_owner_shard &sh = owner_shards[owner_shard_idx(o)];
     if (!__atomic_load_n(&sh.count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(sh.m);
+    tt::SysvScopedLock l(sh.m);
     size_t b = owner_bucket_idx(o);
     for (afd_poll *p = sh.buckets[b], *nx; p; p = nx) {
         nx = p->owner_next;
@@ -739,7 +740,7 @@ static afd_probe_batch *afd_probe_alloc(ULONG count)
 {
     if (count <= AFD_PROBE_POOL_ITEMS) {
         {
-            tt::ScopedLock l(afd_pool_lock);
+            tt::SysvScopedLock l(afd_pool_lock);
             if (afd_probe_pool) {
                 afd_probe_batch *b = afd_probe_pool;
                 afd_probe_pool = b->next_retired;
@@ -770,7 +771,7 @@ static afd_probe_batch *afd_probe_alloc(ULONG count)
 static void afd_probe_free(afd_probe_batch *b)
 {
     if (b->pooled) {
-        tt::ScopedLock l(afd_pool_lock);
+        tt::SysvScopedLock l(afd_pool_lock);
         if (afd_probe_pool_n < AFD_POOL_MAX) {
             b->next_retired = afd_probe_pool;
             afd_probe_pool = b;
@@ -911,7 +912,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                 if (p->cancel_on_exit) __atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL);
                 {
                     afd_owner_shard &sh = owner_shards[owner_shard_idx(o)];
-                    tt::ScopedLock l(sh.m);
+                    tt::SysvScopedLock l(sh.m);
                     size_t b = owner_bucket_idx(o);
                     p->owner_next = sh.buckets[b];
                     if (sh.buckets[b]) sh.buckets[b]->owner_prev = p;
@@ -921,7 +922,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                 }
                 if (p->cancel_on_exit) {
                     afd_issuer_shard &sh = issuer_shards[issuer_shard_idx(issuer)];
-                    tt::ScopedLock l(sh.m);
+                    tt::SysvScopedLock l(sh.m);
                     if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
                         size_t b = issuer_bucket_idx(issuer);
                         p->issuer_next = sh.buckets[b];
@@ -932,7 +933,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
                     }
                 }
                 if (p->deadline) {
-                    tt::ScopedLock l(timer_lock);
+                    tt::SysvScopedLock l(timer_lock);
                     if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
                         uint64_t prev_next = afd_next;
                         if (timed_push_locked(p)) {
@@ -1122,7 +1123,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     if (p->cancel_on_exit) __atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL);
     {
         afd_owner_shard &sh = owner_shards[owner_shard_idx(o)];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         size_t b = owner_bucket_idx(o);
         p->owner_next = sh.buckets[b];
         if (sh.buckets[b]) sh.buckets[b]->owner_prev = p;
@@ -1132,7 +1133,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     }
     if (p->cancel_on_exit) {
         afd_issuer_shard &sh = issuer_shards[issuer_shard_idx(issuer)];
-        tt::ScopedLock l(sh.m);
+        tt::SysvScopedLock l(sh.m);
         if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
             size_t b = issuer_bucket_idx(issuer);
             p->issuer_next = sh.buckets[b];
@@ -1143,7 +1144,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
         }
     }
     if (p->deadline) {
-        tt::ScopedLock l(timer_lock);
+        tt::SysvScopedLock l(timer_lock);
         if (__atomic_load_n(&p->claim, __ATOMIC_ACQUIRE) == 0) {
             uint64_t prev_next = afd_next;
             if (timed_push_locked(p)) {

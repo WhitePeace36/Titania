@@ -33,6 +33,7 @@
 #include "util/host_io.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/pad_layout.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -1073,7 +1074,7 @@ bool Device::find_joy(tt_joy_info *out) const
         cand[(size_t)i] = (uint8_t)(joy_product(js[i]) == d.product.d1 && joy_place(js[i], jp) && jp.empty());
     int best = -1, matches = 0;
     {
-        tt::ScopedLock dl(di_lock);
+        tt::SysvScopedLock dl(di_lock);
         uint64_t gone = find_joy_stamp_locked(joy_gone_log, cur);
         if (gone) {
             for (int i = 0; i < n; i++) {
@@ -1117,7 +1118,7 @@ void update_raw_input_for(dev_kind kind, bool allow_create)
     if (kind != KBD && kind != MOUSE) return;
     HWND checked = nullptr;
     for (;;) {
-        tt::ScopedLock dl(di_lock);
+        tt::SysvScopedLock dl(di_lock);
         bool any = false, excl_fg = false;
         for (Device *d : acquired) {
             if (d->d.kind != kind || d->version < 0x800) continue;
@@ -1152,10 +1153,10 @@ bool has_excl_mouse_locked()
 }
 void sync_excl_mouse(HWND lost_hwnd = nullptr)
 {
-    tt::ScopedLock el(excl_mouse_lock);
+    tt::SysvScopedLock el(excl_mouse_lock);
     bool want;
     {
-        tt::ScopedLock dl(di_lock);
+        tt::SysvScopedLock dl(di_lock);
         want = has_excl_mouse_locked();
     }
     if (lost_hwnd) {
@@ -1170,8 +1171,8 @@ HRESULT WINAPI Device::handle_input_lost()
     ff_stops stops;
     HRESULT hr = DI_OK;
     {
-        tt::ScopedLock dl(di_lock);
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock dl(di_lock);
+        tt::SysvScopedLock l(lock);
         if (lost) {                                           /* unplugged, or tt_dinput_foreground_lost: reported once, then not acquired */
             __atomic_store_n(&lost, false, __ATOMIC_RELEASE);
             update_raw = is_acquired && version >= 0x800;
@@ -1212,7 +1213,7 @@ void on_joy_events(void *, const tt_joy_event *evs, size_t nevs)
         if (evs[k].type == TT_JOY_ADDED || evs[k].type < 0) { has_hotplug = true; break; }
     }
     if (!has_hotplug && !__atomic_load_n(&g_di_joy_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     bool has_input = false;
     for (size_t k = 0; k < nevs; k++) {
         const tt_joy_event &e = evs[k];
@@ -1227,7 +1228,7 @@ void on_joy_events(void *, const tt_joy_event *evs, size_t nevs)
             for (size_t k = 0; k < nevs; k++)
                 if (evs[k].id == dv->d.joy_id && (evs[k].type < 0 || evs[k].type == EV_ABS || evs[k].type == EV_KEY)) { match = true; break; }
             if (!match) continue;
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             for (size_t k = 0; k < nevs; k++) {
                 const tt_joy_event &e = evs[k];
                 if (e.id != dv->d.joy_id) continue;
@@ -1288,11 +1289,11 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
     }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&g_di_kbd_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     if (raw_dik > 0) {
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD || dv->kbd_index[raw_dik] < 0) continue;
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             int obj = dv->kbd_index[raw_dik];
             if (dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, val, false);
         }
@@ -1301,7 +1302,7 @@ void tt_dinput_keyboard_ex(unsigned raw_dik, unsigned vk_dik, bool down)
          * updates scancode 0 in immediate state if formatted, buffers nothing, and still signals notify. */
         for (Device *dv : acquired) {
             if (dv->d.kind != KBD) continue;
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             if (dv->version < 0x800) {
                 int obj = vk_dik > 0 && vk_dik < 256 ? dv->kbd_index[vk_dik] : -1;
                 if (obj >= 0 && dv->takes(dv->objs[(size_t)obj].ofs, down)) dv->put(obj, val, false);
@@ -1328,10 +1329,10 @@ void tt_dinput_sync_key(unsigned dik, bool down)
     __atomic_store_n(&g_enter_keys[dik], val, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&g_di_kbd_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     for (Device *dv : acquired) {
         if (dv->d.kind != KBD || dv->kbd_index[dik] < 0) continue;
-        tt::ScopedLock l(dv->lock);
+        tt::SysvScopedLock l(dv->lock);
         int obj = dv->kbd_index[dik], ofs = dv->objs[(size_t)obj].ofs;
         if (ofs >= 0 && dv->state[(size_t)ofs] != val) dv->put(obj, val, false);
     }
@@ -1340,7 +1341,7 @@ void tt_dinput_sync_key(unsigned dik, bool down)
  * held is released here, buffered too (bug: a DISCL_BACKGROUND device kept a key held across Alt+Tab down) */
 static void release_held(bool keys)
 {
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     if (keys) {
         for (size_t k = 0; k < sizeof g_enter_keys; k++) __atomic_store_n(&g_enter_keys[k], (BYTE)0, __ATOMIC_RELEASE);
     }
@@ -1353,7 +1354,7 @@ static void release_held(bool keys)
             if (dv->d.kind != (keys ? KBD : MOUSE)) continue;
             int obj = keys ? dv->kbd_index[k] : (k < 5 ? 3 + (int)k : -1);
             if (obj < 0) continue;
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             int ofs = dv->objs[(size_t)obj].ofs;
             if (ofs >= 0 && dv->state[(size_t)ofs]) dv->put(obj, 0, false);
         }
@@ -1372,11 +1373,11 @@ void tt_dinput_foreground_lost(void)
     HWND excl_mouse = nullptr;
     bool lost_mouse = false, lost_kbd = false;
     {
-        tt::ScopedLock dl(di_lock);
+        tt::SysvScopedLock dl(di_lock);
         (void)tt::try_vec_grow(stops, acquired.size());
         for (size_t i = acquired.size(); i-- > 0; ) {
             Device *dv = acquired[i];
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             if (!dv->foreground_ok() && !tt_user_deactivation_waits(dv->hwnd)) {
                 if (dv->d.kind == MOUSE && (dv->coop & DISCL_EXCLUSIVE)) excl_mouse = dv->hwnd;
                 if (dv->version >= 0x800) {
@@ -1400,14 +1401,14 @@ void tt_dinput_mouse_buttons_lost(void) { release_held(false); }
 void tt_dinput_mouse_move(double dx, double dy)
 {
     if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     g_frac_x += dx; g_frac_y += dy;
     LONG ix = (LONG)g_frac_x, iy = (LONG)g_frac_y;
     g_frac_x -= ix; g_frac_y -= iy;
     if (ix || iy)
         for (Device *dv : acquired) {
             if (dv->d.kind != MOUSE) continue;
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             if (dv->foreground_ok()) {
                 if (ix) dv->put(0, (DWORD)ix, true);
                 if (iy) dv->put(1, (DWORD)iy, true);
@@ -1421,20 +1422,20 @@ void tt_dinput_mouse_button(int b, bool down)
     __atomic_store_n(&g_buttons[b], val, __ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     for (Device *dv : acquired) {
         if (dv->d.kind != MOUSE) continue;
-        tt::ScopedLock l(dv->lock);
+        tt::SysvScopedLock l(dv->lock);
         if (dv->takes(dv->objs[(size_t)(3 + b)].ofs, down)) dv->put(3 + b, val, false);
     }
 }
 void tt_dinput_mouse_wheel(int delta)
 {
     if (!__atomic_load_n(&g_di_mouse_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock dl(di_lock);
+    tt::SysvScopedLock dl(di_lock);
     for (Device *dv : acquired) {
         if (dv->d.kind != MOUSE) continue;
-        tt::ScopedLock l(dv->lock);
+        tt::SysvScopedLock l(dv->lock);
         if (dv->foreground_ok()) dv->put(2, (DWORD)delta, true);
     }
 }
@@ -1526,7 +1527,7 @@ public:
                                                             may store an older copy: same id = same device (never reused) */
             tt_joy_info ji;
             attached = v_->find_joy(&ji);
-            if (attached) { tt::ScopedLock l(v_->lock); if (ji.id == v_->d.joy_id) v_->d.info = ji; }
+            if (attached) { tt::SysvScopedLock l(v_->lock); if (ji.id == v_->d.joy_id) v_->d.info = ji; }
         }
         out.dwFlags = attached ? (DWORD)DIDC_ATTACHED : 0u;
         if (v_->d.kind != JOY) out.dwFlags |= DIDC_EMULATED;
@@ -1563,7 +1564,7 @@ public:
         tt::UnwindUndo snap_undo(snapshot, [](void *p) { delete static_cast<std::vector<dobj> *>(p); });
         bool ok;
         {
-            tt::ScopedLock l(v_->lock);
+            tt::SysvScopedLock l(v_->lock);
             ok = tt::try_vec_grow(*snapshot, v_->objs.size());
             if (ok) {
                 for (const dobj &src : v_->objs) {
@@ -1656,7 +1657,7 @@ public:
         UINT_PTR out_ptr = 0;
         bool has_dw = false, has_range = false, has_cal = false, has_ptr = false;
         {
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             int i = prop_target(&hdr, expected_size, &hr);
             if (!hr) {
                 switch (id) {
@@ -1746,7 +1747,7 @@ public:
         if (has_dw && id == DIPROP_JOYSTICKID) {                /* joyGetPosEx's number, also after a replug (takes joystick locks) */
             std::unique_ptr<tt_joy_info> ji(new (std::nothrow) tt_joy_info{});
             int n = tt_joy_winmm_index((ji && dv->find_joy(ji.get())) ? ji->id : joy);
-            if (n >= 0) { out_dw = (DWORD)n; tt::ScopedLock l(dv->lock); dv->number = out_dw; }
+            if (n >= 0) { out_dw = (DWORD)n; tt::SysvScopedLock l(dv->lock); dv->number = out_dw; }
         }
         if (has_dw) ((DIPROPDWORD_ *)h)->dwData = out_dw;
         if (has_range) { DIPROPRANGE_ *r = (DIPROPRANGE_ *)h; r->lMin = out_min; r->lMax = out_max; }
@@ -1757,7 +1758,7 @@ public:
             std::string owner;
             bool ok_own;
             {
-                tt::ScopedLock dl(di_lock);
+                tt::SysvScopedLock dl(di_lock);
                 ok_own = owner_get_locked(dv->d.instance, owner);
             }
             if (!ok_own) return DIERR_OUTOFMEMORY;
@@ -1830,7 +1831,7 @@ public:
         int ff_code = -1, ff_value = 0;
         uint32_t joy = 0;
         {
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             joy = dv->d.joy_id;
             int i = prop_target(&hdr, expected_size, &hr);
             if (!hr) {
@@ -1944,8 +1945,8 @@ public:
         HRESULT hr = DI_OK;
         bool joy = false, excl_mouse = false;
         {
-            tt::ScopedLock dl(di_lock);
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock dl(di_lock);
+            tt::SysvScopedLock l(dv->lock);
             if (dv->is_acquired) hr = DI_NOEFFECT;
             else if (!dv->have_format) hr = DIERR_INVALIDPARAM;
             else if ((dv->coop & DISCL_FOREGROUND) && tt_user_active_window() != dv->hwnd) hr = DIERR_OTHERAPPHASPRIO;
@@ -1988,14 +1989,14 @@ public:
             uint32_t seen = 0;
             bool same = false;
             {
-                tt::ScopedLock l(dv->lock);
+                tt::SysvScopedLock l(dv->lock);
                 same = dv->is_acquired && __atomic_load_n(&dv->d.joy_id, __ATOMIC_RELAXED) == joy_id;
                 if (same) seen = dv->joy_events;
             }
             while (same) {                                    /* read again if an event came meanwhile: it is newer */
                 bool there = tt_joy_state(joy_id, abs, keys);
                 test_acquire_gap(10);
-                tt::ScopedLock l(dv->lock);
+                tt::SysvScopedLock l(dv->lock);
                 same = dv->is_acquired && __atomic_load_n(&dv->d.joy_id, __ATOMIC_RELAXED) == joy_id;
                 if (!same) break;
                 if (there && seen != dv->joy_events) { seen = dv->joy_events; continue; }
@@ -2024,8 +2025,8 @@ public:
         dev_kind kind;
         DWORD ver;
         {
-            tt::ScopedLock dl(di_lock);
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock dl(di_lock);
+            tt::SysvScopedLock l(dv->lock);
             was = dv->is_acquired; was_lost = dv->lost;
             stops = dv->unacquire_locked();
             if (!was) __atomic_store_n(&dv->lost, false, __ATOMIC_RELEASE);   /* (foreground_lost: known now) */
@@ -2067,7 +2068,7 @@ public:
         uint32_t saved_nrel = 0;
         int32_t saved_rdel[Device::MAX_REL_AXES];
         for (;;) {
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             if (!dv->lost && dv->is_acquired && dv->foreground_ok()) {
                 if (!data) hr = E_POINTER_;
                 else if (size != dv->data_size) hr = DIERR_INVALIDPARAM;
@@ -2180,7 +2181,7 @@ public:
         std::unique_ptr<DIDEVICEOBJECTDATA_[]> hbuf;
         DIDEVICEOBJECTDATA_ *snap = sbuf;
         for (;;) {
-            tt::ScopedLock l(dv->lock);
+            tt::SysvScopedLock l(dv->lock);
             if (!dv->lost && (dv->is_acquired ? dv->foreground_ok() : dv->version < 0x800)) {
                 if (!dv->buffer_size) hr = DIERR_NOTBUFFERED;
                 if (!hr) {
@@ -2232,7 +2233,7 @@ public:
                 if (wrote) wrote = tt_poke_copy(inout, &out_n, sizeof out_n);
                 if (!wrote) {
                     if (!(flags & DIGDD_PEEK)) {
-                        tt::ScopedLock l(dv->lock);
+                        tt::SysvScopedLock l(dv->lock);
                         if (dv->buffer_size) {
                             size_t cur = dv->queue.size();
                             size_t keep = cur < dv->buffer_size ? dv->buffer_size - cur : 0;
@@ -2322,7 +2323,7 @@ public:
             new_unmatched_povs.reset(new (std::nothrow) DWORD[max_povs]);
             if (!new_unmatched_povs) return DIERR_OUTOFMEMORY;
         }
-        tt::ScopedLock l(dv->lock);
+        tt::SysvScopedLock l(dv->lock);
         if (dv->is_acquired) return DIERR_ACQUIRED;
         const size_t n_objs = dv->objs.size();
         std::unique_ptr<int[]> map;
@@ -2442,7 +2443,7 @@ public:
         int i;
         dobj copy;
         {
-            tt::ScopedLock l(v_->lock);
+            tt::SysvScopedLock l(v_->lock);
             i = v_->find_obj(how, obj);
             if (i >= 0) copy = v_->objs[(size_t)i];
         }
@@ -2461,7 +2462,7 @@ public:
         std::string inst_snap;
         bool ok;
         {
-            tt::ScopedLock l(v_->lock);
+            tt::SysvScopedLock l(v_->lock);
             ok = tt::try_str_reserve(inst_snap, v_->d.inst_name.size());
             if (ok) inst_snap = v_->d.inst_name;
         }
@@ -2508,7 +2509,7 @@ public:
         auto *st = new (std::nothrow) EffEnumState();
         if (!st) return DIERR_OUTOFMEMORY;
         {
-            tt::ScopedLock l(v_->lock);
+            tt::SysvScopedLock l(v_->lock);
             if (!tt::try_vec_grow(st->list, v_->effects.size())) {
                 l.unlock();
                 delete st;
@@ -3173,7 +3174,7 @@ public:
             if (uname.empty()) uname = "<default>";
         }
         {
-            tt::ScopedLock dl(di_lock);
+            tt::SysvScopedLock dl(di_lock);
             if (__atomic_load_n(&v_->is_acquired, __ATOMIC_ACQUIRE))
                 return DIERR_ACQUIRED;
             owner_set_locked(v_->d.instance, uname);
@@ -3220,8 +3221,8 @@ void Device::release()
     if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) return;
     bool was, was_lost, excl_mouse, full_gain;
     {
-        tt::ScopedLock dl(di_lock);
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock dl(di_lock);
+        tt::SysvScopedLock l(lock);
         was = is_acquired; was_lost = lost;
         excl_mouse = was && d.kind == MOUSE && (coop & DISCL_EXCLUSIVE);
         (void)unacquire_locked();                 /* (each effect holds a reference: there are none) */
@@ -3309,7 +3310,7 @@ Effect::Effect(Device *d, const GUID &g, DWORD t) : dev(d), guid(g), eff_type(t)
 }
 bool Effect::attach()
 {
-    tt::ScopedLock l(dev->lock);
+    tt::SysvScopedLock l(dev->lock);
     bool ok = tt::try_vec_grow(dev->effects, dev->effects.size() + 1u);
     if (ok) dev->effects.push_back(this);
     return ok;
@@ -3319,7 +3320,7 @@ WINAPI __attribute__((noinline, cold)) bool Effect::release_last(Effect *self, L
     /* Unlink from dev->effects under dev->lock atomically with 1 -> 0 before blocking FF
      * ioctls run in ~Effect(), so no concurrent enumeration/command can revive or double-delete. */
     {
-        tt::ScopedLock l(self->dev->lock);
+        tt::SysvScopedLock l(self->dev->lock);
         if (!__atomic_compare_exchange_n(&self->refs_, r, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             return false;
         for (size_t i = 0; i < self->dev->effects.size(); i++)
@@ -3451,7 +3452,7 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     DIENVELOPE_ snap_env; bool snap_has_env;
     BYTE snap_spec[sizeof specific]; DWORD snap_spec_sz;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         snap_p = p;
         memcpy(snap_axes, axes, sizeof snap_axes);
         memcpy(snap_dirs, dirs, sizeof snap_dirs);
@@ -3535,7 +3536,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     }
     DWORD cur_axes = 0;
     if (!(flags & DIEP_AXES) && (flags & (DIEP_DIRECTION | DIEP_TYPESPECIFICPARAMS))) {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         cur_axes = p.cAxes;
     }
     DWORD naxes_pre = (flags & DIEP_AXES) ? in.cAxes : cur_axes;
@@ -3559,7 +3560,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     }
     bool was_playing = false, nodl = false, excl = false;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         /* validate everything before changing anything */
         DWORD naxes = (flags & DIEP_AXES) ? in.cAxes : p.cAxes;
         if (flags & DIEP_AXES) {
@@ -3605,7 +3606,7 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
         DWORD iters;
         uint32_t jid;
         {
-            tt::ScopedLock l(dev->lock);
+            tt::SysvScopedLock l(dev->lock);
             id = ff_id;
             iters = iterations;
             jid = ff_joy;
@@ -3617,12 +3618,12 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
 }
 HRESULT Effect::Download()
 {
-    tt::ScopedLock fl(ff_lock);
+    tt::SysvScopedLock fl(ff_lock);
     struct ff_effect fe;
     uint32_t jid;
     HRESULT hr;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         if (!exclusive_acquired(dev)) return DIERR_NOTEXCLUSIVEACQUIRED;
         hr = build(&fe);
         jid = dev->d.joy_id;
@@ -3632,18 +3633,18 @@ HRESULT Effect::Download()
     if (r == -ENOSPC) return DIERR_DEVICEFULL;
     if (r < 0) return r == -ENODEV ? DIERR_INPUTLOST : DIERR_GENERIC;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         if (jid == dev->d.joy_id) { ff_id = r; ff_joy = jid; }   /* else plugged in again meanwhile: that slot is gone */
     }
     return DI_OK;
 }
 HRESULT Effect::Unload()
 {
-    tt::ScopedLock fl(ff_lock);
+    tt::SysvScopedLock fl(ff_lock);
     int id;
     uint32_t jid;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         id = ff_id;
         jid = ff_joy;
         ff_id = -1;
@@ -3662,13 +3663,13 @@ bool Effect::play(uint32_t joy, int id, DWORD n)
 {
     uint64_t count;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         count = n == INFINITE_ ? 0x7FFFFFFF : (uint64_t)n * parts;
     }
     if (tt_joy_ff_play(joy, id, (int)std::min<uint64_t>(count, 0x7FFFFFFF)) < 0) return false;
     bool still;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         still = exclusive_acquired(dev) && joy == dev->d.joy_id;
         if (still && ff_id == id) {
             DWORD now = now_ms();
@@ -3691,7 +3692,7 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
     int id;
     uint32_t jid;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         excl = exclusive_acquired(dev);
         if (excl && (flags & DIES_SOLO)) {
             for (Effect *o : dev->effects)
@@ -3708,7 +3709,7 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
         HRESULT hr = Download();
         if (hr) return hr;
         {
-            tt::ScopedLock l(dev->lock);
+            tt::SysvScopedLock l(dev->lock);
             id = ff_id;
             jid = ff_joy;
         }
@@ -3748,7 +3749,7 @@ HRESULT Effect::GetEffectStatus(DWORD *s)
     if (!tt_probe_write_range(s, sizeof *s, &pst)) return E_POINTER_;
     DWORD status = 0;
     {
-        tt::ScopedLock l(dev->lock);
+        tt::SysvScopedLock l(dev->lock);
         if (!exclusive_acquired(dev)) return DIERR_NOTEXCLUSIVEACQUIRED;
         status = still_playing_locked() ? (DWORD)DIEGES_PLAYING : 0u;
     }
@@ -3834,7 +3835,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::GetForceFeedbackState(DWORD *out)
     DWORD state = 0;
     HRESULT hr = DI_OK;
     {
-        tt::ScopedLock l(v_->lock);
+        tt::SysvScopedLock l(v_->lock);
         if (!exclusive_acquired(v_)) hr = DIERR_NOTEXCLUSIVEACQUIRED;
         else {
             bool any_dl = false, any_play = false;
@@ -3857,7 +3858,7 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
     DWORD gain;
     bool want_gain = false;
     {
-        tt::ScopedLock l(v_->lock);
+        tt::SysvScopedLock l(v_->lock);
         excl = exclusive_acquired(v_);
         id = v_->d.joy_id;
         gain = v_->ff_gain;
@@ -4134,7 +4135,7 @@ public:
                 if ((flags & DIEDBSFL_FORCEFEEDBACK) && !d.ff) continue;
                 bool ok_own;
                 {
-                    tt::ScopedLock dl(di_lock);
+                    tt::SysvScopedLock dl(di_lock);
                     ok_own = owner_get_locked(d.instance, own);
                 }
                 if (!ok_own) { delete matched; return DIERR_OUTOFMEMORY; }
@@ -4380,7 +4381,7 @@ public:
         if (!tt_probe_read_val(g, &want, &pst)) return E_POINTER_;
         IDirectInputDevice8T<C> *same_cur = nullptr;
         {
-            tt::ScopedLock l(s_->lock);
+            tt::SysvScopedLock l(s_->lock);
             IDirectInputDevice8T<C> *cur = in();
             if (cur && want == s_->guid) same_cur = cur;
             else if (cur) {
@@ -4403,7 +4404,7 @@ public:
         if (FAILED(hr) || !da) { dw->Release(); return FAILED(hr) ? hr : DIERR_OUTOFMEMORY; }
         bool discard = false, oom = false;
         {
-            tt::ScopedLock l(s_->lock);
+            tt::SysvScopedLock l(s_->lock);
             IDirectInputDevice8T<C> *cur = in();
             if (cur) {
                 Device *dv = ((DeviceT<WCHAR> *)s_->in[1])->impl();
@@ -4866,7 +4867,7 @@ static WINAPI const DIDATAFORMAT_ *tt_GetdfDIJoystick(void)
 {
     if (const DIDATAFORMAT_ *cached = __atomic_load_n(&df_joystick_guest, __ATOMIC_ACQUIRE))
         return cached;
-    tt::ScopedLock l(df_joystick_lock);
+    tt::SysvScopedLock l(df_joystick_lock);
     if (df_joystick_guest) return df_joystick_guest;
     /* Materialize in low guest heap so clamped SetDataFormat probes succeed on non-LAA i386. */
     struct GuestDfJoy {

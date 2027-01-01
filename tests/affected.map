@@ -30531,3 +30531,16 @@ src/mfdxgi.cpp                         ^test_h84_p0_dlk2_1440\b
 src/mfbuffer.cpp                       ^test_h84_p0_dlk2_1440\b
 src/mfwriter.cpp                       ^test_h84_p0_dlk2_1440\b
 tests/test_h84_p0_dlk2_1440.c          ^test_h84_p0_dlk2_1440\b
+src/rtworkq.cpp                        ^test_h84_p1_perf2_1440\b
+src/audio.cpp                          ^test_h84_p1_perf2_1440\b
+src/dinput.cpp                         ^test_h84_p1_perf2_1440\b
+src/d3dkmt.cpp                         ^test_h84_p1_perf2_1440\b
+src/xinput.cpp                         ^test_h84_p1_perf2_1440\b
+src/threadpool.cpp                     ^test_h84_p1_perf2_1440\b
+src/ws2_32_afd.cpp                     ^test_h84_p1_perf2_1440\b
+src/ntdll_crt.cpp                      ^test_h84_p1_perf2_1440\b
+src/msvcrt_str.cpp                     ^test_h84_p1_perf2_1440\b
+src/msxml.cpp                          ^test_h84_p1_perf2_1440\b
+src/rpcrt4_ext.cpp                     ^test_h84_p1_perf2_1440\b
+src/mfsinks.cpp                        ^test_h84_p1_perf2_1440\b
+tests/test_h84_p1_perf2_1440.c         ^test_h84_p1_perf2_1440\b

@@ -41,6 +41,7 @@
 #include "audio_be.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include "util/nested_suspend.h"
 #include "util/io_threads.h"
 #include "util/leaf.h"
@@ -367,7 +368,7 @@ void nq_drain_retired(void)
     }, /*at_end=*/true);
     Job *ret = nullptr;
     {
-        tt::ScopedLock l(nq.lock);
+        tt::SysvScopedLock l(nq.lock);
         ret = nq.retired;
         __atomic_store_n(&nq.retired, (Job *)nullptr, __ATOMIC_RELAXED);
         repush_jobs.held(ret);
@@ -476,7 +477,7 @@ DWORD WINAPI notify_main(void *)
         }
     }, true);
     {
-        tt::ScopedLock l(nq.lock);
+        tt::SysvScopedLock l(nq.lock);
         nq.tid = pthread_self();
         nq.os_tid = tt_current()->tid;
         nq.tid_set = true;
@@ -490,7 +491,7 @@ DWORD WINAPI notify_main(void *)
         for (;;) {
             bool do_guess = false;
             {
-                tt::ScopedLock l(nq.lock);
+                tt::SysvScopedLock l(nq.lock);
                 while (!nq.head) {
                     if (tt_process_only_exiter()) { exiting = true; break; }
                     if (!nq.guess_due) { tt_cond_wait_look(&nq.cond, &nq.lock); continue; }
@@ -522,7 +523,7 @@ DWORD WINAPI notify_main(void *)
             if (nq_pinned) tt_pin_drop(&nq);
         }
         {
-            tt::ScopedLock l(nq.lock);
+            tt::SysvScopedLock l(nq.lock);
             nq.busy = false;
             job_unwind.held(nullptr);
             if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
@@ -531,7 +532,7 @@ DWORD WINAPI notify_main(void *)
         audio_drain_retired_items();
     }
     {
-        tt::ScopedLock l(nq.lock);
+        tt::SysvScopedLock l(nq.lock);
         nq.started = false;
         nq.tid_set = false;
         nq.os_tid = 0;
@@ -553,7 +554,7 @@ bool notify_start()
     tt::UnwindUndo start_undo(nullptr, notify_start_unwind, /*at_end=*/true);
     bool start = false;
     {
-        tt::ScopedLock l(nq.lock);
+        tt::SysvScopedLock l(nq.lock);
         start = !nq.started;
         if (start) {
             nq.started = true;
@@ -578,7 +579,7 @@ bool notify_start()
         return true;
     }
     {
-        tt::ScopedLock l(nq.lock);
+        tt::SysvScopedLock l(nq.lock);
         start_undo.end();
         nq.started = false;
     }
@@ -587,7 +588,7 @@ bool notify_start()
 /* tell_guesses() runs 200 ms from now; false: nobody listens */
 bool notify_guess()
 {
-    tt::ScopedLock l(nq.lock);
+    tt::SysvScopedLock l(nq.lock);
     if (!nq.started) return false;
     nq.guess_due = now_100ns() + 2000000;
     pthread_cond_signal(&nq.cond);
@@ -598,7 +599,7 @@ bool notify_post_job(Job *j, tt::UnwindUndo *restart_u)
     if (tt_audio_exiting()) { delete j; return false; }
     bool need_restart = false, posted = false;
     {
-        tt::ScopedLock l(nq.lock);
+        tt::SysvScopedLock l(nq.lock);
         if (!nq.started) {
             if (!nq.crashed || !restart_u) {
                 posted = false;   /* nobody listens, or TEB-less thread cannot restart */
@@ -632,7 +633,7 @@ bool notify_post_job(Job *j, tt::UnwindUndo *restart_u)
             }
         }
         if (!h) {
-            tt::ScopedLock l(nq.lock);
+            tt::SysvScopedLock l(nq.lock);
             restart_u->end();
             nq.started = false;
             nq.crashed = true;
@@ -843,12 +844,12 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
         if (!cbs) return;
         tt::UnwindUndo cbs_undo(cbs, [](void *p) { delete static_cast<std::vector<IMMNotificationClient *> *>(p); });
         {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             if (tt::try_vec_grow(*cbs, be.dev_cbs.size())) *cbs = be.dev_cbs;
         }
         if (cbs->empty()) { cbs_undo.end(); delete cbs; return; }
         auto still_registered = [](IMMNotificationClient *c) {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             for (auto *x : be.dev_cbs) if (x == c) return true;
             return false;
         };
@@ -935,7 +936,7 @@ void tell_guesses()
     std::string ids[2];
     bool tell[2];
     {
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         for (int f = 0; f < 2; f++) {
             tell[f] = be.guess[f] && be.def[f] != be.told[f];
             be.guess[f] = false;
@@ -1006,7 +1007,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     bool do_reg_sync = false;
     Device *new_def = nullptr, *stand_in = nullptr;
     {
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         for (Device *x : be.devs[flow]) if (x->name == name) d = x;
         bool desc_changed = false;
         if (!d) {
@@ -1092,7 +1093,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     bool changed = false;
     bool have_vol = volp && volp->channels > 0;
     if (have_vol || mute_state >= 0) {
-        tt::ScopedLock lk(be.vlock);
+        tt::SysvScopedLock lk(be.vlock);
         if (!have_vol && !d->vol_reported && d->vol.channels != ch) {
             d->vol.channels = ch;
             for (unsigned i = 0; i < ch; i++) d->vol.v[i] = tt_audio_be::VOL_NORM;
@@ -1111,7 +1112,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         changed = !stale && (!tt_audio_be::vol_equal(d->vol, vol) || d->mute != mute);
         if (!stale) { d->vol = vol; d->mute = mute; }
     } else {
-        tt::ScopedLock lk(be.vlock);
+        tt::SysvScopedLock lk(be.vlock);
         if (!d->vol_reported && d->vol.channels != ch) {
             d->vol.channels = ch;
             for (unsigned i = 0; i < ch; i++) d->vol.v[i] = tt_audio_be::VOL_NORM;
@@ -1133,7 +1134,7 @@ void be_device_removed(int flow, uint32_t index)
     bool tell = false, do_reg_sync = false;
     Device *removed_dev = nullptr, *new_def = nullptr;
     {
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         for (Device *d : be.devs[flow])
             if (d->index == index && __atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) {
                 __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
@@ -1173,7 +1174,7 @@ void be_defaults(const char *sink, const char *source)
     Device *new_defs[2] = {};
     bool tell[2];
     {
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         if (sink && tt::try_str_reserve(be.default_name[eRender], sink_len)) be.default_name[eRender].assign(sink, sink_len);
         if (source && tt::try_str_reserve(be.default_name[eCapture], source_len)) be.default_name[eCapture].assign(source, source_len);
         pick_defaults_locked();
@@ -1284,7 +1285,7 @@ public:
     {
         if (th_ok_) {
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 quit_ = true;
                 pthread_cond_signal(&cv_);
             }
@@ -1338,7 +1339,7 @@ public:
     /* moves the virtual clock to the next quantum or deadline, by max_ns at most, and returns when the stream's thread sleeps again */
     bool virtual_step(int64_t max_ns)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         bool ok = settled();
         if (ok && max_ns) {
             int64_t t = std::min(vnow_ + max_ns, wait_dl_), q = first_q_ + (int64_t)(quanta_ * quantum_ * 1000000000ULL / rate_ * 1000 / pm_);
@@ -1354,7 +1355,7 @@ public:
     /* a stopped stream gets one more quantum (the server pauses it a little later), then the clock goes on */
     void late_quantum(int64_t ns)
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         process_quantum(quanta_++);
         __atomic_store_n(&vnow_, vnow_ + ns, __ATOMIC_RELAXED);
     }
@@ -1377,7 +1378,7 @@ public:
         for (;;) {
             uint64_t qidx = 0;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 while (!quit_) {
                     if (!active_) {
                         pthread_cond_wait(&cv_, &mu_);
@@ -1441,7 +1442,7 @@ public:
     }
     void set_active(bool on) override
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (on) clock_.start(time());
         if (on && !active_) {
             start_gen_++;
@@ -1532,7 +1533,7 @@ public:
     int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono) override
     {
         if (virt_) {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             for (wait_dl_ = abs_mono->tv_sec * 1000000000LL + abs_mono->tv_nsec;; pthread_cond_wait(&cv_, &mu_)) {
                 asleep_ = false;
                 if (rt_seq_ != last_rt_seq) { last_rt_seq = rt_seq_; return 1; }
@@ -1639,7 +1640,7 @@ void backend_init()
         if (!b->keeps_trying()) { delete b; b = nullptr; }
     }
     {
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         be.impl = b;
         be.ok = ok;
         pick_defaults_locked();
@@ -1740,7 +1741,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         backend_init();
         std::string primary;
         {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             for (Device *x : be.devs[eRender]) {
                 if (x->name != "titania_hotplug_sink" && __atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) {
                     primary = x->name;
@@ -1818,7 +1819,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
     unsigned rate = 0, ch = 0;
     DWORD mask = 0;
     {
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         d = what == 1 ? be.def[eRender] : unplugged;
         if (d) { name = d->name; desc = d->desc; rate = d->rate; ch = d->channels; mask = d->mask; }
         index = what == 1 ? (d ? d->index : 0) : unplugged_index;
@@ -1828,7 +1829,7 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
     if (what == 1) be_device_removed(eRender, index);
     else {
         be_device_update(eRender, name.c_str(), desc.c_str(), index, rate, ch, mask, nullptr, -1);
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         pick_defaults_locked();
     }
     return 0;
@@ -1991,7 +1992,7 @@ Session *session_get(Device *d, const GUID *g)
     Session *ret = nullptr;
     bool notify_new = false;
     {
-        tt::ScopedLock l(sess_lock);
+        tt::SysvScopedLock l(sess_lock);
         ret = session_get_locked(d, guid, evicted, notify_new);
     }
     for (Session *e : evicted) session_release(e);
@@ -2003,7 +2004,7 @@ Session *session_get(Device *d, const GUID *g)
 template <class F> void session_notify(Session *s, F f)
 {
     {
-        tt::ScopedLock l(sess_lock);
+        tt::SysvScopedLock l(sess_lock);
         if (s->events.empty()) return;
     }
     session_addref(s);
@@ -2016,7 +2017,7 @@ template <class F> void session_notify(Session *s, F f)
         tt::UnwindUndo st_undo(st, AudioCbState<IAudioSessionEvents>::unwind_cleanup, false);
         tt::UnwindUndo st_end(st, audio_retire_item_at_end, /*at_end=*/true);
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (tt::try_vec_grow(st->cbs, s->events.size())) {
                 for (auto *b : s->events) { b->pin(); st->cbs.push_back(b); }
             }
@@ -2029,7 +2030,7 @@ template <class F> void session_notify(Session *s, F f)
 {
     GUID g = ctx ? *ctx : GUID_NULL_;
     float v; bool m;
-    { tt::ScopedLock l(sess_lock); v = s->master; m = s->mute; }
+    { tt::SysvScopedLock l(sess_lock); v = s->master; m = s->mute; }
     session_notify(s, [v, m, g](IAudioSessionEvents *c) { GUID gg = g; c->OnSimpleVolumeChanged(v, m, &gg); });
 }
 
@@ -2115,7 +2116,7 @@ public:
                 stall_end_ms_ = (uint64_t)a + l;
             }
         }
-        tt::ScopedLock cl(g_clients_lock);
+        tt::SysvScopedLock cl(g_clients_lock);
         if (tt::try_vec_grow(g_clients, g_clients.size() + 1))
             g_clients.push_back(this);
     }
@@ -2134,7 +2135,7 @@ public:
     {
         auto *self = reinterpret_cast<AudioClient *>(self_ptr);
         {
-            tt::ScopedLock cl(g_clients_lock);
+            tt::SysvScopedLock cl(g_clients_lock);
             for (size_t i = 0; i < g_clients.size(); i++)
                 if (g_clients[i] == self) { g_clients[i] = g_clients.back(); g_clients.pop_back(); break; }
         }
@@ -2294,13 +2295,13 @@ public:
     struct MixFmt { unsigned rate, channels; DWORD mask; };
     MixFmt mix_format()
     {
-        tt::ScopedLock l(be.lock);
+        tt::SysvScopedLock l(be.lock);
         Device *d = device();
         return { d->rate, d->channels, d->mask };
     }
     bool told_rate(unsigned rate)
     {
-        tt::ScopedLock l(be.lock);
+        tt::SysvScopedLock l(be.lock);
         const std::vector<unsigned> &v = device()->mix_rates;
         return std::find(v.begin(), v.end(), rate) != v.end();
     }
@@ -2810,7 +2811,7 @@ private:
             Session *cand = session_get(cur_d, sess == GUID_NULL_ ? nullptr : &sess);
             if (!cand) break;
             {
-                tt::ScopedLock sl(sess_lock);
+                tt::SysvScopedLock sl(sess_lock);
                 if (!follow_default() || device() == cur_d || tries == 3) {
                     if (!tt::try_vec_grow(cand->clients, cand->clients.size() + 1)) {
                         sl.unlock();
@@ -2830,7 +2831,7 @@ private:
         if (!attached) {
             tt_audio_be::Stream *st;
             {
-                tt::ScopedLock cl(g_clients_lock);
+                tt::SysvScopedLock cl(g_clients_lock);
                 st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
             }
             if (st) { st->close(); delete st; }
@@ -2840,7 +2841,7 @@ private:
         if (!thread_started_) {
             Session *drop = nullptr;
             {
-                tt::ScopedLock sl(sess_lock);
+                tt::SysvScopedLock sl(sess_lock);
                 drop = session_;
                 session_ = nullptr;
                 __atomic_add_fetch(&sess_gen_, 1, __ATOMIC_RELEASE);
@@ -2851,7 +2852,7 @@ private:
             session_release(drop);
             tt_audio_be::Stream *st;
             {
-                tt::ScopedLock cl(g_clients_lock);
+                tt::SysvScopedLock cl(g_clients_lock);
                 st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
             }
             if (st) { st->close(); delete st; }
@@ -2874,7 +2875,7 @@ private:
         Session *s = nullptr, *drop = nullptr;
         int old = 0, now = 0;
         {
-            tt::ScopedLock sl(sess_lock);
+            tt::SysvScopedLock sl(sess_lock);
             s = session_;
             if (!s) return;
             session_addref(s);
@@ -2986,7 +2987,7 @@ private:
             if (__atomic_load_n(&rs->vol_gen, __ATOMIC_RELAXED) == g0) { got_fast = true; break; }
         }
         if (__builtin_expect(!got_fast, 0)) {
-            tt::ScopedLock sl(sess_lock);
+            tt::SysvScopedLock sl(sess_lock);
             mute = rs->mute;
             for (unsigned c = 0; c < ch; c++) g[c] = rs->master * rs->chvol[c] * chvol_[c];
         }
@@ -3975,7 +3976,7 @@ class SimpleVolume final : public tt::Com<SimpleVolume, ISimpleAudioVolume> {
         GUID g = GUID_NULL_;
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         PlainSessionRef s(cur_session());
-        { tt::ScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
+        { tt::SysvScopedLock l(sess_lock); s->master = v; s->vol_publish_locked(); }
         session_volume_changed(s, &g);
         return S_OK;
     }
@@ -4001,7 +4002,7 @@ public:
     {
         if (!v) return NULL_REF_;
         float val;
-        { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->master; }
+        { PlainSessionRef s(cur_session()); tt::SysvScopedLock l(sess_lock); val = s->master; }
         *v = val;
         return S_OK;
     }
@@ -4010,7 +4011,7 @@ public:
     {
         if (!m) return NULL_REF_;
         BOOL val;
-        { PlainSessionRef s(cur_session()); tt::ScopedLock l(sess_lock); val = s->mute; }
+        { PlainSessionRef s(cur_session()); tt::SysvScopedLock l(sess_lock); val = s->mute; }
         *m = val;
         return S_OK;
     }
@@ -4042,7 +4043,7 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
         GUID g = ctx ? *ctx : GUID_NULL_;
         UINT32 n;
         float v[32];
-        { tt::ScopedLock l(sess_lock); n = ch_count_locked(s); memcpy(v, s->chvol, sizeof v); }
+        { tt::SysvScopedLock l(sess_lock); n = ch_count_locked(s); memcpy(v, s->chvol, sizeof v); }
         session_notify(s, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); GUID gg = g; c->OnChannelVolumeChanged(n, t, which, &gg); });
     }
     [[gnu::noinline]] HRESULT WINAPI TT_NOSP set_channel_vol_impl(UINT32 i, float v, const GUID *ctx)
@@ -4110,7 +4111,7 @@ public:
         float val = 0.0f;
         {
             PlainSessionRef s(cur_session());
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (i >= ch_count_locked(s)) return E_INVALIDARG;
             val = s->chvol[i];
         }
@@ -4129,7 +4130,7 @@ public:
         float tmp[32];
         {
             PlainSessionRef s(cur_session());
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (n != ch_count_locked(s) || n > 32) return E_INVALIDARG;
             for (UINT32 i = 0; i < n; i++) tmp[i] = s->chvol[i];
         }
@@ -4338,7 +4339,7 @@ public:
         if (!st) return NULL_REF_;
         SessionRef s(cur_session());
         int v;
-        { tt::ScopedLock l(sess_lock); v = s->state; }
+        { tt::SysvScopedLock l(sess_lock); v = s->state; }
         return tt_probe_poke_copy(st, &v, sizeof(v)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetDisplayName(LPWSTR *n) override
@@ -4347,7 +4348,7 @@ public:
         SessionRef cs(cur_session());
         std::u16string s;
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (!tt::try_str_reserve(s, cs->display.size())) return E_OUTOFMEMORY;
             s = cs->display;
         }
@@ -4366,7 +4367,7 @@ public:
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (!tt::try_str_reserve(s->display, v.size())) return E_OUTOFMEMORY;
             s->display = v;
         }
@@ -4387,7 +4388,7 @@ public:
         SessionRef cs(cur_session());
         std::u16string s;
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (!tt::try_str_reserve(s, cs->icon.size())) return E_OUTOFMEMORY;
             s = cs->icon;
         }
@@ -4406,7 +4407,7 @@ public:
         if (ctx && !tt_peek_copy(&g, ctx, sizeof g)) return E_POINTER;
         SessionRef s(cur_session());
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (!tt::try_str_reserve(s->icon, v.size())) return E_OUTOFMEMORY;
             s->icon = v;
         }
@@ -4426,7 +4427,7 @@ public:
         if (!g) return NULL_REF_;
         SessionRef s(cur_session());
         GUID v;
-        { tt::ScopedLock l(sess_lock); v = s->grouping; }
+        { tt::SysvScopedLock l(sess_lock); v = s->grouping; }
         *g = v;
         return S_OK;
     }
@@ -4435,7 +4436,7 @@ public:
         if (!gp) return NULL_REF_;
         SessionRef s(cur_session());
         GUID v = *gp, g = ctx ? *ctx : GUID_NULL_;
-        { tt::ScopedLock l(sess_lock); s->grouping = v; }
+        { tt::SysvScopedLock l(sess_lock); s->grouping = v; }
         session_notify(s, [v, g](IAudioSessionEvents *c) { GUID gv = v, gg = g; c->OnGroupingParamChanged(&gv, &gg); });
         return S_OK;
     }
@@ -4451,7 +4452,7 @@ public:
         SessionRef s(cur_session());
         bool pushed = false;
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             if (tt::try_vec_grow(s->events, s->events.size() + 1)) {
                 s->events.push_back(box.detach());
                 pushed = true;
@@ -4468,7 +4469,7 @@ public:
         SessionRef s(cur_session());
         tt::ComBoxNode<IAudioSessionEvents> *found = nullptr;
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             auto erase_from = [&](Session *target) {
                 for (size_t i = 0; i < target->events.size(); i++)
                     if (target->events[i]->ptr == cb) { found = target->events[i]; if (i + 1 < target->events.size()) target->events[i] = target->events.back(); target->events.pop_back(); break; }
@@ -4562,7 +4563,7 @@ void notify_session_created(Device *d, Session *s)
         tt::UnwindUndo st_undo(st, AudioCbState<IAudioSessionNotification>::unwind_cleanup, false);
         tt::UnwindUndo st_end(st, audio_retire_item_at_end, /*at_end=*/true);
         {
-            tt::ScopedLock l(sess_lock);
+            tt::SysvScopedLock l(sess_lock);
             size_t want = 0;
             for (const auto &p : sess_cbs) if (p.first == d) want++;
             if (want && tt::try_vec_grow(st->cbs, want)) {
@@ -4727,7 +4728,7 @@ void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
 [[gnu::noinline, gnu::cold]] void WINAPI post_volume_event(Device *d, const GUID &ctx)
 {
     {
-        tt::ScopedLock l(be.lock);
+        tt::SysvScopedLock l(be.lock);
         bool any = false;
         for (auto &p : be.vol_cbs) any = any || p.first == d;
         if (!any) return;
@@ -4739,7 +4740,7 @@ void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
         tt::UnwindUndo st_undo(st, AudioCbState<IAudioEndpointVolumeCallback>::unwind_cleanup, false);
         tt::UnwindUndo st_end(st, audio_retire_item_at_end, /*at_end=*/true);
         {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             size_t want = 0;
             for (auto &p : be.vol_cbs) if (p.first == d) want++;
             if (want && tt::try_vec_grow(st->cbs, want)) {
@@ -4749,7 +4750,7 @@ void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
         unsigned char buf[sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + 32 * sizeof(float)];
         auto *n = (AUDIO_VOLUME_NOTIFICATION_DATA *)buf;
         {
-            tt::ScopedLock lk(be.vlock);
+            tt::SysvScopedLock lk(be.vlock);
             n->guidEventContext = ctx;
             n->bMuted = d->mute;
             n->nChannels = d->vol.channels;
@@ -4763,7 +4764,7 @@ void vol_scale(Volume &v, vol_t to)   /* keeps the balance */
 
 void wake_pinned_clients(Device *removed)
 {
-    tt::ScopedLock cl(g_clients_lock);
+    tt::SysvScopedLock cl(g_clients_lock);
     for (AudioClient *c : g_clients)
         if (!c->follow_default() && c->device() == removed)
             c->wake_for_invalidation();
@@ -4771,20 +4772,20 @@ void wake_pinned_clients(Device *removed)
 
 void lose_all_clients()
 {
-    tt::ScopedLock cl(g_clients_lock);
+    tt::SysvScopedLock cl(g_clients_lock);
     for (AudioClient *c : g_clients) c->wake_for_invalidation();
 }
 /* be.lock held: a stream that rests looks when it is lost (AudioClient::gone) */
 void wake_clients(int flow)
 {
-    tt::ScopedLock cl(g_clients_lock);
+    tt::SysvScopedLock cl(g_clients_lock);
     for (AudioClient *c : g_clients) if (c->flow() == flow) c->wake();
 }
 /* be.lock held: a sink takes the place of the stand-in endpoint. A program that opened that one by its ID or number found it in a
  * list with nothing else in it: its streams go on on the default endpoint as the others do */
 void stand_in_follows_default(Device *stand_in)
 {
-    tt::ScopedLock cl(g_clients_lock);
+    tt::SysvScopedLock cl(g_clients_lock);
     for (AudioClient *c : g_clients) if (c->device() == stand_in) c->set_follow_default();
 }
 /* be.lock held: and what such a program opens later through that endpoint is for the default one */
@@ -4797,7 +4798,7 @@ void rebind_default_clients(int flow, Device *new_def)
 {
     if (!new_def) return;
     {
-        tt::ScopedLock cl(g_clients_lock);
+        tt::SysvScopedLock cl(g_clients_lock);
         for (AudioClient *c : g_clients)
             if (c->follow_default() && c->flow() == flow)
                 c->rebind_device(new_def);
@@ -4805,7 +4806,7 @@ void rebind_default_clients(int flow, Device *new_def)
     std::vector<Session *> evicted, new_notifs, to_release;
     std::vector<std::pair<Session *, int>> state_notifs;
     {
-        tt::ScopedLock sl(sess_lock);
+        tt::SysvScopedLock sl(sess_lock);
         std::vector<Session *> src;
         for (Session *s : sessions)
             if (s->dev != new_def && s->dev->flow == flow && !s->clients.empty()) {
@@ -4895,7 +4896,7 @@ void tt_audio_client_rests(IAudioClient *client)
 {
     AudioClient *c = nullptr;   /* (the caller has a reference) */
     {
-        tt::ScopedLock cl(g_clients_lock);
+        tt::SysvScopedLock cl(g_clients_lock);
         for (AudioClient *x : g_clients) if (static_cast<IAudioClient *>(x) == client) c = x;
     }
     if (c) c->set_rests();
@@ -4925,7 +4926,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             pthread_cond_broadcast(&be.vcond);
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(be.vlock);
+            tt::SysvScopedLock l(be.vlock);
             while (d_->vol_sending && !tt_process_only_exiter())
                 tt_cond_wait_look(&be.vcond, &be.vlock);
             if (d_->vol_sending) return (HRESULT)0x80004004 /* E_ABORT */;
@@ -4960,7 +4961,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             else be.impl->set_volume(d_->name, d_->flow, cv);
         }
         {
-            tt::ScopedLock l(be.vlock);
+            tt::SysvScopedLock l(be.vlock);
             d_->vol_sending = false;
             send_undo.end();
             pthread_cond_broadcast(&be.vcond);
@@ -5007,7 +5008,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         if (!box) return E_OUTOFMEMORY;
         bool pushed = false;
         {
-            tt::ScopedLock l(be.lock);
+            tt::SysvScopedLock l(be.lock);
             if (tt::try_vec_grow(be.vol_cbs, be.vol_cbs.size() + 1)) {
                 be.vol_cbs.emplace_back(d_, box.detach());
                 pushed = true;
@@ -5022,7 +5023,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         audio_drain_retired_items();
         tt::ComBoxNode<IAudioEndpointVolumeCallback> *found = nullptr;
         {
-            tt::ScopedLock l(be.lock);
+            tt::SysvScopedLock l(be.lock);
             for (size_t i = 0; i < be.vol_cbs.size(); i++)
                 if (be.vol_cbs[i].first == d_ && be.vol_cbs[i].second->ptr == cb) { found = be.vol_cbs[i].second; if (i + 1 < be.vol_cbs.size()) be.vol_cbs[i] = be.vol_cbs.back(); be.vol_cbs.pop_back(); break; }
         }
@@ -5047,7 +5048,7 @@ public:
     {
         if (!n) return E_POINTER;
         UINT v;
-        { tt::ScopedLock l(be.vlock); v = d_->vol.channels; }
+        { tt::SysvScopedLock l(be.vlock); v = d_->vol.channels; }
         *n = v;
         return S_OK;
     }
@@ -5130,7 +5131,7 @@ public:
         if (!step && !count) return E_POINTER;
         vol_t raw = 0;
         if (step) {
-            tt::ScopedLock l(be.vlock);
+            tt::SysvScopedLock l(be.vlock);
             raw = vol_max(d_->vol);
         }
         if (step) *step = step_of(raw);
@@ -5225,7 +5226,7 @@ public:
         if (!out || !tt_poke(out, (IAudioSessionEnumerator *)nullptr)) return E_POINTER;
         std::vector<Session *> l;
         {
-            tt::ScopedLock sl(sess_lock);
+            tt::SysvScopedLock sl(sess_lock);
             size_t want = 0;
             for (Session *s : sessions) if (s->dev == d_) want++;
             if (want && !tt::try_vec_grow(l, want)) return E_OUTOFMEMORY;
@@ -5247,7 +5248,7 @@ public:
         if (!box) return E_OUTOFMEMORY;
         bool pushed = false;
         {
-            tt::ScopedLock sl(sess_lock);
+            tt::SysvScopedLock sl(sess_lock);
             if (tt::try_vec_grow(sess_cbs, sess_cbs.size() + 1)) {
                 sess_cbs.emplace_back(d_, box.detach());
                 pushed = true;
@@ -5263,7 +5264,7 @@ public:
         audio_drain_retired_items();
         tt::ComBoxNode<IAudioSessionNotification> *found = nullptr;
         {
-            tt::ScopedLock sl(sess_lock);
+            tt::SysvScopedLock sl(sess_lock);
             for (size_t i = 0; i < sess_cbs.size(); i++)
                 if (sess_cbs[i].first == d_ && sess_cbs[i].second->ptr == cb) { found = sess_cbs[i].second; if (i + 1 < sess_cbs.size()) sess_cbs[i] = sess_cbs.back(); sess_cbs.pop_back(); break; }
         }
@@ -5280,7 +5281,7 @@ public:
 
 class PropertyStore final : public tt::Com<PropertyStore, IPropertyStore> {
     Device *d_;
-    bool is_render() const { tt::ScopedLock l(be.lock); return d_->flow == eRender; }
+    bool is_render() const { tt::SysvScopedLock l(be.lock); return d_->flow == eRender; }
 public:
     explicit PropertyStore(Device *d) : d_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStore }); }
@@ -5303,18 +5304,19 @@ public:
     }
     HRESULT WINAPI GetValue(const PROPERTYKEY *pk, PROPVARIANT *v) override
     {
-        if (!pk || !v || !tt_mem_readable(pk, sizeof *pk) || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
-        const PROPERTYKEY k = *pk;
-        memset(v, 0, sizeof *v);
+        PROPERTYKEY k;
+        if (!pk || !v || !tt_peek_copy(&k, pk, sizeof k) || !tt_poke_zero(v, sizeof *v)) return E_POINTER;
         Device d;
         {
-            tt::ScopedLock l(be.lock);
+            tt::SysvScopedLock l(be.lock);
             if (!tt::try_str_reserve(d.desc, d_->desc.size()) ||
                 !tt::try_str_reserve(d.id, d_->id.size()) ||
                 !tt::try_str_reserve(d.guid, d_->guid.size()))
                 return E_OUTOFMEMORY;
             d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow;
         }
+        PROPVARIANT out{};
+        void *owned = nullptr;
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
             std::string want;
             bool ok = (k == PKEY_Device_FriendlyName) ? endpoint_names(d.desc, nullptr, nullptr, &want)
@@ -5323,11 +5325,11 @@ public:
             if (!ok) return E_OUTOFMEMORY;
             WCHAR *ws = co_u8dup(want.c_str());
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_Device_EnumeratorName) {
             WCHAR *ws = co_u8dup("SWD");
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_Device_InstanceId) {
             static constexpr char kInstPfx[] = "SWD\\MMDEVAPI\\";
             std::string inst;
@@ -5338,30 +5340,30 @@ public:
             inst.append(d.id);
             WCHAR *ws = co_u8dup(inst.c_str());
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_Device_ContainerId) {
             GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID));
             if (!g) return E_OUTOFMEMORY;
             *g = d.container_guid;
-            v->vt = VT_CLSID; v->puuid = g;
+            out.vt = VT_CLSID; out.puuid = g; owned = g;
         } else if (k == PKEY_AudioEndpoint_GUID) {
             WCHAR *ws = co_u8dup(d.guid.c_str());
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_AudioEndpoint_FormFactor) {
-            v->vt = VT_UI4; v->ulVal = d.flow == eRender ? 1 /* Speakers */ : 4 /* Microphone */;
+            out.vt = VT_UI4; out.ulVal = d.flow == eRender ? 1 /* Speakers */ : 4 /* Microphone */;
         } else if (k == PKEY_AudioEndpoint_PhysicalSpeakers || k == PKEY_AudioEndpoint_FullRangeSpeakers) {
-            if (d.flow == eRender) { v->vt = VT_UI4; v->ulVal = d.mask; }
+            if (d.flow == eRender) { out.vt = VT_UI4; out.ulVal = d.mask; }
         } else if (k == PKEY_AudioEndpoint_Supports_EventDriven_Mode) {
-            v->vt = VT_UI4; v->ulVal = 1;
+            out.vt = VT_UI4; out.ulVal = 1;
         } else if (k == PKEY_AudioEndpoint_JackSubType) {
             WCHAR *ws = co_u8dup(d.flow == eRender ? "{DFF21CE1-F70F-11D0-B917-00A0C9223196}" : "{DFF21BE1-F70F-11D0-B917-00A0C9223196}");
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_AudioEndpoint_Association) {
             WCHAR *ws = co_u8dup("{00000000-0000-0000-0000-000000000000}");
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_AudioEndpoint_DeviceInterface) {
             static constexpr char kIfPfx[] = "{2}.\\\\?\\SWD#MMDEVAPI#";
             const char *sfx = d.flow == eRender ? "#{e6327cad-dcec-4949-ae8a-991e976a79d2}" : "#{2eef81be-33fa-4800-9670-1cd474972c3f}";
@@ -5377,16 +5379,20 @@ public:
             iface.append(sfx, sfx_len);
             WCHAR *ws = co_u8dup(iface.c_str());
             if (!ws) return E_OUTOFMEMORY;
-            v->vt = VT_LPWSTR; v->pwszVal = ws;
+            out.vt = VT_LPWSTR; out.pwszVal = ws; owned = ws;
         } else if (k == PKEY_AudioEngine_DeviceFormat || k == PKEY_AudioEngine_OEMFormat) {
             WAVEFORMATEXTENSIBLE *wf = make_pcm16_format(d.rate, d.channels, d.mask);
             if (!wf) return E_OUTOFMEMORY;
-            v->vt = VT_BLOB; v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
-            v->blob.pBlobData = (BYTE *)wf;
+            out.vt = VT_BLOB; out.blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
+            out.blob.pBlobData = (BYTE *)wf; owned = wf;
         } else if (__builtin_expect(tt_debug, 0)) {
             char g[40];
             tt_guid_format_a(k.fmtid, g, sizeof g, true, true);
             TT_TRACE("audio: PropertyStore::GetValue unknown %s,%u\n", g, (unsigned)k.pid);
+        }
+        if (!tt_poke_copy(v, &out, sizeof out)) {
+            if (owned) tt_CoTaskMemFree(owned);
+            return E_POINTER;
         }
         return S_OK;   /* unknown keys: VT_EMPTY, like Windows */
     }
@@ -6115,7 +6121,7 @@ public:
     {
         if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
         DWORD spk = 0x3;
-        { tt::ScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
+        { tt::SysvScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
         return tt_poke(mask, spatial_native_mask(spk)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) override
@@ -6188,7 +6194,7 @@ public:
         Device *target_dev = d_;
         AudioClient *ac;
         {
-            tt::ScopedLock l(be.lock);
+            tt::SysvScopedLock l(be.lock);
             target_dev = resolve_device_locked();
             ac = new (std::nothrow) AudioClient(target_dev, follow_default_ || means_default_locked(d_));
         }
@@ -6316,7 +6322,7 @@ class EndpointTopology final : public tt::Com<EndpointTopology, IDeviceTopology>
             if (!name || !tt_mem_writable(name, sizeof *name)) return E_POINTER;
             std::string desc, dev;
             {
-                tt::ScopedLock l(be.lock);
+                tt::SysvScopedLock l(be.lock);
                 if (!tt::try_str_reserve(desc, t_->d_->desc.size())) return E_OUTOFMEMORY;
                 desc = t_->d_->desc;
             }
@@ -6490,14 +6496,14 @@ public:
         audio_drain_retired_items();
         tt::IUnknown *o = nullptr;
         if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) {
-            tt::ScopedLock l(be.lock);   /* a sink that comes now finds the client in g_clients, or is seen here */
+            tt::SysvScopedLock l(be.lock);   /* a sink that comes now finds the client in g_clients, or is seen here */
             bool def = means_default_locked(d_);
             o = new (std::nothrow) AudioClient(def ? be.def[d_->flow] : d_, def || follow_default_);
         } else {
             Device *target = d_;
             bool def = false;
             {
-                tt::ScopedLock l(be.lock);
+                tt::SysvScopedLock l(be.lock);
                 def = means_default_locked(d_);
                 if (def) target = be.def[d_->flow];
             }
@@ -6578,7 +6584,7 @@ public:
     {
         if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
         DWORD v;
-        { tt::ScopedLock l(be.lock); v = d_->state; }
+        { tt::SysvScopedLock l(be.lock); v = d_->state; }
         return tt_probe_poke_copy(s, &v, sizeof v) ? S_OK : E_POINTER;
     }
 };
@@ -6637,7 +6643,7 @@ void sync_endpoint_registry_with_undo(bool only_if_dirty, tt::UnwindUndo &busy_u
     std::vector<Ep> eps;
     bool live_backend;
     {
-        tt::ScopedLock l(be.lock);
+        tt::SysvScopedLock l(be.lock);
         live_backend = be.ok || (be.impl && be.impl->online());
         for (int f = 0; f < 2; f++)
             for (Device *d : be.devs[f]) {
@@ -6783,7 +6789,7 @@ public:
         if (be.impl) be.impl->ensure_connected();
         std::vector<Device *> l;
         {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             size_t want = 0;
             for (int f = 0; f < 2; f++)
                 if (flow == eAll || flow == f)
@@ -6806,7 +6812,7 @@ public:
         audio_drain_retired_items();
         if (be.impl) be.impl->ensure_connected();
         Device *d;
-        { tt::ScopedLock lk(be.lock); d = be.def[flow]; }
+        { tt::SysvScopedLock lk(be.lock); d = be.def[flow]; }
         if (!d) return E_NOTFOUND;
         auto *dev = new (std::nothrow) MMDevice(d, true);
         if (!dev) return E_OUTOFMEMORY;
@@ -6826,7 +6832,7 @@ public:
         if (!s.c_str()) return E_OUTOFMEMORY;
         Device *found = nullptr;
         {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             for (int f = 0; f < 2 && !found; f++)
                 for (Device *d : be.devs[f])
                     if (!strcasecmp(d->id.c_str(), s.c_str())) { found = d; break; }
@@ -6849,7 +6855,7 @@ public:
         audio_drain_retired_items();
         if (!notify_start()) return E_OUTOFMEMORY;
         /* Windows/MSDN: IMMDeviceEnumerator does NOT AddRef/Release IMMNotificationClient. */
-        tt::ScopedLock lk(be.lock);
+        tt::SysvScopedLock lk(be.lock);
         if (!tt::try_vec_grow(be.dev_cbs, be.dev_cbs.size() + 1)) return E_OUTOFMEMORY;
         be.dev_cbs.push_back(cb);
         return S_OK;
@@ -6860,7 +6866,7 @@ public:
         audio_drain_retired_items();
         bool found = false;
         {
-            tt::ScopedLock lk(be.lock);
+            tt::SysvScopedLock lk(be.lock);
             for (size_t i = 0; i < be.dev_cbs.size(); i++) if (be.dev_cbs[i] == cb) { found = true; if (i + 1 < be.dev_cbs.size()) be.dev_cbs[i] = be.dev_cbs.back(); be.dev_cbs.pop_back(); break; }
         }
         if (!found) return E_NOTFOUND;
@@ -6874,7 +6880,7 @@ public:
             nq.drain_waiters--;
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(nq.lock);
+            tt::SysvScopedLock l(nq.lock);
             if (nq.busy && tt_pin_count(&nq) == 0 && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
                 uint64_t cur = nq.seq;
                 nq.drain_waiters++;

@@ -33,6 +33,7 @@
 #include "hid.h"
 #include "util/stdcall_takes.h"
 #include "util/fd_io.h"
+#include "util/sysv_lock.h"
 #include "util/readlink_str.h"
 #include "util/open_eintr.h"
 #include "util/guest_copy.h"
@@ -685,7 +686,7 @@ void run_one_rumble_job(const RumbleJob &j)
     int wake_fd = -1;
     Pad *dead = nullptr;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         Pad *p = j.p;
         p->ff_busy = false;
         bool kick = false;
@@ -725,7 +726,7 @@ void *motor_thread(void *)
 }
 bool hand_to_motors(const RumbleJobs &jobs)   /* no lock held; false: there is no such thread */
 {
-    tt::ScopedLock l(motor.lock);
+    tt::SysvScopedLock l(motor.lock);
     if (!motor.started) {
         pthread_t th;
         if (!pthread_create(&th, nullptr, motor_thread, nullptr)) { pthread_detach(th); motor.started = true; }
@@ -1115,7 +1116,7 @@ void refresh_filter(bool force = false)   /* no lock held */
     bool empty = false;
     std::shared_ptr<const tt_si_source> src;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         empty = xi.pads.empty();
         src = xi.filter;
     }
@@ -1127,7 +1128,7 @@ void refresh_filter(bool force = false)   /* no lock held */
     tt_si_load_policy(pol);
     RumbleJobs rjobs;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         apply_filter_locked(pol, std::move(src), rjobs);
     }
     if (!rjobs.empty()) { if (!hand_to_motors(rjobs)) run_rumble_jobs(rjobs); }
@@ -1249,7 +1250,7 @@ void open_device(const std::string &path,
     if (!p->synthetic || xinput_sysfs_root()) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     RumbleJobs rjobs;
     {
-        tt::ScopedLock l(xi.lock);
+        tt::SysvScopedLock l(xi.lock);
         if (!tt::try_vec_grow(xi.pads, xi.pads.size() + 1u)) {
             l.unlock();
             free_pad(p);
@@ -1709,7 +1710,7 @@ static WINAPI __attribute__((noinline)) DWORD set_state_slow(DWORD i, XINPUT_VIB
     RumbleJobs rjobs;
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         Pad *p = !xi.xinput_off ? xi.slot[i] : nullptr;
         if (p) {
             p->vib = vib; p->vib_from_xinput = true;
@@ -1947,7 +1948,7 @@ void *battery_thread(void *)
 }
 void bat_kick()   /* no lock held */
 {
-    tt::ScopedLock l(bat.lock);
+    tt::SysvScopedLock l(bat.lock);
     bat.wake = true;
     if (!bat.started) {
         pthread_t th;
@@ -1977,7 +1978,7 @@ static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BA
     BYTE bt = 0, bl = 0;                                     /* a headset: BATTERY_TYPE_DISCONNECTED */
     bool kick = false;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         Pad *p = slot_locked(i);
         if (!p) return ERROR_DEVICE_NOT_CONNECTED;
         kick = type == 0 && battery_locked(*p, &bt, &bl);
@@ -1992,7 +1993,7 @@ bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     bool found = false, kick = false;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         Pad *p = by_id_locked(id);
         found = p != nullptr;
         kick = p && battery_locked(*p, type, level);
@@ -2030,7 +2031,7 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
     int wake_fd = -1;
     bool pre_kick = false, ok = false, kick = false, need_wake = false;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         Pad *p = by_id_locked(id);
         if (!p) return false;
         if (p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
@@ -2046,7 +2047,7 @@ bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
     if (need_wake) {
         wake_signal(wake_fd);
         if (pre_kick) bat_kick();
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         ok = wait_bat_snapshot_locked(id, out, &kick);
     }
     if (kick) bat_kick();
@@ -2060,7 +2061,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_keystroke_slow(DWORD i, 
     for (bool pop = false;; pop = true) {
         prepare_xinput();
         {
-            tt::ScopedLock lk(xi.lock);
+            tt::SysvScopedLock lk(xi.lock);
             r = (i == 0xFF) ? ERROR_EMPTY : ERROR_DEVICE_NOT_CONNECTED;
             bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
             for (DWORD s = (i == 0xFF ? 0 : i); s < (i == 0xFF ? 4 : i + 1); s++) {
@@ -2137,7 +2138,7 @@ static WINAPI void tt_XInputEnable(BOOL e)
     RumbleJobs rjobs;
     prepare_xinput();
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         bool prev = xi.enabled;
         xi.enabled = e != 0;
         if (!xi.enabled) {
@@ -2287,28 +2288,28 @@ template <class F> static auto with_filtered_lock(F &&fn)
             }
         }
         if (fast_ok) {
-            tt::ScopedLock lk(xi.lock);
+            tt::SysvScopedLock lk(xi.lock);
             if (xi.pads.empty() || (xi.filter && (xi.filter->file.empty() == !has_file))) return fn();
         }
     }
     for (std::shared_ptr<const tt_si_source> checked;;) {
         std::shared_ptr<const tt_si_source> src;
         {
-            tt::ScopedLock lk(xi.lock);
+            tt::SysvScopedLock lk(xi.lock);
             if (xi.pads.empty() || (xi.filter && xi.filter == checked)) return fn();
             src = xi.filter;
         }
         if (src && xinput_si_source_same(*src)) { checked = std::move(src); continue; }
         src = tt::try_make_shared<const tt_si_source>(xinput_si_source_now());
         if (!src) {
-            tt::ScopedLock lk(xi.lock);
+            tt::SysvScopedLock lk(xi.lock);
             return fn();
         }
         tt_si_policy pol;
         tt_si_load_policy(pol);
         RumbleJobs rjobs;
         {
-            tt::ScopedLock lk(xi.lock);
+            tt::SysvScopedLock lk(xi.lock);
             apply_filter_locked(pol, std::move(src), rjobs);
             if (rjobs.empty()) return fn();
         }
@@ -2355,7 +2356,7 @@ bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
 bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    tt::ScopedLock lk(xi.lock);
+    tt::SysvScopedLock lk(xi.lock);
     Pad *p = by_id_locked(id);
     if (p) {
         if (abs) memcpy(abs, p->absval, sizeof p->absval);
@@ -2366,14 +2367,14 @@ bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys)
 void tt_joy_listen(tt_joy_listener fn, void *ctx)
 {
     pthread_once(&xi.once, start);
-    tt::ScopedLock lk(xi.lock);
+    tt::SysvScopedLock lk(xi.lock);
     if (tt::try_vec_grow(xi.listeners, xi.listeners.size() + 1))
         xi.listeners.push_back({ fn, ctx });
 }
 void tt_joy_listen_batch(tt_joy_batch_listener fn, void *ctx)
 {
     pthread_once(&xi.once, start);
-    tt::ScopedLock lk(xi.lock);
+    tt::SysvScopedLock lk(xi.lock);
     if (tt::try_vec_grow(xi.batch_listeners, xi.batch_listeners.size() + 1))
         xi.batch_listeners.push_back({ fn, ctx });
 }
@@ -2387,7 +2388,7 @@ template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
     Pad *p = nullptr;
     int r;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         p = by_id_locked(id);
         r = p ? locked(*p) : -ENODEV;
         if (r == FF_OUTSIDE) p->ff_pins++;
@@ -2396,7 +2397,7 @@ template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
         r = io(p->fd);
         Pad *dead = nullptr;
         {
-            tt::ScopedLock lk(xi.lock);
+            tt::SysvScopedLock lk(xi.lock);
             if (!--p->ff_pins && p->closed) dead = p;
         }
         if (dead) free_pad(dead);
@@ -2463,7 +2464,7 @@ bool tt_joy_is_gamepad(const tt_joy_info *j)
 bool tt_joy_gamepad(uint32_t id, tt_joy_pad *out)
 {
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
-    tt::ScopedLock lk(xi.lock);
+    tt::SysvScopedLock lk(xi.lock);
     Pad *p = by_id_locked(id);
     if (p) {
         out->buttons = p->cur.wButtons; out->lt = p->cur.bLeftTrigger; out->rt = p->cur.bRightTrigger;
@@ -2478,7 +2479,7 @@ int WINAPI tt_joy_rumble(uint32_t id, uint16_t strong, uint16_t weak)
     if (__builtin_expect(filter_env_stale(), 0)) refresh_filter(false);
     bool found = false;
     {
-        tt::ScopedLock lk(xi.lock);
+        tt::SysvScopedLock lk(xi.lock);
         Pad *p = by_id_locked(id);
         if (p) {
             found = true;

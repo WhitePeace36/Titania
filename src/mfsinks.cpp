@@ -1393,12 +1393,16 @@ HRESULT WINAPI SinkTimeSource::GetState(DWORD, DWORD *state)
 }
 HRESULT WINAPI SinkTimeSource::GetProperties(MFCLOCK_PROPERTIES_ *p)
 {
-    if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
-    memset(p, 0, sizeof *p);
-    p->qwClockFrequency = 10000000;
-    p->dwClockTolerance = 50000 /* MFCLOCK_TOLERANCE_UNKNOWN */;
-    p->dwClockJitter = 1;
-    return S_OK;
+    if (!p) return E_POINTER;
+    static constexpr MFCLOCK_PROPERTIES_ props = {
+        .qwCorrelationRate = 0,
+        .guidClockId = {},
+        .dwClockFlags = 0,
+        .qwClockFrequency = 10000000,
+        .dwClockTolerance = 50000 /* MFCLOCK_TOLERANCE_UNKNOWN */,
+        .dwClockJitter = 1,
+    };
+    return tt_poke_copy(p, &props, sizeof props) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI SinkTimeSource::GetUnderlyingClock(IMFClock_ **clock)
 {
@@ -2116,21 +2120,20 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
 }
 HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
     const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
-    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
     GUID svc_g, iid_g;
-    memcpy(&svc_g, psvc, sizeof svc_g);
-    memcpy(&iid_g, piid, sizeof iid_g);
+    if (!psvc || !piid || !tt_peek_copy(&svc_g, psvc, sizeof svc_g) || !tt_peek_copy(&iid_g, piid, sizeof iid_g))
+        return E_INVALIDARG;
     {
         tt::UnwindLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
     }
     if (svc_g == MF_RATE_CONTROL_SERVICE && sink->r_->rate_support()) {
         if (iid_g != IID_IMFRateSupport) return E_NOINTERFACE;
-        *out = &sink->rate_support_;
         sink->AddRef();
+        void *p = &sink->rate_support_;
+        if (!tt_poke_copy(out, &p, sizeof p)) { sink->Release(); return E_POINTER; }
         return S_OK;
     }
     return sink->r_->service(svc_g, iid_g, out);

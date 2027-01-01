@@ -924,93 +924,91 @@ bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 BSTR bstr8(const xmlChar *s) { return tt_alloc_bstr_utf8_len((const char *)s, s ? strlen((const char *)s) : 0); }
 BSTR bstr8n(const std::string &s) { return tt_alloc_bstr_utf8_len(s.data(), s.size()); }
 
-static void msx_collect_disp_members(const tt::DispTable *tbl, std::vector<std::tuple<DISPID, std::string, DWORD>> &out)
+static bool msx_disp_seen_before(const tt::DispTable *tbl, const tt::DispTable *cur_t, size_t cur_i, DISPID id)
 {
+    for (const tt::DispTable *t = tbl; t; t = t->base) {
+        size_t lim = (t == cur_t) ? cur_i : t->n;
+        for (size_t j = 0; j < lim; j++)
+            if (t->m[j].id == id) return true;
+        if (t == cur_t) break;
+    }
+    return false;
+}
+static HRESULT msx_dispex_props(const tt::DispTable *tbl, DISPID id, DWORD fetch, DWORD *out)
+{
+    DWORD zero = 0;
+    if (!out || !tt_poke_copy(out, &zero, sizeof zero)) return E_POINTER;
+    bool found = false;
+    DWORD can = 0;
     for (const tt::DispTable *t = tbl; t; t = t->base) {
         for (size_t i = 0; i < t->n; i++) {
             const tt::DispMember &m = t->m[i];
-            const char *sp = m.sig ? strchr(m.sig, ' ') : nullptr;
-            std::string nm = m.sig ? (sp ? std::string(m.sig, (size_t)(sp - m.sig)) : std::string(m.sig)) : std::string();
-            DWORD can = 0;
+            if (m.id != id) continue;
+            found = true;
             if (m.kind & tt::DISP_GET) can |= 0x0001u;
             if (m.kind & tt::DISP_PUT) can |= 0x0004u;
             if (m.kind & tt::DISP_PUTREF) can |= 0x0010u;
             if (m.kind & tt::DISP_METHOD) can |= 0x0100u;
-            bool merged = false;
-            for (auto &e : out) {
-                if (std::get<0>(e) == m.id) {
-                    std::get<2>(e) |= can;
-                    if (std::get<1>(e).empty() && !nm.empty()) std::get<1>(e) = std::move(nm);
-                    merged = true;
-                    break;
-                }
-            }
-            if (!merged) out.emplace_back(m.id, std::move(nm), can);
         }
     }
-    for (auto &e : out) {
-        DWORD can = std::get<2>(e);
-        DWORD props = 0x0800u | 0x2000u; /* CannotConstruct | CannotSourceEvents */
-        props |= (can & 0x0001u) ? 0x0001u : 0x0002u;
-        props |= (can & 0x0004u) ? 0x0004u : 0x0008u;
-        props |= (can & 0x0010u) ? 0x0010u : 0x0020u;
-        props |= (can & 0x0100u) ? 0x0100u : 0x0200u;
-        std::get<2>(e) = props;
-    }
-}
-static HRESULT msx_dispex_props(const tt::DispTable *tbl, DISPID id, DWORD fetch, DWORD *out)
-{
-    if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
-    *out = 0;
-    std::vector<std::tuple<DISPID, std::string, DWORD>> members;
-    msx_collect_disp_members(tbl, members);
-    for (const auto &e : members) {
-        if (std::get<0>(e) == id) {
-            *out = std::get<2>(e) & fetch;
-            return S_OK;
-        }
-    }
-    return DISP_E_MEMBERNOTFOUND;
+    if (!found) return DISP_E_MEMBERNOTFOUND;
+    DWORD props = 0x0800u | 0x2000u; /* CannotConstruct | CannotSourceEvents */
+    props |= (can & 0x0001u) ? 0x0001u : 0x0002u;
+    props |= (can & 0x0004u) ? 0x0004u : 0x0008u;
+    props |= (can & 0x0010u) ? 0x0010u : 0x0020u;
+    props |= (can & 0x0100u) ? 0x0100u : 0x0200u;
+    DWORD val = props & fetch;
+    return tt_poke_copy(out, &val, sizeof val) ? S_OK : E_POINTER;
 }
 static HRESULT msx_dispex_name(const tt::DispTable *tbl, DISPID id, BSTR *out)
 {
     if (!out || !tt_poke_zero(out, sizeof(*out))) return E_POINTER;
-    std::vector<std::tuple<DISPID, std::string, DWORD>> members;
-    msx_collect_disp_members(tbl, members);
-    for (const auto &e : members) {
-        if (std::get<0>(e) == id) {
-            BSTR b = bstr8n(std::get<1>(e));
-            if (!b) return E_OUTOFMEMORY;
-            if (!tt_poke_copy(out, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
-            return S_OK;
+    bool found = false;
+    const char *nm = nullptr;
+    size_t nm_len = 0;
+    for (const tt::DispTable *t = tbl; t; t = t->base) {
+        for (size_t i = 0; i < t->n; i++) {
+            const tt::DispMember &m = t->m[i];
+            if (m.id != id) continue;
+            found = true;
+            if (!nm_len && m.sig && m.sig[0]) {
+                const char *sp = strchr(m.sig, ' ');
+                nm = m.sig;
+                nm_len = sp ? (size_t)(sp - m.sig) : strlen(m.sig);
+            }
         }
     }
-    return DISP_E_MEMBERNOTFOUND;
+    if (!found) return DISP_E_MEMBERNOTFOUND;
+    BSTR b = tt_alloc_bstr_utf8_len(nm ? nm : "", nm_len);
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt_poke_copy(out, &b, sizeof b)) { tt_SysFreeString(b); return E_POINTER; }
+    return S_OK;
 }
 static HRESULT msx_dispex_next(const tt::DispTable *tbl, DWORD grfdex, DISPID id, DISPID *pid, LONG coll_len, DISPID coll_base)
 {
     (void)grfdex;
-    if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-    *pid = -1;
-    std::vector<std::tuple<DISPID, std::string, DWORD>> members;
-    msx_collect_disp_members(tbl, members);
-    if (id == -1 /* DISPID_STARTENUM */) {
-        if (!members.empty()) { *pid = std::get<0>(members[0]); return S_OK; }
-        if (coll_len > 0) { *pid = coll_base; return S_OK; }
-        return S_FALSE;
-    }
-    if (coll_len > 0 && id >= coll_base) {
+    DISPID neg1 = -1;
+    if (!pid || !tt_poke_copy(pid, &neg1, sizeof neg1)) return E_POINTER;
+    if (id != -1 && coll_len > 0 && id >= coll_base) {
         LONG idx = id - coll_base;
-        if (idx >= 0 && idx + 1 < coll_len) { *pid = coll_base + idx + 1; return S_OK; }
+        if (idx >= 0 && idx + 1 < coll_len) {
+            DISPID next = coll_base + idx + 1;
+            return tt_poke_copy(pid, &next, sizeof next) ? S_OK : E_POINTER;
+        }
         return S_FALSE;
     }
-    for (size_t i = 0; i < members.size(); i++) {
-        if (std::get<0>(members[i]) == id) {
-            if (i + 1 < members.size()) { *pid = std::get<0>(members[i + 1]); return S_OK; }
-            if (coll_len > 0) { *pid = coll_base; return S_OK; }
-            return S_FALSE;
+    bool want_next = (id == -1 /* DISPID_STARTENUM */);
+    for (const tt::DispTable *t = tbl; t; t = t->base) {
+        for (size_t i = 0; i < t->n; i++) {
+            DISPID cur = t->m[i].id;
+            if (msx_disp_seen_before(tbl, t, i, cur)) continue;
+            if (want_next)
+                return tt_poke_copy(pid, &cur, sizeof cur) ? S_OK : E_POINTER;
+            if (cur == id) want_next = true;
         }
     }
+    if (want_next && coll_len > 0)
+        return tt_poke_copy(pid, &coll_base, sizeof coll_base) ? S_OK : E_POINTER;
     return S_FALSE;
 }
 std::string utf8(const WCHAR *w)
@@ -2233,20 +2231,21 @@ struct IConnectionPointContainer_ : IUnknown {
 struct ISupportErrorInfo_ : IUnknown {
     virtual HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) = 0;
 };
-static HRESULT dom_interface_supports_error_info(const GUID &riid)
+static WINAPI TT_NOSP HRESULT dom_interface_supports_error_info(const GUID &riid)
 {
     const GUID *p = tt_refiid_ptr(riid);
-    if (!p || !tt_mem_readable(p, sizeof(GUID))) return S_FALSE;
-    if (same(*p, IID_IDispatch_) || same(*p, IID_IDispatchEx_) || same(*p, IID_Node) ||
-        same(*p, IID_Document) || same(*p, IID_Document2) || same(*p, IID_Document3) ||
-        same(*p, IID_Element) || same(*p, IID_Attribute) || same(*p, IID_Text) ||
-        same(*p, IID_Comment) || same(*p, IID_PI) || same(*p, IID_CDATA) ||
-        same(*p, IID_DocumentType) || same(*p, IID_Fragment) || same(*p, IID_EntityRef) ||
-        same(*p, IID_CharacterData) || same(*p, IID_NodeList) || same(*p, IID_NamedNodeMap) ||
-        same(*p, IID_Selection) || same(*p, IID_Implementation) || same(*p, IID_ParseError) ||
-        same(*p, IID_IXMLDOMParseError2) || same(*p, IID_ParseErrorCollection_) ||
-        same(*p, IID_IXMLDOMNotation) || same(*p, IID_IXMLDOMEntity) ||
-        same(*p, IID_SchemaCollection) || same(*p, IID_SchemaCollection2))
+    GUID g;
+    if (!p || !tt_peek_copy(&g, p, sizeof g)) return S_FALSE;
+    if (same(g, IID_IDispatch_) || same(g, IID_IDispatchEx_) || same(g, IID_Node) ||
+        same(g, IID_Document) || same(g, IID_Document2) || same(g, IID_Document3) ||
+        same(g, IID_Element) || same(g, IID_Attribute) || same(g, IID_Text) ||
+        same(g, IID_Comment) || same(g, IID_PI) || same(g, IID_CDATA) ||
+        same(g, IID_DocumentType) || same(g, IID_Fragment) || same(g, IID_EntityRef) ||
+        same(g, IID_CharacterData) || same(g, IID_NodeList) || same(g, IID_NamedNodeMap) ||
+        same(g, IID_Selection) || same(g, IID_Implementation) || same(g, IID_ParseError) ||
+        same(g, IID_IXMLDOMParseError2) || same(g, IID_ParseErrorCollection_) ||
+        same(g, IID_IXMLDOMNotation) || same(g, IID_IXMLDOMEntity) ||
+        same(g, IID_SchemaCollection) || same(g, IID_SchemaCollection2))
         return S_OK;
     return S_FALSE;
 }
@@ -2256,7 +2255,7 @@ template <class Owner> struct MsxSupportErrorInfoTearOff final : ISupportErrorIn
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
     ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
-    HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
+    HRESULT WINAPI TT_NOSP InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
 };
 /* Windows MSXML returns a detached ISupportErrorInfo per NodeImpl::QI (domdoc.c:13157-13175):
  * EXPECT_REF(doc, 1), distinct pointers on repeated QI, and E_NOINTERFACE back to DOM interfaces. */
@@ -2273,7 +2272,7 @@ struct DomSupportErrorInfo final : ISupportErrorInfo_ {
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
-    HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
+    HRESULT WINAPI TT_NOSP InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
 };
 static HRESULT create_dom_support_error_info(void **out)
 {

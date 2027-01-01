@@ -216,17 +216,46 @@ struct byteset {
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strspn(const char *s, const char *a) { byteset b(a, false); size_t i = 0; while (b.has((unsigned char)s[i])) i++; return i; }
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strcspn(const char *s, const char *a) { byteset b(a, true); size_t i = 0; while (!b.has((unsigned char)s[i])) i++; return i; }
 static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strpbrk(const char *s, const char *a) { size_t i = tt_strcspn(s, a); return s[i] ? (char *)s + i : nullptr; }
-static CDECL char *tt_strtok(char *s, const char *d)
+static __attribute__((always_inline)) inline char *strtok_scan(char *s, const char *d, char **ctx)
+{
+    if (!s) s = *ctx;
+    if (!s) return nullptr;
+    byteset b(d, false);
+    while (b.has((unsigned char)*s)) s++;
+    if (!*s) { *ctx = s; return nullptr; }
+    char *tok = s;
+    b.set(0);
+    while (!b.has((unsigned char)*s)) s++;
+    if (*s) *s++ = '\0';
+    *ctx = s;
+    return tok;
+}
+static CDECL __attribute__((noinline, cold)) char *strtok_invalid_ms(void)
+{
+    tt_crt_invalid_parameter();
+    errno = EINVAL;
+    return NULL;
+}
+template <crt_dll D> static CDECL __attribute__((noinline, cold)) char *strtok_refuse_ms(void)
+{
+    crt_refuse<D>();
+    return NULL;
+}
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strtok(char *s, const char *d)
 {
     static __thread char *save;
-    if (!d) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (__builtin_expect(!d, 0)) return strtok_invalid_ms();
     if (!s && !save) return NULL;
-    return strtok_r(s, d, &save);
+    return strtok_scan(s, d, &save);
 }
 /* strtok_s and wcstok_s: what Microsoft documents as invalid (bug: read through NULL); ucrtbase.dll calls the program's handler,
  * msvcrt.dll has none (Win11 26100, sweep324 p3.strtok_s) */
 #define TOK_INVALID(s, d, ctx) __builtin_expect(!(ctx) || !(d) || (!(s) && !*(ctx)), 0)
-template <crt_dll D> static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { if (TOK_INVALID(s, d, ctx)) { crt_refuse<D>(); return NULL; } return strtok_r(s, d, ctx); }
+template <crt_dll D> static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) char *tt_strtok_s(char *s, const char *d, char **ctx)
+{
+    if (TOK_INVALID(s, d, ctx)) return strtok_refuse_ms<D>();
+    return strtok_scan(s, d, ctx);
+}
 static CDECL char *tt__strdup(const char *s)
 {
     if (!s) return NULL;
