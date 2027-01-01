@@ -2093,7 +2093,8 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
                 tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
                 return INVALID_PROCESSTRACE;
             }
-            if (!tt::try_deque_push_ok(consumers)) {
+            constexpr size_t ev_dq_bytes = (sizeof(BufferedEvent) > 512u ? sizeof(BufferedEvent) : 512u) + 32u * sizeof(void *);
+            if (!tt::try_deque_push_ok(consumers, ev_dq_bytes)) {
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return INVALID_PROCESSTRACE;
             }
@@ -2220,7 +2221,8 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
             tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
             return INVALID_PROCESSTRACE;
         }
-        if (!tt::try_deque_push_ok(consumers)) {
+        constexpr size_t ev_dq_bytes = (sizeof(BufferedEvent) > 512u ? sizeof(BufferedEvent) : 512u) + 32u * sizeof(void *);
+        if (!tt::try_deque_push_ok(consumers, ev_dq_bytes)) {
             close(fd);
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return INVALID_PROCESSTRACE;
@@ -3136,20 +3138,17 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
 {
     if (!count || count > MAX_PROCESS_TRACE_HANDLES) return ERROR_BAD_LENGTH;   /* documented; checked before the array */
     if (!handles) return ERROR_INVALID_PARAMETER;
-    if (!tt_mem_readable(handles, (size_t)count * sizeof(ULONG64))) return ERROR_NOACCESS;
-    if (start && !tt_mem_readable(start, sizeof *start)) return ERROR_NOACCESS;
-    if (end && !tt_mem_readable(end, sizeof *end)) return ERROR_NOACCESS;
     ULONG64 hcopy[MAX_PROCESS_TRACE_HANDLES];
-    memcpy(hcopy, handles, count * sizeof(ULONG64));
+    if (!tt_peek_copy(hcopy, handles, (size_t)count * sizeof(ULONG64))) return ERROR_NOACCESS;
     LONGLONG ts_start = 0, ts_end = 0;
     if (start) {
         etw_filetime ft;
-        memcpy(&ft, start, sizeof ft);
+        if (!tt_peek_copy(&ft, start, sizeof ft)) return ERROR_NOACCESS;
         ts_start = (LONGLONG)(((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
     }
     if (end) {
         etw_filetime ft;
-        memcpy(&ft, end, sizeof ft);
+        if (!tt_peek_copy(&ft, end, sizeof ft)) return ERROR_NOACCESS;
         ts_end = (LONGLONG)(((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
     }
 
@@ -3171,7 +3170,7 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
     drain_retired_ptus();
     auto *ptu = new (std::nothrow) ProcessTraceUndo();
     if (!ptu) return ERROR_NOT_ENOUGH_MEMORY;
-    ptu->cs.reserve(count);
+    if (!tt::try_vec_grow(ptu->cs, count)) { delete ptu; return ERROR_NOT_ENOUGH_MEMORY; }
     tt::UnwindUndo proc_undo(nullptr, [](void *p) {
         auto *u = (ProcessTraceUndo *)p;
         if (!u) return;

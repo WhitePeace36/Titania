@@ -1433,9 +1433,7 @@ WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
     }
     int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1;
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(998); return 0; }
-    WCHAR z = 0;
-    memcpy(buf, w->cls->name, (size_t)l * 2);
-    memcpy((char *)buf + (size_t)l * 2, &z, 2);
+    if ((l && !tt_poke_copy(buf, w->cls->name, (size_t)l * 2)) || !tt_poke_zero(buf + l, 2)) { tt_set_last_error(998); return 0; }
     return l;
 }
 /* TITANIA_DEBUG=2: what the program's own GetClassNameA / GetWindowTextA calls got (anti-tamper code looking for
@@ -1457,8 +1455,7 @@ WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
             if (n <= 0) return 0;
             int l = (int)strlen(pc); if (l >= n) l = n - 1;
             if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
-            memcpy(buf, pc, (size_t)l);
-            buf[l] = 0;
+            if ((l && !tt_poke_copy(buf, pc, (size_t)l)) || !tt_poke_zero(buf + l, 1)) { tt_set_last_error(998); return 0; }
             if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
             return l;
         }
@@ -1470,7 +1467,10 @@ WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
     int l = tt_utf16_to_acp(w->cls->name, -1, NULL, 0) - 1; if (l < 0) l = 0; if (l >= n) l = n - 1;
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     char *s = tt_w2acp(w->cls->name, -1);
-    memcpy(buf, s, (size_t)l); buf[l] = 0; free(s);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+    bool ok = (!l || tt_poke_copy(buf, s, (size_t)l)) && tt_poke_zero(buf + l, 1);
+    free(s);
+    if (!ok) { tt_set_last_error(998); return 0; }
     if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
     return l;
 }

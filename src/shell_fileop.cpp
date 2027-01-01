@@ -145,6 +145,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceW(LPCWSTR root, DWORD *spc, DWORD *bps, DW
         return FALSE;
     }
     tt::U8 r(root ? (LPCWSTR)wroot.c_str() : (LPCWSTR)u"C:\\");
+    if (!r.c_str()) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return FALSE; }
     char *u = tt_win_to_unix(r.c_str());
     struct statvfs st;
     int rc = u ? tt_statvfs(u, &st) : -1;

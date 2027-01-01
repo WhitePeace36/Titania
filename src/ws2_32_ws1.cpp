@@ -128,8 +128,18 @@ WINAPI int tt_ws2::wsa_swap_check(SOCKET s, const void *out, size_t sz)
     if (!out || !user_writable((void *)out, sz)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     return 0;
 }
-static WINAPI int tt_WSAHtonl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o, sizeof *o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
-static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o) { if (wsa_swap_check(s, o, sizeof *o)) return SOCKET_ERROR; *o = __builtin_bswap32(v); return 0; }
+static WINAPI int tt_WSAHtonl(SOCKET s, ULONG v, ULONG *o)
+{
+    if (wsa_swap_check(s, o, sizeof *o)) return SOCKET_ERROR;
+    if (!tt_poke<false>(o, (ULONG)__builtin_bswap32(v))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    return 0;
+}
+static WINAPI int tt_WSANtohl(SOCKET s, ULONG v, ULONG *o)
+{
+    if (wsa_swap_check(s, o, sizeof *o)) return SOCKET_ERROR;
+    if (!tt_poke<false>(o, (ULONG)__builtin_bswap32(v))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    return 0;
+}
 
 static WINAPI int tt_GetNameInfoW(const void *sa, int salen, WCHAR *host, DWORD hl, WCHAR *serv, DWORD sl, int flags)
 {

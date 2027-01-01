@@ -443,12 +443,10 @@ template <class I> Entry *PropsT<I>::find(UINT32 i)
 }
 static HRESULT put_string(const std::string &s, WCHAR *out, size_t n)
 {
-    std::u16string u16 = tt_utf8_to_u16(s);
+    std::u16string u16;
+    if (!tt_utf8_to_u16(s, u16)) return E_OUTOFMEMORY;
     if (!out || n <= u16.size()) return D2DERR_INSUFFICIENT_BUFFER;
-    if (!tt_mem_writable(out, (u16.size() + 1) * sizeof(WCHAR))) return E_INVALIDARG;
-    if (!u16.empty()) memcpy(out, u16.data(), u16.size() * 2);
-    WCHAR z = 0;
-    memcpy((BYTE *)out + u16.size() * 2, &z, 2);
+    if (!tt_probe_poke_copy(out, u16.c_str(), (u16.size() + 1) * sizeof(WCHAR))) return E_INVALIDARG;
     return S_OK;
 }
 template <class I> HRESULT PropsT<I>::GetPropertyName(UINT32 i, WCHAR *name, UINT32 n)
@@ -488,16 +486,16 @@ template <class I> HRESULT PropsT<I>::GetValue(UINT32 i, UINT32 type, BYTE *v, U
     if (!v || (n && !tt_mem_writable(v, n))) return E_INVALIDARG;
     if (e->type == T_STRING && (type == T_STRING || type == T_UNKNOWN)) return put_string(e->str, (WCHAR *)v, n / 2);
     if (e->type == T_BLOB && (type == T_BLOB || type == T_UNKNOWN)) {
-        if (n != e->str.size()) { memset(v, 0, n); return E_INVALIDARG; }
-        if (n) memcpy(v, e->str.data(), n);
+        if (n != e->str.size()) { if (n) (void)tt_poke_zero(v, n); return E_INVALIDARG; }
+        if (n && !tt_probe_poke_copy(v, e->str.data(), n)) return E_INVALIDARG;
         return S_OK;
     }
-    if ((type != T_UNKNOWN && type != e->type) || n != e->size) { memset(v, 0, n); return E_INVALIDARG; }
-    memcpy(v, e->b, n);
+    if ((type != T_UNKNOWN && type != e->type) || n != e->size) { if (n) (void)tt_poke_zero(v, n); return E_INVALIDARG; }
+    if (n && !tt_probe_poke_copy(v, e->b, n)) return E_INVALIDARG;
     if (is_iface_prop(e->type) && e->color) {
         if (e->name == "WicBitmapSource") {
             auto *hbox = new (std::nothrow) std::shared_ptr<WicSrcHold>();
-            if (!hbox) { memset(v, 0, n); return E_OUTOFMEMORY; }
+            if (!hbox) { if (n) (void)tt_poke_zero(v, n); return E_OUTOFMEMORY; }
             {
                 tt::ScopedLock l(g_bmpsrc_lock);
                 auto it = g_bmpsrc_map.find(static_cast<const void *>(this));
@@ -1837,18 +1835,9 @@ public:
         D2D1_BLEND_DESC_ b_local{};
         D2D1_VERTEX_RANGE_ r_local{};
         GUID s_local{};
-        if (blend) {
-            if (!tt_mem_readable(blend, sizeof(*blend))) return E_INVALIDARG;
-            memcpy(&b_local, blend, sizeof(b_local));
-        }
-        if (range) {
-            if (!tt_mem_readable(range, sizeof(*range))) return E_INVALIDARG;
-            memcpy(&r_local, range, sizeof(r_local));
-        }
-        if (shader) {
-            if (!tt_mem_readable(shader, sizeof(GUID))) return E_INVALIDARG;
-            s_local = *shader;
-        }
+        if (blend && !tt_probe_peek_copy(&b_local, blend, sizeof(b_local))) return E_INVALIDARG;
+        if (range && !tt_probe_peek_copy(&r_local, range, sizeof(r_local))) return E_INVALIDARG;
+        if (shader && !tt_probe_peek_copy(&s_local, shader, sizeof(s_local))) return E_INVALIDARG;
         ID2D1VertexBuffer_ *nb = nullptr;
         if (buf) {
             if (!probe_com_vtable(buf)) return E_INVALIDARG;
@@ -3542,12 +3531,10 @@ HRESULT Factory::GetRegisteredEffects(GUID *out, UINT32 n, UINT32 *returned, UIN
                 list.push_back(i < EFFECTS ? effects[i].clsid : reg->list[i - EFFECTS]->clsid);
         }
     }
-    if (!list.empty()) {
-        if (!tt_mem_writable(out, list.size() * sizeof(GUID))) return E_INVALIDARG;
-        memcpy(out, list.data(), list.size() * sizeof(GUID));
-    }
-    if (returned) *returned = (UINT32)list.size();
-    if (registered) *registered = total;
+    if (!list.empty() && !tt_probe_poke_copy(out, list.data(), list.size() * sizeof(GUID))) return E_INVALIDARG;
+    UINT32 ret_n = (UINT32)list.size();
+    if (returned && !tt_poke<false>(returned, ret_n)) return E_INVALIDARG;
+    if (registered && !tt_poke<false>(registered, total)) return E_INVALIDARG;
     return out && list.size() < total ? D2DERR_INSUFFICIENT_BUFFER : S_OK;
 }
 /* Windows' object has the types and sub-properties of an effect, but no values, and is one per effect */

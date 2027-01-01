@@ -30050,3 +30050,16 @@ src/user32_window.cpp                  ^test_h79_p1_perf1_1440\b
 src/wayland.cpp                        ^test_h79_p1_perf1_1440\b
 src/seh.cpp                            ^test_h79_p1_perf1_1440\b
 tests/test_h79_p1_perf1_1440.c         ^test_h79_p1_perf1_1440\b
+src/d2d1_internal.h                    ^test_h80_p1_av1_1440\b
+src/d2d1_geom.cpp                      ^test_h80_p1_av1_1440\b
+src/d2d1_effect.cpp                    ^test_h80_p1_av1_1440\b
+src/shell_fileop.cpp                   ^test_h80_p1_av1_1440\b
+src/user32.cpp                         ^test_h80_p1_av1_1440\b
+src/rtworkq.cpp                        ^test_h80_p1_av1_1440\b
+src/etw.cpp                            ^test_h80_p1_av1_1440\b
+src/dnsapi.cpp                         ^test_h80_p1_av1_1440\b
+src/ntdll_rtl_ext.cpp                  ^test_h80_p1_av1_1440\b
+src/p4_com_classes.cpp                 ^test_h80_p1_av1_1440\b
+src/ws2_32_ext.cpp                     ^test_h80_p1_av1_1440\b
+src/ws2_32_ws1.cpp                     ^test_h80_p1_av1_1440\b
+tests/test_h80_p1_av1_1440.c           ^test_h80_p1_av1_1440\b

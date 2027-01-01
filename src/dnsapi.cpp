@@ -2768,30 +2768,32 @@ struct reg_service {
     std::vector<sd_prop> props;
 };
 
-bool service_from_instance(const DNS_SERVICE_INSTANCE_ &in, DWORD req_if, bool unicast, reg_service &out)
+DWORD service_from_instance(const DNS_SERVICE_INSTANCE_ &in, DWORD req_if, bool unicast, reg_service &out)
 {
-    if (!in.pszInstanceName) return false;
+    if (!in.pszInstanceName) return ERROR_INVALID_PARAMETER;
     /* DNS-SD TXT record wDataLength is 16-bit WORD (pinned by tests/nsi_dns.c:1972). */
-    if (in.dwPropertyCount > 4096u) return false;
+    if (in.dwPropertyCount > 4096u) return ERROR_INVALID_PARAMETER;
     if (in.dwPropertyCount > 0) {
         size_t arr_bytes = 0;
-        if (!in.keys || !in.values || !tt::checked_mul((size_t)in.dwPropertyCount, sizeof(WCHAR *), &arr_bytes)) return false;
-        if (!tt_mem_readable(in.keys, arr_bytes) || !tt_mem_readable(in.values, arr_bytes)) return false;
+        if (!in.keys || !in.values || !tt::checked_mul((size_t)in.dwPropertyCount, sizeof(WCHAR *), &arr_bytes)) return ERROR_INVALID_PARAMETER;
+        if (!tt_mem_readable(in.keys, arr_bytes) || !tt_mem_readable(in.values, arr_bytes)) return ERROR_INVALID_PARAMETER;
     }
 
     std::string raw_inst, inst;
-    if (!safe_read_u8(in.pszInstanceName, 512, raw_inst) || !normalize_wire_name(raw_inst, inst, false)) return false;
+    if (!safe_read_u8(in.pszInstanceName, 512, raw_inst) || !normalize_wire_name(raw_inst, inst, false)) return ERROR_INVALID_PARAMETER;
 
     std::string host;
     if (in.pszHostName) {
         std::string raw_host;
-        if (!safe_read_u8(in.pszHostName, 512, raw_host)) return false;
-        if (!raw_host.empty() && !normalize_wire_name(raw_host, host, false)) return false;
+        if (!safe_read_u8(in.pszHostName, 512, raw_host)) return ERROR_INVALID_PARAMETER;
+        if (!raw_host.empty() && !normalize_wire_name(raw_host, host, false)) return ERROR_INVALID_PARAMETER;
     }
     if (host.empty()) host = default_local_host();
 
-    if (in.ip4Address && !tt_mem_readable(in.ip4Address, 4)) return false;
-    if (in.ip6Address && !tt_mem_readable(in.ip6Address, 16)) return false;
+    DWORD ip4_v = 0;
+    BYTE ip6_v[16] = {};
+    if (in.ip4Address && (!tt_mem_readable(in.ip4Address, 4) || !tt_probe_peek_copy(&ip4_v, in.ip4Address, 4))) return ERROR_INVALID_PARAMETER;
+    if (in.ip6Address && (!tt_mem_readable(in.ip6Address, 16) || !tt_probe_peek_copy(ip6_v, in.ip6Address, 16))) return ERROR_INVALID_PARAMETER;
 
     out = {};
     out.instance_name = inst;
@@ -2807,11 +2809,11 @@ bool service_from_instance(const DNS_SERVICE_INSTANCE_ &in, DWORD req_if, bool u
     out.unicast_enabled = unicast;
 
     if (in.ip4Address) {
-        memcpy(&out.ip4, in.ip4Address, 4);
+        out.ip4 = ip4_v;
         out.has_ip4 = true;
     }
     if (in.ip6Address) {
-        memcpy(out.ip6, in.ip6Address, 16);
+        memcpy(out.ip6, ip6_v, 16);
         out.has_ip6 = true;
     }
     if (out.has_ip4 || out.has_ip6) {
@@ -2825,21 +2827,22 @@ bool service_from_instance(const DNS_SERVICE_INSTANCE_ &in, DWORD req_if, bool u
         default_local_addrs(out.if_index, out.has_eff_ip4, out.eff_ip4, out.has_eff_ip6, out.eff_ip6);
     }
 
-    out.props.reserve(in.dwPropertyCount);
+    if (in.dwPropertyCount > 0 && !tt::try_vec_grow(out.props, in.dwPropertyCount)) return ERROR_NOT_ENOUGH_MEMORY;
     for (DWORD i = 0; i < in.dwPropertyCount; i++) {
         WCHAR *kw = nullptr, *vw = nullptr;
-        memcpy(&kw, in.keys + i, sizeof kw);
-        memcpy(&vw, in.values + i, sizeof vw);
-        if (!kw) return false;
+        if (!tt_probe_peek_copy(&kw, in.keys + i, sizeof kw) ||
+            !tt_probe_peek_copy(&vw, in.values + i, sizeof vw))
+            return ERROR_INVALID_PARAMETER;
+        if (!kw) return ERROR_INVALID_PARAMETER;
         sd_prop p;
-        if (!safe_read_u8(kw, 0, p.key)) return false;
+        if (!safe_read_u8(kw, 0, p.key)) return ERROR_INVALID_PARAMETER;
         if (vw) {
-            if (!safe_read_u8(vw, 0, p.val)) return false;
+            if (!safe_read_u8(vw, 0, p.val)) return ERROR_INVALID_PARAMETER;
             p.has_val = true;
         }
         out.props.push_back(std::move(p));
     }
-    return true;
+    return ERROR_SUCCESS;
 }
 
 DNS_SERVICE_INSTANCE_ *instance_from_service(const reg_service &svc, bool use_effective_ip)
@@ -5348,8 +5351,8 @@ static WINAPI DWORD tt_DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST_ *pReques
     DNS_SERVICE_INSTANCE_ inst_snap;
     if (!tt_probe_peek_copy(&inst_snap, req.pServiceInstance, sizeof inst_snap)) return ERROR_INVALID_PARAMETER;
     reg_service svc;
-    if (!service_from_instance(inst_snap, req.InterfaceIndex, req.unicastEnabled != 0, svc))
-        return ERROR_INVALID_PARAMETER;
+    if (DWORD s_err = service_from_instance(inst_snap, req.InterfaceIndex, req.unicastEnabled != 0, svc))
+        return s_err;
 
     mdns_ensure_started();
     mdns_drain_if_idle();

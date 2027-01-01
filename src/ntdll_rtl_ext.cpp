@@ -1221,7 +1221,10 @@ static WINAPI NTSTATUS tt_RtlpNtEnumerateSubKey(HANDLE hkey, UNICODE_STRING *out
     /* KEY_BASIC_INFORMATION: LastWriteTime(8), TitleIndex(4), NameLength(4), Name[] */
     constexpr ULONG kHdr = 16;
     ULONG buflen = u.MaximumLength ? (kHdr + u.MaximumLength) : 0;
-    std::vector<BYTE> buf(buflen ? buflen : kHdr);
+    size_t alloc_len = buflen ? buflen : kHdr;
+    std::vector<BYTE> buf;
+    if (!tt::try_vec_grow(buf, alloc_len)) return ST_NO_MEMORY;
+    buf.resize(alloc_len);
     ULONG res = 0;
     NTSTATUS ret = tt_nt_enumerate_key_internal(hkey, index, 0 /* KeyBasicInformation */, buflen ? buf.data() : nullptr, buflen, &res);
     ULONG name_len = res >= kHdr ? res - kHdr : 0;

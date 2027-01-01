@@ -1724,14 +1724,38 @@ void destroy_queue(UserQueue *q, bool drop_items = true)
     tt::UnwindUndo q_undo(q, [](void *p) { unref_queue((UserQueue *)p); });
     tt::UnwindUndo q_host_undo(q, [](void *p) { if (tt_unwind_ending) unref_queue_host_only((UserQueue *)p); }, true);
     {
-        tt::Box<std::deque<WorkEntry>, drop_work_entries> dropped;
-        {
-            tt::ScopedLock l(q->m);
-            q->dead = true;
-            if (dropped) dropped->swap(q->items);
-            if (q->wake) w32().SetEvent(q->wake);
+        constexpr size_t dq_probe = sizeof(std::deque<WorkEntry>) + (sizeof(WorkEntry) > 512u ? sizeof(WorkEntry) : 512u) + 16u * sizeof(void *);
+        bool drained = false;
+        if (tt::try_alloc_probe(dq_probe)) {
+            tt::Box<std::deque<WorkEntry>, drop_work_entries> dropped;
+            if (dropped) {
+                {
+                    tt::ScopedLock l(q->m);
+                    q->dead = true;
+                    dropped->swap(q->items);
+                    if (q->wake) w32().SetEvent(q->wake);
+                }
+                drop_work_entries(dropped.p);
+                drained = true;
+            }
         }
-        if (dropped) drop_work_entries(dropped.p);
+        if (!drained) {
+            {
+                tt::ScopedLock l(q->m);
+                q->dead = true;
+                if (q->wake) w32().SetEvent(q->wake);
+            }
+            for (;;) {
+                IMFAsyncResult_ *r = nullptr;
+                {
+                    tt::ScopedLock l(q->m);
+                    if (q->items.empty()) break;
+                    r = q->items.front().r;
+                    q->items.pop_front();
+                }
+                if (r && tt_probe_com_slots(r, { 2 }, false)) { tt::AppCall app; r->Release(); }
+            }
+        }
     }
     tt_undo_left_below();
     bool last = false;

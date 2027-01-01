@@ -78,20 +78,19 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
 static WINAPI void accept_addr_block(char *p, DWORD space, void **addr, int *addr_len)
 {
     int n = 0;
-    if (space < 4 + 2 || !user_readable(p, 4)) return;
-    memcpy(&n, p, 4);
+    if (space < 4 + 2 || !user_readable(p, 4) || !tt_peek_copy(&n, p, 4)) return;
     if (n < 0 || (DWORD)n > space - 4) n = (int)(space - 4);
-    if (addr && user_writable(addr, sizeof *addr)) *addr = p + 4;
-    if (addr_len && user_writable(addr_len, sizeof *addr_len)) *addr_len = n;
+    if (addr && user_writable(addr, sizeof *addr)) (void)tt_poke<false>(addr, (void *)(p + 4));
+    if (addr_len && user_writable(addr_len, sizeof *addr_len)) (void)tt_poke<false>(addr_len, n);
 }
 static WINAPI void tt_GetAcceptExSockaddrs(void *buf, DWORD rlen, DWORD llen, DWORD rmlen, void **local, int *local_len, void **remote, int *remote_len)
 {
     uint64_t end = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
     if (!buf || end > UINT32_MAX || end > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)end < (uintptr_t)buf) {   /* no buffer to point into: nothing */
-        if (local && user_writable(local, sizeof *local)) *local = nullptr;
-        if (local_len && user_writable(local_len, sizeof *local_len)) *local_len = 0;
-        if (remote && user_writable(remote, sizeof *remote)) *remote = nullptr;
-        if (remote_len && user_writable(remote_len, sizeof *remote_len)) *remote_len = 0;
+        if (local && user_writable(local, sizeof *local)) (void)tt_poke<false>(local, (void *)nullptr);
+        if (local_len && user_writable(local_len, sizeof *local_len)) (void)tt_poke<false>(local_len, 0);
+        if (remote && user_writable(remote, sizeof *remote)) (void)tt_poke<false>(remote, (void *)nullptr);
+        if (remote_len && user_writable(remote_len, sizeof *remote_len)) (void)tt_poke<false>(remote_len, 0);
         return;
     }
     accept_addr_block((char *)buf + rlen, llen, local, local_len);
@@ -106,8 +105,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     sref r; if (!r.get(h)) return FALSE;
     if (!name || namelen < 2 || !user_readable(name, (size_t)namelen)) { set_wsa(WSAEFAULT); return FALSE; }
     if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: WSAEFAULT */
-    if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    if (!user_writable(ov, sizeof *ov) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)S_PENDING)) { set_wsa(WSAEFAULT); return FALSE; }
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return FALSE; }
     settle_connect(r.s, r.fd);   /* a connect() that ended unwatched is not under way any more */
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
@@ -177,8 +175,8 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
             if (!op) { set_wsa(WSAENOBUFS); return FALSE; }
             op->kind = OP_CONNECT;
             tt_overlapped_start(ov);
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            (void)tt_poke<false>(&ov->InternalHigh, (ULONG_PTR)0);
+            (void)tt_poke<true>(&ov->Internal, (ULONG_PTR)S_PENDING);
             finish(op, errno_status(e), false);
             set_wsa(WSA_IO_PENDING);
             return FALSE;

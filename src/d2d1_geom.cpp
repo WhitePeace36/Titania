@@ -950,7 +950,7 @@ bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out)
 }
 HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out)
 {
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
     size_t dbytes = 0;
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) {
@@ -1820,8 +1820,7 @@ HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out)
 }
 HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     if (fill > 1 || (n && !g)) return E_INVALIDARG;
     size_t gbytes = 0;
     if (n && !tt::checked_mul((size_t)n, sizeof(*g), &gbytes)) return E_OUTOFMEMORY;
@@ -1851,8 +1850,7 @@ HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32
 }
 HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_MATRIX_3X2_F &m, ID2D1TransformedGeometry **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
     GeometryImpl *gi = geometry_impl(src);
     if (!gi) return E_INVALIDARG;
     if (gi->factory != f) { geometry_release(gi); return D2DERR_WRONG_FACTORY; }

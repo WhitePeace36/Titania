@@ -10532,6 +10532,7 @@ public:
         }
         size_t avail = buf_.size() - pos_;
         size_t want = (num_bytes == -1) ? avail : std::min(avail, (size_t)num_bytes);
+        if (!tt::try_vec_grow(chunk, want)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         chunk.assign(buf_.begin() + (ptrdiff_t)pos_, buf_.begin() + (ptrdiff_t)(pos_ + want));
         pos_ += want;
         pthread_mutex_unlock(&mu_);
@@ -10658,24 +10659,28 @@ public:
             if (src_type == 1) {
                 size_t avail = buf_.size() - pos_;
                 size_t want = (size == -1) ? avail : std::min(avail, (size_t)size);
+                if (!tt::try_vec_grow(chunk, want)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
                 chunk.assign(buf_.begin() + (ptrdiff_t)pos_, buf_.begin() + (ptrdiff_t)(pos_ + want));
                 advance_bytes = want;
             } else if (is_utf8()) {
                 size_t s = pos_;
                 if (s == 0 && buf_.size() >= 3 && buf_[0] == 0xEF && buf_[1] == 0xBB && buf_[2] == 0xBF) s = 3;
-                std::u16string all = tt_utf8_to_u16(std::string(reinterpret_cast<const char *>(buf_.data() + s), buf_.size() - s));
+                std::u16string all;
+                if (!tt_utf8_to_u16(buf_.data() + s, buf_.size() - s, all)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
                 if (size == -1 || (size_t)size >= all.size()) {
                     txt = std::move(all);
                     advance_bytes = buf_.size() - start_pos;
                 } else {
-                    txt = all.substr(0, (size_t)size);
-                    std::string enc = tt_u16_to_utf8(txt);
+                    all.resize((size_t)size);
+                    txt = std::move(all);
+                    std::string enc;
+                    if (!tt_u16_to_utf8(txt, enc)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
                     advance_bytes = std::min(buf_.size() - start_pos, (s - start_pos) + enc.size());
                 }
             } else if (is_ascii()) {
                 size_t avail = buf_.size() - pos_;
                 size_t want = (size == -1) ? avail : std::min(avail, (size_t)size);
-                txt.reserve(want);
+                if (!tt::try_str_reserve(txt, want)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
                 for (size_t i = 0; i < want; i++) txt.push_back((char16_t)buf_[pos_ + i]);
                 advance_bytes = want;
             } else {
@@ -10683,6 +10688,7 @@ public:
                 if (s == 0 && buf_.size() >= 2 && buf_[0] == 0xFF && buf_[1] == 0xFE) s = 2;
                 size_t avail_chars = (buf_.size() - s) / 2;
                 size_t want_chars = (size == -1) ? avail_chars : std::min(avail_chars, (size_t)size);
+                if (!tt::try_str_reserve(txt, want_chars)) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
                 txt.resize(want_chars);
                 if (want_chars > 0) memcpy(&txt[0], buf_.data() + s, want_chars * 2);
                 advance_bytes = (s - start_pos) + want_chars * 2;
@@ -10740,6 +10746,7 @@ public:
         std::vector<uint8_t> snap;
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (!tt::try_vec_grow(snap, buf_.size())) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         snap = buf_;
         pthread_mutex_unlock(&mu_);
 
