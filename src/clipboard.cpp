@@ -65,7 +65,6 @@ int tt_wl_clip_paste_test(int which);                          /* wayland_clipbo
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <unistd.h>
 #include <wctype.h>
 

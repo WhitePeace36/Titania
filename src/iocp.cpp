@@ -386,10 +386,6 @@ static void iocp_deadline_init_sysv(struct timespec *deadline, uint64_t *qpc_tar
     deadline->tv_nsec += (long)rem * 100L;
     if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000L; }
 }
-WINAPI __attribute__((noinline, cold)) void ms_iocp_deadline_init(struct timespec *deadline, uint64_t *qpc_target, bool *have_qpc, uint64_t timeout_100ns)
-{
-    iocp_deadline_init_sysv(deadline, qpc_target, have_qpc, timeout_100ns);
-}
 /* Absorb tiny (<= 25 us) CLOCK_MONOTONIC vs disciplined-TSC negative-slew shortfalls via a brief pause
  * spin instead of paying a second kernel futex sleep; re-arm the absolute deadline for larger remainders. */
 static bool iocp_rearm_qpc_sysv(struct timespec *deadline, uint64_t qpc_target, const uint32_t *watch_word, uint32_t watch_val, const uint32_t *cancel_flag)
@@ -415,10 +411,6 @@ static bool iocp_rearm_qpc_sysv(struct timespec *deadline, uint64_t qpc_target, 
     deadline->tv_nsec += (long)rem * 100L;
     if (deadline->tv_nsec >= 1000000000L) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000L; }
     return false;
-}
-WINAPI __attribute__((noinline, cold)) bool ms_iocp_rearm_qpc(struct timespec *deadline, uint64_t qpc_target, const uint32_t *watch_word, uint32_t watch_val, const uint32_t *cancel_flag)
-{
-    return iocp_rearm_qpc_sysv(deadline, qpc_target, watch_word, watch_val, cancel_flag);
 }
 static void obj_wake_port_sysv(tt_object *o) { tt_obj_lock(o); tt_obj_wake_locked(o); tt_obj_unlock(o); }
 WINAPI __attribute__((noinline, cold)) void ms_obj_wake_port(tt_object *o) { obj_wake_port_sysv(o); }
@@ -636,8 +628,8 @@ static void member_leave_locked(iocp_member *m)
         if (old->count != 0) wt = lim_pick_wake_locked(old, false);
     }
     port_release(old);
-    if (wt) { wake_thread(wt); iocp_thread_unref(wt); }
-    port_region_leave();
+    if (wt) { wake_thread<false>(wt); iocp_thread_unref<false>(wt); }
+    port_region_leave<false>();
 }
 /* off port_lock: leave any previous limited port (DI-3), and attach to p if p is limited */
 WINAPI __attribute__((noinline, cold)) void ms_lim_enter(port *p, tt_thread *me)
@@ -674,7 +666,7 @@ WINAPI __attribute__((noinline, cold)) void ms_lim_enter(port *p, tt_thread *me)
         p->members = m;
         __atomic_store_n(&m->p, p, __ATOMIC_RELEASE);
     }
-    port_unlock(p);
+    port_unlock<false>(p);
 }
 static void lim_port_detach_all(port *p)
 {
@@ -689,7 +681,7 @@ static void lim_port_detach_all(port *p)
     }
     p->members = nullptr;
     p->unparked = 0;
-    port_unlock(p);
+    port_unlock<false>(p);
 }
 static void lim_thread_exit(tt_thread *t)
 {
@@ -703,7 +695,7 @@ static void lim_thread_exit(tt_thread *t)
         g_lim_members.erase(it);
         __atomic_sub_fetch(&g_lim_count, 1u, __ATOMIC_RELEASE);
     }
-    iocp_thread_unref(m->t);
+    iocp_thread_unref<false>(m->t);
     delete m;
 }
 /* p->lock held (may briefly release and re-acquire p->lock!): slow path when unparked >= limit */
@@ -1009,7 +1001,7 @@ bool port_share(port *p, int from)
         __atomic_store_n(&p->sink, &shared_sink, __ATOMIC_SEQ_CST);
         __atomic_or_fetch(&p->fast_flags, PF_SINK, __ATOMIC_RELEASE);
     }
-    port_unlock(p);
+    port_unlock<false>(p);
     pthread_attr_destroy(&at);
     if (!made) { close(pipe); if (kick >= 0) close(kick); delete sh; }
     return made || was;
@@ -1690,11 +1682,11 @@ void tt_iocp_wait_cancel(void *block, void **outer)
     w->state = W_GONE;
     if (handoff) {
         port_release(p);
-        wake_thread(handoff);
-        iocp_thread_unref(handoff);
-        port_region_leave();
+        wake_thread<false>(handoff);
+        iocp_thread_unref<false>(handoff);
+        port_region_leave<false>();
     } else {
-        port_unlock(p);
+        port_unlock<false>(p);
     }
     if (st == W_PACKET) {
         uint64_t tag = w->pk.wcp_pid == (uint32_t)tt_self_pid() ? w->pk.wcp_tag : 0;
@@ -1771,13 +1763,13 @@ int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
                 publish_count(p);
             }
         }
-        port_unlock(p);
+        port_unlock<false>(p);
         return r;
     }
     if (p->sh) {
         if (int r = ring_wcp_op(&p->sh->more, wcp_tag, self_pid, remove)) {
             if (r == 1 && !shared_publish(p) && p->sh->parked) port_kick(p);
-            port_unlock(p);
+            port_unlock<false>(p);
             return r;
         }
         if (pipe_some(p)) {
@@ -1791,7 +1783,7 @@ int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
                     if (!got) break;
                     if (!tt::try_vec_grow(extra, extra.size() + got)) {
                         /* OOM: push this unread-into-vector batch back to front of more after rewrite */
-                        for (size_t i = got; i > 0; i--) ring_push<true>(&p->sh->more, tmp[i - 1]);
+                        for (size_t i = got; i > 0; i--) ring_push<true, false>(&p->sh->more, tmp[i - 1]);
                         port_kick(p);
                         break;
                     }
@@ -1813,16 +1805,16 @@ int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
             if (spill < total) {
                 for (size_t i = total; i > spill; i--) {
                     if (remove && i - 1 == hit) continue;
-                    ring_push<true>(&p->sh->more, at(i - 1));
+                    ring_push<true, false>(&p->sh->more, at(i - 1));
                 }
                 port_kick(p);
             }
             if (hit != SIZE_MAX && remove && !shared_publish(p) && p->sh->parked) port_kick(p);
-            port_unlock(p);
+            port_unlock<false>(p);
             return hit != SIZE_MAX ? (remove ? 1 : 2) : 0;
         }
     }
-    port_unlock(p);
+    port_unlock<false>(p);
     return 0;
 }
 /* threadpool.cpp: the port of thread-pool I/O (CreateThreadpoolIo, BindIoCompletionCallback). It has no handle,
@@ -1962,7 +1954,7 @@ void tt_iocp_destroy(tt_object *o)
     port_lock(p);
     p->sh->end = true;   /* (port_pump frees it) */
     port_kick(p);
-    port_unlock(p);
+    port_unlock<false>(p);
 }
 /* sync.cpp: the last handle of the port was closed: threads waiting on it return */
 void tt_iocp_last_close(tt_object *o)
@@ -5296,7 +5288,7 @@ static __attribute__((noinline, cold)) BOOL ov_wait_futex(OVERLAPPED_ *ov, DWORD
         const struct timespec *tp = NULL;
         if (ms != 0xFFFFFFFF) {
             if (!have_end) {
-                ms_iocp_deadline_init(&end, &qpc_target, &have_qpc, (uint64_t)ms * 10000ull);
+                iocp_deadline_init_sysv(&end, &qpc_target, &have_qpc, (uint64_t)ms * 10000ull);
                 have_end = true;
             } else {
                 bool mono_expired = last_timed_out;
@@ -5306,7 +5298,7 @@ static __attribute__((noinline, cold)) BOOL ov_wait_futex(OVERLAPPED_ *ov, DWORD
                     mono_expired = now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec);
                 }
                 if (mono_expired) {
-                    if (!have_qpc || ms_iocp_rearm_qpc(&end, qpc_target, (const uint32_t *)&ov->Internal, (uint32_t)ST_PENDING, NULL)) {
+                    if (!have_qpc || iocp_rearm_qpc_sysv(&end, qpc_target, (const uint32_t *)&ov->Internal, (uint32_t)ST_PENDING, NULL)) {
                         timed_out = true;
                         break;
                     }
@@ -5843,7 +5835,7 @@ static WINAPI __attribute__((noinline, cold)) ULONG iocp_query_shared_depth_ms(p
     shared_port *sh = p->sh;
     ULONG more = sh ? (ULONG)sh->more.count : 0u;
     int pipe_fd = sh ? sh->pipe : -1;
-    port_unlock(p);
+    port_unlock<false>(p);
     int n = 0;
     return (pipe_fd >= 0 && !ioctl(pipe_fd, FIONREAD, &n)) ? (more + (ULONG)n / (ULONG)sizeof(wire)) : more;
 }
@@ -6166,9 +6158,9 @@ void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
             if (tt_thread *handoff = lim_handoff_looker_locked(p, &dummy))
                 wake[n++] = handoff;
         }
-        port_unlock(p);
+        port_unlock<false>(p);
         for (int i = 0; i < n; i++) {
-            wake_thread(wake[i]);
+            wake_thread<false>(wake[i]);
             tt_thread_unref(wake[i]);
         }
         if (!more) break;
