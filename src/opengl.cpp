@@ -2073,7 +2073,14 @@ static GLuint gl_ext_fbo_real(GLuint id, bool create)
     GLuint rid = 0;
     gen(1, &rid);
     if (!rid) return id;
-    cur_ctx->ext_fbo_map[id] = rid;
+    if (!tt::try_hash_insert_probe(cur_ctx->ext_fbo_map)) {
+        auto del = __atomic_load_n(&real_glDeleteFramebuffers, __ATOMIC_ACQUIRE);
+        if (!del) del = __atomic_load_n(&real_glDeleteFramebuffersEXT, __ATOMIC_ACQUIRE);
+        if (del) del(1, &rid);
+        gl_set_pending_error(GL_OUT_OF_MEMORY);
+        return id;
+    }
+    cur_ctx->ext_fbo_map.emplace(id, rid);
     return rid;
 }
 static GLuint gl_bind_fbo_ext(GLuint fb)
@@ -2081,7 +2088,7 @@ static GLuint gl_bind_fbo_ext(GLuint fb)
     bool known = cur_ctx->gen_fbos.count(fb) != 0;
     GLuint real_fb = cur_ctx->is_core ? gl_ext_fbo_real(fb, !known) : fb;
     if (!cur_ctx->is_core && cur_ctx->api != EGL_OPENGL_ES_API) gl_mark_group_obj(cur_ctx->group.get());
-    if (!known) cur_ctx->gen_fbos.insert(fb);
+    if (!known && tt::try_hash_insert_probe(cur_ctx->gen_fbos)) cur_ctx->gen_fbos.insert(fb);
     return real_fb;
 }
 static bool gl_ext_fbo_translate_delete(GLsizei n, const GLuint *ids, void (*fn)(GLsizei, const GLuint *))

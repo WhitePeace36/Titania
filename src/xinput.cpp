@@ -439,8 +439,9 @@ void apply(Pad &p, int type, int code, int v, std::vector<tt_joy_event> *staged 
     else if (type == EV_ABS && code >= 0 && code < ABS_CNT) p.absval[code] = v;
     else return;
     if (p.id && !p.hidden) {
-        if (staged) staged->push_back({ p.id, type, code, v });
-        else notify(p, type, code, v);
+        if (staged) {
+            if (tt::try_vec_grow(*staged, staged->size() + 1u)) staged->push_back({ p.id, type, code, v });
+        } else notify(p, type, code, v);
     }
     if (type == EV_KEY) {
         if (p.seq_buttons) {
@@ -573,8 +574,9 @@ void commit(Pad &p, bool syn = true, std::vector<tt_joy_event> *staged = nullptr
     /* Notify listeners of SYN_REPORT even when XINPUT_GAMEPAD did not change, so non-XInput axes/buttons
      * on wheels and flight sticks are not starved. */
     if (p.id && syn && !p.hidden) {
-        if (staged) staged->push_back({ p.id, EV_SYN, SYN_REPORT, 0 });
-        else notify(p, EV_SYN, SYN_REPORT, 0);
+        if (staged) {
+            if (tt::try_vec_grow(*staged, staged->size() + 1u)) staged->push_back({ p.id, EV_SYN, SYN_REPORT, 0 });
+        } else notify(p, EV_SYN, SYN_REPORT, 0);
     }
 }
 
@@ -1312,7 +1314,7 @@ void resolve_batteries(const std::vector<std::pair<uint32_t, std::string>> &todo
         Pad *p = nullptr;
         for (Pad *q : xi.pads) if (q->id == todo[k].first) p = q;
         if (!p) continue;
-        if (found[k]) { p->bat_dir = dirs[k]; p->bat_resolve_at = 0; p->bat_req = kick = true; }
+        if (found[k]) { p->bat_dir = std::move(dirs[k]); p->bat_resolve_at = 0; p->bat_req = kick = true; }
         else p->bat_resolve_at = ++p->bat_tries < 2 ? now + 3000 : 0;   /* wired: one more look, then never again */
     }
     pthread_cond_broadcast(&xi.bat_cond);
@@ -1489,8 +1491,8 @@ void *input_thread(void *)
                 else apply(*p, e.type, e.code, e.value, &ev_batch);
             }
             if (!ev_batch.empty()) {
-                ls_snap = xi.listeners;
-                bls_snap = xi.batch_listeners;
+                if (tt::try_vec_grow(ls_snap, xi.listeners.size())) ls_snap = xi.listeners;
+                if (tt::try_vec_grow(bls_snap, xi.batch_listeners.size())) bls_snap = xi.batch_listeners;
             }
             pthread_mutex_unlock(&xi.lock);
             if (!ev_batch.empty()) dispatch_staged(ev_batch, ls_snap.data(), ls_snap.size(), bls_snap.data(), bls_snap.size());

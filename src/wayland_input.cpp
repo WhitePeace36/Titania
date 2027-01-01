@@ -156,7 +156,7 @@ static void apply_cursor(void)
         if (!ccur.surface) return;
         if (!ccur.viewport && wl.viewporter)
             ccur.viewport = wp_viewporter_get_viewport(wl.viewporter, ccur.surface);
-        double scale = std::isfinite(wl.pointer_focus->scale) && wl.pointer_focus->scale > 0.0 ? wl.pointer_focus->scale : 1.0;
+        double scale = output_scale_locked(wl.pointer_focus);
         int hx = ccur.hx, hy = ccur.hy;
         if (hx < 0 || hx >= ccur.w || hy < 0 || hy >= ccur.h) { hx = ccur.w / 2; hy = ccur.h / 2; }
         uint32_t sver = wl_surface_get_version(ccur.surface);

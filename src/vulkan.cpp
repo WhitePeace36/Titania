@@ -5729,6 +5729,8 @@ static VkResult vk_wrap_wait_sems(PFN_vkWaitSemaphores fn, VkDevice dev, const V
                         }
                         std::vector<std::shared_ptr<kmt_sync_obj>> sw_syncs;
                         std::vector<uint64_t> sw_vals;
+                        if (!tt::try_vec_grow(sw_syncs, n) || !tt::try_vec_grow(sw_vals, n))
+                            return VK_ERROR_OUT_OF_HOST_MEMORY;
                         {
                             tt::ScopedLock l(vk_lock);
                             for (uint32_t i = 0; i < n; i++) {
@@ -10505,7 +10507,8 @@ bool slice_present_chain(const void *chain, const std::vector<uint32_t> &pos, pr
         *dst = NULL;
         if (!entries) return true;
         size_t arr_bytes = 0;
-        if (!tt::checked_mul(pos.size(), size, &arr_bytes) || !tt::try_alloc_probe(arr_bytes))
+        if (!tt::checked_mul(pos.size(), size, &arr_bytes) ||
+            !tt::try_deque_push_ok(out->arrays, arr_bytes))
             return false;
         out->arrays.emplace_back(arr_bytes);   /* zeroed: an entry the application's array does not have */
         for (size_t k = 0; k < pos.size(); k++) {
@@ -10531,6 +10534,7 @@ bool slice_present_chain(const void *chain, const std::vector<uint32_t> &pos, pr
             if (!tt_peek_copy(&c, fast, sizeof c)) return false;
             const void *arr = NULL;
             if (!slice(c.entries, c.swapchainCount, size, &arr)) return false;
+            if (!tt::try_deque_push_ok(out->counted_links)) return false;
             out->counted_links.push_back({ c.sType, NULL, (uint32_t)pos.size(), arr });
             *tail = &out->counted_links.back(); tail = &out->counted_links.back().pNext;
         } else if (hdr.sType == VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR) {
@@ -10893,10 +10897,19 @@ static vk_gamma *wsi_gamma_new(VkDevice dev, const VkSwapchainCreateInfoKHR *ci,
     auto props = __atomic_load_n(&tt_real_vkGetPhysicalDeviceQueueFamilyProperties, __ATOMIC_ACQUIRE);
     uint32_t n = 0;
     props(d->pd, &n, NULL);
-    std::vector<VkQueueFamilyProperties> qf(n);
-    props(d->pd, &n, qf.data());
+    std::vector<VkQueueFamilyProperties> qf;
+    if (n) {
+        if (!tt::try_vec_grow(qf, n)) return NULL;
+        qf.resize(n);
+        props(d->pd, &n, qf.data());
+    }
     std::vector<vk_queue_family> draw;
-    for (const vk_queue_family &f : d->families) if (f.index < n && (qf[f.index].queueFlags & VK_QUEUE_GRAPHICS_BIT)) draw.push_back(f);
+    for (const vk_queue_family &f : d->families) {
+        if (f.index < n && (qf[f.index].queueFlags & VK_QUEUE_GRAPHICS_BIT)) {
+            if (!tt::try_vec_grow(draw, draw.size() + 1u)) return NULL;
+            draw.push_back(f);
+        }
+    }
     return vk_gamma_new(dev, __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE), mem, std::move(draw), ci, sc);
 }
 /* a present while a gamma ramp is on (gamma.h): the images go through it first. A swapchain from before the ramp is shown as it is, with

@@ -21,7 +21,7 @@ static WINAPI __attribute__((noinline, cold)) void com_release_cold(tt::IUnknown
 
 static WINAPI __attribute__((noinline, cold)) Pending *push_pending_ms(Engine *en, UINT32 opset, Voice *v, Voice *d, PendingOp op)
 {
-    return &en->push_pending(opset, v, d, op);
+    return en->push_pending(opset, v, d, op);
 }
 
 static inline __attribute__((always_inline)) Send *voice_find_send(Voice *v, IXAudio2Voice *dst)
@@ -241,6 +241,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_push_vol_pending(V
     memcpy(&vol_bits, &vol, sizeof vol_bits);
     EngineHold l(v->e->lock);
     Pending *pd = push_pending_ms(v->e, opset, v, nullptr, OP_VOL);
+    if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
     memcpy(&pd->fval, &vol_bits, sizeof vol_bits);
     return S_OK;
 }
@@ -249,6 +250,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_push_filter_pendin
     EngineHold l(v->e->lock);
     if (__builtin_expect(v->kind == MASTER || !(v->flags & XAUDIO2_VOICE_USEFILTER), 0)) return XAUDIO2_E_INVALID_CALL;
     Pending *pd = push_pending_ms(v->e, opset, v, nullptr, OP_FILTER);
+    if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
     pd->filt = *fp;
     return S_OK;
 }
@@ -258,6 +260,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_push_out_filter_pe
     Send *s = voice_find_send(v, dst);
     if (__builtin_expect(!s || !(s->flags & XAUDIO2_SEND_USEFILTER), 0)) return XAUDIO2_E_INVALID_CALL;
     Pending *pd = push_pending_ms(v->e, opset, v, s->dst, OP_OUT_FILTER);
+    if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
     pd->filt = *fp;
     return S_OK;
 }
@@ -267,6 +270,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_push_chvol_pending
     UINT32 ch = v->out_ch ? v->out_ch : v->in_ch;
     if (__builtin_expect(n != ch, 0)) return XAUDIO2_E_INVALID_CALL;
     Pending *pd = push_pending_ms(v->e, opset, v, nullptr, OP_CHVOL);
+    if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
     pd->idx = n;
     for (UINT32 i = 0; i < n; i++) { pd->fbuf[i] = lv[i]; __asm__ volatile("" : : : "memory"); }
     return S_OK;
@@ -279,6 +283,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_push_matrix_pendin
     if (__builtin_expect(!s || sch != och || dch != s->dst->in_ch, 0)) return XAUDIO2_E_INVALID_CALL;
     UINT32 cnt = sch * dch;
     Pending *pd = push_pending_ms(v->e, opset, v, s->dst, OP_MATRIX);
+    if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
     pd->idx = cnt;
     for (UINT32 i = 0; i < cnt; i++) { pd->fbuf[i] = sbuf[i]; __asm__ volatile("" : : : "memory"); }
     return S_OK;
@@ -289,6 +294,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_enable_effect(Voic
     if (__builtin_expect(i >= v->fx.size(), 0)) return XAUDIO2_E_INVALID_CALL;
     if (__builtin_expect(opset == XAUDIO2_COMMIT_NOW, 1)) { v->fx[i].enabled = on; return S_OK; }
     Pending *pd = push_pending_ms(v->e, opset, v, nullptr, OP_FX_ENABLE);
+    if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
     pd->idx = i; pd->flag = on;
     return S_OK;
 }
@@ -320,10 +326,11 @@ static WINAPI __attribute__((noinline, cold)) HRESULT voice_set_output_matrix_sl
         if (s->m.size() == cnt && bytes) memcpy(s->m.data(), src, bytes);
         return S_OK;
     }
-    Pending &pd = v->e->push_pending(opset, v, s->dst, OP_MATRIX);
-    pd.idx = cnt;
-    if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) { if (bytes) memcpy(pd.fbuf, sbuf, bytes); }
-    else pd.fbig.swap(lbig);
+    Pending *pd = v->e->push_pending(opset, v, s->dst, OP_MATRIX);
+    if (!pd) return E_OUTOFMEMORY;
+    pd->idx = cnt;
+    if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) { if (bytes) memcpy(pd->fbuf, sbuf, bytes); }
+    else pd->fbig.swap(lbig);
     return S_OK;
 }
 static WINAPI __attribute__((noinline, cold)) void voice_get_output_matrix_slow(Voice *v, IXAudio2Voice *dst, UINT32 sch, UINT32 dch, float *m)
@@ -517,10 +524,11 @@ static WINAPI __attribute__((noinline, cold)) HRESULT voice_set_effect_params(Vo
         EngineHold l(v->e->lock);
         if (i >= v->fx.size() || !v->fx[i].params) return XAUDIO2_E_INVALID_CALL;
         if (opset != XAUDIO2_COMMIT_NOW) {
-            Pending &pd = v->e->push_pending(opset, v, nullptr, OP_FX_PARAMS);
-            pd.idx = i; pd.size = size;
-            if (size <= sizeof pd.bbuf) { if (size) memcpy(pd.bbuf, sbuf, size); }
-            else pd.bbig.swap(lbig);
+            Pending *pd = v->e->push_pending(opset, v, nullptr, OP_FX_PARAMS);
+            if (!pd) return E_OUTOFMEMORY;
+            pd->idx = i; pd->size = size;
+            if (size <= sizeof pd->bbuf) { if (size) memcpy(pd->bbuf, sbuf, size); }
+            else pd->bbig.swap(lbig);
             return S_OK;
         }
         params = v->fx[i].params;
@@ -810,19 +818,21 @@ protected:
     WINAPI TT_NOSP __attribute__((noinline)) HRESULT push_start_pending(UINT32 opset)
     {
         EngineHold l(e()->lock);
-        push_pending_ms(e(), opset, v_, nullptr, OP_START);
+        if (__builtin_expect(!push_pending_ms(e(), opset, v_, nullptr, OP_START), 0)) return E_OUTOFMEMORY;
         return S_OK;
     }
     WINAPI TT_NOSP __attribute__((noinline)) HRESULT push_stop_pending(UINT32 flags, UINT32 opset)
     {
         EngineHold l(e()->lock);
-        push_pending_ms(e(), opset, v_, nullptr, OP_STOP)->flag = flags;
+        Pending *pd = push_pending_ms(e(), opset, v_, nullptr, OP_STOP);
+        if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
+        pd->flag = flags;
         return S_OK;
     }
     WINAPI TT_NOSP __attribute__((noinline)) HRESULT push_exit_loop_pending(UINT32 opset)
     {
         EngineHold l(e()->lock);
-        push_pending_ms(e(), opset, v_, nullptr, OP_EXIT_LOOP);
+        if (__builtin_expect(!push_pending_ms(e(), opset, v_, nullptr, OP_EXIT_LOOP), 0)) return E_OUTOFMEMORY;
         return S_OK;
     }
     WINAPI TT_NOSP __attribute__((noinline)) HRESULT push_ratio_pending(float r, UINT32 opset)
@@ -834,6 +844,7 @@ protected:
         uint32_t r_bits;
         memcpy(&r_bits, &r, sizeof r_bits);
         Pending *pd = push_pending_ms(e(), opset, v_, nullptr, OP_RATIO);
+        if (__builtin_expect(!pd, 0)) return E_OUTOFMEMORY;
         memcpy(&pd->fval, &r_bits, sizeof r_bits);
         return S_OK;
     }

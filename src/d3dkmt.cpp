@@ -2164,16 +2164,16 @@ static void kmt_nt_bundle_destroy(void *p)
     auto *b = (kmt_nt_bundle *)p;
     if (b && !b->ci_key.empty() && g_kmt) {
         tt::ScopedLock nl(g_kmt->name_reg_lock);
-        std::string key;
+        bool unpub = false;
         {
             tt::ScopedWrLock l(g_kmt->lock);
             auto it = g_kmt->named_ci_map.find(b->ci_key);
             if (it != g_kmt->named_ci_map.end() && it->second.second == b) {
-                key = b->ci_key;
+                unpub = true;
                 g_kmt->named_ci_map.erase(it);
             }
         }
-        if (!key.empty()) kmt_reg_unpublish_name(key);
+        if (unpub) kmt_reg_unpublish_name(b->ci_key);
     }
     delete b;
 }

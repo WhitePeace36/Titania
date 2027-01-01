@@ -4369,8 +4369,8 @@ int tt_wl_test_sj_wsi(tt_window *win_in)
         }
     }
 
-    struct sj_wire { int top_attach, top_commit, vk_opaque_set, vk_opaque_null, tear_async, tear_vsync; };
-    auto drain = [](int fd, struct wl_display *d, sj_wire *c, uint32_t id_top, uint32_t id_vk, uint32_t id_tear) {
+    struct sj_wire { int top_attach, top_commit, vk_opaque_set, vk_opaque_null, tear_async, tear_vsync, cur_sets, cur_hx, cur_hy; };
+    auto drain = [](int fd, struct wl_display *d, sj_wire *c, uint32_t id_top, uint32_t id_vk, uint32_t id_tear, uint32_t id_ptr = 0) {
         if (c) memset(c, 0, sizeof *c);
         wl_display_flush(d);
         std::vector<uint8_t> raw;
@@ -4414,6 +4414,13 @@ int tt_wl_test_sj_wsi(tt_window *win_in)
                     if (hint == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC) c->tear_async++;
                     else if (hint == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC) c->tear_vsync++;
                 }
+            } else if (id_ptr && obj == id_ptr && op == WL_POINTER_SET_CURSOR && sz >= 24) {
+                int32_t hx = 0, hy = 0;
+                memcpy(&hx, raw.data() + off + 16, 4);
+                memcpy(&hy, raw.data() + off + 20, 4);
+                c->cur_sets++;
+                c->cur_hx = hx;
+                c->cur_hy = hy;
             }
             off += sz;
         }
@@ -4640,6 +4647,64 @@ int tt_wl_test_sj_wsi(tt_window *win_in)
             tmp.gdi_deferred = sv_gdi_def;
             tmp.attached_buf = sv_att;
             if (pre_bar && post_fscale && post_enter && win_unchanged) bits |= 0x080;
+        }
+
+        /* Bit 8 (H72-WSI-06): custom cursor scaling falls back to output_scale_locked() without
+         * wp_fractional_scale_v1 and updates on surf_enter/surf_leave via cursor_scale_changed(). */
+        if (!saved_ok) {
+            struct wl_seat *seat = (struct wl_seat *)wl_registry_bind(reg, 6, &wl_seat_interface, 1);
+            struct wl_pointer *ptr = seat ? wl_seat_get_pointer(seat) : NULL;
+            if (ptr) {
+                uint32_t id_ptr = wl_proxy_get_id((struct wl_proxy *)ptr);
+                struct wl_pointer *sv_ptr = wl.pointer;
+                struct tt_wl_window *sv_pf = wl.pointer_focus;
+                uint32_t sv_pser = wl.pointer_serial;
+                int sv_idc = wl.cursor_idc;
+                tt_monitor m_2x = {}, m_1x = {};
+                m_2x.id = 97; m_2x.output = (struct wl_output *)(uintptr_t)0xC001u; m_2x.scale = 2.0;
+                m_1x.id = 98; m_1x.output = (struct wl_output *)(uintptr_t)0xC002u; m_1x.scale = 1.0;
+                if (tt::try_vec_grow(wl.monitors, wl.monitors.size() + 2u)) {
+                    wl.monitors.push_back(&m_2x);
+                    wl.monitors.push_back(&m_1x);
+                    wl.nmonitors = (int)wl.monitors.size();
+                    tmp.scale = 0.0; tmp.scale120 = 0;
+                    tmp.out_last = (struct wl_output *)m_2x.output;
+                    tmp.outs[0] = (struct wl_output *)m_2x.output;
+                    tmp.nouts = 1;
+                    wl.pointer = ptr;
+                    wl.pointer_focus = &tmp;
+                    wl.pointer_serial = 77;
+                    drain(sv[1], dpy, NULL, id_top, id_vk, 0, id_ptr);
+                    uint32_t cpx[32 * 32];
+                    memset(cpx, 0xFF, sizeof cpx);
+                    extern void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy);
+                    tt_wl_unlock();
+                    tt_wl_set_cursor_image(cpx, 32, 32, 8, 8);
+                    tt_wl_lock();
+                    drain(sv[1], dpy, &wc, id_top, id_vk, 0, id_ptr);
+                    bool s2 = wc.cur_sets >= 1 && wc.cur_hx == 4 && wc.cur_hy == 4;
+                    surface_listener.enter(&tmp, tmp.surface, (struct wl_output *)m_1x.output);
+                    drain(sv[1], dpy, &wc, id_top, id_vk, 0, id_ptr);
+                    bool s1 = wc.cur_sets >= 1 && wc.cur_hx == 8 && wc.cur_hy == 8;
+                    surface_listener.leave(&tmp, tmp.surface, (struct wl_output *)m_1x.output);
+                    drain(sv[1], dpy, &wc, id_top, id_vk, 0, id_ptr);
+                    bool s2_back = wc.cur_sets >= 1 && wc.cur_hx == 4 && wc.cur_hy == 4;
+                    if (s2 && s1 && s2_back) bits |= 0x100;
+                    clear_cursor_cache();
+                    wl.monitors.pop_back();
+                    wl.monitors.pop_back();
+                    wl.nmonitors = (int)wl.monitors.size();
+                    tmp.out_last = NULL;
+                    tmp.nouts = 0;
+                    tmp.scale = 1.0;
+                }
+                wl.pointer = sv_ptr;
+                wl.pointer_focus = sv_pf;
+                wl.pointer_serial = sv_pser;
+                wl.cursor_idc = sv_idc;
+                wl_pointer_destroy(ptr);
+            }
+            if (seat) wl_seat_destroy(seat);
         }
 
         /* Bit 5 (SJ-WSI-02 detach): detaching GL content surface resets opaque/presented and flushes deferred GDI */

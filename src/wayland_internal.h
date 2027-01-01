@@ -530,6 +530,7 @@ bool update_inhibit_locked(struct tt_wl_window *ww);
 void update_inhibit(struct tt_wl_window *ww);
 void update_constraint(struct tt_wl_window *no_commit = NULL);   /* the pointer lock or confinement wanted now (focus, surfaces) */
 void update_vk_viewport(struct tt_wl_window *ww);
+double output_scale_locked(struct tt_wl_window *ww);
 double dpi_scale_locked(struct tt_wl_window *ww);
 bool deco_send(struct tt_wl_window *ww);
 void deco_run_due(void);

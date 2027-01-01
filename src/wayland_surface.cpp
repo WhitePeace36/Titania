@@ -1704,7 +1704,6 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
     if (old_pend) pend_free(old_pend, old_pend_bytes);
 }
 
-static double output_scale_locked(struct tt_wl_window *ww);
 /* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ
  * (mode emulation / DPI-unaware scaling). */
 static void compute_placement(struct tt_wl_window *ww)
@@ -2855,8 +2854,8 @@ static void fscale_out_set_locked(struct tt_wl_window *ww, struct wl_output *out
         fscale_outs.push_back({ ww, ww->surf_serial, out });
 }
 
-/* under tt_wl_lock: output scale regardless of process DPI awareness (used for 1:1 native fullscreen snapping) */
-static double output_scale_locked(struct tt_wl_window *ww)
+/* under tt_wl_lock: output scale regardless of process DPI awareness (used for 1:1 native fullscreen snapping and cursor scaling) */
+double tt_wl::output_scale_locked(struct tt_wl_window *ww)
 {
     if (!ww) return 1.0;
     double mon_scale = 1.0;

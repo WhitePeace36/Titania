@@ -1094,7 +1094,10 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
         ww->out_last = o;
         if (ww->win && ww->shown)
             tt_user_on_window_monitor(ww->win->hwnd, (!ww->is_popup && !ww->is_layer) ? (int)wl.monitors[oi]->id : -1);
-        if (prev_out != o) output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
+        if (prev_out != o) {
+            output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
+            if (wl.pointer_focus == ww) cursor_scale_changed();
+        }
     }
     tt_wl_unlock();
     if (need_flush) wl_mark_flush();
@@ -1118,7 +1121,10 @@ static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
     int oi = ww->out_last ? output_index(ww->out_last) : -1;
     if (ww->win && !ww->is_popup && !ww->is_layer)
         tt_user_on_window_monitor(ww->win->hwnd, (oi >= 0 && ww->shown) ? (int)wl.monitors[oi]->id : -1);
-    if (oi >= 0 && ww->out_last != prev_out) output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
+    if (ww->out_last != prev_out) {
+        if (oi >= 0) output_scale_changed_locked(ww, oi, &need_flush, &notify_win, &notify_dpi);
+        if (wl.pointer_focus == ww) cursor_scale_changed();
+    }
     tt_wl_unlock();
     if (need_flush) wl_mark_flush();
     if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);

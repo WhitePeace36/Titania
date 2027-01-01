@@ -28924,3 +28924,15 @@ src/webservices_channel.cpp            ^test_h72_p2_perf2_1440\b
 src/fingerprint.cpp                    ^test_h72_p2_perf2_1440\b
 src/httpapi.cpp                        ^test_h72_p2_perf2_1440\b
 tests/test_h72_p2_perf2_1440.c         ^test_h72_p2_perf2_1440\b
+src/xaudio2_internal.h                 ^test_h72_p2_wsi_1440\b
+src/xaudio2_voice.cpp                  ^test_h72_p2_wsi_1440\b
+src/vulkan.cpp                         ^test_h72_p2_wsi_1440\b
+src/xinput.cpp                         ^test_h72_p2_wsi_1440\b
+src/d3dkmt.cpp                         ^test_h72_p2_wsi_1440\b
+src/wayland_internal.h                 ^test_h72_p2_wsi_1440\b
+src/wayland_surface.cpp                ^test_h72_p2_wsi_1440\b
+src/wayland_input.cpp                  ^test_h72_p2_wsi_1440\b
+src/wayland.cpp                        ^test_h72_p2_wsi_1440\b
+src/wayland_popup.cpp                  ^test_h72_p2_wsi_1440\b
+src/opengl.cpp                         ^test_h72_p2_wsi_1440\b
+tests/test_h72_p2_wsi_1440.c           ^test_h72_p2_wsi_1440\b

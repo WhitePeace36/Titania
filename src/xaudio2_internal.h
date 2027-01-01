@@ -1242,16 +1242,27 @@ public:
         auto it = std::find(sorted_subs.begin(), sorted_subs.end(), v);
         if (it != sorted_subs.end()) sorted_subs.erase(it);
     }
-    Pending &push_pending(UINT32 opset, Voice *v, Voice *d, PendingOp op)
+    Pending *push_pending(UINT32 opset, Voice *v, Voice *d, PendingOp op)
     {
-        auto &vec = pending_by_opset[opset];
+        auto it = pending_by_opset.find(opset);
+        bool created = false;
+        if (it == pending_by_opset.end()) {
+            if (!tt::try_hash_insert_probe(pending_by_opset)) return nullptr;
+            it = pending_by_opset.try_emplace(opset).first;
+            created = true;
+        }
+        auto &vec = it->second;
+        if (!tt::try_vec_grow(vec, vec.size() + 1u)) {
+            if (created) pending_by_opset.erase(it);
+            return nullptr;
+        }
         vec.emplace_back();
         Pending &p = vec.back();
         p.opset = opset; p.seq = ++pending_seq; p.v = v; p.d = d; p.op = op;
         pending_count++;
         if (v) v->pending_refs++;
         if (d) d->pending_refs++;
-        return p;
+        return &p;
     }
     /* the pass that runs still sees this voice as it is now */
     static void hold(Voice *v)
@@ -1259,7 +1270,11 @@ public:
         if (v->walk & Voice::HELD) return;
         v->walk |= Voice::HELD;
         v->was = *v;
-        for (Send &s : v->sends) { s.was_m = s.m; s.was_filt = s.filt; }
+        for (Send &s : v->sends) {
+            if (tt::try_vec_grow(s.was_m, s.m.size())) s.was_m = s.m;
+            else s.was_m.clear();
+            s.was_filt = s.filt;
+        }
         for (Fx &f : v->fx) f.was = f.enabled;
         if (!v->q.empty()) v->q.front().was_exit = v->q.front().exit_loop;
     }
