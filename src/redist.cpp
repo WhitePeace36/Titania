@@ -2171,9 +2171,9 @@ struct FgClaims {
     bool has_undo_ = false;
     bool any_ = false;
     pid_t tid_ = 0;
-    [[gnu::always_inline]] FgClaims()
+    [[gnu::always_inline]] explicit FgClaims(bool arm = true)
     {
-        if (tt_thread_has_teb()) {
+        if (arm && tt_nosuspend == 0 && tt_thread_has_teb()) {
             new (undo_buf_) tt::UnwindUndo(nullptr, fg_claims_undo, /*at_end=*/true, /*record=*/false);
             has_undo_ = true;
         }
@@ -2558,7 +2558,7 @@ int tt_redist_start(const char *const *names, int n, int at_start)
         return std::find(want.begin(), want.end(), e) != want.end() || std::find(others.begin(), others.end(), e) != others.end() ||
                std::find_if(failed.begin(), failed.end(), [&](const std::pair<const Entry *, std::string> &f) { return f.first == e; }) != failed.end();
     };
-    FgClaims claims;
+    FgClaims claims(n > 0);
     if (tt_prefix && automatic()) {
         std::string p = tt_prefix;
         time_t now = time(nullptr);

@@ -30117,6 +30117,7 @@ src/user32_display.cpp                 ^test_h80_p1_wsi1_1440\b
 tests/test_h80_p1_wsi1_1440.c          ^test_h80_p1_wsi1_1440\b
 src/shobj.cpp                          ^test_h80_p1_dlk_1440\b
 src/file_map.cpp                       ^test_h80_p1_dlk_1440\b
+src/kernel32_vm.cpp                    ^test_h80_p1_dlk_1440\b
 src/registry.cpp                       ^test_h80_p1_dlk_1440\b
 src/msi_package.cpp                    ^test_h80_p1_dlk_1440\b
 src/activeds.cpp                       ^test_h80_p1_dlk_1440\b

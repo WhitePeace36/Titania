@@ -5575,17 +5575,30 @@ NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t of
         return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
     }
     int mflags = ((wp & 0xFFu) == 0x08 || (wp & 0xFFu) == 0x80) ? MAP_PRIVATE : MAP_SHARED;
+    int mprot = win_to_prot(wp);
     bool pinned = vm_busy_add_locked((uintptr_t)a, (uintptr_t)a + size);
     if (pinned) {
         tt_nosuspend_enter();
         mem_lock_leave();
     }
-    void *mr = mmap(a, size, rsec ? PROT_NONE : win_to_prot(wp), mflags | MAP_FIXED, fd, (off_t)off);
+    /* H80-DLK-01: map pagefile-backed sections via a separate un-flocked OFD so vma->vm_file never
+     * pins an in-dir named section's flock(LOCK_SH) OFD past exit_files(). */
+    int mfd = -1;
+    if (!file_backed && fd >= 0) {
+        char pbuf[40];
+        snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", fd);
+        mfd = tt_open_eintr(pbuf, O_RDWR | O_CLOEXEC);
+        if (mfd < 0 && !(mprot & PROT_WRITE) && !rsec)
+            mfd = tt_open_eintr(pbuf, O_RDONLY | O_CLOEXEC);
+    }
+    int map_fd = mfd >= 0 ? mfd : fd;
+    void *mr = mmap(a, size, rsec ? PROT_NONE : mprot, mflags | MAP_FIXED, map_fd, (off_t)off);
 #ifdef __x86_64__
     if (mr == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
-        mr = mmap(a, size, rsec ? PROT_NONE : win_to_prot(wp), mflags | MAP_FIXED, fd, (off_t)off);
+        mr = mmap(a, size, rsec ? PROT_NONE : mprot, mflags | MAP_FIXED, map_fd, (off_t)off);
 #endif
     int me = errno;
+    if (mfd >= 0) close(mfd);
     if (mr == MAP_FAILED) {
         /* MAP_FIXED may have dropped the old mapping: the placeholder's reservation again */
         mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);

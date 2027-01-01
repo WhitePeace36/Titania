@@ -69,13 +69,14 @@ static DWORD WINAPI proc_hammer_thread(LPVOID arg)
 }
 
 static int run_heir_child(const char *mode, const char *ready_ev_a, const char *quit_ev_a,
-                          const char *mtx_a, const char *sec_a)
+                          const char *mtx_a, const char *sec_a, const char *ph_sec_a)
 {
-    WCHAR ready_w[128], quit_w[128], mtx_w[128], sec_w[128];
+    WCHAR ready_w[128], quit_w[128], mtx_w[128], sec_w[128], ph_sec_w[128];
     MultiByteToWideChar(CP_UTF8, 0, ready_ev_a, -1, ready_w, 128);
     MultiByteToWideChar(CP_UTF8, 0, quit_ev_a, -1, quit_w, 128);
     MultiByteToWideChar(CP_UTF8, 0, mtx_a, -1, mtx_w, 128);
     MultiByteToWideChar(CP_UTF8, 0, sec_a, -1, sec_w, 128);
+    MultiByteToWideChar(CP_UTF8, 0, ph_sec_a, -1, ph_sec_w, 128);
 
     HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, ready_w);
     HANDLE quit = OpenEventW(SYNCHRONIZE, FALSE, quit_w);
@@ -87,14 +88,31 @@ static int run_heir_child(const char *mode, const char *ready_ev_a, const char *
     void *view = s ? MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 4096) : NULL;
     if (view) ((volatile DWORD *)view)[0] = 0x48383031u;
 
+    /* Also map a second pagefile-backed named section over a placeholder via VirtualAlloc2 +
+     * MapViewOfFile3(MEM_REPLACE_PLACEHOLDER) (kernel32_vm.cpp tt_vm_map_placeholder_view)! */
+    typedef PVOID (WINAPI *PFN_VA2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void *, ULONG);
+    typedef PVOID (WINAPI *PFN_MVF3)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void *, ULONG);
+    HMODULE hkb = GetModuleHandleW(L"kernelbase.dll");
+    PFN_VA2 pVA2 = hkb ? (PFN_VA2)(void *)GetProcAddress(hkb, "VirtualAlloc2") : NULL;
+    PFN_MVF3 pMVF3 = hkb ? (PFN_MVF3)(void *)GetProcAddress(hkb, "MapViewOfFile3") : NULL;
+    HANDLE ph_s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, ph_sec_w);
+    void *ph_view = NULL;
+    if (ph_s && pVA2 && pMVF3) {
+        void *ph = pVA2(NULL, NULL, 65536, MEM_RESERVE | 0x00040000u /* MEM_RESERVE_PLACEHOLDER */, PAGE_NOACCESS, NULL, 0);
+        if (ph) {
+            ph_view = pMVF3(ph_s, NULL, ph, 0, 65536, 0x00004000u /* MEM_REPLACE_PLACEHOLDER */, PAGE_READWRITE, NULL, 0);
+            if (ph_view) ((volatile DWORD *)ph_view)[0] = 0x50483830u;
+        }
+    }
+
     /* Also open the named mutex (creating a second shobj mapping in the child if needed). */
     HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, mtx_w);
-    if (!m || !s || !view) return 11;
+    if (!m || !s || !view || !ph_s || !ph_view) return 11;
 
     SetEvent(ready);
     if (!strcmp(mode, "clean")) {
         WaitForSingleObject(quit, 10000);
-        /* Do NOT unmap view or close handles before ExitProcess: kernel tears down fds + VMAs. */
+        /* Do NOT unmap views or close handles before ExitProcess: kernel tears down fds + VMAs. */
         ExitProcess(0);
     } else {
         /* Wait until parent calls TerminateProcess on us. */
@@ -120,28 +138,31 @@ static void test_h80_dlk_01_inherited_exit(void)
 
     for (int iter = 0; iter < 16; iter++) {
         int kill_mode = (iter & 1);
-        WCHAR ready_w[128], quit_w[128], mtx_w[128], sec_w[128];
-        swprintf(ready_w, 128, L"TitaniaH80Ready_%lu_%d", (unsigned long)pid, iter);
-        swprintf(quit_w,  128, L"TitaniaH80Quit_%lu_%d",  (unsigned long)pid, iter);
-        swprintf(mtx_w,   128, L"TitaniaH80Mtx_%lu_%d",   (unsigned long)pid, iter);
-        swprintf(sec_w,   128, L"TitaniaH80Sec_%lu_%d",   (unsigned long)pid, iter);
+        WCHAR ready_w[128], quit_w[128], mtx_w[128], sec_w[128], ph_sec_w[128];
+        swprintf(ready_w,  128, L"TitaniaH80Ready_%lu_%d", (unsigned long)pid, iter);
+        swprintf(quit_w,   128, L"TitaniaH80Quit_%lu_%d",  (unsigned long)pid, iter);
+        swprintf(mtx_w,    128, L"TitaniaH80Mtx_%lu_%d",   (unsigned long)pid, iter);
+        swprintf(sec_w,    128, L"TitaniaH80Sec_%lu_%d",   (unsigned long)pid, iter);
+        swprintf(ph_sec_w, 128, L"TitaniaH80PhSec_%lu_%d", (unsigned long)pid, iter);
 
-        HANDLE ready = CreateEventW(NULL, TRUE, FALSE, ready_w);
-        HANDLE quit  = CreateEventW(NULL, TRUE, FALSE, quit_w);
-        HANDLE mtx   = CreateMutexW(&inh, FALSE, mtx_w);
-        HANDLE sec   = CreateFileMappingW(INVALID_HANDLE_VALUE, &inh, PAGE_READWRITE, 0, 4096, sec_w);
-        CHECK(ready && quit && mtx && sec, "H80-DLK-01 iter=%d create failed", iter);
-        if (!ready || !quit || !mtx || !sec) {
+        HANDLE ready  = CreateEventW(NULL, TRUE, FALSE, ready_w);
+        HANDLE quit   = CreateEventW(NULL, TRUE, FALSE, quit_w);
+        HANDLE mtx    = CreateMutexW(&inh, FALSE, mtx_w);
+        HANDLE sec    = CreateFileMappingW(INVALID_HANDLE_VALUE, &inh, PAGE_READWRITE, 0, 4096, sec_w);
+        HANDLE ph_sec = CreateFileMappingW(INVALID_HANDLE_VALUE, &inh, PAGE_READWRITE, 0, 65536, ph_sec_w);
+        CHECK(ready && quit && mtx && sec && ph_sec, "H80-DLK-01 iter=%d create failed", iter);
+        if (!ready || !quit || !mtx || !sec || !ph_sec) {
             if (ready) CloseHandle(ready);
             if (quit) CloseHandle(quit);
             if (mtx) CloseHandle(mtx);
             if (sec) CloseHandle(sec);
+            if (ph_sec) CloseHandle(ph_sec);
             break;
         }
 
         WCHAR cmd[1024];
-        swprintf(cmd, 1024, L"\"%ls\" --child-heir %ls %ls %ls %ls %ls",
-                 exe, kill_mode ? L"kill" : L"clean", ready_w, quit_w, mtx_w, sec_w);
+        swprintf(cmd, 1024, L"\"%ls\" --child-heir %ls %ls %ls %ls %ls %ls",
+                 exe, kill_mode ? L"kill" : L"clean", ready_w, quit_w, mtx_w, sec_w, ph_sec_w);
         STARTUPINFOW si = { sizeof(si) };
         PROCESS_INFORMATION pi = { 0 };
         BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
@@ -154,6 +175,7 @@ static void test_h80_dlk_01_inherited_exit(void)
             /* Parent drops its own handles BEFORE child exits so ONLY child holds the names! */
             CloseHandle(mtx); mtx = NULL;
             CloseHandle(sec); sec = NULL;
+            CloseHandle(ph_sec); ph_sec = NULL;
 
             if (kill_mode) {
                 TerminateProcess(pi.hProcess, 0);
@@ -164,7 +186,7 @@ static void test_h80_dlk_01_inherited_exit(void)
             CHECK(we == WAIT_OBJECT_0, "H80-DLK-01 iter=%d wait child=%lu", iter, (unsigned long)we);
             InterlockedExchange((volatile LONG *)&g_proc_hammer_pid, 0);
 
-            /* Immediately after WaitForSingleObject returns, BOTH names MUST be gone (0ms delay)! */
+            /* Immediately after WaitForSingleObject returns, ALL THREE names MUST be gone (0ms delay)! */
             SetLastError(0);
             HANDLE om = OpenMutexW(SYNCHRONIZE, FALSE, mtx_w);
             DWORD em = GetLastError();
@@ -177,15 +199,24 @@ static void test_h80_dlk_01_inherited_exit(void)
             HANDLE os = OpenFileMappingW(FILE_MAP_READ, FALSE, sec_w);
             DWORD es = GetLastError();
             CHECK(os == NULL && es == ERROR_FILE_NOT_FOUND,
-                  "H80-DLK-01 iter=%d(%s): OpenFileMappingW=%p err=%lu (want NULL/2)",
+                  "H80-DLK-01 iter=%d(%s): OpenFileMappingW(sec)=%p err=%lu (want NULL/2)",
                   iter, kill_mode ? "kill" : "clean", (void *)os, (unsigned long)es);
             if (os) CloseHandle(os);
+
+            SetLastError(0);
+            HANDLE oph = OpenFileMappingW(FILE_MAP_READ, FALSE, ph_sec_w);
+            DWORD eph = GetLastError();
+            CHECK(oph == NULL && eph == ERROR_FILE_NOT_FOUND,
+                  "H80-DLK-01 iter=%d(%s): OpenFileMappingW(placeholder)=%p err=%lu (want NULL/2)",
+                  iter, kill_mode ? "kill" : "clean", (void *)oph, (unsigned long)eph);
+            if (oph) CloseHandle(oph);
 
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
         if (mtx) CloseHandle(mtx);
         if (sec) CloseHandle(sec);
+        if (ph_sec) CloseHandle(ph_sec);
         CloseHandle(ready);
         CloseHandle(quit);
     }
@@ -746,12 +777,49 @@ static void test_h80_dlk_05_redist(void)
             CloseHandle(th[i]);
         }
     }
+
+    /* Review regression check: tt_redist_start called while holding the Windows loader lock
+     * must NOT construct FgClaims' UnwindUndo (which would drain stale guest unwind callbacks
+     * under the loader lock!). */
+    HMODULE hnt = GetModuleHandleW(L"ntdll.dll");
+    HMODULE hwsd = LoadLibraryW(L"wsdapi.dll");
+    typedef LONG (WINAPI *PFN_LdrLock)(ULONG, ULONG *, ULONG_PTR *);
+    typedef LONG (WINAPI *PFN_LdrUnlock)(ULONG, ULONG_PTR);
+    typedef HRESULT (WINAPI *PFN_CreateParams)(void **);
+    PFN_LdrLock pLock = hnt ? (PFN_LdrLock)(void *)GetProcAddress(hnt, "LdrLockLoaderLock") : NULL;
+    PFN_LdrUnlock pUnlock = hnt ? (PFN_LdrUnlock)(void *)GetProcAddress(hnt, "LdrUnlockLoaderLock") : NULL;
+    PFN_CreateParams pUdp = hwsd ? (PFN_CreateParams)(void *)GetProcAddress(hwsd, "WSDCreateUdpMessageParameters") : NULL;
+    if (pLock && pUnlock && pUdp) {
+        IWSDParams_Obj *up = NULL;
+        if (pUdp((void **)&up) == S_OK && up) {
+            FakeComObj loc, rem;
+            fake_init(&loc, 1);
+            fake_init(&rem, 0);
+            up->lpVtbl->SetLocalAddress(up, &loc);
+            up->lpVtbl->SetRemoteAddress(up, &rem);
+            g_jump_armed = 1;
+            int jumped = run_with_bare_jump(release_unk_call, up);
+            CHECK(jumped == 1, "H80-DLK-05 loader-lock setup did not jump");
+            ULONG_PTR cookie = 0;
+            LONG st = pLock(0, NULL, &cookie);
+            CHECK(st == 0, "H80-DLK-05 LdrLockLoaderLock st=0x%lx", (unsigned long)st);
+            if (st == 0) {
+                HMODULE m = LoadLibraryW(L"d3dx9_43.dll");
+                if (m) FreeLibrary(m);
+                pUnlock(0, cookie);
+            }
+            drain_pending_undos();
+            CHECK(rem.release_calls == 1,
+                  "H80-DLK-05 stale guest UnwindUndo did not drain cleanly: rem_rel=%ld",
+                  (long)rem.release_calls);
+        }
+    }
 }
 
 int main(int argc, char **argv)
 {
-    if (argc >= 7 && !strcmp(argv[1], "--child-heir")) {
-        return run_heir_child(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    if (argc >= 8 && !strcmp(argv[1], "--child-heir")) {
+        return run_heir_child(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7]);
     }
 
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
