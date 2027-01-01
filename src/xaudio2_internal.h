@@ -1070,7 +1070,7 @@ public:
     void count_pass() { UINT64 t = __builtin_ia32_rdtsc(); if (t > pass_tsc) pass_cycles += t - pass_tsc; pass_tsc = t; }
     HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
     alignas(8) uint64_t engine_fid = 0;   /* per-fiber identity of the engine worker (swapped on SwitchToFiber) */
-    std::optional<tt_com_mta_hold> mta;   /* XAudio2 holds the process COM MTA alive while an engine exists (Windows 11) */
+    bool mta_held = false;   /* XAudio2 holds the process COM MTA alive while an engine exists (Windows 11) */
     /* Application code (voice and engine callbacks, XAPO Process) and voice DSP math (decode, resample,
      * filter, mix, WASAPI render calls) run on the engine thread WITHOUT the lock, so API calls from
      * other threads never stall on a 10 ms DSP pass or callback. Set under the lock by the engine
@@ -1106,7 +1106,8 @@ public:
             return 0;
         }, this, &err);
         if (!thread) return false;
-        mta.emplace();
+        mta_held = true;
+        tt_com_mta_usage(1);
         return true;
     }
     IAudioClient_ *pin_master_client(bool *want_run)
@@ -1150,43 +1151,44 @@ public:
     {
         auto *self = static_cast<Engine *>(p);
         if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy, false, true);
         { EngineHold l(self->lock); self->quit = true; }
         auto close_h = (BOOL (WINAPI *)(HANDLE))TT_XA2_CACHED_BUILTIN_("kernel32", "CloseHandle");
         if (HANDLE th = self->thread) {
-            self->thread = nullptr;
             if (!self->self_delete) {
                 k32_set_event(self->wake);
                 if (!tt_process_only_exiter())
                     k32_wait_single(th, 0xFFFFFFFF /* INFINITE */);
             }
-            close_h(th);
+            self->thread = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (close_h) close_h(th);
         }
-        if (!self->voices.empty()) {
-            tt::UnwindUndo retry(self, destroy, false, true);
-            while (!self->voices.empty()) {
-                Voice *v = self->voices.back();
-                __atomic_signal_fence(__ATOMIC_SEQ_CST);
-                self->destroy(v, true);
-            }
-            retry.end();
+        while (!self->voices.empty()) {
+            Voice *v = self->voices.back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            self->destroy(v, true);
         }
+        if (HANDLE ev = self->dev_event) {
+            self->dev_event = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (close_h) close_h(ev);
+        }
+        if (HANDLE ev = self->wake) {
+            self->wake = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (close_h) close_h(ev);
+        }
+        if (self->mta_held) {
+            self->mta_held = false;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            tt_com_mta_usage(-1);
+        }
+        retry.end();
         delete self;
     }
     ~Engine()
     {
-        { EngineHold l(lock); quit = true; }
-        auto close_h = (BOOL (WINAPI *)(HANDLE))TT_XA2_CACHED_BUILTIN_("kernel32", "CloseHandle");
-        if (HANDLE th = thread) {
-            thread = nullptr;
-            if (!self_delete) {
-                k32_set_event(wake);
-                if (!tt_process_only_exiter())
-                    k32_wait_single(th, 0xFFFFFFFF /* INFINITE */);
-            }
-            close_h(th);
-        }
-        if (dev_event) close_h(dev_event);
-        if (wake) close_h(wake);
         CommitScope *sp = nullptr;
         {
             tt::ScopedLock cl(commit_mx);

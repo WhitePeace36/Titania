@@ -453,16 +453,38 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
 }
 /* Windows' _MSIExecute mutex, held while a backup folder is made or the stale ones are swept */
 struct ExecuteLock {
-    void *h;
-    ExecuteLock() : h(api<void *(WINAPI *)(void *, BOOL, const WCHAR *)>("kernel32", "CreateMutexW")(nullptr, FALSE, (const WCHAR *)u"Global\\_MSIExecute"))
+    void *h = nullptr;
+    bool held = false;
+    tt::UnwindUndo undo;
+    static void cleanup(void *p)
     {
-        if (h) api<DWORD (WINAPI *)(void *, DWORD)>("kernel32", "WaitForSingleObject")(h, 30000);
+        auto *self = static_cast<ExecuteLock *>(p);
+        if (!self || !self->h) return;
+        void *hm = self->h;
+        bool was_held = self->held;
+        self->h = nullptr;
+        self->held = false;
+        if (tt_unwind_ending) return;
+        if (was_held) {
+            if (auto rm = api<BOOL (WINAPI *)(void *)>("kernel32", "ReleaseMutex")) rm(hm);
+        }
+        if (auto ch = api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")) ch(hm);
+    }
+    ExecuteLock() : undo(nullptr, cleanup)
+    {
+        auto cm = api<void *(WINAPI *)(void *, BOOL, const WCHAR *)>("kernel32", "CreateMutexW");
+        h = cm ? cm(nullptr, FALSE, (const WCHAR *)u"Global\\_MSIExecute") : nullptr;
+        if (h) {
+            undo.held(this);
+            auto wfso = api<DWORD (WINAPI *)(void *, DWORD)>("kernel32", "WaitForSingleObject");
+            DWORD wr = wfso ? wfso(h, 30000) : 0xFFFFFFFFu;
+            if (wr == 0 || wr == 0x80u /* WAIT_ABANDONED */) held = true;
+        }
     }
     ~ExecuteLock()
     {
-        if (!h) return;
-        api<BOOL (WINAPI *)(void *)>("kernel32", "ReleaseMutex")(h);
-        api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")(h);
+        undo.end();
+        cleanup(this);
     }
     ExecuteLock(const ExecuteLock &) = delete;
     ExecuteLock &operator=(const ExecuteLock &) = delete;
@@ -1133,17 +1155,28 @@ void rb_commit(Journal &j, Package *owner)
     for (auto &f : late) f(j.wanted);
 }
 
+void Package::destroy()
+{
+    auto close_h = api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle");
+    while (!async_threads.empty()) {
+        void *th = async_threads.back();
+        async_threads.pop_back();
+        if (th && close_h) close_h(th);
+    }
+    if (ui_initialized) {
+        ui_initialized = false;
+        send_ui_terminate();
+    }
+}
+
 Package::~Package()
 {
-    for (void *th : async_threads) api<BOOL (WINAPI *)(void *)>("kernel32", "CloseHandle")(th);
-    async_threads.clear();
     if (db) {
         tt::ScopedLock l(db->lock);
         if (db->pkg_props_owner == this) { db->pkg_props_owner = nullptr; db->pkg_props_cb = nullptr; }
     }
     rb.parent = nullptr;
     clear(rb, true);
-    if (ui_initialized) send_ui_terminate();
 }
 
 }  // namespace msi

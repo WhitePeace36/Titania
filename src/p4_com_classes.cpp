@@ -21290,7 +21290,7 @@ class SpVoiceObj final : public ISpVoice_ {
     uint64_t worker_fid_ = 0;
     uint64_t speaking_fid_ = 0;
     SharedBox<SpCancelFlag> cur_cancel_;
-    std::optional<tt_com_mta_hold> mta_;
+    bool mta_held_ = false;
     SpEventQueue evq_;
     LONG pause_count_ = 0;
     VARIANT_BOOL allow_fmt_chg_ = VARIANT_TRUE;
@@ -21303,14 +21303,27 @@ class SpVoiceObj final : public ISpVoice_ {
     {
         auto *self = static_cast<SpVoiceObj *>(p);
         if (!self || tt_unwind_ending) return;
-        if (self->voice_tok_ || self->out_tok_ || self->out_stream_ || self->evq_.has_com()) {
+        if (self->voice_tok_ || self->out_tok_ || self->out_stream_ || self->evq_.has_com() ||
+            self->worker_ || self->mta_held_) {
             tt::UnwindUndo retry(self, destroy);
             if (auto *vn = self->voice_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); vn->release(); }
             if (auto *on = self->out_tok_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); on->release(); }
             if (auto *sn = self->out_stream_.detach()) { __atomic_signal_fence(__ATOMIC_SEQ_CST); sn->release(); }
             self->evq_.drain_com();
+            if (HANDLE w = self->worker_) {
+                self->worker_ = nullptr;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                auto ch = LOOKUP_FN("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
+                if (ch) ch(w);
+            }
+            if (self->mta_held_) {
+                self->mta_held_ = false;
+                __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                tt_com_mta_usage(-1);
+            }
             retry.end();
         }
+        drain_retired_sp_cancel();
         delete self;
     }
     void add_life_ref() { life_refs_.fetch_add(1, std::memory_order_acq_rel); }
@@ -21473,7 +21486,7 @@ class SpVoiceObj final : public ISpVoice_ {
     void ensure_mta()
     {
         tt::ScopedLock l(mu_);
-        if (!mta_) mta_.emplace();
+        if (!mta_held_) { mta_held_ = true; tt_com_mta_usage(1); }
     }
 
     /* Acquires lk on mu_. Returns true if idle, false if caller is the active speaker/worker or ExitProcess is active. */
@@ -22224,13 +22237,6 @@ class SpVoiceObj final : public ISpVoice_ {
 public:
     ~SpVoiceObj()
     {
-        drain_retired_sp_cancel();
-        if (worker_) {
-            auto ch = LOOKUP_FN("kernel32", "CloseHandle", BOOL (WINAPI *)(HANDLE));
-            if (ch) ch(worker_);
-            worker_ = nullptr;
-        }
-        mta_.reset();
         pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
     }

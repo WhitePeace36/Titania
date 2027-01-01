@@ -2967,34 +2967,38 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
 bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
 {
     tt_hidh *h = o->u.file.hid;
-    std::vector<tt_hidh::pend> hit;
-    bool any = false;
+    bool any = false, any_async = false, began = false;
     if (!syncs) hid_stop_writer(h);
     pthread_mutex_lock(&h->m);
-    for (auto *q : { &h->pending, &h->writes }) {
-        size_t qw = 0;
-        for (size_t i = 0; i < q->size(); i++) {
-            if ((!ov || (*q)[i].ov == ov) && (!only || (*q)[i].issuer == only->serial) &&
-                tt::try_vec_grow(hit, hit.size() + 1)) {
-                hit.push_back(std::move((*q)[i]));
-            } else {
-                if (qw != i) (*q)[qw] = std::move((*q)[i]);
-                qw++;
-            }
-        }
-        q->erase(q->begin() + (ptrdiff_t)qw, q->end());
-    }
-    if (!hit.empty()) h->completing.begin();
     if (syncs && !ov)
         for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     if (any) pthread_cond_broadcast(&h->c);
-    pthread_mutex_unlock(&h->m);
-    for (auto &p : hit) hid_finish_pend(o, p, ST_CANCELLED, 0);
-    pthread_mutex_lock(&h->m);
-    if (!hit.empty()) h->completing.end_locked(&h->c);
+    for (;;) {
+        tt_hidh::pend batch[16];
+        size_t n = 0;
+        for (auto *q : { &h->pending, &h->writes }) {
+            size_t qw = 0;
+            for (size_t i = 0; i < q->size(); i++) {
+                if (n < 16 && (!ov || (*q)[i].ov == ov) && (!only || (*q)[i].issuer == only->serial)) {
+                    batch[n++] = std::move((*q)[i]);
+                } else {
+                    if (qw != i) (*q)[qw] = std::move((*q)[i]);
+                    qw++;
+                }
+            }
+            q->erase(q->begin() + (ptrdiff_t)qw, q->end());
+        }
+        if (n == 0) break;
+        any_async = true;
+        if (!began) { h->completing.begin(); began = true; }
+        pthread_mutex_unlock(&h->m);
+        for (size_t i = 0; i < n; i++) hid_finish_pend(o, batch[i], ST_CANCELLED, 0);
+        pthread_mutex_lock(&h->m);
+    }
+    if (began) h->completing.end_locked(&h->c);
     h->completing.wait(&h->c, &h->m);
     pthread_mutex_unlock(&h->m);
-    return any || !hit.empty();
+    return any || any_async;
 }
 
 /* CancelSynchronousIo: the synchronous read the thread (its serial) is in */
@@ -3018,52 +3022,61 @@ bool tt_hid_cancel_sync(uint64_t thread)
 void tt_hid_thread_gone(uint64_t thread)
 {
     if (!thread || !__atomic_load_n(&hid_list.open, __ATOMIC_RELAXED)) return;
-    /* collected under the locks, completed after them with a reference on the handle (it cannot be released
-     * meanwhile): completion (event, port, waiters) may come back into hid_list.lock (bug: completed under it, a
-     * self-deadlock); a handle already being destroyed completes its own in tt_hid_release */
-    std::vector<std::pair<tt_object *, tt_hidh::pend>> hit;
+    /* collected under the locks in zero-alloc stack batches, completed after them with a reference on the handle
+     * (it cannot be released meanwhile): completion (event, port, waiters) may come back into hid_list.lock (bug:
+     * completed under it, a self-deadlock); a handle already being destroyed completes its own in tt_hid_release */
     std::vector<tt_object *> to_drain;
-    {
-        tt::ScopedLock l(hid_list.lock);
-        for (tt_hidh *h : hid_list.handles) {
-            pthread_mutex_lock(&h->m);
-            size_t sw = 0;
-            for (size_t i = 0; i < h->syncs.size(); i++) {
-                tt_hidh::sync *s = h->syncs[i];
-                if (s->issuer == thread) {
-                    s->cancelled = true;
-                    s->linked = false;
-                    if (--s->refs == 0) hid_retire_sync(s);
-                } else {
-                    h->syncs[sw++] = s;
+    for (;;) {
+        std::pair<tt_object *, tt_hidh::pend> batch[16];
+        size_t n = 0;
+        bool more = false;
+        {
+            tt::ScopedLock l(hid_list.lock);
+            for (tt_hidh *h : hid_list.handles) {
+                pthread_mutex_lock(&h->m);
+                size_t sw = 0;
+                for (size_t i = 0; i < h->syncs.size(); i++) {
+                    tt_hidh::sync *s = h->syncs[i];
+                    if (s->issuer == thread) {
+                        s->cancelled = true;
+                        s->linked = false;
+                        if (--s->refs == 0) hid_retire_sync(s);
+                    } else {
+                        h->syncs[sw++] = s;
+                    }
                 }
-            }
-            h->syncs.erase(h->syncs.begin() + (ptrdiff_t)sw, h->syncs.end());
-            if (!h->obj->port) {
-                for (auto *q : { &h->pending, &h->writes }) {
-                    size_t qw = 0;
-                    for (size_t i = 0; i < q->size(); i++) {
-                        if ((*q)[i].issuer == thread && tt::try_vec_grow(hit, hit.size() + 1u) && tt_object_try_ref(h->obj)) {
-                            hit.push_back({ h->obj, std::move((*q)[i]) });
-                            h->completing.begin();
-                        } else {
+                h->syncs.erase(h->syncs.begin() + (ptrdiff_t)sw, h->syncs.end());
+                if (!h->obj->port) {
+                    for (auto *q : { &h->pending, &h->writes }) {
+                        size_t qw = 0;
+                        for (size_t i = 0; i < q->size(); i++) {
+                            if ((*q)[i].issuer == thread) {
+                                if (n < 16 && tt_object_try_ref(h->obj)) {
+                                    batch[n++] = { h->obj, std::move((*q)[i]) };
+                                    h->completing.begin();
+                                    continue;
+                                }
+                                if (n >= 16) more = true;
+                            }
                             if (qw != i) (*q)[qw] = std::move((*q)[i]);
                             qw++;
                         }
+                        q->erase(q->begin() + (ptrdiff_t)qw, q->end());
                     }
-                    q->erase(q->begin() + (ptrdiff_t)qw, q->end());
+                    if (!more && __atomic_load_n(&h->completing.under_way, __ATOMIC_ACQUIRE) &&
+                        tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
+                        to_drain.push_back(h->obj);
                 }
-                if (__atomic_load_n(&h->completing.under_way, __ATOMIC_ACQUIRE) && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
-                    to_drain.push_back(h->obj);
+                pthread_mutex_unlock(&h->m);
             }
-            pthread_mutex_unlock(&h->m);
         }
-    }
-    for (auto &p : hit) {
-        hid_finish_pend(p.first, p.second, ST_CANCELLED, 0);
-        tt_hidh *h = p.first->u.file.hid;
-        h->completing.end_unlocked(&h->c, &h->m);
-        tt_object_release(p.first);
+        for (size_t i = 0; i < n; i++) {
+            hid_finish_pend(batch[i].first, batch[i].second, ST_CANCELLED, 0);
+            tt_hidh *h = batch[i].first->u.file.hid;
+            h->completing.end_unlocked(&h->c, &h->m);
+            tt_object_release(batch[i].first);
+        }
+        if (!more) break;
     }
     for (tt_object *o : to_drain) { hid_drain_in_flight(o->u.file.hid); tt_object_release(o); }
     hid_drain_deferred_syncs();

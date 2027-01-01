@@ -504,7 +504,7 @@ static void complete(afd_poll *p, bool sync)
     tt_overlapped_complete(p->owner, p->ov, p->status, len, sync);
     poll_release(p);
 }
-static void afd_finish_list(afd_poll *head)
+void tt_ws2::afd_finish_list(afd_poll *head)
 {
     while (head) {
         afd_poll *p = head;
@@ -678,28 +678,26 @@ bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)
     return any;
 }
 /* s->m held: arming the socket failed: the polls watching it end with the error */
-void tt_ws2::afd_failed(tt_sock *s, DWORD status, std::vector<afd_poll *> &out)
+void tt_ws2::afd_failed(tt_sock *s, DWORD status, afd_poll *&out)
 {
     for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
         nx = e->next;
         afd_poll *p = e->p;
-        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         bool won = claim_poll(p);
         if (won) {
             e->detached = true;
             p->status = status;
         }
         unlink_ent_locked(s, e);
-        if (won) out.push_back(p);
+        if (won) { p->done_next = out; out = p; }
     }
 }
 /* s->m held: the socket is closed under the polls watching it */
-void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
+void tt_ws2::afd_closed(tt_sock *s, afd_poll *&out)
 {
     for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
         nx = e->next;
         afd_poll *p = e->p;
-        if (!tt::try_vec_grow(out, out.size() + 1u)) break;
         bool won = claim_poll(p);
         if (won) {
             e->detached = true;
@@ -707,11 +705,11 @@ void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
             p->status = 0;
         }
         unlink_ent_locked(s, e);
-        if (won) out.push_back(p);
+        if (won) { p->done_next = out; out = p; }
     }
 }
 /* s->m held: this process closed its last handle while another process still holds the socket */
-void tt_ws2::afd_close_shared(tt_sock *s, tt_object *owner, std::vector<afd_poll *> &out)
+void tt_ws2::afd_close_shared(tt_sock *s, tt_object *owner, afd_poll *&out)
 {
     for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
         nx = e->next;
@@ -725,7 +723,7 @@ void tt_ws2::afd_close_shared(tt_sock *s, tt_object *owner, std::vector<afd_poll
             p->status = S_CANCELLED;
         }
         unlink_ent_locked(s, e);
-        if (won) out.push_back(p);
+        if (won) { p->done_next = out; out = p; }
     }
 }
 struct afd_probe_item { tt_object *o; ULONG_PTR h; int mask, flags, status, init_f; };

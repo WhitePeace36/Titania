@@ -104,6 +104,7 @@ static void gdi_late_enter(void)
     tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_promote_nested_suspend();
     if (__atomic_fetch_add(&g_gdi_late, 1u, __ATOMIC_SEQ_CST) == 0u) __atomic_store_n(&g_gdi_late_from, gdi_us(), __ATOMIC_RELAXED);
 }
 static void gdi_late_leave(void)
@@ -233,11 +234,13 @@ extern "C" int tt_gdi_lock_depth(void) { return gdi_lock_depth; }
 
 /* A writer can stay for seconds (a font enumeration, a long string): sleep until it is gone, then go on as a reader. Taking
  * gdi_lock() instead would make every waiting reader a writer that the others wait for, and the parallel run would not come back. */
-static WINAPI __attribute__((noinline)) void gdi_wait_writer(void)
+static WINAPI __attribute__((noinline)) void gdi_wait_writer(bool late)
 {
     uint32_t v = 1u;
-    if (__atomic_compare_exchange_n(&g_gdi_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE) || v == 2u)
+    if (__atomic_compare_exchange_n(&g_gdi_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE) || v == 2u) {
+        if (late) tt_promote_nested_suspend();
         tt_futex_wait(&g_gdi_excl, 2u, nullptr);
+    }
 }
 static WINAPI __attribute__((noinline, cold)) int gdi_shared_enter_slow(int s)
 {
@@ -254,7 +257,7 @@ static WINAPI __attribute__((noinline, cold)) int gdi_shared_enter_slow(int s)
             if (spin_lim > 0u && !spin_missed) { spin_missed = true; if (rdr_spin.misses < 3u) rdr_spin.misses++; }
             if (!since) since = gdi_wait_start();
             else if (!late && gdi_is_late(since)) { tt_nosuspend_enter(); gdi_late_enter(); late = true; continue; }
-            gdi_wait_writer();
+            gdi_wait_writer(late);
         }
         if (__builtin_expect(!late, 1)) tt_nosuspend_enter();
         __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);

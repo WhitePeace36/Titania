@@ -285,6 +285,7 @@ static inline void console_ime_erase_locked(HWND h)
     g_console_ime_active.erase(h);
 }
 
+void destroy_imc_imccs(imc *del);
 void delete_imc(imc *del);
 void ensure_imc_imccs_locked(imc *p);
 DWORD current_tid();
@@ -2609,6 +2610,32 @@ struct ime_mod_guard {
 };
 
 namespace {
+void repush_retired_snaps_unwind(void *p)
+{
+    auto *cur = static_cast<ImcSnap *>(p);
+    if (!cur) return;
+    ImcSnap *tail = cur;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt_mutex_lock_plain(&imm_lock);
+    tail->next_retired = deferred_del_snaps_head;
+    deferred_del_snaps_head = cur;
+    has_retired_imm_host.store(true, std::memory_order_release);
+    tt_retire_drain_mark(&imm_retire_hook);
+    tt_mutex_unlock_plain(&imm_lock);
+}
+void repush_retired_imcs_unwind(void *p)
+{
+    auto *cur = static_cast<imc *>(p);
+    if (!cur) return;
+    imc *tail = cur;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt_mutex_lock_plain(&imm_lock);
+    tail->next_retired = deferred_del_imcs_head;
+    deferred_del_imcs_head = cur;
+    has_retired_imm_host.store(true, std::memory_order_release);
+    tt_retire_drain_mark(&imm_retire_hook);
+    tt_mutex_unlock_plain(&imm_lock);
+}
 void drain_retired_imm_host(void)
 {
     if (__builtin_expect(!has_retired_imm_host.load(std::memory_order_acquire), 1)) return;
@@ -2618,37 +2645,71 @@ void drain_retired_imm_host(void)
     }
     bool has_teb = tt_thread_has_teb();
     DWORD saved_err = has_teb ? tt_get_last_error() : 0;
+    tt::UnwindUndo err_u(has_teb ? &saved_err : nullptr, [](void *e) {
+        if (e && !tt_unwind_ending && tt_thread_has_teb()) tt_set_last_error(*static_cast<DWORD *>(e));
+    });
     for (;;) {
-        ImcSnap *snap = nullptr;
-        imc *dead_imc = nullptr;
+        ImcSnap *snaps = nullptr;
+        imc *imcs = nullptr;
         bool more_imcs = false;
+        tt::UnwindUndo snap_u(nullptr, repush_retired_snaps_unwind, /*at_end=*/true);
+        tt::UnwindUndo imc_u(nullptr, repush_retired_imcs_unwind, /*at_end=*/true);
         {
             tt::ScopedLock l(imm_lock);
             if (deferred_del_snaps_head) {
-                snap = deferred_del_snaps_head;
-                deferred_del_snaps_head = snap->next_retired;
-            } else if (has_teb && deferred_del_imcs_head) {
-                dead_imc = deferred_del_imcs_head;
-                deferred_del_imcs_head = dead_imc->next_retired;
-                dead_imc->next_retired = nullptr;
+                snaps = deferred_del_snaps_head;
+                deferred_del_snaps_head = nullptr;
+                snap_u.held(snaps);
+            }
+            if (has_teb && deferred_del_imcs_head) {
+                imcs = deferred_del_imcs_head;
+                deferred_del_imcs_head = nullptr;
+                imc_u.held(imcs);
             } else {
                 more_imcs = deferred_del_imcs_head != nullptr;
-                if (!more_imcs && !deferred_del_snaps_head)
-                    has_retired_imm_host.store(false, std::memory_order_release);
+            }
+            if (!more_imcs && !deferred_del_snaps_head && !deferred_del_imcs_head)
+                has_retired_imm_host.store(false, std::memory_order_release);
+        }
+        if (!snaps && !imcs) {
+            snap_u.end();
+            imc_u.end();
+            if (more_imcs) tt_retire_drain_mark(&imm_retire_hook);
+            break;
+        }
+        while (snaps) {
+            tt::NoStop ns;
+            ImcSnap *cur = snaps;
+            snaps = cur->next_retired;
+            cur->next_retired = nullptr;
+            snap_u.held(snaps);
+            delete cur;
+        }
+        snap_u.end();
+        while (imcs) {
+            imc *cur = imcs;
+            tt::UnwindUndo cur_u(nullptr, repush_retired_imcs_unwind, /*at_end=*/true);
+            {
+                tt::NoStop ns;
+                imcs = cur->next_retired;
+                cur->next_retired = nullptr;
+                cur_u.held(cur);
+                imc_u.held(imcs);
+            }
+            destroy_imc_imccs(cur);
+            {
+                tt::NoStop ns;
+                cur_u.end();
+                tt::kill_magic(cur->magic);
+                delete cur;
             }
         }
-        if (snap) {
-            delete snap;
-            continue;
-        }
-        if (dead_imc) {
-            delete_imc(dead_imc);
-            continue;
-        }
-        if (more_imcs) tt_retire_drain_mark(&imm_retire_hook);
-        break;
+        imc_u.end();
     }
-    if (has_teb) tt_set_last_error(saved_err);
+    if (has_teb) {
+        err_u.end();
+        tt_set_last_error(saved_err);
+    }
 }
 }
 
@@ -4665,13 +4726,18 @@ void ensure_imc_imccs_locked(imc *p)
     if (!p->ic.hPrivate)   p->ic.hPrivate   = create_imcc_with_header(4, false);
     if (!p->ic.hMsgBuf)    p->ic.hMsgBuf    = create_imcc_with_header(4, false);
 }
+void destroy_imc_imccs(imc *del)
+{
+    auto drop = [](void *&h) { if (void *x = h) { h = nullptr; tt_ImmDestroyIMCC(x); } };
+    drop(del->ic.hCompStr);
+    drop(del->ic.hCandInfo);
+    drop(del->ic.hGuideLine);
+    drop(del->ic.hPrivate);
+    drop(del->ic.hMsgBuf);
+}
 void delete_imc(imc *del)
 {
-    tt_ImmDestroyIMCC(del->ic.hCompStr);
-    tt_ImmDestroyIMCC(del->ic.hCandInfo);
-    tt_ImmDestroyIMCC(del->ic.hGuideLine);
-    tt_ImmDestroyIMCC(del->ic.hPrivate);
-    tt_ImmDestroyIMCC(del->ic.hMsgBuf);
+    destroy_imc_imccs(del);
     tt::kill_magic(del->magic);
     delete del;
 }

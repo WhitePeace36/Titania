@@ -1097,7 +1097,7 @@ public:
     {
         e = new (std::nothrow) Engine();
         if (!e) return false;
-        if (!e->init()) { delete e; e = nullptr; return false; }
+        if (!e->init()) { Engine::destroy(e); e = nullptr; return false; }
         return true;
     }
     ~Core() { if (e) e->close(); }

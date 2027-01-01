@@ -13,6 +13,8 @@
 #include "util/builtin_api.h"
 #include "util/reg_name.h"
 #include "util/fiber_tls.h"
+#include "util/unwind_undo.h"
+extern __thread bool tt_unwind_ending;
 #include <atomic>
 #include <functional>
 #include <map>
@@ -113,8 +115,20 @@ struct Obj {
     std::atomic<int> refs{1};
     explicit Obj(ObjType t) : type(t) {}
     virtual ~Obj() {}
+    virtual void destroy() {}
     void add_ref() { refs.fetch_add(1); }
-    void release() { if (refs.fetch_sub(1) == 1) delete this; }
+    static void release_finish(void *p)
+    {
+        auto *self = static_cast<Obj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo retry(self, release_finish, /*at_end=*/true);
+            self->destroy();
+            retry.end();
+        }
+        delete self;
+    }
+    void release() { if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) release_finish(this); }
 };
 template <class T> struct Ptr {
     T *p = nullptr;
@@ -475,6 +489,7 @@ struct Package : Obj {
         ~LogFile() { close(); }
     } log_file;
     Package() : Obj(O_PACKAGE) {}
+    void destroy() override;
     ~Package() override;                     /* a journal no sequence ended is kept (its backups go) */
 
     ustr prop(const ustr &n);

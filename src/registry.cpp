@@ -411,6 +411,8 @@ struct RegRwLock {
         /* depth >= 2 inside rdlock()'s no-suspend region so Suspend/TerminateThread never strands late_readers */
         tt_nosuspend_enter();
         tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_promote_nested_suspend();
         if (__atomic_fetch_add(&late_readers, 1u, __ATOMIC_SEQ_CST) == 0u)
             __atomic_store_n(&late_from, rw_us(), __ATOMIC_RELAXED);
     }
@@ -422,7 +424,9 @@ struct RegRwLock {
             __atomic_store_n(&late_end, now, __ATOMIC_RELEASE);
             futex_wake_all(&late_readers);
         }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_nosuspend_leave();
     }
     [[gnu::noinline]] void let_late_readers()

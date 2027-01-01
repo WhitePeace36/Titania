@@ -5452,10 +5452,32 @@ public:
         do { ctx->next_retired_com = h; }
         while (!__atomic_compare_exchange_n(&rec_retired_com_head_, &h, ctx, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }
+    static void rec_ctx_destroy(void *p)
+    {
+        auto *c = static_cast<RecThreadCtx *>(p);
+        if (!c) return;
+        if (tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb()) {
+            rec_retire_com(c);
+            return;
+        }
+        tt::UnwindUndo retry(c, rec_ctx_destroy, /*at_end=*/true);
+        if (c->input) {
+            auto in = std::move(c->input);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            in.reset();
+        }
+        if (c->alloc) {
+            auto al = std::move(c->alloc);
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            al.reset();
+        }
+        retry.end();
+        delete c;
+    }
     static void rec_drain_retired_com()
     {
         if (__builtin_expect(!__atomic_load_n(&rec_retired_com_head_, __ATOMIC_ACQUIRE), 1)) return;
-        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+        if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
         tt::UnwindUndo repush(nullptr, [](void *p) {
             auto *rem = static_cast<RecThreadCtx *>(p);
             if (!rem) return;
@@ -5478,7 +5500,7 @@ public:
                 repush.held(n);
                 list->next_retired_com = nullptr;
             }
-            delete list;
+            rec_ctx_destroy(list);
             list = n;
         }
         repush.end();
@@ -5494,7 +5516,7 @@ public:
             ctx->stop_ev = nullptr;
         }
         if (ctx->stop_ev_obj) { tt_object_release(ctx->stop_ev_obj); ctx->stop_ev_obj = nullptr; }
-        delete ctx;
+        rec_ctx_destroy(ctx);
     }
     static void rec_thread_proc(void *arg)
     {
@@ -5502,7 +5524,7 @@ public:
         tt::UnwindUndo ctx_undo(ctx, [](void *x) {
             auto *c = static_cast<RecThreadCtx *>(x);
             if (!c) return;
-            if (!tt_unwind_ending && tt_nosuspend == 0) {
+            if (!tt_unwind_ending && tt_nosuspend == 0 && tt_thread_has_teb()) {
                 rec_ctx_release(c);
                 return;
             }

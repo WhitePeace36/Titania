@@ -1278,7 +1278,7 @@ static void sock_teardown(tt_object *o)
     cancel_accepted_locked(s, nullptr, nullptr, c, fin);
     tt_object *acc_ls = s->accept_listener;
     s->accept_listener = nullptr;
-    std::vector<afd_poll *> pc;
+    afd_poll *pc = nullptr;
     if (s->afd_polls) {
         if (__atomic_load_n(&s->dup_other_proc, __ATOMIC_ACQUIRE)) afd_close_shared(s, o, pc);
         else afd_closed(s, pc);
@@ -1364,7 +1364,7 @@ static void sock_teardown(tt_object *o)
         }
         tt_object_release(acc_ls);
     }
-    afd_finish(pc);
+    if (pc) afd_finish_list(pc);
     if (nr) tt_ws2_notify_closed(s, nr);   /* Win11 26100 (sweep382): closesocket queues nothing and wakes nobody */
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     /* Hold outer tt_nosuspend across wait_reactor_finishing() + teardown cleanup so TerminateThread/SetThreadContext

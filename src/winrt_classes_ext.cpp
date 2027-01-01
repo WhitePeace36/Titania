@@ -12948,8 +12948,20 @@ public:
         if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
         return E_NOINTERFACE;
     }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<StorageStreamTransactionImpl *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy_cb, /*at_end=*/true);
+            self->tx_.destroy();
+            rearm.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_self(StorageStreamTransactionImpl *self) { destroy_cb(self); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) destroy_self(this); return (ULONG)r; }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IStorageStreamTransaction_pm_, &IID_IClosable_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.StorageStreamTransaction", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

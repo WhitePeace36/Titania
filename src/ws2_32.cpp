@@ -1089,7 +1089,7 @@ struct alignas(64) reactor_state {
 };
 static reactor_state reactors[REACTOR_THREADS];
 
-static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
+static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout, afd_poll *&pfailed);
 /* operations taken off their queues (reactor ops, AFD polls, IP Helper address-change notes) and not
  * finished yet: cancelling and closing wait for them, as Windows has an I/O's completion before
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
@@ -1212,6 +1212,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
         sock_op *fail_op = nullptr;
         DWORD fail_st = 0;
         pthread_mutex_lock(&s->m);
+        afd_poll *pfailed = nullptr;
         if (!s->closed && !s->wq.empty() && s->wq.front() == e.op && e.op->connect_retry && e.op->connect_retry_gen == e.gen) {
             int rc = sock_connect(s, e.o->u.file.fd, (const sockaddr *)&e.op->to, e.op->tolen);
             int err = rc < 0 ? errno : 0;
@@ -1221,7 +1222,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
                 e.op->tolen = 0;
                 run_queue(s, s->wq, &s->wq_len, &s->wq_waiting, done);
                 if (s->afd_polls) afd_ready(s, 0, pdone);
-                if (int aerr = update_interest(s)) arm_failed_locked(s, aerr, done, pdone);
+                if (int aerr = update_interest(s)) arm_failed_locked(s, aerr, done, pfailed);
                 has_done = !done.empty();
                 if (has_done) finishing_begin();
             } else if (err == EADDRNOTAVAIL && now < e.op->connect_retry_deadline_ns) {
@@ -1251,7 +1252,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
                 if (s->state == ST_CONNECTING) __atomic_store_n(&s->state, ST_FRESH, __ATOMIC_RELEASE);
                 s->afd_mute = 0;
                 if (s->afd_polls) afd_ready(s, 0, pdone);
-                if (int aerr = update_interest(s)) arm_failed_locked(s, aerr, done, pdone);
+                if (int aerr = update_interest(s)) arm_failed_locked(s, aerr, done, pfailed);
                 fail_op = e.op;
                 fail_st = errno_status(err);
                 has_done = true;
@@ -1266,6 +1267,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
             finishing_end();
         }
         if (!pdone.empty()) afd_finish(pdone);
+        if (pfailed) afd_finish_list(pfailed);
         if (!requeued) tt_object_release(e.o);
     }
     return min_wait;
@@ -1284,10 +1286,11 @@ static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> 
     }
     s->rx_busy = true;
     for (;;) {
-        if (!s->closed && s->armed) process(s, ev, done, pdone);
+        afd_poll *pfailed = nullptr;
+        if (!s->closed && s->armed) process(s, ev, done, pdone, pfailed);
         bool has_done = !done.empty();
         if (has_done) finishing_begin();   /* (under s->m: whoever finds the queue empty sees it) */
-        if (!has_done && pdone.empty() && !s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
+        if (!has_done && pdone.empty() && !pfailed && !s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
         pthread_mutex_unlock(&s->m);
         if (has_done) {
             static const int delay_ms = [] {
@@ -1303,6 +1306,7 @@ static inline void run_sock_event(tt_sock *s, uint32_t ev, std::vector<done_op> 
             finishing_end();
         }
         afd_finish(pdone);
+        if (pfailed) afd_finish_list(pfailed);
         pthread_mutex_lock(&s->m);
         if (!s->rx_pending) { s->rx_busy = false; pthread_mutex_unlock(&s->m); break; }
         ev = s->rx_pending;
@@ -1574,7 +1578,7 @@ static inline void qlen_store_wake(tt_sock *s, uint32_t *qlen, uint32_t *waiting
         __atomic_store_n(qlen, v, __ATOMIC_RELEASE);
     }
 }
-void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
+void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, afd_poll *&pout)
 {
     DWORD st = errno_status(err);
     for (LazyDeque<sock_op *> *q : { &s->rq, &s->wq }) {
@@ -1591,7 +1595,7 @@ void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, s
 void tt_ws2::arm_unlock(tt_sock *s)
 {
     std::vector<done_op> failed;
-    std::vector<afd_poll *> pfailed;
+    afd_poll *pfailed = nullptr;
     if (int err = update_interest(s)) arm_failed_locked(s, err, failed, pfailed);
     bool fin = !failed.empty();
     if (fin) finishing_begin();   /* (under s->m, as the reactor does) */
@@ -1600,7 +1604,7 @@ void tt_ws2::arm_unlock(tt_sock *s)
         for (done_op &d : failed) finish(d.op, d.status, false);
         finishing_end();
     }
-    afd_finish(pfailed);
+    if (pfailed) afd_finish_list(pfailed);
 }
 /* s->m held, an operation just queued: arm, unlock, report it pending */
 int tt_ws2::queued_unlock(tt_sock *s)
@@ -2795,12 +2799,12 @@ static void post_connected(tt_sock *s)
 }
 namespace tt_ws2 { void afd_ready_ex(tt_sock *s, uint32_t ev, bool rq_ran, std::vector<afd_poll *> &out); }
 /* s->m held: readiness from epoll */
-static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
+static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout, afd_poll *&pfailed)
 {
     if (s->fd_swapped) {
         s->fd_swapped = false;
         s->armed = 0;
-        if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
+        if (int err = update_interest(s)) arm_failed_locked(s, err, out, pfailed);
         return;
     }
     int fd = s->o->u.file.fd;
@@ -2903,7 +2907,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     if (__builtin_expect(__atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE), 0))
         tt_ws2::afd_ready_ex(s, e, rq_ran, pout);
     s->armed = 0;   /* EPOLLONESHOT disarmed this fd on event delivery */
-    if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
+    if (int err = update_interest(s)) arm_failed_locked(s, err, out, pfailed);
 }
 
 static constexpr uint32_t WS2_APC_ARGS_POOL_CAP = 64;

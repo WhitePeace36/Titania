@@ -4614,32 +4614,16 @@ static uint32_t g_retired_tms_pending = 0;
 static pthread_once_t g_tm_tls_once = PTHREAD_ONCE_INIT;
 static pthread_key_t g_tm_tls_key;
 
-static void msctf_drain_retired_list(void *p)
+static void msctf_repush_retired_tms(void *p)
 {
     auto *cur = static_cast<ThreadMgrImpl *>(p);
     if (!cur) return;
-    if (tt_unwind_ending) {
-        ThreadMgrImpl *tail = cur;
-        while (tail->retired_next_) tail = tail->retired_next_;
-        tt::ScopedLock lk(g_tm_lock);
-        tail->retired_next_ = g_retired_tms;
-        g_retired_tms = cur;
-        __atomic_store_n(&g_retired_tms_pending, 1u, __ATOMIC_RELEASE);
-        return;
-    }
-    while (cur) {
-        ThreadMgrImpl *next = cur->retired_next_;
-        cur->retired_next_ = nullptr;
-        tt::UnwindUndo next_u(next, msctf_drain_retired_list);
-        tt::UnwindUndo cur_u(cur, [](void *q) {
-            if (q && !tt_unwind_ending) static_cast<ThreadMgrImpl *>(q)->Release();
-        });
-        cur->detach_thread_state();
-        cur_u.end();
-        cur->Release();
-        next_u.end();
-        cur = next;
-    }
+    ThreadMgrImpl *tail = cur;
+    while (tail->retired_next_) tail = tail->retired_next_;
+    tt::PlainLock lk(g_tm_lock);
+    tail->retired_next_ = g_retired_tms;
+    g_retired_tms = cur;
+    __atomic_store_n(&g_retired_tms_pending, 1u, __ATOMIC_RELEASE);
 }
 
 /* Drains ThreadMgrs retired by pthread_key dtors only on safe TEB-bearing MSCTF entry points. */
@@ -4649,14 +4633,39 @@ static void msctf_drain_retired_tms(void)
         return;
     if (tt_unwind_ending || tt_nosuspend || !tt_thread_has_teb())
         return;
-    ThreadMgrImpl *list = nullptr;
+    tt::UnwindUndo next_u(nullptr, msctf_repush_retired_tms, /*at_end=*/true);
+    ThreadMgrImpl *cur = nullptr;
     {
         tt::ScopedLock lk(g_tm_lock);
-        list = g_retired_tms;
+        cur = g_retired_tms;
         g_retired_tms = nullptr;
         __atomic_store_n(&g_retired_tms_pending, 0u, __ATOMIC_RELEASE);
+        next_u.held(cur);
     }
-    if (list) msctf_drain_retired_list(list);
+    while (cur) {
+        ThreadMgrImpl *next = nullptr;
+        tt::UnwindUndo cur_u(nullptr, [](void *q) {
+            if (!q) return;
+            auto *tm = static_cast<ThreadMgrImpl *>(q);
+            if (tt_unwind_ending) { msctf_repush_retired_tms(tm); return; }
+            tm->Release();
+        }, /*at_end=*/true);
+        {
+            tt::NoStop ns;
+            next = cur->retired_next_;
+            cur->retired_next_ = nullptr;
+            cur_u.held(cur);
+            next_u.held(next);
+        }
+        cur->detach_thread_state();
+        {
+            tt::NoStop ns;
+            cur_u.end();
+        }
+        cur->Release();
+        cur = next;
+    }
+    next_u.end();
 }
 
 static DWORD current_tid(void);

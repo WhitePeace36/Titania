@@ -2902,7 +2902,7 @@ static void drop_cb_call_now(CallbackCall *cc)
 /* Drained ONLY from normal COM/worker entrypoints (never from TT_RETIRE_DRAIN_HOOK) because ~NotifyRef calls guest COM Release(). */
 static void cb_call_drain_retired()
 {
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
     if (__atomic_load_n(&g_retired_iface_pins, __ATOMIC_ACQUIRE)) {
         tt::UnwindUndo repush_p(nullptr, [](void *p) {
             auto *rem = static_cast<IfacePin *>(p);

@@ -734,33 +734,38 @@ int tt_xusb_handle_joy(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->
 bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
 {
     tt_xusbh *h = o->u.file.xusb;
-    std::vector<tt_xusbh::pend> hit;
-    bool any = false;
-    {
-        tt::ScopedLock l(xs.lock);
-        size_t pw = 0;
-        for (size_t i = 0; i < h->pending.size(); i++) {
-            if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial) &&
-                tt::try_vec_grow(hit, hit.size() + 1u))
-                hit.push_back(h->pending[i]);
-            else {
-                if (pw != i) h->pending[pw] = h->pending[i];
-                pw++;
+    bool any = false, any_async = false, began = false, woke = false;
+    for (;;) {
+        tt_xusbh::pend batch[16];
+        size_t n = 0;
+        {
+            tt::ScopedLock l(xs.lock);
+            if (!woke && syncs && !ov) {
+                for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
+            }
+            size_t pw = 0;
+            for (size_t i = 0; i < h->pending.size(); i++) {
+                if (n < 16 && (!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) {
+                    batch[n++] = h->pending[i];
+                } else {
+                    if (pw != i) h->pending[pw] = h->pending[i];
+                    pw++;
+                }
+            }
+            h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
+            if (n > 0 && !began) { h->completing.begin(); began = true; }
+            if (n == 0) {
+                if (began) h->completing.end(&xs.drain_cond);
+                h->completing.wait(&xs.drain_cond, &xs.lock);
+                break;
             }
         }
-        h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
-        if (!hit.empty()) h->completing.begin();
-        if (syncs && !ov)
-            for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
+        any_async = true;
+        for (size_t i = 0; i < n; i++) complete(o, batch[i], ST_CANCELLED, 0);
+        if (any && !woke) { wake_all(); woke = true; }
     }
-    for (auto &p : hit) complete(o, p, ST_CANCELLED, 0);
-    if (any) wake_all();
-    {
-        tt::ScopedLock l(xs.lock);
-        if (!hit.empty()) h->completing.end(&xs.drain_cond);
-        h->completing.wait(&xs.drain_cond, &xs.lock);
-    }
-    return any || !hit.empty();
+    if (any && !woke) wake_all();
+    return any || any_async;
 }
 
 /* CancelSynchronousIo: the synchronous wait the thread (its serial) is in */
@@ -783,59 +788,66 @@ bool tt_xusb_cancel_sync(uint64_t thread)
 void tt_xusb_thread_gone(uint64_t thread)
 {
     if (!thread || !__atomic_load_n(&xs.open, __ATOMIC_RELAXED)) return;
-    /* collected under xs.lock, completed after it with a reference on the handle (it cannot be released meanwhile):
-     * completing drops the event's and thread's references, whose destroy may come back here (bug: completed under
-     * xs.lock, a self-deadlock); a handle already being destroyed completes its own in tt_xusb_release */
-    std::vector<std::pair<tt_object *, tt_xusbh::pend>> hit;
+    /* collected under xs.lock in zero-alloc stack batches, completed after it with a reference on the handle
+     * (it cannot be released meanwhile): completing drops the event's and thread's references, whose destroy may
+     * come back here (bug: completed under xs.lock, a self-deadlock); a handle already being destroyed completes
+     * its own in tt_xusb_release */
     std::vector<tt_object *> to_drain;
     tt_xusbh::sync *sync_drops = nullptr;
-    {
-        tt::ScopedLock l(xs.lock);
-        for (tt_xusbh *h : xs.handles) {
-            size_t sw = 0;
-            for (size_t i = 0; i < h->syncs.size(); i++) {
-                tt_xusbh::sync *s = h->syncs[i];
-                if (s->issuer == thread) {
-                    s->cancelled = true;
-                    s->linked = false;
-                    if (--s->refs == 0) { s->next_drop = sync_drops; sync_drops = s; }
-                } else {
-                    h->syncs[sw++] = s;
-                }
-            }
-            h->syncs.erase(h->syncs.begin() + (ptrdiff_t)sw, h->syncs.end());
-            if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE)) continue;
-            size_t pw = 0;
-            for (size_t i = 0; i < h->pending.size(); i++) {
-                if (h->pending[i].issuer != thread) {
-                    if (pw != i) h->pending[pw] = h->pending[i];
-                    pw++;
-                    continue;
-                }
-                /* before the ref: a dying handle completes it in tt_xusb_release, also without the APC (the thread never
-                 * runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
-                h->pending[i].nt.apc = nullptr;
-                if (!tt::try_vec_grow(hit, hit.size() + 1u) || !tt_object_try_ref(h->obj)) {
-                    if (pw != i) h->pending[pw] = h->pending[i];
-                    pw++;
-                    continue;
-                }
-                hit.push_back({ h->obj, h->pending[i] });
-                h->completing.begin();
-            }
-            h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
-            if (h->completing.under_way && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
-                to_drain.push_back(h->obj);
-        }
-    }
-    for (auto &p : hit) {
-        complete(p.first, p.second, ST_CANCELLED, 0);
-        tt_xusbh *h = p.first->u.file.xusb;
+    for (;;) {
+        std::pair<tt_object *, tt_xusbh::pend> batch[16];
+        size_t n = 0;
+        bool more = false;
         {
             tt::ScopedLock l(xs.lock);
-            h->completing.end(&xs.drain_cond);
+            for (tt_xusbh *h : xs.handles) {
+                size_t sw = 0;
+                for (size_t i = 0; i < h->syncs.size(); i++) {
+                    tt_xusbh::sync *s = h->syncs[i];
+                    if (s->issuer == thread) {
+                        s->cancelled = true;
+                        s->linked = false;
+                        if (--s->refs == 0) { s->next_drop = sync_drops; sync_drops = s; }
+                    } else {
+                        h->syncs[sw++] = s;
+                    }
+                }
+                h->syncs.erase(h->syncs.begin() + (ptrdiff_t)sw, h->syncs.end());
+                if (__atomic_load_n(&h->obj->port, __ATOMIC_ACQUIRE)) continue;
+                size_t pw = 0;
+                for (size_t i = 0; i < h->pending.size(); i++) {
+                    if (h->pending[i].issuer != thread) {
+                        if (pw != i) h->pending[pw] = h->pending[i];
+                        pw++;
+                        continue;
+                    }
+                    /* before the ref: a dying handle completes it in tt_xusb_release, also without the APC (the thread never
+                     * runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
+                    h->pending[i].nt.apc = nullptr;
+                    if (n < 16 && tt_object_try_ref(h->obj)) {
+                        batch[n++] = { h->obj, h->pending[i] };
+                        h->completing.begin();
+                        continue;
+                    }
+                    if (n >= 16) more = true;
+                    if (pw != i) h->pending[pw] = h->pending[i];
+                    pw++;
+                }
+                h->pending.erase(h->pending.begin() + (ptrdiff_t)pw, h->pending.end());
+                if (!more && h->completing.under_way && tt::try_vec_grow(to_drain, to_drain.size() + 1u) && tt_object_try_ref(h->obj))
+                    to_drain.push_back(h->obj);
+            }
         }
-        tt_object_release(p.first);
+        for (size_t i = 0; i < n; i++) {
+            complete(batch[i].first, batch[i].second, ST_CANCELLED, 0);
+            tt_xusbh *h = batch[i].first->u.file.xusb;
+            {
+                tt::ScopedLock l(xs.lock);
+                h->completing.end(&xs.drain_cond);
+            }
+            tt_object_release(batch[i].first);
+        }
+        if (!more) break;
     }
     for (tt_object *o : to_drain) {
         tt_xusbh *h = o->u.file.xusb;

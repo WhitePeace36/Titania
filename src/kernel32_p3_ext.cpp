@@ -3575,20 +3575,37 @@ bool tt_mailslot_any(void)
     return __atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE) != 0;
 }
 
-/* Ends the cancelled reads and returns when no read of the mailslot is being completed any more. Called with c->mu held, gives
- * it up. The own reads count before anything waits (bug: a second CancelIoEx or CloseHandle, which found them gone from the
- * list, returned before they were complete), and end before the wait, so two callers never wait for each other. */
-template <class L> static void mailslot_finish_cancelled(mailslot_core *c, L &hit)
+/* Ends matching pending reads in zero-alloc stack batches and returns when no read of the mailslot is being completed any more.
+ * Called with c->mu held, gives it up. The own reads count before anything waits (bug: a second CancelIoEx or CloseHandle, which
+ * found them gone from the list, returned before they were complete), and end before the wait, so two callers never wait for each other. */
+template <class Pred>
+static bool mailslot_drain_cancelled_locked(mailslot_core *c, Pred &&match, bool wake_extra)
 {
-    if (!hit.empty()) {
-        c->completing.begin();
+    mailslot_pending batch[16];
+    bool any_async = false, began = false, woke = false;
+    for (;;) {
+        size_t n = 0;
+        for (auto it = c->pending_reads.begin(); it != c->pending_reads.end() && n < 16; ) {
+            if (match(*it)) {
+                batch[n++] = *it;
+                it = c->pending_reads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!woke && (wake_extra || n > 0)) { mailslot_wake(c); woke = true; }
+        if (n == 0) break;
+        any_async = true;
+        if (!began) { c->completing.begin(); began = true; }
         pthread_mutex_unlock(&c->mu);
-        for (mailslot_pending &pr : hit) mailslot_complete_pending(pr, (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
+        for (size_t i = 0; i < n; i++)
+            mailslot_complete_pending(batch[i], (NTSTATUS)0xC0000120 /* STATUS_CANCELLED */, 0);
         pthread_mutex_lock(&c->mu);
-        c->completing.end(&c->cv);
     }
+    if (began) c->completing.end(&c->cv);
     c->completing.wait(&c->cv, &c->mu);
     pthread_mutex_unlock(&c->mu);
+    return any_async;
 }
 
 bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
@@ -3597,18 +3614,8 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
     mailslot_handle *mh = mailslot_lookup(o, &c);
     if (!mh) return false;
     if (!mh->is_server) { mailslot_core_release(c); return false; }
-    std::vector<mailslot_pending> hit;
     bool any = false;
     pthread_mutex_lock(&c->mu);
-    for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
-        if ((!ov || it->iosb == ov) && (!only || it->issuer == only->serial)) {
-            if (!tt::try_vec_grow(hit, hit.size() + 1)) break;
-            hit.push_back(*it);
-            it = c->pending_reads.erase(it);
-        } else {
-            ++it;
-        }
-    }
     if (!ov) {
         for (mailslot_sync_wait *sw : c->sync_waits) {
             if (!sw->cancelled && (!only || sw->issuer == only->serial)) {
@@ -3617,15 +3624,15 @@ bool tt_mailslot_cancel(tt_object *o, void *ov, tt_thread *only)
             }
         }
     }
-    if (any || !hit.empty()) mailslot_wake(c);
-    mailslot_finish_cancelled(c, hit);
+    bool any_async = mailslot_drain_cancelled_locked(c, [&](const mailslot_pending &pr) {
+        return (!ov || pr.iosb == ov) && (!only || pr.issuer == only->serial);
+    }, any);
     mailslot_core_release(c);
-    return any || !hit.empty();
+    return any || any_async;
 }
 
 static void mailslot_close_server_handle(tt_object *o, mailslot_handle *mh, mailslot_core *c)
 {
-    std::vector<mailslot_pending> cancelled;
     pthread_mutex_lock(&c->mu);
     mailslot_file_lock(c);
     if (mh->srv_lock_fd >= 0) {
@@ -3640,19 +3647,11 @@ static void mailslot_close_server_handle(tt_object *o, mailslot_handle *mh, mail
             unlink(c->shm_path.c_str());
     }
     mailslot_file_unlock(c);
-    for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
-        if (!alive || it->slot_obj == o) {
-            if (!tt::try_vec_grow(cancelled, cancelled.size() + 1)) break;
-            cancelled.push_back(*it);
-            it = c->pending_reads.erase(it);
-        } else {
-            ++it;
-        }
-    }
     for (mailslot_sync_wait *sw : c->sync_waits)
         if (!alive || sw->slot_obj == o) sw->cancelled = true;
-    mailslot_wake(c);
-    mailslot_finish_cancelled(c, cancelled);
+    (void)mailslot_drain_cancelled_locked(c, [&](const mailslot_pending &pr) {
+        return !alive || pr.slot_obj == o;
+    }, true);
 }
 
 void tt_mailslot_last_close(tt_object *o)
@@ -3722,7 +3721,6 @@ void tt_mailslot_thread_gone(tt_thread *t)
         }
     }
     for (mailslot_core *c : cores) {
-        std::vector<mailslot_pending> hit;
         std::vector<mailslot_core *> drop_cores;
         pthread_mutex_lock(&c->mu);
         for (size_t i = 0; i < c->sync_waits.size(); ) {
@@ -3740,17 +3738,9 @@ void tt_mailslot_thread_gone(tt_thread *t)
                 i++;
             }
         }
-        for (auto it = c->pending_reads.begin(); it != c->pending_reads.end(); ) {
-            if (it->issuer == serial) {
-                if (!tt::try_vec_grow(hit, hit.size() + 1)) break;
-                hit.push_back(*it);
-                it = c->pending_reads.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        if (!hit.empty()) mailslot_wake(c);
-        mailslot_finish_cancelled(c, hit);
+        (void)mailslot_drain_cancelled_locked(c, [&](const mailslot_pending &pr) {
+            return pr.issuer == serial;
+        }, false);
         for (mailslot_core *dc : drop_cores) mailslot_core_release(dc);
         mailslot_core_release(c);
     }

@@ -22,6 +22,7 @@
 #include "util/pe_view.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+extern __thread bool tt_unwind_ending;
 
 #include <algorithm>
 #include <memory>
@@ -1954,59 +1955,57 @@ static bool read_bounded_cstr(const uint8_t *base, uint64_t limit, uint64_t off,
     return false;
 }
 
-static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char *DllPath,
-                                  const char *SymbolPath, PIMAGEHLP_STATUS_ROUTINE_ StatusRoutine)
-{
-    (void)SymbolPath;
-    if (!ImageName) {
-        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
-        return FALSE;
+struct BindImageState {
+    std::string img_name, dll_path, dll_name, resolved_dll, func_name;
+    LOADED_IMAGE_ li = {};
+    bool mapped = false;
+    HMODULE dep_mod = nullptr;
+    bool dep_loaded = false;
+    PeInfo pe;
+    char *g_dll = nullptr;
+    size_t g_dll_cap = 0;
+    char *g_sym = nullptr;
+    size_t g_sym_cap = 0;
+    static char *stage(char *&buf, size_t &cap, const char *s) {
+        size_t n = strlen(s) + 1;
+        if (n > cap) {
+            char *np = (char *)tt_heap_alloc(n, false);
+            if (!np) return nullptr;
+            tt_heap_free(buf);
+            buf = np;
+            cap = n;
+        }
+        memcpy(buf, s, n);
+        return buf;
     }
-    if (StatusRoutine && !tt_code_callable((const void *)StatusRoutine))
-        return fail(ERROR_INVALID_PARAMETER);
-    if (!tt_mem_readable(ImageName, 1)) return FALSE;
-    struct BindState {
-        std::string img_name, dll_path, dll_name, resolved_dll, func_name;
-        LOADED_IMAGE_ li = {};
-        bool mapped = false;
-        HMODULE dep_mod = nullptr;
-        bool dep_loaded = false;
-        PeInfo pe;
-        char *g_dll = nullptr;
-        size_t g_dll_cap = 0;
-        char *g_sym = nullptr;
-        size_t g_sym_cap = 0;
-        static char *stage(char *&buf, size_t &cap, const char *s) {
-            size_t n = strlen(s) + 1;
-            if (n > cap) {
-                char *np = (char *)tt_heap_alloc(n, false);
-                if (!np) return nullptr;
-                tt_heap_free(buf);
-                buf = np;
-                cap = n;
-            }
-            memcpy(buf, s, n);
-            return buf;
-        }
-        ~BindState() {
-            tt_heap_free(g_dll);
-            tt_heap_free(g_sym);
-            if (dep_loaded && dep_mod) {
+    static void cleanup(void *p) {
+        auto *bs = static_cast<BindImageState *>(p);
+        if (!bs) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(bs, cleanup);
+            if (bs->dep_loaded && bs->dep_mod) {
+                HMODULE m = bs->dep_mod;
+                bs->dep_mod = nullptr;
+                bs->dep_loaded = false;
                 if (auto fl = (BOOL (WINAPI *)(HMODULE))IMGHLP_BUILTIN("kernel32", "FreeLibrary"))
-                    fl(dep_mod);
-                dep_mod = nullptr;
-                dep_loaded = false;
+                    fl(m);
             }
-            if (mapped) {
-                tt_UnMapAndLoad(&li);
-                mapped = false;
+            if (bs->mapped) {
+                bs->mapped = false;
+                tt_UnMapAndLoad(&bs->li);
             }
+            if (char *gd = bs->g_dll) { bs->g_dll = nullptr; bs->g_dll_cap = 0; tt_heap_free(gd); }
+            if (char *gs = bs->g_sym) { bs->g_sym = nullptr; bs->g_sym_cap = 0; tt_heap_free(gs); }
+            rearm.end();
         }
-    };
-    auto *bs = new (std::nothrow) BindState();
-    if (!bs) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    struct BindGuard { BindState *p; ~BindGuard() { delete p; } } bs_guard{ bs };
-    tt::UnwindUndo bs_undo(bs, [](void *p) { delete (BindState *)p; });
+        delete bs;
+    }
+    ~BindImageState() = default;
+};
+
+static BOOL tt_bind_image_ex_body(BindImageState *bs, DWORD Flags, const char *ImageName,
+                                  const char *DllPath, PIMAGEHLP_STATUS_ROUTINE_ StatusRoutine)
+{
 
     if (!copy_guest_cstr(ImageName, bs->img_name) || bs->img_name.empty()) {
         tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
@@ -2057,7 +2056,7 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                     continue;
 
                 /* BindImportModule = 5 */
-                const char *g_dll_name = BindState::stage(bs->g_dll, bs->g_dll_cap, bs->dll_name.c_str());
+                const char *g_dll_name = BindImageState::stage(bs->g_dll, bs->g_dll_cap, bs->dll_name.c_str());
                 if (!g_dll_name) return fail(ERROR_NOT_ENOUGH_MEMORY);
                 { tt::AppCall app; StatusRoutine(5, li.ModuleName, g_dll_name, 0, 0); }
 
@@ -2143,8 +2142,8 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
                         if (sym_name) {
                             if (!bound_va) bound_va = (ULONG_PTR)(pe.image_base + (d.FirstThunk ? d.FirstThunk : thunk_rva) + idx * thunk_size);
                             /* BindImportProcedure = 6 */
-                            const char *g_res = BindState::stage(bs->g_dll, bs->g_dll_cap, bs->resolved_dll.c_str());
-                            const char *g_sym = BindState::stage(bs->g_sym, bs->g_sym_cap, sym_name);
+                            const char *g_res = BindImageState::stage(bs->g_dll, bs->g_dll_cap, bs->resolved_dll.c_str());
+                            const char *g_sym = BindImageState::stage(bs->g_sym, bs->g_sym_cap, sym_name);
                             if (!g_res || !g_sym) return fail(ERROR_NOT_ENOUGH_MEMORY);
                             { tt::AppCall app; StatusRoutine(6, li.ModuleName, g_res, bound_va, (ULONG_PTR)g_sym); }
                         }
@@ -2162,6 +2161,26 @@ static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char
     }
 
     return TRUE;
+}
+
+static WINAPI BOOL tt_BindImageEx(DWORD Flags, const char *ImageName, const char *DllPath,
+                                  const char *SymbolPath, PIMAGEHLP_STATUS_ROUTINE_ StatusRoutine)
+{
+    (void)SymbolPath;
+    if (!ImageName) {
+        tt_set_last_nt_error((NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */);
+        return FALSE;
+    }
+    if (StatusRoutine && !tt_code_callable((const void *)StatusRoutine))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_readable(ImageName, 1)) return FALSE;
+    auto *bs = new (std::nothrow) BindImageState();
+    if (!bs) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    tt::UnwindUndo bs_undo(bs, BindImageState::cleanup);
+    BOOL ok = tt_bind_image_ex_body(bs, Flags, ImageName, DllPath, StatusRoutine);
+    bs_undo.end();
+    BindImageState::cleanup(bs);
+    return ok;
 }
 
 static WINAPI BOOL tt_BindImage(const char *ImageName, const char *DllPath, const char *SymbolPath)

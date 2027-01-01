@@ -6411,11 +6411,8 @@ static UINT validate_package_template(Database *db)
     return ERROR_SUCCESS;
 }
 
-static UINT install_package_run(const ustr &path, const ustr &cmdline)
+static UINT install_package_run_body(const ustr &path, const ustr &cmdline, bool &ui_owned)
 {
-    send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
-    bool ui_owned = true;
-    struct TermGuard { bool &owned; ~TermGuard() { if (owned) send_ui_terminate(); } } term_guard{ ui_owned };
     Ptr<Database> db(new (std::nothrow) Database());
     if (!db) { log_error(14 /* ERROR_OUTOFMEMORY */, path); return 14 /* ERROR_OUTOFMEMORY */; }
     /* the run's end gives the package file free, also when a custom action left a handle of the database open */
@@ -6538,6 +6535,20 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     return r;
 }
 
+static UINT install_package_run(const ustr &path, const ustr &cmdline)
+{
+    send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
+    bool ui_owned = true;
+    tt::UnwindUndo ui_u(&ui_owned, [](void *p) {
+        auto *o = static_cast<bool *>(p);
+        if (o && *o && !tt_unwind_ending) { *o = false; send_ui_terminate(); }
+    });
+    UINT r = install_package_run_body(path, cmdline, ui_owned);
+    ui_u.end();
+    if (ui_owned) { ui_owned = false; send_ui_terminate(); }
+    return r;
+}
+
 /* ------------------------------------------------------------------ package handles */
 
 Package *package_of(DWORD h) { return static_cast<Package *>(handle_get(h, O_PACKAGE)); }
@@ -6567,13 +6578,8 @@ struct MsiPreallocCbAlloc {
     template <typename U> bool operator!=(const MsiPreallocCbAlloc<U> &o) const noexcept { return buf != o.buf; }
 };
 
-static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
+static UINT open_package_body(const ustr &path, DWORD *ph, bool ignore_machine, bool &ui_owned)
 {
-    if (!ph) return ERROR_INVALID_PARAMETER;
-    *ph = 0;
-    send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
-    bool ui_owned = true;
-    struct TermGuard { bool &owned; ~TermGuard() { if (owned) send_ui_terminate(); } } term_guard{ ui_owned };
     Ptr<Database> db;
     ustr full = path;
     if (!path.empty() && path[0] == u'#') {
@@ -6626,6 +6632,22 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
     send_ui_open_msgs(p.get(), false, true);
     *ph = handle_new(p.get());
     return ERROR_SUCCESS;
+}
+
+static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
+{
+    if (!ph) return ERROR_INVALID_PARAMETER;
+    *ph = 0;
+    send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
+    bool ui_owned = true;
+    tt::UnwindUndo ui_u(&ui_owned, [](void *p) {
+        auto *o = static_cast<bool *>(p);
+        if (o && *o && !tt_unwind_ending) { *o = false; send_ui_terminate(); }
+    });
+    UINT r = open_package_body(path, ph, ignore_machine, ui_owned);
+    ui_u.end();
+    if (ui_owned) { ui_owned = false; send_ui_terminate(); }
+    return r;
 }
 static WINAPI UINT tt_MsiOpenPackageW(const WCHAR *path, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(wz(path), ph, false); }
 static WINAPI UINT tt_MsiOpenPackageA(const char *path, DWORD *ph) { if (!path) return ERROR_INVALID_PARAMETER; return open_package(ansi_to_u16(path), ph, false); }

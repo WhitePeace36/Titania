@@ -1012,11 +1012,16 @@ public:
     ~Splitter()
     {
         for (auto *p : dead_) delete p;
-        close();
+        if (demux_pkt_) av.av_packet_free(&demux_pkt_);
+        tt_av_close(&fmt_, &io_);
         pthread_cond_destroy(&q_cond_);
         pthread_mutex_destroy(&q_lock_);
     }
-    void destroy() override { stop_streaming(); }
+    void destroy() override
+    {
+        stop_streaming();
+        close();
+    }
     void close()
     {
         if (demux_pkt_) av.av_packet_free(&demux_pkt_);

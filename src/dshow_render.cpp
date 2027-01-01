@@ -6202,7 +6202,25 @@ public:
     UINT wave_id_ = WAVE_MAPPER_;
     const WCHAR *device_property() const { return dsound_ ? DSW("DSGuid") : DSW("WaveOutId"); }
     AudioRenderer(const GUID &clsid, bool ds) : Renderer(clsid, DSW("Audio Input pin (rendered)")), dsound_(ds) {}
-    ~AudioRenderer() { close(); if (sys_clk_) { sys_clk_->Release(); sys_clk_ = nullptr; } pthread_cond_destroy(&ds_inflight_cv_); pthread_mutex_destroy(&dev_lock_); }
+    static void audio_destroy_cb(void *p)
+    {
+        auto *self = static_cast<AudioRenderer *>(p);
+        if (!self || tt_unwind_ending) return;
+        if (IReferenceClock_ *clk = self->sys_clk_) {
+            self->sys_clk_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            clk->Release();
+        }
+    }
+    [[gnu::noinline]] void destroy() override
+    {
+        Renderer::destroy();
+        tt::UnwindUndo clk_u(this, audio_destroy_cb);
+        close();
+        clk_u.end();
+        audio_destroy_cb(this);
+    }
+    ~AudioRenderer() { pthread_cond_destroy(&ds_inflight_cv_); pthread_mutex_destroy(&dev_lock_); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }
@@ -6329,7 +6347,7 @@ public:
         bool drained = true;
         {
             tt::ScopedLock l(dev_lock_);
-            if (buf_) { buf_->Stop(); old_buf = buf_; buf_ = nullptr; }
+            old_buf = buf_; buf_ = nullptr;
             old_ds = ds_; ds_ = nullptr;
             if (wo_) {
                 old_wo = wo_; wo_ = nullptr;
@@ -6344,6 +6362,7 @@ public:
                 drained = (ds_inflight_ == 0);
             }
         }
+        if (old_buf) old_buf->Stop();
         if (old_wo) {
             old_mm.waveOutReset(old_wo);
             if (old_hdrs) reclaim_list(old_mm, old_wo, *old_hdrs, true);
@@ -6437,7 +6456,7 @@ public:
         {
             tt::ScopedLock l(dev_lock_);
             wf_ = local_wf;
-            if (buf_) { buf_->Stop(); old_buf = buf_; }
+            old_buf = buf_;
             old_ds = ds_;
             if (wo_) {
                 old_wo = wo_;
@@ -6459,6 +6478,7 @@ public:
                 drained = (ds_inflight_ == 0);
             }
         }
+        if (old_buf) old_buf->Stop();
         if (old_wo) {
             old_mm.waveOutReset(old_wo);
             if (old_hdrs) reclaim_list(old_mm, old_wo, *old_hdrs, true);

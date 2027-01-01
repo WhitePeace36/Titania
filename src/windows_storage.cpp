@@ -1933,8 +1933,20 @@ struct StorageStreamTransactionWsObj final : IStorageStreamTransaction_ws {
         }
         return E_NOINTERFACE;
     }
+    static void destroy_cb(void *p)
+    {
+        auto *self = static_cast<StorageStreamTransactionWsObj *>(p);
+        if (!self) return;
+        if (!tt_unwind_ending) {
+            tt::UnwindUndo rearm(self, destroy_cb, /*at_end=*/true);
+            self->tx.destroy();
+            rearm.end();
+        }
+        delete self;
+    }
+    [[gnu::noinline, gnu::cold]] static void WINAPI destroy_self(StorageStreamTransactionWsObj *self) { destroy_cb(self); }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) tt_com_delete_ms(this); return r; }
+    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy_self(this); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.StorageStreamTransaction", &IID_IStorageStreamTransaction_ws, &IID_IClosable)
     HRESULT WINAPI get_Stream(IRandomAccessStream_ **value) override
     {
