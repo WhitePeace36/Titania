@@ -6709,45 +6709,47 @@ class PathnameObj final : public IADsPathname_ {
     LONG display_type_ = ADS_DISPLAY_FULL_;
     LONG escaped_mode_ = ADS_ESCAPEDMODE_DEFAULT_;
 
-    static void split_x500_dn(const std::u16string &dn, std::deque<std::u16string> *out)
+    static bool split_dn(const std::u16string &dn, char16_t sep, bool reverse, std::deque<std::u16string> *out)
     {
         out->clear();
-        if (dn.empty()) return;
+        if (dn.empty()) return true;
         std::u16string cur;
         bool esc = false;
+        auto append_char = [&](char16_t c) -> bool {
+            if (cur.size() >= cur.capacity() && !tt::try_str_reserve(cur, cur.size() + 1u)) return false;
+            cur.push_back(c);
+            return true;
+        };
+        auto flush_cur = [&]() -> bool {
+            if (cur.empty()) return true;
+            if (!tt::try_deque_push_ok(*out)) return false;
+            if (reverse) out->push_front(std::move(cur));
+            else out->push_back(std::move(cur));
+            cur.clear();
+            return true;
+        };
         for (size_t i = 0; i < dn.size(); i++) {
             char16_t c = dn[i];
-            if (esc) { cur.push_back(c); esc = false; continue; }
-            if (c == u'\\') { cur.push_back(c); esc = true; continue; }
-            if (c == u',') {
-                if (!cur.empty()) out->push_back(cur);
-                cur.clear();
+            if (esc) { if (!append_char(c)) return false; esc = false; continue; }
+            if (c == u'\\') { if (!append_char(c)) return false; esc = true; continue; }
+            if (c == sep) {
+                if (!flush_cur()) return false;
             } else {
-                cur.push_back(c);
+                if (!append_char(c)) return false;
             }
         }
-        if (!cur.empty()) out->push_back(cur);
+        return flush_cur();
     }
 
-    static void split_windows_dn(const std::u16string &dn, std::deque<std::u16string> *out)
+    static bool split_x500_dn(const std::u16string &dn, std::deque<std::u16string> *out)
+    {
+        return split_dn(dn, u',', false, out);
+    }
+
+    static bool split_windows_dn(const std::u16string &dn, std::deque<std::u16string> *out)
     {
         /* Windows format is root-first separated by '/': "DC=com/DC=contoso/CN=Users/CN=User" -> store leaf-first */
-        std::vector<std::u16string> tmp;
-        std::u16string cur;
-        bool esc = false;
-        for (size_t i = 0; i < dn.size(); i++) {
-            char16_t c = dn[i];
-            if (esc) { cur.push_back(c); esc = false; continue; }
-            if (c == u'\\') { cur.push_back(c); esc = true; continue; }
-            if (c == u'/') {
-                if (!cur.empty()) tmp.push_back(cur);
-                cur.clear();
-            } else {
-                cur.push_back(c);
-            }
-        }
-        if (!cur.empty()) tmp.push_back(cur);
-        out->assign(tmp.rbegin(), tmp.rend());
+        return split_dn(dn, u'/', true, out);
     }
 
     std::u16string format_elem(const std::u16string &e) const
@@ -6920,10 +6922,10 @@ public:
             constexpr size_t dq_probe = 512u + 32u * sizeof(void *);
             if (!tt::try_alloc_probe(dq_probe)) return E_OUTOFMEMORY;
             std::deque<std::u16string> new_elems;
-            if (s.find(u'/') != std::u16string::npos && s.find(u',') == std::u16string::npos)
-                split_windows_dn(s, &new_elems);
-            else
-                split_x500_dn(s, &new_elems);
+            bool ok = (s.find(u'/') != std::u16string::npos && s.find(u',') == std::u16string::npos)
+                ? split_windows_dn(s, &new_elems)
+                : split_x500_dn(s, &new_elems);
+            if (!ok) return E_OUTOFMEMORY;
             tt::ScopedLock lk(mu_);
             elems_.swap(new_elems);
             return S_OK;
@@ -6931,8 +6933,11 @@ public:
         case ADS_SETTYPE_FULL_: {
             size_t sep = s.find(u"://");
             if (sep == std::u16string::npos || sep == 0) return E_ADS_BAD_PATHNAME_;
-            std::u16string new_prov = s.substr(0, sep);
-            std::u16string rest = s.substr(sep + 3);
+            std::u16string new_prov, rest;
+            if (!tt::try_str_reserve(new_prov, sep) || !tt::try_str_reserve(rest, s.size() - (sep + 3)))
+                return E_OUTOFMEMORY;
+            new_prov.assign(s, 0, sep);
+            rest.assign(s, sep + 3, std::u16string::npos);
             std::u16string new_srv;
             constexpr size_t dq_probe = 512u + 32u * sizeof(void *);
             if (!tt::try_alloc_probe(dq_probe)) return E_OUTOFMEMORY;
@@ -6940,20 +6945,26 @@ public:
             if (!rest.empty()) {
                 size_t slash = rest.find(u'/');
                 if (slash == std::u16string::npos) {
-                    if (rest.find(u'=') != std::u16string::npos) split_x500_dn(rest, &new_elems);
-                    else new_srv = std::move(rest);
+                    if (rest.find(u'=') != std::u16string::npos) {
+                        if (!split_x500_dn(rest, &new_elems)) return E_OUTOFMEMORY;
+                    } else {
+                        new_srv = std::move(rest);
+                    }
                 } else {
-                    std::u16string first = rest.substr(0, slash);
-                    std::u16string tail = rest.substr(slash + 1);
+                    std::u16string first, tail;
+                    if (!tt::try_str_reserve(first, slash) || !tt::try_str_reserve(tail, rest.size() - (slash + 1)))
+                        return E_OUTOFMEMORY;
+                    first.assign(rest, 0, slash);
+                    tail.assign(rest, slash + 1, std::u16string::npos);
                     if (first.find(u'=') != std::u16string::npos) {
-                        split_windows_dn(rest, &new_elems);
+                        if (!split_windows_dn(rest, &new_elems)) return E_OUTOFMEMORY;
                     } else {
                         new_srv = std::move(first);
                         if (!tail.empty()) {
-                            if (tail.find(u'/') != std::u16string::npos && tail.find(u',') == std::u16string::npos)
-                                split_windows_dn(tail, &new_elems);
-                            else
-                                split_x500_dn(tail, &new_elems);
+                            bool ok = (tail.find(u'/') != std::u16string::npos && tail.find(u',') == std::u16string::npos)
+                                ? split_windows_dn(tail, &new_elems)
+                                : split_x500_dn(tail, &new_elems);
+                            if (!ok) return E_OUTOFMEMORY;
                         }
                     }
                 }

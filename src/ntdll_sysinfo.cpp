@@ -1326,6 +1326,7 @@ static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size,
     if (attrs && !tt_mem_writable(attrs, sizeof *attrs)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (buf && size && !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     tt::U8 n(nbuf.data());
+    if (!n.c_str()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     std::vector<uint8_t> data;
     uint32_t attr_v = 0;
     int rd_err = 0;

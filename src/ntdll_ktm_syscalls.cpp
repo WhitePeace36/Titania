@@ -555,6 +555,7 @@ NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon
 tt_object *lookup_named_object(const std::u16string &canon_name, int want_kind, NTSTATUS *err_out)
 {
     tt::U8 u8((const WCHAR *)canon_name.c_str(), (int)canon_name.size());
+    if (!u8.c_str()) { *err_out = ST_NO_MEMORY; return nullptr; }
     char *cn = nullptr;
     if (!u16_istarts_with(canon_name, "KTM\\")) {
         DWORD err = 0;

@@ -3875,8 +3875,7 @@ static WINAPI DWORD tt_EtwQueryRealtimeConsumer(HANDLE h_trace, void *info, ULON
 {
     (void)info; (void)info_len;
     if (ret_len) {
-        if (!tt_mem_writable(ret_len, sizeof(*ret_len))) return ERR_INVALID_PARAM_;
-        *ret_len = 0;
+        if (!tt_mem_writable(ret_len, sizeof(*ret_len)) || !tt_poke(ret_len, (ULONG)0)) return ERR_INVALID_PARAM_;
     }
     return h_trace ? ERR_NOT_SUPPORTED_ : ERR_INVALID_HANDLE_;
 }
@@ -3885,9 +3884,9 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
 {
     if (!enum_ctx || !tt_mem_writable(enum_ctx, sizeof(*enum_ctx))) return ERR_INVALID_PARAM_;
     if (!info_out || !tt_mem_writable(info_out, sizeof(*info_out))) return ERR_INVALID_PARAM_;
-    *info_out = nullptr;
     void *cur = nullptr;
-    memcpy(&cur, enum_ctx, sizeof(cur));
+    if (!tt_poke(info_out, (void *)nullptr) || !tt_peek_copy(&cur, enum_ctx, sizeof(cur)))
+        return ERR_INVALID_PARAM_;
     tt::ScopedLock lk(g_idp_enum_mu);
     if (cur != nullptr) {
         auto it = g_idp_enum_ctxs.find((uintptr_t)cur);
@@ -3916,8 +3915,8 @@ static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, 
 /* Win11 26100 sechost!GetDefaultIdentityProvider (@4 = 1 arg). */
 static WINAPI DWORD tt_GetDefaultIdentityProvider(void **info_out)
 {
-    if (!info_out || !tt_mem_writable(info_out, sizeof(*info_out))) return ERR_INVALID_PARAM_;
-    *info_out = nullptr;
+    if (!info_out || !tt_mem_writable(info_out, sizeof(*info_out)) || !tt_poke(info_out, (void *)nullptr))
+        return ERR_INVALID_PARAM_;
     return ERR_NOT_FOUND_;
 }
 
@@ -3925,9 +3924,9 @@ static WINAPI DWORD tt_GetDefaultIdentityProvider(void **info_out)
 static WINAPI DWORD tt_GetIdentityProviderInfoByGUID(const sat_guid *guid, void **info_out, void *a3)
 {
     (void)a3;
-    if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)))
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid)) || !info_out || !tt_mem_writable(info_out, sizeof(*info_out)) ||
+        !tt_poke(info_out, (void *)nullptr))
         return ERR_INVALID_PARAM_;
-    *info_out = nullptr;
     return ERR_NOT_FOUND_;
 }
 
@@ -4932,7 +4931,6 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
         !tt_mem_writable(dest_sz, sizeof(*dest_sz)) ||
         !tt_mem_writable(written, sizeof(*written)))
         return FS_ERR_GENERIC_;
-    if (merge_sz > 64u * 1024u * 1024u || pkg_sz > 64u * 1024u * 1024u) return FS_ERR_GENERIC_;
     if (merge_sz > 0 && (!merge_buf || !tt_mem_readable(merge_buf, merge_sz))) return FS_ERR_GENERIC_;
     if (pkg_sz > 0 && (!pkg_buf || !tt_mem_readable(pkg_buf, pkg_sz))) return FS_ERR_GENERIC_;
     const unsigned char *src = (pkg_buf && pkg_sz >= 12) ? pkg_buf : merge_buf;
@@ -4945,8 +4943,18 @@ static CDECL ULONG tt_MergeFontPackage(const unsigned char *merge_buf, const ULO
         out = (unsigned char *)((cfp_alloc_t)alloc_fn)(src_len);
     }
     if (!out || !tt_mem_writable(out, src_len)) return FS_ERR_MEM_;
-    if (!tt_mem_readable(src, src_len) ||
-        !tt_poke_copy(out, src, src_len) ||
+    bool ok = true;
+    unsigned char chunk[4096];
+    ULONG off = 0;
+    while (off < src_len) {
+        ULONG n = (src_len - off > sizeof(chunk)) ? (ULONG)sizeof(chunk) : (src_len - off);
+        if (!tt_peek_copy(chunk, src + off, n) || !tt_poke_copy(out + off, chunk, n)) {
+            ok = false;
+            break;
+        }
+        off += n;
+    }
+    if (!ok ||
         !tt_poke(dest_sz, src_len) ||
         !tt_poke(written, src_len) ||
         !tt_poke(dest_buf, out)) {

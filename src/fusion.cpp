@@ -609,13 +609,32 @@ static std::string get_clr_version_utf8()
                     });
                     HRESULT hr;
                     { tt::AppCall app; hr = fn(buf->ver, 128, &buf->len); }
+                    WCHAR *ver_ptr = buf->ver;
+                    DWORD ver_cap = 128;
+                    WCHAR *dyn = nullptr;
+                    size_t dyn_bytes = 0;
+                    if (hr == (HRESULT)0x8007007Au /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */ &&
+                        buf->len > 128 &&
+                        tt::checked_mul((size_t)buf->len + 1u, sizeof(WCHAR), &dyn_bytes)) {
+                        dyn = (WCHAR *)tt_heap_alloc(dyn_bytes, true);
+                        if (dyn) {
+                            tt::UnwindUndo dyn_undo(dyn, [](void *p) { tt_heap_free(p); });
+                            ver_cap = buf->len;
+                            { tt::AppCall app; hr = fn(dyn, ver_cap, &buf->len); }
+                            dyn_undo.end();
+                            ver_ptr = dyn;
+                        }
+                    }
                     buf_undo.end();
                     hm_undo.end();
-                    if (hr == S_OK && buf->ver[0]) {
+                    if (hr == S_OK && ver_ptr[0]) {
+                        if (ver_ptr == buf->ver) buf->ver[127] = 0;
+                        else dyn[ver_cap] = 0;
                         std::u16string u;
-                        if (tt_read_guest_wstr(buf->ver, u, 128) && !u.empty())
+                        if (tt_peek_guest_wstr(ver_ptr, u) && !u.empty())
                             res = tt_u16_to_utf8(u);
                     }
+                    if (dyn) tt_heap_free(dyn);
                 }
             }
             fl(hm);

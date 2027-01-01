@@ -17455,6 +17455,7 @@ public:
     HRESULT WINAPI get_OperatingSystem(HSTRING *v) override { return winrt_make_hstring_out(u"WINDOWS", v); }
     HRESULT WINAPI get_FriendlyName(HSTRING *v) override
     {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
         WCHAR buf[128] = {};
         DWORD sz = 128;
         auto fn = lookup_api<BOOL (WINAPI *)(WCHAR *, DWORD *), "kernel32", "GetComputerNameW">();
@@ -17462,24 +17463,29 @@ public:
         std::string cn = tt_fp::computer_name();
         if (!cn.empty()) {
             tt::U16 w(cn.c_str());
+            if (!w.c_str()) { HSTRING z = nullptr; (void)tt_poke_copy(v, &z, sizeof(z)); return E_OUTOFMEMORY; }
             return winrt_make_hstring_out((const char16_t *)w.c_str(), v);
         }
         return winrt_make_hstring_out(u"DESKTOP-PC", v);
     }
     HRESULT WINAPI get_SystemManufacturer(HSTRING *v) override
     {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
         std::string m = tt_fp::dmi("sys_vendor");
         if (!m.empty()) {
             tt::U16 w(m.c_str());
+            if (!w.c_str()) { HSTRING z = nullptr; (void)tt_poke_copy(v, &z, sizeof(z)); return E_OUTOFMEMORY; }
             return winrt_make_hstring_out((const char16_t *)w.c_str(), v);
         }
         return winrt_make_hstring_out(u"System manufacturer", v);
     }
     HRESULT WINAPI get_SystemProductName(HSTRING *v) override
     {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
         std::string p = tt_fp::dmi("product_name");
         if (!p.empty()) {
             tt::U16 w(p.c_str());
+            if (!w.c_str()) { HSTRING z = nullptr; (void)tt_poke_copy(v, &z, sizeof(z)); return E_OUTOFMEMORY; }
             return winrt_make_hstring_out((const char16_t *)w.c_str(), v);
         }
         return winrt_make_hstring_out(u"System Product Name", v);

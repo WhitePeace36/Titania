@@ -2915,6 +2915,11 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     std::vector<LONG> proc_bp;
     if (flags & (0x2 | 0x4)) {
         others = tt_visible_processes();   /* the one set every enumeration reports */
+        if (!tt::try_vec_grow(proc_bp, others.size())) {
+            snapshot_destroy(s);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return (HANDLE)(LONG_PTR)-1;
+        }
         proc_bp.resize(others.size(), 8);
         for (size_t i = 0; i < others.size(); i++) proc_bp[i] = tt_proclist_base_priority(others[i]);
     }
@@ -2938,8 +2943,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             DWORD handles; q.cntThreads = (DWORD)tt_process_threads(o, &handles).size();
             if (o.kernel && !o.pid) { copy_wstr(q.szExeFile, (const WCHAR *)u"[System Process]", 260); continue; }   /* (Idle, as toolhelp names it) */
             WCHAR *w = tt_u2w(o.image.c_str(), -1);
-            copy_wstr(q.szExeFile, base_name(w), 260);
-            free(w);
+            if (w) { copy_wstr(q.szExeFile, base_name(w), 260); free(w); }
         }
     }
     if (flags & 0x8) {   /* modules (TH32CS_SNAPMODULE; TH32CS_SNAPMODULE32 alone yields none) */
@@ -2981,7 +2985,14 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             const tt_procinfo &o = others[i];
             if (o.pid == tt_self_pid()) continue;
             DWORD handles;
-            for (DWORD tid : tt_process_threads(o, &handles)) theirs.push_back({ tid, o.pid, proc_bp[i] });
+            std::vector<DWORD> tids = tt_process_threads(o, &handles);
+            size_t want = 0;
+            if (!tt::checked_add(theirs.size(), tids.size(), &want) || !tt::try_vec_grow(theirs, want)) {
+                snapshot_destroy(s);
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return (HANDLE)(LONG_PTR)-1;
+            }
+            for (DWORD tid : tids) theirs.push_back({ tid, o.pid, proc_bp[i] });
         }
         {
             tt::ScopedRdLock rlk(tt_threads_lock);

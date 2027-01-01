@@ -1233,21 +1233,15 @@ static void process_params_fill(void)
         }
         if (!has_ifeo) pp->Flags |= 0x4000u;   /* RTL_USER_PROC_PARAMS_IMAGE_KEY_MISSING */
     }
-    pp->CommandLine.Buffer = tt_cmdline_w;
-    pp->CommandLine.Length = (USHORT)(std::min<size_t>(tt_wcslen(tt_cmdline_w), 32766) * 2);   /* (from a Linux shell it can be longer; bug: the 16 bits wrapped) */
-    pp->CommandLine.MaximumLength = pp->CommandLine.Length + 2;
-    WCHAR *ip = tt_u2w(tt_argv[0], -1);
-    pp->ImagePathName.Buffer = ip;
-    pp->ImagePathName.Length = (USHORT)(tt_wcslen(ip) * 2);
-    pp->ImagePathName.MaximumLength = pp->ImagePathName.Length + 2;
-    WCHAR *wt = tt_u2w(tt_argv[0], -1);
-    pp->WindowTitle.Buffer = wt;
-    pp->WindowTitle.Length = (USHORT)(tt_wcslen(wt) * 2);
-    pp->WindowTitle.MaximumLength = pp->WindowTitle.Length + 2;
-    WCHAR *dt = tt_u2w("WinSta0\\Default", -1);
-    pp->DesktopInfo.Buffer = dt;
-    pp->DesktopInfo.Length = (USHORT)(tt_wcslen(dt) * 2);
-    pp->DesktopInfo.MaximumLength = pp->DesktopInfo.Length + 2;
+    auto set_ustr = [](UNICODE_STRING *u, WCHAR *s) {
+        u->Buffer = s;
+        u->Length = s ? (USHORT)(std::min<size_t>(tt_wcslen(s), 32766) * 2) : 0;   /* (from a Linux shell it can be longer; bug: the 16 bits wrapped) */
+        u->MaximumLength = s ? (USHORT)(u->Length + 2) : 0;
+    };
+    set_ustr(&pp->CommandLine, tt_cmdline_w);
+    set_ustr(&pp->ImagePathName, tt_u2w(tt_argv[0], -1));
+    set_ustr(&pp->WindowTitle, tt_u2w(tt_argv[0], -1));
+    set_ustr(&pp->DesktopInfo, tt_u2w("WinSta0\\Default", -1));
     pp->ShowWindowFlags = 1;   /* SW_SHOWNORMAL */
     { extern void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp); tt_spawn_apply_startup(pp); }
     pp->ProcessGroupId = tt_win_id(tt_console_ctrl_group());
@@ -1293,7 +1287,7 @@ static void process_params_fill(void)
         }
         /* Free temporary malloc buffers; point tt_cmdline_w at the packed PEB CommandLine.Buffer
          * so GetCommandLineW() == PEB->ProcessParameters->CommandLine.Buffer (Win11 parity). */
-        if (packed->CommandLine.Buffer && (size_t)pp->CommandLine.Length == tt_wcslen(tt_cmdline_w) * 2) {
+        if (packed->CommandLine.Buffer && tt_cmdline_w && (size_t)pp->CommandLine.Length == tt_wcslen(tt_cmdline_w) * 2) {
             free(tt_cmdline_w);
             tt_cmdline_w = packed->CommandLine.Buffer;
         }

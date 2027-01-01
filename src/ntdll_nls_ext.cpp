@@ -744,22 +744,24 @@ static WINAPI void tt_RtlInitNlsTables(USHORT *ansi, USHORT *oem, USHORT *caseta
     if (!info || !tt_probe_write_range(info, sizeof(NLSTABLEINFO_), &st)) return;
     if (ansi) tt_RtlInitCodePageTable(ansi, &info->AnsiTableInfo);
     if (oem)  tt_RtlInitCodePageTable(oem, &info->OemTableInfo);
-    if (casetable && tt_probe_read_range(casetable, 2 * sizeof(USHORT), &st)) {
-        info->UpperCaseTable = casetable + 2;
-        info->LowerCaseTable = casetable + casetable[1] + 2;
-    } else {
-        info->UpperCaseTable = nullptr;
-        info->LowerCaseTable = nullptr;
+    USHORT *upper = nullptr, *lower = nullptr;
+    USHORT hdr[2] = {};
+    if (casetable && tt_probe_read_range(casetable, sizeof hdr, &st) && tt_peek_copy(hdr, casetable, sizeof hdr)) {
+        upper = casetable + 2;
+        lower = casetable + hdr[1] + 2;
     }
+    (void)tt_poke_copy(&info->UpperCaseTable, &upper, sizeof upper);
+    (void)tt_poke_copy(&info->LowerCaseTable, &lower, sizeof lower);
 }
 
 static WINAPI void tt_RtlResetRtlTranslations(const NLSTABLEINFO_ *info)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!info || !tt_probe_read_range(info, sizeof(NLSTABLEINFO_), &st)) return;
-    USHORT cp = info->AnsiTableInfo.CodePage;
-    BOOLEAN mb_ansi = (BOOLEAN)(info->AnsiTableInfo.DBCSCodePage != 0);
-    BOOLEAN mb_oem = (BOOLEAN)(info->OemTableInfo.DBCSCodePage != 0);
+    NLSTABLEINFO_ snap = {};
+    if (!info || !tt_probe_read_range(info, sizeof(NLSTABLEINFO_), &st) || !tt_peek_copy(&snap, info, sizeof snap)) return;
+    USHORT cp = snap.AnsiTableInfo.CodePage;
+    BOOLEAN mb_ansi = (BOOLEAN)(snap.AnsiTableInfo.DBCSCodePage != 0);
+    BOOLEAN mb_oem = (BOOLEAN)(snap.OemTableInfo.DBCSCodePage != 0);
     pthread_mutex_lock(&g_nls_lock);
 #ifdef __x86_64__
     g_NlsAnsiCodePage     = cp;
@@ -1152,13 +1154,8 @@ static WINAPI BOOLEAN tt_RtlIsValidLocaleName(const WCHAR *name, ULONG flags)
     return TRUE;
 }
 
-static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, ULONG flags, BOOLEAN alloc)
+static NTSTATUS rtl_lcid_to_locale_name_host(DWORD lcid, ULONG flags, const WCHAR **name_out, size_t *chars_out)
 {
-    NTSTATUS st = ST_SUCCESS;
-    if (!str) return ST_INVALID_PARAMETER_2;
-    UNICODE_STRING d = {};
-    if (!tt_probe_read_val(str, &d, &st)) return st;
-    if (!tt_probe_write_range(str, sizeof(*str), &st)) return st;
     if (lcid == 0 /* LOCALE_NEUTRAL */ || lcid == 0x1000 /* LOCALE_CUSTOM_UNSPECIFIED */) return ST_INVALID_PARAMETER_1;
     const tt_nls_locale *loc = nullptr;
     if (lcid == 0x0C00 /* LOCALE_CUSTOM_DEFAULT */ || lcid == 0x0400 /* LOCALE_USER_DEFAULT */) loc = tt_nls_user();
@@ -1170,6 +1167,22 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
     const WCHAR *name = tt_nls_name(loc);
     size_t n = 0;
     while (name[n]) n++;
+    *name_out = name;
+    *chars_out = n;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, ULONG flags, BOOLEAN alloc)
+{
+    NTSTATUS st = ST_SUCCESS;
+    if (!str) return ST_INVALID_PARAMETER_2;
+    UNICODE_STRING d = {};
+    if (!tt_probe_read_val(str, &d, &st)) return st;
+    if (!tt_probe_write_range(str, sizeof(*str), &st)) return st;
+    const WCHAR *name = nullptr;
+    size_t n = 0;
+    NTSTATUS cvt = rtl_lcid_to_locale_name_host(lcid, flags, &name, &n);
+    if (cvt != ST_SUCCESS) return cvt;
     DWORD bytes = (DWORD)(n * sizeof(WCHAR));
     DWORD need = bytes + sizeof(WCHAR);
     if (alloc) {
@@ -1191,18 +1204,8 @@ static WINAPI NTSTATUS tt_RtlLcidToLocaleName(DWORD lcid, UNICODE_STRING *str, U
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlLocaleNameToLcid(const WCHAR *name, DWORD *lcid, ULONG flags)
+static NTSTATUS rtl_locale_name_to_lcid_u16(const WCHAR *wname, size_t len, DWORD *lcid_out, ULONG flags)
 {
-    NTSTATUS st = ST_SUCCESS;
-    if (!lcid) return ST_INVALID_PARAMETER_2;
-    if (!name) return ST_INVALID_PARAMETER_1;   /* Win11: RtlLocaleNameToLcid rejects LOCALE_NAME_USER_DEFAULT (NULL) */
-    std::u16string snap;
-    tt_probe_str_status pst = tt_peek_cstr_u16(name, snap, 256, false);
-    if (pst == TT_PROBE_STR_TOO_LONG) return ST_INVALID_PARAMETER_1;
-    if (pst == TT_PROBE_STR_OOM) return ST_NO_MEMORY;
-    if (pst != TT_PROBE_STR_OK) return ST_ACCESS_VIOLATION;
-    const WCHAR *wname = reinterpret_cast<const WCHAR *>(snap.c_str());
-    size_t len = snap.size();
     /* Reject LOCALE_NAME_SYSTEM_DEFAULT ("!x-sys-default-locale") */
     if (len == 21 && wname[0] == '!' && (wname[1] == 'x' || wname[1] == 'X')) {
         static const char sysdef[] = "!x-sys-default-locale";
@@ -1235,7 +1238,23 @@ static WINAPI NTSTATUS tt_RtlLocaleNameToLcid(const WCHAR *name, DWORD *lcid, UL
     }
     if (!loc) return ST_INVALID_PARAMETER_1;
     if (!(flags & 2u) && locale_is_neutral(loc)) return ST_INVALID_PARAMETER_1;
-    DWORD id = tt_nls_lcid(loc);
+    *lcid_out = tt_nls_lcid(loc);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlLocaleNameToLcid(const WCHAR *name, DWORD *lcid, ULONG flags)
+{
+    NTSTATUS st = ST_SUCCESS;
+    if (!lcid) return ST_INVALID_PARAMETER_2;
+    if (!name) return ST_INVALID_PARAMETER_1;   /* Win11: RtlLocaleNameToLcid rejects LOCALE_NAME_USER_DEFAULT (NULL) */
+    std::u16string snap;
+    tt_probe_str_status pst = tt_peek_cstr_u16(name, snap, 256, false);
+    if (pst == TT_PROBE_STR_TOO_LONG) return ST_INVALID_PARAMETER_1;
+    if (pst == TT_PROBE_STR_OOM) return ST_NO_MEMORY;
+    if (pst != TT_PROBE_STR_OK) return ST_ACCESS_VIOLATION;
+    DWORD id = 0;
+    NTSTATUS cvt = rtl_locale_name_to_lcid_u16(reinterpret_cast<const WCHAR *>(snap.c_str()), snap.size(), &id, flags);
+    if (cvt != ST_SUCCESS) return cvt;
     if (!tt_probe_write_val(lcid, id, &st)) return st;
     return ST_SUCCESS;
 }
@@ -2076,10 +2095,16 @@ static WINAPI BOOLEAN tt_RtlCultureNameToLCID(const UNICODE_STRING *name, ULONG 
     if (!tt_probe_read_val(name, &u, &st) || !u.Buffer) return FALSE;
     if (u.Length && !tt_probe_read_range(u.Buffer, u.Length, &st)) return FALSE;
     size_t chars = u.Length / 2;
-    std::u16string s(chars, 0);
-    if (chars && !tt_peek_copy(&s[0], u.Buffer, chars * sizeof(WCHAR))) return FALSE;
-    s.push_back(0);
-    return tt_RtlLocaleNameToLcid((const WCHAR *)s.c_str(), lcid, 0) == ST_SUCCESS ? TRUE : FALSE;
+    NlsScratch<WCHAR, 256> buf;
+    if (!buf.alloc(chars + 1u)) return FALSE;
+    if (chars && !tt_peek_copy(buf.ptr, u.Buffer, chars * sizeof(WCHAR))) return FALSE;
+    buf.ptr[chars] = 0;
+    size_t len = 0;
+    while (len < chars && buf.ptr[len] != 0) len++;
+    if (len >= 256u) return FALSE;
+    DWORD id = 0;
+    if (rtl_locale_name_to_lcid_u16(buf.ptr, len, &id, 0) != ST_SUCCESS) return FALSE;
+    return tt_probe_write_val(lcid, (ULONG)id, &st) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlLCIDToCultureName(ULONG lcid, UNICODE_STRING *name)
@@ -2228,13 +2253,24 @@ static WINAPI NTSTATUS tt_RtlpConvertCultureNamesToLCIDs(const UNICODE_STRING *n
         memcpy(seg, in_buf.ptr + pos, seg_len * sizeof(WCHAR));
         seg[seg_len] = 0;
         DWORD lcid = 0;
-        NTSTATUS cvt = tt_RtlLocaleNameToLcid(seg, &lcid, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */);
+        NTSTATUS cvt = rtl_locale_name_to_lcid_u16(seg, seg_len, &lcid, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */);
         if (cvt != ST_SUCCESS) return cvt;
         char hex[12];
         int hlen = snprintf(hex, sizeof hex, "%04X", (unsigned)(lcid & 0xFFFFu));
+        if (hlen < 0) return ST_INVALID_PARAMETER;
+        size_t need_out = 0;
+        if (__builtin_add_overflow(out_w.size(), (size_t)hlen + 1u, &need_out) ||
+            !tt::try_vec_grow(out_w, need_out))
+            return ST_NO_MEMORY;
         for (int i = 0; i < hlen; i++) out_w.push_back((WCHAR)(unsigned char)hex[i]);
         out_w.push_back(0);
         pos = end < in_wchars ? end + 1u : end;
+    }
+    {
+        size_t tail = out_w.empty() ? 2u : 1u, need_out = 0;
+        if (__builtin_add_overflow(out_w.size(), tail, &need_out) ||
+            !tt::try_vec_grow(out_w, need_out))
+            return ST_NO_MEMORY;
     }
     if (out_w.empty()) out_w.push_back(0);
     out_w.push_back(0);
@@ -2277,16 +2313,23 @@ static WINAPI NTSTATUS tt_RtlpConvertLCIDsToCultureNames(const UNICODE_STRING *l
             else return ST_INVALID_PARAMETER;
             lcid = (lcid << 4) | d;
         }
-        WCHAR tmp[128] = {};
-        UNICODE_STRING us = {};
-        us.MaximumLength = (USHORT)sizeof(tmp);
-        us.Buffer = tmp;
-        NTSTATUS cvt = tt_RtlLcidToLocaleName(lcid, &us, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */, FALSE);
+        const WCHAR *loc_name = nullptr;
+        size_t nchars = 0;
+        NTSTATUS cvt = rtl_lcid_to_locale_name_host(lcid, 2u /* LOCALE_ALLOW_NEUTRAL_NAMES */, &loc_name, &nchars);
         if (cvt != ST_SUCCESS) return cvt;
-        size_t nchars = (size_t)us.Length / sizeof(WCHAR);
-        out_w.insert(out_w.end(), tmp, tmp + nchars);
+        size_t need_out = 0;
+        if (__builtin_add_overflow(out_w.size(), nchars + 1u, &need_out) ||
+            !tt::try_vec_grow(out_w, need_out))
+            return ST_NO_MEMORY;
+        out_w.insert(out_w.end(), loc_name, loc_name + nchars);
         out_w.push_back(0);
         pos = end < in_wchars ? end + 1u : end;
+    }
+    {
+        size_t tail = out_w.empty() ? 2u : 1u, need_out = 0;
+        if (__builtin_add_overflow(out_w.size(), tail, &need_out) ||
+            !tt::try_vec_grow(out_w, need_out))
+            return ST_NO_MEMORY;
     }
     if (out_w.empty()) out_w.push_back(0);
     out_w.push_back(0);

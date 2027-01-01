@@ -21,6 +21,7 @@ namespace {
 
 constexpr NTSTATUS ST_NOT_IMPLEMENTED      = (NTSTATUS)0xC0000002;
 constexpr NTSTATUS ST_INVALID_HANDLE       = (NTSTATUS)0xC0000008;
+constexpr NTSTATUS ST_NO_MEMORY            = (NTSTATUS)0xC0000017;
 constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024;
 constexpr NTSTATUS ST_OBJECT_NAME_NOT_FOUND= (NTSTATUS)0xC0000034;
 constexpr NTSTATUS ST_OBJECT_PATH_NOT_FOUND= (NTSTATUS)0xC000003A;
@@ -67,6 +68,7 @@ static WINAPI NTSTATUS tt_NtOpenEventPair(HANDLE *out, DWORD access, const void 
     std::u16string name;
     if ((st = tt_obj_resolve_name(oa, name, true, nullptr))) return st;
     tt::U8 u8((const WCHAR *)name.c_str(), (int)name.size());
+    if (!u8.c_str()) return ST_NO_MEMORY;
     DWORD err = 0;
     char *cn = tt_pns_translate(u8, &err);
     if (err) return ST_OBJECT_PATH_NOT_FOUND;

@@ -1896,13 +1896,21 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        WCHAR *name0 = nullptr;
+        if (!tt_peek_copy(&name0, names, sizeof(name0))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 128)) {
-            ids[0] = -1;
-            return DISP_E_UNKNOWNNAME;
+        bool oom = false;
+        DISPID neg = -1;
+        if (!tt_peek_guest_wstr(name0, nm, false, &oom)) {
+            if (!oom) (void)tt_poke_copy(&ids[0], &neg, sizeof(neg));
+            return oom ? E_OUTOFMEMORY : DISP_E_UNKNOWNNAME;
         }
         struct Entry { const char *k; DISPID id; };
         static const Entry kMap[] = {
@@ -1925,12 +1933,11 @@ public:
         /* Win11 mshtml XHR GetIDsOfNames fills ids[0] and leaves ids[1..cNames-1] untouched on match */
         for (const auto &e : kMap) {
             if (tt_u16_ascii_ieq(nm, e.k)) {
-                ids[0] = e.id;
-                return S_OK;
+                DISPID id = e.id;
+                return tt_poke_copy(&ids[0], &id, sizeof(id)) ? S_OK : E_POINTER;
             }
         }
-        ids[0] = -1;
-        return DISP_E_UNKNOWNNAME;
+        return tt_poke_copy(&ids[0], &neg, sizeof(neg)) ? DISP_E_UNKNOWNNAME : E_POINTER;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -2617,10 +2624,17 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **ti) override { if (ti && tt_mem_writable(ti, sizeof(void *))) *ti = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < cNames; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
@@ -2964,10 +2978,17 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < cNames; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
@@ -3269,10 +3290,17 @@ public:
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **ti) override { if (ti && tt_mem_writable(ti, sizeof(void *))) *ti = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
-        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
-            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        if (!names || !ids || cNames == 0) return E_INVALIDARG;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &names_bytes) ||
+            !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ids_bytes) ||
+            !tt_mem_readable(names, names_bytes) ||
+            !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
+        DISPID neg = -1;
+        for (UINT i = 0; i < cNames; i++) {
+            if (!tt_poke_copy(&ids[i], &neg, sizeof(neg))) return E_POINTER;
+        }
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override

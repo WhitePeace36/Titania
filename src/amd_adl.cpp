@@ -379,7 +379,7 @@ static CDECL int tt_ADL2_Main_Control_IsFunctionValid(void *ctx, HMODULE, const 
     if (!h.c) return h.err;
     if (!name) return 0;
     std::string nm;
-    if (!tt_read_guest_astr(name, nm, 256)) return 0;
+    if (!tt_peek_guest_astr(name, nm)) return 0;
     /* a function that does something: the ones with an implementation, not the not-supported stubs */
     extern bool tt_adl_implemented(const char *name);
     return tt_adl_implemented(nm.c_str()) ? 1 : 0;
@@ -389,7 +389,7 @@ static CDECL void *tt_ADL2_Main_Control_GetProcAddress(void *ctx, HMODULE, const
     Held h(ctx);
     if (!h.c || !name) return nullptr;
     std::string nm;
-    if (!tt_read_guest_astr(name, nm, 256)) return nullptr;
+    if (!tt_peek_guest_astr(name, nm)) return nullptr;
     return tt_builtin_lookup("atiadlxx", nm.c_str());
 }
 static CDECL int tt_ADL_Main_Control_IsFunctionValid(HMODULE m, const char *name) { return tt_ADL2_Main_Control_IsFunctionValid(nullptr, m, name); }

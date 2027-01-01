@@ -478,15 +478,15 @@ static WINAPI LSERR msls_obj_calc_pres(void *pdobj, LONG dup, DWORD kjust, BOOL 
 static WINAPI LSERR msls_obj_query_pcp(void *pdobj, const LSPOINTUV_ *pt, void *pqin, void *pqout)
 {
     (void)pt; (void)pqin;
-    if (!pdobj || !pqout || !tt_mem_writable(pqout, sizeof(LSQOUT_))) return lserrInvalidParameter;
-    memset(pqout, 0, sizeof(LSQOUT_));
+    if (!pdobj || !pqout || !tt_mem_writable(pqout, sizeof(LSQOUT_)) || !tt_poke_zero(pqout, sizeof(LSQOUT_)))
+        return lserrInvalidParameter;
     return lserrNone;
 }
 static WINAPI LSERR msls_obj_query_cp(void *pdobj, LSCP cp, void *pqin, void *pqout)
 {
     (void)cp; (void)pqin;
-    if (!pdobj || !pqout || !tt_mem_writable(pqout, sizeof(LSQOUT_))) return lserrInvalidParameter;
-    memset(pqout, 0, sizeof(LSQOUT_));
+    if (!pdobj || !pqout || !tt_mem_writable(pqout, sizeof(LSQOUT_)) || !tt_poke_zero(pqout, sizeof(LSQOUT_)))
+        return lserrInvalidParameter;
     return lserrNone;
 }
 static WINAPI LSERR msls_obj_enum(void *pdobj, void *plsrun, void *plschp, LSCP cp, DWORD dcp, LSTFLOW lstflow, BOOL fRev, BOOL fGeom, const LSPOINT_ *pt, const LSHEIGHTS_ *ph, LONG dup)
@@ -1078,24 +1078,24 @@ static WINAPI LSERR tt_LsQueryTextCellDetails(void *plsline, const void *pdobj, 
     }
     size_t cb = 0;
     if (nCharsInCell && pwch) {
-        if (!tt::checked_mul((size_t)nCharsInCell, sizeof(WCHAR), &cb) || !tt_mem_writable(pwch, cb)) return lserrInvalidParameter;
-        memset(pwch, 0, cb);
+        if (!tt::checked_mul((size_t)nCharsInCell, sizeof(WCHAR), &cb) || !tt_mem_writable(pwch, cb) || !tt_poke_zero(pwch, cb))
+            return lserrInvalidParameter;
     }
     if (nGlyphsInCell && pgindex) {
-        if (!tt::checked_mul((size_t)nGlyphsInCell, sizeof(DWORD), &cb) || !tt_mem_writable(pgindex, cb)) return lserrInvalidParameter;
-        memset(pgindex, 0, cb);
+        if (!tt::checked_mul((size_t)nGlyphsInCell, sizeof(DWORD), &cb) || !tt_mem_writable(pgindex, cb) || !tt_poke_zero(pgindex, cb))
+            return lserrInvalidParameter;
     }
     if (nGlyphsInCell && pdup) {
-        if (!tt::checked_mul((size_t)nGlyphsInCell, sizeof(LONG), &cb) || !tt_mem_writable(pdup, cb)) return lserrInvalidParameter;
-        memset(pdup, 0, cb);
+        if (!tt::checked_mul((size_t)nGlyphsInCell, sizeof(LONG), &cb) || !tt_mem_writable(pdup, cb) || !tt_poke_zero(pdup, cb))
+            return lserrInvalidParameter;
     }
     if (nGlyphsInCell && pgoffset) {
-        if (!tt::checked_mul((size_t)nGlyphsInCell, sizeof(LONG) * 2, &cb) || !tt_mem_writable(pgoffset, cb)) return lserrInvalidParameter;
-        memset(pgoffset, 0, cb);
+        if (!tt::checked_mul((size_t)nGlyphsInCell, sizeof(LONG) * 2, &cb) || !tt_mem_writable(pgoffset, cb) || !tt_poke_zero(pgoffset, cb))
+            return lserrInvalidParameter;
     }
     if (nCharsInCell && pCharWidths) {
-        if (!tt::checked_mul((size_t)nCharsInCell, sizeof(LONG), &cb) || !tt_mem_writable(pCharWidths, cb)) return lserrInvalidParameter;
-        memset(pCharWidths, 0, cb);
+        if (!tt::checked_mul((size_t)nCharsInCell, sizeof(LONG), &cb) || !tt_mem_writable(pCharWidths, cb) || !tt_poke_zero(pCharWidths, cb))
+            return lserrInvalidParameter;
     }
     return lserrNone;
 }
@@ -1495,8 +1495,9 @@ static WINAPI LSERR tt_LsGetSpecialEffectsSubline(void *plssubl, UINT *pEffectsF
 
 static WINAPI LSERR tt_LsdnFinishRegular(void *plsc, DWORD lsdcp, void *plsrun, void *pdobj, const OBJDIM_ *pobjdim)
 {
-    if (!pobjdim || !tt_mem_readable(pobjdim, sizeof(OBJDIM_))) return lserrInvalidParameter;
-    OBJDIM_ dim = *pobjdim;
+    OBJDIM_ dim = {};
+    if (!pobjdim || !tt_mem_readable(pobjdim, sizeof(OBJDIM_)) || !tt_peek_copy(&dim, pobjdim, sizeof(OBJDIM_)))
+        return lserrInvalidParameter;
     auto *dn = new (std::nothrow) LsDnode();
     if (!dn) return lserrOutOfMemory;
     LSERR ins_err = lserrNone;
@@ -1586,8 +1587,9 @@ static WINAPI LSERR tt_LsdnFinishByPen(void *plsc, DWORD lsdcp, void *plsrun, vo
 
 static WINAPI LSERR tt_LsdnFinishBySubline(void *plsc, DWORD lsdcp, void *plsrun, void *pdobj, void *plssubl, const OBJDIM_ *pobjdim)
 {
-    if (!pobjdim || !tt_mem_readable(pobjdim, sizeof(OBJDIM_))) return lserrInvalidParameter;
-    OBJDIM_ dim = *pobjdim;
+    OBJDIM_ dim = {};
+    if (!pobjdim || !tt_mem_readable(pobjdim, sizeof(OBJDIM_)) || !tt_peek_copy(&dim, pobjdim, sizeof(OBJDIM_)))
+        return lserrInvalidParameter;
     auto *dn = new (std::nothrow) LsDnode();
     if (!dn) return lserrOutOfMemory;
     if (!tt::try_vec_grow(dn->child_sublines, 1u)) { delete dn; return lserrOutOfMemory; }
@@ -2028,7 +2030,8 @@ static WINAPI LSERR tt_LssbGetPlsrunsFromSubline(void *plssubl, DWORD cDnodes, v
         if (!tt::try_vec_grow(runs, sub->dnodes.size())) return lserrOutOfMemory;
         for (const LsDnode *d : sub->dnodes) runs.push_back(d->plsrun);
     }
-    if (!runs.empty()) memcpy(rgplsrun, runs.data(), runs.size() * sizeof(void *));
+    if (!runs.empty() && !tt_poke_copy(rgplsrun, runs.data(), runs.size() * sizeof(void *)))
+        return lserrNullOutputParameter;
     return lserrNone;
 }
 
