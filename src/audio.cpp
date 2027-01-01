@@ -6075,7 +6075,7 @@ public:
         if (!tt_poke_copy(enumerator, &e, sizeof e)) { e->Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
+    HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
     {
         WAVEFORMATEX h = {};
         if (!wf || !tt_peek_copy(&h, wf, sizeof(h))) return E_POINTER;
@@ -6091,7 +6091,7 @@ public:
         if (h.nSamplesPerSec != SPATIAL_RATE) return AUDCLNT_E_UNSUPPORTED_FORMAT;
         return S_OK;
     }
-    HRESULT WINAPI TT_NOSP GetMaxFrameCount(const WAVEFORMATEX *wf, UINT32 *count) override
+    HRESULT WINAPI GetMaxFrameCount(const WAVEFORMATEX *wf, UINT32 *count) override
     {
         if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
         HRESULT hr = IsAudioObjectFormatSupported(wf);
@@ -6205,8 +6205,8 @@ public:
     }
     HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override
     {
-        if (!capable || !tt_mem_writable(capable, sizeof(*capable))) return E_POINTER;
-        *capable = FALSE;
+        BOOL val = FALSE;
+        if (!capable || !tt_poke_copy(capable, &val, sizeof(val))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP GetMaxFrameCountForCategory(int, BOOL offload, const WAVEFORMATEX *wf, UINT32 *count) override

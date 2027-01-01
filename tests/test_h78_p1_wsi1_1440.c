@@ -220,6 +220,29 @@ static void test_asf_profile_and_mutex(void)
         }
         IMFASFContentInfo_Release(ci);
     }
+    /* StreamSelector::GetBandwidthStep (valid + PAGE_READONLY probes) */
+    {
+        typedef HRESULT (WINAPI *fn_create_sel)(IMFASFProfile *, IMFASFStreamSelector **);
+        fn_create_sel pCreateSel = (fn_create_sel)(void *)GetProcAddress(hmf, "MFCreateASFStreamSelector");
+        if (pCreateSel) {
+            IMFASFStreamSelector *sel = NULL;
+            if (pCreateSel(prof, &sel) == S_OK && sel) {
+                DWORD br = 0;
+                WORD snum = 0;
+                ASF_SELECTION_STATUS sstat = ASF_STATUS_NOTSELECTED;
+                CHECK(IMFASFStreamSelector_GetBandwidthStep(sel, 0, (DWORD *)g_ro_page, NULL, NULL) == E_POINTER,
+                      "GetBandwidthStep RO bitrate -> E_POINTER");
+                CHECK(IMFASFStreamSelector_GetBandwidthStep(sel, 0, &br, (WORD *)g_ro_page, NULL) == E_INVALIDARG,
+                      "GetBandwidthStep RO nums -> E_INVALIDARG");
+                CHECK(IMFASFStreamSelector_GetBandwidthStep(sel, 0, &br, &snum, (ASF_SELECTION_STATUS *)g_ro_page) == E_INVALIDARG,
+                      "GetBandwidthStep RO sels -> E_INVALIDARG");
+                CHECK(IMFASFStreamSelector_GetBandwidthStep(sel, 0, &br, &snum, &sstat) == S_OK &&
+                      snum == 1 && sstat == ASF_STATUS_ALLDATAUNITS,
+                      "GetBandwidthStep valid ok");
+                IMFASFStreamSelector_Release(sel);
+            }
+        }
+    }
     IMFASFProfile_Release(prof);
 }
 

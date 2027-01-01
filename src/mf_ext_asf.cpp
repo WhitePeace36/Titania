@@ -3291,15 +3291,21 @@ public:
         {
             AsfGuard l(lock_);
             for (DWORD b : bitrates_) sum += b;
+            if (!tt::try_vec_grow(st, streams_.size())) return E_OUTOFMEMORY;
             st = streams_;
         }
         size_t n = st.size();
         size_t nbytes = 0, sbytes = 0;
         if (nums && n && (!tt::checked_mul(n, sizeof(WORD), &nbytes) || !tt_mem_writable(nums, nbytes))) return E_INVALIDARG;
         if (sels && n && (!tt::checked_mul(n, sizeof(int), &sbytes) || !tt_mem_writable(sels, sbytes))) return E_INVALIDARG;
-        *bitrate = sum > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)sum;
-        if (nums) for (size_t i = 0; i < n; i++) nums[i] = st[i];
-        if (sels) for (size_t i = 0; i < n; i++) sels[i] = ASF_STATUS_ALLDATAUNITS;
+        DWORD br = sum > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)sum;
+        if (!tt_poke(bitrate, br)) return E_POINTER;
+        if (nums && n && !tt_poke_copy(nums, st.data(), nbytes)) return E_INVALIDARG;
+        if (sels) {
+            int all_units = ASF_STATUS_ALLDATAUNITS;
+            for (size_t i = 0; i < n; i++)
+                if (!tt_poke_copy(&sels[i], &all_units, sizeof all_units)) return E_INVALIDARG;
+        }
         return S_OK;
     }
     HRESULT WINAPI TT_NOSP BitrateToStepNumber(DWORD bitrate, DWORD *step) override

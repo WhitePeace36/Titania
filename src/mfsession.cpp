@@ -6501,6 +6501,7 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
     {
         tt::ScopedLock l(s->lock_);
         if (s->state_ == Session::SHUTDOWN) return MF_E_SHUTDOWN;
+        if (!tt::try_vec_grow(sinks, s->sinks_.size())) return E_OUTOFMEMORY;
         sinks = s->sinks_;
     }
     auto *sinks_p = hold_comrefs(refs, sinks);

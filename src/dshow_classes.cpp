@@ -2411,6 +2411,12 @@ public:
             props.push_back({ std::move(ks), vt, std::move(vs), lv, std::move(bv) });
             return true;
         };
+        auto push_guid_prop = [&](const char16_t *k, const GUID &g) -> bool {
+            char16_t gbuf[40];
+            size_t gn = tt_guid_format_w(g, gbuf, 40u, true, true);
+            std::u16string gs;
+            return try_u16_copy(gs, gbuf, gn) && push_prop(k, VT_BSTR, gs, 0);
+        };
         auto starts_with_ci = [](const std::u16string &str, const char16_t *pfx, size_t n) -> bool {
             if (str.size() < n) return false;
             for (size_t i = 0; i < n; i++) {
@@ -2430,24 +2436,45 @@ public:
             if (inst.size() == 38 && parse_guid_u16(inst, 0, &parsed)) {
                 target = parsed;
                 FilterRegEntry hit{};
-                bool found = false;
+                bool found = false, oom = false;
                 pthread_mutex_lock(&g_reg_lock);
                 seed_builtin_filters_locked();
                 for (const auto &e : g_reg_filters) {
-                    if (e.clsid == target && e.category == cat) { hit = e; found = true; break; }
+                    if (e.clsid == target && e.category == cat) {
+                        hit.clsid = e.clsid;
+                        hit.category = e.category;
+                        hit.merit = e.merit;
+                        hit.has_input = e.has_input;
+                        hit.has_output = e.has_output;
+                        hit.is_renderer = e.is_renderer;
+                        hit.in_major = e.in_major;
+                        hit.in_sub = e.in_sub;
+                        hit.out_major = e.out_major;
+                        hit.out_sub = e.out_sub;
+                        hit.legacy = e.legacy;
+                        if (!try_u16_copy(hit.name, e.name.data(), e.name.size())) oom = true;
+                        found = true;
+                        break;
+                    }
                 }
                 pthread_mutex_unlock(&g_reg_lock);
+                if (oom) return E_OUTOFMEMORY;
                 if (found) {
-                    std::u16string cls_s = guid_to_u16(target);
+                    char16_t gbuf[40];
+                    size_t gn = tt_guid_format_w(target, gbuf, 40u, true, true);
+                    std::u16string cls_s;
+                    if (!try_u16_copy(cls_s, gbuf, gn)) return E_OUTOFMEMORY;
                     const std::u16string &friendly = (is_cm && hit.legacy) ? cls_s : hit.name;
                     if (!push_prop(u"FriendlyName", VT_BSTR, friendly, 0) ||
                         !push_prop(u"CLSID", VT_BSTR, cls_s, 0) ||
                         !push_prop(u"Description", VT_BSTR, hit.name, 0))
                         return E_OUTOFMEMORY;
                     std::vector<BYTE> fdata = make_filter_data_for_entry(hit);
-                    if (!fdata.empty() &&
-                        !push_prop(u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, try_buf_from(fdata.data(), fdata.size())))
-                        return E_OUTOFMEMORY;
+                    if (!fdata.empty()) {
+                        auto fbuf = try_buf_from(fdata.data(), fdata.size());
+                        if (!fbuf || !push_prop(u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fbuf)))
+                            return E_OUTOFMEMORY;
+                    }
                 }
             } else if (cat == CLSID_AudioRendererCategory) {
                 /* @device:cm:{E0F158E1-...}\DirectSound: {GUID} or \<FriendlyName> */
@@ -2508,15 +2535,14 @@ public:
                 }
                 if (matched_ds) {
                     target = CLSID_DSoundRender;
-                    std::u16string cls_s = guid_to_u16(CLSID_DSoundRender);
                     if (!push_prop(u"FriendlyName", VT_BSTR, friendly, 0) ||
-                        !push_prop(u"CLSID", VT_BSTR, cls_s, 0) ||
-                        !push_prop(u"DSGuid", VT_BSTR, guid_to_u16(ds_guid), 0))
+                        !push_guid_prop(u"CLSID", CLSID_DSoundRender) ||
+                        !push_guid_prop(u"DSGuid", ds_guid))
                         return E_OUTOFMEMORY;
                 } else if (u16_ieq(inst, u"Default WaveOut Device") || starts_with_ci(inst, u"WaveOut: ", 9)) {
                     target = CLSID_AudioRender;
                     if (!push_prop(u"FriendlyName", VT_BSTR, inst, 0) ||
-                        !push_prop(u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRender), 0) ||
+                        !push_guid_prop(u"CLSID", CLSID_AudioRender) ||
                         !push_prop(u"WaveOutId", VT_I4, {}, -1))
                         return E_OUTOFMEMORY;
                 } else {
@@ -2556,7 +2582,7 @@ public:
                         if (match) {
                             target = CLSID_AudioRender;
                             if (!push_prop(u"FriendlyName", VT_BSTR, pname, 0) ||
-                                !push_prop(u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRender), 0) ||
+                                !push_guid_prop(u"CLSID", CLSID_AudioRender) ||
                                 !push_prop(u"WaveOutId", VT_I4, {}, (LONG)i))
                                 return E_OUTOFMEMORY;
                             break;
@@ -2600,7 +2626,7 @@ public:
                     if (match) {
                         target = CLSID_AudioRecord;
                         if (!push_prop(u"FriendlyName", VT_BSTR, pname, 0) ||
-                            !push_prop(u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRecord), 0) ||
+                            !push_guid_prop(u"CLSID", CLSID_AudioRecord) ||
                             !push_prop(u"WaveInId", VT_I4, {}, (LONG)i))
                             return E_OUTOFMEMORY;
                         break;
@@ -2610,7 +2636,7 @@ public:
                 if (u16_ieq(inst, u"Default MidiOut Device")) {
                     target = CLSID_AVIMIDIRender;
                     if (!push_prop(u"FriendlyName", VT_BSTR, inst, 0) ||
-                        !push_prop(u"CLSID", VT_BSTR, guid_to_u16(CLSID_AVIMIDIRender), 0) ||
+                        !push_guid_prop(u"CLSID", CLSID_AVIMIDIRender) ||
                         !push_prop(u"MidiOutId", VT_I4, {}, -1))
                         return E_OUTOFMEMORY;
                 } else {
@@ -2630,7 +2656,7 @@ public:
                         if (u16_ieq(inst, pname.c_str())) {
                             target = CLSID_AVIMIDIRender;
                             if (!push_prop(u"FriendlyName", VT_BSTR, pname, 0) ||
-                                !push_prop(u"CLSID", VT_BSTR, guid_to_u16(CLSID_AVIMIDIRender), 0) ||
+                                !push_guid_prop(u"CLSID", CLSID_AVIMIDIRender) ||
                                 !push_prop(u"MidiOutId", VT_I4, {}, (LONG)i))
                                 return E_OUTOFMEMORY;
                             break;
@@ -2681,7 +2707,7 @@ public:
                                 return E_OUTOFMEMORY;
                             target = CLSID_AVICo;
                             if (!push_prop(u"FriendlyName", VT_BSTR, desc, 0) ||
-                                !push_prop(u"CLSID", VT_BSTR, guid_to_u16(CLSID_AVICo), 0) ||
+                                !push_guid_prop(u"CLSID", CLSID_AVICo) ||
                                 !push_prop(u"FccHandler", VT_BSTR, fcc_s, 0))
                                 return E_OUTOFMEMORY;
                             break;
