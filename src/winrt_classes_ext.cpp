@@ -26533,14 +26533,23 @@ static WINAPI HRESULT tt_CreateControlInputEx(tt::IUnknown *pCoreWindow, const G
     return hr;
 }
 
-WINAPI __attribute__((noinline, cold)) void tt_winrt_classes_ext_drain_retired_slow(void)
+static void winrt_ext_rearm_pending_cb(void *)
 {
-    __atomic_exchange_n(&tt_winrt_classes_ext_retired_pending, 0u, __ATOMIC_ACQ_REL);
-    tt_winrt_ext::DeviceWatcherImpl::drain_retired_public();
-    tt_winrt_ext::Direct3D11CaptureFramePoolImpl::drain_retired_pools_public();
     if (tt_winrt_ext::DeviceWatcherImpl::has_retired_public() ||
         tt_winrt_ext::Direct3D11CaptureFramePoolImpl::has_retired_pools_public())
         __atomic_store_n(&tt_winrt_classes_ext_retired_pending, 1u, __ATOMIC_RELEASE);
+}
+
+WINAPI __attribute__((noinline, cold)) void tt_winrt_classes_ext_drain_retired_slow(void)
+{
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
+        return;
+    tt::UnwindUndo rearm((void *)(uintptr_t)1, winrt_ext_rearm_pending_cb, /*at_end=*/true);
+    __atomic_exchange_n(&tt_winrt_classes_ext_retired_pending, 0u, __ATOMIC_ACQ_REL);
+    tt_winrt_ext::DeviceWatcherImpl::drain_retired_public();
+    tt_winrt_ext::Direct3D11CaptureFramePoolImpl::drain_retired_pools_public();
+    winrt_ext_rearm_pending_cb(nullptr);
+    rearm.end();
 }
 
 void tt_winrt_classes_ext_drain_retired(void)

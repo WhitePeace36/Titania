@@ -18,6 +18,7 @@
 #include "com.h"
 #include "util/com_cold.h"
 #include "com_server.h"
+#include "com_mta_retire.h"
 #include "com_moniker.h"
 #include "sxs_com.h"
 #include "orpc.h"
