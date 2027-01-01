@@ -950,16 +950,35 @@ bool tt_shobj_promote(tt_object *o)
     if (o->type == TT_OBJ_MUTEX || o->type == TT_OBJ_EVENT) { extern void tt_waiters_shared(tt_object *o); tt_waiters_shared(o); }   /* sync.cpp */
     return true;
 }
+static void *mmap_unflocked_page(int fd, bool eos_raw = false)
+{
+    /* H80-DLK-01: map a separate un-flocked OFD and close it immediately so vma->vm_file never
+     * pins the namespace flock(LOCK_SH) OFD past exit_files() (mmput_async_fn / delayed_fput). */
+    char p[40];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    int mfd = tt_open_eintr(p, O_RDWR | O_CLOEXEC);
+    int use_fd = mfd >= 0 ? mfd : fd;
+#ifdef __x86_64__
+    void *m = eos_raw
+        ? (void *)syscall(SYS_mmap, (void *)nullptr, (size_t)PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, use_fd, (off_t)0)
+        : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, use_fd, 0);
+#else
+    (void)eos_raw;
+    void *m = mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, use_fd, 0);
+#endif
+    int e = m == MAP_FAILED ? errno : 0;
+    if (mfd >= 0) close(mfd);
+    if (m == MAP_FAILED) errno = e;
+    return m;
+}
 tt_object *tt_shobj_attach(int fd)
 {
     if (alive_token()) return NULL;
 #ifdef __x86_64__
     extern bool tt_anticheat_eos_game(void);
-    tt_shared_page *p = (tt_shared_page *)(tt_anticheat_eos_game()
-        ? (void *)syscall(SYS_mmap, (void *)nullptr, (size_t)PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)0)
-        : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    tt_shared_page *p = (tt_shared_page *)mmap_unflocked_page(fd, tt_anticheat_eos_game());
 #else
-    tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    tt_shared_page *p = (tt_shared_page *)mmap_unflocked_page(fd);
 #endif
     if (p == MAP_FAILED) return NULL;
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) { munmap(p, PAGE_SIZE_); return NULL; }
@@ -1125,7 +1144,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
             return NULL;
         }
         sh_undo.held(sh);
-        void *m = mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void *m = mmap_unflocked_page(fd);
         if (m == MAP_FAILED) {
             if (fresh) ns_discard_cached(fd, have_dfd ? oleaf : nullptr, full_path[0] ? full_path : nullptr);
             else ns_release(fd, full_path[0] ? full_path : nullptr);
@@ -1229,7 +1248,7 @@ bool writable_prot(DWORD prot) { return (prot & 0xFF) == 0x04 || (prot & 0xFF) =
 /* our entry in a record: its index + 1, 0 when the list is full (others then cannot reach the file through us) */
 int fsec_add(int nsfd, int data)
 {
-    fsec_page *p = (fsec_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, nsfd, 0);
+    fsec_page *p = (fsec_page *)mmap_unflocked_page(nsfd);
     if (p == MAP_FAILED) return 0;
     uint64_t v = (uint64_t)(uint32_t)getpid() << 32 | (uint32_t)data;
     int r = 0;
@@ -1334,7 +1353,7 @@ again:
             /* the record's mode before its size (section_ready: a 0640 file is ready only with its magic, written last) */
             bool nomem = data < 0 || fstat(data, &st);
             if (nomem || fchmod(fd, FSEC_MODE)) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = nomem ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED; return false; }
-            void *m = !tt_fd_fill(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            void *m = !tt_fd_fill(fd, PAGE_SIZE_) ? MAP_FAILED : mmap_unflocked_page(fd);
             if (m == MAP_FAILED) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
             /* test hook (TITANIA_TEST_HOOKS=1): the creator of "TitaniaDieFsecInit" dies before the record's magic, after
              * 500 ms in which openers block on its lock (tests/shared.c test_file_section_holders) */
@@ -1388,7 +1407,7 @@ again:
 void tt_named_section_unhold(int hold, int slot, const char *name)
 {
     if (slot > 0) {
-        fsec_page *p = (fsec_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, hold, 0);
+        fsec_page *p = (fsec_page *)mmap_unflocked_page(hold);
         if (p != MAP_FAILED) {
             uint64_t v = __atomic_load_n(&p->slot[slot - 1], __ATOMIC_ACQUIRE);
             if ((pid_t)(v >> 32) == getpid()) __atomic_compare_exchange_n(&p->slot[slot - 1], &v, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

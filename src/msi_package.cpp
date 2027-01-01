@@ -6411,7 +6411,7 @@ static UINT validate_package_template(Database *db)
     return ERROR_SUCCESS;
 }
 
-static UINT install_package_run_body(const ustr &path, const ustr &cmdline, bool &ui_owned)
+static UINT install_package_run_body(const ustr &path, const ustr &cmdline, bool &ui_owned, tt::UnwindUndo &ui_u)
 {
     Ptr<Database> db(new (std::nothrow) Database());
     if (!db) { log_error(14 /* ERROR_OUTOFMEMORY */, path); return 14 /* ERROR_OUTOFMEMORY */; }
@@ -6434,6 +6434,7 @@ static UINT install_package_run_body(const ustr &path, const ustr &cmdline, bool
     if (r) { log_error(r, full); return r; }
     p->ui_initialized = true;
     ui_owned = false;
+    ui_u.end();
     p->rb.parent = journal.get();   /* RemoveExistingProducts: the outer installation undoes this one too */
     if (!p->rb.parent) rb_sweep(p.get());   /* backups of an installation that died (Windows: its rollback at the next start) */
     ustr pc = p->prop(u"ProductCode");
@@ -6535,15 +6536,17 @@ static UINT install_package_run_body(const ustr &path, const ustr &cmdline, bool
     return r;
 }
 
+static void msi_ui_terminate_undo(void *p)
+{
+    if (p && !tt_unwind_ending) send_ui_terminate();
+}
+
 static UINT install_package_run(const ustr &path, const ustr &cmdline)
 {
     send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
     bool ui_owned = true;
-    tt::UnwindUndo ui_u(&ui_owned, [](void *p) {
-        auto *o = static_cast<bool *>(p);
-        if (o && *o && !tt_unwind_ending) { *o = false; send_ui_terminate(); }
-    });
-    UINT r = install_package_run_body(path, cmdline, ui_owned);
+    tt::UnwindUndo ui_u((void *)1, msi_ui_terminate_undo);
+    UINT r = install_package_run_body(path, cmdline, ui_owned, ui_u);
     ui_u.end();
     if (ui_owned) { ui_owned = false; send_ui_terminate(); }
     return r;
@@ -6578,7 +6581,7 @@ struct MsiPreallocCbAlloc {
     template <typename U> bool operator!=(const MsiPreallocCbAlloc<U> &o) const noexcept { return buf != o.buf; }
 };
 
-static UINT open_package_body(const ustr &path, DWORD *ph, bool ignore_machine, bool &ui_owned)
+static UINT open_package_body(const ustr &path, DWORD *ph, bool ignore_machine, bool &ui_owned, tt::UnwindUndo &ui_u)
 {
     Ptr<Database> db;
     ustr full = path;
@@ -6629,6 +6632,7 @@ static UINT open_package_body(const ustr &path, DWORD *ph, bool ignore_machine, 
     if (r) return r;
     p->ui_initialized = true;
     ui_owned = false;
+    ui_u.end();
     send_ui_open_msgs(p.get(), false, true);
     *ph = handle_new(p.get());
     return ERROR_SUCCESS;
@@ -6640,11 +6644,8 @@ static UINT open_package(const ustr &path, DWORD *ph, bool ignore_machine)
     *ph = 0;
     send_ui_raw(0x0C000000 /* INSTALLMESSAGE_INITIALIZE */, nullptr);
     bool ui_owned = true;
-    tt::UnwindUndo ui_u(&ui_owned, [](void *p) {
-        auto *o = static_cast<bool *>(p);
-        if (o && *o && !tt_unwind_ending) { *o = false; send_ui_terminate(); }
-    });
-    UINT r = open_package_body(path, ph, ignore_machine, ui_owned);
+    tt::UnwindUndo ui_u((void *)1, msi_ui_terminate_undo);
+    UINT r = open_package_body(path, ph, ignore_machine, ui_owned, ui_u);
     ui_u.end();
     if (ui_owned) { ui_owned = false; send_ui_terminate(); }
     return r;

@@ -784,14 +784,24 @@ class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
 public:
     WsdUdpMsgParamsImpl() = default;
     ~WsdUdpMsgParamsImpl() {
-        tt::ComBoxNode<IWSDUdpAddressObj> *l = local_, *r = remote_;
-        local_ = nullptr;
-        remote_ = nullptr;
         pthread_mutex_destroy(&mu_);
-        tt::UnwindUndo r_u(r, release_node);
-        if (l) l->release();
-        r_u.end();
-        if (r) r->release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<WsdUdpMsgParamsImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (tt::ComBoxNode<IWSDUdpAddressObj> *l = self->local_) {
+            self->local_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            l->release();
+        }
+        if (tt::ComBoxNode<IWSDUdpAddressObj> *r = self->remote_) {
+            self->remote_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            r->release();
+        }
+        retry.end();
+        delete self;
     }
     WsdUdpMsgParamsImpl(const WsdUdpMsgParamsImpl &) = delete;
     WsdUdpMsgParamsImpl &operator=(const WsdUdpMsgParamsImpl &) = delete;
@@ -809,7 +819,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI GetLocalAddress(IWSDUdpAddressObj **ppAddr) override {
@@ -1029,16 +1039,29 @@ class WsdHttpMsgParamsImpl final : public IWSDHttpMessageParametersObj {
 public:
     WsdHttpMsgParamsImpl() = default;
     ~WsdHttpMsgParamsImpl() {
-        tt::ComBoxNode<IWSDUnknown> *l = local_, *r = remote_, *c = ctx_;
-        local_ = remote_ = ctx_ = nullptr;
         pthread_mutex_destroy(&mu_);
-        tt::UnwindUndo c_u(c, release_node);
-        tt::UnwindUndo r_u(r, release_node);
-        if (l) l->release();
-        r_u.end();
-        if (r) r->release();
-        c_u.end();
-        if (c) c->release();
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<WsdHttpMsgParamsImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (tt::ComBoxNode<IWSDUnknown> *l = self->local_) {
+            self->local_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            l->release();
+        }
+        if (tt::ComBoxNode<IWSDUnknown> *r = self->remote_) {
+            self->remote_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            r->release();
+        }
+        if (tt::ComBoxNode<IWSDUnknown> *c = self->ctx_) {
+            self->ctx_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            c->release();
+        }
+        retry.end();
+        delete self;
     }
     WsdHttpMsgParamsImpl(const WsdHttpMsgParamsImpl &) = delete;
     WsdHttpMsgParamsImpl &operator=(const WsdHttpMsgParamsImpl &) = delete;
@@ -1056,7 +1079,7 @@ public:
     ULONG WINAPI AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
     ULONG WINAPI Release() override {
         ULONG r = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return r;
     }
     HRESULT WINAPI GetLocalAddress(IWSDUnknown **ppAddr) override {
@@ -1918,20 +1941,32 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         size_t pos = 0;
         WsdSimpleXmlNode env;
         if (!wsd_parse_xml_elem(datagram, pos, env)) return false;
-        std::map<std::string, std::string> ns_map;
+        bool oom = false;
+        std::vector<std::pair<std::string_view, std::string_view>> ns_map;
         auto collect_xmlns = [&](const WsdSimpleXmlNode &n) {
+            if (oom) return;
             for (const auto &kv : n.attrs) {
                 if (kv.first.rfind("xmlns:", 0) == 0) {
-                    std::string u = kv.second;
-                    while (u.size() > 1 && u.back() == '/') u.pop_back();
-                    ns_map[kv.first.substr(6)] = std::move(u);
+                    std::string_view k = std::string_view(kv.first).substr(6);
+                    std::string_view u = kv.second;
+                    while (u.size() > 1 && u.back() == '/') u.remove_suffix(1);
+                    bool found = false;
+                    for (auto &e : ns_map) {
+                        if (e.first == k) { e.second = u; found = true; break; }
+                    }
+                    if (!found) {
+                        if (!tt::try_vec_grow(ns_map, ns_map.size() + 1u)) { oom = true; return; }
+                        ns_map.emplace_back(k, u);
+                    }
                 }
             }
         };
         collect_xmlns(env);
+        if (oom) return false;
         const WsdSimpleXmlNode *hdr_n = nullptr, *body_n = nullptr;
         for (const auto &ch : env.children) {
             collect_xmlns(ch);
+            if (oom) return false;
             if (ch.local == "Header") hdr_n = &ch;
             else if (ch.local == "Body") body_n = &ch;
         }
@@ -1939,6 +1974,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         const WsdSimpleXmlNode *probe_n = nullptr;
         for (const auto &ch : body_n->children) {
             collect_xmlns(ch);
+            if (oom) return false;
             if (ch.local == "Probe") { probe_n = &ch; break; }
         }
         if (!probe_n) return false;
@@ -1950,19 +1986,20 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         auto &elems = arena.elems;
         auto &texts = arena.texts;
         auto &nlists = arena.nlists;
-        bool oom = false;
-        auto keep_w = [&](const std::string &u8) -> const WCHAR * {
+        auto keep_w = [&](std::string_view u8) -> const WCHAR * {
             if (oom) return nullptr;
-            std::u16string w = tt_utf8_to_u16(u8);
-            if (!u8.empty() && w.empty()) { oom = true; return nullptr; }
+            std::u16string w;
+            if (!tt_utf8_to_u16(u8.data(), u8.size(), w)) { oom = true; return nullptr; }
             if (!tt::try_deque_push_ok(strs)) { oom = true; return nullptr; }
             strs.push_back(std::move(w));
             return reinterpret_cast<const WCHAR *>(strs.back().c_str());
         };
-        auto make_name = [&](const std::string &pref, const std::string &local) -> WSDXML_NAME_T * {
+        auto make_name = [&](std::string_view pref, std::string_view local) -> WSDXML_NAME_T * {
             if (oom) return nullptr;
-            auto it = ns_map.find(pref);
-            std::string uri = (it != ns_map.end()) ? it->second : "";
+            std::string_view uri;
+            for (const auto &e : ns_map) {
+                if (e.first == pref) { uri = e.second; break; }
+            }
             const WCHAR *w_uri = keep_w(uri);
             const WCHAR *w_pref = keep_w(pref);
             const WCHAR *w_local = keep_w(local);
@@ -2031,11 +2068,11 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
                     if (k >= ch.text.size()) break;
                     size_t e = k;
                     while (e < ch.text.size() && ch.text[e] != ' ' && ch.text[e] != '\t' && ch.text[e] != '\r' && ch.text[e] != '\n') e++;
-                    std::string tok = ch.text.substr(k, e - k);
+                    std::string_view tok = std::string_view(ch.text).substr(k, e - k);
                     k = e;
                     size_t c = tok.find(':');
-                    std::string tp = (c != std::string::npos) ? tok.substr(0, c) : "";
-                    std::string tl = (c != std::string::npos) ? tok.substr(c + 1) : tok;
+                    std::string_view tp = (c != std::string_view::npos) ? tok.substr(0, c) : std::string_view{};
+                    std::string_view tl = (c != std::string_view::npos) ? tok.substr(c + 1) : tok;
                     WSDXML_NAME_T *nm = make_name(tp, tl);
                     if (oom || !tt::try_deque_push_ok(nlists)) return false;
                     nlists.push_back(WSD_NAME_LIST_T{ nullptr, nm });

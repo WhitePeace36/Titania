@@ -57,7 +57,9 @@
 #include "util/guid.h"
 #include "util/home_dir.h"
 #include "util/io_threads.h"
+#include "util/plain_lock.h"
 #include "util/try_alloc.h"
+#include "util/unwind_undo.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
@@ -2123,15 +2125,6 @@ bool ask_background(const Entry *e)
     unsigned char none = ASK_NONE;
     return __atomic_compare_exchange_n(&dll_asked[e - ENTRIES], &none, ASK_BACKGROUND, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
-/* a load that waits asks for e: true: this thread installs it (fg_end after); false: asked before (fg_result) */
-bool fg_claim(const Entry *e)
-{
-    size_t i = (size_t)(e - ENTRIES);
-    tt::ScopedLock lk(ask_mu);
-    bool mine = __atomic_exchange_n(&dll_asked[i], ASK_FOREGROUND, __ATOMIC_ACQ_REL) != ASK_FOREGROUND;
-    if (mine) { fg_busy[i] = true; fg_tid[i] = (pid_t)syscall(SYS_gettid); }
-    return mine;
-}
 /* the result of the install another thread claimed, after it ended. A thread waits here only while it has no claim of
  * its own running (fg_end first): two threads cannot wait for each other's entries. */
 bool fg_result(const Entry *e)
@@ -2156,18 +2149,72 @@ bool fg_result(const Entry *e)
         }
     return fg_ok[i];
 }
-void fg_end(const Entry *e, bool ok)
+static void fg_claims_undo(void *p)
 {
-    tt::ScopedLock lk(ask_mu);
-    fg_busy[e - ENTRIES] = false;
-    fg_ok[e - ENTRIES] = ok;
-    pthread_cond_broadcast(&ask_cv);
+    pid_t tid = (pid_t)(intptr_t)p;
+    if (!tid) return;
+    tt::PlainLock lk(ask_mu);
+    bool woke = false;
+    for (int i = 0; i < N_ENTRIES; i++) {
+        if (fg_busy[i] && fg_tid[i] == tid) {
+            fg_busy[i] = false;
+            fg_ok[i] = false;
+            fg_tid[i] = 0;
+            woke = true;
+        }
+    }
+    if (woke) pthread_cond_broadcast(&ask_cv);
 }
-/* the entries this thread claimed: fg_end however the install ends (review 276 M1) */
+/* the entries this thread claimed: fg_end however the install ends (review 276 M1, H80-DLK-05) */
 struct FgClaims {
-    std::vector<const Entry *> v;
-    void end(bool ok) { for (const Entry *e : v) fg_end(e, ok); v.clear(); }
-    ~FgClaims() { end(false); }
+    alignas(tt::UnwindUndo) unsigned char undo_buf_[sizeof(tt::UnwindUndo)];
+    bool has_undo_ = false;
+    bool any_ = false;
+    pid_t tid_ = 0;
+    [[gnu::always_inline]] FgClaims()
+    {
+        if (tt_thread_has_teb()) {
+            new (undo_buf_) tt::UnwindUndo(nullptr, fg_claims_undo, /*at_end=*/true, /*record=*/false);
+            has_undo_ = true;
+        }
+    }
+    bool claim(const Entry *e)
+    {
+        size_t i = (size_t)(e - ENTRIES);
+        pid_t tid = tid_ ? tid_ : (pid_t)syscall(SYS_gettid);
+        tt::ScopedLock lk(ask_mu);
+        bool mine = __atomic_exchange_n(&dll_asked[i], ASK_FOREGROUND, __ATOMIC_ACQ_REL) != ASK_FOREGROUND;
+        if (mine) {
+            fg_busy[i] = true;
+            fg_tid[i] = tid;
+            tid_ = tid;
+            any_ = true;
+            if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->held((void *)(intptr_t)tid);
+        }
+        return mine;
+    }
+    void end(bool ok)
+    {
+        if (!any_) return;
+        tt::ScopedLock lk(ask_mu);
+        for (int i = 0; i < N_ENTRIES; i++) {
+            if (fg_busy[i] && fg_tid[i] == tid_) {
+                fg_busy[i] = false;
+                fg_ok[i] = ok;
+                fg_tid[i] = 0;
+            }
+        }
+        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->end();
+        any_ = false;
+        pthread_cond_broadcast(&ask_cv);
+    }
+    [[gnu::always_inline]] ~FgClaims()
+    {
+        end(false);
+        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->~UnwindUndo();
+    }
+    FgClaims(const FgClaims &) = delete;
+    FgClaims &operator=(const FgClaims &) = delete;
 };
 /* what the program is told about a runtime install: on stderr and, when it goes elsewhere (Steam's console), in
  * TITANIA_LOG too (PROTON_LOG=1), so that a failed load there says why (twice when stderr is that file: harmless) */
@@ -2453,8 +2500,8 @@ int entry_missing(const Entry *e, const std::string &what, int at_start, bool ba
         spawn_job(*e, p, n.c_str());
         return 0;
     }
-    if (!fg_claim(e)) return fg_result(e) ? 1 : 0;   /* asked before in this process: that install's result */
-    FgClaims claim; claim.v.push_back(e);
+    FgClaims claim;
+    if (!claim.claim(e)) return fg_result(e) ? 1 : 0;   /* asked before in this process: that install's result */
     if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();   /* installed here, not by a background job */
     /* a running background job (pending): the install waits for it in the window and shows its progress (wait_lock) */
     bool ok = recent_failure ? install_set({}, { { e, s.reason } }, {}, at_start) : install_set({ e }, {}, { what }, at_start);
@@ -2520,8 +2567,7 @@ int tt_redist_start(const char *const *names, int n, int at_start)
             if (!e || !for_this_arch(*e) || skip_probe(*e, at_start) || listed(e)) continue;
             State s = load_state(*e, p);
             if (s.state == "installed") continue;   /* its DLL elsewhere (Path): the loader's own search handles it */
-            if (!fg_claim(e)) { others.push_back(e); continue; }
-            claims.v.push_back(e);
+            if (!claims.claim(e)) { others.push_back(e); continue; }
             if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();
             if (s.state == "failed" && !retry_due(s, now)) failed.push_back({ e, s.reason });
             else { want.push_back(e); whats.push_back(asked_what(names[i])); }

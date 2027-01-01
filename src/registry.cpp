@@ -671,42 +671,59 @@ uint32_t pending_app_n = 0;
 uint32_t reg_lock_drops = 0;             /* LEAK-6: threads currently holding a transient Key* across a reg.lock drop */
 uint32_t deferred_free_n = 0;
 Key *deferred_free = nullptr;            /* intrusive list protected by watches_lock; freed under RegLock when reg_lock_drops == 0 */
+__thread tt::UnwindUndo *reg_drop_undo = nullptr;
+__thread uint32_t reg_drop_depth = 0;
+static void reg_drop_undo_fn(void *p)
+{
+    if (uintptr_t n = (uintptr_t)p) __atomic_sub_fetch(&reg_lock_drops, (uint32_t)n, __ATOMIC_ACQ_REL);
+}
+/* H80-DLK-02: never construct tt::UnwindUndo while holding reg.lock; RegLock/RegRdLock arm the
+ * at_end=true entry before acquiring reg.lock (when tt_nosuspend == 0) and RegDropGuard updates it. */
 struct RegDropGuard {
-    alignas(tt::UnwindUndo) unsigned char undo_buf_[sizeof(tt::UnwindUndo)];
-    bool has_undo_ = false;
     __attribute__((always_inline)) RegDropGuard()
     {
-        if (tt_thread_has_teb()) {
-            new (undo_buf_) tt::UnwindUndo(nullptr, [](void *p) {
-                if (p) __atomic_sub_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL);
-            }, /*at_end=*/true, /*record=*/false);
-            has_undo_ = true;
-        }
         tt_nosuspend_enter();
+        uint32_t d = ++reg_drop_depth;
         __atomic_add_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL);
-        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->held(&reg_lock_drops);
+        if (reg_drop_undo) reg_drop_undo->held((void *)(uintptr_t)d);
         tt_nosuspend_leave();
     }
     __attribute__((always_inline)) ~RegDropGuard()
     {
         tt_nosuspend_enter();
-        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->end();
+        uint32_t d = --reg_drop_depth;
+        if (reg_drop_undo) reg_drop_undo->held((void *)(uintptr_t)d);
         __atomic_sub_fetch(&reg_lock_drops, 1, __ATOMIC_ACQ_REL);
         tt_nosuspend_leave();
-        if (has_undo_) reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->~UnwindUndo();
     }
     RegDropGuard(const RegDropGuard &) = delete;
     RegDropGuard &operator=(const RegDropGuard &) = delete;
 };
 struct RegLock {
+    alignas(tt::UnwindUndo) unsigned char undo_buf_[sizeof(tt::UnwindUndo)];
+    bool has_undo_ = false;
     bool locked = true;
-    [[gnu::always_inline]] RegLock() { reg.lock.wrlock(); }
+    [[gnu::always_inline]] RegLock()
+    {
+        if (tt_nosuspend == 0 && tt_thread_has_teb() && !reg_drop_undo) {
+            new (undo_buf_) tt::UnwindUndo(nullptr, reg_drop_undo_fn, /*at_end=*/true, /*record=*/false);
+            reg_drop_undo = reinterpret_cast<tt::UnwindUndo *>(undo_buf_);
+            has_undo_ = true;
+        }
+        reg.lock.wrlock();
+    }
     [[gnu::always_inline]] void unlock()
     {
         if (locked) {
             if (__builtin_expect(__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE), 0)) drain_deferred_free();
             locked = false;
             reg.lock.wrunlock();
+            if (has_undo_) {
+                has_undo_ = false;
+                reg_drop_undo = nullptr;
+                reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->end();
+                reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->~UnwindUndo();
+            }
         }
     }
     [[gnu::always_inline]] ~RegLock() { unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
@@ -714,10 +731,20 @@ struct RegLock {
     RegLock &operator=(const RegLock &) = delete;
 };
 struct RegRdLock {
+    alignas(tt::UnwindUndo) unsigned char undo_buf_[sizeof(tt::UnwindUndo)];
+    bool has_undo_ = false;
     uint32_t stripe;
     bool wr = false;
     bool locked = true;
-    [[gnu::always_inline]] RegRdLock() : stripe(reg.lock.rdlock()) {}
+    [[gnu::always_inline]] RegRdLock()
+    {
+        if (tt_nosuspend == 0 && tt_thread_has_teb() && !reg_drop_undo) {
+            new (undo_buf_) tt::UnwindUndo(nullptr, reg_drop_undo_fn, /*at_end=*/true, /*record=*/false);
+            reg_drop_undo = reinterpret_cast<tt::UnwindUndo *>(undo_buf_);
+            has_undo_ = true;
+        }
+        stripe = reg.lock.rdlock();
+    }
     [[gnu::always_inline]] void unlock()
     {
         if (!locked) return;
@@ -725,6 +752,12 @@ struct RegRdLock {
         locked = false;
         if (wr) reg.lock.wrunlock();
         else reg.lock.rdunlock(stripe);
+        if (has_undo_) {
+            has_undo_ = false;
+            reg_drop_undo = nullptr;
+            reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->end();
+            reinterpret_cast<tt::UnwindUndo *>(undo_buf_)->~UnwindUndo();
+        }
     }
     [[gnu::always_inline]] ~RegRdLock()
     {
@@ -5734,6 +5767,7 @@ struct Str {
     u16 big;
     const char16_t *s = nullptr;         /* nullptr: no string was given */
     bool ok = true;
+    LONG err = 0;
     explicit Str(LPCWSTR p)
     {
         if (!p) return;
@@ -5742,18 +5776,20 @@ struct Str {
         /* a word at a time: two or four characters in one page */
         const size_t per = sizeof(size_t) / 2, ones = ~(size_t)0 / 0xFFFF;
         for (size_t v; i + per <= sizeof buf / sizeof *buf && ((uintptr_t)(p + i) & 4095) <= 4096 - sizeof v; i += per) {
-            if (!peek_word(p + i, &v)) { ok = false; return; }
+            if (!peek_word(p + i, &v)) { ok = false; err = ERROR_NOACCESS; return; }
             memcpy(buf + i, &v, sizeof v);
             if ((v - ones) & ~v & (ones << 15)) { s = buf; return; }   /* one of them is the end */
         }
         for (; i < sizeof buf / sizeof *buf; i++) {
-            if (!tt_peek_u16(p + i, &c)) { ok = false; return; }
+            if (!tt_peek_u16(p + i, &c)) { ok = false; err = ERROR_NOACCESS; return; }
             if (!(buf[i] = (char16_t)c)) { s = buf; return; }
         }
+        if (!tt::try_str_reserve(big, sizeof buf / sizeof *buf)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
         big.assign(buf, sizeof buf / sizeof *buf);
         for (size_t i = big.size();; i++) {
-            if (!tt_peek_u16(p + i, &c)) { ok = false; return; }
+            if (!tt_peek_u16(p + i, &c)) { ok = false; err = ERROR_NOACCESS; return; }
             if (!c) break;
+            if (!tt::try_str_reserve(big, big.size() + 1u)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
             big += (char16_t)c;
         }
         s = big.c_str();
@@ -5771,6 +5807,7 @@ struct StrA {
     u16 big;
     const char16_t *s = nullptr;         /* nullptr: no string was given */
     bool ok = true;
+    LONG err = 0;
     explicit StrA(LPCSTR p)
     {
         if (!p) return;
@@ -5780,18 +5817,20 @@ struct StrA {
         bool ascii = true;
         uint8_t b = 0;
         for (; len < sizeof abuf - 1; len++) {
-            if (!tt_peek_u8(p + len, &b)) { ok = false; return; }
+            if (!tt_peek_u8(p + len, &b)) { ok = false; err = ERROR_NOACCESS; return; }
             abuf[len] = (char)b;
             if (!b) break;
             if (b >= 0x80) ascii = false;
         }
         const char *src = abuf;
         if (len == sizeof abuf - 1) {
+            if (!tt::try_str_reserve(abig, len)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
             abig.assign(abuf, len);
             for (;;) {
-                if (!tt_peek_u8(p + len, &b)) { ok = false; return; }
+                if (!tt_peek_u8(p + len, &b)) { ok = false; err = ERROR_NOACCESS; return; }
                 if (!b) break;
                 if (b >= 0x80) ascii = false;
+                if (!tt::try_str_reserve(abig, abig.size() + 1u)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
                 abig.push_back((char)b);
                 len++;
             }
@@ -5803,16 +5842,17 @@ struct StrA {
                 s = buf;
                 return;
             }
-            big.resize(len);
+            if (!tt::try_str_reset_resize(big, len)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
             for (size_t i = 0; i < len; i++) big[i] = (char16_t)(unsigned char)src[i];
             s = big.c_str();
             return;
         }
+        if (len > (size_t)(INT_MAX - 1)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
         int n = tt_acp_to_utf16(src, (int)len + 1, (WCHAR *)buf, (int)(sizeof buf / sizeof *buf));
         if (n > 0) { s = buf; return; }
         int need = tt_acp_to_utf16(src, (int)len, nullptr, 0);
         if (need > 0) {
-            big.resize((size_t)need);
+            if (!tt::try_str_reset_resize(big, (size_t)need)) { ok = false; err = ERROR_NOT_ENOUGH_MEMORY; return; }
             tt_acp_to_utf16(src, (int)len, (WCHAR *)&big[0], need);
         }
         s = big.c_str();
@@ -9683,7 +9723,7 @@ static WINAPI __attribute__((noinline, cold)) void diag_reg_fail_w(const char *k
 static LONG reflection_key(HANDLE k);
 static WINAPI __attribute__((noinline)) LONG reg_open_key_ex_w_ms(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out, const void *ra)
 {
-    Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out));
+    Str ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL_ARGS(out_ok(out));
     if (opt & ~0x1Fu) {
         if (LONG e = reflection_key(k)) return e;
         *out = nullptr;
@@ -9701,7 +9741,7 @@ static WINAPI TT_NOSP __attribute__((noipa)) LONG tt_RegOpenKeyExW(HANDLE k, LPC
 }
 static WINAPI __attribute__((noinline)) LONG reg_open_key_ex_a_ms(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out, const void *ra)
 {
-    StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out));
+    StrA ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL_ARGS(out_ok(out));
     if (opt & ~0x1Fu) {
         if (LONG e = reflection_key(k)) return e;
         *out = nullptr;
@@ -9801,16 +9841,16 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     return r;
 }
 static WINAPI __attribute__((noinline)) LONG reg_create_key_ex_w_ms(HANDLE k, LPCWSTR sub, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp, true); }
+{ Str ssub(sub), c(cls); if (ssub.err) return ssub.err; if (c.err) return c.err; TT_REG_CALL_ARGS(sa_ok(sa) && out_ok(out) && out_ok(disp)); u16 cu; if (c.s && c.s != c.big.c_str()) { size_t n = tt_wcslen((LPCWSTR)c.s); if (!tt::try_str_reserve(cu, n)) return ERROR_NOT_ENOUGH_MEMORY; cu.assign(c.s, n); } return create_key_sa(k, ssub.s, c.s == c.big.c_str() ? c.big : cu, opt, sam, sa, out, disp, true); }
 static WINAPI TT_NOSP LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 { if (r) return ERROR_INVALID_PARAMETER; if (!out || !sub) return 1010 /* ERROR_BADKEY */; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; return reg_create_key_ex_w_ms(k, sub, cls, opt, sam, sa, out, disp); }
 static WINAPI __attribute__((noinline)) LONG reg_create_key_ex_a_ms(HANDLE k, LPCSTR sub, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ StrA ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); return create_key_sa(k, ssub.s, c.s ? u16(c.s) : u16(), opt, sam, sa, out, disp, true); }
+{ StrA ssub(sub), c(cls); if (ssub.err) return ssub.err; if (c.err) return c.err; TT_REG_CALL_ARGS(sa_ok(sa) && out_ok(out) && out_ok(disp)); u16 cu; if (c.s && c.s != c.big.c_str()) { size_t n = tt_wcslen((LPCWSTR)c.s); if (!tt::try_str_reserve(cu, n)) return ERROR_NOT_ENOUGH_MEMORY; cu.assign(c.s, n); } return create_key_sa(k, ssub.s, c.s == c.big.c_str() ? c.big : cu, opt, sam, sa, out, disp, true); }
 static WINAPI TT_NOSP LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 { if (r) return ERROR_INVALID_PARAMETER; if (!out || !sub) return 1010; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; return reg_create_key_ex_a_ms(k, sub, cls, opt, sam, sa, out, disp); }
-static WINAPI __attribute__((noinline)) LONG reg_create_key_w_ms(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
+static WINAPI __attribute__((noinline)) LONG reg_create_key_w_ms(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL_ARGS(out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
 static WINAPI TT_NOSP LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { return reg_create_key_w_ms(k, sub, out); }
-static WINAPI __attribute__((noinline)) LONG reg_create_key_a_ms(HANDLE k, LPCSTR sub, HANDLE *out) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000); }
+static WINAPI __attribute__((noinline)) LONG reg_create_key_a_ms(HANDLE k, LPCSTR sub, HANDLE *out) { StrA ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL_ARGS(out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000); }
 static WINAPI TT_NOSP LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { return reg_create_key_a_ms(k, sub, out); }
 static WINAPI __attribute__((noinline)) LONG close_key_ms(HANDLE k)
 {
@@ -9989,7 +10029,7 @@ static WINAPI TT_NOSP __attribute__((noinline)) bool reg_query_value_fast(bool a
 }
 static WINAPI __attribute__((noinline)) LONG reg_query_value_ex_w_ms(HANDLE k, LPCWSTR n, DWORD *t, BYTE *d, DWORD *l, const void *ra)
 {
-    Str sn(n); TT_REG_CALL_ARGS(sn.ok);
+    Str sn(n); if (sn.err) return sn.err; TT_REG_CALL;
     LONG r = query_value(k, sn.s, t, d, l, false);
     if (__builtin_expect(tt_debug && r != ERROR_SUCCESS && r != ERROR_MORE_DATA, 0))
         diag_reg_fail_w("reg-val", sn.s, r, ra);
@@ -10025,7 +10065,7 @@ static WINAPI TT_NOSP __attribute__((noipa)) LONG tt_RegQueryValueExW(HANDLE k, 
 }
 static WINAPI __attribute__((noinline)) LONG reg_query_value_ex_a_ms(HANDLE k, LPCSTR n, DWORD *t, BYTE *d, DWORD *l, const void *ra)
 {
-    StrA sn(n); TT_REG_CALL_ARGS(sn.ok);
+    StrA sn(n); if (sn.err) return sn.err; TT_REG_CALL;
     LONG r = query_value(k, sn.s, t, d, l, true);
     if (__builtin_expect(tt_debug && r != ERROR_SUCCESS && r != ERROR_MORE_DATA, 0))
         diag_reg_fail_w("reg-val", sn.s, r, ra);
@@ -10087,19 +10127,19 @@ static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l,
     return r;
 }
 static WINAPI __attribute__((noinline)) LONG reg_query_value_w_ms(HANDLE k, LPCWSTR sub, LPWSTR d, LONG *l)
-{ Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); return query_default_value(k, ssub.s, d, l, false); }
+{ Str ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL_ARGS(out_ok(l)); return query_default_value(k, ssub.s, d, l, false); }
 static WINAPI TT_NOSP LONG tt_RegQueryValueW(HANDLE k, LPCWSTR sub, LPWSTR d, LONG *l)
 { return reg_query_value_w_ms(k, sub, d, l); }
 static WINAPI __attribute__((noinline)) LONG reg_query_value_a_ms(HANDLE k, LPCSTR sub, LPSTR d, LONG *l)
-{ StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); return query_default_value(k, ssub.s, d, l, true); }
+{ StrA ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL_ARGS(out_ok(l)); return query_default_value(k, ssub.s, d, l, true); }
 static WINAPI TT_NOSP LONG tt_RegQueryValueA(HANDLE k, LPCSTR sub, LPSTR d, LONG *l)
 { return reg_query_value_a_ms(k, sub, d, l); }
 static WINAPI __attribute__((noinline)) LONG reg_get_value_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
-{ Str ssub(sub); Str sv(v); TT_REG_CALL_ARGS(ssub.ok && sv.ok && out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, false); }
+{ Str ssub(sub); Str sv(v); if (ssub.err) return ssub.err; if (sv.err) return sv.err; TT_REG_CALL_ARGS(out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, false); }
 static WINAPI TT_NOSP LONG tt_RegGetValueW(HANDLE k, LPCWSTR sub, LPCWSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
 { return reg_get_value_w_ms(k, sub, v, f, t, d, l); }
 static WINAPI __attribute__((noinline)) LONG reg_get_value_a_ms(HANDLE k, LPCSTR sub, LPCSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
-{ StrA ssub(sub), sv(v); TT_REG_CALL_ARGS(ssub.ok && sv.ok && out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, true); }
+{ StrA ssub(sub), sv(v); if (ssub.err) return ssub.err; if (sv.err) return sv.err; TT_REG_CALL_ARGS(out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, true); }
 static WINAPI TT_NOSP LONG tt_RegGetValueA(HANDLE k, LPCSTR sub, LPCSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
 { return reg_get_value_a_ms(k, sub, v, f, t, d, l); }
 LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *data, DWORD len)   /* NtSetValueKey */
@@ -10108,17 +10148,17 @@ LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *d
     return set_value(k, (const char16_t *)name, type, (const BYTE *)data, len, false);
 }
 static WINAPI __attribute__((noinline)) LONG reg_set_value_ex_w_ms(HANDLE k, LPCWSTR n, DWORD t, const BYTE *d, DWORD l)
-{ Str sn(n); TT_REG_CALL_ARGS(sn.ok); return set_value_sz(k, sn.s, t, d, l, false); }
+{ Str sn(n); if (sn.err) return sn.err; TT_REG_CALL; return set_value_sz(k, sn.s, t, d, l, false); }
 static WINAPI TT_NOSP __attribute__((noipa)) LONG tt_RegSetValueExW(HANDLE k, LPCWSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l)
 { if (r) return ERROR_INVALID_PARAMETER; return reg_set_value_ex_w_ms(k, n, t, d, l); }
 static WINAPI __attribute__((noinline)) LONG reg_set_value_ex_a_ms(HANDLE k, LPCSTR n, DWORD t, const BYTE *d, DWORD l)
-{ StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return set_value_sz(k, sn.s, t, d, l, true); }
+{ StrA sn(n); if (sn.err) return sn.err; TT_REG_CALL; return set_value_sz(k, sn.s, t, d, l, true); }
 static WINAPI TT_NOSP __attribute__((noipa)) LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l)
 { if (r) return ERROR_INVALID_PARAMETER; return reg_set_value_ex_a_ms(k, n, t, d, l); }
 /* RegSetValue: the default value of a subkey (created if needed), REG_SZ only; the length is the string's */
 static WINAPI __attribute__((noinline)) LONG reg_set_value_w_ms(HANDLE k, LPCWSTR sub, DWORD t, LPCWSTR d)
 {
-    Str ssub(sub), sd(d); TT_REG_CALL_ARGS(ssub.ok && sd.ok);
+    Str ssub(sub), sd(d); if (ssub.err) return ssub.err; if (sd.err) return sd.err; TT_REG_CALL;
     if (t != REG_SZ || !d) return ERROR_INVALID_PARAMETER;
     HANDLE h; LONG r = open_key(k, ssub.s, true, &h, nullptr, false, KEY_SET); if (r) return r;
     tt::Ref ko = tt::handle(h, TT_OBJ_KEY);
@@ -10145,7 +10185,7 @@ static WINAPI TT_NOSP LONG tt_RegSetValueA(HANDLE k, LPCSTR sub, DWORD t, LPCSTR
 { (void)l; return reg_set_value_a_ms(k, sub, t, d); }
 static WINAPI __attribute__((noinline)) LONG reg_set_key_value_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR n, DWORD t, const void *d, DWORD l)
 {
-    Str ssub(sub); Str sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok);
+    Str ssub(sub); Str sn(n); if (ssub.err) return ssub.err; if (sn.err) return sn.err; TT_REG_CALL;
     HANDLE h = k; tt::Ref ko;
     if (sub && *sub) { LONG r = open_key(k, ssub.s, true, &h, nullptr, false, KEY_SET); if (r) return r; ko = tt::handle(h, TT_OBJ_KEY); }
     LONG r = set_value_sz(h, sn.s, t, (const BYTE *)d, l, false);
@@ -10156,7 +10196,7 @@ static WINAPI TT_NOSP LONG tt_RegSetKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n, 
 { return reg_set_key_value_w_ms(k, sub, n, t, d, l); }
 static WINAPI __attribute__((noinline)) LONG reg_delete_value_w_ms(HANDLE k, LPCWSTR n)
 {
-    Str sn(n); TT_REG_CALL_ARGS(sn.ok);
+    Str sn(n); if (sn.err) return sn.err; TT_REG_CALL;
     RegLock l;
     Cr cr;
     DWORD h_acc = 0;
@@ -10189,11 +10229,11 @@ static WINAPI __attribute__((noinline)) LONG reg_delete_value_w_ms(HANDLE k, LPC
     notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
 static WINAPI TT_NOSP LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n) { return reg_delete_value_w_ms(k, n); }
-static WINAPI __attribute__((noinline)) LONG reg_delete_value_a_ms(HANDLE k, LPCSTR n) { StrA sn(n); TT_REG_CALL_ARGS(sn.ok); return reg_delete_value_w_ms(k, (LPCWSTR)sn.s); }
+static WINAPI __attribute__((noinline)) LONG reg_delete_value_a_ms(HANDLE k, LPCSTR n) { StrA sn(n); if (sn.err) return sn.err; TT_REG_CALL; return reg_delete_value_w_ms(k, (LPCWSTR)sn.s); }
 static WINAPI TT_NOSP LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { return reg_delete_value_a_ms(k, n); }
 static WINAPI __attribute__((noinline)) LONG reg_set_key_value_a_ms(HANDLE k, LPCSTR sub, LPCSTR n, DWORD t, const void *d, DWORD l)
 {
-    StrA ssub(sub), sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok);
+    StrA ssub(sub), sn(n); if (ssub.err) return ssub.err; if (sn.err) return sn.err; TT_REG_CALL;
     HANDLE h = k; tt::Ref ko;
     if (ssub.s && *ssub.s) { LONG r = open_key(k, ssub.s, true, &h, nullptr, false, KEY_SET); if (r) return r; ko = tt::handle(h, TT_OBJ_KEY); }
     LONG r = set_value_sz(h, sn.s, t, (const BYTE *)d, l, true);
@@ -10203,12 +10243,12 @@ static WINAPI __attribute__((noinline)) LONG reg_set_key_value_a_ms(HANDLE k, LP
 static WINAPI TT_NOSP LONG tt_RegSetKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n, DWORD t, const void *d, DWORD l)
 { return reg_set_key_value_a_ms(k, sub, n, t, d, l); }
 static WINAPI __attribute__((noinline)) LONG reg_delete_key_value_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR n)
-{ Str ssub(sub), sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok); HANDLE h; LONG r = open_key(k, ssub.s, false, &h, nullptr, false, KEY_SET); if (r) return r; tt::Ref ko = tt::handle(h, TT_OBJ_KEY); r = reg_delete_value_w_ms(h, n); if (ko) tt_handle_close_if(h, ko.get()); return r; }
+{ Str ssub(sub), sn(n); if (ssub.err) return ssub.err; if (sn.err) return sn.err; TT_REG_CALL; HANDLE h; LONG r = open_key(k, ssub.s, false, &h, nullptr, false, KEY_SET); if (r) return r; tt::Ref ko = tt::handle(h, TT_OBJ_KEY); r = reg_delete_value_w_ms(h, n); if (ko) tt_handle_close_if(h, ko.get()); return r; }
 static WINAPI TT_NOSP LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n) { return reg_delete_key_value_w_ms(k, sub, n); }
-static WINAPI __attribute__((noinline)) LONG reg_delete_key_value_a_ms(HANDLE k, LPCSTR sub, LPCSTR n) { StrA ssub(sub), sn(n); TT_REG_CALL_ARGS(ssub.ok && sn.ok); return reg_delete_key_value_w_ms(k, (LPCWSTR)ssub.s, (LPCWSTR)sn.s); }
+static WINAPI __attribute__((noinline)) LONG reg_delete_key_value_a_ms(HANDLE k, LPCSTR sub, LPCSTR n) { StrA ssub(sub), sn(n); if (ssub.err) return ssub.err; if (sn.err) return sn.err; TT_REG_CALL; return reg_delete_key_value_w_ms(k, (LPCWSTR)ssub.s, (LPCWSTR)sn.s); }
 static WINAPI TT_NOSP LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { return reg_delete_key_value_a_ms(k, sub, n); }
-static WINAPI __attribute__((noinline)) LONG reg_delete_key_w_ms(HANDLE k, LPCWSTR sub, bool tree, DWORD sam) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return delete_key(k, ssub.s, tree, sam); }
-static WINAPI __attribute__((noinline)) LONG reg_delete_key_a_ms(HANDLE k, LPCSTR sub, bool tree, DWORD sam) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return delete_key(k, ssub.s, tree, sam); }
+static WINAPI __attribute__((noinline)) LONG reg_delete_key_w_ms(HANDLE k, LPCWSTR sub, bool tree, DWORD sam) { Str ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL; return delete_key(k, ssub.s, tree, sam); }
+static WINAPI __attribute__((noinline)) LONG reg_delete_key_a_ms(HANDLE k, LPCSTR sub, bool tree, DWORD sam) { StrA ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL; return delete_key(k, ssub.s, tree, sam); }
 static WINAPI TT_NOSP LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { if (!sub) return ERROR_INVALID_PARAMETER; return reg_delete_key_w_ms(k, sub, false, 0); }
 static WINAPI TT_NOSP LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { if (!sub) return ERROR_INVALID_PARAMETER; return reg_delete_key_a_ms(k, sub, false, 0); }
 static WINAPI TT_NOSP __attribute__((noipa)) LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { if (r || !sub) return ERROR_INVALID_PARAMETER; return reg_delete_key_w_ms(k, sub, false, sam); }
@@ -10610,38 +10650,38 @@ static WINAPI TT_NOSP LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 }
 
 /* whole trees and hive files */
-static WINAPI __attribute__((noinline)) LONG reg_copy_tree_w_ms(HANDLE s, LPCWSTR sub, HANDLE d) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
+static WINAPI __attribute__((noinline)) LONG reg_copy_tree_w_ms(HANDLE s, LPCWSTR sub, HANDLE d) { Str ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL; return copy_tree(s, ssub.s, d); }
 static WINAPI TT_NOSP LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { return reg_copy_tree_w_ms(s, sub, d); }
-static WINAPI __attribute__((noinline)) LONG reg_copy_tree_a_ms(HANDLE s, LPCSTR sub, HANDLE d) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
+static WINAPI __attribute__((noinline)) LONG reg_copy_tree_a_ms(HANDLE s, LPCSTR sub, HANDLE d) { StrA ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL; return copy_tree(s, ssub.s, d); }
 static WINAPI TT_NOSP LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { return reg_copy_tree_a_ms(s, sub, d); }
-static WINAPI __attribute__((noinline)) LONG reg_rename_key_ms(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); TT_REG_CALL_ARGS(ssub.ok && sto.ok); LONG e = rename_key(k, ssub.s, sto.s); return e == ERROR_ALREADY_EXISTS ? ERROR_ACCESS_DENIED : e; }
+static WINAPI __attribute__((noinline)) LONG reg_rename_key_ms(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); if (ssub.err) return ssub.err; if (sto.err) return sto.err; TT_REG_CALL; LONG e = rename_key(k, ssub.s, sto.s); return e == ERROR_ALREADY_EXISTS ? ERROR_ACCESS_DENIED : e; }
 static WINAPI TT_NOSP LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { return reg_rename_key_ms(k, sub, to); }
-static WINAPI __attribute__((noinline)) LONG reg_save_key_ex_w_ms(HANDLE k, LPCWSTR file, void *sa, DWORD flags) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa, flags); }
-static WINAPI __attribute__((noinline)) LONG reg_save_key_ex_a_ms(HANDLE k, LPCSTR file, void *sa, DWORD flags) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return save_key(k, sfile.s, sa, flags); }
+static WINAPI __attribute__((noinline)) LONG reg_save_key_ex_w_ms(HANDLE k, LPCWSTR file, void *sa, DWORD flags) { Str sfile(file); if (sfile.err) return sfile.err; TT_REG_CALL; return save_key(k, sfile.s, sa, flags); }
+static WINAPI __attribute__((noinline)) LONG reg_save_key_ex_a_ms(HANDLE k, LPCSTR file, void *sa, DWORD flags) { StrA sfile(file); if (sfile.err) return sfile.err; TT_REG_CALL; return save_key(k, sfile.s, sa, flags); }
 static WINAPI TT_NOSP LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { return reg_save_key_ex_w_ms(k, file, sa, 1); }
 static WINAPI TT_NOSP LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { return reg_save_key_ex_a_ms(k, file, sa, 1); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
 static WINAPI TT_NOSP LONG tt_RegSaveKeyExW(HANDLE k, LPCWSTR file, void *sa, DWORD flags) { return reg_save_key_ex_w_ms(k, file, sa, flags); }
 static WINAPI TT_NOSP LONG tt_RegSaveKeyExA(HANDLE k, LPCSTR file, void *sa, DWORD flags) { return reg_save_key_ex_a_ms(k, file, sa, flags); }
-static WINAPI __attribute__((noinline)) LONG reg_restore_key_w_ms(HANDLE k, LPCWSTR file, DWORD flags) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
+static WINAPI __attribute__((noinline)) LONG reg_restore_key_w_ms(HANDLE k, LPCWSTR file, DWORD flags) { Str sfile(file); if (sfile.err) return sfile.err; TT_REG_CALL; return restore_key(k, sfile.s, flags); }
 static WINAPI TT_NOSP LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { return reg_restore_key_w_ms(k, file, flags); }
-static WINAPI __attribute__((noinline)) LONG reg_restore_key_a_ms(HANDLE k, LPCSTR file, DWORD flags) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok); return restore_key(k, sfile.s, flags); }
+static WINAPI __attribute__((noinline)) LONG reg_restore_key_a_ms(HANDLE k, LPCSTR file, DWORD flags) { StrA sfile(file); if (sfile.err) return sfile.err; TT_REG_CALL; return restore_key(k, sfile.s, flags); }
 static WINAPI TT_NOSP LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { return reg_restore_key_a_ms(k, file, flags); }
-static WINAPI __attribute__((noinline)) LONG reg_load_key_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR file) { Str ssub(sub); Str sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }
+static WINAPI __attribute__((noinline)) LONG reg_load_key_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR file) { Str ssub(sub); Str sfile(file); if (ssub.err) return ssub.err; if (sfile.err) return sfile.err; TT_REG_CALL; return load_key(k, ssub.s, sfile.s); }
 static WINAPI TT_NOSP LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { return reg_load_key_w_ms(k, sub, file); }
-static WINAPI __attribute__((noinline)) LONG reg_load_key_a_ms(HANDLE k, LPCSTR sub, LPCSTR file) { StrA ssub(sub), sfile(file); TT_REG_CALL_ARGS(ssub.ok && sfile.ok); return load_key(k, ssub.s, sfile.s); }
+static WINAPI __attribute__((noinline)) LONG reg_load_key_a_ms(HANDLE k, LPCSTR sub, LPCSTR file) { StrA ssub(sub), sfile(file); if (ssub.err) return ssub.err; if (sfile.err) return sfile.err; TT_REG_CALL; return load_key(k, ssub.s, sfile.s); }
 static WINAPI TT_NOSP LONG tt_RegLoadKeyA(HANDLE k, LPCSTR sub, LPCSTR file) { return reg_load_key_a_ms(k, sub, file); }
-static WINAPI __attribute__((noinline)) LONG reg_unload_key_w_ms(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
+static WINAPI __attribute__((noinline)) LONG reg_unload_key_w_ms(HANDLE k, LPCWSTR sub) { Str ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL; return unload_key(k, ssub.s); }
 static WINAPI TT_NOSP LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { return reg_unload_key_w_ms(k, sub); }
-static WINAPI __attribute__((noinline)) LONG reg_unload_key_a_ms(HANDLE k, LPCSTR sub) { StrA ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return unload_key(k, ssub.s); }
+static WINAPI __attribute__((noinline)) LONG reg_unload_key_a_ms(HANDLE k, LPCSTR sub) { StrA ssub(sub); if (ssub.err) return ssub.err; TT_REG_CALL; return unload_key(k, ssub.s); }
 static WINAPI TT_NOSP LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { return reg_unload_key_a_ms(k, sub); }
-static WINAPI __attribute__((noinline)) LONG reg_load_app_key_w_ms(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); HANDLE h = nullptr; tt::Ref ho; LONG r = load_app_key(sfile.s, &h, sam, opt, res, &ho); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r && ho) tt_handle_close_if(h, ho.get()); return ERROR_NOACCESS; } return r; }
+static WINAPI __attribute__((noinline)) LONG reg_load_app_key_w_ms(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { Str sfile(file); if (sfile.err) return sfile.err; TT_REG_CALL_ARGS(out_ok(out)); HANDLE h = nullptr; tt::Ref ho; LONG r = load_app_key(sfile.s, &h, sam, opt, res, &ho); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r && ho) tt_handle_close_if(h, ho.get()); return ERROR_NOACCESS; } return r; }
 static WINAPI TT_NOSP LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { if (!out) return ERROR_INVALID_PARAMETER; return reg_load_app_key_w_ms(file, out, sam, opt, res); }
-static WINAPI __attribute__((noinline)) LONG reg_load_app_key_a_ms(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); TT_REG_CALL_ARGS(sfile.ok && out_ok(out)); HANDLE h = nullptr; tt::Ref ho; LONG r = load_app_key(sfile.s, &h, sam, opt, res, &ho); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r && ho) tt_handle_close_if(h, ho.get()); return ERROR_NOACCESS; } return r; }
+static WINAPI __attribute__((noinline)) LONG reg_load_app_key_a_ms(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { StrA sfile(file); if (sfile.err) return sfile.err; TT_REG_CALL_ARGS(out_ok(out)); HANDLE h = nullptr; tt::Ref ho; LONG r = load_app_key(sfile.s, &h, sam, opt, res, &ho); if (!tt_poke_copy(out, &h, sizeof h)) { if (!r && ho) tt_handle_close_if(h, ho.get()); return ERROR_NOACCESS; } return r; }
 static WINAPI TT_NOSP LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { if (!out) return ERROR_INVALID_PARAMETER; return reg_load_app_key_a_ms(file, out, sam, opt, res); }
-static WINAPI __attribute__((noinline)) LONG reg_replace_key_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { Str ssub(sub); Str snf(nf); Str sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
+static WINAPI __attribute__((noinline)) LONG reg_replace_key_w_ms(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { Str ssub(sub); Str snf(nf); Str sof(of); if (ssub.err) return ssub.err; if (snf.err) return snf.err; if (sof.err) return sof.err; TT_REG_CALL; return replace_key(k, ssub.s, snf.s, sof.s); }
 static WINAPI TT_NOSP LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { return reg_replace_key_w_ms(k, sub, nf, of); }
-static WINAPI __attribute__((noinline)) LONG reg_replace_key_a_ms(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of) { StrA ssub(sub), snf(nf), sof(of); TT_REG_CALL_ARGS(ssub.ok && snf.ok && sof.ok); return replace_key(k, ssub.s, snf.s, sof.s); }
+static WINAPI __attribute__((noinline)) LONG reg_replace_key_a_ms(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of) { StrA ssub(sub), snf(nf), sof(of); if (ssub.err) return ssub.err; if (snf.err) return snf.err; if (sof.err) return sof.err; TT_REG_CALL; return replace_key(k, ssub.s, snf.s, sof.s); }
 static WINAPI TT_NOSP LONG tt_RegReplaceKeyA(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of) { return reg_replace_key_a_ms(k, sub, nf, of); }
 
 /* RegQueryMultipleValues: the values one after the other in the buffer; ERROR_MORE_DATA and the
@@ -10671,15 +10711,16 @@ static WINAPI __attribute__((noinline)) LONG query_multiple(HANDLE h, V *list, D
         if (ent.name) {
             if constexpr (std::is_same_v<V, VALENTW_>) {
                 Str s(ent.name);
-                if (!s.ok) return ERROR_NOACCESS;
-                wname = s.s;
+                if (s.err) return s.err;
+                size_t wl = tt_wcslen((LPCWSTR)s.s);
+                if (!tt::try_str_reserve(wname, wl)) return ERROR_NOT_ENOUGH_MEMORY;
+                wname.assign(s.s, wl);
             } else {
-                std::string s;
-                for (uint8_t c; ; s += (char)c) {
-                    if (!tt_peek_u8(ent.name + s.size(), &c)) return ERROR_NOACCESS;
-                    if (!c) break;
-                }
-                wname = from_a(s.c_str());
+                StrA s(ent.name);
+                if (s.err) return s.err;
+                size_t wl = tt_wcslen((LPCWSTR)s.s);
+                if (!tt::try_str_reserve(wname, wl)) return ERROR_NOT_ENOUGH_MEMORY;
+                wname.assign(s.s, wl);
             }
         }
         const char16_t *name = wname.c_str();
@@ -10724,7 +10765,7 @@ static WINAPI TT_NOSP LONG tt_RegQueryMultipleValuesA(HANDLE k, VALENTA_ *list, 
 { TT_REG_CALL_ARGS(out_ok(total)); return query_multiple(k, list, n, (BYTE *)buf, total, true); }
 
 static WINAPI __attribute__((noinline)) LONG reg_load_mui_string_w_ms(HANDLE k, LPCWSTR value, LPWSTR buf, DWORD bytes, DWORD *needed, DWORD flags, LPCWSTR dir)
-{ Str svalue(value); Str sdir(dir); TT_REG_CALL_ARGS(svalue.ok && out_ok(needed) && sdir.ok); return load_mui_string(k, svalue.s, buf, bytes, needed, flags, sdir.s); }
+{ Str svalue(value); Str sdir(dir); if (svalue.err) return svalue.err; if (sdir.err) return sdir.err; TT_REG_CALL_ARGS(out_ok(needed)); return load_mui_string(k, svalue.s, buf, bytes, needed, flags, sdir.s); }
 static WINAPI TT_NOSP LONG tt_RegLoadMUIStringW(HANDLE k, LPCWSTR value, LPWSTR buf, DWORD bytes, DWORD *needed, DWORD flags, LPCWSTR dir)
 { return reg_load_mui_string_w_ms(k, value, buf, bytes, needed, flags, dir); }
 /* not supported on Windows either */
@@ -10735,7 +10776,7 @@ static LONG reflection_key(HANDLE k);
 /* the local machine only: no name, or this computer's name (with or without "\\") */
 static WINAPI __attribute__((noinline)) LONG reg_connect_registry_w_ms(LPCWSTR machine, HANDLE k, HANDLE *out)
 {
-    Str m16(machine); TT_REG_CALL_ARGS(m16.ok && out_ok(out));
+    Str m16(machine); if (m16.err) return m16.err; TT_REG_CALL_ARGS(out_ok(out));
     HANDLE p = predefined(k);
     if (p != HKEY_LOCAL_MACHINE && p != HKEY_USERS && p != HKEY_PERFORMANCE_DATA) return ERROR_INVALID_HANDLE;
     if (!out) return ERROR_INVALID_PARAMETER;
@@ -10754,7 +10795,7 @@ static WINAPI __attribute__((noinline)) LONG reg_connect_registry_w_ms(LPCWSTR m
 }
 static WINAPI TT_NOSP LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out)
 { return reg_connect_registry_w_ms(machine, k, out); }
-static WINAPI __attribute__((noinline)) LONG reg_connect_registry_a_ms(LPCSTR machine, HANDLE k, HANDLE *out) { StrA m(machine); TT_REG_CALL_ARGS(m.ok && out_ok(out)); return reg_connect_registry_w_ms((LPCWSTR)m.s, k, out); }
+static WINAPI __attribute__((noinline)) LONG reg_connect_registry_a_ms(LPCSTR machine, HANDLE k, HANDLE *out) { StrA m(machine); if (m.err) return m.err; TT_REG_CALL_ARGS(out_ok(out)); return reg_connect_registry_w_ms((LPCWSTR)m.s, k, out); }
 static WINAPI TT_NOSP LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out) { return reg_connect_registry_a_ms(machine, k, out); }
 /* HKCU\Software\Classes: the user's part of HKCR */
 static WINAPI __attribute__((noinline)) LONG reg_open_user_classes_root_ms(HANDLE token, DWORD sam, HANDLE *out)

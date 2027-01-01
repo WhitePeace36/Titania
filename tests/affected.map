@@ -30115,3 +30115,14 @@ src/dshow_classes.cpp                  ^test_h80_p1_wsi1_1440\b
 src/dcomp.cpp                          ^test_h80_p1_wsi1_1440\b
 src/user32_display.cpp                 ^test_h80_p1_wsi1_1440\b
 tests/test_h80_p1_wsi1_1440.c          ^test_h80_p1_wsi1_1440\b
+src/shobj.cpp                          ^test_h80_p1_dlk_1440\b
+src/file_map.cpp                       ^test_h80_p1_dlk_1440\b
+src/registry.cpp                       ^test_h80_p1_dlk_1440\b
+src/msi_package.cpp                    ^test_h80_p1_dlk_1440\b
+src/activeds.cpp                       ^test_h80_p1_dlk_1440\b
+src/atl.cpp                            ^test_h80_p1_dlk_1440\b
+src/avifil32.cpp                       ^test_h80_p1_dlk_1440\b
+src/snmp_net_ext.cpp                   ^test_h80_p1_dlk_1440\b
+src/mfdxgi.cpp                         ^test_h80_p1_dlk_1440\b
+src/redist.cpp                         ^test_h80_p1_dlk_1440\b
+tests/test_h80_p1_dlk_1440.c           ^test_h80_p1_dlk_1440\b

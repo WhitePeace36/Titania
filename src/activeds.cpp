@@ -15,6 +15,7 @@
 #include "util/guest_probe.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/unwind_undo.h"
 #include "util/call_refs.h"
 #include "util/wipe.h"
@@ -120,17 +121,21 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     }
     ~ADsSecurityDescriptorObj() {
         unpublish();
-        tt::ComBoxNode<IDispatch_ads> *d = nullptr, *s = nullptr;
-        {
-            tt::ScopedLock lk(mu_);
-            d = dacl_; dacl_ = nullptr;
-            s = sacl_; sacl_ = nullptr;
-        }
         pthread_mutex_destroy(&mu_);
-        tt::UnwindUndo s_u(s, release_acl_node);
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p) {
+        auto *self = static_cast<ADsSecurityDescriptorObj *>(p);
+        if (!self || tt_unwind_ending) return;
+        self->unpublish();
+        tt::UnwindUndo retry(self, destroy);
+        tt::ComBoxNode<IDispatch_ads> *d = nullptr;
+        { tt::ScopedLock lk(self->mu_); d = self->dacl_; self->dacl_ = nullptr; }
         if (d) d->release();
-        s_u.end();
+        tt::ComBoxNode<IDispatch_ads> *s = nullptr;
+        { tt::ScopedLock lk(self->mu_); s = self->sacl_; self->sacl_ = nullptr; }
         if (s) s->release();
+        retry.end();
+        delete self;
     }
 
     bool init_from_sd(const BYTE *sd, DWORD sd_len) {
@@ -194,7 +199,11 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) { unpublish(); delete this; } return r; }
+    ULONG WINAPI Release() override {
+        ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (!r) TT_COM_COLD(destroy(this));
+        return r;
+    }
 
     HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override {
         if (!pctinfo || !tt_mem_writable(pctinfo, sizeof(UINT))) return E_POINTER;

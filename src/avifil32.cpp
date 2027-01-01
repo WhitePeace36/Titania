@@ -3315,39 +3315,23 @@ public:
         __atomic_add_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
     }
 
-    static void drop_streams(void *p)
-    {
-        auto *v = static_cast<std::vector<tt::ComBox<IAVIStream_>> *>(p);
-        if (!v || tt_unwind_ending) return;
-        tt::UnwindUndo retry(v, drop_streams);
-        while (!v->empty()) {
-            tt::ComBox<IAVIStream_> s = std::move(v->back());
-            v->pop_back();
-        }
-        retry.end();
-        delete v;
-    }
-
     ~TmpFileImpl()
     {
         pthread_mutex_destroy(&mutex_);
         __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
-        auto *to_release = new (std::nothrow) std::vector<tt::ComBox<IAVIStream_>>();
-        if (to_release) {
-            to_release->swap(streams_);
-            tt::UnwindUndo rel_undo(to_release, drop_streams);
-            while (!to_release->empty()) {
-                tt::ComBox<IAVIStream_> s = std::move(to_release->back());
-                to_release->pop_back();
-            }
-            rel_undo.end();
-            delete to_release;
-        } else {
-            while (!streams_.empty()) {
-                tt::ComBox<IAVIStream_> s = std::move(streams_.back());
-                streams_.pop_back();
-            }
+    }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<TmpFileImpl *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        while (!self->streams_.empty()) {
+            tt::ComBox<IAVIStream_> s = std::move(self->streams_.back());
+            self->streams_.pop_back();
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
         }
+        retry.end();
+        delete self;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3364,7 +3348,7 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) TT_COM_DELETE_THIS();
+        if (r == 0) TT_COM_COLD(destroy(this));
         return (ULONG)r;
     }
 

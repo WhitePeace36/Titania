@@ -10,6 +10,7 @@
 #include "util/rwlock.h"
 #include "util/share_map.h"
 #include "util/fd_io.h"
+#include "util/open_eintr.h"
 #include "util/readlink_str.h"
 #include "util/named_object.h"
 #include "util/try_alloc.h"
@@ -1218,17 +1219,30 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     }
     if (!space) return fail(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
     bool reserve = rsec != nullptr;
-    void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
+    /* H80-DLK-01: map pagefile-backed sections via a separate un-flocked OFD so vma->vm_file never
+     * pins an in-dir named section's flock(LOCK_SH) OFD past exit_files(). */
+    int mfd = -1;
+    if (!(sec_prot & 0x1800000u /* SEC_FILE | SEC_IMAGE */) && (!sec_obj || !sec_obj->u.mapping.held)) {
+        char pbuf[40];
+        snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", fd);
+        mfd = tt_open_eintr(pbuf, O_RDWR | O_CLOEXEC);
+        if (mfd < 0 && !(prot & PROT_WRITE) && !reserve)
+            mfd = tt_open_eintr(pbuf, O_RDONLY | O_CLOEXEC);
+    }
+    int map_fd = mfd >= 0 ? mfd : fd;
+    void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, map_fd, (off_t)off);
     if (p == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
-        p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
+        p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, map_fd, (off_t)off);
     /* FUSE with direct_io shares no pages: a view that only reads has its own. shortcut: a page once read does not show later writes; and an older
      * kernel may have dropped the reservation, as before the unmap below */
     if (p == MAP_FAILED && errno == ENODEV && !(prot & PROT_WRITE)) {
-        p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off);
+        p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, map_fd, (off_t)off);
         if (p == MAP_FAILED && errno == ENOMEM && tt_vm_away_drain_sync())
-            p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, fd, (off_t)off);
+            p = mmap(space, n, prot, MAP_PRIVATE | MAP_FIXED, map_fd, (off_t)off);
     }
-    if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); return fail(tt_errno_to_win(e)); }
+    int map_err = p == MAP_FAILED ? errno : 0;
+    if (mfd >= 0) close(mfd);
+    if (p == MAP_FAILED) { tt_vm_unmap(space, n); return fail(tt_errno_to_win(map_err)); }
     if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, rsec, off);
     else if (sec_prot & 0x800000u) tt_memory_register_file_view(p, (n + 0xFFF) & ~0xFFFul, wp, view_mark(sec_obj, fd));
     else tt_memory_register_flags(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p, 0);

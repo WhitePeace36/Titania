@@ -15,6 +15,7 @@
 #include "video_device_handles.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -147,10 +148,27 @@ static void unwind_d3d_release(void *p);
 
 namespace {
 class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_> {
+    LONG own_refs_ = 1;
     VideoDeviceHandles h_{false};   /* locked per thread */
 public:
     const UINT token;
     explicit DeviceManager(UINT t) : token(t) {}
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
+    {
+        auto *self = static_cast<DeviceManager *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        self->h_.reset(nullptr);
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
+    }
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;

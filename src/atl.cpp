@@ -35,6 +35,7 @@
 #include "util/call_refs.h"
 #include "util/code_ptr.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
 #include "util/com_slots.h"
 #include "util/istream_read.h"
 #include "util/try_alloc.h"
@@ -1021,6 +1022,7 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
         }
     };
 
+    LONG own_refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     HWND hwnd_ = nullptr;
     tt::ComBoxNode<tt::IUnknown> *control_ = nullptr;
@@ -1029,18 +1031,36 @@ class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
     ClientSiteImpl client_site_;
 public:
     explicit AxHostWindow(HWND hwnd) : hwnd_(hwnd), client_site_(this) {}
-    ~AxHostWindow()
+    ~AxHostWindow() { pthread_mutex_destroy(&mu_); }
+    [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
-        tt::ComBoxNode<tt::IUnknown> *c = control_, *d = ext_disp_, *u = ext_ui_;
-        control_ = ext_disp_ = ext_ui_ = nullptr;
-        pthread_mutex_destroy(&mu_);
-        tt::UnwindUndo u_u(u, release_ax_node);
-        tt::UnwindUndo d_u(d, release_ax_node);
-        if (c) c->release();
-        d_u.end();
-        if (d) d->release();
-        u_u.end();
-        if (u) u->release();
+        auto *self = static_cast<AxHostWindow *>(p);
+        if (!self || tt_unwind_ending) return;
+        tt::UnwindUndo retry(self, destroy);
+        if (tt::ComBoxNode<tt::IUnknown> *c = self->control_) {
+            self->control_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            c->release();
+        }
+        if (tt::ComBoxNode<tt::IUnknown> *d = self->ext_disp_) {
+            self->ext_disp_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            d->release();
+        }
+        if (tt::ComBoxNode<tt::IUnknown> *u = self->ext_ui_) {
+            self->ext_ui_ = nullptr;
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            u->release();
+        }
+        retry.end();
+        delete self;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&own_refs_, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
+        return (ULONG)r;
     }
     HRESULT set_control(tt::IUnknown *ctrl)
     {
