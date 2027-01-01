@@ -3576,8 +3576,14 @@ HRESULT tt_rot_irot_enum_running(void ***items_out, size_t *count_out)
             return E_OUTOFMEMORY;
         }
     }
-    *items_out = (void **)lst;
-    *count_out = n;
+    void **lst_p = (void **)lst;
+    if (!tt_poke_copy(count_out, &n, sizeof(n)) || !tt_poke_copy(items_out, &lst_p, sizeof(lst_p))) {
+        size_t zero = 0;
+        tt_poke_copy(count_out, &zero, sizeof(zero));
+        for (size_t j = 0; j < n; j++) tt_CoTaskMemFree(lst->interfaces[j]);
+        tt_CoTaskMemFree(lst);
+        return E_POINTER;
+    }
     return S_OK;
 }
 

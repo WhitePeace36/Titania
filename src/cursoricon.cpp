@@ -23,6 +23,7 @@
 #include "util/endian.h"
 #include "util/acp_cut.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include <png.h>
 #include <algorithm>
@@ -1426,12 +1427,17 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
     wstring16 name_snap;
     LPCWSTR safe_name = name;
     if ((uintptr_t)name >= 0x10000) {
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) {
-            tt_set_last_error(998 /* ERROR_NOACCESS */);
+        std::u16string u16_snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, u16_snap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
             return nullptr;
         }
-        name_snap.assign(name, nlen);
+        if (!tt::try_str_reserve(name_snap, u16_snap.size())) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        name_snap.assign(reinterpret_cast<const WCHAR *>(u16_snap.data()), u16_snap.size());
         safe_name = name_snap.c_str();
     }
     if (flags & LR_SHARED) if (HICON h = find_shared(m, safe_name, icon, cx, cy)) return h;
@@ -1453,7 +1459,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
     if (icon_ref o = get_icon(h)) {
         icon_ref drop;   /* freed after the lock */
         tt::ScopedWrLock lk(icons_lock);
-        if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = name_snap;
+        if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = std::move(name_snap);
         /* the module was loaded before: its image from then takes the name again (bug: one more image with every load of a DLL) */
         size_t mine = 0;
         if ((flags & LR_SHARED) && icon_index(h, &mine)) for (size_t i = 0; i < icons.size(); i++) {

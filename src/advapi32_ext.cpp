@@ -2084,7 +2084,11 @@ static WINAPI BOOLEAN tt_AuditQuerySystemPolicy(const GUID_EXT_ *guids, ULONG co
         tt_audit_lookup_category_for_sub(&out[i].AuditSubCategoryGuid, &out[i].AuditCategoryGuid);
     }
     lk.unlock();
-    *policy = out;
+    if (!tt_poke(policy, out)) {
+        tt_heap_free(out);
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2477,6 +2481,7 @@ static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *name
         dp += ((doms[i].name.size() + 1) * sizeof(WCHAR) + 7u) & ~7u;
     }
 
+    void *sid_alloc = nullptr;
     if (!v2) {
         size_t s1_bytes = 0;
         if (!tt::checked_mul((size_t)count, sizeof(LSA_TRANS_SID_), &s1_bytes)) {
@@ -2490,7 +2495,7 @@ static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *name
             arr[i].RelativeId = items[i].mapped ? items[i].rid : 0;
             arr[i].DomainIndex = items[i].dom_idx;
         }
-        *sids_out = arr;
+        sid_alloc = arr;
     } else {
         size_t ssz = 0;
         if (!tt::checked_mul((size_t)count, sizeof(LSA_TRANS_SID2_), &ssz)) {
@@ -2517,9 +2522,14 @@ static LONG lsa_lookup_names_common(HANDLE pol, ULONG count, const LSA_US_ *name
                 sp += (items[i].sid_sz + 7u) & ~7u;
             }
         }
-        *sids_out = arr;
+        sid_alloc = arr;
     }
-    *domains_out = rdl;
+    if (!tt_poke(sids_out, sid_alloc) || !tt_poke(domains_out, rdl)) {
+        tt_poke(sids_out, (void *)nullptr);
+        tt_heap_free(sid_alloc);
+        tt_heap_free(dbuf);
+        return (LONG)0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+    }
     if (mapped_cnt == 0) return ST_NONE_MAPPED_;
     if (mapped_cnt < count) return ST_SOME_NOT_MAPPED_;
     return ST_SUCCESS_;

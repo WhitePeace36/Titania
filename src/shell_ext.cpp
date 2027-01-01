@@ -2521,7 +2521,10 @@ public:
         WCHAR *out = (WCHAR *)tt_CoTaskMemAlloc(bytes);
         if (!out) return E_OUTOFMEMORY;
         memcpy(out, assoc.c_str(), bytes);
-        *ppszAssociation = out;
+        if (!tt_poke_copy(ppszAssociation, &out, sizeof(out))) {
+            tt_CoTaskMemFree(out);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI QueryAppIsDefault(const WCHAR *pszQuery, int atQueryType, int alQueryLevel, const WCHAR *pszAppRegistryName, BOOL *pfDefault) override

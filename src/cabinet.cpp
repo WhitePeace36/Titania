@@ -273,16 +273,25 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
     cc->cl = cl;
     {
         std::string cab_name;
-        if (!cabinet || !tt_read_guest_astr(cabinet, cab_name, 32768, false) ||
-            (cabpath && !tt_read_guest_astr(cabpath, cc->cab_dir, 32768, false)) ||
+        bool str_oom = false;
+        if (!cabinet || !tt_peek_guest_astr(cabinet, cab_name, false, &str_oom) ||
+            (cabpath && !tt_peek_guest_astr(cabpath, cc->cab_dir, false, &str_oom)) ||
             !tt_code_callable((const void *)notify) || !tt_code_callable((const void *)op) ||
             !tt_code_callable((const void *)rd) || !tt_code_callable((const void *)cl) ||
             !tt_code_callable((const void *)sk)) {
             delete cc;
-            set_erf(f, FDIERROR_CABINET_NOT_FOUND);
+            set_erf(f, str_oom ? FDIERROR_ALLOC_FAIL : FDIERROR_CABINET_NOT_FOUND);
             return FALSE;
         }
-        cc->path = cc->cab_dir + cab_name;
+        size_t pneed = 0;
+        if (!tt::checked_add(cc->cab_dir.size(), cab_name.size(), &pneed) ||
+            !tt::try_str_reserve(cc->path, pneed)) {
+            delete cc;
+            set_erf(f, FDIERROR_ALLOC_FAIL);
+            return FALSE;
+        }
+        cc->path.assign(cc->cab_dir);
+        cc->path.append(cab_name);
     }
     tt::UnwindUndo copy_undo(cc, fdi_unwind_copy);
     CabGuestBuf g_s1, g_s2, g_s3, g_notif, g_chunk;
@@ -1428,10 +1437,11 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
         fci_set_erf(st, FCIERR_OPEN_SRC, 0);
         return FALSE;
     }
-    size_t src_len = 0, name_len = 0;
-    if (!tt_safe_strnlen(pszSourceFile, 1, 32768, &src_len) || src_len == 0 || src_len >= 32768 ||
-        !tt_safe_strnlen(pszFileName, 1, 256, &name_len) || name_len == 0 || name_len >= 256) {
-        fci_set_erf(st, FCIERR_OPEN_SRC, 0);
+    std::string src_snap, name_snap;
+    bool str_oom = false;
+    if (!tt_peek_guest_astr(pszSourceFile, src_snap, false, &str_oom) || src_snap.empty() ||
+        !tt_peek_guest_astr(pszFileName, name_snap, false, &str_oom) || name_snap.empty()) {
+        fci_set_erf(st, str_oom ? FCIERR_ALLOC_FAIL : FCIERR_OPEN_SRC, 0);
         return FALSE;
     }
 
@@ -1529,12 +1539,11 @@ static CDECL BOOL tt_FCIAddFile(void *hfci, char *pszSourceFile, char *pszFileNa
     { tt::AppCall ac; st->close(hf_src, &io_err, st->pv); }
 
     FciFileEntry fe;
-    if (!tt::try_str_reserve(fe.name, name_len) ||
-        !tt::try_vec_grow(st->cur_folder.files, st->cur_folder.files.size() + 1)) {
+    if (!tt::try_vec_grow(st->cur_folder.files, st->cur_folder.files.size() + 1)) {
         fci_set_erf(st, FCIERR_ALLOC_FAIL, 0);
         return FALSE;
     }
-    fe.name.assign(pszFileName, name_len);
+    fe.name = std::move(name_snap);
     fe.size = file_size;
     fe.uoff = file_uoff;
     fe.folder = 0;
@@ -1722,18 +1731,18 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
 {
     if (!dest || !szCabName) return (LONG)0x80070057; /* E_INVALIDARG */
     if (!tt_mem_writable(dest, sizeof(SESSION_))) return (LONG)0x80070057;
-    size_t cab_len = 0;
-    if (!tt_safe_strnlen(szCabName, 1, 32768, &cab_len) || cab_len >= 32768)
-        return (LONG)0x80070057;
+    std::string cab_win;
+    bool cab_oom = false;
+    if (!tt_peek_guest_astr(szCabName, cab_win, false, &cab_oom))
+        return cab_oom ? (LONG)0x8007000Eu /* E_OUTOFMEMORY */ : (LONG)0x80070057;
 
     dest->Error = {};
-    if (cab_len == 0) {
+    if (cab_win.empty()) {
         dest->Error.oper = FDIERROR_CABINET_NOT_FOUND;
         dest->Error.error = TRUE;
         tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return (LONG)0x80070003; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
     }
-    std::string cab_win(szCabName, cab_len);
     tt::AU cab_u8(cab_win.c_str(), tt_file_cp());
     char *cab_unix = cab_u8.c_str() ? tt_win_to_unix(cab_u8.c_str()) : nullptr;
     if (!cab_unix) return (LONG)0x80004005; /* E_FAIL */

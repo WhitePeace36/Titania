@@ -3282,7 +3282,11 @@ static WINAPI DWORD tt_NetpGetConfigTStrArray(LPVOID config_handle, LPCWSTR keyw
     if (r != NERR_Success_) return r;
     if (!val.empty()) memcpy(p, val.data(), val.size() * sizeof(WCHAR));
     for (size_t i = 0; i < extra; i++) static_cast<WCHAR *>(p)[val.size() + i] = 0;
-    *value_buf = static_cast<LPWSTR>(p);
+    LPWSTR out_p = static_cast<LPWSTR>(p);
+    if (!tt_poke(value_buf, out_p)) {
+        buf_free(p);
+        return 998 /* ERROR_NOACCESS */;
+    }
     return NERR_Success_;
 }
 

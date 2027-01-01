@@ -893,13 +893,14 @@ static WINAPI BOOL tt_GetCharWidthInfo(HDC hdc, void *info_ptr)
 
 static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buffer, DWORD type)
 {
-    if (!name || !size || !tt_mem_readable(size, sizeof(DWORD)) || !tt_mem_writable(size, sizeof(DWORD))) {
+    if (!name || !size || !tt_mem_writable(size, sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::u16string name_s;
-    if (!tt_read_guest_wstr(name, name_s)) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, name_s, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     if (name_s.empty()) {
@@ -907,34 +908,78 @@ static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buff
         return FALSE;
     }
     DWORD cap = 0;
-    memcpy(&cap, size, sizeof(DWORD));
+    if (!tt_peek_copy(&cap, size, sizeof(DWORD))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (type == 1 /* QFR_DESCRIPTION */ || type == 4 /* QFR_FILENAME */) {
-        DWORD bytes = (DWORD)((name_s.size() + 1) * sizeof(WCHAR));
-        if (!buffer || cap == 0) { *size = bytes; return TRUE; }
-        if (cap < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(buffer, name_s.c_str(), bytes);
-        *size = bytes;
+        size_t chars = 0, bytes_sz = 0;
+        if (!tt::checked_add(name_s.size(), (size_t)1, &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &bytes_sz) ||
+            bytes_sz > UINT32_MAX) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        DWORD bytes = (DWORD)bytes_sz;
+        if (!buffer || cap == 0) {
+            if (!tt_poke(size, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            return TRUE;
+        }
+        if (cap < bytes) {
+            tt_poke(size, bytes);
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        if (!tt_poke_copy(buffer, name_s.c_str(), bytes)) {
+            tt_poke(size, bytes);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (!tt_poke(size, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         return TRUE;
     }
     if (type == 3 /* QFR_ISTRUETYPE */) {
         DWORD bytes = sizeof(BOOL);
-        if (!buffer || cap == 0) { *size = bytes; return TRUE; }
-        if (cap < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
-        *(BOOL *)buffer = TRUE;
-        *size = bytes;
+        if (!buffer || cap == 0) {
+            if (!tt_poke(size, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            return TRUE;
+        }
+        if (cap < bytes) {
+            tt_poke(size, bytes);
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        BOOL val = TRUE;
+        if (!tt_poke_copy(buffer, &val, bytes)) {
+            tt_poke(size, bytes);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (!tt_poke(size, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         return TRUE;
     }
     if (type == 2 /* QFR_LOGFONT */) {
         struct LF_ { LONG a[5]; BYTE b[8]; WCHAR face[32]; };
         DWORD bytes = sizeof(LF_);
-        if (!buffer || cap == 0) { *size = bytes; return TRUE; }
-        if (cap < bytes || !tt_mem_writable(buffer, bytes)) { *size = bytes; return FALSE; }
+        if (!buffer || cap == 0) {
+            if (!tt_poke(size, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+            return TRUE;
+        }
+        if (cap < bytes) {
+            tt_poke(size, bytes);
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
         LF_ lf = {};
         lf.a[0] = -16; lf.a[4] = 400;
         size_t c = std::min(name_s.size(), (size_t)31);
         memcpy(lf.face, name_s.data(), c * sizeof(WCHAR));
-        memcpy(buffer, &lf, bytes);
-        *size = bytes;
+        if (!tt_poke_copy(buffer, &lf, bytes)) {
+            tt_poke(size, bytes);
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        if (!tt_poke(size, bytes)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         return TRUE;
     }
     return FALSE;

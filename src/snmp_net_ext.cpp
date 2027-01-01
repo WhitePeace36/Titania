@@ -2682,16 +2682,19 @@ static void wsd_detach_locked(LinkedPool &pool, void *child)
 static void wsd_attach_locked(LinkedPool &pool, void *parent, void *child)
 {
     if (!parent || !child || parent == child) return;
-    if (!pool.nodes.count(parent) || !pool.nodes.count(child)) return;
+    auto pit = pool.nodes.find(parent);
+    auto cit = pool.nodes.find(child);
+    if (pit == pool.nodes.end() || cit == pool.nodes.end()) return;
     /* Cycle guard */
     for (void *cur = parent; cur; ) {
         if (cur == child) return;
         auto it = pool.nodes.find(cur);
         cur = (it != pool.nodes.end()) ? it->second.parent : nullptr;
     }
+    if (!tt::try_vec_grow(pit->second.children, pit->second.children.size() + 1u)) return;
     wsd_detach_locked(pool, child);
-    pool.nodes[child].parent = parent;
-    pool.nodes[parent].children.push_back(child);
+    cit->second.parent = parent;
+    pit->second.children.push_back(child);
 }
 
 static void *wsd_linked_alloc(void *parent, size_t cb)
@@ -2699,9 +2702,31 @@ static void *wsd_linked_alloc(void *parent, size_t cb)
     void *mem = tt_heap_alloc(cb ? cb : 1, true);
     if (!mem) return nullptr;
     auto &pool = wsd_pool();
-    tt::ScopedLock lk(pool.mu);
-    pool.nodes[mem] = LinkedNode{};
-    if (parent) wsd_attach_locked(pool, parent, mem);
+    {
+        tt::ScopedLock lk(pool.mu);
+        LinkedNode *pnode = nullptr;
+        if (parent) {
+            auto pit = pool.nodes.find(parent);
+            if (pit != pool.nodes.end()) {
+                if (!tt::try_vec_grow(pit->second.children, pit->second.children.size() + 1u)) {
+                    lk.unlock();
+                    tt_heap_free(mem);
+                    return nullptr;
+                }
+                pnode = &pit->second;
+            }
+        }
+        if (!tt::try_hash_insert_probe(pool.nodes)) {
+            lk.unlock();
+            tt_heap_free(mem);
+            return nullptr;
+        }
+        auto [cit, _] = pool.nodes.emplace(mem, LinkedNode{});
+        if (pnode) {
+            cit->second.parent = parent;
+            pnode->children.push_back(mem);
+        }
+    }
     return mem;
 }
 
@@ -6307,16 +6332,36 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
                 }
             }
         }
-        if (((pSrc || pDst) && !tt::try_hash_insert_probe(st.entities, ent_extra)) ||
-            (pCtx && !tt::try_hash_insert_probe(st.contexts)) ||
-            (pPdu && !tt::try_hash_insert_probe(st.pdus))) {
+        size_t probe_bytes = 0, part = 0;
+        if (pSrc || pDst) {
+            if (!tt::hash_insert_probe_bytes(st.entities, &part, ent_extra) ||
+                !tt::checked_add(probe_bytes, part, &probe_bytes)) {
+                wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                return SNMPAPI_FAILURE_;
+            }
+        }
+        if (pCtx) {
+            if (!tt::hash_insert_probe_bytes(st.contexts, &part) ||
+                !tt::checked_add(probe_bytes, part, &probe_bytes)) {
+                wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                return SNMPAPI_FAILURE_;
+            }
+        }
+        if (pPdu) {
+            if (!tt::hash_insert_probe_bytes(st.pdus, &part) ||
+                !tt::checked_add(probe_bytes, part, &probe_bytes)) {
+                wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                return SNMPAPI_FAILURE_;
+            }
+        }
+        if (probe_bytes && !tt::try_alloc_probe(probe_bytes)) {
             wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return SNMPAPI_FAILURE_;
         }
         WinSnmpQueuedMsg qm = std::move(sit->second.inbox.front());
         sit->second.inbox.pop_front();
-        if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, qm.src_addr }; }
-        if (pDst) { odst = (HANDLE)(st.next_handle++); st.entities[odst] = WinSnmpEntity{ sess, qm.dst_addr }; }
+        if (pSrc) { osrc = (HANDLE)(st.next_handle++); st.entities[osrc] = WinSnmpEntity{ sess, std::move(qm.src_addr) }; }
+        if (pDst) { odst = (HANDLE)(st.next_handle++); st.entities[odst] = WinSnmpEntity{ sess, std::move(qm.dst_addr) }; }
         if (pCtx) { octx = (HANDLE)(st.next_handle++); st.contexts[octx] = WinSnmpContext{ sess, std::move(qm.context) }; }
         if (pPdu) { opdu = (HANDLE)(st.next_handle++); qm.pdu.session = sess; st.pdus[opdu] = std::move(qm.pdu); }
     }
@@ -7249,7 +7294,10 @@ static WINAPI HRESULT tt_WSDAddFirewallCheck(const WCHAR *pszName)
     std::u16string s;
     if (!pszName || !read_wstr_u16(pszName, s, 2048) || s.empty()) return HR_E_INVALIDARG_;
     tt::ScopedLock lk(g_wsd_cfg_mu);
-    g_wsd_firewall_checks.insert(std::move(s));
+    if (g_wsd_firewall_checks.find(s) == g_wsd_firewall_checks.end()) {
+        if (!tt::try_hash_insert_probe(g_wsd_firewall_checks)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
+        g_wsd_firewall_checks.insert(std::move(s));
+    }
     return 0;
 }
 
@@ -8940,11 +8988,24 @@ static WINAPI HANDLE tt_ClusterResourceTypeOpenEnum(HANDLE hClus, const WCHAR *t
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::ResType, {} };
     for (HANDLE rh : cit->second.resources) {
-        if (st.resources.count(rh) && st.resources[rh].type_name == nm)
-            er.items.push_back({ 2u, st.resources[rh].name });
+        auto rit = st.resources.find(rh);
+        if (rit != st.resources.end() && rit->second.type_name == nm) {
+            std::u16string rname;
+            if (!tt::try_str_reserve(rname, rit->second.name.size()) ||
+                !tt::try_vec_grow(er.items, er.items.size() + 1u)) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
+            rname.assign(rit->second.name);
+            er.items.push_back({ 2u, std::move(rname) });
+        }
+    }
+    if (!tt::try_hash_insert_probe(st.enums)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     HANDLE eh = (HANDLE)(st.next_h++);
-    st.enums[eh] = std::move(er);
+    st.enums.emplace(eh, std::move(er));
     return eh;
 }
 static WINAPI DWORD tt_ClusterResourceTypeGetEnumCount(HANDLE h) { return clus_enum_count(h, ClusEnumKind::ResType); }
@@ -11473,7 +11534,10 @@ static WINAPI DWORD tt_MprAdminRegisterConnectionNotification(HANDLE hSrv, HANDL
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-    sit->second.conn_notify_events.insert(hEv);
+    if (sit->second.conn_notify_events.find(hEv) == sit->second.conn_notify_events.end()) {
+        if (!tt::try_hash_insert_probe(sit->second.conn_notify_events)) return ERROR_NOT_ENOUGH_MEMORY;
+        sit->second.conn_notify_events.insert(hEv);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminDeregisterConnectionNotification(HANDLE hSrv, HANDLE hEv)
@@ -12357,21 +12421,23 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
         tt::ScopedLock lk(st.mu);
         auto iit = st.ifcs.find(ifc);
         if (iit == st.ifcs.end()) return ERROR_INVALID_HANDLE;
-        if (!tt::try_hash_insert_probe(st.flows) ||
-            !tt::try_vec_grow(iit->second.flows, iit->second.flows.size() + 1u))
-            return ERROR_NOT_ENOUGH_MEMORY;
-        fh = (HANDLE)(st.next_h++);
         char nbuf[48];
-        snprintf(nbuf, sizeof(nbuf), "TC_FLOW_%u", st.next_flow_id++);
+        int nlen = snprintf(nbuf, sizeof(nbuf), "TC_FLOW_%u", st.next_flow_id);
         std::u16string wname;
-        for (const char *p = nbuf; *p; p++) wname.push_back((char16_t)(unsigned char)*p);
+        if (nlen < 0 || !tt::try_str_reset_resize(wname, (size_t)nlen) ||
+            !tt::try_vec_grow(iit->second.flows, iit->second.flows.size() + 1u) ||
+            !tt::try_hash_insert_probe(st.flows))
+            return ERROR_NOT_ENOUGH_MEMORY;
+        for (int i = 0; i < nlen; i++) wname[(size_t)i] = (char16_t)(unsigned char)nbuf[i];
+        st.next_flow_id++;
+        fh = (HANDLE)(st.next_h++);
         TcFlowRec rec;
         rec.ifc = ifc;
         rec.ctx = ctx;
         rec.flags = flags;
         rec.name = std::move(wname);
         rec.gen_flow = std::move(fbytes);
-        st.flows[fh] = std::move(rec);
+        st.flows.emplace(fh, std::move(rec));
         iit->second.flows.push_back(fh);
     }
     if (!tt_probe_poke_copy(pFlowH, &fh, sizeof fh)) {
@@ -12451,8 +12517,8 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
         tt::ScopedLock lk(st.mu);
         auto fit = st.flows.find(flow);
         if (fit == st.flows.end()) return ERROR_INVALID_HANDLE;
-        if (!tt::try_hash_insert_probe(st.filters) ||
-            !tt::try_vec_grow(fit->second.filters, fit->second.filters.size() + 1u))
+        if (!tt::try_vec_grow(fit->second.filters, fit->second.filters.size() + 1u) ||
+            !tt::try_hash_insert_probe(st.filters))
             return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.filters[h] = std::move(rec);

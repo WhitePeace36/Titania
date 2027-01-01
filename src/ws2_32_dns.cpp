@@ -528,9 +528,19 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
                     wait_inf = it->second;
                     wait_inf->waiters++;
                 } else {
-                    if (tt::try_hash_insert_probe(dns_sf_map)) {
+                    std::string map_key;
+                    if (tt::try_str_reserve(map_key, key.size())) {
+                        map_key.assign(key);
                         sf_lead = new (std::nothrow) dns_inflight();
-                        if (sf_lead) dns_sf_map.emplace(key, sf_lead);
+                        if (sf_lead) {
+                            if (tt::try_hash_insert_probe(dns_sf_map)) {
+                                dns_sf_map.emplace(std::move(map_key), sf_lead);
+                            } else {
+                                pthread_cond_destroy(&sf_lead->cv);
+                                delete sf_lead;
+                                sf_lead = nullptr;
+                            }
+                        }
                     }
                     break;
                 }

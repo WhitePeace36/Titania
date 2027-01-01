@@ -1419,11 +1419,11 @@ public:
                     if (chr >= 0 && peer) {
                         if (seen_box->count(peer)) {
                             tt::com_release_safe(peer);
-                        } else if (tt::try_hash_insert_probe(*seen_box) &&
-                                   tt::try_vec_grow(*work_box.v, work_box.v->size() + 1)) {
-                            work_refs.hold(peer, release_com_safe_undo);
+                        } else if (tt::try_vec_grow(*work_box.v, work_box.v->size() + 1) &&
+                                   tt::try_hash_insert_probe(*seen_box)) {
                             seen_box->insert(peer);
                             work_box.v->push_back(peer);
+                            work_refs.hold(peer, release_com_safe_undo);
                         } else {
                             tt::com_release_safe(peer);
                         }

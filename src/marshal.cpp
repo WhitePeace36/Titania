@@ -1738,15 +1738,15 @@ public:
     }
     HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
     {
-        if (!clsid) return E_POINTER;
-        *clsid = CLSID_StdMarshal_;
+        if (!clsid || !tt_poke_copy(clsid, &CLSID_StdMarshal_, sizeof(CLSID_StdMarshal_))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD ctx, void *, DWORD, DWORD *size) override
     {
         if (!size) return E_POINTER;
         /* Windows 11 reports a fixed 216-byte in-process OBJREF bound (matching CoGetMarshalSizeMax). */
-        *size = cross_process(ctx) ? (DWORD)(sizeof(ObjrefStdWire) + kRemoteWireBytes) : 216u;
+        DWORD sz = cross_process(ctx) ? (DWORD)(sizeof(ObjrefStdWire) + kRemoteWireBytes) : 216u;
+        if (!tt_poke_copy(size, &sz, sizeof(sz))) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override

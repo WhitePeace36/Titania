@@ -1383,9 +1383,10 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             if (!l) {
                 l = fl_find_file(st.st_dev, st.st_ino);
                 if (!l) {
-                    if (!tt::try_hash_insert_probe(flocks_files) ||
-                        !(l = new (std::nothrow) tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false })) {
+                    l = new (std::nothrow) tt_flocks{ st.st_dev, st.st_ino, 0, kfd, {}, false };
+                    if (!l || !tt::try_hash_insert_probe(flocks_files)) {
                         pthread_mutex_unlock(&flocks_map_m);
+                        delete l;
                         if (kfd >= 0) close(kfd);
                         if (ov_started) {
                             tt_poke<true>(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */);

@@ -1363,7 +1363,7 @@ bool tlb_iface(Tlb &t, int start_idx, Iface *f)
     int cur = start_idx;
     while (cur >= 0) {
         if (cur >= t.ntypes || seen.count(cur)) return false;
-        if (!tt::try_hash_insert_probe(seen) || !tt::try_vec_grow(chain, chain.size() + 1)) return false;
+        if (!tt::try_vec_grow(chain, chain.size() + 1) || !tt::try_hash_insert_probe(seen)) return false;
         seen.insert(cur);
         chain.push_back(cur);
         size_t ti = t.ti_off + (size_t)cur * 0x64;

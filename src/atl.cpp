@@ -443,11 +443,20 @@ struct ATL_WNDCLASSINFOW_ {
 
 /* ------------------------------------------------------------------ RGS Registrar Implementation */
 
-std::string w_to_utf8(const WCHAR *w)
+bool peek_wstr_utf8(const WCHAR *w, std::string &out, bool *oom = nullptr)
 {
-    if (!w) return {};
-    tt::U8 u(w);
-    return std::string(u.c_str());
+    out.clear();
+    if (!w) return false;
+    std::u16string ws;
+    if (!tt_peek_guest_wstr(w, ws, false, oom)) return false;
+    tt::U8 u(reinterpret_cast<const WCHAR *>(ws.c_str()));
+    size_t len = strlen(u.c_str());
+    if (!tt::try_str_reserve(out, len)) {
+        if (oom) *oom = true;
+        return false;
+    }
+    out.assign(u.c_str(), len);
+    return true;
 }
 
 std::string upper_ascii(std::string s)
@@ -828,8 +837,11 @@ public:
     HRESULT WINAPI AddReplacement(const WCHAR *key, const WCHAR *item) override
     {
         if (!key || !item) return E_INVALIDARG;
-        std::string k = upper_ascii(w_to_utf8(key));
-        std::string v = w_to_utf8(item);
+        std::string k, v;
+        bool oom = false;
+        if (!peek_wstr_utf8(key, k, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        k = upper_ascii(std::move(k));
+        if (!peek_wstr_utf8(item, v, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
         tt::ScopedLock lk(repl_lock_);
         auto it = replacements_.find(k);
         if (it != replacements_.end()) {
@@ -857,7 +869,11 @@ public:
     static HRESULT read_rgs_file(const WCHAR *fileName, tt::TryBuf &out)
     {
         out = tt::TryBuf();
-        tt::U8 u(fileName);
+        std::u16string fn;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(fileName, fn, false, &oom))
+            return oom ? E_OUTOFMEMORY : E_POINTER;
+        tt::U8 u(reinterpret_cast<const WCHAR *>(fn.c_str()));
         char *up = tt_win_to_unix(u.c_str());
         if (!up) return (HRESULT)0x80070002u;
         int fd = tt_open_eintr(up, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -899,12 +915,18 @@ public:
     HRESULT WINAPI StringRegister(const WCHAR *data) override
     {
         if (!data) return E_INVALIDARG;
-        return run_script(w_to_utf8(data), true);
+        std::string s;
+        bool oom = false;
+        if (!peek_wstr_utf8(data, s, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        return run_script(s, true);
     }
     HRESULT WINAPI StringUnregister(const WCHAR *data) override
     {
         if (!data) return E_INVALIDARG;
-        return run_script(w_to_utf8(data), false);
+        std::string s;
+        bool oom = false;
+        if (!peek_wstr_utf8(data, s, &oom)) return oom ? E_OUTOFMEMORY : E_POINTER;
+        return run_script(s, false);
     }
     HRESULT WINAPI ResourceRegister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) override
     { return run_resource(resFileName, (const WCHAR *)(uintptr_t)(WORD)nID, szType, true); }

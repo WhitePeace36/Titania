@@ -1872,15 +1872,14 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
     {
         wlan_state &st = state();
         tt::ScopedLock l(st.lock);
-        if (!tt::try_hash_insert_probe(st.handle_map)) return ERR_NOT_ENOUGH_MEMORY_;
         size_t slot = st.handles.size();
         for (size_t i = 0; i < st.handles.size(); i++) {
             if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
         }
-        if (slot == st.handles.size()) {
-            if (!tt::try_vec_grow(st.handles, st.handles.size() + 1)) return ERR_NOT_ENOUGH_MEMORY_;
-            st.handles.push_back(wlan_handle{});
-        }
+        bool need_push = (slot == st.handles.size());
+        if (need_push && !tt::try_vec_grow(st.handles, st.handles.size() + 1)) return ERR_NOT_ENOUGH_MEMORY_;
+        if (!tt::try_hash_insert_probe(st.handle_map)) return ERR_NOT_ENOUGH_MEMORY_;
+        if (need_push) st.handles.push_back(wlan_handle{});
         uint32_t gen = st.next_gen++;
         if (gen == 0) gen = st.next_gen++;
         out_h = alloc_handle_id_locked(st);

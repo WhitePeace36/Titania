@@ -904,25 +904,40 @@ static void class_pool_push_locked(tt_class *c)
     size_t n = tt_wcslen(c->name);
     if (!tt::try_str_reset_resize(key, n)) return;
     for (size_t i = 0; i < n; i++) key[i] = (char16_t)tt_upcase16_hot(c->name[i]);
-    if (class_pool_all.find(c) == class_pool_all.end() && !tt::try_hash_insert_probe(class_pool_all))
-        return;
-    if (c->atom && class_pool_atoms.find(c->atom) == class_pool_atoms.end() &&
-        !tt::try_hash_insert_probe(class_pool_atoms))
-        return;
     auto nit = class_pool_by_name.find(key);
+    std::vector<tt_class *> new_bucket;
     if (nit != class_pool_by_name.end()) {
         if (!tt::try_vec_grow(nit->second, nit->second.size() + 1u)) return;
-        nit->second.push_back(c);
     } else {
-        if (!tt::try_hash_insert_probe(class_pool_by_name, sizeof(tt_class *) + 32u)) return;
-        auto [it, _] = class_pool_by_name.emplace(std::move(key), std::vector<tt_class *>{});
-        if (!tt::try_vec_grow(it->second, it->second.size() + 1u)) {
-            class_pool_by_name.erase(it);
-            return;
-        }
-        it->second.push_back(c);
+        if (!tt::try_vec_grow(new_bucket, 1u)) return;
     }
-    class_pool_all.insert(c);
+    bool need_all = class_pool_all.find(c) == class_pool_all.end();
+    bool need_atom = c->atom && class_pool_atoms.find(c->atom) == class_pool_atoms.end();
+    bool need_name = (nit == class_pool_by_name.end());
+    size_t probe_bytes = 0, part = 0;
+    if (need_all) {
+        if (!tt::hash_insert_probe_bytes(class_pool_all, &part) ||
+            !tt::checked_add(probe_bytes, part, &probe_bytes))
+            return;
+    }
+    if (need_atom) {
+        if (!tt::hash_insert_probe_bytes(class_pool_atoms, &part) ||
+            !tt::checked_add(probe_bytes, part, &probe_bytes))
+            return;
+    }
+    if (need_name) {
+        if (!tt::hash_insert_probe_bytes(class_pool_by_name, &part) ||
+            !tt::checked_add(probe_bytes, part, &probe_bytes))
+            return;
+    }
+    if (probe_bytes && !tt::try_alloc_probe(probe_bytes)) return;
+    if (need_name) {
+        new_bucket.push_back(c);
+        class_pool_by_name.emplace(std::move(key), std::move(new_bucket));
+    } else {
+        nit->second.push_back(c);
+    }
+    if (need_all) class_pool_all.insert(c);
     if (c->atom) class_pool_atoms[c->atom]++;
 }
 static void class_pool_take_locked(tt_class *c)

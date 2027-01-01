@@ -1025,20 +1025,51 @@ static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRI
         tt::ScopedLock lk(st.mu);
         auto it = find_live_ctx(st, client_context);
         if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        if (!tt::try_hash_insert_probe(st.ctxs)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        AuthzClientCtx nc = it->second;
-        nc.dyn_groups_ptr = nullptr;
-        nc.dyn_restricted_ptr = nullptr;
+        const AuthzClientCtx &src = it->second;
+        AuthzClientCtx nc;
+        nc.rm_handle = src.rm_handle;
+        nc.access_check_cb = src.access_check_cb;
+        nc.free_groups_cb = src.free_groups_cb;
+        nc.id = src.id;
+        nc.expire_time = src.expire_time;
+        nc.retired = src.retired;
+        nc.self_h = src.self_h;
         size_t need_g = 0, need_r = 0;
-        if (!tt::checked_add(nc.groups.size(), added_groups.size(), &need_g) || !tt::try_vec_grow(nc.groups, need_g) ||
-            !tt::checked_add(nc.restricted_sids.size(), added_restricted.size(), &need_r) || !tt::try_vec_grow(nc.restricted_sids, need_r)) {
+        if (!tt::try_vec_grow(nc.user_sid, src.user_sid.size()) ||
+            !tt::checked_add(src.groups.size(), added_groups.size(), &need_g) ||
+            !tt::try_vec_grow(nc.groups, need_g) ||
+            !tt::checked_add(src.restricted_sids.size(), added_restricted.size(), &need_r) ||
+            !tt::try_vec_grow(nc.restricted_sids, need_r)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        nc.user_sid.assign(src.user_sid.begin(), src.user_sid.end());
+        for (const auto &g : src.groups) {
+            std::vector<BYTE> sid;
+            if (!tt::try_vec_grow(sid, g.sid.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            sid.assign(g.sid.begin(), g.sid.end());
+            nc.groups.push_back({ std::move(sid), g.attrs });
+        }
+        for (const auto &r : src.restricted_sids) {
+            std::vector<BYTE> sid;
+            if (!tt::try_vec_grow(sid, r.sid.size())) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            sid.assign(r.sid.begin(), r.sid.end());
+            nc.restricted_sids.push_back({ std::move(sid), r.attrs });
+        }
+        if (!tt::try_hash_insert_probe(st.ctxs)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
         for (auto &e : added_groups) nc.groups.push_back(std::move(e));
         for (auto &e : added_restricted) nc.restricted_sids.push_back(std::move(e));
         h = (HANDLE)(st.next_id++);
-        st.ctxs[h] = std::move(nc);
+        st.ctxs.emplace(h, std::move(nc));
     }
     if (!tt_probe_poke_copy(new_context, &h, sizeof h)) {
         auto &st = authz_state();

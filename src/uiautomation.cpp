@@ -3664,6 +3664,7 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
             if ((sub->scope & Scope_Descendants) && is_desc) scope_ok = true;
             if (!scope_ok) continue;
         }
+        if (!tt::try_vec_grow(targets, targets.size() + 1u)) break;
         sub->add_ref(); /* pure host atomic increment, zero guest code under lock */
         targets.push_back(sub);
     }
@@ -6433,8 +6434,13 @@ public:
         if (!buf) { sa_unaccess(sa); return E_OUTOFMEMORY; }
         memcpy(buf, data, bytes);
         sa_unaccess(sa);
-        *arr = buf;
-        *cnt = (int)n;
+        int n_int = (int)n;
+        if (!tt_poke_copy(cnt, &n_int, sizeof(n_int)) || !tt_poke_copy(arr, &buf, sizeof(buf))) {
+            int zero = 0;
+            tt_poke_copy(cnt, &zero, sizeof(zero));
+            tt_CoTaskMemFree(buf);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI RectToVariant(RECT rc, VARIANT *v) override

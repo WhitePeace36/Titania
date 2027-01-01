@@ -2592,6 +2592,7 @@ NTSTATUS_ cng_pack_str_list(const std::vector<std::string> &items, ULONG *buflen
     }
     if (total > 0x7FFFFFFFu) return ST_NO_MEMORY;
     ListStruct *dst = *buffer;
+    bool allocated = !dst;
     if (dst) {
         if (*buflen < (ULONG)total) { *buflen = (ULONG)total; return ST_BUFFER_TOO_SMALL; }
         if (!tt_mem_writable(dst, total)) return ST_INVALID_PARAMETER;
@@ -2608,8 +2609,11 @@ NTSTATUS_ cng_pack_str_list(const std::vector<std::string> &items, ULONG *buflen
     }
     *(ULONG *)dst = (ULONG)names.size();
     *(WCHAR ***)((BYTE *)dst + offsetof(CRYPT_CONTEXTS_, rgpszContexts)) = ptrs;
-    *buflen = (ULONG)total;
-    *buffer = dst;
+    ULONG total_u = (ULONG)total;
+    if (!tt_poke(buflen, total_u) || !tt_poke(buffer, dst)) {
+        if (allocated) tt_heap_free(dst);
+        return ST_INVALID_PARAMETER;
+    }
     return ST_OK;
 }
 }

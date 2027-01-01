@@ -2132,8 +2132,8 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
         JsState &st = js_state();
         tt::ScopedLock lk(st.mu);
         tt::ScopedLock rlk(rt->mu);
-        if (!tt::try_hash_insert_probe(st.contexts) ||
-            !tt::try_vec_grow(rt->contexts, rt->contexts.size() + 1u)) {
+        if (!tt::try_vec_grow(rt->contexts, rt->contexts.size() + 1u) ||
+            !tt::try_hash_insert_probe(st.contexts)) {
             rlk.unlock();
             lk.unlock();
             rollback_ctx(false);

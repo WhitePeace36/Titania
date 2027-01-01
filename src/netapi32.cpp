@@ -1414,7 +1414,10 @@ static WINAPI DWORD tt_NetApiBufferAllocate(DWORD ByteCount, LPVOID *Buffer)
     *Buffer = nullptr;
     void *p = tt_heap_alloc(ByteCount, true);
     if (!p) return ERROR_NOT_ENOUGH_MEMORY;
-    *Buffer = p;
+    if (!tt_poke(Buffer, p)) {
+        tt_heap_free(p);
+        return ERROR_NOACCESS;
+    }
     return NERR_Success_;
 }
 

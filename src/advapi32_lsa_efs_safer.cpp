@@ -65,6 +65,8 @@
 #include <unistd.h>
 #include <vector>
 
+extern "C" WINAPI void *tt_LocalFree(void *h);
+
 namespace {
 
 /* ------------------------------------------------------------------ constants & helpers */
@@ -2130,7 +2132,7 @@ static BOOL logon_user_ex_u16(const std::u16string &user, bool has_dom, const st
         prof_len = 64;
         prof = tt_local_alloc(prof_len, true);
         if (!prof) {
-            if (lsid) tt_heap_free(lsid);
+            if (lsid) tt_LocalFree(lsid);
             if (tok) {
                 auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
                 if (ch) ch(tok);
@@ -2140,12 +2142,25 @@ static BOOL logon_user_ex_u16(const std::u16string &user, bool has_dom, const st
         }
     }
 
-    if (phToken) *phToken = tok;
-    if (ppLogonSid) *ppLogonSid = lsid;
-    if (ppProfileBuffer) { *ppProfileBuffer = prof; *pdwProfileLength = prof_len; }
-    if (pQuotaLimits) {
+    bool ok = true;
+    if (ok && pQuotaLimits) {
         QUOTA_LIMITS_ q = default_quotas();
-        memcpy(pQuotaLimits, &q, sizeof(q));
+        ok = tt_poke_copy(pQuotaLimits, &q, sizeof(q));
+    }
+    if (ok && ppProfileBuffer) ok = tt_poke(pdwProfileLength, prof_len) && tt_poke(ppProfileBuffer, prof);
+    if (ok && ppLogonSid) ok = tt_poke(ppLogonSid, lsid);
+    if (ok && phToken) ok = tt_poke(phToken, tok);
+    if (!ok) {
+        if (ppProfileBuffer) { tt_poke(ppProfileBuffer, (void *)nullptr); tt_poke(pdwProfileLength, (DWORD)0); }
+        if (ppLogonSid) tt_poke(ppLogonSid, (void *)nullptr);
+        if (prof) tt_LocalFree(prof);
+        if (lsid) tt_LocalFree(lsid);
+        if (tok) {
+            auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (ch) ch(tok);
+        }
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
     }
     return TRUE;
 }

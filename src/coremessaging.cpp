@@ -3032,8 +3032,8 @@ public:
     bool publish()
     {
         tt::ScopedLock lk2(g_coreui_lock);
-        if (!tt::try_hash_insert_probe(g_coreui_sessions)) return false;
         if (tid_ && !tt::try_vec_grow(g_tid_coreui, g_tid_coreui.size() + 1)) return false;
+        if (!tt::try_hash_insert_probe(g_coreui_sessions)) return false;
         g_coreui_sessions.insert(this);
         published_ = true;
         if (tid_) { g_tid_coreui.push_back({ tid_, this }); registered_ = true; }

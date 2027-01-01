@@ -618,9 +618,12 @@ WINAPI __attribute__((noinline, cold)) void ms_lim_enter(port *p, tt_thread *me)
     if (m && m->p != p) member_leave_locked(m);
     if (!need_lim) return;
     if (!m) {
-        if (!g_lim_members.count(me) && !tt::try_hash_insert_probe(g_lim_members)) return;
         m = new (std::nothrow) iocp_member();
         if (!m) return;
+        if (!g_lim_members.count(me) && !tt::try_hash_insert_probe(g_lim_members)) {
+            delete m;
+            return;
+        }
         m->t = me;
         m->tid = __atomic_load_n(&me->tid, __ATOMIC_ACQUIRE);
         if (!m->tid) { tt::KeepErrno ke; m->tid = (pid_t)syscall(SYS_gettid); }

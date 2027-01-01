@@ -903,6 +903,47 @@ static WINAPI LONG tt_OleEnumObjects(LONG_PTR lhDoc, void **ppObj)
     return OLE_OK;
 }
 
+static OleCliObj *olecli_clone_obj_locked(const OleCliObj &src, bool skip_name)
+{
+    OleCliObj *dst = new (std::nothrow) OleCliObj();
+    if (!dst) return nullptr;
+    auto copy_str = [](std::string &out, const std::string &in) -> bool {
+        if (!tt::try_str_reserve(out, in.size())) return false;
+        out.assign(in);
+        return true;
+    };
+    dst->lpvtbl = src.lpvtbl;
+    dst->type = src.type;
+    dst->lh_doc = src.lh_doc;
+    dst->bounds = src.bounds;
+    dst->has_bounds = src.has_bounds;
+    dst->is_open = src.is_open;
+    dst->out_of_date = src.out_of_date;
+    dst->link_update_opt = src.link_update_opt;
+    dst->target_dev = src.target_dev;
+    dst->last_error = src.last_error;
+    dst->last_method = src.last_method;
+    dst->last_verb = src.last_verb;
+    dst->gen = src.gen;
+    if (!copy_str(dst->cls, src.cls) ||
+        (!skip_name && !copy_str(dst->name, src.name)) ||
+        !copy_str(dst->host_app, src.host_app) ||
+        !copy_str(dst->host_doc, src.host_doc) ||
+        !copy_str(dst->source_file, src.source_file) ||
+        !copy_str(dst->source_item, src.source_item)) {
+        delete dst;
+        return nullptr;
+    }
+    for (const auto &kv : src.formats) {
+        if (!tt::try_alloc_probe(sizeof(std::pair<const UINT, HANDLE>) + 64u)) {
+            delete dst;
+            return nullptr;
+        }
+        dst->formats.emplace(kv.first, kv.second);
+    }
+    return dst;
+}
+
 static WINAPI LONG tt_OleClone(void *pObj, void *pClient, LONG_PTR lhDoc, const char *pszObjName, void **ppObj)
 {
     (void)pClient;
@@ -918,9 +959,9 @@ static WINAPI LONG tt_OleClone(void *pObj, void *pClient, LONG_PTR lhDoc, const 
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-        if (!tt::try_hash_insert_probe(g_olecli_objs)) return OLE_ERROR_MEMORY;
-        copy = new (std::nothrow) OleCliObj(**it);
+        copy = olecli_clone_obj_locked(**it, pszObjName != nullptr);
         if (!copy) return OLE_ERROR_MEMORY;
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) { delete copy; return OLE_ERROR_MEMORY; }
         copy->lpvtbl = &g_olecli_vtbl;
         copy->lh_doc = lhDoc;
         if (pszObjName) copy->name = std::move(new_name);
@@ -949,9 +990,9 @@ static WINAPI LONG tt_OleCopyFromLink(void *pObj, const char *pszProtocol, void 
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
         if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
-        if (!tt::try_hash_insert_probe(g_olecli_objs)) return OLE_ERROR_MEMORY;
-        copy = new (std::nothrow) OleCliObj(**it);
+        copy = olecli_clone_obj_locked(**it, pszObjName != nullptr);
         if (!copy) return OLE_ERROR_MEMORY;
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) { delete copy; return OLE_ERROR_MEMORY; }
         copy->lpvtbl = &g_olecli_vtbl;
         copy->type = OT_EMBEDDED;
         copy->lh_doc = lhDoc;
@@ -1215,9 +1256,9 @@ static WINAPI LONG tt_OleObjectConvert(void *pObj, const char *pszProtocol, void
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
         auto it = g_olecli_objs.find((OleCliObj *)pObj);
         if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-        if (!tt::try_hash_insert_probe(g_olecli_objs)) return OLE_ERROR_MEMORY;
-        conv = new (std::nothrow) OleCliObj(**it);
+        conv = olecli_clone_obj_locked(**it, pszObjName != nullptr);
         if (!conv) return OLE_ERROR_MEMORY;
+        if (!tt::try_hash_insert_probe(g_olecli_objs)) { delete conv; return OLE_ERROR_MEMORY; }
         conv->lpvtbl = &g_olecli_vtbl;
         conv->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
         conv->lh_doc = lhDoc;
@@ -2695,6 +2736,8 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
                 old_raw = it->second.detach();
                 it->second = InspRef(nraw);
             } else {
+                if (!tt::try_alloc_probe(sizeof(std::pair<const std::u16string, InspRef>) + 64u))
+                    return E_OUTOFMEMORY;
                 entries.emplace(std::move(*k), InspRef(nraw));
             }
         }

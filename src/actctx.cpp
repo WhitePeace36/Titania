@@ -3521,9 +3521,12 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
 {
     ULONG size = 0;
     if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t slen = 0;
-    if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    const size_t n = slen;
+    std::u16string wstr_snap;
+    bool str_oom = false;
+    if (!tt_peek_guest_wstr(str, wstr_snap, false, &str_oom)) {
+        tt_set_last_error(str_oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     if (ext || (id != 1 /* ACTIVATION_CONTEXT_SECTION_ASSEMBLY_INFORMATION */ &&
                 id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
@@ -3533,10 +3536,7 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
         tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
         return FALSE;
     }
-    std::vector<WCHAR> wbuf(n + 1);
-    if (n) memcpy(wbuf.data(), str, n * sizeof(WCHAR));
-    wbuf[n] = 0;
-    tt::U8 u(wbuf.data());
+    tt::U8 u(reinterpret_cast<const WCHAR *>(wstr_snap.c_str()));
     std::string lname = lower(u.c_str());
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr, *owner = nullptr;
     ULONG roster = 0;
@@ -3698,10 +3698,14 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
 static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULONG id, LPCSTR str, void *data)
 {
     if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    size_t slen = 0;
-    if (!tt_safe_strnlen(str, 1, 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    std::string s(str, slen);
+    std::string s;
+    bool str_oom = false;
+    if (!tt_peek_guest_astr(str, s, false, &str_oom)) {
+        tt_set_last_error(str_oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     WCHAR *w = tt_acp2w(s.c_str(), -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL r = tt_FindActCtxSectionStringW(flags, ext, id, w, data);
     free(w);
     return r;

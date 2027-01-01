@@ -3,6 +3,7 @@
  * SSO credential persistence, and SSPI credential prompt APIs.
  */
 #include "titania.h"
+#include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
@@ -12,6 +13,8 @@
 #include <strings.h>
 #include <unordered_map>
 #include <vector>
+
+extern "C" WINAPI void *tt_LocalFree(void *h);
 
 namespace {
 
@@ -704,7 +707,10 @@ static WINAPI DWORD tt_CredUIReadSSOCredW(const WCHAR *pszRealm, WCHAR **ppszUse
     if (!out) return ERROR_NOT_ENOUGH_MEMORY;
     if (!found.empty()) memcpy(out, found.data(), found.size() * sizeof(WCHAR));
     out[found.size()] = 0;
-    *ppszUsername = out;
+    if (!tt_poke(ppszUsername, out)) {
+        tt_LocalFree(out);
+        return 998 /* ERROR_NOACCESS */;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -736,7 +742,10 @@ static WINAPI DWORD tt_CredUIReadSSOCredA(const char *pszRealm, char **ppszUsern
         int got = tt_utf16_to_acp((const WCHAR *)found.data(), (int)found.size(), out, need - 1);
         if (got >= 0) out[got] = '\0';
     }
-    *ppszUsername = out;
+    if (!tt_poke(ppszUsername, out)) {
+        tt_LocalFree(out);
+        return 998 /* ERROR_NOACCESS */;
+    }
     return ERROR_SUCCESS;
 }
 
@@ -1201,18 +1210,26 @@ static WINAPI ULONG tt_SspiGetCredUIContext(HANDLE ContextHandle, const void *Cr
         memcpy(buf + hdr_sz, data.data(), data.size());
         explicit_bzero(data.data(), data.size());
     }
-    *CredUIContextHandles = buf;
+    if (!tt_poke(CredUIContextHandles, (void *)buf)) {
+        explicit_bzero(buf, total);
+        tt_LocalFree(buf);
+        return SEC_E_INVALID_PARAMETER_;
+    }
 
     if (TokenHandle && tt_mem_writable(TokenHandle, sizeof(*TokenHandle))) {
         typedef HANDLE (WINAPI *gcp_t)(void);
         typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
         static void *s_gcp = nullptr;
         static void *s_opt = nullptr;
+        static void *s_ch = nullptr;
         auto gcp = (gcp_t)tt_cached_builtin(&s_gcp, "kernel32", "GetCurrentProcess");
         auto opt = (opt_t)tt_cached_builtin(&s_opt, "advapi32", "OpenProcessToken");
+        auto ch = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
         HANDLE tok = nullptr;
-        if (gcp && opt && opt(gcp(), 0x0008u /* TOKEN_QUERY */, &tok))
-            *TokenHandle = tok;
+        if (gcp && opt && opt(gcp(), 0x0008u /* TOKEN_QUERY */, &tok)) {
+            if (!tt_poke(TokenHandle, tok) && ch) ch(tok);
+        }
     }
     return SEC_E_OK_;
 }

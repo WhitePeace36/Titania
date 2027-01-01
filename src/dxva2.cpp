@@ -949,8 +949,13 @@ public:
         GUID *out = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID));
         if (!out) return E_OUTOFMEMORY;
         *out = DXVA2_VideoProcSoftwareDevice_;
-        *count = 1;
-        *guids = out;
+        UINT one = 1;
+        if (!tt_poke_copy(count, &one, sizeof(one)) || !tt_poke_copy(guids, &out, sizeof(out))) {
+            UINT zero = 0;
+            tt_poke_copy(count, &zero, sizeof(zero));
+            tt_CoTaskMemFree(out);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetVideoProcessorRenderTargets(const GUID &g, const void *desc, UINT *count, UINT **formats) override
@@ -970,8 +975,13 @@ public:
         if (!out) return E_OUTOFMEMORY;
         out[0] = 22u; /* D3DFMT_X8R8G8B8 */
         out[1] = 21u; /* D3DFMT_A8R8G8B8 */
-        *count = 2;
-        *formats = out;
+        UINT two = 2;
+        if (!tt_poke_copy(count, &two, sizeof(two)) || !tt_poke_copy(formats, &out, sizeof(out))) {
+            UINT zero = 0;
+            tt_poke_copy(count, &zero, sizeof(zero));
+            tt_CoTaskMemFree(out);
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI GetVideoProcessorSubStreamFormats(const GUID &, const void *, UINT, UINT *count, UINT **formats) override { return no_formats(count, formats); }

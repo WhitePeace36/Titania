@@ -1,6 +1,7 @@
 /* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
 #include "user32_internal.h"
 #include "util/guest_array.h"
+#include "util/guest_probe.h"
 #include "util/rwlock.h"
 #include "util/byte_lock.h"
 #include "util/try_alloc.h"
@@ -2688,9 +2689,12 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
     HANDLE b = NULL;
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
         if (!name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
-        size_t nlen = 0;
-        if (!tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
-        std::u16string path_snap((const char16_t *)name, nlen);
+        std::u16string path_snap;
+        bool oom = false;
+        if (!tt_peek_guest_wstr(name, path_snap, false, &oom)) {
+            tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : ERROR_NOACCESS);
+            return NULL;
+        }
         extern char *tt_image_file_path(LPCWSTR name);   /* cursoricon.cpp */
         char *p = tt_image_file_path((LPCWSTR)path_snap.c_str());
         int fd = -1;

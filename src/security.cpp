@@ -13,6 +13,7 @@
 #include "util/ascii.h"
 #include "util/filetime.h"
 #include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include "util/guest_raise.h"
 #include "util/handle_rights.h"
 #include "util/keep_errno.h"
@@ -2178,14 +2179,10 @@ static bool is_local_system_name_w(const WCHAR *sys, bool *bad)
 {
     *bad = false;
     if (!sys) return true;
-    size_t len = 0;
-    if (!tt_safe_wcsnlen(sys, 1024, &len)) { *bad = true; return false; }
-    if (!len) return true;
-    if (len >= 1024) return false;
-    WCHAR wb[1024];
-    memcpy(wb, sys, len * sizeof(WCHAR));
-    wb[len] = 0;
-    char *s = tt_w2u(wb, -1);
+    std::u16string wb;
+    if (!tt_peek_guest_wstr(sys, wb)) { *bad = true; return false; }
+    if (wb.empty()) return true;
+    char *s = tt_w2u(reinterpret_cast<const WCHAR *>(wb.c_str()), -1);
     bool ok = !s || is_local_system_name_u8(s);
     free(s);
     return ok;
@@ -2194,14 +2191,10 @@ static bool is_local_system_name_a(const char *sys, bool *bad)
 {
     *bad = false;
     if (!sys) return true;
-    size_t len = 0;
-    if (!tt_safe_strnlen(sys, 1, 1024, &len)) { *bad = true; return false; }
-    if (!len) return true;
-    if (len >= 1024) return false;
-    char ab[1024];
-    memcpy(ab, sys, len);
-    ab[len] = 0;
-    return is_local_system_name_u8(tt::AU(ab));
+    std::string ab;
+    if (!tt_peek_guest_astr(sys, ab)) { *bad = true; return false; }
+    if (ab.empty()) return true;
+    return is_local_system_name_u8(tt::AU(ab.c_str()));
 }
 static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name, DWORD *luid)
 {
@@ -2211,13 +2204,14 @@ static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name,
     if (!tt_mem_writable(luid, 2 * sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     luid[0] = luid[1] = 0;   /* Windows clears the LUID on failure too */
     if (!name) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
-    size_t nlen = 0;
-    if (!tt_safe_wcsnlen(name, 256, &nlen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!nlen || nlen >= 256) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
-    WCHAR nb[256];
-    memcpy(nb, name, nlen * sizeof(WCHAR));
-    nb[nlen] = 0;
-    char *n = tt_w2u(nb, -1);
+    std::u16string nb;
+    bool oom = false;
+    if (!tt_peek_guest_wstr(name, nb, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (nb.empty()) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
+    char *n = tt_w2u(reinterpret_cast<const WCHAR *>(nb.c_str()), -1);
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (DWORD i = 2; i < sizeof priv_names / sizeof priv_names[0]; i++)
         if (!strcasecmp(n, priv_names[i])) { free(n); luid[0] = i; tt_set_last_error(0); return TRUE; }
@@ -2233,14 +2227,15 @@ static WINAPI BOOL tt_LookupPrivilegeValueA(const char *sys, const char *name, D
     if (!tt_mem_writable(luid, 2 * sizeof(DWORD))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     luid[0] = luid[1] = 0;
     if (!name) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
-    size_t nlen = 0;
-    if (!tt_safe_strnlen(name, 1, 256, &nlen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (!nlen || nlen >= 256) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
-    char nb[256];
-    memcpy(nb, name, nlen);
-    nb[nlen] = 0;
+    std::string nb;
+    bool oom = false;
+    if (!tt_peek_guest_astr(name, nb, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (nb.empty()) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
     for (DWORD i = 2; i < sizeof priv_names / sizeof priv_names[0]; i++)
-        if (!strcasecmp(nb, priv_names[i])) { luid[0] = i; tt_set_last_error(0); return TRUE; }
+        if (!strcasecmp(nb.c_str(), priv_names[i])) { luid[0] = i; tt_set_last_error(0); return TRUE; }
     tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */);
     return FALSE;
 }

@@ -15287,7 +15287,7 @@ public:
         tt::CallRefs owned_refs;
         tt::Box<WalkState> ws;
         if (!ws) return E_OUTOFMEMORY;
-        if (!tt::try_hash_insert_probe(ws->visited) || !tt::try_vec_grow(ws->work, ws->work.size() + 1)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(ws->work, ws->work.size() + 1) || !tt::try_hash_insert_probe(ws->visited)) return E_OUTOFMEMORY;
         ws->visited.insert(flt);
         ws->work.push_back({ flt, false });
         while (!ws->work.empty()) {
@@ -15498,7 +15498,7 @@ public:
         tt::CallRefs owned_refs;
         tt::Box<WalkState> ws;
         if (!ws) return E_OUTOFMEMORY;
-        if (!tt::try_hash_insert_probe(ws->visited) || !tt::try_vec_grow(ws->work, ws->work.size() + 1)) return E_OUTOFMEMORY;
+        if (!tt::try_vec_grow(ws->work, ws->work.size() + 1) || !tt::try_hash_insert_probe(ws->visited)) return E_OUTOFMEMORY;
         ws->visited.insert(flt);
         ws->work.push_back({ flt, false });
         while (!ws->work.empty()) {
