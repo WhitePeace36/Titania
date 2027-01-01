@@ -21,6 +21,10 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/fiber_tls.h"
 #include "util/file_save.h"
 #include "util/filetime.h"
@@ -555,7 +559,7 @@ struct MsxTypeInfo final : ITypeInfo {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
         if (!ppTypeAttr || !tt_poke_zero(ppTypeAttr, sizeof(*ppTypeAttr))) return E_POINTER;
@@ -727,7 +731,7 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     explicit MsxDispExTearOff(Owner *o) : owner(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
-    ULONG WINAPI Release() override { return owner->Release(); }
+    ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
@@ -790,7 +794,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     explicit MsxCollDispExTearOff(Owner *o) : owner(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
-    ULONG WINAPI Release() override { return owner->Release(); }
+    ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
@@ -1738,7 +1742,7 @@ struct NodeUnk final : IUnknown {
     NodeUnk(xmlNodePtr n, Document *d) : in_tree(n && n->parent != NULL), node(n), doc(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
+    ULONG WINAPI TT_NOSP Release() override;
 };
 
 /* ---- base implementation of IUnknown/IDispatch/IXMLDOMNode for interface I ---- */
@@ -1813,12 +1817,12 @@ template <class I> struct NodeImpl : I {
         LONG r = __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         return (ULONG)(r + (is_typed ? 1 : 0));
     }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         bool typed = is_typed;
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         ULONG ret = (ULONG)(r + (typed ? 1 : 0));
-        if (!r) {
+        if (__builtin_expect(!r, 0)) TT_COM_COLD({
             auto *dl = new (std::nothrow) NodeDropList();
             if (dl) {
                 tt::UnwindUndo drop_undo(dl, drain_node_drops);
@@ -1852,7 +1856,7 @@ template <class I> struct NodeImpl : I {
                 if (drop_doc) tt::com_release_safe(drop_doc);
                 for (IUnknown *u : drop_extra) if (u) tt::com_release_safe(u);
             }
-        }
+        });
         return ret;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
@@ -2243,7 +2247,7 @@ template <class Owner> struct MsxSupportErrorInfoTearOff final : ISupportErrorIn
     explicit MsxSupportErrorInfoTearOff(Owner *o) : owner(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
-    ULONG WINAPI Release() override { return owner->Release(); }
+    ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
     HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
 };
 /* Windows MSXML returns a detached ISupportErrorInfo per NodeImpl::QI (domdoc.c:13157-13175):
@@ -2260,7 +2264,7 @@ struct DomSupportErrorInfo final : ISupportErrorInfo_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
 };
 static HRESULT create_dom_support_error_info(void **out)
@@ -2354,7 +2358,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
         HRESULT WINAPI GetConnectionInterface(GUID *piid) override
         {
             if (!piid || !tt_mem_writable(piid, sizeof(GUID))) return E_POINTER;
@@ -2442,7 +2446,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 return E_NOINTERFACE;
             }
             ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-            ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+            ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
             HRESULT WINAPI Next(ULONG celt, CONNECTDATA_ *rgcd, ULONG *fetched) override
             {
                 if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
@@ -2521,7 +2525,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         explicit CpcTearOff(Document *o) : owner(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         struct EnumCpImpl final : IEnumConnectionPoints_ {
             LONG refs = 1;
             Document *owner;
@@ -2538,7 +2542,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 return E_NOINTERFACE;
             }
             ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-            ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+            ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
             HRESULT WINAPI Next(ULONG celt, IConnectionPoint_ **rgcp, ULONG *fetched) override
             {
                 static const GUID kIids[3] = { IID_IDispatch_, IID_IPropertyNotifySink_, DIID_XMLDOMDocumentEvents_ };
@@ -2599,7 +2603,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         __attribute__((always_inline)) NodeDocLock msx_acquire_lock() { return NodeDocLock(owner); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
             if (s && !probe_com_slots3(s)) return E_INVALIDARG;
@@ -2693,7 +2697,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         __attribute__((always_inline)) NodeDocLock msx_acquire_lock() { return NodeDocLock(owner); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) override
         {
             if (!supported || !enabled || !tt_mem_writable(supported, sizeof(DWORD)) || !tt_mem_writable(enabled, sizeof(DWORD)))
@@ -2737,7 +2741,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         __attribute__((always_inline)) NodeDocLock msx_acquire_lock() { return NodeDocLock(owner); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI GetClassID(GUID *cid) override
         {
             if (!cid || !tt_mem_writable(cid, sizeof(GUID))) return E_POINTER;
@@ -2793,7 +2797,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
         HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
         {
             if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
@@ -2916,7 +2920,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         explicit OleCmdTargetTearOff(Document *o) : owner(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI QueryStatus(const GUID *, ULONG, void *, void *) override { return (HRESULT)0x80040104; }
         HRESULT WINAPI Exec(const GUID *, DWORD, DWORD, VARIANT *, VARIANT *) override { return (HRESULT)0x80040104; }
     } cmd_to{ this };
@@ -2927,7 +2931,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         __attribute__((always_inline)) NodeDocLock msx_acquire_lock() { return NodeDocLock(owner); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI GetClassID(GUID *cid) override { return owner->persist_to.GetClassID(cid); }
         HRESULT WINAPI IsDirty() override { return owner->persist_to.IsDirty(); }
         void set_moniker(IUnknown *pimk)
@@ -3032,7 +3036,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         explicit ProvideClassInfoTearOff(Document *o) : owner(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner->AddRef(); }
-        ULONG WINAPI Release() override { return owner->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI GetClassInfo(ITypeInfo **ti) override
         {
             const GUID &cid = owner->ver >= 6 ? CLSID_DOMDocument60_ : CLSID_DOMDocument2_;
@@ -3092,7 +3096,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             owner->AddRef();
             return (ULONG)r;
         }
-        ULONG WINAPI Release() override
+        ULONG WINAPI TT_NOSP Release() override
         {
             LONG r = __atomic_sub_fetch(&unk_refs, 1, __ATOMIC_ACQ_REL);
             owner->Release();
@@ -3747,12 +3751,12 @@ ULONG WINAPI NodeUnk::AddRef()
     if (r == 1 && doc) doc->AddRef();
     return (ULONG)(r + (in_tree ? 1 : 0));
 }
-ULONG WINAPI NodeUnk::Release()
+ULONG WINAPI TT_NOSP NodeUnk::Release()
 {
     bool tree = in_tree;
     LONG r = __atomic_sub_fetch(&ext_refs, 1, __ATOMIC_ACQ_REL);
     ULONG ret = (ULONG)(r + (tree ? 1 : 0));
-    if (r == 0) {
+    if (__builtin_expect(r == 0, 0)) TT_COM_COLD({
         Document *drop = nullptr;
         {
             NodeDocLock lock_(this, nullptr);
@@ -3764,7 +3768,7 @@ ULONG WINAPI NodeUnk::Release()
             }
         }
         if (drop) drop->Release();
-    }
+    });
     return ret;
 }
 
@@ -4458,7 +4462,7 @@ struct NodeDispExObj final : IDispatchEx_ {
         return unk->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_Node, "IXMLDOMNode", t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override
@@ -4533,7 +4537,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit DispExFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o->d->dispex_to.GetTypeInfoCount(n); }
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o->d->dispex_to.GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return o->d->dispex_to.GetIDsOfNames(r, n, c, l, id); }
@@ -4552,7 +4556,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit SiteFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI SetSite(IUnknown *s) override { return o->d->site_to.SetSite(s); }
         HRESULT WINAPI GetSite(const GUID &r, void **p) override { return o->d->site_to.GetSite(r, p); }
     } site_to{ this };
@@ -4561,7 +4565,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit SafetyFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &r, DWORD *s, DWORD *e) override { return o->d->safety_to.GetInterfaceSafetyOptions(r, s, e); }
         HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &r, DWORD m, DWORD e) override { return o->d->safety_to.SetInterfaceSafetyOptions(r, m, e); }
     } safety_to{ this };
@@ -4570,7 +4574,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit PersistFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI GetClassID(GUID *c) override { return o->d->persist_to.GetClassID(c); }
         HRESULT WINAPI IsDirty() override { return o->d->persist_to.IsDirty(); }
         HRESULT WINAPI Load(IUnknown *s) override { return o->d->persist_to.Load(s); }
@@ -4583,7 +4587,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit CpcFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI EnumConnectionPoints(void **p) override { return o->d->cpc_to.EnumConnectionPoints(p); }
         HRESULT WINAPI FindConnectionPoint(const GUID &r, IConnectionPoint_ **p) override { return o->d->cpc_to.FindConnectionPoint(r, p); }
     } cpc_to{ this };
@@ -4592,7 +4596,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit CmdFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI QueryStatus(const GUID *g, ULONG c, void *a, void *b) override { return o->d->cmd_to.QueryStatus(g, c, a, b); }
         HRESULT WINAPI Exec(const GUID *g, DWORD id, DWORD opt, VARIANT *in, VARIANT *out) override { return o->d->cmd_to.Exec(g, id, opt, in, out); }
     } cmd_to{ this };
@@ -4601,7 +4605,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit PMonFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI GetClassID(GUID *c) override { return o->d->pmon_to.GetClassID(c); }
         HRESULT WINAPI IsDirty() override { return o->d->pmon_to.IsDirty(); }
         HRESULT WINAPI Load(BOOL f, IUnknown *m, IUnknown *b, DWORD g) override { return o->d->pmon_to.Load(f, m, b, g); }
@@ -4614,7 +4618,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         explicit PciFwd(DocTearOff *p) : o(p) {}
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return o->QueryInterface(i, p); }
         ULONG WINAPI AddRef() override { return o->AddRef(); }
-        ULONG WINAPI Release() override { return o->Release(); }
+        ULONG WINAPI TT_NOSP Release() override { return o->Release(); }
         HRESULT WINAPI GetClassInfo(ITypeInfo **t) override { return o->d->pci_to.GetClassInfo(t); }
     } pci_to{ this };
 
@@ -4658,7 +4662,7 @@ struct DocTearOff final : IXMLDOMDocument3 {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return d->GetTypeInfoCount(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return d->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return d->GetIDsOfNames(r, n, c, l, id); }
@@ -4956,7 +4960,7 @@ struct NodeListEnum final : IEnumVARIANT_ {
     ~NodeListEnum();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override;
     HRESULT WINAPI Skip(ULONG celt) override;
     HRESULT WINAPI Reset() override;
@@ -5035,7 +5039,7 @@ struct NodeList final : IXMLDOMSelection {
         }
         return false;
     }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, is_selection ? IID_Selection : IID_NodeList, is_selection ? "IXMLDOMSelection" : "IXMLDOMNodeList", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMSelection, is_selection ? kDom<IXMLDOMSelection> : kDom<IXMLDOMNodeList>)
@@ -5621,7 +5625,7 @@ template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
         HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
@@ -5744,7 +5748,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
@@ -6103,7 +6107,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
@@ -6239,7 +6243,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
         {
             HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
@@ -6338,7 +6342,7 @@ struct ParseErrorCollection final : IXMLDOMParseErrorCollection_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER;
@@ -6419,7 +6423,7 @@ struct ParseError final : IXMLDOMParseError2 {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_ParseError, "IXMLDOMParseError", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMParseError2, kDom<IXMLDOMParseError2>)
@@ -6517,7 +6521,7 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_NamedNodeMap, "IXMLDOMNamedNodeMap", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMNamedNodeMap, kDom<IXMLDOMNamedNodeMap>)
@@ -6688,7 +6692,7 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
         }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     std::string extra_ndata() const override { return notation_name_; }
     HRESULT WINAPI get_xml(BSTR *o) override
     {
@@ -6725,7 +6729,7 @@ struct NotationNode final : DetachedDtdItemBase<IXMLDOMNotation> {
         }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI get_xml(BSTR *o) override
     {
         std::string s = "<!NOTATION " + name_;
@@ -6956,7 +6960,7 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
         return owner->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return owner->GetTypeInfoCount(n); }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **n, UINT c, LCID l, DISPID *d) override { return owner->GetIDsOfNames(g, n, c, l, d); }
@@ -7141,7 +7145,7 @@ struct Implementation final : IXMLDOMImplementation {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { return make_msx_typeinfo(i, IID_Implementation, "IXMLDOMImplementation", t); }
     TT_DISPATCH_BY_NAME(IXMLDOMImplementation, kDom<IXMLDOMImplementation>)
@@ -10270,15 +10274,15 @@ struct XslTemplate final : IXSLTemplate {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
+        if (__builtin_expect(!r, 0)) TT_COM_COLD({
             IXMLDOMNode *old = NULL;
             { LOCK; old = detach_locked(); }
             if (old) old->Release();
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     XSL_DISPATCH(IXSLTemplate)
@@ -10474,10 +10478,10 @@ struct XslProcessor final : IXSLProcessor {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
+        if (__builtin_expect(!r, 0)) TT_COM_COLD({
             IXMLDOMNode *in = input;
             IUnknown *oe = output_extra;
             IUnknown *o = output;
@@ -10496,7 +10500,7 @@ struct XslProcessor final : IXSLProcessor {
             if (oe) refs.hold(oe, release_com_safe);
             if (in) refs.hold(in, release_com_safe);
             for (IDispatch *d : exts) refs.hold(d, release_com_safe);
-        }
+        });
         return (ULONG)r;
     }
     XSL_DISPATCH(IXSLProcessor)
@@ -11071,10 +11075,10 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { LOCK; for (Entry &e : entries) free_entry(e); if (caches) caches->erase(this); delete this; }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD({ LOCK; for (Entry &e : entries) free_entry(e); if (caches) caches->erase(this); delete this; });
         return (ULONG)r;
     }
     XSL_DISPATCH(IXMLDOMSchemaCollection2)
@@ -11251,7 +11255,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
         {
             HRESULT pre = enum_var_preflight(celt, rgVar, fetched);
@@ -11681,7 +11685,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
             return E_NOINTERFACE;
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
         {
             HRESULT pre = enum_var_preflight(celt, rgVar, pCeltFetched);
@@ -11798,7 +11802,7 @@ struct DocNamespacesCollection final : IXMLDOMSchemaCollection {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (__builtin_expect(!r, 0)) TT_COM_DELETE_THIS(); return (ULONG)r; }
     XSL_DISPATCH(IXMLDOMSchemaCollection)
     HRESULT WINAPI add(BSTR, VARIANT) override { return E_FAIL; }
     HRESULT WINAPI get(BSTR, IXMLDOMNode **out) override

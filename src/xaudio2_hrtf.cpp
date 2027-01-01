@@ -284,11 +284,11 @@ public:
         }
         return XAPO_E_FORMAT_UNSUPPORTED;
     }
-    HRESULT WINAPI IsInputFormatSupported(const WAVEFORMATEX *out, const WAVEFORMATEX *in, WAVEFORMATEX **supported) override
+    HRESULT WINAPI TT_NOSP IsInputFormatSupported(const WAVEFORMATEX *out, const WAVEFORMATEX *in, WAVEFORMATEX **supported) override
     {
         return check_fmt(out, in, 1, supported);
     }
-    HRESULT WINAPI IsOutputFormatSupported(const WAVEFORMATEX *in, const WAVEFORMATEX *out, WAVEFORMATEX **supported) override
+    HRESULT WINAPI TT_NOSP IsOutputFormatSupported(const WAVEFORMATEX *in, const WAVEFORMATEX *out, WAVEFORMATEX **supported) override
     {
         return check_fmt(in, out, 2, supported);
     }

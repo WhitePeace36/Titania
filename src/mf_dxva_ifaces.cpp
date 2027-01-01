@@ -360,7 +360,7 @@ public:
         return qi(iid, out, { &IID_IMFMediaTimeRange_ });
     }
     DWORD WINAPI GetLength() override { tt::ScopedLock l(lock_); return (DWORD)r_.size(); }
-    HRESULT WINAPI GetStart(DWORD i, double *start) override
+    HRESULT WINAPI TT_NOSP GetStart(DWORD i, double *start) override
     {
         if (!start || !tt_mem_writable(start, sizeof(*start))) return E_POINTER;
         double v;
@@ -372,7 +372,7 @@ public:
         if (!tt_probe_poke_copy(start, &v, sizeof(v))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetEnd(DWORD i, double *end) override
+    HRESULT WINAPI TT_NOSP GetEnd(DWORD i, double *end) override
     {
         if (!end || !tt_mem_writable(end, sizeof(*end))) return E_POINTER;
         double v;
@@ -575,7 +575,7 @@ public:
         }
         return copy_class_out(cls, classname, classname_len);
     }
-    HRESULT WINAPI GetTopologyWorkQueueMMCSSTaskId(DWORD queue, DWORD *taskid) override
+    HRESULT WINAPI TT_NOSP GetTopologyWorkQueueMMCSSTaskId(DWORD queue, DWORD *taskid) override
     {
         if (!taskid || !tt_mem_writable(taskid, sizeof(*taskid))) return E_POINTER;
         DWORD v;
@@ -641,7 +641,7 @@ public:
         }
         return copy_class_out(cls, classname, classname_len);
     }
-    HRESULT WINAPI GetPlatformWorkQueueMMCSSTaskId(DWORD platform_queue, DWORD *taskid) override
+    HRESULT WINAPI TT_NOSP GetPlatformWorkQueueMMCSSTaskId(DWORD platform_queue, DWORD *taskid) override
     {
         if (!taskid || !tt_mem_writable(taskid, sizeof(*taskid))) return E_POINTER;
         DWORD v;
@@ -653,7 +653,7 @@ public:
         if (!mf_poke(taskid, v)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetTopologyWorkQueueMMCSSPriority(DWORD queueid, LONG *priority) override
+    HRESULT WINAPI TT_NOSP GetTopologyWorkQueueMMCSSPriority(DWORD queueid, LONG *priority) override
     {
         if (!priority || !tt_mem_writable(priority, sizeof(*priority))) return E_POINTER;
         LONG v;
@@ -692,7 +692,7 @@ public:
         refs.hold(tok, [](void *q) { static_cast<TaskIdObj *>(q)->Release(); });
         return fire_async(cb, state, tok, S_OK);
     }
-    HRESULT WINAPI GetPlatformWorkQueueMMCSSPriority(DWORD platform_queue, LONG *priority) override
+    HRESULT WINAPI TT_NOSP GetPlatformWorkQueueMMCSSPriority(DWORD platform_queue, LONG *priority) override
     {
         if (!priority || !tt_mem_writable(priority, sizeof(*priority))) return E_POINTER;
         LONG v;
@@ -1536,7 +1536,7 @@ public:
         return qi(iid, out, { &IID_IMFTimedTextCueList });
     }
     DWORD WINAPI GetLength() override { tt::ScopedLock l(lock_); return (DWORD)cues_.size(); }
-    HRESULT WINAPI GetCueByIndex(DWORD index, IMFTimedTextCue_ **cue) override
+    HRESULT WINAPI TT_NOSP GetCueByIndex(DWORD index, IMFTimedTextCue_ **cue) override
     {
         if (!tt_probe_out_ptr((void **)cue)) return E_POINTER;
         if (!mf_poke(cue, (IMFTimedTextCue_ *)nullptr)) return E_POINTER;
@@ -1550,7 +1550,7 @@ public:
         if (!mf_poke(cue, static_cast<IMFTimedTextCue_ *>(res))) { res->Release(); return E_POINTER; }
         return S_OK;
     }
-    HRESULT WINAPI GetCueById(DWORD id, IMFTimedTextCue_ **cue) override
+    HRESULT WINAPI TT_NOSP GetCueById(DWORD id, IMFTimedTextCue_ **cue) override
     {
         if (!tt_probe_out_ptr((void **)cue)) return E_POINTER;
         if (!mf_poke(cue, (IMFTimedTextCue_ *)nullptr)) return E_POINTER;
@@ -1975,7 +1975,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCueTimeOffset(double *offset) override
+    HRESULT WINAPI TT_NOSP GetCueTimeOffset(double *offset) override
     {
         if (!offset || !tt_mem_writable(offset, sizeof(*offset))) return E_POINTER;
         double v;
@@ -2582,7 +2582,7 @@ public:
         if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
         return qi(iid, out, { &IID_IMFMediaKeySession });
     }
-    HRESULT WINAPI GetError(USHORT *code, DWORD *system_code) override
+    HRESULT WINAPI TT_NOSP GetError(USHORT *code, DWORD *system_code) override
     {
         if (!code || !system_code ||
             !tt_mem_writable(code, sizeof(*code)) || !tt_mem_writable(system_code, sizeof(*system_code)))
@@ -2920,7 +2920,7 @@ public:
     {
         return agg_qi(iid, out, { &IID_IMFByteStreamBuffering });
     }
-    HRESULT WINAPI SetBufferingParams(MFBYTESTREAM_BUFFERING_PARAMS_ *params) override
+    HRESULT WINAPI TT_NOSP SetBufferingParams(MFBYTESTREAM_BUFFERING_PARAMS_ *params) override
     {
         if (!params || !tt_mem_readable(params, sizeof(*params))) return E_POINTER;
         MFBYTESTREAM_BUFFERING_PARAMS_ p{};
@@ -2961,7 +2961,7 @@ public:
         start_ = position;
         return S_OK;
     }
-    HRESULT WINAPI GetTimeSeekResult(QWORD *start_time, QWORD *stop_time, QWORD *duration) override
+    HRESULT WINAPI TT_NOSP GetTimeSeekResult(QWORD *start_time, QWORD *stop_time, QWORD *duration) override
     {
         if (start_time && !tt_mem_writable(start_time, sizeof(*start_time))) return E_POINTER;
         if (stop_time && !tt_mem_writable(stop_time, sizeof(*stop_time))) return E_POINTER;
@@ -3114,7 +3114,7 @@ public:
     {
         return agg_qi(iid, out, { &IID_IMFAudioPolicy });
     }
-    HRESULT WINAPI SetGroupingParam(const GUID &param) override
+    HRESULT WINAPI TT_NOSP SetGroupingParam(const GUID &param) override
     {
         const GUID *gp = probe_guid_ptr(param);
         GUID g{};
@@ -3123,7 +3123,7 @@ public:
         grouping_ = g;
         return S_OK;
     }
-    HRESULT WINAPI GetGroupingParam(GUID *param) override
+    HRESULT WINAPI TT_NOSP GetGroupingParam(GUID *param) override
     {
         if (!param || !tt_mem_writable(param, sizeof(*param))) return E_POINTER;
         GUID g;
@@ -3397,7 +3397,7 @@ public:
     {
         return agg_qi(iid, out, { &IID_IMFVideoProcessorControl, &IID_IMFVideoProcessorControl2, &IID_IMFVideoProcessorControl3 });
     }
-    HRESULT WINAPI SetBorderColor(MFARGB_ *color) override
+    HRESULT WINAPI TT_NOSP SetBorderColor(MFARGB_ *color) override
     {
         if (!color) { tt::ScopedLock l(lock_); border_ = { 0, 0, 0, 255 }; return S_OK; }
         MFARGB_ c{};
@@ -3406,7 +3406,7 @@ public:
         border_ = c;
         return S_OK;
     }
-    HRESULT WINAPI SetSourceRectangle(RECT *rect) override
+    HRESULT WINAPI TT_NOSP SetSourceRectangle(RECT *rect) override
     {
         RECT r{};
         if (rect && (!tt_mem_readable(rect, sizeof(*rect)) || !tt_probe_peek_copy(&r, rect, sizeof(r)))) return E_POINTER;
@@ -3415,7 +3415,7 @@ public:
         if (rect) src_rect_ = r;
         return S_OK;
     }
-    HRESULT WINAPI SetDestinationRectangle(RECT *rect) override
+    HRESULT WINAPI TT_NOSP SetDestinationRectangle(RECT *rect) override
     {
         RECT r{};
         if (rect && (!tt_mem_readable(rect, sizeof(*rect)) || !tt_probe_peek_copy(&r, rect, sizeof(r)))) return E_POINTER;
@@ -3438,7 +3438,7 @@ public:
         rotation_ = rotation;
         return S_OK;
     }
-    HRESULT WINAPI SetConstrictionSize(SIZE *size) override
+    HRESULT WINAPI TT_NOSP SetConstrictionSize(SIZE *size) override
     {
         SIZE s{ 0, 0 };
         if (size) {
@@ -3562,7 +3562,7 @@ public:
         quality_level_ = level;
         return S_OK;
     }
-    HRESULT WINAPI GetDropMode(DWORD *mode) override
+    HRESULT WINAPI TT_NOSP GetDropMode(DWORD *mode) override
     {
         if (!mode || !tt_mem_writable(mode, sizeof(*mode))) return E_POINTER;
         DWORD v;
@@ -3570,7 +3570,7 @@ public:
         if (!mf_poke(mode, v)) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetQualityLevel(DWORD *level) override
+    HRESULT WINAPI TT_NOSP GetQualityLevel(DWORD *level) override
     {
         if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
         DWORD v;

@@ -18,6 +18,9 @@
  */
 #include "sxs_com.h"
 #include "titania.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/box_vec.h"
 #include "util/rwlock.h"
 #include <unordered_map>
@@ -729,7 +732,7 @@ const char16_t *system_class_server(const GUID &c)
 struct DefaultHandlerFactory final : tt::Com<DefaultHandlerFactory, IClassFactory> {
     GUID clsid_;
     explicit DefaultHandlerFactory(const GUID &c) : clsid_(c) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
@@ -2956,7 +2959,7 @@ HRESULT rot_get(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **ou
 
 class RunningObjectTable final : public IRunningObjectTable {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
@@ -3850,7 +3853,7 @@ public:
         delete b;
         return S_OK;
     }
-    HRESULT WINAPI SetBindOptions(BIND_OPTS3 *o) override
+    HRESULT WINAPI TT_NOSP SetBindOptions(BIND_OPTS3 *o) override
     {
         if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER;
         DWORD cb = 0;
@@ -3866,7 +3869,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetBindOptions(BIND_OPTS3 *o) override
+    HRESULT WINAPI TT_NOSP GetBindOptions(BIND_OPTS3 *o) override
     {
         if (!o || !tt_mem_readable(o, sizeof(DWORD))) return E_POINTER;
         DWORD cb = 0;

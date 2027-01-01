@@ -19,6 +19,9 @@
  * completes with its session event (MESessionTopologySet, MESessionStarted, ...).
  */
 #include "mf_d3d.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include "rtworkq.h"
@@ -498,7 +501,7 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetObject(tt::IUnknown **obj) override
+    HRESULT WINAPI TT_NOSP GetObject(tt::IUnknown **obj) override
     {
         if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
         tt::ComBox<tt::IUnknown> snap;
@@ -510,7 +513,7 @@ public:
         return poke_comref(std::move(snap), obj);
     }
     HRESULT WINAPI GetNodeType(DWORD *type) override { if (!type) return E_POINTER; *type = type_; return S_OK; }
-    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override
+    HRESULT WINAPI TT_NOSP GetTopoNodeID(ULONGLONG *id) override
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         ULONGLONG v;
@@ -859,7 +862,7 @@ public:
         }
         return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology });
     }
-    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override
+    HRESULT WINAPI TT_NOSP GetTopologyID(ULONGLONG *id) override
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         ULONGLONG v;
@@ -900,7 +903,7 @@ public:
         drop->Release();
         return S_OK;
     }
-    HRESULT WINAPI GetNodeCount(WORD *n) override
+    HRESULT WINAPI TT_NOSP GetNodeCount(WORD *n) override
     {
         if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
         WORD cnt;
@@ -6554,7 +6557,7 @@ public:
     ~WebcamMediaSource();
     HRESULT init();
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g;
@@ -6567,7 +6570,7 @@ public:
     HRESULT WINAPI QueueEvent(DWORD type, const GUID &ext, HRESULT status, const PROPVARIANT *v) override
     { return eq_ ? eq_->QueueEventParamVar(type, ext, status, v) : MF_E_SHUTDOWN; }
 
-    HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+    HRESULT WINAPI TT_NOSP GetCharacteristics(DWORD *caps) override
     {
         if (!tt_probe_write_obj(caps)) return E_POINTER;
         {
@@ -6629,7 +6632,7 @@ public:
         shutdown_ = true;
         if (eq_) eq_->Shutdown();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g;
@@ -6641,7 +6644,7 @@ public:
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return eq_ ? eq_->EndGetEvent(res, ev) : MF_E_SHUTDOWN; }
     HRESULT WINAPI QueueEvent(DWORD type, const GUID &ext, HRESULT status, const PROPVARIANT *v) override
     { return eq_ ? eq_->QueueEventParamVar(type, ext, status, v) : MF_E_SHUTDOWN; }
-    HRESULT WINAPI GetMediaSource(IMFMediaSource_ **out) override
+    HRESULT WINAPI TT_NOSP GetMediaSource(IMFMediaSource_ **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         WebcamMediaSource *s = nullptr;
@@ -6888,7 +6891,7 @@ static HRESULT create_vidcap_media_source(const tt_cam::CamDevice &dev, IMFMedia
 
 class DeviceSourceActivate final : public Attributes<DeviceSourceActivate, IMFActivate_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g;
@@ -8356,13 +8359,13 @@ public:
     {
         return qi(iid, out, { &IID_IMFAttributes, &IID_IMFPresentationDescriptor });
     }
-    HRESULT WINAPI GetStreamDescriptorCount(DWORD *n) override
+    HRESULT WINAPI TT_NOSP GetStreamDescriptorCount(DWORD *n) override
     {
         DWORD z = 0;
         if (!n || !tt_probe_poke_copy(n, &z, sizeof(z))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI GetStreamDescriptorByIndex(DWORD, BOOL *sel, IMFStreamDescriptor_ **out) override
+    HRESULT WINAPI TT_NOSP GetStreamDescriptorByIndex(DWORD, BOOL *sel, IMFStreamDescriptor_ **out) override
     {
         BOOL f = FALSE;
         IMFStreamDescriptor_ *null_p = nullptr;

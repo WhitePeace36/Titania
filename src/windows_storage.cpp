@@ -29,6 +29,7 @@
 #include "winrt.h"
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
+#include "util/com_cold.h"
 #include "util/copy_over.h"
 #include <atomic>
 #include <algorithm>
@@ -212,7 +213,7 @@ static HRESULT WINAPI ws_get_trust_level(int *l)
 #define WS_INSPECTABLE_FWD(owner) \
     HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return (owner)->QueryInterface(i, o); } \
     ULONG WINAPI AddRef() override { return (owner)->AddRef(); } \
-    ULONG WINAPI Release() override { return (owner)->Release(); } \
+    ULONG WINAPI TT_NOSP Release() override { return (owner)->Release(); } \
     HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return (owner)->GetIids(c, i); } \
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return (owner)->GetRuntimeClassName(n); } \
     HRESULT WINAPI GetTrustLevel(int *l) override { return (owner)->GetTrustLevel(l); }
@@ -767,10 +768,10 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         ULONG r = --ref;
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return r;
     }
     WS_INSPECTABLE_METHODS(cls_name, &op_iid, &IID_IAsyncInfo)
@@ -934,7 +935,7 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
+    ULONG WINAPI TT_NOSP Release() override { ULONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.IAsyncAction", &IID_IAsyncAction_ws, &IID_IAsyncInfo)
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
@@ -1314,10 +1315,10 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         ULONG r = --ref;
-        if (!r) destroy(this);
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this));
         return r;
     }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.Streams.RandomAccessStreamReference", &IID_IRandomAccessStreamReference)
@@ -2007,7 +2008,7 @@ struct WsInspectableIterObj final : IIterator_Inspectable_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
+    ULONG WINAPI TT_NOSP Release() override { ULONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IIterator", &iid)
     HRESULT WINAPI get_Current(tt::IInspectable **cur) override
     {
@@ -2108,7 +2109,7 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
+    ULONG WINAPI TT_NOSP Release() override { ULONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Foundation.Collections.IVectorView", &vec_iid, &iter_iid)
     HRESULT WINAPI GetAt(uint32_t index, tt::IInspectable **item) override
     {
@@ -2194,7 +2195,7 @@ struct StreamedFileDataRequestObj final : IOutputStream_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
+    ULONG WINAPI TT_NOSP Release() override { ULONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return r; }
     WS_INSPECTABLE_METHODS(u"Windows.Storage.StreamedFileDataRequest",
                            &IID_IOutputStream, &IID_IClosable, &IID_IStreamedFileDataRequest_ws)
     HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
@@ -2678,7 +2679,7 @@ struct StorageItemObj final : IStorageItem_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
+    ULONG WINAPI TT_NOSP Release() override { ULONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return r; }
     HRESULT WINAPI TT_NOSP GetIids(ULONG *c, GUID **iids) override
     {
         if (is_folder) return tt_winrt_iids(c, iids, { &IID_IStorageFolder_ws, &IID_IStorageItem_ });
@@ -3316,7 +3317,7 @@ struct EnumShellItemsObj final : IEnumShellItems_ws {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
-    ULONG WINAPI Release() override { ULONG r = --ref; if (!r) destroy(this); return r; }
+    ULONG WINAPI TT_NOSP Release() override { ULONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return r; }
     HRESULT WINAPI Next(ULONG celt, IShellItem_ws **rgelt, ULONG *pceltFetched) override
     {
         if (!rgelt || (celt > 1 && !pceltFetched)) return E_INVALIDARG;

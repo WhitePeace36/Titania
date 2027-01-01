@@ -8,6 +8,10 @@
  */
 #include "shlwapi_int.h"
 #include "istream.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/k32_alloc.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
@@ -60,10 +64,10 @@ struct FileStream final : IStream_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { K32(CloseHandle, BOOL, HANDLE)(h); delete this; }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(K32(CloseHandle, BOOL, HANDLE)(h); delete this);
         return (ULONG)r;
     }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override

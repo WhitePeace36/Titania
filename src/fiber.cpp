@@ -1160,10 +1160,15 @@ static WINAPI BOOL tt_IsThreadAFiber(void)
     return (BOOL)((__atomic_load_n((const volatile uint16_t *)(tt_teb() + TEB_SameTebFlags), __ATOMIC_ACQUIRE) >> 2) & 1u);
 }
 
-static void fiber_drain_retired(void);
+static WINAPI __attribute__((noinline, cold)) void fiber_drain_retired_slow(void);
+static inline void fiber_drain_retired(void)
+{
+    if (__builtin_expect(__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE) != 0, 0))
+        fiber_drain_retired_slow();
+}
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
-    if (__builtin_expect(__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE) != 0, 0)) fiber_drain_retired();
+    fiber_drain_retired();
     if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
     /* (bug, EHR-1: the commit size was taken for the reserve, and the program's own reserve was never looked at) */
     size_t size = reserve, first = commit;
@@ -1500,8 +1505,8 @@ extern "C" bool tt_fiber_switch_fn(uintptr_t fn)
 #endif
 }
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
-static void fiber_drain_retired(void);
-TT_RETIRE_DRAIN_HOOK(g_fiber_drain_hook, fiber_drain_retired)
+static void fiber_drain_retired_hook(void) { fiber_drain_retired(); }
+TT_RETIRE_DRAIN_HOOK(g_fiber_drain_hook, fiber_drain_retired_hook)
 /* at_end=true unwind/termination cleanup: strictly PlainLock + atomics + intrusive retire (zero free/munmap/ScopedLock). */
 static void fiber_retire_at_end(void *p)
 {
@@ -1576,9 +1581,8 @@ static void fiber_repush_parks(void *p)
     }
     tt_retire_drain_mark(&g_fiber_drain_hook);
 }
-static void fiber_drain_retired(void)
+static WINAPI __attribute__((noinline, cold)) void fiber_drain_retired_slow(void)
 {
-    if (__builtin_expect(!__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE), 1)) return;
     if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
         tt_retire_drain_mark(&g_fiber_drain_hook);
         return;

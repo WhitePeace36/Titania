@@ -9,6 +9,9 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -202,7 +205,7 @@ public:
         }
         delete b;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IPropertyBag2_ }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IPropertyBag2_ }); }
     Prop *find(const WCHAR *n)
     {
         size_t len = 0;
@@ -935,7 +938,7 @@ public:
     Decoder *dec;
     explicit DdsDecoderTearoff(Decoder *d) : dec(d) { d->AddRef(); }
     ~DdsDecoderTearoff() { dec->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         *o = nullptr;
@@ -972,7 +975,7 @@ public:
     Frame *fr;
     explicit DdsFrame(Frame *f) : fr(f) { f->AddRef(); }
     ~DdsFrame() { fr->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         *o = nullptr;
@@ -982,13 +985,13 @@ public:
         if (g == IID_IWICDdsFrameDecode) { AddRef(); *o = this; return S_OK; }
         return fr->QueryInterface(g, o);
     }
-    HRESULT WINAPI GetSizeInBlocks(UINT *w, UINT *h) override
+    HRESULT WINAPI TT_NOSP GetSizeInBlocks(UINT *w, UINT *h) override
     {
         if (!w || !h) return E_INVALIDARG;
         WICDdsFormatInfo i;
         return fr->dec->be->dds_format(fr->index, &i, w, h);
     }
-    HRESULT WINAPI GetFormatInfo(WICDdsFormatInfo *i) override
+    HRESULT WINAPI TT_NOSP GetFormatInfo(WICDdsFormatInfo *i) override
     {
         if (!i) return E_INVALIDARG;
         UINT w, h;
@@ -2045,7 +2048,7 @@ public:
         }
         delete e;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
     HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
@@ -2154,7 +2157,7 @@ public:
     ~FrameEncode();
     bool register_live();
     const EncKind *kind() const;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         *o = nullptr;
@@ -2602,7 +2605,7 @@ public:
     Encoder *enc;
     explicit DdsEncoderTearoff(Encoder *e) : enc(e) { e->AddRef(); }
     ~DdsEncoderTearoff() { enc->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
@@ -2611,7 +2614,7 @@ public:
         if (g == IID_IWICDdsEncoder) { AddRef(); *o = this; return S_OK; }
         return enc->QueryInterface(g, o);
     }
-    HRESULT WINAPI SetParameters(WICDdsParameters *p) override
+    HRESULT WINAPI TT_NOSP SetParameters(WICDdsParameters *p) override
     {
         if (!p || !tt_mem_readable(p, sizeof(*p))) return E_INVALIDARG;
         WICDdsParameters local{};
@@ -2731,7 +2734,7 @@ HRESULT WINAPI FrameEncode::GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w)
     return S_OK;
 }
 
-HRESULT WINAPI FrameEncodeBlockWriter::QueryInterface(const GUID &iid, void **o) { return fe->QueryInterface(iid, o); }
+HRESULT WINAPI TT_NOSP FrameEncodeBlockWriter::QueryInterface(const GUID &iid, void **o) { return fe->QueryInterface(iid, o); }
 ULONG WINAPI FrameEncodeBlockWriter::AddRef() { return fe->AddRef(); }
 ULONG WINAPI FrameEncodeBlockWriter::Release() { return fe->Release(); }
 HRESULT WINAPI FrameEncodeBlockWriter::GetContainerFormat(GUID *g)
@@ -3921,11 +3924,11 @@ public:
     virtual const GUID &clsid() const = 0;
     virtual DWORD type() const = 0;
     virtual const char *name() const = 0;
-    HRESULT WINAPI GetComponentType(DWORD *t) override { DWORD v = type(); return (t && tt_mem_writable(t, sizeof(*t)) && tt_probe_poke_copy(t, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetCLSID(GUID *g) override { GUID v = clsid(); return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetSigningStatus(DWORD *s) override { DWORD v = 1; return (s && tt_mem_writable(s, sizeof(*s)) && tt_probe_poke_copy(s, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetComponentType(DWORD *t) override { DWORD v = type(); return (t && tt_mem_writable(t, sizeof(*t)) && tt_probe_poke_copy(t, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetCLSID(GUID *g) override { GUID v = clsid(); return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetSigningStatus(DWORD *s) override { DWORD v = 1; return (s && tt_mem_writable(s, sizeof(*s)) && tt_probe_poke_copy(s, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetAuthor(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("Microsoft", cch, s, a); }
-    HRESULT WINAPI GetVendorGUID(GUID *g) override { GUID v = GUID_VendorMicrosoft; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetVendorGUID(GUID *g) override { GUID v = GUID_VendorMicrosoft; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("1.0.0.0", cch, s, a); }
     HRESULT WINAPI GetFriendlyName(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii(name(), cch, s, a); }
@@ -3938,10 +3941,10 @@ public:
     const GUID &clsid() const override { return *pf->guid; }
     DWORD type() const override { return WICPixelFormat; }
     const char *name() const override { return pf->name; }
-    HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { UINT z = 0; if (!a || (cch && !s) || !tt_mem_writable(a, sizeof(*a)) || !tt_probe_poke_copy(a, &z, sizeof(z))) return E_INVALIDARG; return S_OK; }
-    HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { UINT z = 0; if (!a || (cch && !s) || !tt_mem_writable(a, sizeof(*a)) || !tt_probe_poke_copy(a, &z, sizeof(z))) return E_INVALIDARG; return S_OK; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICPixelFormatInfo, &IID_IWICPixelFormatInfo2 }); }
-    HRESULT WINAPI GetFormatGUID(GUID *g) override { GUID v = *pf->guid; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetVersion(UINT cch, WCHAR *s, UINT *a) override { UINT z = 0; if (!a || (cch && !s) || !tt_mem_writable(a, sizeof(*a)) || !tt_probe_poke_copy(a, &z, sizeof(z))) return E_INVALIDARG; return S_OK; }
+    HRESULT WINAPI TT_NOSP GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { UINT z = 0; if (!a || (cch && !s) || !tt_mem_writable(a, sizeof(*a)) || !tt_probe_poke_copy(a, &z, sizeof(z))) return E_INVALIDARG; return S_OK; }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICPixelFormatInfo, &IID_IWICPixelFormatInfo2 }); }
+    HRESULT WINAPI TT_NOSP GetFormatGUID(GUID *g) override { GUID v = *pf->guid; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI GetColorContext(IWICColorContext_ **c) override
     {
         if (!tt_probe_out_ptr((void **)c)) return E_INVALIDARG;
@@ -3955,9 +3958,9 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetBitsPerPixel(UINT *b) override { UINT v = pf->bpp; return (b && tt_mem_writable(b, sizeof(*b)) && tt_probe_poke_copy(b, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetChannelCount(UINT *n) override { UINT v = pf->channels; return (n && tt_mem_writable(n, sizeof(*n)) && tt_probe_poke_copy(n, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetChannelMask(UINT ch, UINT cb, BYTE *mask, UINT *actual) override
+    HRESULT WINAPI TT_NOSP GetBitsPerPixel(UINT *b) override { UINT v = pf->bpp; return (b && tt_mem_writable(b, sizeof(*b)) && tt_probe_poke_copy(b, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetChannelCount(UINT *n) override { UINT v = pf->channels; return (n && tt_mem_writable(n, sizeof(*n)) && tt_probe_poke_copy(n, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetChannelMask(UINT ch, UINT cb, BYTE *mask, UINT *actual) override
     {
         if (!actual || ch >= pf->channels || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT len = (pf->bpp + 7) / 8;
@@ -3979,8 +3982,8 @@ public:
         if (!tt_probe_poke_copy(mask, local_mask, len)) return E_INVALIDARG;
         return S_OK;
     }
-    HRESULT WINAPI SupportsTransparency(BOOL *r) override { BOOL v = (pf->flags & PF_ALPHA) != 0; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetNumericRepresentation(DWORD *r) override { DWORD v = pf->num; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP SupportsTransparency(BOOL *r) override { BOOL v = (pf->flags & PF_ALPHA) != 0; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetNumericRepresentation(DWORD *r) override { DWORD v = pf->num; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
 };
 
 template <class D, class I> class CodecInfoBase : public InfoBase<D, I> {
@@ -3990,8 +3993,8 @@ public:
     const GUID &clsid() const override { return *c->clsid; }
     DWORD type() const override { return c->encoder ? WICEncoder : WICDecoder; }
     const char *name() const override { return c->name; }
-    HRESULT WINAPI GetContainerFormat(GUID *g) override { GUID v = *c->container; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetPixelFormats(UINT count, GUID *fmts, UINT *actual) override
+    HRESULT WINAPI TT_NOSP GetContainerFormat(GUID *g) override { GUID v = *c->container; return (g && tt_mem_writable(g, sizeof(*g)) && tt_probe_poke_copy(g, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP GetPixelFormats(UINT count, GUID *fmts, UINT *actual) override
     {
         if (!actual || (count && !fmts) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
         UINT n = 0; while (c->formats[n]) n++;
@@ -4008,10 +4011,10 @@ public:
     HRESULT WINAPI GetDeviceModels(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("", cch, s, a); }
     HRESULT WINAPI GetMimeTypes(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii(c->mime, cch, s, a); }
     HRESULT WINAPI GetFileExtensions(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii(c->exts, cch, s, a); }
-    HRESULT WINAPI DoesSupportAnimation(BOOL *r) override { BOOL v = c->animation; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI DoesSupportChromaKey(BOOL *r) override { BOOL v = *c->container == GUID_ContainerFormatGif || *c->container == GUID_ContainerFormatPng; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI DoesSupportLossless(BOOL *r) override { BOOL v = c->lossless; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI DoesSupportMultiframe(BOOL *r) override { BOOL v = c->multiframe; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP DoesSupportAnimation(BOOL *r) override { BOOL v = c->animation; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP DoesSupportChromaKey(BOOL *r) override { BOOL v = *c->container == GUID_ContainerFormatGif || *c->container == GUID_ContainerFormatPng; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP DoesSupportLossless(BOOL *r) override { BOOL v = c->lossless; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI TT_NOSP DoesSupportMultiframe(BOOL *r) override { BOOL v = c->multiframe; return (r && tt_mem_writable(r, sizeof(*r)) && tt_probe_poke_copy(r, &v, sizeof(v))) ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI MatchesMimeType(const WCHAR *mime, BOOL *r) override
     {
         if (!mime || !r || !tt_mem_writable(r, sizeof(*r))) return E_INVALIDARG;
@@ -4036,7 +4039,7 @@ public:
 class DecoderInfo final : public CodecInfoBase<DecoderInfo, IWICBitmapDecoderInfo_> {
 public:
     using CodecInfoBase::CodecInfoBase;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICBitmapCodecInfo, &IID_IWICBitmapDecoderInfo }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICBitmapCodecInfo, &IID_IWICBitmapDecoderInfo }); }
     HRESULT WINAPI GetPatterns(UINT size, WICBitmapPattern *p, UINT *count, UINT *actual) override
     {
         if (!count || !actual || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;
@@ -4077,7 +4080,7 @@ public:
 class EncoderInfo final : public CodecInfoBase<EncoderInfo, IWICBitmapEncoderInfo_> {
 public:
     using CodecInfoBase::CodecInfoBase;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICBitmapCodecInfo, &IID_IWICBitmapEncoderInfo }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICBitmapCodecInfo, &IID_IWICBitmapEncoderInfo }); }
     HRESULT WINAPI CreateInstance(IWICBitmapEncoder_ **e) override { if (!e) return E_INVALIDARG; return c->create((void **)e); }
 };
 
@@ -4086,7 +4089,7 @@ public:
     const GUID &clsid() const override { return CLSID_WICDefaultFormatConverter; }
     DWORD type() const override { return WICPixelFormatConverter; }
     const char *name() const override { return "Default Format Converter"; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICFormatConverterInfo }); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICFormatConverterInfo }); }
     HRESULT WINAPI GetPixelFormats(UINT count, GUID *fmts, UINT *actual) override
     {
         if (!actual || (count && !fmts) || !tt_mem_writable(actual, sizeof(*actual))) return E_INVALIDARG;

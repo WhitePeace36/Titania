@@ -249,7 +249,7 @@ class DBPropertiesProxy final : public IDBProperties_m {
 public:
     explicit DBPropertiesProxy(IDBProperties_m *owned, long src_apt = 0) : target_(owned), src_apt_(src_apt) {}
     ~DBPropertiesProxy() { marshal_release_on_apt(target_, src_apt_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -320,7 +320,7 @@ public:
         retry.end();
         delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -586,7 +586,7 @@ public:
         retry.end();
         delete self;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;

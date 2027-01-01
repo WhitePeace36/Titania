@@ -1240,7 +1240,6 @@ HANDLE tt_afd_open(bool inherit)
     if (!h) { tt_object_release(o); return nullptr; }
     return h;
 }
-template <class F> static F k_ws(const char *n) { return (F)tt_builtin_lookup("ws2_32", n); }
 struct recv_params { WSABUF *bufs; ULONG n; int afd, tdi; };
 static const ULONG AFD_BASE = 0x12000;
 enum { A_BIND = 0x03, A_LISTEN = 0x0B, A_RECV = 0x17, A_SEND = 0x1F, A_POLL = 0x24, A_DISCONNECT = 0x2B, A_GETSOCKNAME = 0x2F, A_EVENT_SELECT = 0x87, A_GET_EVENTS = 0x8B };
@@ -1300,7 +1299,8 @@ static NTSTATUS afd_event_select(SOCKET h, const void *in, ULONG inl)
     memcpy(&x, in, sizeof x);
     LONG mask = 0;
     for (auto &m : EVS) if (x.mask & m.poll) mask |= m.fd_bit;
-    static auto sel = k_ws<int (WINAPI *)(SOCKET, HANDLE, LONG)>("WSAEventSelect");
+    static void *sel_slot = nullptr;
+    auto sel = (int (WINAPI *)(SOCKET, HANDLE, LONG))tt_cached_builtin(&sel_slot, "ws2_32", "WSAEventSelect");
     if (!x.ev && x.mask) return STATUS_INVALID_PARAMETER;
     if (!x.ev || !x.mask) return sel(h, nullptr, 0) ? STATUS_INVALID_PARAMETER : 0;
     return sel(h, x.ev, mask) ? STATUS_INVALID_PARAMETER : 0;
@@ -1421,7 +1421,8 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
         }
         case A_GETSOCKNAME: st = afd_getsockname(r, out, outl, &info); goto now;
         case A_LISTEN: {
-            static auto lis = k_ws<int (WINAPI *)(SOCKET, int)>("listen");
+            static void *lis_slot = nullptr;
+            auto lis = (int (WINAPI *)(SOCKET, int))tt_cached_builtin(&lis_slot, "ws2_32", "listen");
             int backlog = 0;
             if (inl >= 12) memcpy(&backlog, (const char *)in + 4, sizeof backlog);
             st = inl < 12 ? STATUS_INVALID_PARAMETER : !lis((SOCKET)h, backlog) ? 0 : (NTSTATUS)0xC000000D;
@@ -1429,7 +1430,8 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
         }
         case A_DISCONNECT: {   /* { flags: 1 send, 2 receive, 4 abort; timeout } */
             if (inl < 4) { st = STATUS_INVALID_PARAMETER; break; }
-            static auto shut = k_ws<int (WINAPI *)(SOCKET, int)>("shutdown");
+            static void *shut_slot = nullptr;
+            auto shut = (int (WINAPI *)(SOCKET, int))tt_cached_builtin(&shut_slot, "ws2_32", "shutdown");
             int df = 0;
             memcpy(&df, in, sizeof df);
             int f = df & 3;

@@ -16,6 +16,10 @@
  */
 #include "user.h"
 #include "com.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "istream.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
@@ -586,16 +590,16 @@ public:
         return false;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&cd_refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&cd_refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) {
+        if (__builtin_expect(r == 0, 0)) TT_COM_COLD({
             {
                 tt::ScopedLock lk(clip_lock);
                 if (cached_clip_data == this) cached_clip_data = nullptr;
             }
             delete this;
-        }
+        });
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

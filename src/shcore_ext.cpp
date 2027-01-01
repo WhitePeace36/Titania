@@ -11,6 +11,9 @@
  *     SHCreateThreadWithHandle
  */
 #include "shlwapi_int.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "istream.h"
 #include "winrt.h"
 #include "util/stdcall_takes.h"
@@ -294,7 +297,7 @@ template <class Iface>
 struct AsyncInfoTearOff final : IAsyncInfo_ {
     Iface *parent;
     explicit AsyncInfoTearOff(Iface *p) : parent(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return parent->QueryInterface(iid, out); }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return parent->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return parent->AddRef(); }
     ULONG WINAPI Release() override { return parent->Release(); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return parent->GetIids(c, iids); }
@@ -322,7 +325,7 @@ struct AsyncInfoTearOff final : IAsyncInfo_ {
         return S_OK;
     }
     HRESULT WINAPI Cancel() override { return parent->is_closed() ? RO_E_CLOSED_ : S_OK; }
-    HRESULT WINAPI Close() override { parent->close_op(); return S_OK; }
+    HRESULT WINAPI TT_NOSP Close() override { parent->close_op(); return S_OK; }
 };
 
 struct CompletedBoolOp final : IAsyncOpBool_ {
@@ -364,7 +367,7 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
         if (rel_c) rel_c->release();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -421,7 +424,7 @@ struct CompletedBoolOp final : IAsyncOpBool_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI get_Completed(IAsyncCompletedHandler_ **h) override
+    HRESULT WINAPI TT_NOSP get_Completed(IAsyncCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
@@ -512,7 +515,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         if (rel_c) refs.hold(rel_c, release_com_node<IAsyncCompletedHandler_>);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -563,7 +566,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         if (old) refs.hold(old, release_com_node<tt::IUnknown>);
         return S_OK;
     }
-    HRESULT WINAPI get_Progress(tt::IUnknown **h) override
+    HRESULT WINAPI TT_NOSP get_Progress(tt::IUnknown **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
@@ -615,7 +618,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI get_Completed(IAsyncCompletedHandler_ **h) override
+    HRESULT WINAPI TT_NOSP get_Completed(IAsyncCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
@@ -636,7 +639,7 @@ struct CompletedBufOp final : IAsyncOpProgBuf_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI GetResults(IBuffer_ **r) override
+    HRESULT WINAPI TT_NOSP GetResults(IBuffer_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
         *r = nullptr;
@@ -705,7 +708,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         if (rel_c) refs.hold(rel_c, release_com_node<IAsyncCompletedHandler_>);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -756,7 +759,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         if (old) refs.hold(old, release_com_node<tt::IUnknown>);
         return S_OK;
     }
-    HRESULT WINAPI get_Progress(tt::IUnknown **h) override
+    HRESULT WINAPI TT_NOSP get_Progress(tt::IUnknown **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
@@ -808,7 +811,7 @@ struct CompletedU32Op final : IAsyncOpProgU32_ {
         }
         return S_OK;
     }
-    HRESULT WINAPI get_Completed(IAsyncCompletedHandler_ **h) override
+    HRESULT WINAPI TT_NOSP get_Completed(IAsyncCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER;
         *h = nullptr;
@@ -888,7 +891,7 @@ struct PositionedInputStream final : IInputStream_ {
     struct Closable final : IClosable_ {
         PositionedInputStream *p;
         explicit Closable(PositionedInputStream *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
@@ -922,7 +925,7 @@ struct PositionedInputStream final : IInputStream_ {
         delete self;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -1039,7 +1042,7 @@ struct PositionedOutputStream final : IOutputStream_ {
     struct Closable final : IClosable_ {
         PositionedOutputStream *p;
         explicit Closable(PositionedOutputStream *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
@@ -1073,7 +1076,7 @@ struct PositionedOutputStream final : IOutputStream_ {
         delete self;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -1228,7 +1231,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     struct InputTearOff final : IInputStream_ {
         RandomAccessStreamObj *p;
         explicit InputTearOff(RandomAccessStreamObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
@@ -1243,7 +1246,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     struct OutputTearOff final : IOutputStream_ {
         RandomAccessStreamObj *p;
         explicit OutputTearOff(RandomAccessStreamObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
@@ -1256,7 +1259,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     struct ClosableTearOff final : IClosable_ {
         RandomAccessStreamObj *p;
         explicit ClosableTearOff(RandomAccessStreamObj *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
@@ -1373,7 +1376,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         return sh->ptr;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -1751,7 +1754,7 @@ struct MemWinRtBuffer final : IBuffer_ {
     struct ByteAccessTearOff final : IBufferByteAccess_ {
         MemWinRtBuffer *p;
         explicit ByteAccessTearOff(MemWinRtBuffer *o) : p(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p->AddRef(); }
         ULONG WINAPI Release() override { return p->Release(); }
         HRESULT WINAPI Buffer(BYTE **value) override
@@ -1776,7 +1779,7 @@ struct MemWinRtBuffer final : IBuffer_ {
         return b;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -1812,7 +1815,7 @@ struct SyncCompletedWaiter final : IAsyncCompletedHandler_ {
     std::atomic<int> status{ASYNC_STARTED_};
     explicit SyncCompletedWaiter(HANDLE e) : ev(e) {}
     ~SyncCompletedWaiter() { if (ev) K32(CloseHandle, BOOL, HANDLE)(ev); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -1946,7 +1949,7 @@ struct StreamOverRas final : IStream_ {
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;

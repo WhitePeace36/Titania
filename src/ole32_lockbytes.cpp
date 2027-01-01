@@ -7,6 +7,10 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -78,14 +82,10 @@ struct HGlobalLockBytes final : ILockBytes_ {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
+    ULONG WINAPI TT_NOSP Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) {
-            unpublish();
-            if (del) tt_global_free(hg);
-            delete this;
-        }
+        if (__builtin_expect(!r, 0)) TT_COM_COLD(unpublish(); if (del) tt_global_free(hg); delete this);
         return (ULONG)r;
     }
     /* the size change; the caller holds lock */

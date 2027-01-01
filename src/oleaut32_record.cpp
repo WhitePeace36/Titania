@@ -11,6 +11,10 @@
  */
 #include "oaidl.h"
 #include "util/com_alloc.h"
+#include "util/com_cold.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
@@ -138,7 +142,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)++ref; }
-    ULONG WINAPI Release() override { LONG r = --ref; if (!r) destroy(this); return (ULONG)r; }
+    ULONG WINAPI TT_NOSP Release() override { LONG r = --ref; if (__builtin_expect(!r, 0)) TT_COM_COLD(destroy(this)); return (ULONG)r; }
 
     HRESULT WINAPI RecordInit(void *p) override
     {

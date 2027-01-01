@@ -25,6 +25,9 @@
  */
 #include "mf_ext.h"
 #include "com.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/com_cold.h"
 #include "istream.h"
 #include "com_server.h"
@@ -509,7 +512,7 @@ static WINAPI HRESULT tt_PropVariantFromStream(IStream_ *stm, PROPVARIANT *pv)
 }
 
 /* CopyPropVariant@12(dst, src, flags): PropVariantCopy's contract (dst is overwritten, not cleared) */
-static WINAPI HRESULT tt_CopyPropVariant(PROPVARIANT *dst, const PROPVARIANT *src, DWORD flags)
+static WINAPI TT_NOSP HRESULT tt_CopyPropVariant(PROPVARIANT *dst, const PROPVARIANT *src, DWORD flags)
 {
     (void)flags;
     if (!dst || !src) return E_POINTER;
@@ -567,7 +570,7 @@ static WINAPI HRESULT tt_CreatePropVariant(USHORT vt, DWORD cb, const BYTE *data
     }
     return DISP_E_BADVARTYPE_;
 }
-static WINAPI HRESULT tt_DestroyPropVariant(PROPVARIANT *pv)
+static WINAPI TT_NOSP HRESULT tt_DestroyPropVariant(PROPVARIANT *pv)
 {
     if (!pv) return E_POINTER;
     if (!tt_mem_writable(pv, sizeof *pv)) return E_INVALIDARG;
@@ -923,7 +926,7 @@ bool pcm_consistent(const WAVEFORMATEX_mfx &w, WORD container_bits, bool is_floa
 
 /* FormatTagFromWfx@4(wfx): undocumented; the format tag, for WAVE_FORMAT_EXTENSIBLE the tag its SubFormat
  * stands for (WAVE_FORMAT_EXTENSIBLE itself for a non-tag SubFormat); 0 (WAVE_FORMAT_UNKNOWN) for NULL */
-static WINAPI DWORD tt_FormatTagFromWfx(const WAVEFORMATEX_mfx *wfx)
+static WINAPI TT_NOSP DWORD tt_FormatTagFromWfx(const WAVEFORMATEX_mfx *wfx)
 {
     if (!wfx || !tt_mem_readable(wfx, 16)) return 0;   /* PCMWAVEFORMAT is 16 bytes */
     WORD tag = 0;
@@ -939,7 +942,7 @@ static WINAPI DWORD tt_FormatTagFromWfx(const WAVEFORMATEX_mfx *wfx)
 }
 /* ValidateWaveFormat@4(wfx): undocumented; S_OK for a self-consistent format (a 16-byte PCMWAVEFORMAT for
  * PCM, or 18 + cbSize readable bytes otherwise), MF_E_INVALIDMEDIATYPE for inconsistent fields */
-static WINAPI HRESULT tt_ValidateWaveFormat(const WAVEFORMATEX_mfx *wfx)
+static WINAPI TT_NOSP HRESULT tt_ValidateWaveFormat(const WAVEFORMATEX_mfx *wfx)
 {
     if (!wfx) return E_POINTER;
     if (!tt_mem_readable(wfx, 16)) return E_INVALIDARG;
@@ -966,7 +969,7 @@ static WINAPI HRESULT tt_ValidateWaveFormat(const WAVEFORMATEX_mfx *wfx)
 
 /* GetD3DFormatFromMFSubtype(subtype): undocumented; the D3DFORMAT/FOURCC an MF video subtype carries
  * (DirectShow's RGB subtypes mapped too), 0 (D3DFMT_UNKNOWN) otherwise */
-static WINAPI DWORD tt_GetD3DFormatFromMFSubtype(const GUID *subtype)
+static WINAPI TT_NOSP DWORD tt_GetD3DFormatFromMFSubtype(const GUID *subtype)
 {
     if (!subtype || !tt_mem_readable(subtype, sizeof *subtype)) return 0;
     GUID g;
@@ -1455,7 +1458,7 @@ bool read_sockaddr(const void *sa, size_t avail, uint8_t (&out)[sizeof(SOCKADDR_
 
 /* MFCompareSockaddrAddresses(a, b): undocumented; TRUE when both name the same host address (ports ignored;
  * IPv6 scope ids compared) */
-static WINAPI BOOL tt_MFCompareSockaddrAddresses(const void *a, const void *b)
+static WINAPI TT_NOSP BOOL tt_MFCompareSockaddrAddresses(const void *a, const void *b)
 {
     uint8_t x[sizeof(SOCKADDR_IN6_mfx)], y[sizeof(SOCKADDR_IN6_mfx)];
     USHORT fa, fb;
@@ -1468,7 +1471,7 @@ static WINAPI BOOL tt_MFCompareSockaddrAddresses(const void *a, const void *b)
     return !memcmp(p.addr, q.addr, sizeof p.addr) && p.scope_id == q.scope_id;
 }
 /* MFSetSockaddrAny(family, addr): undocumented; the wildcard address (port 0) of AF_INET or AF_INET6 */
-static WINAPI HRESULT tt_MFSetSockaddrAny(USHORT family, void *addr)
+static WINAPI TT_NOSP HRESULT tt_MFSetSockaddrAny(USHORT family, void *addr)
 {
     if (!addr) return E_POINTER;
     size_t n = sockaddr_size(family);
@@ -2361,7 +2364,7 @@ public:
         if (auto *p = profile_) { profile_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); p->drop(); }
     }
     ~TranscodeSinkActivate() { bs_activate_ = nullptr; profile_ = nullptr; pthread_mutex_destroy(&cfg_lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
         if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
@@ -4582,7 +4585,7 @@ public:
         *size = (UINT32)sizeof id_;
         return S_OK;
     }
-    HRESULT WINAPI Setup(UINT32 stage, UINT32 cbIn, const BYTE *pbIn, UINT32 *pcbOut, BYTE **ppbOut) override
+    HRESULT WINAPI TT_NOSP Setup(UINT32 stage, UINT32 cbIn, const BYTE *pbIn, UINT32 *pcbOut, BYTE **ppbOut) override
     {
         if (cbIn && (!pbIn || !tt_mem_readable(pbIn, cbIn))) return E_INVALIDARG;
         UINT32 zsz = 0;
@@ -5992,7 +5995,7 @@ static WINAPI HRESULT tt_MFCreateTranscodeTopologyFromByteStream(void *pSrc, voi
     if (hr >= 0) hr = build_transcode_topology(src, act, prof, reinterpret_cast<IMFTopology_ **>(ppTranscodeTopo));
     return hr;
 }
-static WINAPI HRESULT tt_MFGetLocalId(const BYTE *pbVerifier, DWORD cbVerifier, WCHAR **ppwszId)
+static WINAPI TT_NOSP HRESULT tt_MFGetLocalId(const BYTE *pbVerifier, DWORD cbVerifier, WCHAR **ppwszId)
 {
     if (!ppwszId || !tt_mem_writable(ppwszId, sizeof(void *))) return E_POINTER;
     *ppwszId = nullptr;
