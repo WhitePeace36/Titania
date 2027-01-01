@@ -368,12 +368,16 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         }
         free(p8);
     }
-    std::string w = orig_sub;
+    std::string w;
+    if (!orig_sub.empty()) {
+        if (!tt::try_str_reserve(w, orig_sub.size())) return (NTSTATUS)0xC0000017;
+        w.assign(orig_sub);
+    }
     if (relative) {
         if ((w.size() > 1 && w[1] == ':') || w.find('/') != std::string::npos ||
             w.find("\\\\") != std::string::npos || !w.compare(0, 4, "\\??\\")) {
             *target = ".tt-nt-bad/c0000033";   /* STATUS_OBJECT_NAME_INVALID */
-            *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 1; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         if (w[0] == '\\') {
@@ -382,13 +386,19 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
             char *lw = tt_unix_to_win(link_unix.c_str());
             char drv = (lw && isalpha((unsigned char)lw[0]) && lw[1] == ':') ? lw[0] : 'C';
             free(lw);
-            std::string dw = std::string(1, drv) + ":" + w;
+            std::string dw;
+            size_t dw_len = 0;
+            if (!tt::checked_add(w.size(), (size_t)2u, &dw_len) || !tt::try_str_reserve(dw, dw_len))
+                return (NTSTATUS)0xC0000017;
+            dw.push_back(drv); dw.push_back(':'); dw.append(w);
             char *u = nullptr;
             { tt::Wow64NoRedir nr; u = tt_win_to_unix(dw.c_str()); }
-            if (!u) { *target = ".tt-nt-bad/c0000033"; *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print; return ST_OK; }
-            *target = u;
+            if (!u) { *target = ".tt-nt-bad/c0000033"; *save_rt = true; *rt_flags = 1; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print); return ST_OK; }
+            size_t ulen = strlen(u);
+            if (ulen && !tt::try_str_reserve(*target, ulen)) { free(u); return (NTSTATUS)0xC0000017; }
+            target->assign(u, ulen);
             free(u);
-            *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 1; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         /* Check if relative ".." chain unwinds past the drive root (Win11: STATUS_IO_REPARSE_DATA_INVALID). */
@@ -409,21 +419,21 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         while (pos < w.size()) {
             size_t sl = w.find('\\', pos);
             size_t end = sl == std::string::npos ? w.size() : sl;
-            std::string seg = w.substr(pos, end - pos);
-            if (seg == "..") { if (--cur_d < 0) { underflow = true; break; } }
-            else if (!seg.empty() && seg != ".") cur_d++;
+            size_t seg_len = end - pos;
+            if (seg_len == 2 && w[pos] == '.' && w[pos + 1] == '.') { if (--cur_d < 0) { underflow = true; break; } }
+            else if (seg_len > 0 && !(seg_len == 1 && w[pos] == '.')) cur_d++;
             if (sl == std::string::npos) break;
             pos = sl + 1;
         }
         if (underflow) {
             *target = ".tt-nt-bad/c0000278";   /* STATUS_IO_REPARSE_DATA_INVALID */
-            *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 1; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         for (char &ch : w) if (ch == '\\') ch = '/';
         while (w.size() >= 2 && w[w.size() - 2] == '/' && w.back() == '.') w.resize(w.size() - 2);
-        *target = w;
-        *save_rt = true; *rt_flags = 1; *rt_sub = orig_sub; *rt_print = orig_print;
+        *target = std::move(w);
+        *save_rt = true; *rt_flags = 1; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
         return ST_OK;
     }
     /* ("\DosDevices" is a link to "\??": sweep130 reparse.junction_target.DosDevices.*) */
@@ -433,46 +443,59 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, const std::string
         /* Reject raw "." or ".." components inside absolute NT reparse targets (Win11: PATH_NOT_FOUND for "\.\", NAME_INVALID for "\..\"). */
         if (w.find("\\..\\") != std::string::npos || (w.size() >= 3 && !w.compare(w.size() - 3, 3, "\\.."))) {
             *target = ".tt-nt-bad/c0000033";   /* STATUS_OBJECT_NAME_INVALID */
-            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         if (w.find("\\.\\") != std::string::npos || (w.size() >= 2 && !w.compare(w.size() - 2, 2, "\\."))) {
             *target = ".tt-nt-bad/c000003a";   /* STATUS_OBJECT_PATH_NOT_FOUND */
-            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         if (!strncasecmp(w.c_str(), "Volume{", 7) && w.size() >= 44 && w[43] == '}' && (w.size() == 44 || w[44] == '\\' || w[44] == '/')) {
-            std::string vp = "\\\\?\\" + w + (w.size() == 44 ? "\\" : "");
+            std::string vp;
+            size_t vp_len = 0;
+            if (!tt::checked_add(w.size(), (size_t)5u, &vp_len) || !tt::try_str_reserve(vp, vp_len))
+                return (NTSTATUS)0xC0000017;
+            vp.append("\\\\?\\"); vp.append(w);
+            if (w.size() == 44) vp.push_back('\\');
             char *u = nullptr;
             { tt::Wow64NoRedir nr; u = tt_win_to_unix(vp.c_str()); }
             if (!u) return ST_DATA_INVALID;
-            *target = u;
+            size_t ulen = strlen(u);
+            if (ulen && !tt::try_str_reserve(*target, ulen)) { free(u); return (NTSTATUS)0xC0000017; }
+            target->assign(u, ulen);
             free(u);
-            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         if (w.size() >= 3 && w[1] == ':' && (w[2] == '\\' || w[2] == '/') && isalpha((unsigned char)w[0])) {
             char *u = nullptr;
             { tt::Wow64NoRedir nr; u = tt_win_to_unix(w.c_str()); }
             if (!u) return ST_DATA_INVALID;
-            *target = u;
+            size_t ulen = strlen(u);
+            if (ulen && !tt::try_str_reserve(*target, ulen)) { free(u); return (NTSTATUS)0xC0000017; }
+            target->assign(u, ulen);
             free(u);
-            *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+            *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
             return ST_OK;
         }
         *target = ".tt-nt-bad/c0000033";
-        *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+        *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
         return ST_OK;
     }
     if (tag == TAG_SYMLINK && !strncasecmp(w.c_str(), "\\Device\\NamedPipe", 17)) {
-        *target = ".tt-nt-dev/" + w;
-        *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+        size_t need = 0;
+        if (!tt::checked_add(w.size(), (size_t)11u, &need) || !tt::try_str_reserve(*target, need))
+            return (NTSTATUS)0xC0000017;
+        target->assign(".tt-nt-dev/");
+        target->append(w);
+        *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
         return ST_OK;
     }
     /* Arbitrary non-NT target (e.g. "foobar", "\\?\...", "C:\...", ".\..."): Win11 accepts FSCTL_SET_REPARSE_POINT
      * and fails later resolution with STATUS_OBJECT_NAME_INVALID. */
     *target = ".tt-nt-bad/c0000033";
-    *save_rt = true; *rt_flags = 0; *rt_sub = orig_sub; *rt_print = orig_print;
+    *save_rt = true; *rt_flags = 0; *rt_sub = std::move(orig_sub); *rt_print = std::move(orig_print);
     return ST_OK;
 }
 

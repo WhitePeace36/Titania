@@ -11471,7 +11471,7 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentials(const WCHAR *server, cons
                 ikv.second.cred_user = std::move(u);
                 ikv.second.cred_domain = std::move(d);
                 tt_wipe(ikv.second.cred_pass);
-                ikv.second.cred_pass = p;
+                ikv.second.cred_pass = std::move(p);
                 return ERROR_SUCCESS;
             }
         }
@@ -11843,13 +11843,15 @@ static WINAPI DWORD tt_MprAdminMIBEntryCreate(HANDLE hMib, DWORD dwPid, DWORD dw
     std::vector<BYTE> v;
     if (inSz) {
         if (!tt::try_vec_grow(v, inSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        v.assign((const BYTE *)inData, (const BYTE *)inData + inSz);
+        v.resize(inSz);
+        if (!tt_peek_copy(v.data(), inData, inSz)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     uint64_t k = mpr_mib_key(dwPid, dwRPid);
     if (sit->second.mib_entries.count(k)) return ERR_ALREADY_EXISTS_;
+    if (!tt::try_hash_insert_probe(sit->second.mib_entries)) return ERROR_NOT_ENOUGH_MEMORY;
     sit->second.mib_entries[k] = std::move(v);
     return ERROR_SUCCESS;
 }
@@ -11867,12 +11869,17 @@ static WINAPI DWORD tt_MprAdminMIBEntrySet(HANDLE hMib, DWORD dwPid, DWORD dwRPi
     std::vector<BYTE> v;
     if (inSz) {
         if (!tt::try_vec_grow(v, inSz)) return ERROR_NOT_ENOUGH_MEMORY;
-        v.assign((const BYTE *)inData, (const BYTE *)inData + inSz);
+        v.resize(inSz);
+        if (!tt_peek_copy(v.data(), inData, inSz)) return ERROR_INVALID_PARAMETER;
     }
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
-    sit->second.mib_entries[mpr_mib_key(dwPid, dwRPid)] = std::move(v);
+    uint64_t k = mpr_mib_key(dwPid, dwRPid);
+    if (sit->second.mib_entries.find(k) == sit->second.mib_entries.end() &&
+        !tt::try_hash_insert_probe(sit->second.mib_entries))
+        return ERROR_NOT_ENOUGH_MEMORY;
+    sit->second.mib_entries[k] = std::move(v);
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_MprAdminMIBEntryGet(HANDLE hMib, DWORD dwPid, DWORD dwRPid, const void *inData, DWORD inSz,
@@ -11889,7 +11896,10 @@ static WINAPI DWORD tt_MprAdminMIBEntryGet(HANDLE hMib, DWORD dwPid, DWORD dwRPi
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto mit = sit->second.mib_entries.find(mpr_mib_key(dwPid, dwRPid));
         if (mit == sit->second.mib_entries.end()) return ERR_NOT_FOUND_;
-        v = mit->second;
+        if (!mit->second.empty()) {
+            if (!tt::try_vec_grow(v, mit->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            v.assign(mit->second.begin(), mit->second.end());
+        }
     }
     if (!v.empty()) {
         void *b = mpr_alloc_buf(v.size());
@@ -11958,10 +11968,10 @@ static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *use
     if (!read_wstr_u16(server, s, 512) || !user || !read_wstr_u16(user, u, 256) || u.empty() || !pBuf)
         return ERROR_INVALID_PARAMETER;
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
-    if (!tt_mem_readable(pBuf, sizeof(RAS_USER_0_))) return ERROR_INVALID_PARAMETER;
-    const auto *ru = (const RAS_USER_0_ *)pBuf;
+    RAS_USER_0_ ru{};
+    if (!tt_peek_copy(&ru, pBuf, sizeof(ru))) return ERROR_INVALID_PARAMETER;
     std::u16string ph;
-    if (!read_wstr_u16(ru->wszPhoneNumber, ph, 129)) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(ru.wszPhoneNumber, ph, 129)) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto uit = st.users.find(u);
     if (uit == st.users.end()) {
@@ -11969,7 +11979,7 @@ static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *use
         uit = st.users.emplace(std::move(u), MprUserRec{}).first;
     }
     auto &rec = uit->second;
-    rec.privilege = ru->bfPrivilege;
+    rec.privilege = ru.bfPrivilege;
     rec.phone = std::move(ph);
     return ERROR_SUCCESS;
 }
@@ -11980,16 +11990,16 @@ static WINAPI DWORD tt_MprAdminUserGetInfo(const WCHAR *server, const WCHAR *use
         return ERROR_INVALID_PARAMETER;
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     if (!tt_mem_writable(pBuf, sizeof(RAS_USER_0_))) return ERROR_INVALID_PARAMETER;
-    MprUserRec rec;
+    RAS_USER_0_ out{};
     {
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto it = st.users.find(u);
-        if (it != st.users.end()) rec = it->second;
+        if (it != st.users.end()) {
+            out.bfPrivilege = it->second.privilege;
+            mpr_copy_wstr_fixed(out.wszPhoneNumber, 129, it->second.phone);
+        }
     }
-    auto *out = (RAS_USER_0_ *)pBuf;
-    memset(out, 0, sizeof(*out));
-    out->bfPrivilege = rec.privilege;
-    mpr_copy_wstr_fixed(out->wszPhoneNumber, 129, rec.phone);
+    if (!tt_poke_copy(pBuf, &out, sizeof(out))) return ERROR_INVALID_PARAMETER;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_RasAdminUserGetInfo(const WCHAR *server, const WCHAR *user, BYTE *pBuf)
@@ -12006,7 +12016,10 @@ static WINAPI DWORD tt_MprAdminUserRead(HANDLE hUser, DWORD dwLevel, BYTE *pBuf)
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto it = st.open_users.find(hUser);
         if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
-        u = it->second;
+        if (!it->second.empty()) {
+            if (!tt::try_str_reserve(u, it->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            u.assign(it->second);
+        }
     }
     return tt_MprAdminUserGetInfo(nullptr, (const WCHAR *)u.c_str(), dwLevel, pBuf);
 }
@@ -12018,7 +12031,10 @@ static WINAPI DWORD tt_MprAdminUserWrite(HANDLE hUser, DWORD dwLevel, const BYTE
         auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
         auto it = st.open_users.find(hUser);
         if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
-        u = it->second;
+        if (!it->second.empty()) {
+            if (!tt::try_str_reserve(u, it->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
+            u.assign(it->second);
+        }
     }
     return tt_MprAdminUserSetInfo(nullptr, (const WCHAR *)u.c_str(), dwLevel, pBuf);
 }

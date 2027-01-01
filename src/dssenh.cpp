@@ -1549,7 +1549,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         }
         if (blk == 0) return fail(NTE_BAD_TYPE_);
         std::vector<BYTE> iv;
-        if (!tt::try_vec_grow(iv, blk)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt::try_vec_grow(iv, blk)) return fail(NTE_NO_MEMORY_);
         iv.resize(blk);
         if (!tt_peek_copy(iv.data(), pbData, blk)) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock klk(&k->mtx);
@@ -1580,17 +1580,15 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         return TRUE;
     }
     case KP_PERMISSIONS_: {
-        if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         DWORD v = 0;
-        memcpy(&v, pbData, sizeof(DWORD));
+        if (!tt_peek_copy(&v, pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock klk(&k->mtx);
         k->permissions = v;
         return TRUE;
     }
     case KP_EFFECTIVE_KEYLEN_: {
-        if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         DWORD v = 0;
-        memcpy(&v, pbData, sizeof(DWORD));
+        if (!tt_peek_copy(&v, pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock klk(&k->mtx);
         k->eff_bitlen = v;
         k->enc_active = k->dec_active = false;
@@ -1598,9 +1596,8 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
         return TRUE;
     }
     case KP_ALGID_: {
-        if (!tt_mem_readable(pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         DWORD new_alg = 0;
-        memcpy(&new_alg, pbData, sizeof(DWORD));
+        if (!tt_peek_copy(&new_alg, pbData, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
         if (!is_sym_alg(new_alg)) return fail(NTE_BAD_ALGID_);
         DWORD def_bits = sym_default_bits(new_alg);
         DWORD need_bytes = sym_key_bytes(new_alg, def_bits);
@@ -2381,7 +2378,7 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
             sz = md ? (DWORD)EVP_MD_size(md) : 20u;
         }
         std::vector<BYTE> dig;
-        if (!tt::try_vec_grow(dig, sz)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        if (!tt::try_vec_grow(dig, sz)) return fail(NTE_NO_MEMORY_);
         dig.resize(sz);
         if (!tt_peek_copy(dig.data(), pbData, sz)) return fail(ERROR_INVALID_PARAMETER);
         tt::CallLock hlk(&h->mtx);

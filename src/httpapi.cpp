@@ -4545,6 +4545,8 @@ ULONG prepare_tx_chunks(HttpQueue *q, USHORT count, const void *chunks_raw, std:
                 if (!ch.FromFragmentCache.pFragmentName || ch.FromFragmentCache.FragmentNameLength == 0 ||
                     (ch.FromFragmentCache.FragmentNameLength & 1u) != 0)
                     return ERR_INVALID_PARAMETER;
+                if (!tt_mem_readable(ch.FromFragmentCache.pFragmentName, ch.FromFragmentCache.FragmentNameLength))
+                    return ERR_NOACCESS;
                 size_t wchars = ch.FromFragmentCache.FragmentNameLength / 2u;
                 std::u16string ws;
                 if (!tt::try_str_reset_resize(ws, wchars)) return ERR_NOT_ENOUGH_MEMORY;

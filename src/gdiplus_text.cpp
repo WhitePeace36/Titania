@@ -725,19 +725,24 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
     }
     struct Name32 { WCHAR name[32]; };
     std::vector<Name32> names;
+    bool oom = false;
     {
         tt::ScopedLock lk(c->mu);
         size_t lim = std::min<size_t>((size_t)want, c->families.size());
         if (lim && !tt::try_vec_grow(names, lim)) {
-            tt_poke(found, (INT)0);
-            return OutOfMemory;
+            oom = true;
+        } else {
+            for (auto &e : c->families) {
+                if (names.size() >= lim) break;
+                Name32 nm{};
+                for (size_t k = 0; k < 31 && k < e.second.size(); k++) nm.name[k] = e.second[k];
+                names.push_back(nm);
+            }
         }
-        for (auto &e : c->families) {
-            if (names.size() >= lim) break;
-            Name32 nm{};
-            for (size_t k = 0; k < 31 && k < e.second.size(); k++) nm.name[k] = e.second[k];
-            names.push_back(nm);
-        }
+    }
+    if (oom) {
+        tt_poke(found, (INT)0);
+        return OutOfMemory;
     }
     INT n = (INT)names.size();
     size_t cb = 0, probe_n = (size_t)(n > 0 ? n : (want > 0 ? 1 : 0));

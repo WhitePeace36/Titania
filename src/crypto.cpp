@@ -2794,9 +2794,10 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ sf_des2(const BYTE *in, const 
 /* SystemFunction024/025: the 32-bit key repeated to 16 bytes, then as sf_des2 */
 static WINAPI __attribute__((noinline)) NTSTATUS_ sf_des2_key32(const BYTE *in, const BYTE *key4, BYTE *out, bool enc)
 {
-    if (!sf_rd(key4, 4)) return ST_UNSUCCESSFUL;
-    BYTE key[16];
-    for (int i = 0; i < 16; i += 4) memcpy(key + i, key4, 4);
+    BYTE k4[4], key[16];
+    if (!key4 || !tt_peek_copy(k4, key4, sizeof k4)) return ST_UNSUCCESSFUL;
+    for (int i = 0; i < 16; i += 4) memcpy(key + i, k4, 4);
+    explicit_bzero(k4, sizeof k4);
     NTSTATUS_ st = sf_des2(in, key, out, enc);
     explicit_bzero(key, sizeof key);
     return st;

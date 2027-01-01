@@ -3546,22 +3546,31 @@ template <class C> struct PDH_RELOG_INFO_T {
 static_assert(offsetof(PDH_RELOG_INFO_T<WCHAR>, TimeInfo) == 24, "PDH_RELOG_INFO_W TimeInfo offset");
 static_assert(sizeof(PDH_RELOG_INFO_T<WCHAR>) == (sizeof(void *) == 8 ? 72 : 64), "PDH_RELOG_INFO_W ABI size");
 
-static std::string pdh_format_ts(LONGLONG ft100)
+static size_t pdh_format_ts_buf(LONGLONG ft100, char buf[48])
 {
     int64_t sec = tt_ft100_to_unix_sec(ft100);
     unsigned ms = (unsigned)((ft100 >= 0 ? (uint64_t)ft100 : 0ull) / 10000ull % 1000ull);
     struct tm tm = {};
     time_t t = (time_t)sec;
     gmtime_r(&t, &tm);
-    char buf[48];
-    snprintf(buf, sizeof(buf), "%02d/%02d/%04d %02d:%02d:%02d.%03u",
-             tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
-    return buf;
+    int n = snprintf(buf, 48, "%02d/%02d/%04d %02d:%02d:%02d.%03u",
+                     tm.tm_mon + 1, tm.tm_mday, tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec, ms);
+    return (n > 0) ? ((size_t)n < 48u ? (size_t)n : 47u) : 0u;
 }
 
 static bool pdh_write_text_row(int fd, char delim, const std::vector<std::string> &fields, LONGLONG &file_size)
 {
+    size_t need = 2u; /* "\r\n" */
+    for (size_t i = 0; i < fields.size(); i++) {
+        size_t fextra = (i ? 3u : 2u); /* optional delim + 2 quotes */
+        if (!tt::checked_add(need, fextra, &need) || !tt::checked_add(need, fields[i].size(), &need))
+            return false;
+        for (char ch : fields[i]) {
+            if (ch == '"' && !tt::checked_add(need, (size_t)1u, &need)) return false;
+        }
+    }
     std::string line;
+    if (!tt::try_str_reserve(line, need)) return false;
     for (size_t i = 0; i < fields.size(); i++) {
         if (i) line.push_back(delim);
         line.push_back('"');
@@ -3571,7 +3580,7 @@ static bool pdh_write_text_row(int fd, char delim, const std::vector<std::string
         }
         line.push_back('"');
     }
-    line += "\r\n";
+    line.append("\r\n", 2u);
     if (!tt_write_all_fd(fd, line.data(), line.size())) return false;
     file_size += (LONGLONG)line.size();
     return true;
@@ -3582,7 +3591,8 @@ static bool pdh_write_blg_row(int fd, bool is_hdr, const std::vector<std::string
     std::vector<uint8_t> rec;
     uint32_t magic = is_hdr ? 0x31474C42u : 0x32474C42u; /* "BLG1" hdr / "BLG2" row */
     uint32_t n = (uint32_t)fields.size();
-    rec.resize(8);
+    if (!tt::try_vec_grow(rec, 8u)) return false;
+    rec.resize(8u);
     memcpy(rec.data(), &magic, 4);
     memcpy(rec.data() + 4, &n, 4);
     for (const auto &f : fields) {
@@ -4551,8 +4561,16 @@ static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONG
     if (!tt::try_str_reserve(first_hdr, sizeof(kHdr0) - 1u))
         return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     first_hdr.assign(kHdr0, sizeof(kHdr0) - 1u);
+    char ts_buf[48];
+    size_t ts_len = pdh_format_ts_buf(ts, ts_buf);
+    std::string ts_str;
+    if (ts_len) {
+        if (!tt::try_str_reserve(ts_str, ts_len))
+            return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
+        ts_str.assign(ts_buf, ts_len);
+    }
     hdr_fields.push_back(std::move(first_hdr));
-    row_fields.push_back(pdh_format_ts(ts));
+    row_fields.push_back(std::move(ts_str));
     {
         tt::ScopedLock l(pdh_lock);
         lo = as_log_sp_locked(h_log);

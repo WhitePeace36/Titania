@@ -2527,7 +2527,8 @@ static WINAPI DWORD tt_McastRenewAddress(
     if (cnt == 0) return DHCP_ERR_INVALID_PARAMETER;
     size_t addr_sz = is_v4 ? 4u : 16u;
     size_t buf_bytes = (size_t)cnt * addr_sz;
-    if (!renew_req.pAddrBuf || !renew_resp.pAddrBuf || !tt_mem_writable(renew_resp.pAddrBuf, buf_bytes))
+    if (!renew_req.pAddrBuf || !tt_mem_readable(renew_req.pAddrBuf, buf_bytes) ||
+        !renew_resp.pAddrBuf || !tt_mem_writable(renew_resp.pAddrBuf, buf_bytes))
         return DHCP_ERR_INVALID_PARAMETER;
     std::vector<BYTE> req_addrs;
     if (!tt::try_vec_grow(req_addrs, buf_bytes)) return DHCP_ERR_NOT_ENOUGH_MEMORY;

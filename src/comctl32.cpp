@@ -8000,7 +8000,10 @@ int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
         int slot = m->order[(size_t)nItem] - 'a';
         if (slot < 0 || slot >= 29 || !m->slots[slot].used) return -1;
         is_binary = (m->flags & MRU_BINARY_) != 0;
-        d = m->slots[slot].data;
+        if (!m->slots[slot].data.empty()) {
+            if (!tt::try_vec_grow(d, m->slots[slot].data.size())) return -1;
+            d.assign(m->slots[slot].data.begin(), m->slots[slot].data.end());
+        }
     }
     if (is_binary) {
         UINT copy = std::min<UINT>(uLen, (UINT)d.size());
