@@ -2191,7 +2191,7 @@ public:
         auto *t = static_cast<Transform *>(p);
         if (!t || tt_unwind_ending) return;
         if (t->raw_ || t->d3d_mgr_ || t->in_box_ || t->out_ || t->out_ref_ ||
-            t->geometry_ || t->out_stream_attrs_ || t->attrs_ || t->vp_ext_) {
+            t->geometry_ || t->out_stream_attrs_ || t->attrs_ || t->vp_ext_ || t->tex_pool_) {
             tt::UnwindUndo retry(t, destroy);
             if (IMFSample_ *r = t->raw_) { t->raw_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); guest_rel_unk(r); }
             if (auto *m = t->d3d_mgr_) { t->d3d_mgr_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); m->release(); }
@@ -2202,6 +2202,7 @@ public:
             if (IMFAttributes_ *sa = t->out_stream_attrs_) { t->out_stream_attrs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); sa->Release(); }
             if (IMFAttributes_ *a = t->attrs_) { t->attrs_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); a->Release(); }
             if (auto *vp = t->vp_ext_) { t->vp_ext_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_mf_ifaces::delete_videoproc_ext_state(vp); }
+            if (auto *tp = t->tex_pool_) { t->tex_pool_ = nullptr; __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_mf_texture_pool_release(tp); }
             retry.end();
         }
         delete t;
@@ -2213,7 +2214,6 @@ public:
         if (hw_tmp_) av.av_frame_free(&hw_tmp_);
         if (frame_) av.av_frame_free(&frame_);
         if (pkt_) av.av_packet_free(&pkt_);
-        if (tex_pool_) tt_mf_texture_pool_release(tex_pool_);
         delete_dmo();
     }
     tt_mf_ifaces::VideoProcExtState *vp_ext_ = nullptr;

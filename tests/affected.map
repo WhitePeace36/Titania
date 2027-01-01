@@ -28936,3 +28936,14 @@ src/wayland.cpp                        ^test_h72_p2_wsi_1440\b
 src/wayland_popup.cpp                  ^test_h72_p2_wsi_1440\b
 src/opengl.cpp                         ^test_h72_p2_wsi_1440\b
 tests/test_h72_p2_wsi_1440.c           ^test_h72_p2_wsi_1440\b
+src/rpcrt4_ext.cpp                     ^test_h72_p1_dlk_1440\b
+src/webservices_channel.cpp            ^test_h72_p1_dlk_1440\b
+src/mftransform.cpp                    ^test_h72_p1_dlk_1440\b
+src/mfreader.cpp                       ^test_h72_p1_dlk_1440\b
+src/mshtml_xhr.cpp                     ^test_h72_p1_dlk_1440\b
+src/dshow_classes.cpp                  ^test_h72_p1_dlk_1440\b
+src/fiber.cpp                          ^test_h72_p1_dlk_1440\b
+src/upnp.cpp                           ^test_h72_p1_dlk_1440\b
+src/winmm_mci.cpp                      ^test_h72_p1_dlk_1440\b
+src/util/audio_keep.h                  ^test_h72_p1_dlk_1440\b
+tests/test_h72_p1_dlk_1440.c           ^test_h72_p1_dlk_1440\b

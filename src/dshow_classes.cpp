@@ -10006,6 +10006,7 @@ public:
             if (!apc_th) return E_FAIL;
         }
         std::vector<IMediaSample_ *> rel;
+        HANDLE old_apc = nullptr;
         pthread_mutex_lock(lock_);
         if (state_ != State_Running) {
             hr = MS_E_NOTRUNNING_;
@@ -10016,7 +10017,8 @@ public:
         } else if (!tt::try_vec_grow(updates_, updates_.size() + 1u)) {
             hr = E_OUTOFMEMORY;
         } else {
-            if (s->apc_thread_ && ds::w32.CloseHandle) ds::w32.CloseHandle(s->apc_thread_);
+            old_apc = std::exchange(s->apc_thread_, apc_th);
+            apc_th = nullptr;
             s->buf_ = buf;
             s->len_ = len;
             s->pos_ = 0;
@@ -10026,8 +10028,6 @@ public:
             s->ext_event_ = ev;
             s->apc_fn_ = apc;
             s->apc_data_ = (ULONG_PTR)apc_data;
-            s->apc_thread_ = apc_th;
-            apc_th = nullptr;
             updates_.push_back(s);
             pthread_cond_broadcast(&cv_);
             if (is_audio()) process_audio_locked(rel);
@@ -10039,6 +10039,7 @@ public:
             }
         }
         pthread_mutex_unlock(lock_);
+        if (old_apc && ds::w32.CloseHandle) ds::w32.CloseHandle(old_apc);
         if (apc_th && ds::w32.CloseHandle) ds::w32.CloseHandle(apc_th);
         release_all(rel);
         return hr;

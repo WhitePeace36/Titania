@@ -664,25 +664,42 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
      * Runs outside io_lock_ & lock_ (never nests lock_ -> LockDevice). */
     void to_texture(TexSpec &o, IMFSample_ *smp)
     {
-        tt::UnwindUndo stage_undo(&o.stage, [](void *x) {
-            if (x && !tt_unwind_ending) static_cast<tt::TryBuf *>(x)->reset();
-        });
-        auto give_back_stage = [&]() {
-            if (o.stage.capacity()) {
+        tt::TryBuf *stage = nullptr;
+        if (o.stage.capacity()) {
+            stage = new (std::nothrow) tt::TryBuf();
+            if (!stage) {
                 tt::ScopedLock tl(tex_lock_);
                 if (o.stage.capacity() > dxgi_stage_.capacity()) dxgi_stage_.swap(o.stage);
+                o.stage.reset();
+                return;
             }
-            stage_undo.end();
+            stage->swap(o.stage);
+        }
+        tt::UnwindUndo stage_undo(stage, [](void *x) {
+            if (x && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(x);
+        });
+        auto give_back_stage = [&]() {
+            if (stage) {
+                if (stage->capacity()) {
+                    tt::ScopedLock tl(tex_lock_);
+                    if (stage->capacity() > dxgi_stage_.capacity()) dxgi_stage_.swap(*stage);
+                }
+                stage_undo.end();
+                delete stage;
+                stage = nullptr;
+            } else {
+                stage_undo.end();
+            }
         };
         auto attach_cpu_fallback = [&]() {
-            if (o.stage.empty()) return;
+            if (!stage || stage->empty()) return;
             IMFMediaBuffer_ *fb = nullptr;
-            if (tt_mf_create_memory_buffer((DWORD)o.stage.size(), &fb) >= 0 && fb) {
+            if (tt_mf_create_memory_buffer((DWORD)stage->size(), &fb) >= 0 && fb) {
                 BYTE *fp = nullptr;
                 if (fb->Lock(&fp, nullptr, nullptr) >= 0 && fp) {
-                    memcpy(fp, o.stage.bytes(), o.stage.size());
+                    memcpy(fp, stage->bytes(), stage->size());
                     fb->Unlock();
-                    fb->SetCurrentLength((DWORD)o.stage.size());
+                    fb->SetCurrentLength((DWORD)stage->size());
                     smp->AddBuffer(fb);
                 }
                 fb->Release();
@@ -711,14 +728,14 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         }
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
         const BYTE *p = nullptr;
-        bool from_stage = !o.stage.empty();
+        bool from_stage = stage && !stage->empty();
         if (from_stage) {
-            p = o.stage.bytes();
+            p = stage->bytes();
         } else {
             BYTE *mp = nullptr; DWORD len = 0;
-            if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) { stage_undo.end(); return; }
+            if (smp->GetBufferByIndex(0, &mem) < 0 || !mem) { give_back_stage(); return; }
             refs.hold(mem);
-            if (mem->Lock(&mp, nullptr, &len) < 0) { stage_undo.end(); return; }
+            if (mem->Lock(&mp, nullptr, &len) < 0) { give_back_stage(); return; }
             refs.locked(mem);
             p = mp;
         }

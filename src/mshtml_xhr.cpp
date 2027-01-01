@@ -2278,6 +2278,7 @@ public:
     HRESULT WINAPI send(VARIANT varBody) override
     {
         tt::SelfPin<HtmlXhrObj> pin(this);
+        mshtml_drain_retired_send_guards();
         bool as = false;
         {
             tt::ScopedLock l(mu_);
@@ -2301,7 +2302,6 @@ public:
         tt_http_req *r = new (std::nothrow) tt_http_req();
         if (!r) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
 
-        mshtml_drain_retired_send_guards();
         auto *sg = new (std::nothrow) MshtmlSendGuard();
         if (!sg) { delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
         sg->mu = &mu_;
@@ -3084,6 +3084,7 @@ public:
     HRESULT WINAPI send(VARIANT varBody) override
     {
         tt::SelfPin<HtmlXdrObj> pin(this);
+        mshtml_drain_retired_send_guards();
         auto *body_data = new (std::nothrow) tt::TryBuf();
         if (!body_data) return E_OUTOFMEMORY;
         tt::UnwindUndo body_u(body_data, [](void *p) { if (p && !tt_unwind_ending) delete static_cast<tt::TryBuf *>(p); });
@@ -3103,7 +3104,6 @@ public:
 
         tt_http_req *r = new (std::nothrow) tt_http_req();
         if (!r) { body_u.end(); delete body_data; return E_OUTOFMEMORY; }
-        mshtml_drain_retired_send_guards();
         auto *sg = new (std::nothrow) MshtmlSendGuard();
         if (!sg) { delete r; body_u.end(); delete body_data; return E_OUTOFMEMORY; }
         sg->mu = &mu_;

@@ -1825,6 +1825,17 @@ struct WsObjRef {
         undo.end();
         if (p && ws_obj_release(p, Magic)) Destroy(p);
     }
+    void release() {
+        if (!p) return;
+        T *obj = p;
+        bool destroy = false;
+        tt_nosuspend_enter();
+        p = nullptr;
+        undo.end();
+        destroy = ws_obj_release(obj, Magic);
+        tt_nosuspend_leave();
+        if (destroy) Destroy(obj);
+    }
     explicit operator bool() const { return p != nullptr; }
     T *get() const { return p; }
     WsObjRef(const WsObjRef &) = delete;

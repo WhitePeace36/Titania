@@ -270,7 +270,7 @@ auto k32_read = [](HANDLE f, uint64_t at, void *dst, DWORD n) -> DWORD {
 struct WavSource : Source {
     HANDLE f; uint64_t off, len, pos = 0;
     WavSource(HANDLE h, uint64_t o, uint64_t l) : f(h), off(o), len(l) {}
-    ~WavSource() override { K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(f); }
+    ~WavSource() override { if (f) tt_handle_close(f); }
     bool seek(uint64_t byte) override { pos = byte < len ? byte : len; return true; }
     uint32_t read(BYTE *dst, uint32_t n) override
     {

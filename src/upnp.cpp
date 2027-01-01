@@ -321,6 +321,7 @@ class UPnPDevicesImpl;
 class UPnPDeviceImpl final : public tt::Com<UPnPDeviceImpl, IUPnPDevice_> {
     tt_upnp_device_desc desc_;
 public:
+    UPnPDeviceImpl *next_retired = nullptr;
     explicit UPnPDeviceImpl(const tt_upnp_device_desc &d) : desc_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPDevice_ }); }
     UPNP_DISPATCH_IMPL
@@ -425,6 +426,7 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
     struct AsyncFindJob {
         LONG id = 0;
         std::string type_uri;
+        std::vector<tt_upnp_device_desc> discovered_devs;
         IUPnPDeviceFinderCallback_ *cb = nullptr;
         std::atomic<bool> cancelled{ false };
         std::atomic<uint64_t> worker_fid{ 0 };
@@ -469,16 +471,50 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
     };
 
     inline static AsyncFindJob *g_retired_jobs = nullptr;
+    inline static UPnPDeviceImpl *g_retired_devs = nullptr;
     static void retire_job(AsyncFindJob *j)
     {
         AsyncFindJob *h = __atomic_load_n(&g_retired_jobs, __ATOMIC_RELAXED);
         do { j->next_retired = h; }
         while (!__atomic_compare_exchange_n(&g_retired_jobs, &h, j, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
     }
-    static void drain_retired_jobs()
+    static void retire_dev(UPnPDeviceImpl *d)
     {
-        if (__builtin_expect(!__atomic_load_n(&g_retired_jobs, __ATOMIC_ACQUIRE), 1)) return;
+        if (!d) return;
+        UPnPDeviceImpl *h = __atomic_load_n(&g_retired_devs, __ATOMIC_RELAXED);
+        do { d->next_retired = h; }
+        while (!__atomic_compare_exchange_n(&g_retired_devs, &h, d, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+    static void retire_dev_unwind(void *p) { retire_dev(static_cast<UPnPDeviceImpl *>(p)); }
+    static WINAPI __attribute__((noinline, cold)) void drain_retired_jobs_slow()
+    {
         if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) return;
+        tt::UnwindUndo repush_dev(nullptr, [](void *p) {
+            auto *rem = static_cast<UPnPDeviceImpl *>(p);
+            if (!rem) return;
+            UPnPDeviceImpl *tail = rem;
+            while (tail->next_retired) tail = tail->next_retired;
+            UPnPDeviceImpl *h = __atomic_load_n(&g_retired_devs, __ATOMIC_RELAXED);
+            do { tail->next_retired = h; }
+            while (!__atomic_compare_exchange_n(&g_retired_devs, &h, rem, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+        }, /*at_end=*/true);
+        UPnPDeviceImpl *dlist = nullptr;
+        {
+            tt::NoStop ns;
+            dlist = __atomic_exchange_n(&g_retired_devs, (UPnPDeviceImpl *)nullptr, __ATOMIC_ACQ_REL);
+            repush_dev.held(dlist);
+        }
+        while (dlist) {
+            UPnPDeviceImpl *cur = dlist;
+            {
+                tt::NoStop ns;
+                dlist = cur->next_retired;
+                repush_dev.held(dlist);
+                cur->next_retired = nullptr;
+            }
+            cur->Release();
+        }
+        repush_dev.end();
         tt::UnwindUndo repush(nullptr, [](void *p) {
             auto *rem = static_cast<AsyncFindJob *>(p);
             if (!rem) return;
@@ -508,6 +544,12 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
             tt::com_release_safe(c);
         }
         repush.end();
+    }
+    static inline void drain_retired_jobs()
+    {
+        if (__builtin_expect(__atomic_load_n(&g_retired_jobs, __ATOMIC_ACQUIRE) != nullptr ||
+                             __atomic_load_n(&g_retired_devs, __ATOMIC_ACQUIRE) != nullptr, 0))
+            drain_retired_jobs_slow();
     }
 
     LONG refs_ = 1;
@@ -572,45 +614,29 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
             mta_undo.held((void *)1);
         }
         if (is_ready && !job->cancelled.load(std::memory_order_acquire) && !tt_process_only_exiter()) {
-            tt::UnwindUndo devs_undo(nullptr, [](void *p) {
-                delete static_cast<std::vector<tt_upnp_device_desc> *>(p);
-            }, /*at_end=*/true);
-            std::vector<tt_upnp_device_desc> *devs = nullptr;
-            {
-                tt::NoStop ns;
-                devs = new (std::nothrow) std::vector<tt_upnp_device_desc>();
-                if (devs) devs_undo.held(devs);
-            }
-            if (devs) {
-                *devs = discover_devices_for_type(job->type_uri);
-                for (const auto &d : *devs) {
-                    if (job->cancelled.load(std::memory_order_acquire)) break;
-                    tt::UnwindUndo dev_undo(nullptr, [](void *p) {
-                        if (p) static_cast<UPnPDeviceImpl *>(p)->Release();
-                    }, /*at_end=*/true);
-                    UPnPDeviceImpl *dev = nullptr;
-                    {
-                        tt::NoStop ns;
-                        dev = new (std::nothrow) UPnPDeviceImpl(d);
-                        if (dev) dev_undo.held(dev);
-                    }
-                    if (!dev) continue;
-                    if (tt_probe_com_slots(job->cb, { 3 }, true)) {
-                        tt::AppCall app;
-                        job->cb->DeviceAdded(job->id, dev);
-                    }
-                    {
-                        tt::NoStop ns;
-                        dev_undo.end();
-                        dev->Release();
-                    }
+            job->discovered_devs = discover_devices_for_type(job->type_uri);
+            for (const auto &d : job->discovered_devs) {
+                if (job->cancelled.load(std::memory_order_acquire)) break;
+                tt::UnwindUndo dev_undo(nullptr, retire_dev_unwind, /*at_end=*/true);
+                UPnPDeviceImpl *dev = nullptr;
+                {
+                    tt::NoStop ns;
+                    dev = new (std::nothrow) UPnPDeviceImpl(d);
+                    if (dev) dev_undo.held(dev);
+                }
+                if (!dev) continue;
+                if (tt_probe_com_slots(job->cb, { 3 }, true)) {
+                    tt::AppCall app;
+                    job->cb->DeviceAdded(job->id, dev);
                 }
                 {
                     tt::NoStop ns;
-                    devs_undo.end();
-                    delete devs;
+                    dev_undo.end();
+                    retire_dev(dev);
                 }
+                drain_retired_jobs();
             }
+            job->discovered_devs.clear();
             if (!job->cancelled.load(std::memory_order_acquire) && tt_probe_com_slots(job->cb, { 5 }, true)) {
                 tt::AppCall app;
                 job->cb->SearchComplete(job->id);

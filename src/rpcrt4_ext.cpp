@@ -216,11 +216,6 @@ struct AsyncCall {
     AsyncCall *retired_next = nullptr;
     ~AsyncCall()
     {
-        if (ndr_state) {
-            void *ns = ndr_state;
-            ndr_state = nullptr;
-            ndr::tt_ndr_async_client_finish(ns, RPC_S_CALL_CANCELLED_, 0, nullptr, 0, nullptr);
-        }
         if (rx.buf) { free(rx.buf); rx.buf = nullptr; }
         if (apc_thread) tt_handle_close_if(apc_thread, apc_thread_obj.get());
         tt_rpc_async_conn_close(&conn);
@@ -229,6 +224,14 @@ struct AsyncCall {
         pthread_mutex_destroy(&lock);
     }
 };
+static void async_call_delete(AsyncCall *ac)
+{
+    if (!ac) return;
+    void *ns = ac->ndr_state;
+    ac->ndr_state = nullptr;
+    delete ac;
+    if (ns) ndr::tt_ndr_async_client_finish(ns, RPC_S_CALL_CANCELLED_, 0, nullptr, 0, nullptr);
+}
 template <class M>
 static inline bool rpc_map_can_insert(const M &m, size_t extra_bytes = 0)
 {
@@ -237,15 +240,12 @@ static inline bool rpc_map_can_insert(const M &m, size_t extra_bytes = 0)
 
 std::unordered_map<void *, AsyncCall *> g_async_calls;   /* protected by g_rpc_ext_lock */
 AsyncCall *g_async_retired = nullptr;
-void async_drain_retired();
-TT_RETIRE_DRAIN_HOOK(g_rpc_async_drain_hook, async_drain_retired)
 void async_retire_push(AsyncCall *c)
 {
     AsyncCall *h = __atomic_load_n(&g_async_retired, __ATOMIC_RELAXED);
     do {
         c->retired_next = h;
     } while (!__atomic_compare_exchange_n(&g_async_retired, &h, c, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_rpc_async_drain_hook);
 }
 void async_retire_push_list(AsyncCall *list)
 {
@@ -256,24 +256,36 @@ void async_retire_push_list(AsyncCall *list)
     do {
         tail->retired_next = h;
     } while (!__atomic_compare_exchange_n(&g_async_retired, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_rpc_async_drain_hook);
 }
-void async_drain_retired()
+static WINAPI __attribute__((noinline, cold)) void async_drain_retired_slow()
 {
-    if (__builtin_expect(!__atomic_load_n(&g_async_retired, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
-        tt_retire_drain_mark(&g_rpc_async_drain_hook);
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0))
         return;
+    tt::UnwindUndo repush((void *)nullptr, [](void *p) {
+        async_retire_push_list(static_cast<AsyncCall *>(p));
+    }, /*at_end=*/true);
+    AsyncCall *list = nullptr;
+    {
+        tt::NoStop ns;
+        list = __atomic_exchange_n(&g_async_retired, (AsyncCall *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(list);
     }
-    AsyncCall *list = __atomic_exchange_n(&g_async_retired, (AsyncCall *)nullptr, __ATOMIC_ACQ_REL);
     while (list) {
         AsyncCall *cur = list;
-        list = cur->retired_next;
-        cur->retired_next = nullptr;
-        tt::UnwindUndo rest(list, [](void *p) { async_retire_push_list(static_cast<AsyncCall *>(p)); }, /*at_end=*/true);
-        delete cur;
-        rest.end();
+        {
+            tt::NoStop ns;
+            list = cur->retired_next;
+            cur->retired_next = nullptr;
+            repush.held(list);
+        }
+        async_call_delete(cur);
     }
+    repush.end();
+}
+static inline void async_drain_retired()
+{
+    if (__builtin_expect(__atomic_load_n(&g_async_retired, __ATOMIC_ACQUIRE) != nullptr, 0))
+        async_drain_retired_slow();
 }
 void async_call_unref(AsyncCall *ac)
 {
@@ -283,7 +295,7 @@ void async_call_unref(AsyncCall *ac)
         tt::ScopedLock l(ac->lock);
         del = (--ac->refs == 0);
     }
-    if (del) delete ac;
+    if (del) async_call_delete(ac);
     async_drain_retired();
 }
 /* at_end=true unwind path for tt_RpcAsyncCompleteCall: PlainLock-only, always retires without delete */
@@ -626,7 +638,7 @@ void async_notify_deliver_one(AsyncNotifyPool *pool, AsyncCall *ac)
             if (pool->in_flight == 0) pthread_cond_broadcast(&pool->cv);
         }
     }
-    if (del) delete ac;
+    if (del) async_call_delete(ac);
     async_drain_retired();
 }
 
@@ -1061,6 +1073,7 @@ void tt_rpc_async_notify(void *as) { async_notify((RPC_ASYNC_STATE_ *)as); }
 
 DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs)
 {
+    async_drain_retired();
     RPC_ASYNC_STATE_ *as = (RPC_ASYNC_STATE_ *)as_raw;
     uint8_t oi_flags = 0;
     if (!as || !desc || !f || !tt_mem_writable(as, sizeof(*as)) || !tt_peek_u8(f + 1, &oi_flags)) return RPC_S_INVALID_ARG;
@@ -1079,7 +1092,6 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
         async_notify(as);
         return 0;
     }
-    async_drain_retired();
     auto *ac = new (std::nothrow) AsyncCall;
     if (!ac) return RPC_S_OUT_OF_MEMORY_;
     if (!tt_peek_copy(&ac->notif_type, &as->NotificationType, sizeof(ac->notif_type)) ||
@@ -1111,7 +1123,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
             dispatch_undo.held(nullptr);
             dispatch_undo.end();
         }
-        delete ac;
+        async_call_delete(ac);
         return RPC_S_OUT_OF_MEMORY_;
     }
     bool poke_ok = tt_poke(&as->Lock, (LONG)0) &&
@@ -1163,7 +1175,7 @@ DWORD tt_rpc_async_dispatch(void *as_raw, const MIDL_STUB_DESC_ *desc, const uin
             async_notify_drop_inflight(pool);
         }
     }
-    delete ac;
+    async_call_delete(ac);
     return !poke_ok ? RPC_S_INVALID_ARG : (oom ? RPC_S_OUT_OF_MEMORY_ : RPC_S_INVALID_ASYNC_HANDLE);
 }
 
@@ -1181,6 +1193,7 @@ static AsyncCall *async_find_ref(RPC_ASYNC_STATE_ *as)
 
 static WINAPI LONG tt_RpcAsyncInitializeHandle(RPC_ASYNC_STATE_ *as, unsigned int size)
 {
+    async_drain_retired();
     if (!as || size != sizeof(RPC_ASYNC_STATE_) || !tt_mem_writable(as, size)) return RPC_S_INVALID_ARG;
     /* the caller's own fields (UserInfo, Event, NotificationType, u) stay as they are */
     unsigned long sig = RPC_ASYNC_SIG, zero_ul = 0;
@@ -1197,6 +1210,7 @@ static WINAPI LONG tt_RpcAsyncInitializeHandle(RPC_ASYNC_STATE_ *as, unsigned in
 }
 static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
 {
+    async_drain_retired();
     RPC_ASYNC_STATE_ snap{};
     if (!as || !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || !tt_probe_peek_copy(&snap, as, sizeof snap))
         return RPC_S_INVALID_ASYNC_HANDLE;
@@ -1216,6 +1230,7 @@ static WINAPI LONG tt_RpcAsyncGetCallStatus(RPC_ASYNC_STATE_ *as)
 }
 static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
 {
+    async_drain_retired();
     if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     if (!as->RuntimeInfo) return 1915;   /* RPC_S_INVALID_ASYNC_CALL: no call was made */
     tt::UnwindUndo lookup_undo((void *)nullptr, async_one_ref_unwind, /*at_end=*/true);
@@ -1252,7 +1267,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
                 tt::ScopedLock l(ac->lock);
                 del = (--ac->refs == 0);
             }
-            if (del) delete ac;
+            if (del) async_call_delete(ac);
             async_drain_retired();
             return RPC_S_ASYNC_CALL_PENDING_;
         }
@@ -1271,7 +1286,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
                 tt::ScopedLock l(ac->lock);
                 del = (--ac->refs == 0);
             }
-            if (del) delete ac;
+            if (del) async_call_delete(ac);
             async_drain_retired();
             return 1915;
         }
@@ -1298,7 +1313,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
                 del = (ac->refs == 0);
             }
         }
-        if (del) delete ac;
+        if (del) async_call_delete(ac);
         async_drain_retired();
         if (!ok_sig || !ok_rt) return RPC_S_INVALID_ASYNC_HANDLE;
         return st;
@@ -1330,6 +1345,7 @@ static void async_signal_cancel(AsyncCall *ac)
 }
 static WINAPI LONG tt_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code)
 {
+    async_drain_retired();
     if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     DWORD err = code ? code : RPC_S_CALL_FAILED;
     if (AsyncCall *ac = async_find_ref(as)) {
@@ -1354,6 +1370,7 @@ static WINAPI LONG tt_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code)
 }
 static WINAPI LONG tt_RpcAsyncCancelCall(RPC_ASYNC_STATE_ *as, BOOL abort_call)
 {
+    async_drain_retired();
     if (!as || !tt_mem_writable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ASYNC_HANDLE;
     if (AsyncCall *ac = async_find_ref(as)) {
         bool do_cancel = false;
@@ -2211,6 +2228,7 @@ static WINAPI LONG tt_I_RpcAsyncAbortCall(RPC_ASYNC_STATE_ *as, ULONG code) { re
 static WINAPI LONG tt_I_RpcAbortAsyncCall(RPC_ASYNC_STATE_ *as, ULONG code) { return tt_RpcAsyncAbortCall(as, code); }
 static WINAPI LONG tt_I_RpcAsyncSetHandle(RPC_MESSAGE_ *msg, RPC_ASYNC_STATE_ *as)
 {
+    async_drain_retired();
     if (!msg || !as || !tt_mem_writable(msg, sizeof(*msg)) ||
         !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)))
         return RPC_S_INVALID_ARG;
@@ -3083,6 +3101,7 @@ static WINAPI LONG tt_RpcErrorResetEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
 }
 static WINAPI LONG tt_RpcAsyncRegisterInfo(RPC_ASYNC_STATE_ *as)
 {
+    async_drain_retired();
     if (!as || !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ARG;
     return RPC_S_OK_LOCAL;
 }

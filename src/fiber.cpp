@@ -1578,6 +1578,11 @@ static void fiber_repush_parks(void *p)
 }
 static void fiber_drain_retired(void)
 {
+    if (__builtin_expect(!__atomic_load_n(&retired_pending, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending || !tt_thread_has_teb(), 0)) {
+        tt_retire_drain_mark(&g_fiber_drain_hook);
+        return;
+    }
     tt::UnwindUndo repush_f((void *)nullptr, fiber_repush_fibers, /*at_end=*/true);
     tt::UnwindUndo repush_c((void *)nullptr, fiber_repush_convs, /*at_end=*/true);
     tt::UnwindUndo repush_p((void *)nullptr, fiber_repush_parks, /*at_end=*/true);
