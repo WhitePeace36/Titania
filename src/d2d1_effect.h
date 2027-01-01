@@ -83,7 +83,7 @@ template <class I> struct PropsT : I {
     HRESULT WINAPI SetValue(UINT32 i, UINT32, const BYTE *, UINT32) override;
     HRESULT WINAPI GetValueByName(const WCHAR *name, UINT32 type, BYTE *v, UINT32 n) override { return this->GetValue(GetPropertyIndex(name), type, v, n); }
     HRESULT WINAPI GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n) override;
-    UINT32 WINAPI GetValueSize(UINT32 i) override;
+    UINT32 WINAPI TT_NOSP GetValueSize(UINT32 i) override;
     HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override;
 };
 

@@ -13,6 +13,7 @@
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
 #include "gdi_internal.h"
+#include "util/sysv_lock.h"
 #define GDI_TEXT_API(dll, name, ...) ({ static void *tt_slot_ = nullptr; (__VA_ARGS__)tt_cached_builtin(&tt_slot_, "" dll, "" name); })
 #include "util/ascii.h"
 #include "util/box_vec.h"
@@ -290,7 +291,7 @@ char_range font_char_range(ft_file *file)
 {
     if (__atomic_load_n(&file->have_range, __ATOMIC_ACQUIRE)) return file->range;
     char_range r = { 0x1E, 0xFFFC, 0x20, 0x1F, 0x1E, 0xFF };
-    tt::ScopedLock fl(file->mu);
+    tt::SysvScopedLock fl(file->mu);
     if (__atomic_load_n(&file->have_range, __ATOMIC_RELAXED)) return file->range;
     FT_Face face = file->face;
     TT_OS2 *os2 = FT_IS_SFNT(face) ? (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2) : nullptr;
@@ -484,7 +485,7 @@ struct gdi_face_impl {
 bool impl_init(gdi_face_impl &f, ft_file *file)
 {
     {
-        tt::ScopedLock fl(file->mu);
+        tt::SysvScopedLock fl(file->mu);
         if (FT_New_Size(file->face, &f.size)) { f.size = nullptr; }
         else {
             f.family = file->face->family_name ? file->face->family_name : "";
@@ -497,7 +498,7 @@ bool impl_init(gdi_face_impl &f, ft_file *file)
 }
 void impl_done(gdi_face_impl &f)
 {
-    if (f.size && f.file) { tt::ScopedLock fl(f.file->mu); FT_Done_Size(f.size); f.size = nullptr; }
+    if (f.size && f.file) { tt::SysvScopedLock fl(f.file->mu); FT_Done_Size(f.size); f.size = nullptr; }
     if (f.file) { release_file(f.file); f.file = nullptr; }
 }
 FT_Face activate(gdi_face_impl &f) { if (f.face->size != f.size) FT_Activate_Size(f.size); return f.face; }
@@ -1056,7 +1057,7 @@ bool core_vdmx_lookup(core_vdmx kind, int ppem, int height_target, int *out_ppem
 void set_size(gdi_face_impl &f, int em, double xscale)
 {
     f.em = em; f.xscale = xscale;
-    tt::ScopedLock fl(f.file->mu);
+    tt::SysvScopedLock fl(f.file->mu);
     activate(f);
     if (!FT_IS_SCALABLE(f.face) && f.face->num_fixed_sizes > 0) {
         int best = 0;
@@ -1141,7 +1142,7 @@ gdi_face *get_face(ft_file *file, int em, double xscale, bool mono, bool tahoma_
     f->main.vertical = vertical;
     f->main.alias_family = alias_family;
     f->main.alias_style = alias_style;
-    if (vertical) { tt::ScopedLock fl(file->mu); load_vert_subst(f->main.face, f->main.vert_subst); }
+    if (vertical) { tt::SysvScopedLock fl(file->mu); load_vert_subst(f->main.face, f->main.vert_subst); }
     set_size(f->main, em, xscale);
     f->key.file = file; f->key.em = em; f->key.xscale = xscale; f->key.mono = mono;
     f->key.tahoma_metrics = tahoma_metrics; f->key.marlett_metrics = marlett_metrics;
@@ -1309,7 +1310,7 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     if (charset_fallback) {
         uint32_t need_bit = charset_bit_for(lf.lfCharSet);
         bool has_bit = false;
-        if (need_bit && file) { tt::ScopedLock fl(file->mu); has_bit = (codepage_bits(file->face) & need_bit) != 0; }
+        if (need_bit && file) { tt::SysvScopedLock fl(file->mu); has_bit = (codepage_bits(file->face) & need_bit) != 0; }
         if (need_bit && !has_bit) {
             std::string cpath; int cidx = 0;
             if (find_file_for_charset(lf.lfCharSet, need_bit, lf.lfWeight, lf.lfItalic != 0, lf.lfPitchAndFamily, &cpath, &cidx)) {
@@ -1327,7 +1328,7 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     bool face_bold = false, face_italic = false;
     int em = 1;
     {
-        tt::ScopedLock fl(file->mu);
+        tt::SysvScopedLock fl(file->mu);
         TT_OS2 *ros2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
         face_bold = (face->style_flags & FT_STYLE_FLAG_BOLD) || (ros2 && ros2->usWeightClass >= 550) || (tahoma_metrics && match_weight >= 550);
         face_italic = (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
@@ -1504,7 +1505,7 @@ gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch, bool allow_unlock = false,
         ft_file *file = open_file(path, index, mem, can_unlock);
         if (!file) continue;
         bool has_ch = false;
-        { tt::ScopedLock fl(file->mu); has_ch = FT_Get_Char_Index(file->face, ch) != 0; }
+        { tt::SysvScopedLock fl(file->mu); has_ch = FT_Get_Char_Index(file->face, ch) != 0; }
         if (has_ch) { chosen = file; break; }
         release_file(file);
     }
@@ -1532,7 +1533,7 @@ gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch, bool allow_unlock = false,
 glyph rasterize_glyph(ft_file *file, FT_Size size, bool mono_render, bool synth_bold, FT_UInt gi)
 {
     glyph g;
-    tt::ScopedLock fl(file->mu);
+    tt::SysvScopedLock fl(file->mu);
     FT_Face face = file->face;
     if (face->size != size) FT_Activate_Size(size);
     int flags = FT_LOAD_DEFAULT | (mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
@@ -1583,10 +1584,10 @@ gdi_face_impl *char_face(gdi_face *f, uint32_t ch, FT_UInt *gi, bool allow_unloc
 {
     if (const char_hit *hit = f->chars.find(ch)) { *gi = hit->gi; return hit->who; }
     gdi_face_impl *who = &f->main;   /* without a fallback: .notdef */
-    { tt::ScopedLock fl(f->main.file->mu); *gi = FT_Get_Char_Index(f->main.face, ch); }
+    { tt::SysvScopedLock fl(f->main.file->mu); *gi = FT_Get_Char_Index(f->main.face, ch); }
     if (!*gi && ch >= 0x20)
         if (gdi_face_impl *fb = fallback_for(f, ch, allow_unlock, unlocked)) {
-            tt::ScopedLock fl(fb->file->mu);
+            tt::SysvScopedLock fl(fb->file->mu);
             if (FT_UInt g = FT_Get_Char_Index(fb->face, ch)) { *gi = g; who = fb; }
         }
     if (const char_hit *hit2 = f->chars.find(ch)) { *gi = hit2->gi; return hit2->who; }
@@ -1645,7 +1646,7 @@ bool advances(double sx, int charextra, int break_count, int break_extra, gdi_fa
     }
     if (break_count > 0 && break_extra) {   /* SetTextJustification */
         FT_UInt sp_gi = 0;
-        if (glyph_indices && !rcp) { tt::ScopedLock fl(f->main.file->mu); sp_gi = FT_Get_Char_Index(f->main.face, ' '); }
+        if (glyph_indices && !rcp) { tt::SysvScopedLock fl(f->main.file->mu); sp_gi = FT_Get_Char_Index(f->main.face, ' '); }
         auto is_brk = [&](WCHAR ch) -> bool {
             return (glyph_indices && !rcp) ? (sp_gi && ch == sp_gi) : (ch == ' ');
         };
@@ -1901,7 +1902,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     bool fixed = false;
     BYTE family = 0;
     {
-        tt::ScopedLock fl(m.file->mu);
+        tt::SysvScopedLock fl(m.file->mu);
         TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
         tm->tmWeight = font->lf.lfWeight ? font->lf.lfWeight : os2 ? os2->usWeightClass : (m.face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
         fixed = fixed_pitch(m.face);
@@ -2174,7 +2175,7 @@ static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int
         return (gi && !is_raster) ? (sp_gi && ch == sp_gi) : (ch == ' ');
     };
     if (has_justify) {
-        if (gi && !is_raster) { tt::ScopedLock fl(f->main.file->mu); sp_gi = FT_Get_Char_Index(f->main.face, ' '); }
+        if (gi && !is_raster) { tt::SysvScopedLock fl(f->main.file->mu); sp_gi = FT_Get_Char_Index(f->main.face, ' '); }
         for (int i = 0; i < n; i++) if (is_brk(s[i])) breaks++;
     }
     int total_dev = 0, total_log_extra = 0, fitted = 0;
@@ -2734,7 +2735,7 @@ static FT_UInt apply_vert_subst(const gdi_face_impl &fi, FT_UInt gi)
 }
 static bool vertical_glyph_box(gdi_face_impl &fi, FT_UInt gi, int *out_x0, int *out_bw, int *out_bh, int *out_y1, int *out_adv)
 {
-    tt::ScopedLock fl(fi.file->mu);
+    tt::SysvScopedLock fl(fi.file->mu);
     FT_Face face = activate(fi);
     if (FT_Load_Glyph(face, gi, FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING)) return false;
     FT_GlyphSlot s = face->glyph;
@@ -2945,7 +2946,7 @@ static bool glyph_indices(HDC h, const WCHAR *s, int n, WORD *out, DWORD flags)
         return true;
     }
     {
-        tt::ScopedLock fl(f->main.file->mu);
+        tt::SysvScopedLock fl(f->main.file->mu);
         for (int i = 0; i < n; i++) {
             FT_UInt gi = FT_Get_Char_Index(f->main.face, s[i]);
             if (gi) {
@@ -3059,7 +3060,7 @@ static bool sfnt_to_guest(FT_Face face, FT_ULong tag, uint64_t offset, void *out
 }
 static WINAPI __attribute__((noinline)) DWORD get_font_data_impl(gdi_face_impl &m, DWORD table, DWORD offset, void *out, DWORD n)
 {
-    tt::ScopedLock fl(m.file->mu);
+    tt::SysvScopedLock fl(m.file->mu);
     if (table == 0x656d616e /* 'name' */ && !m.alias_family.empty()) {
         std::vector<uint8_t> patched;
         if (build_aliased_name_table(m.face, m.alias_family, m.alias_style, &patched)) {
@@ -3096,7 +3097,7 @@ static WINAPI TT_NOSP DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, voi
 static void font_signature(FT_Face face, DWORD sig[6]);
 static void char_width_info_impl(gdi_dc *dc, gdi_face_impl &m, int out[3])
 {
-    tt::ScopedLock fl(m.file->mu);
+    tt::SysvScopedLock fl(m.file->mu);
     TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(m.face, FT_SFNT_HHEA);
     double s = (double)m.em / std::max<int>(1, m.face->units_per_EM);
     int lsb = hh ? (int)lround(hh->min_Left_Side_Bearing * s) : 0;
@@ -3129,7 +3130,7 @@ static WINAPI bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index, 
         text_shared t(h);
         if (t.dc) {
             gdi_face *f = t.fc->face;
-            { tt::ScopedLock fl(f->main.file->mu); *flags = FT_IS_SCALABLE(f->main.face) ? 3 : 1; }
+            { tt::SysvScopedLock fl(f->main.file->mu); *flags = FT_IS_SCALABLE(f->main.face) ? 3 : 1; }
             *id = f->main.file->id; *face_index = f->main.index;
             if (simulations) *simulations = (WORD)((f->main.synth_bold ? 1 : 0) | (f->main.synth_italic ? 2 : 0));
             return true;
@@ -3137,7 +3138,7 @@ static WINAPI bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index, 
     }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return false;
-    { tt::ScopedLock fl(f->main.file->mu); *flags = (!raster_font(font) && FT_IS_SCALABLE(f->main.face)) ? 3 : 1; }
+    { tt::SysvScopedLock fl(f->main.file->mu); *flags = (!raster_font(font) && FT_IS_SCALABLE(f->main.face)) ? 3 : 1; }
     *id = f->main.file->id; *face_index = f->main.index;
     if (simulations) *simulations = (WORD)((f->main.synth_bold ? 1 : 0) | (f->main.synth_italic ? 2 : 0));
     return true;
@@ -3220,7 +3221,7 @@ static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, 
 }
 static WINAPI BOOL font_file_data_locked(ft_file *f, uint64_t offset, void *out, SIZE_T n)
 {
-    tt::ScopedLock fl(f->mu);
+    tt::SysvScopedLock fl(f->mu);
     FT_ULong size = 0;   /* table 0: the whole file */
     if (FT_Load_Sfnt_Table(f->face, 0, 0, nullptr, &size) || offset > size || n > size - offset) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n || !out || !tt_mem_writable(out, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -3245,7 +3246,7 @@ static WINAPI __attribute__((noinline)) int get_text_charset_info_fill(gdi_face 
 {
     int cs = realized_charset(f, lf);
     if (sig) {
-        { tt::ScopedLock fl(f->main.file->mu); font_signature(f->main.face, s); }
+        { tt::SysvScopedLock fl(f->main.file->mu); font_signature(f->main.face, s); }
         if (virtual_symbol_font(f, lf)) { s[4] = 0x80000000u; s[5] = 0; }
         else if (virtual_oem_font(lf)) s[4] |= 0x40000000u;
     }
@@ -3284,7 +3285,7 @@ static WINAPI TT_NOSP int tt_GetTextCharset(HDC h) { return tt_GetTextCharsetInf
 typedef struct { WORD wFirst, wSecond; int iKernAmount; } KERNINGPAIR_;
 static WINAPI __attribute__((noinline, cold)) DWORD kern_pair_count_slow(ft_file *file)
 {
-    tt::ScopedLock fl(file->mu);
+    tt::SysvScopedLock fl(file->mu);
     if (__atomic_load_n(&file->have_kern_info, __ATOMIC_RELAXED)) return file->kern_count;
     DWORD cnt = 0;
     FT_ULong len = 0;
@@ -3324,7 +3325,7 @@ static void kerning_pairs(gdi_face_impl &m, std::vector<KERNINGPAIR_> &out)
     out.clear();
     DWORD expected = kern_pair_count(m.file);
     if (!expected) return;
-    tt::ScopedLock fl(m.file->mu);
+    tt::SysvScopedLock fl(m.file->mu);
     FT_ULong len = 0;
     if (FT_Load_Sfnt_Table(m.face, FT_MAKE_TAG('k', 'e', 'r', 'n'), 0, nullptr, &len) || len < 4) return;
     std::vector<uint8_t> t;
@@ -3469,7 +3470,7 @@ static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
         if (t.dc) {
             gdi_face *f = t.fc->face;
             DWORD sig[6] = {};
-            { tt::ScopedLock fl(f->main.file->mu); font_signature(f->main.face, sig); }
+            { tt::SysvScopedLock fl(f->main.file->mu); font_signature(f->main.face, sig); }
             if (virtual_symbol_font(f, t.font->lf)) { sig[4] = 0x80000000u; sig[5] = 0; }
             else if (virtual_oem_font(t.font->lf)) sig[4] |= 0x40000000u;
             DWORD r = 0;
@@ -3491,7 +3492,7 @@ static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
 static bool collect_unicode_ranges(gdi_face *f, std::vector<std::pair<uint32_t, uint32_t>> &ranges, uint32_t *total_out)
 {
     uint32_t total = 0;
-    tt::ScopedLock fl(f->main.file->mu);
+    tt::SysvScopedLock fl(f->main.file->mu);
     FT_UInt gi; FT_ULong c = FT_Get_First_Char(f->main.face, &gi);
     while (gi) {
         if (c > 0xFFFF) break;
@@ -3508,7 +3509,7 @@ static bool collect_unicode_ranges(gdi_face *f, std::vector<std::pair<uint32_t, 
 }
 static WINAPI __attribute__((noinline, cold)) bool ensure_glyphset_ms(ft_file *file)
 {
-    tt::ScopedLock fl(file->mu);
+    tt::SysvScopedLock fl(file->mu);
     if (__atomic_load_n(&file->have_glyphset, __ATOMIC_RELAXED)) return true;
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     uint32_t total = 0;
@@ -3651,7 +3652,7 @@ static UINT fill_outline_text_metrics_locked(gdi_dc *dc, gdi_font *font, gdi_fac
         face_name = family;
         unique_id = family + u" " + style;
         {
-            tt::ScopedLock fl(m.file->mu);
+            tt::SysvScopedLock fl(m.file->mu);
             sfnt_otm_names_u16(m.face, &family, &style, &face_name, &unique_id);
         }
         if (!m.alias_family.empty()) {
@@ -3672,7 +3673,7 @@ static UINT fill_outline_text_metrics_locked(gdi_dc *dc, gdi_font *font, gdi_fac
     o.otmSize = need;   /* Win11 26100 (S131-WO-58): otmSize always reports full required size */
     fill_metrics(dc, font, f, &o.otmTextMetrics);
     {
-        tt::ScopedLock fl(m.file->mu);
+        tt::SysvScopedLock fl(m.file->mu);
         TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
         TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
         TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(m.face, FT_SFNT_HHEA);
@@ -3825,7 +3826,7 @@ static bool load_glyph_outline_ft(ft_file *ftf, FT_Size fts, int fi_ascent, int 
         uint64_t st = 0, sz = 0;
         return tt_dib_size(m.gmBlackBoxX, m.gmBlackBoxY, 1u, &st, &sz, 0xFFFFFFFEu) ? (DWORD)sz : 0xFFFFFFFFu;
     };
-    tt::ScopedLock fl(ftf->mu);
+    tt::SysvScopedLock fl(ftf->mu);
     FT_Face face = ftf->face;
     if (face->size != fts) FT_Activate_Size(fts);
     if (FT_Load_Glyph(face, gi, load)) return false;
@@ -3999,7 +4000,7 @@ static WINAPI __attribute__((noinline)) DWORD get_glyph_outline_w_slow(HDC h, UI
                 if (fmt & 0x80 /* GGO_GLYPH_INDEX */) {
                     gi = ch16;
                 } else {
-                    { tt::ScopedLock fl(fi->file->mu); gi = FT_Get_Char_Index(fi->face, ch16); }
+                    { tt::SysvScopedLock fl(fi->file->mu); gi = FT_Get_Char_Index(fi->face, ch16); }
                     if (gi) gi = apply_vert_subst(*fi, gi);
                 }
                 if ((fmt & 0x80) || gi != 0) {
@@ -4015,7 +4016,7 @@ static WINAPI __attribute__((noinline)) DWORD get_glyph_outline_w_slow(HDC h, UI
                     }
                     if (!sh_done) {
                         bool scalable_ok = true;
-                        if (xf) { tt::ScopedLock fl(fi->file->mu); scalable_ok = FT_IS_SCALABLE(fi->face); }
+                        if (xf) { tt::SysvScopedLock fl(fi->file->mu); scalable_ok = FT_IS_SCALABLE(fi->face); }
                         if (!scalable_ok) return 0xFFFFFFFF;
                         uint32_t box_key = gi | (unhinted ? 0x80000000u : 0);
                         if (kind == 0 && !xf) {
@@ -4078,7 +4079,7 @@ static WINAPI __attribute__((noinline)) DWORD get_glyph_outline_w_slow(HDC h, UI
     }
     /* hints fit the untransformed pixel grid: a scaled or rotated glyph is loaded unhinted (linear advance) */
     int load = unhinted ? FT_LOAD_NO_HINTING : (FT_LOAD_DEFAULT | (fi->mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL));
-    { tt::ScopedLock fl(fi->file->mu); if (xf && !FT_IS_SCALABLE(fi->face)) return 0xFFFFFFFF; }   /* a bitmap font cannot be transformed */
+    { tt::SysvScopedLock fl(fi->file->mu); if (xf && !FT_IS_SCALABLE(fi->face)) return 0xFFFFFFFF; }   /* a bitmap font cannot be transformed */
     /* GGO_NATIVE/BEZIER (and a transform) need the outline; metrics and bitmaps use an embedded strike like
      * ExtTextOut does, so a box from here fits the image it draws */
     if (kind == 2 || kind == 3 || xf) load |= FT_LOAD_NO_BITMAP;
@@ -4468,7 +4469,7 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
             if (gi) { gid = s[i++]; }
             else { uint32_t ch = next_char(s, n, &i); who = char_face(f, ch, &gid); }
             if (gid && who) {
-                tt::ScopedLock fl(who->file->mu);
+                tt::SysvScopedLock fl(who->file->mu);
                 FT_Face ft_f = activate(*who);
                 if (!FT_Load_Glyph(ft_f, gid, FT_LOAD_NO_BITMAP) && ft_f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
                     PathCtx ctx = { &dc->path, pen_x, pen_y, pen_x, pen_y, false };
@@ -4500,7 +4501,7 @@ static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UIN
     if (lines) {
         TT_Postscript *post = nullptr;
         double sc = 0;
-        { tt::ScopedLock fl(m.file->mu); post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST); sc = (double)m.em / m.face->units_per_EM; }
+        { tt::SysvScopedLock fl(m.file->mu); post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST); sc = (double)m.em / m.face->units_per_EM; }
         thick = std::max(1, post ? (int)lround(post->underlineThickness * sc) : m.em / 14);
         under = std::max(1, post ? (int)lround(-post->underlinePosition * sc) : 1);
     }
@@ -5263,7 +5264,7 @@ bool find_file_for_charset(BYTE charset, uint32_t need_bit, int weight, bool ita
         if (have_cand) {
             if (ft_file *f = open_file(cand_path, cand_fi, nullptr, true)) {
                 {
-                    tt::ScopedLock fl(f->mu);
+                    tt::SysvScopedLock fl(f->mu);
                     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f->face, FT_SFNT_OS2);
                     int w = os2 ? os2->usWeightClass : (f->face->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
                     if ((codepage_bits(f->face) & need_bit) && (weight != 0 || w <= 500)) {
@@ -5348,7 +5349,7 @@ static bool is_symbol_family(const std::string &l)
 /* a Windows symbol face (Marlett, Symbol, ...) or unnamed SYMBOL_CHARSET backed by a host font without OS/2 bit 31 */
 static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf)
 {
-    { tt::ScopedLock fl(f->main.file->mu); if (codepage_bits(f->main.face) & 0x80000000u) return false; }
+    { tt::SysvScopedLock fl(f->main.file->mu); if (codepage_bits(f->main.face) & 0x80000000u) return false; }
     if (!lf.lfFaceName[0]) return lf.lfCharSet == 2 /* SYMBOL_CHARSET */;
     tt::U8 u(lf.lfFaceName);
     return u.c_str() && is_symbol_family(lower(u.c_str()));
@@ -5371,7 +5372,7 @@ static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf)
     if (lf.lfOutPrecision != 7 /* OUT_TT_ONLY_PRECIS */ && is_raster_bitmap_face(lf.lfFaceName, nullptr)) return 0 /* ANSI_CHARSET */;
     BYTE requested = lf.lfCharSet;
     DWORD csb = 0;
-    { tt::ScopedLock fl(f->main.file->mu); csb = codepage_bits(f->main.face); }
+    { tt::SysvScopedLock fl(f->main.file->mu); csb = codepage_bits(f->main.face); }
     if (!csb) return 255;
     if (requested != 1) for (const charset_bit &c : charset_bits) if (c.charset == requested && (csb & (1u << c.bit))) return requested;
     for (const charset_bit &c : charset_bits) if (csb & (1u << c.bit)) return c.charset;

@@ -130,7 +130,7 @@ static BYTE *acl_end_snap(ACL_ *acl, const ACL_ &hdr, bool *fault = nullptr)
     return p;
 }
 
-static WINAPI TT_NOSP __attribute__((noinline)) bool acl_snap_ok(const ACL_ *acl, const ACL_ &h, NTSTATUS *st)
+static WINAPI __attribute__((noinline)) bool acl_snap_ok(const ACL_ *acl, const ACL_ &h, NTSTATUS *st)
 {
     if (h.AclSize < sizeof(ACL_)) { if (st) *st = ST_INVALID_ACL; return false; }
     std::vector<BYTE> asnap;

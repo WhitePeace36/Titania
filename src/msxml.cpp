@@ -743,7 +743,7 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
         *res = {};
         return owner->Invoke(id, r, l, f, p, res, e, ae);
     }
-    HRESULT WINAPI TT_NOSP GetDispID(BSTR name, DWORD, DISPID *pid) override
+    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
@@ -834,7 +834,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
         }
         return owner->Invoke(id, g, l, f, p, res, e, ae);
     }
-    HRESULT WINAPI TT_NOSP GetDispID(BSTR name, DWORD, DISPID *pid) override
+    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
     {
         if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
         *pid = -1;
@@ -853,7 +853,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
-    HRESULT WINAPI TT_NOSP GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD fetch, DWORD *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
         if (id >= COLL_BASE) {

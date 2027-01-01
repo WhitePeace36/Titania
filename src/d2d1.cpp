@@ -31,6 +31,7 @@
 #include "util/nosuspend.h"
 #include "util/plain_lock.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
@@ -443,7 +444,7 @@ static void internal_d3d_detach(InternalD3dSlot *slot, bool removed)
     if (!slot) return;
     InternalD3dSlot *drop = nullptr;
     {
-        tt::ScopedLock l(g_internal_d3d_mu);
+        tt::SysvScopedLock l(g_internal_d3d_mu);
         if (removed && slot == g_internal_d3d) g_internal_d3d = nullptr;
         if (--slot->holders == 0) {
             if (slot == g_internal_d3d) g_internal_d3d = nullptr;
@@ -500,7 +501,7 @@ HRESULT Factory::internal_device(void **out)
     {
         FLock l(this);
         if (d3d_slot) {
-            tt::ScopedLock gl(g_internal_d3d_mu);
+            tt::SysvScopedLock gl(g_internal_d3d_mu);
             cur = d3d_slot;
             cur->holders++;
         }
@@ -528,7 +529,7 @@ HRESULT Factory::internal_device(void **out)
      * parallel DC/HWND/WIC render targets do not multiply Vulkan/DXVK instances on 32-bit. */
     InternalD3dSlot *cand = nullptr;
     {
-        tt::ScopedLock l(g_internal_d3d_mu);
+        tt::SysvScopedLock l(g_internal_d3d_mu);
         if (g_internal_d3d) {
             cand = g_internal_d3d;
             cand->holders++;
@@ -569,7 +570,7 @@ HRESULT Factory::internal_device(void **out)
         if (!ns) { fresh_u.end(); d3d::release(fresh); return E_OUTOFMEMORY; }
         void *loser = nullptr;
         {
-            tt::ScopedLock l(g_internal_d3d_mu);
+            tt::SysvScopedLock l(g_internal_d3d_mu);
             if (g_internal_d3d) {
                 cand = g_internal_d3d;
                 cand->holders++;
@@ -590,13 +591,13 @@ HRESULT Factory::internal_device(void **out)
     {
         FLock l(this);
         if (d3d_slot) {
-            tt::ScopedLock gl(g_internal_d3d_mu);
+            tt::SysvScopedLock gl(g_internal_d3d_mu);
             use = d3d_slot;
             use->holders++;
             drop_cand = cand;
         } else {
             d3d_slot = cand;
-            tt::ScopedLock gl(g_internal_d3d_mu);
+            tt::SysvScopedLock gl(g_internal_d3d_mu);
             use = cand;
             use->holders++;   /* temporary pin for off-lock AddRef below */
         }
@@ -819,7 +820,7 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
         if (o && !tt_unwind_ending) o->Release();
     }
     if (b->dev) {
-        tt::ScopedLock ql(b->dev->q_mu);
+        tt::SysvScopedLock ql(b->dev->q_mu);
         if (b->counted) {
             b->counted = false;
             if (b->dev->active_submits) __atomic_store_n(&b->dev->active_submits, b->dev->active_submits - 1, __ATOMIC_RELEASE);
@@ -852,7 +853,7 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
             b->next = nullptr;
             b->state_swapped = false;
             b->counted = false;
-            tt::ScopedLock ql(d->q_mu);
+            tt::SysvScopedLock ql(d->q_mu);
             if (d->batch_pool_n < 4u) {
                 b->next = d->batch_pool;
                 d->batch_pool = b;
@@ -976,7 +977,7 @@ void d2d_drop_submit_queue(SubmitBatch *head)
     for (;;) {
         SubmitBatch *b = nullptr;
         {
-            tt::ScopedLock ql(self->q_mu);
+            tt::SysvScopedLock ql(self->q_mu);
             b = self->submit_head;
             if (b) {
                 __atomic_store_n(&self->submit_head, b->next, __ATOMIC_RELEASE);
@@ -998,7 +999,7 @@ void d2d_drop_submit_queue(SubmitBatch *head)
     {
         SubmitBatch *pl = nullptr;
         {
-            tt::ScopedLock ql(self->q_mu);
+            tt::SysvScopedLock ql(self->q_mu);
             pl = self->batch_pool;
             self->batch_pool = nullptr;
             self->batch_pool_n = 0;
@@ -1113,12 +1114,12 @@ void Device::submit()
         fx_bytes = 0;
         if (batch_oom) {
             drop_cmds(drop_owners, drop_retire);
-            tt::ScopedLock ql(q_mu);
+            tt::SysvScopedLock ql(q_mu);
             need_drain = (submit_head != nullptr || active_submits > 0);
         } else if (!cmds.empty()) {
             SubmitBatch *b = nullptr;
             {
-                tt::ScopedLock ql(q_mu);
+                tt::SysvScopedLock ql(q_mu);
                 if (batch_pool) {
                     b = batch_pool;
                     batch_pool = b->next;
@@ -1137,7 +1138,7 @@ void Device::submit()
                 b->counted = true;
                 mask_x = mask_y = mask_h = 0;
                 bound = nullptr;
-                tt::ScopedLock ql(q_mu);
+                tt::SysvScopedLock ql(q_mu);
                 if (submit_tail) submit_tail->next = b;
                 else __atomic_store_n(&submit_head, b, __ATOMIC_RELEASE);
                 submit_tail = b;
@@ -1147,7 +1148,7 @@ void Device::submit()
             }
         } else {
             bound = nullptr;
-            tt::ScopedLock ql(q_mu);
+            tt::SysvScopedLock ql(q_mu);
             need_drain = (submit_head != nullptr || active_submits > 0);
         }
     }
@@ -1185,7 +1186,7 @@ void Device::submit()
             {
                 OwnCtxLock cl(this);
                 {
-                    tt::ScopedLock ql(q_mu);
+                    tt::SysvScopedLock ql(q_mu);
                     b = submit_head;
                     if (b) {
                         __atomic_store_n(&submit_head, b->next, __ATOMIC_RELEASE);
@@ -2610,7 +2611,7 @@ struct PrintControl final : ID2D1PrintControl {
         return tt_com_qi_publish_ref(out, static_cast<ID2D1PrintControl *>(this), static_cast<ID2D1PrintControl *>(this));
     }
     HRESULT WINAPI AddPage(ID2D1CommandList *cl_iface, D2D1_SIZE_F page_size, tt::IUnknown *ticket, D2D1_TAG *tag1, D2D1_TAG *tag2) override;
-    HRESULT WINAPI Close() override
+    HRESULT WINAPI TT_NOSP Close() override
     {
         tt::IUnknown *w = nullptr, *t = nullptr;
         {

@@ -1286,7 +1286,7 @@ static CDECL TT_NOSP int tt__commit(int fd)
     }
     return 0;
 }
-static CDECL int tt__chsize_s(int fd, int64_t size)
+static int chsize_impl(int fd, int64_t size)
 {
     IoLock l(fd);
     ioinfo *i = l.i;
@@ -1308,7 +1308,8 @@ static CDECL int tt__chsize_s(int fd, int64_t size)
     errno = e;
     return ret;
 }
-static CDECL int tt__chsize(int fd, LONG size) { int r = tt__chsize_s(fd, size); if (r) { errno = r; return -1; } return 0; }
+static CDECL int tt__chsize_s(int fd, int64_t size) { return chsize_impl(fd, size); }
+static CDECL int tt__chsize(int fd, LONG size) { int r = chsize_impl(fd, size); if (r) { errno = r; return -1; } return 0; }
 static CDECL TT_NOSP LONG tt__filelength(int fd)
 {
     IoLock l(fd);

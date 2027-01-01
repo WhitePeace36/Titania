@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/loader_lock.h"
 #include "custom_kinds.h"
 #include "util/guest_copy.h"
@@ -480,7 +481,7 @@ std::unordered_set<tt_object *> *cmapi_objs;
 uint32_t cmapi_count = 0;
 bool cmapi_add(tt_object *o)
 {
-    tt::ScopedLock l(cmapi_lock);
+    tt::SysvScopedLock l(cmapi_lock);
     if (!cmapi_objs) cmapi_objs = new (std::nothrow) std::unordered_set<tt_object *>();
     if (!cmapi_objs || !tt::try_hash_insert_probe(*cmapi_objs)) return false;
     if (cmapi_objs->insert(o).second) __atomic_add_fetch(&cmapi_count, 1, __ATOMIC_RELEASE);
@@ -489,7 +490,7 @@ bool cmapi_add(tt_object *o)
 bool cmapi_has(tt_object *o)
 {
     if (!o || !__atomic_load_n(&cmapi_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(cmapi_lock);
+    tt::SysvScopedLock l(cmapi_lock);
     return cmapi_objs && cmapi_objs->count(o) != 0;
 }
 __attribute__((noinline, cold)) void trace_cmapi_ioctl(ULONG code, ULONG inl, ULONG outl)
@@ -512,7 +513,7 @@ std::unordered_map<tt_object *, ndis_dev_entry> *ndis_objs;
 uint32_t ndis_count = 0;
 bool ndis_add(tt_object *o, ndis_dev_entry e)
 {
-    tt::ScopedLock l(ndis_lock);
+    tt::SysvScopedLock l(ndis_lock);
     if (!ndis_objs) ndis_objs = new (std::nothrow) std::unordered_map<tt_object *, ndis_dev_entry>();
     if (!ndis_objs || !tt::try_hash_insert_probe(*ndis_objs)) return false;
     if (ndis_objs->emplace(o, std::move(e)).second) __atomic_add_fetch(&ndis_count, 1, __ATOMIC_RELEASE);
@@ -521,7 +522,7 @@ bool ndis_add(tt_object *o, ndis_dev_entry e)
 bool ndis_find(tt_object *o, ndis_dev_entry *out)
 {
     if (!o || !__atomic_load_n(&ndis_count, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock l(ndis_lock);
+    tt::SysvScopedLock l(ndis_lock);
     if (!ndis_objs) return false;
     auto it = ndis_objs->find(o);
     if (it == ndis_objs->end()) return false;
@@ -1305,7 +1306,7 @@ void tt_nt_dir_object_destroyed(tt_object *o)
     if (__atomic_load_n(&dir_cursor_count, __ATOMIC_ACQUIRE)) {
         std::shared_ptr<dir_cursor> victim;
         {
-            tt::ScopedLock l(dir_lock);
+            tt::SysvScopedLock l(dir_lock);
             if (dirs) {
                 auto it = dirs->find(o);
                 if (it != dirs->end()) {
@@ -1317,11 +1318,11 @@ void tt_nt_dir_object_destroyed(tt_object *o)
         }
     }
     if (__atomic_load_n(&cmapi_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(cmapi_lock);
+        tt::SysvScopedLock l(cmapi_lock);
         if (cmapi_objs && cmapi_objs->erase(o)) __atomic_sub_fetch(&cmapi_count, 1, __ATOMIC_RELEASE);
     }
     if (__atomic_load_n(&ndis_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock l(ndis_lock);
+        tt::SysvScopedLock l(ndis_lock);
         if (ndis_objs && ndis_objs->erase(o)) __atomic_sub_fetch(&ndis_count, 1, __ATOMIC_RELEASE);
     }
 }
@@ -2819,7 +2820,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
     [&]() {
         std::shared_ptr<dir_cursor> cur;
         {
-            tt::ScopedLock l(dir_lock);
+            tt::SysvScopedLock l(dir_lock);
             if (!dirs) {
                 dirs = new (std::nothrow) std::unordered_map<tt_object *, std::shared_ptr<dir_cursor>>();
                 if (!dirs) { res_st = ST_NO_MEMORY; return; }
@@ -2838,7 +2839,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
         std::u16string scan_mask;
         uint64_t scan_gen = 0;
         {
-            tt::ScopedLock cl(cur->mu);
+            tt::SysvScopedLock cl(cur->mu);
             first = !cur->started;
             if (!cur->started || restart) {
                 need_scan = true;
@@ -2946,7 +2947,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_dir_file_impl(HANDLE 
                 }
             }
         }
-        tt::ScopedLock cl(cur->mu);
+        tt::SysvScopedLock cl(cur->mu);
         dir_cursor *cp = cur.get();
         if (need_scan) {
             if (scan_fail) {
@@ -6295,7 +6296,7 @@ static WINAPI __attribute__((noinline)) NTSTATUS_ nt_query_info_thread_impl(HAND
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         ULONG v = 0;
         if (!remote && t) {
-            tt::ScopedLock l(g_thread_break_on_term_lock);
+            tt::SysvScopedLock l(g_thread_break_on_term_lock);
             v = g_thread_break_on_term.count(t->serial) ? 1u : 0u;
         }
         if (!tt_poke_copy(b, &v, 4)) return ST_ACCESS_VIOLATION;
@@ -6798,7 +6799,7 @@ static WINAPI NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, UL
         ULONG v = 0;
         memcpy(&v, snap, 4);
         if (!remote && t) {
-            tt::ScopedLock l(g_thread_break_on_term_lock);
+            tt::SysvScopedLock l(g_thread_break_on_term_lock);
             if (v) {
                 if (!g_thread_break_on_term.count(t->serial)) {
                     if (!tt::try_hash_insert_probe(g_thread_break_on_term)) return ST_NO_MEMORY;
@@ -11533,7 +11534,7 @@ NTSTATUS tt_nt_query_key_internal(HANDLE k, int cls, void *buf, ULONG len, ULONG
 /* the process's list for kernel32_ext.cpp, and which one it is */
 int tt_proc_ui_languages(WORD out[5], unsigned *gen)
 {
-    tt::ScopedLock l(proc_ui_lock);
+    tt::SysvScopedLock l(proc_ui_lock);
     *gen = tt_proc_ui_gen;
     memcpy(out, proc_ui_langs, sizeof proc_ui_langs);
     return proc_ui_nlangs;
@@ -11557,7 +11558,7 @@ static WINAPI NTSTATUS_ tt_RtlGetProcessPreferredUILanguages(DWORD flags, ULONG 
     WORD langs[5];
     int n = 0;
     {
-        tt::ScopedLock l(proc_ui_lock);
+        tt::SysvScopedLock l(proc_ui_lock);
         n = proc_ui_nlangs;
         if (n > 0) memcpy(langs, proc_ui_langs, (size_t)n * sizeof(WORD));
     }
@@ -11605,7 +11606,7 @@ static WINAPI NTSTATUS_ tt_RtlSetProcessPreferredUILanguages(DWORD flags, const 
     NTSTATUS_ st = parse_mui_list(flags, list, langs, &n);
     if (st) return st;
     {
-        tt::ScopedLock l(proc_ui_lock);
+        tt::SysvScopedLock l(proc_ui_lock);
         proc_ui_nlangs = n;
         if (n > 0) memcpy(proc_ui_langs, langs, (size_t)n * sizeof(WORD));
         __atomic_store_n(&tt_proc_ui_gen, tt_proc_ui_gen + 1, __ATOMIC_RELEASE);

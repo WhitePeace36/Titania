@@ -23,6 +23,7 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
+#include "util/sysv_lock.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
 #include "util/handle_rights.h"
@@ -637,7 +638,7 @@ WINAPI __attribute__((noinline, cold)) void ms_lim_enter(port *p, tt_thread *me)
     if (m && __atomic_load_n(&m->p, __ATOMIC_ACQUIRE) == p) return;
     bool need_lim = (p->fast_flags & PF_LIMITED) != 0 && !(p->closed & PORT_SHARED);
     if (!m && !need_lim) return;
-    tt::ScopedLock l(g_lim_lock);
+    tt::SysvScopedLock l(g_lim_lock);
     if (m && m->p != p) member_leave_locked(m);
     if (!need_lim) return;
     if (!m) {
@@ -670,7 +671,7 @@ WINAPI __attribute__((noinline, cold)) void ms_lim_enter(port *p, tt_thread *me)
 static void lim_port_detach_all(port *p)
 {
     if (!(p->fast_flags & PF_LIMITED)) return;
-    tt::ScopedLock l(g_lim_lock);
+    tt::SysvScopedLock l(g_lim_lock);
     port_lock(p);
     for (iocp_member *m = p->members, *nx; m; m = nx) {
         nx = m->next;
@@ -686,7 +687,7 @@ static void lim_thread_exit(tt_thread *t)
 {
     iocp_member *m = nullptr;
     {
-        tt::ScopedLock l(g_lim_lock);
+        tt::SysvScopedLock l(g_lim_lock);
         auto it = g_lim_members.find(t);
         if (it == g_lim_members.end()) return;
         m = it->second;
@@ -803,7 +804,7 @@ static WINAPI __attribute__((noinline, cold)) void iocp_drain_retired(void)
         uint32_t n = 0;
         bool more = false;
         {
-            tt::ScopedLock lk(g_iocp_retire_lock);
+            tt::SysvScopedLock lk(g_iocp_retire_lock);
             port **pp = &g_retired_ports;
             while (*pp) {
                 port *p = *pp;
@@ -1044,7 +1045,7 @@ static __attribute__((noinline, cold)) bool announced_wait_sysv(port *p, const w
 }
 WINAPI __attribute__((noinline, cold)) bool ms_announced_wait(port *p, const waiter *self) { return announced_wait_sysv(p, self); }
 /* Slow path of port_remove: entered with port_lock held and the ring empty; queues w, then drops the lock to sleep. */
-WINAPI __attribute__((noinline)) TT_NOSP int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
+WINAPI __attribute__((noinline)) int port_remove_wait(port *p, tt_thread *me, packet *out, size_t max, size_t *got, uint64_t timeout_100ns, bool alertable, const uint32_t *cancel_flag)
 {
     waiter w;   /* (pk: written by the post that hands it over) */
     w.t = me; w.state = W_WAITING; w.next = p->waiters; w.cancel_flag = cancel_flag; w.outer = me->wait_q; w.p = p; w.looking = 0;
@@ -1855,7 +1856,7 @@ void tt_iocp_file_gone(tt_object *file)
         size_t n = 0;
         bool more = false;
         {
-            tt::ScopedLock l(bind_lock);
+            tt::SysvScopedLock l(bind_lock);
             auto &v = retired_ports();
             for (size_t i = 0; i < v.size(); ) {
                 if (v[i].first == file) {
@@ -1893,7 +1894,7 @@ static bool iocp_sync_file(const tt_object *f)
 bool tt_iocp_replace(tt_object *f, tt_object *port_obj, ULONG_PTR key)
 {
     if (port_obj && iocp_sync_file(f)) return false;
-    tt::ScopedLock l(bind_lock);
+    tt::SysvScopedLock l(bind_lock);
     tt_object *old = __atomic_load_n(&f->port, __ATOMIC_ACQUIRE);
     if (port *op = port_of(old); op && op->unbind) return false;
     if (old == port_obj) {   /* the same port again: only the key changes (bug: one more entry and reference per call) */
@@ -2466,7 +2467,7 @@ size_t g_pend_pool_n = 0;
 pending *pending_alloc_raw()
 {
     if (__atomic_load_n(&g_pend_pool_n, __ATOMIC_RELAXED) > 0) {
-        tt::ScopedLock l(g_pend_pool_lock);
+        tt::SysvScopedLock l(g_pend_pool_lock);
         if (pending *p = g_pend_pool_head) {
             g_pend_pool_head = p->dispatch_next;
             __atomic_store_n(&g_pend_pool_n, g_pend_pool_n - 1, __ATOMIC_RELAXED);
@@ -2490,7 +2491,7 @@ void pending_free(pending *p)
     if (!p) return;
     p->~pending();
     if (__atomic_load_n(&g_pend_pool_n, __ATOMIC_RELAXED) < PENDING_POOL_CAP) {
-        tt::ScopedLock l(g_pend_pool_lock);
+        tt::SysvScopedLock l(g_pend_pool_lock);
         if (g_pend_pool_n < PENDING_POOL_CAP) {
             p->dispatch_next = g_pend_pool_head;
             g_pend_pool_head = p;
@@ -2598,7 +2599,7 @@ inline bool pend_queued(const tt_object *o, bool write)
     if (__builtin_expect(__atomic_load_n(&o->async_io_inflight, __ATOMIC_ACQUIRE) == 0, 1)) return false;
     PendShard &S = pend_shard_for(o);
     if (__builtin_expect(__atomic_load_n(&S.queued[write ? 1 : 0], __ATOMIC_ACQUIRE) == 0, 1)) return false;
-    tt::ScopedLock l(S.lock);
+    tt::SysvScopedLock l(S.lock);
     for (const pending *p = S.head; p; p = p->shard_next)
         if (p->o == o && p->write == write && p->listen_fd < 0 && !p->cancelled) return true;
     return false;
@@ -2773,7 +2774,7 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     }
     if (p->o->type == TT_OBJ_FILE && p->o->u.file.overlapped && p->o->u.file.fd > 2) {
         if (!(__atomic_load_n(&p->o->u.file.waits, __ATOMIC_ACQUIRE) & FD_NONBLOCK_SET)) {
-            tt::ScopedLock l(nb_lock_for(p->o->u.file.fd));
+            tt::SysvScopedLock l(nb_lock_for(p->o->u.file.fd));
             if (!(__atomic_load_n(&p->o->u.file.waits, __ATOMIC_RELAXED) & FD_NONBLOCK_SET)) {
                 int fl = fcntl(fd, F_GETFL);
                 if (fl >= 0 && ((fl & O_NONBLOCK) || !fcntl(fd, F_SETFL, fl | O_NONBLOCK)))
@@ -2785,7 +2786,7 @@ bool nb_transfer(int fd, pending *p, DWORD *status, DWORD *bytes)
     }
     int lfd = p->o->type == TT_OBJ_FILE && p->o->u.file.fd >= 0 ? p->o->u.file.fd : fd;
     auto locked_transfer = [&](bool *need_cow) -> bool {
-        tt::ScopedLock l(nb_lock_for(lfd));
+        tt::SysvScopedLock l(nb_lock_for(lfd));
         int fl = fcntl(fd, F_GETFL); bool nb = fl < 0 || (fl & O_NONBLOCK);
         if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         bool done = transfer(fd, p, status, bytes, need_cow);
@@ -2920,7 +2921,7 @@ pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState n
     if (p->pipe_qw_bytes) { tt_pipe_qw_sub(p->o, p->pipe_qw_bytes, p->pipe_qw_gen); p->pipe_qw_bytes = 0; }
     if (status == ST_PIPE_CLOSING) status = ST_PIPE_BROKEN;   /* it pended (q1440.broken.write.*.overlapped.other_end_closed: C000014B) */
     {
-        tt::ScopedLock l(S.lock);
+        tt::SysvScopedLock l(S.lock);
         p->state = PS_FINISHING;
         p->finishing = true;
         p->worker_cancel_fd = -1;
@@ -2943,7 +2944,7 @@ pending *complete_and_promote(pending *p, DWORD status, DWORD bytes, PendState n
     tt_object *rel_o = p->o;
     pending *next = nullptr;
     {
-        tt::ScopedLock l(S.lock);
+        tt::SysvScopedLock l(S.lock);
         next = pend_erase_and_promote_locked(S, p, next_state, next_cancel_fd);
         tt_cancel_finishing(true);
     }
@@ -3008,7 +3009,7 @@ void reactor_submit(pending *p)
 {
     p->dispatch_next = nullptr;
     {
-        tt::ScopedLock l(g_reactor.lock);
+        tt::SysvScopedLock l(g_reactor.lock);
         if (g_reactor.inbox_tail) g_reactor.inbox_tail->dispatch_next = p;
         else g_reactor.inbox_head = p;
         g_reactor.inbox_tail = p;
@@ -3183,7 +3184,7 @@ void *reactor_main(void *)
             if (pool_reserve()) {
                 bool was_cancelled = false;
                 {
-                    tt::ScopedLock l(S.lock);
+                    tt::SysvScopedLock l(S.lock);
                     if (p->cancelled) {
                         status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
                         was_cancelled = true;
@@ -3264,7 +3265,7 @@ void *reactor_main(void *)
                 std::vector<int> cfds;
                 bool scan_all = false;
                 {
-                    tt::ScopedLock l(g_reactor.lock);
+                    tt::SysvScopedLock l(g_reactor.lock);
                     batch = g_reactor.inbox_head;
                     g_reactor.inbox_head = g_reactor.inbox_tail = nullptr;
                     if (!g_reactor.cancel_fds.empty()) cfds.swap(g_reactor.cancel_fds);
@@ -3387,7 +3388,7 @@ bool reactor_ensure(void)
     int st = __atomic_load_n(&g_reactor.state, __ATOMIC_ACQUIRE);
     if (__builtin_expect(st != 0, 1)) return st > 0;
     tt::KeepErrno ke;
-    tt::ScopedLock l(g_reactor.lock);
+    tt::SysvScopedLock l(g_reactor.lock);
     st = __atomic_load_n(&g_reactor.state, __ATOMIC_RELAXED);
     if (st != 0) return st > 0;
     int ep = epoll_create1(EPOLL_CLOEXEC);
@@ -3429,7 +3430,7 @@ void worker_run_chain(pending *p, int cancel_fd)
         bool pre_cancelled = false;
         DWORD status = ST_CANCELLED, bytes = 0;
         {
-            tt::ScopedLock l(S.lock);
+            tt::SysvScopedLock l(S.lock);
             if (p->cancelled) {
                 status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
                 pre_cancelled = true;
@@ -3485,7 +3486,7 @@ void worker_run_chain(pending *p, int cancel_fd)
                     /* Do not busy-poll POLLOUT while an active xpw sidecar/queue holds FIFO order. */
                     if (tt_pipe_xpw_wait(p->o, cancel_fd)) {
                         iocp_drain_eventfd(cancel_fd);
-                        tt::ScopedLock l(S.lock);
+                        tt::SysvScopedLock l(S.lock);
                         if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                     }
                     continue;
@@ -3499,7 +3500,7 @@ void worker_run_chain(pending *p, int cancel_fd)
                         quota_retried = true;
                         iocp_drain_eventfd(cancel_fd);
                         {
-                            tt::ScopedLock l(S.lock);
+                            tt::SysvScopedLock l(S.lock);
                             if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                         }
                         p->untried = true;
@@ -3511,7 +3512,7 @@ void worker_run_chain(pending *p, int cancel_fd)
                 if (pipe_end && !p->no_reactor && reactor_ensure()) {
                     bool cancelled_now = false;
                     {
-                        tt::ScopedLock l(S.lock);
+                        tt::SysvScopedLock l(S.lock);
                         p->worker_cancel_fd = -1;
                         if (p->cancelled) {
                             status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE);
@@ -3530,7 +3531,7 @@ void worker_run_chain(pending *p, int cancel_fd)
                 if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
                 if (pf[1].revents) {
                     iocp_drain_eventfd(cancel_fd);
-                    tt::ScopedLock l(S.lock);
+                    tt::SysvScopedLock l(S.lock);
                     if (p->cancelled) { status = __atomic_load_n(&p->cancel_status, __ATOMIC_ACQUIRE); break; }
                     continue;
                 }
@@ -3618,7 +3619,7 @@ bool pool_reserve(void)
 {
     tt::KeepErrno ke;
     {
-        tt::ScopedLock l(g_pool.lock);
+        tt::SysvScopedLock l(g_pool.lock);
         if (g_pool.idle + g_pool.starting > g_pool.reserved) {
             g_pool.reserved++;
             return true;
@@ -3637,7 +3638,7 @@ bool pool_reserve(void)
     }
     if (efd < 0 || pt_rc != 0) {
         if (efd >= 0) close(efd);
-        tt::ScopedLock l(g_pool.lock);
+        tt::SysvScopedLock l(g_pool.lock);
         g_pool.starting--;
         g_pool.reserved--;
         return false;
@@ -3647,7 +3648,7 @@ bool pool_reserve(void)
 
 void pool_unreserve(void)
 {
-    tt::ScopedLock l(g_pool.lock);
+    tt::SysvScopedLock l(g_pool.lock);
     if (g_pool.reserved) g_pool.reserved--;
 }
 
@@ -3657,7 +3658,7 @@ void pool_submit(pending *p)
     p->dispatch_next = nullptr;
     bool wake = false;
     {
-        tt::ScopedLock l(g_pool.lock);
+        tt::SysvScopedLock l(g_pool.lock);
         if (g_pool.q_tail) g_pool.q_tail->dispatch_next = p;
         else g_pool.q_head = p;
         g_pool.q_tail = p;
@@ -3922,7 +3923,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     PendState assigned = PS_QUEUED;
     for (;;) {
         {
-            tt::ScopedLock l(S.lock);
+            tt::SysvScopedLock l(S.lock);
             closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                      __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
             if (closed) {
@@ -4050,7 +4051,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     bool closed;
     PendState assigned = PS_QUEUED;
     {
-        tt::ScopedLock l(S.lock);
+        tt::SysvScopedLock l(S.lock);
         inflight_begin(p);
         closed = (__atomic_load_n(&o->port_flags, __ATOMIC_SEQ_CST) & TT_PORT_IO_CLOSED) != 0 ||
                  __atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) <= 0;
@@ -4111,7 +4112,7 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
     bool reactor_cancel_all = false;
     pending *cancel_now = nullptr;
     {
-        tt::ScopedLock l(S.lock);
+        tt::SysvScopedLock l(S.lock);
         for (pending *p = S.head; p; p = p->shard_next)
             if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && !p->cancelled && !p->finishing && !(status == ST_PIPE_BROKEN && p->write)) {
                 __atomic_store_n(&p->cancel_status, status, __ATOMIC_RELAXED);
@@ -4150,7 +4151,7 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
     }
     if (kick_reactor) {
         {
-            tt::ScopedLock rl(g_reactor.lock);
+            tt::SysvScopedLock rl(g_reactor.lock);
             if (reactor_cancel_all) {
                 g_reactor.cancel_all = true;
             } else {
@@ -4185,7 +4186,7 @@ static bool cancel_shard(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread 
         inflight_end(p);
         tt_object *rel_o = p->o;
         {
-            tt::ScopedLock l(S.lock);
+            tt::SysvScopedLock l(S.lock);
             pend_erase_locked(S, p);
         }
         tt_object_release(rel_o);
@@ -4209,7 +4210,7 @@ bool tt_async_write_thread(const tt_object *o)
 {
     if (__atomic_load_n(&o->async_io_inflight, __ATOMIC_SEQ_CST) == 0) return false;
     PendShard &S = pend_shard_for(o);
-    tt::ScopedLock l(S.lock);
+    tt::SysvScopedLock l(S.lock);
     for (const pending *p = S.head; p; p = p->shard_next) if (p->o == o && p->write) return true;
     return false;
 }
@@ -4226,7 +4227,7 @@ static bool any_finishing(const tt_object *o)
 }
 static bool shard_cancel_busy(PendShard &S, tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
-    tt::ScopedLock l(S.lock);
+    tt::SysvScopedLock l(S.lock);
     for (pending *p = S.head; p; p = p->shard_next)
         if ((!o || p->o == o) && (!ov || p->ov == ov) && (!only || p->issuer == only->serial) && (p->cancelled || p->finishing)) return true;
     return false;
@@ -4426,7 +4427,7 @@ static NtPinsBox *nt_pins_box_alloc(void)
 {
     NtPinsBox *b = nullptr;
     {
-        tt::ScopedLock l(g_nt_pins_pool_lock);
+        tt::SysvScopedLock l(g_nt_pins_pool_lock);
         if (g_nt_pins_pool_head) {
             b = g_nt_pins_pool_head;
             g_nt_pins_pool_head = b->retire_next;
@@ -4441,7 +4442,7 @@ static void nt_pins_box_free(NtPinsBox *b)
 {
     if (!b) return;
     {
-        tt::ScopedLock l(g_nt_pins_pool_lock);
+        tt::SysvScopedLock l(g_nt_pins_pool_lock);
         if (g_nt_pins_pool_cnt < NT_PINS_POOL_CAP) {
             b->retire_next = g_nt_pins_pool_head;
             b->idx = 0;
@@ -4844,7 +4845,7 @@ static bool fd_blocks(int fd) { tt::KeepErrno ke; int fl = fcntl(fd, F_GETFL); r
  * readiness: avoids blocking inside ::read/::write while SIG_IOWAKE is masked (CancelSynchronousIo). */
 static ssize_t sio_nb_rw(int fd, void *buf, size_t n, bool write)
 {
-    tt::ScopedLock l(nb_lock_for(fd));
+    tt::SysvScopedLock l(nb_lock_for(fd));
     int fl = fcntl(fd, F_GETFL);
     bool nb = fl < 0 || (fl & O_NONBLOCK);
     if (!nb) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
@@ -5059,7 +5060,7 @@ tt_sio_on::tt_sio_on(tt_object *obj) : o(nullptr), t(obj && tt_thread_has_teb() 
     if (!t) return;
     SioNode *n = nullptr;
     {
-        tt::ScopedLock l(sio_on_lock);
+        tt::SysvScopedLock l(sio_on_lock);
         if (sio_free_head) { n = sio_free_head; sio_free_head = n->free_next; }
     }
     if (!n) {
@@ -5074,7 +5075,7 @@ tt_sio_on::tt_sio_on(tt_object *obj) : o(nullptr), t(obj && tt_thread_has_teb() 
     const bool stack_node = sio_addr_on_thread_stack(t, (uintptr_t)this);
     tt_nosuspend_enter();
     {
-        tt::ScopedLock l(sio_on_lock);
+        tt::SysvScopedLock l(sio_on_lock);
         n->next = sio_on_head;
         if (n->next) n->next->prev = n;
         __atomic_store_n(&sio_on_head, n, __ATOMIC_SEQ_CST);
@@ -5104,7 +5105,7 @@ tt_sio_on::~tt_sio_on()
 void tt_sio_on_unlink(tt_sio_on *s)
 {
     if (!s || !__atomic_load_n(&s->t, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(sio_on_lock);
+    tt::SysvScopedLock l(sio_on_lock);
     SioNode *target = (SioNode *)__atomic_load_n(&s->next, __ATOMIC_ACQUIRE);
     bool found = false;
     if (target) {
@@ -5124,7 +5125,7 @@ void tt_sio_on_unlink(tt_sio_on *s)
 static void sio_on_thread_gone(tt_thread *t)
 {
     if (!__atomic_load_n(&sio_on_head, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(sio_on_lock);
+    tt::SysvScopedLock l(sio_on_lock);
     bool any = false;
     for (SioNode *w = sio_on_head, *nx; w; w = nx) {
         nx = w->next;
@@ -5138,7 +5139,7 @@ static void sio_on_thread_gone(tt_thread *t)
 static bool sio_cancel_on(tt_object *o)
 {
     bool any = false;
-    tt::ScopedLock l(sio_on_lock);
+    tt::SysvScopedLock l(sio_on_lock);
     for (SioNode *w = sio_on_head; w; w = w->next)
         if (w->o == o && w->t && sio_cancel(w->t, nullptr)) any = true;
     return any;
@@ -5543,7 +5544,7 @@ static bool iocp_unregister_named_if_last(tt_object *o)
 {
     tt_object *drop = nullptr;
     {
-        tt::ScopedLock l(iocp_name_lock);
+        tt::SysvScopedLock l(iocp_name_lock);
         if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return false;
         auto &v = named_iocps();
         for (size_t i = 0; i < v.size(); ++i) {
@@ -5613,7 +5614,7 @@ static bool named_reopen(tt_object *o, DWORD access, bool inherit, HANDLE *h)
 bool tt_iocp_object_name(const tt_object *o, std::u16string &out)
 {
     if (!o || o->type != TT_OBJ_IOCP) return false;
-    tt::ScopedLock l(iocp_name_lock);
+    tt::SysvScopedLock l(iocp_name_lock);
     for (const auto &e : named_iocps()) {
         if (e.obj == o) { out = e.name; return true; }
     }
@@ -5657,7 +5658,7 @@ static WINAPI LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG thread
     again:   /* another thread created or closed the object of that name meanwhile */
         tt::Ref existing;
         {
-            tt::ScopedLock l(iocp_name_lock);
+            tt::SysvScopedLock l(iocp_name_lock);
             auto &v = named_iocps();
             for (const auto &e : v) {
                 if (iocp_name_eq(e.name, name_u16, ci)) {
@@ -5698,7 +5699,7 @@ static WINAPI LONG create_iocp(HANDLE *out, DWORD access, void *oa, ULONG thread
         HANDLE h = NULL;
         tt_object *expect = nullptr;
         {
-            tt::ScopedLock l(iocp_name_lock);
+            tt::SysvScopedLock l(iocp_name_lock);
             auto &v = named_iocps();
             for (const auto &e : v) {
                 if (iocp_name_eq(e.name, name_u16, ci) && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0) {
@@ -5776,7 +5777,7 @@ static LONG open_iocp(HANDLE *out, DWORD access, const void *oa)
     bool ci = (oa_copy.Attributes & 0x40) != 0;
     tt::Ref found;
     {
-        tt::ScopedLock l(iocp_name_lock);
+        tt::SysvScopedLock l(iocp_name_lock);
         for (const auto &e : named_iocps()) {
             if (iocp_name_eq(e.name, name_u16, ci)) {
                 if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
@@ -6211,7 +6212,7 @@ bool wcp_unregister_named_if_last(tt_object *o)
 {
     tt_object *drop = nullptr;
     {
-        tt::ScopedLock l(wcp_name_lock);
+        tt::SysvScopedLock l(wcp_name_lock);
         if (__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) > 0) return false;
         auto &v = named_wcps();
         for (size_t i = 0; i < v.size(); ++i) {
@@ -6301,7 +6302,7 @@ static WINAPI LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
     again:   /* another thread created or closed the object of that name meanwhile */
         tt::Ref existing;
         {
-            tt::ScopedLock l(wcp_name_lock);
+            tt::SysvScopedLock l(wcp_name_lock);
             auto &v = named_wcps();
             for (const auto &e : v) {
                 if (iocp_name_eq(e.name, name_u16, ci)) {
@@ -6342,7 +6343,7 @@ static WINAPI LONG create_wcp(HANDLE *out, DWORD access, const void *oa)
         HANDLE h = NULL;
         tt_object *expect = nullptr;
         {
-            tt::ScopedLock l(wcp_name_lock);
+            tt::SysvScopedLock l(wcp_name_lock);
             auto &v = named_wcps();
             for (const auto &e : v) {
                 if (iocp_name_eq(e.name, name_u16, ci) && __atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) > 0) {

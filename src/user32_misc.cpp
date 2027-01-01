@@ -1122,11 +1122,27 @@ static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
     __atomic_store_n(&thread_desktop_count, (uint32_t)thread_desktops.size(), __ATOMIC_RELEASE);
     return TRUE;
 }
+static bool peek_acp2w(const char *s, WCHAR **out)
+{
+    *out = NULL;
+    if (!s) return true;
+    std::string tmp;
+    bool oom = false;
+    if (!tt_peek_guest_astr(s, tmp, false, &oom)) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
+        return false;
+    }
+    if (tmp.size() > (size_t)INT32_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    WCHAR *w = tt_acp2w(tmp.c_str(), (int)tmp.size());
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    *out = w;
+    return true;
+}
 static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; return user_obj_open(name, false, true, FALSE, access, sa); }
 static WINAPI HANDLE tt_CreateWindowStationA(const char *name, DWORD flags, DWORD access, void *sa)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    WCHAR *w = NULL;
+    if (!peek_acp2w(name, &w)) return NULL;
     HANDLE h = tt_CreateWindowStationW(w, flags, access, sa);
     free(w);
     return h;
@@ -1138,8 +1154,8 @@ static WINAPI HANDLE tt_OpenWindowStationW(const WCHAR *name, BOOL inherit, DWOR
 }
 static WINAPI HANDLE tt_OpenWindowStationA(const char *name, BOOL inherit, DWORD access)
 {
-    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    WCHAR *w = NULL;
+    if (!peek_acp2w(name, &w)) return NULL;
     HANDLE h = tt_OpenWindowStationW(w, inherit, access);
     free(w);
     return h;
@@ -1147,8 +1163,8 @@ static WINAPI HANDLE tt_OpenWindowStationA(const char *name, BOOL inherit, DWORD
 static WINAPI HANDLE tt_CreateDesktopW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access, void *sa) { (void)dev; (void)mode; (void)flags; return user_obj_open(name, true, true, FALSE, access, sa); }
 static WINAPI HANDLE tt_CreateDesktopA(const char *name, const char *dev, void *mode, DWORD flags, DWORD access, void *sa)
 {
-    WCHAR *wn = name ? tt_acp2w(name, -1) : NULL, *wd = dev ? tt_acp2w(dev, -1) : NULL;
-    if ((name && !wn) || (dev && !wd)) { free(wn); free(wd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    WCHAR *wn = NULL, *wd = NULL;
+    if (!peek_acp2w(name, &wn) || !peek_acp2w(dev, &wd)) { free(wn); free(wd); return NULL; }
     HANDLE h = tt_CreateDesktopW(wn, wd, mode, flags, access, sa);
     free(wn); free(wd);
     return h;
@@ -4820,9 +4836,10 @@ extern "C" const char *tt_lookup_real_class(HWND h)
 }
 extern "C" bool tt_xproc_real_class(HWND h, char *out, size_t cap);
 
-static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
+static UINT real_get_window_class_w_sysv(HWND h, LPWSTR buf, UINT n, bool host_buf)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (n == 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
@@ -4830,14 +4847,19 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
     const WCHAR *src = tmp;
     int len = 0;
     char xrc[257] = {};
-    const char *rc = tt_window_get(h) ? tt_lookup_real_class(h)
+    const char *rc = w ? tt_lookup_real_class(h)
                    : ((h != tt_GetDesktopWindow() && h != HWND_FROM_INDEX(MESSAGE_INDEX) && tt_xproc_real_class(h, xrc, sizeof xrc) && xrc[0]) ? xrc : nullptr);
     if (rc) {
         for (; rc[len] && len < 256; len++) tmp[len] = (WCHAR)(unsigned char)rc[len];
         tmp[len] = 0;
     } else {
-        len = tt_GetClassNameW(h, tmp, 257);
-        if (len <= 0) return 0;
+        if (w && w->cls) {
+            for (; w->cls->name[len] && len < 256; len++) tmp[len] = w->cls->name[len];
+            tmp[len] = 0;
+        } else {
+            len = tt_GetClassNameW(h, tmp, 257);
+            if (len <= 0) return 0;
+        }
         static const WCHAR kListBox[] = { 'L','i','s','t','B','o','x',0 };
         if (len == 9) {
             static const char clb[] = "combolbox";
@@ -4847,10 +4869,23 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
         }
     }
     UINT cp = (UINT)len < n - 1 ? (UINT)len : n - 1;
-    if (!tt_mem_writable(buf, (size_t)(cp + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!host_buf && !tt_mem_writable(buf, (size_t)(cp + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, src, cp * sizeof(WCHAR));
     buf[cp] = 0;
     return cp;
+}
+
+static WINAPI __attribute__((noinline)) UINT real_get_window_class_w_ms(HWND h, LPWSTR buf, UINT n)
+{
+    return real_get_window_class_w_sysv(h, buf, n, false);
+}
+
+static WINAPI __attribute__((no_stack_protector)) UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
+{
+    if (!n) { if (buf) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (n == 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    return real_get_window_class_w_ms(h, buf, n);
 }
 
 static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
@@ -4865,7 +4900,7 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
         return 0;
     }
     WCHAR w[257] = {};
-    UINT wl = tt_RealGetWindowClassW(h, w, 257);
+    UINT wl = real_get_window_class_w_sysv(h, w, 257, true);
     if (!wl) return 0;
     int l = tt_utf16_to_acp(w, -1, NULL, 0) - 1;
     if (l < 0) l = 0;

@@ -15,6 +15,7 @@
 #include "user32_internal.h"
 #include "util/plain_lock.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/futex_two.h"
 #include "util/guest_copy.h"
 #include "util/unwind_undo.h"
@@ -76,7 +77,7 @@ void tt_shm_watch_set(int kind, bool on);
 bool tt_shm_watch_has_other(int kind);
 WINAPI void tt_user32_ui_ext_hook_removed(HANDLE hh);   /* user32_ui_ext.cpp: SetWindowsHook's records */
 }
-static WINAPI __attribute__((noinline)) void mask_update_locked(void)
+static __attribute__((noinline)) void mask_update_locked(void)
 {
     uint32_t m = 0, gm = 0;
     for (tt_hook *h = hook_list; h; h = h->next) {
@@ -124,14 +125,14 @@ static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
 struct ll_sent;
 static ll_sent *retired_ll_sent;
 static void ll_sent_drain_retired(void);
-static WINAPI __attribute__((noinline)) void hooks_reap(void)
+static __attribute__((noinline)) void hooks_reap(void)
 {
     if (!tt_thread_has_teb_ms()) return;
     ll_sent_drain_retired();
     tt_shm_ensure_init();
     tt_hook *gone = NULL;
     {
-        tt::ScopedWrLock wl(hook_rw);
+        tt::SysvScopedWrLock wl(hook_rw);
         bool changed = false;
         for (tt_hook **p = &hook_list; *p;) {
             tt_hook *h = *p;
@@ -674,7 +675,7 @@ static WINAPI __attribute__((noinline)) HANDLE set_hook(int id, void *fn, HINSTA
     tt_shm_ensure_init();
     HANDLE handle;
     {
-        tt::ScopedWrLock wl(hook_rw);
+        tt::SysvScopedWrLock wl(hook_rw);
         handle = h->handle = (HANDLE)(uintptr_t)(0x10000000u | (++hook_serial & 0x0FFFFFFF));   /* not reused soon: a stale handle finds nothing */
         tt_hook **p = &hook_list;
         if (!target) while (*p && (*p)->target) p = &(*p)->next;
@@ -689,12 +690,12 @@ static WINAPI __attribute__((noinline)) HANDLE set_hook(int id, void *fn, HINSTA
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, true); }
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, false); }
 static WINAPI TT_NOSP HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { return set_hook(id, fn, m, tid, !(flags & 2 /* HF_ANSI */)); }
-static WINAPI TT_NOSP BOOL tt_UnhookWindowsHookEx(HANDLE hh)
+static WINAPI __attribute__((noinline)) BOOL unhook_impl_ms(HANDLE hh)
 {
     hooks_reap();   /* (a hook whose thread ended is gone already) */
     bool found = false;
     {
-        tt::ScopedWrLock wl(hook_rw);
+        tt::SysvScopedWrLock wl(hook_rw);
         tt_hook *h = hook_list;
         while (h && (h->handle != hh || (__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD))) h = h->next;
         if (h) {
@@ -708,6 +709,7 @@ static WINAPI TT_NOSP BOOL tt_UnhookWindowsHookEx(HANDLE hh)
     tt_user32_ui_ext_hook_removed(hh);
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_UnhookWindowsHookEx(HANDLE hh) { return unhook_impl_ms(hh); }
 /* this thread ends: the hooks on it go, and the global ones it installed. One it installed on another thread stays (an
  * overlay hooks the game's thread from a short-lived one). They are only marked: no DllMain may run here any more. */
 void tt_user32::hooks_thread_exit(tt_thread *t)
@@ -717,7 +719,7 @@ void tt_user32::hooks_thread_exit(tt_thread *t)
     }
     if (!(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
     tt_shm_ensure_init();
-    tt::ScopedWrLock wl(hook_rw);
+    tt::SysvScopedWrLock wl(hook_rw);
     bool changed = false;
     for (tt_hook *h = hook_list; h; h = h->next) {
         if ((h->target ? h->target : h->owner) == t && !(__atomic_load_n(&h->state, __ATOMIC_RELAXED) & HOOK_DEAD)) {

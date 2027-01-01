@@ -1488,7 +1488,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     ~TextLayout() = default;
     /* an analysis that was left half way may have left L as anything: it stays behind */
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
-    __attribute__((noinline, cold)) void WINAPI renew() { mu.aborted = false; dirty = 1; new (&L) LaidRef(); }
+    void settle_sysv() { if (__builtin_expect(mu.aborted, 0)) renew_sysv(); }
+    __attribute__((noinline, cold)) void renew_sysv() { mu.aborted = false; dirty = 1; new (&L) LaidRef(); }
+    __attribute__((noinline, cold)) void WINAPI renew() { renew_sysv(); }
     static __attribute__((noinline, cold)) void WINAPI release_cold(TextLayout *l) { l->Release(); }
     __attribute__((noinline)) HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
@@ -1518,13 +1520,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
 
     /* A call that reads the analysis: LockGuard, and once it calls the program (enter) a reference to the layout, whose last one
      * the program may release in there */
-    struct Reading {
-        struct Held { TextLayout *t = nullptr; ~Held() { if (__builtin_expect(t != nullptr, 0)) let_go(t); } } held;   /* released after the lock */
+    template<bool Sysv = false>
+    struct ReadingT {
+        struct Held { TextLayout *t = nullptr; ~Held() { if (__builtin_expect(t != nullptr, 0)) { if constexpr (Sysv) t->Release(); else let_go(t); } } } held;   /* released after the lock */
         LockGuard g;
         TextLayout &t;
-        __attribute__((always_inline)) explicit Reading(TextLayout &l) : g(l.mu), t(l) {}
-        __attribute__((always_inline)) ~Reading() { if (__builtin_expect(t.mu.busy == t.mu.depth, 0)) { t.leave(); held.t = &t; } }
+        __attribute__((always_inline)) explicit ReadingT(TextLayout &l) : g(l.mu), t(l) {}
+        __attribute__((always_inline)) ~ReadingT() { if (__builtin_expect(t.mu.busy == t.mu.depth, 0)) { if constexpr (Sysv) t.leave_sysv(); else t.leave(); held.t = &t; } }
     };
+    using Reading = ReadingT<false>;
+    using ReadingSysv = ReadingT<true>;
     static __attribute__((noinline, cold)) void WINAPI let_go(TextLayout *t) { t->Release(); }   /* (WINAPI: see analyze_changed) */
     /* before the first call of the program in the middle of the work on L: from now on L stays as it is for this call, and nested
      * ones that analyse do so in another one (LayoutLock::busy) */
@@ -1543,7 +1548,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return true;
     }
     /* its end. The last Release of an object that only a nested call's analysis holds waits for the end of the first call */
-    __attribute__((noinline, cold)) void WINAPI leave()
+    __attribute__((noinline, cold)) void leave_sysv()
     {
         Laid *mine = L.get();
         LayoutLock::Outer *o = mu.outer;
@@ -1553,9 +1558,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         } else mine = std::exchange(mu.kept, nullptr);
         if (mine) LaidRef::drop(mine);
     }
+    __attribute__((noinline, cold)) void WINAPI leave() { leave_sysv(); }
 
     /* ---------------- ranges */
     UINT32 len() const { return (UINT32)text.size(); }
+    __attribute__((noinline)) std::map<UINT32, Props>::iterator span_at_multi_sysv(UINT32 pos)
+    {
+        auto it = spans.upper_bound(pos);
+        return it == spans.begin() ? spans.begin() : std::prev(it);
+    }
     __attribute__((noinline)) std::map<UINT32, Props>::iterator WINAPI span_at_multi(UINT32 pos)
     {
         auto it = spans.upper_bound(pos);
@@ -1680,12 +1691,16 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         });
     }
     /* the value at pos and the unified formatting run containing it (to ~0u when it runs to the end, as on Windows) */
-    __attribute__((noinline)) const Props *WINAPI get_range_multi(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
+    __attribute__((noinline)) const Props *get_range_multi_sysv(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
     {
-        auto it = span_at_multi(pos);
+        auto it = span_at_multi_sysv(pos);
         auto nxt = std::next(it);
         if (r) *r = { it->first, (nxt != spans.end() ? nxt->first : UINT32_MAX) - it->first };
         return &it->second;
+    }
+    __attribute__((noinline)) const Props *WINAPI get_range_multi(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
+    {
+        return get_range_multi_sysv(pos, r);
     }
     __attribute__((always_inline)) const Props &get_range(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
     {
@@ -1695,6 +1710,15 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             return it->second;
         }
         return *get_range_multi(pos, r);
+    }
+    __attribute__((always_inline)) const Props &get_range_sysv(UINT32 pos, DWRITE_TEXT_RANGE_ *r)
+    {
+        if (__builtin_expect(spans.size() == 1, 1)) {
+            auto it = spans.begin();
+            if (r) *r = { it->first, UINT32_MAX - it->first };
+            return it->second;
+        }
+        return *get_range_multi_sysv(pos, r);
     }
 
     /* ---------------- IDWriteTextLayout: formatting */
@@ -1859,7 +1883,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         ws snap; DWRITE_TEXT_RANGE_ rv = {};
         {
             LockGuard g(mu);
-            const ws &src = get_range(pos, r ? &rv : nullptr).*field;
+            const ws &src = get_range_sysv(pos, r ? &rv : nullptr).*field;
             if (!src.empty() && !tt::try_str_reserve(snap, src.size())) return E_OUTOFMEMORY;
             snap = src;
         }
@@ -2154,6 +2178,12 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         if (conflict()) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
         return !dirty && !relayout ? S_OK : analyze_changed();
     }
+    __attribute__((always_inline)) HRESULT analyze_sysv()
+    {
+        settle_sysv();
+        if (conflict()) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
+        return !dirty && !relayout ? S_OK : analyze_changed_sysv();
+    }
     bool conflict() const { return (fd.reading >= 2) == (fd.flow < 2); }   /* lines must cross the flow */
     static void drain_spans(std::vector<Span> *v)
     {
@@ -2169,8 +2199,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
             v.pop_back();
         }
     }
-    /* WINAPI: else the callers save XMM6 to 15, also when nothing has changed */
-    __attribute__((noinline)) HRESULT WINAPI analyze_changed()
+    /* WINAPI wrapper for 0-spill query callers; spilling callers invoke analyze_changed_sysv directly */
+    __attribute__((noinline)) HRESULT WINAPI analyze_changed() { return analyze_changed_sysv(); }
+    __attribute__((noinline)) HRESULT analyze_changed_sysv()
     {
         if (!L.get()) {
             Laid *nl = new (std::nothrow) Laid();
@@ -2964,8 +2995,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         HRESULT hr;
         Laid *held;
         {
-            Reading g(*this);
-            hr = analyze();
+            ReadingSysv g(*this);
+            hr = analyze_sysv();
             if (hr) return hr;
             held = L.get();
             held->refs.fetch_add(1, std::memory_order_relaxed);
@@ -3310,7 +3341,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         DWRITE_TEXT_RANGE_ out_r = {};
         {
             LockGuard g(mu);
-            const Props &p = get_range(pos, &out_r);
+            const Props &p = get_range_sysv(pos, &out_r);
             if (count < p.axes.size()) return E_NOT_SUFFICIENT_BUFFER_;
             copy = p.axes;
         }
@@ -3567,8 +3598,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return hit_test_point_impl(x, y, trailing, inside, m);
     }
     __attribute__((noinline)) HRESULT WINAPI hit_test_point_impl(FLOAT x, FLOAT y, BOOL *trailing, BOOL *inside, DWRITE_HIT_TEST_METRICS_ *m)
-    { Reading g(*this);
-        HRESULT hr = analyze();
+    { ReadingSysv g(*this);
+        HRESULT hr = analyze_sysv();
         if (hr) { DWRITE_HIT_TEST_METRICS_ z = {}; layout_poke(trailing, (BOOL)FALSE); layout_poke(inside, (BOOL)FALSE); dw_poke_copy(m, &z, sizeof z); return hr; }   /* Win11 */
         auto &cl = L->cl;
         auto &lines = L->lines;
@@ -3640,9 +3671,9 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         return hit_test_range_impl(pos, n, ox, oy, m, max, count);
     }
     __attribute__((noinline)) HRESULT WINAPI hit_test_range_impl(UINT32 pos, UINT32 n, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count)
-    { Reading g(*this);
+    { ReadingSysv g(*this);
         if (!layout_poke(count, (UINT32)0)) return E_INVALIDARG;
-        HRESULT hr = analyze();
+        HRESULT hr = analyze_sysv();
         if (hr) return hr;
         auto &runs = L->runs;
         auto &cl = L->cl;

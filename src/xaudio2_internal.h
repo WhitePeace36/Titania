@@ -8,6 +8,7 @@
 #include "util/io_threads.h"
 #include "util/known_wait.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include "util/retire_drain.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
@@ -1130,7 +1131,7 @@ public:
     {
         IAudioClient_ *cl = nullptr;
         {
-            tt::ScopedLock sl(stream_mx);
+            tt::SysvScopedLock sl(stream_mx);
             bool want_run = false;
             cl = pin_master_client(&want_run);
             if (cl) {
@@ -1197,7 +1198,7 @@ public:
     {
         CommitScope *sp = nullptr;
         {
-            tt::ScopedLock cl(commit_mx);
+            tt::SysvScopedLock cl(commit_mx);
             sp = spare_commit;
             spare_commit = nullptr;
             for (CommitScope *c = committing; c; c = c->prev)
@@ -1344,7 +1345,7 @@ public:
             return S_OK;
         CommitScope *scope = nullptr;
         {
-            tt::ScopedLock cl(commit_mx);
+            tt::SysvScopedLock cl(commit_mx);
             scope = spare_commit;
             spare_commit = nullptr;
         }
@@ -1366,7 +1367,7 @@ public:
             due.clear();
             if (!tt::try_vec_grow(due, pending_count)) {
                 {
-                    tt::ScopedLock cl(commit_mx);
+                    tt::SysvScopedLock cl(commit_mx);
                     if (!spare_commit) { spare_commit = scope; scope = nullptr; }
                 }
                 delete scope;
@@ -1384,7 +1385,7 @@ public:
         }
         __atomic_store_n(&scope->e, this, __ATOMIC_RELEASE);
         {
-            tt::ScopedLock cl(commit_mx);
+            tt::SysvScopedLock cl(commit_mx);
             scope->prev = committing;   /* an effect's SetParameters may call back in */
             committing = scope;
         }
@@ -1396,7 +1397,7 @@ public:
             for (Pending &p : due) if (!p.dropped && p.op != OP_FX_PARAMS) run_pending(p);
         }
         {
-            tt::ScopedLock cl(commit_mx);
+            tt::SysvScopedLock cl(commit_mx);
             for (CommitScope **pp = &committing; *pp; pp = &(*pp)->prev)
                 if (*pp == scope) { *pp = scope->prev; break; }
             scope->prev = nullptr;
@@ -1404,7 +1405,7 @@ public:
         scope->due.clear();
         CommitScope *drop = nullptr;
         {
-            tt::ScopedLock cl(commit_mx);
+            tt::SysvScopedLock cl(commit_mx);
             if (!spare_commit) spare_commit = scope;
             else drop = scope;
         }
@@ -1429,7 +1430,7 @@ public:
         }
         if (!e) { delete scope; return; }   /* (left by a jump that nobody reported in time: the engine is gone) */
         {
-            tt::ScopedLock cl(e->commit_mx);
+            tt::SysvScopedLock cl(e->commit_mx);
             for (CommitScope **pp = &e->committing; *pp; pp = &(*pp)->prev)
                 if (*pp == scope) { *pp = scope->prev; break; }
             scope->prev = nullptr;
@@ -1437,7 +1438,7 @@ public:
         scope->due.clear();
         CommitScope *drop = nullptr;
         {
-            tt::ScopedLock cl(e->commit_mx);
+            tt::SysvScopedLock cl(e->commit_mx);
             if (!e->spare_commit) e->spare_commit = scope;
             else drop = scope;
         }
@@ -1498,7 +1499,7 @@ public:
     {
         __atomic_store_n(slot, nullptr, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&busy_waiters, __ATOMIC_SEQ_CST) > 0) {
-            tt::ScopedLock bl(busy_mx);
+            tt::SysvScopedLock bl(busy_mx);
             pthread_cond_broadcast(&busy_cv);
         }
     }
@@ -1540,7 +1541,7 @@ public:
         tt_unwind_entry on_unwind(this, [](void *p) { __atomic_fetch_sub(&static_cast<Engine *>(p)->busy_waiters, 1, __ATOMIC_SEQ_CST); });
         while (busy() && !engine_gone()) {   /* the engine may have started another one meanwhile */
             EngineFree out(lock);
-            tt::ScopedLock bl(busy_mx);
+            tt::SysvScopedLock bl(busy_mx);
             if (busy() && !tt_process_only_exiter()) tt_cond_wait_look(&busy_cv, &busy_mx);
         }
         __atomic_fetch_sub(&busy_waiters, 1, __ATOMIC_SEQ_CST);

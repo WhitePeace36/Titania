@@ -464,7 +464,7 @@ void Engine::destroy_locked(Voice *v, bool force, std::vector<Fx> &fx_out, Maste
         }
     }
     {
-        tt::ScopedLock cl(commit_mx);
+        tt::SysvScopedLock cl(commit_mx);
         for (CommitScope *c = committing; c; c = c->prev)
             for (Pending &p : c->due) if (p.v == v || p.d == v) p.dropped = true;
     }

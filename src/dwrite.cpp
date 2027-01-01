@@ -39,6 +39,7 @@
 #include "util/read_once.h"
 #include "util/reg_internal.h"
 #include "util/rwlock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <fontconfig/fontconfig.h>
@@ -493,7 +494,7 @@ UINT16 face_glyph_index(FaceData *d, UINT32 cp, FaceReadCache *rc = nullptr)
     }
     UINT16 out = 0;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         FT_Face f = d->face;
         bool symbol = dwrite_select_charmap(f);
         FT_UInt g = FT_Get_Char_Index(f, cp);
@@ -518,7 +519,7 @@ BOOL face_is_symbol(FaceData *d, FaceReadCache *rc = nullptr)
     }
     bool sym = false;
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         for (int i = 0; i < d->face->num_charmaps; i++)
             if (d->face->charmaps[i]->encoding == FT_ENCODING_MS_SYMBOL) { sym = true; break; }
     }
@@ -535,7 +536,7 @@ void face_metrics_compute(FaceData *d, DWRITE_FONT_METRICS_ *out, FaceReadCache 
     }
     DWRITE_FONT_METRICS_ tmp = {};
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         FT_Face f = d->face;
         tmp.designUnitsPerEm = f->units_per_EM ? f->units_per_EM : 2048;
         TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
@@ -1315,7 +1316,7 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     ULONG WINAPI Release() override { return 1; }
     uint32_t add(const std::shared_ptr<MemBlob> &data, uint32_t preferred_id = 0)
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (entries.size() >= next_prune_at) {
             for (auto it = entries.begin(); it != entries.end(); )
                 it = it->second.expired() ? entries.erase(it) : std::next(it);
@@ -2015,7 +2016,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             if (any_miss) {
                 if (!have_fm) { GetMetrics(&fm); have_fm = true; }
                 {
-                    tt::ScopedLock l(data->lock);
+                    tt::SysvScopedLock l(data->lock);
                     FT_Face f = data->face;
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i]) continue;
@@ -2370,7 +2371,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             if (any_miss) {
                 if (sideways && !have_fm) { GetMetrics(&fm); have_fm = true; }
                 {
-                    tt::ScopedLock l(data->lock);
+                    tt::SysvScopedLock l(data->lock);
                     for (UINT32 i = 0; i < k; i++) {
                         if (hit[i]) continue;
                         FT_Fixed a = 0;
@@ -2889,7 +2890,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         const bool want_cbdt = (ppem_first <= ppem_last) &&
             (face_fmts & (DWRITE_GLYPH_IMAGE_FORMATS_PNG_ | DWRITE_GLYPH_IMAGE_FORMATS_PREMULTIPLIED_B8G8R8A8_)) != 0;
         if (want_svg || want_sbix || want_cbdt) {
-            tt::ScopedLock l(self->data->lock);
+            tt::SysvScopedLock l(self->data->lock);
             if (glyph < (UINT32)self->data->face->num_glyphs) {
                 if (want_svg && dw_svg_glyph(self->data->face, glyph, nullptr, nullptr))
                     fmts |= DWRITE_GLYPH_IMAGE_FORMATS_SVG_;
@@ -2957,7 +2958,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         std::vector<uint8_t> bytes;
         bool found = false;
         {
-            tt::ScopedLock l(data->lock);
+            tt::SysvScopedLock l(data->lock);
             if (f == DWRITE_GLYPH_IMAGE_FORMATS_SVG_) {
                 UINT32 uid = 0;
                 found = dw_svg_glyph(data->face, glyph, &bytes, &uid);
@@ -2980,7 +2981,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
         memcpy(gbuf, bytes.data(), bytes.size());
         bool ins_ok = false;
         {
-            tt::ScopedLock lk(g_glyph_img_ctx_lock);
+            tt::SysvScopedLock lk(g_glyph_img_ctx_lock);
             if (tt::try_hash_insert_probe(glyph_img_live())) {
                 glyph_img_live().insert(gbuf);
                 ins_ok = true;
@@ -2999,7 +3000,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace7> {
             (void)tt_probe_poke_copy(context, &null_ctx, sizeof null_ctx);
             bool owned = false;
             {
-                tt::ScopedLock lk(g_glyph_img_ctx_lock);
+                tt::SysvScopedLock lk(g_glyph_img_ctx_lock);
                 owned = glyph_img_live().erase(gbuf) > 0;
             }
             if (owned) tt_heap_free(gbuf);
@@ -3177,7 +3178,7 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
         }
         bool oom = false;
         {
-            tt::ScopedLock l(data->lock);
+            tt::SysvScopedLock l(data->lock);
             FT_Face f = data->face;
             FLOAT scale = em / (f->units_per_EM ? f->units_per_EM : 2048);
             FT_Outline_Funcs fn = { ol_move, ol_line, ol_conic, ol_cubic, 0, 0 };
@@ -3287,7 +3288,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
         f->files.push_back(CallOutPtr<IDWriteFontFile>(file));
     } else if (IDWriteFontFile *lf = local_file(unix_path)) f->files.push_back(CallOutPtr<IDWriteFontFile>(lf));
     {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         const char *fmt = FT_Get_Font_Format(d->face);
         f->type = d->face->num_faces > 1 ? 2 : fmt && !strcmp(fmt, "CFF") ? 0 : 1;
     }
@@ -4252,7 +4253,7 @@ HRESULT __attribute__((noinline)) build_analysis_sysv(const DWRITE_GLYPH_RUN_ *a
         if (side && (k <= 16u ? ff->get_design_glyph_metrics_chunked_sysv<16>(gbuf + off, k, gmet)
                               : ff->get_design_glyph_metrics_chunked_sysv<128>(gbuf + off, k, gmet)))
             memset(gmet, 0, sizeof gmet);   /* before the face lock: it takes it */
-        tt::ScopedLock l(ff->data->lock);
+        tt::SysvScopedLock l(ff->data->lock);
         FT_Face f = ff->data->face;
         FT_Set_Char_Size(f, 0, char_sz, 72, 72);
         for (UINT32 i = 0; i < k; i++) {
@@ -4657,7 +4658,7 @@ static void fill_logfont_from_face(FaceData *d, int sims, int style, const ws &f
     LONG weight = 400;
     BYTE italic = (sims & 2) ? 1 : 0;
     if (d) {
-        tt::ScopedLock l(d->lock);
+        tt::SysvScopedLock l(d->lock);
         const TT_OS2 *os2 = (const TT_OS2 *)FT_Get_Sfnt_Table(d->face, FT_SFNT_OS2);
         if (os2 && os2->version == 0xFFFF) os2 = nullptr;
         const TT_Header *head = (const TT_Header *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HEAD);
@@ -4956,7 +4957,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         *out = NULL;
         if (!l) return E_INVALIDARG;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (!has_loader(collection_loaders, l)) return E_INVALIDARG;
         }
         if (!tt_probe_com_iface(l, 4, true) || !dwrite_addref_safe(l)) return E_INVALIDARG;
@@ -5010,7 +5011,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
                             FontEntry e;
                             if (auto own_ff = as_font_file(file)) e.path = own_ff->unix_path;
                             e.file = CallOutPtr<IDWriteFontFile>(file); e.index = (int)i;
-                            tt::ScopedLock fl(d->lock);
+                            tt::SysvScopedLock fl(d->lock);
                             if (i == 0 && d->face->num_faces > 0 && faces > (UINT32)d->face->num_faces)
                                 faces = (UINT32)d->face->num_faces;
                             e.family = W(d->face->family_name ? d->face->family_name : "Unknown");
@@ -5352,7 +5353,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     static void detach_sys_fontset(void *ctx, IDWriteFontSet2 *fs)
     {
         auto *self = static_cast<Factory *>(ctx);
-        tt::ScopedLock g(self->lock);
+        tt::SysvScopedLock g(self->lock);
         if (self->sys_fontset_cached == fs) self->sys_fontset_cached = nullptr;
     }
     HRESULT WINAPI __attribute__((noinline)) get_cached_system_fontset(IDWriteFontSet2 **out)
@@ -5362,7 +5363,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         dwrite_prime_system_font_set();
         IDWriteFontSet2 *res = NULL;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (sys_fontset_cached && dwrite_font_set_try_addref(sys_fontset_cached)) {
                 res = sys_fontset_cached;
             } else {
@@ -5425,7 +5426,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         *queue = NULL;
         IDWriteFontDownloadQueue *ret = NULL;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (!download_queue) {
                 IDWriteFontDownloadQueue *q = NULL;
                 HRESULT hr = dwrite_create_download_queue(&q);
@@ -5650,7 +5651,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!sd) return E_OUTOFMEMORY;
         Collection *res = nullptr;
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             if (sys_coll_typo_cached && sys_coll_typo_cached->try_addref()) {
                 res = sys_coll_typo_cached;
             } else {
@@ -5775,14 +5776,14 @@ HRESULT WINAPI GdiInterop::CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFon
 }
 void factory_detach_sys_coll(Factory *f, Collection *c)
 {
-    tt::ScopedLock g(f->lock);
+    tt::SysvScopedLock g(f->lock);
     if (f->sys_coll_cached == c) f->sys_coll_cached = nullptr;
     if (f->sys_coll_typo_cached == c) f->sys_coll_typo_cached = nullptr;
     if (f->eudc_coll_cached == c) f->eudc_coll_cached = nullptr;
 }
 void factory_detach_gdi_interop(Factory *f, GdiInterop *gi)
 {
-    tt::ScopedLock g(f->lock);
+    tt::SysvScopedLock g(f->lock);
     if (f->gdi_interop_cached == gi) f->gdi_interop_cached = nullptr;
 }
 void factory_release(Factory *f) { f->Release(); }
@@ -6793,7 +6794,7 @@ static WINAPI HRESULT tt_DWriteCreateFactory(int type, const GUID *iid, void **o
         static Factory *shared_factory = nullptr;
         Factory *sf = nullptr;
         {
-            tt::ScopedLock lk(shared_mu);
+            tt::SysvScopedLock lk(shared_mu);
             if (!shared_factory) shared_factory = new (std::nothrow) Factory();
             sf = shared_factory;
         }

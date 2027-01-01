@@ -2369,6 +2369,7 @@ static inline bool fg_owned_by_me(HWND cur_act)
     }
     return true;
 }
+static HWND set_focus_sysv(HWND h);
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
     /* without a window nothing happens: the active window, the focus and the capture stay (Win11 26100: user32:msg 16913, own
@@ -2407,7 +2408,7 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
                 if (tt_window *tw3 = tt_window_get(h); tw3 && !tw3->destroyed && !tw3->minimized && !tw3->message_only) {
                     HWND cf = bg_focus_get_queue((DWORD)tt_ensure_thread()->tid);
                     tt_window *cfw = cf ? tt_window_get(cf) : nullptr;
-                    if (cf != h && (!cfw || !is_descendant(cfw, h))) tt_SetFocus(h);
+                    if (cf != h && (!cfw || !is_descendant(cfw, h))) set_focus_sysv(h);
                 }
             }
         }
@@ -2483,7 +2484,7 @@ HWND tt_user32::drop_focus(HWND to)
         }
     }
 }
-WINAPI HWND tt_user32::tt_SetFocus(HWND h)
+static HWND set_focus_sysv(HWND h)
 {
     if (!h) return drop_focus(NULL);
     DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
@@ -2642,14 +2643,19 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     send_notify(h, WM_SETFOCUS, (WPARAM)o, 0);
     return ret;
 }
+WINAPI HWND tt_user32::tt_SetFocus(HWND h) { return set_focus_sysv(h); }
 /* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
-static WINAPI __attribute__((noinline)) void embed_capture_note(HWND o)
+static void embed_capture_note_sysv(HWND o)
 {
     HWND oe = embed_root(tt_window_get(o)), ne = embed_root(tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE)));
     if (oe && oe != ne) tt_xembed_capture(oe, false);
     if (ne && ne != oe) tt_xembed_capture(ne, true);
 }
-static WINAPI __attribute__((noinline)) HWND release_own_capture(void)
+static WINAPI __attribute__((noinline)) void embed_capture_note(HWND o)
+{
+    embed_capture_note_sysv(o);
+}
+static HWND release_own_capture_sysv(void)
 {
     for (;;) {
         HWND o = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
@@ -2660,10 +2666,14 @@ static WINAPI __attribute__((noinline)) HWND release_own_capture(void)
                     window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, ow);
                 send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
             }
-            embed_capture_note(o);
+            embed_capture_note_sysv(o);
             return o;
         }
     }
+}
+static WINAPI __attribute__((noinline)) HWND release_own_capture(void)
+{
+    return release_own_capture_sysv();
 }
 static WINAPI __attribute__((noinline, cold)) pid_t xwin_owner_cold_ms(HWND h)
 {
@@ -2689,7 +2699,7 @@ static WINAPI __attribute__((noinline)) BOOL release_capture_impl(void)
 {
     extern WINAPI bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return FALSE;
-    HWND prev = release_own_capture();
+    HWND prev = release_own_capture_sysv();
     if (prev) {
         POINT pt = cursor_pos_get();
         if (HWND target = window_from_point_geom(pt)) {

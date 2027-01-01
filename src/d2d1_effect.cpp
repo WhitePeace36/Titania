@@ -437,8 +437,10 @@ static bool try_effect_entries(const EffectDesc &d, std::vector<Entry> &out)
 template <class I> Entry *PropsT<I>::find(UINT32 i)
 {
     /* the object's own properties are at their index, the fixed ones behind them */
-    if (i < own) return &entries[i];
-    for (size_t k = own; k < entries.size(); k++) if (entries[k].index == i) return &entries[k];
+    const size_t n = entries.size();
+    Entry *d = entries.data();
+    if (i < own && i < n) return d + i;
+    for (size_t k = own; k < n; k++) if (d[k].index == i) return d + k;
     return nullptr;
 }
 static HRESULT put_string(const std::string &s, WCHAR *out, size_t n)
@@ -471,11 +473,15 @@ template <class I> UINT32 PropsT<I>::GetPropertyIndex(const WCHAR *name)
     return 0xffffffff;   /* D2D1_INVALID_PROPERTY_INDEX */
 }
 template <class I> HRESULT PropsT<I>::SetValue(UINT32 i, UINT32, const BYTE *, UINT32) { return find(i) ? E_INVALIDARG : D2DERR_INVALID_PROPERTY; }
-template <class I> UINT32 PropsT<I>::GetValueSize(UINT32 i)
+static WINAPI __attribute__((noinline)) UINT32 str_value_size_ms(const std::string *s)
+{
+    return (UINT32)(tt_utf8_to_u16(*s).size() + 1) * 2;
+}
+template <class I> UINT32 TT_NOSP PropsT<I>::GetValueSize(UINT32 i)
 {
     Entry *e = find(i);
     if (!e) return 0;
-    if (e->type == T_STRING) return (UINT32)(tt_utf8_to_u16(e->str).size() + 1) * 2;
+    if (e->type == T_STRING) return str_value_size_ms(&e->str);
     if (e->type == T_BLOB) return (UINT32)e->str.size();
     return e->size;
 }

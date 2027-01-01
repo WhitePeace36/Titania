@@ -63,6 +63,7 @@
 #include "util/readlink_str.h"
 #include "fingerprint.h"
 #include "util/keep_errno.h"
+#include "util/sysv_lock.h"
 #include "util/known_wait.h"
 #include "util/time64.h"
 #include <linux/membarrier.h>
@@ -494,9 +495,9 @@ static void update_clocks_locked(bool by_program)
     }
 }
 
-static void update_clocks(void) { tt::ScopedLock l(update_lock); update_clocks_locked(false); }
+static void update_clocks(void) { tt::SysvScopedLock l(update_lock); update_clocks_locked(false); }
 /* this process changed the zone: the page has it when the call returns */
-void tt_kuser_zone_changed(void) { tt::ScopedLock l(update_lock); if (rw) update_clocks_locked(false); }
+void tt_kuser_zone_changed(void) { tt::SysvScopedLock l(update_lock); if (rw) update_clocks_locked(false); }
 static void set_state_locked(clock_state s) { __atomic_store_n(&state, s, __ATOMIC_RELEASE); __atomic_store_n(&tt_kuser_mapped, s == CLOCK_RUNS, __ATOMIC_RELEASE); }
 static void kick(void)   /* the updater looks at the state and the periods again */
 {
@@ -510,7 +511,7 @@ static WINAPI __attribute__((noinline, cold)) bool resume_clock(void)
     const int e = errno;
     bool was_slow, kept;
     {
-        tt::ScopedLock l(update_lock);
+        tt::SysvScopedLock l(update_lock);
         was_slow = state == CLOCK_SLOW;
         kept = state != CLOCK_NONE;
         if (was_slow) { update_clocks_locked(true); set_state_locked(CLOCK_RUNS); }
@@ -533,14 +534,14 @@ long tt_kuser_wait(long nr, long a, long b, long c, long d, long e, long f)
 /* a service host (services.exe, svchost.exe, the session's explorer.exe): no code of the program's reads the page */
 void tt_kuser_stop(void)
 {
-    { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
+    { tt::SysvScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
     kick();
 }
 /* The page's SystemTime goes up to t, a time that is over: the next reading is not before it */
 static void raise_system_time(uint64_t t)
 {
     if (!rw) return;
-    tt::ScopedLock l(update_lock);
+    tt::SysvScopedLock l(update_lock);
     if (t > tt_ksystem_time((const volatile uint32_t *)(rw + 0x014))) { st_raised = t; ks_write(0x014, t); }
 }
 /* t, the stamp of a file, is after the page's SystemTime (util/file_stamp.h). One after the exact time was set by hand, or
@@ -549,7 +550,7 @@ __attribute__((noinline, cold)) void tt_kuser_stamp_ahead(uint64_t t) { if (t <=
 /* No file made from now on is older than ft, a time that is over: Linux (6.13 and newer) stamps none before the last exact
  * stamp it gave, and gives an exact one when the last was looked at and is of the same tick. false: it does not */
 static int stamp_fd = -2;
-static bool files_reach(uint64_t ft)
+static __attribute__((noinline, cold)) bool files_reach(uint64_t ft)
 {
     tt::KeepErrno ke;
     int fd = __atomic_load_n(&stamp_fd, __ATOMIC_ACQUIRE);
@@ -574,11 +575,12 @@ static bool files_reach(uint64_t ft)
  * and ends a wait in the tick that reaches the due time, so the program never reads an earlier one afterwards (recorded: 0 of
  * 1800), and no file is older (0 of 200). Bugs: the exact clock decided, and the page was up to a few ms behind it; then every
  * wait took until the kernel's next tick was shown, 1.3 ms, now only where files would be older. */
-WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft)
+static __attribute__((noinline, cold)) uint64_t kuser_until_100ns_slow_sysv(uint64_t ft)
 {
-    uint64_t now = tt_now_ft100(), t = coarse_filetime_now(), tick = tick_100ns();
+    uint64_t now = tt_now_ft100();
     if (now < ft) return ft - now;
     if (tt_kuser_system_time() >= ft) return 0;
+    uint64_t t = coarse_filetime_now(), tick = tick_100ns();
     raise_system_time(t < ft && files_reach(ft) ? ft : t);
     if (tt_kuser_system_time() >= ft) return 0;
     if (!tick || t >= ft) return ft > t ? ft - t : 1;
@@ -593,15 +595,34 @@ WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft
     uint64_t at = t + (ft - t + tick - 1) / tick * tick + late + 500;
     return at > now + least ? at - now : least;
 }
+static inline uint64_t kuser_until_100ns_sysv(uint64_t ft)
+{
+    if (__builtin_expect(tt_kuser_system_time() >= ft, 1)) return 0;
+    return kuser_until_100ns_slow_sysv(ft);
+}
+static WINAPI __attribute__((noinline, cold)) uint64_t kuser_until_100ns_slow_ms(uint64_t ft)
+{
+    return kuser_until_100ns_slow_sysv(ft);
+}
+WINAPI __attribute__((noinline, no_stack_protector)) uint64_t tt_kuser_until_100ns(uint64_t ft)
+{
+    if (__builtin_expect(tt_kuser_system_time() >= ft, 1)) return 0;
+    return kuser_until_100ns_slow_ms(ft);
+}
 /* A wait with the absolute timeout ft is over: until the SystemTime is there. (Longer than a tick or two: the clock was set
  * back meanwhile; the wait ends all the same, its timeout is converted once) */
-WINAPI __attribute__((noinline, cold)) void tt_kuser_reach(int64_t ft)
+static WINAPI __attribute__((noinline, cold)) void kuser_reach_slow_ms(int64_t ft)
 {
     tt::KeepErrno ke;
-    for (uint64_t left; (left = tt_kuser_until_100ns((uint64_t)ft)) && left <= 100000;) {
+    for (uint64_t left; (left = kuser_until_100ns_sysv((uint64_t)ft)) && left <= 100000;) {
         struct timespec d = { 0, (long)left * 100 };
         clock_nanosleep(CLOCK_MONOTONIC, 0, &d, nullptr);
     }
+}
+WINAPI __attribute__((noinline, no_stack_protector)) void tt_kuser_reach(int64_t ft)
+{
+    if (__builtin_expect(tt_kuser_system_time() >= (uint64_t)ft, 1)) return;
+    kuser_reach_slow_ms(ft);
 }
 
 /* each thread of the program is in a wait that calls tt_kuser_woke when it ends, or has ended (one that TerminateThread
@@ -620,7 +641,7 @@ static bool all_wait(void)
 static void slow_down(void)
 {
     if (!all_wait()) return;
-    tt::ScopedLock l(update_lock);
+    tt::SysvScopedLock l(update_lock);
     if (state != CLOCK_RUNS || slow_us <= period_us) return;
     set_state_locked(CLOCK_SLOW);
     if (syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) || !all_wait()) set_state_locked(CLOCK_RUNS);
@@ -699,7 +720,7 @@ void tt_kuser_set_period_us(uint32_t req_us)
     uint32_t us = slow > default_us ? default_us : slow;
     bool changed;
     {
-        tt::ScopedLock l(update_lock);
+        tt::SysvScopedLock l(update_lock);
         changed = us != period_us;
         __atomic_store_n(&period_us, us, __ATOMIC_RELEASE);
         __atomic_store_n(&slow_us, slow, __ATOMIC_RELEASE);
@@ -883,9 +904,9 @@ void tt_kuser_init(void)
             tsc_cal_anchored = sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_cal0, &boot_ns_cal0, tsc_max_bracket);
             tsc_enabled = true;
         }
-        { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_RUNS); }
+        { tt::SysvScopedLock l(update_lock); set_state_locked(CLOCK_RUNS); }
         if (pthread_create(&t, &a, updater, nullptr)) {
-            { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
+            { tt::SysvScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
             tsc_enabled = false;
             TT_TRACE("KUSER_SHARED_DATA: no updater thread, the clocks in the page are not kept current\n");
         }
@@ -907,7 +928,7 @@ static WINAPI BOOL tt_TitaniaTestCounterRate(LONG permille)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return FALSE;
-    tt::ScopedLock l(update_lock);
+    tt::SysvScopedLock l(update_lock);
     if (!tsc_enabled || !tsc_base_mul_ns || !__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE)) return FALSE;
     tsc_base_mul_ns += (uint64_t)((int64_t)tsc_base_mul_ns / 1000 * permille);
     tsc_test_hold = permille != 0;

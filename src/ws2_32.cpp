@@ -13,6 +13,7 @@
  * routines and completion ports, WSAEventSelect, AcceptEx/ConnectEx/DisconnectEx.
  */
 #include "ws2_32_internal.h"
+#include "util/sysv_lock.h"
 #include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/leaf.h"
@@ -695,7 +696,7 @@ static uint32_t g_un_fd_count = 0;
 static void un_fd_clear(int fd)
 {
     if (fd < 0 || !__atomic_load_n(&g_un_fd_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(un_lock);
+    tt::SysvScopedLock l(un_lock);
     auto &fm = un_fd_names();
     auto it = fm.find(fd);
     if (it == fm.end()) return;
@@ -738,7 +739,7 @@ int tt_ws2::un_path_in(sockaddr_storage &ss, socklen_t &n, un_host *h)
 }
 void tt_ws2::un_path_set(tt_sock *s, const un_host &h, bool peer)
 {
-    tt::ScopedLock l(un_lock);
+    tt::SysvScopedLock l(un_lock);
     (peer ? s->un_peer : s->un_name) = h.win;
     if (peer || !h.win[0] || h.dirfd >= 0) return;
     int fd = __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE);
@@ -760,7 +761,7 @@ void tt_ws2::un_path_set(tt_sock *s, const un_host &h, bool peer)
 }
 void tt_ws2::un_name_inherit(tt_sock *to, const tt_sock *from)
 {
-    tt::ScopedLock l(un_lock);
+    tt::SysvScopedLock l(un_lock);
     to->un_name = from->un_name;
 }
 static __attribute__((noinline)) bool un_path_out(const sockaddr_storage *a, socklen_t *alen, sockaddr_storage *out, const std::string *own, bool whole)
@@ -770,7 +771,7 @@ static __attribute__((noinline)) bool un_path_out(const sockaddr_storage *a, soc
     std::string host(h->sun_path, strnlen(h->sun_path, std::min((size_t)*alen - off, sizeof h->sun_path)));
     std::string win;
     {
-        tt::ScopedLock l(un_lock);
+        tt::SysvScopedLock l(un_lock);
         if (own) win = *own;
         if (win.empty()) {
             const auto &hm = un_host_names();
@@ -861,7 +862,7 @@ int tt_ws2::sock_connect(tt_sock *s, int fd, const sockaddr *a, socklen_t n)
         if (rc < 0 && errno == EAGAIN && s->type == SOCK_STREAM) errno = ENOBUFS;
         return rc;
     }
-    tt::ScopedLock l(s->m);
+    tt::SysvScopedLock l(s->m);
     auto host_bc = [fd](int on) { setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof on); };
     if (s->so_broadcast || s->connected_bcast) host_bc(0);
     bool bc = false;
@@ -1195,7 +1196,7 @@ static inline int64_t ws2_mono_ns()
 }
 bool tt_ws2::connect_retry_register_locked(tt_sock *s, sock_op *op)
 {
-    tt::ScopedLock l(g_connect_retry_lock);
+    tt::SysvScopedLock l(g_connect_retry_lock);
     if (!tt::try_vec_grow(g_connect_retries, g_connect_retries.size() + 1u)) return false;
     uint64_t gen = ++g_connect_retry_next_gen;
     if (!gen) gen = ++g_connect_retry_next_gen;
@@ -1223,7 +1224,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
     int64_t min_wait = -1;
     std::vector<connect_retry_entry> due;
     {
-        tt::ScopedLock l(g_connect_retry_lock);
+        tt::SysvScopedLock l(g_connect_retry_lock);
         size_t out_n = 0;
         for (size_t i = 0; i < g_connect_retries.size(); i++) {
             const connect_retry_entry &e = g_connect_retries[i];
@@ -1263,7 +1264,7 @@ static int64_t connect_retry_timeouts_ns(std::vector<done_op> &done, std::vector
                 if (next > e.op->connect_retry_deadline_ns) next = e.op->connect_retry_deadline_ns;
                 e.op->connect_retry_next_ns = next;
                 {
-                    tt::ScopedLock rl(g_connect_retry_lock);
+                    tt::SysvScopedLock rl(g_connect_retry_lock);
                     if (tt::try_vec_grow(g_connect_retries, g_connect_retries.size() + 1u)) {
                         g_connect_retries.push_back({ e.o, e.op, next, e.gen });
                         __atomic_store_n(&g_connect_retry_count, (uint32_t)g_connect_retries.size(), __ATOMIC_RELEASE);
@@ -1406,7 +1407,7 @@ static void rel_quiescent(int id, uint32_t *my_ep)
     std::vector<tt_object *> to_free, to_free2;
     uint32_t wake_mask = 0;
     {
-        tt::ScopedLock l(rel_lock);
+        tt::SysvScopedLock l(rel_lock);
         uint32_t mask = __atomic_load_n(&rel_ro.reactor_active_mask, __ATOMIC_ACQUIRE);
         if (!rel_active.empty()) {
             uint32_t ep = __atomic_load_n(&rel_ro.rel_epoch, __ATOMIC_RELAXED);
@@ -1446,7 +1447,7 @@ static void extra_reactors_start(int from, int to)
     for (int i = from; i < to; i++) {
         pthread_t t;
         if (pthread_create(&t, &a, reactor, (void *)(intptr_t)i) == 0) {
-            tt::ScopedLock l(rel_lock);
+            tt::SysvScopedLock l(rel_lock);
             __atomic_or_fetch(&rel_ro.reactor_active_mask, 1u << i, __ATOMIC_RELEASE);
         }
     }
@@ -1576,7 +1577,7 @@ bool tt_ws2::reactor_ensure()
     static bool ready;
     static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
     if (__builtin_expect(__atomic_load_n(&ready, __ATOMIC_ACQUIRE), 1)) return true;
-    tt::ScopedLock l(start_lock);
+    tt::SysvScopedLock l(start_lock);
     if (!ready && reactor_start()) __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
     return ready;
 }
@@ -1585,7 +1586,7 @@ void tt_ws2::defer_release(tt_object *o)
     uint32_t wake_mask = 0;
     bool release_now = false;
     {
-        tt::ScopedLock l(rel_lock);
+        tt::SysvScopedLock l(rel_lock);
         if (rel_active.empty()) {
             if (!tt::try_vec_grow(rel_active, rel_active.size() + 1)) {
                 release_now = __atomic_load_n(&rel_ro.reactor_active_mask, __ATOMIC_ACQUIRE) == 0u;
@@ -2224,7 +2225,7 @@ static void wake_waiter(const sock_waiter *w)
 static __attribute__((noinline, cold)) void udp_reset_wake(tt_sock *s, bool locked)
 {
     const int err = errno;
-    { tt::ScopedLock l(s->wm); for (sock_waiter *w = s->waiters; w; w = w->next) wake_waiter(w); }
+    { tt::SysvScopedLock l(s->wm); for (sock_waiter *w = s->waiters; w; w = w->next) wake_waiter(w); }
     if (!locked) pthread_mutex_lock(&s->m);
     if (!s->closed && s->in_epoll && (s->armed & EPOLLIN)) {   /* the reactor looks after the queue: a datagram socket is writable (process) */
         epoll_event e = {}; e.data.ptr = s; e.events = s->armed | EPOLLOUT | EPOLLONESHOT;
@@ -2977,7 +2978,7 @@ static apc_args *alloc_apc_args()
 {
     void *p = nullptr;
     {
-        tt::ScopedLock l(g_apc_args_lock);
+        tt::SysvScopedLock l(g_apc_args_lock);
         if (g_apc_args_head) {
             p = g_apc_args_head;
             memcpy(&g_apc_args_head, p, sizeof g_apc_args_head);
@@ -3007,7 +3008,7 @@ static void drain_apc_args_pool()
 {
     void *head = nullptr;
     {
-        tt::ScopedLock l(g_apc_args_lock);
+        tt::SysvScopedLock l(g_apc_args_lock);
         head = g_apc_args_head;
         g_apc_args_head = nullptr;
         g_apc_args_cnt = 0;
@@ -3037,7 +3038,7 @@ sock_op *tt_ws2::alloc_op()
 {
     sock_op *op = nullptr;
     {
-        tt::ScopedLock l(g_sock_op_lock);
+        tt::SysvScopedLock l(g_sock_op_lock);
         if (g_sock_op_head) {
             op = g_sock_op_head;
             g_sock_op_head = op->free_next;
@@ -3055,7 +3056,7 @@ void tt_ws2::free_op(sock_op *op)
     if (!op) return;
     op->release_heap();
     {
-        tt::ScopedLock l(g_sock_op_lock);
+        tt::SysvScopedLock l(g_sock_op_lock);
         if (g_sock_op_cnt < WS2_SOCK_OP_POOL_CAP) {
             op->free_next = g_sock_op_head;
             g_sock_op_head = op;
@@ -3069,7 +3070,7 @@ static void drain_sock_op_pool()
 {
     sock_op *head = nullptr;
     {
-        tt::ScopedLock l(g_sock_op_lock);
+        tt::SysvScopedLock l(g_sock_op_lock);
         head = g_sock_op_head;
         g_sock_op_head = nullptr;
         g_sock_op_cnt = 0;
@@ -3179,7 +3180,7 @@ static bool sock_issuer_inc(uint64_t issuer, tt_object *owner)
 {
     if (!issuer || !owner) return true;
     issuer_shard &sh = g_issuer_shards[issuer & 63u];
-    tt::ScopedLock l(sh.m);
+    tt::SysvScopedLock l(sh.m);
     issuer_key k{ issuer, owner };
     auto it = sh.index.find(k);
     if (it != sh.index.end()) {
@@ -3198,7 +3199,7 @@ static void sock_issuer_dec(uint64_t issuer, tt_object *owner)
 {
     if (!issuer || !owner) return;
     issuer_shard &sh = g_issuer_shards[issuer & 63u];
-    tt::ScopedLock l(sh.m);
+    tt::SysvScopedLock l(sh.m);
     issuer_key k{ issuer, owner };
     auto it = sh.index.find(k);
     if (it != sh.index.end()) {
@@ -4062,7 +4063,7 @@ void tt_sock_cancel_thread(tt_thread *t)
         tt_object *batch[32];
         size_t bn = 0;
         {
-            tt::ScopedLock l(sh.m);
+            tt::SysvScopedLock l(sh.m);
             for (issuer_entry &e : sh.entries) {
                 if (e.issuer == t->serial && !e.cancelling) {
                     e.cancelling = true;
@@ -4127,7 +4128,7 @@ tt_sock *tt_ws2::adopt(tt_object *o)
     if (tt_sock *ex = __atomic_load_n(&o->u.file.sock, __ATOMIC_ACQUIRE)) return ex;
     tt_sock *s = nullptr;
     {
-        tt::ScopedLock lk(adopt_lock_of(o));
+        tt::SysvScopedLock lk(adopt_lock_of(o));
         if (o->u.file.sock) return o->u.file.sock;
         int fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE);
         struct stat st;
@@ -4240,7 +4241,7 @@ tt_thread *tt_ws2::tt_current_or_null() { return tt_thread_has_teb() ? tt_curren
 __thread tt_thread *tt_ws2::sock_me;
 static __attribute__((noinline)) void sref_close_retired(tt_sock *s)
 {
-    tt::ScopedLock l(s->m);
+    tt::SysvScopedLock l(s->m);
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);
 }
 void tt_ws2::pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and close as one step for a TerminateThread) */
@@ -4412,7 +4413,7 @@ static bool ev_bind_insert_locked(tt_object *ev, tt_sock *s)
 void tt_ws2::ev_bind_attach(tt_object *ev, tt_sock *s)
 {
     if (!ev) return;
-    tt::ScopedLock l(ev_bind_lock);
+    tt::SysvScopedLock l(ev_bind_lock);
     s->ev_bind_oom = !ev_bind_insert_locked(ev, s);
 }
 tt_object *tt_ws2::ev_bind_set_locked(tt_sock *s, tt_object *new_ev)
@@ -4427,7 +4428,7 @@ tt_object *tt_ws2::ev_bind_set_locked(tt_sock *s, tt_object *new_ev)
     }
     s->ev = new_ev;
     if (old != new_ev) {
-        tt::ScopedLock l(ev_bind_lock);
+        tt::SysvScopedLock l(ev_bind_lock);
         if (old) {
             auto it = ev_binds.find(old);
             if (it != ev_binds.end()) {
@@ -4759,14 +4760,14 @@ const sigset_t *tt_ws2::sockwake_open_mask()
 /* s->m held (and closed / new fd already published seq_cst): the fd the waiters sleep on goes away */
 void tt_ws2::abort_waiters_locked(tt_sock *s)
 {
-    tt::ScopedLock l(s->wm);
+    tt::SysvScopedLock l(s->wm);
     for (sock_waiter *w = s->waiters; w; w = w->next)
         if (!__atomic_exchange_n(&w->aborted, true, __ATOMIC_ACQ_REL)) wake_waiter(w);
 }
 /* the waiters for the queue behind this flag look again */
 __attribute__((noinline, cold)) void tt_ws2::queue_kick(tt_sock *s, const uint32_t *waiting)
 {
-    tt::ScopedLock l(s->wm);
+    tt::SysvScopedLock l(s->wm);
     for (sock_waiter *w = s->waiters; w; w = w->next) if (w->queue == waiting) wake_waiter(w);
 }
 /* registers w to sleep on fd, the caller's (an sref's) descriptor; -1 (errno EINTR) when the socket
@@ -4775,7 +4776,7 @@ __attribute__((noinline, cold)) void tt_ws2::queue_kick(tt_sock *s, const uint32
  * poll_sockets/wait_fd never contend with reactor/overlapped I/O on s->m. */
 int tt_ws2::waiter_add(tt_sock *s, sock_waiter *w, int fd)
 {
-    tt::ScopedLock l(s->wm);
+    tt::SysvScopedLock l(s->wm);
     if (__atomic_load_n(&s->closed, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->o->u.file.fd, __ATOMIC_ACQUIRE) != fd || fd < 0) { errno = EINTR; return -1; }
     w->next = s->waiters; s->waiters = w;
     w->s = s;
@@ -4784,7 +4785,7 @@ int tt_ws2::waiter_add(tt_sock *s, sock_waiter *w, int fd)
 }
 void tt_ws2::waiter_remove(tt_sock *s, sock_waiter *w)
 {
-    tt::ScopedLock l(s->wm);
+    tt::SysvScopedLock l(s->wm);
     for (sock_waiter **pp = &s->waiters; *pp; pp = &(*pp)->next) if (*pp == w) { *pp = w->next; break; }
     if (w->t) for (sock_waiter **pp = (sock_waiter **)&w->t->sock_waiters; *pp; pp = &(*pp)->tnext) if (*pp == w) { *pp = w->tnext; break; }
 }

@@ -364,7 +364,9 @@ static void parse_args(bool ucrt, bool expand)
     else { crt_argc = (int)v.size(); crt_argv = na; crt_wargv = wa; }
 #endif
 }
-static WINAPI void build_args(void)
+static uint32_t crt_args_ready = 0;
+static uint32_t ucrt_args_ready = 0;
+static WINAPI __attribute__((noinline, cold)) void build_args_slow(void)
 {
     tt_crt_io_init();
     build_pgmptr();
@@ -398,14 +400,26 @@ static WINAPI void build_args(void)
         if (d) { d->acmdln = ac; d->wcmdln = wc; }
     }
 #endif
+    if (crt_argv) __atomic_store_n(&crt_args_ready, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&args_lock);
 }
-static WINAPI void build_ucrt_args(int mode)
+static inline __attribute__((always_inline)) void build_args(void)
+{
+    if (__builtin_expect(!__atomic_load_n(&crt_args_ready, __ATOMIC_ACQUIRE), 0)) build_args_slow();
+}
+static WINAPI __attribute__((noinline, cold)) void build_ucrt_args_slow(int mode)
 {
     build_args();
     pthread_mutex_lock(&args_lock);
-    if (mode || !ucrt_argv) parse_args(true, mode == 2);
+    if (mode || !ucrt_argv) {
+        parse_args(true, mode == 2);
+        if (ucrt_argv) __atomic_store_n(&ucrt_args_ready, 1u, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&args_lock);
+}
+static inline __attribute__((always_inline)) void build_ucrt_args(int mode)
+{
+    if (__builtin_expect(mode != 0 || !__atomic_load_n(&ucrt_args_ready, __ATOMIC_ACQUIRE), 0)) build_ucrt_args_slow(mode);
 }
 
 /* glob: _dowildcard (mingw) or setargv.obj: expand wildcards; every call parses again (a file made since shows) */

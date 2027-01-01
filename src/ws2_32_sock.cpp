@@ -1,5 +1,6 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "util/sysv_lock.h"
 #include "util/nested_suspend.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
@@ -467,7 +468,7 @@ std::atomic<size_t> g_deferred_overflow{ 0 };
 
 bool deferred_push(tt_sock *s, int fd)
 {
-    tt::ScopedLock lk(g_deferred_mu);
+    tt::SysvScopedLock lk(g_deferred_mu);
     int expected = -1;
     if (__atomic_compare_exchange_n(&s->deferred_fd, &expected, fd, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return true;
@@ -489,7 +490,7 @@ int deferred_pop(tt_sock *s)
     if (__builtin_expect(__atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) < 0 &&
                          g_deferred_overflow.load(std::memory_order_acquire) == 0, 1))
         return -1;
-    tt::ScopedLock lk(g_deferred_mu);
+    tt::SysvScopedLock lk(g_deferred_mu);
     int fd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL);
     auto it = g_deferred_q.find(s->serial);
     if (it != g_deferred_q.end()) {
@@ -516,7 +517,7 @@ bool deferred_has_any(tt_sock *s)
 {
     if (__atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0) return true;
     if (__builtin_expect(g_deferred_overflow.load(std::memory_order_acquire) == 0, 1)) return false;
-    tt::ScopedLock lk(g_deferred_mu);
+    tt::SysvScopedLock lk(g_deferred_mu);
     auto it = g_deferred_q.find(s->serial);
     return it != g_deferred_q.end() && !it->second.empty();
 }
@@ -526,7 +527,7 @@ void deferred_close_all(tt_sock *s)
     int head_fd = -1;
     std::vector<int> victim;
     {
-        tt::ScopedLock lk(g_deferred_mu);
+        tt::SysvScopedLock lk(g_deferred_mu);
         head_fd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL);
         if (__builtin_expect(g_deferred_overflow.load(std::memory_order_acquire) != 0, 0)) {
             auto it = g_deferred_q.find(s->serial);
@@ -871,7 +872,7 @@ extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t a
     } else {
         return false;
     }
-    tt::ScopedLock lk(excl_bind_m);
+    tt::SysvScopedLock lk(excl_bind_m);
     auto bit = excl_binds_by_key.find(excl_bind_key(SOCK_STREAM, q.port));
     if (bit == excl_binds_by_key.end()) return false;
     for (const auto &e : bit->second) {
@@ -883,7 +884,7 @@ extern "C" bool tt_ws2_tcp_ep_in_use(int family, uint32_t addr4, const uint8_t a
  * under excl_bind_m to prevent TOCTOU races between concurrent bind() calls. Returns 0 on success. */
 static int tcp_bind_reserve(const tcp_bind_ent &b)
 {
-    tt::ScopedLock lk(excl_bind_m);
+    tt::SysvScopedLock lk(excl_bind_m);
     if (excl_bind_sock_key.count(b.s)) return WSAEINVAL;   /* already bound (including deferred bind) */
     /* Dekker with closesocket: publish in_excl_binds before reading closed so excl_bind_remove cannot skip us */
     __atomic_store_n(&b.s->in_excl_binds, true, __ATOMIC_SEQ_CST);
@@ -934,7 +935,7 @@ static int tcp_bind_reserve(const tcp_bind_ent &b)
 }
 static void tcp_bind_update(const tcp_bind_ent &b)
 {
-    tt::ScopedLock lk(excl_bind_m);
+    tt::SysvScopedLock lk(excl_bind_m);
     if (__atomic_load_n(&b.s->closed, __ATOMIC_SEQ_CST)) return;
     auto kit = excl_bind_sock_key.find(b.s);
     if (kit == excl_bind_sock_key.end()) return;
@@ -961,7 +962,7 @@ static void tcp_bind_update(const tcp_bind_ent &b)
 static bool tcp_bind_get_deferred(tt_sock *s, sockaddr_storage *ss, socklen_t *len)
 {
     if (!s || !__atomic_load_n(&s->in_excl_binds, __ATOMIC_ACQUIRE)) return false;
-    tt::ScopedLock lk(excl_bind_m);
+    tt::SysvScopedLock lk(excl_bind_m);
     tcp_bind_ent *e = excl_bind_find_locked(s);
     if (e && e->deferred_bind) { *ss = e->ss; *len = e->ss_len; return true; }
     return false;
@@ -969,7 +970,7 @@ static bool tcp_bind_get_deferred(tt_sock *s, sockaddr_storage *ss, socklen_t *l
 void tt_ws2::excl_bind_remove(tt_sock *s, uint16_t *out_port)
 {
     if (!s || !__atomic_load_n(&s->in_excl_binds, __ATOMIC_SEQ_CST)) return;
-    tt::ScopedLock lk(excl_bind_m);
+    tt::SysvScopedLock lk(excl_bind_m);
     auto kit = excl_bind_sock_key.find(s);
     if (kit == excl_bind_sock_key.end()) {
         __atomic_store_n(&s->in_excl_binds, false, __ATOMIC_RELEASE);
@@ -1022,7 +1023,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
     struct cand { tt::Ref o; tt_sock *s; bool do_bind, do_listen, reuse, excl; int backlog; sockaddr_storage ss; socklen_t ss_len; };
     std::vector<cand> todo;
     {
-        tt::ScopedLock lk(excl_bind_m);
+        tt::SysvScopedLock lk(excl_bind_m);
         for (int tp : { SOCK_STREAM, SOCK_DGRAM }) {
             auto bit = excl_binds_by_key.find(excl_bind_key(tp, port));
             if (bit == excl_binds_by_key.end()) continue;
@@ -1064,7 +1065,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
             if (!brc) {
                 bound_ok = true;
                 mark_bound(c.s, fd);
-                tt::ScopedLock lk(excl_bind_m);
+                tt::SysvScopedLock lk(excl_bind_m);
                 if (tcp_bind_ent *e = excl_bind_find_locked(c.s)) e->deferred_bind = false;
             }
         }
@@ -1072,7 +1073,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
             /* Re-check nobody else became active_listener concurrently */
             bool can_listen = false;
             {
-                tt::ScopedLock lk(excl_bind_m);
+                tt::SysvScopedLock lk(excl_bind_m);
                 std::vector<tcp_bind_ent> *bucket = nullptr;
                 if (tcp_bind_ent *e = excl_bind_find_locked(c.s, &bucket)) {
                     bool other = false;
@@ -1090,7 +1091,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
                 if (lrc && errno == EADDRINUSE && !c.reuse && !c.excl)
                     lrc = tcp_listen_retry_tw(fd, c.backlog);
                 if (lrc) {
-                    tt::ScopedLock lk(excl_bind_m);
+                    tt::SysvScopedLock lk(excl_bind_m);
                     if (tcp_bind_ent *e = excl_bind_find_locked(c.s)) e->active_listener = false;
                 }
             }
@@ -1101,7 +1102,7 @@ void tt_ws2::excl_bind_promote_port(uint16_t port)
 /* SO_LINGER of the program: while a rest of a send is kept the host socket has {1, 0} */
 int tt_ws2::sock_linger(tt_sock *s, int fd, linger *l, bool set)
 {
-    tt::ScopedLock lk(s->m);
+    tt::SysvScopedLock lk(s->m);
     socklen_t n = sizeof *l;
     if (s->snd_buf) {
         if (!set) *l = s->snd_linger; else s->snd_linger = *l;
@@ -1213,7 +1214,7 @@ static bool snd_rest_give(const snd_rest &r)
         for (int ended = 0; !ok && ended < 2; ) {   /* (once more when somebody ended it) */
             pollfd full = { -1, POLLOUT, 0 };
             {
-                tt::ScopedLock l(lock);
+                tt::SysvScopedLock l(lock);
                 if (chan < 0 && (chan = snd_rest_helper()) < 0) break;
                 const ssize_t k = tt_send_fds(chan, &io, 1, fd, 2, MSG_NOSIGNAL | MSG_DONTWAIT);
                 ok = k == (ssize_t)sizeof d;
@@ -1409,7 +1410,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     if (__builtin_expect(tt_debug >= 2, 0)) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     tt_sock *cs = obj->u.file.sock;
     if (cs && cs->nonblock && __atomic_load_n(&cs->snd_buf_len, __ATOMIC_ACQUIRE)) {   /* it would have to wait: the handle stays, whatever other handles there are (run 25 q1440.linger.*) */
-        tt::ScopedLock l(cs->m);
+        tt::SysvScopedLock l(cs->m);
         if (cs->snd_buf && cs->snd_linger.l_onoff && cs->snd_linger.l_linger) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     }
     if (cs) __atomic_add_fetch(&cs->closing_by_closesocket, 1, __ATOMIC_ACQ_REL);
@@ -1437,14 +1438,14 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
             SndSlowGuard sg(r.s);
             bool defer_shut = false;
             {
-                tt::ScopedLock l(r.s->m);
+                tt::SysvScopedLock l(r.s->m);
                 if (r.s->snd_buf || !r.s->wq.empty()) { r.s->snd_shut_pending = true; defer_shut = true; }
             }
             if (!defer_shut && shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) return fail();
             __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_SEQ_CST);
             qlen_wake(r.s, &r.s->wq_waiting);
         } else if (r.s->family != AF_UNIX) {
-            tt::ScopedLock l(r.s->m);
+            tt::SysvScopedLock l(r.s->m);
             int n = 0;   /* data nobody will read any more: Windows ends the connection (sweep117 sockread.*.after_SD_RECEIVE_data) */
             if (!r.s->closed && r.s->rq.empty() && !ioctl(r.fd, FIONREAD, &n) && n > 0) abort_conn_locked(r.s, r.fd);
         }
@@ -1510,7 +1511,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
              * and default cross-process exclusivity are never weakened. */
             std::vector<tt::Ref> peers;
             {
-                tt::ScopedLock lk(excl_bind_m);
+                tt::SysvScopedLock lk(excl_bind_m);
                 auto bit = excl_binds_by_key.find(excl_bind_key(r.s->type, bent.port));
                 if (bit != excl_binds_by_key.end()) {
                     for (const auto &ex : bit->second) {
@@ -1539,7 +1540,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                     std::vector<saved_peer> saved;
                     if (tt::try_vec_grow(saved, npinned)) {
                         int one = 1;
-                        tt::ScopedLock retry_lk(bind_reuse_retry_m);
+                        tt::SysvScopedLock retry_lk(bind_reuse_retry_m);
                         for (size_t i = 0; i < peers.size(); i++) {
                             int pfd = peer_refs.p[i].fd;
                             if (pfd < 0) continue;
@@ -1580,7 +1581,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
              * until that listener closes. */
             bool has_overlap = false;
             {
-                tt::ScopedLock lk(excl_bind_m);
+                tt::SysvScopedLock lk(excl_bind_m);
                 auto bit = excl_binds_by_key.find(excl_bind_key(r.s->type, bent.port));
                 if (bit != excl_binds_by_key.end()) {
                     for (const auto &ex : bit->second)
@@ -1641,7 +1642,7 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     if (r.s->family == AF_UNIX && bl >= 0) bl = std::max(bl, 1) * 5 - 1;
     bool standby = false;
     if (r.s->type == SOCK_STREAM && (r.s->family == AF_INET || r.s->family == AF_INET6) && __atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock lk(excl_bind_m);
+        tt::SysvScopedLock lk(excl_bind_m);
         std::vector<tcp_bind_ent> *bucket = nullptr;
         if (tcp_bind_ent *e = excl_bind_find_locked(r.s, &bucket)) {
             bool same_active = false;
@@ -1673,7 +1674,7 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
         }
         if (e) {
             if (is_tcp_ip && __atomic_load_n(&r.s->in_excl_binds, __ATOMIC_ACQUIRE)) {
-                tt::ScopedLock lk(excl_bind_m);
+                tt::SysvScopedLock lk(excl_bind_m);
                 if (tcp_bind_ent *ent = excl_bind_find_locked(r.s)) { ent->listening = false; ent->active_listener = false; }
             }
             errno = e; return fail();
@@ -1871,7 +1872,7 @@ __attribute__((noinline)) void tt_ws_fmt_peer(const sockaddr_storage &ss, char *
 /* a ConnectEx under way: connect() fails with WSAEINVAL then (Wine sock.c test_connecting_socket) */
 bool tt_ws2::connectex_pending(tt_sock *s)
 {
-    tt::ScopedLock l(s->m);
+    tt::SysvScopedLock l(s->m);
     for (const sock_op *op : s->wq) if (op->kind == OP_CONNECT) return true;
     return false;
 }
@@ -1948,7 +1949,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (ss.ss_family == AF_UNSPEC) __atomic_store_n(&r.s->bound_fd, -2, __ATOMIC_RELEASE);
     int rc = ss.ss_family == AF_UNSPEC ? udp_disconnect(r, &ss, n) : sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
     if (!rc) {
-        if (r.s->type == SOCK_DGRAM && ss.ss_family != AF_UNSPEC) { tt::ScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }   /* the host has no peer to name when its port is 0 */
+        if (r.s->type == SOCK_DGRAM && ss.ss_family != AF_UNSPEC) { tt::SysvScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }   /* the host has no peer to name when its port is 0 */
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
         else { if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true); mark_bound(r.s, r.fd); dup_unbound_clear(h); reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
         return wsa_ok(0);
@@ -1979,7 +1980,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true);
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true);
     /* getpeername names the target while connecting (not for ConnectEx); saved first: the reactor may end the attempt at once */
-    if (r.s->type == SOCK_STREAM) { tt::ScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }
+    if (r.s->type == SOCK_STREAM) { tt::SysvScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }
     set_state(r.s, ST_CONNECTING);
     if (__builtin_expect(tt_debug, 0)) {
         static unsigned conn_prog_n;
@@ -2631,7 +2632,7 @@ static bool v6_only(tt_sock *s, int fd)
 static bool is_ttl_opt(int level, int opt) { return (level == 0 || level == 41) && opt == 4; }   /* IP_TTL, IPV6_UNICAST_HOPS */
 static bool emu_find(tt_sock *s, int level, int opt, int *v)
 {
-    tt::ScopedLock l(s->m);
+    tt::SysvScopedLock l(s->m);
     for (auto &e : s->emu) if (e.first == emu_key(level, opt)) { *v = e.second; return true; }
     return false;
 }
@@ -2643,7 +2644,7 @@ static bool stream_tos(const tt_sock *s, int hl, int ho)
 }
 static void emu_set(tt_sock *s, int level, int opt, int v)
 {
-    tt::ScopedLock l(s->m);
+    tt::SysvScopedLock l(s->m);
     for (auto &e : s->emu) if (e.first == emu_key(level, opt)) { e.second = v; return; }
     if (tt::try_vec_grow(s->emu, s->emu.size() + 1))
         s->emu.push_back({ emu_key(level, opt), v });
@@ -2877,7 +2878,7 @@ static WINAPI int setsockopt_impl(SOCKET h, int level, int opt, const char *val,
             return rc;
         }
         if (hl == SOL_SOCKET && ho == SO_BROADCAST) {   /* also on while a broadcast peer is connected (sock_connect) */
-            tt::ScopedLock l(r.s->m);
+            tt::SysvScopedLock l(r.s->m);
             int on = v || r.s->connected_bcast;
             if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
             __atomic_store_n(&r.s->so_broadcast, v != 0, __ATOMIC_RELAXED);
@@ -2895,7 +2896,7 @@ static WINAPI int setsockopt_impl(SOCKET h, int level, int opt, const char *val,
                  * stays FALSE until that byte is read, while subsequent OOB bytes arrive inline with SIOCATMARK=TRUE. */
                 int cur_inl = 0; socklen_t il = sizeof cur_inl;
                 bool was_off = !getsockopt(s, SOL_SOCKET, SO_OOBINLINE, &cur_inl, &il) && !cur_inl;
-                tt::ScopedLock lk(r.s->m);
+                tt::SysvScopedLock lk(r.s->m);
                 oob_drain_kernel_locked(r.s, s);
                 if (was_off && (r.s->oob_urg_in_skb && r.s->oob_urg_pos == 0)) {
                     drain_ghost = true;
@@ -2956,7 +2957,7 @@ static WINAPI int setsockopt_impl(SOCKET h, int level, int opt, const char *val,
     case 5: case 14: {   /* TCP_MAXRT (s) / TCP_MAXRTMS (ms); -1 (and 0xFFFF for MAXRTMS): never time out */
         uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
         int hms = ms > INT_MAX ? INT_MAX : (int)ms;
-        tt::ScopedLock l(r.s->m);
+        tt::SysvScopedLock l(r.s->m);
         r.s->syn_limit = false;
         return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
     }
@@ -3016,7 +3017,7 @@ static WINAPI int setsockopt_impl(SOCKET h, int level, int opt, const char *val,
     }
     if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {   /* the TOS/traffic class arrives as one cmsg; which Windows ones to make */
         uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8), both = level == 0 ? 3 : 12;
-        tt::ScopedLock l(r.s->m);
+        tt::SysvScopedLock l(r.s->m);
         uint8_t o = v ? (uint8_t)(r.s->rcv_opts | bit) : (uint8_t)(r.s->rcv_opts & ~bit);
         int on = (o & both) != 0;
         if (sso(s, hl, ho, &on, sizeof on)) return SOCKET_ERROR;
@@ -3215,7 +3216,7 @@ static WINAPI int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_val(v);
-    case 5: case 14: { tt::ScopedLock l(r.s->m); if (r.s->syn_limit) v = 0; else if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; } return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
+    case 5: case 14: { tt::SysvScopedLock l(r.s->m); if (r.s->syn_limit) v = 0; else if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; } return put_val(opt == 5 ? (v ? (v / 1000) : -1) : (v ? v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_val(m ? 1 : 0); }
     case 19: return in_len < 4 ? kfail(WSAEFAULT) : kfail(WSAEINVAL);   /* TCP_ICMP_ERROR_INFO: no ICMP error */
     }
@@ -3261,14 +3262,14 @@ static WINAPI __attribute__((noinline, cold)) int ioctlsocket_slow(SOCKET h, LON
         int n = 0, rb = 0, extra = 0, ghosts = 0;
         bool urg_at_zero = false;
         if (r.s->type == SOCK_STREAM && (__atomic_load_n(&r.s->oob_used, __ATOMIC_RELAXED) || __atomic_load_n(&r.s->oob_q_len, __ATOMIC_ACQUIRE))) {
-            tt::ScopedLock lk(r.s->m);
+            tt::SysvScopedLock lk(r.s->m);
             oob_drain_kernel_locked(r.s, r.fd);
             if (__atomic_load_n(&r.s->oob_inline, __ATOMIC_ACQUIRE)) extra = (int)r.s->oob_q.size();
             ghosts = (int)r.s->oob_ghost_offsets.size();
             urg_at_zero = r.s->oob_urg_in_skb && r.s->oob_urg_pos == 0;
         }
         if (r.s->type == SOCK_DGRAM) {   /* one call also when nothing waits: games ask every frame */
-            tt::ScopedLock lk(r.s->m);
+            tt::SysvScopedLock lk(r.s->m);
             if (!is_udp(r.s) || __atomic_load_n(&r.s->dup_other_proc, __ATOMIC_ACQUIRE)) {
                 ssize_t k;
                 while ((k = recv(r.fd, nullptr, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT)) < 0 && errno != EAGAIN) {
@@ -3387,7 +3388,7 @@ static WINAPI __attribute__((noinline, cold)) int ioctlsocket_slow(SOCKET h, LON
         ULONG val = 1;
         if (r.s->type == SOCK_STREAM) {
             __atomic_store_n(&r.s->oob_used, true, __ATOMIC_RELAXED);
-            tt::ScopedLock lk(r.s->m);
+            tt::SysvScopedLock lk(r.s->m);
             if (!__atomic_load_n(&r.s->oob_inline, __ATOMIC_ACQUIRE)) {
                 oob_drain_kernel_locked(r.s, r.fd);
                 val = r.s->oob_q.empty() ? 1 : 0;
@@ -3572,7 +3573,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
             tt_sock *s = sk(i);
             if (s && s->type == SOCK_STREAM && (p[i].revents & POLLPRI) && !__atomic_load_n(&s->oob_inline, __ATOMIC_ACQUIRE)) {
                 __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
-                tt::ScopedLock lk(s->m);
+                tt::SysvScopedLock lk(s->m);
                 oob_drain_kernel_locked(s, refs[i].fd);
             }
         }

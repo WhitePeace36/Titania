@@ -4231,31 +4231,31 @@ def check_globallock_bounds(files: Sequence[Tuple[str, str]], cache: "CodeCache"
 # ---------------------------------------------------------------------------
 
 _LOCK_FAST_RE = re.compile(
-    r'\b(?:(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\b|'
+    r'\b(?:(?:tt::)?(?:Sysv)?Scoped(?:Lock|RdLock|WrLock)\b|'
     r'pthread_mutex_lock\s*\(|pthread_rwlock_(?:rd|wr)lock\s*\(|'
-    r'(?:tt::)?tt_rwlock_(?:rd|wr)lock_ns\s*\()'
+    r'(?:tt::)?tt_rwlock_(?:rd|wr)lock_(?:ns|sysv)\s*\()'
 )
 _LOCK_SUBCLASS_RE = re.compile(
-    r'\b(?:struct|class)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*[^{;]*\b(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\b'
+    r'\b(?:struct|class)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*[^{;]*\b(?:tt::)?(?:Sysv)?Scoped(?:Lock|RdLock|WrLock)\b'
 )
 _COM_REF_FAST_RE = re.compile(r'->\s*(?:Release|AddRef)\s*\(\s*\)')
 _LOCK_BASE_PREFIX = (
     r'\{|\}|'
-    r'\b(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\s+([A-Za-z_]\w*)\s*(?=[({])|'
+    r'\b(?:tt::)?(?:Sysv)?Scoped(?:Lock|RdLock|WrLock)\s+([A-Za-z_]\w*)\s*(?=[({])|'
     r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-    r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns)?\s*\(|'
+    r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns|_sysv)?\s*\(|'
 )
 
 
 def _lock_tok_re(payload_pat: str, extra_lock_classes: Tuple[str, ...] = ()) -> re.Pattern:
     if not extra_lock_classes:
         return re.compile(_LOCK_BASE_PREFIX + payload_pat)
-    cls_pat = r'(?:(?:tt::)?Scoped(?:Lock|RdLock|WrLock)|' + "|".join(re.escape(c) for c in extra_lock_classes) + r')'
+    cls_pat = r'(?:(?:tt::)?(?:Sysv)?Scoped(?:Lock|RdLock|WrLock)|' + "|".join(re.escape(c) for c in extra_lock_classes) + r')'
     return re.compile(
         r'\{|\}|'
         rf'\b{cls_pat}\s+([A-Za-z_]\w*)\s*(?=[({{;])|'
         r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-        r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns)?\s*\(|'
+        r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns|_sysv)?\s*\(|'
         + payload_pat
     )
 
@@ -6608,7 +6608,7 @@ _C37_SIGNAL_CALL_RE = re.compile(r'(?<!\.)(?<!->)\bsignal\s*\(')
 _C37_SKIP_HANDLERS = frozenset(("SIG_DFL", "SIG_IGN", "SIG_ERR", "NULL", "nullptr", "h", "prev", "old", "fn", "cb"))
 _C37_UNSAFE_RE = re.compile(
     r'\b(malloc|calloc|realloc|free|pthread_mutex_lock|fprintf|printf)\s*\(|'
-    r'\b(std::string|ScopedLock)\b|'
+    r'\b(std::string|(?:Sysv)?ScopedLock|SysvScoped(?:Rd|Wr)Lock)\b|'
     r'(?:\.|->)\s*(push_back|emplace_back)\s*\(|'
     r'(?<!\.)(?<!->)\b(new|delete)(?:\s*\[\s*\])?\s+(?!\()'
 )
@@ -6766,8 +6766,8 @@ def check_static_com_global_dtor(files: Sequence[Tuple[str, str]], cache: "CodeC
 # ---------------------------------------------------------------------------
 
 _C39_LOADER_LOCK_FAST_RE = re.compile(
-    r'\b(?:(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\s+[A-Za-z_]\w*\s*[({]\s*(?:tt_)?loader_lock\b|'
-    r'(?:pthread_mutex_lock|pthread_rwlock_(?:rd|wr)lock|(?:tt::)?tt_rwlock_(?:rd|wr)lock_ns)\s*\(\s*&\s*(?:tt_)?loader_lock\b)'
+    r'\b(?:(?:tt::)?(?:Sysv)?Scoped(?:Lock|RdLock|WrLock)\s+[A-Za-z_]\w*\s*[({]\s*(?:tt_)?loader_lock\b|'
+    r'(?:pthread_mutex_lock|pthread_rwlock_(?:rd|wr)lock|(?:tt::)?tt_rwlock_(?:rd|wr)lock_(?:ns|sysv))\s*\(\s*&\s*(?:tt_)?loader_lock\b)'
 )
 _C39_HAZARD_FAST_RE = re.compile(
     r'\b(?:(?:tt_)?WaitForSingleObject(?:Ex)?|(?:tt_)?WaitForMultipleObjects(?:Ex)?|'
@@ -6775,9 +6775,9 @@ _C39_HAZARD_FAST_RE = re.compile(
 )
 _C39_LOADER_LOCK_TOK_RE = re.compile(
     r'\{|\}|'
-    r'\b(?:tt::)?Scoped(?:Lock|RdLock|WrLock)\s+([A-Za-z_]\w*)\s*(?=[({]\s*(?:tt_)?loader_lock\b)|'
+    r'\b(?:tt::)?(?:Sysv)?Scoped(?:Lock|RdLock|WrLock)\s+([A-Za-z_]\w*)\s*(?=[({]\s*(?:tt_)?loader_lock\b)|'
     r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
-    r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns)?\s*\(\s*&\s*(?:tt_)?loader_lock\b|'
+    r'\b(?:pthread_mutex_|pthread_rwlock_|(?:tt::)?tt_rwlock_)(lock|rdlock|wrlock|unlock)(?:_ns|_sysv)?\s*\(\s*&\s*(?:tt_)?loader_lock\b|'
     r'\b((?:tt_)?WaitForSingleObject(?:Ex)?|(?:tt_)?WaitForMultipleObjects(?:Ex)?|'
     r'pthread_join|tt_futex_wait|(?:tt_)?LoadLibrary(?:Ex)?[AW]?|tt_load_library)\s*\('
 )
