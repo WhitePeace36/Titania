@@ -3943,12 +3943,14 @@ static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
         uintptr_t my_gen = 0;
         {
             tt::ScopedLock l(pulse_lock);
-            while (pulse_state == 1) tt_cond_wait_look(&pulse_cv, &pulse_lock);
+            while (pulse_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&pulse_cv, &pulse_lock);
+            if (pulse_state == 1) return;
             if (pulse_state == 0) {
                 pulse_state = 1;
                 my_gen = ++pulse_gen;
                 if (!my_gen) my_gen = ++pulse_gen;
                 spawn_undo.held((void *)my_gen);
+                tt_nosuspend_enter();
                 need_spawn = true;
             } else {
                 for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
@@ -3968,26 +3970,30 @@ static __attribute__((noinline, cold)) void pulse_slow(ULONG bits, uint64_t now)
             pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
             int rc = pthread_create(&t, &a, pulse_main, (void *)my_gen);
             pthread_attr_destroy(&a);
-            tt::ScopedLock l(pulse_lock);
-            if (rc != 0) {
-                pulse_state = 0;
-                pulse_gen++;
-                spawn_undo.end();
-                pthread_cond_broadcast(&pulse_cv);
-                return;   /* nobody would give it back */
+            {
+                tt::PlainLock l(pulse_lock);
+                if (rc != 0) {
+                    pulse_state = 0;
+                    pulse_gen++;
+                    spawn_undo.end();
+                    pthread_cond_broadcast(&pulse_cv);
+                } else {
+                    pulse_state = 2;
+                    spawn_undo.end();
+                    for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
+                        if (!pulse_held[i] && !pulse_holding[i]) { on[i] = 1; pulse_holding[i] = true; }
+                        pulse_end[i] = now + minute;
+                        pulse_renew[i].store(now + minute / 6, std::memory_order_relaxed);
+                    }
+                    if (on[0] || on[1]) {
+                        pulse_in_flight++;
+                        flight_undo.held((void *)(uintptr_t)(on[0] | (on[1] << 1)));
+                    }
+                    pthread_cond_broadcast(&pulse_cv);
+                }
             }
-            pulse_state = 2;
-            spawn_undo.end();
-            for (int i = 0; i < 2; i++) if (bits & (1u << i)) {
-                if (!pulse_held[i] && !pulse_holding[i]) { on[i] = 1; pulse_holding[i] = true; }
-                pulse_end[i] = now + minute;
-                pulse_renew[i].store(now + minute / 6, std::memory_order_relaxed);
-            }
-            if (on[0] || on[1]) {
-                pulse_in_flight++;
-                flight_undo.held((void *)(uintptr_t)(on[0] | (on[1] << 1)));
-            }
-            pthread_cond_broadcast(&pulse_cv);
+            tt_nosuspend_leave();
+            if (rc != 0) return;   /* nobody would give it back */
             break;
         }
     }

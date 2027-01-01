@@ -1662,6 +1662,18 @@ MCIERROR start_recorder(Device *d, double limit_ms)
         return MCIERR_OUT_OF_MEMORY;
     }
     st->d = d; st->dev = wi; st->ev = ev; st->kind = 3;
+    tt::UnwindUndo start_u(nullptr, [](void *p) {
+        auto *dev = static_cast<Device *>(p);
+        if (!dev) return;
+        tt::PlainLock pl(dev->lock);
+        dev->starting = false;
+        if (!dev->thread) {
+            if (dev->waiters > 0) dev->waiters--;
+            dev->running = false;
+            dev->recording = false;
+        }
+        pthread_cond_broadcast(&dev->cv);
+    }, /*at_end=*/true);
     tt::ScopedLock l(d->lock);
     d->out = wi;
     d->out_event = ev;
@@ -1675,19 +1687,8 @@ MCIERROR start_recorder(Device *d, double limit_ms)
     d->play_gen++;
     d->starting = true;
     d->waiters++;   /* pins d while recorder_thread is alive; released at thread exit / mci_run_unwind */
+    start_u.held(d);
     pthread_cond_broadcast(&d->cv);
-    tt::UnwindUndo start_u(d, [](void *p) {
-        auto *dev = static_cast<Device *>(p);
-        if (!dev) return;
-        tt::PlainLock pl(dev->lock);
-        dev->starting = false;
-        if (!dev->thread) {
-            if (dev->waiters > 0) dev->waiters--;
-            dev->running = false;
-            dev->recording = false;
-        }
-        pthread_cond_broadcast(&dev->cv);
-    }, /*at_end=*/true);
     bool ok = false;
     {
         tt::NoStop ns;
@@ -1881,14 +1882,7 @@ MCIERROR start_player(Device *d)
         return MCIERR_OUT_OF_MEMORY;
     }
     st->d = d; st->dev = d->out; st->ev = d->out_event; st->kind = d->pcm() ? 1 : 2;
-    tt::ScopedLock l(d->lock);
-    d->running = true; d->paused = false; d->stop_req = false;
-    d->started_at = tt_monotonic_100ns();
-    d->play_gen++;
-    d->starting = true;
-    d->waiters++;   /* pins d while player thread is alive; released at thread exit / mci_run_unwind */
-    pthread_cond_broadcast(&d->cv);
-    tt::UnwindUndo start_u(d, [](void *p) {
+    tt::UnwindUndo start_u(nullptr, [](void *p) {
         auto *dev = static_cast<Device *>(p);
         if (!dev) return;
         tt::PlainLock pl(dev->lock);
@@ -1899,6 +1893,14 @@ MCIERROR start_player(Device *d)
         }
         pthread_cond_broadcast(&dev->cv);
     }, /*at_end=*/true);
+    tt::ScopedLock l(d->lock);
+    d->running = true; d->paused = false; d->stop_req = false;
+    d->started_at = tt_monotonic_100ns();
+    d->play_gen++;
+    d->starting = true;
+    d->waiters++;   /* pins d while player thread is alive; released at thread exit / mci_run_unwind */
+    start_u.held(d);
+    pthread_cond_broadcast(&d->cv);
     bool ok = false;
     bool is_pcm = false;
     HANDLE out = nullptr, out_ev = nullptr;
@@ -3232,6 +3234,8 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 /* mciSendCommand: MCI_OPEN's strings come from the parameter block */
 MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide)
 {
+    struct OpenStrings { str type, elem, alias; };
+    tt::UnwindUndo os_undo(nullptr, [](void *x) { if (x) delete (OpenStrings *)x; });
     tt::UnwindLock l(cmd_lock);   /* released when the program's handler unwinds from a bad parameter block */
     Ctx cx{ wide };
     cx.lk = &l;
@@ -3241,10 +3245,9 @@ MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide
         if (!p) return MCIERR_NULL_PARAMETER_BLOCK;
         OPEN_PARMS op{};
         tt_guest_read(&op, p, sizeof op);
-        struct OpenStrings { str type, elem, alias; };
         auto *os = new (std::nothrow) OpenStrings();
         if (!os) return MCIERR_OUT_OF_MEMORY;
-        tt::UnwindUndo os_undo(os, [](void *x) { if (x) delete (OpenStrings *)x; });
+        os_undo.held(os);
         auto read_s = [&](const void *v, str &dst) -> MCIERROR {
             bool oom = false;
             while (!peek_guest_str_u8(v, wide, dst, &oom)) {

@@ -41,6 +41,8 @@
 #include "util/readlink_str.h"
 #include "util/readdir.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
+#include "util/plain_lock.h"
 
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
@@ -479,9 +481,10 @@ static bool has_streams(const char *u, bool copying)
     static uint32_t read_before_count = 0;
     static uint32_t no_xattr_clean_count = 0;
     static uint64_t read_dirs_fast[256];
+    struct AdsSfNode { bool active = true; };
     static pthread_mutex_t sf_lock = PTHREAD_MUTEX_INITIALIZER;
     static pthread_cond_t sf_cv = PTHREAD_COND_INITIALIZER;
-    static std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash> *in_flight = nullptr;
+    static std::unordered_map<std::pair<dev_t, ino_t>, AdsSfNode *, DirIdHash> *in_flight = nullptr;
     if (stat(dir.c_str(), &st)) return true;
     const std::pair<dev_t, ino_t> dkey{ st.st_dev, st.st_ino };
     const DirCtim cur_ctim{ (int64_t)st.st_ctim.tv_sec, st.st_ctim.tv_nsec };
@@ -510,39 +513,70 @@ static bool has_streams(const char *u, bool copying)
     };
     if (int hit = check_cached(false); hit >= 0) return hit != 0;
     /* Single-flight per (dev, ino) so concurrent threads in a new directory run at most one opendir/readdir scan. */
-    bool claimed = false;
+    tt::UnwindUndo sf_undo(nullptr, [](void *p) {
+        auto *n = static_cast<AdsSfNode *>(p);
+        if (!n) return;
+        tt::PlainLock pl(sf_lock);
+        n->active = false;
+        pthread_cond_broadcast(&sf_cv);
+    }, /*at_end=*/true);
+    AdsSfNode *sf_node = nullptr;
     {
         tt::ScopedLock slk(sf_lock);
         bool waited = false;
-        while (in_flight && in_flight->count(dkey)) {
+        while (in_flight) {
+            auto it = in_flight->find(dkey);
+            if (it == in_flight->end()) break;
+            if (!it->second->active) {
+                AdsSfNode *dead = it->second;
+                in_flight->erase(it);
+                delete dead;
+                break;
+            }
+            if (tt_process_only_exiter()) break;
             waited = true;
-            pthread_cond_wait(&sf_cv, &sf_lock);
+            tt_cond_wait_look(&sf_cv, &sf_lock);
         }
         if (waited) {
             if (int hit = check_cached(true); hit >= 0) return hit != 0;
         }
-        if (!in_flight) in_flight = new (std::nothrow) std::unordered_set<std::pair<dev_t, ino_t>, DirIdHash>();
-        if (in_flight && tt::try_hash_insert_probe(*in_flight)) {
-            in_flight->insert(dkey);
-            claimed = true;
+        if (!in_flight) in_flight = new (std::nothrow) std::unordered_map<std::pair<dev_t, ino_t>, AdsSfNode *, DirIdHash>();
+        if (in_flight && !in_flight->count(dkey) && tt::try_hash_insert_probe(*in_flight)) {
+            if (auto *n = new (std::nothrow) AdsSfNode{}) {
+                in_flight->emplace(dkey, n);
+                sf_node = n;
+                sf_undo.held(n);
+                tt_nosuspend_enter();
+            }
         }
     }
     struct SfRelease {
         const std::pair<dev_t, ino_t> &k;
-        bool active;
+        AdsSfNode *node;
+        tt::UnwindUndo &undo;
         ~SfRelease() {
-            if (!active) return;
-            tt::ScopedLock slk(sf_lock);
-            if (in_flight) in_flight->erase(k);
-            pthread_cond_broadcast(&sf_cv);
+            if (!node) return;
+            {
+                tt::ScopedLock slk(sf_lock);
+                if (in_flight) {
+                    auto it = in_flight->find(k);
+                    if (it != in_flight->end() && it->second == node) in_flight->erase(it);
+                }
+                node->active = false;
+                undo.end();
+                pthread_cond_broadcast(&sf_cv);
+            }
+            tt_nosuspend_leave();
+            delete node;
         }
-    } sf_rel{ dkey, claimed };
+    } sf_rel{ dkey, sf_node, sf_undo };
     DIR *d = opendir(dir.c_str());
     if (!d) return errno != EACCES;
     std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
     while (struct dirent *e = tt_readdir(d)) {
         const char *c = strrchr(e->d_name, ':');
-        if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str())) with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
+        if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str()) && tt::try_vec_grow(with, with.size() + 1u))
+            with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
     }
     const bool read = !errno;
     bool all = read;

@@ -772,6 +772,17 @@ void synth_settle()
  * returned while the first was still starting the thread, and kept a handle after a failed start) */
 MMRESULT synth_acquire()
 {
+    tt::UnwindUndo first_u(nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock pl(g.life);
+        if (!g.thread && !g.ready) {
+            g.init_hr = E_FAIL;
+            g.ready = true;
+            pthread_cond_broadcast(&g.cv);
+        }
+        tt::PlainLock gl(g.lock);
+        if (g.users > 0) g.users--;
+    }, /*at_end=*/true);
     tt::ScopedLock l(g.life);
     synth_settle();
     if (tt_process_only_exiter()) return MMSYSERR_NODRIVER;
@@ -779,6 +790,8 @@ MMRESULT synth_acquire()
     { tt::ScopedLock gl(g.lock); first = (g.users++ == 0); }
     if (first) {
         g.quit = false; g.ready = false; g.idle = false;
+        first_u.held((void *)1);
+        tt_nosuspend_enter();
         (void)cached_set_event();   /* prime cached SetEvent before publishing g.event under g.lock */
         pthread_mutex_unlock(&g.life);
         HANDLE ev = MIDI_API(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
@@ -788,6 +801,8 @@ MMRESULT synth_acquire()
         pthread_mutex_lock(&g.life);
         g.thread = th;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; pthread_cond_broadcast(&g.cv); }
+        first_u.end();
+        tt_nosuspend_leave();
     }
     while (!g.ready) {
         if (tt_process_only_exiter()) {

@@ -203,6 +203,12 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
     constexpr uint64_t IFC_TTL_MS = 250;   /* without the netlink watch */
     bool live = ifc_watch();
     uint32_t target = 0;
+    tt::UnwindUndo ifc_undo(nullptr, [](void *p) {
+        if (!p) return;
+        tt::PlainLock pl(ifc_cache_lock);
+        ifc_refreshing = false;
+        pthread_cond_broadcast(&ifc_cache_cv);
+    }, /*at_end=*/true);
     {
         tt::ScopedLock l(ifc_cache_lock);
         for (;;) {
@@ -212,17 +218,27 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
             if (!ifc_refreshing) {
                 ifc_refreshing = true;
                 target = dg;
+                ifc_undo.held((void *)1);
+                tt_nosuspend_enter();
                 break;
             }
-            pthread_cond_wait(&ifc_cache_cv, &ifc_cache_lock);
+            if (tt_process_only_exiter())
+                return ifc_cache_list ? ifc_cache_list : std::shared_ptr<const std::vector<ifc>>(std::shared_ptr<void>{}, &g_empty_ifc_list);
+            tt_cond_wait_look(&ifc_cache_cv, &ifc_cache_lock);
         }
     }
     auto fresh = std::shared_ptr<std::vector<ifc>>(new (std::nothrow) std::vector<ifc>());
     if (!fresh) {
-        tt::ScopedLock l(ifc_cache_lock);
-        ifc_refreshing = false;
-        pthread_cond_broadcast(&ifc_cache_cv);
-        return ifc_cache_list ? ifc_cache_list : std::shared_ptr<const std::vector<ifc>>(std::shared_ptr<void>{}, &g_empty_ifc_list);
+        std::shared_ptr<const std::vector<ifc>> fallback;
+        {
+            tt::ScopedLock l(ifc_cache_lock);
+            ifc_refreshing = false;
+            ifc_undo.end();
+            pthread_cond_broadcast(&ifc_cache_cv);
+            fallback = ifc_cache_list;
+        }
+        tt_nosuspend_leave();
+        return fallback ? fallback : std::shared_ptr<const std::vector<ifc>>(std::shared_ptr<void>{}, &g_empty_ifc_list);
     }
     std::vector<ifc> &list = *fresh;
     struct if_nameindex *ni = if_nameindex();
@@ -300,8 +316,10 @@ static std::shared_ptr<const std::vector<ifc>> interfaces_shared()
             ifc_clean_gen = target;
         }
         ifc_refreshing = false;
+        ifc_undo.end();
         pthread_cond_broadcast(&ifc_cache_cv);
     }
+    tt_nosuspend_leave();
     return out;
 }
 std::vector<ifc> tt_net::interfaces()
@@ -3609,12 +3627,8 @@ static WINAPI TT_NOSP DWORD tt_ConvertLengthToIpv4Mask(ULONG len, ULONG *mask)
     if (!tt_probe_poke_copy(mask, &v, sizeof v)) return ERR_INVALID_PARAMETER;
     return len > 32 ? ERR_INVALID_PARAMETER : NO_ERROR_;
 }
-static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *luid)
+static DWORD convert_interface_alias_to_luid_u16(const std::u16string &aw, ULONG64 *luid)
 {
-    if (!alias || !luid) return ERR_INVALID_PARAMETER;
-    std::u16string aw;
-    tt_probe_str_status st = tt_peek_cstr_u16(alias, aw, SIZE_MAX, false);
-    if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
     tt_set_last_error(0);
     tt::U8 a((const WCHAR *)aw.c_str());
     if (!a.c_str()) return ERROR_NOT_ENOUGH_MEMORY;
@@ -3628,6 +3642,14 @@ static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *
     ULONG64 zero = 0;
     (void)tt_probe_poke_copy(luid, &zero, sizeof zero);
     return ERR_INVALID_PARAMETER;
+}
+static WINAPI DWORD tt_ConvertInterfaceAliasToLuid(const WCHAR *alias, ULONG64 *luid)
+{
+    if (!alias || !luid) return ERR_INVALID_PARAMETER;
+    std::u16string aw;
+    tt_probe_str_status st = tt_peek_cstr_u16(alias, aw, SIZE_MAX, false);
+    if (st != TT_PROBE_STR_OK) return st == TT_PROBE_STR_OOM ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
+    return convert_interface_alias_to_luid_u16(aw, luid);
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToAlias(const ULONG64 *luid, WCHAR *alias, SIZE_T len)
 {
@@ -6108,7 +6130,7 @@ static WINAPI DWORD tt_ConvertRemoteInterfaceAliasToLuid(const WCHAR *server, co
     bool oom = false;
     if (!alias || !luid || !tt_peek_guest_wstr(alias, u16, false, &oom) || !tt_mem_writable(luid, sizeof *luid))
         return oom ? ERROR_NOT_ENOUGH_MEMORY : ERR_INVALID_PARAMETER;
-    return tt_ConvertInterfaceAliasToLuid((const WCHAR *)u16.c_str(), luid);
+    return convert_interface_alias_to_luid_u16(u16, luid);
 }
 
 static WINAPI DWORD tt_ConvertRemoteInterfaceGuidToLuid(const WCHAR *server, const IP_GUID *guid, ULONG64 *luid)

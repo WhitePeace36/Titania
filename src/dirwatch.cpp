@@ -716,6 +716,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
             dw_sync_drop(dead, 1u);
             continue;
         }
+        if (!tt::try_vec_grow(*comps, comps->size() + 1u)) break;
         /* If completing an overlapped or event-less NT request on the watcher thread, pin owner before
          * dropping dw_lock. If owner's refcount already reached 0, tt_dirwatch_destroy is about to cancel. */
         bool want_sig = (((r.nt_iosb && !r.nt_event) || (r.nt_gen && !r.nt_iosb)) && w->owner != nullptr);
@@ -744,7 +745,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
             } else {
                 const std::u16string &last = w->queue.back().second;
                 used = (DWORD)(w->queued_bytes - rec_size(last) + 12 + last.size() * 2);
-                if (used > r.len) {   /* Windows 10.0.26100: everything that is kept or nothing */
+                if (used > r.len || !tt::try_vec_grow(staged, used)) {   /* Windows 10.0.26100: everything that is kept or nothing */
                     used = 0;
                     enum_dir = true;
                     w->queue.clear();
@@ -1411,15 +1412,16 @@ void tt_dirwatch_root_removed(dev_t dev, ino_t ino)
 {
     if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
     std::vector<dw_completion> comps;
-    pthread_mutex_lock(&dw_lock);
-    for (auto &kv : live) {
-        tt_dirwatch *w = kv.second;
-        if (w->event || w->root_dev != dev || w->root_ino != ino) continue;
-        w->deleted = true;
-        deliver_locked(w, &comps, true);
+    {
+        tt::ScopedLock lk(dw_lock);
+        for (auto &kv : live) {
+            tt_dirwatch *w = kv.second;
+            if (w->event || w->root_dev != dev || w->root_ino != ino) continue;
+            w->deleted = true;
+            deliver_locked(w, &comps, true);
+        }
+        if (!comps.empty()) dw_completing.begin();
     }
-    if (!comps.empty()) dw_completing.begin();
-    pthread_mutex_unlock(&dw_lock);
     complete_all_unlocked(comps);
 }
 

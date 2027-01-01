@@ -350,9 +350,94 @@ struct dns_inflight {
     int err = 0;
     std::shared_ptr<const ws_addrinfo> res;
     uint32_t waiters = 1;
+    pid_t lead_tid = 0;
+    bool in_map = true;
+    dns_inflight *next_retired = nullptr;
 };
 pthread_mutex_t dns_sf_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<std::string, dns_inflight *> dns_sf_map;
+dns_inflight *dns_sf_retired = nullptr;
+uint32_t dns_sf_abandoned = 0;
+static void dns_sf_drain_retired();
+TT_RETIRE_DRAIN_HOOK(g_dns_sf_retire_hook, dns_sf_drain_retired);
+static void dns_sf_retire_locked(dns_inflight *inf)
+{
+    inf->next_retired = __atomic_load_n(&dns_sf_retired, __ATOMIC_RELAXED);
+    __atomic_store_n(&dns_sf_retired, inf, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dns_sf_retire_hook);
+}
+static void dns_sf_repush(void *p)
+{
+    auto *list = static_cast<dns_inflight *>(p);
+    if (!list) return;
+    dns_inflight *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    tt::PlainLock lk(dns_sf_lock);
+    tail->next_retired = __atomic_load_n(&dns_sf_retired, __ATOMIC_RELAXED);
+    __atomic_store_n(&dns_sf_retired, list, __ATOMIC_RELEASE);
+    tt_retire_drain_mark(&g_dns_sf_retire_hook);
+}
+static void dns_sf_drain_retired()
+{
+    if (__builtin_expect(!__atomic_load_n(&dns_sf_retired, __ATOMIC_ACQUIRE) &&
+                         !__atomic_load_n(&dns_sf_abandoned, __ATOMIC_ACQUIRE), 1))
+        return;
+    if (tt_nosuspend != 0 || tt_unwind_ending) {
+        tt_retire_drain_mark(&g_dns_sf_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, dns_sf_repush, /*at_end=*/true);
+    dns_inflight *list = nullptr;
+    {
+        tt::ScopedLock lk(dns_sf_lock);
+        if (__atomic_load_n(&dns_sf_abandoned, __ATOMIC_ACQUIRE) != 0) {
+            for (auto it = dns_sf_map.begin(); it != dns_sf_map.end(); ) {
+                if (it->second->done) {
+                    dns_inflight *inf = it->second;
+                    inf->in_map = false;
+                    it = dns_sf_map.erase(it);
+                    if (inf->waiters == 0) dns_sf_retire_locked(inf);
+                } else ++it;
+            }
+            __atomic_store_n(&dns_sf_abandoned, 0u, __ATOMIC_RELEASE);
+        }
+        list = __atomic_load_n(&dns_sf_retired, __ATOMIC_RELAXED);
+        __atomic_store_n(&dns_sf_retired, (dns_inflight *)nullptr, __ATOMIC_RELEASE);
+        repush.held(list);
+    }
+    while (list) {
+        dns_inflight *cur = list;
+        {
+            tt::NoStop ns;
+            list = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(list);
+        }
+        pthread_cond_destroy(&cur->cv);
+        delete cur;
+    }
+    repush.end();
+}
+static void dns_sf_lead_undo(void *p)
+{
+    auto *inf = static_cast<dns_inflight *>(p);
+    if (!inf) return;
+    tt::PlainLock lk(dns_sf_lock);
+    inf->done = true;
+    if (inf->in_map) {
+        __atomic_fetch_add(&dns_sf_abandoned, 1u, __ATOMIC_RELEASE);
+        tt_retire_drain_mark(&g_dns_sf_retire_hook);
+    }
+    pthread_cond_broadcast(&inf->cv);
+    if (--inf->waiters == 0 && !inf->in_map) dns_sf_retire_locked(inf);
+}
+static void dns_sf_wait_undo(void *p)
+{
+    auto *inf = static_cast<dns_inflight *>(p);
+    if (!inf) return;
+    tt::PlainLock lk(dns_sf_lock);
+    if (--inf->waiters == 0 && !inf->in_map) dns_sf_retire_locked(inf);
+}
 }
 static inline uint64_t dns_now_ms() { return tt_host_boottime_100ns() / 10000; }
 /* a copy of a result list in convert_ai's layout (node + sockaddr + canonical name in one block): tt_freeaddrinfo
@@ -511,7 +596,9 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
     std::string key;
     unsigned gen = 0;
     dns_inflight *sf_lead = nullptr;
+    tt::UnwindUndo lead_undo(nullptr, dns_sf_lead_undo, /*at_end=*/true);
     if (cache) {
+        dns_sf_drain_retired();
         for (const char *c = node; *c; c++) key += (char)tolower((unsigned char)*c);
         key += '\0';
         key += std::to_string(h.ai_flags) + ' ' + std::to_string(h.ai_family) + ' ' + std::to_string(type) + ' ' + std::to_string(proto);
@@ -520,21 +607,56 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
         if (c >= 0) return c;
         /* Single-flight: coalesce concurrent misses for the same key into one host_getaddrinfo call. */
         for (;;) {
-            dns_inflight *wait_inf = nullptr;
+            bool got_valid = false;
+            int got_err = 0;
+            std::shared_ptr<const ws_addrinfo> got_res;
+            dns_inflight *stale_del = nullptr;
+            dns_inflight *wait_del = nullptr;
+            bool became_lead = false;
+            bool lead_stopped = false;
+            bool exiting = false;
             {
+                tt::UnwindUndo wait_undo(nullptr, dns_sf_wait_undo, /*at_end=*/true);
                 tt::ScopedLock lk(dns_sf_lock);
                 auto it = dns_sf_map.find(key);
+                if (it != dns_sf_map.end() && it->second->done) {
+                    dns_inflight *stale = it->second;
+                    stale->in_map = false;
+                    dns_sf_map.erase(it);
+                    if (stale->waiters == 0) stale_del = stale;
+                    it = dns_sf_map.end();
+                }
                 if (it != dns_sf_map.end()) {
-                    wait_inf = it->second;
+                    dns_inflight *wait_inf = it->second;
                     wait_inf->waiters++;
+                    wait_undo.held(wait_inf);
+                    while (!wait_inf->done && !tt_process_only_exiter()) {
+                        if (wait_inf->lead_tid && tt_thread_tid_stopped(wait_inf->lead_tid, true)) {
+                            lead_stopped = true;
+                            break;
+                        }
+                        tt_cond_wait_look(&wait_inf->cv, &dns_sf_lock);
+                    }
+                    if (wait_inf->done) {
+                        got_valid = wait_inf->valid;
+                        got_err = wait_inf->err;
+                        got_res = wait_inf->res;
+                    } else if (!lead_stopped) {
+                        exiting = true;
+                    }
+                    wait_undo.end();
+                    if (--wait_inf->waiters == 0 && !wait_inf->in_map) wait_del = wait_inf;
                 } else {
                     std::string map_key;
                     if (tt::try_str_reserve(map_key, key.size())) {
                         map_key.assign(key);
                         sf_lead = new (std::nothrow) dns_inflight();
                         if (sf_lead) {
+                            tt_thread *cur = tt_current();
+                            sf_lead->lead_tid = cur ? cur->tid : 0;
                             if (tt::try_hash_insert_probe(dns_sf_map)) {
                                 dns_sf_map.emplace(std::move(map_key), sf_lead);
+                                lead_undo.held(sf_lead);
                             } else {
                                 pthread_cond_destroy(&sf_lead->cv);
                                 delete sf_lead;
@@ -542,23 +664,13 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
                             }
                         }
                     }
-                    break;
+                    became_lead = true;
                 }
             }
-            bool got_valid = false;
-            int got_err = 0;
-            std::shared_ptr<const ws_addrinfo> got_res;
-            {
-                tt::ScopedLock lk(dns_sf_lock);
-                while (!wait_inf->done) pthread_cond_wait(&wait_inf->cv, &dns_sf_lock);
-                got_valid = wait_inf->valid;
-                got_err = wait_inf->err;
-                got_res = wait_inf->res;
-                if (--wait_inf->waiters == 0) {
-                    pthread_cond_destroy(&wait_inf->cv);
-                    delete wait_inf;
-                }
-            }
+            if (stale_del) { pthread_cond_destroy(&stale_del->cv); delete stale_del; }
+            if (wait_del) { pthread_cond_destroy(&wait_del->cv); delete wait_del; }
+            if (became_lead || lead_stopped) break;
+            if (exiting) return 11002 /* WSATRY_AGAIN */;
             if (got_valid) {
                 if (got_err) return got_err;
                 if (got_res && clone_ai(got_res.get(), out)) return 0;
@@ -571,35 +683,31 @@ static WINAPI int getaddrinfo_core(const char *node, const char *service, const 
     struct SfGuard {
         const std::string &key;
         dns_inflight *inf;
-        void publish(int err, std::shared_ptr<const ws_addrinfo> sp) {
+        tt::UnwindUndo &undo;
+        void finish(bool set_valid, int err, std::shared_ptr<const ws_addrinfo> sp) {
             if (!inf) return;
-            tt::ScopedLock lk(dns_sf_lock);
-            inf->err = err;
-            inf->res = std::move(sp);
-            inf->valid = true;
-            inf->done = true;
-            auto it = dns_sf_map.find(key);
-            if (it != dns_sf_map.end() && it->second == inf) dns_sf_map.erase(it);
-            pthread_cond_broadcast(&inf->cv);
-            if (--inf->waiters == 0) {
-                pthread_cond_destroy(&inf->cv);
-                delete inf;
+            dns_inflight *to_del = nullptr;
+            {
+                tt::ScopedLock lk(dns_sf_lock);
+                if (set_valid) {
+                    inf->err = err;
+                    inf->res = std::move(sp);
+                    inf->valid = true;
+                }
+                inf->done = true;
+                auto it = dns_sf_map.find(key);
+                if (it != dns_sf_map.end() && it->second == inf) dns_sf_map.erase(it);
+                inf->in_map = false;
+                pthread_cond_broadcast(&inf->cv);
+                undo.end();
+                if (--inf->waiters == 0) to_del = inf;
+                inf = nullptr;
             }
-            inf = nullptr;
+            if (to_del) { pthread_cond_destroy(&to_del->cv); delete to_del; }
         }
-        ~SfGuard() {
-            if (!inf) return;
-            tt::ScopedLock lk(dns_sf_lock);
-            inf->done = true;
-            auto it = dns_sf_map.find(key);
-            if (it != dns_sf_map.end() && it->second == inf) dns_sf_map.erase(it);
-            pthread_cond_broadcast(&inf->cv);
-            if (--inf->waiters == 0) {
-                pthread_cond_destroy(&inf->cv);
-                delete inf;
-            }
-        }
-    } sf_guard{ key, sf_lead };
+        void publish(int err, std::shared_ptr<const ws_addrinfo> sp) { finish(true, err, std::move(sp)); }
+        ~SfGuard() { finish(false, 0, {}); }
+    } sf_guard{ key, sf_lead, lead_undo };
     int r = host_getaddrinfo(node, service, &h, &res);
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) {

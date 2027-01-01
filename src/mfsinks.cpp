@@ -447,7 +447,7 @@ public:
             auto *t = static_cast<RenderToken *>(p);
             if (!t) return;
             if (pool_try_push(t)) return;
-            if (tt_unwind_ending) {
+            if (tt_unwind_ending || tt_nosuspend) {
                 t->sink = nullptr;
                 t->tid = 0;
                 t->removed = true;

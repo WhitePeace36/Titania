@@ -3678,55 +3678,62 @@ static int pipe_rioc_create_relay(tt_object *port, ULONG_PTR key)
     tt::UnwindUndo spawn_u(nullptr, rioc_spawn_undo, true);
     int epfd = -1;
     bool need_spawn = false;
+    bool exiting = false;
     {
         tt::ScopedLock l(g_rioc_mu);
-        while (g_rioc_state == 1) tt_cond_wait_look(&g_rioc_cv, &g_rioc_mu);
-        if (g_rioc_state == 0) {
+        while (g_rioc_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&g_rioc_cv, &g_rioc_mu);
+        if (g_rioc_state == 1) {
+            exiting = true;
+        } else if (g_rioc_state == 0) {
             g_rioc_state = 1;
             spawn_u.held((void *)(uintptr_t)1);
+            tt_nosuspend_enter();
             need_spawn = true;
         } else {
             epfd = g_rioc_epfd;
         }
     }
+    if (exiting) {
+        tt::NoStop ns;
+        sv1_u.end(); sv0_u.end();
+        close(sv[0]); close(sv[1]);
+        return -1;
+    }
     if (need_spawn) {
         int ne = epoll_create1(EPOLL_CLOEXEC);
         int rc = -1;
         if (ne >= 0) {
-            tt::UnwindUndo ne_u((void *)(intptr_t)(ne + 1), rioc_fd_undo, true);
             pthread_attr_t attr;
             pthread_attr_init(&attr);
             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
             pthread_t th;
-            {
-                tt::NoStop ns;
-                rc = pthread_create(&th, &attr, rioc_watcher_thread, (void *)(intptr_t)ne);
-                ne_u.end();
-                if (rc == 0) {
-                    tt::PlainLock l(g_rioc_mu);
-                    g_rioc_epfd = ne;
-                    g_rioc_state = 2;
-                    epfd = ne;
-                    spawn_u.end();
-                    pthread_cond_broadcast(&g_rioc_cv);
-                } else {
-                    close(ne);
-                }
+            rc = pthread_create(&th, &attr, rioc_watcher_thread, (void *)(intptr_t)ne);
+            if (rc == 0) {
+                tt::PlainLock l(g_rioc_mu);
+                g_rioc_epfd = ne;
+                g_rioc_state = 2;
+                epfd = ne;
+                spawn_u.end();
+                pthread_cond_broadcast(&g_rioc_cv);
+            } else {
+                close(ne);
             }
             pthread_attr_destroy(&attr);
         }
         if (epfd < 0) {
             {
-                tt::ScopedLock l(g_rioc_mu);
+                tt::PlainLock l(g_rioc_mu);
                 g_rioc_state = 0;
                 spawn_u.end();
                 pthread_cond_broadcast(&g_rioc_cv);
             }
+            tt_nosuspend_leave();
             tt::NoStop ns;
             sv1_u.end(); sv0_u.end();
             close(sv[0]); close(sv[1]);
             return -1;
         }
+        tt_nosuspend_leave();
     }
     bool added = false, ref_added = false;
     {
@@ -4970,18 +4977,31 @@ void *xpw_reactor_thread(void *arg)
     return nullptr;
 }
 
+static void xpw_spawn_undo(void *p)
+{
+    if (!p) return;
+    tt::PlainLock l(g_xpw_mu);
+    if (__atomic_load_n(&g_xpw_state, __ATOMIC_ACQUIRE) == 1) {
+        __atomic_store_n(&g_xpw_state, 0, __ATOMIC_RELEASE);
+        pthread_cond_broadcast(&g_xpw_cv);
+    }
+}
+
 bool xpw_reactor_submit(xpw_op *op)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         return false;
     if (__builtin_expect(__atomic_load_n(&g_xpw_state, __ATOMIC_ACQUIRE) != 2, 0)) {
         pthread_once(&g_xpw_atfork_once, xpw_atfork_reg);
+        tt::UnwindUndo spawn_u(nullptr, xpw_spawn_undo, true);
         bool need_spawn = false;
         {
             tt::ScopedLock l(g_xpw_mu);
-            while (g_xpw_state == 1) pthread_cond_wait(&g_xpw_cv, &g_xpw_mu);
+            while (g_xpw_state == 1 && !tt_process_only_exiter()) tt_cond_wait_look(&g_xpw_cv, &g_xpw_mu);
             if (g_xpw_state == 0) {
                 __atomic_store_n(&g_xpw_state, 1, __ATOMIC_RELEASE);
+                spawn_u.held((void *)(uintptr_t)1);
+                tt_nosuspend_enter();
                 need_spawn = true;
             }
         }
@@ -5017,7 +5037,7 @@ bool xpw_reactor_submit(xpw_op *op)
                 if (rc != 0) delete st;
             }
             {
-                tt::ScopedLock l(g_xpw_mu);
+                tt::PlainLock l(g_xpw_mu);
                 if (rc == 0) {
                     g_xpw_epfd = epfd;
                     __atomic_store_n(&g_xpw_wake_fd, wfd, __ATOMIC_RELEASE);
@@ -5027,8 +5047,10 @@ bool xpw_reactor_submit(xpw_op *op)
                     if (epfd >= 0) close(epfd);
                     __atomic_store_n(&g_xpw_state, 0, __ATOMIC_RELEASE);
                 }
+                spawn_u.end();
                 pthread_cond_broadcast(&g_xpw_cv);
             }
+            tt_nosuspend_leave();
             if (rc != 0) return false;
         }
     }

@@ -4007,18 +4007,22 @@ void unwind_browse_seh_drain(void *p)
 {
     browse_op *op = (browse_op *)p;
     if (!op) return;
-    std::vector<DNS_RECORD_ *> trash;
-    {
-        tt::ScopedLock l(sd_lock);
-        while (!op->queue.empty()) {
-            if (op->queue.front().recs) {
-                if (!tt::try_vec_grow(trash, trash.size() + 1u)) break;
-                trash.push_back(op->queue.front().recs);
+    for (;;) {
+        DNS_RECORD_ *batch[32];
+        size_t n = 0;
+        bool more = false;
+        {
+            tt::ScopedLock l(sd_lock);
+            while (!op->queue.empty() && n < 32) {
+                if (op->queue.front().recs) batch[n++] = op->queue.front().recs;
+                op->queue.pop_front();
             }
-            op->queue.pop_front();
+            more = !op->queue.empty();
         }
+        for (size_t i = 0; i < n; i++) free_list(batch[i]);
+        if (!more) break;
     }
-    sd_free_trash(trash);
+    sd_drain_retired();
 }
 
 void unwind_browse_unref_only(void *p)
@@ -4139,18 +4143,22 @@ void unwind_query_seh_drain(void *p)
 {
     mdns_query_op *op = (mdns_query_op *)p;
     if (!op) return;
-    std::vector<DNS_RECORD_ *> trash;
-    {
-        tt::ScopedLock l(sd_lock);
-        while (!op->queue.empty()) {
-            if (op->queue.front()) {
-                if (!tt::try_vec_grow(trash, trash.size() + 1u)) break;
-                trash.push_back(op->queue.front());
+    for (;;) {
+        DNS_RECORD_ *batch[32];
+        size_t n = 0;
+        bool more = false;
+        {
+            tt::ScopedLock l(sd_lock);
+            while (!op->queue.empty() && n < 32) {
+                if (op->queue.front()) batch[n++] = op->queue.front();
+                op->queue.pop_front();
             }
-            op->queue.pop_front();
+            more = !op->queue.empty();
         }
+        for (size_t i = 0; i < n; i++) free_list(batch[i]);
+        if (!more) break;
     }
-    sd_free_trash(trash);
+    sd_drain_retired();
 }
 
 void unwind_query_unref_only(void *p)
@@ -5237,7 +5245,7 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
             std::unordered_set<std::string> meta_seen;
             for (const reg_service &svc : sd_reg_services) {
                 if (!if_matches(op->if_index, svc.if_index)) continue;
-                if (canon == "_services._dns-sd._udp.local") {
+                if (op->canon_qname == "_services._dns-sd._udp.local") {
                     if (!tt::try_hash_insert_probe(meta_seen, svc.canon_type.size()) || !meta_seen.insert(svc.canon_type).second) continue;
                 }
                 if (tt::try_vec_grow(matches, matches.size() + 1)) matches.push_back(svc);
@@ -5253,7 +5261,8 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
     }
 
     for (const reg_service &svc : matches)
-        (void)build_browse_records_for_service(svc, canon, MDNS_DEFAULT_TTL_, true, &built_set->recs);
+        (void)build_browse_records_for_service(svc, op->canon_qname, MDNS_DEFAULT_TTL_, true, &built_set->recs);
+    std::vector<BYTE> qpkt = build_mdns_query_pkt(op->query_name, T_PTR_);
 
     std::vector<browse_op *> spawn_browses;
     std::vector<DNS_RECORD_ *> trash;
@@ -5272,7 +5281,6 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
     delete built_set;
     sd_free_trash(trash);
 
-    std::vector<BYTE> qpkt = build_mdns_query_pkt(qname, T_PTR_);
     if (!qpkt.empty()) mdns_send_multicast(qpkt);
     sd_wake_pump();
     launch_browse_workers(spawn_browses);
@@ -5871,14 +5879,14 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
     std::unordered_set<DWORD> seen_a;
     std::vector<std::string> seen_aaaa;
     for (const reg_service &svc : snap_svcs) {
-        if ((qtype == T_PTR_ || qtype == T_ANY_) && canon == "_services._dns-sd._udp.local") {
+        if ((qtype == T_PTR_ || qtype == T_ANY_) && op->canon_qname == "_services._dns-sd._udp.local") {
             if (!seen_meta.insert(svc.canon_type).second) continue;
         }
-        if ((qtype == T_A_ || qtype == T_ANY_) && canon == svc.canon_host && svc.has_eff_ip4) {
+        if ((qtype == T_A_ || qtype == T_ANY_) && op->canon_qname == svc.canon_host && svc.has_eff_ip4) {
             if (seen_a.insert(svc.eff_ip4).second) { append_rec(head, tail, make_a_rec(svc.host_name, svc.eff_ip4, MDNS_DEFAULT_TTL_, 1)); track_head(); }
             if (qtype == T_A_) continue;
         }
-        if ((qtype == T_AAAA_ || qtype == T_ANY_) && canon == svc.canon_host && svc.has_eff_ip6) {
+        if ((qtype == T_AAAA_ || qtype == T_ANY_) && op->canon_qname == svc.canon_host && svc.has_eff_ip6) {
             std::string k6((const char *)svc.eff_ip6, 16);
             bool dup = false;
             for (const std::string &e : seen_aaaa) if (e == k6) { dup = true; break; }
@@ -5886,7 +5894,7 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
             if (qtype == T_AAAA_) continue;
         }
         if (qtype != T_A_ && qtype != T_AAAA_) {
-            append_query_records_for_service(head, tail, svc, canon, qtype, MDNS_DEFAULT_TTL_, false, true, &built_set->recs, head_tracked);
+            append_query_records_for_service(head, tail, svc, op->canon_qname, qtype, MDNS_DEFAULT_TTL_, false, true, &built_set->recs, head_tracked);
         }
     }
     if (is_local_host_q) {
@@ -5901,6 +5909,7 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
             if (!dup) { append_rec(head, tail, make_aaaa_rec(local_host, def6, MDNS_DEFAULT_TTL_, 1)); track_head(); }
         }
     }
+    std::vector<BYTE> qpkt = build_mdns_query_pkt(op->query_name, req.QueryType);
 
     std::vector<mdns_query_op *> spawn_queries;
     std::vector<DNS_RECORD_ *> trash;
@@ -5916,7 +5925,6 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
     delete built_set;
     sd_free_trash(trash);
 
-    std::vector<BYTE> qpkt = build_mdns_query_pkt(qname, req.QueryType);
     if (!qpkt.empty()) mdns_send_multicast(qpkt);
     sd_wake_pump();
     launch_query_workers(spawn_queries);
@@ -6052,6 +6060,7 @@ bool encode_dns_output_str(const std::u16string &in16, int cs, std::vector<BYTE>
     if (cs == CS_UNICODE) {
         size_t bytes = 0;
         if (!tt::checked_add(in16.size(), (size_t)1, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes)) return false;
+        if (!tt::try_vec_grow(out, bytes)) return false;
         out.resize(bytes, 0);
         if (!in16.empty()) memcpy(out.data(), in16.data(), in16.size() * sizeof(WCHAR));
         return true;
@@ -6060,6 +6069,7 @@ bool encode_dns_output_str(const std::u16string &in16, int cs, std::vector<BYTE>
     if (!u8) return false;
     if (cs == CS_UTF8) {
         size_t len = strlen(u8);
+        if (!tt::try_vec_grow(out, len + 1)) { free(u8); return false; }
         out.resize(len + 1, 0);
         if (len) memcpy(out.data(), u8, len);
         free(u8);
@@ -6067,7 +6077,9 @@ bool encode_dns_output_str(const std::u16string &in16, int cs, std::vector<BYTE>
     }
     tt::UA a(u8);
     const char *as = a.c_str();
-    size_t len = as ? strlen(as) : 0;
+    if (!as) { free(u8); return false; }
+    size_t len = strlen(as);
+    if (!tt::try_vec_grow(out, len + 1)) { free(u8); return false; }
     out.resize(len + 1, 0);
     if (len) memcpy(out.data(), as, len);
     free(u8);
@@ -6932,8 +6944,8 @@ static WINAPI DNS_SERVICE_INSTANCE_ *tt_DnsServiceCopyInstance(DNS_SERVICE_INSTA
     DNS_SERVICE_INSTANCE_ snap = {};
     if (!tt_peek_copy(&snap, pOrig, sizeof snap)) return nullptr;
     std::u16string inst_w, host_w;
-    if (snap.pszInstanceName && !safe_read_wstr(snap.pszInstanceName, 1024, inst_w)) return nullptr;
-    if (snap.pszHostName && !safe_read_wstr(snap.pszHostName, 1024, host_w)) return nullptr;
+    if (snap.pszInstanceName && !safe_read_wstr(snap.pszInstanceName, 0, inst_w)) return nullptr;
+    if (snap.pszHostName && !safe_read_wstr(snap.pszHostName, 0, host_w)) return nullptr;
     DWORD ip4_val = 0;
     BYTE ip6_val[16] = {};
     if (snap.ip4Address && !tt_peek_copy(&ip4_val, snap.ip4Address, sizeof(DWORD))) return nullptr;

@@ -854,24 +854,33 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         }
     }
 
-    static void cleanup_async_item(void *p)
+    static void cleanup_async_item_end(void *p)
     {
         auto *item = static_cast<AsyncWorkItem *>(p);
-        if (!item) return;
+        if (!item || !tt_unwind_ending) return;
         if (item->busy_counted) {
             item->busy_counted = false;
             __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
         }
-        if (tt_unwind_ending) {
-            item->domain_pushed = false;
-            retire_async_item(item);
-            return;
+        item->domain_pushed = false;
+        retire_async_item(item);
+    }
+
+    static void cleanup_async_item_seh(void *p)
+    {
+        auto *item = static_cast<AsyncWorkItem *>(p);
+        if (!item || tt_unwind_ending) return;
+        if (item->busy_counted) {
+            item->busy_counted = false;
+            __atomic_sub_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
         }
         if (item->domain_pushed || item->svc_call || item->mts_call || item->activity) {
-            tt::UnwindUndo retry(item, cleanup_async_item, /*at_end=*/true);
+            tt::UnwindUndo retry_seh(item, cleanup_async_item_seh, /*at_end=*/false);
+            tt::UnwindUndo retry_end(item, cleanup_async_item_end, /*at_end=*/true);
             drain_async_item_fields(item);
             tt::NoStop ns;
-            retry.end();
+            retry_end.end();
+            retry_seh.end();
             delete item;
             return;
         }
@@ -881,13 +890,15 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     static DWORD WINAPI async_worker(void *param)
     {
         auto *item = (AsyncWorkItem *)param;
-        tt::UnwindUndo undo_item(nullptr, cleanup_async_item, /*at_end=*/true);
+        tt::UnwindUndo undo_seh(nullptr, cleanup_async_item_seh, /*at_end=*/false);
+        tt::UnwindUndo undo_end(nullptr, cleanup_async_item_end, /*at_end=*/true);
         {
             tt::NoStop ns;
             __atomic_sub_fetch(&g_mta_queued_items, 1, __ATOMIC_RELAXED);
             __atomic_add_fetch(&g_mta_busy_threads, 1, __ATOMIC_RELAXED);
             item->busy_counted = true;
-            undo_item.held(item);
+            undo_seh.held(item);
+            undo_end.held(item);
         }
         if (push_service_domain(item->activity->config_) == S_OK) {
             item->domain_pushed = true;
@@ -904,7 +915,8 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         drain_async_item_fields(item);
         {
             tt::NoStop ns;
-            undo_item.end();
+            undo_end.end();
+            undo_seh.end();
             delete item;
         }
         return 0;
@@ -1034,18 +1046,21 @@ static void drain_retired_async_items(void)
     }
     while (list) {
         AsyncWorkItem *cur = list;
-        tt::UnwindUndo cur_u(nullptr, ServiceActivityObj::cleanup_async_item, /*at_end=*/true);
+        tt::UnwindUndo cur_seh(nullptr, ServiceActivityObj::cleanup_async_item_seh, /*at_end=*/false);
+        tt::UnwindUndo cur_end(nullptr, ServiceActivityObj::cleanup_async_item_end, /*at_end=*/true);
         {
             tt::NoStop ns;
             list = cur->next_retired;
             cur->next_retired = nullptr;
             repush.held(list);
-            cur_u.held(cur);
+            cur_seh.held(cur);
+            cur_end.held(cur);
         }
         ServiceActivityObj::drain_async_item_fields(cur);
         {
             tt::NoStop ns;
-            cur_u.end();
+            cur_end.end();
+            cur_seh.end();
             delete cur;
         }
     }

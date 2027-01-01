@@ -2211,9 +2211,10 @@ void cancel_all_timed_items(void)
     }
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
     tt_undo_left_below();
+    tt::UnwindUndo pw_undo(nullptr, [](void *p) { if (p) __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST); }, true);
     tt::ScopedLock l(timed_lock);
     __atomic_add_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST);
-    tt::UnwindUndo pw_undo((void *)1, [](void *) { __atomic_sub_fetch(&periodic_waiters, 1, __ATOMIC_SEQ_CST); }, true);
+    pw_undo.held((void *)1);
     while (__atomic_load_n(&active_periodic, __ATOMIC_SEQ_CST) > count_skippable_runners_locked(active_periodic_runners) && !tt_process_is_shutting_down())
         tt::cond_wait_answering(&periodic_idle, &timed_lock);
     pw_undo.end();

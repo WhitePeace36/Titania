@@ -31,6 +31,7 @@
 #include "util/retire_drain.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/io_threads.h"
 #include "util/counting_bloom.h"
 #include "nls.h"
 #include "nt_internal.h"
@@ -2512,7 +2513,7 @@ struct AweWaitGuard {
     {
         g_awe_waiters++;
         undo.held((void *)1);
-        pthread_cond_wait(&g_awe_cv, &g_awe_lock);
+        tt_cond_wait_look(&g_awe_cv, &g_awe_lock);
         g_awe_waiters--;
         undo.held(nullptr);
     }
@@ -2834,7 +2835,11 @@ NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, 
                         if (conflict) break;
                     }
                 }
-                if (conflict) { wg.wait(); continue; }
+                if (conflict) {
+                    if (tt_process_only_exiter()) return ST_ACCESS_VIOLATION;
+                    wg.wait();
+                    continue;
+                }
                 for (ULONG_PTR i = 0; i < allocated; i++) {
                     auto it = p2s.find(staged[i]);
                     if (it == p2s.end()) continue;
@@ -3030,7 +3035,11 @@ static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num
                 }
             }
             if (bad) break;
-            if (conflict) { wg.wait(); continue; }
+            if (conflict) {
+                if (tt_process_only_exiter()) return (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */;
+                wg.wait();
+                continue;
+            }
 
             size_t busy_need = 0;
             if ((unmap_n && (!unmap_ops.alloc(unmap_n) ||
@@ -3118,7 +3127,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
         uint64_t owner = 0;
         {
             AweWaitGuard wg;
-            while (awe_busy_overlaps_locked(lo, hi)) wg.wait();
+            while (awe_busy_overlaps_locked(lo, hi)) {
+                if (tt_process_only_exiter()) return (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */;
+                wg.wait();
+            }
             size_t busy_need = 0;
             if (!tt::checked_add(awe_busy_ranges().size(), (size_t)1u, &busy_need) ||
                 !tt::try_vec_grow(awe_busy_ranges(), busy_need))
@@ -3163,7 +3175,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages
     uint64_t owner = 0;
     {
         AweWaitGuard wg;
-        while (awe_busy_overlaps_locked(lo, hi)) wg.wait();
+        while (awe_busy_overlaps_locked(lo, hi)) {
+            if (tt_process_only_exiter()) return (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */;
+            wg.wait();
+        }
         if (g_awe_fd < 0 || has_dup) return ST_INVALID_PARAMETER;
 
         auto &v2p = awe_va_to_pfn();
@@ -3284,7 +3299,10 @@ static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_add
     uint64_t owner = 0;
     {
         AweWaitGuard wg;
-        while (awe_busy_overlaps_any_locked(ivs)) wg.wait();
+        while (awe_busy_overlaps_any_locked(ivs)) {
+            if (tt_process_only_exiter()) return (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */;
+            wg.wait();
+        }
         auto &v2p = awe_va_to_pfn();
         auto &p2s = awe_pfn_to_slot();
 
@@ -3400,7 +3418,10 @@ void tt_awe_on_virtual_free(void *base, size_t size, uint64_t gen)
     uintptr_t lo = (uintptr_t)base;
     uintptr_t hi = (lo <= UINTPTR_MAX - size) ? (lo + size) : UINTPTR_MAX;
     AweWaitGuard wg;
-    while (awe_busy_overlaps_locked(lo, hi)) wg.wait();
+    while (awe_busy_overlaps_locked(lo, hi)) {
+        if (tt_process_only_exiter()) return;
+        wg.wait();
+    }
     auto &v2p = awe_va_to_pfn();
     bool erased = false;
     for (auto it = v2p.lower_bound(lo); it != v2p.end() && it->first < hi; ) {

@@ -670,6 +670,7 @@ static void module_link(tt_module *m, bool redirected = false, bool dependency =
     ldr_init();
     LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)tt_heap_alloc(sizeof *e, true);
     if (!e) e = (LDR_DATA_TABLE_ENTRY *)calloc(1, sizeof *e);
+    if (!e) return;
     e->DllBase = m->base; e->EntryPoint = m->entry; e->SizeOfImage = (ULONG)m->size;
     make_ustr(&e->FullDllName, m->win_path);
     const WCHAR *bn = m->win_path;
@@ -9541,6 +9542,82 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
     return file_exists_ci(g_exe_app_dir.c_str(), bn, out, outsz) && is_reg(out);
 }
 
+struct LoadSlowUndo {
+    bool unsettled = false;
+    bool has_cs = false;
+    char *dir = nullptr;
+    const char *prev_dir = nullptr;
+    DWORD prev_flags = 0;
+    NTSTATUS prev_img = 0;
+    LoadSlowUndo *next_retired = nullptr;
+};
+static LoadSlowUndo *g_retired_load_slow_undos = nullptr;
+static void drain_retired_load_slow_undos();
+TT_RETIRE_DRAIN_HOOK(g_load_slow_retire_hook, drain_retired_load_slow_undos);
+static void load_slow_repush(void *p)
+{
+    auto *list = static_cast<LoadSlowUndo *>(p);
+    if (!list) return;
+    LoadSlowUndo *tail = list;
+    while (tail->next_retired) tail = tail->next_retired;
+    LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
+    do { tail->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_load_slow_retire_hook);
+}
+static void drain_retired_load_slow_undos()
+{
+    if (__builtin_expect(!__atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_ACQUIRE), 1)) return;
+    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
+        tt_retire_drain_mark(&g_load_slow_retire_hook);
+        return;
+    }
+    tt::UnwindUndo repush(nullptr, load_slow_repush, /*at_end=*/true);
+    LoadSlowUndo *rlist = nullptr;
+    {
+        tt::NoStop ns;
+        rlist = __atomic_exchange_n(&g_retired_load_slow_undos, (LoadSlowUndo *)nullptr, __ATOMIC_ACQ_REL);
+        repush.held(rlist);
+    }
+    while (rlist) {
+        LoadSlowUndo *cur = rlist;
+        {
+            tt::NoStop ns;
+            rlist = cur->next_retired;
+            cur->next_retired = nullptr;
+            repush.held(rlist);
+        }
+        if (cur->has_cs) free(cur->dir);
+        delete cur;
+    }
+    repush.end();
+}
+static void load_slow_seh_undo(void *p)
+{
+    if (!p || tt_unwind_ending) return;
+    auto *s = (LoadSlowUndo *)p;
+    if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    if (s->has_cs) {
+        load_dir = s->prev_dir;
+        load_flags = s->prev_flags;
+        image_status = s->prev_img;
+        free(s->dir);
+    }
+    delete s;
+}
+static void load_slow_end_undo(void *p)
+{
+    if (!p || !tt_unwind_ending) return;
+    auto *s = (LoadSlowUndo *)p;
+    if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
+        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
+    do { s->next_retired = h; }
+    while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    tt_retire_drain_mark(&g_load_slow_retire_hook);
+}
+
 static void d3d_without_device(tt_module *m, bool need_mprotect = false);   /* below, at steam_redirect */
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, const tt_load_call_save *call_save, tt::UnwindUndo *keep_locked_undo)
 {
@@ -9630,6 +9707,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
         if (m) { refs_settle(); return m; }
     }
+    drain_retired_load_slow_undos();
+    tt::UnwindUndo slow_undo(nullptr, load_slow_seh_undo);
+    tt::UnwindUndo slow_end(nullptr, load_slow_end_undo, /*at_end=*/true);
     struct LoadLockGuard {
         tt::CallEntry entry{ tt_loader_unlock_unwind };
         bool held = true;
@@ -9665,24 +9745,6 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             tt::loader_unlock();
         }
     } lk_guard;
-    struct LoadSlowUndo {
-        bool unsettled = false;
-        bool has_cs = false;
-        char *dir = nullptr;
-        const char *prev_dir = nullptr;
-        DWORD prev_flags = 0;
-        NTSTATUS prev_img = 0;
-        LoadSlowUndo *next_retired = nullptr;
-    };
-    static LoadSlowUndo *g_retired_load_slow_undos = nullptr;
-    while (LoadSlowUndo *rlist = __atomic_exchange_n(&g_retired_load_slow_undos, (LoadSlowUndo *)nullptr, __ATOMIC_ACQ_REL)) {
-        while (rlist) {
-            LoadSlowUndo *cur = rlist;
-            rlist = cur->next_retired;
-            if (cur->has_cs) free(cur->dir);
-            delete cur;
-        }
-    }
     auto *su = new (std::nothrow) LoadSlowUndo{};
     if (!su) { lk_guard.unlock(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (call_save) {
@@ -9692,28 +9754,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         su->prev_flags = call_save->prev_flags;
         su->prev_img = call_save->prev_img;
     }
-    tt::UnwindUndo slow_undo(su, [](void *p) {
-        if (!p || tt_unwind_ending) return;
-        auto *s = (LoadSlowUndo *)p;
-        if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
-            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-        if (s->has_cs) {
-            load_dir = s->prev_dir;
-            load_flags = s->prev_flags;
-            image_status = s->prev_img;
-            free(s->dir);
-        }
-        delete s;
-    });
-    tt::UnwindUndo slow_end(su, [](void *p) {
-        if (!p || !tt_unwind_ending) return;
-        auto *s = (LoadSlowUndo *)p;
-        if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
-            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-        LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
-        do { s->next_retired = h; }
-        while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    }, /*at_end=*/true);
+    slow_undo.held(su);
+    slow_end.held(su);
     struct SlowUndoFree {
         LoadSlowUndo *su;
         tt::UnwindUndo &u;
