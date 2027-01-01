@@ -30382,3 +30382,7 @@ src/audio.cpp                          ^test_h83_p0_dlk1_1440\b
 src/kernel32_p3_ext.cpp                ^test_h83_p0_dlk1_1440\b
 src/pipe.cpp                           ^test_h83_p0_dlk1_1440\b
 tests/test_h83_p0_dlk1_1440.c          ^test_h83_p0_dlk1_1440\b
+src/loader.cpp                         ^test_h83_p0_dlk2_1440\b
+src/loader_api.cpp                     ^test_h83_p0_dlk2_1440\b
+src/util/loader_lock.h                 ^test_h83_p0_dlk2_1440\b
+tests/test_h83_p0_dlk2_1440.c          ^test_h83_p0_dlk2_1440\b

@@ -178,10 +178,13 @@ static TT_COLD_FN HMODULE u8_load_hooked_builtin(tt_module *m)
     }
     return m->base;
 }
-static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller, tt::UnwindUndo &ldr_undo)
+static __attribute__((noinline)) HMODULE u8_load_attach_locked(tt_module *m, LPCSTR name, const void *caller, tt::UnwindUndo &ldr_undo, tt::UnwindUndo &exp_undo)
 {
-    ExplicitPathClear exp_clear;
+    const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+    if (prev_exp) exp_undo.held((void *)prev_exp);
     tt_process_attach_module(m);
+    exp_undo.end();
+    if (prev_exp) tt_loader_swap_explicit_path(prev_exp);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
         /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
          * p10.ldr.img.dllmain_av: ERROR_DLL_INIT_FAILED, not ERROR_NOACCESS) */
@@ -213,27 +216,37 @@ static __attribute__((noipa)) HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nu
     load_init_status = 0;
     if (!name || !*name) { free(dir); tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     DWORD err = 0;
-    NTSTATUS prev_img = image_status;
-    image_status = 0;
-    const char *prev_dir = load_dir;
-    DWORD prev_flags = load_flags;
+    NTSTATUS prev_img = 0;
+    const char *prev_dir = nullptr;
+    DWORD prev_flags = 0;
     bool locked = false;
     tt_module *m;
-    const tt_load_call_save call_save = { dir, prev_dir, prev_flags, prev_img };
+    tt::LoaderUnwindGuard ldr_guard;
+    tt::UnwindUndo dir_u(dir, free);
+    tt::UnwindUndo ldir_u([&]() -> void * { return const_cast<char *>(prev_dir = load_dir); },
+                          [](void *p) { load_dir = (const char *)p; });
+    tt::UnwindUndo lflags_u([&]() -> void * { return (void *)(uintptr_t)(prev_flags = load_flags); },
+                            [](void *p) { load_flags = (DWORD)((uintptr_t)p & 0xFFFFFFFFu); });
+    tt::UnwindUndo limg_u([&]() -> void * { return (void *)(uintptr_t)(uint32_t)(prev_img = image_status); },
+                          [](void *p) { image_status = (NTSTATUS)((uintptr_t)p & 0xFFFFFFFFu); });
+    tt::UnwindUndo exp_u((void *)nullptr, [](void *p) { if (p) tt_loader_swap_explicit_path((const char *)p); });
     tt::UnwindUndo handoff_u(nullptr, tt_loader_unlock_unwind, /*at_end=*/true);
+    ldr_guard.enter_ru();
 again:
+    image_status = 0;
     load_dir = dir; load_flags = flags;
-    m = tt_load_library_impl(name, &err, &locked, false, &call_save, &handoff_u);
+    m = tt_load_library_impl(name, &err, &locked, false, nullptr, &handoff_u);
     load_dir = prev_dir; load_flags = prev_flags;
     NTSTATUS cur_img = image_status;
     image_status = prev_img;
     if (__builtin_expect(!m, 0) && err == ERROR_NOACCESS) {   /* (only from resolve_imports: an export table it needs is closed) */
-        bool retry = false;
-        if (dir) { tt::UnwindUndo du(dir, free); retry = closed_page(); du.end(); }
-        else retry = closed_page();
-        if (retry) { locked = false; image_status = 0; goto again; }
+        if (closed_page()) { locked = false; goto again; }
         err = 193;   /* ERROR_BAD_EXE_FORMAT */
     }
+    limg_u.end();
+    lflags_u.end();
+    ldir_u.end();
+    dir_u.end();
     free(dir);
     if (!m) {
         if (__builtin_expect(tt_debug, 0)) {
@@ -252,8 +265,11 @@ again:
      * Clear explicit_search_path during DllMain so its own LoadLibrary calls don't inherit LdrLoadDll PathToFile. */
     if (m->builtin) {
         if (__builtin_expect(m->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE), 0)) {
-            ExplicitPathClear exp_clear;
+            const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+            if (prev_exp) exp_u.held((void *)prev_exp);
             tt_process_attach_module(m);
+            exp_u.end();
+            if (prev_exp) tt_loader_swap_explicit_path(prev_exp);
         }
         void *ep = nullptr;
         if (__builtin_expect(m->ldr && tt_peek_ptr(&m->ldr->EntryPoint, &ep) && ep != m->entry, 0))
@@ -261,7 +277,7 @@ again:
         return m->base;
     }
     if (!locked) return m->base;   /* loaded and initialised before */
-    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0), handoff_u);
+    return u8_load_attach_locked(m, name, caller ? caller : __builtin_return_address(0), handoff_u, exp_u);
 }
 static TT_COLD_FN HMODULE load_library_w_chained(LPCWSTR name, bool *handled)
 {
@@ -816,28 +832,24 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
         size_t count = 0;
         for (dll_notif *n = dll_notifs; n; n = n->next) count++;
         dll_notif small_buf[16];
-        dll_notif *heap_buf = count > 16 ? (dll_notif *)malloc(count * sizeof(dll_notif)) : nullptr;
+        size_t bytes = 0;
+        dll_notif *heap_buf = (count > 16 && tt::checked_mul(count, sizeof(dll_notif), &bytes))
+                            ? (dll_notif *)tt_loader_notif_snap_alloc(bytes) : nullptr;
         dll_notif *snap = heap_buf ? heap_buf : small_buf;
         size_t cap = heap_buf ? count : (count <= 16 ? count : 16);
         size_t i = 0;
         for (dll_notif *n = dll_notifs; n && i < cap; n = n->next) snap[i++] = *n;
-        tt::UnwindUndo undo_snap(heap_buf, free_if_nonnull);
-        {
-            tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-            bool callout_bumped = tl_loader_callout_depth.inc();
-            if (callout_bumped) callout_undo.held((void *)1);
-            for (size_t j = 0; j < i; j++) {
-                const dll_notif &n = snap[j];
-                bool live = false;
-                for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
-                if (live && tt_code_callable((const void *)n.fn)) { tt::CallOut app; n.fn(reason, &d, n.ctx); }
-            }
-            callout_undo.back();
-            callout_undo.end();
-            if (callout_bumped) tl_loader_callout_depth.dec();
+        bool callout_bumped = tl_loader_callout_depth.inc();
+        uintptr_t saved_ru = tt_loader_active_ru_id;
+        for (size_t j = 0; j < i; j++) {
+            const dll_notif &n = snap[j];
+            bool live = false;
+            for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
+            if (live && tt_code_callable((const void *)n.fn)) { tt::CallOut app; n.fn(reason, &d, n.ctx); }
+            tt_loader_active_ru_id = saved_ru;
         }
-        undo_snap.end();
-        free(heap_buf);
+        if (callout_bumped) tl_loader_callout_depth.dec();
+        if (heap_buf) tt_loader_notif_snap_free(heap_buf);
     }
     /* Win11 26100: ntdll.dll never has LDRP_LOAD_NOTIFICATIONS_SENT (Flags & 0x000840EC == 0x0000C4). */
     if (reason == 1 && m->ldr && !(m->builtin && strcasecmp(m->name, "ntdll.dll") == 0))
@@ -1168,10 +1180,8 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         return false;
     live.assign(set.size(), 0);
     /* a DLL the cycle alone holds goes with it, and that one's count can change without the lock: not from here on */
-    tt::UnwindUndo ru_undo((void *)nullptr, [](void *p) { if (p) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }, /*at_end=*/true);
+    uintptr_t ru_id = tt_loader_refs_unsettled_inc();
     tt_nosuspend_enter();   /* tt_module_hold waits for the end of it */
-    __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-    ru_undo.held((void *)1);
     __atomic_store_n(&collecting_state, 1u, __ATOMIC_SEQ_CST);
     modlist_synchronize();
     for (size_t i = 0; i < set.size(); i++)   /* != rather than >: a count below the inner references is not ours to judge */
@@ -1195,11 +1205,7 @@ static bool collect_cycle(tt_module *m)   /* -> something was unloaded */
         if (unit.size() > 1) reverse_init_order(unit);
         unload_unit(unit.data(), unit.size());
     }
-    {
-        tt::NoStop ns;
-        ru_undo.end();
-        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-    }
+    tt_loader_refs_unsettled_dec(ru_id);
     return !unit.empty();
 }
 /* a reference given back by FreeLibrary, an unload or a snapshot: the module goes at 0, or with the cycle that alone still holds it */
@@ -1290,21 +1296,17 @@ bool tt_loader::release_module(tt_module *m)
                 detach_call dc = { ep, (HMODULE)m->base };
                 DWORD code = 0;
                 bool ok;
+                bool callout_bumped = tl_loader_callout_depth.inc();
+                uintptr_t saved_ru = tt_loader_active_ru_id;
                 {
-                    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
-                    bool callout_bumped = tl_loader_callout_depth.inc();
-                    if (callout_bumped) callout_undo.held((void *)1);
-                    {
-                        tt::AppCall app;
-                        ok = tt_seh_guard([](void *p) {
-                            auto *c = (detach_call *)p;
-                            ((BOOL (WINAPI *)(HMODULE, DWORD, void *))c->fn)(c->h, 0 /* DLL_PROCESS_DETACH */, nullptr);
-                        }, &dc, nullptr, nullptr, &code);
-                    }
-                    callout_undo.back();
-                    callout_undo.end();
-                    if (callout_bumped) tl_loader_callout_depth.dec();
+                    tt::AppCall app;
+                    ok = tt_seh_guard([](void *p) {
+                        auto *c = (detach_call *)p;
+                        ((BOOL (WINAPI *)(HMODULE, DWORD, void *))c->fn)(c->h, 0 /* DLL_PROCESS_DETACH */, nullptr);
+                    }, &dc, nullptr, nullptr, &code);
                 }
+                tt_loader_active_ru_id = saved_ru;
+                if (callout_bumped) tl_loader_callout_depth.dec();
                 if (!ok)
                     tt_log("%s: exception %08x in hooked builtin DllMain(DLL_PROCESS_DETACH)\n", m->name, (unsigned)code);
             }
@@ -1493,7 +1495,9 @@ void tt_module_free(HMODULE h)
 bool tt_loader::refs_left;
 WINAPI __attribute__((noinline, cold)) void tt_loader::refs_left_go(void)
 {
+    if (tt_nosuspend != 0 || tt_loader_cm.owned_by_self()) return;
     while (__atomic_load_n(&refs_left, __ATOMIC_SEQ_CST)) {
+        tt::LoaderUnwindGuard ldr_guard;
         tt::UnwindUndo lk_u(nullptr, tt_loader_unlock_unwind, /*at_end=*/true);
         bool got = false;
         {
@@ -1501,12 +1505,14 @@ WINAPI __attribute__((noinline, cold)) void tt_loader::refs_left_go(void)
             if ((got = tt::loader_trylock())) lk_u.held(&tt_loader_cm);
         }
         if (!got) break;
+        ldr_guard.enter_ru();
         const bool inside = tt_loader_cm.self_depth() > 1;   /* (a DllMain that loads or frees: after the outermost one) */
         if (!inside) {
             __atomic_store_n(&refs_left, false, __ATOMIC_SEQ_CST);
             unload_freed_in_load();
             for (tt_module *x = tt_modules; x; ) x = collect_cycle(x) ? tt_modules : x->next;
         }
+        ldr_guard.leave_ru();
         {
             tt::NoStop ns;
             lk_u.end();
@@ -2453,14 +2459,42 @@ static __attribute__((noinline)) FARPROC manual_pe_get_proc_address(HMODULE h, L
          * LoadLibrary, so its DllMain and TLS callbacks run (the manual image cannot own that one reference). Under the
          * (recursive) loader lock: two threads' first lookups load it once, and a native target stays pinned against a
          * concurrent FreeLibrary, as gpa_slow */
-        tt::LoaderUnwindLock l;
-        DWORD le = tt_get_last_error();
-        HMODULE th = u8_GetModuleHandle(dll.c_str());
-        if (!th) { tt_set_last_error(le); th = u8_LoadLibrary(dll.c_str()); }
-        if (!th) return NULL;
-        tt_module *tm = tt::find_module_by_addr_locked(th);
-        if (!tm) return NULL;
-        return (FARPROC)(ord ? tt_get_proc_address(tm, NULL, ord) : tt_get_proc_address(tm, sym, 0));
+        tt::UnwindUndo exp_u((void *)nullptr, [](void *p) { if (p) tt_loader_swap_explicit_path((const char *)p); });
+        FARPROC fp = NULL;
+        {
+            tt::LoaderUnwindLock l;
+            DWORD le = tt_get_last_error();
+            HMODULE th = u8_GetModuleHandle(dll.c_str());
+            tt_module *tm = th ? tt::find_module_by_addr_locked(th) : nullptr;
+            if (!tm) {
+                tt_set_last_error(le);
+                DWORD err = 0;
+                tm = tt_load_library_impl(dll.c_str(), &err, nullptr, false);
+                if (!tm) return NULL;
+                if (!tm->builtin) {
+                    const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+                    if (prev_exp) exp_u.held((void *)prev_exp);
+                    tt_process_attach_module(tm);
+                    exp_u.end();
+                    if (prev_exp) tt_loader_swap_explicit_path(prev_exp);
+                    if (tm->init_failed) {
+                        if (tm->refcount > 0) tt_free_library((HMODULE)tm->base);
+                        else unload_freed_in_load();
+                        return NULL;
+                    }
+                    if (__builtin_expect(freed_in_load, 0)) unload_freed_in_load();
+                } else if (__builtin_expect(tm->nfwd_deps && __atomic_load_n(&forwarder_unattached, __ATOMIC_ACQUIRE), 0)) {
+                    const char *prev_exp = tt_loader_swap_explicit_path(nullptr);
+                    if (prev_exp) exp_u.held((void *)prev_exp);
+                    tt_process_attach_module(tm);
+                    exp_u.end();
+                    if (prev_exp) tt_loader_swap_explicit_path(prev_exp);
+                }
+            }
+            fp = (FARPROC)(ord ? tt_get_proc_address(tm, NULL, ord) : tt_get_proc_address(tm, sym, 0));
+        }
+        refs_left_check();
+        return fp;
     }
     if (f_rva >= img_size) return NULL;
     return (FARPROC)(base + f_rva);
@@ -3732,22 +3766,22 @@ static inline bool res_rva_to_off(const uint8_t *base, size_t size, uint32_t rva
 { return tt_pe_res_rva_to_off(base, size, rva, need, off_out); }
 static inline RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
 { uint32_t k = 0; RES_DIR *d = tt_pe_res_dir_at(c, off, &k); if (d) *n = (int)k; return d; }
-/* Fault-safe check for a caller-supplied LPCSTR resource ID before passing to tt_acp2w. */
-static bool res_astr_readable(LPCSTR s)
+/* Fault-safe snapshot + ACP->UTF-16 conversion for a caller-supplied LPCSTR resource ID. */
+static WCHAR *res_id_w(LPCSTR id, bool *faulted, bool *oom = nullptr)
 {
-    uintptr_t a = (uintptr_t)s;
-    for (size_t done = 0; done <= 0xFFFF; ) {
-        size_t chunk = 4096 - (a & 4095);
-        if (!tt_mem_readable((const void *)a, 1)) return false;
-        const char *p = (const char *)a;
-        for (size_t i = 0; i < chunk; i++) {
-            if (!p[i]) return true;
-            if (++done > 0xFFFF) return false;
-        }
-        a += chunk;
+    if (!((uintptr_t)id >> 16)) return (WCHAR *)id;
+    std::string snap;
+    bool o = false;
+    if (!tt_peek_guest_astr(id, snap, false, &o)) {
+        if (o) { if (oom) *oom = true; }
+        else *faulted = true;
+        return NULL;
     }
-    return false;
+    WCHAR *w = tt_acp2w(snap.c_str(), -1);
+    if (!w && oom) *oom = true;
+    return w;
 }
+static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
 static inline RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *faulted = nullptr)
 { return tt_pe_res_find(c, dir_off, id, faulted); }
 /* the image base of a module or datafile handle and its size */
@@ -4064,21 +4098,21 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
 }
 static WINAPI HANDLE tt_FindResourceExA(HMODULE h, LPCSTR type, LPCSTR name, WORD lang)
 {
-    if (((uintptr_t)name >> 16 && !res_astr_readable(name)) || ((uintptr_t)type >> 16 && !res_astr_readable(type))) {
-        tt_set_last_error(998 /* ERROR_NOACCESS */);
+    bool faulted = false, oom = false;
+    WCHAR *wn = res_id_w(name, &faulted, &oom);
+    if (faulted || oom) {
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
         return NULL;
     }
-    WCHAR *wt = ((uintptr_t)type >> 16) ? tt_acp2w(type, -1) : (WCHAR *)type;
-    WCHAR *wn = ((uintptr_t)name >> 16) ? tt_acp2w(name, -1) : (WCHAR *)name;
-    if ((((uintptr_t)type >> 16) && !wt) || (((uintptr_t)name >> 16) && !wn)) {
-        if ((uintptr_t)type >> 16) free(wt);
-        if ((uintptr_t)name >> 16) free(wn);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    WCHAR *wt = res_id_w(type, &faulted, &oom);
+    if (faulted || oom) {
+        res_id_w_free(name, wn);
+        tt_set_last_error(oom ? ERROR_NOT_ENOUGH_MEMORY : 998 /* ERROR_NOACCESS */);
         return NULL;
     }
     HANDLE r = tt_FindResourceExW(h, wt, wn, lang);
-    if ((uintptr_t)type >> 16) free(wt);
-    if ((uintptr_t)name >> 16) free(wn);
+    res_id_w_free(type, wt);
+    res_id_w_free(name, wn);
     return r;
 }
 static WINAPI TT_NOSP HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
@@ -4089,9 +4123,8 @@ static WINAPI TT_NOSP HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* Windows 26100 (oracle p13.res.load_null) */
     uint8_t *base = res_image_ms(h, &size);
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
-    if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     RES_DATA ent = {};
-    memcpy(&ent, res, sizeof ent);
+    if (!tt_peek_copy(&ent, res, sizeof ent)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     bool raw_file = (((uintptr_t)h & 3u) == 1u);
     if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= size) {
         HMODULE real_h = h ? h : peb_image_base();
@@ -4259,13 +4292,6 @@ static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
     heap_free_if_nonnull(a2); heap_free_if_nonnull(a1);
     return r;
 }
-static WCHAR *res_id_w(LPCSTR id, bool *faulted)
-{
-    if (!((uintptr_t)id >> 16)) return (WCHAR *)id;
-    if (!res_astr_readable(id)) { *faulted = true; return NULL; }
-    return tt_acp2w(id, -1);
-}
-static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
 static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p)
 {
     enum_a_ctx c = { fn, p, false, false };
@@ -4344,9 +4370,8 @@ static WINAPI TT_NOSP DWORD tt_SizeofResource(HMODULE h, HANDLE res)
     size_t img_size = 0;
     uint8_t *base = res_image_ms(h, &img_size);
     if (!base) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return 0; }
-    if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     RES_DATA ent = {};
-    memcpy(&ent, res, sizeof ent);
+    if (!tt_peek_copy(&ent, res, sizeof ent)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     bool raw_file = (((uintptr_t)h & 3u) == 1u);
     if ((uintptr_t)res < (uintptr_t)base || (uintptr_t)res - (uintptr_t)base >= img_size) {
         HMODULE real_h = h ? h : peb_image_base();

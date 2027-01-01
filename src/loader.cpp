@@ -8444,12 +8444,7 @@ static void builtin_ref(tt_module *m, bool dependency)
         ldr_sync_refs(m);
         return;
     }
-    tt::UnwindUndo ru_undo((void *)nullptr, [](void *p) { if (p) __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST); }, /*at_end=*/true);
-    {
-        tt::NoStop ns;
-        __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-        ru_undo.held((void *)1);
-    }
+    uintptr_t ru_id = tt_loader_refs_unsettled_inc();
     module_ref(m);
     ldr_sync_refs(m);
     /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
@@ -8460,11 +8455,7 @@ static void builtin_ref(tt_module *m, bool dependency)
     base_name_lower(m->name, lname, sizeof lname, true);
     if (m != __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE)) builtin_load_deps(m, lname);
     builtin_richedit_attach(lname);
-    {
-        tt::NoStop ns;
-        ru_undo.end();
-        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-    }
+    tt_loader_refs_unsettled_dec(ru_id);
 }
 /* The DLLs that Windows loads with the builtin m (builtin_deps), in that order; m holds one reference to each until its own
  * last one goes (builtin_release_deps). A module the program has under such a name serves, as for an import. Loader lock
@@ -9639,84 +9630,8 @@ static bool check_exe_local_redirect(const char *name, bool known, bool from_api
     return file_exists_ci(g_exe_app_dir.c_str(), bn, out, outsz) && is_reg(out);
 }
 
-struct LoadSlowUndo {
-    bool unsettled = false;
-    bool has_cs = false;
-    char *dir = nullptr;
-    const char *prev_dir = nullptr;
-    DWORD prev_flags = 0;
-    NTSTATUS prev_img = 0;
-    LoadSlowUndo *next_retired = nullptr;
-};
-static LoadSlowUndo *g_retired_load_slow_undos = nullptr;
-static void drain_retired_load_slow_undos();
-TT_RETIRE_DRAIN_HOOK(g_load_slow_retire_hook, drain_retired_load_slow_undos);
-static void load_slow_repush(void *p)
-{
-    auto *list = static_cast<LoadSlowUndo *>(p);
-    if (!list) return;
-    LoadSlowUndo *tail = list;
-    while (tail->next_retired) tail = tail->next_retired;
-    LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
-    do { tail->next_retired = h; }
-    while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, list, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_load_slow_retire_hook);
-}
-static void drain_retired_load_slow_undos()
-{
-    if (__builtin_expect(!__atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_ACQUIRE), 1)) return;
-    if (__builtin_expect(tt_nosuspend != 0 || tt_unwind_ending, 0)) {
-        tt_retire_drain_mark(&g_load_slow_retire_hook);
-        return;
-    }
-    tt::UnwindUndo repush(nullptr, load_slow_repush, /*at_end=*/true);
-    LoadSlowUndo *rlist = nullptr;
-    {
-        tt::NoStop ns;
-        rlist = __atomic_exchange_n(&g_retired_load_slow_undos, (LoadSlowUndo *)nullptr, __ATOMIC_ACQ_REL);
-        repush.held(rlist);
-    }
-    while (rlist) {
-        LoadSlowUndo *cur = rlist;
-        {
-            tt::NoStop ns;
-            rlist = cur->next_retired;
-            cur->next_retired = nullptr;
-            repush.held(rlist);
-        }
-        if (cur->has_cs) free(cur->dir);
-        delete cur;
-    }
-    repush.end();
-}
-static void load_slow_seh_undo(void *p)
-{
-    if (!p || tt_unwind_ending) return;
-    auto *s = (LoadSlowUndo *)p;
-    if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
-        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-    if (s->has_cs) {
-        load_dir = s->prev_dir;
-        load_flags = s->prev_flags;
-        image_status = s->prev_img;
-        free(s->dir);
-    }
-    delete s;
-}
-static void load_slow_end_undo(void *p)
-{
-    if (!p || !tt_unwind_ending) return;
-    auto *s = (LoadSlowUndo *)p;
-    if (__atomic_exchange_n(&s->unsettled, false, __ATOMIC_ACQ_REL))
-        __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
-    LoadSlowUndo *h = __atomic_load_n(&g_retired_load_slow_undos, __ATOMIC_RELAXED);
-    do { s->next_retired = h; }
-    while (!__atomic_compare_exchange_n(&g_retired_load_slow_undos, &h, s, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-    tt_retire_drain_mark(&g_load_slow_retire_hook);
-}
-
 static void d3d_without_device(tt_module *m, bool need_mprotect = false);   /* below, at steam_redirect */
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, const tt_load_call_save *call_save, tt::UnwindUndo *keep_locked_undo)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked, bool dependency, [[maybe_unused]] const tt_load_call_save *call_save, tt::UnwindUndo *keep_locked_undo)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -9804,13 +9719,11 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         }
         if (m) { refs_settle(); return m; }
     }
-    drain_retired_load_slow_undos();
-    tt::UnwindUndo slow_undo(nullptr, load_slow_seh_undo);
-    tt::UnwindUndo slow_end(nullptr, load_slow_end_undo, /*at_end=*/true);
     struct LoadLockGuard {
+        tt::LoaderUnwindGuard guard;
         tt::CallEntry entry{ tt_loader_unlock_unwind };
         bool held = true;
-        __attribute__((always_inline)) LoadLockGuard()
+        __attribute__((always_inline)) explicit LoadLockGuard(bool enable_guard) : guard(enable_guard)
         {
             tt_nosuspend_enter();
             if (__builtin_expect(!tt_loader_cm.try_lock(), 0))
@@ -9819,46 +9732,34 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             entry.held(&tt_loader_cm);
             entry.set_region(true);
             entry.mark();
+            guard.enter_ru();
         }
-        void unlock()
+        __attribute__((always_inline)) void unlock()
         {
             if (!held) return;
             held = false;
+            guard.leave_ru();
             entry.pop();
             tt::loader_unlock();
         }
-        void handoff(tt::UnwindUndo *dst)
+        __attribute__((always_inline)) void handoff(tt::UnwindUndo *dst)
         {
             if (!held) return;
             held = false;
             if (dst) dst->held(&tt_loader_cm);
             entry.pop();
         }
-        ~LoadLockGuard()
+        __attribute__((always_inline)) ~LoadLockGuard()
         {
             if (!held) return;
             held = false;
+            guard.leave_ru();
             entry.pop();
             tt::loader_unlock();
         }
-    } lk_guard;
-    auto *su = new (std::nothrow) LoadSlowUndo{};
-    if (!su) { lk_guard.unlock(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-    if (call_save) {
-        su->has_cs = true;
-        su->dir = call_save->dir;
-        su->prev_dir = call_save->prev_dir;
-        su->prev_flags = call_save->prev_flags;
-        su->prev_img = call_save->prev_img;
-    }
-    slow_undo.held(su);
-    slow_end.held(su);
-    struct SlowUndoFree {
-        LoadSlowUndo *su;
-        tt::UnwindUndo &u;
-        tt::UnwindUndo &u_end;
-        ~SlowUndoFree() { { tt::NoStop ns; u_end.end(); u.end(); } delete su; }
-    } su_guard{ su, slow_undo, slow_end };
+    } lk_guard(!keep_locked);
+    uintptr_t nb_ru_id = 0;
+    bool nb_unsettled = false;
     if (keep_locked) *keep_locked = true;
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
@@ -10227,11 +10128,8 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
         if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
-            {
-                tt::NoStop ns;
-                __atomic_add_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);   /* until new_builtin's DLLs are complete, below */
-                __atomic_store_n(&su->unsettled, true, __ATOMIC_RELEASE);
-            }
+            nb_ru_id = tt_loader_refs_unsettled_inc();   /* until new_builtin's DLLs are complete, below */
+            nb_unsettled = true;
             m = builtin_module(blname, ags_file, dependency);
             bool had_ags = ags_file != nullptr;
             free(ags_file);
@@ -10267,10 +10165,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
          * ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         else if (!strcmp(lname, "gdi32")) ensure_fwd_target("win32u");
     }
-    if (new_builtin) {
-        tt::NoStop ns;
-        if (__atomic_exchange_n(&su->unsettled, false, __ATOMIC_ACQ_REL))
-            __atomic_sub_fetch(&refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    if (nb_unsettled) {
+        nb_unsettled = false;
+        tt_loader_refs_unsettled_dec(nb_ru_id);
     }
     if (keep_locked && m && !m->builtin) lk_guard.handoff(keep_locked_undo);
     else lk_guard.unlock();
@@ -10402,21 +10299,14 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             return NULL;
         }
     }
-    fwd_visit cur{ t, name, ordinal, nullptr };
-    tt::UnwindUndo fwd_u([&]() -> void * { cur.prev = fwd_visited.get(); return const_cast<fwd_visit *>(cur.prev); },
-                         [](void *p) { fwd_visited.set(static_cast<const fwd_visit *>(p)); }, false, true);
-    if (!fwd_visited.set(&cur)) { fwd_u.end(); return NULL; }
-    tt_module *prev = nullptr;
-    tt::UnwindUndo owner_u([&]() -> void * { prev = fwd_owner.get(); return prev; },
-                           [](void *p) { fwd_owner.set(static_cast<tt_module *>(p)); }, false, true);
+    const fwd_visit *prev_v = fwd_visited.get();
+    fwd_visit cur{ t, name, ordinal, prev_v };
+    if (!fwd_visited.set(&cur)) return NULL;
+    tt_module *prev = fwd_owner.get();
     fwd_owner.set(owner);
     void *r = find_export(t, name, ordinal, depth + 1);
-    owner_u.back();
-    owner_u.end();
     fwd_owner.set(prev);
-    fwd_u.back();
-    fwd_u.end();
-    fwd_visited.set(cur.prev);
+    fwd_visited.set(prev_v);
     return r;
 }
 static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
@@ -12272,6 +12162,8 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
         if (name && comctl32_v6_only_name(name)) return NULL;
         if (!name && comctl32_v6_only_ord(ordinal)) return NULL;
     }
+    tt::LoaderUnwindGuard ldr_guard;
+    ldr_guard.enter_ru();
     FwdAttachGuard fwd_guard;
     void *p = find_export(m, name, ordinal, 0, true);
     if (!fwd_guard.attach()) return NULL;   /* a forwarder loaded its target: DllMain failed */
@@ -13135,17 +13027,15 @@ BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
     dllmain_call c = { tt_module_entry(m), m, reason, reserved, TRUE };
     if (!c.ep) return TRUE;
     OwnContext own(m);
-    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
     bool callout_bumped = tl_loader_callout_depth.inc();
-    if (callout_bumped) callout_undo.held((void *)1);
+    uintptr_t saved_ru = tt_loader_active_ru_id;
     DWORD code = 0;
     bool ok;
     {
         tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
         ok = tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code);
     }
-    callout_undo.back();
-    callout_undo.end();
+    tt_loader_active_ru_id = saved_ru;
     if (callout_bumped) tl_loader_callout_depth.dec();
     if (!ok) {
         tt_log("%s: exception %08x in DllMain(%s)\n", m->name, (unsigned)code, reason_name(reason));
@@ -13168,9 +13058,8 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     void *cbs = tls_callbacks(m);
     if (!cbs) return;
     OwnContext own(m);
-    tt::UnwindUndo callout_undo((void *)nullptr, loader_callout_dec_undo);
     bool callout_bumped = tl_loader_callout_depth.inc();
-    if (callout_bumped) callout_undo.held((void *)1);
+    uintptr_t saved_ru = tt_loader_active_ru_id;
     tls_call c = { m, reason, cbs };
     DWORD code = 0;
     bool ok;
@@ -13178,8 +13067,7 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
         tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
         ok = tt_seh_guard(tls_callbacks_run, &c, nullptr, nullptr, &code);
     }
-    callout_undo.back();
-    callout_undo.end();
+    tt_loader_active_ru_id = saved_ru;
     if (callout_bumped) tl_loader_callout_depth.dec();
     if (!ok)   /* as Windows: the module's remaining callbacks are skipped */
         tt_log("%s: exception %08x in a TLS callback (%s)\n", m->name, (unsigned)code, reason_name(reason));
@@ -13215,14 +13103,15 @@ static void tls_callbacks_run(void *p)
  * ProcessAttachFailed and gets DLL_PROCESS_DETACH when the failed load unloads it, in the unload's order: after the
  * dependencies of the same load that attached before it (Windows 11: fail_dep.dm0, then fail_init.dm0; bug: at once,
  * before them). It counts as not attached (no thread calls) and LoadLibrary fails with ERROR_DLL_INIT_FAILED. */
-struct tls_attaching_frame { tt_module *m; tls_attaching_frame *prev; uint32_t owners; };
+struct tls_attaching_frame { tt_module *m; void *base; tls_attaching_frame *prev; uintptr_t seq; };
+struct alignas(alignof(void *)) tls_notif_snap { tls_notif_snap *prev; uintptr_t seq; };
+static_assert(alignof(tls_notif_snap) >= alignof(void *) && sizeof(tls_notif_snap) % alignof(void *) == 0, "tls_notif_snap alignment");
 struct tls_snap_frame { std::vector<tt_module *> snap; unsigned rel0 = 0; bool released = false; tls_snap_frame *prev = NULL; uint32_t owners = 2u; };
 static __thread tls_attaching_frame *tl_attaching_top = NULL;
+static __thread tls_notif_snap *tl_notif_snap_top = NULL;
+static __thread uintptr_t tl_loader_seq = 0;
 static __thread tls_snap_frame *tl_snap_top = NULL;
-static inline void put_attaching_frame(tls_attaching_frame *f)
-{
-    if (f && __atomic_sub_fetch(&f->owners, 1u, __ATOMIC_ACQ_REL) == 0) delete f;
-}
+__thread uintptr_t tt_loader_active_ru_id = 0;
 static inline void put_snap_frame(tls_snap_frame *f)
 {
     if (f && __atomic_sub_fetch(&f->owners, 1u, __ATOMIC_ACQ_REL) == 0) delete f;
@@ -13238,14 +13127,94 @@ static bool unlink_attaching_frame(tls_attaching_frame *target)
     }
     return false;
 }
-static void undo_attaching_frame(void *p)
+extern "C" void *tt_loader_callout_save(void) { return (void *)(uintptr_t)tt_loader::tl_loader_callout_depth.get(); }
+extern "C" void tt_loader_callout_undo(void *p) { tt_loader::tl_loader_callout_depth.set((int)(uintptr_t)p); }
+extern "C" void *tt_loader_frames_save(void) { return (void *)tl_loader_seq; }
+extern "C" void tt_loader_frames_undo(void *p)
 {
-    tls_attaching_frame *target = (tls_attaching_frame *)p;
-    if (!target) return;
-    tt_module *m = __atomic_exchange_n(&target->m, (tt_module *)nullptr, __ATOMIC_ACQ_REL);
-    if (m) m->attaching = false;
-    if (unlink_attaching_frame(target)) put_attaching_frame(target);
-    put_attaching_frame(target);
+    const uintptr_t stop_seq = (uintptr_t)p;
+    while (tl_notif_snap_top && (intptr_t)(tl_notif_snap_top->seq - stop_seq) > 0) {
+        tls_notif_snap *ns = tl_notif_snap_top;
+        tl_notif_snap_top = ns->prev;
+        free(ns);
+    }
+    if (tl_attaching_top && (intptr_t)(tl_attaching_top->seq - stop_seq) > 0) {
+        tt::LoaderScopedLock lk;
+        while (tl_attaching_top && (intptr_t)(tl_attaching_top->seq - stop_seq) > 0) {
+            tls_attaching_frame *af = tl_attaching_top;
+            tl_attaching_top = af->prev;
+            if (af->m && tt::find_module_by_addr_locked(af->base) == af->m)
+                af->m->attaching = false;
+            delete af;
+        }
+    }
+}
+extern "C" void *tt_loader_fwd_visited_save(void) { return const_cast<fwd_visit *>(fwd_visited.get()); }
+extern "C" void tt_loader_fwd_visited_undo(void *p) { fwd_visited.set(static_cast<const fwd_visit *>(p)); }
+extern "C" void *tt_loader_fwd_owner_save(void) { return fwd_owner.get(); }
+extern "C" void tt_loader_fwd_owner_undo(void *p) { fwd_owner.set(static_cast<tt_module *>(p)); }
+extern "C" void tt_loader_refs_unsettled_undo(void *p)
+{
+    if (uintptr_t n = (uintptr_t)p)
+        __atomic_sub_fetch(&tt_loader::refs_unsettled, (int)n, __ATOMIC_SEQ_CST);
+}
+extern "C" uintptr_t tt_loader_refs_unsettled_inc(void)
+{
+    tt::NoStop ns;
+    __atomic_add_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);
+    uintptr_t id = tt_loader_active_ru_id;
+    if (id) {
+        for (auto *t = tt_undos.top; t-- != tt_undos.e; ) {
+            if (t->self == id && t->undo == tt_loader_refs_unsettled_undo) {
+                t->obj = (void *)((uintptr_t)t->obj + 1u);
+                return id;
+            }
+        }
+    }
+    for (auto *t = tt_undos.top; t-- != tt_undos.e; ) {
+        if (t->undo == tt_loader_refs_unsettled_undo) {
+            t->obj = (void *)((uintptr_t)t->obj + 1u);
+            return t->self;
+        }
+    }
+    return 0;
+}
+extern "C" void tt_loader_refs_unsettled_dec(uintptr_t id)
+{
+    tt::NoStop ns;
+    if (id) {
+        for (auto *t = tt_undos.top; t-- != tt_undos.e; ) {
+            if (t->self == id && t->undo == tt_loader_refs_unsettled_undo) {
+                uintptr_t n = (uintptr_t)t->obj;
+                if (n) t->obj = (void *)(n - 1u);
+                break;
+            }
+        }
+    }
+    __atomic_sub_fetch(&tt_loader::refs_unsettled, 1, __ATOMIC_SEQ_CST);
+}
+extern "C" void *tt_loader_notif_snap_alloc(size_t payload_bytes)
+{
+    size_t total = 0;
+    if (!tt::checked_add(sizeof(tls_notif_snap), payload_bytes, &total)) return nullptr;
+    auto *node = (tls_notif_snap *)malloc(total);
+    if (!node) return nullptr;
+    node->prev = tl_notif_snap_top;
+    node->seq = ++tl_loader_seq;
+    tl_notif_snap_top = node;
+    return (void *)(node + 1);
+}
+extern "C" void tt_loader_notif_snap_free(void *payload)
+{
+    if (!payload) return;
+    tls_notif_snap *node = (tls_notif_snap *)payload - 1;
+    for (tls_notif_snap **pp = &tl_notif_snap_top; *pp; pp = &(*pp)->prev) {
+        if (*pp == node) {
+            *pp = node->prev;
+            break;
+        }
+    }
+    free(node);
 }
 static bool unlink_snap_frame(tls_snap_frame *target)
 {
@@ -13294,19 +13263,12 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         return deps_ok;
     }
     m->attaching = true;
-    tt::UnwindUndo af_undo((void *)nullptr, undo_attaching_frame);
-    tls_attaching_frame *af = new (std::nothrow) tls_attaching_frame{ m, tl_attaching_top, 2u };
-    if (af) {
-        tl_attaching_top = af;
-        af_undo.held(af);
-    }
+    tls_attaching_frame *af = new (std::nothrow) tls_attaching_frame{ m, m->base, tl_attaching_top, ++tl_loader_seq };
+    if (af) tl_attaching_top = af;
     auto pop_af = [&]() {
-        af_undo.back();
-        af_undo.end();
         if (af) {
-            __atomic_store_n(&af->m, (tt_module *)nullptr, __ATOMIC_RELEASE);
-            if (unlink_attaching_frame(af)) put_attaching_frame(af);
-            put_attaching_frame(af);
+            unlink_attaching_frame(af);
+            delete af;
             af = nullptr;
         }
     };
@@ -13438,15 +13400,20 @@ void tt_loader_reset_abandoned_lock(void)
 void tt_loader_unlock_for_thread_exit(void)
 {
     tl_loader_callout_depth.set(0);
+    tt_loader_active_ru_id = 0;
+    while (tls_notif_snap *ns = tl_notif_snap_top) {
+        tl_notif_snap_top = ns->prev;
+        free(ns);
+    }
     bool owns_lock = tt_loader_cm.owned_by_self();
     if (!owns_lock && !tl_attaching_top && !tl_snap_top) return;
     if (!owns_lock) tt::loader_lock();
     tt_actctx_thread_ends();
     while (tls_attaching_frame *af = tl_attaching_top) {
         tl_attaching_top = af->prev;
-        tt_module *m = __atomic_exchange_n(&af->m, (tt_module *)nullptr, __ATOMIC_ACQ_REL);
-        if (m) m->attaching = false;
-        put_attaching_frame(af);
+        if (af->m && tt::find_module_by_addr_locked(af->base) == af->m)
+            af->m->attaching = false;
+        delete af;
     }
     while (tls_snap_frame *sf = tl_snap_top) {
         tl_snap_top = sf->prev;
@@ -13558,7 +13525,7 @@ void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loa
 [[gnu::noinline]] void tt_process_attach_module(tt_module *m)
 {
     if (!m) return;
-    tt_undo_left();
+    if (tt_nosuspend == 0) tt_undo_left();
     tt::LoaderUnwindLock lk;
     loader_mirror_enter();
     {
@@ -13645,7 +13612,6 @@ static void process_attach_hooked_qip_run(void *)
                 }
         }
         loader_mirror_leave();
-        sf_undo.back();
         sf_undo.end();
         if (sf) {
             release_snap_frame_once(sf);
@@ -13780,7 +13746,6 @@ static size_t ldr_walk_cap_locked()
             }
         }
         loader_mirror_leave();
-        sf_undo.back();
         sf_undo.end();
         if (sf) {
             release_snap_frame_once(sf);
@@ -13868,7 +13833,9 @@ void tt_loader_process_detach(void)
  * program (it cannot start without it), so a missing framework may be installed now, bounded (review 73b M2) */
 tt_module *tt_load_library_at_start(const char *name, DWORD *err)
 {
+    tt::LoaderUnwindGuard ldr_guard;
     tt::LoaderScopedLock l;   /* recursive; the flag is read under it */
+    ldr_guard.enter_ru();
     loading_exe_imports = true;
     tt_module *m = tt_load_library(name, err);
     loading_exe_imports = false;

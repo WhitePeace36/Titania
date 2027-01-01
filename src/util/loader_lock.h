@@ -2,12 +2,27 @@
  * on cross-thread DeleteFiber and OS-thread sibling-fiber reentrancy). */
 #pragma once
 #include "unwind_lock.h"
+#include "unwind_undo.h"
 #include <sys/syscall.h>
 #include <unistd.h>
 
 extern tt::CallMutex tt_loader_cm;
 extern pid_t tt_loader_owner_tid;
 extern "C" void tt_loader_unlock_unwind(void *v);   /* loader.cpp: single external address for tt_regions_undone() */
+extern "C" void *tt_loader_callout_save(void);
+extern "C" void tt_loader_callout_undo(void *p);
+extern "C" void *tt_loader_frames_save(void);
+extern "C" void tt_loader_frames_undo(void *p);
+extern "C" void *tt_loader_fwd_visited_save(void);
+extern "C" void tt_loader_fwd_visited_undo(void *p);
+extern "C" void *tt_loader_fwd_owner_save(void);
+extern "C" void tt_loader_fwd_owner_undo(void *p);
+extern "C" void tt_loader_refs_unsettled_undo(void *p);
+extern "C" uintptr_t tt_loader_refs_unsettled_inc(void);
+extern "C" void tt_loader_refs_unsettled_dec(uintptr_t id);
+extern "C" void *tt_loader_notif_snap_alloc(size_t payload_bytes);
+extern "C" void tt_loader_notif_snap_free(void *payload);
+extern __thread uintptr_t tt_loader_active_ru_id;
 
 namespace tt {
 
@@ -131,11 +146,94 @@ struct LoaderScopedLock {
     LoaderScopedLock &operator=(const LoaderScopedLock &) = delete;
 };
 
+/* Hoisted outer unwind guard for loader callouts/attaching/forwarders/refs_unsettled: activates only
+ * when tt_nosuspend == 0 (strictly before acquiring tt_loader_cm + tt_nosuspend and destroyed strictly
+ * after releasing them), so no UnwindUndo ctor/.back()/dtor ever runs under tt_loader_cm + tt_nosuspend >= 1. */
+struct LoaderUnwindSlot {
+    union { UnwindUndo u; };
+    bool live = false;
+    __attribute__((always_inline)) LoaderUnwindSlot() noexcept {}
+    __attribute__((always_inline)) ~LoaderUnwindSlot() noexcept { reset(); }
+    template <class Obj> __attribute__((always_inline)) void emplace(Obj get, void (*undo)(void *), bool at_end = false)
+    {
+        new (&u) UnwindUndo(get, undo, at_end);
+        live = true;
+    }
+    __attribute__((always_inline)) void reset() noexcept
+    {
+        if (live) {
+            live = false;
+            u.~UnwindUndo();
+        }
+    }
+    LoaderUnwindSlot(const LoaderUnwindSlot &) = delete;
+    LoaderUnwindSlot &operator=(const LoaderUnwindSlot &) = delete;
+};
+
+struct LoaderUnwindGuard {
+    LoaderUnwindSlot u_callout_;
+    LoaderUnwindSlot u_frames_;
+    LoaderUnwindSlot u_fwd_v_;
+    LoaderUnwindSlot u_fwd_o_;
+    LoaderUnwindSlot u_ru_;
+    void *saved_callout_ = nullptr;
+    void *saved_frames_ = nullptr;
+    void *saved_fwd_v_ = nullptr;
+    void *saved_fwd_o_ = nullptr;
+    uintptr_t prev_ru_id_ = 0;
+    bool active_ = false;
+    bool ru_entered_ = false;
+    __attribute__((always_inline)) explicit LoaderUnwindGuard(bool enable = true)
+    {
+        if (!enable || tt_nosuspend != 0) return;
+        active_ = true;
+        u_callout_.emplace([this]() -> void * { return (saved_callout_ = tt_loader_callout_save()); }, tt_loader_callout_undo);
+        u_frames_.emplace([this]() -> void * { return (saved_frames_ = tt_loader_frames_save()); }, tt_loader_frames_undo);
+        u_fwd_v_.emplace([this]() -> void * { return (saved_fwd_v_ = tt_loader_fwd_visited_save()); }, tt_loader_fwd_visited_undo);
+        u_fwd_o_.emplace([this]() -> void * { return (saved_fwd_o_ = tt_loader_fwd_owner_save()); }, tt_loader_fwd_owner_undo);
+        u_ru_.emplace((void *)nullptr, tt_loader_refs_unsettled_undo, /*at_end=*/true);
+    }
+    __attribute__((always_inline)) void enter_ru()
+    {
+        if (!active_ || ru_entered_) return;
+        ru_entered_ = true;
+        prev_ru_id_ = tt_loader_active_ru_id;
+        tt_loader_active_ru_id = (uintptr_t)&u_ru_.u;
+    }
+    __attribute__((always_inline)) void leave_ru()
+    {
+        if (!ru_entered_) return;
+        ru_entered_ = false;
+        tt_loader_active_ru_id = prev_ru_id_;
+    }
+    __attribute__((always_inline)) ~LoaderUnwindGuard()
+    {
+        if (ru_entered_) leave_ru();
+        if (!active_) return;
+        active_ = false;
+        bool stale = (tt_undos.top[-1].self != (uintptr_t)&u_ru_.u);
+        u_ru_.reset();
+        u_fwd_o_.reset();
+        u_fwd_v_.reset();
+        u_frames_.reset();
+        u_callout_.reset();
+        if (__builtin_expect(stale, 0)) {
+            tt_loader_fwd_owner_undo(saved_fwd_o_);
+            tt_loader_fwd_visited_undo(saved_fwd_v_);
+            tt_loader_frames_undo(saved_frames_);
+            tt_loader_callout_undo(saved_callout_);
+        }
+    }
+    LoaderUnwindGuard(const LoaderUnwindGuard &) = delete;
+    LoaderUnwindGuard &operator=(const LoaderUnwindGuard &) = delete;
+};
+
 /* Loader critical section spanning guest callbacks (DllMain/LdrEnumerateLoadedModules): holds tt_nosuspend
  * across host code (guest callbacks use tt::AppCall) with finish=false unwind entry. */
 struct LoaderUnwindLock {
+    LoaderUnwindGuard guard;
     CallEntry entry;
-    __attribute__((always_inline)) LoaderUnwindLock() : entry(tt_loader_unlock_unwind)
+    __attribute__((always_inline)) LoaderUnwindLock() : guard(true), entry(tt_loader_unlock_unwind)
     {
         tt_nosuspend_enter();
         if (__builtin_expect(!tt_loader_cm.try_lock(), 0))
@@ -143,9 +241,11 @@ struct LoaderUnwindLock {
         loader_note_tid();
         entry.held(&tt_loader_cm);
         entry.set_region(true);
+        guard.enter_ru();
     }
     __attribute__((always_inline)) ~LoaderUnwindLock()
     {
+        guard.leave_ru();
         entry.pop();
         loader_unlock();
     }

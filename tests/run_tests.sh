@@ -11364,6 +11364,7 @@ finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P31_1440 OK")
 '
+run "test_h83_p0_dlk2_1440 (Bug Hunt 83 P0: hoisted loader UnwindUndo guards, nested callout/forwarder/cycle unwinds, FindResourceExA & LoadResource/SizeofResource AV hardening)" "TEST_H83_P0_DLK2_1440 OK" env TITANIA_STRICT=1 ../titania test_h83_p0_dlk2_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
