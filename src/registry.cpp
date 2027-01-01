@@ -529,7 +529,7 @@ struct RegRwLock {
             futex_wake_all(st);
         reg_nosuspend_leave_ms();
     }
-    [[gnu::noinline]] WINAPI void wrlock()
+    [[gnu::noinline]] void wrlock()
     {
         if (__builtin_expect(__atomic_load_n(&late_readers, __ATOMIC_ACQUIRE) != 0u, 0))
             let_late_readers();
@@ -570,7 +570,7 @@ struct RegRwLock {
         }
         return true;
     }
-    [[gnu::noinline]] WINAPI void wrunlock()
+    [[gnu::noinline]] void wrunlock()
     {
         for (uint32_t i = N_STRIPES; i-- > 0;) {
             uint32_t *st = &stripes[i].state;
@@ -580,6 +580,8 @@ struct RegRwLock {
         }
         pthread_mutex_unlock(&wr_mu);
     }
+    [[gnu::noinline, gnu::cold]] WINAPI void wrlock_ms() { wrlock(); }
+    [[gnu::noinline, gnu::cold]] WINAPI void wrunlock_ms() { wrunlock(); }
 };
 
 const off_t COMPACT_AT = 1 << 20;   /* a log this large, and as large as the snapshot, is folded into it */
@@ -750,7 +752,7 @@ struct RegRdLock {
         if (!locked) return;
         if (wr && __builtin_expect(__atomic_load_n(&deferred_free_n, __ATOMIC_ACQUIRE), 0)) drain_deferred_free();
         locked = false;
-        if (wr) reg.lock.wrunlock();
+        if (wr) reg.lock.wrunlock_ms();
         else reg.lock.rdunlock(stripe);
         if (has_undo_) {
             has_undo_ = false;
@@ -769,7 +771,7 @@ struct RegRdLock {
         if (wr) return;
         RegDropGuard dg;
         reg.lock.rdunlock(stripe);
-        reg.lock.wrlock();
+        reg.lock.wrlock_ms();
         wr = true;
     }
     RegRdLock(const RegRdLock &) = delete;
@@ -2681,7 +2683,22 @@ void map_gen(bool take_session_lock = true)
 #endif
         return mmap(a, n, p, f, mfd, o);
     };
-    void *m = already ? (void *)reg.gen : (tt_fd_fill(fd, 4096) ? gen_mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED);
+    void *m = (void *)reg.gen;
+    if (!already) {
+        if (!tt_fd_fill(fd, 4096)) {
+            m = MAP_FAILED;
+        } else {
+            /* H82-DLK-06 #6: map via a separate un-flocked OFD so vma->vm_file never pins
+             * reg.gen_fd's flock(LOCK_SH) past exit_files() (mmput_async_fn / delayed_fput). */
+            char pbuf[40];
+            snprintf(pbuf, sizeof pbuf, "/proc/self/fd/%d", fd);
+            int mfd = (int)TEMP_FAILURE_RETRY(open(pbuf, O_RDWR | O_CLOEXEC));
+            m = gen_mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd >= 0 ? mfd : fd, 0);
+            int map_err = m == MAP_FAILED ? errno : 0;
+            if (mfd >= 0) close(mfd);
+            if (m == MAP_FAILED) errno = map_err;
+        }
+    }
     if (m == MAP_FAILED) { close(fd); return; }
     /* REGSP-1: user-session processes hold LOCK_SH on registry.gen once the registry is loaded so exiting
      * processes know whether another registry-using user process is still alive in the prefix (service hosts

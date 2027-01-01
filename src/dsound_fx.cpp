@@ -1648,12 +1648,7 @@ public:
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
             memcpy(w, &self->core.p, sizeof(P));   /* caller holds dmo.st.pm */
         };
-        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) WINAPI -> HRESULT {
-            auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
-            P p;
-            memcpy(&p, w, sizeof p);
-            return self->apply(&p);   /* caller holds dmo.st.pm */
-        };
+        dmo.st.set = dmo_set;
         dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) -> bool { return static_cast<Core *>(c)->flush(r, ch); };
         dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
@@ -1681,6 +1676,13 @@ public:
         HRESULT hr = dmo.answer(*pid, this->outer(), out);
         if (hr != E_NOINTERFACE) return hr;
         return this->qi(*pid, out, { iid });
+    }
+    static HRESULT WINAPI TT_NOSP dmo_set(tt::IUnknown *o, const uint32_t *w)
+    {
+        auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
+        P p;
+        memcpy(&p, w, sizeof p);
+        return self->apply(&p);   /* caller holds dmo.st.pm */
     }
     static WINAPI __attribute__((noinline)) void commit_dsp_ms(Core *c, pthread_mutex_t *l, const P *copy)
     {
@@ -1731,11 +1733,7 @@ public:
             auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));
             memcpy(w, &self->core.p, sizeof(DSFXI3DL2Reverb));   /* caller holds dmo.st.pm */
         };
-        dmo.st.set = [](tt::IUnknown *o, const uint32_t *w) WINAPI -> HRESULT {
-            DSFXI3DL2Reverb p;
-            memcpy(&p, w, sizeof p);
-            return static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->apply(&p);   /* under dmo.st.pm */
-        };
+        dmo.st.set = dmo_set;
         dmo.st.flush = [](FxCore *c, unsigned r, unsigned ch) -> bool { return static_cast<I3DL2Core *>(c)->flush(r, ch); };
         dmo.st.clone = [](tt::IUnknown *o, tt::IUnknown **out) -> HRESULT {
             auto *self = static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o));
@@ -1765,6 +1763,12 @@ public:
         HRESULT hr = dmo.answer(*pid, outer(), out);
         if (hr != E_NOINTERFACE) return hr;
         return qi(*pid, out, { &IID_IDirectSoundFXI3DL2Reverb });
+    }
+    static HRESULT WINAPI TT_NOSP dmo_set(tt::IUnknown *o, const uint32_t *w)
+    {
+        DSFXI3DL2Reverb p;
+        memcpy(&p, w, sizeof p);
+        return static_cast<I3DL2Obj *>(static_cast<IDirectSoundFXI3DL2Reverb *>(o))->apply(&p);   /* under dmo.st.pm */
     }
     static WINAPI __attribute__((noinline)) void commit_dsp_ms(I3DL2Core *c, pthread_mutex_t *l, const DSFXI3DL2Reverb *copy, int preset)
     {

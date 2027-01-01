@@ -364,7 +364,7 @@ const type_info_ *col_type(const col_t *c)
     return c->type_descriptor;
 #endif
 }
-static WINAPI __attribute__((noinline, cold)) bool checked_vbase_this_pointer(const this_ptr_offsets *off, char *complete, void **out)
+static WINAPI TT_NOSP __attribute__((noinline, cold)) bool checked_vbase_this_pointer(const this_ptr_offsets *off, char *complete, void **out)
 {
     const void *vbt; uint32_t udisp;
     if (!peek_ptr(complete + off->vbase_descr, &vbt)) return false;

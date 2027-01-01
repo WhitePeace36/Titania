@@ -3126,7 +3126,11 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_end_unregister_work_queue_with_
     { tt::AppCall ac; return result->GetStatus(); }
 }
 
-WINAPI __attribute__((noinline)) HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *taskid, LONG priority)
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
+WINAPI TT_NOSP __attribute__((noinline)) HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *taskid, LONG priority)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     if (!mmcss_class || !taskid) return E_INVALIDARG;
@@ -3283,10 +3287,6 @@ WINAPI __attribute__((noinline)) HRESULT tt_rtwq_unregister_platform_events(IRtw
 }
 
 /* ================================================================== rtworkq.dll exports */
-
-#ifndef TT_NOSP
-#define TT_NOSP __attribute__((no_stack_protector))
-#endif
 
 static WINAPI TT_NOSP HRESULT tt_RtwqStartup(void) { return tt_rtwq_startup(); }
 static WINAPI TT_NOSP HRESULT tt_RtwqShutdown(void) { return tt_rtwq_shutdown(); }

@@ -1181,7 +1181,7 @@ static bool xh_peek_seg_tail(xheap *h, xseg *s, xchunk **old_fence_out, xchunk *
     return true;
 }
 /* Extend committed pages of an existing lazily-committed private segment (lock held via *held). */
-static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
+static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held, tt::UnwindUndo *commit_undo = nullptr)
 {
     if (h->fixed || h->is_process || need > (size_t)-1 / 2) return NULL;
 retry:
@@ -1225,24 +1225,24 @@ retry:
             NTSTATUS cst = (NTSTATUS)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
             bool destroyed = false;
             {
-                tt::UnwindUndo undo(nullptr, xh_commit_undo, true);
+                /* H82-DLK-02 #3: commit_undo was constructed in xh_take before h->lock / tt_nosuspend_enter(). */
                 {
                     tt::ScopedLock plk(xh_pin_lock);
                     pin->h = h;
                     pin->next = xh_pins_head;
                     xh_pins_head = pin;
-                    undo.held(pin);
+                    if (commit_undo) commit_undo->held(pin);
                 }
                 tt_nosuspend_leave();
                 if (tt_code_callable((const void *)fn)) {
                     tt::AppCall app;
                     cst = fn((void *)h, &addr, &csz);
                 }
-                undo.back();
+                if (commit_undo) commit_undo->back();
                 tt_nosuspend_enter();
                 {
                     tt::ScopedLock plk(xh_pin_lock);
-                    undo.end();
+                    if (commit_undo) commit_undo->held(nullptr);
                     tt_pin_drop(pin);
                     for (xh_commit_pin **pp = &xh_pins_head; *pp; pp = &(*pp)->next) {
                         if (*pp == pin) { *pp = pin->next; break; }
@@ -1463,7 +1463,7 @@ static xchunk *xh_link_seg(xheap *h, xseg *s)
 }
 static xchunk *xh_fit(xheap *h, unsigned b, size_t need, size_t looks);
 /* the heap grows for a chunk of `need` bytes; its lock is let go meanwhile */
-static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
+static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held, tt::UnwindUndo *commit_undo = nullptr)
 {
     const unsigned had = h->nsegs;
     const uint32_t had_commit = __atomic_load_n(&xh_commit_gen, __ATOMIC_RELAXED);
@@ -1493,7 +1493,7 @@ static xchunk *xh_grow(xheap *h, size_t need, bool *fresh, xh_held &held)
         const unsigned b = xh_bin(need);
         xchunk *c = need < XFAST_MAX ? h->lbin->bins[b] : xh_fit(h, b, need, (size_t)-1);
         if (int nb; !c && (nb = xh_next_bin(h, b + 1)) >= 0) c = h->lbin->bins[nb];
-        if (!c) c = xh_grow_commit(h, need, held);
+        if (!c) c = xh_grow_commit(h, need, held, commit_undo);
         if (held == XH_NONE) { if (s) xh_free_dead(s); return NULL; }
         if (c) {
             if (s) { s->next = h->dead_segs; h->dead_segs = s; }
@@ -1844,7 +1844,16 @@ static void xh_detach_bin_head(xheap *h, unsigned b, xchunk *c)
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
 __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out)
 {
-    if (__builtin_expect(h->commit_routine != nullptr, 0)) tt_undo_left();
+    alignas(tt::UnwindUndo) unsigned char commit_undo_buf[sizeof(tt::UnwindUndo)];
+    tt::UnwindUndo *commit_undo = nullptr;
+    if (__builtin_expect(h->commit_routine != nullptr, 0)) {
+        tt_undo_left();
+        commit_undo = new (commit_undo_buf) tt::UnwindUndo(nullptr, xh_commit_undo, /*at_end=*/true);
+    }
+    struct CommitUndoGuard {
+        tt::UnwindUndo *&u;
+        __attribute__((always_inline)) ~CommitUndoGuard() { if (__builtin_expect(u != nullptr, 0)) u->~UnwindUndo(); }
+    } commit_undo_guard{ commit_undo };
     unsigned b = xh_bin(need);
     xh_held taken = xh_enter(h);
     xchunk *c = NULL;
@@ -1873,9 +1882,9 @@ search:
     if (!c && !one_size) c = xh_fit(h, b, need, (size_t)-1);   /* the heap grows only when none fits */
     if (!c && h->fast_room != h->fast_max) { xh_consolidate(h); goto search; }
     if (!c && xtb_drain(h)) goto search;
-    if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
+    if (!c) { c = xh_grow_commit(h, need, taken, commit_undo); from_bin = XNBINS; }
     if (taken == XH_NONE) return NULL;
-    if (!c) c = xh_grow(h, need, &fresh, taken);
+    if (!c) c = xh_grow(h, need, &fresh, taken, commit_undo);
     if (taken == XH_NONE) return NULL;
     if (!c) { xh_leave(h, taken); return NULL; }
     size_t free_sz = 0;
@@ -1884,7 +1893,7 @@ search:
             xh_detach_bin_head(h, from_bin, c);
             if (++retries <= 64) goto search;
         }
-        c = xh_grow(h, need, &fresh, taken);
+        c = xh_grow(h, need, &fresh, taken, commit_undo);
         if (taken == XH_NONE) return NULL;
         if (!c || !xh_can_take(c, need, &free_sz) || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
@@ -4783,7 +4792,7 @@ static __attribute__((noinline, cold)) void lfh_auto_note(xheap *x, HANDLE h, si
     xheap_mark_lfh(x);
     heap_compat_set(h, 2u);
 }
-static WINAPI __attribute__((noinline)) void *heap_alloc_other(HANDLE h, size_t n, bool zero)
+static __attribute__((noinline)) void *heap_alloc_other_sysv(HANDLE h, size_t n, bool zero)
 {
     xheap *x = xheap_lookup(h);
     if (!x) x = process_heap();
@@ -4792,6 +4801,10 @@ static WINAPI __attribute__((noinline)) void *heap_alloc_other(HANDLE h, size_t 
         lfh_auto_note(x, h, n);
     lfh_state *lfh = __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE);
     return lfh && n <= LFH_MAX_SIZE ? lfh_alloc_raw(x, n, zero || tt_proton_heap_zero) : xh_alloc(x, n, zero);
+}
+static WINAPI __attribute__((noinline)) void *heap_alloc_other(HANDLE h, size_t n, bool zero)
+{
+    return heap_alloc_other_sysv(h, n, zero);
 }
 static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE h, DWORD flags, SIZE_T n);
 static WINAPI TT_NOSP void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n);
@@ -4830,10 +4843,11 @@ template <bool BIG> static TT_AI uintptr_t heap_alloc_way(uintptr_t heap, uintpt
     if (__builtin_expect(flags & (0xF00u | 0x60u) /* HEAP_ADD_USER_INFO | user flags | debug alloc flags */, 0)) return (uintptr_t)heap_alloc_user_info(h, flags, n);
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     xheap *x = xheap_lookup(h);
-    void *p = !x ? heap_alloc_other(h, n, zero)
+    auto other = [&](HANDLE hh, size_t nn, bool z) { return BIG ? heap_alloc_other_sysv(hh, nn, z) : heap_alloc_other(hh, nn, z); };
+    void *p = !x ? other(h, n, zero)
         : !BIG && !x->is_process && __atomic_load_n(&x->lfh, __ATOMIC_ACQUIRE) ? lfh_alloc_private_here(x, n, zero)
         : x->is_process ? (BIG ? xh_alloc(x, n, zero) : lfh_alloc_process(x, n, zero))
-        : heap_alloc_other(h, n, zero);
+        : other(h, n, zero);
     if (__builtin_expect(!p, 0)) heap_no_memory(h, flags);
     return (uintptr_t)p;
 }
@@ -5000,7 +5014,7 @@ static WINAPI TT_NOSP void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_
  * unmapped addresses included (ERROR_NOACCESS), a block of another heap too (Windows checks the block
  * against the heap's segments; bug: any heap's block passed for every heap), and for a handle that is
  * no heap */
-static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
+static BOOL heap_validate_sysv(HANDLE h, DWORD f, const void *p)
 {
     (void)f; size_t w;
     xheap *x = xheap_lookup(h);
@@ -5022,6 +5036,10 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
     xheap *xh = NULL;
     if (xh_match_live(p, w, &xh)) return xh == x;
     return FALSE;
+}
+static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
+{
+    return heap_validate_sysv(h, f, p);
 }
 static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f);
 static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs);
@@ -5864,8 +5882,8 @@ static WINAPI __attribute__((noinline, cold)) void *heap_alloc_user_info(HANDLE 
     if (extra && n > (size_t)-1 / 4 - extra) { heap_no_memory(h, flags); return NULL; }
     size_t alloc_n = n + extra;
     void *p = (x == __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE))
-        ? (alloc_n <= LFH_MAX_SIZE ? lfh_alloc_process(x, alloc_n, zero) : ms_xh_alloc(x, alloc_n, zero))
-        : heap_alloc_other((HANDLE)x, alloc_n, zero);
+        ? (alloc_n <= LFH_MAX_SIZE ? lfh_alloc_process(x, alloc_n, zero) : xh_alloc(x, alloc_n, zero))
+        : heap_alloc_other_sysv((HANDLE)x, alloc_n, zero);
     if (!p) { heap_no_memory(h, flags); return NULL; }
     if (extra) {
         if (((const size_t *)p)[-1] == heap_magic(p)) ((size_t *)p)[-2] = n;
@@ -6221,7 +6239,7 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
     tt::KeepLastError keep;
     NTSTATUS pst = 0;
     if (user_flags) tt_probe_write_val(user_flags, (ULONG)0, &pst);
-    if (!ptr || !tt_HeapValidate(h, f, ptr)) {
+    if (!ptr || !heap_validate_sysv(h, f, ptr)) {
         if (user_val) tt_probe_write_val(user_val, (void *)nullptr, &pst);
         return FALSE;
     }
@@ -6249,7 +6267,7 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
 static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void *user_val)
 {
     tt::KeepLastError keep;
-    if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
+    if (!ptr || !heap_validate_sysv(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     bool has_inline = false;
     size_t inline_off = 0;
@@ -6278,7 +6296,7 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
 {
     if ((clear_flags | set_flags) & ~0xE00u) return FALSE;
     tt::KeepLastError keep;
-    if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
+    if (!ptr || !heap_validate_sysv(h, f, ptr)) return FALSE;
     void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     {
         tt::ScopedLock lk(g_heap_meta_lock);

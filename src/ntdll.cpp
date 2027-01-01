@@ -1676,7 +1676,7 @@ static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, void
 }
 extern bool tt_file_delete_pending(tt_object *o, nlink_t nlink);
 static ULONG handle_granted_access(DWORD rights, const tt_object *o);
-static WINAPI NTSTATUS_ file_ref(HANDLE h, tt::Ref &o, DWORD *rights)
+static NTSTATUS_ file_ref(HANDLE h, tt::Ref &o, DWORD *rights)
 {
     NTSTATUS_ st = tt_nt_ref_rights(h, TT_OBJ_FILE, o, rights);
     if (st == ST_INVALID_HANDLE) {
@@ -3169,7 +3169,7 @@ static NTSTATUS_ nt_fsctl_status(tt_object *o, NTSTATUS_ st)
 }
 /* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously. XUSB handles (xusb.cpp) too, but a
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
-static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
+static NTSTATUS_ nt_device_ioctl_impl(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
@@ -3280,6 +3280,10 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
     }
     return ST_INVALID_DEVICE_REQUEST;
 }
+static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
+{
+    return nt_device_ioctl_impl(h, ev, apc, ctx, io, code, in, inl, out, outl);
+}
 /* named pipes take the FSCTL_PIPE_* codes (pipe.cpp; synchronous) */
 static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
@@ -3324,7 +3328,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         if (tt_file_fsctl(o.get(), code, in, inl, out, outl, &fst, &fn, h_acc ? h_acc : o->u.file.access))
             return nt_fsctl_status(o.get(), nt_ioctl_complete_sync(o.get(), ev_ref.get(), apc, ctx, io, (NTSTATUS_)fst, fn));
     }
-    return tt_NtDeviceIoControlFile(h, ev, apc, ctx, io, code, in, inl, out, outl);
+    return nt_device_ioctl_impl(h, ev, apc, ctx, io, code, in, inl, out, outl);
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *params, ULONG params_size, IOSB *io)
 {
@@ -3366,14 +3370,17 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
     tt_iosb_store(io, flush_st, 0);
     return flush_st;
 }
+static WINAPI __attribute__((noinline, cold)) NTSTATUS_ nt_flush_null_iosb_ms(HANDLE h)
+{
+    tt::Ref o; DWORD acc;
+    if (NTSTATUS_ st = file_ref(h, o, &acc)) return st;
+    if (acc & 6) return ST_INVALID_PARAMETER;
+    return tt_NtFlushBuffersFileEx(h, 0, NULL, 0, NULL);
+}
 static WINAPI __attribute__((no_stack_protector)) NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {
     /* sweep130 q1440.iocp.NtFlushBuffersFile.file.iosb_null: a handle that may write (nothing is recorded for another) */
-    if (!io) {
-        tt::Ref o; DWORD acc;
-        if (NTSTATUS_ st = file_ref(h, o, &acc)) return st;
-        if (acc & 6) return ST_INVALID_PARAMETER;
-    }
+    if (__builtin_expect(!io, 0)) return nt_flush_null_iosb_ms(h);
     return tt_NtFlushBuffersFileEx(h, 0, NULL, 0, io);
 }
 

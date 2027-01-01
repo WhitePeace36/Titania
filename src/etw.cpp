@@ -2497,7 +2497,7 @@ static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULO
 
 /* ------------------------------------------------------------------ the thread's activity ID (TEB.ActivityId) */
 
-static WINAPI ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
+static WINAPI TT_NOSP ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
 {
     if (!id || code < 1 || code > 5) return ERROR_INVALID_PARAMETER;
     BYTE *cur = tt_teb() + TEB_ActivityId;

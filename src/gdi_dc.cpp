@@ -1864,7 +1864,7 @@ static WINAPI TT_NOSP BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
 }
 /* GetTransform (undocumented, used by gdiplus): 0x203 world-to-page, 0x304 page-to-device, 0x204 world-to-device,
  * 0x402 device-to-world (the inverse of 0x204) */
-static WINAPI __attribute__((noinline)) BOOL get_transform_inv_ms(const gdi_dcstate &st, const RECT &vis, XFORM_ *x)
+static WINAPI TT_NOSP __attribute__((noinline)) BOOL get_transform_inv_ms(const gdi_dcstate &st, const RECT &vis, XFORM_ *x)
 {
     double sx, sy, tx, ty;
     mapping_s(st, vis, &sx, &sy, &tx, &ty);

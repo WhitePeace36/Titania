@@ -3345,21 +3345,24 @@ static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
     return KMT_STATUS_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
+static WINAPI TT_NOSP NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
 {
     if (!p) return KMT_STATUS_INVALID_PARAMETER;
     KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP d;
     if (!tt_peek_copy(&d, p, sizeof d)) return KMT_STATUS_INVALID_PARAMETER;
-    kmt_adapter_entry ent;
-    if (!kmt_find_open_adapter(d.hAdapter, &ent)) return KMT_STATUS_INVALID_PARAMETER;
-    NTSTATUS status = KMT_STATUS_SUCCESS;
-    kmt_state *st = kmt();
+    if (!d.hAdapter) return KMT_STATUS_INVALID_PARAMETER;
+    kmt_state *st = kmt_fast_ms();
     if (!st) return KMT_STATUS_NO_MEMORY;
     tt::ScopedRdLock l(st->lock);
+    UINT adapter_idx = 0;
+    bool found = false;
+    for (const auto &e : st->adapters)
+        if (e.handle == d.hAdapter) { adapter_idx = e.adapter_idx; found = true; break; }
+    if (!found) return KMT_STATUS_INVALID_PARAMETER;
     for (const auto &o : st->vidpn_owners)
-        if (o.device && o.adapter_idx == ent.adapter_idx && o.source == d.VidPnSourceId && o.type == VIDPN_EXCLUSIVE)
-            status = KMT_STATUS_GRAPHICS_PRESENT_OCCLUDED;
-    return status;
+        if (o.device && o.adapter_idx == adapter_idx && o.source == d.VidPnSourceId && o.type == VIDPN_EXCLUSIVE)
+            return KMT_STATUS_GRAPHICS_PRESENT_OCCLUDED;
+    return KMT_STATUS_SUCCESS;
 }
 
 static WINAPI __attribute__((noinline, cold)) bool kmt_xwin_monitor_ms(HWND h, int *mon_out)

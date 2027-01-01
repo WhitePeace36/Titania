@@ -5134,7 +5134,7 @@ static bool sio_cancel_on(tt_object *o)
     return any;
 }
 /* STATUS_INVALID_HANDLE, STATUS_ACCESS_DENIED (no THREAD_TERMINATE), STATUS_NOT_FOUND (nothing synchronous pending), 0 */
-static WINAPI NTSTATUS cancel_sync(HANDLE th, void *iosb)
+static NTSTATUS cancel_sync(HANDLE th, void *iosb)
 {
     DWORD rights = 0;
     UnwindRef r(th == (HANDLE)(LONG_PTR)-2 ? nullptr : th, TT_OBJ_THREAD, &rights);

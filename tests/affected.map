@@ -30245,3 +30245,16 @@ src/p3_adsldpc.cpp                     ^test_h82_p0_av2_1440\b
 src/snmp_net_ext.cpp                   ^test_h82_p0_av2_1440\b
 src/wininet.cpp                        ^test_h82_p0_av2_1440\b
 tests/test_h82_p0_av2_1440.c           ^test_h82_p0_av2_1440\b
+src/gdi_blit.cpp                       ^test_h82_p1_perf1_1440\b
+src/kernel32_heap.cpp                  ^test_h82_p1_perf1_1440\b
+src/threadpool.cpp                     ^test_h82_p1_perf1_1440\b
+src/ntdll.cpp                          ^test_h82_p1_perf1_1440\b
+src/registry.cpp                       ^test_h82_p1_perf1_1440\b
+src/etw.cpp                            ^test_h82_p1_perf1_1440\b
+src/dsound_fx.cpp                      ^test_h82_p1_perf1_1440\b
+src/vcruntime.cpp                      ^test_h82_p1_perf1_1440\b
+src/d3dkmt.cpp                         ^test_h82_p1_perf1_1440\b
+src/gdi_dc.cpp                         ^test_h82_p1_perf1_1440\b
+src/iocp.cpp                           ^test_h82_p1_perf1_1440\b
+src/rtworkq.cpp                        ^test_h82_p1_perf1_1440\b
+tests/test_h82_p1_perf1_1440.c         ^test_h82_p1_perf1_1440\b
