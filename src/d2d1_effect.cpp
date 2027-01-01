@@ -1312,11 +1312,10 @@ struct XmlTag {
     std::vector<std::pair<std::string, std::string>> attrs;
     bool closing = false, self_closing = false;
     bool has(const char *k) const { for (const auto &a : attrs) if (a.first == k) return true; return false; }
-    const std::string &get(const char *k) const
+    const std::string &get(const char *k, const std::string &def) const
     {
-        static const std::string empty;
         for (const auto &a : attrs) if (a.first == k) return a.second;
-        return empty;
+        return def;
     }
 };
 static bool next_xml_tag(const std::string &s, size_t &pos, XmlTag &t, bool &oom)
@@ -1396,6 +1395,7 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
     int depth = 1;
     bool in_inputs = false;
     int open_prop_idx = -1;
+    const std::string empty;
     XmlTag t;
     while (depth > 0 && next_xml_tag(xml, pos, t, oom)) {
         if (t.closing) {
@@ -1407,12 +1407,12 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
         if (depth == 1) {
             if (t.name == "Inputs") {
                 have_inputs = true;
-                if (t.has("minimum")) { d.min_inputs = (UINT32)strtoul(t.get("minimum").c_str(), nullptr, 0); have_min = true; }
-                if (t.has("maximum")) { d.max_inputs = (UINT32)strtoul(t.get("maximum").c_str(), nullptr, 0); have_max = true; }
+                if (t.has("minimum")) { d.min_inputs = (UINT32)strtoul(t.get("minimum", empty).c_str(), nullptr, 0); have_min = true; }
+                if (t.has("maximum")) { d.max_inputs = (UINT32)strtoul(t.get("maximum", empty).c_str(), nullptr, 0); have_max = true; }
                 if (!t.self_closing) { in_inputs = true; depth++; }
             } else if (t.name == "Property") {
                 if (!t.has("name") || !t.has("type")) return E_INVALIDARG;
-                const std::string &pn = t.get("name"), &pt = t.get("type"), &pv = t.get("value");
+                const std::string &pn = t.get("name", empty), &pt = t.get("type", empty), &pv = t.get("value", empty);
                 UINT32 ty = prop_type_from_str(pt);
                 if (ty == T_UNKNOWN) return E_INVALIDARG;
                 if (pn == "DisplayName") { have_name = true; if (!try_assign_str(d.display_name, pv)) return E_OUTOFMEMORY; }
@@ -1435,12 +1435,12 @@ static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
         } else if (depth == 2) {
             if (in_inputs && t.name == "Input") {
                 std::string in_name;
-                if (!try_assign_str(in_name, t.get("name")) ||
+                if (!try_assign_str(in_name, t.get("name", empty)) ||
                     !tt::try_vec_grow(d.input_names_vec, d.input_names_vec.size() + 1u))
                     return E_OUTOFMEMORY;
                 d.input_names_vec.push_back(std::move(in_name));
             } else if (open_prop_idx >= 0 && t.name == "Property" && t.has("name") && t.has("type")) {
-                const std::string &sn = t.get("name"), &st = t.get("type"), &sv = t.get("value");
+                const std::string &sn = t.get("name", empty), &st = t.get("type", empty), &sv = t.get("value", empty);
                 UINT32 sty = prop_type_from_str(st);
                 if (sty != T_UNKNOWN) {
                     CustomSubProp sp;

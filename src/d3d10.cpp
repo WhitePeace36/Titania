@@ -1094,7 +1094,7 @@ struct BlendView final : VarMixin<ID3D10EffectBlendVariable_> {
 struct DsView final : VarMixin<ID3D10EffectDepthStencilVariable_> {
     DsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
     HRESULT WINAPI GetDepthStencilState(UINT index, void **s) override;
-    HRESULT WINAPI TT_NOSP GetBackingStore(UINT index, void *d) override;
+    HRESULT WINAPI GetBackingStore(UINT index, void *d) override;
 };
 struct RsView final : VarMixin<ID3D10EffectRasterizerVariable_> {
     RsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}

@@ -762,34 +762,34 @@ static void submit_batch_cleanup_handoff(SubmitBatch *b, tt::UnwindUndo *outer_e
     Device *d = b->dev;
     b->dev = nullptr;
     bool pooled = false;
-    if (d && !tt_unwind_ending && b->owner_i >= b->owners.size() && b->retire_i >= b->retire.size()) {
-        b->cmds.clear();
-        if (b->cmds.capacity() > 32768u) std::vector<Device::Cmd>().swap(b->cmds);
-        b->data.clear();
-        if (b->data.capacity() > (64u << 20)) std::vector<uint8_t>().swap(b->data);
-        b->owners.clear();
-        if (b->owners.capacity() > 16384u) std::vector<tt::IUnknown *>().swap(b->owners);
-        b->retire.clear();
-        if (b->retire.capacity() > 4096u) std::vector<void *>().swap(b->retire);
-        b->owner_i = 0;
-        b->retire_i = 0;
-        b->next = nullptr;
-        b->state_swapped = false;
-        b->counted = false;
-        tt::ScopedLock ql(d->q_mu);
-        if (d->batch_pool_n < 4u) {
-            b->next = d->batch_pool;
-            d->batch_pool = b;
-            d->batch_pool_n++;
-            pooled = true;
-        }
-    }
     {
         tt::NoStop ns;
         again_end.end();
         again.end();
+        if (d && !tt_unwind_ending && b->owner_i >= b->owners.size() && b->retire_i >= b->retire.size()) {
+            b->cmds.clear();
+            if (b->cmds.capacity() > 32768u) std::vector<Device::Cmd>().swap(b->cmds);
+            b->data.clear();
+            if (b->data.capacity() > (64u << 20)) std::vector<uint8_t>().swap(b->data);
+            b->owners.clear();
+            if (b->owners.capacity() > 16384u) std::vector<tt::IUnknown *>().swap(b->owners);
+            b->retire.clear();
+            if (b->retire.capacity() > 4096u) std::vector<void *>().swap(b->retire);
+            b->owner_i = 0;
+            b->retire_i = 0;
+            b->next = nullptr;
+            b->state_swapped = false;
+            b->counted = false;
+            tt::ScopedLock ql(d->q_mu);
+            if (d->batch_pool_n < 4u) {
+                b->next = d->batch_pool;
+                d->batch_pool = b;
+                d->batch_pool_n++;
+                pooled = true;
+            }
+        }
+        if (!pooled) delete b;
     }
-    if (!pooled) delete b;
     if (d && !tt_unwind_ending) d->Release();
 }
 static void submit_batch_cleanup(void *p) { submit_batch_cleanup_handoff(static_cast<SubmitBatch *>(p), nullptr, nullptr); }
@@ -996,7 +996,7 @@ void WINAPI Device::FlushDeviceContexts(ID2D1Bitmap *)
         fx_work = 0;
         fx_bytes = 0;
         bound = nullptr;
-        need_submit = !cmds.empty() ||
+        need_submit = batch_oom || !cmds.empty() ||
                       __atomic_load_n(&submit_head, __ATOMIC_ACQUIRE) != nullptr ||
                       __atomic_load_n(&active_submits, __ATOMIC_ACQUIRE) != 0;
     }

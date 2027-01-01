@@ -787,6 +787,7 @@ struct DmoState {
         BYTE *drop = nullptr;
         if (b.cap <= SCRATCH_POOL_MAX) {
             tt::UnwindLock l(m);
+            tt::NoStop ns;
             if (b.cap > scratch_pool.cap) {
                 drop = scratch_pool.p;
                 scratch_pool = b;
@@ -1255,7 +1256,7 @@ public:
                             if (!n && left >= block) { incomplete = true; hr = S_FALSE; }   /* no room */
                             else if (n) {
                                 snap_pos = st->held_pos; snap_n = n; need_copy = true;
-                                if (!scratch.p && st->scratch_pool.p) { scratch = st->scratch_pool; st->scratch_pool = {}; }
+                                if (!scratch.p && st->scratch_pool.p) { tt::NoStop ns; scratch = st->scratch_pool; st->scratch_pool = {}; }
                             } else {
                                 st->held_pos += n;
                                 if (st->held_pos >= slen || slen - st->held_pos < block) st->drop_held_locked();
@@ -1359,7 +1360,7 @@ public:
         {
             tt::UnwindLock l(st->m);
             if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
-            if (st->scratch_pool.p) { tmp = st->scratch_pool; st->scratch_pool = {}; }
+            if (st->scratch_pool.p) { tt::NoStop ns; tmp = st->scratch_pool; st->scratch_pool = {}; }
         }
         if (tmp.cap < size && !DmoState::scratch_grow(&tmp, size)) {
             st->return_scratch(tmp);
