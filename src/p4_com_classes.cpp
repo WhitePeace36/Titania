@@ -22354,9 +22354,9 @@ public:
             }
             ISpObjectToken_ *nt = sp_create_token_iface(voices_cat, def_id, false);
             if (!nt) nt = sp_create_token_iface(voices_cat, sp_default_voice_id(), true);
-            if (!nt) { *tok = nullptr; return E_OUTOFMEMORY; }
+            if (!nt) return E_OUTOFMEMORY;
             ComBox<ISpObjectToken_> nb = adopt_com(nt);
-            if (!nb) { *tok = nullptr; return E_OUTOFMEMORY; }
+            if (!nb) return E_OUTOFMEMORY;
             tt::ScopedLock lk(mu_);
             if (!voice_tok_ || !voice_tok_->ptr) voice_tok_ = nb;
             b = voice_tok_;

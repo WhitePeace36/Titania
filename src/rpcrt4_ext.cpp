@@ -1847,15 +1847,18 @@ static WINAPI LONG tt_RpcNetworkIsProtseqValidW(const WCHAR *ps)
 {
     /* Win11 26100 reads the string unchecked: NULL or unmapped faults */
     if (!ps) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return RPC_S_INVALID_RPC_PROTSEQ; }
-    std::u16string ws;
-    bool oom = false;
-    if (!tt_peek_guest_wstr(ps, ws, false, &oom)) {
-        if (oom) return RPC_S_OUT_OF_MEMORY_;
+    for (;;) {
+        {
+            std::u16string ws;
+            bool oom = false;
+            if (tt_peek_guest_wstr(ps, ws, false, &oom)) {
+                if (ws.empty()) return RPC_S_INVALID_RPC_PROTSEQ;
+                return tt_RpcNetworkIsProtseqValidA(rpc_from_w(reinterpret_cast<const WCHAR *>(ws.c_str())).c_str());
+            }
+            if (oom) return RPC_S_OUT_OF_MEMORY_;
+        }
         tt_raise_guest_fault(false);
-        return RPC_S_INVALID_RPC_PROTSEQ;
     }
-    if (ws.empty()) return RPC_S_INVALID_RPC_PROTSEQ;
-    return tt_RpcNetworkIsProtseqValidA(rpc_from_w(reinterpret_cast<const WCHAR *>(ws.c_str())).c_str());
 }
 static WINAPI LONG tt_RpcNetworkInqProtseqsA(RPC_PROTSEQ_VECTORA_ **out)
 {

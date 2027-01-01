@@ -2951,7 +2951,23 @@ static WINAPI DWORD tt_svr_NetAccessGetInfo(const char *pszServer, char *pszReso
         pthread_mutex_unlock(&g_svrapi.mu);
         return NERR_ResourceNotFound_;
     }
-    SvrAccessRec rec = it->second;
+    SvrAccessRec rec;
+    if (!tt::try_str_reserve(rec.resource, it->second.resource.size()) ||
+        !tt::try_vec_grow(rec.acls, it->second.acls.size())) {
+        pthread_mutex_unlock(&g_svrapi.mu);
+        return ERR_NOT_ENOUGH_MEM_;
+    }
+    rec.resource = it->second.resource;
+    rec.attr = it->second.attr;
+    for (const auto &a : it->second.acls) {
+        std::string ug;
+        if (!tt::try_str_reserve(ug, a.first.size())) {
+            pthread_mutex_unlock(&g_svrapi.mu);
+            return ERR_NOT_ENOUGH_MEM_;
+        }
+        ug = a.first;
+        rec.acls.emplace_back(std::move(ug), a.second);
+    }
     pthread_mutex_unlock(&g_svrapi.mu);
 
     size_t fixed = (sLevel == 0) ? sizeof(lm_access_info_0)

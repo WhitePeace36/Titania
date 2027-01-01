@@ -256,8 +256,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_GetCurrentProcessorNum
                   offsetof(PROCESSOR_NUMBER_, Reserved) == 3, "PROCESSOR_NUMBER layout");
     uint32_t val = (uint32_t)(uint8_t)cpu << 16;
     while (__builtin_expect(!tt_poke(reinterpret_cast<uint32_t *>(p), val), 0)) {
-        pst = (NTSTATUS)0xC0000005;
-        if (!tt_probe_write_range(p, sizeof *p, &pst) && !proc_num_fault_ms(p, pst)) return;
+        pst = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : (NTSTATUS)0xC0000005;
+        if (!proc_num_fault_ms(p, pst)) return;
     }
 }
 
