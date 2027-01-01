@@ -6219,7 +6219,19 @@ private:
         if (hr == WBEM_E_INVALID_QUERY) return WBEM_E_INVALID_OBJECT_PATH;   /* a key the class does not have */
         if (hr != S_OK) return hr;
         if (implied_unknown_key) return WBEM_E_INVALID_OBJECT_PATH;
-        if (objs.empty()) return WBEM_E_NOT_FOUND;
+        if (objs.empty()) {
+            if (sep != std::string::npos) return WBEM_E_NOT_FOUND;
+            const char *const *list = nullptr;
+            size_t count = 0;
+            ns_class_list(list, count);
+            const char *canon = q.cls.c_str();
+            for (size_t i = 0; i < count; i++)
+                if (ieq(list[i], q.cls)) { canon = list[i]; break; }
+            auto *co = new (std::nothrow) ClassObject(make_class_def(canon));
+            if (!co) return WBEM_E_OUT_OF_MEMORY;
+            *out_obj = co;
+            return S_OK;
+        }
         if (sep == std::string::npos) {   /* the class definition: no instance values */
             objs[0].genus = WBEM_GENUS_CLASS;
             for (prop &pr : objs[0].props) set_null(pr);
@@ -6559,7 +6571,7 @@ public:
     {
         return deliver_status_async(sink, WBEM_E_ACCESS_DENIED);
     }
-    HRESULT collect_class_defs(const std::string &superclass, LONG flags, std::vector<object> &out)
+    void ns_class_list(const char *const *&list, size_t &count) const
     {
         static const char *const kCimv2Classes[] = {
             "__SystemSecurity",
@@ -6595,8 +6607,6 @@ public:
         static const char *const kDevGuardClasses[] = { "__SystemSecurity", "Win32_DeviceGuard" };
         static const char *const kRootClasses[] = { "__SystemSecurity", "__Namespace" };
 
-        const char *const *list = nullptr;
-        size_t count = 0;
         if (cimv2_) { list = kCimv2Classes; count = sizeof(kCimv2Classes) / sizeof(kCimv2Classes[0]); }
         else if (ieq(ns_, "root\\default")) { list = kDefaultClasses; count = sizeof(kDefaultClasses) / sizeof(kDefaultClasses[0]); }
         else if (ieq(ns_, "root\\wmi")) { list = kWmiClasses; count = sizeof(kWmiClasses) / sizeof(kWmiClasses[0]); }
@@ -6607,6 +6617,37 @@ public:
         else if (ieq(ns_, "root\\microsoft\\windows\\storage")) { list = kStorageClasses; count = sizeof(kStorageClasses) / sizeof(kStorageClasses[0]); }
         else if (ieq(ns_, "root\\microsoft\\windows\\deviceguard")) { list = kDevGuardClasses; count = sizeof(kDevGuardClasses) / sizeof(kDevGuardClasses[0]); }
         else { list = kRootClasses; count = sizeof(kRootClasses) / sizeof(kRootClasses[0]); }
+    }
+    object make_class_def(const char *cls, const std::vector<std::string> *der_in = nullptr) const
+    {
+        object o;
+        o.cls = cls;
+        o.ns = ns_;
+        o.genus = WBEM_GENUS_CLASS;
+        std::vector<std::string> der_local;
+        const std::vector<std::string> &der = der_in ? *der_in : (der_local = class_derivation(o));
+        if (const char *kp = primary_key_prop(o.cls)) add_null(o, kp, CIM_STRING);
+        for (const auto &e : kCimProps) {
+            bool include_props = ieq(o.cls, e.cls);
+            if (!include_props) {
+                for (const std::string &d : der) if (ieq(d, e.cls)) { include_props = true; break; }
+            }
+            if (!include_props) continue;
+            for (const char *p = e.props;;) {
+                const char *sp = strchr(p, ' ');
+                std::string pn(p, sp ? (size_t)(sp - p) : strlen(p));
+                if (!find_prop(o, pn)) add_null(o, pn.c_str(), CIM_STRING);
+                if (!sp) break;
+                p = sp + 1;
+            }
+        }
+        return o;
+    }
+    HRESULT collect_class_defs(const std::string &superclass, LONG flags, std::vector<object> &out)
+    {
+        const char *const *list = nullptr;
+        size_t count = 0;
+        ns_class_list(list, count);
 
         if (!superclass.empty()) {
             bool known = false;
@@ -6615,11 +6656,9 @@ public:
         }
         bool shallow = (flags & 1 /* WBEM_FLAG_SHALLOW */) != 0;
         for (size_t i = 0; i < count; i++) {
-            object o;
-            o.cls = list[i];
-            o.ns = ns_;
-            o.genus = WBEM_GENUS_CLASS;
-            std::vector<std::string> der = class_derivation(o);
+            object tmp;
+            tmp.cls = list[i];
+            std::vector<std::string> der = class_derivation(tmp);
             bool match = false;
             if (superclass.empty()) {
                 match = !shallow || der.empty();
@@ -6629,22 +6668,7 @@ public:
                 for (const std::string &d : der) if (ieq(d, superclass)) { match = true; break; }
             }
             if (!match) continue;
-            if (const char *kp = primary_key_prop(o.cls)) add_null(o, kp, CIM_STRING);
-            for (const auto &e : kCimProps) {
-                bool include_props = ieq(o.cls, e.cls);
-                if (!include_props) {
-                    for (const std::string &d : der) if (ieq(d, e.cls)) { include_props = true; break; }
-                }
-                if (!include_props) continue;
-                for (const char *p = e.props;;) {
-                    const char *sp = strchr(p, ' ');
-                    std::string pn(p, sp ? (size_t)(sp - p) : strlen(p));
-                    if (!find_prop(o, pn)) add_null(o, pn.c_str(), CIM_STRING);
-                    if (!sp) break;
-                    p = sp + 1;
-                }
-            }
-            out.push_back(std::move(o));
+            out.push_back(make_class_def(list[i], &der));
         }
         return S_OK;
     }

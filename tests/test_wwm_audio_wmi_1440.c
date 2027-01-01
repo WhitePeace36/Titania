@@ -117,6 +117,49 @@ static void test_wmi_classes(void)
         IEnumWbemClassObject_Release(cen);
     }
 
+    /* GetObject on all 3 known-empty class paths returns WBEM_GENUS_CLASS with canonical __CLASS */
+    {
+        static const struct { const WCHAR *path; const WCHAR *canon; } cases[] = {
+            { L"win32_installedwin32program", L"Win32_InstalledWin32Program" },
+            { L"Win32_InstalledStoreProgram", L"Win32_InstalledStoreProgram" },
+            { L"Win32_Product",               L"Win32_Product" },
+        };
+        for (int i = 0; i < 3; i++) {
+            BSTR path = SysAllocString(cases[i].path);
+            IWbemClassObject *co = NULL;
+            HRESULT ghr = IWbemServices_GetObject(svc, path, 0, NULL, &co, NULL);
+            CHECK(ghr == S_OK && co != NULL, "GetObject(%ls) hr=0x%08lx", cases[i].path, (unsigned long)ghr);
+            if (co) {
+                VARIANT vg, vc;
+                VariantInit(&vg);
+                VariantInit(&vc);
+                CHECK(IWbemClassObject_Get(co, L"__GENUS", 0, &vg, NULL, NULL) == S_OK &&
+                      V_VT(&vg) == VT_I4 && V_I4(&vg) == WBEM_GENUS_CLASS,
+                      "GetObject(%ls) __GENUS vt=%u val=%ld", cases[i].path, (unsigned)V_VT(&vg), (long)V_I4(&vg));
+                CHECK(IWbemClassObject_Get(co, L"__CLASS", 0, &vc, NULL, NULL) == S_OK &&
+                      V_VT(&vc) == VT_BSTR && V_BSTR(&vc) && !wcscmp(V_BSTR(&vc), cases[i].canon),
+                      "GetObject(%ls) __CLASS mismatch", cases[i].path);
+                VariantClear(&vg);
+                VariantClear(&vc);
+                IWbemClassObject_Release(co);
+            }
+            SysFreeString(path);
+        }
+        /* Unknown class and missing instance path must still return WBEM_E_NOT_FOUND */
+        static const WCHAR *const missing[] = {
+            L"Win32_NoSuchClass_1440",
+            L"Win32_Product.Name=\"x\"",
+        };
+        for (int i = 0; i < 2; i++) {
+            BSTR path = SysAllocString(missing[i]);
+            IWbemClassObject *co = (IWbemClassObject *)(uintptr_t)0xdeadbeef;
+            HRESULT ghr = IWbemServices_GetObject(svc, path, 0, NULL, &co, NULL);
+            CHECK(ghr == (HRESULT)WBEM_E_NOT_FOUND && co == NULL,
+                  "GetObject(%ls) hr=0x%08lx co=%p", missing[i], (unsigned long)ghr, (void *)co);
+            SysFreeString(path);
+        }
+    }
+
     IWbemServices_Release(svc);
     IWbemLocator_Release(loc);
     CoUninitialize();
