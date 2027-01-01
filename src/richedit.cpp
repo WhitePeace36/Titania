@@ -2901,6 +2901,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case 0x0081: {   /* WM_NCCREATE */
         LRESULT r = defproc(h, m, wp, lp);
         if (!r) return r;
+        constexpr size_t re_probe = sizeof(re) + 2u * ((sizeof(undo_rec) > 512u ? sizeof(undo_rec) : 512u) + 16u * sizeof(void *));
+        if (!tt::try_alloc_probe(re_probe)) return FALSE;
         e = tt::ctl_attach<re>(h);
         if (!e) return FALSE;
         er = tt::CtlRef<re>(e);

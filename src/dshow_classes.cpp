@@ -13856,14 +13856,14 @@ public:
         IAMMediaStream_ *raw_ams = nullptr;
         bool created_by_us = false;
         if (purpose == MSPID_PrimaryVideo) {
-            constexpr size_t s_probe = sizeof(AMDirectDrawStreamImpl) + ((sizeof(uint8_t) > 512u ? sizeof(uint8_t) : 512u) + 16u * sizeof(void *));
+            constexpr size_t s_probe = sizeof(AMDirectDrawStreamImpl) + ((sizeof(AMStreamPin::Recv) > 512u ? sizeof(AMStreamPin::Recv) : 512u) + 16u * sizeof(void *));
             auto *s = tt::try_alloc_probe(s_probe) ? new (std::nothrow) AMDirectDrawStreamImpl() : nullptr;
             if (!s) return E_OUTOFMEMORY;
             ds_qi(s, IID_IAMMediaStream_, (void **)&raw_ams);
             s->Release();
             created_by_us = true;
         } else if (purpose == MSPID_PrimaryAudio) {
-            constexpr size_t s_probe = sizeof(AMAudioStreamImpl) + ((sizeof(uint8_t) > 512u ? sizeof(uint8_t) : 512u) + 16u * sizeof(void *));
+            constexpr size_t s_probe = sizeof(AMAudioStreamImpl) + ((sizeof(AMStreamPin::Recv) > 512u ? sizeof(AMStreamPin::Recv) : 512u) + 16u * sizeof(void *));
             auto *s = tt::try_alloc_probe(s_probe) ? new (std::nothrow) AMAudioStreamImpl() : nullptr;
             if (!s) return E_OUTOFMEMORY;
             ds_qi(s, IID_IAMMediaStream_, (void **)&raw_ams);
@@ -23345,7 +23345,7 @@ static HRESULT create_AMAudioStream(tt::IUnknown *outer, const GUID &iid, void *
     GUID g{};
     if (!probe_qi_args(iid, out, &g)) return E_POINTER;
     if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
-    constexpr size_t s_probe = sizeof(AMAudioStreamImpl) + ((sizeof(uint8_t) > 512u ? sizeof(uint8_t) : 512u) + 16u * sizeof(void *));
+    constexpr size_t s_probe = sizeof(AMAudioStreamImpl) + ((sizeof(AMStreamPin::Recv) > 512u ? sizeof(AMStreamPin::Recv) : 512u) + 16u * sizeof(void *));
     auto *obj = tt::try_alloc_probe(s_probe) ? new (std::nothrow) AMAudioStreamImpl() : nullptr;
     return tt::finish_agg(obj, outer, g, out);
 }
@@ -23354,7 +23354,7 @@ static HRESULT create_AMDirectDrawStream(tt::IUnknown *outer, const GUID &iid, v
     GUID g{};
     if (!probe_qi_args(iid, out, &g)) return E_POINTER;
     if (outer && !(g == IID_IUnknown)) return E_NOINTERFACE;
-    constexpr size_t s_probe = sizeof(AMDirectDrawStreamImpl) + ((sizeof(uint8_t) > 512u ? sizeof(uint8_t) : 512u) + 16u * sizeof(void *));
+    constexpr size_t s_probe = sizeof(AMDirectDrawStreamImpl) + ((sizeof(AMStreamPin::Recv) > 512u ? sizeof(AMStreamPin::Recv) : 512u) + 16u * sizeof(void *));
     auto *obj = tt::try_alloc_probe(s_probe) ? new (std::nothrow) AMDirectDrawStreamImpl() : nullptr;
     return tt::finish_agg(obj, outer, g, out);
 }

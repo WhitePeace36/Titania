@@ -1247,9 +1247,13 @@ public:
                 }
             }
             if (!need_copy) break;
+            if (!tt_mem_readable(src + snap_pos, snap_n) || !tt_mem_writable(dst + dlen, snap_n)) {
+                hr = E_FAIL;
+                continue;
+            }
             if (!tt::try_vec_grow(scratch, snap_n)) { hr = E_OUTOFMEMORY; continue; }
             scratch.resize(snap_n);
-            if (!tt_peek_copy(scratch.data(), src + snap_pos, snap_n) || !tt_mem_writable(dst + dlen, snap_n)) {
+            if (!tt_peek_copy(scratch.data(), src + snap_pos, snap_n)) {
                 hr = E_FAIL;
                 continue;
             }
@@ -1313,12 +1317,12 @@ public:
         if (size && !data) return E_POINTER;
         std::vector<BYTE> tmp;
         if (size) {
+            if (!tt_mem_writable(data, size)) return E_POINTER;
             if (!tt::try_vec_grow(tmp, size)) return E_OUTOFMEMORY;
             tmp.resize(size);
             if (!(flags & DMO_INPLACE_ZERO)) {
                 if (!tt_peek_copy(tmp.data(), data, size)) return E_POINTER;
             }
-            if (!tt_mem_writable(data, size)) return E_POINTER;
         }
         {
             tt::UnwindLock l(st->m);

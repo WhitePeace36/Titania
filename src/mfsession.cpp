@@ -4281,7 +4281,10 @@ public:
                     Node *root_source_node, IMFMediaSource_ *root_src, DWORD root_stream_id, LONGLONG root_stop_pos,
                     std::vector<Node *> &visiting)
     {
-        if (!tt::try_alloc_probe(2u * ((sizeof(IMFSample_ *) > 512u ? sizeof(IMFSample_ *) : 512u) + 16u * sizeof(void *)))) return -1;
+        if (!tt::try_alloc_probe(2u * ((sizeof(IMFSample_ *) > 512u ? sizeof(IMFSample_ *) : 512u) + 16u * sizeof(void *)))) {
+            if (tee_parent < 0 && root_src) tt::com_release_safe(root_src);
+            return -1;
+        }
         Branch b;
         b.tee_parent = tee_parent;
         if (tee_parent < 0) {

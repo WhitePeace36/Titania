@@ -281,6 +281,9 @@ static void test_dsound_fx_av02(void)
         /* NOACCESS buffer -> fault-safe E_POINTER */
         hr = ip_vt->Process(ip_raw, 256, (BYTE *)g_noaccess_page, 0, 0);
         CHECK(hr == E_POINTER, "DMO InPlace Process NOACCESS hr=%#lx", (unsigned long)hr);
+        /* Huge size with invalid pointer -> E_POINTER before any host allocation */
+        hr = ip_vt->Process(ip_raw, 0x40000000u, (BYTE *)(uintptr_t)0x1234u, 0, 1 /* DMO_INPLACE_ZERO */);
+        CHECK(hr == E_POINTER, "DMO InPlace Process huge+badptr hr=%#lx", (unsigned long)hr);
         /* Valid buffer succeeds after faulted calls (proves mutex not stuck) */
         BYTE pcm[256];
         memset(pcm, 0x11, sizeof(pcm));

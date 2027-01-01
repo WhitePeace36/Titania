@@ -379,9 +379,9 @@ bool Reader::type(int idx, Type &t)
     t.vft = u16(ti + 0x4E);
     t.size = (ULONG)i32(ti + 0x50);
     int32_t dt1 = i32(ti + 0x54);
-    if (bad || !t.name) return false;
+    if (bad || oom || !t.name) return false;
     if (t.kind == TKIND_ALIAS && !td(dt1, t.alias)) return false;
-    if (t.kind == TKIND_MODULE && dt1 != -1) t.dllname = string(dt1);
+    if (t.kind == TKIND_MODULE && dt1 != -1) { t.dllname = string(dt1); if (bad || oom) return false; }
     if (t.kind == TKIND_COCLASS) {   /* implemented interfaces: a chain of reference records */
         int32_t r = dt1;
         for (int i = 0; i < nimpl && r != -1; i++) {
@@ -412,7 +412,7 @@ bool Reader::type(int idx, Type &t)
         MEMBERID memid = i32(tail + 4 * (size_t)i);
         const WCHAR *nm = name(i32(tail + 4 * (size_t)tot + 4 * (size_t)i));
         USHORT nh = last_hash;
-        if (bad) return false;
+        if (bad || oom) return false;
         if (i < nf) {
             if (len < 24) return false;
             Func f{};
@@ -452,7 +452,7 @@ bool Reader::type(int idx, Type &t)
                 }
                 f.params.push_back(p);
             }
-            if (bad) return false;
+            if (bad || oom) return false;
             t.funcs.push_back(std::move(f));
         } else {
             if (len < 20) return false;
@@ -470,7 +470,7 @@ bool Reader::type(int idx, Type &t)
             v.doc = nopt > 1 ? string(i32(r + 24)) : nullptr;
             v.cust = nopt > 3 ? i32(r + 32) : -1;
             v.helpstrctx = nopt > 4 ? (DWORD)i32(r + 36) : 0;
-            if (bad) return false;
+            if (bad || oom) return false;
             t.vars.push_back(v);
         }
     }
@@ -512,10 +512,10 @@ bool Reader::parse()
     L.cust = i32(0x40);
     L.dispatch_href = i32(0x4C);
     if (varflags & 0x100) L.helpdll = string(i32(0x54));
-    if (bad || !L.name) return false;
-    if (!tt::try_vec_grow(L.types, (size_t)ntypes)) return false;
+    if (bad || oom || !L.name) return false;
+    if (!tt::try_vec_grow(L.types, (size_t)ntypes)) { oom = true; return false; }
     L.types.resize((size_t)ntypes);
-    for (int i = 0; i < ntypes; i++) if (!type(i, L.types[(size_t)i]) || bad) return false;
+    for (int i = 0; i < ntypes; i++) if (!type(i, L.types[(size_t)i]) || bad || oom) return false;
     return true;
 }
 

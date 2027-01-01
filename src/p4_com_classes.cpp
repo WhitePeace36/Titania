@@ -24433,8 +24433,20 @@ static HRESULT create_sp_stream_live(const GUID &iid, void **out, bool is_file)
 }
 static HRESULT create_sp_filestream(const GUID &i, void **o) { return create_sp_stream_live(i, o, true); }
 static HRESULT create_sp_mmaudio_enum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o, false); }
-static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, true); }
-static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, false); }
+static HRESULT create_sp_mmaudio(const GUID &i, void **o, bool is_in)
+{
+    HRESULT hr = S_OK;
+    const GUID *riid = tt_refiid_ptr(i);
+    if (!probe_qi_args(riid, o, &hr)) return hr;
+    constexpr size_t mm_probe = sizeof(SpMMAudioObj) + ((sizeof(SPEVENT_) > 512u ? sizeof(SPEVENT_) : 512u) + 16u * sizeof(void *)) + 64u;
+    auto *obj = tt::try_alloc_probe(mm_probe) ? new (std::nothrow) SpMMAudioObj(is_in) : nullptr;
+    if (!obj) return E_OUTOFMEMORY;
+    hr = obj->QueryInterface(*riid, o);
+    obj->Release();
+    return hr;
+}
+static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_sp_mmaudio(i, o, true); }
+static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_sp_mmaudio(i, o, false); }
 static HRESULT create_sp_obj_token(const GUID &i, void **o) { return create_com_obj<SpObjectTokenObj>(i, o); }
 static HRESULT create_sp_obj_tokcat(const GUID &i, void **o) { return create_com_obj<SpObjectTokenCategoryObj>(i, o); }
 static HRESULT create_sp_obj_tokenum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
