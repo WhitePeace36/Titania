@@ -19,6 +19,7 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/oleaut_decl.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -490,17 +491,16 @@ public:
                 }
                 staged.push_back(b);
             }
-            if (!tt_mem_writable(names, bytes) || !tt_mem_writable(count, sizeof *count) ||
-                !tt_poke_copy(names, staged.data(), bytes)) {
-                for (BSTR s : staged) tt_SysFreeString(s);
-                return E_POINTER;
-            }
         }
         if (!tt_poke_copy(count, &n, sizeof n)) {
-            if (n) {
-                tt_poke_zero(names, bytes);
-                for (BSTR s : staged) tt_SysFreeString(s);
-            }
+            for (BSTR s : staged) tt_SysFreeString(s);
+            return E_POINTER;
+        }
+        if (n && !tt_poke_copy(names, staged.data(), bytes)) {
+            ULONG zero = 0;
+            (void)tt_poke_copy(count, &zero, sizeof zero);
+            tt_poke_zero_rollback(names, bytes);
+            for (BSTR s : staged) tt_SysFreeString(s);
             return E_POINTER;
         }
         return S_OK;

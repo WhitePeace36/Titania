@@ -27,6 +27,7 @@
 #include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
 #include "util/k32_alloc.h"
@@ -1958,10 +1959,10 @@ struct FontConnEnum final : tt_snap::IEnumBase<tt_snap::CONNECTDATA_> {
             staged_b.v->push_back(tt_snap::CONNECTDATA_{ e.second.get(), e.first });
         }
         const ULONG done = (ULONG)staged_b.v->size();
-        if (done && !tt_probe_write_array(out, done, sizeof(tt_snap::CONNECTDATA_))) return E_POINTER;
         if (got && !tt_probe_poke_copy(got, &done, sizeof done)) return E_POINTER;
         if (done && !tt_probe_poke_copy(out, staged_b.v->data(), (size_t)done * sizeof(tt_snap::CONNECTDATA_))) {
             if (got) { ULONG zero = 0; (void)tt_probe_poke_copy(got, &zero, sizeof zero); }
+            tt_poke_zero_rollback(out, (size_t)done * sizeof(tt_snap::CONNECTDATA_));
             return E_POINTER;
         }
         for (ULONG k = 0; k < done; k++) refs.give(items[base + k].second.get());
@@ -3757,8 +3758,13 @@ struct DispTypeInfoImpl final : ITypeInfo {
                     got.push_back(b);
                 }
                 UINT n = (UINT)got.size();
-                if ((n && !tt_probe_poke_copy(rgbstrNames, got.data(), n * sizeof(BSTR))) ||
-                    !tt_probe_poke_copy(pcNames, &n, sizeof n)) {
+                if (!tt_probe_poke_copy(pcNames, &n, sizeof n)) {
+                    for (BSTR s : got) tt_SysFreeString(s);
+                    return E_POINTER;
+                }
+                if (n && !tt_probe_poke_copy(rgbstrNames, got.data(), (size_t)n * sizeof(BSTR))) {
+                    (void)tt_probe_poke_copy(pcNames, &z, sizeof z);
+                    tt_poke_zero_rollback(rgbstrNames, (size_t)n * sizeof(BSTR));
                     for (BSTR s : got) tt_SysFreeString(s);
                     return E_POINTER;
                 }
@@ -6083,16 +6089,13 @@ HRESULT WINAPI CreateTypeInfoView::GetNames(MEMBERID memid, BSTR *rgBstrNames, U
         }
         out.push_back(b);
     }
-    if (!tt_probe_write_obj(pcNames) || (limit && !tt_probe_write_array(rgBstrNames, limit, sizeof(BSTR)))) {
+    if (!tt_probe_poke_copy(pcNames, &limit, sizeof(limit))) {
         for (BSTR s : out) tt_SysFreeString(s);
         return E_POINTER;
     }
     if (limit && !tt_probe_poke_copy(rgBstrNames, out.data(), (size_t)limit * sizeof(BSTR))) {
-        for (BSTR s : out) tt_SysFreeString(s);
-        return E_POINTER;
-    }
-    if (!tt_probe_poke_copy(pcNames, &limit, sizeof(limit))) {
-        if (limit) tt_poke_zero(rgBstrNames, (size_t)limit * sizeof(BSTR));
+        (void)tt_probe_poke_copy(pcNames, &zero, sizeof(zero));
+        tt_poke_zero_rollback(rgBstrNames, (size_t)limit * sizeof(BSTR));
         for (BSTR s : out) tt_SysFreeString(s);
         return E_POINTER;
     }

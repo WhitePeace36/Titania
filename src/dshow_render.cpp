@@ -29,6 +29,7 @@
 #include "util/fiber_tls.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/guest_raise.h"
 #include "util/guest_scratch.h"
 #include "util/guid.h"
@@ -4891,13 +4892,17 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
             if (hr >= 0 && sf) refs.hold(sf, rel_com);
         }
         if (hr < 0 || !sf) {
-            tt_poke_zero(s, s_bytes);
+            tt_poke_zero_rollback(s, s_bytes);
             (void)tt::com_poke_u32_ms((uint32_t *)n, 0u);   /* Win11: no surfaces on failure */
             return hr < 0 ? hr : E_FAIL;
         }
         staged[i] = sf;
     }
-    if (!tt_poke_copy(s, staged.data(), s_bytes)) return E_POINTER;
+    if (!tt_poke_copy(s, staged.data(), s_bytes)) {
+        (void)tt::com_poke_u32_ms((uint32_t *)n, 0u);
+        tt_poke_zero_rollback(s, s_bytes);
+        return E_POINTER;
+    }
     for (DWORD i = 0; i < req_n; i++) refs.give(staged[i]);
     return S_OK;
 }

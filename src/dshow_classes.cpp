@@ -24,6 +24,7 @@
 #include "util/endian.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/guest_raise.h"
 #include "util/host_io.h"
 #include "util/istream_read.h"
@@ -3101,6 +3102,7 @@ public:
         if (fetched && !ds_poke(fetched, got_u)) ok = false;
         if (ok && !tt_probe_poke_copy(out, staged.data(), got * sizeof(*out))) {
             if (fetched) (void)ds_poke(fetched, (ULONG)0);
+            tt_poke_zero_rollback(out, got * sizeof(*out));
             ok = false;
         }
         if (!ok) {
@@ -9141,6 +9143,7 @@ public:
         if (pcFetched && !ds_poke(pcFetched, got)) ok = false;
         if (ok && !tt_probe_poke_copy(apRegFilter, staged.data(), (size_t)got * sizeof(*apRegFilter))) {
             if (pcFetched) (void)ds_poke(pcFetched, (ULONG)0);
+            tt_poke_zero_rollback(apRegFilter, (size_t)got * sizeof(*apRegFilter));
             ok = false;
         }
         if (!ok) {
@@ -23094,6 +23097,7 @@ public:
         if (pceltFetched && !ds_poke(pceltFetched, got)) ok = false;
         if (ok && got > 0 && !tt_probe_poke_copy(rgelt, staged, (size_t)got * sizeof(*rgelt))) {
             if (pceltFetched) (void)ds_poke(pceltFetched, (ULONG)0);
+            tt_poke_zero_rollback(rgelt, (size_t)got * sizeof(*rgelt));
             ok = false;
         }
         if (!ok) {

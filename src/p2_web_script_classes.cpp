@@ -36,6 +36,7 @@
 #include "util/lru_map.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/peek_len.h"
 #include "util/xml_esc.h"
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
@@ -31093,17 +31094,13 @@ public:
         }
         ULONG fetched = (ULONG)out.size();
         size_t out_bytes = (size_t)fetched * sizeof(VARIANT);
-        if ((fetched > 0 && !tt_mem_writable(rgVar, out_bytes)) ||
-            (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG)))) {
-            rollback_pos();
-            return E_POINTER;
-        }
         if (pCeltFetched && !p2s_poke(pCeltFetched, fetched)) {
             rollback_pos();
             return E_POINTER;
         }
         if (fetched > 0 && !tt_probe_poke_copy(rgVar, out.data(), out_bytes)) {
-            if (pCeltFetched) p2s_poke(pCeltFetched, (ULONG)0);
+            if (pCeltFetched) (void)p2s_poke(pCeltFetched, (ULONG)0);
+            tt_poke_zero_rollback(rgVar, out_bytes);
             rollback_pos();
             return E_POINTER;
         }

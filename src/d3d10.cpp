@@ -24,6 +24,7 @@
 #include "util/guest_array.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/peek_len.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
@@ -2090,7 +2091,10 @@ static HRESULT get_res_arr(EffectVarImpl *v, void **out, UINT off, UINT n)
         got->p[i] = rv;
         got->added = i + 1;
     }
-    if (!tt_poke_copy(out, got->p, (size_t)n * sizeof(*out))) return E_INVALIDARG;
+    if (!tt_poke_copy(out, got->p, (size_t)n * sizeof(*out))) {
+        tt_poke_zero_rollback(out, (size_t)n * sizeof(*out));
+        return E_INVALIDARG;
+    }
     got->added = 0;
     return S_OK;
 }

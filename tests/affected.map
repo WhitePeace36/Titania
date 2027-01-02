@@ -31728,3 +31728,13 @@ src/dbghelp.cpp                        ^test_cod_cw_ctxpin_1440\b
 src/debugapi.cpp                       ^test_cod_cw_ctxpin_1440\b
 src/thread_profiling.cpp               ^test_cod_cw_ctxpin_1440\b
 tests/test_cod_cw_ctxpin_1440.c        ^test_cod_cw_ctxpin_1440\b
+# test_h91_p0_av1a_1440: Bug Hunt 91 P0 H91-AV-01 Batch A (multi-page rollback wipe before Release/Free across 8 COM/media TUs)
+src/d3d10.cpp                          ^test_h91_p0_av1a_1440\b
+src/d3drm.cpp                          ^test_h91_p0_av1a_1440\b
+src/dshow_classes.cpp                  ^test_h91_p0_av1a_1440\b
+src/dshow_render.cpp                   ^test_h91_p0_av1a_1440\b
+src/oleaut32_ext.cpp                   ^test_h91_p0_av1a_1440\b
+src/oleaut32_record.cpp                ^test_h91_p0_av1a_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h91_p0_av1a_1440\b
+src/p2_web_script_classes.cpp          ^test_h91_p0_av1a_1440\b
+tests/test_h91_p0_av1a_1440.c          ^test_h91_p0_av1a_1440\b

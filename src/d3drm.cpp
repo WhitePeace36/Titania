@@ -12,6 +12,7 @@
 #include "util/file_save.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/istream_read.h"
 #include "util/guid.h"
 #include "util/keep_errno.h"
@@ -5555,7 +5556,11 @@ public:
                 }
                 k = (DWORD)out_vis.vec().size();
                 if (!d3drm_poke(cnt, k)) return E_INVALIDARG;
-                if (k && !tt_probe_poke_copy(vis, out_vis.vec().data(), k * sizeof(tt::IUnknown *))) return E_INVALIDARG;
+                if (k && !tt_probe_poke_copy(vis, out_vis.vec().data(), (size_t)k * sizeof(tt::IUnknown *))) {
+                    (void)d3drm_poke(cnt, (DWORD)0);
+                    tt_poke_zero_rollback(vis, (size_t)k * sizeof(tt::IUnknown *));
+                    return E_INVALIDARG;
+                }
                 for (auto *p : out_vis.vec()) refs.give(p);
                 return D3DRM_OK_;
             }

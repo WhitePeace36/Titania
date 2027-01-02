@@ -35,6 +35,7 @@ extern void tt_com_mta_drain_retired(void);
 #include "util/io_threads.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/com_publish.h"
 #include "util/istream_read.h"
 #include "util/host_io.h"
@@ -98,8 +99,6 @@ static inline __attribute__((always_inline)) HRESULT p2m_publish_ref(T **out, O 
     }
     return S_OK;
 }
-[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
-static bool p2m_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/url_pct.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
@@ -3484,11 +3483,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             ULONG n = (ULONG)out.size();
             size_t bytes = 0;
-            if (n > 0 && (!tt::checked_mul((size_t)n, sizeof(CONNECTDATA_m), &bytes) ||
-                          !tt_probe_poke_copy(rgcd, out.data(), bytes)))
+            if (n > 0 && !tt::checked_mul((size_t)n, sizeof(CONNECTDATA_m), &bytes))
                 return E_POINTER;
-            if (pcFetched && !p2m_poke(pcFetched, n)) {
-                if (n > 0) p2m_poke_zero(rgcd, bytes);
+            if (pcFetched && !p2m_poke(pcFetched, n))
+                return E_POINTER;
+            if (n > 0 && !tt_probe_poke_copy(rgcd, out.data(), bytes)) {
+                if (pcFetched) (void)p2m_poke(pcFetched, (ULONG)0);
+                tt_poke_zero_rollback(rgcd, bytes);
                 return E_POINTER;
             }
             if (pos_ == orig_pos) pos_ = idx;
