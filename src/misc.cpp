@@ -50,6 +50,7 @@
 #include "util/readlink_str.h"
 #include "util/win_id.h"
 #include "util/tid_fast.h"
+#include "util/sysv_lock.h"
 #include <initializer_list>
 #include <algorithm>
 #include <unordered_map>
@@ -1312,7 +1313,7 @@ static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
     if (!cookie || !tt_mem_writable(cookie, sizeof *cookie)) return E_INVALIDARG;
     uintptr_t id = 0;
     {
-        tt::ScopedLock l(mta_cookie_lock);
+        tt::SysvScopedLock l(mta_cookie_lock);
         id = mta_cookie_alloc_locked();
         if (id) tt_com_mta_usage(1);
     }
@@ -1320,7 +1321,7 @@ static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
     if (!tt_poke(cookie, (void *)id)) {
         bool taken = false;
         {
-            tt::ScopedLock l(mta_cookie_lock);
+            tt::SysvScopedLock l(mta_cookie_lock);
             taken = mta_cookie_take_locked(id);
         }
         if (taken) tt_com_mta_usage(-1);
@@ -1334,7 +1335,7 @@ static WINAPI LONG tt_CoDecrementMTAUsage(void *cookie)
     if (!cookie) return E_INVALIDARG;
     bool taken = false;
     {
-        tt::ScopedLock l(mta_cookie_lock);
+        tt::SysvScopedLock l(mta_cookie_lock);
         taken = mta_cookie_take_locked((uintptr_t)cookie);
     }
     if (!taken) return E_INVALIDARG;
@@ -1507,7 +1508,7 @@ struct EnumContextPropsImpl final : IEnumContextProps_ {
         tt::BoxVec<CtxStagedUnk> staged;
         if (!batch.v || !staged.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock lk(mtx);
+            tt::SysvScopedLock lk(mtx);
             size_t avail = idx < items.size() ? std::min<size_t>(celt, items.size() - idx) : 0u;
             if (avail) {
                 if (!tt::try_vec_grow(*batch.v, avail) || !tt::try_vec_grow(*staged.v, avail))
@@ -1553,7 +1554,7 @@ struct EnumContextPropsImpl final : IEnumContextProps_ {
         std::vector<CtxPropEntry> copy;
         size_t cur = 0;
         {
-            tt::ScopedLock lk(mtx);
+            tt::SysvScopedLock lk(mtx);
             cur = idx;
             if (!tt::try_vec_grow(copy, items.size())) return E_OUTOFMEMORY;
             for (const auto &e : items) copy.push_back(e);
@@ -1648,7 +1649,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         tt::ComBox<tt::IUnknown> held(node);
         tt::ComBox<tt::IUnknown> replaced;
         {
-            tt::ScopedLock lk(prop_mtx);
+            tt::SysvScopedLock lk(prop_mtx);
             for (auto &e : props) {
                 if (tt_guid_eq(e.id, g)) {
                     replaced = std::move(e.unk);
@@ -1673,7 +1674,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         tt::ComBox<tt::IUnknown> removed;
         bool found = false;
         {
-            tt::ScopedLock lk(prop_mtx);
+            tt::SysvScopedLock lk(prop_mtx);
             for (size_t i = 0; i < props.size(); i++) {
                 if (tt_guid_eq(props[i].id, g)) {
                     removed = std::move(props[i].unk);
@@ -1703,7 +1704,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         tt::ComBoxPin<tt::IUnknown> found_box;
         DWORD found_flags = 0;
         {
-            tt::ScopedLock lk(prop_mtx);
+            tt::SysvScopedLock lk(prop_mtx);
             for (const auto &e : props) {
                 if (tt_guid_eq(e.id, g)) {
                     if (auto *n = e.unk.node()) { n->pin(); found_box.set(n); }
@@ -1728,7 +1729,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         *out = nullptr;
         std::vector<CtxPropEntry> snap;
         {
-            tt::ScopedLock lk(prop_mtx);
+            tt::SysvScopedLock lk(prop_mtx);
             if (!tt::try_vec_grow(snap, props.size())) return E_OUTOFMEMORY;
             for (const auto &e : props) snap.push_back(e);
         }
@@ -2076,7 +2077,7 @@ static const com_hash_tab *com_class_ht_get(void)
     tt_com_class *head = __atomic_load_n(&com_classes, __ATOMIC_ACQUIRE);
     com_hash_tab *ht = __atomic_load_n(&com_class_ht, __ATOMIC_ACQUIRE);
     if (__builtin_expect(ht && ht->head == head, 1)) return ht;
-    tt::ScopedLock l(com_class_ht_lock);
+    tt::SysvScopedLock l(com_class_ht_lock);
     head = __atomic_load_n(&com_classes, __ATOMIC_ACQUIRE);
     ht = __atomic_load_n(&com_class_ht, __ATOMIC_RELAXED);
     if (ht && ht->head == head) return ht;
@@ -2934,7 +2935,7 @@ static void dwm_attr_gc(void)
 {
     std::vector<std::pair<HWND, tt_window *>> snap;
     {
-        tt::ScopedLock lk(dwm_attr_lock);
+        tt::SysvScopedLock lk(dwm_attr_lock);
         if (dwm_attr_map.size() < dwm_attr_gc_next) return;
         if (!tt::try_vec_grow(snap, dwm_attr_map.size())) return;
         for (const auto &kv : dwm_attr_map) snap.push_back({ kv.first, kv.second.win });
@@ -2946,7 +2947,7 @@ static void dwm_attr_gc(void)
             if (tt::try_vec_grow(dead, dead.size() + 1u)) dead.push_back(e);
         }
     }
-    tt::ScopedLock lk(dwm_attr_lock);
+    tt::SysvScopedLock lk(dwm_attr_lock);
     for (const auto &e : dead) {
         auto it = dwm_attr_map.find(e.first);
         if (it != dwm_attr_map.end() && it->second.win == e.second) dwm_attr_map.erase(it);
@@ -2999,7 +3000,7 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
     else if (a == 14 /* DWMWA_CLOAKED */) out = (w && w->dwm_cloaked) ? 1u : 0u;   /* DWM_CLOAKED_APP */
     else if (!xw && (a == 15 || a == 16 || a == 19 || a == 20 || a == 33 || a == 38) &&
              __atomic_load_n(&dwm_attr_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock lk(dwm_attr_lock);
+        tt::SysvScopedLock lk(dwm_attr_lock);
         auto it = dwm_attr_map.find(h);
         if (it != dwm_attr_map.end() && it->second.win == w) {
             if (a == 15) out = it->second.freeze_rep;
@@ -3044,7 +3045,7 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
     if (a == 15 || a == 16 || a == 19 || a == 20 || a == 33 || a == 38) {
         bool need_gc = false;
         {
-            tt::ScopedLock lk(dwm_attr_lock);
+            tt::SysvScopedLock lk(dwm_attr_lock);
             auto it = dwm_attr_map.find(h);
             if (it == dwm_attr_map.end()) {
                 if (!tt::try_hash_insert_probe(dwm_attr_map))

@@ -27,6 +27,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdint>
@@ -673,7 +674,7 @@ static WINAPI BOOL tt_OperationStart(OPERATION_START_PARAMETERS_ *params)
     LONGLONG now = query_qpc_now();
     bool oom = false;
     {
-        tt::ScopedLock l(op_lock);
+        tt::SysvScopedLock l(op_lock);
         bool updated = false;
         for (size_t i = 0; i < active_ops.size; i++) {
             OpRecord &rec = active_ops.data[i];
@@ -713,7 +714,7 @@ static WINAPI BOOL tt_OperationEnd(OPERATION_END_PARAMETERS_ *params)
     }
     DWORD tid = current_tid();
     {
-        tt::ScopedLock l(op_lock);
+        tt::SysvScopedLock l(op_lock);
         for (size_t i = 0; i < active_ops.size; i++) {
             if (active_ops.data[i].id == p.OperationId && (active_ops.data[i].tid == 0 || active_ops.data[i].tid == tid)) {
                 active_ops.erase_at(i);
@@ -1202,7 +1203,7 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     ULONGLONG handle = INVALID_TRACE_HANDLE_;
     bool inserted = false;
     {
-        tt::ScopedLock l(cursor_lock);
+        tt::SysvScopedLock l(cursor_lock);
         for (;;) {
             ULONGLONG cand = (cursor_handle_seq++ << 16) | 1ULL;
             if (cand != 0 && cand != INVALID_TRACE_HANDLE_ && !trace_cursors.contains(cand)) {
@@ -1229,7 +1230,7 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     if (!tt_probe_poke_copy(Logfile, &lf, sizeof(lf))) {
         std::shared_ptr<TraceCursorSlot> gone;
         {
-            tt::ScopedLock l(cursor_lock);
+            tt::SysvScopedLock l(cursor_lock);
             trace_cursors.take(handle, gone);
         }
         tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -1244,7 +1245,7 @@ static WINAPI ULONG tt_WmiCloseTraceWithCursor(ULONGLONG TraceHandle)
     if (TraceHandle == 0 || TraceHandle == INVALID_TRACE_HANDLE_) return ERR_INVALID_HANDLE_;
     std::shared_ptr<TraceCursorSlot> gone;
     {
-        tt::ScopedLock l(cursor_lock);
+        tt::SysvScopedLock l(cursor_lock);
         if (!trace_cursors.take(TraceHandle, gone)) return ERR_INVALID_HANDLE_;
     }
     /* `gone` destructs off `cursor_lock` so tt_heap_free(event_buf) never runs under a host lock. */
@@ -1345,7 +1346,7 @@ static WINAPI ULONG tt_WmiGetNextEvent(ULONGLONG TraceHandle, void *EventTrace)
     if (!slot) return ERR_INVALID_HANDLE_;
     ETW_EVENT_TRACE_ ev{};
     {
-        tt::ScopedLock l(slot->io_lock);
+        tt::SysvScopedLock l(slot->io_lock);
         if (slot->etl_fd < 0 || !slot->event_buf || slot->cursor_pos >= slot->etl_size ||
             slot->etl_size - slot->cursor_pos < sizeof(ETW_EVENT_TRACE_HEADER_))
             return ERR_NO_MORE_ITEMS_;
@@ -2471,7 +2472,7 @@ static WINAPI DWORD tt_RegisterIdleTask(
 
     HANDLE h_out = nullptr;
     {
-        tt::ScopedLock l(idle_lock);
+        tt::SysvScopedLock l(idle_lock);
         for (;;) {
             uintptr_t raw = 0x20000u + (idle_handle_seq++ << 2);
             HANDLE cand = reinterpret_cast<HANDLE>(raw);
@@ -2495,7 +2496,7 @@ static WINAPI DWORD tt_RegisterIdleTask(
         HANDLE own_ev = nullptr;
         bool erased = false;
         {
-            tt::ScopedLock l(idle_lock);
+            tt::SysvScopedLock l(idle_lock);
             erased = idle_tasks.erase(h_out, &own_ev);
         }
         if (erased) {

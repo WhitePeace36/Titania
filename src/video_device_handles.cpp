@@ -11,6 +11,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <new>
 
 extern bool tt_process_is_shutting_down(void);
@@ -139,7 +140,7 @@ HRESULT VideoDeviceHandles::open(HANDLE *h)
     *h = nullptr;
     HANDLE res = nullptr;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!device_) return E_NOT_INITIALIZED;
         for (size_t i = 0; i < handles_.size(); i++)
             if (!handles_[i].flags) { handles_[i] = { H_OPEN, nullptr, ++next_gen_, 0 }; res = (HANDLE)(uintptr_t)(i + 1); break; }
@@ -156,7 +157,7 @@ HRESULT VideoDeviceHandles::close(HANDLE h)
 {
     tt::IUnknown *state;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         Slot *s = handle(h);
         if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
         unlock_handle(s);   /* closing unlocks */
@@ -170,7 +171,7 @@ HRESULT VideoDeviceHandles::close(HANDLE h)
 }
 HRESULT VideoDeviceHandles::test(HANDLE h)
 {
-    tt::ScopedLock l(lock_);
+    tt::SysvScopedLock l(lock_);
     Slot *s = handle(h);
     if (!s) return E_HANDLE_INVALID;
     if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
@@ -182,7 +183,7 @@ HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
     DevBox *b = nullptr;
     tt::UnwindUndo pin_u(nullptr, [](void *p) { if (p) unpin_dev(static_cast<DevBox *>(p)); });
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!device_) return E_NOT_INITIALIZED;
         Slot *s = handle(h);
         if (!s) return E_HANDLE_INVALID;
@@ -292,7 +293,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
     if (!u) return E_OUTOFMEMORY;
     HRESULT early = S_OK;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!device_) { early = E_NOT_INITIALIZED; }   /* Windows checks the device before the handle */
         else {
             Slot *s = handle(h);
@@ -342,7 +343,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
     }
     auto cancel_lock = [&] {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             u->restore_locked();
             host_u.end();
             guest_u.end();
@@ -386,7 +387,7 @@ HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)
 {
     tt::IUnknown *old;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         Slot *s = handle(h);
         if (!s) return E_HANDLE_INVALID;
         if (!(s->flags & H_LOCKED)) return E_INVALIDARG;
@@ -405,7 +406,7 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
     std::vector<tt::IUnknown *> states;   /* saved for the old device: released with it */
     bool more_states = false;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         size_t nstates = 0;
         for (auto &s : handles_) if (s.state) nstates++;
         bool can_batch = !nstates || tt::try_vec_grow(states, nstates);
@@ -426,7 +427,7 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
         for (;;) {
             tt::IUnknown *st = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (auto &s : handles_) {
                     if ((s.flags & H_INVALID) && s.state) { st = s.state; s.state = nullptr; break; }
                 }

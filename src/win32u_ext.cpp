@@ -23,6 +23,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -5260,7 +5261,7 @@ void tt_win32u_window_destroyed(HWND h)
     if (!h) return;
     uintptr_t k = (uintptr_t)h;
     if (__atomic_load_n(&w32_hwnd_state_count, __ATOMIC_ACQUIRE) != 0) {
-        tt::ScopedLock lk(w32_state_lock);
+        tt::SysvScopedLock lk(w32_state_lock);
         w32_hwnd_imc.erase(k);
         w32_hwnd_fnid.erase(k);
         w32_hwnd_dlginfo.erase(k);
@@ -5269,7 +5270,7 @@ void tt_win32u_window_destroyed(HWND h)
         w32_sync_hwnd_count_locked();
     }
     if (__atomic_load_n(&w32_shell_hwnd_count, __ATOMIC_ACQUIRE) != 0) {
-        tt::ScopedLock lk(g_w32_ext26_lock);
+        tt::SysvScopedLock lk(g_w32_ext26_lock);
         for (auto it = g_w32_shell_special_hwnds.begin(); it != g_w32_shell_special_hwnds.end(); ) {
             if (it->second == h) it = g_w32_shell_special_hwnds.erase(it);
             else ++it;
@@ -5280,14 +5281,14 @@ void tt_win32u_window_destroyed(HWND h)
 void tt_win32u_gdi_obj_erase(HGDIOBJ h)
 {
     if (!h || __atomic_load_n(&w32_dib_brush_count, __ATOMIC_ACQUIRE) == 0) return;
-    tt::ScopedLock lk(w32_state_lock);
+    tt::SysvScopedLock lk(w32_state_lock);
     w32_dib_brushes.erase((uintptr_t)h);
     __atomic_store_n(&w32_dib_brush_count, w32_dib_brushes.size(), __ATOMIC_RELEASE);
 }
 void tt_win32u_icon_destroyed(HICON h)
 {
     if (!h || __atomic_load_n(&w32_icon_state_count, __ATOMIC_ACQUIRE) == 0) return;
-    tt::ScopedLock lk(w32_state_lock);
+    tt::SysvScopedLock lk(w32_state_lock);
     w32_icon_meta.erase((uintptr_t)h);
     w32_icon_param.erase((uintptr_t)h);
     w32_sync_icon_count_locked();
@@ -5295,7 +5296,7 @@ void tt_win32u_icon_destroyed(HICON h)
 void tt_win32u_job_destroyed(const void *job_data)
 {
     if (!job_data) return;
-    tt::ScopedLock lk(g_w32_ext26_lock);
+    tt::SysvScopedLock lk(g_w32_ext26_lock);
     g_w32_job_ui_limits.erase(job_data);
     g_w32_job_ui_exceptions.erase(job_data);
 }
@@ -5309,7 +5310,7 @@ static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD fl
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock lk(g_w32_ext26_lock);
+    tt::SysvScopedLock lk(g_w32_ext26_lock);
     auto it = g_w32_job_ui_exceptions.find(key);
     if (it != g_w32_job_ui_exceptions.end()) {
         it->second |= flags;
@@ -5398,7 +5399,7 @@ static WINAPI BOOL tt_NtUserSetJobUILimits(HANDLE hJob, DWORD limits)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock lk(g_w32_ext26_lock);
+    tt::SysvScopedLock lk(g_w32_ext26_lock);
     if (!g_w32_job_ui_limits.count(key) && !tt::try_hash_insert_probe(g_w32_job_ui_limits)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
@@ -5426,7 +5427,7 @@ static WINAPI BOOL tt_NtUserSetShellSpecialWindow(HWND hwnd, DWORD kind)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock lk(g_w32_ext26_lock);
+    tt::SysvScopedLock lk(g_w32_ext26_lock);
     if (hwnd) {
         if (!g_w32_shell_special_hwnds.count(kind) && !tt::try_hash_insert_probe(g_w32_shell_special_hwnds)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

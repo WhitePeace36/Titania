@@ -22,6 +22,7 @@
 #include "util/reg_internal.h"
 #include "util/stack_room.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -141,7 +142,7 @@ static WinrtClassHT *winrt_class_ht_get()
     tt_winrt_class *head = __atomic_load_n(&classes, __ATOMIC_ACQUIRE);
     WinrtClassHT *ht = g_winrt_class_ht.load(std::memory_order_acquire);
     if (ht && ht->head == head) return ht;
-    tt::ScopedLock l(g_winrt_ht_mu);
+    tt::SysvScopedLock l(g_winrt_ht_mu);
     head = __atomic_load_n(&classes, __ATOMIC_ACQUIRE);
     ht = g_winrt_class_ht.load(std::memory_order_relaxed);
     if (ht && ht->head == head) return ht;
@@ -446,7 +447,7 @@ static HRESULT winrt_activate_from_dll(const char16_t *dll_path, size_t dll_len,
     if (!FAILED_(hr)) {
         bool dup = false;
         {
-            tt::ScopedLock l(winrt_srv_lock);
+            tt::SysvScopedLock l(winrt_srv_lock);
             if (!winrt_servers) winrt_servers = new (std::nothrow) std::vector<HMODULE>();
             if (winrt_servers) {
                 for (HMODULE s : *winrt_servers) {
@@ -518,7 +519,7 @@ static WINAPI HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, vo
         std::u16string n;
         if (!tt::try_str_reserve(n, cls_len)) return E_OUTOFMEMORY;
         n.assign((const char16_t *)cls_buf, cls_len);
-        tt::ScopedLock l(reg_lock);
+        tt::SysvScopedLock l(reg_lock);
         if (registered) for (auto &r : *registered) if (r.name == n) { own = r.get; break; }
     }
     HRESULT hr = S_OK;
@@ -695,7 +696,7 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
     if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     void *c = nullptr;
     {
-        tt::ScopedLock l(reg_lock);
+        tt::SysvScopedLock l(reg_lock);
         if (!registered) {
             registered = new (std::nothrow) std::vector<reg_factory>;
             if (!registered) return E_OUTOFMEMORY;
@@ -719,7 +720,7 @@ static WINAPI void tt_RoRevokeActivationFactories(void *cookie)
 {
     if (!cookie || reg_count.load(std::memory_order_acquire) == 0) return;
     {
-        tt::ScopedLock l(reg_lock);
+        tt::SysvScopedLock l(reg_lock);
         if (registered) {
             std::erase_if(*registered, [&](const reg_factory &r) { return r.cookie == cookie; });
             reg_count.store(registered->size(), std::memory_order_release);
@@ -1045,7 +1046,7 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
     { tt::AppCall call; cb->AddRef(); }
     bool ok = false;
     {
-        tt::ScopedLock l(reg_lock);
+        tt::SysvScopedLock l(reg_lock);
         if (!shutdowns) shutdowns = new (std::nothrow) std::vector<shutdown_reg>;
         if (shutdowns && tt::try_vec_grow(*shutdowns, shutdowns->size() + 1u)) {
             shutdowns->push_back({ cb, apt, c });
@@ -1060,7 +1061,7 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
     if (!tt_poke_copy(id, &aid, sizeof(aid)) || !tt_poke(cookie, c)) {
         IApartmentShutdown_ *drop = nullptr;
         {
-            tt::ScopedLock l(reg_lock);
+            tt::SysvScopedLock l(reg_lock);
             if (shutdowns)
                 for (size_t i = 0; i < shutdowns->size(); i++)
                     if ((*shutdowns)[i].cookie == c) { drop = (*shutdowns)[i].cb; shutdowns->erase(shutdowns->begin() + (long)i); break; }
@@ -1075,7 +1076,7 @@ static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
     if (!cookie) return E_INVALIDARG;
     IApartmentShutdown_ *cb = nullptr;
     {
-        tt::ScopedLock l(reg_lock);
+        tt::SysvScopedLock l(reg_lock);
         if (shutdowns)
             for (size_t i = 0; i < shutdowns->size(); i++)
                 if ((*shutdowns)[i].cookie == cookie) { cb = (*shutdowns)[i].cb; shutdowns->erase(shutdowns->begin() + (long)i); break; }
@@ -1096,7 +1097,7 @@ void tt_winrt_apartment_ended(long apt)
         if (box.v) box.v->clear();
         bool more = false;
         {
-            tt::ScopedLock l(reg_lock);
+            tt::SysvScopedLock l(reg_lock);
             if (shutdowns) {
                 for (size_t i = 0; i < shutdowns->size(); ) {
                     if ((*shutdowns)[i].apt == apt) {

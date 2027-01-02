@@ -24,6 +24,7 @@
 #include "util/keep_last_error.h"
 #include "util/handle_rights.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <memory>
 #include <unordered_map>
@@ -965,7 +966,7 @@ static WINAPI NTSTATUS_S tt_RtlGetAppContainerNamedObjectPath(HANDLE tok, const 
         token *k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
         if (!k) return token_err_to_nt_ext(tok, err);
         {
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             other_session = k->other_session;
             if (k->appcontainer && sid_valid(k->pkg_sid.b)) {
                 pkg = k->pkg_sid;
@@ -1019,7 +1020,7 @@ static WINAPI NTSTATUS_S tt_RtlGetTokenNamedObjectPath(HANDLE tok, const void *s
         token *k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
         if (!k) return token_err_to_nt_ext(tok, err);
         {
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             other_session = k->other_session;
             if (!has_ac_sid && k->appcontainer && sid_valid(k->pkg_sid.b)) {
                 pkg = k->pkg_sid;
@@ -1864,7 +1865,7 @@ static WINAPI NTSTATUS_S tt_RtlIsUntrustedObject(HANDLE tok, HANDLE obj, BOOLEAN
         token *k = token_of(tok, 0x8u /* TOKEN_QUERY */, &err);
         if (!k) return token_err_to_nt_ext(tok, err);
         {
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             if (token_il(k) < 0x1000u) out = TRUE;
         }
         token_unref(k);
@@ -1982,7 +1983,7 @@ static WINAPI NTSTATUS_S tt_RtlCheckSandboxedToken(HANDLE tok, BOOLEAN *is_sandb
     bool sb = false;
     if (k) {
         {
-            tt::ScopedLock l(k->lock);
+            tt::SysvScopedLock l(k->lock);
             sb = k->appcontainer || !k->restrict_sids.empty() || k->nrestrict > 0 ||
                  k->write_restricted || (k->filtered && !k->lua) || token_il(k) < 0x2000u;
         }
@@ -2039,7 +2040,7 @@ static WINAPI NTSTATUS_S tt_RtlRemovePrivileges(HANDLE tok, const ULONG *keep_pr
     token *k = token_of(tok, 0x20u /* TOKEN_ADJUST_PRIVILEGES */, &err);
     if (!k) return token_err_to_nt_ext(tok, err);
     {
-        tt::ScopedLock l(k->lock);
+        tt::SysvScopedLock l(k->lock);
         int out_n = 0;
         for (int i = 0; i < k->nprivs; i++) {
             bool found = false;
@@ -2131,7 +2132,7 @@ static WINAPI void *tt_RtlCreateBoundaryDescriptor(const UNICODE_STRING *name, U
     o->flags = flags;
     uintptr_t id = 0;
     {
-        tt::ScopedLock l(g_bd_mu);
+        tt::SysvScopedLock l(g_bd_mu);
         if (!tt::try_hash_insert_probe(g_bd_map)) return nullptr;
         id = (g_bd_next_id += 4u) | 2u;
         while (!id || g_bd_map.find(id) != g_bd_map.end()) id = (g_bd_next_id += 4u) | 2u;
@@ -2149,7 +2150,7 @@ static WINAPI NTSTATUS_S tt_RtlAddSIDToBoundaryDescriptor(void **bd, const void 
     std::vector<BYTE> s;
     if (!sid_read_checked(sid, s, &pst)) return (NTSTATUS_S)pst;
     {
-        tt::ScopedLock l(g_bd_mu);
+        tt::SysvScopedLock l(g_bd_mu);
         auto it = g_bd_map.find((uintptr_t)h);
         if (it == g_bd_map.end()) return ST_INVALID_HANDLE;
         if (!tt::try_vec_grow(it->second->sids, it->second->sids.size() + 1u))
@@ -2169,7 +2170,7 @@ static WINAPI NTSTATUS_S tt_RtlAddIntegrityLabelToBoundaryDescriptor(void **bd, 
     if (!sid_read_checked(label_sid, s, &pst)) return (NTSTATUS_S)pst;
     std::vector<BYTE> old_label;
     {
-        tt::ScopedLock l(g_bd_mu);
+        tt::SysvScopedLock l(g_bd_mu);
         auto it = g_bd_map.find((uintptr_t)h);
         if (it == g_bd_map.end()) return ST_INVALID_HANDLE;
         old_label = std::move(it->second->integrity_sid);
@@ -2183,7 +2184,7 @@ static WINAPI void tt_RtlDeleteBoundaryDescriptor(void *bd)
     if (!bd) return;
     std::unique_ptr<BoundaryDescObj> o;
     {
-        tt::ScopedLock l(g_bd_mu);
+        tt::SysvScopedLock l(g_bd_mu);
         auto it = g_bd_map.find((uintptr_t)bd);
         if (it != g_bd_map.end()) { o = std::move(it->second); g_bd_map.erase(it); }
     }
@@ -2225,7 +2226,7 @@ static WINAPI NTSTATUS_S tt_RtlSetProtectedPolicy(const GUID *guid, ULONG_PTR va
     memcpy(&k.hi, gb + 8, 8);
     ULONG_PTR prev = 0;
     {
-        tt::ScopedLock l(g_ppol_mu);
+        tt::SysvScopedLock l(g_ppol_mu);
         auto it = g_ppol_map.find(k);
         if (it != g_ppol_map.end()) {
             prev = it->second;

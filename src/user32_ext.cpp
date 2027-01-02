@@ -8,6 +8,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <limits.h>
 #include <wctype.h>
 #include <string>
@@ -142,7 +143,7 @@ HANDLE new_accel(std::vector<ACCEL_> e)
     accel_table *a = new (std::nothrow) accel_table();
     if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     a->e = std::move(e);
-    tt::ScopedLock l(accel_lock);
+    tt::SysvScopedLock l(accel_lock);
     size_t idx = 0;
     if (!accel_free.empty()) {
         idx = accel_free.back();
@@ -211,7 +212,7 @@ static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
     uint32_t v = (uint32_t)raw;
     if ((v & 0x00F00003u) != ACCEL_HANDLE_TAG) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return FALSE; }
     size_t idx = (v >> 2) & 0xFFFFu;
-    tt::ScopedLock l(accel_lock);
+    tt::SysvScopedLock l(accel_lock);
     if (idx >= accel_slots.size() || !accel_slots[idx].a || accel_slots[idx].handle != h) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return FALSE; }
     delete accel_slots[idx].a;
     accel_slots[idx].a = nullptr;
@@ -224,7 +225,7 @@ static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
 {
     std::vector<ACCEL_> e;
     {
-        tt::ScopedLock l(accel_lock);
+        tt::SysvScopedLock l(accel_lock);
         accel_table *a = get_accel_locked(h);
         if (!a) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return 0; }
         if (!out) return (int)a->e.size();
@@ -267,7 +268,7 @@ static int translate_accel(HWND h, HANDLE ha, MSG *m, bool ansi)
     BYTE mods = (BYTE)(((gks(0x10) & 0x8000) ? 0x04 : 0) | ((gks(0x11) & 0x8000) ? 0x08 : 0) | ((gks(0x12) & 0x8000) ? 0x10 : 0));   /* FSHIFT FCONTROL FALT */
     int cmd = -1;
     {   /* the command is picked under the lock, sent without it */
-        tt::ScopedLock l(accel_lock);
+        tt::SysvScopedLock l(accel_lock);
         accel_table *a = get_accel_locked(ha);
         if (!a) return 0;
         for (const ACCEL_ &e : a->e) {
@@ -468,7 +469,7 @@ extern "C" {
 void tt_window_glass_destroyed(HWND h)
 {
     if (!__atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock lk(glass_lock);
+    tt::SysvScopedLock lk(glass_lock);
     if (glass_map.erase(h)) __atomic_sub_fetch(&glass_map_count, 1u, __ATOMIC_RELEASE);
 }
 }
@@ -481,7 +482,7 @@ int tt_window_glass_info(const tt_window *w, uint32_t *frame_rgb_out)
     if (f & W_F_BLUR) return 1;
     dwm_glass_state st;
     if (__atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE)) {
-        tt::ScopedLock lk(glass_lock);
+        tt::SysvScopedLock lk(glass_lock);
         if (auto it = glass_map.find(w->hwnd); it != glass_map.end()) st = it->second;
     }
     if (st.backdrop >= 2 && st.backdrop <= 4) {
@@ -510,7 +511,7 @@ void tt_window_set_glass_margins(tt_window *w, const int32_t mg[4])
 {
     bool any = (mg[0] | mg[1] | mg[2] | mg[3]) != 0, changed = false;
     {
-        tt::ScopedLock lk(glass_lock);
+        tt::SysvScopedLock lk(glass_lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) return;
         auto it = glass_map.find(w->hwnd);
         if (it == glass_map.end()) {
@@ -540,7 +541,7 @@ void tt_window_set_glass_attr(tt_window *w, DWORD a, DWORD val)
 {
     bool changed = false;
     {
-        tt::ScopedLock lk(glass_lock);
+        tt::SysvScopedLock lk(glass_lock);
         if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE)) return;
         auto it = glass_map.find(w->hwnd);
         dwm_glass_state st = it != glass_map.end() ? it->second : dwm_glass_state{};
@@ -604,7 +605,7 @@ void tt_layered_compose(tt_window *w)
         if (!(uf & W_F_BLUR) && (uf & W_F_SHEET)) {
             int32_t m[4] = {};
             if (__atomic_load_n(&glass_map_count, __ATOMIC_ACQUIRE)) {
-                tt::ScopedLock lk(glass_lock);
+                tt::SysvScopedLock lk(glass_lock);
                 if (auto it = glass_map.find(w->hwnd); it != glass_map.end()) memcpy(m, it->second.m, sizeof m);
             }
             if ((m[0] | m[1] | m[2] | m[3]) >= 0) {

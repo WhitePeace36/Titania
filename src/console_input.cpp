@@ -28,6 +28,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <limits.h>
 #include <linux/futex.h>
@@ -307,7 +308,7 @@ void wake_waited()
 {
     std::vector<tt_object *> objs;
     {
-        tt::ScopedLock l(waited_lock);
+        tt::SysvScopedLock l(waited_lock);
         objs = waited;
         for (tt_object *o : objs) __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     }
@@ -746,7 +747,7 @@ void tt_console_input_unread(const char *bytes, size_t n)
         if (!tt::try_str_reserve(s, n)) return;
         s.assign(bytes, n);
     }
-    tt::ScopedLock l(qlock);                   /* no QueueLock: its end waits for show_lock, whose holder may wait for the caller's lock (bug: deadlock) */
+    tt::SysvScopedLock l(qlock);                   /* no QueueLock: its end waits for show_lock, whose holder may wait for the caller's lock (bug: deadlock) */
     const size_t shown = drop_answers(s, n - tt_tty_took(bytes, n, false));
     take_shown(s.data(), shown);
     if (shown < s.size()) (void)try_str_append(pending, s.data() + shown, s.size() - shown);
@@ -874,7 +875,7 @@ void drain_retired_reads()
     tt::UnwindUndo repush(nullptr, repush_retired_reads, /*at_end=*/true);
     Read *list = nullptr;
     {
-        tt::ScopedLock l(qlock);
+        tt::SysvScopedLock l(qlock);
         list = retired_reads;
         __atomic_store_n(&retired_reads, (Read *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -902,7 +903,7 @@ void read_sio_undo(void *p)
     if (!r) return;
     tt_sio_on *s = nullptr;
     {
-        tt::ScopedLock l(qlock);
+        tt::SysvScopedLock l(qlock);
         s = r->sio;
         r->sio = nullptr;
     }
@@ -1631,11 +1632,11 @@ pthread_mutex_t show_lock = PTHREAD_MUTEX_INITIALIZER;   /* the order of the wri
 void flush_echo()
 {
     if (!__atomic_load_n(&showing, __ATOMIC_ACQUIRE)) return;
-    tt::ScopedLock l(show_lock);
+    tt::SysvScopedLock l(show_lock);
     std::vector<WCHAR> t;
-    { tt::ScopedLock q(qlock); t.swap(show); }
+    { tt::SysvScopedLock q(qlock); t.swap(show); }
     tt_console_echo(t.data(), t.size());
-    tt::ScopedLock q(qlock);
+    tt::SysvScopedLock q(qlock);
     if (show.empty()) __atomic_store_n(&showing, false, __ATOMIC_RELEASE);
 }
 struct Wakeup { DWORD mask = 0, state = 0; };   /* CONSOLE_READCONSOLE_CONTROL */
@@ -1812,7 +1813,7 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
 }
 bool tt_console_tty_claim(bool take)
 {
-    tt::ScopedLock l(qlock);
+    tt::SysvScopedLock l(qlock);
     if (take && (fd0_busy || tt_tty_others() || !tt_tty_claim(TT_TTY_ASK))) return false;
     if (!take) tt_tty_claim(TT_TTY_NONE);
     fd0_busy = take;
@@ -1824,7 +1825,7 @@ bool tt_console_tty_claim(bool take)
 void tt_console_thread_gone(tt_thread *t)
 {
     {
-        tt::ScopedLock l(qlock);
+        tt::SysvScopedLock l(qlock);
         for (Read *r = readers_head, *nxt; r; r = nxt) {
             nxt = r->next;
             if (r->thread == t) {
@@ -1961,7 +1962,7 @@ extern "C" WINAPI void tt_console_wait_changed(tt_object *o, bool starts)
 {
     if (!wait_is_input(o)) return;
     {
-        tt::ScopedLock l(waited_lock);
+        tt::SysvScopedLock l(waited_lock);
         if (starts) {
             if (tt::try_vec_grow(waited, waited.size() + 1u)) waited.push_back(o);
         } else {

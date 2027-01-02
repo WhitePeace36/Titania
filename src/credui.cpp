@@ -7,6 +7,7 @@
 #include "util/guest_probe.h"
 #include "util/try_alloc.h"
 #include "util/wipe.h"
+#include "util/sysv_lock.h"
 #include <climits>
 #include <cstring>
 #include <mutex>
@@ -580,7 +581,7 @@ static WINAPI DWORD tt_CredUIConfirmCredentialsW(const WCHAR *pszTargetName, BOO
     bool has = false;
     {
         auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         for (auto it = st.pending.begin(); it != st.pending.end(); ++it) {
             if (it->target == target) {
                 found = std::move(*it);
@@ -639,7 +640,7 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
         e.password = pass;
         e.persisted = bPersist != FALSE;
         auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.sso.find(key);
         if (it != st.sso.end()) {
             it->second.wipe();
@@ -684,7 +685,7 @@ static WINAPI DWORD tt_CredUIReadSSOCredW(const WCHAR *pszRealm, WCHAR **ppszUse
     std::u16string found;
     {
         auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.sso.find(u16_to_upper_key(realm));
         if (it == st.sso.end()) {
             if (!realm.empty()) tt_set_last_error(ERR_NOT_FOUND_);
@@ -717,7 +718,7 @@ static WINAPI DWORD tt_CredUIReadSSOCredA(const char *pszRealm, char **ppszUsern
     std::u16string found;
     {
         auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.sso.find(u16_to_upper_key(realm));
         if (it == st.sso.end()) {
             if (!realm.empty()) tt_set_last_error(ERR_NOT_FOUND_);
@@ -1179,7 +1180,7 @@ static WINAPI ULONG tt_SspiGetCredUIContext(HANDLE ContextHandle, const void *Cr
     bool oom = false;
     {
         auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.sspi_ctxs.find((uintptr_t)ContextHandle);
         if (it != st.sspi_ctxs.end()) {
             found = true;
@@ -1400,7 +1401,7 @@ static WINAPI ULONG tt_SspiUnmarshalCredUIContext(const BYTE *MarshaledCredUICon
     uint64_t seq = 0;
     {
         auto &st = credui_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.sspi_ctxs)) {
             lk.unlock();
             tt_heap_free(out);
@@ -1428,7 +1429,7 @@ static WINAPI ULONG tt_SspiUnmarshalCredUIContext(const BYTE *MarshaledCredUICon
         bool owned = false;
         {
             auto &st = credui_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             auto it = st.sspi_ctxs.find(hval);
             if (it != st.sspi_ctxs.end() && it->second.seq == seq) {
                 dropped = std::move(it->second);

@@ -13,6 +13,7 @@
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <cstring>
 #include <new>
 #include <string>
@@ -245,7 +246,7 @@ static void sd_tls_drain_hook(void)
     ServiceDomainFrame *free_frames = nullptr;
     bool any_live = false;
     {
-        tt::ScopedLock l(g_sd_tls_lock);
+        tt::SysvScopedLock l(g_sd_tls_lock);
         free_frames = __atomic_exchange_n(&g_sd_plain_frames, (ServiceDomainFrame *)nullptr, __ATOMIC_ACQ_REL);
         for (ServiceDomainSlot *s = g_sd_tls_head; s; ) {
             ServiceDomainSlot *nx = s->next;
@@ -301,7 +302,7 @@ static void sd_drain_deferred(void)
     for (;;) {
         ServiceDomainFrame *f = nullptr;
         {
-            tt::ScopedLock l(g_sd_tls_lock);
+            tt::SysvScopedLock l(g_sd_tls_lock);
             f = g_sd_deferred_frames;
             if (f) __atomic_store_n(&g_sd_deferred_frames, f->prev, __ATOMIC_RELEASE);
         }
@@ -332,7 +333,7 @@ struct ServiceDomainTls {
         ServiceDomainFrame *direct_frames = nullptr;
         ServiceDomainFrame *free_frames = nullptr;
         {
-            tt::ScopedLock l(g_sd_tls_lock);
+            tt::SysvScopedLock l(g_sd_tls_lock);
             for (ServiceDomainSlot *s = g_sd_tls_head; s; s = s->next) {
                 if (s == target && s->serial == serial) {
                     if (s->prev) s->prev->next = s->next; else g_sd_tls_head = s->next;
@@ -375,7 +376,7 @@ struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionCon
     ServiceConfigObj() = default;
     bool register_self()
     {
-        tt::ScopedLock lk(g_sc_lock);
+        tt::SysvScopedLock lk(g_sc_lock);
         if (!tt::try_hash_insert_probe(g_sc_objs)) return false;
         g_sc_objs.insert(static_cast<const void *>(this));
         registered_ = true;
@@ -384,7 +385,7 @@ struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionCon
     ~ServiceConfigObj()
     {
         if (registered_) {
-            tt::ScopedLock lk(g_sc_lock);
+            tt::SysvScopedLock lk(g_sc_lock);
             g_sc_objs.erase(static_cast<const void *>(this));
         }
     }
@@ -668,7 +669,7 @@ static HRESULT push_service_domain(tt::IUnknown *config)
         tt::UnwindUndo undo_f(frame, [](void *p) { delete static_cast<ServiceDomainFrame *>(p); });
         { tt::AppCall app; config->AddRef(); }
         {
-            tt::ScopedLock lk(g_sc_lock);
+            tt::SysvScopedLock lk(g_sc_lock);
             if (g_sc_objs.count(static_cast<const void *>(config)))
                 tx_cfg = __atomic_load_n(&static_cast<const ServiceConfigObj *>(config)->tx_config_, __ATOMIC_ACQUIRE);
         }
@@ -701,7 +702,7 @@ static HRESULT push_service_domain(tt::IUnknown *config)
             slot->serial = ser;
             slot->top = frame;
             {
-                tt::ScopedLock l(g_sd_tls_lock);
+                tt::SysvScopedLock l(g_sd_tls_lock);
                 slot->next = g_sd_tls_head;
                 if (g_sd_tls_head) g_sd_tls_head->prev = slot;
                 g_sd_tls_head = slot;
@@ -710,7 +711,7 @@ static HRESULT push_service_domain(tt::IUnknown *config)
             g_domain_tls.slot = slot;
             mark_hook = (me != nullptr);
         } else {
-            tt::ScopedLock l(g_sd_tls_lock);
+            tt::SysvScopedLock l(g_sd_tls_lock);
             slot->top = frame;
         }
     }
@@ -730,12 +731,12 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
         frame = slot ? slot->top : nullptr;
         if (!frame) return;
         if (frame->prev) {
-            tt::ScopedLock l(g_sd_tls_lock);
+            tt::SysvScopedLock l(g_sd_tls_lock);
             slot->top = frame->prev;
         } else {
             g_domain_tls.slot = nullptr;
             {
-                tt::ScopedLock l(g_sd_tls_lock);
+                tt::SysvScopedLock l(g_sd_tls_lock);
                 slot->top = nullptr;
                 if (slot->prev) slot->prev->next = slot->next; else g_sd_tls_head = slot->next;
                 if (slot->next) slot->next->prev = slot->prev;

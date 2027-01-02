@@ -35,6 +35,7 @@ extern HMODULE tt_gmh_a_internal(LPCSTR name);
 #include <string>
 #include <strings.h>
 #include "util/random.h"
+#include "util/sysv_lock.h"
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -499,7 +500,7 @@ static WINAPI BOOL tt_SetProcessDynamicEHContinuationTargets(HANDLE Process, USH
         if (items[i].Flags & 0x1u) add_count++;
     }
     {
-        tt::ScopedLock lk(g_cet_mu);
+        tt::SysvScopedLock lk(g_cet_mu);
         if (!try_probe_uset_insert(g_eh_continuation_targets, add_count)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -560,7 +561,7 @@ static WINAPI BOOL tt_SetProcessDynamicEnforcedCetCompatibleRanges(HANDLE Proces
         if (items[i].Flags & 0x1u) add_count++;
     }
     {
-        tt::ScopedLock lk(g_cet_mu);
+        tt::SysvScopedLock lk(g_cet_mu);
         if (!try_probe_uset_insert(g_cet_enforced_ranges, add_count)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -1229,7 +1230,7 @@ static WINAPI BOOL tt_SetProtectedPolicy(const void *PolicyGuid, ULONG_PTR Polic
     }
     ULONG_PTR old_val = 0;
     {
-        tt::ScopedLock lk(g_policy_mu);
+        tt::SysvScopedLock lk(g_policy_mu);
         auto it = g_protected_policies.find(key);
         if (it != g_protected_policies.end()) {
             old_val = it->second;
@@ -1313,7 +1314,7 @@ static WINAPI void *tt_RegisterBadMemoryNotification(void *Callback)
         tt_set_last_error(ERROR_NOACCESS);
         return nullptr;
     }
-    tt::ScopedLock lk(g_badmem_mu);
+    tt::SysvScopedLock lk(g_badmem_mu);
     if (!tt::try_hash_insert_probe(g_badmem_regs)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1338,7 +1339,7 @@ static WINAPI BOOL tt_UnregisterBadMemoryNotification(void *RegistrationHandle)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_badmem_mu);
+    tt::SysvScopedLock lk(g_badmem_mu);
     auto it = g_badmem_regs.find((uintptr_t)RegistrationHandle);
     if (it == g_badmem_regs.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -2070,7 +2071,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
     uintptr_t h = 0;
     uint64_t seq = 0;
     {
-        tt::ScopedLock lk(g_edp_mu);
+        tt::SysvScopedLock lk(g_edp_mu);
         if (!tt::try_hash_insert_probe(g_edp_subs)) return ERROR_NOT_ENOUGH_MEMORY;
         uintptr_t start = g_edp_next_id;
         do {
@@ -2083,7 +2084,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
     }
     void *out = (void *)h;
     if (!tt_probe_poke_copy(subscription, &out, sizeof out)) {
-        tt::ScopedLock lk(g_edp_mu);
+        tt::SysvScopedLock lk(g_edp_mu);
         auto it = g_edp_subs.find(h);
         if (it != g_edp_subs.end() && it->second.seq == seq) g_edp_subs.erase(it);
         return ERROR_NOACCESS;
@@ -2094,7 +2095,7 @@ static WINAPI LONG tt_SubscribeEdpEnabledStateChange(void *callback, void *conte
 static WINAPI LONG tt_UnsubscribeEdpEnabledStateChange(void *subscription)
 {
     if (!subscription) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk(g_edp_mu);
+    tt::SysvScopedLock lk(g_edp_mu);
     auto it = g_edp_subs.find((uintptr_t)subscription);
     if (it == g_edp_subs.end()) return ERROR_INVALID_HANDLE;
     g_edp_subs.erase(it);

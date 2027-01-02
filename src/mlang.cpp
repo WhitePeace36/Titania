@@ -18,6 +18,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -1299,7 +1300,7 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
 
     HFONT hit = nullptr;
     {
-        tt::ScopedLock l(g_font_lock);
+        tt::SysvScopedLock l(g_font_lock);
         for (auto &entry : g_font_cache) {
             if (entry.codepage_bit == chosen->bit &&
                 entry.src_lf.lfHeight == lf.lfHeight &&
@@ -1333,7 +1334,7 @@ static HRESULT impl_map_font_common(HDC hdc, DWORD dwCodePages, HFONT hSrcFont, 
     HFONT drop_nf = nullptr;
     bool oom = false;
     {
-        tt::ScopedLock l(g_font_lock);
+        tt::SysvScopedLock l(g_font_lock);
         /* Re-check in case another thread raced and cached the same mapping. */
         for (auto &entry : g_font_cache) {
             if (entry.codepage_bit == chosen->bit &&
@@ -1407,7 +1408,7 @@ static HRESULT impl_reset_font_mapping()
 {
     std::vector<MappedFontEntry> to_delete;
     {
-        tt::ScopedLock l(g_font_lock);
+        tt::SysvScopedLock l(g_font_lock);
         to_delete.swap(g_font_cache);
     }
     auto del = MLANG_GDI("DeleteObject", BOOL (WINAPI *)(HGDIOBJ));
@@ -1630,7 +1631,7 @@ public:
         if (!plLen || !tt_mem_writable(plLen, sizeof *plLen)) return E_INVALIDARG;
         LONG len = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             len = (LONG)str_.size();
         }
         return tt_probe_poke_copy(plLen, &len, sizeof len) ? S_OK : E_INVALIDARG;
@@ -1659,7 +1660,7 @@ public:
         std::u16string slice;
         LONG avail = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if ((size_t)lSrcPos > str_.size()) return E_INVALIDARG;
             size_t rem = str_.size() - (size_t)lSrcPos;
             size_t take = (lSrcLen < 0 || (size_t)lSrcLen > rem) ? rem : (size_t)lSrcLen;
@@ -1704,7 +1705,7 @@ public:
         LONG out_cap = 0;
         LONG len = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (locked_ || (size_t)lSrcPos > str_.size()) return E_INVALIDARG;
             size_t rem = str_.size() - (size_t)lSrcPos;
             size_t take = (lSrcLen < 0 || (size_t)lSrcLen > rem) ? rem : (size_t)lSrcLen;
@@ -1731,7 +1732,7 @@ public:
         if (plActualLen && !tt_mem_writable(plActualLen, sizeof *plActualLen)) return E_POINTER;
         LONG actual = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!locked_) return E_INVALIDARG;
             if (lock_write_ && pszSrc == (const WCHAR *)lock_buf_.data() && cchSrc >= 0) {
                 size_t use = (size_t)cchSrc < lock_buf_.size() ? (size_t)cchSrc : (lock_buf_.size() ? lock_buf_.size() - 1 : 0);

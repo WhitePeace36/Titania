@@ -23,6 +23,7 @@
 #include "util/random.h"
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -343,14 +344,14 @@ std::unordered_set<void *> g_live_credlist;
 bool is_cancelled(const GUID &id)
 {
     WaGuidKey k = make_guid_key(id);
-    tt::ScopedLock l(g_wa_lock);
+    tt::SysvScopedLock l(g_wa_lock);
     return g_cancelled_ids.find(k) != g_cancelled_ids.end();
 }
 
 bool record_cancelled(const GUID &id)
 {
     WaGuidKey k = make_guid_key(id);
-    tt::ScopedLock l(g_wa_lock);
+    tt::SysvScopedLock l(g_wa_lock);
     if (g_cancelled_ids.find(k) != g_cancelled_ids.end()) return true;
     if (!tt::try_hash_insert_probe(g_cancelled_ids)) return false;
     g_cancelled_ids.insert(k);
@@ -850,7 +851,7 @@ WA_CRED_ATTESTATION *build_attestation(const std::vector<BYTE> &auth_data,
     a->dwUsedTransport = transport;
     a->bResidentKey = resident;
 
-    tt::ScopedLock l(g_wa_lock);
+    tt::SysvScopedLock l(g_wa_lock);
     if (!tt::try_hash_insert_probe(g_live_attest)) { l.unlock(); tt_heap_free(mem); return nullptr; }
     g_live_attest.insert(a);
     return a;
@@ -898,7 +899,7 @@ WA_ASSERTION *build_assertion(const std::vector<BYTE> &auth_data,
         a->pbUserId = mem + off_uid;
     }
 
-    tt::ScopedLock l(g_wa_lock);
+    tt::SysvScopedLock l(g_wa_lock);
     if (!tt::try_hash_insert_probe(g_live_assert)) { l.unlock(); tt_heap_free(mem); return nullptr; }
     g_live_assert.insert(a);
     return a;
@@ -951,7 +952,7 @@ fido2_api g_fido;
 
 bool load_fido2()
 {
-    tt::ScopedLock l(g_wa_lock);
+    tt::SysvScopedLock l(g_wa_lock);
     if (g_fido.tried) return g_fido.ok;
     g_fido.tried = true;
     void *h = dlopen("libfido2.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -1543,7 +1544,7 @@ static WINAPI void tt_WebAuthNFreeCredentialAttestation(WA_CRED_ATTESTATION *pAt
 {
     if (!pAttestation) return;
     {
-        tt::ScopedLock l(g_wa_lock);
+        tt::SysvScopedLock l(g_wa_lock);
         auto it = g_live_attest.find(pAttestation);
         if (it == g_live_attest.end()) return;
         g_live_attest.erase(it);
@@ -1559,7 +1560,7 @@ static WINAPI void tt_WebAuthNFreeAssertion(WA_ASSERTION *pAssertion)
 {
     if (!pAssertion) return;
     {
-        tt::ScopedLock l(g_wa_lock);
+        tt::SysvScopedLock l(g_wa_lock);
         auto it = g_live_assert.find(pAssertion);
         if (it == g_live_assert.end()) return;
         g_live_assert.erase(it);
@@ -1684,14 +1685,14 @@ static WINAPI HRESULT tt_WebAuthNGetPlatformCredentialList(
 
     for (auto &c : matched) cleanse_cred(c);
     {
-        tt::ScopedLock l(g_wa_lock);
+        tt::SysvScopedLock l(g_wa_lock);
         if (!tt::try_hash_insert_probe(g_live_credlist)) { l.unlock(); tt_heap_free(mem); return HR_E_OUTOFMEMORY_; }
         g_live_credlist.insert(list);
     }
     if (!tt_probe_poke_copy(ppCredentialDetailsList, &list, sizeof list)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_wa_lock);
+            tt::SysvScopedLock l(g_wa_lock);
             owned = g_live_credlist.erase(list) != 0;
         }
         if (owned) {
@@ -1710,7 +1711,7 @@ static WINAPI void tt_WebAuthNFreePlatformCredentialList(WA_CRED_DETAILS_LIST *p
 {
     if (!pList) return;
     {
-        tt::ScopedLock l(g_wa_lock);
+        tt::SysvScopedLock l(g_wa_lock);
         auto it = g_live_credlist.find(pList);
         if (it == g_live_credlist.end()) return;
         g_live_credlist.erase(it);

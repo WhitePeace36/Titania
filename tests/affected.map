@@ -31218,3 +31218,28 @@ src/loader.cpp                         ^test_h87_p0_abi2_1440\b
 src/seh.cpp                            ^test_h87_p0_abi2_1440\b
 tools/stack_bytes_known.tsv            ^test_h87_p0_abi2_1440\b
 tests/test_h87_p0_abi2_1440.c          ^test_h87_p0_abi2_1440\b
+
+# test_h87_p3_perf6_1440: Bug Hunt 87 P3 perf6 (H87-PRF-06 Wave 6: 22-TU SysvScopedLock sweep)
+src/misc.cpp                           ^test_h87_p3_perf6_1440\b
+src/ntdll_sec_syscalls.cpp             ^test_h87_p3_perf6_1440\b
+src/ntdll_prof_enclave.cpp             ^test_h87_p3_perf6_1440\b
+src/mmdevapi.cpp                       ^test_h87_p3_perf6_1440\b
+src/controls.cpp                       ^test_h87_p3_perf6_1440\b
+src/advapi32_etw_elf_reg.cpp           ^test_h87_p3_perf6_1440\b
+src/win32u_ext.cpp                     ^test_h87_p3_perf6_1440\b
+src/webauthn.cpp                       ^test_h87_p3_perf6_1440\b
+src/upnp.cpp                           ^test_h87_p3_perf6_1440\b
+src/shdocvw.cpp                        ^test_h87_p3_perf6_1440\b
+src/rpcproxy.cpp                       ^test_h87_p3_perf6_1440\b
+src/mlang.cpp                          ^test_h87_p3_perf6_1440\b
+src/kernel32_more.cpp                  ^test_h87_p3_perf6_1440\b
+src/eventlog.cpp                       ^test_h87_p3_perf6_1440\b
+src/console_input.cpp                  ^test_h87_p3_perf6_1440\b
+src/comsvcs.cpp                        ^test_h87_p3_perf6_1440\b
+src/winrt.cpp                          ^test_h87_p3_perf6_1440\b
+src/video_device_handles.cpp           ^test_h87_p3_perf6_1440\b
+src/user32_ext.cpp                     ^test_h87_p3_perf6_1440\b
+src/kernelbase_win10_sec.cpp           ^test_h87_p3_perf6_1440\b
+src/cryptui.cpp                        ^test_h87_p3_perf6_1440\b
+src/credui.cpp                         ^test_h87_p3_perf6_1440\b
+tests/test_h87_p3_perf6_1440.c         ^test_h87_p3_perf6_1440\b

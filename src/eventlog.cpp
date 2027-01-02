@@ -33,6 +33,7 @@
 #include "util/reg_list.h"
 #include "util/guest_copy.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <memory>
@@ -508,8 +509,8 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* the handle list; the file
 /* a handle in use: a CloseEventLog meanwhile cannot free it */
 struct Use {
     EvHandle *e = nullptr;
-    explicit Use(HANDLE h) { tt::ScopedLock l(lock); for (EvHandle *x : handles) if (x == (EvHandle *)h) { e = x; e->refs++; break; } }
-    ~Use() { if (!e) return; bool last; { tt::ScopedLock l(lock); last = !--e->refs; } if (last) delete e; }
+    __attribute__((always_inline)) explicit Use(HANDLE h) { tt::SysvScopedLock l(lock); for (EvHandle *x : handles) if (x == (EvHandle *)h) { e = x; e->refs++; break; } }
+    __attribute__((always_inline)) ~Use() { if (!e) return; bool last; { tt::SysvScopedLock l(lock); last = !--e->refs; } if (last) delete e; }
     Use(const Use &) = delete;
 };
 HANDLE open_handle(const char16_t *server, const char16_t *name)
@@ -559,7 +560,7 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
     }
     bool added = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (tt::try_vec_grow(handles, handles.size() + 1)) {
             handles.push_back(e);
             added = true;
@@ -573,7 +574,7 @@ BOOL close_handle(HANDLE h)
     EvHandle *gone = nullptr;
     bool found = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         for (size_t i = 0; i < handles.size(); i++)
             if (handles[i] == (EvHandle *)h) { EvHandle *e = handles[i]; handles.erase(handles.begin() + (long)i); found = true; if (!--e->refs) gone = e; break; }
     }
@@ -636,7 +637,7 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     if (err) { tt_set_last_error(err); return FALSE; }
     std::vector<tt_object *> to_signal;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         for (EvHandle *x : handles) {
             if (!x->is_backup && x->log == e->log && x->notify_evt) {
                 if (!tt::try_vec_grow(to_signal, to_signal.size() + 1)) break;
@@ -673,7 +674,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
     DWORD err = 0, out_needed = 0, new_next = 0, new_next_off = 0;
     bool update_cursor = false;
     {
-        tt::ScopedLock pl(e->m);
+        tt::SysvScopedLock pl(e->m);
         LogFile f;
         if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
         DWORD oldest = f.h.OldestRecordNumber, end = f.h.CurrentRecordNumber;   /* records [oldest, end) */
@@ -727,7 +728,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
             return FALSE;
         }
         if (update_cursor) {
-            tt::ScopedLock pl(e->m);
+            tt::SysvScopedLock pl(e->m);
             e->started = true; e->last_fwd = fwd; e->next = new_next; e->next_off = new_next_off;
         }
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
@@ -743,7 +744,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         return FALSE;
     }
     if (update_cursor) {
-        tt::ScopedLock pl(e->m);
+        tt::SysvScopedLock pl(e->m);
         e->started = true; e->last_fwd = fwd; e->next = new_next; e->next_off = new_next_off;
     }
     return TRUE;
@@ -992,7 +993,7 @@ static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
     e->retention = f.h.Retention;
     bool added = false;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         if (tt::try_vec_grow(handles, handles.size() + 1)) {
             handles.push_back(e);
             added = true;
@@ -1064,7 +1065,7 @@ static WINAPI BOOL tt_NotifyChangeEventLog(HANDLE h, HANDLE evt)
     }
     tt_object *old = nullptr;
     {
-        tt::ScopedLock l(lock);
+        tt::SysvScopedLock l(lock);
         old = e->notify_evt;
         e->notify_evt = eo.release();
     }

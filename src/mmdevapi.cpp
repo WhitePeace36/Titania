@@ -33,6 +33,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "winrt.h"
 #include "winmm_int.h"
 #include <string>
@@ -615,7 +616,7 @@ void drain_retired_drv_midi()
     tt::UnwindUndo repush(nullptr, repush_retired_drv_midi, /*at_end=*/true);
     DrvMidi *list = nullptr;
     {
-        tt::ScopedLock l(g_drv_midi_lock);
+        tt::SysvScopedLock l(g_drv_midi_lock);
         list = g_drv_midi_retired;
         __atomic_store_n(&g_drv_midi_retired, (DrvMidi *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -670,7 +671,7 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
 
 void drv_midi_register(DrvMidi *m, tt::UnwindUndo *u = nullptr)
 {
-    tt::ScopedLock l(g_drv_midi_lock);
+    tt::SysvScopedLock l(g_drv_midi_lock);
     m->refs = 2;   /* 1 open-handle ref + 1 caller ref while OPEN runs */
     m->next = g_drv_midi_head;
     g_drv_midi_head = m;
@@ -680,7 +681,7 @@ DrvMidi *drv_midi_acquire(DWORD_PTR user, bool for_close, tt::UnwindUndo *u = nu
 {
     if (!user) return nullptr;
     DrvMidi *want = (DrvMidi *)user;
-    tt::ScopedLock l(g_drv_midi_lock);
+    tt::SysvScopedLock l(g_drv_midi_lock);
     for (DrvMidi *m = g_drv_midi_head; m; m = m->next) {
         if (m == want) {
             if (m->closing) return nullptr;
@@ -710,7 +711,7 @@ void drv_midi_release(DrvMidi *m, tt::UnwindUndo *u = nullptr)
     bool del = false;
     {
         tt::NoStop ns;
-        tt::ScopedLock l(g_drv_midi_lock);
+        tt::SysvScopedLock l(g_drv_midi_lock);
         if (u) u->end();
         del = drv_midi_release_locked(m);
     }
@@ -733,7 +734,7 @@ void drv_midi_drop_open(DrvMidi *m, tt::UnwindUndo *u = nullptr)
     bool del = false;
     {
         tt::NoStop ns;
-        tt::ScopedLock l(g_drv_midi_lock);
+        tt::SysvScopedLock l(g_drv_midi_lock);
         if (u) u->end();
         del = drv_midi_drop_open_locked(m);
     }
@@ -756,7 +757,7 @@ void drv_midi_unclose(DrvMidi *m, tt::UnwindUndo *u = nullptr)
     bool del = false;
     {
         tt::NoStop ns;
-        tt::ScopedLock l(g_drv_midi_lock);
+        tt::SysvScopedLock l(g_drv_midi_lock);
         if (u) u->end();
         m->closing = false;
         del = (--m->refs == 0);
@@ -1019,7 +1020,7 @@ public:
         tt::BoxVec<tt::ComBox<ITypedEventHandler>> hs;
         if (!hs.v) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(ev_lock);
+            tt::SysvScopedLock l(ev_lock);
             const auto &src = handlers[flow];
             if (!src.empty()) {
                 if (!tt::try_vec_grow(*hs.v, src.size())) return E_OUTOFMEMORY;
@@ -1076,7 +1077,7 @@ HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
     int64_t token = 0;
     bool added = false;
     {
-        tt::ScopedLock l(ev_lock);
+        tt::SysvScopedLock l(ev_lock);
         if (tt::try_vec_grow(handlers[flow], handlers[flow].size() + 1)) {
             token = next_token++;
             handlers[flow].push_back({ token, std::move(box) });
@@ -1087,7 +1088,7 @@ HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
     if (!tt_poke_copy(&t->value, &token, sizeof(token))) {
         tt::ComBox<ITypedEventHandler> drop;
         {
-            tt::ScopedLock l(ev_lock);
+            tt::SysvScopedLock l(ev_lock);
             auto &v = handlers[flow];
             for (size_t i = 0; i < v.size(); i++) if (v[i].first == token) { drop = std::move(v[i].second); v.erase(v.begin() + (long)i); break; }
         }

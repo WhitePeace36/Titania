@@ -39,6 +39,7 @@
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -1907,7 +1908,7 @@ public:
 
     IPersistFile_shdoc *persist_iface() { return &persist_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    __attribute__((noinline)) HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -2315,7 +2316,7 @@ public:
         if (pocsTitle && !tt_peek_guest_wstr(pocsTitle, title, false, &oom))
             return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         tt_shdocvw_com::FILETIME_sd ft = now_ft();
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         for (auto &e : entries_) {
             if (u16_ieq_hist(e.url, url)) {
                 if (!title.empty()) e.title = std::move(title);
@@ -2335,7 +2336,7 @@ public:
         if (!pocsUrl || !tt_peek_guest_wstr(pocsUrl, url, false, &oom))
             return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (url.empty()) return E_INVALIDARG;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (u16_ieq_hist(it->url, url)) { entries_.erase(it); return S_OK; }
         }
@@ -2352,7 +2353,7 @@ public:
         UrlHistEntry found{};
         bool ok = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (const auto &e : entries_) {
                 if (u16_ieq_hist(e.url, url)) { found = e; ok = true; break; }
             }
@@ -2425,7 +2426,7 @@ public:
         *ppEnum = nullptr;
         std::vector<UrlHistEntry> snap;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!tt::try_vec_grow(snap, entries_.size())) return E_OUTOFMEMORY;
             for (const auto &e : entries_) {
                 UrlHistEntry c{};
@@ -2453,7 +2454,7 @@ public:
     }
     HRESULT WINAPI ClearHistory() override
     {
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         entries_.clear();
         return S_OK;
     }
@@ -2541,7 +2542,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
                 HRESULT hr = copy_guest_pidl(pidl, copy);
                 if (hr < 0) return hr;
             }
-            tt::ScopedLock lk(o_->mu_);
+            tt::SysvScopedLock lk(o_->mu_);
             o_->pidl_ = std::move(copy);
             return S_OK;
         }
@@ -2551,7 +2552,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             *ppidl = nullptr;
             std::vector<BYTE> copy;
             {
-                tt::ScopedLock lk(o_->mu_);
+                tt::SysvScopedLock lk(o_->mu_);
                 if (!o_->pidl_.empty()) {
                     if (!tt::try_vec_grow(copy, o_->pidl_.size())) return E_OUTOFMEMORY;
                     copy = o_->pidl_;
@@ -2592,7 +2593,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
                 tcsidl = ti.csidl;
                 has_ti = true;
             }
-            tt::ScopedLock lk(o_->mu_);
+            tt::SysvScopedLock lk(o_->mu_);
             o_->pidl_ = std::move(root_copy);
             if (has_ti) {
                 o_->target_pidl_ = std::move(tpidl);
@@ -2610,7 +2611,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             std::vector<BYTE> tpidl;
             std::u16string pn, np;
             {
-                tt::ScopedLock lk(o_->mu_);
+                tt::SysvScopedLock lk(o_->mu_);
                 if (!o_->target_pidl_.empty()) {
                     if (!tt::try_vec_grow(tpidl, o_->target_pidl_.size())) return E_OUTOFMEMORY;
                     tpidl = o_->target_pidl_;
@@ -2666,7 +2667,7 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             std::vector<BYTE> tpidl, rpidl;
             std::u16string pn;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 tpidl = target_pidl_;
                 rpidl = pidl_;
                 pn = target_parsing_name_;

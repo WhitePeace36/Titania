@@ -20,6 +20,7 @@
 #include "util/fiber_tls.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <atomic>
 #include <new>
 #include <string>
@@ -567,7 +568,7 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
         const uint64_t self = tt_fiber_id();
         if ((wf == 0 || wf != self) && !tt_process_in_exit_process()) {
             if (job) {
-                tt::ScopedLock sl(job->start_mu);
+                tt::SysvScopedLock sl(job->start_mu);
                 while (!job->done && !tt_process_in_exit_process()) {
                     uint64_t cur_wf = job->worker_fid.load(std::memory_order_acquire);
                     if (cur_wf && cur_wf == self) break;
@@ -602,7 +603,7 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
         job->worker_fid.store(tt_fiber_id(), std::memory_order_release);
         bool is_ready = false;
         {
-            tt::ScopedLock sl(job->start_mu);
+            tt::SysvScopedLock sl(job->start_mu);
             while (!job->ready && !tt_process_only_exiter()) tt_cond_wait_look(&job->start_cv, &job->start_mu);
             is_ready = job->ready;
         }
@@ -679,7 +680,7 @@ class UPnPDeviceFinderImpl final : public IUPnPDeviceFinder_ {
     AsyncFindJob *detach_all_jobs()
     {
         AsyncFindJob *head = nullptr;
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         for (auto &kv : jobs_) {
             AsyncFindJob *j = kv.second;
             j->cancelled.store(true, std::memory_order_release);
@@ -782,7 +783,7 @@ public:
         LONG id = 0;
         bool inserted = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (tt::try_hash_insert_probe(jobs_)) {
                 id = next_id_++;
                 job->id = id;
@@ -797,7 +798,7 @@ public:
         if (!tt_probe_poke_copy(plFindData, &id, sizeof id)) {
             AsyncFindJob *drop = nullptr;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 auto it = jobs_.find(id);
                 if (it != jobs_.end() && it->second == job) {
                     drop = it->second;
@@ -825,7 +826,7 @@ public:
             tt_mutex_unlock_plain(&j->start_mu);
         }, /*at_end=*/true);
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = jobs_.find(lFindData);
             if (it == jobs_.end() || it->second->started) return E_INVALIDARG;
             job = it->second;
@@ -838,7 +839,7 @@ public:
         if (!t) {
             start_undo.end();
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 auto it = jobs_.find(lFindData);
                 if (it != jobs_.end() && it->second == job) job->started = false;
             }
@@ -847,7 +848,7 @@ public:
         }
         bool keep = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = jobs_.find(lFindData);
             if (it != jobs_.end() && it->second == job && !job->cancelled.load(std::memory_order_acquire)) {
                 job->thread_handle = t;
@@ -857,7 +858,7 @@ public:
             }
         }
         {
-            tt::ScopedLock sl(job->start_mu);
+            tt::SysvScopedLock sl(job->start_mu);
             job->ready = true;
             pthread_cond_broadcast(&job->start_cv);
             start_undo.held(nullptr);
@@ -874,7 +875,7 @@ public:
         uint64_t wf = 0;
         HANDLE th = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = jobs_.find(lFindData);
             if (it == jobs_.end()) return E_INVALIDARG;
             job = it->second;

@@ -17,6 +17,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include "crypt_int.h"
 #include <new>
 #include <cstdio>
@@ -1332,7 +1333,7 @@ static WINAPI BOOL tt_CryptUIWizFreeDigitalSignContext(CRYPTUI_WIZ_DIGITAL_SIGN_
     BYTE *orig_blob = nullptr;
     {
         auto &tr = sign_ctx_tracker();
-        tt::ScopedLock lk(tr.mu);
+        tt::SysvScopedLock lk(tr.mu);
         auto it = tr.live.find(pSignContext);
         if (it == tr.live.end()) {
             tt_set_last_error(E_INVALIDARG_U32_);
@@ -1730,7 +1731,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                 bool ins_ok = false;
                 {
                     auto &tr = sign_ctx_tracker();
-                    tt::ScopedLock lk(tr.mu);
+                    tt::SysvScopedLock lk(tr.mu);
                     if (tt::try_hash_insert_probe(tr.live)) {
                         my_gen = ++tr.next_gen;
                         tr.live[ctx] = { sig, my_gen };
@@ -1745,7 +1746,7 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                     bool owned = false;
                     {
                         auto &tr = sign_ctx_tracker();
-                        tt::ScopedLock lk(tr.mu);
+                        tt::SysvScopedLock lk(tr.mu);
                         auto it = tr.live.find(ctx);
                         if (it != tr.live.end() && it->second.gen == my_gen) {
                             tr.live.erase(it);
@@ -2064,7 +2065,7 @@ static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void 
     bool ins_ok = false;
     {
         auto &tr = nods_tracker();
-        tt::ScopedLock lk(tr.mu);
+        tt::SysvScopedLock lk(tr.mu);
         if (tt::try_hash_insert_probe(tr.live)) {
             my_gen = ++tr.next_gen;
             ctx->gen = my_gen;
@@ -2082,7 +2083,7 @@ static WINAPI BOOL tt_CryptUIWizCreateCertRequestNoDS(DWORD dwFlags, const void 
         bool owned = false;
         {
             auto &tr = nods_tracker();
-            tt::ScopedLock lk(tr.mu);
+            tt::SysvScopedLock lk(tr.mu);
             auto it = tr.live.find(ctx);
             if (it != tr.live.end() && it->second == ctx && it->second->gen == my_gen) {
                 tr.live.erase(it);
@@ -2105,7 +2106,7 @@ static WINAPI BOOL tt_CryptUIWizFreeCertRequestNoDS(void *pRequestContext)
     NoDsCertReq *ctx = nullptr;
     {
         auto &tr = nods_tracker();
-        tt::ScopedLock lk(tr.mu);
+        tt::SysvScopedLock lk(tr.mu);
         auto it = tr.live.find(pRequestContext);
         if (it != tr.live.end()) {
             ctx = it->second;
@@ -2165,7 +2166,7 @@ static WINAPI BOOL tt_CryptUIWizSubmitCertRequestNoDS(void *pRequestContext, DWO
     bool found = false;
     {
         auto &tr = nods_tracker();
-        tt::ScopedLock lk(tr.mu);
+        tt::SysvScopedLock lk(tr.mu);
         found = tr.live.find(pRequestContext) != tr.live.end();
     }
     if (!found) {
@@ -2179,7 +2180,7 @@ static WINAPI BOOL tt_CryptUIWizSubmitCertRequestNoDS(void *pRequestContext, DWO
     }
     {
         auto &tr = nods_tracker();
-        tt::ScopedLock lk(tr.mu);
+        tt::SysvScopedLock lk(tr.mu);
         auto it = tr.live.find(pRequestContext);
         if (it != tr.live.end()) it->second->status = 1u; /* CRYPTUI_WIZ_CERT_REQUEST_STATUS_SUCCEEDED */
     }

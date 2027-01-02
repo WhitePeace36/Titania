@@ -14,6 +14,7 @@
 #include "util/guest_probe.h"
 #include "util/handle_rights.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -283,7 +284,7 @@ static WINAPI NTSTATUS tt_NtStartProfile(HANDLE h)
     tt::Ref r;
     ProfileObj *p = nullptr;
     if (NTSTATUS st = ref_profile(h, PROFILE_CONTROL_, r, &p)) return st;
-    tt::ScopedLock l(p->mu);
+    tt::SysvScopedLock l(p->mu);
     if (p->started) return ST_PROFILING_NOT_STOPPED;
     p->started = true;
     return ST_OK;
@@ -294,7 +295,7 @@ static WINAPI NTSTATUS tt_NtStopProfile(HANDLE h)
     tt::Ref r;
     ProfileObj *p = nullptr;
     if (NTSTATUS st = ref_profile(h, PROFILE_CONTROL_, r, &p)) return st;
-    tt::ScopedLock l(p->mu);
+    tt::SysvScopedLock l(p->mu);
     if (!p->started) return ST_PROFILING_NOT_STARTED;
     p->started = false;
     return ST_OK;
@@ -707,7 +708,7 @@ static WINAPI void tt_WinSqmCheckEscalationSetString(HANDLE sess, ULONG dp_id, c
     (void)sess; (void)flags;
     std::u16string s;
     if (!sqm_copy_wstr(val, s)) return;
-    tt::ScopedLock lk(g_sqm_mu);
+    tt::SysvScopedLock lk(g_sqm_mu);
     if (auto *v = sqm_get_or_create_locked(dp_id)) {
         v->type = 3;
         v->str = std::move(s);
@@ -716,7 +717,7 @@ static WINAPI void tt_WinSqmCheckEscalationSetString(HANDLE sess, ULONG dp_id, c
 
 static WINAPI NTSTATUS tt_WinSqmCommonDatapointDelete(ULONG dp_id)
 {
-    tt::ScopedLock lk(g_sqm_mu);
+    tt::SysvScopedLock lk(g_sqm_mu);
     g_sqm_common.erase(dp_id);
     return ST_OK;
 }
@@ -755,7 +756,7 @@ static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetString(ULONG dp_id, const WCHA
     (void)flags;
     std::u16string s;
     if (!sqm_copy_wstr(val, s)) return ST_NO_MEMORY;
-    tt::ScopedLock lk(g_sqm_mu);
+    tt::SysvScopedLock lk(g_sqm_mu);
     auto *v = sqm_get_or_create_locked(dp_id);
     if (!v) return ST_NO_MEMORY;
     v->type = 3;

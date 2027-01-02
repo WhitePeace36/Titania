@@ -29,6 +29,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 
 static inline void rpc_release_unk(void *p)
 {
@@ -760,7 +761,7 @@ bool proxy_try_addref(StdProxy *p)
 StdProxy *acquire_own_proxy(void *itf)
 {
     if (!itf) return nullptr;
-    tt::ScopedLock l(stdproxy_live_lock);
+    tt::SysvScopedLock l(stdproxy_live_lock);
     auto it = live_stdproxies.find(itf);
     if (it == live_stdproxies.end()) return nullptr;
     return proxy_try_addref(it->second) ? it->second : nullptr;
@@ -773,7 +774,7 @@ WINAPI ULONG proxy_release(void *This)
     if (!r) {
         ChannelBox *old = nullptr;
         {
-            tt::ScopedLock l(stdproxy_live_lock);
+            tt::SysvScopedLock l(stdproxy_live_lock);
             live_stdproxies.erase(&p->PVtbl);
             old = p->channel_box;
             p->channel_box = nullptr;
@@ -816,7 +817,7 @@ WINAPI HRESULT proxy_connect(void *This, tt::IUnknown *channel)
     { tt::AppCall app; ((ULONG (WINAPI *)(tt::IUnknown *))ar_fn)(channel); }
     ChannelBox *old = nullptr;
     {
-        tt::ScopedLock l(stdproxy_live_lock);
+        tt::SysvScopedLock l(stdproxy_live_lock);
         old = p->channel_box;
         p->channel_box = nb;
         nb_undo.end();
@@ -852,7 +853,7 @@ WINAPI void proxy_disconnect(void *This)
     }
     ChannelBox *old = nullptr;
     {
-        tt::ScopedLock l(stdproxy_live_lock);
+        tt::SysvScopedLock l(stdproxy_live_lock);
         old = p->channel_box;
         p->channel_box = nullptr;
     }
@@ -869,7 +870,7 @@ IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid)
     ChannelBox *box = nullptr;
     const GUID *piid = nullptr;
     {
-        tt::ScopedLock l(stdproxy_live_lock);
+        tt::SysvScopedLock l(stdproxy_live_lock);
         auto it = live_stdproxies.find(itf);
         if (it == live_stdproxies.end() || __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) <= 0)
             return nullptr;
@@ -1006,7 +1007,7 @@ static void free_unregistered_proxy(void *arg)
     auto *sp = static_cast<StdProxy *>(arg);
     if (!sp) return;
     {
-        tt::ScopedLock l(stdproxy_live_lock);
+        tt::SysvScopedLock l(stdproxy_live_lock);
         auto it = live_stdproxies.find(&sp->PVtbl);
         if (it != live_stdproxies.end() && it->second == sp)
             live_stdproxies.erase(it);
@@ -1069,7 +1070,7 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
         rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
         if (needs_patch && !needs_synth) {
-            tt::ScopedLock lk(vtbl_patch_lock);
+            tt::SysvScopedLock lk(vtbl_patch_lock);
             patch_proxy_vtbl_locked(vt, count, has_info, delegated, qi_exp, ar_exp, rel_exp);
         }
     }
@@ -1078,7 +1079,7 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         owned_vt = build_synth_stubless_vtbl(methods, count, piid, info->pStubVtblList[index]->header.pServerInfo,
                                              delegated, qi_exp, ar_exp, rel_exp);
         if (!owned_vt && needs_patch) {
-            tt::ScopedLock lk(vtbl_patch_lock);
+            tt::SysvScopedLock lk(vtbl_patch_lock);
             patch_proxy_vtbl_locked(vt, count, has_info, delegated, qi_exp, ar_exp, rel_exp);
         }
     }
@@ -1126,7 +1127,7 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     }
     bool map_ok = false;
     {
-        tt::ScopedLock l(stdproxy_live_lock);
+        tt::SysvScopedLock l(stdproxy_live_lock);
         if (live_stdproxies.find(&p->PVtbl) != live_stdproxies.end() || tt::try_hash_insert_probe(live_stdproxies)) {
             live_stdproxies[&p->PVtbl] = p;
             map_ok = true;
@@ -1216,7 +1217,7 @@ static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
     }
     f->pProxyFileList = list;
 
-    tt::ScopedLock lk(vtbl_patch_lock);
+    tt::SysvScopedLock lk(vtbl_patch_lock);
     if (__atomic_load_n(&f->lpVtbl, __ATOMIC_ACQUIRE)) return;
     for (const Entry &e : entries) {
         void *const *src = e.deleg ? deleg_exp : std_exp;

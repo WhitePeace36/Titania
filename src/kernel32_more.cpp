@@ -25,6 +25,7 @@
 #include "util/sig_entry.h"
 #include "util/str_conv.h"
 #include "util/win_id.h"
+#include "util/sysv_lock.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -106,7 +107,7 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
     vol_iter *it = new (std::nothrow) vol_iter{ 0x564F4C49, 1 };
     if (!it) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     {
-        tt::ScopedLock l(g_vol_lock);
+        tt::SysvScopedLock l(g_vol_lock);
         if (!tt::try_hash_insert_probe(g_vol_iters)) {
             delete it;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -121,7 +122,7 @@ static bool vol_peek_next(HANDLE h, int *out_idx, std::string *out_vol)
     if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
     std::vector<std::string> vols = all_volume_names();   /* gather outside g_vol_lock (may query registry) */
     vol_iter *it = (vol_iter *)h;
-    tt::ScopedLock l(g_vol_lock);
+    tt::SysvScopedLock l(g_vol_lock);
     if (!g_vol_iters.count(it) || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return false; }
     if (it->next >= (int)vols.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return false; }
     *out_idx = it->next;
@@ -131,7 +132,7 @@ static bool vol_peek_next(HANDLE h, int *out_idx, std::string *out_vol)
 static void vol_advance(HANDLE h, int expected_idx)
 {
     vol_iter *it = (vol_iter *)h;
-    tt::ScopedLock l(g_vol_lock);
+    tt::SysvScopedLock l(g_vol_lock);
     if (g_vol_iters.count(it) && it->magic == 0x564F4C49 && it->next == expected_idx) it->next++;
 }
 static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
@@ -914,7 +915,7 @@ bool tt_vdl_any(void) { return vdl_count.load(std::memory_order_acquire) != 0; }
 void tt_vdl_forget(dev_t dev, ino_t ino)
 {
     if (vdl_count.load(std::memory_order_acquire) == 0) return;
-    tt::ScopedLock l(vdl_lock);
+    tt::SysvScopedLock l(vdl_lock);
     if (!vdl_map) return;
     vdl_map->erase(vdl_key{ dev, ino });
     vdl_count.store(vdl_map->size(), std::memory_order_release);
@@ -922,7 +923,7 @@ void tt_vdl_forget(dev_t dev, ino_t ino)
 void tt_vdl_note_eof(dev_t dev, ino_t ino, LONGLONG prev_size, LONGLONG new_size)
 {
     if (new_size <= prev_size && vdl_count.load(std::memory_order_acquire) == 0) return;
-    tt::ScopedLock l(vdl_lock);
+    tt::SysvScopedLock l(vdl_lock);
     if (!vdl_map && new_size <= prev_size) return;
     if (!vdl_map) vdl_map = new (std::nothrow) std::unordered_map<vdl_key, int64_t, vdl_hash>();
     if (!vdl_map) return;
@@ -955,7 +956,7 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
         if (len < (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         return TRUE;
     }
-    tt::ScopedLock l(vdl_lock);
+    tt::SysvScopedLock l(vdl_lock);
     vdl_key k{ st.st_dev, st.st_ino };
     if (!vdl_map) {
         if (len < (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -1621,7 +1622,7 @@ void tt_ctrl_c_set_ignored(bool on)
 }
 void tt_ctrl_handlers_reset(void)
 {
-    tt::ScopedLock l(ctrl_lock);
+    tt::SysvScopedLock l(ctrl_lock);
     ctrl_handlers.clear();
     __atomic_store_n(&ctrl_any, 0, __ATOMIC_RELEASE);
 }
@@ -1629,7 +1630,7 @@ void tt_ctrl_handlers_reset(void)
 static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
 {
     if (!h) { tt_ctrl_c_set_ignored(add != FALSE); return TRUE; }
-    tt::ScopedLock l(ctrl_lock);
+    tt::SysvScopedLock l(ctrl_lock);
     if (add) {
         if (!ctrl_start_locked() || !tt::try_vec_grow(ctrl_handlers, ctrl_handlers.size() + 1)) {
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -1661,7 +1662,7 @@ static WINAPI BOOL tt_GenerateConsoleCtrlEvent(DWORD ev, DWORD group)
     group = tt_linux_id(group);
     bool self = !group || group == tt_console_ctrl_group();
     if (self) {
-        tt::ScopedLock l(ctrl_lock);
+        tt::SysvScopedLock l(ctrl_lock);
         if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     int n = tt_spawn_ctrl_signal(group, ev ? SIGQUIT : SIGINT);

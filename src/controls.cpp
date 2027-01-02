@@ -22,6 +22,7 @@
 #include "util/guest_scratch.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <wctype.h>
 #include <algorithm>
 #include <climits>
@@ -131,7 +132,7 @@ static inline __attribute__((always_inline)) lb_ref lb_get(HWND h)
     if (!lb_bloom.may_match((uintptr_t)h)) return {};
     listbox *b = nullptr;
     {
-        tt::ScopedLock l(lb_lock);
+        tt::SysvScopedLock l(lb_lock);
         auto it = lb_map.find(h);
         if (it != lb_map.end()) {
             b = it->second;
@@ -147,7 +148,7 @@ void tt_listbox_forget(HWND h)
     if (!lb_bloom.may_match((uintptr_t)h)) return;
     listbox *b = nullptr;
     {
-        tt::ScopedLock l(lb_lock);
+        tt::SysvScopedLock l(lb_lock);
         auto it = lb_map.find(h);
         if (it == lb_map.end()) return;
         b = it->second;
@@ -160,7 +161,7 @@ void tt_listbox_forget(HWND h)
 static bool lb_alive(HWND h, const listbox *b)
 {
     if (!b || b->dead || !lb_bloom.may_match((uintptr_t)h)) return false;
-    tt::ScopedLock l(lb_lock);
+    tt::SysvScopedLock l(lb_lock);
     auto it = lb_map.find(h);
     return it != lb_map.end() && it->second == b;
 }
@@ -1198,7 +1199,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (b->orig_hscroll && !(b->style & LBS_DISABLENOSCROLL) && w) w->style &= ~WS_HSCROLL_;
         b->refs = 2;   /* 1 for lb_map, 1 for local br */
         {
-            tt::ScopedLock l(lb_lock);
+            tt::SysvScopedLock l(lb_lock);
             auto it = lb_map.find(h);
             if (it == lb_map.end()) {
                 if (!tt::try_hash_insert_probe(lb_map)) {
@@ -1604,7 +1605,7 @@ tt::CountingBloom<2048> mdi_bloom;
 static void mdi_forget(HWND h)
 {
     if (!mdi_bloom.may_match((uintptr_t)h)) return;
-    tt::ScopedLock l(mdi_lock);
+    tt::SysvScopedLock l(mdi_lock);
     if (mdi_map.erase(h)) mdi_bloom.remove_locked((uintptr_t)h);
 }   /* NCDESTROY, or no NCDESTROY (thread end) */
 
@@ -1637,7 +1638,7 @@ static bool mdi_get_pod(const mdi_user32 *u, HWND client, mdi_pod *out)
 {
     if (!mdi_bloom.may_match((uintptr_t)client)) return false;
     {
-        tt::ScopedLock l(mdi_lock);
+        tt::SysvScopedLock l(mdi_lock);
         auto it = mdi_map.find(client);
         if (it == mdi_map.end()) return false;
         *out = static_cast<const mdi_pod &>(it->second);
@@ -1651,7 +1652,7 @@ static bool mdi_get(const mdi_user32 *u, HWND client, mdi_info *out)
 {
     if (!mdi_bloom.may_match((uintptr_t)client)) return false;
     {
-        tt::ScopedLock l(mdi_lock);
+        tt::SysvScopedLock l(mdi_lock);
         auto it = mdi_map.find(client);
         if (it == mdi_map.end()) return false;
         *out = it->second;
@@ -1664,7 +1665,7 @@ static bool mdi_get(const mdi_user32 *u, HWND client, mdi_info *out)
 template <class F> static void mdi_set(HWND client, F f)
 {
     if (!mdi_bloom.may_match((uintptr_t)client)) return;
-    tt::ScopedLock l(mdi_lock);
+    tt::SysvScopedLock l(mdi_lock);
     auto it = mdi_map.find(client);
     if (it != mdi_map.end()) f(it->second);
 }
@@ -1987,7 +1988,7 @@ static LRESULT WINAPI mdiclient_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         {
             mdi_info init;
             init.has_scroll = w && (w->style & (WS_HSCROLL_ | WS_VSCROLL_)) != 0;
-            tt::ScopedLock l(mdi_lock);
+            tt::SysvScopedLock l(mdi_lock);
             auto it = mdi_map.find(h);
             if (it == mdi_map.end()) {
                 if (!tt::try_hash_insert_probe(mdi_map))
@@ -2295,7 +2296,7 @@ static LRESULT frame_proc(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp, boo
     case WM_GETTEXTLENGTH_: {
         std::u16string fc;
         {
-            tt::ScopedLock l(mdi_lock);
+            tt::SysvScopedLock l(mdi_lock);
             auto it = mdi_map.find(client);
             if (it != mdi_map.end()) fc = it->second.frame_caption;
         }
@@ -2311,7 +2312,7 @@ static LRESULT frame_proc(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp, boo
     case WM_GETTEXT_: {
         std::u16string fc;
         {
-            tt::ScopedLock l(mdi_lock);
+            tt::SysvScopedLock l(mdi_lock);
             auto it = mdi_map.find(client);
             if (it != mdi_map.end()) fc = it->second.frame_caption;
         }
