@@ -27,6 +27,7 @@
 #include "util/unwind_undo.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/host_io.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
@@ -136,8 +137,6 @@ static inline __attribute__((always_inline)) bool p123_poke(T *dst, T v)
 }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p123_poke_copy_done(void *dst, const void *src, size_t n, size_t *done) { return tt_poke_copy(dst, src, n, done); }
-[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
-static bool p123_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p123_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 
@@ -1343,7 +1342,7 @@ public:
         if (take > 0 && !tt_mem_writable(rgVar, take * sizeof(VARIANT))) ok = false;
         if (ok && pCeltFetched && !p123_poke(pCeltFetched, fetched)) ok = false;
         if (ok && take > 0 && !p123_poke_copy_done(rgVar, tmp->data(), take * sizeof(VARIANT), &done)) {
-            if (done) p123_poke_zero(rgVar, done);
+            if (done) tt_poke_zero_rollback(rgVar, done);
             if (pCeltFetched) p123_poke(pCeltFetched, (ULONG)0);
             ok = false;
         }
@@ -4015,7 +4014,7 @@ static HRESULT xml_enum_next_impl(const std::shared_ptr<XmlNode> &parent, pthrea
     if (got > 0 && !tt_mem_writable(rgVar, got * sizeof(VARIANT))) ok = false;
     if (ok && pFetched && !p123_poke(pFetched, got)) ok = false;
     if (ok && got > 0 && !p123_poke_copy_done(rgVar, tmp.data(), got * sizeof(VARIANT), &done)) {
-        if (done) p123_poke_zero(rgVar, done);
+        if (done) tt_poke_zero_rollback(rgVar, done);
         if (pFetched) p123_poke(pFetched, (ULONG)0);
         ok = false;
     }
@@ -4953,7 +4952,7 @@ public:
         if (fetched > 0 && !tt_mem_writable(rgVar, fetched * sizeof(VARIANT))) ok = false;
         if (ok && pFetched && !p123_poke(pFetched, fetched)) ok = false;
         if (ok && fetched > 0 && !p123_poke_copy_done(rgVar, tmp.data(), fetched * sizeof(VARIANT), &done)) {
-            if (done) p123_poke_zero(rgVar, done);
+            if (done) tt_poke_zero_rollback(rgVar, done);
             if (pFetched) p123_poke(pFetched, (ULONG)0);
             ok = false;
         }

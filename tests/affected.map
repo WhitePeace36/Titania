@@ -31690,3 +31690,15 @@ src/actctx.cpp                         ^test_h91_p1_perf3_1440\b
 src/rtl.cpp                            ^test_h91_p1_perf3_1440\b
 src/loader_api.cpp                     ^test_h91_p1_perf3_1440\b
 tests/test_h91_p1_perf3_1440.c         ^test_h91_p1_perf3_1440\b
+# test_h91_p1_av4_1440: Bug Hunt 91 P1 H91-AV-04 (multi-page rollback wipe via tt_poke_zero_rollback across 9 TUs)
+src/util/poke_rollback.h               ^test_h91_p1_av4_1440\b
+src/explorer.cpp                       ^test_h91_p1_av4_1440\b
+src/mf_video_classes.cpp               ^test_h91_p1_av4_1440\b
+src/ole32_ole.cpp                      ^test_h91_p1_av4_1440\b
+src/p123_com_classes.cpp               ^test_h91_p1_av4_1440\b
+src/qmgr.cpp                           ^test_h91_p1_av4_1440\b
+src/upnp.cpp                           ^test_h91_p1_av4_1440\b
+src/dstorage.cpp                       ^test_h91_p1_av4_1440\b
+src/amd_ags.cpp                        ^test_h91_p1_av4_1440\b
+src/ole32_ole1.cpp                     ^test_h91_p1_av4_1440\b
+tests/test_h91_p1_av4_1440.c           ^test_h91_p1_av4_1440\b

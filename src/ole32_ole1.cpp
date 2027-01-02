@@ -17,6 +17,7 @@
 #include "com_moniker.h"
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/com_box.h"
 #include "util/com_publish.h"
 #include "util/com_slots.h"
@@ -347,16 +348,17 @@ static HRESULT create_ex_formats(void **out, tt::IUnknown *obj, ULONG n, DWORD *
                 if (hr < 0) break;
                 made_conns[made++] = conn;
             }
+            bool poked_conns = false;
             if (hr >= 0 && conns && made) {
+                poked_conns = true;
                 if (!tt_poke_copy(conns, made_conns, (size_t)made * sizeof(DWORD)))
                     hr = E_POINTER;
             }
-            if (hr >= 0 && !tt::com_poke_ptr_ms(out, obj)) {
-                if (conns && made)
-                    (void)tt_poke_zero(conns, (size_t)made * sizeof(DWORD));
+            if (hr >= 0 && !tt::com_poke_ptr_ms(out, obj))
                 hr = E_POINTER;
-            }
             if (hr < 0) {
+                if (poked_conns)
+                    tt_poke_zero_rollback(conns, (size_t)made * sizeof(DWORD));
                 for (ULONG k = 0; k < made; k++) {
                     tt::AppCall app;
                     data->DUnadvise(made_conns[k]);
@@ -522,7 +524,7 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, const STGMEDIUM_ &in_med
     res.tymed = TYMED_HGLOBAL_;
     res.u.hGlobal = h;
     res.pUnkForRelease = nullptr;
-    if (!tt_poke_copy(out_med, &res, sizeof res)) { tt_global_free(h); return E_POINTER; }
+    if (!tt_poke_copy(out_med, &res, sizeof res)) { tt_poke_zero_rollback(out_med, sizeof res); tt_global_free(h); return E_POINTER; }
     *out_hglob = h;
     return S_OK;
 }
@@ -582,8 +584,7 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         (void)tt_poke(height, (LONG)0);
         (void)tt_poke(size, (DWORD)0);
         if (hglob) {
-            STGMEDIUM_ z = {};
-            (void)tt_poke_copy(med, &z, sizeof z);
+            tt_poke_zero_rollback(med, sizeof *med);
             tt_global_free(hglob);
         }
         return E_POINTER;

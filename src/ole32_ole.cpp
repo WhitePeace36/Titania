@@ -24,6 +24,7 @@
 #include "util/com_alloc.h"
 #include "util/k32_alloc.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
 #include "util/peek_len.h"
@@ -397,8 +398,7 @@ public:
         if (ok) {
             ok = tt_poke_copy(out, st->v.data(), copy_bytes, &done);
             if (!ok) {
-                size_t wiped = 0;
-                if (done) tt_poke_zero(out, done, &wiped);
+                if (done) tt_poke_zero_rollback(out, done);
                 if (fetched && have_prev) (void)tt::com_poke_u32_ms(fetched, prev_fetched);
             }
         }
@@ -1049,8 +1049,7 @@ public:
         if (ok) {
             ok = tt_poke_copy(out, staged->data(), copy_bytes, &done);
             if (!ok) {
-                size_t wiped = 0;
-                if (done) tt_poke_zero(out, done, &wiped);
+                if (done) tt_poke_zero_rollback(out, done);
                 if (fetched && have_prev) (void)tt::com_poke_u32_ms(fetched, prev_fetched);
             }
         }

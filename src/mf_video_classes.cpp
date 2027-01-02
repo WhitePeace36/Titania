@@ -25,6 +25,7 @@
 #include "util/com_publish.h"
 #include "util/call_refs.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/file_save.h"
 #include "util/try_alloc.h"
@@ -1996,8 +1997,7 @@ static WINAPI HRESULT tt_MFGetMultipleServiceProviders(tt::IUnknown *obj, DWORD 
         }
     }
     if (!tt_poke_copy(providers, staged, ptrs_bytes)) {
-        size_t wiped = 0;
-        (void)tt_poke_zero(providers, ptrs_bytes, &wiped);
+        tt_poke_zero_rollback(providers, ptrs_bytes);
         return E_POINTER;
     }
     for (DWORD i = 0; i < count; i++) {

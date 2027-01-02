@@ -11,6 +11,7 @@
 #include "util/try_alloc.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
 #include "util/oleaut_decl.h"
@@ -193,10 +194,7 @@ public:
         }
         size_t done = 0;
         if (!tt_poke_copy(rgVar, staged.data(), (size_t)n * sizeof(VARIANT), &done)) {
-            if (done) {
-                size_t wiped = 0;
-                tt_poke_zero(rgVar, done, &wiped);
-            }
+            if (done) tt_poke_zero_rollback(rgVar, done);
             if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0);
             for (ULONG i = 0; i < n; i++) items_[pos_ + i]->Release();
             return E_POINTER;

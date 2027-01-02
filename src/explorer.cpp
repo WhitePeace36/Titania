@@ -27,6 +27,7 @@
 #include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/try_alloc.h"
@@ -1363,8 +1364,7 @@ public:
                 return E_POINTER;
             if (n && !tt_poke_copy(rgvar, staged, (size_t)n * sizeof(VAR))) {
                 if (fetched) (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(fetched), 0);
-                size_t wiped = 0;
-                (void)tt_poke_zero(rgvar, (size_t)n * sizeof(VAR), &wiped);
+                tt_poke_zero_rollback(rgvar, (size_t)n * sizeof(VAR));
                 return E_POINTER;
             }
             for (size_t i = start_pos; i < cur; i++) {

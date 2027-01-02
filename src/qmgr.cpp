@@ -26,6 +26,7 @@
 #include "util/filetime.h"
 #include "util/flock_ns.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
 #include "util/host_io.h"
@@ -1252,10 +1253,7 @@ public:
             ok = tt_poke_copy(rgelt, staged.data(), copy_bytes);
         }
         if (!ok) {
-            if (poked_out) {
-                size_t wiped = 0;
-                tt_poke_zero(rgelt, copy_bytes, &wiped);
-            }
+            if (poked_out) tt_poke_zero_rollback(rgelt, copy_bytes);
             if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
             for (auto *p : staged) p->Release();
             tt::SysvScopedLock l(mu_);
@@ -3398,10 +3396,7 @@ public:
             ok = tt_poke_copy(rgelt, staged.data(), copy_bytes);
         }
         if (!ok) {
-            if (poked_out) {
-                size_t wiped = 0;
-                tt_poke_zero(rgelt, copy_bytes, &wiped);
-            }
+            if (poked_out) tt_poke_zero_rollback(rgelt, copy_bytes);
             if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
             for (auto *p : staged) p->Release();
             tt::SysvScopedLock l(mu_);

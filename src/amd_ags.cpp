@@ -35,6 +35,7 @@
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/pe_view.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
@@ -727,7 +728,7 @@ static CDECL int tt_agsInit(AGSContext **context, const void *config, void *gpu_
         ok = tt_poke_copy(gpu_info, &gi, sizeof gi);
     }
     if (!ok || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(context), raw)) {
-        if (gpu_info) { size_t wiped = 0; tt_poke_zero(gpu_info, gsz, &wiped); }
+        if (gpu_info) tt_poke_zero_rollback(gpu_info, gsz);
         AGSContext *doomed = nullptr;
         ctx_unregister(raw, &doomed);
         if (doomed) destroy(doomed);
@@ -771,7 +772,7 @@ static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContex
         return err;
     }
     if ((gpu_info && !gpu_info_600(raw, gpu_info)) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(context), raw)) {
-        if (gpu_info) { size_t wiped = 0; tt_poke_zero(gpu_info, sizeof(GPUInfo600), &wiped); }
+        if (gpu_info) tt_poke_zero_rollback(gpu_info, sizeof(GPUInfo600));
         AGSContext *doomed = nullptr;
         ctx_unregister(raw, &doomed);
         if (doomed) destroy(doomed);
@@ -944,8 +945,7 @@ static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX
         poke_ok = tt_poke_copy(ret, &r, sizeof r);
     }
     if (!poke_ok) {
-        size_t wiped = 0;
-        tt_poke_zero(ret, rs, &wiped);
+        tt_poke_zero_rollback(ret, rs);
         sc_undo.end(); tt::com_release_safe(sc);
         ctx_undo.end(); tt::com_release_safe(ctx);
         dev_undo.end(); tt::com_release_safe(dev);
@@ -1499,8 +1499,7 @@ static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX
     out.pDevice = (tt::IUnknown *)dev;
     out.extensionsSupported = dx12_extensions(cr->ver, out.pDevice, uav_slot, slot);
     if (!tt_poke_copy(ret, &out, sizeof out)) {
-        size_t wiped = 0;
-        tt_poke_zero(ret, sizeof out, &wiped);
+        tt_poke_zero_rollback(ret, sizeof out);
         dev_undo.end();
         tt::com_release_safe(static_cast<tt::IUnknown *>(dev));
         return rc(cr->ver, INVALID_ARGS);

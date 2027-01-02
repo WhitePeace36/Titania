@@ -14,6 +14,7 @@
 #include "util/com_slots.h"
 #include "util/gdeflate.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/guest_probe.h"
 #include "util/live_com.h"
 #include "util/str_conv.h"
@@ -3897,14 +3898,15 @@ HRESULT WINAPI TT_NOSP DsGDeflateCodec::DecompressBuffer(
     }
     /* Write to guest buffers strictly off-lock with fault-safe copy; re-queue taken jobs on fault. */
     UINT32 nout = (UINT32)matched.size();
-    bool ok = true;
-    if (nout && !tt_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests))) ok = false;
-    if (ok && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(numRequests), nout)) ok = false;
+    bool ok = tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(numRequests), nout);
+    bool poked_out = false;
+    if (ok && nout) {
+        poked_out = true;
+        ok = tt_poke_copy(requests, matched.data(), (size_t)nout * sizeof(*requests));
+    }
     if (!ok) {
-        if (nout) {
-            size_t wiped = 0;
-            (void)tt_poke_zero(requests, (size_t)nout * sizeof(*requests), &wiped);
-        }
+        if (poked_out) tt_poke_zero_rollback(requests, (size_t)nout * sizeof(*requests));
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(numRequests), 0);
         if (!taken.empty()) {
             tt::SysvScopedLock l(lock_);
             if (!destroying_) {
