@@ -30,6 +30,7 @@
 #include "util/box_vec.h"
 #include "util/com_box.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/call_refs.h"
 
 #ifndef TT_NOSP
@@ -535,7 +536,7 @@ static WINAPI [[gnu::noinline, gnu::cold]] void xml_qi_note_slow(const void *obj
 {
     for (XmlQiScope *s = t_xml_qi_top.get(); s; s = s->prev) s->note(obj, delta);
 }
-static inline void xml_qi_note(const void *obj, int delta)
+static __attribute__((always_inline)) inline void xml_qi_note(const void *obj, int delta)
 {
     if (__builtin_expect(t_xml_qi_top.get() != nullptr, 0)) xml_qi_note_slow(obj, delta);
 }
@@ -826,17 +827,17 @@ public:
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        GUID g{}; memcpy(&g, piid, sizeof g);
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
         if (guid_eq_xl(g, IID_IXmlWriterOutput_)) {
             AddRef();
-            *out = static_cast<tt::IUnknown *>(&output_iface_);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(&output_iface_), static_cast<tt::IUnknown *>(this));
         }
-        return qi(g, out, {});
+        if (guid_eq_xl(g, IID_IUnknown_xl)) {
+            AddRef();
+            return tt_com_qi_publish_ref(out, static_cast<tt::IUnknown *>(this), static_cast<tt::IUnknown *>(this));
+        }
+        return E_NOINTERFACE;
     }
 
     tt::IUnknown *raw_output() const { return output_; }
@@ -1594,37 +1595,33 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         const std::u16string &src = s.empty() ? empty_str_ : s;
         if (ppwsz && !tt_mem_writable(ppwsz, sizeof(const WCHAR *))) return E_POINTER;
         if (pcch && !tt_mem_writable(pcch, sizeof(UINT))) return E_POINTER;
+        const WCHAR *ptr = nullptr;
         if (ppwsz) {
-            const WCHAR *ptr = guest_str_for(src, is_base_uri);
+            ptr = guest_str_for(src, is_base_uri);
             if (!ptr) return E_OUTOFMEMORY_;
-            if (!tt_poke_copy(ppwsz, &ptr, sizeof ptr)) return E_POINTER;
         }
-        if (pcch) {
-            UINT n = (UINT)src.size();
-            if (!tt_poke_copy(pcch, &n, sizeof n)) return E_POINTER;
-        }
+        if (ppwsz && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<WCHAR **>(ppwsz)), const_cast<WCHAR *>(ptr))) return E_POINTER;
+        if (pcch && !tt::com_poke_u32_ms(pcch, (UINT)src.size())) return E_POINTER;
         return S_OK;
     }
 
     [[gnu::noinline, gnu::cold]] HRESULT WINAPI get_value_cold(const WCHAR **value, UINT *value_length)
     {
+        if (value && !tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
+        if (value_length && !tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
         tt::SelfPin<XmlReaderObj> pin(this);
         if (comment_pending_) {
             HRESULT hr = finish_pending_comment();
             if (FAILED(hr)) {
-                const WCHAR *nullp = nullptr;
-                UINT z = 0;
-                if (value) tt_poke_copy(value, &nullp, sizeof nullp);
-                if (value_length) tt_poke_copy(value_length, &z, sizeof z);
+                if (value) (void)tt::com_clear(const_cast<WCHAR **>(value));
+                if (value_length) (void)tt::com_poke_u32_ms(value_length, 0);
                 return hr;
             }
         }
         if (FAILED(deferred_error_)) {
             HRESULT hr = deferred_error_;
-            const WCHAR *nullp = nullptr;
-            UINT z = 0;
-            if (value) tt_poke_copy(value, &nullp, sizeof nullp);
-            if (value_length) tt_poke_copy(value_length, &z, sizeof z);
+            if (value) (void)tt::com_clear(const_cast<WCHAR **>(value));
+            if (value_length) (void)tt::com_poke_u32_ms(value_length, 0);
             return fail_with(hr);
         }
         return get_value_fast(value, value_length);
@@ -1632,15 +1629,14 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
 
     HRESULT WINAPI TT_NOSP get_value_fast(const WCHAR **value, UINT *value_length)
     {
-        value_locked_ = true;
+        if (value && !tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
+        if (value_length && !tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
         const Attr *a = cur_attr();
         const std::u16string &src = a ? a->value : cur_value_;
         size_t off = (value_chunk_pos_ <= src.size()) ? value_chunk_pos_ : src.size();
         size_t rem = src.size() - off;
-        if (value && !tt_mem_writable(value, sizeof(const WCHAR *))) return E_POINTER;
-        if (value_length && !tt_mem_writable(value_length, sizeof(UINT))) return E_POINTER;
+        const WCHAR *ptr = nullptr;
         if (value) {
-            const WCHAR *ptr = nullptr;
             if (rem == 0) {
                 ptr = guest_str_for(empty_str_, false);
             } else {
@@ -1648,12 +1644,10 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
                 if (base) ptr = base + off;
             }
             if (!ptr) return E_OUTOFMEMORY_;
-            if (!tt_poke_copy(value, &ptr, sizeof ptr)) return E_POINTER;
         }
-        if (value_length) {
-            UINT n = (UINT)rem;
-            if (!tt_poke_copy(value_length, &n, sizeof n)) return E_POINTER;
-        }
+        if (value && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<WCHAR **>(value)), const_cast<WCHAR *>(ptr))) return E_POINTER;
+        if (value_length && !tt::com_poke_u32_ms(value_length, (UINT)rem)) return E_POINTER;
+        value_locked_ = true;
         return S_OK;
     }
 
@@ -1731,9 +1725,7 @@ public:
             obj->AddRef();
             refs.hold(obj, [](void *p) { static_cast<XmlReaderInputObj *>(p)->Release(); });
             IStream_xl *stm = nullptr;
-            GUID iid_stm = IID_IStream_xl;
-            HRESULT shr;
-            { tt::AppCall app; shr = inner->QueryInterface(iid_stm, (void **)&stm); }
+            HRESULT shr = tt::com_qi_guest(inner, IID_IStream_xl, reinterpret_cast<void **>(&stm));
             ISequentialStream_xl *new_stm = nullptr;
             if (SUCCEEDED(shr) && stm) {
                 if (!tt_probe_com_iface(stm, 4, true)) {
@@ -1743,8 +1735,7 @@ public:
                 }
                 new_stm = stm;
             } else {
-                GUID iid_seq = IID_ISequentialStream_xl;
-                { tt::AppCall app; shr = inner->QueryInterface(iid_seq, (void **)&new_stm); }
+                shr = tt::com_qi_guest(inner, IID_ISequentialStream_xl, reinterpret_cast<void **>(&new_stm));
                 if (SUCCEEDED(shr) && new_stm) {
                     if (!tt_probe_com_iface(new_stm, 4, true)) {
                         if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -1769,12 +1760,11 @@ public:
 
         /* Probe IID_IXmlReaderInput on foreign inputs for Win11 QI-order parity without downcasting. */
         tt::IUnknown *ri = nullptr;
-        GUID iid_ri = IID_IXmlReaderInput_;
-        HRESULT qhr;
+        HRESULT qhr = E_NOINTERFACE;
         bool ri_release = false;
         {
             XmlQiGuard qg;
-            { tt::AppCall app; qhr = input->QueryInterface(iid_ri, (void **)&ri); }
+            qhr = tt::com_qi_guest(input, IID_IXmlReaderInput_, reinterpret_cast<void **>(&ri));
             if (SUCCEEDED(qhr) && ri)
                 ri_release = !XmlReaderInputObj::is_live(ri) || qg.scope.has_net_addref(ri);
         }
@@ -1782,9 +1772,7 @@ public:
             release_xl(ri);
 
         IStream_xl *stm = nullptr;
-        GUID iid_stm = IID_IStream_xl;
-        HRESULT shr;
-        { tt::AppCall app; shr = input->QueryInterface(iid_stm, (void **)&stm); }
+        HRESULT shr = tt::com_qi_guest(input, IID_IStream_xl, reinterpret_cast<void **>(&stm));
         ISequentialStream_xl *new_stm = nullptr;
         if (SUCCEEDED(shr) && stm) {
             if (!tt_probe_com_iface(stm, 4, true)) {
@@ -1794,8 +1782,7 @@ public:
             }
             new_stm = stm;
         } else {
-            GUID iid_seq = IID_ISequentialStream_xl;
-            { tt::AppCall app; shr = input->QueryInterface(iid_seq, (void **)&new_stm); }
+            shr = tt::com_qi_guest(input, IID_ISequentialStream_xl, reinterpret_cast<void **>(&new_stm));
             if (SUCCEEDED(shr) && new_stm) {
                 if (!tt_probe_com_iface(new_stm, 4, true)) {
                     if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -1849,7 +1836,7 @@ public:
         case XMLRPROP_MaxEntityExpansion: v = max_entity_exp_; break;
         default: return E_NOTIMPL;
         }
-        if (!tt_poke_copy(value, &v, sizeof v)) return E_INVALIDARG_;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), reinterpret_cast<void *>(v))) return E_INVALIDARG_;
         if (out_unk) refs.give(out_unk);
         return S_OK;
     }
@@ -1905,7 +1892,7 @@ public:
         if (pNodeType && !tt_mem_writable(pNodeType, sizeof(UINT))) return E_POINTER;
         UINT out_nt = XMLNODE_None;
         HRESULT hr = read_impl(&out_nt);
-        if (pNodeType && !tt_poke_copy(pNodeType, &out_nt, sizeof out_nt)) return E_POINTER;
+        if (pNodeType && !tt::com_poke_u32_ms(pNodeType, out_nt)) return E_POINTER;
         return hr;
     }
 
@@ -2381,11 +2368,10 @@ public:
     {
         if (!node_type) return E_INVALIDARG_;
         if (read_state_ == XMLREADSTATE_Closed || read_state_ == XMLREADSTATE_EndOfFile || read_state_ == XMLREADSTATE_Error) {
-            UINT nt = XMLNODE_None;
-            return tt_poke_copy(node_type, &nt, sizeof nt) ? S_FALSE : E_INVALIDARG_;
+            return tt::com_poke_u32_ms(node_type, XMLNODE_None) ? S_FALSE : E_INVALIDARG_;
         }
         UINT nt = (attr_idx_ >= 0) ? XMLNODE_Attribute : node_type_;
-        return tt_poke_copy(node_type, &nt, sizeof nt) ? S_OK : E_INVALIDARG_;
+        return tt::com_poke_u32_ms(node_type, nt) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI MoveToFirstAttribute() override
@@ -2467,13 +2453,13 @@ public:
 
     HRESULT WINAPI ReadValueChunk(WCHAR *buffer, UINT chunk_size, UINT *read) override
     {
-        tt::SelfPin<XmlReaderObj> pin(this);
-        UINT z = 0;
-        if (read && !tt_poke_copy(read, &z, sizeof z)) return E_POINTER;
-        if (chunk_size == 0) return S_OK;
+        if (read && !tt_mem_writable(read, sizeof(UINT))) return E_POINTER;
         size_t bytes = 0;
-        if (!buffer || !tt::checked_mul((size_t)chunk_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buffer, bytes))
+        if (chunk_size > 0 && (!buffer || !tt::checked_mul((size_t)chunk_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buffer, bytes)))
             return E_INVALIDARG_;
+        if (read && !tt::com_poke_u32_ms(read, 0)) return E_POINTER;
+        if (chunk_size == 0) return S_OK;
+        tt::SelfPin<XmlReaderObj> pin(this);
         if (value_locked_) return S_FALSE;
         if (comment_pending_) {
             HRESULT hr = finish_pending_comment();
@@ -2484,10 +2470,10 @@ public:
         if (value_chunk_pos_ >= src.size()) return S_FALSE;
         size_t avail = src.size() - value_chunk_pos_;
         UINT n = (chunk_size < avail) ? chunk_size : (UINT)avail;
-        if (n > 0 && !tt_poke_copy(buffer, src.data() + value_chunk_pos_, (size_t)n * sizeof(WCHAR)))
+        if (n > 0 && !tt_probe_poke_copy(buffer, src.data() + value_chunk_pos_, (size_t)n * sizeof(WCHAR)))
             return E_POINTER;
+        if (read && !tt::com_poke_u32_ms(read, n)) return E_POINTER;
         value_chunk_pos_ += n;
-        if (read && !tt_poke_copy(read, &n, sizeof n)) return E_POINTER;
         return S_OK;
     }
 
@@ -2506,38 +2492,29 @@ public:
     HRESULT WINAPI TT_NOSP GetLineNumber(UINT *lineNumber) override
     {
         if (!lineNumber) return E_INVALIDARG_;
-        if (read_state_ == XMLREADSTATE_Closed) {
-            UINT z = 0;
-            return tt_poke_copy(lineNumber, &z, sizeof z) ? S_FALSE : E_INVALIDARG_;
-        }
-        if (read_state_ == XMLREADSTATE_Initial) {
-            UINT z = 0;
-            return tt_poke_copy(lineNumber, &z, sizeof z) ? S_OK : E_INVALIDARG_;
-        }
+        if (read_state_ == XMLREADSTATE_Closed)
+            return tt::com_poke_u32_ms(lineNumber, 0) ? S_FALSE : E_INVALIDARG_;
+        if (read_state_ == XMLREADSTATE_Initial)
+            return tt::com_poke_u32_ms(lineNumber, 0) ? S_OK : E_INVALIDARG_;
         UINT ln = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].line : node_line_;
-        return tt_poke_copy(lineNumber, &ln, sizeof ln) ? S_OK : E_INVALIDARG_;
+        return tt::com_poke_u32_ms(lineNumber, ln) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI TT_NOSP GetLinePosition(UINT *linePosition) override
     {
         if (!linePosition) return E_INVALIDARG_;
-        if (read_state_ == XMLREADSTATE_Closed) {
-            UINT z = 0;
-            return tt_poke_copy(linePosition, &z, sizeof z) ? S_FALSE : E_INVALIDARG_;
-        }
-        if (read_state_ == XMLREADSTATE_Initial) {
-            UINT z = 0;
-            return tt_poke_copy(linePosition, &z, sizeof z) ? S_OK : E_INVALIDARG_;
-        }
+        if (read_state_ == XMLREADSTATE_Closed)
+            return tt::com_poke_u32_ms(linePosition, 0) ? S_FALSE : E_INVALIDARG_;
+        if (read_state_ == XMLREADSTATE_Initial)
+            return tt::com_poke_u32_ms(linePosition, 0) ? S_OK : E_INVALIDARG_;
         UINT lp = (attr_idx_ >= 0) ? attrs_[(size_t)attr_idx_].col : node_col_;
-        return tt_poke_copy(linePosition, &lp, sizeof lp) ? S_OK : E_INVALIDARG_;
+        return tt::com_poke_u32_ms(linePosition, lp) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI TT_NOSP GetAttributeCount(UINT *attributeCount) override
     {
         if (!attributeCount) return E_INVALIDARG_;
-        UINT cnt = (UINT)attrs_.size();
-        return tt_poke_copy(attributeCount, &cnt, sizeof cnt) ? S_OK : E_INVALIDARG_;
+        return tt::com_poke_u32_ms(attributeCount, (UINT)attrs_.size()) ? S_OK : E_INVALIDARG_;
     }
 
     HRESULT WINAPI TT_NOSP GetDepth(UINT *depth) override
@@ -2550,7 +2527,7 @@ public:
             else if (node_type_ == XMLNODE_EndElement) d++;
             if (attr_idx_ >= 0) d++;
         }
-        return tt_poke_copy(depth, &d, sizeof d) ? S_OK : E_INVALIDARG_;
+        return tt::com_poke_u32_ms(depth, d) ? S_OK : E_INVALIDARG_;
     }
 
     BOOL WINAPI IsEOF() override { return read_state_ == XMLREADSTATE_EndOfFile ? TRUE : FALSE; }
@@ -2970,7 +2947,7 @@ public:
 
     struct LiteTearOff final : IXmlWriterLite_ {
         XmlWriterObj *outer = nullptr;
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return outer->AddRef(); }
         ULONG WINAPI Release() override { return outer->Release(); }
         HRESULT WINAPI SetOutput(tt::IUnknown *pOutput) override { return outer->SetOutput(pOutput); }
@@ -3142,18 +3119,16 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (guid_eq_xl(*piid, IID_IXmlWriterLite_)) {
-            AddRef();
-            *out = static_cast<IXmlWriterLite_ *>(&lite_);
-            return S_OK;
-        }
-        return qi(iid, out, { &IID_IXmlWriter_ });
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (guid_eq_xl(g, IID_IXmlWriterLite_)) iface = static_cast<IXmlWriterLite_ *>(&lite_);
+        else if (guid_eq_xl(g, IID_IXmlWriter_) || guid_eq_xl(g, IID_IUnknown_xl)) iface = static_cast<IXmlWriter_ *>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<IXmlWriter_ *>(this));
     }
 
     HRESULT WINAPI SetOutput(tt::IUnknown *pOutput) override
@@ -3184,9 +3159,7 @@ public:
             obj->AddRef();
             refs.hold(obj, [](void *p) { static_cast<XmlWriterOutputObj *>(p)->Release(); });
             IStream_xl *stm = nullptr;
-            GUID iid_stm = IID_IStream_xl;
-            HRESULT shr;
-            { tt::AppCall app; shr = inner->QueryInterface(iid_stm, (void **)&stm); }
+            HRESULT shr = tt::com_qi_guest(inner, IID_IStream_xl, reinterpret_cast<void **>(&stm));
             ISequentialStream_xl *new_stm = nullptr;
             if (SUCCEEDED(shr) && stm) {
                 if (!tt_probe_com_slots(stm, {4})) {
@@ -3196,8 +3169,7 @@ public:
                 }
                 new_stm = stm;
             } else {
-                GUID iid_seq = IID_ISequentialStream_xl;
-                { tt::AppCall app; shr = inner->QueryInterface(iid_seq, (void **)&new_stm); }
+                shr = tt::com_qi_guest(inner, IID_ISequentialStream_xl, reinterpret_cast<void **>(&new_stm));
                 if (SUCCEEDED(shr) && new_stm) {
                     if (!tt_probe_com_slots(new_stm, {4})) {
                         if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -3217,12 +3189,11 @@ public:
 
         /* Probe IID_IXmlWriterOutput on foreign outputs without downcasting or releasing spoofed live refs. */
         tt::IUnknown *wo = nullptr;
-        GUID iid_wo = IID_IXmlWriterOutput_;
-        HRESULT qhr;
+        HRESULT qhr = E_NOINTERFACE;
         bool wo_release = false;
         {
             XmlQiGuard qg;
-            { tt::AppCall app; qhr = pOutput->QueryInterface(iid_wo, (void **)&wo); }
+            qhr = tt::com_qi_guest(pOutput, IID_IXmlWriterOutput_, reinterpret_cast<void **>(&wo));
             if (SUCCEEDED(qhr) && wo) {
                 const void *owner = XmlWriterOutputObj::live_owner(wo);
                 wo_release = !owner || qg.scope.has_net_addref(owner);
@@ -3232,9 +3203,7 @@ public:
             release_xl(wo);
 
         IStream_xl *stm = nullptr;
-        GUID iid_stm = IID_IStream_xl;
-        HRESULT shr;
-        { tt::AppCall app; shr = pOutput->QueryInterface(iid_stm, (void **)&stm); }
+        HRESULT shr = tt::com_qi_guest(pOutput, IID_IStream_xl, reinterpret_cast<void **>(&stm));
         ISequentialStream_xl *new_stm = nullptr;
         if (SUCCEEDED(shr) && stm) {
             if (!tt_probe_com_slots(stm, {4})) {
@@ -3243,8 +3212,7 @@ public:
             }
             new_stm = stm;
         } else {
-            GUID iid_seq = IID_ISequentialStream_xl;
-            { tt::AppCall app; shr = pOutput->QueryInterface(iid_seq, (void **)&new_stm); }
+            shr = tt::com_qi_guest(pOutput, IID_ISequentialStream_xl, reinterpret_cast<void **>(&new_stm));
             if (SUCCEEDED(shr) && new_stm) {
                 if (!tt_probe_com_slots(new_stm, {4})) {
                     if (tt_probe_com_iface(new_stm, 3, true)) { tt::AppCall app; new_stm->Release(); }
@@ -3285,7 +3253,7 @@ public:
         case XMLWPROP_ConformanceLevel:   v = conformance_; break;
         default: return E_NOTIMPL;
         }
-        if (!tt_poke_copy(ppValue, &v, sizeof v)) return E_INVALIDARG_;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppValue), reinterpret_cast<void *>(v))) return E_INVALIDARG_;
         if (out_unk) refs.give(out_unk);
         return S_OK;
     }
@@ -4082,8 +4050,8 @@ public:
 
 static WINAPI HRESULT tt_CreateXmlReader(const GUID *riid, void **ppvObject, IMalloc_xl *pMalloc)
 {
-    if (!tt_probe_out_ptr(ppvObject)) return E_INVALIDARG_;
-    GUID iid;
+    if (!tt::com_clear(ppvObject)) return E_INVALIDARG_;
+    GUID iid{};
     if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG_;
     if (!guid_eq_xl(iid, IID_IXmlReader_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
@@ -4100,7 +4068,7 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *
                                                                   UINT nEncodingCodePage, BOOL fEncodingHint,
                                                                   const WCHAR *pwszBaseUri, tt::IUnknown **ppInput)
 {
-    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppInput))) return E_INVALIDARG_;
+    if (!tt::com_clear(ppInput)) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pInputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     XmlReaderInputObj *obj = nullptr;
@@ -4114,8 +4082,7 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *
     refs.hold(obj);
     obj->init(pInputStream, pMalloc);
     if (!obj->publish()) return E_OUTOFMEMORY_;
-    tt::IUnknown *out_val = obj;
-    if (!tt_poke_copy(ppInput, &out_val, sizeof out_val)) return E_INVALIDARG_;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppInput), static_cast<tt::IUnknown *>(obj))) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }
@@ -4124,7 +4091,7 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
                                                               const WCHAR *pwszEncodingName, BOOL fEncodingHint,
                                                               const WCHAR *pwszBaseUri, tt::IUnknown **ppInput)
 {
-    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppInput))) return E_INVALIDARG_;
+    if (!tt::com_clear(ppInput)) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pInputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     XmlReaderInputObj *obj = nullptr;
@@ -4140,16 +4107,15 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
     refs.hold(obj);
     obj->init(pInputStream, pMalloc);
     if (!obj->publish()) return E_OUTOFMEMORY_;
-    tt::IUnknown *out_val = obj;
-    if (!tt_poke_copy(ppInput, &out_val, sizeof out_val)) return E_INVALIDARG_;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppInput), static_cast<tt::IUnknown *>(obj))) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }
 
 static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMalloc_xl *pMalloc)
 {
-    if (!tt_probe_out_ptr(ppvObject)) return E_INVALIDARG_;
-    GUID iid;
+    if (!tt::com_clear(ppvObject)) return E_INVALIDARG_;
+    GUID iid{};
     if (!tt_probe_read_guid(riid, &iid)) return E_INVALIDARG_;
     if (!guid_eq_xl(iid, IID_IXmlWriter_) && !guid_eq_xl(iid, IID_IXmlWriterLite_) && !guid_eq_xl(iid, IID_IUnknown_xl))
         return E_NOINTERFACE;
@@ -4165,7 +4131,7 @@ static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMa
 static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown *pOutputStream, IMalloc_xl *pMalloc,
                                                                    UINT nEncodingCodePage, tt::IUnknown **ppOutput)
 {
-    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppOutput))) return E_INVALIDARG_;
+    if (!tt::com_clear(ppOutput)) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pOutputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     UINT cp = nEncodingCodePage ? nEncodingCodePage : 65001;
@@ -4175,8 +4141,7 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
     refs.hold(obj);
     obj->init(pOutputStream, pMalloc);
     if (!obj->publish()) return E_OUTOFMEMORY_;
-    tt::IUnknown *out_val = obj;
-    if (!tt_poke_copy(ppOutput, &out_val, sizeof out_val)) return E_INVALIDARG_;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppOutput), static_cast<tt::IUnknown *>(obj))) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }
@@ -4184,7 +4149,7 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
 static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOutputStream, IMalloc_xl *pMalloc,
                                                                const WCHAR *pwszEncodingName, tt::IUnknown **ppOutput)
 {
-    if (!tt_probe_out_ptr(reinterpret_cast<void **>(ppOutput))) return E_INVALIDARG_;
+    if (!tt::com_clear(ppOutput)) return E_INVALIDARG_;
     if (!tt_probe_com_iface(pOutputStream, 3, true)) return E_INVALIDARG_;
     if (pMalloc && !tt_probe_com_iface(pMalloc, 3, true)) return E_INVALIDARG_;
     XmlWriterOutputObj *obj = nullptr;
@@ -4199,8 +4164,7 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOu
     refs.hold(obj);
     obj->init(pOutputStream, pMalloc);
     if (!obj->publish()) return E_OUTOFMEMORY_;
-    tt::IUnknown *out_val = obj;
-    if (!tt_poke_copy(ppOutput, &out_val, sizeof out_val)) return E_INVALIDARG_;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppOutput), static_cast<tt::IUnknown *>(obj))) return E_INVALIDARG_;
     refs.give(obj);
     return S_OK;
 }

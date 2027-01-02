@@ -26,6 +26,11 @@
 #include "com.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_publish.h"
+#include "util/sysv_lock.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/file_url.h"
 #include "util/file_save.h"
 #include "util/host_io.h"
@@ -797,9 +802,11 @@ static WINAPI DWORD tt_OsThunkDdCreateD3DBuffer(HANDLE hDirectDraw, HANDLE *hSur
     DWORD r = tt_OsThunkDdCreateSurface(hDirectDraw, hSurface, puSurfaceDescription,
                                         puSurfaceGlobalData, puSurfaceLocalData, puSurfaceMoreData,
                                         puCreateSurfaceData, puhSurface);
-    if (r == DDHAL_DRIVER_HANDLED_ && puCreateSurfaceData && puCreateSurfaceData->ddRVal == DD_OK_ &&
-        hSurface && tt_mem_readable(hSurface, sizeof(HANDLE))) {
-        HANDLE sh = *hSurface;
+    HRESULT dd_rval = DDERR_GENERIC_;
+    HANDLE sh = nullptr;
+    if (r == DDHAL_DRIVER_HANDLED_ && puCreateSurfaceData &&
+        tt_probe_peek_copy(&dd_rval, &puCreateSurfaceData->ddRVal, sizeof dd_rval) && dd_rval == DD_OK_ &&
+        hSurface && tt_probe_peek_copy(&sh, hSurface, sizeof sh)) {
         pthread_mutex_lock(&g_ddthk_mu);
         auto it = g_dd_surfs.find(sh);
         if (it != g_dd_surfs.end()) it->second->is_d3d_buf = true;
@@ -2069,12 +2076,12 @@ static WINAPI BOOL tt_CreateDeltaB(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
                                    DELTA_OUTPUT_ *lpDelta)
 {
     (void)SourceOptions; (void)TargetOptions; (void)GlobalOptions;
-    if (!lpDelta || !tt_mem_writable(lpDelta, sizeof(DELTA_OUTPUT_))) {
+    DELTA_OUTPUT_ zero_out{};
+    if (!lpDelta || !tt_mem_writable(lpDelta, sizeof(DELTA_OUTPUT_)) ||
+        !tt_probe_poke_copy(lpDelta, &zero_out, sizeof zero_out)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    lpDelta->lpStart = nullptr;
-    lpDelta->uSize = 0;
     if ((Source.uSize && (!Source.lpcStart || !tt_mem_readable(Source.lpcStart, Source.uSize))) ||
         (Target.uSize && (!Target.lpcStart || !tt_mem_readable(Target.lpcStart, Target.uSize)))) {
         tt_set_last_error(ERR_INVALID_DATA_);
@@ -2089,8 +2096,14 @@ static WINAPI BOOL tt_CreateDeltaB(DELTA_FILE_TYPE_ FileTypeSet, DELTA_FLAG_TYPE
     void *buf = delta_alloc(d.size());
     if (!buf) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     memcpy(buf, d.data(), d.size());
-    lpDelta->lpStart = buf;
-    lpDelta->uSize = d.size();
+    DELTA_OUTPUT_ res{};
+    res.lpStart = buf;
+    res.uSize = d.size();
+    if (!tt_probe_poke_copy(lpDelta, &res, sizeof res)) {
+        tt_DeltaFree(buf);
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
@@ -2191,12 +2204,12 @@ static bool apply_delta_dispatch(DELTA_FLAG_TYPE_ apply_flags,
 static WINAPI BOOL tt_ApplyDeltaB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INPUT_ Source,
                                   DELTA_INPUT_ Delta, DELTA_OUTPUT_ *lpTarget)
 {
-    if (!lpTarget || !tt_mem_writable(lpTarget, sizeof(DELTA_OUTPUT_))) {
+    DELTA_OUTPUT_ zero_out{};
+    if (!lpTarget || !tt_mem_writable(lpTarget, sizeof(DELTA_OUTPUT_)) ||
+        !tt_probe_poke_copy(lpTarget, &zero_out, sizeof zero_out)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    lpTarget->lpStart = nullptr;
-    lpTarget->uSize = 0;
     if ((Source.uSize && (!Source.lpcStart || !tt_mem_readable(Source.lpcStart, Source.uSize))) ||
         !Delta.lpcStart || !Delta.uSize || !tt_mem_readable(Delta.lpcStart, Delta.uSize)) {
         tt_set_last_error(ERR_INVALID_DATA_);
@@ -2209,8 +2222,14 @@ static WINAPI BOOL tt_ApplyDeltaB(DELTA_FLAG_TYPE_ ApplyFlags, DELTA_INPUT_ Sour
     void *buf = delta_alloc(out.size());
     if (!buf) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     if (out.size()) memcpy(buf, out.data(), out.size());
-    lpTarget->lpStart = buf;
-    lpTarget->uSize = out.size();
+    DELTA_OUTPUT_ res{};
+    res.lpStart = buf;
+    res.uSize = out.size();
+    if (!tt_probe_poke_copy(lpTarget, &res, sizeof res)) {
+        tt_DeltaFree(buf);
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2286,21 +2305,26 @@ static WINAPI BOOL tt_GetDeltaInfoB(DELTA_INPUT_ Delta, DELTA_HEADER_INFO_ *lpHe
     const uint8_t *buf = static_cast<const uint8_t *>(Delta.lpcStart);
     /* PA19 basic header inspection support (Win11 26100 msdelta requires >= 28B) */
     if (Delta.uSize >= 28 && memcmp(buf, "PA19", 4) == 0) {
-        DELTA_HEADER_INFO_ out{};
+        DELTA_HEADER_INFO_ out;
+        memset(&out, 0, sizeof out);
         out.FileTypeSet = DELTA_FILE_TYPE_RAW_;
         out.FileType = DELTA_FILE_TYPE_RAW_;
         out.Flags = DELTA_APPLY_ALLOW_PA19_;
         /* PA19 header: magic(4), options(4), timestamp(4) or target_size varint */
         out.TargetFileTime.dwLowDateTime = tt_rd32_le(buf + 8);
-        memcpy(lpHeaderInfo, &out, sizeof out);
+        if (!tt_probe_poke_copy(lpHeaderInfo, &out, sizeof out)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
         return TRUE;
     }
     Pa30Parsed parsed;
+    memset(&parsed.info, 0, sizeof parsed.info);
     if (!parse_pa30_header(buf, Delta.uSize, false, parsed)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    memcpy(lpHeaderInfo, &parsed.info, sizeof(parsed.info));
+    if (!tt_probe_poke_copy(lpHeaderInfo, &parsed.info, sizeof(parsed.info))) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2442,7 +2466,8 @@ static WINAPI BOOL tt_GetDeltaSignatureB(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
         hs.set_pe_zeroes(p, Source.uSize, Source.uSize, FileTypeSet);
         if (!hs.update(p, Source.uSize)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     }
-    if (!hs.finish(*lpHash)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    DELTA_HASH_ dh;
+    if (!hs.finish(dh) || !tt_probe_poke_copy(lpHash, &dh, sizeof dh)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     return TRUE;
 }
 
@@ -2509,7 +2534,8 @@ static WINAPI BOOL tt_GetDeltaSignatureW(DELTA_FILE_TYPE_ FileTypeSet, DWORD Has
         if (!hs.update(buf.get(), got)) { ch(h); tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     }
     ch(h);
-    if (!hs.finish(*lpHash)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
+    DELTA_HASH_ dh;
+    if (!hs.finish(dh) || !tt_probe_poke_copy(lpHash, &dh, sizeof dh)) { tt_set_last_error(ERR_INVALID_DATA_); return FALSE; }
     return TRUE;
 }
 
@@ -2784,7 +2810,7 @@ static WINAPI DWORD tt_svr_NetShareEnum(const char *pszServer, short sLevel, cha
 
     std::vector<SvrShareRec> list;
     {
-        tt::ScopedLock lk(g_svrapi.mu);
+        tt::SysvScopedLock lk(g_svrapi.mu);
         if (!tt::try_vec_grow(list, g_svrapi.shares.size())) return ERR_NOT_ENOUGH_MEM_;
         for (const auto &kv : g_svrapi.shares) {
             const SvrShareRec &s = kv.second;
@@ -3057,7 +3083,7 @@ static WINAPI DWORD tt_svr_NetAccessEnum(const char *pszServer, char *pszBasePat
 
     std::vector<SvrAccessRec> list;
     {
-        tt::ScopedLock lk(g_svrapi.mu);
+        tt::SysvScopedLock lk(g_svrapi.mu);
         size_t n = 0;
         for (const auto &kv : g_svrapi.access) {
             if (!base_lo.empty() && kv.first.compare(0, base_lo.size(), base_lo) != 0) continue;
@@ -3400,7 +3426,7 @@ static WINAPI HRESULT tt_IntOpInitialize(void *pData, DWORD dwFlags, DWORD dwRes
 {
     (void)dwFlags; (void)dwReserved;
     g_olethk_intop_refs++;
-    if (pData && tt_mem_writable(pData, sizeof(DWORD))) *(DWORD *)pData = g_olethk_intop_refs;
+    if (pData && tt_mem_writable(pData, sizeof(DWORD))) (void)tt::com_poke_u32_ms((uint32_t *)pData, g_olethk_intop_refs);
     return S_OK_;
 }
 
@@ -3408,7 +3434,7 @@ static WINAPI HRESULT tt_IntOpUninitialize(void *pData, DWORD dwFlags, DWORD dwR
 {
     (void)dwFlags; (void)dwReserved;
     if (g_olethk_intop_refs > 0) g_olethk_intop_refs--;
-    if (pData && tt_mem_writable(pData, sizeof(DWORD))) *(DWORD *)pData = g_olethk_intop_refs;
+    if (pData && tt_mem_writable(pData, sizeof(DWORD))) (void)tt::com_poke_u32_ms((uint32_t *)pData, g_olethk_intop_refs);
     return S_OK_;
 }
 
@@ -3626,12 +3652,13 @@ struct IInstallEngine2_ : IInstallEngine_ {
     virtual HRESULT WINAPI GetICifFile(ICifFile_ **cif_file) = 0;
 };
 
-static HRESULT copy_cstr_out(const std::string &src, char *dst, DWORD size)
+[[gnu::noinline]] static WINAPI TT_NOSP HRESULT copy_cstr_out(const std::string &src, char *dst, DWORD size)
 {
     if (!dst || size == 0 || !tt_mem_writable(dst, size)) return E_INVALIDARG_;
     size_t n = std::min<size_t>(src.size(), (size_t)size - 1);
-    if (n) memcpy(dst, src.data(), n);
-    dst[n] = 0;
+    if (n && !tt_probe_poke_copy(dst, src.data(), n)) return E_POINTER_;
+    char nul = 0;
+    if (!tt_probe_poke_copy(dst + n, &nul, 1)) return E_POINTER_;
     return S_OK_;
 }
 
@@ -3674,16 +3701,13 @@ class CifComponentObj final : public ICifComponent_ {
     CifRefPtr<CifCompData> d_;
 public:
     explicit CifComponentObj(CifRefPtr<CifCompData> d) : d_(std::move(d)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        const GUID *id = tt_refiid_ptr(riid);
-        if (!id || !tt_mem_readable(id, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
-        if (*id == IID_IUnknown_ins_ || *id == IID_ICifComponent_) {
-            *ppv = static_cast<ICifComponent_ *>(this);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &g)) return E_POINTER_;
+        if (g == IID_IUnknown_ins_ || g == IID_ICifComponent_) {
             AddRef();
-            return S_OK_;
+            return tt_com_qi_publish_ref(ppv, static_cast<ICifComponent_ *>(this), static_cast<ICifComponent_ *>(this));
         }
-        *ppv = nullptr;
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -3697,49 +3721,66 @@ public:
     HRESULT WINAPI GetDescription(char *ds, DWORD sz) override { return copy_cstr_out(d_->desc, ds, sz); }
     HRESULT WINAPI GetDetails(char *dt, DWORD sz) override { return copy_cstr_out(d_->details, dt, sz); }
     HRESULT WINAPI GetUrl(UINT idx, char *u, DWORD sz, DWORD *fl) override {
-        if (fl && tt_mem_writable(fl, sizeof(DWORD))) *fl = 0;
-        if (idx > 0 || d_->url.empty()) return E_FAIL_;
-        return copy_cstr_out(d_->url, u, sz);
+        if (fl && !tt_mem_writable(fl, sizeof(DWORD))) return E_POINTER_;
+        if (idx > 0 || d_->url.empty()) {
+            if (fl && !tt::com_poke_u32_ms(fl, 0)) return E_POINTER_;
+            return E_FAIL_;
+        }
+        HRESULT hr = copy_cstr_out(d_->url, u, sz);
+        if (hr < 0) return hr;
+        if (fl && !tt::com_poke_u32_ms(fl, 0)) return E_POINTER_;
+        return S_OK_;
     }
     HRESULT WINAPI GetFileExtractList(UINT, char *l, DWORD sz) override { return copy_cstr_out("", l, sz); }
-    HRESULT WINAPI GetUrlCheckRange(UINT, DWORD *mn, DWORD *mx) override {
-        if (mn && tt_mem_writable(mn, sizeof(DWORD))) *mn = 0;
-        if (mx && tt_mem_writable(mx, sizeof(DWORD))) *mx = 0;
+    HRESULT WINAPI TT_NOSP GetUrlCheckRange(UINT, DWORD *mn, DWORD *mx) override {
+        if ((mn && !tt_mem_writable(mn, sizeof(DWORD))) || (mx && !tt_mem_writable(mx, sizeof(DWORD))))
+            return E_POINTER_;
+        if (mn && !tt::com_poke_u32_ms(mn, 0)) return E_POINTER_;
+        if (mx && !tt::com_poke_u32_ms(mx, 0)) return E_POINTER_;
         return S_OK_;
     }
     HRESULT WINAPI GetCommand(UINT, char *c, DWORD cs, char *sw, DWORD sws, DWORD *t) override {
-        if (c && cs) copy_cstr_out("", c, cs);
-        if (sw && sws) copy_cstr_out("", sw, sws);
-        if (t && tt_mem_writable(t, sizeof(DWORD))) *t = 0;
+        if ((c && cs && !tt_mem_writable(c, cs)) || (sw && sws && !tt_mem_writable(sw, sws)) ||
+            (t && !tt_mem_writable(t, sizeof(DWORD))))
+            return E_POINTER_;
+        if (c && cs && copy_cstr_out("", c, cs) < 0) return E_POINTER_;
+        if (sw && sws && copy_cstr_out("", sw, sws) < 0) return E_POINTER_;
+        if (t && !tt::com_poke_u32_ms(t, 0)) return E_POINTER_;
         return E_FAIL_;
     }
-    HRESULT WINAPI GetVersion(DWORD *v, DWORD *b) override {
-        if (v && tt_mem_writable(v, sizeof(DWORD))) *v = d_->ver_hi;
-        if (b && tt_mem_writable(b, sizeof(DWORD))) *b = d_->ver_lo;
+    HRESULT WINAPI TT_NOSP GetVersion(DWORD *v, DWORD *b) override {
+        if ((v && !tt_mem_writable(v, sizeof(DWORD))) || (b && !tt_mem_writable(b, sizeof(DWORD))))
+            return E_POINTER_;
+        if (v && !tt::com_poke_u32_ms(v, d_->ver_hi)) return E_POINTER_;
+        if (b && !tt::com_poke_u32_ms(b, d_->ver_lo)) return E_POINTER_;
         return S_OK_;
     }
     HRESULT WINAPI GetLocale(char *loc, DWORD sz) override { return copy_cstr_out(d_->locale, loc, sz); }
     HRESULT WINAPI GetUninstallKey(char *k, DWORD sz) override { return copy_cstr_out("", k, sz); }
-    HRESULT WINAPI GetInstalledSize(DWORD *w, DWORD *a) override {
-        if (w && tt_mem_writable(w, sizeof(DWORD))) *w = 0;
-        if (a && tt_mem_writable(a, sizeof(DWORD))) *a = d_->inst_size;
+    HRESULT WINAPI TT_NOSP GetInstalledSize(DWORD *w, DWORD *a) override {
+        if ((w && !tt_mem_writable(w, sizeof(DWORD))) || (a && !tt_mem_writable(a, sizeof(DWORD))))
+            return E_POINTER_;
+        if (w && !tt::com_poke_u32_ms(w, 0)) return E_POINTER_;
+        if (a && !tt::com_poke_u32_ms(a, d_->inst_size)) return E_POINTER_;
         return S_OK_;
     }
     DWORD WINAPI GetDownloadSize() override { return d_->dl_size; }
     DWORD WINAPI GetExtractSize() override { return d_->inst_size; }
     HRESULT WINAPI GetSuccessKey(char *k, DWORD sz) override { return copy_cstr_out("", k, sz); }
     HRESULT WINAPI GetProgressKeys(char *p, DWORD ps, char *c, DWORD cs) override {
-        if (p && ps) copy_cstr_out("", p, ps);
-        if (c && cs) copy_cstr_out("", c, cs);
+        if ((p && ps && !tt_mem_writable(p, ps)) || (c && cs && !tt_mem_writable(c, cs)))
+            return E_POINTER_;
+        if (p && ps && copy_cstr_out("", p, ps) < 0) return E_POINTER_;
+        if (c && cs && copy_cstr_out("", c, cs) < 0) return E_POINTER_;
         return S_OK_;
     }
     HRESULT WINAPI IsActiveSetupAware() override { return S_OK_; }
     HRESULT WINAPI IsRebootRequired() override { return S_FALSE_; }
     HRESULT WINAPI IsComponentInstalled() override { return S_FALSE_; }
     DWORD WINAPI IsComponentDownloaded() override { return 0; }
-    DWORD WINAPI IsThisVersionInstalled(DWORD v, DWORD b, DWORD *st) override {
+    DWORD WINAPI TT_NOSP IsThisVersionInstalled(DWORD v, DWORD b, DWORD *st) override {
         DWORD res = (v == d_->ver_hi && b == d_->ver_lo) ? 1u : 0u;
-        if (st && tt_mem_writable(st, sizeof(DWORD))) *st = res;
+        if (st && !tt::com_poke_u32_ms(st, res)) return (DWORD)E_POINTER_;
         return S_OK_;
     }
     DWORD WINAPI GetInstallQueueState() override { return d_->queue_state; }
@@ -3755,16 +3796,13 @@ class EnumCifComponentsObj final : public IEnumCifComponents_ {
     std::atomic<size_t> idx_{0};
 public:
     explicit EnumCifComponentsObj(std::vector<CifRefPtr<CifCompData>> items) : items_(std::move(items)) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        const GUID *id = tt_refiid_ptr(riid);
-        if (!id || !tt_mem_readable(id, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
-        if (*id == IID_IUnknown_ins_ || *id == IID_IEnumCifComponents_) {
-            *ppv = static_cast<IEnumCifComponents_ *>(this);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &g)) return E_POINTER_;
+        if (g == IID_IUnknown_ins_ || g == IID_IEnumCifComponents_) {
             AddRef();
-            return S_OK_;
+            return tt_com_qi_publish_ref(ppv, static_cast<IEnumCifComponents_ *>(this), static_cast<IEnumCifComponents_ *>(this));
         }
-        *ppv = nullptr;
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -3774,8 +3812,7 @@ public:
         return r;
     }
     HRESULT WINAPI Next(ICifComponent_ **pp) override {
-        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER_;
-        *pp = nullptr;
+        if (!tt::com_clear(pp)) return E_POINTER_;
         size_t cur = idx_.load(std::memory_order_acquire);
         for (;;) {
             if (cur >= items_.size()) return E_FAIL_;
@@ -3783,9 +3820,12 @@ public:
                 break;
         }
         ICifComponent_ *comp = new (std::nothrow) CifComponentObj(items_[cur]);
-        if (!comp) return E_OUTOFMEMORY_;
-        if (!tt_probe_poke_copy(pp, &comp, sizeof comp)) { comp->Release(); return E_POINTER_; }
-        return S_OK_;
+        HRESULT hr = tt::com_publish_owned(pp, comp);
+        if (hr < 0) {
+            size_t expect = cur + 1;
+            idx_.compare_exchange_strong(expect, cur, std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+        return hr;
     }
     HRESULT WINAPI Reset() override { idx_.store(0, std::memory_order_release); return S_OK_; }
 };
@@ -3848,16 +3888,13 @@ public:
         }
     }
     ~CifFileObj() { pthread_mutex_destroy(&mu_); }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        const GUID *id = tt_refiid_ptr(riid);
-        if (!id || !tt_mem_readable(id, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
-        if (*id == IID_IUnknown_ins_ || *id == IID_ICifFile_ || (rw_ && *id == IID_ICifRWFile_)) {
-            *ppv = static_cast<ICifRWFile_ *>(this);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &g)) return E_POINTER_;
+        if (g == IID_IUnknown_ins_ || g == IID_ICifFile_ || (rw_ && g == IID_ICifRWFile_)) {
             AddRef();
-            return S_OK_;
+            return tt_com_qi_publish_ref(ppv, static_cast<ICifRWFile_ *>(this), static_cast<ICifRWFile_ *>(this));
         }
-        *ppv = nullptr;
         return E_NOINTERFACE_;
     }
     void bump_ref() { ref_.fetch_add(1, std::memory_order_relaxed); }
@@ -3868,7 +3905,7 @@ public:
         return r;
     }
     HRESULT WINAPI EnumComponents(IEnumCifComponents_ **out, DWORD, void *) override {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+        if (!tt::com_clear(out)) return E_POINTER_;
         pthread_mutex_lock(&mu_);
         std::vector<CifRefPtr<CifCompData>> v;
         if (!tt::try_vec_grow(v, comps_.size())) {
@@ -3878,13 +3915,10 @@ public:
         for (const auto &kv : comps_) v.push_back(kv.second);
         pthread_mutex_unlock(&mu_);
         IEnumCifComponents_ *en = new (std::nothrow) EnumCifComponentsObj(std::move(v));
-        if (!en) return E_OUTOFMEMORY_;
-        if (!tt_probe_poke_copy(out, &en, sizeof en)) { en->Release(); return E_POINTER_; }
-        return S_OK_;
+        return tt::com_publish_owned(out, en);
     }
     HRESULT WINAPI FindComponent(const char *id, ICifComponent_ **p) override {
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER_;
         std::string s;
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
         std::string key = str_lower(s);
@@ -3894,26 +3928,22 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!sp) return E_FAIL_;
         ICifComponent_ *comp = new (std::nothrow) CifComponentObj(std::move(sp));
-        if (!comp) return E_OUTOFMEMORY_;
-        if (!tt_probe_poke_copy(p, &comp, sizeof comp)) { comp->Release(); return E_POINTER_; }
-        return S_OK_;
+        return tt::com_publish_owned(p, comp);
     }
     HRESULT WINAPI EnumGroups(void **out, DWORD, void *) override {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER_;
         return E_FAIL_;
     }
     HRESULT WINAPI FindGroup(const char *, void **p) override {
-        if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr;
+        if (p && !tt::com_clear(p)) return E_POINTER_;
         return E_FAIL_;
     }
     HRESULT WINAPI EnumModes(void **out, DWORD, void *) override {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER_;
         return E_FAIL_;
     }
     HRESULT WINAPI FindMode(const char *, void **p) override {
-        if (p && tt_mem_writable(p, sizeof(*p))) *p = nullptr;
+        if (p && !tt::com_clear(p)) return E_POINTER_;
         return E_FAIL_;
     }
     HRESULT WINAPI GetDescription(char *d, DWORD sz) override {
@@ -3932,40 +3962,51 @@ public:
         return S_OK_;
     }
     HRESULT WINAPI CreateComponent(const char *id, ICifComponent_ **p) override {
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER_;
         std::string s;
         if (!read_cstr(id, s, 256) || s.empty()) return E_INVALIDARG_;
         CifRefPtr<CifCompData> c(new (std::nothrow) CifCompData());
         if (!c) return E_OUTOFMEMORY_;
         c->id = s;
+        ICifComponent_ *comp = new (std::nothrow) CifComponentObj(c);
+        if (!comp) return E_OUTOFMEMORY_;
         std::string key = str_lower(s);
+        CifRefPtr<CifCompData> prev;
+        bool had_prev = false;
         pthread_mutex_lock(&mu_);
         auto it = comps_.find(key);
         if (it != comps_.end()) {
+            prev = it->second;
+            had_prev = true;
             it->second = c;
         } else {
             constexpr size_t kCompNodeBytes = sizeof(void *) * 6 + sizeof(std::pair<const std::string, CifRefPtr<CifCompData>>);
             if (!tt::try_alloc_probe(kCompNodeBytes)) {
                 pthread_mutex_unlock(&mu_);
+                comp->Release();
                 return E_OUTOFMEMORY_;
             }
-            comps_.emplace(std::move(key), c);
+            comps_.emplace(key, c);
         }
         pthread_mutex_unlock(&mu_);
-        ICifComponent_ *comp = new (std::nothrow) CifComponentObj(std::move(c));
-        if (!comp) return E_OUTOFMEMORY_;
-        if (!tt_probe_poke_copy(p, &comp, sizeof comp)) { comp->Release(); return E_POINTER_; }
-        return S_OK_;
+        HRESULT hr = tt::com_publish_owned(p, comp);
+        if (hr < 0) {
+            pthread_mutex_lock(&mu_);
+            auto rit = comps_.find(key);
+            if (rit != comps_.end() && rit->second.p == c.p) {
+                if (had_prev) rit->second = std::move(prev);
+                else comps_.erase(rit);
+            }
+            pthread_mutex_unlock(&mu_);
+        }
+        return hr;
     }
     HRESULT WINAPI CreateGroup(const char *, void **p) override {
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER_;
         return E_NOTIMPL_;
     }
     HRESULT WINAPI CreateMode(const char *, void **p) override {
-        if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER_;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER_;
         return E_NOTIMPL_;
     }
     HRESULT WINAPI DeleteComponent(const char *id) override {
@@ -4057,16 +4098,13 @@ public:
     ~InstallEngineObj() {
         pthread_mutex_destroy(&mu_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        const GUID *id = tt_refiid_ptr(riid);
-        if (!id || !tt_mem_readable(id, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
-        if (*id == IID_IUnknown_ins_ || *id == IID_IInstallEngine_ || *id == IID_IInstallEngine2_) {
-            *ppv = static_cast<IInstallEngine2_ *>(this);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &g)) return E_POINTER_;
+        if (g == IID_IUnknown_ins_ || g == IID_IInstallEngine_ || g == IID_IInstallEngine2_) {
             AddRef();
-            return S_OK_;
+            return tt_com_qi_publish_ref(ppv, static_cast<IInstallEngine2_ *>(this), static_cast<IInstallEngine2_ *>(this));
         }
-        *ppv = nullptr;
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -4080,8 +4118,7 @@ public:
         pthread_mutex_lock(&mu_);
         DWORD s = status_;
         pthread_mutex_unlock(&mu_);
-        *st = s;
-        return S_OK_;
+        return tt::com_poke_u32_ms(st, s) ? S_OK_ : E_POINTER_;
     }
     HRESULT WINAPI SetCifFile(const char *cab, const char *cif) override {
         (void)cab;
@@ -4137,8 +4174,7 @@ public:
         return S_OK_;
     }
     HRESULT WINAPI EnumInstallIDs(UINT idx, char **id) override {
-        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER_;
-        *id = nullptr;
+        if (!tt::com_clear(id)) return E_POINTER_;
         std::string found;
         bool ok = false;
         pthread_mutex_lock(&mu_);
@@ -4151,13 +4187,15 @@ public:
         char *p = (char *)tt_CoTaskMemAlloc(found.size() + 1);
         if (!p) return E_OUTOFMEMORY_;
         memcpy(p, found.c_str(), found.size() + 1);
-        *id = p;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(id), p)) {
+            tt_CoTaskMemFree(p);
+            return E_POINTER_;
+        }
         return S_OK_;
     }
     HRESULT WINAPI EnumDownloadIDs(UINT idx, char **id) override { return EnumInstallIDs(idx, id); }
     HRESULT WINAPI IsComponentInstalled(const char *id, DWORD *st) override {
-        if (!id || !st || !tt_mem_writable(st, sizeof(DWORD))) return E_INVALIDARG_;
-        *st = 0;
+        if (!id || !st || !tt::com_poke_u32_ms(st, 0)) return E_INVALIDARG_;
         return S_OK_;
     }
     HRESULT WINAPI RegisterInstallEngineCallback(void *cb) override {
@@ -4217,15 +4255,18 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK_;
     }
-    HRESULT WINAPI GetSizes(const char *, COMPONENT_SIZES_ *sz) override {
+    HRESULT WINAPI TT_NOSP GetSizes(const char *, COMPONENT_SIZES_ *sz) override {
         if (!sz || !tt_mem_writable(sz, sizeof(COMPONENT_SIZES_))) return E_POINTER_;
-        DWORD cb = sz->cbSize;
-        memset(sz, 0, sizeof(*sz));
-        sz->cbSize = cb ? cb : (DWORD)sizeof(COMPONENT_SIZES_);
-        sz->chWinDrive = 'C';
-        sz->chInstallDrive = install_drive_;
-        sz->chDownloadDrive = 'C';
-        return S_OK_;
+        DWORD cb = 0;
+        if (!tt_probe_peek_copy(&cb, &sz->cbSize, sizeof cb)) return E_POINTER_;
+        COMPONENT_SIZES_ tmp;
+        for (size_t i = 0; i < sizeof(tmp) / sizeof(uint32_t); ++i)
+            reinterpret_cast<volatile uint32_t *>(&tmp)[i] = 0;
+        tmp.cbSize = cb ? cb : (DWORD)sizeof(COMPONENT_SIZES_);
+        tmp.chWinDrive = 'C';
+        tmp.chInstallDrive = install_drive_;
+        tmp.chDownloadDrive = 'C';
+        return tt_probe_poke_copy(sz, &tmp, sizeof tmp) ? S_OK_ : E_POINTER_;
     }
     HRESULT WINAPI LaunchExtraCommand(const char *inf, const char *) override {
         return inf ? S_OK_ : E_INVALIDARG_;
@@ -4271,27 +4312,27 @@ public:
         return S_OK_;
     }
     HRESULT WINAPI GetICifFile(ICifFile_ **out) override {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+        if (!tt::com_clear(out)) return E_POINTER_;
         CifFileObj *ret = nullptr;
         pthread_mutex_lock(&mu_);
         if (!cif_) cif_ = new (std::nothrow) CifFileObj("", false);
         ret = cif_;
         if (ret) ret->bump_ref();
         pthread_mutex_unlock(&mu_);
-        *out = ret;
-        return ret ? S_OK_ : E_OUTOFMEMORY_;
+        return tt::com_publish_owned(out, static_cast<ICifFile_ *>(ret), ret);
     }
 };
 
 class DownloadSiteMgrObj final : public IUnknown {
     std::atomic<ULONG> ref_{1};
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        const GUID *id = tt_refiid_ptr(riid);
-        if (!id || !tt_mem_readable(id, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
-        if (*id == IID_IUnknown_ins_) { *ppv = static_cast<IUnknown *>(this); AddRef(); return S_OK_; }
-        *ppv = nullptr;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &g)) return E_POINTER_;
+        if (g == IID_IUnknown_ins_) {
+            AddRef();
+            return tt_com_qi_publish_ref(ppv, static_cast<IUnknown *>(this), static_cast<IUnknown *>(this));
+        }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -4325,32 +4366,26 @@ TT_COM_CLASS(inseng_DownloadSiteMgr, CLSID_DownloadSiteMgr_, create_download_sit
 
 static WINAPI HRESULT tt_GetICifFileFromFile(ICifFile_ **ppCifFile, const char *szFilePath)
 {
-    if (!ppCifFile || !tt_mem_writable(ppCifFile, sizeof(*ppCifFile))) {
+    if (!tt::com_clear(ppCifFile)) {
         p3_raise_av(1, ppCifFile);
         return E_POINTER_;
     }
-    *ppCifFile = nullptr;
     std::string p;
     if (!read_cstr(szFilePath, p, 4096) || p.empty()) return E_INVALIDARG_;
     auto *cf = new (std::nothrow) CifFileObj(std::move(p), false);
-    if (!cf) return E_OUTOFMEMORY_;
-    *ppCifFile = cf;
-    return S_OK_;
+    return tt::com_publish_owned(ppCifFile, static_cast<ICifFile_ *>(cf), cf);
 }
 
 static WINAPI HRESULT tt_GetICifRWFileFromFile(ICifRWFile_ **ppCifRWFile, const char *szFilePath)
 {
-    if (!ppCifRWFile || !tt_mem_writable(ppCifRWFile, sizeof(*ppCifRWFile))) {
+    if (!tt::com_clear(ppCifRWFile)) {
         p3_raise_av(1, ppCifRWFile);
         return E_POINTER_;
     }
-    *ppCifRWFile = nullptr;
     std::string p;
     if (!read_cstr(szFilePath, p, 4096) || p.empty()) return E_INVALIDARG_;
     auto *cf = new (std::nothrow) CifFileObj(std::move(p), true);
-    if (!cf) return E_OUTOFMEMORY_;
-    *ppCifRWFile = cf;
-    return S_OK_;
+    return tt::com_publish_owned(ppCifRWFile, static_cast<ICifRWFile_ *>(cf), cf);
 }
 
 static WINAPI HRESULT tt_CheckForVersionConflict(const char *szFile, DWORD dwMajor, DWORD dwMinor)
@@ -4441,15 +4476,18 @@ static WINAPI HRESULT tt_PurgeDownloadDirectory(const char *szDownloadDir)
     return S_OK_;
 }
 
-static WINAPI HRESULT tt_inseng_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_inseng_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!rclsid || !riid || !ppv ||
-        !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)) ||
-        !tt_mem_writable(ppv, sizeof(*ppv)))
+    GUID clsid{}, iid{};
+    if (!tt_probe_read_guid(rclsid, &clsid) || !tt_probe_read_guid(riid, &iid) || !tt::com_clear(ppv))
         return E_POINTER_;
-    *ppv = nullptr;
-    if (*rclsid == CLSID_InstallEngine_ || *rclsid == CLSID_DownloadSiteMgr_)
-        return tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    if (clsid == CLSID_InstallEngine_ || clsid == CLSID_DownloadSiteMgr_) {
+        void *tmp = nullptr;
+        HRESULT hr = tt_com_builtin_class_object(clsid, iid, &tmp);
+        if (hr < 0) return hr;
+        HRESULT pub = tt::com_publish_guest_owned(ppv, tmp);
+        return pub < 0 ? pub : hr;
+    }
     return CLASS_E_NOTAVAIL_;
 }
 
@@ -4483,16 +4521,13 @@ public:
     ~GenericPSFactoryBuffer() {
         if (active_) active_->fetch_sub(1, std::memory_order_acq_rel);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        const GUID *id = tt_refiid_ptr(riid);
-        if (!id || !tt_mem_readable(id, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
-        if (*id == IID_IUnknown_ins_ || *id == IID_IPSFactoryBuffer_p3_) {
-            *ppv = static_cast<IPSFactoryBuffer_p3 *>(this);
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &g)) return E_POINTER_;
+        if (g == IID_IUnknown_ins_ || g == IID_IPSFactoryBuffer_p3_) {
             AddRef();
-            return S_OK_;
+            return tt_com_qi_publish_ref(ppv, static_cast<IPSFactoryBuffer_p3 *>(this), static_cast<IPSFactoryBuffer_p3 *>(this));
         }
-        *ppv = nullptr;
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -4501,13 +4536,16 @@ public:
         if (!r) delete this;
         return r;
     }
-    HRESULT WINAPI CreateProxy(IUnknown *, const GUID &, void **ppProxy, void **ppv) override {
-        if (ppProxy && tt_mem_writable(ppProxy, sizeof(*ppProxy))) *ppProxy = nullptr;
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
-        return E_NOINTERFACE_;
+    HRESULT WINAPI TT_NOSP CreateProxy(IUnknown *, const GUID &, void **ppProxy, void **ppv) override {
+        if ((ppProxy && !tt_mem_writable(ppProxy, sizeof(*ppProxy))) ||
+            (ppv && !tt_mem_writable(ppv, sizeof(*ppv))))
+            return E_POINTER_;
+        bool ok = (!ppProxy || tt_poke_zero(ppProxy, sizeof(*ppProxy))) &&
+                  (!ppv || tt_poke_zero(ppv, sizeof(*ppv)));
+        return ok ? E_NOINTERFACE_ : E_POINTER_;
     }
-    HRESULT WINAPI CreateStub(const GUID &, IUnknown *, void **ppStub) override {
-        if (ppStub && tt_mem_writable(ppStub, sizeof(*ppStub))) *ppStub = nullptr;
+    HRESULT WINAPI TT_NOSP CreateStub(const GUID &, IUnknown *, void **ppStub) override {
+        if (ppStub && !tt::com_clear(ppStub)) return E_POINTER_;
         return E_NOINTERFACE_;
     }
 };
@@ -4536,24 +4574,23 @@ TT_COM_CLASS(qmgrprxy_PSFactoryBuffer, CLSID_BITSPSFactory_,    create_qmgrprxy_
 static const void *const g_ieproxy_pfi_list[]  = { nullptr };
 static const void *const g_qmgrprxy_pfi_list[] = { nullptr };
 
-static WINAPI void tt_ieproxy_GetProxyDllInfo(const void ***ppProxyFileList, const GUID **ppClsid)
+static WINAPI TT_NOSP void tt_ieproxy_GetProxyDllInfo(const void ***ppProxyFileList, const GUID **ppClsid)
 {
-    if (ppProxyFileList && tt_mem_writable(ppProxyFileList, sizeof(*ppProxyFileList)))
-        *ppProxyFileList = (const void **)g_ieproxy_pfi_list;
-    if (ppClsid && tt_mem_writable(ppClsid, sizeof(*ppClsid)))
-        *ppClsid = &CLSID_IEProxyPSFactory_;
+    if ((ppProxyFileList && !tt_mem_writable(ppProxyFileList, sizeof(*ppProxyFileList))) ||
+        (ppClsid && !tt_mem_writable(ppClsid, sizeof(*ppClsid))))
+        return;
+    if (ppProxyFileList) (void)tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<void ***>(ppProxyFileList)), const_cast<void *>(static_cast<const void *>(g_ieproxy_pfi_list)));
+    if (ppClsid) (void)tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<GUID **>(ppClsid)), const_cast<GUID *>(&CLSID_IEProxyPSFactory_));
 }
 
-static WINAPI HRESULT tt_ieproxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_ieproxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!rclsid || !riid || !ppv ||
-        !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)) ||
-        !tt_mem_writable(ppv, sizeof(*ppv)))
+    GUID clsid{}, iid{};
+    if (!tt_probe_read_guid(rclsid, &clsid) || !tt_probe_read_guid(riid, &iid) || !tt::com_clear(ppv))
         return E_POINTER_;
-    *ppv = nullptr;
     /* Standard NdrDllGetClassObject: proxy/stub class object implements IPSFactoryBuffer, not IClassFactory. */
-    if (*rclsid == CLSID_IEProxyPSFactory_)
-        return create_ieproxy_ps(*riid, ppv);
+    if (clsid == CLSID_IEProxyPSFactory_)
+        return create_ieproxy_ps(iid, ppv);
     return CLASS_E_NOTAVAIL_;
 }
 
@@ -4564,23 +4601,22 @@ static WINAPI HRESULT tt_ieproxy_DllCanUnloadNow()
 static WINAPI HRESULT tt_ieproxy_DllRegisterServer() { return S_OK_; }
 static WINAPI HRESULT tt_ieproxy_DllUnregisterServer() { return S_OK_; }
 
-static WINAPI void tt_qmgrprxy_GetProxyDllInfo(const void ***ppProxyFileList, const GUID **ppClsid)
+static WINAPI TT_NOSP void tt_qmgrprxy_GetProxyDllInfo(const void ***ppProxyFileList, const GUID **ppClsid)
 {
-    if (ppProxyFileList && tt_mem_writable(ppProxyFileList, sizeof(*ppProxyFileList)))
-        *ppProxyFileList = (const void **)g_qmgrprxy_pfi_list;
-    if (ppClsid && tt_mem_writable(ppClsid, sizeof(*ppClsid)))
-        *ppClsid = &CLSID_BITSPSFactory_;
+    if ((ppProxyFileList && !tt_mem_writable(ppProxyFileList, sizeof(*ppProxyFileList))) ||
+        (ppClsid && !tt_mem_writable(ppClsid, sizeof(*ppClsid))))
+        return;
+    if (ppProxyFileList) (void)tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<void ***>(ppProxyFileList)), const_cast<void *>(static_cast<const void *>(g_qmgrprxy_pfi_list)));
+    if (ppClsid) (void)tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<GUID **>(ppClsid)), const_cast<GUID *>(&CLSID_BITSPSFactory_));
 }
 
-static WINAPI HRESULT tt_qmgrprxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_qmgrprxy_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!rclsid || !riid || !ppv ||
-        !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)) ||
-        !tt_mem_writable(ppv, sizeof(*ppv)))
+    GUID clsid{}, iid{};
+    if (!tt_probe_read_guid(rclsid, &clsid) || !tt_probe_read_guid(riid, &iid) || !tt::com_clear(ppv))
         return E_POINTER_;
-    *ppv = nullptr;
-    if (*rclsid == CLSID_BITSPSFactory_)
-        return create_qmgrprxy_ps(*riid, ppv);
+    if (clsid == CLSID_BITSPSFactory_)
+        return create_qmgrprxy_ps(iid, ppv);
     return CLASS_E_NOTAVAIL_;
 }
 

@@ -10,6 +10,7 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
@@ -163,7 +164,15 @@ const Verb *verb_of(UINT_PTR id)
     return nullptr;
 }
 
-FORMATETC_s32 format_of(WORD cf) { return { cf, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ }; }
+void init_format(FORMATETC_s32 &f, WORD cf)
+{
+    memset(&f, 0, sizeof f);
+    f.cfFormat = cf;
+    f.ptd = nullptr;
+    f.dwAspect = 1 /* DVASPECT_CONTENT */;
+    f.lindex = -1;
+    f.tymed = 1 /* TYMED_HGLOBAL */;
+}
 WORD drop_effect_format()
 {
     auto fn = TT_BUILTIN_FN("user32", RegisterClipboardFormatW, UINT, const WCHAR *);
@@ -275,9 +284,9 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
         {
-            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            if (!tt::com_clear(out)) return E_POINTER;
             GUID giid{};
-            if (!tt_probe_guid_ref(riid, &giid)) return E_POINTER;
+            if (!tt_probe_read_guid(tt_refiid_ptr(riid), &giid)) return E_POINTER;
             tt::SelfPin<ContextMenu> pin(o);
             tt::ComBoxNode<tt::IUnknown> *cur = nullptr;
             {
@@ -286,17 +295,19 @@ class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
                 if (cur) cur->pin();
             }
             if (!cur) return E_FAIL;
+            void *res = nullptr;
             HRESULT hr = E_FAIL;
             {
-                tt::UnwindUndo undo_cur(cur, [](void *x) { static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release(); });
-                if (tt_probe_com_slots(cur->ptr, { 0 }, false)) {
-                    tt::AppCall app;
-                    hr = cur->ptr->QueryInterface(giid, out);
-                }
+                tt::UnwindUndo undo_cur(cur, [](void *x) {
+                    if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<tt::IUnknown> *>(x)->release();
+                });
+                hr = tt::com_qi_guest(cur->ptr, giid, &res);
                 undo_cur.end();
             }
             cur->release();
-            return hr;
+            if (hr < 0) return hr;
+            HRESULT pub = tt::com_publish_guest_owned(out, res);
+            return pub < 0 ? pub : hr;
         }
     } object_site_;
     struct CbTearOff final : IContextMenuCB_ {
@@ -351,20 +362,17 @@ public:
     }
     HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override
     {
-        if (!tt_probe_out_ptr(out)) return E_POINTER;
         GUID g{};
-        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_POINTER;
-        auto put = [&](void *iface) -> HRESULT {
-            AddRef();
-            if (!tt_probe_poke_copy(out, &iface, sizeof(iface))) { Release(); return E_POINTER; }
-            return S_OK;
-        };
-        if (g == IID_IShellExtInit_) return put(&ext_init_);
-        if (g == IID_IObjectWithSite_) return put(&object_site_);
-        if (g == IID_IContextMenuCB && cb_obj_) return put(&cb_tearoff_);
-        if (g == IID_IUnknown || g == IID_IContextMenu_ || g == IID_IContextMenu2_ || g == IID_IContextMenu3_)
-            return put(static_cast<IContextMenu3_ *>(this));
-        return E_NOINTERFACE;
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IShellExtInit_) iface = static_cast<IShellExtInit_ *>(&ext_init_);
+        else if (g == IID_IObjectWithSite_) iface = static_cast<IObjectWithSite_ *>(&object_site_);
+        else if (g == IID_IContextMenuCB && cb_obj_) iface = static_cast<IContextMenuCB_ *>(&cb_tearoff_);
+        else if (g == IID_IUnknown || g == IID_IContextMenu_ || g == IID_IContextMenu2_ || g == IID_IContextMenu3_)
+            iface = static_cast<IContextMenu3_ *>(this);
+        else return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<IContextMenu3_ *>(this));
     }
 
     HRESULT WINAPI QueryContextMenu(HANDLE menu, UINT index, UINT first, UINT last, UINT flags) override
@@ -512,12 +520,22 @@ public:
         if (base_type == 0 && (size_t)size < slen + 1) return E_INVALIDARG;
         size_t bytes = 0;
         if (!tt::checked_mul(copy_n + 1, unit, &bytes) || !tt_shell::can_write(name, bytes)) return E_INVALIDARG;
-        for (size_t i = 0; i < copy_n; i++) {
-            if (wide) ((WCHAR *)name)[i] = (unsigned char)src[i];
-            else name[i] = src[i];
+        if (wide) {
+            WCHAR wtmp[128];
+            size_t off = 0;
+            while (off < copy_n) {
+                size_t chunk = std::min<size_t>(copy_n - off, 128u);
+                for (size_t i = 0; i < chunk; i++) wtmp[i] = (unsigned char)src[off + i];
+                if (!tt_probe_poke_copy((WCHAR *)name + off, wtmp, chunk * sizeof(WCHAR))) return E_INVALIDARG;
+                off += chunk;
+            }
+            WCHAR nul = 0;
+            if (!tt_probe_poke_copy((WCHAR *)name + copy_n, &nul, sizeof(nul))) return E_INVALIDARG;
+        } else {
+            if (copy_n && !tt_probe_poke_copy(name, src, copy_n)) return E_INVALIDARG;
+            char nul = 0;
+            if (!tt_probe_poke_copy(name + copy_n, &nul, 1)) return E_INVALIDARG;
         }
-        if (wide) ((WCHAR *)name)[copy_n] = 0;
-        else name[copy_n] = 0;
         return S_OK;
     }
     HRESULT WINAPI HandleMenuMsg(UINT msg, WPARAM wp, LPARAM lp) override
@@ -569,8 +587,8 @@ private:
         tt::ComBoxNode<IShellFolder_s32> *sf = pin_psf();
         HRESULT hr = E_INVALIDARG;
         {
-            tt::UnwindUndo undo_d(d, [](void *x) { if (x) static_cast<tt::ComBoxNode<IDataObject_s32> *>(x)->release(); });
-            tt::UnwindUndo undo_sf(sf, [](void *x) { if (x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+            tt::UnwindUndo undo_d(d, [](void *x) { if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<IDataObject_s32> *>(x)->release(); });
+            tt::UnwindUndo undo_sf(sf, [](void *x) { if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
             IShellFolder_s32 *sfp = sf ? sf->ptr : nullptr;
             IDataObject_s32 *dp = d ? d->ptr : nullptr;
             if (cb_fn_) {
@@ -605,7 +623,7 @@ private:
             if (!sz) sz = 8u;
             if (!tt::checked_add(total, sz, &total)) return nullptr;
         }
-        BYTE *blk = (BYTE *)tt_heap_alloc(total, false);
+        BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
         if (!blk) return nullptr;
         auto **ptrs = (const void **)blk;
         size_t off = hdr;
@@ -630,8 +648,8 @@ private:
         if (cnt && !p) { sf->release(); return 0; }
         HRESULT hr;
         {
-            tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
-            tt::UnwindUndo undo_p((void *)p, tt_heap_free);
+            tt::UnwindUndo undo_sf(sf, [](void *x) { if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+            tt::UnwindUndo undo_p((void *)p, [](void *x) { if (!tt_unwind_ending && x) tt_heap_free(x); });
             { tt::AppCall app; hr = sf->ptr->GetAttributesOf(cnt, p, &a); }
             undo_p.end();
             undo_sf.end();
@@ -648,11 +666,10 @@ private:
         if (!sf) return cur;
         if (tt_probe_com_slots(sf->ptr, { 0 }, false)) {
             IPersistFolder2_s32 *pf = nullptr;
-            GUID pf_iid = IID_IPersistFolder2_s32;
             HRESULT qhr = E_FAIL;
             {
-                tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
-                { tt::AppCall app; qhr = sf->ptr->QueryInterface(pf_iid, (void **)&pf); }
+                tt::UnwindUndo undo_sf(sf, [](void *x) { if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+                qhr = tt::com_qi_guest(sf->ptr, IID_IPersistFolder2_s32, reinterpret_cast<void **>(&pf));
                 undo_sf.end();
             }
             if (qhr >= 0 && pf) {
@@ -660,8 +677,8 @@ private:
                     void *p = nullptr;
                     HRESULT ghr = E_FAIL;
                     {
-                        tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
-                        tt::UnwindUndo undo_pf(pf, [](void *x) { tt::com_release_safe(static_cast<IPersistFolder2_s32 *>(x)); });
+                        tt::UnwindUndo undo_sf(sf, [](void *x) { if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+                        tt::UnwindUndo undo_pf(pf, [](void *x) { if (!tt_unwind_ending && x) tt::com_release_safe(static_cast<IPersistFolder2_s32 *>(x)); });
                         { tt::AppCall app; ghr = pf->GetCurFolder(&p); }
                         undo_pf.end();
                         undo_sf.end();
@@ -735,8 +752,8 @@ private:
         IDataObject_s32 *d = nullptr;
         HRESULT hr;
         {
-            tt::UnwindUndo undo_sf(sf, [](void *x) { static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
-            tt::UnwindUndo undo_p((void *)p, tt_heap_free);
+            tt::UnwindUndo undo_sf(sf, [](void *x) { if (!tt_unwind_ending && x) static_cast<tt::ComBoxNode<IShellFolder_s32> *>(x)->release(); });
+            tt::UnwindUndo undo_p((void *)p, [](void *x) { if (!tt_unwind_ending && x) tt_heap_free(x); });
             { tt::AppCall app; hr = sf->ptr->GetUIObjectOf(hwnd, cnt, p, do_iid, nullptr, (void **)&d); }
             undo_p.end();
             undo_sf.end();
@@ -803,15 +820,19 @@ private:
         IDataObject_s32 *d = set ? data_object(hwnd) : nullptr;
         if (!d) return E_FAIL;
         if (!tt_probe_com_slots(d, { 7 }, false)) { tt::com_release_safe(d); return E_FAIL; }
-        FORMATETC_s32 f = format_of(drop_effect_format());
-        STGMEDIUM_s32 m = { 1 /* TYMED_HGLOBAL */, tt_GlobalAlloc(0 /* GMEM_FIXED */, sizeof effect), nullptr };
+        FORMATETC_s32 f;
+        init_format(f, drop_effect_format());
+        STGMEDIUM_s32 m;
+        memset(&m, 0, sizeof m);
+        m.tymed = 1 /* TYMED_HGLOBAL */;
+        m.hGlobal = tt_GlobalAlloc(0 /* GMEM_FIXED */, sizeof effect);
         HRESULT hr = m.hGlobal ? S_OK : E_OUTOFMEMORY;
         {
-            tt::UnwindUndo undo_d(d, [](void *x) { tt::com_release_safe(static_cast<IDataObject_s32 *>(x)); });
+            tt::UnwindUndo undo_d(d, [](void *x) { if (!tt_unwind_ending && x) tt::com_release_safe(static_cast<IDataObject_s32 *>(x)); });
             if (m.hGlobal) {
                 memcpy(m.hGlobal, &effect, sizeof effect);
                 {
-                    tt::UnwindUndo undo_hg(m.hGlobal, [](void *x) { tt_GlobalFree(x); });
+                    tt::UnwindUndo undo_hg(m.hGlobal, [](void *x) { if (!tt_unwind_ending && x) tt_GlobalFree(x); });
                     { tt::AppCall app; hr = d->SetData(&f, &m, TRUE); }
                     undo_hg.end();
                 }
@@ -843,12 +864,14 @@ private:
         HRESULT hr = get && set && release && query && op ? get(&d) : E_FAIL;
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
         if (!tt_probe_com_slots(d, { 3 }, false)) { tt::com_release_safe(d); return E_FAIL; }
-        FORMATETC_s32 f = format_of(CF_HDROP_);
-        STGMEDIUM_s32 m = {};
+        FORMATETC_s32 f;
+        init_format(f, CF_HDROP_);
+        STGMEDIUM_s32 m;
+        memset(&m, 0, sizeof m);
         bool good = true, oom = false;
         DWORD effect = EFFECT_COPY;
         {
-            tt::UnwindUndo undo_d(d, [](void *x) { tt::com_release_safe(static_cast<IDataObject_s32 *>(x)); });
+            tt::UnwindUndo undo_d(d, [](void *x) { if (!tt_unwind_ending && x) tt::com_release_safe(static_cast<IDataObject_s32 *>(x)); });
             HRESULT ghr;
             { tt::AppCall app; ghr = d->GetData(&f, &m); }
             if (ghr >= 0) {
@@ -882,8 +905,8 @@ private:
                 release(&m);
             }
             if (!oom && good && !from.empty()) {
-                f = format_of(drop_effect_format());
-                m = {};
+                init_format(f, drop_effect_format());
+                memset(&m, 0, sizeof m);
                 { tt::AppCall app; ghr = d->GetData(&f, &m); }
                 if (ghr >= 0) {
                     const void *p = m.tymed == 1 && tt_GlobalSize(m.hGlobal) >= sizeof effect ? tt_GlobalLock(m.hGlobal) : nullptr;
@@ -974,12 +997,12 @@ HRESULT make_menu(HWND hwnd, const void *folder, UINT n, const void **pidls, ISh
 static WINAPI HRESULT tt_CDefFolderMenu_Create2(const void *folder, HWND hwnd, UINT n, const void **pidls, IShellFolder_s32 *psf, LPFNDFMCALLBACK_ fn,
                                                 UINT, const HANDLE *, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     return make_menu(hwnd, folder, n, pidls, psf, fn, nullptr, IID_IContextMenu_, out);
 }
 static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_ *d, const GUID *riid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     DEFCONTEXTMENU_ snap{};
     GUID g{};
     if (!d || !tt_shell::can_read(d, sizeof(*d)) || !tt_probe_peek_copy(&snap, d, sizeof(snap)) || !tt_probe_read_guid(riid, &g))
@@ -990,7 +1013,7 @@ static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_ *d, co
 static WINAPI HRESULT tt_SHELL32_CDefFolderMenu_Create2Ex(const void *folder, HWND hwnd, UINT n, const void **pidls,
     IShellFolder_s32 *psf, IContextMenuCB_ *cb, UINT, const HANDLE *, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     return make_menu(hwnd, folder, n, pidls, psf, nullptr, cb, IID_IContextMenu_, out);
 }
 static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idMainMerge, UINT idPopupMerge, void *pqcm)
@@ -1026,14 +1049,14 @@ static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idM
     };
     merge_one(idMainMerge, q.indexMenu);
     merge_one(idPopupMerge, ~0u);
-    tt_poke_copy(pqcm, &q, sizeof(q));
+    if (!tt_probe_poke_copy(pqcm, &q, sizeof(q))) return 0u;
     return merged_any ? 1u : 0u;
 }
 static WINAPI HRESULT tt_SHELL32_CDrivesContextMenu_Create(HWND hwnd, ULONG_PTR a2, ULONG_PTR a3,
     const GUID *riid, void **out)
 {
     (void)a2; (void)a3;
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     GUID g{};
     if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     return make_menu(hwnd, nullptr, 0, nullptr, nullptr, nullptr, nullptr, g, out);
@@ -1045,7 +1068,7 @@ static WINAPI HRESULT tt_SHELL32_CLocationContextMenu_Create(HWND hwnd, ULONG_PT
 }
 static WINAPI HRESULT tt_SHELL32_CRecentDocsContextMenu_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out)
 {
-    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (outer) return (HRESULT)0x80040110u; /* CLASS_E_NOAGGREGATION */
     GUID g{};
     if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;

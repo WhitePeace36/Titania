@@ -35,7 +35,11 @@
 #include "util/stream_copy.h"
 #include "util/unwind_undo.h"
 #include "com.h"
+#include "util/com_publish.h"
 #include "util/sysv_lock.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include <openssl/evp.h>
 #include <dirent.h>
 #include <errno.h>
@@ -347,17 +351,13 @@ static bool com_slot_readable(const void *obj, size_t slot)
 static HRESULT safe_qi(const GUID &iid, void **out, void *self, tt::IUnknown *unk,
                        std::initializer_list<const GUID *> iids)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    wr_ptr(out, nullptr);
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    GUID g;
-    memcpy(&g, &iid, sizeof g);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
     bool match = (g == IID_IUnknown);
     for (const GUID *x : iids) match = match || (g == *x);
     if (!match) return E_NOINTERFACE;
-    unk->AddRef();
-    wr_ptr(out, self);
-    return S_OK;
+    return tt::com_publish(out, self, unk);
 }
 
 static char16_t ascii_tolower16(char16_t c)
@@ -375,18 +375,25 @@ static int u16_icmp(const std::u16string &a, const std::u16string &b)
     return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1);
 }
 
-static HRESULT write_u16_buf(WCHAR *dst, DWORD *pcch, const std::u16string &src)
+[[gnu::noinline]] static WINAPI TT_NOSP HRESULT write_u16_buf(WCHAR *dst, DWORD *pcch, const std::u16string &src)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return E_INVALIDARG;
     if (src.size() >= (size_t)0x7ffffffeu) return E_OUTOFMEMORY;
     DWORD needed = (DWORD)src.size() + 1;
-    DWORD cap = rd_u32(pcch);
-    wr_u32(pcch, needed);
-    if (!dst || cap < needed) return HR_INSUFFICIENT_BUFFER;
+    DWORD cap = 0;
+    if (!tt_probe_peek_copy(&cap, pcch, sizeof cap)) return E_INVALIDARG;
+    if (!dst || cap < needed) {
+        if (!tt::com_poke_u32_ms(pcch, needed)) return E_POINTER;
+        return HR_INSUFFICIENT_BUFFER;
+    }
     size_t bytes = (size_t)needed * sizeof(WCHAR);
     if (!tt_mem_writable(dst, bytes)) return E_POINTER;
-    if (!src.empty()) memcpy(dst, src.data(), src.size() * sizeof(WCHAR));
-    wr_u16((uint8_t *)dst + src.size() * sizeof(WCHAR), 0);
+    if (!src.empty() && !tt_probe_poke_copy(dst, src.data(), src.size() * sizeof(WCHAR)))
+        return E_POINTER;
+    WCHAR nul = 0;
+    if (!tt_probe_poke_copy((uint8_t *)dst + src.size() * sizeof(WCHAR), &nul, sizeof nul))
+        return E_POINTER;
+    if (!tt::com_poke_u32_ms(pcch, needed)) return E_POINTER;
     return S_OK;
 }
 
@@ -1094,13 +1101,11 @@ public:
         return safe_qi(iid, out, static_cast<IInstallReferenceItem_ *>(this), this, { &IID_IInstallReferenceItem_ });
     }
 
-    HRESULT WINAPI GetReference(FUSION_INSTALL_REFERENCE_ **ppRefData, DWORD dwFlags, void *pvReserved) override
+    HRESULT WINAPI TT_NOSP GetReference(FUSION_INSTALL_REFERENCE_ **ppRefData, DWORD dwFlags, void *pvReserved) override
     {
-        if (!ppRefData || !tt_mem_writable(ppRefData, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppRefData, nullptr);
+        if (!tt::com_clear(ppRefData)) return E_INVALIDARG;
         if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
-        wr_ptr(ppRefData, ref_);
-        return S_OK;
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppRefData), ref_) ? S_OK : E_POINTER;
     }
 };
 
@@ -1121,25 +1126,33 @@ public:
     HRESULT WINAPI GetNextInstallReferenceItem(IInstallReferenceItem_ **ppRefItem, DWORD dwFlags,
                                                void *pvReserved) override
     {
-        if (!ppRefItem || !tt_mem_writable(ppRefItem, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppRefItem, nullptr);
+        if (!tt::com_clear(ppRefItem)) return E_INVALIDARG;
         if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
 
+        size_t pos = 0;
+        StoredInstallRef item;
         pthread_mutex_lock(&lock_);
         if (idx_ >= items_.size()) {
             pthread_mutex_unlock(&lock_);
             return HR_NO_MORE_ITEMS;
         }
-        StoredInstallRef item = items_[idx_++];
+        pos = idx_++;
+        item = items_[pos];
         pthread_mutex_unlock(&lock_);
 
         auto *obj = new (std::nothrow) InstallReferenceItemImpl(item);
+        HRESULT hr = E_OUTOFMEMORY;
         if (!obj || !obj->ok()) {
             if (obj) obj->Release();
-            return E_OUTOFMEMORY;
+        } else {
+            hr = tt::com_publish_owned(ppRefItem, static_cast<IInstallReferenceItem_ *>(obj), obj);
         }
-        wr_ptr(ppRefItem, static_cast<IInstallReferenceItem_ *>(obj));
-        return S_OK;
+        if (hr_failed(hr)) {
+            pthread_mutex_lock(&lock_);
+            if (idx_ == pos + 1) idx_ = pos;
+            pthread_mutex_unlock(&lock_);
+        }
+        return hr;
     }
 };
 
@@ -1195,30 +1208,26 @@ class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApp
         }
         HRESULT WINAPI GetAssemblyNameDef(IAssemblyName_ **ppAssemblyName) override
         {
-            if (!ppAssemblyName || !tt_mem_writable(ppAssemblyName, sizeof(void *))) return E_INVALIDARG;
+            if (!tt::com_clear(ppAssemblyName)) return E_INVALIDARG;
             IAssemblyName_ *p = name_ ? name_->p : nullptr;
             void *ar = nullptr;
-            if (!p || !tt_peek_com_slot(p, 1, &ar, false)) { wr_ptr(ppAssemblyName, nullptr); return E_FAIL; }
+            if (!p || !tt_peek_com_slot(p, 1, &ar, false)) return E_FAIL;
             { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(p); }
-            if (!tt_poke_copy(ppAssemblyName, &p, sizeof p)) {
-                tt::com_release_safe(p);
-                return E_POINTER;
-            }
-            return S_OK;
+            return tt::com_publish_guest_owned(ppAssemblyName, p);
         }
         HRESULT WINAPI GetNextAssemblyNameRef(DWORD, IAssemblyName_ **pp) override
         {
-            if (pp && tt_mem_writable(pp, sizeof(void *))) wr_ptr(pp, nullptr);
+            if (pp && !tt::com_clear(pp)) return E_POINTER;
             return HR_NO_MORE_ITEMS;
         }
         HRESULT WINAPI GetNextAssemblyModule(DWORD, void **pp) override
         {
-            if (pp && tt_mem_writable(pp, sizeof(void *))) wr_ptr(pp, nullptr);
+            if (pp && !tt::com_clear(pp)) return E_POINTER;
             return HR_NO_MORE_ITEMS;
         }
         HRESULT WINAPI GetModuleByName(const WCHAR *, void **pp) override
         {
-            if (pp && tt_mem_writable(pp, sizeof(void *))) wr_ptr(pp, nullptr);
+            if (pp && !tt::com_clear(pp)) return E_POINTER;
             return HR_FILE_NOT_FOUND;
         }
         HRESULT WINAPI GetManifestModulePath(WCHAR *buf, DWORD *pcch) override
@@ -1275,7 +1284,7 @@ public:
 
     HRESULT WINAPI GetContextNameObject(IAssemblyName_ **ppName) override
     {
-        if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
+        if (!tt::com_clear(ppName)) return E_INVALIDARG;
         NameBox *b = nullptr;
         {
             pthread_mutex_lock(&lock_);
@@ -1287,24 +1296,19 @@ public:
         HRESULT hr = S_OK;
         if (b) {
             NameRef cur(b);
-            tt::UnwindUndo cur_undo(b, [](void *p) { ((NameBox *)p)->unpin(); });
+            tt::UnwindUndo cur_undo(b, [](void *p) { if (!tt_unwind_ending && p) ((NameBox *)p)->unpin(); });
             if (n) {
                 void *ar = nullptr;
                 if (!tt_peek_com_slot(n, 1, &ar, false)) {
                     hr = E_FAIL;
                 } else {
                     { tt::AppCall app; reinterpret_cast<ULONG (WINAPI *)(void *)>(ar)(n); }
-                    if (!tt_poke_copy(ppName, &n, sizeof(n))) {
-                        tt::com_release_safe(n);
-                        hr = E_POINTER;
-                    }
+                    hr = tt::com_publish_guest_owned(ppName, n);
                 }
-            } else if (!tt_poke_copy(ppName, &n, sizeof(n))) {
+            } else if (!tt::com_clear(ppName)) {
                 hr = E_POINTER;
             }
             cur_undo.end();
-        } else {
-            wr_ptr(ppName, nullptr);
         }
         return hr;
     }
@@ -1353,7 +1357,8 @@ public:
         if (!szName || !tt_read_guest_wstr(szName, key) || key.empty()) return E_INVALIDARG;
         if (!pcbValue || !tt_mem_writable(pcbValue, sizeof(DWORD))) return E_INVALIDARG;
 
-        DWORD cap = rd_u32(pcbValue);
+        DWORD cap = 0;
+        if (!tt_probe_peek_copy(&cap, pcbValue, sizeof cap)) return E_INVALIDARG;
         bool found = false;
         DWORD req = 0;
         tt::TryBuf snap;
@@ -1371,16 +1376,18 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (!found) {
-            wr_u32(pcbValue, 0);
+            if (!tt::com_poke_u32_ms(pcbValue, 0)) return E_POINTER;
             return E_NOTFOUND;
         }
         if (oom) return E_OUTOFMEMORY;
-        wr_u32(pcbValue, req);
-        if (req == 0) return S_OK;
-        if (!pvValue || cap < req) return HR_INSUFFICIENT_BUFFER;
-        if (!tt_mem_writable(pvValue, req)) return E_POINTER;
-        memcpy(pvValue, snap.data(), req);
-        return S_OK;
+        if (req == 0) return tt::com_poke_u32_ms(pcbValue, 0) ? S_OK : E_POINTER;
+        if (!pvValue || cap < req) {
+            if (!tt::com_poke_u32_ms(pcbValue, req)) return E_POINTER;
+            return HR_INSUFFICIENT_BUFFER;
+        }
+        if (!tt_mem_writable(pvValue, req) || !tt_probe_poke_copy(pvValue, snap.data(), req))
+            return E_POINTER;
+        return tt::com_poke_u32_ms(pcbValue, req) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI GetDynamicDirectory(WCHAR *wzDynamicDir, DWORD *pdwSize) override
@@ -1411,10 +1418,7 @@ public:
     HRESULT WINAPI RegisterKnownAssembly(IAssemblyName_ *pName, const WCHAR *pwzAsmURL,
                                          void **ppAsmOut) override
     {
-        if (ppAsmOut) {
-            if (!tt_mem_writable(ppAsmOut, sizeof(void *))) return E_POINTER;
-            wr_ptr(ppAsmOut, nullptr);
-        }
+        if (ppAsmOut && !tt::com_clear(ppAsmOut)) return E_POINTER;
         void *ar = nullptr;
         if (!pName || !tt_peek_com_slot(pName, 1, &ar, false) || !com_slot_readable(pName, 2)) return E_INVALIDARG;
         std::u16string url;
@@ -1459,23 +1463,16 @@ public:
             if (out_asm) out_asm->Release();
             return E_OUTOFMEMORY;
         }
-        if (out_asm) {
-            IAssembly_ *iface = static_cast<IAssembly_ *>(out_asm);
-            if (!tt_poke_copy(ppAsmOut, &iface, sizeof iface)) {
-                out_asm->Release();
-                return E_POINTER;
-            }
-        }
+        if (out_asm)
+            return tt::com_publish_owned(ppAsmOut, static_cast<IAssembly_ *>(out_asm), out_asm);
         return S_OK;
     }
 
     HRESULT WINAPI PrefetchAppConfigFile() override { return S_OK; }
 
-    HRESULT WINAPI SxsActivateContext(ULONG_PTR *lpCookie) override
+    HRESULT WINAPI TT_NOSP SxsActivateContext(ULONG_PTR *lpCookie) override
     {
-        if (!lpCookie || !tt_mem_writable(lpCookie, sizeof(ULONG_PTR))) return E_INVALIDARG;
-        ULONG_PTR zero = 0;
-        memcpy(lpCookie, &zero, sizeof zero);
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(lpCookie), nullptr)) return E_INVALIDARG;
         return S_FALSE;
     }
 
@@ -1673,24 +1670,14 @@ public:
         return impl;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        wr_ptr(out, nullptr);
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID g;
-        memcpy(&g, piid, sizeof g);
-        if (g == IID_TitaniaAsmNameInt_) {
-            AddRef();
-            wr_ptr(out, this);
-            return S_OK;
-        }
-        if (g == IID_IUnknown || g == IID_IAssemblyName_) {
-            AddRef();
-            wr_ptr(out, static_cast<IAssemblyName_ *>(this));
-            return S_OK;
-        }
+        if (!tt::com_clear(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_read_guid(tt_refiid_ptr(iid), &g)) return E_INVALIDARG;
+        if (g == IID_TitaniaAsmNameInt_) return tt::com_publish(out, this, this);
+        if (g == IID_IUnknown || g == IID_IAssemblyName_)
+            return tt::com_publish(out, static_cast<IAssemblyName_ *>(this), this);
         return E_NOINTERFACE;
     }
 
@@ -2050,7 +2037,8 @@ public:
         if (!pcbProperty || !tt_mem_writable(pcbProperty, sizeof(DWORD))) return E_INVALIDARG;
         if (PropertyId >= ASM_NAME_MAX_PARAMS_) return E_INVALIDARG;
 
-        DWORD cap = rd_u32(pcbProperty);
+        DWORD cap = 0;
+        if (!tt_probe_peek_copy(&cap, pcbProperty, sizeof cap)) return E_INVALIDARG;
         bool is_u16 = false;
         bool present = false;
         bool oom = false;
@@ -2139,23 +2127,27 @@ public:
         pthread_mutex_unlock(&lock_);
 
         if (oom) return E_OUTOFMEMORY;
-        if (!present) {
-            wr_u32(pcbProperty, 0);
-            return S_OK;
+        if (!present)
+            return tt::com_poke_u32_ms(pcbProperty, 0) ? S_OK : E_POINTER;
+        if (!is_u16 && req == 0)
+            return tt::com_poke_u32_ms(pcbProperty, 0) ? S_OK : E_POINTER;
+        if (!pvProperty || cap < req) {
+            if (!tt::com_poke_u32_ms(pcbProperty, req)) return E_POINTER;
+            return HR_INSUFFICIENT_BUFFER;
         }
-        wr_u32(pcbProperty, req);
-        if (!is_u16 && req == 0) return S_OK;
-        if (!pvProperty || cap < req) return HR_INSUFFICIENT_BUFFER;
         if (!tt_mem_writable(pvProperty, req)) return E_POINTER;
         if (is_u16) {
-            if (!u16_snap.empty()) memcpy(pvProperty, u16_snap.data(), u16_snap.size() * sizeof(WCHAR));
-            wr_u16((uint8_t *)pvProperty + u16_snap.size() * sizeof(WCHAR), 0);
+            if (!u16_snap.empty() && !tt_probe_poke_copy(pvProperty, u16_snap.data(), u16_snap.size() * sizeof(WCHAR)))
+                return E_POINTER;
+            WCHAR nul = 0;
+            if (!tt_probe_poke_copy((uint8_t *)pvProperty + u16_snap.size() * sizeof(WCHAR), &nul, sizeof nul))
+                return E_POINTER;
         } else if (req <= sizeof(small_buf)) {
-            memcpy(pvProperty, small_buf, req);
+            if (!tt_probe_poke_copy(pvProperty, small_buf, req)) return E_POINTER;
         } else {
-            memcpy(pvProperty, bytes_snap.data(), req);
+            if (!tt_probe_poke_copy(pvProperty, bytes_snap.data(), req)) return E_POINTER;
         }
-        return S_OK;
+        return tt::com_poke_u32_ms(pcbProperty, req) ? S_OK : E_POINTER;
     }
 
     HRESULT WINAPI Finalize() override
@@ -2249,8 +2241,7 @@ public:
         pthread_mutex_lock(&lock_);
         if (!has_name_) {
             pthread_mutex_unlock(&lock_);
-            wr_u32(lpcwBuffer, 0);
-            return S_OK;
+            return tt::com_poke_u32_ms(lpcwBuffer, 0) ? S_OK : E_POINTER;
         }
         std::u16string n = name_;
         pthread_mutex_unlock(&lock_);
@@ -2264,20 +2255,19 @@ public:
         if (!tt_mem_writable(pdwVersionHi, sizeof(DWORD)) || !tt_mem_writable(pdwVersionLow, sizeof(DWORD)))
             return E_POINTER;
 
-        wr_u32(pdwVersionHi, 0);
-        wr_u32(pdwVersionLow, 0);
-
         pthread_mutex_lock(&lock_);
         if ((ver_mask_ & 0x0F) != 0x0F) {
             pthread_mutex_unlock(&lock_);
+            if (!tt::com_poke_u32_ms(pdwVersionHi, 0) || !tt::com_poke_u32_ms(pdwVersionLow, 0))
+                return E_POINTER;
             return FUSION_E_INVALID_NAME_;
         }
         DWORD hi = ((DWORD)version_[0] << 16) | version_[1];
         DWORD lo = ((DWORD)version_[2] << 16) | version_[3];
         pthread_mutex_unlock(&lock_);
 
-        wr_u32(pdwVersionHi, hi);
-        wr_u32(pdwVersionLow, lo);
+        if (!tt::com_poke_u32_ms(pdwVersionHi, hi)) return E_POINTER;
+        if (!tt::com_poke_u32_ms(pdwVersionLow, lo)) return E_POINTER;
         return S_OK;
     }
 
@@ -2511,12 +2501,10 @@ public:
 
     HRESULT WINAPI Clone(IAssemblyName_ **ppName) override
     {
-        if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
+        if (!ppName || !tt::com_clear(ppName)) return E_INVALIDARG;
         /* Cloned IAssemblyName starts unfinalized per Windows behavior. */
         AssemblyNameImpl *copy = clone_internal(false);
-        if (!copy) return E_OUTOFMEMORY;
-        wr_ptr(ppName, static_cast<IAssemblyName_ *>(copy));
-        return S_OK;
+        return tt::com_publish_owned(ppName, static_cast<IAssemblyName_ *>(copy), copy);
     }
 };
 
@@ -2635,8 +2623,7 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNam
         obj->name_ = input;
     }
 
-    wr_ptr(ppAssemblyNameObj, static_cast<IAssemblyName_ *>(obj));
-    return S_OK;
+    return tt::com_publish_owned(ppAssemblyNameObj, static_cast<IAssemblyName_ *>(obj), obj);
 }
 
 /* ------------------------------------------------------------------ PE / CLR assembly metadata parser */
@@ -3292,8 +3279,7 @@ public:
 
     HRESULT WINAPI GetNextAssembly(void *pvReserved, IAssemblyName_ **ppName, DWORD dwFlags) override
     {
-        if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppName, nullptr);
+        if (!ppName || !tt_poke_zero(ppName, sizeof(*ppName))) return E_INVALIDARG;
         if (pvReserved != nullptr || dwFlags != 0) return E_INVALIDARG;
 
         size_t pos;
@@ -3307,10 +3293,13 @@ public:
 
         /* items_ is immutable for this enumerator's lifetime; yield an independent finalized clone. */
         AssemblyNameImpl *yielded = items_[pos]->clone_internal(true);
-        if (!yielded) return E_OUTOFMEMORY;
-
-        wr_ptr(ppName, static_cast<IAssemblyName_ *>(yielded));
-        return S_OK;
+        HRESULT hr = tt::com_publish_owned(ppName, static_cast<IAssemblyName_ *>(yielded), yielded);
+        if (hr_failed(hr)) {
+            pthread_mutex_lock(&lock_);
+            if (idx_ == pos + 1) idx_ = pos;
+            pthread_mutex_unlock(&lock_);
+        }
+        return hr;
     }
 
     HRESULT WINAPI Reset() override
@@ -3323,8 +3312,7 @@ public:
 
     HRESULT WINAPI Clone(IAssemblyEnum_ **ppEnum) override
     {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppEnum, nullptr);
+        if (!tt::com_clear(ppEnum)) return E_INVALIDARG;
 
         pthread_mutex_lock(&lock_);
         size_t pos = idx_;
@@ -3332,7 +3320,7 @@ public:
 
         /* items_ is immutable for this enumerator's lifetime; AddRef outside lock_. */
         std::vector<AssemblyNameImpl *> copy;
-        copy.reserve(items_.size());
+        if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
         for (auto *n : items_) { n->AddRef(); copy.push_back(n); }
 
         auto *cl = new (std::nothrow) AssemblyEnumImpl(std::move(copy), pos);
@@ -3340,8 +3328,7 @@ public:
             for (auto *n : copy) n->Release();
             return E_OUTOFMEMORY;
         }
-        wr_ptr(ppEnum, static_cast<IAssemblyEnum_ *>(cl));
-        return S_OK;
+        return tt::com_publish_owned(ppEnum, static_cast<IAssemblyEnum_ *>(cl), cl);
     }
 };
 
@@ -3376,12 +3363,7 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
         for (auto *n : items) n->Release();
         return E_OUTOFMEMORY;
     }
-    IAssemblyEnum_ *out_en = static_cast<IAssemblyEnum_ *>(en);
-    if (!tt_poke_copy(pEnum, &out_en, sizeof(out_en))) {
-        en->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(pEnum, static_cast<IAssemblyEnum_ *>(en), en);
 }
 
 /* ------------------------------------------------------------------ IAssemblyCacheItem & IAssemblyCache */
@@ -3577,7 +3559,8 @@ public:
     {
         tt::KeepErrno ke;
         if (!st || !tt_mem_writable(st, sizeof *st)) return E_POINTER;
-        STATSTG_ tmp = {};
+        STATSTG_ tmp;
+        memset(&tmp, 0, sizeof tmp);
         tmp.type = 2; /* STGTY_STREAM */
         {
             tt::SysvScopedLock l(lock_);
@@ -3590,8 +3573,7 @@ public:
     }
     HRESULT WINAPI Clone(IStream_ **out) override
     {
-        IStream_ *z = nullptr;
-        if (!out || !tt_probe_poke_copy(out, &z, sizeof z)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         FdBox *b = nullptr;
         uint64_t p = 0;
         {
@@ -3604,9 +3586,7 @@ public:
         auto *c = new (std::nothrow) FusionStagingStream(b, p);
         if (!c) { b->drop(); return E_OUTOFMEMORY; }
         c->publish();
-        IStream_ *res = static_cast<IStream_ *>(c);
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, static_cast<IStream_ *>(c), c);
     }
 };
 
@@ -3663,8 +3643,7 @@ public:
                                 DWORD dwFormatFlags, void **ppIStream, ULONGLONG *puliMaxSize) override
     {
         (void)dwFlags; (void)dwFormatFlags; (void)puliMaxSize;
-        if (!ppIStream || !tt_mem_writable(ppIStream, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppIStream, nullptr);
+        if (!tt::com_clear(ppIStream)) return E_INVALIDARG;
         if (dwFormat > 4u) return E_INVALIDARG;
         std::u16string name_u16;
         if (!pszStreamName || !tt_read_guest_wstr(pszStreamName, name_u16) || name_u16.empty())
@@ -3738,18 +3717,12 @@ public:
             return E_OUTOFMEMORY;
         }
         stm->publish();
-        IStream_ *out_s = static_cast<IStream_ *>(stm);
-        if (!tt_probe_poke_copy(ppIStream, &out_s, sizeof out_s)) {
-            stm->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_owned(ppIStream, static_cast<IStream_ *>(stm), stm);
     }
 
     HRESULT WINAPI Commit(DWORD dwFlags, ULONG *pulDisposition) override
     {
-        if (pulDisposition && !tt_mem_writable(pulDisposition, sizeof(ULONG))) return E_INVALIDARG;
-        if (pulDisposition) wr_u32(pulDisposition, 0);
+        if (pulDisposition && !tt::com_poke_u32_ms(pulDisposition, 0)) return E_INVALIDARG;
         constexpr DWORD kValidCommitFlags = IASSEMBLYCACHE_INSTALL_FLAG_REFRESH_ |
                                             IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH_;
         if (dwFlags & ~kValidCommitFlags) return E_INVALIDARG;
@@ -3786,7 +3759,8 @@ public:
                 committed_ = true;
                 cleanup_stage_locked();
             }
-            if (pulDisposition) wr_u32(pulDisposition, (dwFlags != 0) ? 2u /* REFRESHED */ : 1u /* INSTALLED */);
+            if (pulDisposition && !tt::com_poke_u32_ms(pulDisposition, (dwFlags != 0) ? 2u /* REFRESHED */ : 1u /* INSTALLED */))
+                return E_POINTER;
         }
         return hr;
     }
@@ -3822,9 +3796,8 @@ static uint64_t calc_dir_size_kb(const std::string &unix_file_path)
 
 static bool read_install_ref_safe(const FUSION_INSTALL_REFERENCE_ *pRefData, StoredInstallRef &out)
 {
-    if (!tt_mem_readable(pRefData, sizeof(FUSION_INSTALL_REFERENCE_))) return false;
-    FUSION_INSTALL_REFERENCE_ r;
-    memcpy(&r, pRefData, sizeof r);
+    FUSION_INSTALL_REFERENCE_ r{};
+    if (!pRefData || !tt_probe_peek_copy(&r, pRefData, sizeof r)) return false;
     if (r.cbSize != sizeof(FUSION_INSTALL_REFERENCE_)) return false;
     if (r.dwFlags != 0) return false;
     if (!is_valid_ref_scheme(r.guidScheme)) return false;
@@ -3950,7 +3923,8 @@ public:
         if (targets.empty()) {
             pthread_mutex_unlock(&g_fusion_lock);
             for (auto *m : matches) m->Release();
-            if (pulDisposition) wr_u32(pulDisposition, IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED_);
+            if (pulDisposition && !tt::com_poke_u32_ms(pulDisposition, IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED_))
+                return E_POINTER;
             return S_FALSE;
         }
 
@@ -3997,7 +3971,7 @@ public:
             disp = IASSEMBLYCACHE_UNINSTALL_DISPOSITION_REFERENCE_NOT_FOUND_;
             ret = S_FALSE;
         }
-        if (pulDisposition) wr_u32(pulDisposition, disp);
+        if (pulDisposition && !tt::com_poke_u32_ms(pulDisposition, disp)) return E_POINTER;
         return ret;
     }
 
@@ -4008,12 +3982,12 @@ public:
         constexpr DWORD valid_query_flags = QUERYASMINFO_FLAG_VALIDATE_ | QUERYASMINFO_FLAG_GETSIZE_;
         if (dwFlags & ~valid_query_flags) return E_INVALIDARG;
 
-        ASSEMBLY_INFO_ info{};
+        ASSEMBLY_INFO_ info;
+        memset(&info, 0, sizeof info);
         if (pAsmInfo) {
-            if (!tt_mem_readable(pAsmInfo, sizeof(ASSEMBLY_INFO_)) ||
-                !tt_mem_writable(pAsmInfo, sizeof(ASSEMBLY_INFO_)))
+            if (!tt_mem_writable(pAsmInfo, sizeof(ASSEMBLY_INFO_)) ||
+                !tt_probe_peek_copy(&info, pAsmInfo, sizeof info))
                 return E_POINTER;
-            memcpy(&info, pAsmInfo, sizeof info);
             if (info.cbAssemblyInfo == 0)
                 info.cbAssemblyInfo = sizeof(ASSEMBLY_INFO_);
             else if (info.cbAssemblyInfo != sizeof(ASSEMBLY_INFO_))
@@ -4077,15 +4051,18 @@ public:
         info.cchBuf = needed;
 
         if (!info.pszCurrentAssemblyPathBuf || orig_cch < needed) {
-            memcpy(pAsmInfo, &info, sizeof info);
+            if (!tt_probe_poke_copy(pAsmInfo, &info, sizeof info)) return E_POINTER;
             return HR_INSUFFICIENT_BUFFER;
         }
         size_t bytes = (size_t)needed * sizeof(WCHAR);
         if (!tt_mem_writable(info.pszCurrentAssemblyPathBuf, bytes))
             return E_POINTER;
-        memcpy(info.pszCurrentAssemblyPathBuf, gac_path.data(), gac_path.size() * sizeof(WCHAR));
-        wr_u16((uint8_t *)info.pszCurrentAssemblyPathBuf + gac_path.size() * sizeof(WCHAR), 0);
-        memcpy(pAsmInfo, &info, sizeof info);
+        if (!gac_path.empty() && !tt_probe_poke_copy(info.pszCurrentAssemblyPathBuf, gac_path.data(), gac_path.size() * sizeof(WCHAR)))
+            return E_POINTER;
+        WCHAR nul = 0;
+        if (!tt_probe_poke_copy((uint8_t *)info.pszCurrentAssemblyPathBuf + gac_path.size() * sizeof(WCHAR), &nul, sizeof nul))
+            return E_POINTER;
+        if (!tt_probe_poke_copy(pAsmInfo, &info, sizeof info)) return E_POINTER;
         return S_OK;
     }
 
@@ -4096,8 +4073,7 @@ public:
         (void)dwFlags; (void)pszAssemblyName;
         TT_TRACE("fusion: CreateAssemblyCacheItem(0x%x, %p, %p, %p)\n",
                  dwFlags, pvReserved, ppAsmItem, pszAssemblyName);
-        if (!ppAsmItem || !tt_mem_writable(ppAsmItem, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppAsmItem, nullptr);
+        if (!tt::com_clear(ppAsmItem)) return E_INVALIDARG;
 
         StoredInstallRef ref;
         const StoredInstallRef *ref_ptr = nullptr;
@@ -4108,15 +4084,12 @@ public:
         }
 
         auto *item = new (std::nothrow) AssemblyCacheItemImpl(static_cast<IAssemblyCache_ *>(this), ref_ptr);
-        if (!item) return E_OUTOFMEMORY;
-        wr_ptr(ppAsmItem, static_cast<IAssemblyCacheItem_ *>(item));
-        return S_OK;
+        return tt::com_publish_owned(ppAsmItem, static_cast<IAssemblyCacheItem_ *>(item), item);
     }
 
     HRESULT WINAPI CreateAssemblyScavenger(tt::IUnknown **ppUnkReserved) override
     {
-        if (!ppUnkReserved || !tt_mem_writable(ppUnkReserved, sizeof(void *))) return E_INVALIDARG;
-        wr_ptr(ppUnkReserved, nullptr);
+        if (!tt::com_clear(ppUnkReserved)) return E_INVALIDARG;
         return E_NOTIMPL;
     }
 
@@ -4461,8 +4434,7 @@ static WINAPI HRESULT tt_CreateAssemblyCache(IAssemblyCache_ **ppAsmCache, DWORD
 {
     (void)dwReserved;
     TT_TRACE("fusion: CreateAssemblyCache(%p, 0x%x)\n", ppAsmCache, dwReserved);
-    if (!ppAsmCache || !tt_mem_writable(ppAsmCache, sizeof(void *))) return E_INVALIDARG;
-    wr_ptr(ppAsmCache, nullptr);
+    if (!tt::com_clear(ppAsmCache)) return E_INVALIDARG;
 
     auto *cache = new (std::nothrow) AssemblyCacheImpl();
     if (!cache) return E_OUTOFMEMORY;
@@ -4473,8 +4445,7 @@ static WINAPI HRESULT tt_CreateAssemblyCache(IAssemblyCache_ **ppAsmCache, DWORD
         free(u);
     }
 
-    wr_ptr(ppAsmCache, static_cast<IAssemblyCache_ *>(cache));
-    return S_OK;
+    return tt::com_publish_owned(ppAsmCache, static_cast<IAssemblyCache_ *>(cache), cache);
 }
 
 /* ------------------------------------------------------------------ core exports */
@@ -4575,8 +4546,7 @@ static WINAPI HRESULT tt_CreateInstallReferenceEnum(IInstallReferenceEnum_ **ppR
                                                     void *pvReserved)
 {
     TT_TRACE("fusion: CreateInstallReferenceEnum(%p, %p, 0x%x, %p)\n", ppRefEnum, pName, dwFlags, pvReserved);
-    if (!ppRefEnum || !tt_mem_writable(ppRefEnum, sizeof(void *))) return E_INVALIDARG;
-    wr_ptr(ppRefEnum, nullptr);
+    if (!tt::com_clear(ppRefEnum)) return E_INVALIDARG;
     if (!pName || !tt_mem_readable(pName, sizeof(void *))) return E_INVALIDARG;
     if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
 
@@ -4589,36 +4559,24 @@ static WINAPI HRESULT tt_CreateInstallReferenceEnum(IInstallReferenceEnum_ **ppR
     pthread_mutex_unlock(&g_fusion_lock);
 
     auto *en = new (std::nothrow) InstallReferenceEnumImpl(std::move(matched));
-    if (!en) return E_OUTOFMEMORY;
-    IInstallReferenceEnum_ *out_en = static_cast<IInstallReferenceEnum_ *>(en);
-    if (!tt_poke_copy(ppRefEnum, &out_en, sizeof(out_en))) {
-        en->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(ppRefEnum, static_cast<IInstallReferenceEnum_ *>(en), en);
 }
 
 static WINAPI HRESULT tt_CreateApplicationContext(IAssemblyName_ *pName, IApplicationContext_ **ppCtx)
 {
     TT_TRACE("fusion: CreateApplicationContext(%p, %p)\n", pName, ppCtx);
-    if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(void *))) return E_INVALIDARG;
-    wr_ptr(ppCtx, nullptr);
+    if (!tt::com_clear(ppCtx)) return E_INVALIDARG;
     if (pName && !tt_mem_readable(pName, sizeof(void *))) return E_POINTER;
 
     auto *ctx = new (std::nothrow) ApplicationContextImpl();
     if (!ctx) return E_OUTOFMEMORY;
     if (pName) {
-        tt::UnwindUndo ctx_u(ctx, [](void *x) { static_cast<ApplicationContextImpl *>(x)->Release(); });
+        tt::UnwindUndo ctx_u(ctx, [](void *x) { if (!tt_unwind_ending && x) static_cast<ApplicationContextImpl *>(x)->Release(); });
         HRESULT hr = ctx->SetContextNameObject(pName);
         ctx_u.end();
         if (hr < 0) { ctx->Release(); return hr; }
     }
-    IApplicationContext_ *out_ctx = static_cast<IApplicationContext_ *>(ctx);
-    if (!tt_poke_copy(ppCtx, &out_ctx, sizeof(out_ctx))) {
-        ctx->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_owned(ppCtx, static_cast<IApplicationContext_ *>(ctx), ctx);
 }
 
 static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentity1, BOOL fUnified1,
@@ -4629,11 +4587,12 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
              pwzAssemblyIdentity1, fUnified1, pwzAssemblyIdentity2, fUnified2, pfEquivalent, pResult);
     if (!pfEquivalent || !tt_mem_writable(pfEquivalent, sizeof(BOOL))) return E_INVALIDARG;
     if (pResult && !tt_mem_writable(pResult, sizeof(DWORD))) return E_INVALIDARG;
-    auto set_result = [&](DWORD r) {
-        if (pResult) wr_u32(pResult, r);
+    auto write_out = [&](BOOL eq, DWORD r) -> HRESULT {
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfEquivalent), (uint32_t)eq)) return E_POINTER;
+        if (pResult && !tt::com_poke_u32_ms(pResult, r)) return E_POINTER;
+        return S_OK;
     };
-    wr_u32(pfEquivalent, 0);
-    set_result(ACR_Unknown_);
+    if (hr_failed(write_out(0, ACR_Unknown_))) return E_POINTER;
 
     std::u16string s1, s2;
     if (!pwzAssemblyIdentity1 || !tt_read_guest_wstr(pwzAssemblyIdentity1, s1) || s1.empty()) return E_INVALIDARG;
@@ -4649,38 +4608,26 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
     bool full2 = (a2.ver_mask_ == 0x0F) && a2.has_culture_ && (a2.has_pubkey_token_ || a2.null_pubkey_token_);
     bool partial = !(full1 && full2);
 
-    if (u16_icmp(a1.name_, a2.name_) != 0) {
-        set_result(ACR_NonEquivalent_);
-        return S_OK;
-    }
-    if (a1.has_culture_ && a2.has_culture_ && u16_icmp(a1.culture_, a2.culture_) != 0) {
-        set_result(ACR_NonEquivalent_);
-        return S_OK;
-    }
-    if (a1.pekind_ != peNone_ && a2.pekind_ != peNone_ && a1.pekind_ != a2.pekind_) {
-        set_result(ACR_NonEquivalent_);
-        return S_OK;
-    }
+    if (u16_icmp(a1.name_, a2.name_) != 0)
+        return write_out(0, ACR_NonEquivalent_);
+    if (a1.has_culture_ && a2.has_culture_ && u16_icmp(a1.culture_, a2.culture_) != 0)
+        return write_out(0, ACR_NonEquivalent_);
+    if (a1.pekind_ != peNone_ && a2.pekind_ != peNone_ && a1.pekind_ != a2.pekind_)
+        return write_out(0, ACR_NonEquivalent_);
 
     bool strong1 = a1.has_pubkey_token_;
     bool strong2 = a2.has_pubkey_token_;
     if (strong1 && strong2) {
-        if (memcmp(a1.pubkey_token_, a2.pubkey_token_, 8) != 0) {
-            set_result(ACR_NonEquivalent_);
-            return S_OK;
-        }
+        if (memcmp(a1.pubkey_token_, a2.pubkey_token_, 8) != 0)
+            return write_out(0, ACR_NonEquivalent_);
     } else if ((strong1 && a2.null_pubkey_token_) || (strong2 && a1.null_pubkey_token_) ||
                (!partial && strong1 != strong2)) {
-        set_result(ACR_NonEquivalent_);
-        return S_OK;
+        return write_out(0, ACR_NonEquivalent_);
     }
 
     bool weak = !strong1 && !strong2;
-    if (weak) {
-        wr_u32(pfEquivalent, 1);
-        set_result(partial ? ACR_EquivalentPartialWeakNamed_ : ACR_EquivalentWeakNamed_);
-        return S_OK;
-    }
+    if (weak)
+        return write_out(1, partial ? ACR_EquivalentPartialWeakNamed_ : ACR_EquivalentWeakNamed_);
 
     int ver_cmp = 0;
     for (int i = 0; i < 4; i++) {
@@ -4690,18 +4637,12 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
             break;
         }
     }
-    if (ver_cmp == 0) {
-        wr_u32(pfEquivalent, 1);
-        set_result(partial ? ACR_EquivalentPartialMatch_ : ACR_EquivalentFullMatch_);
-    } else if ((ver_cmp > 0 && fUnified1) || (ver_cmp < 0 && fUnified2)) {
+    if (ver_cmp == 0)
+        return write_out(1, partial ? ACR_EquivalentPartialMatch_ : ACR_EquivalentFullMatch_);
+    if ((ver_cmp > 0 && fUnified1) || (ver_cmp < 0 && fUnified2))
         /* fUnified1 unifies versions <= ver1; fUnified2 unifies versions <= ver2. */
-        wr_u32(pfEquivalent, 1);
-        set_result(partial ? ACR_EquivalentPartialUnified_ : ACR_EquivalentUnified_);
-    } else {
-        wr_u32(pfEquivalent, 0);
-        set_result(partial ? ACR_NonEquivalentPartialVersion_ : ACR_NonEquivalentVersion_);
-    }
-    return S_OK;
+        return write_out(1, partial ? ACR_EquivalentPartialUnified_ : ACR_EquivalentUnified_);
+    return write_out(0, partial ? ACR_NonEquivalentPartialVersion_ : ACR_NonEquivalentVersion_);
 }
 
 static AssemblyNameImpl *make_assembly_name_from_meta(const ParsedAssemblyMeta &meta)
@@ -4733,16 +4674,14 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
                                                      tt::IUnknown **ppIdentity)
 {
     TT_TRACE("fusion: GetAssemblyIdentityFromFile(%p, %p, %p)\n", pwzFilePath, riid, ppIdentity);
-    if (!ppIdentity || !tt_mem_writable(ppIdentity, sizeof(void *))) return E_INVALIDARG;
-    wr_ptr(ppIdentity, nullptr);
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(ppIdentity)) return E_INVALIDARG;
+    GUID want{};
+    if (!tt_probe_read_guid(riid, &want)) return E_INVALIDARG;
 
     std::u16string path_u16;
     if (!pwzFilePath || !tt_read_guest_wstr(pwzFilePath, path_u16) || path_u16.empty())
         return E_INVALIDARG;
 
-    GUID want;
-    memcpy(&want, riid, sizeof want);
     if (!(want == IID_IUnknown || want == IID_IAssemblyName_))
         return E_NOINTERFACE;
 
@@ -4756,10 +4695,7 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
     if (hr_failed(hr)) return hr;
 
     auto *obj = make_assembly_name_from_meta(meta);
-    if (!obj) return E_OUTOFMEMORY;
-
-    wr_ptr(ppIdentity, static_cast<tt::IUnknown *>(obj));
-    return S_OK;
+    return tt::com_publish_owned(ppIdentity, static_cast<tt::IUnknown *>(obj), obj);
 }
 
 static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssemblyName_ *pName,
@@ -4769,8 +4705,7 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
     (void)pAsmParent;
     TT_TRACE("fusion: PreBindAssemblyEx(%p, %p, %p, %p, %p, %p)\n",
              pAppCtx, pName, pAsmParent, pwzRuntimeVersion, ppNamePostPolicy, pvReserved);
-    if (!ppNamePostPolicy || !tt_mem_writable(ppNamePostPolicy, sizeof(void *))) return E_INVALIDARG;
-    wr_ptr(ppNamePostPolicy, nullptr);
+    if (!tt::com_clear(ppNamePostPolicy)) return E_INVALIDARG;
     void *ctx_get_fn = nullptr;
     if (!tt_peek_com_slot(pAppCtx, 6, &ctx_get_fn, false)) return E_INVALIDARG;
     if (!com_slot_readable(pName, 0) || !com_slot_readable(pName, 4)) return E_INVALIDARG;
@@ -4806,14 +4741,8 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
         for (auto *m : matches) {
             if (m != best) m->Release();
         }
-        if (best) {
-            IAssemblyName_ *out_best = static_cast<IAssemblyName_ *>(best);
-            if (!tt_poke_copy(ppNamePostPolicy, &out_best, sizeof(out_best))) {
-                best->Release();
-                return E_POINTER;
-            }
-            return S_OK;
-        }
+        if (best)
+            return tt::com_publish_owned(ppNamePostPolicy, static_cast<IAssemblyName_ *>(best), best);
     }
 
     /* Fall back to private assembly probing under APPBASE when the simple name is a safe file stem. */
@@ -4824,7 +4753,7 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
         };
         auto *q = (AppBaseQuery *)tt_heap_alloc(sizeof(AppBaseQuery), true);
         if (q) {
-            tt::UnwindUndo q_u(q, [](void *p) { tt_heap_free(p); });
+            tt::UnwindUndo q_u(q, [](void *p) { if (!tt_unwind_ending && p) tt_heap_free(p); });
             static const char16_t kAppBase[8] = u"APPBASE";
             memcpy(q->key, kAppBase, sizeof(kAppBase));
             q->cb = 0;
@@ -4838,7 +4767,7 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
                 size_t nchars = (cb_base + sizeof(WCHAR) - 1) / sizeof(WCHAR) + 1;
                 auto *wbuf = (WCHAR *)tt_heap_alloc(nchars * sizeof(WCHAR), true);
                 if (wbuf) {
-                    tt::UnwindUndo w_u(wbuf, [](void *p) { tt_heap_free(p); });
+                    tt::UnwindUndo w_u(wbuf, [](void *p) { if (!tt_unwind_ending && p) tt_heap_free(p); });
                     q->cb = (DWORD)(nchars * sizeof(WCHAR));
                     HRESULT hr_rd = E_FAIL;
                     void *ctx_get_fn2 = nullptr;
@@ -4877,14 +4806,8 @@ static WINAPI HRESULT tt_PreBindAssemblyEx(IApplicationContext_ *pAppCtx, IAssem
                     if (hr_ok(phr)) {
                         auto *cand = make_assembly_name_from_meta(meta);
                         if (!cand) return E_OUTOFMEMORY;
-                        if (matches_filter(cand, &flt)) {
-                            IAssemblyName_ *out_cand = static_cast<IAssemblyName_ *>(cand);
-                            if (!tt_poke_copy(ppNamePostPolicy, &out_cand, sizeof(out_cand))) {
-                                cand->Release();
-                                return E_POINTER;
-                            }
-                            return S_OK;
-                        }
+                        if (matches_filter(cand, &flt))
+                            return tt::com_publish_owned(ppNamePostPolicy, static_cast<IAssemblyName_ *>(cand), cand);
                         cand->Release();
                     }
                 }

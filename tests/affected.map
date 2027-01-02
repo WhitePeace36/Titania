@@ -31566,3 +31566,9 @@ src/xps.cpp                            ^test_h89_p3_com41_1440\b
 tests/test_h89_p3_com41_1440.c         ^test_h89_p3_com41_1440\b
 src/audio.cpp                          ^test_h89_p3_com43_1440\b
 tests/test_h89_p3_com43_1440.c         ^test_h89_p3_com43_1440\b
+src/xmllite.cpp                        ^test_h89_p3_com44_1440\b
+src/ndr_ext.cpp                        ^test_h89_p3_com44_1440\b
+src/p3_zero_empty.cpp                  ^test_h89_p3_com44_1440\b
+src/shell32_menu.cpp                   ^test_h89_p3_com44_1440\b
+src/fusion.cpp                         ^test_h89_p3_com44_1440\b
+tests/test_h89_p3_com44_1440.c         ^test_h89_p3_com44_1440\b
