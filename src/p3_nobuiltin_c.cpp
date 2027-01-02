@@ -26,6 +26,7 @@
 #include "util/unwind_undo.h"
 #include "nls.h"
 #include "com.h"
+#include "util/com_publish.h"
 #include "oleauto.h"
 #include "util/oleaut_decl.h"
 #include <ctype.h>
@@ -57,7 +58,35 @@
 /* Named namespace for all COM interfaces/classes (prevents GCC IPA devirtualization on guest pointers). */
 namespace tt_p3_nobuiltin_c {
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 using tt::IUnknown;
+
+static inline __attribute__((always_inline)) bool p3c_poke_bool(bool *dst, bool v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && tt_probe_poke_u8(dst, v ? 1u : 0u);
+}
+
+static inline __attribute__((always_inline)) bool p3c_poke_u16(void *dst, uint16_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint16_t) - 1u >= a && tt_probe_poke_u16(dst, v);
+}
+
+static inline __attribute__((always_inline)) bool p3c_poke_u64(void *dst, uint64_t v)
+{
+    uintptr_t a = (uintptr_t)dst;
+    return a != 0u && a + sizeof(uint64_t) - 1u >= a && tt_probe_poke_u64(dst, v);
+}
+
+static inline __attribute__((always_inline)) bool p3c_poke_size(size_t *dst, size_t v)
+{
+    static_assert(sizeof(size_t) == sizeof(void *));
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(dst), reinterpret_cast<void *>(v));
+}
 
 /* ================================================================== Common Helpers */
 
@@ -1880,8 +1909,7 @@ static constexpr uint32_t kJsSerMagic = 0x534B4843u;
 
 static WINAPI JsErrorCode tt_JsCreateRuntime(JsRuntimeAttributes attributes, JsThreadServiceCallback threadService, JsRuntimeHandle *runtime)
 {
-    if (!runtime || !tt_mem_writable(runtime, sizeof(*runtime))) return JsErrorNullArgument;
-    *runtime = nullptr;
+    if (!tt::com_clear(runtime)) return JsErrorNullArgument;
     auto *rt = new (std::nothrow) JsRuntimeObj();
     if (!rt) return JsErrorOutOfMemory;
     rt->attributes = attributes;
@@ -1899,8 +1927,7 @@ static WINAPI JsErrorCode tt_JsCreateRuntime(JsRuntimeAttributes attributes, JsT
         }
     }
     if (!ins_ok) { delete rt; return JsErrorOutOfMemory; }
-    JsRuntimeHandle h = (JsRuntimeHandle)rt;
-    if (!tt_probe_poke_copy(runtime, &h, sizeof h)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(runtime), rt)) {
         bool owned = false;
         {
             JsState &st = js_state();
@@ -2055,8 +2082,7 @@ static WINAPI JsErrorCode tt_JsDisposeRuntime(JsRuntimeHandle runtime)
 
 static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextRef *newContext)
 {
-    JsContextRef null_ctx = nullptr;
-    if (!newContext || !tt_mem_writable(newContext, sizeof(*newContext)) || !tt_poke(newContext, null_ctx))
+    if (!tt::com_clear(newContext))
         return JsErrorNullArgument;
     if (!runtime) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
@@ -2143,7 +2169,7 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
         rt->contexts.push_back(ctx);
         st.contexts.insert(ctx);
     }
-    if (!tt_poke(newContext, (JsContextRef)ctx)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(newContext), ctx)) {
         rollback_ctx(true);
         return JsErrorNullArgument;
     }
@@ -2152,13 +2178,12 @@ static WINAPI JsErrorCode tt_JsCreateContext(JsRuntimeHandle runtime, JsContextR
 
 static WINAPI JsErrorCode tt_JsGetCurrentContext(JsContextRef *currentContext)
 {
-    if (!currentContext || !tt_mem_writable(currentContext, sizeof(*currentContext))) return JsErrorNullArgument;
+    if (!tt::com_clear(currentContext)) return JsErrorNullArgument;
     JsContextObj *valid = nullptr;
     if (t_js_cur_ctx && is_valid_context(t_js_cur_ctx, &valid)) {
-        *currentContext = (JsContextRef)valid;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(currentContext), valid)) return JsErrorNullArgument;
     } else {
         t_js_cur_ctx = nullptr;
-        *currentContext = nullptr;
     }
     return JsNoError;
 }
@@ -2190,47 +2215,44 @@ static WINAPI JsErrorCode tt_JsSetCurrentContext(JsContextRef context)
 
 static WINAPI JsErrorCode tt_JsGetRuntime(JsContextRef context, JsRuntimeHandle *runtime)
 {
-    if (!runtime || !tt_mem_writable(runtime, sizeof(*runtime))) return JsErrorNullArgument;
-    *runtime = nullptr;
+    if (!tt::com_clear(runtime)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     if (!is_valid_context(context, &ctx)) return JsErrorInvalidArgument;
-    *runtime = (JsRuntimeHandle)ctx->rt;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(runtime), ctx->rt) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetContextData(JsContextRef context, void **data)
 {
-    if (!data || !tt_mem_writable(data, sizeof(*data))) return JsErrorNullArgument;
-    *data = nullptr;
+    if (!tt::com_clear(data)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     if (!is_valid_context(context, &ctx)) return JsErrorInvalidArgument;
-    *data = ctx->context_data;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(data, ctx->context_data) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsSetContextData(JsContextRef context, void *data)
 {
-    JsContextObj *ctx = nullptr;
-    if (!is_valid_context(context, &ctx)) return JsErrorInvalidArgument;
+    if (!context) return JsErrorInvalidArgument;
+    JsState &st = js_state();
+    tt::ScopedLock lk(st.mu);
+    auto *ctx = (JsContextObj *)context;
+    if (st.contexts.find(ctx) == st.contexts.end() || ctx->magic != kJsContextMagic)
+        return JsErrorInvalidArgument;
     ctx->context_data = data;
     return JsNoError;
 }
 
 static WINAPI JsErrorCode tt_JsGetContextOfObject(JsValueRef object, JsContextRef *context)
 {
-    if (!context || !tt_mem_writable(context, sizeof(*context))) return JsErrorNullArgument;
-    *context = nullptr;
+    if (!tt::com_clear(context)) return JsErrorNullArgument;
     JsValueObj *v = nullptr;
     if (!is_valid_value(object, &v)) return JsErrorInvalidArgument;
     if (!is_object_type(v->type)) return JsErrorArgumentNotObject;
-    *context = (JsContextRef)v->ctx;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(context), v->ctx) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetRuntimeMemoryUsage(JsRuntimeHandle runtime, size_t *memoryUsage)
 {
-    if (!memoryUsage || !tt_mem_writable(memoryUsage, sizeof(*memoryUsage))) return JsErrorNullArgument;
-    *memoryUsage = 0;
+    if (!p3c_poke_size(memoryUsage, 0)) return JsErrorNullArgument;
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     size_t usage = 0;
@@ -2238,14 +2260,12 @@ static WINAPI JsErrorCode tt_JsGetRuntimeMemoryUsage(JsRuntimeHandle runtime, si
         tt::SysvScopedLock lk(rt->mu);
         usage = rt->mem_usage;
     }
-    *memoryUsage = usage;
-    return JsNoError;
+    return p3c_poke_size(memoryUsage, usage) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetRuntimeMemoryLimit(JsRuntimeHandle runtime, size_t *memoryLimit)
 {
-    if (!memoryLimit || !tt_mem_writable(memoryLimit, sizeof(*memoryLimit))) return JsErrorNullArgument;
-    *memoryLimit = 0;
+    if (!p3c_poke_size(memoryLimit, 0)) return JsErrorNullArgument;
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     size_t limit = 0;
@@ -2253,8 +2273,7 @@ static WINAPI JsErrorCode tt_JsGetRuntimeMemoryLimit(JsRuntimeHandle runtime, si
         tt::SysvScopedLock lk(rt->mu);
         limit = rt->mem_limit;
     }
-    *memoryLimit = limit;
-    return JsNoError;
+    return p3c_poke_size(memoryLimit, limit) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsSetRuntimeMemoryLimit(JsRuntimeHandle runtime, size_t memoryLimit)
@@ -2319,8 +2338,7 @@ static WINAPI JsErrorCode tt_JsEnableRuntimeExecution(JsRuntimeHandle runtime)
 
 static WINAPI JsErrorCode tt_JsIsRuntimeExecutionDisabled(JsRuntimeHandle runtime, bool *isDisabled)
 {
-    if (!isDisabled || !tt_mem_writable(isDisabled, sizeof(*isDisabled))) return JsErrorNullArgument;
-    *isDisabled = false;
+    if (!p3c_poke_bool(isDisabled, false)) return JsErrorNullArgument;
     JsRuntimeObj *rt = nullptr;
     if (!is_valid_runtime(runtime, &rt)) return JsErrorInvalidArgument;
     bool disabled = false;
@@ -2328,8 +2346,7 @@ static WINAPI JsErrorCode tt_JsIsRuntimeExecutionDisabled(JsRuntimeHandle runtim
         tt::SysvScopedLock lk(rt->mu);
         disabled = rt->exec_disabled;
     }
-    *isDisabled = disabled;
-    return JsNoError;
+    return p3c_poke_bool(isDisabled, disabled) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsIdle(uint32_t *nextIdleTick)
@@ -2338,10 +2355,8 @@ static WINAPI JsErrorCode tt_JsIdle(uint32_t *nextIdleTick)
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     if (!(ctx->rt->attributes & JsRuntimeAttributeEnableIdleProcessing)) return JsErrorIdleNotEnabled;
-    if (nextIdleTick) {
-        if (!tt_mem_writable(nextIdleTick, sizeof(*nextIdleTick))) return JsErrorInvalidArgument;
-        *nextIdleTick = 0xFFFFFFFFu;
-    }
+    if (nextIdleTick && !tt::com_poke_u32_ms(nextIdleTick, 0xFFFFFFFFu))
+        return JsErrorInvalidArgument;
     return JsNoError;
 }
 
@@ -2376,7 +2391,7 @@ static WINAPI JsErrorCode tt_JsAddRef(JsRef ref, uint32_t *count)
             c = pid->ext_ref.fetch_add(1, std::memory_order_relaxed) + 1u;
         else return JsErrorInvalidArgument;
     }
-    if (count) *count = c;
+    if (count && !tt::com_poke_u32_ms(count, c)) return JsErrorInvalidArgument;
     return JsNoError;
 }
 
@@ -2399,7 +2414,7 @@ static WINAPI JsErrorCode tt_JsRelease(JsRef ref, uint32_t *count)
             c = atomic_dec_clamp(pid->ext_ref);
         else return JsErrorInvalidArgument;
     }
-    if (count) *count = c;
+    if (count && !tt::com_poke_u32_ms(count, c)) return JsErrorInvalidArgument;
     return JsNoError;
 }
 
@@ -2407,68 +2422,56 @@ static WINAPI JsErrorCode tt_JsRelease(JsRef ref, uint32_t *count)
 
 static WINAPI JsErrorCode tt_JsGetUndefinedValue(JsValueRef *undefinedValue)
 {
-    if (!undefinedValue || !tt_mem_writable(undefinedValue, sizeof(*undefinedValue))) return JsErrorNullArgument;
-    *undefinedValue = nullptr;
+    if (!tt::com_clear(undefinedValue)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *undefinedValue = (JsValueRef)ctx->val_undef;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(undefinedValue), ctx->val_undef) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetNullValue(JsValueRef *nullValue)
 {
-    if (!nullValue || !tt_mem_writable(nullValue, sizeof(*nullValue))) return JsErrorNullArgument;
-    *nullValue = nullptr;
+    if (!tt::com_clear(nullValue)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *nullValue = (JsValueRef)ctx->val_null;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(nullValue), ctx->val_null) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetTrueValue(JsValueRef *trueValue)
 {
-    if (!trueValue || !tt_mem_writable(trueValue, sizeof(*trueValue))) return JsErrorNullArgument;
-    *trueValue = nullptr;
+    if (!tt::com_clear(trueValue)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *trueValue = (JsValueRef)ctx->val_true;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(trueValue), ctx->val_true) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetFalseValue(JsValueRef *falseValue)
 {
-    if (!falseValue || !tt_mem_writable(falseValue, sizeof(*falseValue))) return JsErrorNullArgument;
-    *falseValue = nullptr;
+    if (!tt::com_clear(falseValue)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *falseValue = (JsValueRef)ctx->val_false;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(falseValue), ctx->val_false) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetGlobalObject(JsValueRef *globalObject)
 {
-    if (!globalObject || !tt_mem_writable(globalObject, sizeof(*globalObject))) return JsErrorNullArgument;
-    *globalObject = nullptr;
+    if (!tt::com_clear(globalObject)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *globalObject = (JsValueRef)ctx->global_obj;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(globalObject), ctx->global_obj) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsBoolToBoolean(bool value, JsValueRef *booleanValue)
 {
-    if (!booleanValue || !tt_mem_writable(booleanValue, sizeof(*booleanValue))) return JsErrorNullArgument;
-    *booleanValue = nullptr;
+    if (!tt::com_clear(booleanValue)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *booleanValue = (JsValueRef)(value ? ctx->val_true : ctx->val_false);
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(booleanValue), value ? ctx->val_true : ctx->val_false) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsBooleanToBool(JsValueRef value, bool *boolValue)
@@ -2480,36 +2483,31 @@ static WINAPI JsErrorCode tt_JsBooleanToBool(JsValueRef value, bool *boolValue)
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v)) return JsErrorInvalidArgument;
     if (v->type != JsBoolean) return JsErrorInvalidArgument;
-    *boolValue = v->bool_val;
-    return JsNoError;
+    return p3c_poke_bool(boolValue, v->bool_val) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsIntToNumber(int intValue, JsValueRef *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = nullptr;
+    if (!tt::com_clear(value)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
     if (e != JsNoError) return e;
     JsValueObj *v = js_make_number(ctx, (double)intValue);
     if (!v) return JsErrorOutOfMemory;
-    if (!tt_poke(value, (JsValueRef)v)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), v) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsDoubleToNumber(double doubleValue, JsValueRef *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = nullptr;
+    if (!tt::com_clear(value)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
     if (e != JsNoError) return e;
     JsValueObj *v = js_make_number(ctx, doubleValue);
     if (!v) return JsErrorOutOfMemory;
-    if (!tt_poke(value, (JsValueRef)v)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), v) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsNumberToInt(JsValueRef value, int *intValue)
@@ -2520,9 +2518,8 @@ static WINAPI JsErrorCode tt_JsNumberToInt(JsValueRef value, int *intValue)
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v) || v->type != JsNumber) return JsErrorInvalidArgument;
-    if (std::isnan(v->num_val) || std::isinf(v->num_val)) *intValue = 0;
-    else *intValue = (int)(int64_t)v->num_val;
-    return JsNoError;
+    int iv = (std::isnan(v->num_val) || std::isinf(v->num_val)) ? 0 : (int)(int64_t)v->num_val;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(intValue), (uint32_t)iv) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsNumberToDouble(JsValueRef value, double *doubleValue)
@@ -2533,14 +2530,14 @@ static WINAPI JsErrorCode tt_JsNumberToDouble(JsValueRef value, double *doubleVa
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v) || v->type != JsNumber) return JsErrorInvalidArgument;
-    *doubleValue = v->num_val;
-    return JsNoError;
+    uint64_t bits = 0;
+    memcpy(&bits, &v->num_val, sizeof(bits));
+    return p3c_poke_u64(doubleValue, bits) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsPointerToString(const WCHAR *stringValue, size_t stringLength, JsValueRef *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = nullptr;
+    if (!tt::com_clear(value)) return JsErrorNullArgument;
     if (stringLength > 0 && !stringValue) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
@@ -2551,8 +2548,7 @@ static WINAPI JsErrorCode tt_JsPointerToString(const WCHAR *stringValue, size_t 
     if (!read_guest_wstr_len(stringValue, stringLength, s.p)) return JsErrorInvalidArgument;
     JsValueObj *v = js_make_string(ctx, *s);
     if (!v) return JsErrorOutOfMemory;
-    if (!tt_poke(value, (JsValueRef)v)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), v) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsStringToPointer(JsValueRef value, const WCHAR **stringValue, size_t *stringLength)
@@ -2567,8 +2563,9 @@ static WINAPI JsErrorCode tt_JsStringToPointer(JsValueRef value, const WCHAR **s
     if (!is_valid_value(value, &v) || v->type != JsString) return JsErrorInvalidArgument;
     WCHAR *p = js_ensure_guest_wstr(v);
     if (!p) return JsErrorOutOfMemory;
-    *stringValue = p;
-    *stringLength = v->str_val.size();
+    if (!tt::com_poke_ptr_ms((void **)stringValue, p) ||
+        !p3c_poke_size(stringLength, v->str_val.size()))
+        return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -2580,8 +2577,7 @@ static WINAPI JsErrorCode tt_JsGetStringLength(JsValueRef stringValue, int *leng
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(stringValue, &v) || v->type != JsString) return JsErrorInvalidArgument;
-    *length = (int)v->str_val.size();
-    return JsNoError;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(length), (uint32_t)(int)v->str_val.size()) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetValueType(JsValueRef value, JsValueType *type)
@@ -2592,27 +2588,23 @@ static WINAPI JsErrorCode tt_JsGetValueType(JsValueRef value, JsValueType *type)
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v)) return JsErrorInvalidArgument;
-    *type = v->type;
-    return JsNoError;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(type), (uint32_t)v->type) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsConvertValueToBoolean(JsValueRef value, JsValueRef *booleanValue)
 {
-    if (!booleanValue || !tt_mem_writable(booleanValue, sizeof(*booleanValue))) return JsErrorNullArgument;
-    *booleanValue = nullptr;
+    if (!tt::com_clear(booleanValue)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(value, &v)) return JsErrorInvalidArgument;
-    *booleanValue = (JsValueRef)(js_to_bool_internal(v) ? ctx->val_true : ctx->val_false);
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(booleanValue), js_to_bool_internal(v) ? ctx->val_true : ctx->val_false) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsConvertValueToNumber(JsValueRef value, JsValueRef *numberValue)
 {
-    if (!numberValue || !tt_mem_writable(numberValue, sizeof(*numberValue))) return JsErrorNullArgument;
-    *numberValue = nullptr;
+    if (!tt::com_clear(numberValue)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2621,14 +2613,12 @@ static WINAPI JsErrorCode tt_JsConvertValueToNumber(JsValueRef value, JsValueRef
     if (!is_valid_value(value, &v)) return JsErrorInvalidArgument;
     JsValueObj *r = js_make_number(ctx, js_to_number_internal(v));
     if (!r) return JsErrorOutOfMemory;
-    if (!tt_poke(numberValue, (JsValueRef)r)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(numberValue), r) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsConvertValueToString(JsValueRef value, JsValueRef *stringValue)
 {
-    if (!stringValue || !tt_mem_writable(stringValue, sizeof(*stringValue))) return JsErrorNullArgument;
-    *stringValue = nullptr;
+    if (!tt::com_clear(stringValue)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2640,14 +2630,12 @@ static WINAPI JsErrorCode tt_JsConvertValueToString(JsValueRef value, JsValueRef
     if (oom || !s) return JsErrorOutOfMemory;
     JsValueObj *r = js_make_string(ctx, *s);
     if (!r) return JsErrorOutOfMemory;
-    if (!tt_poke(stringValue, (JsValueRef)r)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(stringValue), r) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsConvertValueToObject(JsValueRef value, JsValueRef *object)
 {
-    if (!object || !tt_mem_writable(object, sizeof(*object))) return JsErrorNullArgument;
-    *object = nullptr;
+    if (!tt::com_clear(object)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2659,46 +2647,41 @@ static WINAPI JsErrorCode tt_JsConvertValueToObject(JsValueRef value, JsValueRef
         ctx->exception = js_make_error_obj(ctx, u"TypeError", js_make_string(ctx, u"Cannot convert null or undefined to object"));
         return JsErrorScriptException;
     }
-    if (is_object_type(v->type)) { *object = (JsValueRef)v; return JsNoError; }
+    if (is_object_type(v->type))
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(object), v) ? JsNoError : JsErrorNullArgument;
     JsValueObj *box = js_alloc_value(ctx, JsObject);
     if (!box) return JsErrorOutOfMemory;
     js_obj_set_prop(box, js_intern_prop_name(ctx->rt, u"valueOf"), v);
-    if (!tt_poke(object, (JsValueRef)box)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(object), box) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsEquals(JsValueRef object1, JsValueRef object2, bool *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = false;
+    if (!p3c_poke_bool(result, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
     JsValueObj *a = nullptr, *b = nullptr;
     if (!is_valid_value(object1, &a) || !is_valid_value(object2, &b)) return JsErrorInvalidArgument;
-    *result = js_equals_internal(a, b);
-    return JsNoError;
+    return p3c_poke_bool(result, js_equals_internal(a, b)) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsStrictEquals(JsValueRef object1, JsValueRef object2, bool *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = false;
+    if (!p3c_poke_bool(result, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
     JsValueObj *a = nullptr, *b = nullptr;
     if (!is_valid_value(object1, &a) || !is_valid_value(object2, &b)) return JsErrorInvalidArgument;
-    *result = js_strict_equals_internal(a, b);
-    return JsNoError;
+    return p3c_poke_bool(result, js_strict_equals_internal(a, b)) ? JsNoError : JsErrorNullArgument;
 }
 
 /* ---- Symbols & Property IDs ---- */
 
 static WINAPI JsErrorCode tt_JsCreateSymbol(JsValueRef description, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2708,14 +2691,12 @@ static WINAPI JsErrorCode tt_JsCreateSymbol(JsValueRef description, JsValueRef *
     JsValueObj *sym = js_alloc_value(ctx, JsSymbol);
     if (!sym) return JsErrorOutOfMemory;
     sym->symbol_desc = desc;
-    if (!tt_poke(result, (JsValueRef)sym)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), sym) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetPropertyIdFromName(const WCHAR *name, JsPropertyIdRef *propertyId)
 {
-    if (!name || !propertyId || !tt_mem_writable(propertyId, sizeof(*propertyId))) return JsErrorNullArgument;
-    *propertyId = nullptr;
+    if (!name || !tt::com_clear(propertyId)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2723,28 +2704,24 @@ static WINAPI JsErrorCode tt_JsGetPropertyIdFromName(const WCHAR *name, JsProper
     if (!read_guest_wstr(name, &s)) return JsErrorInvalidArgument;
     JsPropIdObj *pid = js_intern_prop_name(ctx->rt, s);
     if (!pid) return JsErrorOutOfMemory;
-    *propertyId = (JsPropertyIdRef)pid;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(propertyId), pid) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetPropertyNameFromId(JsPropertyIdRef propertyId, const WCHAR **name)
 {
-    if (!name || !tt_mem_writable(name, sizeof(*name))) return JsErrorNullArgument;
-    *name = nullptr;
+    if (!tt::com_clear((void **)name)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsPropIdObj *pid = nullptr;
     if (!is_valid_prop_id(propertyId, &pid)) return JsErrorInvalidArgument;
     if (pid->id_type != JsPropertyIdTypeString || !pid->guest_name) return JsErrorInvalidArgument;
-    *name = pid->guest_name;
-    return JsNoError;
+    return tt::com_poke_ptr_ms((void **)name, pid->guest_name) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetPropertyIdFromSymbol(JsValueRef symbol, JsPropertyIdRef *propertyId)
 {
-    if (!propertyId || !tt_mem_writable(propertyId, sizeof(*propertyId))) return JsErrorNullArgument;
-    *propertyId = nullptr;
+    if (!tt::com_clear(propertyId)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -2752,56 +2729,49 @@ static WINAPI JsErrorCode tt_JsGetPropertyIdFromSymbol(JsValueRef symbol, JsProp
     if (!is_valid_value(symbol, &sym) || sym->type != JsSymbol) return JsErrorInvalidArgument;
     JsPropIdObj *pid = js_intern_prop_symbol(ctx->rt, sym);
     if (!pid) return JsErrorOutOfMemory;
-    *propertyId = (JsPropertyIdRef)pid;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(propertyId), pid) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetSymbolFromPropertyId(JsPropertyIdRef propertyId, JsValueRef *symbol)
 {
-    if (!symbol || !tt_mem_writable(symbol, sizeof(*symbol))) return JsErrorNullArgument;
-    *symbol = nullptr;
+    if (!tt::com_clear(symbol)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsPropIdObj *pid = nullptr;
     if (!is_valid_prop_id(propertyId, &pid) || pid->id_type != JsPropertyIdTypeSymbol) return JsErrorInvalidArgument;
-    *symbol = (JsValueRef)pid->symbol;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(symbol), pid->symbol) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetPropertyIdType(JsPropertyIdRef propertyId, JsPropertyIdType *propertyIdType)
 {
-    if (!propertyIdType || !tt_mem_writable(propertyIdType, sizeof(*propertyIdType))) return JsErrorNullArgument;
-    *propertyIdType = JsPropertyIdTypeString;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(propertyIdType), (uint32_t)JsPropertyIdTypeString))
+        return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsPropIdObj *pid = nullptr;
     if (!is_valid_prop_id(propertyId, &pid)) return JsErrorInvalidArgument;
-    *propertyIdType = pid->id_type;
-    return JsNoError;
+    return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(propertyIdType), (uint32_t)pid->id_type) ? JsNoError : JsErrorNullArgument;
 }
 
 /* ---- Objects, Properties, Prototypes, Arrays ---- */
 
 static WINAPI JsErrorCode tt_JsCreateObject(JsValueRef *object)
 {
-    if (!object || !tt_mem_writable(object, sizeof(*object))) return JsErrorNullArgument;
-    *object = nullptr;
+    if (!tt::com_clear(object)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
     if (e != JsNoError) return e;
     JsValueObj *v = js_alloc_value(ctx, JsObject);
     if (!v) return JsErrorOutOfMemory;
-    if (!tt_poke(object, (JsValueRef)v)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(object), v) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsCreateExternalObject(void *data, JsFinalizeCallback finalizeCallback, JsValueRef *object)
 {
-    if (!object || !tt_mem_writable(object, sizeof(*object))) return JsErrorNullArgument;
-    *object = nullptr;
+    if (!tt::com_clear(object)) return JsErrorNullArgument;
     if (finalizeCallback && !tt_code_callable((const void *)finalizeCallback)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
@@ -2813,34 +2783,29 @@ static WINAPI JsErrorCode tt_JsCreateExternalObject(void *data, JsFinalizeCallba
     v->ext_data = data;
     v->finalize_cb = finalizeCallback;
     v->finalize_state = data;
-    if (!tt_poke(object, (JsValueRef)v)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(object), v) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsHasExternalData(JsValueRef object, bool *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = false;
+    if (!p3c_poke_bool(value, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(object, &v)) return JsErrorInvalidArgument;
-    *value = v->has_ext_data;
-    return JsNoError;
+    return p3c_poke_bool(value, v->has_ext_data) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetExternalData(JsValueRef object, void **externalData)
 {
-    if (!externalData || !tt_mem_writable(externalData, sizeof(*externalData))) return JsErrorNullArgument;
-    *externalData = nullptr;
+    if (!tt::com_clear(externalData)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *v = nullptr;
     if (!is_valid_value(object, &v) || !v->has_ext_data) return JsErrorInvalidArgument;
-    *externalData = v->ext_data;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(externalData, v->ext_data) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsSetExternalData(JsValueRef object, void *externalData)
@@ -2857,8 +2822,7 @@ static WINAPI JsErrorCode tt_JsSetExternalData(JsValueRef object, void *external
 
 static WINAPI JsErrorCode tt_JsGetProperty(JsValueRef object, JsPropertyIdRef propertyId, JsValueRef *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = nullptr;
+    if (!tt::com_clear(value)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2868,8 +2832,7 @@ static WINAPI JsErrorCode tt_JsGetProperty(JsValueRef object, JsPropertyIdRef pr
     if (!is_valid_value(object, &obj) || !is_valid_prop_id(propertyId, &pid)) return JsErrorInvalidArgument;
     if (!is_object_type(obj->type) && obj->type != JsString) return JsErrorArgumentNotObject;
     JsValueObj *res = js_obj_get_prop(ctx, obj, pid);
-    if (!tt_poke(value, (JsValueRef)res)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), res) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsSetProperty(JsValueRef object, JsPropertyIdRef propertyId, JsValueRef value, bool useStrictRules)
@@ -2893,8 +2856,7 @@ static WINAPI JsErrorCode tt_JsSetProperty(JsValueRef object, JsPropertyIdRef pr
 
 static WINAPI JsErrorCode tt_JsHasProperty(JsValueRef object, JsPropertyIdRef propertyId, bool *hasProperty)
 {
-    if (!hasProperty || !tt_mem_writable(hasProperty, sizeof(*hasProperty))) return JsErrorNullArgument;
-    *hasProperty = false;
+    if (!p3c_poke_bool(hasProperty, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
@@ -2902,14 +2864,12 @@ static WINAPI JsErrorCode tt_JsHasProperty(JsValueRef object, JsPropertyIdRef pr
     JsPropIdObj *pid = nullptr;
     if (!is_valid_value(object, &obj) || !is_valid_prop_id(propertyId, &pid)) return JsErrorInvalidArgument;
     if (!is_object_type(obj->type)) return JsErrorArgumentNotObject;
-    *hasProperty = js_obj_has_prop(obj, pid);
-    return JsNoError;
+    return p3c_poke_bool(hasProperty, js_obj_has_prop(obj, pid)) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsDeleteProperty(JsValueRef object, JsPropertyIdRef propertyId, bool useStrictRules, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2926,20 +2886,17 @@ static WINAPI JsErrorCode tt_JsDeleteProperty(JsValueRef object, JsPropertyIdRef
                 ctx->exception = js_make_error_obj(ctx, u"TypeError", js_make_string(ctx, u"Cannot delete non-configurable property"));
                 return JsErrorScriptException;
             }
-            *result = (JsValueRef)ctx->val_false;
-            return JsNoError;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), ctx->val_false) ? JsNoError : JsErrorNullArgument;
         }
         obj->props.erase(it);
         obj->prop_order.erase(std::remove(obj->prop_order.begin(), obj->prop_order.end(), pid), obj->prop_order.end());
     }
-    *result = (JsValueRef)ctx->val_true;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), ctx->val_true) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsDefineProperty(JsValueRef object, JsPropertyIdRef propertyId, JsValueRef propertyDescriptor, bool *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = false;
+    if (!p3c_poke_bool(result, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
@@ -2949,8 +2906,8 @@ static WINAPI JsErrorCode tt_JsDefineProperty(JsValueRef object, JsPropertyIdRef
         return JsErrorInvalidArgument;
     if (!is_object_type(obj->type) || !is_object_type(desc->type)) return JsErrorArgumentNotObject;
     auto it = obj->props.find(pid);
-    if (it == obj->props.end() && !obj->extensible) { *result = false; return JsNoError; }
-    if (it != obj->props.end() && !it->second.configurable) { *result = false; return JsNoError; }
+    if (it == obj->props.end() && !obj->extensible) return p3c_poke_bool(result, false) ? JsNoError : JsErrorNullArgument;
+    if (it != obj->props.end() && !it->second.configurable) return p3c_poke_bool(result, false) ? JsNoError : JsErrorNullArgument;
     JsPropSlot slot;
     if (it != obj->props.end()) slot = it->second;
     else { slot.value = ctx->val_undef; slot.writable = false; slot.enumerable = false; slot.configurable = false; }
@@ -2964,14 +2921,12 @@ static WINAPI JsErrorCode tt_JsDefineProperty(JsValueRef object, JsPropertyIdRef
     if (id_cfg && desc->props.count(id_cfg)) slot.configurable = js_to_bool_internal(desc->props[id_cfg].value);
     if (it == obj->props.end()) obj->prop_order.push_back(pid);
     obj->props[pid] = slot;
-    *result = true;
-    return JsNoError;
+    return p3c_poke_bool(result, true) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetOwnPropertyDescriptor(JsValueRef object, JsPropertyIdRef propertyId, JsValueRef *propertyDescriptor)
 {
-    if (!propertyDescriptor || !tt_mem_writable(propertyDescriptor, sizeof(*propertyDescriptor))) return JsErrorNullArgument;
-    *propertyDescriptor = nullptr;
+    if (!tt::com_clear(propertyDescriptor)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -2981,10 +2936,8 @@ static WINAPI JsErrorCode tt_JsGetOwnPropertyDescriptor(JsValueRef object, JsPro
     if (!is_valid_value(object, &obj) || !is_valid_prop_id(propertyId, &pid)) return JsErrorInvalidArgument;
     if (!is_object_type(obj->type)) return JsErrorArgumentNotObject;
     auto it = obj->props.find(pid);
-    if (it == obj->props.end()) {
-        *propertyDescriptor = (JsValueRef)ctx->val_undef;
-        return JsNoError;
-    }
+    if (it == obj->props.end())
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(propertyDescriptor), ctx->val_undef) ? JsNoError : JsErrorNullArgument;
     /* Snapshot slot before js_alloc_value (rt->mem_cb may mutate obj->props and invalidate iterators). */
     JsPropSlot slot = it->second;
     JsValueObj *desc = js_alloc_value(ctx, JsObject);
@@ -2993,14 +2946,12 @@ static WINAPI JsErrorCode tt_JsGetOwnPropertyDescriptor(JsValueRef object, JsPro
     js_obj_set_prop(desc, js_intern_prop_name(ctx->rt, u"writable"), slot.writable ? ctx->val_true : ctx->val_false);
     js_obj_set_prop(desc, js_intern_prop_name(ctx->rt, u"enumerable"), slot.enumerable ? ctx->val_true : ctx->val_false);
     js_obj_set_prop(desc, js_intern_prop_name(ctx->rt, u"configurable"), slot.configurable ? ctx->val_true : ctx->val_false);
-    if (!tt_poke(propertyDescriptor, (JsValueRef)desc)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(propertyDescriptor), desc) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetOwnPropertyNames(JsValueRef object, JsValueRef *propertyNames)
 {
-    if (!propertyNames || !tt_mem_writable(propertyNames, sizeof(*propertyNames))) return JsErrorNullArgument;
-    *propertyNames = nullptr;
+    if (!tt::com_clear(propertyNames)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3022,14 +2973,12 @@ static WINAPI JsErrorCode tt_JsGetOwnPropertyNames(JsValueRef object, JsValueRef
         if (!sv) return JsErrorOutOfMemory;
         arr->array_elems[arr->array_len++] = sv;
     }
-    if (!tt_poke(propertyNames, (JsValueRef)arr)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(propertyNames), arr) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetOwnPropertySymbols(JsValueRef object, JsValueRef *propertySymbols)
 {
-    if (!propertySymbols || !tt_mem_writable(propertySymbols, sizeof(*propertySymbols))) return JsErrorNullArgument;
-    *propertySymbols = nullptr;
+    if (!tt::com_clear(propertySymbols)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3047,22 +2996,19 @@ static WINAPI JsErrorCode tt_JsGetOwnPropertySymbols(JsValueRef object, JsValueR
     JsValueObj *arr = js_alloc_value(ctx, JsArray);
     if (!arr) return JsErrorOutOfMemory;
     for (JsValueObj *sym : *snap) arr->array_elems[arr->array_len++] = sym;
-    if (!tt_poke(propertySymbols, (JsValueRef)arr)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(propertySymbols), arr) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetPrototype(JsValueRef object, JsValueRef *prototypeObject)
 {
-    if (!prototypeObject || !tt_mem_writable(prototypeObject, sizeof(*prototypeObject))) return JsErrorNullArgument;
-    *prototypeObject = nullptr;
+    if (!tt::com_clear(prototypeObject)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
     JsValueObj *obj = nullptr;
     if (!is_valid_value(object, &obj)) return JsErrorInvalidArgument;
     if (!is_object_type(obj->type)) return JsErrorArgumentNotObject;
-    *prototypeObject = (JsValueRef)(obj->prototype ? obj->prototype : ctx->val_null);
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(prototypeObject), obj->prototype ? obj->prototype : ctx->val_null) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsSetPrototype(JsValueRef object, JsValueRef prototypeObject)
@@ -3083,16 +3029,14 @@ static WINAPI JsErrorCode tt_JsSetPrototype(JsValueRef object, JsValueRef protot
 
 static WINAPI JsErrorCode tt_JsGetExtensionAllowed(JsValueRef object, bool *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = false;
+    if (!p3c_poke_bool(value, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
     JsValueObj *obj = nullptr;
     if (!is_valid_value(object, &obj)) return JsErrorInvalidArgument;
     if (!is_object_type(obj->type)) return JsErrorArgumentNotObject;
-    *value = obj->extensible;
-    return JsNoError;
+    return p3c_poke_bool(value, obj->extensible) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsPreventExtension(JsValueRef object)
@@ -3109,8 +3053,7 @@ static WINAPI JsErrorCode tt_JsPreventExtension(JsValueRef object)
 
 static WINAPI JsErrorCode tt_JsInstanceOf(JsValueRef object, JsValueRef constructor, bool *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = false;
+    if (!p3c_poke_bool(result, false)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3118,19 +3061,15 @@ static WINAPI JsErrorCode tt_JsInstanceOf(JsValueRef object, JsValueRef construc
     JsValueObj *obj = nullptr, *ctor = nullptr;
     if (!is_valid_value(object, &obj) || !is_valid_value(constructor, &ctor)) return JsErrorInvalidArgument;
     if (ctor->type != JsFunction) return JsErrorInvalidArgument;
-    if (!is_object_type(obj->type)) { *result = false; return JsNoError; }
+    if (!is_object_type(obj->type)) return p3c_poke_bool(result, false) ? JsNoError : JsErrorNullArgument;
     JsValueObj *cproto = js_obj_get_prop(ctx, ctor, js_intern_prop_name(ctx->rt, u"prototype"));
-    if (!cproto || !is_object_type(cproto->type)) {
-        bool v = false;
-        return tt_poke_copy(result, &v, sizeof(v)) ? JsNoError : JsErrorNullArgument;
-    }
+    if (!cproto || !is_object_type(cproto->type))
+        return p3c_poke_bool(result, false) ? JsNoError : JsErrorNullArgument;
     JsValueObj *cur = obj->prototype, *tort = cur;
     bool step = false;
     while (cur && cur->type != JsNull) {
-        if (cur == cproto) {
-            bool v = true;
-            return tt_poke_copy(result, &v, sizeof(v)) ? JsNoError : JsErrorNullArgument;
-        }
+        if (cur == cproto)
+            return p3c_poke_bool(result, true) ? JsNoError : JsErrorNullArgument;
         cur = cur->prototype;
         if (step && tort && tort->type != JsNull) tort = tort->prototype;
         step = !step;
@@ -3141,8 +3080,7 @@ static WINAPI JsErrorCode tt_JsInstanceOf(JsValueRef object, JsValueRef construc
 
 static WINAPI JsErrorCode tt_JsCreateArray(uint32_t length, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3150,14 +3088,12 @@ static WINAPI JsErrorCode tt_JsCreateArray(uint32_t length, JsValueRef *result)
     JsValueObj *arr = js_alloc_value(ctx, JsArray);
     if (!arr) return JsErrorOutOfMemory;
     arr->array_len = length;
-    if (!tt_poke(result, (JsValueRef)arr)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), arr) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetIndexedProperty(JsValueRef object, JsValueRef index, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3169,8 +3105,7 @@ static WINAPI JsErrorCode tt_JsGetIndexedProperty(JsValueRef object, JsValueRef 
         ? js_intern_prop_symbol(ctx->rt, idx)
         : js_intern_prop_name(ctx->rt, js_to_string_internal(idx));
     JsValueObj *res = js_obj_get_prop(ctx, obj, pid);
-    if (!tt_poke(result, (JsValueRef)res)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), res) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsSetIndexedProperty(JsValueRef object, JsValueRef index, JsValueRef value)
@@ -3191,8 +3126,7 @@ static WINAPI JsErrorCode tt_JsSetIndexedProperty(JsValueRef object, JsValueRef 
 
 static WINAPI JsErrorCode tt_JsHasIndexedProperty(JsValueRef object, JsValueRef index, bool *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = false;
+    if (!p3c_poke_bool(result, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
@@ -3202,8 +3136,7 @@ static WINAPI JsErrorCode tt_JsHasIndexedProperty(JsValueRef object, JsValueRef 
     JsPropIdObj *pid = (idx->type == JsSymbol)
         ? js_intern_prop_symbol(ctx->rt, idx)
         : js_intern_prop_name(ctx->rt, js_to_string_internal(idx));
-    *result = js_obj_has_prop(obj, pid);
-    return JsNoError;
+    return p3c_poke_bool(result, js_obj_has_prop(obj, pid)) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsDeleteIndexedProperty(JsValueRef object, JsValueRef index)
@@ -3246,15 +3179,13 @@ static WINAPI JsErrorCode tt_JsSetIndexedPropertiesToExternalData(JsValueRef obj
 
 static WINAPI JsErrorCode tt_JsHasIndexedPropertiesExternalData(JsValueRef object, bool *value)
 {
-    if (!value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = false;
+    if (!p3c_poke_bool(value, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *obj = nullptr;
     if (!is_valid_value(object, &obj)) return JsErrorInvalidArgument;
-    *value = obj->has_idx_ext;
-    return JsNoError;
+    return p3c_poke_bool(value, obj->has_idx_ext) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetIndexedPropertiesExternalData(JsValueRef object, void **data, JsTypedArrayType *arrayType, uint32_t *elementLength)
@@ -3263,15 +3194,17 @@ static WINAPI JsErrorCode tt_JsGetIndexedPropertiesExternalData(JsValueRef objec
         !tt_mem_writable(data, sizeof(*data)) ||
         !tt_mem_writable(arrayType, sizeof(*arrayType)) ||
         !tt_mem_writable(elementLength, sizeof(*elementLength))) return JsErrorNullArgument;
-    *data = nullptr; *arrayType = JsArrayTypeUint8; *elementLength = 0;
+    if (!tt::com_clear(data) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(arrayType), (uint32_t)JsArrayTypeUint8) ||
+        !tt::com_poke_u32_ms(elementLength, 0u)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *obj = nullptr;
     if (!is_valid_value(object, &obj) || !obj->has_idx_ext) return JsErrorInvalidArgument;
-    *data = obj->idx_ext_data;
-    *arrayType = obj->idx_ext_type;
-    *elementLength = obj->idx_ext_len;
+    if (!tt::com_poke_ptr_ms(data, obj->idx_ext_data) ||
+        !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(arrayType), (uint32_t)obj->idx_ext_type) ||
+        !tt::com_poke_u32_ms(elementLength, obj->idx_ext_len)) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3279,8 +3212,7 @@ static WINAPI JsErrorCode tt_JsGetIndexedPropertiesExternalData(JsValueRef objec
 
 static WINAPI JsErrorCode tt_JsCreateArrayBuffer(uint32_t byteLength, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3307,14 +3239,12 @@ static WINAPI JsErrorCode tt_JsCreateArrayBuffer(uint32_t byteLength, JsValueRef
     ab->buf_ptr = buf;
     ab->buf_len = byteLength;
     ab->buf_owned = true;
-    if (!tt_poke(result, (JsValueRef)ab)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), ab) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsCreateExternalArrayBuffer(void *data, uint32_t byteLength, JsFinalizeCallback finalizeCallback, void *callbackState, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     if (byteLength > 0 && !data) return JsErrorNullArgument;
     if (finalizeCallback && !tt_code_callable((const void *)finalizeCallback)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
@@ -3328,8 +3258,7 @@ static WINAPI JsErrorCode tt_JsCreateExternalArrayBuffer(void *data, uint32_t by
     ab->buf_owned = false;
     ab->finalize_cb = finalizeCallback;
     ab->finalize_state = callbackState;
-    if (!tt_poke(result, (JsValueRef)ab)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), ab) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetArrayBufferStorage(JsValueRef arrayBuffer, uint8_t **buffer, uint32_t *bufferLength)
@@ -3337,21 +3266,20 @@ static WINAPI JsErrorCode tt_JsGetArrayBufferStorage(JsValueRef arrayBuffer, uin
     if (!buffer || !bufferLength ||
         !tt_mem_writable(buffer, sizeof(*buffer)) ||
         !tt_mem_writable(bufferLength, sizeof(*bufferLength))) return JsErrorNullArgument;
-    *buffer = nullptr; *bufferLength = 0;
+    if (!tt::com_clear(buffer) || !tt::com_poke_u32_ms(bufferLength, 0u)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *ab = nullptr;
     if (!is_valid_value(arrayBuffer, &ab) || ab->type != JsArrayBuffer) return JsErrorInvalidArgument;
-    *buffer = ab->buf_ptr;
-    *bufferLength = ab->buf_len;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(buffer), ab->buf_ptr) ||
+        !tt::com_poke_u32_ms(bufferLength, ab->buf_len)) return JsErrorNullArgument;
     return JsNoError;
 }
 
 static WINAPI JsErrorCode tt_JsCreateTypedArray(JsTypedArrayType arrayType, JsValueRef baseArray, uint32_t byteOffset, uint32_t elementLength, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3386,8 +3314,7 @@ static WINAPI JsErrorCode tt_JsCreateTypedArray(JsTypedArrayType arrayType, JsVa
     ta->view_byte_offset = byteOffset;
     ta->view_byte_length = (uint32_t)byte_len;
     ta->typed_elem_len = elementLength;
-    if (!tt_poke(result, (JsValueRef)ta)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), ta) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetTypedArrayInfo(JsValueRef typedArray, JsTypedArrayType *arrayType, JsValueRef *arrayBuffer, uint32_t *byteOffset, uint32_t *byteLength)
@@ -3397,22 +3324,19 @@ static WINAPI JsErrorCode tt_JsGetTypedArrayInfo(JsValueRef typedArray, JsTypedA
     if (e != JsNoError) return e;
     JsValueObj *ta = nullptr;
     if (!is_valid_value(typedArray, &ta) || ta->type != JsTypedArray) return JsErrorInvalidArgument;
-    if (arrayType) {
-        if (!tt_mem_writable(arrayType, sizeof(*arrayType))) return JsErrorInvalidArgument;
-        *arrayType = ta->typed_type;
-    }
-    if (arrayBuffer) {
-        if (!tt_mem_writable(arrayBuffer, sizeof(*arrayBuffer))) return JsErrorInvalidArgument;
-        *arrayBuffer = (JsValueRef)ta->backing_ab;
-    }
-    if (byteOffset) {
-        if (!tt_mem_writable(byteOffset, sizeof(*byteOffset))) return JsErrorInvalidArgument;
-        *byteOffset = ta->view_byte_offset;
-    }
-    if (byteLength) {
-        if (!tt_mem_writable(byteLength, sizeof(*byteLength))) return JsErrorInvalidArgument;
-        *byteLength = ta->view_byte_length;
-    }
+    if ((arrayType && !tt_mem_writable(arrayType, sizeof(*arrayType))) ||
+        (arrayBuffer && !tt_mem_writable(arrayBuffer, sizeof(*arrayBuffer))) ||
+        (byteOffset && !tt_mem_writable(byteOffset, sizeof(*byteOffset))) ||
+        (byteLength && !tt_mem_writable(byteLength, sizeof(*byteLength))))
+        return JsErrorInvalidArgument;
+    if (arrayType && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(arrayType), (uint32_t)ta->typed_type))
+        return JsErrorInvalidArgument;
+    if (arrayBuffer && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(arrayBuffer), ta->backing_ab))
+        return JsErrorInvalidArgument;
+    if (byteOffset && !tt::com_poke_u32_ms(byteOffset, ta->view_byte_offset))
+        return JsErrorInvalidArgument;
+    if (byteLength && !tt::com_poke_u32_ms(byteLength, ta->view_byte_length))
+        return JsErrorInvalidArgument;
     return JsNoError;
 }
 
@@ -3421,25 +3345,28 @@ static WINAPI JsErrorCode tt_JsGetTypedArrayStorage(JsValueRef typedArray, uint8
     if (!buffer || !bufferLength ||
         !tt_mem_writable(buffer, sizeof(*buffer)) ||
         !tt_mem_writable(bufferLength, sizeof(*bufferLength))) return JsErrorNullArgument;
-    *buffer = nullptr; *bufferLength = 0;
+    if ((arrayType && !tt_mem_writable(arrayType, sizeof(*arrayType))) ||
+        (elementSize && !tt_mem_writable(elementSize, sizeof(*elementSize))))
+        return JsErrorInvalidArgument;
+    if (!tt::com_clear(buffer) || !tt::com_poke_u32_ms(bufferLength, 0u)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *ta = nullptr;
     if (!is_valid_value(typedArray, &ta) || ta->type != JsTypedArray || !ta->backing_ab) return JsErrorInvalidArgument;
-    if (arrayType && !tt_mem_writable(arrayType, sizeof(*arrayType))) return JsErrorInvalidArgument;
-    if (elementSize && !tt_mem_writable(elementSize, sizeof(*elementSize))) return JsErrorInvalidArgument;
-    *buffer = ta->backing_ab->buf_ptr ? (ta->backing_ab->buf_ptr + ta->view_byte_offset) : nullptr;
-    *bufferLength = ta->view_byte_length;
-    if (arrayType) *arrayType = ta->typed_type;
-    if (elementSize) *elementSize = typed_array_elem_size(ta->typed_type);
+    uint8_t *bp = ta->backing_ab->buf_ptr ? (ta->backing_ab->buf_ptr + ta->view_byte_offset) : nullptr;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(buffer), bp) ||
+        !tt::com_poke_u32_ms(bufferLength, ta->view_byte_length)) return JsErrorNullArgument;
+    if (arrayType && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(arrayType), (uint32_t)ta->typed_type))
+        return JsErrorInvalidArgument;
+    if (elementSize && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(elementSize), (uint32_t)typed_array_elem_size(ta->typed_type)))
+        return JsErrorInvalidArgument;
     return JsNoError;
 }
 
 static WINAPI JsErrorCode tt_JsCreateDataView(JsValueRef arrayBuffer, uint32_t byteOffset, uint32_t byteLength, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3454,8 +3381,7 @@ static WINAPI JsErrorCode tt_JsCreateDataView(JsValueRef arrayBuffer, uint32_t b
     dv->backing_ab = ab;
     dv->view_byte_offset = byteOffset;
     dv->view_byte_length = (byteLength <= avail) ? byteLength : avail;
-    if (!tt_poke(result, (JsValueRef)dv)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), dv) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetDataViewStorage(JsValueRef dataView, uint8_t **buffer, uint32_t *bufferLength)
@@ -3463,14 +3389,15 @@ static WINAPI JsErrorCode tt_JsGetDataViewStorage(JsValueRef dataView, uint8_t *
     if (!buffer || !bufferLength ||
         !tt_mem_writable(buffer, sizeof(*buffer)) ||
         !tt_mem_writable(bufferLength, sizeof(*bufferLength))) return JsErrorNullArgument;
-    *buffer = nullptr; *bufferLength = 0;
+    if (!tt::com_clear(buffer) || !tt::com_poke_u32_ms(bufferLength, 0u)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     JsValueObj *dv = nullptr;
     if (!is_valid_value(dataView, &dv) || dv->type != JsDataView || !dv->backing_ab) return JsErrorInvalidArgument;
-    *buffer = dv->backing_ab->buf_ptr ? (dv->backing_ab->buf_ptr + dv->view_byte_offset) : nullptr;
-    *bufferLength = dv->view_byte_length;
+    uint8_t *bp = dv->backing_ab->buf_ptr ? (dv->backing_ab->buf_ptr + dv->view_byte_offset) : nullptr;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(buffer), bp) ||
+        !tt::com_poke_u32_ms(bufferLength, dv->view_byte_length)) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3478,8 +3405,7 @@ static WINAPI JsErrorCode tt_JsGetDataViewStorage(JsValueRef dataView, uint8_t *
 
 static WINAPI JsErrorCode tt_JsCreateFunction(JsNativeFunction nativeFunction, void *callbackState, JsValueRef *function)
 {
-    if (!nativeFunction || !function || !tt_mem_writable(function, sizeof(*function))) return JsErrorNullArgument;
-    *function = nullptr;
+    if (!nativeFunction || !tt::com_clear(function)) return JsErrorNullArgument;
     if (!tt_code_callable((const void *)nativeFunction)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
@@ -3491,14 +3417,12 @@ static WINAPI JsErrorCode tt_JsCreateFunction(JsNativeFunction nativeFunction, v
     fn->native_state = callbackState;
     if (JsValueObj *proto = js_alloc_value(ctx, JsObject))
         js_obj_set_prop(fn, js_intern_prop_name(ctx->rt, u"prototype"), proto);
-    if (!tt_poke(function, (JsValueRef)fn)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(function), fn) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsCreateNamedFunction(JsValueRef name, JsNativeFunction nativeFunction, void *callbackState, JsValueRef *function)
 {
-    if (!nativeFunction || !function || !tt_mem_writable(function, sizeof(*function))) return JsErrorNullArgument;
-    *function = nullptr;
+    if (!nativeFunction || !tt::com_clear(function)) return JsErrorNullArgument;
     if (!tt_code_callable((const void *)nativeFunction)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
@@ -3514,16 +3438,12 @@ static WINAPI JsErrorCode tt_JsCreateNamedFunction(JsValueRef name, JsNativeFunc
     js_obj_set_prop(fn, js_intern_prop_name(ctx->rt, u"name"), nv);
     if (JsValueObj *proto = js_alloc_value(ctx, JsObject))
         js_obj_set_prop(fn, js_intern_prop_name(ctx->rt, u"prototype"), proto);
-    if (!tt_poke(function, (JsValueRef)fn)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(function), fn) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsCallFunction(JsValueRef function, JsValueRef *arguments, uint16_t argumentCount, JsValueRef *result)
 {
-    if (result) {
-        if (!tt_mem_writable(result, sizeof(*result))) return JsErrorInvalidArgument;
-        *result = nullptr;
-    }
+    if (result && !tt::com_clear(result)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3546,14 +3466,13 @@ static WINAPI JsErrorCode tt_JsCallFunction(JsValueRef function, JsValueRef *arg
     JsValueObj *res = ctx->val_undef;
     e = js_invoke_fn(ctx, fn, false, args->empty() ? nullptr : args->data(), argumentCount, &res);
     if (e != JsNoError) return e;
-    if (result && !tt_poke(result, (JsValueRef)res)) return JsErrorNullArgument;
+    if (result && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), res)) return JsErrorNullArgument;
     return JsNoError;
 }
 
 static WINAPI JsErrorCode tt_JsConstructObject(JsValueRef function, JsValueRef *arguments, uint16_t argumentCount, JsValueRef *result)
 {
-    if (!result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3582,16 +3501,14 @@ static WINAPI JsErrorCode tt_JsConstructObject(JsValueRef function, JsValueRef *
     JsValueObj *res = inst;
     e = js_invoke_fn(ctx, fn, true, args->data(), (uint16_t)args->size(), &res);
     if (e != JsNoError) return e;
-    if (!tt_poke(result, (JsValueRef)((res && is_object_type(res->type)) ? res : inst))) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), (res && is_object_type(res->type)) ? res : inst) ? JsNoError : JsErrorNullArgument;
 }
 
 /* ---- Errors & Exceptions ---- */
 
 static JsErrorCode js_create_err_helper(const char16_t *kind, JsValueRef message, JsValueRef *error)
 {
-    if (!error || !tt_mem_writable(error, sizeof(*error))) return JsErrorNullArgument;
-    *error = nullptr;
+    if (!error || !tt::com_clear(error)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true, &rt_pin);
@@ -3600,8 +3517,7 @@ static JsErrorCode js_create_err_helper(const char16_t *kind, JsValueRef message
     if (message && !is_valid_value(message, &mv)) return JsErrorInvalidArgument;
     JsValueObj *err = js_make_error_obj(ctx, kind, mv);
     if (!err) return JsErrorOutOfMemory;
-    if (!tt_poke(error, (JsValueRef)err)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(error), err) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsCreateError(JsValueRef message, JsValueRef *error)          { return js_create_err_helper(u"Error", message, error); }
@@ -3613,24 +3529,22 @@ static WINAPI JsErrorCode tt_JsCreateURIError(JsValueRef message, JsValueRef *er
 
 static WINAPI JsErrorCode tt_JsHasException(bool *hasException)
 {
-    if (!hasException || !tt_mem_writable(hasException, sizeof(*hasException))) return JsErrorNullArgument;
-    *hasException = false;
+    if (!p3c_poke_bool(hasException, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *hasException = ctx->has_exception;
-    return JsNoError;
+    return p3c_poke_bool(hasException, ctx->has_exception) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsGetAndClearException(JsValueRef *exception)
 {
-    if (!exception || !tt_mem_writable(exception, sizeof(*exception))) return JsErrorNullArgument;
-    *exception = nullptr;
+    if (!tt::com_clear(exception)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
     if (!ctx->has_exception) return JsErrorInvalidArgument;
-    *exception = (JsValueRef)(ctx->exception ? ctx->exception : ctx->val_undef);
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(exception), ctx->exception ? ctx->exception : ctx->val_undef))
+        return JsErrorNullArgument;
     ctx->has_exception = false;
     ctx->exception = nullptr;
     return JsNoError;
@@ -3662,15 +3576,13 @@ static JsErrorCode js_parse_script_u16(JsContextObj *ctx, std::u16string *code, 
     fn->is_script_fn = true;
     fn->script_body = std::move(*code);
     if (url) fn->fn_name = std::move(*url);
-    if (!tt_poke(result, (JsValueRef)fn)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), fn) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsParseScriptWithAttributes(const WCHAR *script, JsSourceContext sourceContext, const WCHAR *sourceUrl, uint32_t parseAttributes, JsValueRef *result)
 {
     (void)sourceContext; (void)parseAttributes;
-    if (!script || !result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!script || !tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3701,7 +3613,7 @@ static JsErrorCode js_run_script_u16(JsContextObj *ctx, std::u16string *code, Js
     ev->src = std::move(*code);
     JsValueObj *r = ev->eval_program();
     if (ev->err != JsNoError) return ev->err;
-    if (result && !tt_poke(result, (JsValueRef)(r ? r : ctx->val_undef))) return JsErrorNullArgument;
+    if (result && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(result), r ? r : ctx->val_undef)) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3709,10 +3621,7 @@ static WINAPI JsErrorCode tt_JsRunScript(const WCHAR *script, JsSourceContext so
 {
     (void)sourceContext;
     if (!script) { tt_raise_av(); return JsErrorNullArgument; }
-    if (result) {
-        if (!tt_mem_writable(result, sizeof(*result))) return JsErrorInvalidArgument;
-        *result = nullptr;
-    }
+    if (result && !tt::com_clear(result)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3731,6 +3640,8 @@ static WINAPI JsErrorCode tt_JsRunScript(const WCHAR *script, JsSourceContext so
 static WINAPI JsErrorCode tt_JsSerializeScript(const WCHAR *script, uint8_t *buffer, uint32_t *bufferSize)
 {
     if (!script || !bufferSize || !tt_mem_writable(bufferSize, sizeof(*bufferSize))) return JsErrorNullArgument;
+    uint32_t cur_sz = 0;
+    if (!tt_peek_copy(&cur_sz, bufferSize, sizeof(cur_sz))) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx);
     if (e != JsNoError) return e;
@@ -3742,9 +3653,9 @@ static WINAPI JsErrorCode tt_JsSerializeScript(const WCHAR *script, uint8_t *buf
     if (!tt::checked_mul(code.size(), sizeof(WCHAR), &payload) ||
         payload > UINT32_MAX - sizeof(JsSerializedHeader)) return JsErrorOutOfMemory;
     uint32_t needed = (uint32_t)(sizeof(JsSerializedHeader) + payload);
-    if (!buffer || *bufferSize < needed) {
+    if (!buffer || cur_sz < needed) {
         bool had_buf = (buffer != nullptr);
-        *bufferSize = needed;
+        if (!tt::com_poke_u32_ms(bufferSize, needed)) return JsErrorNullArgument;
         return had_buf ? JsErrorInvalidArgument : JsNoError;
     }
     if (!tt_mem_writable(buffer, needed)) return JsErrorInvalidArgument;
@@ -3753,9 +3664,10 @@ static WINAPI JsErrorCode tt_JsSerializeScript(const WCHAR *script, uint8_t *buf
     hdr.version = 1;
     hdr.char_count = (uint32_t)code.size();
     hdr.crc32 = payload ? tt_crc32(code.data(), payload) : 0u;
-    memcpy(buffer, &hdr, sizeof(hdr));
-    if (payload) memcpy(buffer + sizeof(hdr), code.data(), payload);
-    *bufferSize = needed;
+    if (!tt_poke_copy(buffer, &hdr, sizeof(hdr)) ||
+        (payload && !tt_poke_copy(buffer + sizeof(hdr), code.data(), payload)))
+        return JsErrorInvalidArgument;
+    if (!tt::com_poke_u32_ms(bufferSize, needed)) return JsErrorNullArgument;
     return JsNoError;
 }
 
@@ -3803,8 +3715,7 @@ static bool js_load_serialized_cb(JsSerializedScriptLoadSourceCallback loadCb, J
 
 static WINAPI JsErrorCode tt_JsParseSerializedScriptWithCallback(JsSerializedScriptLoadSourceCallback loadCb, JsSerializedScriptUnloadCallback unloadCb, uint8_t *buffer, JsSourceContext sourceContext, const WCHAR *sourceUrl, JsValueRef *result)
 {
-    if (!buffer || !result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!buffer || !tt::com_clear(result)) return JsErrorNullArgument;
     if ((loadCb && !tt_code_callable((const void *)loadCb)) ||
         (unloadCb && !tt_code_callable((const void *)unloadCb))) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
@@ -3821,8 +3732,7 @@ static WINAPI JsErrorCode tt_JsParseSerializedScriptWithCallback(JsSerializedScr
 static WINAPI JsErrorCode tt_JsParseSerializedScript(const WCHAR *script, uint8_t *buffer, JsSourceContext sourceContext, const WCHAR *sourceUrl, JsValueRef *result)
 {
     (void)sourceContext;
-    if (!buffer || !result || !tt_mem_writable(result, sizeof(*result))) return JsErrorNullArgument;
-    *result = nullptr;
+    if (!buffer || !tt::com_clear(result)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3839,10 +3749,7 @@ static WINAPI JsErrorCode tt_JsParseSerializedScript(const WCHAR *script, uint8_
 static WINAPI JsErrorCode tt_JsRunSerializedScriptWithCallback(JsSerializedScriptLoadSourceCallback loadCb, JsSerializedScriptUnloadCallback unloadCb, uint8_t *buffer, JsSourceContext sourceContext, const WCHAR *sourceUrl, JsValueRef *result)
 {
     if (!buffer) return JsErrorNullArgument;
-    if (result) {
-        if (!tt_mem_writable(result, sizeof(*result))) return JsErrorInvalidArgument;
-        *result = nullptr;
-    }
+    if (result && !tt::com_clear(result)) return JsErrorInvalidArgument;
     if ((loadCb && !tt_code_callable((const void *)loadCb)) ||
         (unloadCb && !tt_code_callable((const void *)unloadCb))) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
@@ -3864,10 +3771,7 @@ static WINAPI JsErrorCode tt_JsRunSerializedScript(const WCHAR *script, uint8_t 
 {
     (void)sourceContext;
     if (!buffer) return JsErrorNullArgument;
-    if (result) {
-        if (!tt_mem_writable(result, sizeof(*result))) return JsErrorInvalidArgument;
-        *result = nullptr;
-    }
+    if (result && !tt::com_clear(result)) return JsErrorInvalidArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -3991,16 +3895,15 @@ class JsHeapEnumObj final : public IUnknown {
     JsContextObj *ctx_ = nullptr;
 public:
     explicit JsHeapEnumObj(JsContextObj *c) : ctx_(c) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        const GUID *g = tt_refiid_ptr(riid);
-        if (!g || !tt_mem_readable(g, sizeof(*g))) return E_POINTER;
-        if (*g == IID_IUnknown) { *ppv = static_cast<IUnknown *>(this); AddRef(); return S_OK; }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_POINTER;
+        if (g == IID_IUnknown) return tt::com_publish(ppv, static_cast<IUnknown *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1) + 1u; }
-    ULONG WINAPI Release() override {
+    [[gnu::noinline]] ULONG WINAPI Release() override {
         ULONG r = (ULONG)ref_.fetch_sub(1) - 1u;
         if (r == 0) {
             JsContextObj *valid = nullptr;
@@ -4013,8 +3916,7 @@ public:
 
 static WINAPI JsErrorCode tt_JsEnumerateHeap(void **enumerator)
 {
-    if (!enumerator || !tt_mem_writable(enumerator, sizeof(*enumerator))) return JsErrorNullArgument;
-    *enumerator = nullptr;
+    if (!tt::com_clear(enumerator)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
@@ -4022,19 +3924,16 @@ static WINAPI JsErrorCode tt_JsEnumerateHeap(void **enumerator)
     auto *he = new (std::nothrow) JsHeapEnumObj(ctx);
     if (!he) return JsErrorOutOfMemory;
     ctx->enumerating_heap = true;
-    *enumerator = (void *)he;
-    return JsNoError;
+    return tt::com_publish_owned(enumerator, static_cast<IUnknown *>(he), he) == S_OK ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsIsEnumeratingHeap(bool *isEnumeratingHeap)
 {
-    if (!isEnumeratingHeap || !tt_mem_writable(isEnumeratingHeap, sizeof(*isEnumeratingHeap))) return JsErrorNullArgument;
-    *isEnumeratingHeap = false;
+    if (!p3c_poke_bool(isEnumeratingHeap, false)) return JsErrorNullArgument;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, true);
     if (e != JsNoError) return e;
-    *isEnumeratingHeap = ctx->enumerating_heap;
-    return JsNoError;
+    return p3c_poke_bool(isEnumeratingHeap, ctx->enumerating_heap) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsValueToVariant(JsValueRef object, VARIANT *variant)
@@ -4082,7 +3981,7 @@ static WINAPI JsErrorCode tt_JsVariantToValue(VARIANT *variant, JsValueRef *valu
         return JsErrorNullArgument;
     VARIANT vsnap;
     if (!tt_peek_copy(&vsnap, variant, sizeof(vsnap))) return JsErrorNullArgument;
-    *value = nullptr;
+    if (!tt::com_clear(value)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -4123,14 +4022,12 @@ static WINAPI JsErrorCode tt_JsVariantToValue(VARIANT *variant, JsValueRef *valu
     default: return JsErrorInvalidArgument;
     }
     if (!out_val) return JsErrorOutOfMemory;
-    if (!tt_poke(value, (JsValueRef)out_val)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), out_val) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsInspectableToObject(IUnknown *inspectable, JsValueRef *value)
 {
-    if (!inspectable || !value || !tt_mem_writable(value, sizeof(*value))) return JsErrorNullArgument;
-    *value = nullptr;
+    if (!inspectable || !tt::com_clear(value)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -4140,14 +4037,12 @@ static WINAPI JsErrorCode tt_JsInspectableToObject(IUnknown *inspectable, JsValu
     if (!ov) return JsErrorOutOfMemory;
     if (!tt::com_addref_safe(inspectable)) return JsErrorInvalidArgument;
     ov->inspectable = inspectable;
-    if (!tt_poke(value, (JsValueRef)ov)) return JsErrorNullArgument;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(value), ov) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsObjectToInspectable(JsValueRef value, IUnknown **inspectable)
 {
-    if (!inspectable || !tt_mem_writable(inspectable, sizeof(*inspectable))) return JsErrorNullArgument;
-    *inspectable = nullptr;
+    if (!tt::com_clear(inspectable)) return JsErrorNullArgument;
     JsRtPin rt_pin;
     JsContextObj *ctx = nullptr;
     JsErrorCode e = require_current_ctx(&ctx, false, &rt_pin);
@@ -4156,21 +4051,19 @@ static WINAPI JsErrorCode tt_JsObjectToInspectable(JsValueRef value, IUnknown **
     if (!is_valid_value(value, &v) || !is_object_type(v->type)) return JsErrorInvalidArgument;
     IUnknown *insp = v->inspectable;
     if (!insp || !tt::com_addref_safe(insp)) return JsErrorInvalidArgument;
-    if (!tt_poke(inspectable, insp)) {
-        tt::com_release_safe(insp);
-        return JsErrorNullArgument;
-    }
-    return JsNoError;
+    return tt::com_publish_guest_owned(inspectable, insp) == S_OK ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsCreateThreadService(JsThreadServiceCallback threadServiceCallback, void **threadService)
 {
-    if (!threadService || !tt_mem_writable(threadService, sizeof(*threadService))) return JsErrorNullArgument;
-    *threadService = nullptr;
+    if (!tt::com_clear(threadService)) return JsErrorNullArgument;
     auto *svc = (JsThreadServiceCallback *)tt_heap_alloc(sizeof(JsThreadServiceCallback), true);
     if (!svc) return JsErrorOutOfMemory;
     *svc = threadServiceCallback;
-    *threadService = (void *)svc;
+    if (!tt::com_poke_ptr_ms(threadService, (void *)svc)) {
+        tt_heap_free(svc);
+        return JsErrorNullArgument;
+    }
     return JsNoError;
 }
 
@@ -4186,22 +4079,18 @@ static WINAPI JsErrorCode tt_JsVarRelease(void *var)
 
 static WINAPI JsErrorCode tt_JsVarToExtension(void *var, void **extension)
 {
-    if (!extension || !tt_mem_writable(extension, sizeof(*extension))) return JsErrorNullArgument;
-    *extension = nullptr;
+    if (!tt::com_clear(extension)) return JsErrorNullArgument;
     JsValueObj *v = nullptr;
     if (!is_valid_value(var, &v)) return JsErrorInvalidArgument;
-    *extension = v->has_ext_data ? v->ext_data : (void *)v;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(extension, v->has_ext_data ? v->ext_data : (void *)v) ? JsNoError : JsErrorNullArgument;
 }
 
 static WINAPI JsErrorCode tt_JsVarToScriptDirect(void *var, void **scriptDirect)
 {
-    if (!scriptDirect || !tt_mem_writable(scriptDirect, sizeof(*scriptDirect))) return JsErrorNullArgument;
-    *scriptDirect = nullptr;
+    if (!tt::com_clear(scriptDirect)) return JsErrorNullArgument;
     JsValueObj *v = nullptr;
     if (!is_valid_value(var, &v)) return JsErrorInvalidArgument;
-    *scriptDirect = (void *)v;
-    return JsNoError;
+    return tt::com_poke_ptr_ms(scriptDirect, (void *)v) ? JsNoError : JsErrorNullArgument;
 }
 
 /* ---- Internal Chakra Engine / Background Parse / JIT Server / Diag ---- */
@@ -4209,30 +4098,29 @@ static WINAPI JsErrorCode tt_JsVarToScriptDirect(void *var, void **scriptDirect)
 class ChakraEngineComObj final : public IUnknown {
     std::atomic<LONG> ref_{1};
 public:
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        const GUID *g = tt_refiid_ptr(riid);
-        if (!g || !tt_mem_readable(g, sizeof(*g))) return E_POINTER;
-        if (*g == IID_IUnknown) { *ppv = static_cast<IUnknown *>(this); AddRef(); return S_OK; }
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_POINTER;
+        if (g == IID_IUnknown) return tt::com_publish(ppv, static_cast<IUnknown *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1) + 1u; }
-    ULONG WINAPI Release() override {
+    [[gnu::noinline]] ULONG WINAPI Release() override {
         ULONG r = (ULONG)ref_.fetch_sub(1) - 1u;
         if (r == 0) delete this;
         return r;
     }
 };
 
-static WINAPI HRESULT tt_CreateChakraEngine(const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_CreateChakraEngine(const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     auto *eng = new (std::nothrow) ChakraEngineComObj();
     if (!eng) return E_OUTOFMEMORY;
-    HRESULT hr = eng->QueryInterface(*riid, ppv);
+    HRESULT hr = eng->QueryInterface(g, ppv);
     eng->Release();
     return hr;
 }
@@ -4247,16 +4135,14 @@ static WINAPI HRESULT tt_DumpDiagInfo(void *ctx, DWORD flags)
         st.diag_dump_count++;
         cnt = (uint32_t)st.runtimes.size();
     }
-    if (ctx && tt_mem_writable(ctx, sizeof(uint32_t))) {
-        memcpy(ctx, &cnt, sizeof(cnt));
-    }
+    if (ctx && tt_mem_writable(ctx, sizeof(uint32_t)))
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(ctx), cnt);
     return S_OK;
 }
 
 static WINAPI JsErrorCode tt_JsQueueBackgroundParse(void *parseCtx, void *scriptInfo, DWORD *cookie)
 {
-    if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return JsErrorNullArgument;
-    *cookie = 0;
+    if (!tt::com_poke_u32_ms(cookie, 0u)) return JsErrorNullArgument;
     if (!parseCtx) return JsErrorInvalidArgument;
     DWORD id = 0;
     {
@@ -4269,7 +4155,7 @@ static WINAPI JsErrorCode tt_JsQueueBackgroundParse(void *parseCtx, void *script
         } while (st.bg_jobs.count(id));
         st.bg_jobs[id] = { id, parseCtx, scriptInfo, true };
     }
-    if (!tt_probe_poke_copy(cookie, &id, sizeof id)) {
+    if (!tt::com_poke_u32_ms(cookie, id)) {
         JsState &st = js_state();
         tt::SysvScopedLock lk(st.mu);
         st.bg_jobs.erase(id);
@@ -4389,8 +4275,7 @@ static MphPtr get_mph(HANDLE h)
 
 static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
 {
-    if (!phHeap || !tt_mem_writable(phHeap, sizeof(*phHeap))) return E_POINTER;
-    *phHeap = nullptr;
+    if (!tt::com_clear(phHeap)) return E_POINTER;
     MphPtr h(new (std::nothrow) MemProtectHeapObj());
     if (!h) return E_OUTOFMEMORY;
     h->flags = flags;
@@ -4408,7 +4293,7 @@ static WINAPI HRESULT tt_MemProtectHeapCreate(HANDLE *phHeap, DWORD flags)
         }
     }
     if (!ins_ok) return E_OUTOFMEMORY;
-    if (!tt_probe_poke_copy(phHeap, &handle, sizeof handle)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(phHeap), handle)) {
         MphPtr drop;
         {
             MemProtectRegistry &r = mph_reg();
@@ -4513,7 +4398,7 @@ static WINAPI BOOL tt_MemProtectHeapUnrootAndZero(HANDLE hHeap, void *ptr)
         h->allocs.erase(it);
         h->total_bytes = (h->total_bytes >= sz) ? (h->total_bytes - sz) : 0;
     }
-    if (sz && tt_mem_writable(ptr, sz)) memset(ptr, 0, sz);
+    if (sz && tt_mem_writable(ptr, sz)) (void)tt_poke_zero(ptr, sz);
     tt_heap_free(ptr);
     return TRUE;
 }
@@ -4585,8 +4470,7 @@ static WINAPI BOOL tt_MemProtectHeapRemoveRootSection(HANDLE hHeap, void *start)
 
 static WINAPI BOOL tt_MemProtectHeapReportHeapSize(HANDLE hHeap, size_t *outSize)
 {
-    if (!outSize || !tt_mem_writable(outSize, sizeof(*outSize))) return FALSE;
-    *outSize = 0;
+    if (!p3c_poke_size(outSize, 0)) return FALSE;
     auto h = get_mph(hHeap);
     if (!h) return FALSE;
     size_t total = 0;
@@ -4594,8 +4478,7 @@ static WINAPI BOOL tt_MemProtectHeapReportHeapSize(HANDLE hHeap, size_t *outSize
         tt::SysvScopedLock lk(h->mu);
         total = h->total_bytes;
     }
-    *outSize = total;
-    return TRUE;
+    return p3c_poke_size(outSize, total) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_MemProtectHeapProtectCurrentThread(HANDLE hHeap)
@@ -4862,8 +4745,7 @@ static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_C = (HRESULT)0x80040111u;
 static WINAPI HRESULT tt_chakra_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_chakra_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(*rclsid)) || !tt_mem_readable(riid, sizeof(*riid)))
         return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_C;
@@ -5153,8 +5035,7 @@ static DWORD npp_publish_blob(NppBlobObj *b, HBLOB *phBlob)
         }
     }
     if (!ins_ok) { delete b; return NMERR_OUT_OF_MEMORY_; }
-    HBLOB hb = (HBLOB)b;
-    if (!tt_probe_poke_copy(phBlob, &hb, sizeof hb)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(phBlob), b)) {
         bool owned = false;
         {
             NppToolsState &s = npp_state();
@@ -5173,8 +5054,7 @@ static DWORD npp_publish_blob(NppBlobObj *b, HBLOB *phBlob)
 
 static WINAPI DWORD tt_CreateBlob(HBLOB *phBlob)
 {
-    if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
-    *phBlob = nullptr;
+    if (!phBlob || !tt::com_clear(phBlob)) return NMERR_INVALID_PARAMETER_;
     auto *b = new (std::nothrow) NppBlobObj();
     if (!b) return NMERR_OUT_OF_MEMORY_;
     return npp_publish_blob(b, phBlob);
@@ -5214,8 +5094,7 @@ static void npp_copy_blob_contents(NppBlobObj *dst, const NppBlobObj *src, bool 
 
 static WINAPI DWORD tt_DuplicateBlob(HBLOB hSrcBlob, HBLOB *phDstBlob)
 {
-    if (!phDstBlob || !tt_mem_writable(phDstBlob, sizeof(*phDstBlob))) return NMERR_INVALID_PARAMETER_;
-    *phDstBlob = nullptr;
+    if (!tt::com_clear(phDstBlob)) return NMERR_INVALID_PARAMETER_;
     auto *dst = new (std::nothrow) NppBlobObj();
     if (!dst) return NMERR_OUT_OF_MEMORY_;
     uint64_t my_gen = 0;
@@ -5238,8 +5117,7 @@ static WINAPI DWORD tt_DuplicateBlob(HBLOB hSrcBlob, HBLOB *phDstBlob)
         dst->gen = my_gen;
         s.blobs.insert(dst);
     }
-    HBLOB hb = (HBLOB)dst;
-    if (!tt_probe_poke_copy(phDstBlob, &hb, sizeof hb)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(phDstBlob), dst)) {
         bool owned = false;
         {
             NppToolsState &s = npp_state();
@@ -5344,9 +5222,7 @@ static WINAPI DWORD tt_SetStringInBlob(HBLOB hBlob, const char *pOwnerName, cons
 
 static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, const char **ppString)
 {
-    if (!ppString || !tt_mem_writable(ppString, sizeof(*ppString))) return NMERR_INVALID_PARAMETER_;
-    const char *zptr = nullptr;
-    if (!tt_poke_copy(ppString, &zptr, sizeof zptr)) return NMERR_INVALID_PARAMETER_;
+    if (!tt::com_clear((void **)ppString)) return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag, val;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5373,8 +5249,7 @@ static WINAPI DWORD tt_GetStringFromBlob(HBLOB hBlob, const char *pOwnerName, co
         else { b->guest_ptrs.push_back(gstr); reg_gen = b->gen; }
     }
     if (reg_err != NMERR_SUCCESS_) { tt_heap_free(gstr); return reg_err; }
-    const char *res = gstr;
-    if (!tt_poke_copy(ppString, &res, sizeof res)) {
+    if (!tt::com_poke_ptr_ms((void **)ppString, gstr)) {
         bool owned = false;
         {
             NppToolsState &s = npp_state();
@@ -5401,9 +5276,7 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
     if (!pStringCount || !ppStringArray ||
         !tt_mem_writable(pStringCount, sizeof(*pStringCount)) ||
         !tt_mem_writable(ppStringArray, sizeof(*ppStringArray))) return NMERR_INVALID_PARAMETER_;
-    WORD zcnt = 0;
-    const char **zarr = nullptr;
-    if (!tt_poke_copy(pStringCount, &zcnt, sizeof zcnt) || !tt_poke_copy(ppStringArray, &zarr, sizeof zarr))
+    if (!p3c_poke_u16(pStringCount, 0u) || !tt::com_clear(ppStringArray))
         return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag;
@@ -5469,8 +5342,8 @@ static WINAPI DWORD tt_GetStringsFromBlob(HBLOB hBlob, const char *pOwnerName, c
         return reg_err;
     }
     WORD cnt = (WORD)vals.size();
-    if (!tt_poke_copy(pStringCount, &cnt, sizeof cnt) || !tt_poke_copy(ppStringArray, &arr, sizeof arr)) {
-        (void)tt_poke_copy(pStringCount, &zcnt, sizeof zcnt);
+    if (!p3c_poke_u16(pStringCount, cnt) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppStringArray), arr)) {
+        (void)p3c_poke_u16(pStringCount, 0u);
         size_t keep = 0;
         {
             NppToolsState &s = npp_state();
@@ -5502,8 +5375,7 @@ static WINAPI DWORD tt_SetBoolInBlob(HBLOB hBlob, const char *pOwnerName, const 
 
 static WINAPI DWORD tt_GetBoolFromBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, BOOL *pfBool)
 {
-    if (!pfBool || !tt_mem_writable(pfBool, sizeof(*pfBool))) return NMERR_INVALID_PARAMETER_;
-    *pfBool = FALSE;
+    if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfBool), 0u)) return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag, val;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5516,8 +5388,10 @@ static WINAPI DWORD tt_GetBoolFromBlob(HBLOB hBlob, const char *pOwnerName, cons
         if (!npp_get_str_locked(b, own, cat, tag, &val)) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
     }
     std::string lv = ascii_lower(val);
-    if (lv == "true" || lv == "1" || lv == "yes") { *pfBool = TRUE; return NMERR_SUCCESS_; }
-    if (lv == "false" || lv == "0" || lv == "no") { *pfBool = FALSE; return NMERR_SUCCESS_; }
+    if (lv == "true" || lv == "1" || lv == "yes")
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfBool), 1u) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
+    if (lv == "false" || lv == "0" || lv == "no")
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfBool), 0u) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
     return NMERR_BLOB_CONVERSION_ERROR_;
 }
 
@@ -5539,8 +5413,7 @@ static WINAPI DWORD tt_SetDwordInBlob(HBLOB hBlob, const char *pOwnerName, const
 
 static WINAPI DWORD tt_GetDwordFromBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, DWORD *pdwVal)
 {
-    if (!pdwVal || !tt_mem_writable(pdwVal, sizeof(*pdwVal))) return NMERR_INVALID_PARAMETER_;
-    *pdwVal = 0;
+    if (!tt::com_poke_u32_ms(pdwVal, 0u)) return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag, val;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5555,8 +5428,7 @@ static WINAPI DWORD tt_GetDwordFromBlob(HBLOB hBlob, const char *pOwnerName, con
     char *end = nullptr;
     unsigned long v = strtoul(val.c_str(), &end, 0);
     if (!end || end == val.c_str() || *end != '\0') return NMERR_BLOB_CONVERSION_ERROR_;
-    *pdwVal = (DWORD)v;
-    return NMERR_SUCCESS_;
+    return tt::com_poke_u32_ms(pdwVal, (DWORD)v) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
 }
 
 static WINAPI DWORD tt_SetMacAddressInBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, const BYTE *pMac)
@@ -5579,8 +5451,7 @@ static WINAPI DWORD tt_SetMacAddressInBlob(HBLOB hBlob, const char *pOwnerName, 
 
 static WINAPI DWORD tt_GetMacAddressFromBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, BYTE *pMac)
 {
-    if (!pMac || !tt_mem_writable(pMac, 6)) return NMERR_INVALID_PARAMETER_;
-    memset(pMac, 0, 6);
+    if (!pMac || !tt_poke_zero(pMac, 6)) return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag, val;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5600,8 +5471,7 @@ static WINAPI DWORD tt_GetMacAddressFromBlob(HBLOB hBlob, const char *pOwnerName
         char pair[3] = { hex[i * 2], hex[i * 2 + 1], '\0' };
         out[i] = (BYTE)strtoul(pair, nullptr, 16);
     }
-    memcpy(pMac, out, 6);
-    return NMERR_SUCCESS_;
+    return tt_poke_copy(pMac, out, 6) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
 }
 
 static WINAPI DWORD tt_SetClassIDInBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, const GUID *pClsID)
@@ -5625,8 +5495,7 @@ static WINAPI DWORD tt_SetClassIDInBlob(HBLOB hBlob, const char *pOwnerName, con
 
 static WINAPI DWORD tt_GetClassIDFromBlob(HBLOB hBlob, const char *pOwnerName, const char *pCategoryName, const char *pTagName, GUID *pClsID)
 {
-    if (!pClsID || !tt_mem_writable(pClsID, sizeof(GUID))) return NMERR_INVALID_PARAMETER_;
-    memset(pClsID, 0, sizeof(GUID));
+    if (!pClsID || !tt_poke_zero(pClsID, sizeof(GUID))) return NMERR_INVALID_PARAMETER_;
     if (!pOwnerName || !pCategoryName || !pTagName) return NMERR_INVALID_PARAMETER_;
     std::string own, cat, tag, val;
     if (!read_guest_astr(pOwnerName, &own) || !read_guest_astr(pCategoryName, &cat) || !read_guest_astr(pTagName, &tag))
@@ -5641,8 +5510,7 @@ static WINAPI DWORD tt_GetClassIDFromBlob(HBLOB hBlob, const char *pOwnerName, c
     GUID g;
     if (!tt_guid_parse_a(val.data(), val.size(), &g, TT_GUID_BRACES_OPT))
         return NMERR_BLOB_CONVERSION_ERROR_;
-    memcpy(pClsID, &g, sizeof(g));
-    return NMERR_SUCCESS_;
+    return tt_poke_copy(pClsID, &g, sizeof(g)) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
 }
 
 /* ---- NetworkInfo, MacType, Filters, Trigger ---- */
@@ -5680,14 +5548,12 @@ static WINAPI DWORD tt_GetNetworkInfoFromBlob(HBLOB hBlob, NppNetworkInfo *pNetI
         if (!b->has_netinfo) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
         ni = b->netinfo;
     }
-    memcpy(pNetInfo, &ni, sizeof(ni));
-    return NMERR_SUCCESS_;
+    return tt_poke_copy(pNetInfo, &ni, sizeof(ni)) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
 }
 
 static WINAPI DWORD tt_GetNPPMacTypeAsNumber(HBLOB hBlob, DWORD *pMacType)
 {
-    if (!pMacType || !tt_mem_writable(pMacType, sizeof(*pMacType))) return NMERR_INVALID_PARAMETER_;
-    *pMacType = 0;
+    if (!tt::com_poke_u32_ms(pMacType, 0u)) return NMERR_INVALID_PARAMETER_;
     std::string val;
     bool has_ni = false;
     DWORD ni_mac = 0;
@@ -5702,17 +5568,16 @@ static WINAPI DWORD tt_GetNPPMacTypeAsNumber(HBLOB hBlob, DWORD *pMacType)
             return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
         }
     }
-    if (has_ni) { *pMacType = ni_mac; return NMERR_SUCCESS_; }
+    if (has_ni) return tt::com_poke_u32_ms(pMacType, ni_mac) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
     std::string lv = ascii_lower(val);
-    if (lv == "ethernet")  { *pMacType = MAC_TYPE_ETHERNET_;  return NMERR_SUCCESS_; }
-    if (lv == "tokenring") { *pMacType = MAC_TYPE_TOKENRING_; return NMERR_SUCCESS_; }
-    if (lv == "fddi")      { *pMacType = MAC_TYPE_FDDI_;      return NMERR_SUCCESS_; }
-    if (lv == "atm")       { *pMacType = MAC_TYPE_ATM_;       return NMERR_SUCCESS_; }
+    if (lv == "ethernet")  return tt::com_poke_u32_ms(pMacType, MAC_TYPE_ETHERNET_) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
+    if (lv == "tokenring") return tt::com_poke_u32_ms(pMacType, MAC_TYPE_TOKENRING_) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
+    if (lv == "fddi")      return tt::com_poke_u32_ms(pMacType, MAC_TYPE_FDDI_) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
+    if (lv == "atm")       return tt::com_poke_u32_ms(pMacType, MAC_TYPE_ATM_) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
     char *end = nullptr;
     unsigned long n = strtoul(val.c_str(), &end, 0);
     if (!end || end == val.c_str() || *end != '\0') return NMERR_BLOB_CONVERSION_ERROR_;
-    *pMacType = (DWORD)n;
-    return NMERR_SUCCESS_;
+    return tt::com_poke_u32_ms(pMacType, (DWORD)n) ? NMERR_SUCCESS_ : NMERR_INVALID_PARAMETER_;
 }
 
 static WINAPI DWORD tt_SetNPPAddressFilterInBlob(HBLOB hBlob, const NppAddressTable *pAddressTable)
@@ -5734,7 +5599,7 @@ static WINAPI DWORD tt_GetNPPAddressFilterFromBlob(HBLOB hBlob, NppAddressTable 
 {
     (void)hErrorBlob;
     if (!pAddressTable || !tt_mem_writable(pAddressTable, sizeof(*pAddressTable))) return NMERR_INVALID_PARAMETER_;
-    NppAddressTable tbl{};
+    NppAddressTable tbl;
     {
         NppToolsState &s = npp_state();
         tt::SysvScopedLock lk(s.mu);
@@ -5743,8 +5608,7 @@ static WINAPI DWORD tt_GetNPPAddressFilterFromBlob(HBLOB hBlob, NppAddressTable 
         if (!b->has_addr_filter) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
         tbl = b->addr_filter;
     }
-    memcpy(pAddressTable, &tbl, sizeof(tbl));
-    return NMERR_SUCCESS_;
+    return tt_poke_copy(pAddressTable, &tbl, sizeof(tbl)) ? NMERR_SUCCESS_ : NMERR_BUFFER_TOO_SMALL_;
 }
 
 static WINAPI DWORD tt_SetNPPEtypeSapFilter(HBLOB hBlob, WORD nSaps, WORD nEtypes, const BYTE *lpSapTable, const WORD *lpEtypeTable, DWORD FilterFlags, HBLOB hErrorBlob)
@@ -5784,13 +5648,9 @@ static WINAPI DWORD tt_GetNPPEtypeSapFilter(HBLOB hBlob, WORD *pnSaps, WORD *pnE
         !tt_mem_writable(lppSapTable, sizeof(*lppSapTable)) || !tt_mem_writable(lppEtypeTable, sizeof(*lppEtypeTable)) ||
         !tt_mem_writable(pFilterFlags, sizeof(*pFilterFlags)))
         return NMERR_INVALID_PARAMETER_;
-    WORD zw = 0;
-    BYTE *zb = nullptr;
-    WORD *ze = nullptr;
-    DWORD zd = 0;
-    if (!tt_poke_copy(pnSaps, &zw, sizeof zw) || !tt_poke_copy(pnEtypes, &zw, sizeof zw) ||
-        !tt_poke_copy(lppSapTable, &zb, sizeof zb) || !tt_poke_copy(lppEtypeTable, &ze, sizeof ze) ||
-        !tt_poke_copy(pFilterFlags, &zd, sizeof zd))
+    if (!p3c_poke_u16(pnSaps, 0u) || !p3c_poke_u16(pnEtypes, 0u) ||
+        !tt::com_clear(lppSapTable) || !tt::com_clear(lppEtypeTable) ||
+        !tt::com_poke_u32_ms(pFilterFlags, 0u))
         return NMERR_INVALID_PARAMETER_;
     std::vector<uint8_t> saps;
     std::vector<uint16_t> etypes;
@@ -5818,16 +5678,16 @@ static WINAPI DWORD tt_GetNPPEtypeSapFilter(HBLOB hBlob, WORD *pnSaps, WORD *pnE
         memcpy(ge, etypes.data(), etypes.size() * sizeof(WORD));
     }
     WORD ns = (WORD)saps.size(), ne = (WORD)etypes.size();
-    if (!tt_poke_copy(pnSaps, &ns, sizeof ns) ||
-        !tt_poke_copy(pnEtypes, &ne, sizeof ne) ||
-        !tt_poke_copy(pFilterFlags, &flags, sizeof flags) ||
-        !tt_poke_copy(lppSapTable, &gs, sizeof gs) ||
-        !tt_poke_copy(lppEtypeTable, &ge, sizeof ge)) {
-        (void)tt_poke_copy(pnSaps, &zw, sizeof zw);
-        (void)tt_poke_copy(pnEtypes, &zw, sizeof zw);
-        (void)tt_poke_copy(pFilterFlags, &zd, sizeof zd);
-        (void)tt_poke_copy(lppSapTable, &zb, sizeof zb);
-        (void)tt_poke_copy(lppEtypeTable, &ze, sizeof ze);
+    if (!p3c_poke_u16(pnSaps, ns) ||
+        !p3c_poke_u16(pnEtypes, ne) ||
+        !tt::com_poke_u32_ms(pFilterFlags, flags) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(lppSapTable), gs) ||
+        !tt::com_poke_ptr_ms(reinterpret_cast<void **>(lppEtypeTable), ge)) {
+        (void)p3c_poke_u16(pnSaps, 0u);
+        (void)p3c_poke_u16(pnEtypes, 0u);
+        (void)tt::com_poke_u32_ms(pFilterFlags, 0u);
+        (void)tt::com_clear(lppSapTable);
+        (void)tt::com_clear(lppEtypeTable);
         if (gs) tt_heap_free(gs);
         if (ge) tt_heap_free(ge);
         return NMERR_INVALID_PARAMETER_;
@@ -5871,8 +5731,7 @@ static WINAPI DWORD tt_GetNPPPatternFilterFromBlob(HBLOB hBlob, void *pExpressio
         expr = b->pattern_expr;
     }
     if (!tt_mem_writable(pExpression, expr.size())) return NMERR_BUFFER_TOO_SMALL_;
-    memcpy(pExpression, expr.data(), expr.size());
-    return NMERR_SUCCESS_;
+    return tt_poke_copy(pExpression, expr.data(), expr.size()) ? NMERR_SUCCESS_ : NMERR_BUFFER_TOO_SMALL_;
 }
 
 static WINAPI DWORD tt_SetNPPTriggerInBlob(HBLOB hBlob, const NppTrigger *pTrigger)
@@ -5893,7 +5752,7 @@ static WINAPI DWORD tt_GetNPPTriggerFromBlob(HBLOB hBlob, NppTrigger *pTrigger, 
 {
     (void)hErrorBlob;
     if (!pTrigger || !tt_mem_writable(pTrigger, sizeof(*pTrigger))) return NMERR_INVALID_PARAMETER_;
-    NppTrigger tr{};
+    NppTrigger tr;
     {
         NppToolsState &s = npp_state();
         tt::SysvScopedLock lk(s.mu);
@@ -5902,8 +5761,7 @@ static WINAPI DWORD tt_GetNPPTriggerFromBlob(HBLOB hBlob, NppTrigger *pTrigger, 
         if (!b->has_trigger) return NMERR_BLOB_ENTRY_DOES_NOT_EXIST_;
         tr = b->trigger;
     }
-    memcpy(pTrigger, &tr, sizeof(tr));
-    return NMERR_SUCCESS_;
+    return tt_poke_copy(pTrigger, &tr, sizeof(tr)) ? NMERR_SUCCESS_ : NMERR_BUFFER_TOO_SMALL_;
 }
 
 /* ---- Marshaling, File I/O, Registry I/O ---- */
@@ -6097,9 +5955,7 @@ static WINAPI DWORD tt_MarshalBlob(HBLOB hBlob, DWORD *pSize, BYTE **ppBuffer)
 {
     if (!pSize || !ppBuffer || !tt_mem_writable(pSize, sizeof(*pSize)) || !tt_mem_writable(ppBuffer, sizeof(*ppBuffer)))
         return NMERR_INVALID_PARAMETER_;
-    DWORD zsz = 0;
-    BYTE *zbuf = nullptr;
-    if (!tt_poke_copy(pSize, &zsz, sizeof zsz) || !tt_poke_copy(ppBuffer, &zbuf, sizeof zbuf))
+    if (!tt::com_poke_u32_ms(pSize, 0u) || !tt::com_clear(ppBuffer))
         return NMERR_INVALID_PARAMETER_;
     std::vector<uint8_t> wire;
     {
@@ -6113,9 +5969,9 @@ static WINAPI DWORD tt_MarshalBlob(HBLOB hBlob, DWORD *pSize, BYTE **ppBuffer)
     if (!gbuf) return NMERR_OUT_OF_MEMORY_;
     memcpy(gbuf, wire.data(), wire.size());
     DWORD sz = (DWORD)wire.size();
-    if (!tt_poke_copy(pSize, &sz, sizeof sz)) { tt_heap_free(gbuf); return NMERR_INVALID_PARAMETER_; }
-    if (!tt_poke_copy(ppBuffer, &gbuf, sizeof gbuf)) {
-        (void)tt_poke_copy(pSize, &zsz, sizeof zsz);
+    if (!tt::com_poke_u32_ms(pSize, sz)) { tt_heap_free(gbuf); return NMERR_INVALID_PARAMETER_; }
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppBuffer), gbuf)) {
+        (void)tt::com_poke_u32_ms(pSize, 0u);
         tt_heap_free(gbuf);
         return NMERR_INVALID_PARAMETER_;
     }
@@ -6124,8 +5980,7 @@ static WINAPI DWORD tt_MarshalBlob(HBLOB hBlob, DWORD *pSize, BYTE **ppBuffer)
 
 static WINAPI DWORD tt_UnMarshalBlob(HBLOB *phBlob, DWORD dwSize, const BYTE *pBuffer)
 {
-    if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
-    *phBlob = nullptr;
+    if (!phBlob || !tt::com_clear(phBlob)) return NMERR_INVALID_PARAMETER_;
     if (!pBuffer || dwSize < 16u)
         return NMERR_INVALID_PARAMETER_;
     std::unique_ptr<uint8_t[]> copy(new (std::nothrow) uint8_t[dwSize]);
@@ -6159,8 +6014,7 @@ static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
 
 static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
 {
-    if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
-    *phBlob = nullptr;
+    if (!phBlob || !tt::com_clear(phBlob)) return NMERR_INVALID_PARAMETER_;
     if (!pFileName) return NMERR_INVALID_PARAMETER_;
     std::string fname;
     if (!read_guest_astr(pFileName, &fname) || fname.empty()) return NMERR_INVALID_PARAMETER_;
@@ -6291,8 +6145,7 @@ static WINAPI DWORD tt_RegCreateBlobKey(HKEY hKey, const char *szBlobName, HBLOB
 
 static WINAPI DWORD tt_RegOpenBlobKey(HKEY hKey, const char *szBlobName, HBLOB *phBlob)
 {
-    if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
-    *phBlob = nullptr;
+    if (!tt::com_clear(phBlob)) return NMERR_INVALID_PARAMETER_;
     if (!hKey || !szBlobName) return NMERR_INVALID_PARAMETER_;
     std::string sub;
     if (!read_guest_astr(szBlobName, &sub) || sub.empty()) return NMERR_INVALID_PARAMETER_;
@@ -6461,8 +6314,7 @@ static NppBlobObj *npp_make_default_adapter_blob()
 
 static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobTable)
 {
-    if (!ppBlobTable || !tt_mem_writable(ppBlobTable, sizeof(*ppBlobTable))) return NMERR_INVALID_PARAMETER_;
-    *ppBlobTable = nullptr;
+    if (!tt::com_clear(ppBlobTable)) return NMERR_INVALID_PARAMETER_;
     NppBlobObj *cand = npp_make_default_adapter_blob();
     if (!cand) return NMERR_OUT_OF_MEMORY_;
     bool matched = true;
@@ -6504,7 +6356,7 @@ static WINAPI DWORD tt_GetNPPBlobTable(HBLOB hFilterBlob, NppBlobTable **ppBlobT
     }
     tbl->dwNumBlobs = 1u;
     tbl->hBlobs[0] = (HBLOB)cand;
-    if (!tt_probe_poke_copy(ppBlobTable, &tbl, sizeof tbl)) {
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppBlobTable), tbl)) {
         tt_heap_free(tbl);
         bool owned = false;
         {
@@ -6548,8 +6400,7 @@ static WINAPI DWORD tt_DestroyNPPBlobTable(NppBlobTable *pBlobTable)
 static WINAPI DWORD tt_GetNPPBlobFromUI(HWND hwnd, HBLOB hFilterBlob, HBLOB *phBlob)
 {
     (void)hwnd;
-    if (!phBlob || !tt_mem_writable(phBlob, sizeof(*phBlob))) return NMERR_INVALID_PARAMETER_;
-    *phBlob = nullptr;
+    if (!tt::com_clear(phBlob)) return NMERR_INVALID_PARAMETER_;
     NppBlobTable *tbl = nullptr;
     DWORD rc = tt_GetNPPBlobTable(hFilterBlob, &tbl);
     if (rc != NMERR_SUCCESS_) return rc;
@@ -6590,21 +6441,18 @@ public:
     ~NppInterfaceObj() {
         if (cfg_blob_) tt_DestroyBlob(cfg_blob_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        const GUID *g = tt_refiid_ptr(riid);
-        if (!g || !tt_mem_readable(g, sizeof(*g))) return E_POINTER;
-        if (*g == IID_IUnknown || *g == IID_IRTC_ || *g == IID_IESP_ ||
-            *g == IID_IDelayedC_ || *g == IID_IStats_) {
-            *ppv = static_cast<IUnknown *>(this);
-            AddRef();
-            return S_OK;
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &riid, void **ppv) override {
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(riid, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IRTC_ || g == IID_IESP_ ||
+            g == IID_IDelayedC_ || g == IID_IStats_) {
+            return tt::com_publish(ppv, static_cast<IUnknown *>(this), this);
         }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1) + 1u; }
-    ULONG WINAPI Release() override {
+    [[gnu::noinline]] ULONG WINAPI Release() override {
         ULONG r = (ULONG)ref_.fetch_sub(1) - 1u;
         if (r == 0) delete this;
         return r;
@@ -6616,9 +6464,7 @@ public:
     }
     virtual HRESULT WINAPI Disconnect(void) { connected_ = false; capturing_ = false; paused_ = false; return S_OK; }
     virtual HRESULT WINAPI QueryStatus(DWORD *pStatus) {
-        if (!pStatus || !tt_mem_writable(pStatus, sizeof(*pStatus))) return E_POINTER;
-        *pStatus = capturing_ ? (paused_ ? 2u : 1u) : 0u;
-        return S_OK;
+        return tt::com_poke_u32_ms(pStatus, capturing_ ? (paused_ ? 2u : 1u) : 0u) ? S_OK : E_POINTER;
     }
     virtual HRESULT WINAPI Configure(HBLOB hConfigBlob, HBLOB hErrorBlob) {
         (void)hConfigBlob; (void)hErrorBlob;
@@ -6630,19 +6476,19 @@ public:
     virtual HRESULT WINAPI Stop(void)   { capturing_ = false; paused_ = false; return S_OK; }
 };
 
-static WINAPI DWORD tt_CreateNPPInterface(HBLOB hBlob, const GUID *riid, void **ppvObject)
+static WINAPI TT_NOSP DWORD tt_CreateNPPInterface(HBLOB hBlob, const GUID *riid, void **ppvObject)
 {
-    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(*ppvObject))) return NMERR_INVALID_PARAMETER_;
-    *ppvObject = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return NMERR_INVALID_PARAMETER_;
+    if (!tt::com_clear(ppvObject)) return NMERR_INVALID_PARAMETER_;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return NMERR_INVALID_PARAMETER_;
     HBLOB dup = nullptr;
     DWORD rc = tt_DuplicateBlob(hBlob, &dup);
     if (rc != NMERR_SUCCESS_) return rc;
     auto *obj = new (std::nothrow) NppInterfaceObj(dup);
     if (!obj) { tt_DestroyBlob(dup); return NMERR_OUT_OF_MEMORY_; }
-    HRESULT hr = obj->QueryInterface(*riid, ppvObject);
+    HRESULT hr = obj->QueryInterface(g, ppvObject);
     obj->Release();
-    return (hr >= 0) ? NMERR_SUCCESS_ : NMERR_NO_INTERFACE_;
+    return (hr >= 0) ? NMERR_SUCCESS_ : (hr == E_POINTER ? NMERR_INVALID_PARAMETER_ : NMERR_NO_INTERFACE_);
 }
 
 /* ---- NmHeap Allocator & Entry Tracking ---- */
@@ -6808,10 +6654,8 @@ static WINAPI BOOL tt_SendEvent(void *pEventData)
 
 static WINAPI void tt_ClearEventData(void *pEventData)
 {
-    if (pEventData && tt_mem_writable(pEventData, sizeof(DWORD))) {
-        DWORD z = 0;
-        memcpy(pEventData, &z, sizeof(z));
-    }
+    if (pEventData && tt_mem_writable(pEventData, sizeof(DWORD)))
+        (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pEventData), 0u);
     NppToolsState &s = npp_state();
     tt::SysvScopedLock lk(s.mu);
     s.events.clear();
