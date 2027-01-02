@@ -316,8 +316,8 @@ $(BUILD_32)/wine64: $(BUILD_64)/titania
 # Proton 11.0's unix ntdll.so export table, and non-tail-called __tt_ntdll_mmap() so libc!mmap return
 # addresses stay strictly inside ntdll.so's r-x VMA (EOS EAC v1.9.0); hard-linked under lib/wine/x86_64-unix/,
 # wine/x86_64-unix/, and $(UNIXARCH)-unix/ to match Proton/Wine layout.
-$(BUILD)/ntdll.so: src/ntdll_so.c src/ntdll_bridge.h src/ntdll_so.map src/syscall_table.inc src/win32u_table.inc Makefile | $(BUILD)
-	$(CC) $(ARCHFLAGS) -O2 -fno-lto -fno-omit-frame-pointer $(if $(IS_CLANG),,-fno-ipa-icf) -fPIC -shared -Wall -Wextra -Wl,-Bsymbolic,--version-script=src/ntdll_so.map,--as-needed,--hash-style=both,-soname,ntdll.so,-z,relro,-z,lazy,-z,noexecstack -o $@.tmp $< -ldl
+$(BUILD)/ntdll.so: src/ntdll_so.c src/ntdll_bridge.h src/ntdll_so.map $(if $(filter x86_64,$(ARCH)),src/ntdll_so.ld) src/syscall_table.inc src/win32u_table.inc Makefile | $(BUILD)
+	$(CC) $(ARCHFLAGS) -O2 -fno-lto -fno-omit-frame-pointer $(if $(IS_CLANG),,-fno-ipa-icf) -fPIC -shared -Wall -Wextra -Wl,-Bsymbolic,--version-script=src/ntdll_so.map,--as-needed,--hash-style=both,-soname,ntdll.so,-z,relro,-z,lazy,-z,noexecstack $(if $(filter x86_64,$(ARCH)),-Xlinker -T -Xlinker src/ntdll_so.ld) -o $@.tmp $< -ldl
 	mv -f $@.tmp $@
 $(BUILD)/lib/wine/x86_64-unix/ntdll.so $(BUILD)/wine/x86_64-unix/ntdll.so $(BUILD)/$(UNIXARCH)-unix/ntdll.so: $(BUILD)/ntdll.so
 	mkdir -p $(dir $@) && ln -f $< $@

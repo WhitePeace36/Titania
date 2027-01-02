@@ -63,7 +63,7 @@ static int check_ntdll_so_hdr_perm(void)
     FILE *f = fopen("Z:\\proc\\self\\maps", "rb");
     if (!f) return 0;
     char line[1024];
-    int ok = 0, r_vmas = 0, none_vmas = 0;
+    int ok = 0, r_vmas = 0, rx_vmas = 0, rw_vmas = 0, none_vmas = 0;
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo = 0, hi = 0, off = 0;
         char perms[16] = "";
@@ -71,6 +71,8 @@ static int check_ntdll_so_hdr_perm(void)
             strstr(line, "ntdll.so") != NULL) {
             if (strcmp(perms, "---p") == 0) none_vmas++;
             if (strcmp(perms, "r--p") == 0) r_vmas++;
+            if (strcmp(perms, "r-xp") == 0) rx_vmas++;
+            if (strcmp(perms, "rw-p") == 0) rw_vmas++;
             if (off == 0) {
                 ok = (strcmp(perms, "r--p") == 0 && (hi - lo) >= 0x2000ull) ? 1 : -1;
                 CHECK(ok == 1, "ntdll.so+0x0 perm='%s' span=0x%llx expected 'r--p' >=0x2000", perms, hi - lo);
@@ -81,7 +83,29 @@ static int check_ntdll_so_hdr_perm(void)
     CHECK(ok == 1, "ntdll.so offset-0 mapping not found in /proc/self/maps");
     CHECK(none_vmas == 0, "ntdll.so left %d PROT_NONE VMAs", none_vmas);
     CHECK(r_vmas >= 3, "ntdll.so r--p VMAs=%d expected >=3 (hdr+sym, rodata, relro)", r_vmas);
-    return ok == 1 && none_vmas == 0 && r_vmas >= 3;
+    CHECK(rx_vmas >= 1, "ntdll.so r-xp VMAs=%d expected >=1", rx_vmas);
+    CHECK(rw_vmas >= 1, "ntdll.so rw-p VMAs=%d expected >=1", rw_vmas);
+    return ok == 1 && none_vmas == 0 && r_vmas >= 3 && rx_vmas >= 1 && rw_vmas >= 1;
+}
+static void check_pe_vma_perms(HMODULE mod, const char *label)
+{
+    if (!mod) return;
+    const uint8_t *nb = (const uint8_t *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)nb;
+    const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)(nb + dos->e_lfanew);
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nth);
+    check_map_perm((uintptr_t)nb, "r--p", label);
+    for (WORD i = 0; i < nth->FileHeader.NumberOfSections; i++) {
+        const char *want = (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) ? "r-xp" :
+                           (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   ? "rw-p" : "r--p";
+        char nm[32];
+        snprintf(nm, sizeof nm, "%s:%.8s", label, (const char *)sec[i].Name);
+        uintptr_t slo = (uintptr_t)nb + sec[i].VirtualAddress;
+        check_map_perm(slo, want, nm);
+        DWORD span = sec[i].Misc.VirtualSize > sec[i].SizeOfRawData ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+        if (span > 0x1000u)
+            check_map_perm((slo + span - 1u) & ~(uintptr_t)0xFFFull, want, nm);
+    }
 }
 #endif
 
@@ -167,24 +191,9 @@ int main(int argc, char **argv)
 
 #ifdef _WIN64
     if (is_eos && check_maps) {
-        const uint8_t *nb = (const uint8_t *)nt;
-        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)nb;
-        const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)(nb + dos->e_lfanew);
-        const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nth);
-        check_map_perm((uintptr_t)nb, "r--p", "ntdll header");
-        for (WORD i = 0; i < nth->FileHeader.NumberOfSections; i++) {
-            const char *want = (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) ? "r-xp" :
-                               (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE)   ? "rw-p" : "r--p";
-            char nm[16];
-            memcpy(nm, sec[i].Name, 8);
-            nm[8] = '\0';
-            uintptr_t slo = (uintptr_t)nb + sec[i].VirtualAddress;
-            check_map_perm(slo, want, nm);
-            /* Also check the last page of each section (typically untouched by mock hook) */
-            DWORD span = sec[i].Misc.VirtualSize > sec[i].SizeOfRawData ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
-            if (span > 0x1000u)
-                check_map_perm((slo + span - 1u) & ~(uintptr_t)0xFFFull, want, nm);
-        }
+        check_pe_vma_perms(nt, "ntdll.dll");
+        check_pe_vma_perms(GetModuleHandleA("kernel32.dll"), "kernel32.dll");
+        check_pe_vma_perms(GetModuleHandleA("kernelbase.dll"), "kernelbase.dll");
         uint8_t *teb = NULL;
         __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb));
         CHECK(teb != NULL, "EOS TEB == NULL");

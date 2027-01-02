@@ -11751,7 +11751,7 @@ leaked = re.findall(r"\b__tt_\w+", dynsym)
 if leaked:
     fail("%s leaked __tt_* in .dynsym: %r" % (ntso, leaked))
 base_env = os.environ.copy()
-for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ"):
+for k in ("EAC_LAUNCHERDIR", "TITANIA_EAC", "TITANIA_DEBUG", "TITANIA_LOG", "TITANIA_EOS_DIAG", "LD_PRELOAD", "TT_V19_LOG", "TT_V19_TARGET", "TT_V19_STRICT_P5", "TT_V19_STRICT_P6", "TT_V19_STRICT_P10", "TT_V19_LOG_LDR", "TT_V19_LOG_P25", "TT_V19_LOG_P26", "TT_V19_LOG_P27", "TT_V19_LOG_P28", "TT_V19_LOG_P29", "TT_V19_LOG_P30", "TT_V19_LOG_P31", "TT_V19_LOG_P32", "TT_V19_LOG_P33", "TT_V19_P32_SYNTH_PATCH", "TT_V19_P33_WP_READ", "TT_V19_P36_WP_READ", "TT_V19_P37_WP_READ"):
     base_env.pop(k, None)
 base_env.update({"WAYLAND_DISPLAY": "titania-none-%d" % os.getpid(), "PIPEWIRE_REMOTE": "titania-no-such-server", "TITANIA_STRICT": "1"})
 exe = os.path.abspath("test_bodycam_p33_1440.exe")
@@ -11859,6 +11859,61 @@ try:
         for tg in (" teb+0x30 ", " sysframe+0x70 ", " so_hdr_sym+0x", " so_relro+0x"):
             if not any(("eos-diag(watchpoint:%s):" % phase) in ln and tg in ln for ln in d36.splitlines()):
                 fail("missing %s hit for %s in P36 DIAG=2 log:\n%s" % (tg.strip(), phase, d36[-2500:]))
+    # 6. Pass 37 watchpoints: self_pe, so_text, so_data, armed_mask, dur_ns, libc!mmap/mprotect bytes,
+    #    mprotect(p_hdr/data/ro_secs), after_core_dll("ntdll"), dlopen(kernel32.so/kernelbase.so)
+    lg37 = os.path.join(td, "v19_37.log"); dbg37 = os.path.join(td, "dbg_37.log")
+    e37 = e0.copy()
+    e37.update({"TITANIA_EOS_DIAG": "2", "TITANIA_LOG": dbg37, "TT_V19_LOG": lg37, "TT_V19_P37_WP_READ": "1"})
+    r37 = subprocess.run([os.path.abspath("../wine64-preloader"), os.path.abspath("../wine64"),
+                          exe, "--eos-p33", "--check-maps"], env=e37, capture_output=True, text=True)
+    l37 = open(lg37).read() if os.path.exists(lg37) else ""
+    d37 = open(dbg37).read() if os.path.exists(dbg37) else ""
+    if r37.returncode != 0:
+        fail("P37 DIAG=2 failed rc=%d out=%r err=%r v19=%r dbg=%r" % (r37.returncode, r37.stdout, r37.stderr, l37, d37[-2000:]))
+    if not re.search(r"eos-diag\(pre-k32\):.*libc_mmap=[0-9a-f]{16} libc_mprot=[0-9a-f]{16}", d37):
+        fail("missing libc_mmap/libc_mprot 8-byte hex in pre-k32:\n%s" % d37[:2500])
+    if "arm_fail=" in d37:
+        fail("unexpected arm_fail in P37 DIAG=2 log:\n%s" % d37[-2500:])
+    m37s = re.search(r"V19_P37_WP_SEC mz=0x([0-9a-f]+) so_txt=0x([0-9a-f]+) so_data=0x([0-9a-f]+)", l37)
+    if not m37s or m37s.group(1) != "5a4d" or int(m37s.group(2), 16) == 0 or int(m37s.group(3), 16) == 0:
+        fail("bad or missing V19_P37_WP_SEC in v19_37.log:\n%s" % l37)
+    for dll in ("ntdll.dll", "kernel32.dll", "kernelbase.dll"):
+        for want_p37 in ("V19_P37_WP_MPROT_HDR %s self_pe_ok=1 so_txt_ok=1 so_data_ok=1" % dll,
+                         "V19_P37_WP_MPROT_TXT %s mz=0x5a4d so_txt_ok=1 so_data_ok=1" % dll,
+                         "V19_P37_WP_MPROT_SEC %s mz=0x5a4d so_txt_ok=1 so_data_ok=1" % dll):
+            if want_p37 not in l37:
+                fail("missing %r in v19_37.log:\n%s" % (want_p37, l37))
+    for dll in ("kernel32.dll", "kernelbase.dll"):
+        want_dl = "V19_P37_WP_DLOPEN %s mz=0x5a4d so_txt_ok=1 so_data_ok=1" % dll
+        if want_dl not in l37:
+            fail("missing %r in v19_37.log:\n%s" % (want_dl, l37))
+    if "V19_P37_WP_AFTER_SM so_txt_ok=1 so_data_ok=1" not in l37:
+        fail("missing V19_P37_WP_AFTER_SM in v19_37.log:\n%s" % l37)
+    d37_lines = d37.splitlines()
+    for phase in ("ntdll-hdr", "ntdll-mprot-hdr", "ntdll-mprot", "ntdll-mprot-sec",
+                  "ntdll-after-mmap", "ntdll-after-sigact1", "ntdll-after-sigact2",
+                  "ntdll-after-gs", "ntdll-after-sud", "ntdll-after-sigmask",
+                  "k32-hdr", "k32-sec", "k32-mprot-hdr", "k32-mprot", "k32-mprot-sec", "k32-dlopen",
+                  "kb-hdr", "kb-mprot-hdr", "kb-mprot", "kb-mprot-sec", "kb-dlopen"):
+        m_ph = re.search(r"eos-diag\(watchpoint:%s\): total=\d+ (?:secs=\d+ )?ranges=\d+ armed_mask=0x([0-9a-f]+) tags=0x([0-9a-f]+) dur_ns=(\d+)" % re.escape(phase), d37)
+        if not m_ph or int(m_ph.group(1), 16) == 0 or int(m_ph.group(2), 16) == 0 or int(m_ph.group(3)) == 0:
+            fail("missing/zero armed_mask/tags/dur_ns for %s:\n%s" % (phase, d37[-3500:]))
+    for phase, tags in (("k32-sec", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("ntdll-mprot-hdr", (" self_pe+0x", " so_text+0x", " so_data+0x")),
+                        ("ntdll-mprot", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("ntdll-mprot-sec", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("k32-mprot-hdr", (" self_pe+0x", " so_text+0x", " so_data+0x")),
+                        ("k32-mprot", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("k32-mprot-sec", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("kb-mprot-hdr", (" self_pe+0x", " so_text+0x", " so_data+0x")),
+                        ("kb-mprot", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("kb-mprot-sec", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("ntdll-after-sigmask", (" so_text+0x", " so_data+0x")),
+                        ("k32-dlopen", (" self_pe+0x0 ", " so_text+0x", " so_data+0x")),
+                        ("kb-dlopen", (" self_pe+0x0 ", " so_text+0x", " so_data+0x"))):
+        for tg in tags:
+            if not any(("eos-diag(watchpoint:%s):" % phase) in ln and tg in ln for ln in d37_lines):
+                fail("missing %s hit for %s in P37 DIAG=2 log:\n%s" % (tg.strip(), phase, d37[-3500:]))
 finally:
     shutil.rmtree(td, ignore_errors=True)
 print("TEST_BODYCAM_P33_1440 OK")

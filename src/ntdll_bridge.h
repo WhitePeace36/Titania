@@ -14,6 +14,7 @@
 #define TT_EOS_MAX_SECS 8
 #define TT_EOS_WP_MAX_RANGES 64
 #define TT_EOS_WP_MAX_HITS   512
+#define TT_EOS_WP_NPHASES    5 /* 0=hdr/ext, 1=sec, 2=mprot(txt), 3=mprot(hdr), 4=mprot(data/ro) */
 
 struct tt_eos_wp_range {
     uintptr_t lo;
@@ -21,7 +22,7 @@ struct tt_eos_wp_range {
     uintptr_t tag_base;
     int orig_prot;
     uint32_t bit_base;
-    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so, 4=kuser, 5=kuser_disp, 6=ntdll.so.rodata, 7=teb, 8=sysframe, 9=so_hdr_sym, 10=so_relro */
+    uint8_t tag_id; /* 0=ntdll, 1=peb, 2=peb_ldr, 3=ntdll.so, 4=kuser, 5=kuser_disp, 6=ntdll.so.rodata, 7=teb, 8=sysframe, 9=so_hdr_sym, 10=so_relro, 11=self_pe, 12=so_text, 13=so_data */
 };
 
 struct tt_eos_wp_hit {
@@ -30,7 +31,7 @@ struct tt_eos_wp_hit {
     uintptr_t offset;
     uint64_t err_code;
     uint8_t tag_id;
-    int8_t sec_idx; /* -1=hdr, 0..nsecs-1=section, -2=mprot */
+    int8_t sec_idx; /* -1=hdr/ext, 0..nsecs-1=section, -2=mprot(txt), -3=mprot(hdr), -4=mprot(data/ro) */
 };
 
 struct tt_eos_map_sec {
@@ -78,7 +79,7 @@ struct tt_eos_map_req {
     void (*pre_mmap_diag)(void *teb);
     void *diag_teb;
     int watchpoint_diag; /* 0=off, 1=hdr+mprot, 2=hdr+sections+mprot */
-    const struct tt_eos_wp_range *wp_ranges;
+    struct tt_eos_wp_range *wp_ranges;
     int wp_n_ranges;
     uint32_t wp_total_pages;
     uint64_t *wp_armed_bits;
@@ -86,8 +87,11 @@ struct tt_eos_map_req {
     struct tt_eos_wp_hit *wp_hits;
     uint32_t wp_max_hits;
     uint32_t wp_total_hits;
-    uint32_t wp_sec_hits[1 + TT_EOS_MAX_SECS]; /* [0]=hdr, [1+i]=sec i */
-    uint32_t wp_mprot_hits;
+    uint32_t wp_phase_hits[TT_EOS_WP_NPHASES];
+    uint64_t wp_phase_armed[TT_EOS_WP_NPHASES];
+    uint32_t wp_phase_tags[TT_EOS_WP_NPHASES];
+    uint64_t wp_phase_dur_ns[TT_EOS_WP_NPHASES];
+    uint32_t wp_phase_fails[TT_EOS_WP_NPHASES];
     void *wp_sud_sel;
     uintptr_t wp_sud_lo;
     uintptr_t wp_sud_len;
@@ -123,6 +127,9 @@ struct tt_ntdll_bridge {
     void (*set_unix_call_dispatcher)(void *);
     void (*set_eos_map_req)(struct tt_eos_map_req *);
     uint32_t (*eos_map_image)(struct tt_eos_map_req *);
+    void (*get_wp_ctl_bounds)(uintptr_t out[4]);
+    void (*wp_arm_ext)(struct tt_eos_map_req *, int8_t, uintptr_t, uintptr_t);
+    void (*wp_disarm_ext)(struct tt_eos_map_req *);
     void *sig_trampolines[8];
 #endif
 };

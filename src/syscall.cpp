@@ -2460,9 +2460,9 @@ void tt_syscall_eos_register_sigsys(void)
         { SIGSEGV, 1, false }, { SIGILL, 1, false }, { SIGBUS, 1, false },
     };
     __atomic_store_n(&eos_proton_sigsys, true, __ATOMIC_RELEASE);
-    for (const auto &e : table) {
-        if (e.keep_ign && tt_ctrl_signal_ignored(e.sig)) continue;
-        if (!tramps[e.slot]) continue;
+    auto reg_one = [&](const auto &e) {
+        if (e.keep_ign && tt_ctrl_signal_ignored(e.sig)) return;
+        if (!tramps[e.slot]) return;
         sa.sa_sigaction = (sa_fn)tramps[e.slot];
         if (e.sig == SIGABRT) {
             /* Bypass glibc 2.41+ sigaction(SIGABRT) __abort_lock signal-block/unblock blip via raw SYS_rt_sigaction. */
@@ -2477,7 +2477,34 @@ void tt_syscall_eos_register_sigsys(void)
         } else {
             do_sa(e.sig, &sa);
         }
+    };
+#ifdef __x86_64__
+    extern bool tt_eos_wp_active(void);   /* loader.cpp */
+    if (tt_eos_wp_active()) {
+        extern void tt_eos_wp_run_call(const char *phase, void *teb, const char *self_dll,
+                                       uintptr_t skip_lo, uintptr_t skip_hi, void (*fn)(void *), void *ctx);   /* loader.cpp */
+        auto run_pre = [&]() {
+            for (const auto &e : table) { if (e.sig == SIGSEGV) break; reg_one(e); }
+        };
+        auto run_post = [&]() {
+            bool seen = false;
+            for (const auto &e : table) { if (e.sig == SIGSEGV) { seen = true; continue; } if (seen) reg_one(e); }
+            if (sud_on) {
+                sa.sa_sigaction = (sa_fn)tramps[0];
+                do_sa(SIGSYS, &sa);
+                struct sigaction oact = {};
+                do_sa(SIGSYS, nullptr, &oact);
+            }
+        };
+        tt_eos_wp_run_call("ntdll-after-sigact1", nullptr, nullptr, 0u, 0u,
+                           [](void *p) { (*(decltype(run_pre) *)p)(); }, &run_pre);
+        for (const auto &e : table) if (e.sig == SIGSEGV) reg_one(e);
+        tt_eos_wp_run_call("ntdll-after-sigact2", nullptr, nullptr, 0u, 0u,
+                           [](void *p) { (*(decltype(run_post) *)p)(); }, &run_post);
+        return;
     }
+#endif
+    for (const auto &e : table) reg_one(e);
     if (!sud_on) return;
     sa.sa_sigaction = (sa_fn)tramps[0];
     do_sa(SIGSYS, &sa);

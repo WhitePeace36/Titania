@@ -1046,6 +1046,9 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         after_ctx actx = { &udir, &sigs_unblocked };
         auto after_core_dll = [](const char *n, void *ctx) {
             const after_ctx *c = (const after_ctx *)ctx;
+            extern bool tt_eos_wp_active(void);   /* loader.cpp */
+            extern void tt_eos_wp_run_call(const char *phase, void *teb, const char *self_dll,
+                                           uintptr_t skip_lo, uintptr_t skip_hi, void (*fn)(void *), void *ctx);   /* loader.cpp */
             if (!strcmp(n, "ntdll")) {
                 /* Match Proton's exact post-ntdll.dll sequence before kernel32.dll (on initial Linux stack, TEB+0x378 unseeded):
                  * 1-page RW mmap(0x7FFE1000, 0x1000) via ntdll.so -> 9+SIGSYS rt_sigaction via ntdll.so ->
@@ -1053,26 +1056,60 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
                 extern void tt_syscall_replay_eos_dispatcher_page(void);   /* syscall.cpp */
                 extern void tt_syscall_eos_register_sigsys(void);          /* syscall.cpp */
                 extern void tt_syscall_arm_eos_orig_thread(void *teb);     /* syscall.cpp */
-                tt_syscall_replay_eos_dispatcher_page();
+                if (!tt_eos_wp_active()) {
+                    tt_syscall_replay_eos_dispatcher_page();
+                    tt_syscall_eos_register_sigsys();
+                    if (game_main_teb) {
+                        if (auto nt_arch = tt_unixlib_ntdll_arch_prctl())
+                            nt_arch(ARCH_SET_GS, (unsigned long)game_main_teb);
+                        else
+                            syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb);
+                    }
+                    tt_syscall_arm_eos_orig_thread(game_main_teb);
+                    sigset_t unb;
+                    sigemptyset(&unb);
+                    for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&unb, s);
+                    eos_sigprocmask(SIG_UNBLOCK, &unb, NULL);
+                    if (c && c->sigs_unblocked) *c->sigs_unblocked = true;
+                    return;
+                }
+                tt_eos_wp_run_call("ntdll-after-mmap", game_main_teb, nullptr, 0x7FFE1000ull, 0x7FFE2000ull,
+                                   [](void *) { tt_syscall_replay_eos_dispatcher_page(); }, nullptr);
                 tt_syscall_eos_register_sigsys();
                 if (game_main_teb) {
-                    if (auto nt_arch = tt_unixlib_ntdll_arch_prctl())
-                        nt_arch(ARCH_SET_GS, (unsigned long)game_main_teb);
-                    else
-                        syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb);
+                    tt_eos_wp_run_call("ntdll-after-gs", game_main_teb, nullptr, 0u, 0u, [](void *teb) {
+                        if (auto nt_arch = tt_unixlib_ntdll_arch_prctl())
+                            nt_arch(ARCH_SET_GS, (unsigned long)teb);
+                        else
+                            syscall(SYS_arch_prctl, ARCH_SET_GS, teb);
+                    }, game_main_teb);
                 }
-                tt_syscall_arm_eos_orig_thread(game_main_teb);
+                uintptr_t teb_pg = (uintptr_t)game_main_teb & ~(uintptr_t)0xFFFull;
+                tt_eos_wp_run_call("ntdll-after-sud", game_main_teb, nullptr, teb_pg, teb_pg ? teb_pg + 0x1000u : 0u,
+                                   [](void *teb) { tt_syscall_arm_eos_orig_thread(teb); }, game_main_teb);
                 sigset_t unb;
                 sigemptyset(&unb);
                 for (int s : { SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM, SIGCHLD, SIGIO }) sigaddset(&unb, s);
-                eos_sigprocmask(SIG_UNBLOCK, &unb, NULL);
+                tt_eos_wp_run_call("ntdll-after-sigmask", game_main_teb, nullptr, 0u, 0u,
+                                   [](void *p) { eos_sigprocmask(SIG_UNBLOCK, (const sigset_t *)p, NULL); }, &unb);
                 if (c && c->sigs_unblocked) *c->sigs_unblocked = true;
                 return;
             }
             const std::string *dir = c ? c->dir : nullptr;
             if (!dir || dir->empty()) return;
             std::string so = *dir + "/" + n + ".so";
-            if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
+            if (!tt_eos_wp_active()) {
+                if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
+                return;
+            }
+            const char *ph = !strcmp(n, "kernel32") ? "k32-dlopen" : (!strcmp(n, "kernelbase") ? "kb-dlopen" : "dll-dlopen");
+            void *h = nullptr;
+            struct dl_arg { const char *path; void **out; } da = { so.c_str(), &h };
+            tt_eos_wp_run_call(ph, game_main_teb, n, 0u, 0u, [](void *p) {
+                auto *a = (dl_arg *)p;
+                *a->out = dlopen(a->path, RTLD_NOW);
+            }, &da);
+            if (h) dlclose(h);
         };
         /* Phase 1: ntdll.dll file-back + 0x7FFE1000/rt_sigaction/SET_GS/SUD/SIG_UNBLOCK on initial Linux stack with TEB+0x378 unseeded. */
         static const char *const ntdll_only[] = { "ntdll" };

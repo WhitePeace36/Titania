@@ -657,6 +657,29 @@ void *dlopen(const char *path, int flags)
             v19_log_line(logp, dline);
         }
     }
+    if (logp && path && !h && getenv("TT_V19_P37_WP_READ") && __atomic_load_n(&v19_armed, __ATOMIC_ACQUIRE)) {
+        size_t pl = strlen(path);
+        const char *want_pe = NULL;
+        if (pl >= 12 && !strcmp(path + pl - 12, "/kernel32.so")) want_pe = "kernel32.dll";
+        else if (pl >= 14 && !strcmp(path + pl - 14, "/kernelbase.so")) want_pe = "kernelbase.dll";
+        if (want_pe) {
+            unsigned long gs37 = 0;
+            uint16_t mz37 = 0;
+            int txt_ok = 0, dat_ok = 0;
+            void *sc37 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+            if (sc37) { volatile uint32_t v = *(const volatile uint32_t *)sc37; (void)v; txt_ok = 1; }
+            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs37) == 0 && gs37) {
+                void *sdt37 = *(void **)(gs37 + 0x370);
+                if (sdt37) { volatile uintptr_t v = *(const volatile uintptr_t *)sdt37; (void)v; dat_ok = 1; }
+                uint8_t *peb37 = v19_find_ldr_base(gs37, want_pe);
+                if (peb37) mz37 = *(const volatile uint16_t *)peb37;
+            }
+            char dl37[192];
+            snprintf(dl37, sizeof dl37, "V19_P37_WP_DLOPEN %s mz=0x%x so_txt_ok=%d so_data_ok=%d\n",
+                     want_pe, (unsigned)mz37, txt_ok, dat_ok);
+            v19_log_line(logp, dl37);
+        }
+    }
     return h;
 }
 static uint32_t v19_find_export_rva_fd(int fd, const char *want)
@@ -832,6 +855,16 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
                                  (unsigned)mz34, (unsigned long)dv);
                         v19_log_line(logp, line);
                     }
+                }
+                if (getenv("TT_V19_P37_WP_READ") && off == 0x1000 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
+                    uint16_t mz37 = res_addr ? *(const volatile uint16_t *)res_addr : 0u;
+                    void *sc37 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+                    uint32_t txt37 = sc37 ? *(const volatile uint32_t *)sc37 : 0u;
+                    void *sdt37 = *(void **)(gs + 0x370);
+                    uintptr_t dat37 = sdt37 ? *(const volatile uintptr_t *)sdt37 : 0u;
+                    snprintf(line, sizeof line, "V19_P37_WP_SEC mz=0x%x so_txt=0x%x so_data=0x%lx\n",
+                             (unsigned)mz37, (unsigned)txt37, (unsigned long)dat37);
+                    v19_log_line(logp, line);
                 }
                 if (getenv("TT_V19_P36_WP_READ") && off == 0 && orig && p3 && gs_ok && !strcmp(dll, "kernel32.dll")) {
                     uintptr_t teb_self36 = *(const volatile uintptr_t *)(gs + 0x30);
@@ -1727,6 +1760,37 @@ int mprotect(void *addr, size_t len, int prot)
                 snprintf(line, sizeof line, "V19_MPROTECT %s off=0x%lx len=0x%lx prot=%d caller_ntso=%d\n",
                          v19_last_dll, (unsigned long)((uintptr_t)addr - res_addr), (unsigned long)len, prot, caller_ntso);
                 v19_log_line(logp, line);
+                if (getenv("TT_V19_P37_WP_READ") &&
+                    (!strcmp(v19_last_dll, "ntdll.dll") || !strcmp(v19_last_dll, "kernel32.dll") ||
+                     !strcmp(v19_last_dll, "kernelbase.dll"))) {
+                    unsigned long gs37 = 0;
+                    int txt_ok = 0, dat_ok = 0, self_ok = 0;
+                    void *sc37 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+                    if (sc37) { volatile uint32_t v = *(const volatile uint32_t *)sc37; (void)v; txt_ok = 1; }
+                    if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs37) == 0 && gs37) {
+                        void *sdt37 = *(void **)(gs37 + 0x370);
+                        if (sdt37) { volatile uintptr_t v = *(const volatile uintptr_t *)sdt37; (void)v; dat_ok = 1; }
+                    }
+                    char mp37[192];
+                    if (prot == PROT_READ && (uintptr_t)addr == res_addr) {
+                        uint32_t pe_off = *(const uint32_t *)(res_addr + 0x3cu);
+                        uint32_t exp_rva = (pe_off + 0x8cu <= 0x1000u) ? *(const uint32_t *)(res_addr + pe_off + 0x88u) : 0u;
+                        if (exp_rva) { volatile uint32_t v = *(const volatile uint32_t *)(res_addr + exp_rva); (void)v; self_ok = 1; }
+                        snprintf(mp37, sizeof mp37, "V19_P37_WP_MPROT_HDR %s self_pe_ok=%d so_txt_ok=%d so_data_ok=%d\n",
+                                 v19_last_dll, self_ok, txt_ok, dat_ok);
+                        v19_log_line(logp, mp37);
+                    } else if (prot == (PROT_READ | PROT_EXEC)) {
+                        uint16_t mz37 = *(const volatile uint16_t *)res_addr;
+                        snprintf(mp37, sizeof mp37, "V19_P37_WP_MPROT_TXT %s mz=0x%x so_txt_ok=%d so_data_ok=%d\n",
+                                 v19_last_dll, (unsigned)mz37, txt_ok, dat_ok);
+                        v19_log_line(logp, mp37);
+                    } else if (prot == PROT_READ && (uintptr_t)addr > res_addr) {
+                        uint16_t mz37 = *(const volatile uint16_t *)res_addr;
+                        snprintf(mp37, sizeof mp37, "V19_P37_WP_MPROT_SEC %s mz=0x%x so_txt_ok=%d so_data_ok=%d\n",
+                                 v19_last_dll, (unsigned)mz37, txt_ok, dat_ok);
+                        v19_log_line(logp, mp37);
+                    }
+                }
                 if (getenv("TT_V19_P36_WP_READ") && prot == (PROT_READ | PROT_EXEC) &&
                     (!strcmp(v19_last_dll, "ntdll.dll") || !strcmp(v19_last_dll, "kernel32.dll") ||
                      !strcmp(v19_last_dll, "kernelbase.dll"))) {
@@ -1854,6 +1918,18 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset)
                 snprintf(line, sizeof line, "V19_SIGPROCMASK how=%d mask=0x%lx caller_ntso=%d\n",
                          how, (unsigned long)mval, caller_ntso);
                 v19_log_line(logp, line);
+                if (getenv("TT_V19_P37_WP_READ")) {
+                    unsigned long gs37 = 0;
+                    int txt_ok = 0, dat_ok = 0;
+                    void *sc37 = __atomic_load_n(&v19_ntso_scall, __ATOMIC_ACQUIRE);
+                    if (sc37) { volatile uint32_t v = *(const volatile uint32_t *)sc37; (void)v; txt_ok = 1; }
+                    if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs37) == 0 && gs37) {
+                        void *sdt37 = *(void **)(gs37 + 0x370);
+                        if (sdt37) { volatile uintptr_t v = *(const volatile uintptr_t *)sdt37; (void)v; dat_ok = 1; }
+                    }
+                    snprintf(line, sizeof line, "V19_P37_WP_AFTER_SM so_txt_ok=%d so_data_ok=%d\n", txt_ok, dat_ok);
+                    v19_log_line(logp, line);
+                }
                 v19_in_hook = 0;
             }
         }
