@@ -43,6 +43,7 @@
 #include "util/call_refs.h"
 #include "util/box_vec.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -327,7 +328,7 @@ struct VirtualStreamImpl final : IStream_sat {
         while (done < cb) {
             size_t n = 0;
             {
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 size_t avail = pos_ < buf_.size() ? buf_.size() - pos_ : 0;
                 n = std::min<size_t>(std::min<size_t>((size_t)cb - done, sizeof(tmp)), avail);
                 if (n) {
@@ -337,7 +338,7 @@ struct VirtualStreamImpl final : IStream_sat {
             }
             if (!n) break;
             if (!tt_probe_poke_copy((uint8_t *)pv + done, tmp, n)) {
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 if (pos_ >= n) pos_ -= n;
                 return E_POINTER;
             }
@@ -365,7 +366,7 @@ struct VirtualStreamImpl final : IStream_sat {
             }
         }
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             size_t end_pos = 0;
             if (__builtin_add_overflow(pos_, (size_t)cb, &end_pos)) return E_OUTOFMEMORY;
             size_t old_sz = buf_.size();
@@ -394,7 +395,7 @@ struct VirtualStreamImpl final : IStream_sat {
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override {
         if (sz > SIZE_MAX) return E_OUTOFMEMORY;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool ok = buf_.resize((size_t)sz);
         lk2.unlock();
         return ok ? S_OK : E_OUTOFMEMORY;
@@ -404,7 +405,7 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pcbW && !tt_mem_writable(pcbW, sizeof(ULONGLONG))) return E_POINTER;
         if (!sat_stream_vtable_ok(pstm, 4)) return E_POINTER;
         if (pstm == this) {   /* moves behind both the bytes read and those written, but changes none (Win11 26100) */
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             cb = std::min<ULONGLONG>(cb, pos_ < buf_.size() ? buf_.size() - pos_ : 0);
             size_t step = 0, next_pos = 0;
             if (__builtin_add_overflow((size_t)cb, (size_t)cb, &step) ||
@@ -448,7 +449,7 @@ struct VirtualStreamImpl final : IStream_sat {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
         STATSTG_SAT out{};
         out.type = 2;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         out.cbSize = buf_.size();
         lk2.unlock();
         return tt_poke_copy(st, &out, sizeof(out)) ? S_OK : E_POINTER;
@@ -883,7 +884,7 @@ static HRESULT mime_set_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
             val.has_str = true;
         }
     }
-    tt::ScopedLock lk2(mu);
+    tt::SysvScopedLock lk2(mu);
     auto it = opts.find(oid);
     if (it != opts.end()) {
         it->second = std::move(val);
@@ -902,7 +903,7 @@ static HRESULT mime_get_option(pthread_mutex_t &mu, std::unordered_map<DWORD, Mi
     if (!pValue || !tt_mem_writable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
     MimeOptionVal val;
     val.pv.vt = (WORD)(oid & 0xFFFFu);
-    tt::ScopedLock lk2(mu);
+    tt::SysvScopedLock lk2(mu);
     auto it = opts.find(oid);
     if (it != opts.end()) val = it->second;
     lk2.unlock();
@@ -1039,7 +1040,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
         if (pcbRead) *pcbRead = 0;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return (HRESULT)0x80030009;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         uint64_t cur = pos_;
         uint64_t rem = cur < size_ ? (size_ - cur) : 0;
         ULONG want = (ULONG)std::min<uint64_t>(cb, rem);
@@ -1052,7 +1053,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         hr = tt_istream_read_exact(base_, pv, want, &got_sz, S_FALSE, /*dst_is_guest=*/true);
         ULONG got = (ULONG)got_sz;
         if (SUCCEEDED(hr)) {
-            { tt::ScopedLock lk3(mu_); pos_ = cur + got; }
+            { tt::SysvScopedLock lk3(mu_); pos_ = cur + got; }
             if (pcbRead && !tt_probe_poke_copy(pcbRead, &got, sizeof(got))) return E_POINTER;
         }
         return hr;
@@ -1127,7 +1128,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         tt::CallRefs refs; AddRef(); refs.hold(this);
         auto *c = MimeSubStreamImpl::create(base_, size_);
         if (!c) return E_OUTOFMEMORY;
-        { tt::ScopedLock lk2(mu_); c->pos_ = pos_; }
+        { tt::SysvScopedLock lk2(mu_); c->pos_ = pos_; }
         IStream_sat *out_p = c;
         if (!tt_probe_poke_copy(ppstm, &out_p, sizeof(out_p))) { c->Release(); return E_POINTER; }
         return S_OK;
@@ -1686,7 +1687,7 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         if (cFetch > 0 && (!prgProp || !tt_probe_write_array(prgProp, cFetch, sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
         std::vector<std::pair<std::string, DWORD>> batch;
         size_t start = 0;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         start = idx_;
         size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
         size_t take = std::min<size_t>(cFetch, avail);
@@ -1731,7 +1732,7 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         std::vector<std::pair<std::string, DWORD>> items;
         size_t cur = 0;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(items, items_.size())) return E_OUTOFMEMORY;
             for (const auto &it : items_) {
                 std::string nm;
@@ -2004,7 +2005,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         }
         ParsedHeaders ph;
         parse_headers_offlock(*hdrs, &ph);
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         apply_parsed_headers_locked(std::move(ph));
         dirty_ = false;
         lk2.unlock();
@@ -2012,7 +2013,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
         if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
-        if (fClearDirty) { tt::ScopedLock lk2(mu_); dirty_ = false; lk2.unlock(); }
+        if (fClearDirty) { tt::SysvScopedLock lk2(mu_); dirty_ = false; lk2.unlock(); }
         return S_OK;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override {
@@ -2023,7 +2024,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI InitNew() override {
         tt::ComBox<IStream_sat> old;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         data_.clear(); headers_.clear(); pri_type_.clear(); sub_type_.clear(); cte_str_.clear();
         old = std::move(src_stream_);
         encoding_ = 4; /* IET_7BIT */ dirty_ = false; has_data_ = false;
@@ -2040,7 +2041,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         bool found = false;
         DWORD row = 0;
         HANDLE cs = nullptr;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         cs = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
         for (size_t i = 0; i < headers_.size(); ++i) {
             if (!strcasecmp(headers_[i].first.c_str(), req.c_str())) { found = true; row = (DWORD)i; break; }
@@ -2070,7 +2071,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!mime_resolve_prop_name(pszName, req, &pid, &err)) return err;
         MIMEPROPINFO_ info{};
         if (!tt_peek_copy(&info, pInfo, sizeof(info))) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool found = false;
         for (const auto &kv : headers_) {
             if (!strcasecmp(kv.first.c_str(), req.c_str())) { found = true; break; }
@@ -2093,7 +2094,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!tt_peek_copy(&req_pv, pValue, sizeof(req_pv))) return E_INVALIDARG;
         std::string found;
         bool ok = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (pid == 47 || !strcasecmp(req.c_str(), "att:pri-content-type")) { found = pri_type_; ok = !found.empty(); }
         else if (pid == 48 || !strcasecmp(req.c_str(), "att:sub-content-type")) { found = sub_type_; ok = !found.empty(); }
         else {
@@ -2156,7 +2157,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
                 val.assign(reinterpret_cast<const char *>(ab.data()), ab.size());
             }
         }
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool updated = false;
         for (auto &kv : headers_) {
             if (!strcasecmp(kv.first.c_str(), name.c_str())) { kv.second = std::move(val); updated = true; break; }
@@ -2176,7 +2177,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         HRESULT err = E_INVALIDARG;
         if (!mime_resolve_prop_name(pszName, name, &pid, &err)) return err;
         bool erased = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (auto it = headers_.begin(); it != headers_.end(); ) {
             if (!strcasecmp(it->first.c_str(), name.c_str())) {
                 it = headers_.erase(it);
@@ -2228,7 +2229,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             }
             std::string pri_snap, sub_snap, cte_snap;
             {
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 if (!tt::try_str_reserve(pri_snap, pri_type_.size()) ||
                     !tt::try_str_reserve(sub_snap, sub_type_.size()) ||
                     !tt::try_str_reserve(cte_snap, cte_str_.size()))
@@ -2317,7 +2318,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (FAILED(hr)) return hr;
         if (pPropertySet == static_cast<void *>(this)) return S_OK;
         if (!moved->empty()) {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             for (const auto &name : *moved) {
                 for (auto it = headers_.begin(); it != headers_.end(); ) {
                     if (!strcasecmp(it->first.c_str(), name.c_str())) { it = headers_.erase(it); dirty_ = true; }
@@ -2354,7 +2355,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             }
             return false;
         };
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (auto it = headers_.begin(); it != headers_.end(); ) {
             if (!kept(it->first.c_str(), 0)) { it = headers_.erase(it); dirty_ = true; }
             else ++it;
@@ -2392,7 +2393,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!tt_peek_guest_astr(pszName, name, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         std::string hdr_val;
         bool found = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (const auto &kv : headers_) {
             if (!strcasecmp(kv.first.c_str(), name.c_str())) {
                 if (!tt::try_str_reserve(hdr_val, kv.second.size())) { lk2.unlock(); return E_OUTOFMEMORY; }
@@ -2408,7 +2409,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             bool has_cs = false;
             for (const auto &pr : params) if (!strcasecmp(pr.first.c_str(), "charset")) { has_cs = true; break; }
             if (!has_cs) {
-                tt::ScopedLock lk3(mu_);
+                tt::SysvScopedLock lk3(mu_);
                 HANDLE hcs = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
                 lk3.unlock();
                 const CharsetEntry *ce = find_charset_by_handle(hcs);
@@ -2459,7 +2460,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         std::string pri, sub;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_str_reserve(pri, pri_type_.size()) ||
                 !tt::try_str_reserve(sub, sub_type_.size()))
                 return E_OUTOFMEMORY;
@@ -2478,7 +2479,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!c) return E_OUTOFMEMORY;
         bool oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(c->data_, data_.size()) ||
                 !tt::try_vec_grow(c->headers_, headers_.size()) ||
                 !tt::try_str_reserve(c->pri_type_, pri_type_.size()) ||
@@ -2543,7 +2544,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         *pp = nullptr;
         std::vector<std::pair<std::string, DWORD>> snap;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(snap, headers_.size())) return E_OUTOFMEMORY;
             for (const auto &kv : headers_) {
                 std::string k;
@@ -2574,7 +2575,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
     HRESULT WINAPI GetOffsets(BODYOFFSETS_ *pOffsets) override {
         if (!pOffsets || !tt_mem_writable(pOffsets, sizeof(BODYOFFSETS_))) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool ok = has_offsets_;
         BODYOFFSETS_ off = offsets_;
         lk2.unlock();
@@ -2609,7 +2610,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         DWORD cur_enc = 4;
         bool hd = false;
         bool copy_ok = true;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         src_node = src_stream_.node();
         if (src_node) src_node->pin();
         if (!src_node || !src_node->ptr) copy_ok = raw->append(data_.data(), data_.size());
@@ -2695,7 +2696,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!new_node) return E_OUTOFMEMORY;
         tt::ComBox<IStream_sat> new_stm(new_node);
         tt::ComBox<IStream_sat> old_stm;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         encoding_ = ietEncoding;
         if (pszPriType) pri_type_ = std::move(args->pri);
         if (pszSubType) sub_type_ = std::move(args->sub);
@@ -2725,7 +2726,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         char *g_pri = nullptr, *g_sub = nullptr;
         {
             std::string pri, sub;
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             has_d = has_data_;
             enc = encoding_;
             pri = pri_type_;
@@ -2758,7 +2759,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetTransmitInfo(void *pTransmitInfo) override {
         if (!pTransmitInfo || !tt_mem_writable(pTransmitInfo, sizeof(MIMETRANSMITINFO_))) return E_INVALIDARG;
         MIMETRANSMITINFO_ ti{};
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         ti.hCharset = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
         ti.ietCurrent = encoding_;
         lk2.unlock();
@@ -3041,7 +3042,7 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
             return E_INVALIDARG;
         std::vector<MimeAddressEntry> batch;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
             size_t take = std::min<size_t>(cFetch, avail);
             if (take > 0 && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
@@ -3084,7 +3085,7 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
         size_t cur = 0;
         DWORD wp = 0;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(copy, items_.size())) return E_OUTOFMEMORY;
             for (const auto &it : items_) {
                 MimeAddressEntry c{};
@@ -3150,7 +3151,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (friendly && !tt_peek_guest_astr(friendly, sf, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (email && !tt_peek_guest_astr(email, se, false, &oom)) return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (sf.empty() && se.empty()) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) { lk2.unlock(); return E_OUTOFMEMORY; }
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, addrtype, encoding, std::move(sf), std::move(se) });
@@ -3170,7 +3171,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
             return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         DWORD at = (in.dwProps & 0x04u) ? in.dwAdrType : 1u;
         DWORD enc = (in.dwProps & 0x800u) ? in.ietFriendly : 4u;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (!tt::try_vec_grow(entries_, entries_.size() + 1u)) { lk2.unlock(); return E_OUTOFMEMORY; }
         HANDLE h = (HANDLE)(next_h_++);
         entries_.push_back({ h, at, enc, std::move(sf), std::move(se) });
@@ -3189,7 +3190,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
             return oom ? E_OUTOFMEMORY : E_INVALIDARG;
         if (set_e && in.pszEmail && !tt_peek_guest_astr(in.pszEmail, se, false, &oom))
             return oom ? E_OUTOFMEMORY : E_INVALIDARG;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool ok = false;
         for (auto &e : entries_) {
             if (e.handle == h) {
@@ -3211,7 +3212,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!tt_peek_copy(&want, &p->dwProps, sizeof(want))) return E_INVALIDARG;
         MimeAddressEntry found;
         bool ok = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (const auto &e : entries_) {
             if (e.handle == h) {
                 if (!MimeEnumAddressTypesImpl::try_copy_addr(e, found)) { lk2.unlock(); return E_OUTOFMEMORY; }
@@ -3234,7 +3235,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!tt_peek_copy(&want, &p->dwProps, sizeof(want))) return E_INVALIDARG;
         MimeAddressEntry found;
         bool ok = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (const auto &e : entries_) {
             if (e.addrtype & 3u) {
                 if (!MimeEnumAddressTypesImpl::try_copy_addr(e, found)) { lk2.unlock(); return E_OUTOFMEMORY; }
@@ -3265,7 +3266,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         list->prgAdr = nullptr;
         std::vector<MimeAddressEntry> matched;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             for (const auto &e : entries_) {
                 if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) {
                     MimeAddressEntry c{};
@@ -3299,7 +3300,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         *types = nullptr;
         std::vector<MimeAddressEntry> matched;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             for (const auto &e : entries_) {
                 if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) {
                     MimeAddressEntry c{};
@@ -3316,7 +3317,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         return S_OK;
     }
     HRESULT WINAPI Delete(HANDLE h) override {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         size_t before = entries_.size();
         entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
             [h](const MimeAddressEntry &e) { return e.handle == h; }), entries_.end());
@@ -3325,7 +3326,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         return removed ? S_OK : MIME_E_NOT_FOUND_;
     }
     HRESULT WINAPI DeleteTypes(DWORD addrtype) override {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
             [addrtype](const MimeAddressEntry &e) { return addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype) != 0; }),
             entries_.end());
@@ -3337,7 +3338,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         *format = nullptr;
         std::string out;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             size_t need = 0;
             bool any = false;
             for (const auto &e : entries_) {
@@ -3402,7 +3403,7 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         *table = nullptr;
         auto *c = new (std::nothrow) MimeAddressTableImpl();
         if (!c) return E_OUTOFMEMORY;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         c->entries_ = entries_;
         c->next_h_ = next_h_;
         lk2.unlock();
@@ -3466,7 +3467,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         if (!batch.v || !out_ptrs.v) return E_OUTOFMEMORY;
         bool oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
             size_t take = std::min<size_t>(cParts, avail);
             if (take && (!tt::try_vec_grow(*batch.v, take) || !tt::try_vec_grow(*out_ptrs.v, take))) {
@@ -3520,7 +3521,7 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         size_t cur = 0;
         bool oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(*snap.v, items_.size())) {
                 oom = true;
             } else {
@@ -3613,7 +3614,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         tt::SelfPin<MimeMessagePartsImpl> self_pin(this);
         tt::ComBoxPin<tt::IUnknown> first_pin;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!parts_.empty() && parts_[0]) {
                 parts_[0]->pin();
                 first_pin.set(parts_[0]);
@@ -3640,7 +3641,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!node) return E_OUTOFMEMORY;
         bool reject = false, oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (max_parts_ > 0 && parts_.size() >= max_parts_) reject = true;
             else if (!tt::try_vec_grow(parts_, parts_.size() + 1)) oom = true;
             else parts_.push_back(node.detach());
@@ -3667,7 +3668,7 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
         if (!snap.v) return E_OUTOFMEMORY;
         bool oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(*snap.v, parts_.size())) {
                 oom = true;
             } else {
@@ -3910,7 +3911,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (FAILED(hr)) return hr;
         std::vector<BodyHold> parsed, old_bodies;
         parse_message_bodies(reinterpret_cast<const uint8_t *>(loaded->data()), loaded->size(), parsed);
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         raw_ = std::move(*loaded);
         old_bodies.swap(bodies_);
         bodies_ = std::move(parsed);
@@ -3926,7 +3927,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!snap) return E_OUTOFMEMORY;
         refs.hold(snap, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             bool ok = snap->append(raw_.data(), raw_.size());
             lk2.unlock();
             if (!ok) return E_OUTOFMEMORY;
@@ -3934,7 +3935,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         HRESULT hr = S_OK;
         if (snap->size() > 0)
             hr = tt_istream_write_exact(pStm, snap->data(), snap->size());
-        if (SUCCEEDED(hr) && fClearDirty) { tt::ScopedLock lk2(mu_); dirty_ = false; lk2.unlock(); }
+        if (SUCCEEDED(hr) && fClearDirty) { tt::SysvScopedLock lk2(mu_); dirty_ = false; lk2.unlock(); }
         return hr;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override {
@@ -3952,7 +3953,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (!tt::try_vec_grow(next_bodies, 1)) return E_OUTOFMEMORY;
             next_bodies.push_back(std::move(rh));
         }
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         raw_ = tt::TryBuf();
         old_bodies.swap(bodies_);
         bodies_.swap(next_bodies);
@@ -3988,7 +3989,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (!tt::try_vec_grow(*offs, offs->size() + 1)) return E_OUTOFMEMORY;
             offs->push_back(bo);
         }
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (size_t i = 0; i < offs->size() && i < bodies_.size(); i++) {
             bodies_[i]->offsets_ = (*offs)[i];
             bodies_[i]->has_offsets_ = true;
@@ -4002,7 +4003,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         auto *offs = new (std::nothrow) std::vector<BODYOFFSETS_>();
         if (!offs) return E_OUTOFMEMORY;
         refs.hold(offs, [](void *p) { delete static_cast<std::vector<BODYOFFSETS_> *>(p); });
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (!tt::try_vec_grow(*offs, bodies_.size())) return E_OUTOFMEMORY;
         for (const auto &b : bodies_) offs->push_back(b->offsets_);
         lk2.unlock();
@@ -4027,7 +4028,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!piid) return err;
         *ppv = nullptr;
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (bodies_.empty()) {
             auto *root = new (std::nothrow) MimeBodyImpl();
             if (root) {
@@ -4046,7 +4047,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI SaveBody(HANDLE hBody, DWORD, IStream_sat *pStm) override {
         if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         b = find_body_locked(hBody);
         lk2.unlock();
         if (!b) return MIME_E_NOT_FOUND_;
@@ -4060,7 +4061,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         {
             std::string hdrs;
             {
-                tt::ScopedLock lk3(bp->mu_);
+                tt::SysvScopedLock lk3(bp->mu_);
                 size_t need = 2u;
                 for (const auto &kv : bp->headers_) {
                     if (__builtin_add_overflow(need, kv.first.size(), &need) ||
@@ -4104,7 +4105,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!ph || !tt_probe_poke_copy(ph, &null_h, sizeof null_h)) return E_INVALIDARG;
         auto *nb = new (std::nothrow) MimeBodyImpl();
         if (!nb) return E_OUTOFMEMORY;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (!tt::try_vec_grow(bodies_, bodies_.size() + 1)) {
             lk2.unlock();
             nb->Release();
@@ -4130,7 +4131,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
             BodyHold dropped;
             {
-                tt::ScopedLock lk3(mu_);
+                tt::SysvScopedLock lk3(mu_);
                 for (auto it = bodies_.begin(); it != bodies_.end(); ++it) {
                     if ((*it) && (*it)->handle_ == h) {
                         dropped = std::move(*it);
@@ -4183,7 +4184,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return MIME_E_NOT_FOUND_;
     }
     HRESULT WINAPI MoveBody(HANDLE hBody, DWORD location) override {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         size_t idx = (size_t)-1;
         for (size_t i = 0; i < bodies_.size(); i++) {
             if (bodies_[i]->handle_ == hBody) { idx = i; break; }
@@ -4229,7 +4230,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!tt_peek_copy(&fb, pFind, sizeof(fb))) return E_INVALIDARG;
         std::vector<BodyHold> snap;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (fb.dwReserved < bodies_.size()) {
                 if (!tt::try_vec_grow(snap, bodies_.size() - fb.dwReserved)) return E_OUTOFMEMORY;
                 for (size_t i = fb.dwReserved; i < bodies_.size(); i++) snap.push_back(bodies_[i]);
@@ -4263,12 +4264,12 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             if (!tmp.empty()) sub = std::move(tmp);
         }
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         b = find_body_locked(hBody);
         lk2.unlock();
         if (!b) return MIME_E_NOT_FOUND_;
         std::string pri = "multipart";
-        tt::ScopedLock lk3(b->mu_);
+        tt::SysvScopedLock lk3(b->mu_);
         b->pri_type_ = std::move(pri);
         b->sub_type_ = std::move(sub);
         b->dirty_ = true;
@@ -4280,7 +4281,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI GetBodyOffsets(HANDLE hBody, BODYOFFSETS_ *p) override {
         if (!p || !tt_mem_writable(p, sizeof(BODYOFFSETS_))) return E_INVALIDARG;
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         b = find_body_locked(hBody);
         lk2.unlock();
         if (!b) { (void)tt_poke_zero(p, sizeof(*p)); return MIME_E_NO_DATA_; }
@@ -4320,7 +4321,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     }
     HRESULT WINAPI DeleteBodyProp(HANDLE hBody, LPCSTR pszName) override {
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         b = find_body_locked(hBody);
         lk2.unlock();
         if (!b) return MIME_E_NOT_FOUND_;
@@ -4351,7 +4352,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         }
         const char *want_sub = (dwTxtType == 1 /* TXT_HTML */) ? "html" : "plain";
         BodyHold found;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         for (const auto &b : bodies_) {
             if (b && b->IsContentType("text", want_sub) == S_OK) { found = b; break; }
         }
@@ -4370,7 +4371,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
         if (FAILED(hr)) return hr;
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         b = find_body_locked(bh);
         lk2.unlock();
         if (!b) { DeleteBody(bh, 0); return E_FAIL; }
@@ -4387,13 +4388,13 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
         if (FAILED(hr)) return hr;
         BodyHold b;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         b = find_body_locked(bh);
         lk2.unlock();
         if (!b) { DeleteBody(bh, 0); return E_FAIL; }
         hr = b->SetData(0 /* IET_BINARY */, "application", "octet-stream", riid, pvObject);
         if (FAILED(hr)) { DeleteBody(bh, 0); return hr; }
-        tt::ScopedLock lk3(b->mu_); b->is_attachment_ = true; lk3.unlock();
+        tt::SysvScopedLock lk3(b->mu_); b->is_attachment_ = true; lk3.unlock();
         if (ph) *ph = bh;
         return S_OK;
     }
@@ -4437,11 +4438,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (FAILED(hr)) return hr;
         if (!fpath.empty()) {
             BodyHold b;
-            tt::ScopedLock lk2(mu_); b = find_body_locked(bh); lk2.unlock();
+            tt::SysvScopedLock lk2(mu_); b = find_body_locked(bh); lk2.unlock();
             if (b) {
                 std::string hn = "Content-Disposition";
                 std::string hv = "attachment; filename=\"" + fpath + "\"";
-                tt::ScopedLock lk3(b->mu_);
+                tt::SysvScopedLock lk3(b->mu_);
                 if (!tt::try_vec_grow(b->headers_, b->headers_.size() + 1u)) {
                     lk3.unlock();
                     DeleteBody(bh, 0);
@@ -4467,7 +4468,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
         if (FAILED(hr)) return hr;
         BodyHold b;
-        tt::ScopedLock lk2(mu_); b = find_body_locked(bh); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); b = find_body_locked(bh); lk2.unlock();
         if (!b) { DeleteBody(bh, 0); return E_FAIL; }
         if (pstmURL) {
             hr = b->SetData(0, "application", "octet-stream", IID_IStream_, pstmURL);
@@ -4479,7 +4480,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         std::string cid_name = "Content-ID";
         std::string cid_val = std::string("<") + (cid + 4) + ">";
         {
-            tt::ScopedLock lk3(b->mu_);
+            tt::SysvScopedLock lk3(b->mu_);
             if (!tt::try_vec_grow(b->headers_, b->headers_.size() + 2u)) {
                 lk3.unlock();
                 DeleteBody(bh, 0);
@@ -4504,7 +4505,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (pp) *pp = nullptr;
         std::vector<HANDLE> att;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (bodies_.size() > 1u) {
                 if (!tt::try_vec_grow(att, bodies_.size() - 1u)) return E_OUTOFMEMORY;
                 for (size_t i = 1; i < bodies_.size(); i++) att.push_back(bodies_[i]->handle_);
@@ -4536,9 +4537,9 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         std::vector<std::pair<std::string, std::string>> hdrs;
         bool oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!bodies_.empty() && bodies_[0]) {
-                tt::ScopedLock lk3(bodies_[0]->mu_);
+                tt::SysvScopedLock lk3(bodies_[0]->mu_);
                 if (!tt::try_vec_grow(hdrs, bodies_[0]->headers_.size())) {
                     oom = true;
                 } else {
@@ -4924,7 +4925,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             g_fpath = g_mime ? sat_guest_strdup_w(refs, fpath) : nullptr;
             if (!g_mime || !g_fpath) return E_OUTOFMEMORY;
 
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             read_buf_ = std::move(decoded);
             read_pos_ = 0;
             lk2.unlock();
@@ -4954,7 +4955,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         while (done < cb) {
             size_t n = 0;
             {
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 size_t avail = read_pos_ < read_buf_.size() ? (read_buf_.size() - read_pos_) : 0;
                 n = std::min<size_t>(std::min<size_t>((size_t)cb - done, sizeof(tmp)), avail);
                 if (n > 0) {
@@ -4964,7 +4965,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
             }
             if (!n) break;
             if (!tt_probe_poke_copy((uint8_t *)pv + done, tmp, n)) {
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 if (read_pos_ >= n) read_pos_ -= n;
                 return E_POINTER;
             }
@@ -5547,7 +5548,7 @@ struct PStoreImpl final : IPStore_sat {
         if (!t || !st || !name || !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)))
             return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
-        tt::ScopedLock lk2(g_pstore_mu);
+        tt::SysvScopedLock lk2(g_pstore_mu);
         size_t n = g_pstore_items.erase(k);
         lk2.unlock();
         return n ? S_OK : (HRESULT)0x800C0008; /* PST_E_ITEM_NO_EXISTS */
@@ -5562,7 +5563,7 @@ struct PStoreImpl final : IPStore_sat {
         if (!tt_poke_copy(pcb, &zcb, sizeof zcb) || !tt_poke_copy(ppb, &zpb, sizeof zpb))
             return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
-        tt::ScopedLock lk2(g_pstore_mu);
+        tt::SysvScopedLock lk2(g_pstore_mu);
         auto it = g_pstore_items.find(k);
         if (it == g_pstore_items.end()) { lk2.unlock(); return (HRESULT)0x800C0008; }
         SatFallibleBuf data;
@@ -5590,7 +5591,7 @@ struct PStoreImpl final : IPStore_sat {
         SatFallibleBuf val;
         if (!val.resize(cb)) return E_OUTOFMEMORY;
         if (cb && !tt_probe_peek_copy(val.data(), pb, cb)) return E_INVALIDARG;
-        tt::ScopedLock lk2(g_pstore_mu);
+        tt::SysvScopedLock lk2(g_pstore_mu);
         auto it = g_pstore_items.find(k);
         if (it != g_pstore_items.end()) {
             it->second = std::move(val);
@@ -5608,7 +5609,7 @@ struct PStoreImpl final : IPStore_sat {
         if (!t || !st || !name || !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)))
             return E_INVALIDARG;
         std::string k = pstore_key_str(key, t, st, name);
-        tt::ScopedLock lk2(g_pstore_mu);
+        tt::SysvScopedLock lk2(g_pstore_mu);
         bool exists = g_pstore_items.count(k) != 0;
         lk2.unlock();
         return exists ? S_OK : (HRESULT)0x800C0008;
@@ -5813,14 +5814,14 @@ static NTSTATUS krb_ctx_new(KrbCtxPtr c, void **ctx)
 {
     void *p = c.get();
     {
-        tt::ScopedLock l(g_krb_ctx_lock);
+        tt::SysvScopedLock l(g_krb_ctx_lock);
         if (!tt::try_hash_insert_probe(g_krb_ctxs)) return (NTSTATUS)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
         g_krb_ctxs[p] = std::move(c);
     }
     if (!tt_probe_poke_copy(ctx, &p, sizeof p)) {
         KrbCtxPtr gone;
         {
-            tt::ScopedLock l(g_krb_ctx_lock);
+            tt::SysvScopedLock l(g_krb_ctx_lock);
             auto it = g_krb_ctxs.find(p);
             if (it != g_krb_ctxs.end() && it->second.get() == p) {
                 gone = std::move(it->second);
@@ -5833,7 +5834,7 @@ static NTSTATUS krb_ctx_new(KrbCtxPtr c, void **ctx)
 }
 static KrbCtxPtr krb_ctx_get(void *p, KrbCtxKind k)
 {
-    tt::ScopedLock l(g_krb_ctx_lock);
+    tt::SysvScopedLock l(g_krb_ctx_lock);
     auto it = g_krb_ctxs.find(p);
     return it != g_krb_ctxs.end() && it->second->kind == k ? it->second : nullptr;
 }
@@ -5844,7 +5845,7 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_finish(void **ctx)
     if (!p) return STATUS_SUCCESS;
     {
         KrbCtxPtr gone;   /* (freed after the lock) */
-        tt::ScopedLock l(g_krb_ctx_lock);
+        tt::SysvScopedLock l(g_krb_ctx_lock);
         auto it = g_krb_ctxs.find(p);
         if (it == g_krb_ctxs.end() || it->second->kind != K) return STATUS_INVALID_PARAMETER;
         gone = std::move(it->second);
@@ -5863,7 +5864,7 @@ template <KrbCtxKind K> static WINAPI NTSTATUS krb_sum(void *ctx, ULONG cb, cons
         ULONG n = std::min<ULONG>(cb, sizeof part);
         if (!tt_peek_copy(part, data, n)) return STATUS_INVALID_PARAMETER;
         {
-            tt::ScopedLock l(c->lock);
+            tt::SysvScopedLock l(c->lock);
             if constexpr (K == KRB_CTX_CRC32) c->crc = tt_crc32_update(c->crc, part, n);
             else if (EVP_DigestUpdate(c->md, part, n) != 1) return (NTSTATUS)0xC0000001;
         }
@@ -5885,7 +5886,7 @@ static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
     KrbCtxPtr c = krb_ctx_get(ctx, KRB_CTX_CRC32);
     if (!c || !out) return STATUS_INVALID_PARAMETER;
     uint32_t crc = 0;
-    { tt::ScopedLock l(c->lock); crc = c->crc; }
+    { tt::SysvScopedLock l(c->lock); crc = c->crc; }
     return tt_poke_copy(out, &crc, 4) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
 
@@ -5907,7 +5908,7 @@ static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
     uint8_t digest[16];
     unsigned int len = 16;
     bool ok;
-    { tt::ScopedLock l(c->lock); ok = EVP_DigestFinal_ex(c->md, digest, &len) == 1; }
+    { tt::SysvScopedLock l(c->lock); ok = EVP_DigestFinal_ex(c->md, digest, &len) == 1; }
     if (!ok) return (NTSTATUS)0xC0000001;
     return tt_poke_copy(out, digest, 16) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 }
@@ -5952,7 +5953,7 @@ static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
     EVP_MD_CTX *work = nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         work = c->md_scratch;
         c->md_scratch = nullptr;
         if (work) ok = EVP_MD_CTX_copy_ex(work, c->md) == 1;
@@ -5960,7 +5961,7 @@ static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
     if (!work) {
         work = EVP_MD_CTX_new();
         if (!work) return (NTSTATUS)0xC0000017;
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         ok = EVP_MD_CTX_copy_ex(work, c->md) == 1;
     }
     uint8_t inner_hash[20] = {};
@@ -5973,7 +5974,7 @@ static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
          (EVP_DigestUpdate(work, inner_hash, ilen) == 1) &&
          (EVP_DigestFinal_ex(work, digest, &dlen) == 1);
     if (ok) {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         if (!c->md_scratch) { c->md_scratch = work; work = nullptr; }
     } else {
         ERR_clear_error();
@@ -6018,7 +6019,7 @@ static EVP_CIPHER_CTX *krb_aes_take(KrbCtx *c, bool ecb_mode, bool enc, bool *re
     int dir = enc ? 1 : 0;
     EVP_CIPHER_CTX *ec = nullptr;
     {
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         EVP_CIPHER_CTX *&slot = ecb_mode ? c->aes_ecb[dir] : c->aes_cbc[dir];
         ec = slot;
         slot = nullptr;
@@ -6045,7 +6046,7 @@ static void krb_aes_put(KrbCtx *c, bool ecb_mode, bool enc, EVP_CIPHER_CTX *ec, 
     if (!ec) return;
     if (ok) {
         int dir = enc ? 1 : 0;
-        tt::ScopedLock l(c->lock);
+        tt::SysvScopedLock l(c->lock);
         EVP_CIPHER_CTX *&slot = ecb_mode ? c->aes_ecb[dir] : c->aes_cbc[dir];
         if (!slot) { slot = ec; return; }
     } else {
@@ -6275,7 +6276,7 @@ static std::atomic<size_t> g_ime_state_count{0};
 extern "C" void tt_p4_satellites_window_destroyed(HWND h)
 {
     if (!h || g_ime_state_count.load(std::memory_order_acquire) == 0) return;
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     g_ime_state.erase((uintptr_t)h);
     g_ime_conv_modes.erase((uintptr_t)h);
     g_ime_state_count.store(g_ime_state.size() + g_ime_conv_modes.size(), std::memory_order_release);
@@ -6431,7 +6432,7 @@ static WINAPI BOOL tt_Ctl3dWinIniChange(void) { return TRUE; }
 static WINAPI BOOL tt_Ctl3dRegister(HINSTANCE hInst)
 {
     uintptr_t k = (uintptr_t)hInst;
-    tt::ScopedLock lk2(g_ctl3d_mu);
+    tt::SysvScopedLock lk2(g_ctl3d_mu);
     if (!g_ctl3d_instances.count(k)) {
         if (!tt::try_hash_insert_probe(g_ctl3d_instances)) { lk2.unlock(); return FALSE; }
         g_ctl3d_instances.insert(k);
@@ -6442,7 +6443,7 @@ static WINAPI BOOL tt_Ctl3dRegister(HINSTANCE hInst)
 
 static WINAPI BOOL tt_Ctl3dUnregister(HINSTANCE hInst)
 {
-    tt::ScopedLock lk2(g_ctl3d_mu);
+    tt::SysvScopedLock lk2(g_ctl3d_mu);
     g_ctl3d_instances.erase((uintptr_t)hInst);
     g_ctl3d_autosub.erase((uintptr_t)hInst);
     g_ctl3d_styles.erase((uintptr_t)hInst);
@@ -6455,7 +6456,7 @@ static WINAPI BOOL tt_Ctl3dAutoSubclassEx(HINSTANCE hInst, DWORD dwFlags)
 {
     (void)dwFlags;
     uintptr_t k = (uintptr_t)hInst;
-    tt::ScopedLock lk2(g_ctl3d_mu);
+    tt::SysvScopedLock lk2(g_ctl3d_mu);
     bool add_inst = !g_ctl3d_instances.count(k);
     bool add_auto = !g_ctl3d_autosub.count(k);
     size_t need = 0, need2 = 0;
@@ -6485,7 +6486,7 @@ static WINAPI BOOL tt_Ctl3dIsAutoSubclass(void)
 
 static WINAPI BOOL tt_Ctl3dUnAutoSubclass(void)
 {
-    tt::ScopedLock lk2(g_ctl3d_mu);
+    tt::SysvScopedLock lk2(g_ctl3d_mu);
     g_ctl3d_autosub.clear();
     g_ctl3d_auto_global = false;
     lk2.unlock();
@@ -6497,7 +6498,7 @@ static WINAPI BOOL tt_Ctl3dSubclassDlgEx(HWND hwndDlg, DWORD grbit)
     (void)grbit;
     if (!hwndDlg) return FALSE;
     uintptr_t k = (uintptr_t)hwndDlg;
-    tt::ScopedLock lk2(g_ctl3d_mu);
+    tt::SysvScopedLock lk2(g_ctl3d_mu);
     if (!g_ctl3d_controls.count(k)) {
         if (!tt::try_hash_insert_probe(g_ctl3d_controls)) { lk2.unlock(); return FALSE; }
         g_ctl3d_controls.insert(k);
@@ -6513,7 +6514,7 @@ static WINAPI BOOL tt_Ctl3dSubclassCtlEx(HWND hwnd, int ct)
     (void)ct;
     if (!hwnd) return FALSE;
     uintptr_t k = (uintptr_t)hwnd;
-    tt::ScopedLock lk2(g_ctl3d_mu);
+    tt::SysvScopedLock lk2(g_ctl3d_mu);
     if (!g_ctl3d_controls.count(k)) {
         if (!tt::try_hash_insert_probe(g_ctl3d_controls)) { lk2.unlock(); return FALSE; }
         g_ctl3d_controls.insert(k);
@@ -6561,7 +6562,7 @@ static WINAPI WORD tt_Ctl3dSetStyle(HANDLE hinst, LPSTR lpszName, WORD grbit)
         size_t n = 0;
         if (!tt_safe_cstrnlen(lpszName, SIZE_MAX, &n)) return 0;
     }
-    tt::ScopedLock lk(g_ctl3d_mu);
+    tt::SysvScopedLock lk(g_ctl3d_mu);
     uintptr_t k = (uintptr_t)hinst;
     auto it = g_ctl3d_styles.find(k);
     if (it != g_ctl3d_styles.end()) {
@@ -6963,13 +6964,13 @@ static WINAPI DWORD tt_CAPI_REGISTER(DWORD msgBufSize, DWORD maxConn, DWORD maxB
         if (!tt_probe_poke_copy(pApplID, &zero, sizeof(zero))) return 0x1004;
         return CAPI_ERR_NOT_INST;
     }
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     if (!tt::try_hash_insert_probe(g_capi_apps)) return 0x1008;
     DWORD id = g_next_capi_app++;
     g_capi_apps.insert(id);
     lk2.unlock();
     if (!tt_probe_poke_copy(pApplID, &id, sizeof(id))) {
-        tt::ScopedLock lk3(g_misc_mu);
+        tt::SysvScopedLock lk3(g_misc_mu);
         g_capi_apps.erase(id);
         return 0x1004;
     }
@@ -6978,7 +6979,7 @@ static WINAPI DWORD tt_CAPI_REGISTER(DWORD msgBufSize, DWORD maxConn, DWORD maxB
 
 static WINAPI DWORD tt_CAPI_RELEASE(DWORD applID)
 {
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     bool ok = g_capi_apps.erase(applID) > 0;
     lk2.unlock();
     return ok ? CAPI_NO_ERROR : CAPI_ERR_ILL_APP;
@@ -7121,7 +7122,7 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     std::vector<uint8_t> snap;
     bool has_saved = false;
     {
-        tt::ScopedLock lk2(g_misc_mu);
+        tt::SysvScopedLock lk2(g_misc_mu);
         auto it = g_serial_cfg.find(key);
         if (it != g_serial_cfg.end()) {
             if (!tt::try_vec_grow(snap, it->second.size())) return ERROR_NOT_ENOUGH_MEMORY;
@@ -7165,7 +7166,7 @@ static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
     if (!tt::try_vec_grow(data, dwSize)) return ERROR_NOT_ENOUGH_MEMORY;
     data.resize(dwSize);
     if (!tt_peek_copy(data.data(), lpCC, dwSize)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     auto it = g_serial_cfg.find(key);
     if (it != g_serial_cfg.end()) {
         it->second = std::move(data);
@@ -7537,7 +7538,7 @@ static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerNa
         if (!tt::try_vec_grow(mi->names, 1)) { delete mi; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         mi->names.push_back(u"Local Port");
     }
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     if (!tt::try_hash_insert_probe(g_ntprint_handles)) {
         lk2.unlock();
         delete mi;
@@ -7568,7 +7569,7 @@ static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR p
         return FALSE;
     }
     std::u16string nm;
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     if (!g_ntprint_handles.count(mi)) {
         lk2.unlock();
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -7687,7 +7688,7 @@ static WINAPI NTSTATUS tt_CDRegisterCSystem(const CRYPTO_SYSTEM_ *pCSys)
     if (!node) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     CRYPTO_SYSTEM_ *raw = node.get();
     ULONG etype = raw->EncryptionType;
-    tt::ScopedLock l(g_krb_ctx_lock);
+    tt::SysvScopedLock l(g_krb_ctx_lock);
     bool exists = g_krb_reg_csys.find(etype) != g_krb_reg_csys.end();
     if (!tt::try_vec_grow(g_krb_csys_store, g_krb_csys_store.size() + 1) ||
         (!exists && !tt::try_hash_insert_probe(g_krb_reg_csys)))
@@ -7705,7 +7706,7 @@ static WINAPI NTSTATUS tt_CDRegisterCheckSum(const CHECKSUM_FUNCTION_ *pCSum)
     if (!node) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     CHECKSUM_FUNCTION_ *raw = node.get();
     ULONG ctype = raw->CheckSumType;
-    tt::ScopedLock l(g_krb_ctx_lock);
+    tt::SysvScopedLock l(g_krb_ctx_lock);
     bool exists = g_krb_reg_csum.find(ctype) != g_krb_reg_csum.end();
     if (!tt::try_vec_grow(g_krb_csum_store, g_krb_csum_store.size() + 1) ||
         (!exists && !tt::try_hash_insert_probe(g_krb_reg_csum)))
@@ -7723,7 +7724,7 @@ static WINAPI NTSTATUS tt_CDRegisterRng(const RANDOM_NUMBER_GENERATOR_ *pRng)
     if (!node) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
     RANDOM_NUMBER_GENERATOR_ *raw = node.get();
     ULONG rtype = raw->Type;
-    tt::ScopedLock l(g_krb_ctx_lock);
+    tt::SysvScopedLock l(g_krb_ctx_lock);
     bool exists = g_krb_reg_rng.find(rtype) != g_krb_reg_rng.end();
     if (!tt::try_vec_grow(g_krb_rng_store, g_krb_rng_store.size() + 1) ||
         (!exists && !tt::try_hash_insert_probe(g_krb_reg_rng)))
@@ -7739,7 +7740,7 @@ static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
     ULONG cap = *pCount;
     std::vector<ULONG> types = { 18u, 17u, 23u };
     {
-        tt::ScopedLock l(g_krb_ctx_lock);
+        tt::SysvScopedLock l(g_krb_ctx_lock);
         size_t need = 0;
         if (__builtin_add_overflow(types.size(), g_krb_reg_csys.size(), &need) ||
             !tt::try_vec_grow(types, need))
@@ -7771,7 +7772,7 @@ static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
     ULONG cap = *pCount;
     std::vector<ULONG> types = { 16u, 15u, 7u, 1u };
     {
-        tt::ScopedLock l(g_krb_ctx_lock);
+        tt::SysvScopedLock l(g_krb_ctx_lock);
         size_t need = 0;
         if (__builtin_add_overflow(types.size(), g_krb_reg_csum.size(), &need) ||
             !tt::try_vec_grow(types, need))
@@ -7814,7 +7815,7 @@ static WINAPI NTSTATUS tt_CDFindCommonCSystem(ULONG ClientCount, const ULONG *Cl
         size_t n = std::min<size_t>((size_t)ClientCount - off, sizeof(chunk) / sizeof(chunk[0]));
         if (!tt_probe_peek_copy(chunk, ClientEtypes + off, n * sizeof(ULONG)))
             return STATUS_INVALID_PARAMETER;
-        tt::ScopedLock l(g_krb_ctx_lock);
+        tt::SysvScopedLock l(g_krb_ctx_lock);
         for (size_t i = 0; i < n; i++) {
             if (krb_find_csys_locked(chunk[i])) {
                 found = chunk[i];
@@ -7857,7 +7858,7 @@ static WINAPI NTSTATUS tt_CDFindCommonCSystemWithKey(ULONG ClientCount, const UL
         size_t n = std::min<size_t>((size_t)ClientCount - off, sizeof(chunk) / sizeof(chunk[0]));
         if (!tt_probe_peek_copy(chunk, ClientEtypes + off, n * sizeof(ULONG)))
             return STATUS_INVALID_PARAMETER;
-        tt::ScopedLock l(g_krb_ctx_lock);
+        tt::SysvScopedLock l(g_krb_ctx_lock);
         for (size_t i = 0; i < n; i++) {
             ULONG et = chunk[i];
             if (krb_find_csys_locked(et) && std::binary_search(k.begin(), k.end(), et)) {
@@ -7889,7 +7890,7 @@ static WINAPI NTSTATUS tt_CDGenerateRandomBits(BYTE *pbBuffer, ULONG cbBuffer)
 static WINAPI BOOL tt_WINNLS32EnableIME(HWND hWnd, BOOL fEnable)
 {
     uintptr_t k = (uintptr_t)hWnd;
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     auto it = g_ime_state.find(k);
     BOOL prev = FALSE;
     if (it != g_ime_state.end()) {
@@ -7905,7 +7906,7 @@ static WINAPI BOOL tt_WINNLS32EnableIME(HWND hWnd, BOOL fEnable)
 
 static WINAPI BOOL tt_WINNLS32GetEnableStatus(HWND hWnd)
 {
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     BOOL cur = g_ime_state.count((uintptr_t)hWnd) ? g_ime_state[(uintptr_t)hWnd] : FALSE;
     lk2.unlock();
     return cur;
@@ -7939,7 +7940,7 @@ static WINAPI BOOL tt_IMP32GetIME(HWND hWnd, IMEPROA_ *lpImePro)
     }
     IMEPROA_ tmp;
     {
-        tt::ScopedLock lk(g_misc_mu);
+        tt::SysvScopedLock lk(g_misc_mu);
         if (g_ime_profile_set) tmp = g_ime_profile;
         else winnls32_fill_default_profile(hWnd, &tmp);
     }
@@ -7956,7 +7957,7 @@ static WINAPI BOOL tt_IMP32QueryIME(IMEPROA_ *lpImePro)
     }
     IMEPROA_ tmp;
     {
-        tt::ScopedLock lk(g_misc_mu);
+        tt::SysvScopedLock lk(g_misc_mu);
         if (g_ime_profile_set) tmp = g_ime_profile;
         else winnls32_fill_default_profile(nullptr, &tmp);
     }
@@ -7972,7 +7973,7 @@ static WINAPI BOOL tt_IMP32SetIME(HWND hWnd, const IMEPROA_ *lpImePro)
         return FALSE;
     }
     copy.hWnd = hWnd;
-    tt::ScopedLock lk(g_misc_mu);
+    tt::SysvScopedLock lk(g_misc_mu);
     g_ime_profile = copy;
     g_ime_profile_set = true;
     return TRUE;
@@ -8009,7 +8010,7 @@ static WINAPI LRESULT tt_IME32SendIMEMessageEx(HWND hWnd, LPARAM lParam)
         break;
     case 0x0010u: /* IME_SETCONVERSIONMODE */ {
         uintptr_t k = (uintptr_t)hWnd;
-        tt::ScopedLock lk(g_misc_mu);
+        tt::SysvScopedLock lk(g_misc_mu);
         auto it = g_ime_conv_modes.find(k);
         DWORD prev = 0u;
         if (it != g_ime_conv_modes.end()) {
@@ -8023,7 +8024,7 @@ static WINAPI LRESULT tt_IME32SendIMEMessageEx(HWND hWnd, LPARAM lParam)
         break;
     }
     case 0x0011u: /* IME_GETCONVERSIONMODE */ {
-        tt::ScopedLock lk(g_misc_mu);
+        tt::SysvScopedLock lk(g_misc_mu);
         ret = (LRESULT)(g_ime_conv_modes.count((uintptr_t)hWnd) ? g_ime_conv_modes[(uintptr_t)hWnd] : 0u);
         break;
     }
@@ -8045,7 +8046,7 @@ static WINAPI LRESULT tt_IME32SendIMEMessageEx(HWND hWnd, LPARAM lParam)
 
 extern "C" bool tt_rtutils_trace_query(DWORD dwTraceID, DWORD *outFlags)
 {
-    tt::ScopedLock lk(g_misc_mu);
+    tt::SysvScopedLock lk(g_misc_mu);
     auto it = g_trace_clients.find(dwTraceID);
     if (it == g_trace_clients.end()) return false;
     if (outFlags) *outFlags = it->second.flags;
@@ -8057,7 +8058,7 @@ static WINAPI DWORD tt_TraceRegisterExW(LPCWSTR lpszCallerName, DWORD dwFlags)
     if (!lpszCallerName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
     std::string nm = w2a(lpszCallerName);
     if (nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     if (!tt::try_hash_insert_probe(g_trace_clients)) {
         lk2.unlock();
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -8078,7 +8079,7 @@ static WINAPI DWORD tt_TraceRegisterExA(LPCSTR lpszCallerName, DWORD dwFlags)
 
 static WINAPI DWORD tt_TraceDeregisterW(DWORD dwTraceID)
 {
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     size_t erased = g_trace_clients.erase(dwTraceID);
     lk2.unlock();
     if (!erased) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ERROR_INVALID_PARAMETER; }
@@ -8103,7 +8104,7 @@ static WINAPI DWORD tt_TracePutsExW(DWORD dwTraceID, DWORD dwTracingFlags, LPCWS
 {
     (void)dwTracingFlags;
     if (lpszString && !tt_safe_cwcsnlen(lpszString, SIZE_MAX / sizeof(WCHAR), NULL)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     bool ok = g_trace_clients.count(dwTraceID) != 0;
     lk2.unlock();
     return ok ? 0u : ERROR_INVALID_PARAMETER;
@@ -8113,7 +8114,7 @@ static WINAPI DWORD tt_TracePutsExA(DWORD dwTraceID, DWORD dwTracingFlags, LPCST
 {
     (void)dwTracingFlags;
     if (lpszString && !tt_safe_cstrnlen(lpszString, SIZE_MAX, NULL)) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock lk2(g_misc_mu);
+    tt::SysvScopedLock lk2(g_misc_mu);
     bool ok = g_trace_clients.count(dwTraceID) != 0;
     lk2.unlock();
     return ok ? 0u : ERROR_INVALID_PARAMETER;
@@ -8335,7 +8336,7 @@ static WINAPI DWORD wia_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
         void *h = nullptr;
         auto set_ev = (BOOL (WINAPI *)(HANDLE))P4_CACHED_BUILTIN("kernel32", "SetEvent");
         {
-            tt::ScopedLock l(g_wia_svc_mu);
+            tt::SysvScopedLock l(g_wia_svc_mu);
             g_wia_stop_requested = true;
             g_wia_svc_state = 3 /* SERVICE_STOP_PENDING */;
             h = g_wia_svc_status;
@@ -8348,7 +8349,7 @@ static WINAPI DWORD wia_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
         void *h = nullptr;
         DWORD state = 1;
         {
-            tt::ScopedLock l(g_wia_svc_mu);
+            tt::SysvScopedLock l(g_wia_svc_mu);
             h = g_wia_svc_status;
             state = g_wia_svc_state;
         }
@@ -8376,7 +8377,7 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
         name = (const WCHAR *)name_buf.c_str();
     }
     {
-        tt::ScopedLock l(g_wia_svc_mu);
+        tt::SysvScopedLock l(g_wia_svc_mu);
         g_wia_stop_requested = false;
         g_wia_stop_event = nullptr;
     }
@@ -8392,7 +8393,7 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
     if (!ev) {
         DWORD err = tt_get_last_error();
         {
-            tt::ScopedLock l(g_wia_svc_mu);
+            tt::SysvScopedLock l(g_wia_svc_mu);
             g_wia_svc_state = 1 /* SERVICE_STOPPED */;
             g_wia_svc_status = nullptr;
         }
@@ -8402,7 +8403,7 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
 
     bool stop_now = false;
     {
-        tt::ScopedLock l(g_wia_svc_mu);
+        tt::SysvScopedLock l(g_wia_svc_mu);
         g_wia_svc_status = h;
         g_wia_stop_event = ev;
         stop_now = g_wia_stop_requested;
@@ -8426,7 +8427,7 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
             if (cf2) { co_reg(&CLSID_WiaDevMgr2_, cf2, 4 /* CLSCTX_LOCAL_SERVER */, 1 /* REGCLS_MULTIPLEUSE */, &cookie2); cf2->Release(); }
         }
         {
-            tt::ScopedLock l(g_wia_svc_mu);
+            tt::SysvScopedLock l(g_wia_svc_mu);
             stop_now = g_wia_stop_requested;
             if (!stop_now) g_wia_svc_state = 4 /* SERVICE_RUNNING */;
         }
@@ -8437,7 +8438,7 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
     }
 
     {
-        tt::ScopedLock l(g_wia_svc_mu);
+        tt::SysvScopedLock l(g_wia_svc_mu);
         g_wia_stop_event = nullptr;
     }
     if (co_rev) {
@@ -8447,7 +8448,7 @@ static WINAPI void tt_wiaservc_ServiceMain(DWORD argc, LPWSTR *argv)
     if (com_inited && co_uninit) co_uninit();
     if (close_h) close_h(ev);
     {
-        tt::ScopedLock l(g_wia_svc_mu);
+        tt::SysvScopedLock l(g_wia_svc_mu);
         g_wia_svc_state = 1 /* SERVICE_STOPPED */;
         g_wia_svc_status = nullptr;
     }
@@ -8462,18 +8463,18 @@ static WINAPI void tt_srvsvc_ServiceMain(DWORD argc, LPWSTR *argv)
 static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, uint32_t DG, uint16_t DAT, uint16_t MSG, void *pData)
 {
     if (!pOrigin || !tt_mem_readable(pOrigin, sizeof(TW_IDENTITY_))) {
-        tt::ScopedLock lk2(g_twain_mu);
+        tt::SysvScopedLock lk2(g_twain_mu);
         g_twain_cc = 9; /* TWCC_BADVALUE */
         lk2.unlock();
         return 1; /* TWRC_FAILURE */
     }
     if (pDest != nullptr && !tt_mem_readable(pDest, sizeof(TW_IDENTITY_))) {
-        tt::ScopedLock lk2(g_twain_mu);
+        tt::SysvScopedLock lk2(g_twain_mu);
         g_twain_cc = 9;
         lk2.unlock();
         return 1;
     }
-    tt::ScopedLock lk2(g_twain_mu);
+    tt::SysvScopedLock lk2(g_twain_mu);
     uint16_t rc = 1; /* TWRC_FAILURE */
     if (pDest != nullptr) {
         g_twain_cc = 3; /* TWCC_NODS */
@@ -9050,7 +9051,7 @@ static WINAPI HANDLE tt_DevObjCreateDeviceInfoList(const GUID *ClassGuid, HWND h
             return INVALID_HANDLE_VALUE;
         }
     }
-    tt::ScopedLock l(tt_w21_sat::g_devobj_lock);
+    tt::SysvScopedLock l(tt_w21_sat::g_devobj_lock);
     if (!tt::try_vec_grow(tt_w21_sat::g_devobj_handles, tt_w21_sat::g_devobj_handles.size() + 1u)) {
         tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return INVALID_HANDLE_VALUE;
@@ -9067,7 +9068,7 @@ static WINAPI BOOL tt_DevObjDestroyDeviceInfoList(HANDLE DeviceInfoList)
         tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
         return FALSE;
     }
-    tt::ScopedLock l(tt_w21_sat::g_devobj_lock);
+    tt::SysvScopedLock l(tt_w21_sat::g_devobj_lock);
     for (auto it = tt_w21_sat::g_devobj_handles.begin(); it != tt_w21_sat::g_devobj_handles.end(); ++it) {
         if (*it == (uintptr_t)DeviceInfoList) {
             tt_w21_sat::g_devobj_handles.erase(it);

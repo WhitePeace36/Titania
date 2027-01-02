@@ -101,6 +101,7 @@ static bool p2m_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 #include "util/dib.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
+#include "util/sysv_lock.h"
 #include "wic.h"
 
 extern HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);
@@ -1133,7 +1134,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
             if (!tt_poke_copy(pp, &null_w, sizeof(null_w))) return E_POINTER;
             tt::TryBuf hdrs;
             {
-                tt::ScopedLock lk2(o_->mu_);
+                tt::SysvScopedLock lk2(o_->mu_);
                 if (!o_->extra_headers_.empty() &&
                     !hdrs.append(o_->extra_headers_.c_str(), (o_->extra_headers_.size() + 1) * sizeof(char16_t)))
                     return E_OUTOFMEMORY;
@@ -1153,7 +1154,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         {
             tt::TryBuf hdrs;
             {
-                tt::ScopedLock lk2(o_->mu_);
+                tt::SysvScopedLock lk2(o_->mu_);
                 o_->http_status_ = dwResponseCode;
                 if (pp && !o_->extra_headers_.empty() &&
                     !hdrs.append(o_->extra_headers_.c_str(), (o_->extra_headers_.size() + 1) * sizeof(char16_t)))
@@ -1304,7 +1305,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         if (!p || !probe_com_obj(p, 14)) return;
         { tt::AppCall app; p->AddRef(); }
         IInternetProtocolEx_m *drop = nullptr;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (!detaching_ && !proto_) proto_ = p;
         else drop = p;
         lk2.unlock();
@@ -1313,7 +1314,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
     IInternetProtocolEx_m *detach_proto_host()
     {
         IInternetProtocolEx_m *old = nullptr;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         detaching_ = true;
         readers_.wait_out(&cv_, &mu_);
         old = proto_;
@@ -1352,7 +1353,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
     {
         PROTOCOLDATA_m snap = {};
         bool ok = pd && tt_peek_copy(&snap, pd, sizeof(snap));
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         switch_pd_ = ok ? snap : PROTOCOLDATA_m{};
         has_switch_ = true;
         pthread_cond_broadcast(&cv_);
@@ -1385,7 +1386,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         ReadGuard *rg = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (proto_ && !detaching_) {
                 rg = new (std::nothrow) ReadGuard{ this, tt_current()->tid };
                 if (!rg) {
@@ -1415,7 +1416,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
                     ULONG got = sc->got;
                     if (got > sizeof(sc->buf)) got = sizeof(sc->buf);
                     if (got > 0) {
-                        tt::ScopedLock lk3(mu_);
+                        tt::SysvScopedLock lk3(mu_);
                         if (!body_.append(sc->buf, got)) oom = true;
                         lk3.unlock();
                         if (oom) break;
@@ -1429,7 +1430,7 @@ struct MonProtSink final : IInternetProtocolSink_m {
         {
             tt::NoStop ns;
             {
-                tt::ScopedLock lk3(mu_);
+                tt::SysvScopedLock lk3(mu_);
                 readers_.leave(rg->tid);
                 if (readers_.idle() && detaching_) pthread_cond_broadcast(&cv_);
                 rd_u.end();
@@ -2172,7 +2173,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
 
     bool is_uninitialized()
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool uninit = (!url_loaded_ && ready_state_ == u"uninitialized" && !is_fragment_ && !is_detached_);
         lk2.unlock();
         return uninit;
@@ -2233,12 +2234,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             std::u16string s;
             if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-            tt::ScopedLock lk2(o_->mu_); o_->dir_ = std::move(s); lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); o_->dir_ = std::move(s); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI get_dir(BSTR *p) override
         {
-            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->dir_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); std::u16string s = o_->dir_; lk2.unlock();
             return tt_mshtml::mshtml_alloc_bstr_opt(s, !s.empty(), p);
         }
         HRESULT WINAPI put_oncontextmenu(VARIANT) override { return S_OK; }
@@ -2276,12 +2277,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             std::u16string s;
             if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-            tt::ScopedLock lk2(o_->mu_); o_->base_url_ = std::move(s); lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); o_->base_url_ = std::move(s); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI get_baseUrl(BSTR *p) override
         {
-            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->base_url_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); std::u16string s = o_->base_url_; lk2.unlock();
             return alloc_bstr_out(s, p);
         }
         HRESULT WINAPI get_childNodes(IDispatch **p) override
@@ -2378,7 +2379,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 o_->ensure_about_blank_moniker();
                 o_->ingest_html(html, false);
             }
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             o_->url_loaded_ = true;
             o_->ready_state_ = u"loading";
             lk2.unlock();
@@ -2396,7 +2397,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             *utf8 = tt_mshtml::tt_mshtml_encode_html(o_->serialize_html());
             HRESULT hr = tt_istream_write_exact(pStm, utf8->data(), utf8->size(), nullptr, E_FAIL);
             if (ok_hr(hr) && fClearDirty) {
-                tt::ScopedLock lk2(o_->mu_); o_->dirty_ = false; lk2.unlock();
+                tt::SysvScopedLock lk2(o_->mu_); o_->dirty_ = false; lk2.unlock();
             }
             return hr;
         }
@@ -2408,7 +2409,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI InitNew() override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             o_->url_ = u"about:blank";
             o_->url_loaded_ = true;
             o_->title_.clear();
@@ -2447,7 +2448,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (pibc && !probe_com_obj(pibc, 11)) return E_INVALIDARG;
             UnwindHostPinM pin(&o_->host_bridge_);
             if (pibc) {
-                tt::ScopedLock lk2(o_->mu_);
+                tt::SysvScopedLock lk2(o_->mu_);
                 bool need_cs = !o_->client_site_;
                 lk2.unlock();
                 if (need_cs) {
@@ -2460,7 +2461,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         { tt::AppCall app; gop_hr = pibc->GetObjectParam(gparam, &cs_unk); }
                         if (ok_hr(gop_hr) && cs_unk && probe_com_obj(cs_unk)) {
                             auto cs_ref = make_com_ref(cs_unk, false);
-                            tt::ScopedLock lk3(o_->mu_);
+                            tt::SysvScopedLock lk3(o_->mu_);
                             if (!o_->client_site_) o_->client_site_ = std::move(cs_ref);
                             lk3.unlock();
                         }
@@ -2569,7 +2570,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                             bool do_sw = false, is_done = false;
                                             PROTOCOLDATA_m pd{};
                                             {
-                                                tt::ScopedLock lk(sink->mu_);
+                                                tt::SysvScopedLock lk(sink->mu_);
                                                 while (!sink->has_switch_ && !sink->done_ && !tt_process_only_exiter()) {
                                                     if (!tt_cond_wait_look(&sink->cv_, &sink->mu_, dl_ns)) break;
                                                 }
@@ -2587,7 +2588,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     sink->detach_proto();
                                     tt::TryBuf body_snap;
                                     {
-                                        tt::ScopedLock lk2(sink->mu_);
+                                        tt::SysvScopedLock lk2(sink->mu_);
                                         body_snap.swap(sink->body_);
                                     }
                                     bool body_oom = false;
@@ -2627,7 +2628,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 }
             }
             std::shared_ptr<ttcom::IMoniker> old;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             old = std::move(o_->cur_moniker_);
             o_->cur_moniker_ = std::move(st->next);
             if (!st->new_url.empty()) {
@@ -2643,7 +2644,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (loaded_xmlview) {
                 o_->ingest_html(utf8_to_u16(reinterpret_cast<const uint8_t *>(st->rendered_utf8.data()), st->rendered_utf8.size()), false);
                 std::string().swap(st->rendered_utf8);
-                tt::ScopedLock lk3(o_->mu_);
+                tt::SysvScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"loading";
                 lk3.unlock();
             }
@@ -2657,7 +2658,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!zero_out(ppimkName)) return E_POINTER;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             auto keep = o_->cur_moniker_;
             lk2.unlock();
             if (!keep) return E_UNEXPECTED_m;
@@ -2684,7 +2685,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             auto next = make_com_ref(pClientSite, true);
             std::shared_ptr<tt::IUnknown> old;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             old = std::move(o_->client_site_);
             o_->client_site_ = std::move(next);
             lk2.unlock();
@@ -2697,7 +2698,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!zero_out(ppClientSite)) return E_POINTER;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             auto keep = o_->client_site_;
             lk2.unlock();
             if (keep) {
@@ -2716,7 +2717,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             std::u16string a, b;
             if (app && !read_wstr(app, a)) return E_INVALIDARG;
             if (obj && !read_wstr(obj, b)) return E_INVALIDARG;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             o_->host_app_ = std::move(a);
             o_->host_obj_ = std::move(b);
             lk2.unlock();
@@ -2729,7 +2730,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             tt::IUnknown *csp = nullptr;
             {
                 std::shared_ptr<tt::IUnknown> cs;
-                tt::ScopedLock lk2(o_->mu_);
+                tt::SysvScopedLock lk2(o_->mu_);
                 cs = o_->client_site_;
                 lk2.unlock();
                 csp = pin_sp(refs, cs);
@@ -2885,7 +2886,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             if (!pguidCmdGroup) {
                 if (nCmdID == 22 /* OLECMDID_REFRESH */) {
-                    tt::ScopedLock lk2(o_->mu_); o_->nav_refresh_ = true; lk2.unlock();
+                    tt::SysvScopedLock lk2(o_->mu_); o_->nav_refresh_ = true; lk2.unlock();
                     tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_);
                     return S_OK;
                 }
@@ -2902,7 +2903,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 static constexpr GUID CGID_MSHTML_l = { 0xDE4BA900, 0x59CA, 0x11CF, { 0x95,0x92,0x44,0x45,0x53,0x54,0x00,0x00 } };
                 if (cg == CGID_MSHTML_l) {
                     if (nCmdID == 2127 /* IDM_EDITMODE */) {
-                        tt::ScopedLock lk2(o_->mu_);
+                        tt::SysvScopedLock lk2(o_->mu_);
                         bool was_on = tt_u16_ascii_ieq(o_->design_mode_, "On");
                         o_->design_mode_ = u"On";
                         lk2.unlock();
@@ -2917,12 +2918,12 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         if (pvaIn && tt_mem_readable(pvaIn, sizeof(VARIANT)) && pvaIn->vt == VT_BSTR && pvaIn->bstrVal) {
                             std::u16string fn;
                             if (read_wstr(pvaIn->bstrVal, fn)) {
-                                tt::ScopedLock lk2(o_->mu_); o_->edit_fontname_ = std::move(fn); lk2.unlock();
+                                tt::SysvScopedLock lk2(o_->mu_); o_->edit_fontname_ = std::move(fn); lk2.unlock();
                                 changed = true;
                             }
                         }
                         if (pvaOut) {
-                            tt::ScopedLock lk2(o_->mu_); std::u16string fn = o_->edit_fontname_; lk2.unlock();
+                            tt::SysvScopedLock lk2(o_->mu_); std::u16string fn = o_->edit_fontname_; lk2.unlock();
                             pvaOut->vt = VT_BSTR;
                             pvaOut->bstrVal = tt_alloc_bstr(fn);
                         }
@@ -2930,7 +2931,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         return S_OK;
                     }
                     if (nCmdID == 57 /* IDM_JUSTIFYCENTER */ || nCmdID == 59 /* IDM_JUSTIFYLEFT */ || nCmdID == 60 /* IDM_JUSTIFYRIGHT */) {
-                        tt::ScopedLock lk2(o_->mu_); o_->edit_justify_ = nCmdID; lk2.unlock();
+                        tt::SysvScopedLock lk2(o_->mu_); o_->edit_justify_ = nCmdID; lk2.unlock();
                         if (o_->doc_ext_) o_->doc_ext_->post_update_ui();
                         return S_OK;
                     }
@@ -3304,7 +3305,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             UnwindHostPinM pin(&o_->host_bridge_);
             auto next = make_com_ref(pUnkSite, true);
             std::shared_ptr<tt::IUnknown> old;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             old = std::move(o_->site_);
             o_->site_ = std::move(next);
             lk2.unlock();
@@ -3316,7 +3317,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppvSite, &giid, &err)) return err;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             auto keep = o_->site_;
             lk2.unlock();
             if (!keep) return E_FAIL;
@@ -3367,7 +3368,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         std::u16string u;
                         if (!tt::try_str_reserve(u, len)) return E_OUTOFMEMORY;
                         u.assign((const char16_t *)raw->data(), len);
-                        tt::ScopedLock lk2(o_->mu_); o_->url_ = std::move(u); lk2.unlock();
+                        tt::SysvScopedLock lk2(o_->mu_); o_->url_ = std::move(u); lk2.unlock();
                     }
                 }
             }
@@ -3386,7 +3387,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 tt::Box<std::u16string> u_box;
                 if (!u_box) return E_OUTOFMEMORY;
                 {
-                    tt::ScopedLock lk2(o_->mu_);
+                    tt::SysvScopedLock lk2(o_->mu_);
                     if (!tt::try_str_reserve(*u_box, o_->url_.size())) return E_OUTOFMEMORY;
                     *u_box = o_->url_;
                 }
@@ -3552,11 +3553,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             auto sink = make_com_ref(static_cast<IDispatch *>(disp), false);
             bool takes_ev = (conn_iid_ == DIID_HTMLDocumentEvents2_m);
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
             lk2.unlock();
             if (pdwCookie && !p2m_poke(pdwCookie, cookie)) return E_POINTER;
-            tt::ScopedLock lk3(o_->mu_);
+            tt::SysvScopedLock lk3(o_->mu_);
             if (!tt::try_vec_grow(o_->event_sinks_, o_->event_sinks_.size() + 1)) {
                 lk3.unlock();
                 if (pdwCookie) (void)p2m_poke(pdwCookie, (DWORD)0);
@@ -3569,7 +3570,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
         {
             std::shared_ptr<IDispatch> dropped;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             for (size_t i = 0; i < o_->event_sinks_.size(); i++) {
                 if (o_->event_sinks_[i].cookie == dwCookie) {
                     dropped = std::move(o_->event_sinks_[i].sink);
@@ -3584,7 +3585,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (!tt::try_vec_grow(snap, o_->event_sinks_.size())) {
                 lk2.unlock();
                 return E_OUTOFMEMORY;
@@ -3662,11 +3663,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
             }
             auto sink = make_com_ref(static_cast<IPropertyNotifySink_m *>(pns), false);
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             DWORD cookie = ++o_->next_sink_cookie_;
             lk2.unlock();
             if (pdwCookie && !p2m_poke(pdwCookie, cookie)) return E_POINTER;
-            tt::ScopedLock lk3(o_->mu_);
+            tt::SysvScopedLock lk3(o_->mu_);
             if (!tt::try_vec_grow(o_->prop_sinks_, o_->prop_sinks_.size() + 1)) {
                 lk3.unlock();
                 if (pdwCookie) (void)p2m_poke(pdwCookie, (DWORD)0);
@@ -3679,7 +3680,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
         {
             std::shared_ptr<IPropertyNotifySink_m> dropped;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             for (size_t i = 0; i < o_->prop_sinks_.size(); i++) {
                 if (o_->prop_sinks_[i].first == dwCookie) {
                     dropped = std::move(o_->prop_sinks_[i].second);
@@ -3694,7 +3695,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!tt_probe_out_ptr(ppEnum)) return E_POINTER;
             std::vector<std::pair<DWORD, std::shared_ptr<tt::IUnknown>>> snap;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (!tt::try_vec_grow(snap, o_->prop_sinks_.size())) {
                 lk2.unlock();
                 return E_OUTOFMEMORY;
@@ -3756,7 +3757,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         void host_release_inner() override { o_->inner_release(); }
         std::u16string host_get_url() override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             std::u16string u = o_->url_loaded_ ? o_->url_ : std::u16string();
             lk2.unlock();
             return u;
@@ -3764,7 +3765,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         void host_set_url(const std::u16string &url) override
         {
             auto parsed = tt_mshtml::tt_mshtml_parse_url(url);
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             o_->url_ = url;
             o_->url_loaded_ = true;
             o_->domain_ = parsed.hostname;
@@ -3782,7 +3783,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             UnwindHostPinM pin(this);
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             bool is_js = o_->nav_is_js_;
             bool hist_upd = o_->nav_hist_update_;
             bool is_ext = o_->nav_external_;
@@ -3851,7 +3852,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             if (o_->doc_ext_) o_->doc_ext_->fire_view_change();
             if (!is_js) {
-                tt::ScopedLock lk3(o_->mu_);
+                tt::SysvScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"interactive";
                 lk3.unlock();
                 o_->fire_readystatechange();
@@ -3873,7 +3874,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     for (size_t ic = 0; ic <= iframe_cnt; ic++) {
                         tt::AppCall app; ct->Exec(nullptr, 35 /* OLECMDID_HTTPEQUIV_DONE */, 0, nullptr, nullptr);
                     }
-                    tt::ScopedLock lk3(o_->mu_);
+                    tt::SysvScopedLock lk3(o_->mu_);
                     o_->ready_state_ = u"complete";
                     lk3.unlock();
                     if (auto sh = o_->snapshot_script_host(false)) {
@@ -3882,7 +3883,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                     o_->fire_readystatechange();
                     bool fire_ol = false;
-                    tt::ScopedLock lk4(o_->mu_);
+                    tt::SysvScopedLock lk4(o_->mu_);
                     if (!o_->body_onload_fired_) { o_->body_onload_fired_ = true; fire_ol = true; }
                     lk4.unlock();
                     if (fire_ol) tt_mshtml::tt_mshtml_dom_fire_body_onload(o_->dom_tree_);
@@ -3929,13 +3930,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         }
                     }
                 } else {
-                    tt::ScopedLock lk3(o_->mu_);
+                    tt::SysvScopedLock lk3(o_->mu_);
                     o_->ready_state_ = u"complete";
                     lk3.unlock();
                     o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                 }
             } else {
-                tt::ScopedLock lk3(o_->mu_);
+                tt::SysvScopedLock lk3(o_->mu_);
                 o_->ready_state_ = u"complete";
                 lk3.unlock();
                 if (!is_js) {
@@ -3947,7 +3948,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (!is_js) {
                     o_->fire_readystatechange();
                     bool fire_ol = false;
-                    tt::ScopedLock lk4(o_->mu_);
+                    tt::SysvScopedLock lk4(o_->mu_);
                     if (!o_->body_onload_fired_) { o_->body_onload_fired_ = true; fire_ol = true; }
                     lk4.unlock();
                     if (fire_ol) tt_mshtml::tt_mshtml_dom_fire_body_onload(o_->dom_tree_);
@@ -3959,26 +3960,26 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         const GUID &host_clsid() override { return o_->clsid_; }
         std::u16string host_get_charset() override
         {
-            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->charset_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); std::u16string s = o_->charset_; lk2.unlock();
             return s;
         }
         void host_set_charset(const std::u16string &cs) override
         {
-            tt::ScopedLock lk2(o_->mu_); o_->charset_ = cs; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); o_->charset_ = cs; lk2.unlock();
         }
         std::u16string host_get_ready_state() override
         {
-            tt::ScopedLock lk2(o_->mu_); std::u16string s = o_->ready_state_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); std::u16string s = o_->ready_state_; lk2.unlock();
             return s;
         }
         void host_set_ready_state(const std::u16string &rs) override
         {
-            tt::ScopedLock lk2(o_->mu_); o_->ready_state_ = rs; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); o_->ready_state_ = rs; lk2.unlock();
         }
         void host_post_doc_ready() override { tt_mshtml::tt_mshtml_post_doc_ready(o_->doc_token_); }
         void host_post_nav_ready(bool is_js, bool is_external = false) override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             o_->nav_is_js_ = is_js;
             o_->nav_hist_update_ = !is_js && !is_external;
             o_->nav_external_ = is_external;
@@ -3987,14 +3988,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         void host_mark_dirty() override
         {
-            tt::ScopedLock lk2(o_->mu_); o_->dirty_ = true; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); o_->dirty_ = true; lk2.unlock();
         }
         HRESULT host_get_parent_window(void **ppv) override { return o_->get_parentWindow(ppv); }
         HRESULT host_get_client_site(const GUID &iid, void **ppv) override
         {
             if (!zero_out(ppv)) return E_POINTER;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto k = o_->client_site_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto k = o_->client_site_; lk2.unlock();
             if (!k) return E_FAIL;
             auto *kp = pin_sp(refs, k);
             if (!kp) return E_OUTOFMEMORY;
@@ -4010,7 +4011,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!zero_out(ppv)) return E_POINTER;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto k = o_->site_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto k = o_->site_; lk2.unlock();
             if (!k) return E_FAIL;
             auto *kp = pin_sp(refs, k);
             if (!kp) return E_OUTOFMEMORY;
@@ -4024,14 +4025,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         void host_get_extent(LONG *cx, LONG *cy) override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (cx) *cx = o_->extent_.cx;
             if (cy) *cy = o_->extent_.cy;
             lk2.unlock();
         }
         void host_set_extent(LONG cx, LONG cy) override
         {
-            tt::ScopedLock lk2(o_->mu_); o_->extent_.cx = cx; o_->extent_.cy = cy; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); o_->extent_.cx = cx; o_->extent_.cy = cy; lk2.unlock();
         }
         HRESULT host_create_subdoc(void **ppv) override
         {
@@ -4073,7 +4074,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         bool host_is_design_mode() override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             bool d = tt_u16_ascii_ieq(o_->design_mode_, "On");
             lk2.unlock();
             return d;
@@ -4119,7 +4120,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         bool host_push_event(const std::shared_ptr<tt_mshtml::EventData> &ev) override
         {
             bool ok = false;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (tt::try_vec_grow(o_->event_stack_, o_->event_stack_.size() + 1)) {
                 o_->event_stack_.push_back(ev);
                 ok = true;
@@ -4130,7 +4131,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         void host_pop_event() override
         {
             std::shared_ptr<tt_mshtml::EventData> dropped;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (!o_->event_stack_.empty()) {
                 dropped = std::move(o_->event_stack_.back());
                 o_->event_stack_.pop_back();
@@ -4140,7 +4141,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         std::shared_ptr<tt_mshtml::EventData> host_current_event() override
         {
             std::shared_ptr<tt_mshtml::EventData> cur;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (!o_->event_stack_.empty()) cur = o_->event_stack_.back();
             lk2.unlock();
             return cur;
@@ -4148,7 +4149,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         std::shared_ptr<tt_mshtml::EventTargetStore> host_doc_event_store() override { return o_->doc_ev_store_; }
         std::shared_ptr<tt_mshtml::EventTargetStore> host_win_event_store() override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             void *w = o_->owned_window_;
             lk2.unlock();
             return w ? tt_mshtml::tt_mshtml_window_event_store(w) : nullptr;
@@ -4172,21 +4173,21 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         void host_set_frame_nav_hook(const std::shared_ptr<tt_mshtml::FrameNavHook> &hook) override
         {
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             o_->frame_nav_hook_ = hook;
             lk2.unlock();
         }
         HRESULT host_get_frame_elem(void **ppv) override
         {
             if (!zero_out(ppv)) return E_POINTER;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             auto hook = o_->frame_nav_hook_;
             lk2.unlock();
             if (!hook) return S_OK;
             void *ref = nullptr;
             void (*unlock_fn)(void *) = nullptr;
             HRESULT (*qi_fn)(void *, void **) = nullptr;
-            tt::ScopedLock lk3(hook->mu);
+            tt::SysvScopedLock lk3(hook->mu);
             if (hook->node && hook->lock_node && hook->qi_frame_elem && hook->unlock_node) {
                 ref = hook->lock_node(hook->node);
                 qi_fn = hook->qi_frame_elem;
@@ -4201,14 +4202,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT host_get_parent_frame_win(void **ppv) override
         {
             if (!zero_out(ppv)) return E_POINTER;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             auto hook = o_->frame_nav_hook_;
             lk2.unlock();
             if (!hook) return S_FALSE;
             void *ref = nullptr;
             void (*unlock_fn)(void *) = nullptr;
             HRESULT (*pw_fn)(void *, void **) = nullptr;
-            tt::ScopedLock lk3(hook->mu);
+            tt::SysvScopedLock lk3(hook->mu);
             if (hook->node && hook->lock_node && hook->get_parent_win && hook->unlock_node) {
                 ref = hook->lock_node(hook->node);
                 pw_fn = hook->get_parent_win;
@@ -4405,7 +4406,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                             bool do_sw = false, is_done = false;
                                             PROTOCOLDATA_m pd{};
                                             {
-                                                tt::ScopedLock lk(sink->mu_);
+                                                tt::SysvScopedLock lk(sink->mu_);
                                                 while (!sink->has_switch_ && !sink->done_ && !tt_process_only_exiter()) {
                                                     if (!tt_cond_wait_look(&sink->cv_, &sink->mu_, dl_ns)) break;
                                                 }
@@ -4420,7 +4421,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     sink->detach_proto();
                                     tt::TryBuf body_copy;
                                     {
-                                        tt::ScopedLock lk2(sink->mu_);
+                                        tt::SysvScopedLock lk2(sink->mu_);
                                         body_copy.swap(sink->body_);
                                     }
                                     if (body_copy.size()) {
@@ -4479,7 +4480,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 nb = make_com_ref(elem, true);
             }
             std::shared_ptr<tt::IUnknown> ob;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             ob = std::move(o_->active_elem_);
             o_->active_elem_ = std::move(nb);
             lk2.unlock();
@@ -4489,7 +4490,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (!zero_out(ppv)) return E_POINTER;
             tt::CallRefs refs;
             std::shared_ptr<tt::IUnknown> cur;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             cur = o_->active_elem_;
             lk2.unlock();
             if (cur) {
@@ -4508,7 +4509,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         void host_dispatch_window_message(const std::u16string &data, const std::u16string &origin, IDispatch *source_win) override
         {
             void *w = nullptr;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             w = o_->owned_window_;
             if (w) static_cast<tt::IUnknown *>(w)->AddRef();
             lk2.unlock();
@@ -4543,7 +4544,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             /* 2. Window handler in IE9+ receives IDOMStorageEvent */
             if (!is_local && ie9) {
                 void *w = nullptr;
-                tt::ScopedLock lk2(o_->mu_);
+                tt::SysvScopedLock lk2(o_->mu_);
                 w = o_->owned_window_;
                 if (w) static_cast<tt::IUnknown *>(w)->AddRef();
                 lk2.unlock();
@@ -4617,13 +4618,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
 
     std::shared_ptr<tt_mshtml::IScriptHost> snapshot_script_host(bool create)
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         auto sh = script_host_;
         lk2.unlock();
         if (sh || !create) return sh;
         auto fresh = tt_mshtml::tt_mshtml_create_script_host(&host_bridge_);
         if (!fresh) return nullptr;
-        tt::ScopedLock lk3(mu_);
+        tt::SysvScopedLock lk3(mu_);
         if (!script_host_) {
             script_host_ = fresh;
             sh = fresh;
@@ -4638,7 +4639,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     void reset_script_host()
     {
         std::shared_ptr<tt_mshtml::IScriptHost> old;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         old = std::move(script_host_);
         lk2.unlock();
         if (old) old->close_all();
@@ -4651,7 +4652,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         reset_script_host();
         if (doc_ext_) doc_ext_->clear_expandos();
         void *win = nullptr;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         win = owned_window_;
         lk2.unlock();
         if (win) tt_mshtml::tt_mshtml_window_clear_expandos(win);
@@ -4724,7 +4725,7 @@ public:
 
     void ensure_about_blank_moniker()
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         bool has_mk = (bool)cur_moniker_;
         lk2.unlock();
         if (has_mk) return;
@@ -4735,7 +4736,7 @@ public:
         ttcom::IMoniker *mk = nullptr;
         if (cum(nullptr, kBlank, &mk) >= 0 && mk) {
             auto sp = make_com_ref(mk, false);
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             if (!cur_moniker_) cur_moniker_ = std::move(sp);
             lk3.unlock();
         }
@@ -4747,7 +4748,7 @@ public:
         if (!snap_box.v) return;
         auto *snap = snap_box.v;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(*snap, prop_sinks_.size())) return;
             for (const auto &kv : prop_sinks_) snap->push_back(kv.second);
         }
@@ -4765,7 +4766,7 @@ public:
         if (!snap_box.v) return false;
         auto *snap = snap_box.v;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             if (!tt::try_vec_grow(*snap, event_sinks_.size())) return false;
             *snap = event_sinks_;
         }
@@ -4824,13 +4825,13 @@ public:
 
     void get_body_html(std::u16string &out)
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         out = body_html_;
         lk2.unlock();
     }
     void set_body_html(const std::u16string &val)
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         body_html_ = val;
         dirty_ = true;
         lk2.unlock();
@@ -4840,7 +4841,7 @@ public:
     {
         bool reparse_open = false;
         std::u16string full_open;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (append && open_called_) {
             body_html_ += html;
             dirty_ = true;
@@ -4859,7 +4860,7 @@ public:
             tt_mshtml::tt_mshtml_dom_ingest_html(dom_tree_, html, append);
         }
         std::u16string parsed_title = tt_mshtml::tt_mshtml_dom_get_title(dom_tree_);
-        tt::ScopedLock lk3(mu_);
+        tt::SysvScopedLock lk3(mu_);
         if (!parsed_title.empty() || !append || reparse_open) title_ = std::move(parsed_title);
         if (!reparse_open) {
             if (append) {
@@ -4920,7 +4921,7 @@ public:
         if (giid == IID_IMarkupServices_m) return p2m_publish_ref(ppv, static_cast<IMarkupServices_m *>(&markup_));
         if (doc_ext_ && doc_ext_->qi(giid, ppv) == S_OK) return S_OK;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             std::u16string u = url_;
             lk2.unlock();
             HRESULT hr = tt_p2_web_secmgr_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()), giid, ppv);
@@ -5041,7 +5042,7 @@ public:
         static constexpr GUID DIID_DispHTMLDocument_l = { 0x3050F55F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
         return tt_mshtml::tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDocument_l, ti);
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    HRESULT WINAPI __attribute__((noinline)) GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
         if (!ids || !names || cNames == 0) return E_INVALIDARG;
         size_t names_bytes = 0, ids_bytes = 0;
@@ -5101,7 +5102,7 @@ public:
         const bool is_put    = (flags & 0x4) != 0;
         if (is_get && res) {
             if (id == -525 /* DISPID_READYSTATE */) {
-                tt::ScopedLock lk2(mu_); std::u16string rs = ready_state_; lk2.unlock();
+                tt::SysvScopedLock lk2(mu_); std::u16string rs = ready_state_; lk2.unlock();
                 LONG v = 4;
                 if (rs == u"uninitialized") v = 0;
                 else if (rs == u"loading") v = 1;
@@ -5223,7 +5224,7 @@ public:
                 return S_OK;
             }
             if (id == 11) {
-                tt::ScopedLock lk2(mu_); ready_state_ = u"loading"; body_html_.clear(); lk2.unlock();
+                tt::SysvScopedLock lk2(mu_); ready_state_ = u"loading"; body_html_.clear(); lk2.unlock();
                 return S_OK;
             }
             if (id == 12) return close();
@@ -5351,14 +5352,14 @@ public:
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
         tt_mshtml::tt_mshtml_dom_set_title(dom_tree_, s);
-        tt::ScopedLock lk2(mu_); title_ = std::move(s); dirty_ = true; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); title_ = std::move(s); dirty_ = true; lk2.unlock();
         fire_property_changed(1012 /* DISPID_IHTMLDOCUMENT2_TITLE */);
         return S_OK;
     }
     HRESULT WINAPI get_title(BSTR *p) override
     {
         std::u16string s = tt_mshtml::tt_mshtml_dom_get_title(dom_tree_);
-        if (s.empty()) { tt::ScopedLock lk2(mu_); s = title_; lk2.unlock(); }
+        if (s.empty()) { tt::SysvScopedLock lk2(mu_); s = title_; lk2.unlock(); }
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_scripts(void **p) override { return tt_mshtml::tt_mshtml_dom_get_collection(dom_tree_, tt_mshtml::DOM_COL_SCRIPTS, p); }
@@ -5370,7 +5371,7 @@ public:
         if (eq_ascii_ci(s, u"on")) { s = u"On"; turned_on = true; }
         else if (eq_ascii_ci(s, u"off")) s = u"Off";
         else s = u"Inherit";
-        tt::ScopedLock lk2(mu_); design_mode_ = std::move(s); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); design_mode_ = std::move(s); lk2.unlock();
         if (turned_on) {
             if (doc_ext_) doc_ext_->post_set_title();
             tt_mshtml::tt_mshtml_post_doc_ready(doc_token_);
@@ -5379,13 +5380,13 @@ public:
     }
     HRESULT WINAPI get_designMode(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = design_mode_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = design_mode_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_selection(void **p) override { return tt_mshtml::tt_mshtml_dom_create_selection(dom_tree_, p); }
     HRESULT WINAPI get_readyState(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = ready_state_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = ready_state_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_frames(void **p) override
@@ -5408,7 +5409,7 @@ public:
     HRESULT WINAPI get_vlinkColor(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
     HRESULT WINAPI get_referrer(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = referrer_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = referrer_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_location(void **p) override
@@ -5423,7 +5424,7 @@ public:
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
         auto parsed = tt_mshtml::tt_mshtml_parse_url(s);
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         url_ = std::move(s);
         url_loaded_ = true;
         domain_ = parsed.hostname;
@@ -5434,7 +5435,7 @@ public:
             void (*cb)(void *) = nullptr;
             void (*unlock_fn)(void *) = nullptr;
             void *ref = nullptr;
-            tt::ScopedLock lk3(hook->mu);
+            tt::SysvScopedLock lk3(hook->mu);
             if (hook->node && hook->on_nav && hook->lock_node && hook->unlock_node) {
                 ref = hook->lock_node(hook->node);
                 cb = hook->on_nav;
@@ -5450,14 +5451,14 @@ public:
     }
     HRESULT WINAPI get_URL(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = url_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = url_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI put_domain(BSTR v) override
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_); domain_ = std::move(s); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); domain_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_domain(BSTR *p) override
@@ -5466,7 +5467,7 @@ public:
         *p = nullptr;
         std::u16string s;
         bool loaded = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         s = domain_;
         loaded = url_loaded_;
         lk2.unlock();
@@ -5477,12 +5478,12 @@ public:
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_); cookie_ = std::move(s); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); cookie_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_cookie(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = cookie_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = cookie_; lk2.unlock();
         return tt_mshtml::mshtml_alloc_bstr_opt(s, !s.empty(), p);
     }
     HRESULT WINAPI put_expando(VARIANT_BOOL v) override
@@ -5501,30 +5502,30 @@ public:
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_); charset_ = std::move(s); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); charset_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_charset(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = charset_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = charset_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI put_defaultCharset(BSTR v) override
     {
         std::u16string s;
         if (!read_bstr_or_empty(v, s)) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_); default_charset_ = std::move(s); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); default_charset_ = std::move(s); lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI get_defaultCharset(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string s = default_charset_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string s = default_charset_; lk2.unlock();
         return alloc_bstr_out(s, p);
     }
     HRESULT WINAPI get_mimeType(BSTR *p) override        { return alloc_bstr_out(u"HTML Document", p); }
     HRESULT WINAPI get_fileSize(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); size_t sz = body_html_.size(); lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); size_t sz = body_html_.size(); lk2.unlock();
         char buf[32];
         int n = snprintf(buf, sizeof buf, "%zu", sz);
         std::u16string s;
@@ -5537,7 +5538,7 @@ public:
     HRESULT WINAPI get_security(BSTR *p) override         { return alloc_bstr_out(u"", p); }
     HRESULT WINAPI get_protocol(BSTR *p) override
     {
-        tt::ScopedLock lk2(mu_); std::u16string u = url_; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); std::u16string u = url_; lk2.unlock();
         if (starts_with_ci(u, u"https:")) return alloc_bstr_out(u"HyperText Transfer Protocol with Privacy", p);
         if (starts_with_ci(u, u"http:"))  return alloc_bstr_out(u"HyperText Transfer Protocol", p);
         if (starts_with_ci(u, u"file:"))  return alloc_bstr_out(u"File Protocol", p);
@@ -5551,7 +5552,7 @@ public:
         HRESULT hr = append_safearray_text(psarray, txt);
         if (err_hr(hr)) return hr;
         bool replace = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (open_called_ && ready_state_ == u"complete") { replace = true; open_called_ = false; }
         lk2.unlock();
         if (!txt.empty()) ingest_html(txt, !replace);
@@ -5566,7 +5567,7 @@ public:
         }
         txt += u"\r\n";
         bool replace = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (open_called_ && ready_state_ == u"complete") { replace = true; open_called_ = false; }
         lk2.unlock();
         ingest_html(txt, !replace);
@@ -5578,9 +5579,9 @@ public:
         if (is_detached_) return E_FAIL;
         std::u16string u;
         if (url && read_wstr((const WCHAR *)url, u) && !u.empty()) {
-            tt::ScopedLock lk2(mu_); url_ = std::move(u); lk2.unlock();
+            tt::SysvScopedLock lk2(mu_); url_ = std::move(u); lk2.unlock();
         }
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         body_html_.clear();
         ready_state_ = u"loading";
         open_called_ = true;
@@ -5592,7 +5593,7 @@ public:
     }
     HRESULT WINAPI close() override
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         ready_state_ = u"complete";
         open_called_ = false;
         lk2.unlock();
@@ -5713,7 +5714,7 @@ public:
     {
         if (!zero_out(p)) return E_POINTER;
         if (is_detached_) return E_FAIL;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         if (!owned_window_) {
             void *w = nullptr;
             if (tt_mshtml::tt_mshtml_create_owned_window(&host_bridge_, &w) >= 0) owned_window_ = w;
@@ -5763,7 +5764,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             tt::SelfPin<HtmlPopupObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             old = std::move(o_->site_);
             o_->site_ = std::move(next);
             lk2.unlock();
@@ -5775,7 +5776,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             auto keep = o_->site_;
             lk2.unlock();
             if (!keep) return E_FAIL;
@@ -5850,13 +5851,13 @@ public:
     HRESULT WINAPI get_document(IHTMLDocument_m **p) override
     {
         if (!zero_out(p)) return E_POINTER;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         auto keep = doc_;
         lk2.unlock();
         if (!keep) {
             auto created = make_com_ref(new (std::nothrow) HtmlDocumentObj(CLSID_HTMLPopupDoc), false);
             if (!created) return E_OUTOFMEMORY;
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             if (!doc_) doc_ = created;
             keep = doc_;
             lk3.unlock();
@@ -5939,7 +5940,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             if (pszFileName) {
                 if (!read_wstr(pszFileName, path) || path.empty()) return E_INVALIDARG;
             } else {
-                tt::ScopedLock lk2(o_->mu_); path = o_->load_file_; lk2.unlock();
+                tt::SysvScopedLock lk2(o_->mu_); path = o_->load_file_; lk2.unlock();
                 if (path.empty()) return E_INVALIDARG;
             }
             /* Verify file exists via CreateFileW (matching Windows/Wine) */
@@ -5958,7 +5959,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             std::u16string key = normalize_zone_path(path);
             bool found = false;
             DWORD saved_zone = URLZONE_INVALID_m;
-            tt::ScopedLock lk2(g_zone_store_mu);
+            tt::SysvScopedLock lk2(g_zone_store_mu);
             auto it = g_zone_store.find(key);
             if (it != g_zone_store.end()) {
                 found = true;
@@ -5966,7 +5967,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             }
             lk2.unlock();
 
-            tt::ScopedLock lk3(o_->mu_);
+            tt::SysvScopedLock lk3(o_->mu_);
             o_->load_file_ = path;
             if (found) {
                 o_->zone_ = saved_zone;
@@ -5985,14 +5986,14 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             if (pszFileName) {
                 if (!read_wstr(pszFileName, path) || path.empty()) return E_INVALIDARG;
             } else {
-                tt::ScopedLock lk2(o_->mu_);
+                tt::SysvScopedLock lk2(o_->mu_);
                 path = !o_->save_file_.empty() ? o_->save_file_ : o_->load_file_;
                 lk2.unlock();
                 if (path.empty()) return E_INVALIDARG;
                 fRemember = FALSE;
             }
             /* Reject saving an invalid (non-removed, unknown) zone before touching disk or store */
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             bool removed = o_->removed_;
             DWORD z = o_->zone_;
             lk2.unlock();
@@ -6010,7 +6011,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 }
                 ch(h);
             }
-            tt::ScopedLock lk3(o_->mu_);
+            tt::SysvScopedLock lk3(o_->mu_);
             removed = o_->removed_;
             z = o_->zone_;
             if (!removed && !is_known_zone(z)) {
@@ -6028,7 +6029,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             lk3.unlock();
 
             std::u16string key = normalize_zone_path(path);
-            tt::ScopedLock lk4(g_zone_store_mu);
+            tt::SysvScopedLock lk4(g_zone_store_mu);
             if (removed) {
                 g_zone_store.erase(key);
             } else {
@@ -6051,7 +6052,7 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
             if (pszFileName) {
                 std::u16string p;
                 if (!read_wstr(pszFileName, p)) return E_INVALIDARG;
-                tt::ScopedLock lk2(o_->mu_); o_->save_file_ = std::move(p); lk2.unlock();
+                tt::SysvScopedLock lk2(o_->mu_); o_->save_file_ = std::move(p); lk2.unlock();
             }
             return S_OK;
         }
@@ -6136,7 +6137,7 @@ class CUriObj final : public IUri_m {
 
     std::shared_ptr<IUri_m> acquire_inner()
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         auto u = inner_;
         lk2.unlock();
         return u;
@@ -6144,7 +6145,7 @@ class CUriObj final : public IUri_m {
 
     std::shared_ptr<IUriBuilder_m> acquire_builder()
     {
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         auto b = builder_;
         auto u = inner_;
         lk2.unlock();
@@ -6156,7 +6157,7 @@ class CUriObj final : public IUri_m {
         if (!nb) return {};
         auto created = make_com_ref(nb, false);
 
-        tt::ScopedLock lk3(mu_);
+        tt::SysvScopedLock lk3(mu_);
         if (!builder_) builder_ = created;
         b = builder_;
         lk3.unlock();
@@ -6240,7 +6241,7 @@ class CUriObj final : public IUri_m {
                 if (prop_count == 0) {
                     std::shared_ptr<IUri_m> old;
                     std::shared_ptr<IUriBuilder_m> old_builder;
-                    tt::ScopedLock lk2(o_->mu_);
+                    tt::SysvScopedLock lk2(o_->mu_);
                     old = std::move(o_->inner_);
                     old_builder = std::move(o_->builder_);
                     o_->create_flags_ = flags;
@@ -6273,7 +6274,7 @@ class CUriObj final : public IUri_m {
             auto next = make_com_ref(nu, false);
             std::shared_ptr<IUri_m> old;
             std::shared_ptr<IUriBuilder_m> old_builder;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             old = std::move(o_->inner_);
             old_builder = std::move(o_->builder_);
             o_->inner_ = std::move(next);
@@ -6920,7 +6921,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
                 HANDLE r = nullptr, c = nullptr, i = nullptr;
                 {
-                    tt::ScopedLock lk2(hmu_);
+                    tt::SysvScopedLock lk2(hmu_);
                     r = std::exchange(hReq, nullptr);
                     c = std::exchange(hConn, nullptr);
                     i = std::exchange(hInet, nullptr);
@@ -6931,7 +6932,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         }
         HANDLE req()
         {
-            tt::ScopedLock lk2(hmu_);
+            tt::SysvScopedLock lk2(hmu_);
             HANDLE r = hReq;
             lk2.unlock();
             return r;
@@ -6939,7 +6940,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         void close_now()
         {
             HANDLE i = nullptr, c = nullptr, r = nullptr;
-            tt::ScopedLock lk2(hmu_);
+            tt::SysvScopedLock lk2(hmu_);
             r = hReq; hReq = nullptr;
             c = hConn; hConn = nullptr;
             i = hInet; hInet = nullptr;
@@ -7159,7 +7160,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         HRESULT WINAPI Switch(PROTOCOLDATA_m *d) override
         {
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -7169,7 +7170,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         HRESULT WINAPI ReportProgress(ULONG code, const WCHAR *text) override
         {
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -7179,7 +7180,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         HRESULT WINAPI ReportData(DWORD bscf, ULONG prog, ULONG maxp) override
         {
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -7189,7 +7190,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         HRESULT WINAPI ReportResult(HRESULT hr, DWORD err, const WCHAR *res) override
         {
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto s = o_->filter_sink_; lk2.unlock();
             auto *sp = pin_sp(refs, s);
             if (!sp) return s ? E_OUTOFMEMORY : S_OK;
             if (!probe_com_obj(sp, 7)) return E_FAIL;
@@ -7209,7 +7210,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         {
             if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER;
             HttpHandles *hh = nullptr;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (o_->http_handles_) { hh = o_->http_handles_; hh->grab(); }
             lk2.unlock();
             if (!hh) return S_FALSE;
@@ -7225,7 +7226,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             (void)pdwReserved;
             if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER;
             HttpHandles *hh = nullptr;
-            tt::ScopedLock lk2(o_->mu_);
+            tt::SysvScopedLock lk2(o_->mu_);
             if (o_->http_handles_) { hh = o_->http_handles_; hh->grab(); }
             lk2.unlock();
             if (!hh) return S_FALSE;
@@ -7338,7 +7339,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         bool aborted = false, drop_ref = false;
         uint64_t my_gen = 0;
         {
-            tt::ScopedLock lk(self->mu_);
+            tt::SysvScopedLock lk(self->mu_);
             my_gen = self->worker_gen_;
             if (wtok) {
                 wtok->gen = my_gen;
@@ -7364,7 +7365,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         }
         if (!aborted) self->http_worker_main(false);
         {
-            tt::ScopedLock lk(self->mu_);
+            tt::SysvScopedLock lk(self->mu_);
             if (self->worker_gen_ == my_gen) {
                 self->worker_done_ = true;
                 self->worker_fid_ = 0;
@@ -7393,7 +7394,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
     void http_cleanup_cache_file()
     {
         std::u16string cp;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         cp = std::move(http_cache_path_);
         lk2.unlock();
         if (!cp.empty()) {
@@ -7412,7 +7413,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         std::shared_ptr<IStream_m> old_stm;
         uint64_t self_fid = tt_fiber_id();
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             aborted_ = true;
             if (worker_thread_) {
                 HANDLE h = worker_thread_; worker_thread_ = nullptr;
@@ -7425,7 +7426,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         }
         if (old_h) { old_h->close_now(); old_h->drop(); }
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             while (!worker_done_ && !tt_process_only_exiter()) {
                 if (worker_fid_ && worker_fid_ == self_fid) break;
                 if (!worker_fid_ && worker_tid_ && tt_thread_tid_stopped(worker_tid_, false)) break;
@@ -7567,7 +7568,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         IInternetProtocolSink_m *sink = nullptr;
         {
             std::shared_ptr<IInternetProtocolSink_m> sink_sp;
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             url = last_url_;
             ua = http_ua_;
             addl_hdrs = http_addl_headers_;
@@ -7581,12 +7582,12 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         }
 
         auto is_aborted = [&]() -> bool {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             return aborted_ || tt_process_only_exiter();
         };
 
         auto emit_error = [&](HRESULT hr, DWORD w32, const std::u16string &redir) {
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             http_error_ = true;
             http_err_hr_ = hr;
             http_err_win32_ = w32;
@@ -7627,7 +7628,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         {
             std::string hl = u16_to_utf8(host);
             for (char &ch : hl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
-            tt::ScopedLock lk3(g_http_proto_mu);
+            tt::SysvScopedLock lk3(g_http_proto_mu);
             if (g_http_seen_hosts.find(hl) == g_http_seen_hosts.end()) {
                 if (tt::try_hash_insert_probe(g_http_seen_hosts))
                     g_http_seen_hosts.insert(std::move(hl));
@@ -7655,7 +7656,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 pd.dwState = HSTATE_SEND_STREAM;
                 { tt::AppCall ac; sink->Switch(&pd); }
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     while (!http_post_stream_done_ && !aborted_ && !tt_process_only_exiter())
                         tt_cond_wait_look(&cv_, &mu_);
                 }
@@ -7671,7 +7672,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         if (!body_to_send) { emit_error(E_OUTOFMEMORY, 0, u""); return; }
         refs.hold(body_to_send, [](void *p) { delete static_cast<tt::TryBuf *>(p); });
         bool body_oom = false;
-        tt::ScopedLock lk3(mu_);
+        tt::SysvScopedLock lk3(mu_);
         if (post_body_.size() > 0 && !body_to_send->append(post_body_.data(), post_body_.size()))
             body_oom = true;
         lk3.unlock();
@@ -7729,7 +7730,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             }
             HttpHandles *prev = nullptr;
             bool ab = false;
-            tt::ScopedLock lk4(mu_);
+            tt::SysvScopedLock lk4(mu_);
             if (aborted_) {
                 ab = true;
             } else {
@@ -7840,7 +7841,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 open_http_cache_file(first_chunk, eof_now, refs, ch, cache_path, cache_hf);
 
             bool empty_now = (first_chunk.size() == 0) && eof_now;
-            tt::ScopedLock lk5(mu_);
+            tt::SysvScopedLock lk5(mu_);
             http_status_ = status;
             http_raw_headers_ = std::move(raw_hdrs);
             http_mime_ = std::move(mime);
@@ -7861,7 +7862,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 if (!sync_mode && (bindf & BINDF_FROMURLMON_m)) { tt::AppCall ac; sink->Switch(&pd); }
                 else http_continue(&pd);
             } else {
-                tt::ScopedLock lk6(mu_);
+                tt::SysvScopedLock lk6(mu_);
                 http_headers_delivered_ = true;
                 lk6.unlock();
             }
@@ -7869,7 +7870,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             if (sync_mode) {
                 if (sink && !is_aborted()) {
                     bool emit_res = false;
-                    tt::ScopedLock lk6(mu_);
+                    tt::SysvScopedLock lk6(mu_);
                     if (!http_result_reported_) { http_result_reported_ = true; emit_res = true; }
                     lk6.unlock();
                     if (emit_res) { tt::AppCall ac; sink->ReportResult(S_OK, 0, nullptr); }
@@ -7883,7 +7884,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             while (!eof_now && !is_aborted()) {
                 bool ab_now = false;
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     while (!http_need_more_ && !aborted_ && !tt_process_only_exiter())
                         tt_cond_wait_look(&cv_, &mu_);
                     ab_now = aborted_ || tt_process_only_exiter();
@@ -7904,7 +7905,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                     DWORD wr = 0;
                     tt_file_write_host(cache_hf, more.data(), (DWORD)more.size(), &wr, nullptr);
                 }
-                tt::ScopedLock lk6(mu_);
+                tt::SysvScopedLock lk6(mu_);
                 if (data_.append(more.data(), more.size())) {
                     /* appended */
                 } else {
@@ -7964,7 +7965,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             std::shared_ptr<IInternetProtocolSink_m> sink_sp;
             std::shared_ptr<IHttpNegotiate_m> neg_sp;
             std::shared_ptr<IStream_m> pstm_sp;
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             ab = aborted_;
             sink_sp = http_sink_;
             neg_sp = http_neg_;
@@ -8011,7 +8012,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 }, /*at_end=*/true);
                 PostToken *ptok = nullptr;
                 {
-                    tt::ScopedLock lk3(mu_);
+                    tt::SysvScopedLock lk3(mu_);
                     ptok = new (std::nothrow) PostToken{ this, false, nullptr };
                     if (!ptok) {
                         http_post_stream_done_ = true;
@@ -8037,7 +8038,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 {
                     tt::NoStop ns;
                     {
-                        tt::ScopedLock lk4(mu_);
+                        tt::SysvScopedLock lk4(mu_);
                         if (body) post_body_ = std::move(*body);
                         http_post_stream_done_ = true;
                         pthread_cond_broadcast(&cv_);
@@ -8049,7 +8050,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 PostToken::drain_refs();
                 if (body) refs.undo(body);
             } else {
-                tt::ScopedLock lk3(mu_);
+                tt::SysvScopedLock lk3(mu_);
                 http_post_stream_done_ = true;
                 pthread_cond_broadcast(&cv_);
                 lk3.unlock();
@@ -8078,7 +8079,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             } else if (gmime) {
                 { tt::AppCall ac; sink->ReportProgress(BINDSTATUS_RAWMIMETYPE_m, gmime); }
             }
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             http_headers_delivered_ = true;
             lk3.unlock();
             if (is_empty) {
@@ -8099,7 +8100,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
 
         if (state == HSTATE_ERROR) {
             bool emit = false;
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             if (!http_result_reported_) { http_result_reported_ = true; emit = true; }
             lk3.unlock();
             if (emit) {
@@ -8216,7 +8217,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         /* Fetch User-Agent once per process (matches Windows urlmon caching) */
         {
             bool need_ua = false;
-            tt::ScopedLock lk2(g_http_proto_mu);
+            tt::SysvScopedLock lk2(g_http_proto_mu);
             need_ua = !g_http_ua_fetched;
             ua = g_http_ua;
             lk2.unlock();
@@ -8229,7 +8230,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                     read_wstr(ua_ptr, ua);
                     tt_CoTaskMemFree(ua_ptr);
                 }
-                tt::ScopedLock lk3(g_http_proto_mu);
+                tt::SysvScopedLock lk3(g_http_proto_mu);
                 g_http_ua_fetched = true;
                 g_http_ua = ua;
                 lk3.unlock();
@@ -8312,7 +8313,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         std::shared_ptr<IInternetProtocolSink_m> old_sink;
         std::shared_ptr<IHttpNegotiate_m> old_neg;
         std::shared_ptr<IStream_m> old_stm;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         data_ = tt::TryBuf{};
         pos_ = 0;
         aborted_ = false;
@@ -8362,7 +8363,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         if (sync_mode) {
             http_worker_main(true);
             HRESULT ret = S_OK;
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             if (http_error_) ret = http_err_hr_;
             lk3.unlock();
             return ret;
@@ -8396,7 +8397,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         }
         tok->self = this;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             worker_done_ = false;
             worker_gen_++;
             start_undo.held(tok);
@@ -8421,7 +8422,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
                 tok->th = hTh;
                 tok->th_obj = tt_handle_get(hTh, 0);
             }
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!worker_done_) {
                 tt::NoStop ns;
                 worker_owns_ref_ = true;
@@ -8430,7 +8431,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
             }
         } else {
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 aborted_ = true;
                 worker_ready_ = true;
                 worker_done_ = true;
@@ -8451,7 +8452,7 @@ class ProtocolObj final : public AggComDestroy<ProtocolObj, IInternetProtocolEx_
         bool stale = false;
         uint64_t self_fid = tt_fiber_id();
         {
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             worker_ready_ = true;
             if (!worker_fid_ && !worker_done_ && !worker_tid_ && wtid) worker_tid_ = wtid;
             pthread_cond_broadcast(&cv_);
@@ -8513,7 +8514,7 @@ public:
         DWORD wtid = 0;
         HttpHandles *old_h = nullptr;
         {
-            tt::ScopedLock lk2(self->mu_);
+            tt::SysvScopedLock lk2(self->mu_);
             self->aborted_ = true;
             self->http_active_ = false;
             self->http_result_reported_ = false;
@@ -8556,7 +8557,7 @@ public:
         if ((kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) &&
             (giid == IID_IWinInetInfo_m || giid == IID_IWinInetHttpInfo_m)) return p2m_publish_ref(ppv, static_cast<IWinInetHttpInfo_m *>(&http_info_));
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             std::u16string u = last_url_;
             lk2.unlock();
             HRESULT hr = tt_p2_web_moniker_proto_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()),
@@ -8581,7 +8582,7 @@ public:
         start_refs.hold(ss, [](void *x) { delete static_cast<StartStrings *>(x); });
         std::u16string &url = ss->url;
         if (!read_wstr(szUrl, url)) return E_INVALIDARG;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         last_url_ = url;
         terminated_ = false;
         lk2.unlock();
@@ -8589,7 +8590,7 @@ public:
         if (kind_ == ProtoKind::DeCompFilter) {
             auto next = make_com_ref(pOIProtSink, true);
             std::shared_ptr<IInternetProtocolSink_m> old;
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             old = std::move(filter_sink_);
             filter_sink_ = std::move(next);
             lk3.unlock();
@@ -8618,7 +8619,7 @@ public:
                 tt::AppCall ac;
                 pOIProtSink->ReportProgress(30 /* BINDSTATUS_DIRECTBIND */, nullptr);
             }
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             bool already = file_started_;
             ULONG prev_sz = (ULONG)data_.size();
             lk3.unlock();
@@ -8673,7 +8674,7 @@ public:
             }
             tt::UnwindUndo mime_u(mime_alloc, [](void *x) { if (x) tt_CoTaskMemFree(x); });
             static const WCHAR kHtmlMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
-            tt::ScopedLock lk4(mu_);
+            tt::SysvScopedLock lk4(mu_);
             data_ = std::move(body);
             pos_ = 0;
             aborted_ = false;
@@ -8714,7 +8715,7 @@ public:
             if (!tb.append(raw, sz)) return E_OUTOFMEMORY;
             std::u16string().swap(html);
             std::u16string().swap(body);
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             data_ = std::move(tb);
             pos_ = 0;
             aborted_ = false;
@@ -8745,7 +8746,7 @@ public:
             tt::TryBuf tb;
             if (sz > 0 && !tb.append(buf.data(), sz)) return E_OUTOFMEMORY;
             std::vector<uint8_t>().swap(buf);
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             data_ = std::move(tb);
             pos_ = 0;
             aborted_ = false;
@@ -8842,7 +8843,7 @@ public:
                 return ehr;
             }
             ULONG sz = (ULONG)body->size();
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             data_ = std::move(*body);
             pos_ = 0;
             aborted_ = false;
@@ -8860,7 +8861,7 @@ public:
 
         if (kind_ == ProtoKind::Js || kind_ == ProtoKind::Mailto || kind_ == ProtoKind::Sysimage ||
             kind_ == ProtoKind::Cdl) {
-            tt::ScopedLock lk3(mu_);
+            tt::SysvScopedLock lk3(mu_);
             data_ = tt::TryBuf{};
             pos_ = 0;
             aborted_ = false;
@@ -8916,7 +8917,7 @@ public:
         chunk.reset();
         if (!ok) return oom ? E_OUTOFMEMORY : INET_E_DOWNLOAD_FAILURE_m;
         ULONG sz = (ULONG)body.size();
-        tt::ScopedLock lk3(mu_);
+        tt::SysvScopedLock lk3(mu_);
         data_ = std::move(body);
         pos_ = 0;
         aborted_ = false;
@@ -8945,7 +8946,7 @@ public:
             bool emit = false;
             {
                 std::shared_ptr<IInternetProtocolSink_m> sink;
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 if (!http_active_) {
                     aborted_ = true;
                     return S_OK;
@@ -8970,7 +8971,7 @@ public:
             if (sp && tt_probe_com_slots(sp, {6})) { tt::AppCall ac; sp->ReportResult(hrReason, 0, nullptr); }
             return S_OK;
         }
-        tt::ScopedLock lk2(mu_); aborted_ = true; lk2.unlock();
+        tt::SysvScopedLock lk2(mu_); aborted_ = true; lk2.unlock();
         return S_OK;
     }
     HRESULT WINAPI Terminate(DWORD) override
@@ -8978,13 +8979,13 @@ public:
         StartToken::drain_refs();
         if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
             http_stop_worker();
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             terminated_ = true;
             lk2.unlock();
             return S_OK;
         }
         std::shared_ptr<IInternetProtocolSink_m> old;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         terminated_ = true;
         old = std::move(filter_sink_);
         lk2.unlock();
@@ -8996,7 +8997,7 @@ public:
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         if (kind_ == ProtoKind::Mk || kind_ == ProtoKind::Res) {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             bool started = file_started_;
             lk2.unlock();
             if (!started) return E_FAIL;
@@ -9021,7 +9022,7 @@ public:
                 bool need_wait = false, emit_eof = false;
                 std::u16string redir;
 
-                tt::ScopedLock lk2(mu_);
+                tt::SysvScopedLock lk2(mu_);
                 if (aborted_ || !http_active_) {
                     lk2.unlock();
                     return S_FALSE;
@@ -9085,7 +9086,7 @@ public:
         }
 
         tt::TryBuf snap;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         size_t avail = (pos_ < data_.size()) ? (data_.size() - pos_) : 0;
         size_t n = (cb < avail) ? (size_t)cb : avail;
         if (n > 0) {
@@ -9197,7 +9198,7 @@ public:
             return E_INVALIDARG;
         std::shared_ptr<tt::TryBuf> val;
         {
-            tt::ScopedLock lk2(mu_);
+            tt::SysvScopedLock lk2(mu_);
             auto it = opts_.find(dwOption);
             if (it != opts_.end()) val = it->second;
         }
@@ -9227,7 +9228,7 @@ public:
             if (!tt_peek_copy(sp->data(), pBuffer, cbBuf)) return E_INVALIDARG;
         }
         std::shared_ptr<tt::TryBuf> old;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         auto oit = opts_.find(dwOption);
         if (oit != opts_.end()) {
             old = std::move(oit->second);
@@ -9349,7 +9350,7 @@ public:
         PFNIMGCTXCALLBACK_m cb = nullptr;
         void *priv = nullptr;
         bool fire = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         url_ = std::move(u);
         state_ = IMGLOAD_COMPLETE_m | IMGBITS_TOTAL_m | IMGCHG_COMPLETE_m | (has_img ? (IMGCHG_SIZE_m | IMGCHG_VIEW_m) : 0u);
         old_f = frame_;
@@ -9375,7 +9376,7 @@ public:
         PFNIMGCTXCALLBACK_m cb = nullptr;
         void *priv = nullptr;
         bool fire = false;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         chg_mask_ = (chg_mask_ | (ulChgOn & IMGCHG_MASK_m)) & ~(ulChgOff & IMGCHG_MASK_m);
         if (fSignal && cb_ && (state_ & chg_mask_ & IMGCHG_MASK_m)) {
             cb = cb_;
@@ -9479,7 +9480,7 @@ public:
         int64_t dh = (int64_t)rc.bottom - (int64_t)rc.top;
         if (dw < INT32_MIN || dw > INT32_MAX || dh < INT32_MIN || dh > INT32_MAX) return E_INVALIDARG;
         ImgPixels *f = nullptr;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         f = frame_;
         if (f) f->add_ref();
         lk2.unlock();
@@ -9498,7 +9499,7 @@ public:
     {
         if (!hdc) return E_INVALIDARG;
         ImgPixels *f = nullptr;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         f = frame_;
         if (f) f->add_ref();
         lk2.unlock();
@@ -9588,7 +9589,7 @@ public:
         tt::SelfPin<PropertyPageObj> pin(this);
         auto next = make_com_ref(pPageSite, true);
         std::shared_ptr<tt::IUnknown> old;
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         old = std::move(page_site_);
         page_site_ = std::move(next);
         lk2.unlock();
@@ -9640,7 +9641,7 @@ public:
                 next->push_back(std::move(ref));
             }
         }
-        tt::ScopedLock lk2(mu_);
+        tt::SysvScopedLock lk2(mu_);
         objects_.swap(*next);
         lk2.unlock();
         return S_OK;
@@ -9697,7 +9698,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             tt::SelfPin<DwnBindInfoObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
-            tt::ScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
@@ -9706,7 +9707,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto keep = o_->site_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto keep = o_->site_; lk2.unlock();
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;
@@ -9735,7 +9736,7 @@ public:
         delete self;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT WINAPI __attribute__((noinline)) QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
@@ -9809,7 +9810,7 @@ class GenericWebObj final : public IDispatch {
             tt::SelfPin<GenericWebObj> pin(o_);
             auto next = make_com_ref(s, true);
             std::shared_ptr<tt::IUnknown> old;
-            tt::ScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); old = std::move(o_->site_); o_->site_ = std::move(next); lk2.unlock();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
@@ -9818,7 +9819,7 @@ class GenericWebObj final : public IDispatch {
             GUID giid{};
             if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             tt::CallRefs refs;
-            tt::ScopedLock lk2(o_->mu_); auto keep = o_->site_; lk2.unlock();
+            tt::SysvScopedLock lk2(o_->mu_); auto keep = o_->site_; lk2.unlock();
             if (!keep) return E_FAIL;
             auto *kp = pin_sp(refs, keep);
             if (!kp) return E_OUTOFMEMORY;

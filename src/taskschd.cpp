@@ -30,6 +30,7 @@
 #include "util/win_id.h"
 #include "util/wipe.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -718,7 +719,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     Part(Node *root, const std::string &pre) { p.root = root; p.pre = pre; node_ref(root); }
     bool publish()
     {
-        tt::ScopedLock l(part_live_lock);
+        tt::SysvScopedLock l(part_live_lock);
         auto *key = static_cast<tt::IUnknown *>(this);
         if (live_parts.find(key) == live_parts.end() && !tt::try_hash_insert_probe(live_parts))
             return false;
@@ -727,7 +728,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     }
     void unreg()
     {
-        tt::ScopedLock l(part_live_lock);
+        tt::SysvScopedLock l(part_live_lock);
         live_parts.erase(static_cast<tt::IUnknown *>(this));
     }
     ~Part()
@@ -754,7 +755,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         bool has = false;
         std::string text;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *n = find(p.root, pth)) {
                 if (!tt::try_str_reserve(text, n->text.size())) return E_OUTOFMEMORY;
                 has = true;
@@ -769,7 +770,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     {
         std::string s;
         if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         if (!v) remove(p.root, path(leaf));
         else set_text(p.root, path(leaf), s);
         return S_OK;
@@ -779,33 +780,33 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         if (!out_ok(out)) return E_POINTER;
         bool v = def;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *n = find(p.root, path(leaf))) parse_bool(n->text, &v);
         }
         *out = v ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
-    HRESULT pb(const char *leaf, VARIANT_BOOL v) { tt::ScopedLock l(tree_lock); set_text(p.root, path(leaf), v ? "true" : "false"); return S_OK; }
+    HRESULT pb(const char *leaf, VARIANT_BOOL v) { tt::SysvScopedLock l(tree_lock); set_text(p.root, path(leaf), v ? "true" : "false"); return S_OK; }
     template <class T> HRESULT gi(const char *leaf, int def, T *out)
     {
         if (!out_ok(out)) return E_POINTER;
         T val;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *n = find(p.root, path(leaf));
             val = (T)(n ? atoi(n->text.c_str()) : def);
         }
         *out = val;
         return S_OK;
     }
-    HRESULT pi(const char *leaf, int v) { tt::ScopedLock l(tree_lock); set_text(p.root, path(leaf), std::to_string(v)); return S_OK; }
+    HRESULT pi(const char *leaf, int v) { tt::SysvScopedLock l(tree_lock); set_text(p.root, path(leaf), std::to_string(v)); return S_OK; }
     /* an enumeration: the value's index in names */
     template <class T> HRESULT ge(const char *leaf, const char *const *names, int n, int def, T *out)
     {
         if (!out_ok(out)) return E_POINTER;
         int v = def;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, path(leaf)))
                 for (int i = 0; i < n; i++) if (names[i] && x->text == names[i]) v = i;
         }
@@ -815,7 +816,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     HRESULT pe(const char *leaf, const char *const *names, int n, int v)
     {
         if (v < 0 || v >= n || !names[v]) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         set_text(p.root, path(leaf), names[v]);
         return S_OK;
     }
@@ -826,7 +827,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         bool has = false;
         std::string text;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *n = p.pre.empty() ? p.root : find(p.root, p.pre.substr(0, p.pre.size() - 1));
             const std::string *v = n ? attr(n, a) : nullptr;
             if (v) { has = true; text = *v; }
@@ -839,7 +840,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     {
         std::string s;
         if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *n = p.pre.empty() ? p.root : find(p.root, p.pre.substr(0, p.pre.size() - 1), true);
         if (!v) { for (size_t i = 0; i < n->attrs.size(); i++) if (n->attrs[i].first == a) { n->attrs.erase(n->attrs.begin() + (long)i); break; } }
         else set_attr(n, a, s);
@@ -851,7 +852,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         if (!out_ok(out)) return E_POINTER;
         int m = 0;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, path(leaf)))
                 for (Node *k : x->kids)
                     for (int i = 0; i < n; i++) if (k->name == names[i] || (names[i][0] == '#' && k->name == "Day" && k->text == names[i] + 1)) m |= 1 << i;
@@ -864,7 +865,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         std::string pth = path(leaf);
         size_t cnt = 0;
         for (int i = 0; i < n; i++) if (m & (1 << i)) cnt++;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         remove(p.root, pth);
         Node *x = find(p.root, pth, true);
         if (!x || !tt::try_vec_grow(x->kids, x->kids.size() + cnt)) return E_OUTOFMEMORY;
@@ -884,7 +885,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         if (!out_ok(out)) return E_POINTER;
         std::string xml;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *n = find(p.root, epath(elem));
             xml = n ? write_xml(n, false) : "<" + std::string(elem) + " />";
         }
@@ -899,7 +900,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
         if (!read_bstr_u8(xml, &xs)) return E_INVALIDARG;
         Node *n;
         if (HRESULT hr = parse_fragment(xs, elem, &n)) return hr;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         std::string ep = epath(elem);
         remove(p.root, ep);
         size_t sl = ep.rfind('/');
@@ -925,7 +926,7 @@ struct PartGuard {
 PartGuard acquire_part(tt::IUnknown *u)
 {
     if (!u) return {};
-    tt::ScopedLock l(part_live_lock);
+    tt::SysvScopedLock l(part_live_lock);
     auto it = live_parts.find(u);
     if (it == live_parts.end()) return {};
     LONG *rp = it->second.refs;
@@ -943,7 +944,7 @@ WINAPI HRESULT copy_part(tt::IUnknown *src, Node *dst_root, const char *elem)
     PartGuard sp = acquire_part(src);
     if (!sp) return E_INVALIDARG;
     {
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         std::string spath = sp->pre.empty() ? "" : sp->pre.substr(0, sp->pre.size() - 1);
         Node *from = spath.empty() ? sp->root : find(sp->root, spath);
         if (from == find(dst_root, elem)) return S_OK;   /* already this definition's */
@@ -1041,7 +1042,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         bool at_eof = false, null_v = false;
         ULONG base = 0, todo = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (at >= items.size()) {
                 at_eof = true;
             } else if (!v) {
@@ -1073,7 +1074,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         if (!tt_probe_write_array(v, todo, sizeof(VARIANT))) return E_POINTER;
         ULONG probed = todo;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (at >= items.size()) {
                 at_eof = true;
             } else {
@@ -1089,7 +1090,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
             return S_FALSE;
         }
         if (todo > probed && !tt_probe_write_array(v, todo, sizeof(VARIANT))) {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (at == base + todo) at = base;
             return E_POINTER;
         }
@@ -1099,7 +1100,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         auto *staged = new (std::nothrow) StagedVars();
         if (!staged || !tt::try_vec_grow(staged->vars, todo)) {
             delete staged;
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (at == base + todo) at = base;
             return E_OUTOFMEMORY;
         }
@@ -1115,26 +1116,26 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         }
         ULONG k = (ULONG)staged->vars.size();
         if (k < todo) {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (at == base + todo) at = base + k;
         }
         size_t vbytes = (size_t)k * sizeof(VARIANT);
         if ((k && !tt_probe_write_array(v, k, sizeof(VARIANT))) ||
             (got && !tt_mem_writable(got, sizeof(*got)))) {
-            { tt::ScopedLock l(mu_); if (at == base + k) at = base; }
+            { tt::SysvScopedLock l(mu_); if (at == base + k) at = base; }
             staged_u.end();
             StagedVars::cleanup(staged);
             return E_POINTER;
         }
         if (got && !tt_probe_poke_copy(got, &k, sizeof k)) {
-            { tt::ScopedLock l(mu_); if (at == base + k) at = base; }
+            { tt::SysvScopedLock l(mu_); if (at == base + k) at = base; }
             staged_u.end();
             StagedVars::cleanup(staged);
             return E_POINTER;
         }
         if (k && !tt_probe_poke_copy(v, staged->vars.data(), vbytes)) {
             if (got) { ULONG z = 0; (void)tt_probe_poke_copy(got, &z, sizeof z); }
-            { tt::ScopedLock l(mu_); if (at == base + k) at = base; }
+            { tt::SysvScopedLock l(mu_); if (at == base + k) at = base; }
             staged_u.end();
             StagedVars::cleanup(staged);
             return E_POINTER;
@@ -1164,7 +1165,7 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
         AddRef();
         self.hold(this);
         ULONG cur_at;
-        { tt::ScopedLock l(mu_); cur_at = at; }
+        { tt::SysvScopedLock l(mu_); cur_at = at; }
         auto *c = EnumVariant::create(items, cur_at);
         if (!c) { IEnumVARIANT_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
         IEnumVARIANT_ *res = c;
@@ -1238,7 +1239,7 @@ struct RegistrationInfo final : Part<RegistrationInfo, IRegistrationInfo_> {
     {
         std::string s;
         if (!var_str(v, &s)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         if (s.empty()) remove(p.root, path("SecurityDescriptor")); else set_text(p.root, path("SecurityDescriptor"), s);
         return S_OK;
     }
@@ -1334,7 +1335,7 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     HRESULT WINAPI put_Compatibility(int v) override
     {
         if (v < 0 || v > 6) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         set_attr(p.root, "version", "1." + std::to_string(v));
         return S_OK;
     }
@@ -1457,7 +1458,7 @@ struct TaskNamedValuePair final : Part<TaskNamedValuePair, ITaskNamedValuePair_>
     {
         if (!out_ok(v)) return E_POINTER;
         std::string s;
-        { tt::ScopedLock l(tree_lock); s = p.root->text; }
+        { tt::SysvScopedLock l(tree_lock); s = p.root->text; }
         *v = bstr(s);
         return S_OK;
     }
@@ -1465,7 +1466,7 @@ struct TaskNamedValuePair final : Part<TaskNamedValuePair, ITaskNamedValuePair_>
     {
         std::string s;
         if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         p.root->text = std::move(s);
         return S_OK;
     }
@@ -1480,7 +1481,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
         if (!out_ok(v)) return E_POINTER;
         LONG cnt = 0;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *q = find(p.root, "ValueQueries");
             cnt = q ? (LONG)q->kids.size() : 0;
         }
@@ -1495,7 +1496,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
         if (index_of_i4(index, &i) || i < 1) return E_INVALIDARG;
         TaskNamedValuePair *item = nullptr;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *q = find(p.root, "ValueQueries");
             if (!q || (size_t)i > q->kids.size()) return E_INVALIDARG;
             item = make_part<TaskNamedValuePair>(q->kids[(size_t)i - 1]);
@@ -1510,7 +1511,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
         std::vector<IDispatch *> v;
         bool oom = false;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *q = find(p.root, "ValueQueries")) {
                 if (!tt::try_vec_grow(v, q->kids.size())) {
                     oom = true;
@@ -1542,7 +1543,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
         if (nm.empty()) return E_INVALIDARG;
         TaskNamedValuePair *item = nullptr;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *q = find(p.root, "ValueQueries", true);
             if (!q) return E_OUTOFMEMORY;
             Node *entry = node_new("Value");
@@ -1559,7 +1560,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
     HRESULT WINAPI Remove(LONG index) override
     {
         if (index < 1) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *q = find(p.root, "ValueQueries");
         if (!q || (size_t)index > q->kids.size()) return E_INVALIDARG;
         detach(q->kids[(size_t)index - 1]);
@@ -1568,7 +1569,7 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
     }
     HRESULT WINAPI Clear() override
     {
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         if (Node *q = find(p.root, "ValueQueries")) detach(q);
         return S_OK;
     }
@@ -1585,7 +1586,7 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
     {
         if (!out_ok(out)) return E_POINTER;
         TaskNamedValueCollection *c = nullptr;
-        { tt::ScopedLock l(tree_lock); c = make_part<TaskNamedValueCollection>(p.root); }
+        { tt::SysvScopedLock l(tree_lock); c = make_part<TaskNamedValueCollection>(p.root); }
         if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
         *out = c;
         return S_OK;
@@ -1593,7 +1594,7 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
     HRESULT WINAPI put_ValueQueries(ITaskNamedValueCollection_ *coll) override
     {
         if (!coll) {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *q = find(p.root, "ValueQueries")) detach(q);
             return S_OK;
         }
@@ -1626,7 +1627,7 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
             pairs.emplace_back(std::move(sn), std::move(sv));
         }
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *q = find(p.root, "ValueQueries")) detach(q);
             if (!pairs.empty()) {
                 Node *q = find(p.root, "ValueQueries", true);
@@ -1676,7 +1677,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
         if (!out_ok(v)) return E_POINTER;
         int m = 0;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth"))
                 for (Node *k : x->kids) { int d = atoi(k->text.c_str()); if (d >= 1 && d <= 31) m |= 1 << (d - 1); }
         }
@@ -1691,7 +1692,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
         if (!out_ok(v)) return E_POINTER;
         bool last = false;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth")) for (Node *k : x->kids) if (k->text == "Last") last = true;
         }
         *v = last ? VARIANT_TRUE : VARIANT_FALSE;
@@ -1699,7 +1700,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
     }
     HRESULT WINAPI put_RunOnLastDayOfMonth(VARIANT_BOOL v) override
     {
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth", true);
         if (!x) return E_OUTOFMEMORY;
         if (v && !tt::try_vec_grow(x->kids, x->kids.size() + 1)) return E_OUTOFMEMORY;
@@ -1721,7 +1722,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
         if (!out_ok(v)) return E_POINTER;
         int m = 0;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) { int w = atoi(k->text.c_str()); if (w >= 1 && w <= 4) m |= 1 << (w - 1); }
         }
         *v = (short)m;
@@ -1729,7 +1730,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     }
     HRESULT WINAPI put_WeeksOfMonth(short v) override
     {
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
         if (!x) return E_OUTOFMEMORY;
         size_t add_n = 0;
@@ -1754,7 +1755,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
         if (!out_ok(v)) return E_POINTER;
         bool last = false;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) if (k->text == "Last") last = true;
         }
         *v = last ? VARIANT_TRUE : VARIANT_FALSE;
@@ -1762,7 +1763,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
     }
     HRESULT WINAPI put_RunOnLastWeekOfMonth(VARIANT_BOOL v) override
     {
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks", true);
         if (!x) return E_OUTOFMEMORY;
         if (v && !tt::try_vec_grow(x->kids, x->kids.size() + 1)) return E_OUTOFMEMORY;
@@ -1821,7 +1822,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         if (!out_ok(v)) return E_POINTER;
         LONG cnt = 0;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *t = find(p.root, "Triggers");
             cnt = t ? (LONG)t->kids.size() : 0;
         }
@@ -1834,7 +1835,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *t = find(p.root, "Triggers");
             if (!t || (size_t)i > t->kids.size()) return E_FAIL;
             item = wrap_trigger(t->kids[(size_t)i - 1]);
@@ -1848,7 +1849,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         std::vector<IDispatch *> v;
         bool oom = false;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *t = find(p.root, "Triggers")) {
                 if (!tt::try_vec_grow(v, t->kids.size())) {
                     oom = true;
@@ -1893,7 +1894,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         IDispatch *item = nullptr;
         Node *n = nullptr;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             n = node_new(name);
             if (!n) return E_OUTOFMEMORY;
             if (sched) {
@@ -1908,7 +1909,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             item = wrap_trigger(n);
             if (!item) { detach(n); return E_OUTOFMEMORY; }
         }
-        if (!tt_poke(out, item)) { { tt::ScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
+        if (!tt_poke(out, item)) { { tt::SysvScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -1918,13 +1919,13 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         if (index.vt != VT_BSTR && index_of_i4(index, &idx)) return E_INVALIDARG;
         std::string name;
         if (index.vt == VT_BSTR && !read_bstr_u8(index.bstrVal, &name)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *n = nth_parsed(find(p.root, "Triggers"), idx, name, nullptr);
         if (!n) return E_INVALIDARG;
         detach(n);
         return S_OK;
     }
-    HRESULT WINAPI Clear() override { tt::ScopedLock l(tree_lock); if (Node *t = find(p.root, "Triggers")) while (!t->kids.empty()) detach(t->kids.back()); return S_OK; }
+    HRESULT WINAPI Clear() override { tt::SysvScopedLock l(tree_lock); if (Node *t = find(p.root, "Triggers")) while (!t->kids.empty()) detach(t->kids.back()); return S_OK; }
 };
 
 /* ---- actions ---- */
@@ -1979,7 +1980,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         if (!out_ok(v)) return E_POINTER;
         LONG cnt = 0;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *t = find(p.root, "Actions");
             cnt = t ? (LONG)t->kids.size() : 0;
         }
@@ -1992,7 +1993,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *t = find(p.root, "Actions");
             if (!t || (size_t)i > t->kids.size()) return E_FAIL;
             item = wrap_action(t->kids[(size_t)i - 1]);
@@ -2006,7 +2007,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         std::vector<IDispatch *> v;
         bool oom = false;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (Node *t = find(p.root, "Actions")) {
                 if (!tt::try_vec_grow(v, t->kids.size())) {
                     oom = true;
@@ -2041,7 +2042,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         Node *n = nullptr;
         bool too_many = false;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *list = find(p.root, "Actions", true);
             if (!list) return E_OUTOFMEMORY;
             if (list->kids.size() >= 32) {
@@ -2056,7 +2057,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             }
         }
         if (too_many) return (HRESULT)0x8004131D;   /* SCHED_E_TOO_MANY_NODES */
-        if (!tt_poke(out, item)) { { tt::ScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
+        if (!tt_poke(out, item)) { { tt::SysvScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -2066,13 +2067,13 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         if (index.vt != VT_BSTR && index_of_i4(index, &idx)) return E_INVALIDARG;
         std::string name;
         if (index.vt == VT_BSTR && !read_bstr_u8(index.bstrVal, &name)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *n = nth_parsed(find(p.root, "Actions"), idx, name, nullptr);
         if (!n) return E_INVALIDARG;
         detach(n);
         return S_OK;
     }
-    HRESULT WINAPI Clear() override { tt::ScopedLock l(tree_lock); if (Node *t = find(p.root, "Actions")) while (!t->kids.empty()) detach(t->kids.back()); return S_OK; }
+    HRESULT WINAPI Clear() override { tt::SysvScopedLock l(tree_lock); if (Node *t = find(p.root, "Actions")) while (!t->kids.empty()) detach(t->kids.back()); return S_OK; }
     /* the Context attribute of <Actions> */
     HRESULT WINAPI get_Context(BSTR *v) override
     {
@@ -2080,7 +2081,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         bool has = false;
         std::string text;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *a = find(p.root, "Actions");
             const std::string *c = a ? attr(a, "Context") : nullptr;
             if (c) { has = true; text = *c; }
@@ -2093,7 +2094,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
     {
         std::string s;
         if (v && !read_bstr_u8(v, &s)) return E_INVALIDARG;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         Node *a = find(p.root, "Actions", true);
         if (!a) return E_OUTOFMEMORY;
         if (!v) { for (size_t i = 0; i < a->attrs.size(); i++) if (a->attrs[i].first == "Context") { a->attrs.erase(a->attrs.begin() + (long)i); break; } }
@@ -2150,7 +2151,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         if (!out_ok(out)) return E_POINTER;
         TriggerCollection *tc = nullptr;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             if (!triggers_) triggers_ = make_part<TriggerCollection>(p.root, "");
             tc = triggers_;
         }
@@ -2166,7 +2167,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         if (!sp) return E_INVALIDARG;
         if (sp->root == p.root) return S_OK;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *from = find(sp->root, "Triggers");
             Node *copy = from ? node_clone(from) : node_new("Triggers");
             if (!copy) return E_OUTOFMEMORY;
@@ -2196,7 +2197,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         if (!sp) return E_INVALIDARG;
         if (sp->root == p.root) return S_OK;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             Node *from = find(sp->root, "Actions");
             Node *copy = from ? node_clone(from) : node_new("Actions");
             if (!copy) return E_OUTOFMEMORY;
@@ -2210,7 +2211,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         if (!out_ok(v)) return E_POINTER;
         std::string xml;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             xml = write_xml(p.root);
         }
         BSTR b = bstr(xml);
@@ -2224,7 +2225,7 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         if (!read_bstr_u8(xml, &xs)) return E_INVALIDARG;
         Node *n;
         if (HRESULT hr = parse_task(xs, &n)) return hr;
-        tt::ScopedLock l(tree_lock);
+        tt::SysvScopedLock l(tree_lock);
         /* the tree's root stays (the parts of this definition hold it); its content is replaced */
         for (Node *k : p.root->kids) { k->parent = nullptr; node_unref(k); }
         p.root->kids.swap(n->kids);
@@ -2846,7 +2847,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
         if (!sp) return E_INVALIDARG;
         Node *t;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             t = node_clone(sp->root);
         }
         if (!t) return E_OUTOFMEMORY;

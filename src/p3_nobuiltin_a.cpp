@@ -23,6 +23,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/unwind_lock.h"
+#include "util/sysv_lock.h"
 #include "com.h"
 #include "nls.h"
 #include <errno.h>
@@ -356,7 +357,7 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
             if (!dup) return false;
             memcpy(dup, src.bytes.data(), src.bytes.size());
             {
-                tt::ScopedLock lk(g_wds_lock);
+                tt::SysvScopedLock lk(g_wds_lock);
                 if (!tt::try_hash_insert_probe(g_wds_data_allocs)) {
                     tt_heap_free(dup);
                     return false;
@@ -374,7 +375,7 @@ static bool wds_write_guest_data(const WdsDataStored &src, void *pData)
         if (dup) {
             bool owned = false;
             {
-                tt::ScopedLock lk(g_wds_lock);
+                tt::SysvScopedLock lk(g_wds_lock);
                 owned = g_wds_data_allocs.erase(dup) != 0;
             }
             if (owned) tt_heap_free(dup);
@@ -395,7 +396,7 @@ static WdsPartialMsg *wds_alloc_partial_msg(DWORD severity, std::string text)
     m->text = std::move(text);
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (tt::try_hash_insert_probe(g_wds_partial_msgs)) {
             g_wds_partial_msgs.insert(m);
             inserted = true;
@@ -433,7 +434,7 @@ static std::string wds_vformat_w(const WCHAR *fmt, void *ap)
 static WINAPI void *tt_ConstructPartialMsgVA(DWORD dwSeverity, const char *pszFormat, void *vaList)
 {
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_setup_log) return nullptr;
     }
     std::string fmt;
@@ -454,7 +455,7 @@ static WINAPI void *tt_ConstructPartialMsgVA(DWORD dwSeverity, const char *pszFo
 static WINAPI void *tt_ConstructPartialMsgVW(DWORD dwSeverity, const WCHAR *pwszFormat, void *vaList)
 {
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_setup_log) return nullptr;
     }
     std::u16string fmt;
@@ -512,7 +513,7 @@ static WINAPI BOOL tt_StartMajorTask(const WCHAR *pwszName)
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log && !g_wds_initialized) return TRUE;
     if (!tt::try_vec_grow(g_wds_major_tasks, g_wds_major_tasks.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
@@ -524,7 +525,7 @@ static WINAPI BOOL tt_StartMajorTask(const WCHAR *pwszName)
 
 static WINAPI BOOL tt_EndMajorTask(void)
 {
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log && !g_wds_initialized) return FALSE;
     if (g_wds_major_tasks.empty()) {
         tt_set_last_error(kErrNotFound);
@@ -558,7 +559,7 @@ static WINAPI const WCHAR *tt_GetMajorTask(void)
 {
     std::u16string top;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_major_tasks.empty()) {
             if (!tt::try_str_reserve(top, g_wds_major_tasks.back().size())) {
                 tt_set_last_error(kErrNotEnoughMemory);
@@ -574,7 +575,7 @@ static WINAPI const char *tt_GetMajorTaskA(void)
 {
     std::u16string top;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_major_tasks.empty()) {
             if (!tt::try_str_reserve(top, g_wds_major_tasks.back().size())) {
                 tt_set_last_error(kErrNotEnoughMemory);
@@ -594,7 +595,7 @@ static WINAPI BOOL tt_StartMinorTask(const WCHAR *pwszName)
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log && !g_wds_initialized) return FALSE;
     if (!tt::try_vec_grow(g_wds_minor_tasks, g_wds_minor_tasks.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
@@ -606,7 +607,7 @@ static WINAPI BOOL tt_StartMinorTask(const WCHAR *pwszName)
 
 static WINAPI BOOL tt_EndMinorTask(void)
 {
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log && !g_wds_initialized) return FALSE;
     if (g_wds_minor_tasks.empty()) {
         tt_set_last_error(kErrNotFound);
@@ -620,7 +621,7 @@ static WINAPI const WCHAR *tt_GetMinorTask(void)
 {
     std::u16string top;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_minor_tasks.empty()) {
             if (!tt::try_str_reserve(top, g_wds_minor_tasks.back().size())) {
                 tt_set_last_error(kErrNotEnoughMemory);
@@ -636,7 +637,7 @@ static WINAPI const char *tt_GetMinorTaskA(void)
 {
     std::u16string top;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_minor_tasks.empty()) top = g_wds_minor_tasks.back();
     }
     std::string a = tt_u16_to_acp(top);
@@ -740,7 +741,7 @@ static WINAPI void *tt_WdsSeqAlloc(SIZE_T cb, DWORD dwFlags)
     void *p = tt_heap_alloc(cb, true);
     if (!p) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_seq_allocs.count(p) && !tt::try_hash_insert_probe(g_wds_seq_allocs)) {
             lk.unlock();
             tt_heap_free(p);
@@ -860,7 +861,7 @@ static WINAPI BOOL tt_WdsFreeData(void *pData)
     if (!tt_peek_copy(&g, pData, sizeof(g))) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
     void *to_free = nullptr;
     if ((g.dwType == WDS_DATA_BINARY || g.dwType == WDS_DATA_STRINGA || g.dwType == WDS_DATA_STRINGW) && g.pvData) {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_data_allocs.find(g.pvData);
         if (it != g_wds_data_allocs.end()) {
             to_free = *it;
@@ -881,7 +882,7 @@ static WINAPI void *tt_WdsAllocCollection(void)
     auto *c = new (std::nothrow) WdsCollection();
     if (!c) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!tt::try_hash_insert_probe(g_wds_collections)) {
             lk.unlock();
             delete c;
@@ -897,7 +898,7 @@ static WINAPI BOOL tt_WdsFreeCollection(void *hCol)
 {
     WdsCollection *c = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_collections.find(hCol);
         if (it != g_wds_collections.end()) {
             c = static_cast<WdsCollection *>(*it);
@@ -925,7 +926,7 @@ static WINAPI BOOL tt_WdsCollectionAddValue(void *hCol, const void *pData, DWORD
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_collections.count(hCol)) {
         tt_set_last_error(kErrInvalidHandle);
         return FALSE;
@@ -944,7 +945,7 @@ static WINAPI BOOL tt_WdsCollectionGetValue(void *hCol, DWORD dwIndex, void *pDa
     if (!hCol || !pDataOut) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
     WdsDataStored copy;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_collections.count(hCol)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *c = static_cast<WdsCollection *>(hCol);
         if (dwIndex >= c->items.size()) { tt_set_last_error(kErrNoMoreItems); return FALSE; }
@@ -974,7 +975,7 @@ static WINAPI BOOL tt_WdsEnumFirstCollectionValue(void *hCol, void *pEnumOut)
     }
     WdsDataStored first;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_collections.count(hCol)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *c = static_cast<WdsCollection *>(hCol);
         if (c->items.empty()) { tt_set_last_error(kErrNoMoreItems); return FALSE; }
@@ -992,7 +993,7 @@ static WINAPI BOOL tt_WdsEnumFirstCollectionValue(void *hCol, void *pEnumOut)
     }
     uint64_t gen = 0;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!tt::try_hash_insert_probe(g_wds_col_enums)) {
             lk.unlock();
             wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
@@ -1007,7 +1008,7 @@ static WINAPI BOOL tt_WdsEnumFirstCollectionValue(void *hCol, void *pEnumOut)
     if (!tt_poke_copy(pEnumOut, &g, sizeof(g))) {
         bool owned = false;
         {
-            tt::ScopedLock lk(g_wds_lock);
+            tt::SysvScopedLock lk(g_wds_lock);
             auto it = g_wds_col_enums.find(en);
             if (it != g_wds_col_enums.end() && it->second == gen) {
                 g_wds_col_enums.erase(it);
@@ -1037,7 +1038,7 @@ static WINAPI BOOL tt_WdsEnumNextCollectionValue(void *pEnum)
     WdsDataStored item;
     bool done = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_col_enums.count(hEnum)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *en = static_cast<WdsColEnum *>(hEnum);
         if (!g_wds_collections.count(en->col)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
@@ -1073,7 +1074,7 @@ static WINAPI BOOL tt_WdsPackCollection(void *hCol, void *pDataOut)
     }
     std::vector<WdsDataStored> items;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_collections.count(hCol)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         items = static_cast<WdsCollection *>(hCol)->items;
     }
@@ -1151,7 +1152,7 @@ static WINAPI void *tt_WdsUnpackCollection(const void *pData)
         c->items.push_back(std::move(item));
     }
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!tt::try_hash_insert_probe(g_wds_collections)) {
             lk.unlock();
             delete c;
@@ -1171,7 +1172,7 @@ static WINAPI BOOL tt_WdsSetupLogInit(HMODULE hMod, DWORD dwFlags, const WCHAR *
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log) {
         auto *nl = new (std::nothrow) WdsLogObj();
         if (!nl) { tt_set_last_error(kErrNotEnoughMemory); return FALSE; }
@@ -1199,7 +1200,7 @@ static WINAPI BOOL tt_WdsSetupLogDestroy(void)
 {
     WdsLogObj *old = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         old = g_wds_setup_log;
         g_wds_setup_log = nullptr;
         if (old) g_wds_logs.erase(old);
@@ -1227,7 +1228,7 @@ static WINAPI HRESULT tt_WdsLogCreate(const WCHAR *pwszLogFile, DWORD dwFlags, v
     obj->flags = dwFlags;
     obj->log_dir = std::move(path);
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!tt::try_hash_insert_probe(g_wds_logs)) {
             lk.unlock();
             delete obj;
@@ -1239,7 +1240,7 @@ static WINAPI HRESULT tt_WdsLogCreate(const WCHAR *pwszLogFile, DWORD dwFlags, v
     if (!tt_probe_poke_copy(phLog, &out_h, sizeof(out_h))) {
         bool owned = false;
         {
-            tt::ScopedLock lk(g_wds_lock);
+            tt::SysvScopedLock lk(g_wds_lock);
             owned = g_wds_logs.erase(obj) != 0;
         }
         if (owned) delete obj;
@@ -1252,7 +1253,7 @@ static WINAPI void tt_WdsLogDestroy(void *hLog)
 {
     WdsLogObj *obj = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_logs.find(hLog);
         if (it != g_wds_logs.end()) {
             obj = static_cast<WdsLogObj *>(*it);
@@ -1273,7 +1274,7 @@ static WINAPI BOOL tt_WdsLogRegisterProvider(const GUID *pGuid, void *pProvider)
     GUID g{};
     if (!pGuid || !tt_peek_copy(&g, pGuid, sizeof(g))) return FALSE;
     std::string gk = guid_key(&g);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log) {
         auto *nl = new (std::nothrow) WdsLogObj();
         if (!nl) return FALSE;
@@ -1312,14 +1313,14 @@ static WINAPI BOOL tt_WdsLogUnRegisterProvider(const GUID *pGuid)
     GUID g{};
     if (!tt_peek_copy(&g, pGuid, sizeof(g))) return FALSE;
     std::string gk = guid_key(&g);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log) return FALSE;
     return g_wds_setup_log->providers.erase(gk) ? TRUE : FALSE;
 }
 
 static WINAPI HRESULT tt_WdsLogRegStockProviders(void)
 {
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_setup_log) {
         auto *nl = new (std::nothrow) WdsLogObj();
         if (!nl) return E_OUTOFMEMORY;
@@ -1349,7 +1350,7 @@ static BOOL wds_set_log_message_u8(void *pPartialMsg, DWORD dwSeverity, const st
     std::string msg;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_partial_msgs.find(pPartialMsg);
         if (it != g_wds_partial_msgs.end()) {
             m = static_cast<WdsPartialMsg *>(*it);
@@ -1437,7 +1438,7 @@ static WINAPI BOOL tt_WdsLogStructuredException(const void *pExceptionPointers)
         return FALSE;
     }
     entry.assign("StructuredException", 19u);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (g_wds_setup_log) {
         if (!tt::try_vec_grow(g_wds_setup_log->entries, g_wds_setup_log->entries.size() + 1u)) {
             tt_set_last_error(kErrNotEnoughMemory);
@@ -1456,7 +1457,7 @@ static WINAPI BOOL tt_WdsAddUsmtLogStack(const WCHAR *pwszPath, DWORD dwFlags, v
         return FALSE;
     }
     (void)dwFlags; (void)pReserved;
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!tt::try_vec_grow(g_wds_usmt_stacks, g_wds_usmt_stacks.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
         return FALSE;
@@ -1482,7 +1483,7 @@ static WINAPI void *tt_WdsCreateBlackboard(const WCHAR *pwszFile, DWORD dwFlags,
     bb->file_path = std::move(path);
     bb->flags = dwFlags;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!tt::try_hash_insert_probe(g_wds_blackboards)) {
             lk.unlock();
             delete bb;
@@ -1498,7 +1499,7 @@ static WINAPI BOOL tt_WdsDestroyBlackboard(void *hBB)
 {
     WdsBlackboard *bb = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_blackboards.find(hBB);
         if (it != g_wds_blackboards.end()) {
             bb = static_cast<WdsBlackboard *>(*it);
@@ -1532,7 +1533,7 @@ static WINAPI BOOL tt_WdsSetBlackboardValue(void *hBB, const WCHAR *pwszNs, cons
         return FALSE;
     }
     auto kk = bb_key(ns, key);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
     auto *bb = static_cast<WdsBlackboard *>(hBB);
     if (bb->locked.count(kk)) { tt_set_last_error(kErrAccessDenied); return FALSE; }
@@ -1549,7 +1550,7 @@ static WINAPI BOOL tt_WdsGetBlackboardValue(void *hBB, const WCHAR *pwszNs, cons
     }
     WdsDataStored copy;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         auto it = bb->entries.find(bb_key(ns, key));
@@ -1569,7 +1570,7 @@ static WINAPI BOOL tt_WdsGetBlackboardStringA(void *hBB, const WCHAR *pwszNs, co
     }
     WdsDataStored copy;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         auto it = bb->entries.find(bb_key(ns, key));
@@ -1602,7 +1603,7 @@ static WINAPI BOOL tt_WdsGetBlackboardStringW(void *hBB, const WCHAR *pwszNs, co
     }
     WdsDataStored copy;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         auto it = bb->entries.find(bb_key(ns, key));
@@ -1637,7 +1638,7 @@ static WINAPI BOOL tt_WdsGetBlackboardBinaryData(void *hBB, const WCHAR *pwszNs,
     }
     std::vector<BYTE> data;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         auto it = bb->entries.find(bb_key(ns, key));
@@ -1666,7 +1667,7 @@ static WINAPI BOOL tt_WdsGetBlackboardUintPtr(void *hBB, const WCHAR *pwszNs, co
     }
     WdsDataStored copy;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         auto it = bb->entries.find(bb_key(ns, key));
@@ -1689,7 +1690,7 @@ static WINAPI BOOL tt_WdsDeleteBlackboardValue(void *hBB, const WCHAR *pwszNs, c
         return FALSE;
     }
     auto kk = bb_key(ns, key);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
     auto *bb = static_cast<WdsBlackboard *>(hBB);
     if (bb->locked.count(kk)) { tt_set_last_error(kErrAccessDenied); return FALSE; }
@@ -1706,7 +1707,7 @@ static WINAPI BOOL tt_WdsLockBlackboardValue(void *hBB, const WCHAR *pwszNs, con
         return FALSE;
     }
     auto kk = bb_key(ns, key);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_blackboards.count(hBB)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
     auto *bb = static_cast<WdsBlackboard *>(hBB);
     if (!bb->entries.count(kk)) { tt_set_last_error(kErrNotFound); return FALSE; }
@@ -1728,7 +1729,7 @@ static WINAPI BOOL tt_WdsCopyBlackboardItemsEx(void *hSrcBB, void *hDstBB, const
     bool has_src = false, has_dst = false;
     if (pwszSrcNs) { if (!read_wstr(pwszSrcNs, 512, &src_ns)) return FALSE; has_src = true; src_ns = to_lower_w(src_ns); }
     if (pwszDstNs) { if (!read_wstr(pwszDstNs, 512, &dst_ns)) return FALSE; has_dst = true; dst_ns = to_lower_w(dst_ns); }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_blackboards.count(hSrcBB) || !g_wds_blackboards.count(hDstBB)) {
         tt_set_last_error(kErrInvalidHandle);
         return FALSE;
@@ -1803,7 +1804,7 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
     auto *en = new (std::nothrow) WdsBBEnum();
     if (!en) { tt_set_last_error(kErrNotEnoughMemory); return nullptr; }
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_blackboards.count(hBB)) { lk.unlock(); delete en; tt_set_last_error(kErrInvalidHandle); return nullptr; }
         auto *bb = static_cast<WdsBlackboard *>(hBB);
         for (const auto &kv : bb->entries) {
@@ -1846,7 +1847,7 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
     en->idx = 1;
     uint64_t gen = 0;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!tt::try_hash_insert_probe(g_wds_bb_enums)) {
             lk.unlock();
             if (pEnumOut) wds_free_owned_ptr(wds_guest_owned_ptr(g.current));
@@ -1860,7 +1861,7 @@ static WINAPI void *tt_WdsEnumFirstBlackboardItem(void *hBB, const WCHAR *pwszNs
     if (pEnumOut && !tt_poke_copy(pEnumOut, &g, sizeof(g))) {
         bool owned = false;
         {
-            tt::ScopedLock lk(g_wds_lock);
+            tt::SysvScopedLock lk(g_wds_lock);
             auto it = g_wds_bb_enums.find(en);
             if (it != g_wds_bb_enums.end() && it->second == gen) {
                 g_wds_bb_enums.erase(it);
@@ -1881,7 +1882,7 @@ static WINAPI BOOL tt_WdsEnumNextBlackboardItem(void *pEnum)
     void *hEnum = pEnum;
     bool is_guest_struct = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_bb_enums.count(hEnum)) is_guest_struct = true;
     }
     WdsBBEnumGuest g{};
@@ -1895,7 +1896,7 @@ static WINAPI BOOL tt_WdsEnumNextBlackboardItem(void *pEnum)
     WdsDataStored item;
     bool done = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         if (!g_wds_bb_enums.count(hEnum)) { tt_set_last_error(kErrInvalidHandle); return FALSE; }
         auto *en = static_cast<WdsBBEnum *>(hEnum);
         if (en->idx >= en->vals.size()) done = true;
@@ -1917,7 +1918,7 @@ static WINAPI BOOL tt_WdsAbortBlackboardItemEnum(void *hEnum)
 {
     WdsBBEnum *en = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_bb_enums.find(hEnum);
         if (it != g_wds_bb_enums.end()) {
             en = static_cast<WdsBBEnum *>(it->first);
@@ -1940,7 +1941,7 @@ static WINAPI BOOL tt_WdsInitialize(const WCHAR *pwszConfig, DWORD dwFlags, cons
     (void)dwFlags; (void)pReserved1; (void)pReserved2; (void)pReserved3;
     WdsBlackboard *new_bb = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         g_wds_initialized = true;
         g_wds_exit_requested = false;
         g_wds_exit_code = 0;
@@ -1959,7 +1960,7 @@ static WINAPI BOOL tt_WdsInitialize(const WCHAR *pwszConfig, DWORD dwFlags, cons
 
 static WINAPI BOOL tt_WdsTerminate(void)
 {
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     g_wds_initialized = false;
     g_wds_queue.clear();
     g_wds_offline_queue.clear();
@@ -1980,7 +1981,7 @@ static WINAPI BOOL tt_WdsAddModule(const WCHAR *pwszModule, DWORD dwFlags, const
         return FALSE;
     }
     (void)dwFlags; (void)pReserved;
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!tt::try_vec_grow(g_wds_modules, g_wds_modules.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
         return FALSE;
@@ -2087,7 +2088,7 @@ static WINAPI BOOL tt_WdsSetNextExecutionGroup(DWORD dwGroup)
 
 static WINAPI BOOL tt_WdsLockExecutionGroup(void)
 {
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!g_wds_locked_groups.count(g_wds_cur_exec_group)) {
         if (!tt::try_alloc_probe(sizeof(decltype(g_wds_locked_groups)::value_type) + sizeof(void *) * 4u + 64u)) {
             tt_set_last_error(kErrNotEnoughMemory);
@@ -2100,7 +2101,7 @@ static WINAPI BOOL tt_WdsLockExecutionGroup(void)
 
 static WINAPI BOOL tt_WdsUnlockExecutionGroup(void)
 {
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     return g_wds_locked_groups.erase(g_wds_cur_exec_group) ? TRUE : FALSE;
 }
 
@@ -2129,7 +2130,7 @@ static WINAPI ULONG_PTR tt_WdsSubscribeEx(DWORD dwGroup, const WCHAR *pwszEvent,
     sub.priority = dwPriority;
     sub.callback = pfnCallback;
     sub.ctx = pvCtx;
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!tt::try_vec_grow(g_wds_subscribers, g_wds_subscribers.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
         return 0;
@@ -2148,7 +2149,7 @@ static WINAPI BOOL tt_WdsUnsubscribeEx(ULONG_PTR cookie, DWORD dwGroup, const WC
         return FALSE;
     }
     if (cookie == 0) { tt_set_last_error(kErrInvalidParameter); return FALSE; }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     for (auto it = g_wds_subscribers.begin(); it != g_wds_subscribers.end(); ++it) {
         if (it->cookie == cookie) {
             g_wds_subscribers.erase(it);
@@ -2172,7 +2173,7 @@ static WINAPI BOOL tt_WdsDeleteEvent(const WCHAR *pwszEvent)
         return FALSE;
     }
     std::u16string key = to_lower_w(ev);
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     size_t before = g_wds_queue.size() + g_wds_offline_queue.size();
     auto pred = [&](const WdsQueuedEvent &q) { return q.event_name == key; };
     g_wds_queue.erase(std::remove_if(g_wds_queue.begin(), g_wds_queue.end(), pred), g_wds_queue.end());
@@ -2201,7 +2202,7 @@ static WINAPI BOOL tt_WdsPublishEx(DWORD dwGroup, const WCHAR *pwszEvent, const 
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!tt::try_vec_grow(g_wds_queue, g_wds_queue.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
         return FALSE;
@@ -2237,7 +2238,7 @@ static WINAPI BOOL tt_WdsPublishOffline(const WCHAR *pwszEvent, const void *pDat
         tt_set_last_error(kErrInvalidParameter);
         return FALSE;
     }
-    tt::ScopedLock lk(g_wds_lock);
+    tt::SysvScopedLock lk(g_wds_lock);
     if (!tt::try_vec_grow(g_wds_offline_queue, g_wds_offline_queue.size() + 1u)) {
         tt_set_last_error(kErrNotEnoughMemory);
         return FALSE;
@@ -2253,7 +2254,7 @@ static void wds_free_owned_ptr(void *ptr)
     if (!ptr) return;
     void *to_free = nullptr;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         auto it = g_wds_data_allocs.find(ptr);
         if (it != g_wds_data_allocs.end()) {
             to_free = *it;
@@ -2295,7 +2296,7 @@ static DWORD wds_dispatch_event(DWORD dwGroup, std::u16string ev_lower, WdsDataS
     st->data = std::move(data);
     bool oom = false;
     {
-        tt::ScopedLock lk(g_wds_lock);
+        tt::SysvScopedLock lk(g_wds_lock);
         for (const auto &s : g_wds_subscribers) {
             if ((s.group == 0 || dwGroup == 0 || s.group == dwGroup) && s.event_name == ev_lower) {
                 WdsSubscriber copy{};
@@ -2389,7 +2390,7 @@ static WINAPI BOOL tt_WdsExecuteWorkQueueEx(DWORD dwStartGroup, DWORD dwEndGroup
         WdsQueuedEvent next;
         bool found = false;
         {
-            tt::ScopedLock lk(g_wds_lock);
+            tt::SysvScopedLock lk(g_wds_lock);
             if (g_wds_exit_requested) break;
             if (g_wds_queue.empty()) break;
             size_t pick = 0;
@@ -2473,7 +2474,7 @@ static BOOL wds_iterate_queue_common(bool offline, DWORD dwGroup, const WCHAR *p
         }
         bool oom = false;
         {
-            tt::ScopedLock lk(g_wds_lock);
+            tt::SysvScopedLock lk(g_wds_lock);
             const auto &src = offline ? g_wds_offline_queue : g_wds_queue;
             for (const auto &q : src) {
                 if (dwGroup != 0 && q.group != dwGroup) continue;
@@ -2641,7 +2642,7 @@ static WINAPI HANDLE tt_RegOpenServerW(const WCHAR *pwszServerName)
     srv->server_name = name.empty() ? u"LOCALHOST" : std::move(name);
     regapi_seed_server(*srv);
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         if (!tt::try_hash_insert_probe(g_regapi_servers)) {
             lk.unlock();
             delete srv;
@@ -2668,7 +2669,7 @@ static WINAPI DWORD tt_RegCloseServer(HANDLE hServer)
 {
     RegServerState *srv = nullptr;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto it = g_regapi_servers.find(hServer);
         if (it != g_regapi_servers.end()) {
             srv = static_cast<RegServerState *>(*it);
@@ -2685,7 +2686,7 @@ static WINAPI DWORD tt_RegBuildNumberQuery(HANDLE hServer, DWORD *pdwBuild)
     if (!hServer) { tt_raise_av(); return kErrInvalidHandle; }
     if (!pdwBuild || !tt_mem_writable(pdwBuild, sizeof(DWORD))) return kErrInvalidParameter;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         if (!regapi_resolve_locked(hServer)) return kErrInvalidHandle;
     }
     *pdwBuild = 26100u;
@@ -2697,7 +2698,7 @@ static WINAPI DWORD tt_RegGetTServerVersion(HANDLE hServer, DWORD *pdwVersion)
     if (!hServer) { tt_raise_av(); return kErrInvalidHandle; }
     if (!pdwVersion || !tt_mem_writable(pdwVersion, sizeof(DWORD))) return kErrInvalidParameter;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         if (!regapi_resolve_locked(hServer)) return kErrInvalidHandle;
     }
     *pdwVersion = 0x000A0000u;
@@ -2751,7 +2752,7 @@ static WINAPI DWORD tt_RegGetMachinePolicyEx(BOOL bForce, HANDLE hServer, void *
     if (!pPolicy || !tt_mem_writable(pPolicy, sizeof(DWORD))) return kErrInvalidParameter;
     if (pdwStatus && !tt_mem_writable(pdwStatus, sizeof(DWORD))) return kErrInvalidParameter;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         if (!regapi_resolve_locked(hServer)) return kErrInvalidHandle;
     }
     DWORD zero = 0;
@@ -2857,7 +2858,7 @@ static WINAPI DWORD tt_RegQueryUtilityCommandList(DWORD *pdwCount, WCHAR ***pppL
     memcpy(cmd, kCmd, sizeof(kCmd));
     arr[0] = cmd;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         if (!tt::try_hash_insert_probe(g_regapi_cmdlists)) {
             lk.unlock();
             tt_heap_free(cmd);
@@ -2871,7 +2872,7 @@ static WINAPI DWORD tt_RegQueryUtilityCommandList(DWORD *pdwCount, WCHAR ***pppL
         void *saved_cmd = nullptr;
         bool owned = false;
         {
-            tt::ScopedLock lk(g_regapi_lock);
+            tt::SysvScopedLock lk(g_regapi_lock);
             auto it = g_regapi_cmdlists.find(arr);
             if (it != g_regapi_cmdlists.end()) {
                 saved_cmd = it->second;
@@ -2926,7 +2927,7 @@ static DWORD reg_drv_create_w(RegDrvKind k, HANDLE hServer, const WCHAR *pwszNam
     std::vector<BYTE> blob(cbCfg);
     if (cbCfg > 0 && !tt_peek_copy(blob.data(), pCfg, cbCfg)) return kErrInvalidParameter;
     auto key = to_lower_w(name);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     auto &m = drv_map(srv, k);
@@ -2947,7 +2948,7 @@ static DWORD reg_drv_delete_w(RegDrvKind k, HANDLE hServer, const WCHAR *pwszNam
     std::u16string name;
     if (!read_wstr(pwszName, 256, &name) || name.empty()) return kErrInvalidParameter;
     auto key = to_lower_w(name);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     return drv_map(srv, k).erase(key) ? kErrSuccess : kErrNotFound;
@@ -2961,7 +2962,7 @@ static DWORD reg_drv_query_w(RegDrvKind k, HANDLE hServer, const WCHAR *pwszName
     auto key = to_lower_w(name);
     std::vector<BYTE> blob;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         auto &m = drv_map(srv, k);
@@ -2987,7 +2988,7 @@ static DWORD reg_drv_enum_w(RegDrvKind k, HANDLE hServer, DWORD *pIndex, DWORD *
         return kErrInvalidParameter;
     std::vector<std::u16string> names;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         const auto &m = drv_map(srv, k);
@@ -3033,7 +3034,7 @@ static DWORD reg_drv_enum_a(RegDrvKind k, HANDLE hServer, DWORD *pIndex, DWORD *
         return kErrInvalidParameter;
     std::vector<std::u16string> wnames;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         const auto &m = drv_map(srv, k);
@@ -3122,7 +3123,7 @@ static WINAPI DWORD tt_RegWinStationCreateW(HANDLE hServer, const WCHAR *pwszNam
         if (!tt_peek_copy(blob.data(), pCfg, cbCfg)) return kErrInvalidParameter;
     }
     auto key = to_lower_w(name);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     auto it = srv->winstations.find(key);
@@ -3153,7 +3154,7 @@ static WINAPI DWORD tt_RegWinStationDeleteW(HANDLE hServer, const WCHAR *pwszNam
     std::u16string name;
     if (!read_wstr(pwszName, 256, &name) || name.empty()) return kErrInvalidParameter;
     auto key = to_lower_w(name);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     return srv->winstations.erase(key) ? kErrSuccess : kErrNotFound;
@@ -3177,7 +3178,7 @@ static WINAPI DWORD tt_RegWinStationQueryEx(HANDLE hServer, const WCHAR *pwszNam
     auto key = to_lower_w(name);
     std::vector<BYTE> blob;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         auto it = srv->winstations.find(key);
@@ -3218,7 +3219,7 @@ static WINAPI DWORD tt_RegWinStationEnumerateW(HANDLE hServer, DWORD *pIndex, DW
         return kErrInvalidParameter;
     std::vector<std::u16string> names;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         if (!tt::try_vec_grow(names, srv->winstations.size())) return kErrNotEnoughMemory;
@@ -3264,7 +3265,7 @@ static WINAPI DWORD tt_RegWinStationEnumerateA(HANDLE hServer, DWORD *pIndex, DW
         return kErrInvalidParameter;
     std::vector<std::u16string> wnames;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         if (!tt::try_vec_grow(wnames, srv->winstations.size())) return kErrNotEnoughMemory;
@@ -3313,7 +3314,7 @@ static WINAPI DWORD tt_RegWinStationQueryNumValueW(HANDLE hServer, const WCHAR *
     auto nkey = to_lower_w(name), vkey = to_lower_w(val);
     DWORD found = 0;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         auto it = srv->winstations.find(nkey);
@@ -3333,7 +3334,7 @@ static WINAPI DWORD tt_RegWinStationSetNumValueW(HANDLE hServer, const WCHAR *pw
     if (!read_wstr(pwszName, 256, &name) || !read_wstr(pwszValName, 256, &val) || val.empty())
         return kErrInvalidParameter;
     auto nkey = to_lower_w(name), vkey = to_lower_w(val);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     auto it = srv->winstations.find(nkey);
@@ -3360,7 +3361,7 @@ static WINAPI DWORD tt_RegWinStationQueryValueW(HANDLE hServer, const WCHAR *pws
     auto nkey = to_lower_w(name), vkey = to_lower_w(val);
     std::u16string found;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         auto it = srv->winstations.find(nkey);
@@ -3386,7 +3387,7 @@ static WINAPI DWORD tt_RegWinStationQuerySecurityW(HANDLE hServer, const WCHAR *
     auto key = to_lower_w(name);
     std::vector<BYTE> sd;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         auto it = srv->winstations.find(key);
@@ -3425,7 +3426,7 @@ static WINAPI DWORD tt_RegWinStationSetSecurityW(HANDLE hServer, const WCHAR *pw
     std::vector<BYTE> sd(cbSD);
     if (!tt_peek_copy(sd.data(), pSD, cbSD)) return kErrInvalidParameter;
     auto key = to_lower_w(name);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     auto it = srv->winstations.find(key);
@@ -3460,7 +3461,7 @@ static WINAPI DWORD tt_RegWinStationAccessCheck(HANDLE hServer, const WCHAR *pws
     if (!read_wstr(pwszName, 256, &name) || name.empty()) return kErrInvalidParameter;
     (void)dwAccess;
     auto key = to_lower_w(name);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(hServer);
     if (!srv) return kErrInvalidHandle;
     return srv->winstations.count(key) ? kErrSuccess : kErrNotFound;
@@ -3474,7 +3475,7 @@ static WINAPI DWORD tt_RegConsoleShadowQueryW(HANDLE hServer, const WCHAR *pwszN
     auto key = to_lower_w(name);
     DWORD shadow = 0;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(hServer);
         if (!srv) return kErrInvalidHandle;
         auto it = srv->winstations.find(key);
@@ -3502,7 +3503,7 @@ static DWORD reg_default_user_config_query(const WCHAR *pwszServer, void *pCfg, 
     if (pcbRet && !tt_mem_writable(pcbRet, sizeof(DWORD))) return kErrInvalidParameter;
     std::vector<BYTE> def;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(nullptr);
         if (!tt::try_vec_grow(def, srv->default_user_config.size())) return kErrNotEnoughMemory;
         def = srv->default_user_config;
@@ -3543,7 +3544,7 @@ static WINAPI DWORD tt_RegUserConfigSet(const WCHAR *pwszServer, const WCHAR *pw
     blob.resize(cbCfg);
     if (!tt_peek_copy(blob.data(), pCfg, cbCfg)) return kErrInvalidParameter;
     auto ukey = to_lower_w(user);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(nullptr);
     auto it = srv->user_configs.find(ukey);
     if (it != srv->user_configs.end()) {
@@ -3567,7 +3568,7 @@ static WINAPI DWORD tt_RegUserConfigQuery(const WCHAR *pwszServer, const WCHAR *
     auto ukey = to_lower_w(user);
     std::vector<BYTE> blob;
     {
-        tt::ScopedLock lk(g_regapi_lock);
+        tt::SysvScopedLock lk(g_regapi_lock);
         auto *srv = regapi_resolve_locked(nullptr);
         auto it = srv->user_configs.find(ukey);
         const auto &src = (it != srv->user_configs.end()) ? it->second : srv->default_user_config;
@@ -3586,7 +3587,7 @@ static WINAPI DWORD tt_RegUserConfigDelete(const WCHAR *pwszServer, const WCHAR 
     if (pwszServer && !read_wstr(pwszServer, 256, &srv_name)) return kErrInvalidParameter;
     if (!read_wstr(pwszUser, 256, &user) || user.empty()) return kErrInvalidParameter;
     auto ukey = to_lower_w(user);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(nullptr);
     return srv->user_configs.erase(ukey) ? kErrSuccess : kErrNotFound;
 }
@@ -3599,7 +3600,7 @@ static WINAPI DWORD tt_RegUserConfigRename(const WCHAR *pwszServer, const WCHAR 
         !read_wstr(pwszNewUser, 256, &new_u) || new_u.empty())
         return kErrInvalidParameter;
     auto ok = to_lower_w(old_u), nk = to_lower_w(new_u);
-    tt::ScopedLock lk(g_regapi_lock);
+    tt::SysvScopedLock lk(g_regapi_lock);
     auto *srv = regapi_resolve_locked(nullptr);
     auto it = srv->user_configs.find(ok);
     if (it == srv->user_configs.end()) return kErrNotFound;
@@ -3689,7 +3690,7 @@ static WCHAR *edp_dup_wstr(const std::u16string &s)
     if (!p) return nullptr;
     memcpy(p, s.c_str(), cb);
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         if (!tt::try_hash_insert_probe(g_fe_edp_allocs)) {
             lk.unlock();
             tt_heap_free(p);
@@ -3803,7 +3804,7 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     ctx->flags = ulFlags;
     ctx->is_dir = is_dir;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         if (!tt::try_hash_insert_probe(g_fe_raw_ctxs)) {
             lk.unlock();
             close(fd);
@@ -3816,7 +3817,7 @@ static WINAPI DWORD tt_EfsClientOpenFileRaw(const WCHAR *pwszFile, ULONG ulFlags
     if (!tt_probe_poke_copy(ppContext, &out_ctx, sizeof(out_ctx))) {
         bool owned = false;
         {
-            tt::ScopedLock lk(g_fe_lock);
+            tt::SysvScopedLock lk(g_fe_lock);
             owned = g_fe_raw_ctxs.erase(ctx) != 0;
         }
         if (owned) {
@@ -3922,7 +3923,7 @@ static WINAPI DWORD tt_EfsClientReadFileRaw(fe_export_cb_t pfnExport, void *pvCb
     bool is_dir = false;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         if (g_fe_raw_ctxs.count(pvCtx)) {
             auto *c = static_cast<FeRawCtx *>(pvCtx);
             if (c->flags & 0x01u) wrong_mode = true;
@@ -3999,7 +4000,7 @@ static DWORD fe_write_raw_common(fe_import_cb_t pfnImport, void *pvCbCtx, void *
     bool is_dir = false;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         if (g_fe_raw_ctxs.count(pvCtx)) {
             auto *c = static_cast<FeRawCtx *>(pvCtx);
             if ((c->flags & 0x01u) == 0) wrong_mode = true;
@@ -4148,7 +4149,7 @@ static WINAPI void tt_EfsClientFreeProtectorList(void *pProtectors)
     if (!pProtectors) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         owned = g_fe_edp_allocs.erase(pProtectors) != 0;
     }
     if (owned) tt_heap_free(pProtectors);
@@ -4261,7 +4262,7 @@ static WINAPI HRESULT tt_EdpCredentialCreate(DWORD dwType, const WCHAR *pwszAcco
         !read_wstr(pwszCredName, 512, &cname) || cname.empty())
         return E_INVALIDARG;
     EdpCredKey k{ dwType, to_lower_w(acct), to_lower_w(id) };
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     auto it = g_edp_creds.find(k);
     if (it != g_edp_creds.end()) {
         it->second = std::move(cname);
@@ -4283,7 +4284,7 @@ static WINAPI HRESULT tt_EdpCredentialExists(DWORD dwType, const WCHAR *pwszAcco
     EdpCredKey k{ dwType, to_lower_w(acct), to_lower_w(id) };
     BOOL found = FALSE;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         found = g_edp_creds.count(k) ? TRUE : FALSE;
     }
     *pbExists = found;
@@ -4301,7 +4302,7 @@ static WINAPI HRESULT tt_EdpCredentialQuery(DWORD dwType, const WCHAR *pwszAccou
     EdpCredKey ck{ dwType, to_lower_w(acct), to_lower_w(id) };
     std::u16string found;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         auto it = g_edp_creds.find(ck);
         if (it == g_edp_creds.end()) return hr_from_win32(kErrNotFound);
         if (!tt::try_str_reserve(found, it->second.size())) return E_OUTOFMEMORY;
@@ -4322,7 +4323,7 @@ static WINAPI HRESULT tt_EdpCredentialDelete(DWORD dwType, const WCHAR *pwszAcco
         return E_INVALIDARG;
     if (pwszCredName && !read_wstr(pwszCredName, 512, &cname)) return E_INVALIDARG;
     EdpCredKey k{ dwType, to_lower_w(acct), to_lower_w(id) };
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     return g_edp_creds.erase(k) ? S_OK : hr_from_win32(kErrNotFound);
 }
 
@@ -4348,7 +4349,7 @@ static WINAPI HRESULT tt_EdpContainerizeFile(const WCHAR *pwszFile, const WCHAR 
     std::string upath;
     DWORD exists = check_win_path_exists(path, &upath);
     if (exists != kErrSuccess) return hr_from_win32(exists);
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     auto it = g_edp_containers.find(upath);
     if (it != g_edp_containers.end()) {
         it->second = std::move(id);
@@ -4368,7 +4369,7 @@ static WINAPI HRESULT tt_EdpDecontainerizeFile(const WCHAR *pwszFile, DWORD dwFl
     std::string upath;
     DWORD exists = check_win_path_exists(path, &upath);
     if (exists != kErrSuccess) return hr_from_win32(exists);
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     g_edp_containers.erase(upath);
     return S_OK;
 }
@@ -4390,7 +4391,7 @@ static WINAPI HRESULT tt_EdpGetContainerIdentity(const WCHAR *pwszFile, WCHAR **
     if (exists != kErrSuccess) return hr_from_win32(exists);
     std::u16string found;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         auto it = g_edp_containers.find(upath);
         if (it == g_edp_containers.end()) return hr_from_win32(kErrFileNotEncrypted);
         if (!tt::try_str_reserve(found, it->second.size())) return E_OUTOFMEMORY;
@@ -4410,7 +4411,7 @@ static WINAPI HRESULT tt_EdpAllowFileAccessForProcess(const WCHAR *pwszFile, DWO
     std::string upath;
     DWORD exists = check_win_path_exists(path, &upath);
     if (exists != kErrSuccess) return hr_from_win32(exists);
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     std::pair<std::string, DWORD> gkey{ std::move(upath), dwPid };
     auto it = g_edp_grants.find(gkey);
     if (it != g_edp_grants.end()) {
@@ -4463,7 +4464,7 @@ static WINAPI HRESULT tt_EdpGetCredServiceState(DWORD *pdwState, DWORD *p2, DWOR
     }
     DWORD st = 0;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         st = g_edp_cred_svc_state;
     }
     *pdwState = st;
@@ -4480,7 +4481,7 @@ static WINAPI HRESULT tt_EdpSetCredServiceInfo(DWORD dwInfoType, const void *pvD
     if (cbData > 0 && !tt::try_alloc_probe(cbData)) return E_OUTOFMEMORY;
     std::vector<BYTE> data(cbData);
     if (cbData > 0 && !tt_peek_copy(data.data(), pvData, cbData)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     auto it = g_edp_cred_info.find(dwInfoType);
     if (it != g_edp_cred_info.end()) {
         it->second = std::move(data);
@@ -4499,7 +4500,7 @@ static WINAPI HRESULT tt_EdpQueryCredServiceInfo(DWORD dwInfoType, void *pvOut, 
     if (!pcbOut || !tt_mem_writable(pcbOut, sizeof(DWORD))) return E_INVALIDARG;
     std::vector<BYTE> data;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         auto it = g_edp_cred_info.find(dwInfoType);
         if (it == g_edp_cred_info.end()) return hr_from_win32(kErrNotFound);
         if (!tt::try_vec_grow(data, it->second.size())) return E_OUTOFMEMORY;
@@ -4549,7 +4550,7 @@ static WINAPI HRESULT tt_EdpDplUserUnlockStart(const void *pSid, void **ppCtx, D
     auto *ctx = new (std::nothrow) DWORD(1);
     if (!ctx) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         if (!tt::try_hash_insert_probe(g_fe_unlock_ctxs)) {
             lk.unlock();
             delete ctx;
@@ -4559,7 +4560,7 @@ static WINAPI HRESULT tt_EdpDplUserUnlockStart(const void *pSid, void **ppCtx, D
     }
     void *val = ctx;
     if (!tt_poke_copy(ppCtx, &val, sizeof val)) {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         if (g_fe_unlock_ctxs.erase(ctx)) delete ctx;
         return E_INVALIDARG;
     }
@@ -4571,7 +4572,7 @@ static WINAPI HRESULT tt_EdpDplUserUnlockComplete(void *pCtx, DWORD dwFlags, voi
     (void)dwFlags; (void)pReserved;
     DWORD *ctx = nullptr;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         auto it = g_fe_unlock_ctxs.find(pCtx);
         if (it != g_fe_unlock_ctxs.end()) {
             ctx = static_cast<DWORD *>(*it);
@@ -4606,7 +4607,7 @@ static WINAPI HRESULT tt_EdpQueryDplEnforcedPolicyOwnerIds(WCHAR **ppwszIds, DWO
 {
     std::vector<std::u16string> snap;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         snap = g_edp_enforced_owners;
     }
     return edp_query_owner_ids(snap, ppwszIds, pcIds);
@@ -4622,7 +4623,7 @@ static WINAPI HRESULT tt_EdpQueryRevokedPolicyOwnerIds(const WCHAR *pwszFilter, 
     }
     std::vector<std::u16string> snap;
     {
-        tt::ScopedLock lk(g_fe_lock);
+        tt::SysvScopedLock lk(g_fe_lock);
         snap = g_edp_revoked_owners;
     }
     return edp_query_owner_ids(snap, ppwszIds, pcIds);
@@ -4633,7 +4634,7 @@ static WINAPI HRESULT tt_EdpWriteLogSiteLearningEvents(const WCHAR *pwszSite, co
     std::u16string site, id;
     if (!read_wstr(pwszSite, 1024, &site) || site.empty()) return E_INVALIDARG;
     if (pwszIdentity && !read_wstr(pwszIdentity, 512, &id)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     if (!tt::try_vec_grow(g_edp_learning_events, g_edp_learning_events.size() + 1))
         return E_OUTOFMEMORY;
     g_edp_learning_events.push_back({ std::move(site), dwFlags });
@@ -4644,7 +4645,7 @@ static WINAPI HRESULT tt_EdpPurgeAppLearningEvents(const WCHAR *pwszAppId)
 {
     std::u16string app;
     if (pwszAppId && !read_wstr(pwszAppId, 512, &app)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     if (app.empty()) {
         g_edp_learning_events.clear();
     } else {
@@ -4668,7 +4669,7 @@ static WINAPI HRESULT tt_EdpPurgeAppLearningEvents(const WCHAR *pwszAppId)
 
 static WINAPI HRESULT tt_EdpRmsClearKeys(void)
 {
-    tt::ScopedLock lk(g_fe_lock);
+    tt::SysvScopedLock lk(g_fe_lock);
     g_edp_cred_info.clear();
     return S_OK;
 }
@@ -4874,7 +4875,7 @@ static WINAPI HRESULT tt_SetLicenseStore(const WCHAR *pwszPath, DWORD dwFlags)
     std::u16string path;
     if (!read_wstr(pwszPath, 1024, &path) || path.empty()) return E_INVALIDARG;
     (void)dwFlags;
-    tt::ScopedLock lk(g_drm_lock);
+    tt::SysvScopedLock lk(g_drm_lock);
     g_drm_store_path = std::move(path);
     return S_OK;
 }
@@ -4896,7 +4897,7 @@ static WINAPI HRESULT tt_GetPMLicenseFileName(WCHAR *pwszBuf, DWORD *pcchBuf)
     if (!pcchBuf || !tt_mem_writable(pcchBuf, sizeof(DWORD))) return E_INVALIDARG;
     std::u16string path;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         path = g_drm_store_path;
     }
     DWORD cap = *pcchBuf;
@@ -4914,7 +4915,7 @@ static WINAPI HRESULT tt_GetPMLicenseSize(const char *pszKeyId, DWORD *pcbSize)
     DWORD sz = 0;
     bool found = false;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         auto it = g_drm_licenses.find(kid);
         if (it != g_drm_licenses.end()) { sz = (DWORD)it->second.data.size(); found = true; }
     }
@@ -4933,7 +4934,7 @@ static WINAPI HRESULT tt_CreatePMLicense(const char *pszKeyId, const BYTE *pbDat
     if (!tt::try_vec_grow(rec.data, cbData)) return E_OUTOFMEMORY;
     rec.data.resize(cbData);
     if (!tt_peek_copy(rec.data.data(), pbData, cbData)) return E_INVALIDARG;
-    tt::ScopedLock lk(g_drm_lock);
+    tt::SysvScopedLock lk(g_drm_lock);
     return drm_put_license_locked(std::move(kid), std::move(rec)) ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -4957,7 +4958,7 @@ static WINAPI HRESULT tt_GenerateNewLicense(const char *pszKeyId, const BYTE *pb
     rec.key_id = kid;
     rec.data.assign(xml.begin(), xml.end());
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!drm_put_license_locked(std::move(kid), std::move(rec))) return E_OUTOFMEMORY;
     }
     DWORD cap = *pcbLicOut;
@@ -5002,7 +5003,7 @@ static WINAPI HRESULT tt_ProcessResponse(const BYTE *pbResponse, DWORD cbRespons
     rec.key_id = kid;
     rec.data.assign(resp.begin(), resp.end());
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!drm_put_license_locked(std::move(kid), std::move(rec))) return E_OUTOFMEMORY;
     }
     if (pdwResult) *pdwResult = 0;
@@ -5017,7 +5018,7 @@ static WINAPI HRESULT tt_CanDecryptEx(const char *pszKeyId, DWORD dwRights, BOOL
         return E_INVALIDARG;
     BOOL ok = FALSE;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         auto it = g_drm_licenses.find(kid);
         ok = (it != g_drm_licenses.end() && (it->second.rights & dwRights) == dwRights) ? TRUE : FALSE;
     }
@@ -5037,7 +5038,7 @@ static WINAPI HRESULT tt_BindEx(const char *pszKeyId, DWORD dwRights, HANDLE *ph
     if (!read_cstr(pszKeyId, 256, &kid) || kid.empty()) return E_INVALIDARG;
     uint32_t seed = 0;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         auto it = g_drm_licenses.find(kid);
         if (it == g_drm_licenses.end()) return kDrmENoLicense;
         if ((it->second.rights & dwRights) != dwRights) return kDrmERightsNotAvailable;
@@ -5075,7 +5076,7 @@ static HRESULT drm_cipher_common(HANDLE hBind, BYTE *pbData, DWORD cbData)
     if (!o || o->u.custom.kind != kDrmBindKind || !o->u.custom.data) return kEHandle;
     uint32_t seed = 0;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         seed = static_cast<DrmBindSession *>(o->u.custom.data)->key_seed;
     }
     if (!tt::try_alloc_probe(cbData)) return E_OUTOFMEMORY;
@@ -5108,7 +5109,7 @@ static WINAPI HRESULT tt_KeyExchange(HANDLE hBind, const BYTE *pbClientKey, DWOR
     uint32_t c_hash = drm_fnv1a(pbClientKey, cbClientKey);
     uint32_t new_seed = 0;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         auto *sess = static_cast<DrmBindSession *>(o->u.custom.data);
         sess->key_seed ^= c_hash;
         new_seed = sess->key_seed;
@@ -5133,7 +5134,7 @@ static WINAPI HRESULT tt_QueryXferToPM(const char *pszKeyId, DWORD dwRights, BOO
     BOOL allowed = FALSE;
     bool found = false;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         auto it = g_drm_licenses.find(kid);
         if (it != g_drm_licenses.end()) {
             found = true;
@@ -5150,7 +5151,7 @@ static DRM_THISCALL void *drm_crypto_ctor(void *self)
     if (!self || !tt_mem_writable(self, sizeof(void *))) return self;
     DrmCryptoObj obj;
     for (size_t i = 0; i < sizeof(obj.pubkey); i++) obj.pubkey[i] = (BYTE)(0x40u + i);
-    tt::ScopedLock lk(g_drm_lock);
+    tt::SysvScopedLock lk(g_drm_lock);
     obj.app_sec = g_drm_app_sec;
     auto it = g_drm_cryptos.find(self);
     if (it != g_drm_cryptos.end()) {
@@ -5164,7 +5165,7 @@ static DRM_THISCALL void *drm_crypto_ctor(void *self)
 static DRM_THISCALL void drm_crypto_dtor(void *self)
 {
     if (!self) return;
-    tt::ScopedLock lk(g_drm_lock);
+    tt::SysvScopedLock lk(g_drm_lock);
     g_drm_cryptos.erase(self);
 }
 
@@ -5173,7 +5174,7 @@ static DRM_THISCALL HRESULT drm_crypto_get_public_key(void *self, void *pPkCert)
     if (!self || !pPkCert || !tt_mem_writable(pPkCert, 32)) return E_INVALIDARG;
     BYTE key[32];
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         auto it = g_drm_cryptos.find(self);
         if (it == g_drm_cryptos.end()) return kEHandle;
         memcpy(key, it->second.pubkey, sizeof(key));
@@ -5190,7 +5191,7 @@ static DRM_THISCALL HRESULT drm_crypto_encrypt_fast(void *self, const char *pszK
         !pbIn || !tt_mem_readable(pbIn, cbData) || !pbOut || !tt_mem_writable(pbOut, cbData))
         return E_INVALIDARG;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
     }
     if (!tt::try_alloc_probe(cbData)) return E_OUTOFMEMORY;
@@ -5228,7 +5229,7 @@ static DRM_THISCALL HRESULT drm_crypto_generate_new_license_ex(void *self, DWORD
     rec.key_id = kid;
     rec.data.assign(kid.begin(), kid.end());
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
         if (!drm_put_license_locked(std::move(kid), std::move(rec))) return E_OUTOFMEMORY;
     }
@@ -5245,7 +5246,7 @@ static DRM_THISCALL HRESULT drm_crypto_get_licenses(void *self, const char *pszK
     DWORD cnt = 0;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
         if (kid.empty()) {
             cnt = (DWORD)g_drm_licenses.size();
@@ -5267,7 +5268,7 @@ static DRM_THISCALL HRESULT drm_crypto_backup_licenses(void *self, DWORD dwFlags
     if (!self || !read_wstr(pwszPath, 1024, &path) || path.empty()) return E_INVALIDARG;
     if (pfCancel && !tt_mem_readable(pfCancel, sizeof(BOOL))) return E_INVALIDARG;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
     }
     if (pfCancel && *pfCancel) return kEAbort;
@@ -5282,7 +5283,7 @@ static DRM_THISCALL HRESULT drm_crypto_restore_licenses(void *self, DWORD dwFlag
     if (!self || !read_wstr(pwszPath, 1024, &path) || path.empty()) return E_INVALIDARG;
     if (pfCancel && !tt_mem_readable(pfCancel, sizeof(BOOL))) return E_INVALIDARG;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
     }
     if (pfCancel && *pfCancel) return kEAbort;
@@ -5304,7 +5305,7 @@ static DRM_THISCALL HRESULT drm_crypto_query_xfer_to_pm_ex(void *self, const cha
     DWORD st = 0;
     bool found = false;
     {
-        tt::ScopedLock lk(g_drm_lock);
+        tt::SysvScopedLock lk(g_drm_lock);
         if (!g_drm_cryptos.count(self)) return kEHandle;
         auto it = g_drm_licenses.find(kid);
         if (it != g_drm_licenses.end()) {
@@ -5389,7 +5390,7 @@ static WINAPI HANDLE tt_SQLInitEnumServers(WCHAR *pwchServerName, WCHAR *pwchIns
         en->servers.push_back(std::move(entry));
     }
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         if (!tt::try_hash_insert_probe(g_bcp_enums)) {
             lk.unlock();
             delete en;
@@ -5409,7 +5410,7 @@ static WINAPI INT tt_SQLGetNextEnumeration(HANDLE hEnum, BYTE *prgEnumData, INT 
     bool have = false;
     INT needed = 0;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         if (!g_bcp_enums.count(hEnum)) return 2 /* ENUM_INVALID_HANDLE */;
         auto *en = static_cast<BcpServerEnum *>(hEnum);
         if (en->idx < en->servers.size()) {
@@ -5426,7 +5427,7 @@ static WINAPI INT tt_SQLGetNextEnumeration(HANDLE hEnum, BYTE *prgEnumData, INT 
         return 3 /* ENUM_INVALID_PARAM */;
     bool advanced = false;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         if (!g_bcp_enums.count(hEnum)) return 2 /* ENUM_INVALID_HANDLE */;
         auto *en = static_cast<BcpServerEnum *>(hEnum);
         if (en->idx >= en->servers.size()) {
@@ -5455,7 +5456,7 @@ static WINAPI INT tt_SQLCloseEnumServers(HANDLE hEnum)
 {
     BcpServerEnum *en = nullptr;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         auto it = g_bcp_enums.find(hEnum);
         if (it != g_bcp_enums.end()) {
             en = static_cast<BcpServerEnum *>(*it);
@@ -5511,7 +5512,7 @@ static WINAPI INT tt_bcp_initW(HANDLE hdbc, const WCHAR *szTable, const WCHAR *s
     sess.data_file = std::move(dfile);
     sess.error_file = std::move(efile);
     sess.direction = eDirection;
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it != g_bcp_sessions.end()) {
         it->second = std::move(sess);
@@ -5548,7 +5549,7 @@ static WINAPI INT tt_bcp_bind(HANDLE hdbc, const BYTE *pData, INT cbIndicator, L
     bind.var_len = cbData;
     if (cbTerm > 0) bind.term.assign(pTerm, pTerm + cbTerm);
     bind.var_type = eDataType;
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     auto bit = it->second.bindings.find(idxServerCol);
@@ -5578,7 +5579,7 @@ static WINAPI INT tt_bcp_colptr(HANDLE hdbc, const BYTE *pData, INT idxServerCol
 static WINAPI INT tt_bcp_collen(HANDLE hdbc, LONG cbData, INT idxServerCol)
 {
     if (!hdbc || idxServerCol < 1 || cbData < -1) return BCP_FAIL;
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     auto bit = it->second.bindings.find(idxServerCol);
@@ -5590,7 +5591,7 @@ static WINAPI INT tt_bcp_collen(HANDLE hdbc, LONG cbData, INT idxServerCol)
 static WINAPI INT tt_bcp_columns(HANDLE hdbc, INT nColumns)
 {
     if (!hdbc || nColumns < 1 || nColumns > 4096) return BCP_FAIL;
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     if (!tt::try_vec_grow(it->second.col_fmts, (size_t)nColumns)) return BCP_FAIL;
@@ -5611,7 +5612,7 @@ static WINAPI INT tt_bcp_colfmt(HANDLE hdbc, INT idxUserCol, BYTE eUserDataType,
     fmt.data_len = cbUserData;
     if (cbTerm > 0) fmt.term.assign(pTerm, pTerm + cbTerm);
     fmt.server_col = idxServerCol;
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     if ((size_t)idxUserCol > it->second.col_fmts.size()) return BCP_FAIL;
@@ -5625,7 +5626,7 @@ static WINAPI INT tt_bcp_getcolfmt(HANDLE hdbc, INT field, INT property, void *p
         return BCP_FAIL;
     BcpColFmt fmt;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         auto it = g_bcp_sessions.find(hdbc);
         if (it == g_bcp_sessions.end() || (size_t)field > it->second.col_fmts.size()) return BCP_FAIL;
         const auto &src = it->second.col_fmts[(size_t)(field - 1)];
@@ -5680,7 +5681,7 @@ static WINAPI INT tt_bcp_setcolfmt(HANDLE hdbc, INT field, INT property, const v
         memcpy(out, raw.data(), sizeof(INT));
         return true;
     };
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end() || (size_t)field > it->second.col_fmts.size()) return BCP_FAIL;
     auto &fmt = it->second.col_fmts[(size_t)(field - 1)];
@@ -5704,7 +5705,7 @@ static WINAPI INT tt_bcp_control(HANDLE hdbc, INT eOption, void *iValue)
         if (!iValue || !tt_mem_writable(iValue, sizeof(LONG_PTR))) return BCP_FAIL;
         LONG total = 0;
         {
-            tt::ScopedLock lk(g_bcp_lock);
+            tt::SysvScopedLock lk(g_bcp_lock);
             auto it = g_bcp_sessions.find(hdbc);
             if (it == g_bcp_sessions.end()) return BCP_FAIL;
             total = it->second.total_rows;
@@ -5712,7 +5713,7 @@ static WINAPI INT tt_bcp_control(HANDLE hdbc, INT eOption, void *iValue)
         *static_cast<LONG_PTR *>(iValue) = (LONG_PTR)total;
         return BCP_SUCCEED;
     }
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     auto oit = it->second.options.find(eOption);
@@ -5731,7 +5732,7 @@ static WINAPI INT tt_bcp_sendrow(HANDLE hdbc)
     if (!hdbc) return BCP_FAIL;
     std::vector<std::pair<const BYTE *, LONG>> to_probe;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         auto it = g_bcp_sessions.find(hdbc);
         if (it == g_bcp_sessions.end() || it->second.direction != BCP_DB_IN) return BCP_FAIL;
         if (!tt::try_vec_grow(to_probe, it->second.bindings.size())) return BCP_FAIL;
@@ -5743,7 +5744,7 @@ static WINAPI INT tt_bcp_sendrow(HANDLE hdbc)
     for (const auto &pr : to_probe) {
         if (!tt_mem_readable(pr.first, (size_t)pr.second)) return BCP_FAIL;
     }
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     it->second.batch_rows++;
@@ -5765,7 +5766,7 @@ static WINAPI LONG tt_bcp_batch(HANDLE hdbc)
 static WINAPI LONG tt_bcp_done(HANDLE hdbc)
 {
     if (!hdbc) return -1;
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return -1;
     LONG remaining = it->second.batch_rows;
@@ -5791,7 +5792,7 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
     std::u16string dfile;
     INT dir = BCP_DB_IN;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         auto it = g_bcp_sessions.find(hdbc);
         if (it == g_bcp_sessions.end()) return BCP_FAIL;
         dfile = it->second.data_file;
@@ -5844,7 +5845,7 @@ static WINAPI INT tt_bcp_exec(HANDLE hdbc, LONG *pnRowsProcessed)
         close(fd);
     }
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         auto it = g_bcp_sessions.find(hdbc);
         if (it != g_bcp_sessions.end()) it->second.total_rows += rows;
     }
@@ -5858,7 +5859,7 @@ static WINAPI INT tt_bcp_writefmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     if (!hdbc || !read_wstr(szFormatFile, 1024, &path) || path.empty()) return BCP_FAIL;
     std::vector<BcpColFmt> fmts;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         auto it = g_bcp_sessions.find(hdbc);
         if (it == g_bcp_sessions.end()) return BCP_FAIL;
         fmts = it->second.col_fmts;
@@ -5886,7 +5887,7 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
     std::u16string path;
     if (!hdbc || !read_wstr(szFormatFile, 1024, &path) || path.empty()) return BCP_FAIL;
     {
-        tt::ScopedLock lk(g_bcp_lock);
+        tt::SysvScopedLock lk(g_bcp_lock);
         if (!g_bcp_sessions.count(hdbc)) return BCP_FAIL;
     }
     std::string utf8 = tt_u16_to_utf8(path);
@@ -5929,7 +5930,7 @@ static WINAPI INT tt_bcp_readfmtW(HANDLE hdbc, const WCHAR *szFormatFile)
         fmts.push_back(std::move(c));
     }
     fclose(f);
-    tt::ScopedLock lk(g_bcp_lock);
+    tt::SysvScopedLock lk(g_bcp_lock);
     auto it = g_bcp_sessions.find(hdbc);
     if (it == g_bcp_sessions.end()) return BCP_FAIL;
     it->second.col_fmts = std::move(fmts);

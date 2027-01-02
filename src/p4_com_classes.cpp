@@ -117,6 +117,7 @@ extern bool tt_process_is_shutting_down(void);
 #include "util/oleaut_decl.h"
 #include "oaidl.h"
 #include "util/sized_read.h"
+#include "util/sysv_lock.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -1168,7 +1169,7 @@ public:
         if (!ctx) return E_OUTOFMEMORY;
         size_t start_idx = 0, take = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             start_idx = idx_;
             size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
             take = std::min<size_t>((size_t)celt, avail);
@@ -1182,7 +1183,7 @@ public:
         }
         if (take == SIZE_MAX) return E_OUTOFMEMORY;
         if (take > 0 && !tt::try_vec_grow(ctx->tmp, take)) {
-            { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
+            { tt::SysvScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
             return E_OUTOFMEMORY;
         }
         for (size_t i = 0; i < ctx->batch.size(); i++) {
@@ -1190,7 +1191,7 @@ public:
             if (ctx->batch[i]) {
                 HRESULT hr = tt_VariantCopy(&v, &ctx->batch[i]->v);
                 if (hr < 0) {
-                    { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
+                    { tt::SysvScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
                     if (pCeltFetched) (void)p4_poke(pCeltFetched, (ULONG)0);
                     return hr;
                 }
@@ -1207,7 +1208,7 @@ public:
         if (ok) {
             ctx->tmp.clear();
         } else {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (idx_ == start_idx + take) idx_ = start_idx;
         }
         if (!ok) return E_POINTER;
@@ -2939,7 +2940,7 @@ public:
         if (!zero_out(retval)) return E_POINTER;
         std::u16string s;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
             s = items_[(size_t)index];
         }
@@ -2952,7 +2953,7 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(value, &s, true)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
         items_[(size_t)index] = std::move(s);
         return S_OK;
@@ -2962,7 +2963,7 @@ public:
         if (!retval || !p4_poke(retval, (IUnknown *)nullptr)) return E_POINTER;
         std::vector<std::u16string> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
             for (const auto &it : items_) {
                 std::u16string s;
@@ -3010,7 +3011,7 @@ public:
         if (!safe_read_wstr(value, &s, true)) return E_POINTER;
         LONG idx = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
             idx = (LONG)items_.size();
             items_.push_back(std::move(s));
@@ -3020,7 +3021,7 @@ public:
     }
     HRESULT WINAPI Clear() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         items_.clear();
         return S_OK;
     }
@@ -3031,7 +3032,7 @@ public:
         if (!cp) return E_OUTOFMEMORY;
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(cp->items_, items_.size())) {
                 oom = true;
             } else {
@@ -3050,7 +3051,7 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(value, &s, true)) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (index < 0 || (size_t)index > items_.size()) return E_INVALIDARG;
         if (!tt::try_vec_grow(items_, items_.size() + 1u)) return E_OUTOFMEMORY;
         items_.insert(items_.begin() + index, std::move(s));
@@ -3058,7 +3059,7 @@ public:
     }
     HRESULT WINAPI RemoveAt(LONG index) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG;
         items_.erase(items_.begin() + index);
         return S_OK;
@@ -4528,7 +4529,7 @@ public:
         if (!ctx) return E_OUTOFMEMORY;
         size_t start_idx = 0, take = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             start_idx = idx_;
             size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
             take = std::min<size_t>((size_t)c, avail);
@@ -4542,7 +4543,7 @@ public:
         }
         if (take == SIZE_MAX) return E_OUTOFMEMORY;
         if (take > 0 && !tt::try_vec_grow(ctx->out, take)) {
-            { tt::ScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
+            { tt::SysvScopedLock l(mu_); if (idx_ == start_idx + take) idx_ = start_idx; }
             return E_OUTOFMEMORY;
         }
         for (const auto &it : ctx->snap) {
@@ -4562,7 +4563,7 @@ public:
         if (ok) {
             ctx->out.clear();
         } else {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (idx_ == start_idx + take) idx_ = start_idx;
         }
         if (!ok) return E_POINTER;
@@ -5668,7 +5669,7 @@ public:
     {
         if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER;
         lazy_load_columns();
-        LONG n = 0; { tt::ScopedLock l(mu_); n = (LONG)items_.size(); }
+        LONG n = 0; { tt::SysvScopedLock l(mu_); n = (LONG)items_.size(); }
         if (!p4_poke(c, n)) return E_POINTER;
         return S_OK;
     }
@@ -5678,7 +5679,7 @@ public:
         lazy_load_columns();
         std::vector<ComBox<ADOFieldObj>> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
             snap.assign(items_.begin(), items_.end());
         }
@@ -5705,7 +5706,7 @@ public:
         lazy_load_columns();
         std::vector<ComBox<ADOFieldObj>> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(snap, items_.size())) return E_OUTOFMEMORY;
             snap.assign(items_.begin(), items_.end());
         }
@@ -5844,7 +5845,7 @@ public:
         tt::UnwindUndo snap_undo(snap, drain_box_vec<ComBox<_Parameter_>>);
         bool snap_ok = true;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(*snap, items_.size())) {
                 snap_ok = false;
             } else {
@@ -7990,7 +7991,7 @@ public:
         ADO_LONGPTR_ end_row = cnt;
         HRESULT snap_hr = S_OK;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (state_ == 0) {
                 snap_hr = AD_ERR_OBJECTCLOSED_;
             } else if (start_row < (ADO_LONGPTR_)mem_rows_.size()) {
@@ -10799,7 +10800,7 @@ public:
         if (size < -2) return E_INVALIDARG;
         std::u16string result;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (state_ == 0) return AD_ERR_OBJECTCLOSED_;
             if (type_ != 2) return AD_ERR_ILLEGALOPERATION_;
             if (pos_ < buf_.size() && size != 0) {
@@ -10890,7 +10891,7 @@ public:
         std::u16string text;
         if (!safe_read_wstr(data, &text, true)) return E_INVALIDARG;
         if (options != 0 && options != 1) return E_INVALIDARG; /* adWriteChar=0, adWriteLine=1 */
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (state_ == 0) return AD_ERR_OBJECTCLOSED_;
         if (type_ != 2) return AD_ERR_ILLEGALOPERATION_;
         if (options == 1) {
@@ -14092,7 +14093,7 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
             if (rgStatus && sbytes > 0 && !p4_poke_zero(rgStatus, sbytes)) return E_INVALIDARG;
             ULONG_PTR h = (ULONG_PTR)__atomic_fetch_add(&next_h_, 1, __ATOMIC_RELAXED);
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (!tt::try_hash_insert_probe(accs_)) return E_OUTOFMEMORY;
                 accs_[h] = AccEntry{ dwFlags, std::move(copy), 1 };
             }
@@ -16011,7 +16012,7 @@ public:
         if (!pc || !pp || !p4_poke(pc, (ULONG)0) || !p4_poke(pp, (GUID *)nullptr)) return E_POINTER;
         std::vector<GUID> snap;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!tt::try_vec_grow(snap, packet_props_.size())) return E_OUTOFMEMORY;
             snap.assign(packet_props_.begin(), packet_props_.end());
         }
@@ -17896,7 +17897,7 @@ public:
         ULONG start_pos = 0;
         size_t take = 0;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             start_pos = pos_;
             size_t avail = pos_ < tokens_.size() ? tokens_.size() - pos_ : 0u;
             take = std::min<size_t>((size_t)celt, avail);
@@ -17910,7 +17911,7 @@ public:
         }
         if (take == SIZE_MAX) return E_OUTOFMEMORY;
         if (take > 0 && !tt::try_vec_grow(ctx->tmp, take)) {
-            { tt::ScopedLock l(mu_); if (pos_ == start_pos + (ULONG)take) pos_ = start_pos; }
+            { tt::SysvScopedLock l(mu_); if (pos_ == start_pos + (ULONG)take) pos_ = start_pos; }
             return E_OUTOFMEMORY;
         }
         ctx->tmp.resize(ctx->out_items.size());
@@ -18158,7 +18159,7 @@ public:
         size_t take = 0;
         bool uninit = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!initialized_) {
                 uninit = true;
             } else {
@@ -18177,7 +18178,7 @@ public:
         if (uninit) return SPERR_UNINITIALIZED_;
         if (take == SIZE_MAX) return E_OUTOFMEMORY;
         if (take > 0 && !tt::try_vec_grow(ctx->ptrs, take)) {
-            { tt::ScopedLock l(mu_); if (pos_ == start_pos + (ULONG)take) pos_ = start_pos; }
+            { tt::SysvScopedLock l(mu_); if (pos_ == start_pos + (ULONG)take) pos_ = start_pos; }
             return E_OUTOFMEMORY;
         }
         for (size_t i = 0; i < ctx->out_items.size(); i++) {
@@ -18332,7 +18333,7 @@ public:
             ctx->add.push_back(std::move(box));
         }
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             size_t new_cnt = 0;
             if (!tt::checked_add(tokens_.size(), ctx->add.size(), &new_cnt) ||
                 !tt::try_vec_grow(tokens_, new_cnt))
@@ -18404,7 +18405,7 @@ public:
         if (!ctx) return E_OUTOFMEMORY;
         if (!safe_read_wstr(firstId, &ctx->first, true)) return E_INVALIDARG;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!initialized_) return SPERR_UNINITIALIZED_;
             if (!tt::try_vec_grow(ctx->snap, tokens_.size()) ||
                 !tt::try_str_reserve(ctx->opt, opt_attribs_.size()))
@@ -18440,7 +18441,7 @@ public:
         if (!tt::try_vec_grow(ctx->sorted, ctx->ranked.size())) return E_OUTOFMEMORY;
         for (auto &r : ctx->ranked) ctx->sorted.push_back(std::move(r.tok));
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             tokens_.swap(ctx->sorted);
             pos_ = 0;
         }
@@ -20373,7 +20374,7 @@ public:
             HANDLE ev = nullptr;
             pthread_t th{};
             {
-                tt::ScopedLock lk(self->mu_);
+                tt::SysvScopedLock lk(self->mu_);
                 self->closing_ = true;
                 if (self->timer_started_) {
                     self->timer_started_ = false;
@@ -21409,7 +21410,7 @@ class SpVoiceObj final : public ISpVoice_ {
 
     void ensure_mta()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!mta_held_) { mta_held_ = true; tt_com_mta_usage(1); }
     }
 
@@ -21609,7 +21610,7 @@ class SpVoiceObj final : public ISpVoice_ {
         tt::UnwindUndo speak_mark_undo(nullptr, undo_speaking_mark);
         bool orphaned = false;
         {
-            tt::ScopedLock lk(self->mu_);
+            tt::SysvScopedLock lk(self->mu_);
             if (__atomic_load_n(&job->cancel->spawn_orphaned, __ATOMIC_ACQUIRE)) {
                 orphaned = true;
             } else {
@@ -21674,7 +21675,7 @@ class SpVoiceObj final : public ISpVoice_ {
         }
 
         {
-            tt::ScopedLock lk(self->mu_);
+            tt::SysvScopedLock lk(self->mu_);
             self->cur_stream_ = sn;
             self->last_hr_ = hr;
             self->running_state_ = 1; /* SPRS_DONE */
@@ -22136,7 +22137,7 @@ class SpVoiceObj final : public ISpVoice_ {
     {
         ComBoxPin<ISpObjectToken_> drop_v, drop_o;
         ComBoxPin<ISpStreamFormat_> drop_s;
-        { tt::ScopedLock lk(mu_); dead_ = true; }
+        { tt::SysvScopedLock lk(mu_); dead_ = true; }
         {
             std::optional<tt::ScopedLock> lk;
             lock_until_idle(lk, true);
@@ -22231,7 +22232,7 @@ public:
             }
         }
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             otok = std::move(out_tok_); ostm = std::move(out_stream_);
             out_tok_ = std::move(ntok); out_stream_ = std::move(nstm);
             out_is_audio_ = is_audio;
@@ -22244,7 +22245,7 @@ public:
         SelfPin pin(this);
         if (!zero_out(tok)) return E_POINTER;
         ComBox<ISpObjectToken_> b;
-        { tt::ScopedLock lk(mu_); b = out_tok_; }
+        { tt::SysvScopedLock lk(mu_); b = out_tok_; }
         ComBoxPin b_pin(std::move(b));
         if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
         if (!p4_poke(tok, b_pin.ptr())) {
@@ -22258,7 +22259,7 @@ public:
         SelfPin pin(this);
         if (!zero_out(s)) return E_POINTER;
         ComBox<ISpStreamFormat_> b;
-        { tt::ScopedLock lk(mu_); b = out_stream_; }
+        { tt::SysvScopedLock lk(mu_); b = out_stream_; }
         ComBoxPin b_pin(std::move(b));
         if (b_pin) { tt::AppCall app; b_pin.ptr()->AddRef(); }
         if (!p4_poke(s, b_pin.ptr())) {
@@ -22287,7 +22288,7 @@ public:
         if (tok) { tt::AppCall app; tok->AddRef(); }
         ComBox<ISpObjectToken_> nb = adopt_com(tok), old;
         if (tok && !nb) return E_OUTOFMEMORY;
-        { tt::ScopedLock lk(mu_); old = std::move(voice_tok_); voice_tok_ = std::move(nb); }
+        { tt::SysvScopedLock lk(mu_); old = std::move(voice_tok_); voice_tok_ = std::move(nb); }
         return S_OK;
     }
     HRESULT WINAPI GetVoice(ISpObjectToken_ **tok) override
@@ -22295,7 +22296,7 @@ public:
         SelfPin pin(this);
         if (!tok || !tt_mem_writable(tok, sizeof(ISpObjectToken_ *)) || !tt_poke_zero(tok, sizeof(*tok))) return E_POINTER;
         ComBox<ISpObjectToken_> b;
-        { tt::ScopedLock lk(mu_); b = voice_tok_; }
+        { tt::SysvScopedLock lk(mu_); b = voice_tok_; }
         if (!b || !b->ptr) {
             static constexpr char16_t kVoicesCatU16[] = u"HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices";
             std::u16string voices_cat;
@@ -22320,7 +22321,7 @@ public:
             if (!nt) return E_OUTOFMEMORY;
             ComBox<ISpObjectToken_> nb = adopt_com(nt);
             if (!nb) return E_OUTOFMEMORY;
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!voice_tok_ || !voice_tok_->ptr) voice_tok_ = nb;
             b = voice_tok_;
         }
@@ -22422,7 +22423,7 @@ public:
             if (!h) {
                 bool destroy_self = false;
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     spawning_ = false;
                     speaking_ = false;
                     running_state_ = 1;
@@ -22445,7 +22446,7 @@ public:
             HANDLE stale_h = nullptr;
             bool destroy_self = false;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (dead_) {
                     stale_h = h;
                     if (cur_cancel_) __atomic_store_n(&cur_cancel_->flag, 1, __ATOMIC_RELEASE);
@@ -22483,7 +22484,7 @@ public:
         SpeakJob::drop_raw(job);
 
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             cur_stream_ = n;
             last_hr_ = hr;
             running_state_ = 1; /* SPRS_DONE */
@@ -22549,7 +22550,7 @@ public:
     HRESULT WINAPI WaitUntilDone(ULONG msTimeout) override
     {
         uint64_t me_fid = tt_fiber_id();
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (speaking_ && me_fid && (me_fid == speaking_fid_ || me_fid == worker_fid_))
             return S_FALSE;
         if (msTimeout == 0xFFFFFFFFu) {
@@ -23830,7 +23831,7 @@ public:
         std::vector<Dx8Vec3_> vs;
         std::vector<uint32_t> idx;
         {
-            tt::ScopedLock l(m->mu_);
+            tt::SysvScopedLock l(m->mu_);
             if (!tt::try_vec_grow(vs, m->verts_.size()) || !tt::try_vec_grow(idx, m->indices_.size()))
                 return E_OUTOFMEMORY;
             vs.assign(m->verts_.begin(), m->verts_.end());
@@ -23907,7 +23908,7 @@ public:
         std::vector<uint8_t> snap;
         bool ok = false, oom = false;
         {
-            tt::ScopedLock l(b->mu_);
+            tt::SysvScopedLock l(b->mu_);
             ok = (off <= b->size_ && len <= b->size_ - off);
             if (ok) {
                 if (!tt::try_vec_grow(snap, len)) oom = true;
@@ -23929,7 +23930,7 @@ public:
         if (!src) return E_INVALIDARG;
         size_t cur_sz = 0;
         {
-            tt::ScopedLock l(b->mu_);
+            tt::SysvScopedLock l(b->mu_);
             cur_sz = b->size_;
         }
         if (off > cur_sz || len > cur_sz - off) return E_INVALIDARG;
@@ -23937,7 +23938,7 @@ public:
         if (!tt::try_vec_grow(tmp, len)) return E_OUTOFMEMORY;
         tmp.resize(len);
         if (!tt_probe_peek_copy(tmp.data(), src, len)) return E_INVALIDARG;
-        tt::ScopedLock l(b->mu_);
+        tt::SysvScopedLock l(b->mu_);
         bool ok = (off <= b->size_ && len <= b->size_ - off);
         if (ok) memcpy(b->data_ + off, tmp.data(), len);
         return ok ? S_OK : E_INVALIDARG;
@@ -23952,7 +23953,7 @@ public:
             !tt_probe_peek_copy(&ro, ray_pos, sizeof(ro)) || !tt_probe_peek_copy(&rd, ray_dir, sizeof(rd))) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs; std::vector<uint32_t> idx;
         {
-            tt::ScopedLock l(m->mu_);
+            tt::SysvScopedLock l(m->mu_);
             if (!tt::try_vec_grow(vs, m->verts_.size()) || !tt::try_vec_grow(idx, m->indices_.size()))
                 return E_OUTOFMEMORY;
             vs.assign(m->verts_.begin(), m->verts_.end());
@@ -24010,7 +24011,7 @@ public:
         if (!m || !center || !radius) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs;
         {
-            tt::ScopedLock l(m->mu_);
+            tt::SysvScopedLock l(m->mu_);
             if (!tt::try_vec_grow(vs, m->verts_.size())) return E_OUTOFMEMORY;
             vs.assign(m->verts_.begin(), m->verts_.end());
         }
@@ -24025,7 +24026,7 @@ public:
         if (!m || !pmin || !pmax) return E_INVALIDARG;
         std::vector<Dx8Vec3_> vs;
         {
-            tt::ScopedLock l(m->mu_);
+            tt::SysvScopedLock l(m->mu_);
             if (!tt::try_vec_grow(vs, m->verts_.size())) return E_OUTOFMEMORY;
             vs.assign(m->verts_.begin(), m->verts_.end());
         }

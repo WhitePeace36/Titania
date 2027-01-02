@@ -30759,3 +30759,14 @@ src/wgi.cpp                            ^test_h85_p2_perf3_1440\b
 src/shobj.cpp                          ^test_h85_p2_perf3_1440\b
 src/registry.cpp                       ^test_h85_p2_perf3_1440\b
 tests/test_h85_p2_perf3_1440.c         ^test_h85_p2_perf3_1440\b
+src/d3drm.cpp                          ^test_h85_p3_perf6_1440\b
+src/taskschd.cpp                       ^test_h85_p3_perf6_1440\b
+src/snmp_net_ext.cpp                   ^test_h85_p3_perf6_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h85_p3_perf6_1440\b
+src/p123_com_classes.cpp               ^test_h85_p3_perf6_1440\b
+src/hnetcfg.cpp                        ^test_h85_p3_perf6_1440\b
+src/p4_satellites.cpp                  ^test_h85_p3_perf6_1440\b
+src/esent.cpp                          ^test_h85_p3_perf6_1440\b
+src/p3_nobuiltin_a.cpp                 ^test_h85_p3_perf6_1440\b
+src/p4_com_classes.cpp                 ^test_h85_p3_perf6_1440\b
+tests/test_h85_p3_perf6_1440.c         ^test_h85_p3_perf6_1440\b

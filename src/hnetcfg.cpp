@@ -30,6 +30,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -1520,11 +1521,11 @@ struct FwState {
     WINAPI void ensure_loaded()
     {
         if (loaded.load(std::memory_order_acquire)) return;
-        tt::ScopedLock io(reg_io_lock);
+        tt::SysvScopedLock io(reg_io_lock);
         if (loaded.load(std::memory_order_acquire)) return;
         LoadedFirewall lf;
         reg_load_firewall(lf);
-        tt::ScopedLock g(lock);
+        tt::SysvScopedLock g(lock);
         for (int i = 0; i < 3; i++)
             for (int j = 0; j < PROFILE_DWORDS; j++)
                 if (lf.have[i][j]) profile_apply_dword(profiles[i], j, lf.val[i][j]);
@@ -1541,13 +1542,13 @@ struct FwState {
     void persist_rules(const std::vector<std::u16string> &reg_ids)
     {
         if (reg_ids.empty()) return;
-        tt::ScopedLock io(reg_io_lock);
+        tt::SysvScopedLock io(reg_io_lock);
         for (const auto &id : reg_ids) {
             if (id.empty()) continue;
             std::u16string data;
             bool exists = false;
             {
-                tt::ScopedLock g(lock);
+                tt::SysvScopedLock g(lock);
                 for (const auto &r : main_rules) {
                     if (r.reg_id == id) { data = serialize_rule(r); exists = true; break; }
                 }
@@ -1560,12 +1561,12 @@ struct FwState {
     /* Writes the persisted DWORDs of the profiles in mask (bit i = profile index i) */
     void persist_profiles(int mask)
     {
-        tt::ScopedLock io(reg_io_lock);
+        tt::SysvScopedLock io(reg_io_lock);
         for (int i = 0; i < 3; i++) {
             if (!(mask & (1 << i))) continue;
             DWORD vals[PROFILE_DWORDS];
             {
-                tt::ScopedLock g(lock);
+                tt::SysvScopedLock g(lock);
                 profile_to_dwords(profiles[i], vals);
             }
             reg_write_profile(i, vals);
@@ -1579,7 +1580,7 @@ struct FwState {
         std::vector<RuleData> old_main, old_restr;
         SharedVariant old_excluded[3];
         {
-            tt::ScopedLock g(lock);
+            tt::SysvScopedLock g(lock);
             old_main.swap(main_rules);
             old_restr.swap(restriction_rules);
             restricted_services.clear();
@@ -1610,9 +1611,9 @@ WINAPI FwState &fw_state()
 }
 
 /* runs fn under m and returns its result (the lock is released before the caller stores it anywhere) */
-template <class Fn> auto locked(pthread_mutex_t &m, Fn &&fn)
+template <bool Sysv = false, class Fn> auto locked(pthread_mutex_t &m, Fn &&fn)
 {
-    tt::ScopedLock g(m);
+    std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> g(m);
     return fn();
 }
 
@@ -1627,14 +1628,15 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
     bool is_restriction_ = false;
     uint64_t bound_id_ = 0;
 
-    template <class Fn> auto read(Fn &&fn)
+    template <bool Sysv = false, class Fn> auto read(Fn &&fn)
     {
+        using Lock = std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock>;
         if (bound_) {
             FwState &st = fw_state();
-            tt::ScopedLock g(st.lock);
+            Lock g(st.lock);
             if (const RuleData *r = st.find_rule_locked(is_restriction_, bound_id_)) return fn(*r);
         }
-        tt::ScopedLock g(local_lock_);
+        Lock g(local_lock_);
         return fn((const RuleData &)data_);
     }
     template <class Fn> HRESULT mutate(Fn &&fn, bool covers = false)
@@ -1644,7 +1646,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
             std::u16string reg_id;
             bool live = false;
             {
-                tt::ScopedLock g(st.lock);
+                tt::SysvScopedLock g(st.lock);
                 if (RuleData *r = st.find_rule_locked(is_restriction_, bound_id_)) {
                     /* CLR-42 (docs/DECISIONS.md): refuse changing what an active stored block rule covers. */
                     if (covers && r->action == NET_FW_ACTION_BLOCK && r->enabled) return HR_NOT_SUPPORTED;
@@ -1666,7 +1668,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
                 return S_OK;
             }
         }
-        tt::ScopedLock g(local_lock_);
+        tt::SysvScopedLock g(local_lock_);
         return fn(data_);
     }
     template <class T> HRESULT get_val(T *v, T RuleData::*m)
@@ -1678,7 +1680,7 @@ class FwRule final : public tt::Com<FwRule, INetFwRule3> {
     HRESULT WINAPI get_str(BSTR *v, OptStr RuleData::*m)
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        return read([m](const RuleData &d) { return d.*m; }).to_bstr(v);
+        return read<true>([m](const RuleData &d) { return d.*m; }).to_bstr(v);
     }
     HRESULT put_str(BSTR v, OptStr RuleData::*m, bool covers = false)
     {
@@ -1946,7 +1948,7 @@ public:
     HRESULT WINAPI get_Interfaces(VARIANT *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        return variant_out(read([](const RuleData &d) { return d.interfaces; }), v);
+        return variant_out(read<true>([](const RuleData &d) { return d.interfaces; }), v);
     }
     HRESULT WINAPI put_Interfaces(VARIANT v) override
     {
@@ -2158,7 +2160,7 @@ public:
         RuleData displaced;   /* a replaced rule, released after the lock */
         std::u16string reg_id;
         {
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             auto &vec = vec_locked(st);
             bool replaced = false;
             for (auto &existing : vec) {
@@ -2201,7 +2203,7 @@ public:
         st.ensure_loaded();
         std::vector<RuleData> removed;   /* released after the lock */
         {
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             auto &vec = vec_locked(st);
             size_t match_cnt = 0;
             for (const auto &r : vec) if (ieq_u16(r.name.val, target)) match_cnt++;
@@ -2240,7 +2242,7 @@ public:
         RuleData snap;
         bool found = false;
         {
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             for (const auto &r : vec_locked(st)) {
                 if (ieq_u16(r.name.val, target)) { snap = r; found = true; break; }
             }
@@ -2253,7 +2255,7 @@ public:
         if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::vector<RuleData> snap = locked(st.lock, [&] { return vec_locked(st); });
+        std::vector<RuleData> snap = locked<true>(st.lock, [&] { return vec_locked(st); });
         std::vector<IDispatch *> items;
         items.reserve(snap.size());
         for (auto &r : snap) {
@@ -2284,7 +2286,7 @@ public:
             !appName || !read_bstr_u16(appName, app) || app.empty()) return E_INVALIDARG;
         if (restrictService != VARIANT_FALSE) return HR_NOT_SUPPORTED;
         FwState &st = fw_state();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         for (auto &e : st.restricted_services) {
             if (ieq_u16(e.service_name, svc) && ieq_u16(e.app_name, app)) {
                 e.restricted = false;
@@ -2305,7 +2307,7 @@ public:
         if (!serviceName || !read_bstr_u16(serviceName, svc) || svc.empty() ||
             !appName || !read_bstr_u16(appName, app) || app.empty()) return E_INVALIDARG;
         FwState &st = fw_state();
-        bool restricted = locked(st.lock, [&] {
+        bool restricted = locked<true>(st.lock, [&] {
             for (const auto &e : st.restricted_services)
                 if (ieq_u16(e.service_name, svc) && ieq_u16(e.app_name, app)) return e.restricted;
             return false;
@@ -2389,7 +2391,7 @@ public:
         if (idx < 0) return E_INVALIDARG;
         FwState &st = fw_state();
         st.ensure_loaded();
-        SharedVariant sv = locked(st.lock, [&] { return st.profiles[idx].excluded_interfaces; });
+        SharedVariant sv = locked<true>(st.lock, [&] { return st.profiles[idx].excluded_interfaces; });
         return variant_out(sv, interfaces);
     }
     HRESULT WINAPI put_ExcludedInterfaces(NET_FW_PROFILE_TYPE2 pt, VARIANT interfaces) override
@@ -2402,7 +2404,7 @@ public:
         SharedVariant olds[3];   /* replaced values, released after the lock */
         FwState &st = fw_state();
         st.ensure_loaded();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         for (int i = 0; i < 3; i++) {
             if (mask & (1 << i)) {
                 olds[i] = std::move(st.profiles[i].excluded_interfaces);
@@ -2460,7 +2462,7 @@ public:
         st.ensure_loaded();
         std::vector<std::u16string> changed;
         {
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             const auto in_group = [&](const RuleData &r) { return r.grouping.set && ieq_u16(r.grouping.val, grp) && (normalize_profile2_mask(r.profiles) & mask); };
             if (enable != VARIANT_FALSE)
                 for (const auto &r : st.main_rules) if (r.action == NET_FW_ACTION_BLOCK && !r.enabled && in_group(r)) return HR_NOT_SUPPORTED;
@@ -2491,7 +2493,7 @@ public:
         st.ensure_loaded();
         size_t total = 0, on = 0;
         {
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             for (const auto &r : st.main_rules) {
                 if (r.grouping.set && ieq_u16(r.grouping.val, grp) && (normalize_profile2_mask(r.profiles) & mask)) {
                     total++;
@@ -2557,8 +2559,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwOpenPort }); }
     FW_DISPATCH_IMPL(INetFwOpenPort)
 
-    HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
-    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
+    HRESULT WINAPI get_Name(BSTR *v) override { return locked<true>(lock_, [&] { return d_.name; }).to_bstr(v); }
+    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::SysvScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
     HRESULT WINAPI get_IpVersion(NET_FW_IP_VERSION *v) override { return get_val(v, &OpenPortData::ip_version); }
     HRESULT WINAPI put_IpVersion(NET_FW_IP_VERSION v) override
     {
@@ -2580,17 +2582,17 @@ public:
     HRESULT WINAPI get_Scope(NET_FW_SCOPE *v) override { return get_val(v, &OpenPortData::scope); }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         if (v == NET_FW_SCOPE_ALL) { d_.scope = v; d_.remote_addrs = OptStr(u"*"); return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { d_.scope = v; d_.remote_addrs = OptStr(u"LocalSubNet"); return S_OK; }
         return E_INVALIDARG;
     }
-    HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return locked(lock_, [&] { return d_.remote_addrs; }).to_bstr(v); }
+    HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return locked<true>(lock_, [&] { return d_.remote_addrs; }).to_bstr(v); }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
         std::u16string s;
         if (!v || !read_bstr_u16(v, s) || s.empty()) return E_INVALIDARG;
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         d_.remote_addrs.set = true; d_.remote_addrs.val = s;
         if (s == u"*") d_.scope = NET_FW_SCOPE_ALL;
         else if (ieq_u16(s, u"LocalSubNet")) d_.scope = NET_FW_SCOPE_LOCAL_SUBNET;
@@ -2665,7 +2667,7 @@ public:
 
         FwState &st = fw_state();
         st.ensure_loaded();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         auto &v = vec_locked(st);
         for (auto &e : v) {
             if (e.port == d.port && e.protocol == d.protocol) { e = std::move(d); return S_OK; }
@@ -2695,7 +2697,7 @@ public:
         FwState &st = fw_state();
         st.ensure_loaded();
         OpenPortData snap;
-        bool found = locked(st.lock, [&] {
+        bool found = locked<true>(st.lock, [&] {
             for (const auto &e : vec_locked(st))
                 if (e.port == portNumber && e.protocol == proto) { snap = e; return true; }
             return false;
@@ -2708,7 +2710,7 @@ public:
         if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::vector<OpenPortData> snap = locked(st.lock, [&] { return vec_locked(st); });
+        std::vector<OpenPortData> snap = locked<true>(st.lock, [&] { return vec_locked(st); });
         std::vector<IDispatch *> items;
         items.reserve(snap.size());
         for (auto &e : snap) {
@@ -2740,15 +2742,15 @@ public:
     }
     FW_DISPATCH_IMPL(INetFwAuthorizedApplication)
 
-    HRESULT WINAPI get_Name(BSTR *v) override { return locked(lock_, [&] { return d_.name; }).to_bstr(v); }
-    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::ScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
-    HRESULT WINAPI get_ProcessImageFileName(BSTR *v) override { return locked(lock_, [&] { return d_.image_file; }).to_bstr(v); }
+    HRESULT WINAPI get_Name(BSTR *v) override { return locked<true>(lock_, [&] { return d_.name; }).to_bstr(v); }
+    HRESULT WINAPI put_Name(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::SysvScopedLock g(lock_); d_.name = std::move(s); return S_OK; }
+    HRESULT WINAPI get_ProcessImageFileName(BSTR *v) override { return locked<true>(lock_, [&] { return d_.image_file; }).to_bstr(v); }
     HRESULT WINAPI put_ProcessImageFileName(BSTR v) override
     {
         std::u16string raw;
         if (!v || !read_bstr_u16(v, raw) || raw.empty()) return E_INVALIDARG;
         std::u16string norm = normalize_image_path(raw);
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         d_.image_file.set = true;
         d_.image_file.val = std::move(norm);
         return S_OK;
@@ -2762,17 +2764,17 @@ public:
     HRESULT WINAPI get_Scope(NET_FW_SCOPE *v) override { return get_val(v, &AuthAppData::scope); }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         if (v == NET_FW_SCOPE_ALL) { d_.scope = v; d_.remote_addrs = OptStr(u"*"); return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { d_.scope = v; d_.remote_addrs = OptStr(u"LocalSubNet"); return S_OK; }
         return E_INVALIDARG;
     }
-    HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return locked(lock_, [&] { return d_.remote_addrs; }).to_bstr(v); }
+    HRESULT WINAPI get_RemoteAddresses(BSTR *v) override { return locked<true>(lock_, [&] { return d_.remote_addrs; }).to_bstr(v); }
     HRESULT WINAPI put_RemoteAddresses(BSTR v) override
     {
         std::u16string s;
         if (!v || !read_bstr_u16(v, s) || s.empty()) return E_INVALIDARG;
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         d_.remote_addrs.set = true; d_.remote_addrs.val = s;
         if (s == u"*") d_.scope = NET_FW_SCOPE_ALL;
         else if (ieq_u16(s, u"LocalSubNet")) d_.scope = NET_FW_SCOPE_LOCAL_SUBNET;
@@ -2836,7 +2838,7 @@ public:
 
         FwState &st = fw_state();
         st.ensure_loaded();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         auto &v = st.profiles[prof_idx_].auth_apps;
         for (auto &e : v) {
             if (ieq_u16(e.image_file.val, d.image_file.val)) { e = std::move(d); return S_OK; }
@@ -2852,7 +2854,7 @@ public:
         std::u16string norm = normalize_image_path(raw);
         FwState &st = fw_state();
         st.ensure_loaded();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         auto &v = st.profiles[prof_idx_].auth_apps;
         for (auto it = v.begin(); it != v.end(); ++it) {
             if (ieq_u16(it->image_file.val, norm) || ieq_u16(it->image_file.val, raw)) { v.erase(it); break; }
@@ -2868,7 +2870,7 @@ public:
         FwState &st = fw_state();
         st.ensure_loaded();
         AuthAppData snap;
-        bool found = locked(st.lock, [&] {
+        bool found = locked<true>(st.lock, [&] {
             for (const auto &e : st.profiles[prof_idx_].auth_apps)
                 if (ieq_u16(e.image_file.val, norm) || ieq_u16(e.image_file.val, raw)) { snap = e; return true; }
             return false;
@@ -2881,7 +2883,7 @@ public:
         if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
         st.ensure_loaded();
-        std::vector<AuthAppData> snap = locked(st.lock, [&] { return st.profiles[prof_idx_].auth_apps; });
+        std::vector<AuthAppData> snap = locked<true>(st.lock, [&] { return st.profiles[prof_idx_].auth_apps; });
         std::vector<IDispatch *> items;
         items.reserve(snap.size());
         for (auto &e : snap) {
@@ -2973,7 +2975,7 @@ public:
     }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
+        FwState &st = fw_state(); tt::SysvScopedLock g(st.lock);
         auto &ra = st.profiles[prof_idx_].remote_admin;
         if (v == NET_FW_SCOPE_ALL) { ra.scope = v; ra.remote_addrs = OptStr(u"*"); return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { ra.scope = v; ra.remote_addrs = OptStr(u"LocalSubNet"); return S_OK; }
@@ -2987,7 +2989,7 @@ public:
     {
         std::u16string s;
         if (!v || !read_bstr_u16(v, s) || s.empty()) return E_INVALIDARG;
-        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
+        FwState &st = fw_state(); tt::SysvScopedLock g(st.lock);
         auto &ra = st.profiles[prof_idx_].remote_admin;
         ra.remote_addrs.set = true; ra.remote_addrs.val = s;
         ra.scope = (s == u"*") ? NET_FW_SCOPE_ALL : (ieq_u16(s, u"LocalSubNet") ? NET_FW_SCOPE_LOCAL_SUBNET : NET_FW_SCOPE_CUSTOM);
@@ -3061,7 +3063,7 @@ public:
     }
     HRESULT WINAPI put_Scope(NET_FW_SCOPE v) override
     {
-        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
+        FwState &st = fw_state(); tt::SysvScopedLock g(st.lock);
         auto &s = st.profiles[prof_idx_].services[svc_idx_];
         if (v == NET_FW_SCOPE_ALL) { s.scope = v; s.remote_addrs = OptStr(u"*"); s.customized = true; return S_OK; }
         if (v == NET_FW_SCOPE_LOCAL_SUBNET) { s.scope = v; s.remote_addrs = OptStr(u"LocalSubNet"); s.customized = true; return S_OK; }
@@ -3075,7 +3077,7 @@ public:
     {
         std::u16string str;
         if (!v || !read_bstr_u16(v, str) || str.empty()) return E_INVALIDARG;
-        FwState &st = fw_state(); tt::ScopedLock g(st.lock);
+        FwState &st = fw_state(); tt::SysvScopedLock g(st.lock);
         auto &s = st.profiles[prof_idx_].services[svc_idx_];
         s.remote_addrs.set = true; s.remote_addrs.val = str;
         s.scope = (str == u"*") ? NET_FW_SCOPE_ALL : (ieq_u16(str, u"LocalSubNet") ? NET_FW_SCOPE_LOCAL_SUBNET : NET_FW_SCOPE_CUSTOM);
@@ -3279,7 +3281,7 @@ public:
         FwState &st = fw_state();
         st.ensure_loaded();
         {
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             const ProfileData &p = st.profiles[1];
             if (!p.firewall_enabled) {
                 is_allowed = true;
@@ -3367,20 +3369,20 @@ public:
     HRESULT WINAPI get_RuleCategories(VARIANT *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        return variant_out(locked(lock_, [&] { return categories_; }), v);
+        return variant_out(locked<true>(lock_, [&] { return categories_; }), v);
     }
     HRESULT WINAPI put_RuleCategories(VARIANT v) override
     {
         SharedVariant nv;
         HRESULT hr = capture_value_variant(v, nv);
         if (hr < 0) return hr;
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         categories_.swap(nv);   /* nv (the old value) is released after the lock */
         return S_OK;
     }
-    HRESULT WINAPI get_DisplayName(BSTR *v) override { return locked(lock_, [&] { return display_name_; }).to_bstr(v); }
-    HRESULT WINAPI put_DisplayName(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::ScopedLock g(lock_); display_name_ = std::move(s); return S_OK; }
-    HRESULT WINAPI get_PathToSignedProductExe(BSTR *v) override { return locked(lock_, [&] { return exe_path_; }).to_bstr(v); }
+    HRESULT WINAPI get_DisplayName(BSTR *v) override { return locked<true>(lock_, [&] { return display_name_; }).to_bstr(v); }
+    HRESULT WINAPI put_DisplayName(BSTR v) override { OptStr s; if (!s.assign_bstr(v)) return E_INVALIDARG; tt::SysvScopedLock g(lock_); display_name_ = std::move(s); return S_OK; }
+    HRESULT WINAPI get_PathToSignedProductExe(BSTR *v) override { return locked<true>(lock_, [&] { return exe_path_; }).to_bstr(v); }
 };
 
 class ProductRegistration final : public tt::Com<ProductRegistration, IUnknown> {
@@ -3391,7 +3393,7 @@ public:
     {
         ProductEntry removed;   /* its stored values are released after the lock */
         FwState &st = fw_state();
-        tt::ScopedLock g(st.lock);
+        tt::SysvScopedLock g(st.lock);
         for (auto it = st.products.begin(); it != st.products.end(); ++it) {
             if (it->reg_id == reg_id_) { removed = std::move(*it); st.products.erase(it); break; }
         }
@@ -3440,7 +3442,7 @@ public:
         uint64_t id;
         {
             FwState &st = fw_state();
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             id = st.next_id++;
         }
         auto *reg = new (std::nothrow) ProductRegistration(id);
@@ -3449,7 +3451,7 @@ public:
         bool oom = false;
         {
             FwState &st = fw_state();
-            tt::ScopedLock g(st.lock);
+            tt::SysvScopedLock g(st.lock);
             if (!tt::try_vec_grow(st.products, st.products.size() + 1)) oom = true;
             else st.products.push_back(std::move(entry));
         }
@@ -3461,7 +3463,7 @@ public:
         if (!tt_probe_out_ptr((void **)product)) return E_POINTER;
         FwState &st = fw_state();
         ProductEntry snap;
-        bool found = locked(st.lock, [&] {
+        bool found = locked<true>(st.lock, [&] {
             if (index < 0 || (size_t)index >= st.products.size()) return false;
             const ProductEntry &e = st.products[(size_t)index];
             snap.reg_id = e.reg_id;
@@ -3477,7 +3479,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)newEnum)) return E_POINTER;
         FwState &st = fw_state();
-        std::vector<ProductEntry> snap = locked(st.lock, [&] { return st.products; });
+        std::vector<ProductEntry> snap = locked<true>(st.lock, [&] { return st.products; });
         std::vector<IDispatch *> items;
         items.reserve(snap.size());
         for (auto &e : snap) {
@@ -3559,19 +3561,19 @@ public:
     HRESULT WINAPI get_ExternalIPAddress(BSTR *v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        return locked(lock_, [&] { return d_.ext_ip; }).to_bstr(v);
+        return locked<true>(lock_, [&] { return d_.ext_ip; }).to_bstr(v);
     }
     HRESULT WINAPI get_ExternalPort(LONG *v) override { return get_long(v, &StaticPortMappingData::ext_port); }
     HRESULT WINAPI get_InternalPort(LONG *v) override { return get_long(v, &StaticPortMappingData::int_port); }
     HRESULT WINAPI get_Protocol(BSTR *v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        return locked(lock_, [&] { return d_.protocol; }).to_bstr(v);
+        return locked<true>(lock_, [&] { return d_.protocol; }).to_bstr(v);
     }
     HRESULT WINAPI get_InternalClient(BSTR *v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        return locked(lock_, [&] { return d_.int_client; }).to_bstr(v);
+        return locked<true>(lock_, [&] { return d_.int_client; }).to_bstr(v);
     }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override
     {
@@ -3582,40 +3584,40 @@ public:
     HRESULT WINAPI get_Description(BSTR *v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        return locked(lock_, [&] { return d_.description; }).to_bstr(v);
+        return locked<true>(lock_, [&] { return d_.description; }).to_bstr(v);
     }
     HRESULT WINAPI EditInternalClient(BSTR client) override
     {
         OptStr s;
         if (!client || !probe_bstr_opt(client, s) || s.val.empty()) return E_INVALIDARG;
-        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_client = s; return tmp; });
+        StaticPortMappingData snap = locked<true>(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_client = s; return tmp; });
         HRESULT hr = push_update(snap);
-        if (hr >= 0) { tt::ScopedLock g(lock_); d_.int_client = std::move(s); }
+        if (hr >= 0) { tt::SysvScopedLock g(lock_); d_.int_client = std::move(s); }
         return hr;
     }
     HRESULT WINAPI Enable(VARIANT_BOOL enable) override
     {
         bool en = (enable != VARIANT_FALSE);
-        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.enabled = en; return tmp; });
+        StaticPortMappingData snap = locked<true>(lock_, [&] { StaticPortMappingData tmp = d_; tmp.enabled = en; return tmp; });
         HRESULT hr = push_update(snap);
-        if (hr >= 0) { tt::ScopedLock g(lock_); d_.enabled = en; }
+        if (hr >= 0) { tt::SysvScopedLock g(lock_); d_.enabled = en; }
         return hr;
     }
     HRESULT WINAPI EditDescription(BSTR desc) override
     {
         OptStr s;
         if (!probe_bstr_opt(desc, s)) return E_INVALIDARG;
-        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.description = s; return tmp; });
+        StaticPortMappingData snap = locked<true>(lock_, [&] { StaticPortMappingData tmp = d_; tmp.description = s; return tmp; });
         HRESULT hr = push_update(snap);
-        if (hr >= 0) { tt::ScopedLock g(lock_); d_.description = std::move(s); }
+        if (hr >= 0) { tt::SysvScopedLock g(lock_); d_.description = std::move(s); }
         return hr;
     }
     HRESULT WINAPI EditInternalPort(LONG port) override
     {
         if (port <= 0 || port > 65535) return E_INVALIDARG;
-        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_port = port; return tmp; });
+        StaticPortMappingData snap = locked<true>(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_port = port; return tmp; });
         HRESULT hr = push_update(snap);
-        if (hr >= 0) { tt::ScopedLock g(lock_); d_.int_port = port; }
+        if (hr >= 0) { tt::SysvScopedLock g(lock_); d_.int_port = port; }
         return hr;
     }
 };
@@ -3627,7 +3629,7 @@ class StaticPortMappingCollection final : public tt::Com<StaticPortMappingCollec
 
     std::vector<StaticPortMappingData> enumerate_live()
     {
-        if (!igd_.valid) return locked(lock_, [&] { return entries_; });
+        if (!igd_.valid) return locked<true>(lock_, [&] { return entries_; });
         std::vector<StaticPortMappingData> list;
         for (uint32_t i = 0; i < 256; i++) {
             tt_upnp_port_mapping m;
@@ -3669,7 +3671,7 @@ public:
                 return HR_FILE_NOT_FOUND;
             snap = spm_from_upnp(m, igd_.external_ip);
         } else {
-            bool found = locked(lock_, [&] {
+            bool found = locked<true>(lock_, [&] {
                 for (const auto &e : entries_)
                     if (e.ext_port == port && e.protocol.val == proto) { snap = e; return true; }
                 return false;
@@ -3691,7 +3693,7 @@ public:
         if (igd_.valid) {
             return tt_upnp_igd_delete_port_mapping(igd_, port, tt_u16_to_utf8(proto)) ? S_OK : HR_FILE_NOT_FOUND;
         }
-        tt::ScopedLock g(lock_);
+        tt::SysvScopedLock g(lock_);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->ext_port == port && it->protocol.val == proto) { entries_.erase(it); return S_OK; }
         }
@@ -3727,7 +3729,7 @@ public:
         if (!igd_.valid) {
             bool oom = false;
             {
-                tt::ScopedLock g(lock_);
+                tt::SysvScopedLock g(lock_);
                 bool replaced = false;
                 for (auto &e : entries_) {
                     if (e.ext_port == d.ext_port && e.protocol.val == d.protocol.val) { e = std::move(d); replaced = true; break; }
@@ -3763,7 +3765,7 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
         }
         IUnknown *old;
         {
-            tt::ScopedLock g(lock_);
+            tt::SysvScopedLock g(lock_);
             old = this->*slot;
             this->*slot = unk;
         }

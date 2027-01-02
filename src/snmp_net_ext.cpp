@@ -41,6 +41,7 @@
 #include "util/xml_esc.h"
 #include "iphlpapi_shared.h"
 #include "util/com_cold.h"
+#include "util/sysv_lock.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -520,7 +521,7 @@ public:
         if (ppNs && !tt_mem_writable(ppNs, sizeof(*ppNs))) return HR_E_POINTER_;
         NsRec rec;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!find_or_insert_ns_locked(u, pref, true, rec)) return HR_E_OUTOFMEM_;
         }
         if (ppNs) {
@@ -537,7 +538,7 @@ public:
         if (ppName && !tt_mem_writable(ppName, sizeof(*ppName))) return HR_E_POINTER_;
         NsRec rec;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!find_or_insert_ns_locked(u, {}, false, rec)) return HR_E_OUTOFMEM_;
         }
         if (!ppName) return HR_OK_;
@@ -596,7 +597,7 @@ public:
         if (!buf) return HR_E_POINTER_;
         std::u16string copy;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             copy = addr_;
         }
         size_t need = copy.size() + 1;
@@ -610,7 +611,7 @@ public:
     HRESULT WINAPI Deserialize(const WCHAR *buf) override {
         std::u16string s;
         if (!buf || !read_wstr_wsd(buf, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         addr_ = std::move(s);
         return HR_OK_;
     }
@@ -690,7 +691,7 @@ public:
                 return (HRESULT)0x80072AF9u /* WSAHOST_NOT_FOUND */;
             }
         }
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         addr_ = std::move(s);
         if (got_sa) { memcpy(sockaddr_, sa, sizeof(sockaddr_)); has_sockaddr_ = true; }
         return HR_OK_;
@@ -714,7 +715,7 @@ public:
         }
         std::u16string wfmt;
         for (char ch : fmt) wfmt.push_back((char16_t)(unsigned char)ch);
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         memcpy(sockaddr_, tmp, sizeof(sockaddr_));
         has_sockaddr_ = true;
         if (!wfmt.empty()) addr_ = std::move(wfmt);
@@ -724,7 +725,7 @@ public:
         if (!pSockAddr || !tt_mem_writable(pSockAddr, sizeof(sockaddr_))) return HR_E_POINTER_;
         BYTE tmp[128];
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (!has_sockaddr_) return HR_E_FAIL_;
             memcpy(tmp, sockaddr_, sizeof(sockaddr_));
         }
@@ -827,7 +828,7 @@ public:
         *ppAddr = nullptr;
         tt::ComBoxNode<IWSDUdpAddressObj> *cur = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             cur = local_;
             if (cur) cur->pin();
         }
@@ -855,7 +856,7 @@ public:
         }
         tt::ComBoxNode<IWSDUdpAddressObj> *old = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             old = local_;
             local_ = next;
         }
@@ -867,7 +868,7 @@ public:
         *ppAddr = nullptr;
         tt::ComBoxNode<IWSDUdpAddressObj> *cur = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             cur = remote_;
             if (cur) cur->pin();
         }
@@ -895,7 +896,7 @@ public:
         }
         tt::ComBoxNode<IWSDUdpAddressObj> *old = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             old = remote_;
             remote_ = next;
         }
@@ -954,7 +955,7 @@ public:
         (void)fSafe;
         if (!buf) return HR_E_POINTER_;
         std::u16string s;
-        { tt::ScopedLock lk(mu_); s = addr_; }
+        { tt::SysvScopedLock lk(mu_); s = addr_; }
         size_t need = s.size() + 1;
         if (cch < need) return (HRESULT)0x8007007Au;
         size_t bytes = 0;
@@ -966,7 +967,7 @@ public:
     HRESULT WINAPI Deserialize(const WCHAR *buf) override {
         std::u16string s;
         if (!buf || !read_wstr_wsd(buf, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         addr_ = std::move(s);
         return HR_OK_;
     }
@@ -996,7 +997,7 @@ public:
     HRESULT WINAPI SetTransportAddress(const WCHAR *pszAddr) override {
         std::u16string s;
         if (!pszAddr || !read_wstr_wsd(pszAddr, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         addr_ = std::move(s);
         return HR_OK_;
     }
@@ -1019,7 +1020,7 @@ public:
     HRESULT WINAPI SetPath(const WCHAR *pszPath) override {
         std::u16string s;
         if (!pszPath || !read_wstr_wsd(pszPath, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         path_ = std::move(s);
         return HR_OK_;
     }
@@ -1086,7 +1087,7 @@ public:
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
         *ppAddr = nullptr;
         tt::ComBoxNode<IWSDUnknown> *cur = nullptr;
-        { tt::ScopedLock lk(mu_); cur = local_; if (cur) cur->pin(); }
+        { tt::SysvScopedLock lk(mu_); cur = local_; if (cur) cur->pin(); }
         if (!cur) return (HRESULT)0x80004004u;
         tt::UnwindUndo undo(cur, release_node);
         IWSDUnknown *p = cur->ptr;
@@ -1110,7 +1111,7 @@ public:
             if (!next) return HR_E_OUTOFMEM_;
         }
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = local_; local_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = local_; local_ = next; }
         if (old) old->release();
         return HR_OK_;
     }
@@ -1118,7 +1119,7 @@ public:
         if (!ppAddr || !tt_mem_writable(ppAddr, sizeof(*ppAddr))) return HR_E_POINTER_;
         *ppAddr = nullptr;
         tt::ComBoxNode<IWSDUnknown> *cur = nullptr;
-        { tt::ScopedLock lk(mu_); cur = remote_; if (cur) cur->pin(); }
+        { tt::SysvScopedLock lk(mu_); cur = remote_; if (cur) cur->pin(); }
         if (!cur) return (HRESULT)0x80004004u;
         tt::UnwindUndo undo(cur, release_node);
         IWSDUnknown *p = cur->ptr;
@@ -1142,7 +1143,7 @@ public:
             if (!next) return HR_E_OUTOFMEM_;
         }
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = remote_; remote_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = remote_; remote_ = next; }
         if (old) old->release();
         return HR_OK_;
     }
@@ -1154,7 +1155,7 @@ public:
     HRESULT WINAPI SetInboundHttpHeaders(const WCHAR *pszHeaders) override {
         std::u16string s;
         if (pszHeaders && !read_wstr_wsd(pszHeaders, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         in_hdrs_ = std::move(s);
         return HR_OK_;
     }
@@ -1168,7 +1169,7 @@ public:
     HRESULT WINAPI SetOutboundHttpHeaders(const WCHAR *pszHeaders) override {
         std::u16string s;
         if (pszHeaders && !read_wstr_wsd(pszHeaders, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         out_hdrs_ = std::move(s);
         return HR_OK_;
     }
@@ -1182,7 +1183,7 @@ public:
     HRESULT WINAPI SetID(const WCHAR *pszId) override {
         std::u16string s;
         if (pszId && !read_wstr_wsd(pszId, s)) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         id_ = std::move(s);
         return HR_OK_;
     }
@@ -1203,7 +1204,7 @@ public:
             if (!next) return HR_E_OUTOFMEM_;
         }
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = ctx_; ctx_ = next; }
+        { tt::SysvScopedLock lk(mu_); old = ctx_; ctx_ = next; }
         if (old) old->release();
         return HR_OK_;
     }
@@ -1211,7 +1212,7 @@ public:
         if (!ppContext || !tt_mem_writable(ppContext, sizeof(*ppContext))) return HR_E_POINTER_;
         *ppContext = nullptr;
         tt::ComBoxNode<IWSDUnknown> *cur = nullptr;
-        { tt::ScopedLock lk(mu_); cur = ctx_; if (cur) cur->pin(); }
+        { tt::SysvScopedLock lk(mu_); cur = ctx_; if (cur) cur->pin(); }
         if (!cur) return HR_OK_;
         tt::UnwindUndo undo(cur, release_node);
         IWSDUnknown *p = cur->ptr;
@@ -1228,7 +1229,7 @@ public:
     HRESULT WINAPI Clear() override {
         tt::ComBoxNode<IWSDUnknown> *o1 = nullptr, *o2 = nullptr, *o3 = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             o1 = local_; local_ = nullptr;
             o2 = remote_; remote_ = nullptr;
             o3 = ctx_; ctx_ = nullptr;
@@ -2144,7 +2145,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
             if (snap.v) {
                 bool ok = true;
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     if (!tt::try_vec_grow(*snap.v, sinks_.size())) ok = false;
                     else *snap.v = sinks_;
                 }
@@ -2289,7 +2290,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (!st) return;
         tt::UnwindUndo start_undo(nullptr, undo_start_cleanup, /*at_end=*/true);
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (listen_thread_ || listen_starting_ || stop_.load(std::memory_order_acquire) || !try_addref()) {
                 lk.unlock();
                 delete st;
@@ -2312,7 +2313,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (st->pipe_r < 0) {
             WsdDiscoveryPublisherImpl *need_destroy = nullptr;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 listen_starting_ = false;
                 st->clear_starting = false;
                 start_undo.end();
@@ -2344,7 +2345,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (!th) {
             WsdDiscoveryPublisherImpl *need_destroy = nullptr;
             {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 listen_starting_ = false;
                 st->clear_starting = false;
                 start_undo.end();
@@ -2360,7 +2361,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         bool raced_stop = false;
         WsdDiscoveryPublisherImpl *need_destroy = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (stop_.load(std::memory_order_acquire) || listen_thread_) {
                 raced_stop = true;
             } else {
@@ -2423,7 +2424,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         HANDLE th = nullptr;
         int wfd = -1, rfd = -1;
         {
-            tt::ScopedLock lk(self->mu_);
+            tt::SysvScopedLock lk(self->mu_);
             self->stop_.store(true, std::memory_order_release);
             th = self->listen_thread_;
             self->listen_thread_ = nullptr;
@@ -2487,7 +2488,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
     HRESULT WINAPI SetAddressFamily(DWORD dwAf) override {
         drain_retired();
         if (dwAf == 0 || (dwAf & ~3u) != 0) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (af_set_) return (HRESULT)0x80030001u /* STG_E_INVALIDFUNCTION */;
         af_ = dwAf;
         af_set_ = true;
@@ -2505,7 +2506,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         auto holder = tt::ComBox<IWSDiscoveryPublisherNotifyObj>::adopt(snk);
         if (!holder) return HR_E_OUTOFMEM_;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (const auto &s : sinks_) {
                 if (s.get() == snk) return HR_OK_;
             }
@@ -2520,7 +2521,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (!pSink) return HR_E_INVALIDARG_;
         tt::ComBox<IWSDiscoveryPublisherNotifyObj> removed;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             for (auto it = sinks_.begin(); it != sinks_.end(); ++it) {
                 if (it->get() == pSink) {
                     removed = std::move(*it);
@@ -2541,7 +2542,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
         if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
         DWORD af;
-        { tt::ScopedLock lk(mu_); af = af_; }
+        { tt::SysvScopedLock lk(mu_); af = af_; }
         std::string xml = wsd_build_soap_message(
             "Bye", "Bye", false, "urn:schemas-xmlsoap-org:ws:2005:04:discovery", "",
             tt_u16_to_utf8(id16), 0, false, inst, msg, tt_u16_to_utf8(sess16),
@@ -2568,7 +2569,7 @@ class WsdDiscoveryPublisherImpl final : public IWSDiscoveryPublisherObj {
         if (!id || !read_wstr_wsd(id, id16) || id16.empty()) return HR_E_INVALIDARG_;
         if (sess && !read_wstr_wsd(sess, sess16)) return HR_E_INVALIDARG_;
         DWORD af;
-        { tt::ScopedLock lk(mu_); af = af_; }
+        { tt::SysvScopedLock lk(mu_); af = af_; }
         std::string xml = wsd_build_soap_message(
             "Hello", "Hello", false, "urn:schemas-xmlsoap-org:ws:2005:04:discovery", "",
             tt_u16_to_utf8(id16), ver, true, inst, msg, tt_u16_to_utf8(sess16),
@@ -2763,7 +2764,7 @@ static void *wsd_linked_alloc(void *parent, size_t cb)
     if (!mem) return nullptr;
     auto &pool = wsd_pool();
     {
-        tt::ScopedLock lk(pool.mu);
+        tt::SysvScopedLock lk(pool.mu);
         LinkedNode *pnode = nullptr;
         if (parent) {
             auto pit = pool.nodes.find(parent);
@@ -2796,7 +2797,7 @@ static void wsd_linked_free(void *ptr)
     std::vector<void *> to_free;
     {
         auto &pool = wsd_pool();
-        tt::ScopedLock lk(pool.mu);
+        tt::SysvScopedLock lk(pool.mu);
         if (!pool.nodes.count(ptr)) return;
         wsd_detach_locked(pool, ptr);
         std::vector<void *> stack;
@@ -2821,14 +2822,14 @@ static void wsd_linked_free(void *ptr)
 static void wsd_linked_attach(void *parent, void *child)
 {
     auto &pool = wsd_pool();
-    tt::ScopedLock lk(pool.mu);
+    tt::SysvScopedLock lk(pool.mu);
     wsd_attach_locked(pool, parent, child);
 }
 
 static void wsd_linked_detach(void *child)
 {
     auto &pool = wsd_pool();
-    tt::ScopedLock lk(pool.mu);
+    tt::SysvScopedLock lk(pool.mu);
     wsd_detach_locked(pool, child);
 }
 
@@ -2927,7 +2928,7 @@ public:
         if (pContext && !next_ctx) return HR_E_OUTOFMEM_;
         tt::ComBoxNode<IWSDXMLContextObj> *old_ctx = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             local_id_ = std::move(s);
             if (next_ctx) {
                 old_ctx = ctx_;
@@ -2949,7 +2950,7 @@ public:
     {
         auto *v = new (std::nothrow) std::vector<tt::ComBoxNode<IWSDUnknown> *>();
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             running_ = false;
             discoverable_.clear();
             if (v && tt::try_vec_grow(*v, services_.size())) {
@@ -2966,7 +2967,7 @@ public:
             for (;;) {
                 tt::ComBoxNode<IWSDUnknown> *n = nullptr;
                 {
-                    tt::ScopedLock lk(mu_);
+                    tt::SysvScopedLock lk(mu_);
                     if (services_.empty()) break;
                     auto it = services_.begin();
                     n = it->second;
@@ -2996,7 +2997,7 @@ public:
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
         bool oom = false;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             auto sit = services_.find(id);
             auto dit = discoverable_.find(id);
             size_t need_s = 0, need_d = 0, total = 0;
@@ -3022,7 +3023,7 @@ public:
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             auto it = services_.find(id);
             if (it == services_.end()) return HR_E_INVALIDARG_;
             old = it->second;
@@ -3042,7 +3043,7 @@ public:
     {
         std::u16string id;
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (!services_.count(id)) return HR_E_INVALIDARG_;
         auto dit = discoverable_.find(id);
         if (dit != discoverable_.end()) dit->second = (fDiscoverable != 0);
@@ -3056,7 +3057,7 @@ public:
     {
         std::u16string id;
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         return services_.count(id) ? HR_OK_ : HR_E_INVALIDARG_;
     }
     HRESULT WINAPI SignalEventRaw(const WCHAR *pszServiceId, const BYTE *pBody, ULONG cbBody, const void *) override
@@ -3064,7 +3065,7 @@ public:
         std::u16string id;
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
         if (cbBody && (!pBody || !tt_mem_readable(pBody, cbBody))) return HR_E_INVALIDARG_;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         return services_.count(id) ? HR_OK_ : HR_E_INVALIDARG_;
     }
     HRESULT WINAPI GetService(const WCHAR *pszServiceId, IWSDUnknown **ppService) override
@@ -3075,7 +3076,7 @@ public:
         if (!pszServiceId || !read_wstr_wsd(pszServiceId, id) || id.empty()) return HR_E_INVALIDARG_;
         tt::ComBoxNode<IWSDUnknown> *box = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             auto it = services_.find(id);
             if (it == services_.end()) return HR_E_FAIL_;
             box = it->second;
@@ -3175,7 +3176,7 @@ public:
         tt::ComBoxNode<IWSDUnknown> *old_a = nullptr;
         tt::ComBoxNode<IWSDXMLContextObj> *old_c = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             device_id_ = std::move(did);
             local_id_ = std::move(lid);
             old_a = addr_; addr_ = next_a;
@@ -3276,7 +3277,7 @@ public:
         }
         size_t old_sz = 0;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             if (closed_ || aborted_) return HR_E_FAIL_;
             old_sz = data_.size();
             if (!copy.empty()) {
@@ -3288,7 +3289,7 @@ public:
         }
         if (!tt_probe_poke_copy(pdwNumberOfBytesWritten, &dwBytesToWrite, sizeof(dwBytesToWrite))) {
             if (!copy.empty()) {
-                tt::ScopedLock lk(mu_);
+                tt::SysvScopedLock lk(mu_);
                 if (!aborted_ && data_.size() == old_sz + copy.size())
                     data_.resize(old_sz);
             }
@@ -3342,7 +3343,7 @@ public:
         *pp = nullptr;
         tt::ComBoxNode<IWSDUnknown> *box = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             box = addr_;
             if (box) box->pin();
         }
@@ -3371,7 +3372,7 @@ public:
         tt::ComBoxNode<IWSDUnknown> *box = p ? tt::ComBoxNode<IWSDUnknown>::retain(p) : nullptr;
         if (p && !box) return HR_E_OUTOFMEM_;
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = addr_; addr_ = box; }
+        { tt::SysvScopedLock lk(mu_); old = addr_; addr_ = box; }
         if (old) old->release();
         return HR_OK_;
     }
@@ -3420,7 +3421,7 @@ public:
         *pp = nullptr;
         tt::ComBoxNode<IWSDUnknown> *box = nullptr;
         {
-            tt::ScopedLock lk(mu_);
+            tt::SysvScopedLock lk(mu_);
             box = addr_;
             if (box) box->pin();
         }
@@ -3449,7 +3450,7 @@ public:
         tt::ComBoxNode<IWSDUnknown> *box = p ? tt::ComBoxNode<IWSDUnknown>::retain(p) : nullptr;
         if (p && !box) return HR_E_OUTOFMEM_;
         tt::ComBoxNode<IWSDUnknown> *old = nullptr;
-        { tt::ScopedLock lk(mu_); old = addr_; addr_ = box; }
+        { tt::SysvScopedLock lk(mu_); old = addr_; addr_ = box; }
         if (old) old->release();
         return HR_OK_;
     }
@@ -3457,7 +3458,7 @@ public:
     {
         HRESULT hr = SetAddress(p);
         if (hr < 0) return hr;
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (sock_ < 0) sock_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         return (sock_ >= 0) ? HR_OK_ : HR_E_FAIL_;
     }
@@ -3469,7 +3470,7 @@ public:
     }
     HRESULT WINAPI Stop() override
     {
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (sock_ >= 0) { close(sock_); sock_ = -1; }
         return HR_OK_;
     }
@@ -3802,7 +3803,7 @@ static WINAPI void *tt_SnmpUtilMemAlloc(UINT nBytes)
     bool ok = false;
     {
         auto &st = snmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (tt::try_hash_insert_probe(st.allocs)) {
             st.allocs[p] = sz;
             ok = true;
@@ -3833,7 +3834,7 @@ static WINAPI void *tt_SnmpUtilMemReAlloc(void *pMem, UINT nBytes)
     if (!pMem) return tt_SnmpUtilMemAlloc(nBytes);
     if (nBytes == 0) { tt_SnmpUtilMemFree(pMem); return nullptr; }
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.allocs.find(pMem);
     if (it == st.allocs.end()) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -4351,7 +4352,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
         }
     }
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!tt::try_vec_grow(st.trap_queue, st.trap_queue.size() + 1u))
         return false;
     st.trap_queue.push_back(std::move(rec));
@@ -4361,7 +4362,7 @@ static bool snmp_push_trap(const AsnObjectIdentifier_ *ent, DWORD gen, DWORD spe
 static bool snmp_pop_trap(SnmpTrapRecord &out)
 {
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.trap_head >= st.trap_queue.size()) return false;
     out = std::move(st.trap_queue[st.trap_head++]);
     if (st.trap_head >= st.trap_queue.size()) {
@@ -4440,7 +4441,7 @@ static WINAPI void tt_SnmpUtilPrintOid(const AsnObjectIdentifier_ *pOid)
 {
     const char *s = tt_SnmpUtilOidToA(pOid);
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.last_debug_line = s ? s : "<null oid>";
 }
 
@@ -4483,7 +4484,7 @@ static WINAPI void tt_SnmpUtilPrintAsnAny(const AsnAny_ *pAny)
         }
     }
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.last_debug_line = std::move(line);
 }
 
@@ -4492,7 +4493,7 @@ static CDECL void tt_SnmpUtilDbgPrint(INT nLogLevel, const char *szFormat, ...)
     DWORD cur_level = 0;
     {
         auto &st = snmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         cur_level = st.log_level;
     }
     if (nLogLevel < 0 || (DWORD)nLogLevel > cur_level) return;
@@ -4505,7 +4506,7 @@ static CDECL void tt_SnmpUtilDbgPrint(INT nLogLevel, const char *szFormat, ...)
     tt_va_end(ap);
     out[sizeof(out) - 1] = '\0';
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.last_debug_line = out;
 }
 
@@ -4977,7 +4978,7 @@ static WINAPI void tt_SnmpSvcReportEvent(DWORD nMsgId, DWORD cSubStrings, const 
         }
     }
     auto &st = snmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.reported_events++;
     if (!combined.empty()) st.last_debug_line = std::move(combined);
 }
@@ -5362,7 +5363,7 @@ static WINAPI DWORD tt_SnmpStartup(DWORD *nMajor, DWORD *nMinor, DWORD *nLevel, 
     DWORD tr = 0, ret = 0;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         tr = st.translate_mode;
         ret = st.retransmit_mode;
     }
@@ -5379,7 +5380,7 @@ static WINAPI DWORD tt_SnmpStartup(DWORD *nMajor, DWORD *nMinor, DWORD *nLevel, 
 static WINAPI DWORD tt_SnmpCleanup(void)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.sessions.clear();
     st.entities.clear();
     st.contexts.clear();
@@ -5394,7 +5395,7 @@ static WINAPI DWORD tt_SnmpGetTranslateMode(DWORD *mode)
     DWORD v = 0;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         v = st.translate_mode;
     }
     return tt_probe_poke_copy(mode, &v, sizeof(v)) ? SNMPAPI_SUCCESS_ : SNMPAPI_FAILURE_;
@@ -5415,7 +5416,7 @@ static WINAPI DWORD tt_SnmpGetRetransmitMode(DWORD *mode)
     DWORD v = 0;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         v = st.retransmit_mode;
     }
     return tt_probe_poke_copy(mode, &v, sizeof(v)) ? SNMPAPI_SUCCESS_ : SNMPAPI_FAILURE_;
@@ -5433,7 +5434,7 @@ static WINAPI DWORD tt_SnmpSetRetransmitMode(DWORD mode)
 static WINAPI HANDLE tt_SnmpOpen(HANDLE hWnd, DWORD wMsg)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!tt::try_hash_insert_probe(st.sessions)) {
         st.last_error = SNMPAPI_ALLOC_ERROR_;
         return nullptr;
@@ -5449,7 +5450,7 @@ static WINAPI HANDLE tt_SnmpOpen(HANDLE hWnd, DWORD wMsg)
 static WINAPI HANDLE tt_SnmpCreateSession(HANDLE hWnd, DWORD wMsg, void *cb, void *cbData)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!tt::try_hash_insert_probe(st.sessions)) {
         st.last_error = SNMPAPI_ALLOC_ERROR_;
         return nullptr;
@@ -5467,7 +5468,7 @@ static WINAPI HANDLE tt_SnmpCreateSession(HANDLE hWnd, DWORD wMsg, void *cb, voi
 static WINAPI DWORD tt_SnmpClose(HANDLE sess)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.erase(sess)) {
         st.last_error = SNMPAPI_SESSION_INVALID_;
         return SNMPAPI_FAILURE_;
@@ -5502,7 +5503,7 @@ static WINAPI DWORD tt_SnmpStrToOid(const char *str, smiOID_ *dst)
         return SNMPAPI_FAILURE_;
     std::vector<uint32_t> ids;
     if (!parse_oid_str(s.c_str(), ids)) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
         return SNMPAPI_FAILURE_;
     }
     uint32_t *buf = (uint32_t *)tt_SnmpUtilMemAlloc((UINT)(ids.size() * sizeof(uint32_t)));
@@ -5531,11 +5532,11 @@ static WINAPI DWORD tt_SnmpOidToStr(const smiOID_ *src, DWORD size, char *str)
         size_t add = (i ? 1u : 0u) + (size_t)nlen;
         size_t next_sz = 0;
         if (!tt::checked_add(out.size(), add, &next_sz) || next_sz >= size) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
             return SNMPAPI_FAILURE_;
         }
         if (!tt::try_str_reserve(out, next_sz)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
             return SNMPAPI_FAILURE_;
         }
         if (i) out.push_back('.');
@@ -5568,7 +5569,7 @@ static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD 
 {
     if (!x || !y || !result || !tt_mem_readable(x, sizeof(*x)) || !tt_mem_readable(y, sizeof(*y)) ||
         !tt_mem_writable(result, sizeof(*result))) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
         return SNMPAPI_FAILURE_;
     }
     smiOID_ sx{}, sy{};
@@ -5579,7 +5580,7 @@ static WINAPI DWORD tt_SnmpOidCompare(const smiOID_ *x, const smiOID_ *y, DWORD 
         size_t bytes = 0;
         if (!sx.ptr || !sy.ptr || !tt::checked_mul((size_t)lim, sizeof(uint32_t), &bytes) ||
             !tt_mem_readable(sx.ptr, bytes) || !tt_mem_readable(sy.ptr, bytes)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_OID_INVALID_;
             return SNMPAPI_FAILURE_;
         }
         for (uint32_t i = 0; i < lim; i++) {
@@ -5680,7 +5681,7 @@ static WINAPI DWORD tt_wsnmp_SetAgentAddress(const char *addr)
     std::string s;
     if (addr && !read_astr_std(addr, s)) return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     st.agent_addr = std::move(s);
     return SNMPAPI_SUCCESS_;
 }
@@ -5711,11 +5712,11 @@ static WINAPI HANDLE tt_SnmpStrToEntity(HANDLE sess, const char *str)
 {
     std::string s;
     if (!str || !read_astr_std(str, s) || !wsnmp_valid_entity_addr(s)) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_);
         return nullptr;
     }
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
     if (!tt::try_hash_insert_probe(st.entities)) { st.last_error = SNMPAPI_ALLOC_ERROR_; return nullptr; }
     HANDLE h = (HANDLE)(st.next_handle++);
@@ -5732,13 +5733,13 @@ static WINAPI DWORD tt_SnmpEntityToStr(HANDLE ent, DWORD sz, char *str)
     std::string addr;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.entities.find(ent);
         if (it == st.entities.end()) { st.last_error = SNMPAPI_ENTITY_INVALID_; return SNMPAPI_FAILURE_; }
         addr = it->second.addr;
     }
     if (addr.size() + 1 > sz) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_SIZE_INVALID_;
         return SNMPAPI_FAILURE_;
     }
     memcpy(str, addr.c_str(), addr.size() + 1);
@@ -5748,7 +5749,7 @@ static WINAPI DWORD tt_SnmpEntityToStr(HANDLE ent, DWORD sz, char *str)
 static WINAPI DWORD tt_SnmpFreeEntity(HANDLE ent)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.entities.erase(ent)) return SNMPAPI_SUCCESS_;
     st.last_error = SNMPAPI_ENTITY_INVALID_;
     return SNMPAPI_FAILURE_;
@@ -5757,7 +5758,7 @@ static WINAPI DWORD tt_SnmpFreeEntity(HANDLE ent)
 static WINAPI DWORD tt_SnmpSetPort(HANDLE ent, DWORD port)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.entities.find(ent);
     if (it == st.entities.end()) { st.last_error = SNMPAPI_ENTITY_INVALID_; return SNMPAPI_FAILURE_; }
     if (port > 65535u) { wsnmp_set_err_locked(st, it->second.session, SNMPAPI_SIZE_INVALID_); return SNMPAPI_FAILURE_; }
@@ -5768,7 +5769,7 @@ static WINAPI DWORD tt_SnmpSetPort(HANDLE ent, DWORD port)
 static WINAPI DWORD tt_SnmpListen(HANDLE ent, DWORD status)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.entities.find(ent);
     if (it == st.entities.end()) { st.last_error = SNMPAPI_ENTITY_INVALID_; return SNMPAPI_FAILURE_; }
     if (status != 0u && status != 1u) { wsnmp_set_err_locked(st, it->second.session, SNMPAPI_MODE_INVALID_); return SNMPAPI_FAILURE_; }
@@ -5780,27 +5781,27 @@ static WINAPI HANDLE tt_SnmpStrToContext(HANDLE sess, const smiOCTETS_ *str)
 {
     smiOCTETS_ snap{};
     if (!str || !tt_mem_readable(str, sizeof(snap)) || !tt_peek_copy(&snap, str, sizeof(snap))) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
         return nullptr;
     }
     std::vector<BYTE> data;
     if (snap.len > 0) {
         if (!snap.ptr || !tt_mem_readable(snap.ptr, snap.len)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
             return nullptr;
         }
         if (!tt::try_vec_grow(data, snap.len)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return nullptr;
         }
         data.resize(snap.len);
         if (!tt_peek_copy(data.data(), snap.ptr, snap.len)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_CONTEXT_INVALID_);
             return nullptr;
         }
     }
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
     if (!tt::try_hash_insert_probe(st.contexts)) { wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_); return nullptr; }
     HANDLE h = (HANDLE)(st.next_handle++);
@@ -5814,7 +5815,7 @@ static WINAPI DWORD tt_SnmpContextToStr(HANDLE ctx, smiOCTETS_ *str)
     std::vector<BYTE> data;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.contexts.find(ctx);
         if (it == st.contexts.end()) { st.last_error = SNMPAPI_CONTEXT_INVALID_; return SNMPAPI_FAILURE_; }
         data = it->second.data;
@@ -5826,7 +5827,7 @@ static WINAPI DWORD tt_SnmpContextToStr(HANDLE ctx, smiOCTETS_ *str)
     }
     BYTE *buf = (BYTE *)tt_SnmpUtilMemAlloc((UINT)data.size());
     if (!buf) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
         return SNMPAPI_FAILURE_;
     }
     memcpy(buf, data.data(), data.size());
@@ -5838,7 +5839,7 @@ static WINAPI DWORD tt_SnmpContextToStr(HANDLE ctx, smiOCTETS_ *str)
 static WINAPI DWORD tt_SnmpFreeContext(HANDLE ctx)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.contexts.erase(ctx)) return SNMPAPI_SUCCESS_;
     st.last_error = SNMPAPI_CONTEXT_INVALID_;
     return SNMPAPI_FAILURE_;
@@ -5876,17 +5877,17 @@ static WINAPI HANDLE tt_SnmpCreateVbl(HANDLE sess, const smiOID_ *name, const sm
         WinSnmpVb first;
         DWORD err = 0;
         if (!wsnmp_read_vb(name, val, first, err)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, err);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, err);
             return nullptr;
         }
         if (!tt::try_vec_grow(vbl.items, 1u)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return nullptr;
         }
         vbl.items.push_back(std::move(first));
     }
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
     if (!tt::try_hash_insert_probe(st.vbls)) { wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_); return nullptr; }
     HANDLE h = (HANDLE)(st.next_handle++);
@@ -5897,7 +5898,7 @@ static WINAPI HANDLE tt_SnmpCreateVbl(HANDLE sess, const smiOID_ *name, const sm
 static WINAPI HANDLE tt_SnmpDuplicateVbl(HANDLE sess, HANDLE vbl)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
     auto it = st.vbls.find(vbl);
     if (it == st.vbls.end()) { wsnmp_set_err_locked(st, sess, SNMPAPI_VBL_INVALID_); return nullptr; }
@@ -5915,7 +5916,7 @@ static WINAPI HANDLE tt_SnmpDuplicateVbl(HANDLE sess, HANDLE vbl)
 static WINAPI DWORD tt_SnmpFreeVbl(HANDLE vbl)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.vbls.erase(vbl)) return SNMPAPI_SUCCESS_;
     st.last_error = SNMPAPI_VBL_INVALID_;
     return SNMPAPI_FAILURE_;
@@ -5924,7 +5925,7 @@ static WINAPI DWORD tt_SnmpFreeVbl(HANDLE vbl)
 static WINAPI DWORD tt_SnmpCountVbl(HANDLE vbl)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.vbls.find(vbl);
     if (it == st.vbls.end()) { st.last_error = SNMPAPI_VBL_INVALID_; return SNMPAPI_FAILURE_; }
     if (it->second.items.empty()) { wsnmp_set_err_locked(st, it->second.session, SNMPAPI_NOOP_); return 0u; }
@@ -5938,7 +5939,7 @@ static WINAPI DWORD tt_SnmpGetVb(HANDLE vbl, DWORD idx, smiOID_ *name, smiVALUE_
     WinSnmpVb item;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.vbls.find(vbl);
         if (it == st.vbls.end()) { st.last_error = SNMPAPI_VBL_INVALID_; return SNMPAPI_FAILURE_; }
         if (idx == 0 || idx > it->second.items.size()) {
@@ -5948,7 +5949,7 @@ static WINAPI DWORD tt_SnmpGetVb(HANDLE vbl, DWORD idx, smiOID_ *name, smiVALUE_
         item = it->second.items[idx - 1];
     }
     if (!wsnmp_write_vb(item, name, val)) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = SNMPAPI_ALLOC_ERROR_;
         return SNMPAPI_FAILURE_;
     }
     return SNMPAPI_SUCCESS_;
@@ -5959,11 +5960,11 @@ static WINAPI DWORD tt_SnmpSetVb(HANDLE vbl, DWORD idx, const smiOID_ *name, con
     WinSnmpVb item;
     DWORD err = 0;
     if (!wsnmp_read_vb(name, val, item, err)) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); st.last_error = err;
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); st.last_error = err;
         return SNMPAPI_FAILURE_;
     }
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.vbls.find(vbl);
     if (it == st.vbls.end()) { st.last_error = SNMPAPI_VBL_INVALID_; return SNMPAPI_FAILURE_; }
     if (idx == 0) {
@@ -5985,7 +5986,7 @@ static WINAPI DWORD tt_SnmpSetVb(HANDLE vbl, DWORD idx, const smiOID_ *name, con
 static WINAPI DWORD tt_SnmpDeleteVb(HANDLE vbl, DWORD idx)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.vbls.find(vbl);
     if (it == st.vbls.end()) { st.last_error = SNMPAPI_VBL_INVALID_; return SNMPAPI_FAILURE_; }
     if (idx == 0 || idx > it->second.items.size()) {
@@ -5999,7 +6000,7 @@ static WINAPI DWORD tt_SnmpDeleteVb(HANDLE vbl, DWORD idx)
 static WINAPI HANDLE tt_SnmpCreatePdu(HANDLE sess, DWORD t, DWORD req, DWORD err, DWORD idx, HANDLE vbl)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
     WinSnmpPdu pdu;
     pdu.session = sess;
@@ -6028,7 +6029,7 @@ static WINAPI DWORD tt_SnmpGetPduData(HANDLE pdu, DWORD *t, DWORD *req, DWORD *e
     HANDLE ovbl = nullptr;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.pdus.find(pdu);
         if (it == st.pdus.end()) { st.last_error = SNMPAPI_PDU_INVALID_; return SNMPAPI_FAILURE_; }
         ot = (DWORD)it->second.pdu_type;
@@ -6052,7 +6053,7 @@ static WINAPI DWORD tt_SnmpGetPduData(HANDLE pdu, DWORD *t, DWORD *req, DWORD *e
         (vbl && !tt_poke_copy(vbl, &ovbl, sizeof ovbl))) {
         if (ovbl) {
             auto &st = wsnmp_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.vbls.erase(ovbl);
         }
         return SNMPAPI_FAILURE_;
@@ -6070,7 +6071,7 @@ static WINAPI DWORD tt_SnmpSetPduData(HANDLE pdu, const DWORD *t, const DWORD *r
         (vbl && !tt_peek_copy(&nvbl, vbl, sizeof(nvbl))))
         return SNMPAPI_FAILURE_;
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.pdus.find(pdu);
     if (it == st.pdus.end()) { st.last_error = SNMPAPI_PDU_INVALID_; return SNMPAPI_FAILURE_; }
     if (vbl) {
@@ -6097,7 +6098,7 @@ static WINAPI DWORD tt_SnmpSetPduData(HANDLE pdu, const DWORD *t, const DWORD *r
 static WINAPI HANDLE tt_SnmpDuplicatePdu(HANDLE sess, HANDLE pdu)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return nullptr; }
     auto it = st.pdus.find(pdu);
     if (it == st.pdus.end()) { wsnmp_set_err_locked(st, sess, SNMPAPI_PDU_INVALID_); return nullptr; }
@@ -6119,7 +6120,7 @@ static WINAPI HANDLE tt_SnmpDuplicatePdu(HANDLE sess, HANDLE pdu)
 static WINAPI DWORD tt_SnmpFreePdu(HANDLE pdu)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.pdus.erase(pdu)) return SNMPAPI_SUCCESS_;
     st.last_error = SNMPAPI_PDU_INVALID_;
     return SNMPAPI_FAILURE_;
@@ -6210,14 +6211,14 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
 
     std::vector<BYTE> raw;
     if (!tt::try_vec_grow(raw, snap.len)) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
         return SNMPAPI_FAILURE_;
     }
     raw.assign(snap.ptr, snap.ptr + snap.len);
     size_t pos = 0;
     BYTE tag = 0; const BYTE *body = nullptr; size_t blen = 0;
     if (!ber_read_tlv(raw.data(), raw.size(), pos, tag, body, blen) || tag != 0x30) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
         return SNMPAPI_FAILURE_;
     }
     size_t ipos = 0;
@@ -6226,7 +6227,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
     if (!ber_read_tlv(body, blen, ipos, vtag, vval, vlen) || vtag != 0x02 || !ber_parse_int(vval, vlen, ver) ||
         !ber_read_tlv(body, blen, ipos, ctag, cval, clen) || ctag != 0x04 ||
         !ber_read_tlv(body, blen, ipos, ptag, pval, plen)) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
         return SNMPAPI_FAILURE_;
     }
     WinSnmpPdu pdu;
@@ -6239,7 +6240,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         !ber_read_tlv(pval, plen, ppos, t2, v2, l2) || !ber_parse_int(v2, l2, es) ||
         !ber_read_tlv(pval, plen, ppos, t3, v3, l3) || !ber_parse_int(v3, l3, ei) ||
         !ber_read_tlv(pval, plen, ppos, t4, v4, l4) || t4 != 0x30) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
         return SNMPAPI_FAILURE_;
     }
     pdu.req_id = (int32_t)r;
@@ -6256,7 +6257,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
             break;
         WinSnmpVb item;
         if (!ber_parse_oid(ov, ol, item.oid)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
             return SNMPAPI_FAILURE_;
         }
         item.syntax = vt;
@@ -6265,18 +6266,18 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         else if (vt == 0x46) { int64_t uv = 0; if (ber_parse_int(vv, vl, uv)) { item.c64.hipart = (uint32_t)((uint64_t)uv >> 32); item.c64.lopart = (uint32_t)uv; } }
         else if (vt == 0x03 || vt == 0x04 || vt == 0x40 || vt == 0x44 || vt == 0x45) {
             if (!tt::try_vec_grow(item.octets, vl)) {
-                auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
                 return SNMPAPI_FAILURE_;
             }
             item.octets.assign(vv, vv + vl);
         } else if (vt == 0x06) {
             if (!ber_parse_oid(vv, vl, item.val_oid)) {
-                auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
+                auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MESSAGE_INVALID_);
                 return SNMPAPI_FAILURE_;
             }
         }
         if (!tt::try_vec_grow(pdu.vbs, pdu.vbs.size() + 1)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return SNMPAPI_FAILURE_;
         }
         pdu.vbs.push_back(std::move(item));
@@ -6285,7 +6286,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
     std::vector<BYTE> ctx_copy;
     if (pCtx && clen > 0) {
         if (!tt::try_vec_grow(ctx_copy, clen)) {
-            auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+            auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
             return SNMPAPI_FAILURE_;
         }
         ctx_copy.assign(cval, cval + clen);
@@ -6293,7 +6294,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
     HANDLE osrc = nullptr, odst = nullptr, octx = nullptr, opdu = nullptr;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.sessions.count(sess)) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
         size_t ent_extra = 0;
         if (pSrc && pDst) {
@@ -6328,7 +6329,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
         (pCtx && !tt_probe_poke_copy(pCtx, &octx, sizeof octx)) ||
         (pPdu && !tt_probe_poke_copy(pPdu, &opdu, sizeof opdu))) {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (osrc) st.entities.erase(osrc);
         if (odst) st.entities.erase(odst);
         if (octx) st.contexts.erase(octx);
@@ -6342,7 +6343,7 @@ static WINAPI DWORD tt_SnmpDecodeMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HA
 static WINAPI DWORD tt_SnmpSendMsg(HANDLE sess, HANDLE src, HANDLE dst, HANDLE ctx, HANDLE pdu)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto sit = st.sessions.find(sess);
     if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
     auto src_it = src ? st.entities.find(src) : st.entities.end();
@@ -6399,7 +6400,7 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
     HANDLE osrc = nullptr, odst = nullptr, octx = nullptr, opdu = nullptr;
     {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto sit = st.sessions.find(sess);
         if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
         if (sit->second.inbox_head >= sit->second.inbox.size()) {
@@ -6463,7 +6464,7 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
         (pCtx && !tt_probe_poke_copy(pCtx, &octx, sizeof octx)) ||
         (pPdu && !tt_probe_poke_copy(pPdu, &opdu, sizeof opdu))) {
         auto &st = wsnmp_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (osrc) st.entities.erase(osrc);
         if (odst) st.entities.erase(odst);
         if (octx) st.contexts.erase(octx);
@@ -6477,7 +6478,7 @@ static WINAPI DWORD tt_SnmpRecvMsg(HANDLE sess, HANDLE *pSrc, HANDLE *pDst, HAND
 static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE ctx, const smiOID_ *notf, DWORD state)
 {
     if (state != 0u && state != 1u) {
-        auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MODE_INVALID_);
+        auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_MODE_INVALID_);
         return SNMPAPI_FAILURE_;
     }
     std::vector<uint32_t> noid;
@@ -6490,7 +6491,7 @@ static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE 
                 !tt_mem_readable(ns.ptr, nb))
                 return SNMPAPI_FAILURE_;
             if (!tt::try_vec_grow(noid, ns.len)) {
-                auto &st = wsnmp_state(); tt::ScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
+                auto &st = wsnmp_state(); tt::SysvScopedLock lk(st.mu); wsnmp_set_err_locked(st, sess, SNMPAPI_ALLOC_ERROR_);
                 return SNMPAPI_FAILURE_;
             }
             noid.resize(ns.len);
@@ -6498,7 +6499,7 @@ static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE 
         }
     }
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto sit = st.sessions.find(sess);
     if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
     if (src && !st.entities.count(src)) { wsnmp_set_err_locked(st, sess, SNMPAPI_ENTITY_INVALID_); return SNMPAPI_FAILURE_; }
@@ -6522,7 +6523,7 @@ static WINAPI DWORD tt_SnmpRegister(HANDLE sess, HANDLE src, HANDLE dst, HANDLE 
 static WINAPI DWORD tt_SnmpCancelMsg(HANDLE sess, DWORD req)
 {
     auto &st = wsnmp_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto sit = st.sessions.find(sess);
     if (sit == st.sessions.end()) { st.last_error = SNMPAPI_SESSION_INVALID_; return SNMPAPI_FAILURE_; }
     auto &inbox = sit->second.inbox;
@@ -6873,7 +6874,7 @@ static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, IN
         return nullptr;
     }
     auto &st = mgmt_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!tt::try_hash_insert_probe(st.sessions)) {
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -6886,7 +6887,7 @@ static WINAPI HANDLE tt_SnmpMgrOpen(const char *agent, const char *community, IN
 static WINAPI BOOL tt_SnmpMgrClose(HANDLE session)
 {
     auto &st = mgmt_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (st.sessions.erase(session)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -7396,7 +7397,7 @@ static WINAPI HRESULT tt_WSDAddFirewallCheck(const WCHAR *pszName)
 {
     std::u16string s;
     if (!pszName || !read_wstr_u16(pszName, s) || s.empty()) return HR_E_INVALIDARG_;
-    tt::ScopedLock lk(g_wsd_cfg_mu);
+    tt::SysvScopedLock lk(g_wsd_cfg_mu);
     if (g_wsd_firewall_checks.find(s) == g_wsd_firewall_checks.end()) {
         if (!tt::try_hash_insert_probe(g_wsd_firewall_checks)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         g_wsd_firewall_checks.insert(std::move(s));
@@ -7408,7 +7409,7 @@ static WINAPI HRESULT tt_WSDRemoveFirewallCheck(const WCHAR *pszName)
 {
     std::u16string s;
     if (!pszName || !read_wstr_u16(pszName, s) || s.empty()) return HR_E_INVALIDARG_;
-    tt::ScopedLock lk(g_wsd_cfg_mu);
+    tt::SysvScopedLock lk(g_wsd_cfg_mu);
     return g_wsd_firewall_checks.erase(s) ? 0 : 1 /* S_FALSE */;
 }
 
@@ -7418,13 +7419,13 @@ static WINAPI HRESULT tt_WSDNotifyNetworkChange(void *pCallback, void **ppNotify
     if (!ppNotify || !tt_mem_writable(ppNotify, sizeof(*ppNotify))) return HR_E_POINTER_;
     void *h = nullptr;
     {
-        tt::ScopedLock lk(g_wsd_cfg_mu);
+        tt::SysvScopedLock lk(g_wsd_cfg_mu);
         if (!tt::try_hash_insert_probe(g_wsd_net_notifies)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         h = (void *)(g_wsd_next_notify++);
         g_wsd_net_notifies.insert(h);
     }
     if (!tt_probe_poke_copy(ppNotify, &h, sizeof h)) {
-        tt::ScopedLock lk(g_wsd_cfg_mu);
+        tt::SysvScopedLock lk(g_wsd_cfg_mu);
         g_wsd_net_notifies.erase(h);
         return HR_E_POINTER_;
     }
@@ -7434,7 +7435,7 @@ static WINAPI HRESULT tt_WSDNotifyNetworkChange(void *pCallback, void **ppNotify
 static WINAPI HRESULT tt_WSDCancelNetworkChangeNotify(void *hNotify)
 {
     if (!hNotify) return HR_E_INVALIDARG_;
-    tt::ScopedLock lk(g_wsd_cfg_mu);
+    tt::SysvScopedLock lk(g_wsd_cfg_mu);
     return g_wsd_net_notifies.erase(hNotify) ? 0 : HR_E_INVALIDARG_;
 }
 
@@ -7593,7 +7594,7 @@ static tt_wsd::WSDXML_NAME_T *wsd_make_name(void *parent, const std::u16string &
     return nm;
 }
 
-static WINAPI HRESULT tt_WSDCreateDeviceHost(const WCHAR *id, void *ctx, void **ppHost)
+static WINAPI __attribute__((noinline)) HRESULT tt_WSDCreateDeviceHost(const WCHAR *id, void *ctx, void **ppHost)
 {
     if (!ppHost || !tt_mem_writable(ppHost, sizeof(*ppHost))) return HR_E_POINTER_;
     *ppHost = nullptr;
@@ -8208,7 +8209,7 @@ static DWORD clus_enum_next(HANDLE hEnum, ClusEnumKind kind, DWORD idx, DWORD *t
         return ERROR_INVALID_PARAMETER;
     std::pair<DWORD, std::u16string> item;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.enums.find(hEnum);
         if (it == st.enums.end() || it->second.kind != kind) return ERROR_INVALID_HANDLE;
         if (idx >= it->second.items.size()) return ERR_NO_MORE_ITEMS_;
@@ -8220,7 +8221,7 @@ static DWORD clus_enum_next(HANDLE hEnum, ClusEnumKind kind, DWORD idx, DWORD *t
 
 static DWORD clus_enum_count(HANDLE hEnum, ClusEnumKind kind)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.enums.find(hEnum);
     if (it == st.enums.end() || it->second.kind != kind) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -8231,7 +8232,7 @@ static DWORD clus_enum_count(HANDLE hEnum, ClusEnumKind kind)
 
 static DWORD clus_enum_close(HANDLE hEnum, ClusEnumKind kind)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.enums.find(hEnum);
     if (it == st.enums.end() || it->second.kind != kind) return ERROR_INVALID_HANDLE;
     st.enums.erase(it);
@@ -8278,7 +8279,7 @@ static WINAPI HANDLE tt_OpenCluster(const WCHAR *name)
 
 static WINAPI BOOL tt_CloseCluster(HANDLE h)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     if (st.clusters.erase(h)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -8288,7 +8289,7 @@ static WINAPI DWORD tt_SetClusterName(HANDLE h, const WCHAR *newName)
 {
     std::u16string nm;
     if (!newName || !read_wstr_u16(newName, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.clusters.find(h);
     if (it == st.clusters.end()) return ERROR_INVALID_HANDLE;
     it->second.name = std::move(nm);
@@ -8301,7 +8302,7 @@ static WINAPI DWORD tt_GetClusterInformation(HANDLE h, WCHAR *name, DWORD *cch, 
     if (info && !tt_mem_writable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     std::u16string cname;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.clusters.find(h);
         if (it == st.clusters.end()) return ERROR_INVALID_HANDLE;
         cname = it->second.name;
@@ -8318,7 +8319,7 @@ static WINAPI DWORD tt_GetClusterQuorumResource(HANDLE h, WCHAR *resName, DWORD 
     std::u16string rn, dn;
     DWORD msz = 0;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.clusters.find(h);
         if (it == st.clusters.end()) return ERROR_INVALID_HANDLE;
         rn = it->second.quorum_res;
@@ -8335,7 +8336,7 @@ static WINAPI DWORD tt_SetClusterQuorumResource(HANDLE hRes, const WCHAR *devNam
 {
     std::u16string dn;
     if (devName && !read_wstr_u16(devName, dn)) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end()) return ERROR_INVALID_HANDLE;
     auto cit = st.clusters.find(rit->second.cluster);
@@ -8350,7 +8351,7 @@ static WINAPI DWORD tt_BackupClusterDatabase(HANDLE h, const WCHAR *path)
 {
     std::u16string p;
     if (!path || !read_wstr_u16(path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     return st.clusters.count(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
@@ -8374,7 +8375,7 @@ static WINAPI DWORD tt_SetClusterNetworkPriorityOrder(HANDLE h, DWORD count, con
         net_list.resize(count);
         if (!tt_peek_copy(net_list.data(), nets, b)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(h);
     if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
     for (HANDLE nh : net_list) {
@@ -8411,7 +8412,7 @@ static WINAPI DWORD tt_ClusterControl(HANDLE h, HANDLE hNode, DWORD code, void *
 
 static WINAPI HANDLE tt_CreateClusterNotifyPort(HANDLE hChange, HANDLE hCluster, DWORD dwFilter, uintptr_t dwKey)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     if (hChange == INVALID_HANDLE_VALUE) {
         if (hCluster != INVALID_HANDLE_VALUE && !st.clusters.count(hCluster)) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -8450,7 +8451,7 @@ static WINAPI HANDLE tt_CreateClusterNotifyPort(HANDLE hChange, HANDLE hCluster,
 
 static WINAPI DWORD tt_RegisterClusterNotify(HANDLE hChange, DWORD dwFilter, HANDLE hObj, uintptr_t dwKey)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto nit = st.notifies.find(hChange);
     if (nit == st.notifies.end()) return ERROR_INVALID_HANDLE;
     bool obj_ok = st.clusters.count(hObj) || st.nodes.count(hObj) || st.groups.count(hObj) ||
@@ -8473,7 +8474,7 @@ static WINAPI DWORD tt_GetClusterNotify(HANDLE hChange, uintptr_t *pKey, DWORD *
         return ERROR_INVALID_PARAMETER;
     ClusNotifyEvent ev;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto nit = st.notifies.find(hChange);
         if (nit == st.notifies.end()) return ERROR_INVALID_HANDLE;
         if (nit->second.events.empty()) return ERR_WAIT_TIMEOUT_;
@@ -8487,7 +8488,7 @@ static WINAPI DWORD tt_GetClusterNotify(HANDLE hChange, uintptr_t *pKey, DWORD *
 
 static WINAPI BOOL tt_CloseClusterNotifyPort(HANDLE hChange)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     if (st.notifies.erase(hChange)) return TRUE;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;
@@ -8496,7 +8497,7 @@ static WINAPI BOOL tt_CloseClusterNotifyPort(HANDLE hChange)
 static WINAPI HANDLE tt_ClusterOpenEnum(HANDLE h, DWORD type)
 {
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(h);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (type == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
@@ -8529,7 +8530,7 @@ static WINAPI HANDLE tt_OpenClusterNode(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE nh : cit->second.nodes) {
@@ -8557,7 +8558,7 @@ static WINAPI DWORD tt_GetClusterNodeId(HANDLE h, WCHAR *idBuf, DWORD *cch)
 {
     std::u16string id;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.nodes.find(h);
         if (it == st.nodes.end()) return ERROR_INVALID_HANDLE;
         if (!tt::try_str_reserve(id, it->second.id.size())) return ERROR_NOT_ENOUGH_MEMORY;
@@ -8590,7 +8591,7 @@ static WINAPI DWORD tt_ResumeClusterNode(HANDLE h)
 }
 static WINAPI DWORD tt_EvictClusterNode(HANDLE h)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.nodes.find(h);
     if (it == st.nodes.end()) return ERROR_INVALID_HANDLE;
     HANDLE ch = it->second.cluster;
@@ -8612,7 +8613,7 @@ static WINAPI DWORD tt_EvictClusterNodeEx(HANDLE h, DWORD timeout, HRESULT *pSta
 static WINAPI HANDLE tt_ClusterNodeOpenEnum(HANDLE hNode, DWORD dwType)
 {
     if (dwType == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.nodes.find(hNode);
     if (it == st.nodes.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Node, {} };
@@ -8657,7 +8658,7 @@ static WINAPI HANDLE tt_CreateClusterGroup(HANDLE hClus, const WCHAR *name)
     if (!tt::try_str_reserve(reg_path, nm.size() + 7)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     reg_path = u"Groups\\";
     reg_path += nm;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE gh : cit->second.groups) {
@@ -8683,7 +8684,7 @@ static WINAPI HANDLE tt_OpenClusterGroup(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE gh : cit->second.groups) {
@@ -8711,7 +8712,7 @@ static WINAPI DWORD tt_GetClusterGroupState(HANDLE h, WCHAR *nodeName, DWORD *cc
     DWORD gstate = 0;
     std::u16string owner;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.groups.find(h);
         if (it == st.groups.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFFu; }
         gstate = it->second.state;
@@ -8727,7 +8728,7 @@ static WINAPI DWORD tt_SetClusterGroupName(HANDLE h, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end()) return ERROR_INVALID_HANDLE;
     it->second.name = std::move(nm);
@@ -8744,7 +8745,7 @@ static WINAPI DWORD tt_SetClusterGroupNodeList(HANDLE h, DWORD count, const HAND
         node_list.resize(count);
         if (!tt_peek_copy(node_list.data(), nodes, b)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end()) return ERROR_INVALID_HANDLE;
     for (HANDLE nh : node_list) if (!st.nodes.count(nh)) return ERROR_INVALID_HANDLE;
@@ -8753,7 +8754,7 @@ static WINAPI DWORD tt_SetClusterGroupNodeList(HANDLE h, DWORD count, const HAND
 }
 static WINAPI DWORD tt_OnlineClusterGroup(HANDLE h, HANDLE hNode)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end() || (hNode && !st.nodes.count(hNode))) return ERROR_INVALID_HANDLE;
     it->second.state = 0; /* Online */
@@ -8762,7 +8763,7 @@ static WINAPI DWORD tt_OnlineClusterGroup(HANDLE h, HANDLE hNode)
 }
 static WINAPI DWORD tt_MoveClusterGroup(HANDLE h, HANDLE hNode)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end() || (hNode && !st.nodes.count(hNode))) return ERROR_INVALID_HANDLE;
     if (hNode) it->second.owner_node = st.nodes[hNode].name;
@@ -8778,7 +8779,7 @@ static WINAPI DWORD tt_OfflineClusterGroup(HANDLE h)
 }
 static WINAPI DWORD tt_DeleteClusterGroup(HANDLE h)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end()) return ERROR_INVALID_HANDLE;
     HANDLE ch = it->second.cluster;
@@ -8792,7 +8793,7 @@ static WINAPI DWORD tt_DeleteClusterGroup(HANDLE h)
 static WINAPI HANDLE tt_ClusterGroupOpenEnum(HANDLE hGroup, DWORD dwType)
 {
     if (dwType == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(hGroup);
     if (it == st.groups.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Group, {} };
@@ -8850,7 +8851,7 @@ static WINAPI HANDLE tt_CreateClusterResource(HANDLE hGroup, const WCHAR *name, 
     if (!tt::try_str_reserve(reg_path, nm.size() + 10)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     reg_path = u"Resources\\";
     reg_path += nm;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto git = st.groups.find(hGroup);
     if (git == st.groups.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     HANDLE clus_h = git->second.cluster;
@@ -8877,7 +8878,7 @@ static WINAPI HANDLE tt_OpenClusterResource(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE rh : cit->second.resources) {
@@ -8902,7 +8903,7 @@ static WINAPI HANDLE tt_GetClusterFromResource(HANDLE h)
 }
 static WINAPI DWORD tt_DeleteClusterResource(HANDLE h)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.resources.find(h);
     if (it == st.resources.end()) return ERROR_INVALID_HANDLE;
     HANDLE gh = it->second.group, ch = it->second.cluster;
@@ -8922,7 +8923,7 @@ static WINAPI DWORD tt_GetClusterResourceState(HANDLE h, WCHAR *nodeName, DWORD 
     DWORD rstate = 0;
     std::u16string owner, gname;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.resources.find(h);
         if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFFu; }
         rstate = it->second.state;
@@ -8949,7 +8950,7 @@ static WINAPI DWORD tt_SetClusterResourceName(HANDLE h, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.resources.find(h);
     if (it == st.resources.end()) return ERROR_INVALID_HANDLE;
     it->second.name = std::move(nm);
@@ -8981,7 +8982,7 @@ static WINAPI DWORD tt_OfflineClusterResource(HANDLE h)
 }
 static WINAPI DWORD tt_ChangeClusterResourceGroup(HANDLE hRes, HANDLE hGrp)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     auto git = st.groups.find(hGrp);
     if (rit == st.resources.end() || git == st.groups.end()) return ERROR_INVALID_HANDLE;
@@ -8996,7 +8997,7 @@ static WINAPI DWORD tt_ChangeClusterResourceGroup(HANDLE hRes, HANDLE hGrp)
 }
 static WINAPI DWORD tt_AddClusterResourceNode(HANDLE hRes, HANDLE hNode)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end() || !st.nodes.count(hNode)) return ERROR_INVALID_HANDLE;
     auto &v = rit->second.possible_nodes;
@@ -9008,7 +9009,7 @@ static WINAPI DWORD tt_AddClusterResourceNode(HANDLE hRes, HANDLE hNode)
 }
 static WINAPI DWORD tt_RemoveClusterResourceNode(HANDLE hRes, HANDLE hNode)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end() || !st.nodes.count(hNode)) return ERROR_INVALID_HANDLE;
     auto &v = rit->second.possible_nodes;
@@ -9017,7 +9018,7 @@ static WINAPI DWORD tt_RemoveClusterResourceNode(HANDLE hRes, HANDLE hNode)
 }
 static WINAPI DWORD tt_AddClusterResourceDependency(HANDLE hRes, HANDLE hDep)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end() || !st.resources.count(hDep)) return ERROR_INVALID_HANDLE;
     if (hRes == hDep) return ERROR_INVALID_PARAMETER;
@@ -9030,7 +9031,7 @@ static WINAPI DWORD tt_AddClusterResourceDependency(HANDLE hRes, HANDLE hDep)
 }
 static WINAPI DWORD tt_RemoveClusterResourceDependency(HANDLE hRes, HANDLE hDep)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto rit = st.resources.find(hRes);
     if (rit == st.resources.end() || !st.resources.count(hDep)) return ERROR_INVALID_HANDLE;
     auto &v = rit->second.deps;
@@ -9051,7 +9052,7 @@ static WINAPI BOOL tt_GetClusterResourceNetworkName(HANDLE hRes, WCHAR *buf, DWO
 {
     std::u16string nn;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.resources.find(hRes);
         if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!tt::try_str_reserve(nn, it->second.net_name.size())) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -9065,7 +9066,7 @@ static WINAPI BOOL tt_GetClusterResourceNetworkName(HANDLE hRes, WCHAR *buf, DWO
 static WINAPI HANDLE tt_ClusterResourceOpenEnum(HANDLE hRes, DWORD dwType)
 {
     if (dwType == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.resources.find(hRes);
     if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Resource, {} };
@@ -9119,7 +9120,7 @@ static WINAPI DWORD tt_CreateClusterResourceType(HANDLE hClus, const WCHAR *name
         return ERROR_INVALID_PARAMETER;
     std::u16string rk_path = u"ResourceTypes\\" + nm;
     std::u16string nm_key = nm;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
     if (cit->second.res_types.count(nm)) return ERR_ALREADY_EXISTS_;
@@ -9138,7 +9139,7 @@ static WINAPI DWORD tt_DeleteClusterResourceType(HANDLE hClus, const WCHAR *name
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
     return cit->second.res_types.erase(nm) ? ERROR_SUCCESS : ERR_NOT_FOUND_;
@@ -9149,7 +9150,7 @@ static WINAPI HANDLE tt_ClusterResourceTypeOpenEnum(HANDLE hClus, const WCHAR *t
     if (!typeName || !read_wstr_u16(typeName, nm) || nm.empty() || dwType == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::ResType, {} };
@@ -9184,7 +9185,7 @@ static WINAPI DWORD tt_ClusterResourceTypeControl(HANDLE hClus, const WCHAR *typ
     std::u16string nm;
     if (!typeName || !read_wstr_u16(typeName, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     bool ok = false;
-    { auto &st = clus_state(); tt::ScopedLock lk(st.mu); ok = st.clusters.count(hClus) > 0 && (!hHost || st.nodes.count(hHost) > 0); }
+    { auto &st = clus_state(); tt::SysvScopedLock lk(st.mu); ok = st.clusters.count(hClus) > 0 && (!hHost || st.nodes.count(hHost) > 0); }
     return clus_control_common(ok, code, inB, inSz, outB, outSz, ret);
 }
 
@@ -9193,7 +9194,7 @@ static WINAPI HANDLE tt_OpenClusterNetwork(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE nh : cit->second.networks) if (st.networks.count(nh) && st.networks[nh].name == nm) return nh;
@@ -9225,7 +9226,7 @@ static WINAPI DWORD tt_GetClusterNetworkId(HANDLE h, WCHAR *buf, DWORD *cch)
 {
     std::u16string id;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.networks.find(h);
         if (it == st.networks.end()) return ERROR_INVALID_HANDLE;
         if (!tt::try_str_reserve(id, it->second.id.size())) return ERROR_NOT_ENOUGH_MEMORY;
@@ -9237,7 +9238,7 @@ static WINAPI DWORD tt_SetClusterNetworkName(HANDLE h, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.networks.find(h);
     if (it == st.networks.end()) return ERROR_INVALID_HANDLE;
     it->second.name = std::move(nm);
@@ -9246,7 +9247,7 @@ static WINAPI DWORD tt_SetClusterNetworkName(HANDLE h, const WCHAR *name)
 static WINAPI HANDLE tt_ClusterNetworkOpenEnum(HANDLE hNet, DWORD dwType)
 {
     if (dwType == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.networks.find(hNet);
     if (it == st.networks.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     ClusEnumRec er{ ClusEnumKind::Network, {} };
@@ -9281,7 +9282,7 @@ static WINAPI HANDLE tt_OpenClusterNetInterface(HANDLE hClus, const WCHAR *name)
 {
     std::u16string nm;
     if (!name || !read_wstr_u16(name, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     for (HANDLE ih : cit->second.netifcs) if (st.netifcs.count(ih) && st.netifcs[ih].name == nm) return ih;
@@ -9296,7 +9297,7 @@ static WINAPI DWORD tt_GetClusterNetInterface(HANDLE hClus, const WCHAR *nodeNam
         return ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto cit = st.clusters.find(hClus);
         if (cit == st.clusters.end()) return ERROR_INVALID_HANDLE;
         for (HANDLE ih : cit->second.netifcs) {
@@ -9351,7 +9352,7 @@ static HANDLE clus_dup_regkey_locked(ClusState &st, HANDLE src)
 static WINAPI HANDLE tt_GetClusterKey(HANDLE h, DWORD sam)
 {
     (void)sam;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.clusters.find(h);
     if (it == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     return clus_dup_regkey_locked(st, it->second.reg_key);
@@ -9359,7 +9360,7 @@ static WINAPI HANDLE tt_GetClusterKey(HANDLE h, DWORD sam)
 static WINAPI HANDLE tt_GetClusterGroupKey(HANDLE h, DWORD sam)
 {
     (void)sam;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.groups.find(h);
     if (it == st.groups.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     return clus_dup_regkey_locked(st, it->second.reg_key);
@@ -9367,7 +9368,7 @@ static WINAPI HANDLE tt_GetClusterGroupKey(HANDLE h, DWORD sam)
 static WINAPI HANDLE tt_GetClusterResourceKey(HANDLE h, DWORD sam)
 {
     (void)sam;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.resources.find(h);
     if (it == st.resources.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     return clus_dup_regkey_locked(st, it->second.reg_key);
@@ -9375,7 +9376,7 @@ static WINAPI HANDLE tt_GetClusterResourceKey(HANDLE h, DWORD sam)
 static WINAPI HANDLE tt_GetClusterNodeKey(HANDLE h, DWORD sam)
 {
     (void)sam;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.nodes.find(h);
     if (it == st.nodes.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     return clus_dup_regkey_locked(st, it->second.reg_key);
@@ -9383,7 +9384,7 @@ static WINAPI HANDLE tt_GetClusterNodeKey(HANDLE h, DWORD sam)
 static WINAPI HANDLE tt_GetClusterNetworkKey(HANDLE h, DWORD sam)
 {
     (void)sam;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.networks.find(h);
     if (it == st.networks.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     return clus_dup_regkey_locked(st, it->second.reg_key);
@@ -9391,7 +9392,7 @@ static WINAPI HANDLE tt_GetClusterNetworkKey(HANDLE h, DWORD sam)
 static WINAPI HANDLE tt_GetClusterNetInterfaceKey(HANDLE h, DWORD sam)
 {
     (void)sam;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.netifcs.find(h);
     if (it == st.netifcs.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     return clus_dup_regkey_locked(st, it->second.reg_key);
@@ -9401,7 +9402,7 @@ static WINAPI HANDLE tt_GetClusterResourceTypeKey(HANDLE hClus, const WCHAR *typ
     (void)sam;
     std::u16string nm;
     if (!typeName || !read_wstr_u16(typeName, nm) || nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto cit = st.clusters.find(hClus);
     if (cit == st.clusters.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     auto rit = cit->second.res_types.find(nm);
@@ -9419,7 +9420,7 @@ static WINAPI LONG tt_ClusterRegCreateKey(HANDLE hKey, const WCHAR *subKey, DWOR
     HANDLE nh = nullptr;
     bool existed = false;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         existed = it->second.subkeys.count(sk) > 0;
@@ -9449,7 +9450,7 @@ static WINAPI LONG tt_ClusterRegCreateKey(HANDLE hKey, const WCHAR *subKey, DWOR
     DWORD disp = existed ? 2u /* REG_OPENED_EXISTING_KEY */ : 1u /* REG_CREATED_NEW_KEY */;
     if (!tt_probe_poke_copy(phResult, &nh, sizeof nh) ||
         (pDisp && !tt_probe_poke_copy(pDisp, &disp, sizeof disp))) {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         st.regkeys.erase(nh);
         return (LONG)ERROR_INVALID_PARAMETER;
     }
@@ -9463,7 +9464,7 @@ static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD 
         return (LONG)ERROR_INVALID_PARAMETER;
     HANDLE nh = nullptr;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (!sk.empty() && !it->second.subkeys.count(sk)) return (LONG)ERR_FILE_NOT_FOUND_;
@@ -9472,7 +9473,7 @@ static WINAPI LONG tt_ClusterRegOpenKey(HANDLE hKey, const WCHAR *subKey, DWORD 
         st.regkeys[nh] = ClusRegKey{ it->second.cluster, sk.empty() ? it->second.path : (it->second.path + u"\\" + sk), {}, {}, {}, {}, {} };
     }
     if (!tt_probe_poke_copy(phResult, &nh, sizeof nh)) {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         st.regkeys.erase(nh);
         return (LONG)ERROR_INVALID_PARAMETER;
     }
@@ -9482,7 +9483,7 @@ static WINAPI LONG tt_ClusterRegDeleteKey(HANDLE hKey, const WCHAR *subKey)
 {
     std::u16string sk;
     if (!subKey || !read_wstr_u16(subKey, sk) || sk.empty()) return (LONG)ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
     if (it->second.subkeys.erase(sk)) {
@@ -9493,7 +9494,7 @@ static WINAPI LONG tt_ClusterRegDeleteKey(HANDLE hKey, const WCHAR *subKey)
 }
 static WINAPI LONG tt_ClusterRegCloseKey(HANDLE hKey)
 {
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     return st.regkeys.erase(hKey) ? ERROR_SUCCESS : (LONG)ERROR_INVALID_HANDLE;
 }
 static WINAPI LONG tt_ClusterRegEnumKey(HANDLE hKey, DWORD idx, WCHAR *name, DWORD *cch, void *ft)
@@ -9501,7 +9502,7 @@ static WINAPI LONG tt_ClusterRegEnumKey(HANDLE hKey, DWORD idx, WCHAR *name, DWO
     if (ft && !tt_mem_writable(ft, 8)) return (LONG)ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (idx >= it->second.subkeys.size()) return (LONG)ERR_NO_MORE_ITEMS_;
@@ -9532,7 +9533,7 @@ static WINAPI LONG tt_ClusterRegSetValue(HANDLE hKey, const WCHAR *valName, DWOR
         v.resize(cbData);
         if (!tt_peek_copy(v.data(), data, cbData)) return (LONG)ERROR_INVALID_PARAMETER;
     }
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
     auto vit = it->second.values.find(vn);
@@ -9549,7 +9550,7 @@ static WINAPI LONG tt_ClusterRegDeleteValue(HANDLE hKey, const WCHAR *valName)
 {
     std::u16string vn;
     if (!read_wstr_u16(valName, vn)) return (LONG)ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
     if (it->second.values.erase(vn)) {
@@ -9567,7 +9568,7 @@ static WINAPI LONG tt_ClusterRegQueryValue(HANDLE hKey, const WCHAR *valName, DW
     DWORD vtype = 0;
     std::vector<BYTE> vdata;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         auto vit = it->second.values.find(vn);
@@ -9599,7 +9600,7 @@ static WINAPI LONG tt_ClusterRegEnumValue(HANDLE hKey, DWORD idx, WCHAR *valName
     DWORD vtype = 0;
     std::vector<BYTE> vdata;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         if (idx >= it->second.values.size()) return (LONG)ERR_NO_MORE_ITEMS_;
@@ -9671,7 +9672,7 @@ static WINAPI LONG tt_ClusterRegGetKeySecurity(HANDLE hKey, DWORD secInfo, void 
     if (!pcbSd || !tt_mem_writable(pcbSd, 4)) return (LONG)ERROR_INVALID_PARAMETER;
     std::vector<BYTE> sd;
     {
-        auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+        auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.regkeys.find(hKey);
         if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
         sd = it->second.sec_desc;
@@ -9689,7 +9690,7 @@ static WINAPI LONG tt_ClusterRegSetKeySecurity(HANDLE hKey, DWORD secInfo, const
 {
     (void)secInfo;
     if (!pSd || !tt_mem_readable(pSd, 20)) return (LONG)ERROR_INVALID_PARAMETER;
-    auto &st = clus_state(); tt::ScopedLock lk(st.mu);
+    auto &st = clus_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.regkeys.find(hKey);
     if (it == st.regkeys.end()) return (LONG)ERROR_INVALID_HANDLE;
     it->second.sec_desc.assign((const BYTE *)pSd, (const BYTE *)pSd + 20);
@@ -9716,14 +9717,14 @@ static HRESULT ndf_alloc_incident(HANDLE *ph)
     HANDLE h = nullptr;
     {
         auto &st = ndf_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.incidents)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         h = (HANDLE)(st.next_h++);
         st.incidents.insert(h);
     }
     if (!tt_probe_poke_copy(ph, &h, sizeof h)) {
         auto &st = ndf_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.incidents.erase(h);
         return HR_NDF_BAD_PARAM_;
     }
@@ -9794,7 +9795,7 @@ static WINAPI HRESULT tt_NdfCloseIncident(HANDLE h)
 {
     if (!h) return 0;
     auto &st = ndf_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.incidents.erase(h) ? 0 : HR_E_INVALIDARG_;
 }
 static WINAPI HRESULT tt_NdfCancelIncident(HANDLE h) { return ndf_valid(h) ? 0 : HR_E_INVALIDARG_; }
@@ -10055,7 +10056,7 @@ static WINAPI HRESULT tt_SetCatalogState(const WCHAR *cat, const WCHAR *mach, DW
     DWORD prev = 0x1u;
     {
         auto &st = query_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.catalogs.find(c);
         if (it == st.catalogs.end()) {
             if ((newState & 0x10u /* CICAT_GET_STATE */) == 0) {
@@ -10081,14 +10082,14 @@ static WINAPI HRESULT tt_BeginCacheTransaction(uintptr_t *pulToken, const WCHAR 
     uintptr_t tok = 0;
     {
         auto &st = query_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.txs)) return (HRESULT)0x8007000Eu /* E_OUTOFMEMORY */;
         tok = st.next_tx++;
         st.txs[tok] = std::move(c);
     }
     if (!tt_probe_poke_copy(pulToken, &tok, sizeof tok)) {
         auto &st = query_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.txs.erase(tok);
         return HR_E_POINTER_;
     }
@@ -10099,7 +10100,7 @@ static WINAPI HRESULT tt_EndCacheTransaction(uintptr_t ulToken, BOOL fCommit)
 {
     (void)fCommit;
     auto &st = query_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.txs.erase(ulToken) ? 0 : HR_E_INVALIDARG_;
 }
 
@@ -10113,7 +10114,7 @@ static WINAPI HRESULT tt_SetupCacheEx(const WCHAR *cat, const WCHAR *mach, const
         return HR_E_INVALIDARG_;
     std::u16string def_k(u"default");
     auto &st = query_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto cit = st.catalogs.find(c);
     if (cit == st.catalogs.end()) {
         size_t inner_need = 0;
@@ -10146,7 +10147,7 @@ static WINAPI HRESULT tt_CreateSecurityStore(const WCHAR *cat, const WCHAR *mach
     if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     auto &st = query_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto cit = st.catalogs.find(c);
     if (cit == st.catalogs.end()) {
         if (!tt::try_hash_insert_probe(st.catalogs)) return HR_E_OUTOFMEM_;
@@ -10163,7 +10164,7 @@ static WINAPI HRESULT tt_QueryAbortMerges(const WCHAR *cat, const WCHAR *mach, D
     if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     auto &st = query_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.catalogs.count(c) ? 0 : (HRESULT)0x80070426u;
 }
 
@@ -10174,7 +10175,7 @@ static WINAPI HRESULT tt_QueryForceMasterMerge(const WCHAR *cat, const WCHAR *ma
     if (!cat || !read_wstr_u16(cat, c) || c.empty() || !read_wstr_u16(mach, m))
         return HR_E_INVALIDARG_;
     auto &st = query_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.catalogs.count(c) ? 0 : (HRESULT)0x80070426u;
 }
 
@@ -10439,7 +10440,7 @@ static void *mpr_alloc_buf(size_t sz)
     if (!tt::can_alloc_hw(alloc_sz)) return nullptr;
     void *p = calloc(1, alloc_sz);
     if (!p) return nullptr;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     if (!tt::try_hash_insert_probe(st.bufs)) { free(p); return nullptr; }
     st.bufs.insert(p);
     return p;
@@ -10509,7 +10510,7 @@ static WINAPI DWORD tt_MprAdminBufferFree(void *p)
     if (!p) return ERROR_SUCCESS;
     bool owned = false;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         owned = st.bufs.erase(p) > 0;
     }
     if (owned) free(p);
@@ -10732,7 +10733,7 @@ static DWORD mpr_connect_server(const WCHAR *server, HANDLE *phOut, bool is_admi
     if (!mpr_is_local_server(s)) return 53u /* ERROR_BAD_NETPATH */;
     HANDLE h = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.servers)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         MprServerRec rec;
@@ -10743,7 +10744,7 @@ static DWORD mpr_connect_server(const WCHAR *server, HANDLE *phOut, bool is_admi
         st.servers[h] = std::move(rec);
     }
     if (!tt_probe_poke_copy(phOut, &h, sizeof h)) {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         st.servers.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
@@ -10752,7 +10753,7 @@ static DWORD mpr_connect_server(const WCHAR *server, HANDLE *phOut, bool is_admi
 
 static void mpr_disconnect_server(HANDLE h)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     st.servers.erase(h);
 }
 
@@ -10783,7 +10784,7 @@ static WINAPI DWORD tt_MprConfigServerGetInfo(HANDLE hSrv, DWORD dwLevel, BYTE *
     *ppBuf = nullptr;
     if (dwLevel != 0u) return ERROR_INVALID_LEVEL;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         if (!st.servers.count(hSrv)) return ERROR_INVALID_HANDLE;
     }
     auto *info = (MPR_SERVER_0_ *)mpr_alloc_buf(sizeof(MPR_SERVER_0_));
@@ -10810,14 +10811,14 @@ static WINAPI DWORD tt_MprConfigServerBackup(HANDLE hSrv, const WCHAR *path)
 {
     std::u16string p;
     if (!path || !read_wstr_u16(path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     return st.servers.count(hSrv) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_MprConfigServerRestore(HANDLE hSrv, const WCHAR *path)
 {
     std::u16string p;
     if (!path || !read_wstr_u16(path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     return st.servers.count(hSrv) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_MprAdminServerSetCredentials(HANDLE hSrv, DWORD dwLevel, BYTE *pBuf)
@@ -10835,7 +10836,7 @@ static WINAPI DWORD tt_MprAdminServerSetCredentials(HANDLE hSrv, DWORD dwLevel, 
         v.resize(snap.dwSize);
         if (!tt_peek_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.servers.find(hSrv);
     if (it == st.servers.end()) return ERROR_INVALID_HANDLE;
     tt_wipe(it->second.server_creds);
@@ -10850,7 +10851,7 @@ static WINAPI DWORD tt_MprAdminServerGetCredentials(HANDLE hSrv, DWORD dwLevel, 
     std::vector<BYTE> v;
     tt_wipe_on_exit<std::vector<BYTE>> wipe_v{v};
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.servers.find(hSrv);
         if (it == st.servers.end()) return ERROR_INVALID_HANDLE;
         if (!it->second.server_creds.empty()) {
@@ -10899,7 +10900,7 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
     }
     HANDLE th = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : sit->second.transports) if (kv.second.transport_id == tid) return ERR_ALREADY_EXISTS_;
@@ -10908,7 +10909,7 @@ static WINAPI DWORD tt_MprConfigTransportCreate(HANDLE hSrv, DWORD tid, const WC
         sit->second.transports[th] = std::move(rec);
     }
     if (!tt_probe_poke_copy(phTrans, &th, sizeof th)) {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit != st.servers.end()) sit->second.transports.erase(th);
         return ERROR_INVALID_PARAMETER;
@@ -10924,7 +10925,7 @@ static WINAPI DWORD tt_MprAdminTransportCreate(HANDLE hSrv, DWORD tid, const WCH
 }
 static WINAPI DWORD tt_MprConfigTransportDelete(HANDLE hSrv, HANDLE hTrans)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     return sit->second.transports.erase(hTrans) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
@@ -10965,7 +10966,7 @@ static WINAPI DWORD tt_MprConfigTransportSetInfo(HANDLE hSrv, HANDLE hTrans, con
         ccopy.resize(cSz);
         if (!tt_peek_copy(ccopy.data(), cInfo, cSz)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto tit = sit->second.transports.find(hTrans);
@@ -10994,7 +10995,7 @@ static WINAPI DWORD tt_MprConfigTransportGetInfo(HANDLE hSrv, HANDLE hTrans, BYT
     std::u16string dll_path;
     DWORD g_sz = 0, c_sz = 0;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto tit = sit->second.transports.find(hTrans);
@@ -11063,7 +11064,7 @@ static WINAPI DWORD tt_MprConfigTransportEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
     struct TransSnap { HANDLE h; DWORD tid; WCHAR name[41]; };
     std::vector<TransSnap> snap;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         if (!tt::try_vec_grow(snap, sit->second.transports.size())) return ERROR_NOT_ENOUGH_MEMORY;
@@ -11107,7 +11108,7 @@ static WINAPI DWORD tt_MprConfigInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE
     DWORD cstate = in->dwConnectionState;
     HANDLE ih = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : sit->second.interfaces) if (kv.second.name == nm) return ERR_ALREADY_EXISTS_;
@@ -11121,7 +11122,7 @@ static WINAPI DWORD tt_MprConfigInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE
         sit->second.interfaces[ih] = std::move(rec);
     }
     if (!tt_probe_poke_copy(phIf, &ih, sizeof ih)) {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit != st.servers.end()) sit->second.interfaces.erase(ih);
         return ERROR_INVALID_PARAMETER;
@@ -11133,7 +11134,7 @@ static WINAPI DWORD tt_MprAdminInterfaceCreate(HANDLE hSrv, DWORD dwLevel, BYTE 
 
 static WINAPI DWORD tt_MprConfigInterfaceDelete(HANDLE hSrv, HANDLE hIf)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     return sit->second.interfaces.erase(hIf) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
@@ -11149,7 +11150,7 @@ static WINAPI DWORD tt_MprConfigInterfaceGetHandle(HANDLE hSrv, const WCHAR *ifN
     if (!ifName || !read_wstr_u16(ifName, nm) || nm.empty()) return ERROR_INVALID_PARAMETER;
     HANDLE found = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         for (const auto &kv : sit->second.interfaces) {
@@ -11171,7 +11172,7 @@ static WINAPI DWORD tt_MprConfigInterfaceGetInfo(HANDLE hSrv, HANDLE hIf, DWORD 
     *ppBuf = nullptr;
     MprInterfaceRec rec;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11224,7 +11225,7 @@ static WINAPI DWORD tt_MprConfigInterfaceEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
     struct IfSnap { HANDLE h; WCHAR name[257]; BOOL enabled; DWORD if_type; DWORD conn_state; };
     std::vector<IfSnap> snap;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         if (!tt::try_vec_grow(snap, sit->second.interfaces.size())) return ERROR_NOT_ENOUGH_MEMORY;
@@ -11278,7 +11279,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, D
     }
     HANDLE th = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11289,7 +11290,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, D
         iit->second.transports[th] = std::move(rec);
     }
     if (!tt_probe_poke_copy(phIfTrans, &th, sizeof th)) {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit != st.servers.end()) {
             auto iit = sit->second.interfaces.find(hIf);
@@ -11307,7 +11308,7 @@ static WINAPI DWORD tt_MprAdminInterfaceTransportAdd(HANDLE hSrv, HANDLE hIf, DW
 }
 static WINAPI DWORD tt_MprConfigInterfaceTransportRemove(HANDLE hSrv, HANDLE hIf, HANDLE hIfTrans)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
@@ -11316,7 +11317,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportRemove(HANDLE hSrv, HANDLE hIf
 }
 static WINAPI DWORD tt_MprAdminInterfaceTransportRemove(HANDLE hSrv, HANDLE hIf, DWORD tid)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
@@ -11351,7 +11352,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportGetInfo(HANDLE hSrv, HANDLE hI
         return ERROR_INVALID_PARAMETER;
     std::vector<BYTE> data;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11391,7 +11392,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportSetInfo(HANDLE hSrv, HANDLE hI
         data.resize(sz);
         if (!tt_peek_copy(data.data(), info, sz)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
@@ -11421,7 +11422,7 @@ static WINAPI DWORD tt_MprConfigInterfaceTransportEnum(HANDLE hSrv, HANDLE hIf, 
     struct IfTransSnap { HANDLE h; DWORD tid; WCHAR name[41]; };
     std::vector<IfTransSnap> snap;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11482,7 +11483,7 @@ static WINAPI DWORD tt_MprAdminInterfaceDeviceSetInfo(HANDLE hSrv, HANDLE hIf, D
     if (!tt::try_vec_grow(v, sz)) return ERROR_NOT_ENOUGH_MEMORY;
     v.resize(sz);
     if (!tt_peek_copy(v.data(), pBuf, sz)) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
@@ -11500,7 +11501,7 @@ static WINAPI DWORD tt_MprAdminInterfaceDeviceGetInfo(HANDLE hSrv, HANDLE hIf, D
     *ppBuf = nullptr;
     std::vector<BYTE> v;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11526,7 +11527,7 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentials(const WCHAR *server, cons
     if (!read_wstr_u16(server, s) || !ifName || !read_wstr_u16(ifName, nm) || nm.empty() ||
         !read_wstr_u16(user, u) || !read_wstr_u16(dom, d) || !read_wstr_u16(pwd, p))
         return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     for (auto &skv : st.servers) {
         for (auto &ikv : skv.second.interfaces) {
             if (ikv.second.name == nm) {
@@ -11549,7 +11550,7 @@ static WINAPI DWORD tt_MprAdminInterfaceGetCredentials(const WCHAR *server, cons
     std::u16string u, d, p;
     tt_wipe_on_exit<std::u16string> wipe_p{p};
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         bool found = false;
         for (const auto &skv : st.servers) {
             for (const auto &ikv : skv.second.interfaces) {
@@ -11586,7 +11587,7 @@ static WINAPI DWORD tt_MprAdminInterfaceSetCredentialsEx(HANDLE hSrv, HANDLE hIf
         v.resize(snap.dwSize);
         if (!tt_peek_copy(v.data(), snap.lpbCredentialsInfo, snap.dwSize)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     auto iit = sit->second.interfaces.find(hIf);
@@ -11603,7 +11604,7 @@ static WINAPI DWORD tt_MprAdminInterfaceGetCredentialsEx(HANDLE hSrv, HANDLE hIf
     std::vector<BYTE> v;
     tt_wipe_on_exit<std::vector<BYTE>> wipe_v{v};
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto iit = sit->second.interfaces.find(hIf);
@@ -11660,7 +11661,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameCreate(const WCHAR *ma
     if (!tt_peek_copy(&copy, info, sizeof(copy))) return ERROR_INVALID_PARAMETER;
     if (!read_wstr_u16(copy.wszFriendlyName, fn, 257) || fn.empty())
         return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     for (auto &e : st.ipinip_names) {
         if (memcmp(e.Guid, copy.Guid, 16) == 0) { e = copy; return ERROR_SUCCESS; }
     }
@@ -11674,7 +11675,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameDelete(const WCHAR *ma
     if (!read_wstr_u16(mach, m) || !guid || !tt_mem_readable(guid, 16)) return ERROR_INVALID_PARAMETER;
     BYTE g[16];
     if (!tt_peek_copy(g, guid, sizeof(g))) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto old_sz = st.ipinip_names.size();
     st.ipinip_names.erase(std::remove_if(st.ipinip_names.begin(), st.ipinip_names.end(),
         [&](const MPR_IPINIP_INTERFACE_0_ &e) { return memcmp(e.Guid, g, 16) == 0; }), st.ipinip_names.end());
@@ -11689,7 +11690,7 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameEnum(const WCHAR *mach
     *ppBuf = nullptr; *pRead = 0;
     std::vector<MPR_IPINIP_INTERFACE_0_> snap;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         if (!st.ipinip_names.empty()) {
             if (!tt::try_vec_grow(snap, st.ipinip_names.size())) return ERROR_NOT_ENOUGH_MEMORY;
             snap.assign(st.ipinip_names.begin(), st.ipinip_names.end());
@@ -11709,7 +11710,7 @@ static WINAPI DWORD tt_MprConfigGetFriendlyName(HANDLE hSrv, const WCHAR *guidNa
     if (!guidName || !read_wstr_u16(guidName, gn) || gn.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto it = sit->second.guid_to_friendly.find(gn);
@@ -11734,7 +11735,7 @@ static WINAPI DWORD tt_MprConfigGetGuidName(HANDLE hSrv, const WCHAR *friendly, 
     if (!friendly || !read_wstr_u16(friendly, fn) || fn.empty()) return ERROR_INVALID_PARAMETER;
     std::u16string found;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hSrv);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto it = sit->second.friendly_to_guid.find(fn);
@@ -11765,7 +11766,7 @@ static WINAPI DWORD tt_MprAdminConnectionEnum(HANDLE hSrv, DWORD dwLevel, BYTE *
         (pResume && !tt_mem_writable(pResume, 4)))
         return ERROR_INVALID_PARAMETER;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         if (!st.servers.count(hSrv)) return ERROR_INVALID_HANDLE;
     }
     *ppBuf = nullptr; *pRead = 0; *pTotal = 0;
@@ -11799,7 +11800,7 @@ static WINAPI DWORD tt_RasAdminConnectionClearStats(HANDLE hSrv, HANDLE hConn)
 static WINAPI DWORD tt_MprAdminRegisterConnectionNotification(HANDLE hSrv, HANDLE hEv)
 {
     if (!hEv) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     if (sit->second.conn_notify_events.find(hEv) == sit->second.conn_notify_events.end()) {
@@ -11811,7 +11812,7 @@ static WINAPI DWORD tt_MprAdminRegisterConnectionNotification(HANDLE hSrv, HANDL
 static WINAPI DWORD tt_MprAdminDeregisterConnectionNotification(HANDLE hSrv, HANDLE hEv)
 {
     if (!hEv) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hSrv);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     return sit->second.conn_notify_events.erase(hEv) ? ERROR_SUCCESS : ERR_NOT_FOUND_;
@@ -11827,7 +11828,7 @@ static WINAPI DWORD tt_MprAdminPortEnum(HANDLE hSrv, DWORD dwLevel, HANDLE hConn
         (pResume && !tt_mem_writable(pResume, 4)))
         return ERROR_INVALID_PARAMETER;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         if (!st.servers.count(hSrv)) return ERROR_INVALID_HANDLE;
     }
     *ppBuf = nullptr; *pRead = 0; *pTotal = 0;
@@ -11891,7 +11892,7 @@ static WINAPI DWORD tt_MprAdminSendUserMessage(HANDLE hSrv, HANDLE hConn, const 
 {
     std::u16string m;
     if (!msg || !read_wstr_u16(msg, m)) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     if (!st.servers.count(hSrv) || !hConn) return ERROR_INVALID_HANDLE;
     return ERR_NOT_FOUND_;
 }
@@ -11908,7 +11909,7 @@ static WINAPI DWORD tt_MprAdminMIBEntryCreate(HANDLE hMib, DWORD dwPid, DWORD dw
         v.resize(inSz);
         if (!tt_peek_copy(v.data(), inData, inSz)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     uint64_t k = mpr_mib_key(dwPid, dwRPid);
@@ -11920,7 +11921,7 @@ static WINAPI DWORD tt_MprAdminMIBEntryCreate(HANDLE hMib, DWORD dwPid, DWORD dw
 static WINAPI DWORD tt_MprAdminMIBEntryDelete(HANDLE hMib, DWORD dwPid, DWORD dwRPid, const void *inData, DWORD inSz)
 {
     if (inSz > 0 && (!inData || !tt_mem_readable(inData, inSz))) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     return sit->second.mib_entries.erase(mpr_mib_key(dwPid, dwRPid)) ? ERROR_SUCCESS : ERR_NOT_FOUND_;
@@ -11934,7 +11935,7 @@ static WINAPI DWORD tt_MprAdminMIBEntrySet(HANDLE hMib, DWORD dwPid, DWORD dwRPi
         v.resize(inSz);
         if (!tt_peek_copy(v.data(), inData, inSz)) return ERROR_INVALID_PARAMETER;
     }
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto sit = st.servers.find(hMib);
     if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
     uint64_t k = mpr_mib_key(dwPid, dwRPid);
@@ -11953,7 +11954,7 @@ static WINAPI DWORD tt_MprAdminMIBEntryGet(HANDLE hMib, DWORD dwPid, DWORD dwRPi
     *ppOut = nullptr; *pOutSz = 0;
     std::vector<BYTE> v;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto sit = st.servers.find(hMib);
         if (sit == st.servers.end()) return ERROR_INVALID_HANDLE;
         auto mit = sit->second.mib_entries.find(mpr_mib_key(dwPid, dwRPid));
@@ -11999,7 +12000,7 @@ static WINAPI DWORD tt_MprAdminUserOpen(HANDLE hUserSrv, const WCHAR *user, HAND
     u_key = u;
     HANDLE uh = nullptr;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         if (hUserSrv && !st.servers.count(hUserSrv)) return ERROR_INVALID_HANDLE;
         bool need_user = (st.users.find(u_key) == st.users.end());
         size_t n1 = 0, n2 = 0, total = 0;
@@ -12013,7 +12014,7 @@ static WINAPI DWORD tt_MprAdminUserOpen(HANDLE hUserSrv, const WCHAR *user, HAND
         if (need_user) st.users.emplace(std::move(u_key), MprUserRec{});
     }
     if (!tt_probe_poke_copy(phUser, &uh, sizeof uh)) {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         st.open_users.erase(uh);
         return ERROR_INVALID_PARAMETER;
     }
@@ -12021,7 +12022,7 @@ static WINAPI DWORD tt_MprAdminUserOpen(HANDLE hUserSrv, const WCHAR *user, HAND
 }
 static WINAPI DWORD tt_MprAdminUserClose(HANDLE hUser)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     return st.open_users.erase(hUser) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *user, DWORD dwLevel, const BYTE *pBuf)
@@ -12034,7 +12035,7 @@ static WINAPI DWORD tt_MprAdminUserSetInfo(const WCHAR *server, const WCHAR *use
     if (!tt_peek_copy(&ru, pBuf, sizeof(ru))) return ERROR_INVALID_PARAMETER;
     std::u16string ph;
     if (!read_wstr_u16(ru.wszPhoneNumber, ph, 129)) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto uit = st.users.find(u);
     if (uit == st.users.end()) {
         if (!tt::try_hash_insert_probe(st.users)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -12054,7 +12055,7 @@ static WINAPI DWORD tt_MprAdminUserGetInfo(const WCHAR *server, const WCHAR *use
     if (!tt_mem_writable(pBuf, sizeof(RAS_USER_0_))) return ERROR_INVALID_PARAMETER;
     RAS_USER_0_ out{};
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.users.find(u);
         if (it != st.users.end()) {
             out.bfPrivilege = it->second.privilege;
@@ -12075,7 +12076,7 @@ static WINAPI DWORD tt_MprAdminUserRead(HANDLE hUser, DWORD dwLevel, BYTE *pBuf)
     if (!pBuf || !tt_mem_writable(pBuf, sizeof(RAS_USER_0_))) return ERROR_INVALID_PARAMETER;
     std::u16string u;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.open_users.find(hUser);
         if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
         if (!it->second.empty()) {
@@ -12090,7 +12091,7 @@ static WINAPI DWORD tt_MprAdminUserWrite(HANDLE hUser, DWORD dwLevel, const BYTE
     if (dwLevel > 1u) return ERROR_INVALID_LEVEL;
     std::u16string u;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.open_users.find(hUser);
         if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
         if (!it->second.empty()) {
@@ -12116,7 +12117,7 @@ static WINAPI DWORD tt_MprAdminUserReadProfFlags(HANDLE hUser, DWORD *pFlags)
 }
 static WINAPI DWORD tt_MprAdminUserWriteProfFlags(HANDLE hUser, DWORD flags)
 {
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.open_users.find(hUser);
     if (it == st.open_users.end()) return ERROR_INVALID_HANDLE;
     auto uit = st.users.find(it->second);
@@ -12144,7 +12145,7 @@ static WINAPI DWORD tt_MprAdminEstablishDomainRasServer(const WCHAR *dom, const 
     if (!read_wstr_u16(dom, d) || !mach || !read_wstr_u16(mach, m) || m.empty())
         return ERROR_INVALID_PARAMETER;
     std::u16string key = d + u"\\" + m;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.domain_ras_servers.find(key);
     if (it != st.domain_ras_servers.end()) it->second = (enable != FALSE);
     else {
@@ -12162,7 +12163,7 @@ static WINAPI DWORD tt_MprAdminIsDomainRasServer(const WCHAR *dom, const WCHAR *
     std::u16string key = d + u"\\" + m;
     BOOL res = FALSE;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.domain_ras_servers.find(key);
         res = (it != st.domain_ras_servers.end() && it->second) ? TRUE : FALSE;
     }
@@ -12178,7 +12179,7 @@ static WINAPI DWORD tt_MprDomainSetAccess(const WCHAR *dom, DWORD flags)
 {
     std::u16string d;
     if (!read_wstr_u16(dom, d)) return ERROR_INVALID_PARAMETER;
-    auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+    auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
     auto it = st.domain_access.find(d);
     if (it != st.domain_access.end()) it->second = flags;
     else {
@@ -12193,7 +12194,7 @@ static WINAPI DWORD tt_MprDomainQueryAccess(const WCHAR *dom, DWORD *pFlags)
     if (!read_wstr_u16(dom, d) || !pFlags || !tt_mem_writable(pFlags, 4)) return ERROR_INVALID_PARAMETER;
     DWORD fl = 0;
     {
-        auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
+        auto &st = mprapi_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.domain_access.find(d);
         fl = (it != st.domain_access.end()) ? it->second : 0u;
     }
@@ -12277,7 +12278,7 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
     HANDLE h = nullptr;
     {
         auto &st = comdb_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.handles)) return (LONG)ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.handles.insert(h);
@@ -12285,7 +12286,7 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
     if (!tt_probe_poke_copy(phComDB, &h, sizeof h)) {
         {
             auto &st = comdb_state();
-            tt::ScopedLock lk(st.mu);
+            tt::SysvScopedLock lk(st.mu);
             st.handles.erase(h);
         }
         snmp_raise_av(1, phComDB);
@@ -12297,7 +12298,7 @@ static WINAPI LONG tt_ComDBOpen(HANDLE *phComDB)
 static WINAPI LONG tt_ComDBClose(HANDLE hComDB)
 {
     auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     return st.handles.erase(hComDB) ? ERROR_SUCCESS : (LONG)ERROR_INVALID_HANDLE;
 }
 
@@ -12310,7 +12311,7 @@ static WINAPI LONG tt_ComDBGetCurrentPortUsage(HANDLE hComDB, BYTE *Buffer, DWOR
     DWORD db_size = 0;
     std::vector<uint8_t> bits;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
         db_size = st.db_size;
         if (Buffer) bits = st.bits;
@@ -12346,7 +12347,7 @@ static WINAPI LONG tt_ComDBClaimPort(HANDLE hComDB, DWORD ComNumber, BOOL ForceC
     auto &st = comdb_state();
     bool was_forced = false;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
         if (ComNumber < 1u || ComNumber > st.db_size) return (LONG)ERROR_INVALID_PARAMETER;
         DWORD idx = ComNumber - 1u;
@@ -12364,7 +12365,7 @@ static WINAPI LONG tt_ComDBClaimPort(HANDLE hComDB, DWORD ComNumber, BOOL ForceC
 static WINAPI LONG tt_ComDBReleasePort(HANDLE hComDB, DWORD ComNumber)
 {
     auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     if (ComNumber < 1u || ComNumber > st.db_size) return (LONG)ERROR_INVALID_PARAMETER;
     DWORD idx = ComNumber - 1u;
@@ -12380,7 +12381,7 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
     auto &st = comdb_state();
     DWORD claimed = 0;
     {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
         for (DWORD idx = 0; idx < st.db_size; idx++) {
             uint8_t mask = (uint8_t)(1u << (idx % 8u));
@@ -12393,7 +12394,7 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
     }
     if (!claimed) return (LONG)ERR_NO_MORE_ITEMS_;
     if (!tt_poke_copy(ComNumber, &claimed, sizeof(claimed))) {
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         DWORD idx = claimed - 1u;
         if (idx < st.db_size)
             st.bits[idx / 8u] &= (uint8_t)~(1u << (idx % 8u));
@@ -12405,7 +12406,7 @@ static WINAPI LONG tt_ComDBClaimNextFreePort(HANDLE hComDB, DWORD *ComNumber)
 static WINAPI LONG tt_ComDBResizeDatabase(HANDLE hComDB, DWORD NewSize)
 {
     auto &st = comdb_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.handles.count(hComDB)) return (LONG)ERROR_INVALID_HANDLE;
     if (NewSize < st.db_size || NewSize > COMDB_MAX_PORTS_ || (NewSize % 256u) != 0)
         return (LONG)ERROR_INVALID_PARAMETER;
@@ -12572,14 +12573,14 @@ static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void 
     HANDLE h = nullptr;
     {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!tt::try_hash_insert_probe(st.clients)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
         st.clients.insert(h);
     }
     if (!tt_probe_poke_copy(pClientHandle, &h, sizeof h)) {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.clients.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
@@ -12589,7 +12590,7 @@ static WINAPI ULONG tt_TcRegisterClient(ULONG TciVersion, HANDLE ClRegCtx, void 
 static WINAPI ULONG tt_TcDeregisterClient(HANDLE ClientHandle)
 {
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     if (!st.clients.erase(ClientHandle)) return ERROR_INVALID_HANDLE;
     for (auto it = st.ifcs.begin(); it != st.ifcs.end(); ) {
         if (it->second.client == ClientHandle) {
@@ -12663,7 +12664,7 @@ static WINAPI ULONG tt_TcOpenInterfaceW(const WCHAR *name, HANDLE client, HANDLE
     HANDLE h = nullptr;
     {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.clients.count(client)) return ERROR_INVALID_HANDLE;
         if (!tc_is_loopback_name(s)) return ERR_NOT_FOUND_;
         if (!tt::try_hash_insert_probe(st.ifcs)) return ERROR_NOT_ENOUGH_MEMORY;
@@ -12672,7 +12673,7 @@ static WINAPI ULONG tt_TcOpenInterfaceW(const WCHAR *name, HANDLE client, HANDLE
     }
     if (!tt_probe_poke_copy(pIfc, &h, sizeof h)) {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.ifcs.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
@@ -12694,7 +12695,7 @@ static WINAPI ULONG tt_TcOpenInterfaceA(const char *name, HANDLE client, HANDLE 
 static WINAPI ULONG tt_TcCloseInterface(HANDLE h)
 {
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.ifcs.find(h);
     if (it == st.ifcs.end()) return ERROR_INVALID_HANDLE;
     for (HANDLE fh : it->second.flows) {
@@ -12720,7 +12721,7 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
     HANDLE fh = nullptr;
     {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto iit = st.ifcs.find(ifc);
         if (iit == st.ifcs.end()) return ERROR_INVALID_HANDLE;
         char nbuf[48];
@@ -12744,7 +12745,7 @@ static WINAPI ULONG tt_TcAddFlow(HANDLE ifc, HANDLE ctx, ULONG flags, void *pFlo
     }
     if (!tt_probe_poke_copy(pFlowH, &fh, sizeof fh)) {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.flows.find(fh);
         if (it != st.flows.end()) {
             HANDLE owner = it->second.ifc;
@@ -12766,7 +12767,7 @@ static WINAPI ULONG tt_TcModifyFlow(HANDLE flow, void *pGen)
     DWORD rrc = tc_read_gen_flow(pGen, fbytes);
     if (rrc != ERROR_SUCCESS) return rrc;
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.flows.find(flow);
     if (it == st.flows.end()) return ERROR_INVALID_HANDLE;
     it->second.gen_flow = std::move(fbytes);
@@ -12776,7 +12777,7 @@ static WINAPI ULONG tt_TcModifyFlow(HANDLE flow, void *pGen)
 static WINAPI ULONG tt_TcDeleteFlow(HANDLE flow)
 {
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.flows.find(flow);
     if (it == st.flows.end()) return ERROR_INVALID_HANDLE;
     HANDLE ifc = it->second.ifc;
@@ -12816,7 +12817,7 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
     HANDLE h = nullptr;
     {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto fit = st.flows.find(flow);
         if (fit == st.flows.end()) return ERROR_INVALID_HANDLE;
         if (!tt::try_vec_grow(fit->second.filters, fit->second.filters.size() + 1u) ||
@@ -12828,7 +12829,7 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
     }
     if (!tt_probe_poke_copy(pFlt, &h, sizeof h)) {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto it = st.filters.find(h);
         if (it != st.filters.end()) {
             HANDLE owner = it->second.flow;
@@ -12847,7 +12848,7 @@ static WINAPI ULONG tt_TcAddFilter(HANDLE flow, const TcGenFilter_ *flt, HANDLE 
 static WINAPI ULONG tt_TcDeleteFilter(HANDLE flt)
 {
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.filters.find(flt);
     if (it == st.filters.end()) return ERROR_INVALID_HANDLE;
     HANDLE flow = it->second.flow;
@@ -12868,7 +12869,7 @@ static WINAPI ULONG tt_TcAddClassMap(HANDLE flow, void *cm, HANDLE *pCm)
     HANDLE h = nullptr;
     {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         if (!st.flows.count(flow)) return ERROR_INVALID_HANDLE;
         if (!tt::try_hash_insert_probe(st.class_maps)) return ERROR_NOT_ENOUGH_MEMORY;
         h = (HANDLE)(st.next_h++);
@@ -12876,7 +12877,7 @@ static WINAPI ULONG tt_TcAddClassMap(HANDLE flow, void *cm, HANDLE *pCm)
     }
     if (!tt_probe_poke_copy(pCm, &h, sizeof h)) {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         st.class_maps.erase(h);
         return ERROR_INVALID_PARAMETER;
     }
@@ -12899,7 +12900,7 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
     size_t next_idx = 0;
     {
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto iit = st.ifcs.find(ifc);
         if (iit == st.ifcs.end()) return ERROR_INVALID_HANDLE;
         if (!eh) {
@@ -12951,7 +12952,7 @@ static WINAPI ULONG tt_TcEnumerateFlows(HANDLE ifc, HANDLE *pEnum, ULONG *pCnt, 
             out[i].NumberOfFilters = batch[i].nfilters;
         }
         auto &st = tc_state();
-        tt::ScopedLock lk(st.mu);
+        tt::SysvScopedLock lk(st.mu);
         auto eit = st.enums.find(eh);
         if (eit != st.enums.end()) {
             eit->second.cursor = next_idx;
@@ -12974,7 +12975,7 @@ static WINAPI ULONG tt_TcGetFlowNameW(HANDLE flow, ULONG sz, WCHAR *name)
     if (!name || sz == 0) return ERROR_INVALID_PARAMETER;
     std::u16string nm;
     {
-        auto &st = tc_state(); tt::ScopedLock lk(st.mu);
+        auto &st = tc_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.flows.find(flow);
         if (it == st.flows.end()) return ERROR_INVALID_HANDLE;
         nm = it->second.name;
@@ -12993,7 +12994,7 @@ static WINAPI ULONG tt_TcGetFlowNameA(HANDLE flow, ULONG sz, char *name)
     if (!name || sz == 0) return ERROR_INVALID_PARAMETER;
     std::u16string nm;
     {
-        auto &st = tc_state(); tt::ScopedLock lk(st.mu);
+        auto &st = tc_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.flows.find(flow);
         if (it == st.flows.end()) return ERROR_INVALID_HANDLE;
         nm = it->second.name;
@@ -13015,7 +13016,7 @@ static WINAPI ULONG tt_TcQueryFlowW(const WCHAR *name, const void *guid, ULONG *
     memcpy(gk.b, guid, 16);
     std::vector<BYTE> val;
     {
-        auto &st = tc_state(); tt::ScopedLock lk(st.mu);
+        auto &st = tc_state(); tt::SysvScopedLock lk(st.mu);
         bool found_flow = false;
         for (const auto &kv : st.flows) {
             if (kv.second.name == nm) {
@@ -13061,7 +13062,7 @@ static WINAPI ULONG tt_TcSetFlowW(const WCHAR *name, const void *guid, ULONG sz,
         data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
     }
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     for (auto &kv : st.flows) {
         if (kv.second.name == nm) {
             kv.second.params[gk] = std::move(data);
@@ -13088,7 +13089,7 @@ static WINAPI ULONG tt_TcQueryInterface(HANDLE ifc, const void *guid, BYTE notif
     memcpy(gk.b, guid, 16);
     std::vector<BYTE> val;
     {
-        auto &st = tc_state(); tt::ScopedLock lk(st.mu);
+        auto &st = tc_state(); tt::SysvScopedLock lk(st.mu);
         auto it = st.ifcs.find(ifc);
         if (it == st.ifcs.end()) return ERROR_INVALID_HANDLE;
         auto pit = it->second.params.find(gk);
@@ -13117,7 +13118,7 @@ static WINAPI ULONG tt_TcSetInterface(HANDLE ifc, const void *guid, ULONG sz, co
         data.assign((const BYTE *)buf, (const BYTE *)buf + sz);
     }
     auto &st = tc_state();
-    tt::ScopedLock lk(st.mu);
+    tt::SysvScopedLock lk(st.mu);
     auto it = st.ifcs.find(ifc);
     if (it == st.ifcs.end()) return ERROR_INVALID_HANDLE;
     it->second.params[gk] = std::move(data);
