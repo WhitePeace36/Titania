@@ -2975,13 +2975,17 @@ static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION
 {
     tt::KeepErrno ke;
     if (!info) return (LONG)0xD000000Du;   /* HRESULT_FROM_NT(STATUS_INVALID_PARAMETER) */
+    std::u16string p_snap;
     char *u = nullptr;
     if (!p) {
         char *cwd = tt_cwd_get();
         u = cwd ? tt_win_to_unix(cwd) : NULL;
         free(cwd);
     } else {
-        char *a = tt_w2u(p, -1);
+        bool oom = false;
+        if (!tt_peek_guest_wstr(p, p_snap, false, &oom))
+            return oom ? (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY) : (LONG)0xD0000005u /* HRESULT_FROM_NT(STATUS_ACCESS_VIOLATION) */;
+        char *a = tt_w2u((LPCWSTR)p_snap.c_str(), -1);
         if (!a) return (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY);
         u = *a ? tt_win_to_unix(a) : NULL;
         free(a);
@@ -2991,23 +2995,28 @@ static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION
     DWORD err = r ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
     free(u);
     if (err) {
-        if (p && *p && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND))
+        if (!p_snap.empty() && (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND))
             return (LONG)0xD000003Au;   /* HRESULT_FROM_NT(STATUS_OBJECT_PATH_NOT_FOUND) */
         return (LONG)(0x80070000u | (err & 0xFFFF));   /* HRESULT_FROM_WIN32 */
     }
     const ULONGLONG unit = 4096, fr = s.f_frsize ? s.f_frsize : s.f_bsize;
-    memset(info, 0, sizeof *info);
-    info->ActualTotalAllocationUnits = info->CallerTotalAllocationUnits = (ULONGLONG)s.f_blocks * fr / unit;
-    info->ActualAvailableAllocationUnits = (ULONGLONG)s.f_bfree * fr / unit;
-    info->CallerAvailableAllocationUnits = (ULONGLONG)s.f_bavail * fr / unit;
-    info->UsedAllocationUnits = info->ActualTotalAllocationUnits - info->ActualAvailableAllocationUnits;
-    info->SectorsPerAllocationUnit = 8; info->BytesPerSector = 512;
-    return 0;   /* S_OK */
+    DISK_SPACE_INFORMATION_ out{};
+    out.ActualTotalAllocationUnits = out.CallerTotalAllocationUnits = (ULONGLONG)s.f_blocks * fr / unit;
+    out.ActualAvailableAllocationUnits = (ULONGLONG)s.f_bfree * fr / unit;
+    out.CallerAvailableAllocationUnits = (ULONGLONG)s.f_bavail * fr / unit;
+    out.UsedAllocationUnits = out.ActualTotalAllocationUnits - out.ActualAvailableAllocationUnits;
+    out.SectorsPerAllocationUnit = 8; out.BytesPerSector = 512;
+    return tt_poke_copy(info, &out, sizeof out) ? 0 : (LONG)0xD0000005u /* HRESULT_FROM_NT(STATUS_ACCESS_VIOLATION) */;
 }
 static WINAPI LONG tt_GetDiskSpaceInformationA(LPCSTR p, DISK_SPACE_INFORMATION_ *info)
 {
+    if (!info) return (LONG)0xD000000Du;   /* HRESULT_FROM_NT(STATUS_INVALID_PARAMETER) */
     if (!p) return tt_GetDiskSpaceInformationW(NULL, info);
-    WCHAR *w = tt_a2w(p, -1, tt_file_cp());
+    std::string a_snap;
+    bool oom = false;
+    if (!tt_peek_guest_astr(p, a_snap, false, &oom))
+        return oom ? (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY) : (LONG)0xD0000005u /* HRESULT_FROM_NT(STATUS_ACCESS_VIOLATION) */;
+    WCHAR *w = tt_a2w(a_snap.c_str(), -1, tt_file_cp());
     if (!w) return (LONG)(0x80070000u | ERROR_NOT_ENOUGH_MEMORY);
     LONG r = tt_GetDiskSpaceInformationW(w, info);
     free(w);

@@ -33,6 +33,7 @@
 #include "util/random.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/k32_alloc.h"
 #include "util/com_slots.h"
 #include "util/istream_read.h"
@@ -1516,33 +1517,52 @@ struct EnumContextPropsImpl final : IEnumContextProps_ {
             return E_POINTER;
         tt::BoxVec<CtxPropEntry> batch;
         tt::BoxVec<CtxStagedUnk> staged;
-        if (!batch.v || !staged.v) return E_OUTOFMEMORY;
+        tt::BoxVec<ContextProperty_> out_props;
+        if (!batch.v || !staged.v || !out_props.v) return E_OUTOFMEMORY;
+        size_t start_idx = 0, avail = 0;
         {
             tt::SysvScopedLock lk(mtx);
-            size_t avail = idx < items.size() ? std::min<size_t>(celt, items.size() - idx) : 0u;
+            start_idx = idx;
+            avail = idx < items.size() ? std::min<size_t>(celt, items.size() - idx) : 0u;
             if (avail) {
-                if (!tt::try_vec_grow(*batch.v, avail) || !tt::try_vec_grow(*staged.v, avail))
+                if (!tt::try_vec_grow(*batch.v, avail) || !tt::try_vec_grow(*staged.v, avail) || !tt::try_vec_grow(*out_props.v, avail))
                     return E_OUTOFMEMORY;
                 for (size_t k = 0; k < avail; k++) batch.v->push_back(items[idx + k]);
                 idx += avail;
             }
         }
-        ULONG done = 0;
+        if (!avail) return S_FALSE;
+        auto rollback_idx = [&]() {
+            tt::SysvScopedLock lk(mtx);
+            if (idx == start_idx + avail) idx = start_idx;
+        };
         for (auto &e : *batch.v) {
             tt::IUnknown *raw = e.unk.get();
             if (raw) {
-                if (!tt::com_addref_safe(raw)) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+                if (!tt::com_addref_safe(raw)) {
+                    rollback_idx();
+                    return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+                }
                 staged.v->emplace_back(raw);
             }
-            ContextProperty_ cp{ e.id, e.flags, raw };
-            if (!tt_poke_copy(rgelt + done, &cp, sizeof(cp))) return E_POINTER;
-            done++;
+            out_props.v->push_back(ContextProperty_{ e.id, e.flags, raw });
         }
-        if (pceltFetched && (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched)) || !tt_poke(pceltFetched, done)))
+        const size_t copy_bytes = avail * sizeof(ContextProperty_);
+        bool ok = !pceltFetched || tt_poke(pceltFetched, (ULONG)avail);
+        bool attempted_out = false;
+        if (ok) {
+            attempted_out = true;
+            ok = tt_poke_copy(rgelt, out_props.v->data(), copy_bytes);
+        }
+        if (!ok) {
+            if (pceltFetched) (void)tt_poke(pceltFetched, (ULONG)0);
+            if (attempted_out) tt_poke_zero_rollback(rgelt, copy_bytes);
+            rollback_idx();
             return E_POINTER;
+        }
         for (auto &s : *staged.v) s.p = nullptr;
         staged.v->clear();
-        return done == celt ? S_OK : S_FALSE;
+        return (ULONG)avail == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -3130,25 +3150,27 @@ static WINAPI LONG tt_DwmGetCompositionTimingInfo(HWND h, void *t)
 {
     DWM_TIMING_INFO_ *ti = (DWM_TIMING_INFO_ *)t;
     if (!ti) return E_INVALIDARG;
-    if (ti->cbSize != sizeof *ti) return (LONG)0x88980090;   /* MILERR_MISMATCHED_SIZE */
+    uint32_t cb = 0;
+    if (!tt_peek_u32(&ti->cbSize, &cb)) return E_POINTER;
+    if (cb != sizeof *ti) return (LONG)0x88980090;   /* MILERR_MISMATCHED_SIZE */
     if (h) return E_INVALIDARG;
     tt_vblank_info v;
     int64_t now = tt_vblank_now();
     tt_vblank_query(dwm_monitor(), now, &v);
-    memset(ti, 0, sizeof *ti);
-    ti->cbSize = sizeof *ti;
+    DWM_TIMING_INFO_ out{};
+    out.cbSize = sizeof out;
     UINT num = v.refresh_mhz % 1000 ? (UINT)v.refresh_mhz : (UINT)(v.refresh_mhz / 1000), den = v.refresh_mhz % 1000 ? 1000 : 1;
-    ti->rateRefresh[0] = ti->rateCompose[0] = num;
-    ti->rateRefresh[1] = ti->rateCompose[1] = den;
-    ti->qpcRefreshPeriod = (ULONGLONG)(v.period_ns / 100);
+    out.rateRefresh[0] = out.rateCompose[0] = num;
+    out.rateRefresh[1] = out.rateCompose[1] = den;
+    out.qpcRefreshPeriod = (ULONGLONG)(v.period_ns / 100);
     int64_t bias = tt_suspend_bias_ns_at(now);   /* one reading for both: their distance is the grid's */
     int64_t vb = v.last_ns + bias;
     int64_t cmp = (v.present_ns > 0 ? v.present_ns : v.last_ns) + bias;
-    ti->qpcVBlank = vb > 0 ? (ULONGLONG)(vb / 100) : 0;
-    ti->cRefresh = v.count;
-    ti->qpcCompose = cmp > 0 ? (ULONGLONG)(cmp / 100) : 0;
-    ti->cFrame = v.presents;
-    return S_OK;
+    out.qpcVBlank = vb > 0 ? (ULONGLONG)(vb / 100) : 0;
+    out.cRefresh = v.count;
+    out.qpcCompose = cmp > 0 ? (ULONGLONG)(cmp / 100) : 0;
+    out.cFrame = v.presents;
+    return tt_poke_copy(ti, &out, sizeof out) ? S_OK : E_POINTER;
 }
 /* the test hook (TITANIA_TEST_HOOKS=1): feedback for monitor mon as a wp_presentation event would
  * give it (in: its time in ns, refresh ns, msc, vsync; NULL: none), then that monitor's state
@@ -3921,7 +3943,16 @@ static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
     *s = tt_process_session(id);
     return TRUE;
 }
-static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { if (!luid) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }
+static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid)
+{
+    using fn_t = NTSTATUS (WINAPI *)(void *);
+    NTSTATUS st = ((fn_t)TT_BUILTIN_CACHED("ntdll", "NtAllocateLocallyUniqueId"))(luid);
+    if (st) {
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
+    return TRUE;
+}
 /* the psapi functions (K32* and the plain names) live in kernel32_ext.cpp */
 typedef unsigned (WINAPI *beginthread_fn)(void *);
 /* a _beginthread thread's own handle, which the CRT closes when the thread ends (by returning or _endthread) */

@@ -31747,3 +31747,8 @@ src/windows_storage.cpp                ^test_h91_p0_av1b_1440\b
 src/wic.cpp                            ^test_h91_p0_av1b_1440\b
 src/wic_codecs.cpp                     ^test_h91_p0_av1b_1440\b
 tests/test_h91_p0_av1b_1440.c          ^test_h91_p0_av1b_1440\b
+# test_h91_p0_av2_1440: Bug Hunt 91 P0 H91-AV-02 + H91-AV-03 misc.cpp
+src/misc.cpp                           ^test_h91_p0_av2_1440\b
+src/file_path.cpp                      ^test_h91_p0_av2_1440\b
+src/gdiplus_draw.cpp                   ^test_h91_p0_av2_1440\b
+tests/test_h91_p0_av2_1440.c           ^test_h91_p0_av2_1440\b

@@ -2901,14 +2901,17 @@ static WINAPI GpStatus tt_GdipCloneImageAttributes(GpImageAttributes *a, GpImage
 }
 static WINAPI TT_NOSP GpStatus tt_GdipDisposeImageAttributes(GpImageAttributes *a) { if (!gp_unreg(a, GP_KIND_IMGATTR)) return InvalidParameter; delete a; return Ok; }
 /* ColorMatrixFlags: Default 0, SkipGrays 1, AltGray 2 */
-static WINAPI GpStatus tt_GdipSetImageAttributesColorMatrix(GpImageAttributes *a, INT type, BOOL enable, const REAL *cm, const REAL *gray, INT flags)
+static WINAPI TT_NOSP GpStatus tt_GdipSetImageAttributesColorMatrix(GpImageAttributes *a, INT type, BOOL enable, const REAL *cm, const REAL *gray, INT flags)
 {
-    if (!a || type < 0 || type > 4 || flags < 0 || flags > 2) return InvalidParameter;
+    if (!gp_valid(a, GP_KIND_IMGATTR) || type < 0 || type > 4 || flags < 0 || flags > 2) return InvalidParameter;
     GpAdjust &d = a->a[type];
     if (enable) {
         if (!cm || (flags == 2 && !gray)) return InvalidParameter;
-        memcpy(d.cm, cm, sizeof d.cm);
-        if (flags == 2) memcpy(d.gray, gray, sizeof d.gray);
+        REAL cm_tmp[5][5], gray_tmp[5][5];
+        if (!tt_peek_copy(cm_tmp, cm, sizeof cm_tmp)) return InvalidParameter;
+        if (flags == 2 && !tt_peek_copy(gray_tmp, gray, sizeof gray_tmp)) return InvalidParameter;
+        memcpy(d.cm, cm_tmp, sizeof d.cm);
+        if (flags == 2) memcpy(d.gray, gray_tmp, sizeof d.gray);
         d.cm_flags = flags;
     }
     d.cm_on = enable; d.used = true;
