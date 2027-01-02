@@ -17,6 +17,7 @@
 #include "util/stack_room.h"
 #include "util/try_shared.h"
 #include "util/com_cold.h"
+#include "util/com_publish.h"
 #include "util/sysv_lock.h"
 
 #include <cstdlib>
@@ -283,13 +284,14 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
         ULONG WINAPI Release() override { return s_->Release(); }
         HRESULT WINAPI GetWindow(HWND *phwnd) override
         {
-            if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER;
-            *phwnd = nullptr;
+            if (__builtin_expect(!phwnd, 0)) return E_POINTER;
+            if (!tt::com_clear(phwnd)) return E_POINTER;
+            HWND hwnd = nullptr;
             if (auto *h = s_->lock_host()) {
-                *phwnd = h->host_get_doc_hwnd();
+                hwnd = h->host_get_doc_hwnd();
                 h->host_release_inner();
             }
-            return S_OK;
+            return tt::com_poke_ptr_ms(reinterpret_cast<void **>(phwnd), hwnd) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
     };
@@ -311,9 +313,7 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
         ULONG WINAPI Release() override { return s_->Release(); }
         HRESULT WINAPI GetUIBehavior(DWORD, DWORD *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER;
-            *p = 0; /* SCRIPTUICHANDLING_ALLOW */
-            return S_OK;
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(p), 0u /* SCRIPTUICHANDLING_ALLOW */) ? S_OK : E_POINTER;
         }
     };
 
@@ -325,23 +325,25 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
         ULONG WINAPI Release() override { return s_->Release(); }
         HRESULT WINAPI GetDocumentContextFromPosition(DWORD_PTR, ULONG, ULONG, void **p) override
         {
-            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            if (p) (void)tt::com_clear(p);
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetApplication(void **p) override
         {
-            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            if (p) (void)tt::com_clear(p);
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetRootApplicationNode(void **p) override
         {
-            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            if (p) (void)tt::com_clear(p);
             return E_NOTIMPL;
         }
         HRESULT WINAPI OnScriptErrorDebug(tt::IUnknown *, BOOL *pfEnter, BOOL *pfCall) override
         {
-            if (pfEnter && tt_mem_writable(pfEnter, sizeof(BOOL))) *pfEnter = FALSE;
-            if (pfCall && tt_mem_writable(pfCall, sizeof(BOOL))) *pfCall = TRUE;
+            if (pfEnter && !tt_mem_writable(pfEnter, sizeof(BOOL))) return E_POINTER;
+            if (pfCall && !tt_mem_writable(pfCall, sizeof(BOOL))) return E_POINTER;
+            if (pfEnter && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfEnter), FALSE)) return E_POINTER;
+            if (pfCall && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pfCall), TRUE)) return E_POINTER;
             return S_OK;
         }
     };
@@ -354,34 +356,40 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
         ULONG WINAPI Release() override { return s_->Release(); }
         HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **ppv) override
         {
-            HRESULT err = E_NOINTERFACE;
             GUID giid{}, gsvc{};
-            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-            const GUID *ps = tt_refiid_ptr(svc);
-            if (!ps || !tt_mem_readable(ps, sizeof(GUID))) return E_POINTER;
-            memcpy(&gsvc, ps, sizeof(GUID));
+            if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &giid)) return E_POINTER;
+            if (!tt_probe_read_guid(tt_refiid_ptr(svc), &gsvc)) return E_POINTER;
             if (gsvc == IID_IActiveScriptSite_s && (giid == IID_IUnknown || giid == IID_IActiveScriptSite_s || giid == IID_IOleCommandTarget_s)) {
                 return s_->QueryInterface(giid, ppv);
             }
             auto *h = s_->lock_host();
             if (!h) return E_NOINTERFACE;
             tt::UnwindUndo h_u(h, [](void *p) { static_cast<IMshtmlDocumentHost *>(p)->host_release_inner(); });
+            void *tmp = nullptr;
+            tt::UnwindUndo tmp_u(nullptr, [](void *p) { if (p && !tt_unwind_ending) tt_com_release_safe_ms(p); });
             HRESULT hr = E_NOINTERFACE;
             if (gsvc == IID_IInternetHostSecurityManager_s) {
-                hr = h->host_get_security_manager(ppv);
+                hr = h->host_get_security_manager(&tmp);
+                if (hr >= 0 && tmp) tmp_u.held(tmp);
             } else if (gsvc == IID_IHTMLWindow2_s) {
                 void *win = nullptr;
                 hr = h->host_get_parent_window(&win);
                 if (hr >= 0 && win) {
-                    hr = static_cast<tt::IUnknown *>(win)->QueryInterface(giid, ppv);
+                    tt::UnwindUndo w_u(win, [](void *p) { if (p && !tt_unwind_ending) tt_com_release_safe_ms(p); });
+                    hr = static_cast<tt::IUnknown *>(win)->QueryInterface(giid, &tmp);
+                    if (hr >= 0 && tmp) tmp_u.held(tmp);
+                    w_u.end();
                     static_cast<tt::IUnknown *>(win)->Release();
                 }
             } else {
-                hr = h->host_query_service(gsvc, giid, ppv);
+                hr = h->host_query_service(gsvc, giid, &tmp);
+                if (hr >= 0 && tmp) tmp_u.held(tmp);
             }
             h_u.end();
             h->host_release_inner();
-            return hr;
+            tmp_u.end();
+            if (hr < 0) return hr;
+            return tt::com_publish_guest_owned(ppv, tmp);
         }
     };
 
@@ -395,19 +403,26 @@ class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
         HRESULT WINAPI Exec(const GUID *pguidCmdGroup, DWORD nCmdID, DWORD, VARIANT *, VARIANT *pvaOut) override
         {
             static constexpr GUID kCgidScriptSite = { 0x3050F3F1, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
-            if (pguidCmdGroup && tt_mem_readable(pguidCmdGroup, sizeof(GUID))) {
-                GUID g{}; memcpy(&g, pguidCmdGroup, sizeof(GUID));
+            GUID g{};
+            if (pguidCmdGroup && tt_probe_read_guid(pguidCmdGroup, &g)) {
                 if (g == kCgidScriptSite && nCmdID == 5 /* CMDID_SCRIPTSITE_SECURITY_WINDOW */) {
-                    if (!pvaOut || !tt_mem_writable(pvaOut, sizeof(VARIANT))) return E_POINTER;
-                    tt_VariantInit(pvaOut);
+                    VARIANT empty{};
+                    tt_VariantInit(&empty);
+                    if (!pvaOut || !tt_probe_poke_copy(pvaOut, &empty, sizeof(empty))) return E_POINTER;
                     auto *h = s_->lock_host();
                     if (!h) return E_FAIL;
                     void *win = nullptr;
                     HRESULT hr = h->host_get_parent_window(&win);
                     h->host_release_inner();
                     if (hr >= 0 && win) {
-                        pvaOut->vt = VT_DISPATCH;
-                        pvaOut->pdispVal = static_cast<IDispatch *>(win);
+                        VARIANT out{};
+                        tt_VariantInit(&out);
+                        out.vt = VT_DISPATCH;
+                        out.pdispVal = static_cast<IDispatch *>(win);
+                        if (!tt_probe_poke_copy(pvaOut, &out, sizeof(out))) {
+                            static_cast<tt::IUnknown *>(win)->Release();
+                            return E_POINTER;
+                        }
                         return S_OK;
                     }
                     return (hr < 0) ? hr : E_FAIL;
@@ -437,31 +452,27 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
-        HRESULT err = E_NOINTERFACE;
         GUID giid{};
-        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IActiveScriptSite_s) {
-            AddRef(); *ppv = static_cast<IActiveScriptSite_s *>(this); return S_OK;
-        }
-        if (giid == IID_IActiveScriptSiteWindow_s) {
-            AddRef(); *ppv = static_cast<IActiveScriptSiteWindow_s *>(&win_); return S_OK;
-        }
-        if (giid == IID_IActiveScriptSiteInterruptPoll_s) {
-            AddRef(); *ppv = static_cast<IActiveScriptSiteInterruptPoll_s *>(&poll_); return S_OK;
-        }
-        if (giid == IID_IActiveScriptSiteUIControl_s) {
-            AddRef(); *ppv = static_cast<IActiveScriptSiteUIControl_s *>(&uictrl_); return S_OK;
-        }
-        if (giid == IID_IActiveScriptSiteDebug_s) {
-            AddRef(); *ppv = static_cast<IActiveScriptSiteDebug_s *>(&debug_); return S_OK;
-        }
-        if (giid == IID_IServiceProvider_s) {
-            AddRef(); *ppv = static_cast<IServiceProvider_s *>(&sp_); return S_OK;
-        }
-        if (giid == IID_IOleCommandTarget_s) {
-            AddRef(); *ppv = static_cast<IOleCommandTarget_s *>(&cmd_); return S_OK;
-        }
-        return E_NOINTERFACE;
+        if (!tt_com_qi_begin(tt_refiid_ptr(riid), ppv, &giid)) return E_POINTER;
+        void *iface = nullptr;
+        if (giid == IID_IUnknown || giid == IID_IActiveScriptSite_s)
+            iface = static_cast<IActiveScriptSite_s *>(this);
+        else if (giid == IID_IActiveScriptSiteWindow_s)
+            iface = static_cast<IActiveScriptSiteWindow_s *>(&win_);
+        else if (giid == IID_IActiveScriptSiteInterruptPoll_s)
+            iface = static_cast<IActiveScriptSiteInterruptPoll_s *>(&poll_);
+        else if (giid == IID_IActiveScriptSiteUIControl_s)
+            iface = static_cast<IActiveScriptSiteUIControl_s *>(&uictrl_);
+        else if (giid == IID_IActiveScriptSiteDebug_s)
+            iface = static_cast<IActiveScriptSiteDebug_s *>(&debug_);
+        else if (giid == IID_IServiceProvider_s)
+            iface = static_cast<IServiceProvider_s *>(&sp_);
+        else if (giid == IID_IOleCommandTarget_s)
+            iface = static_cast<IOleCommandTarget_s *>(&cmd_);
+        else
+            return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(ppv, iface, static_cast<IActiveScriptSite_s *>(this));
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -473,21 +484,15 @@ public:
 
     HRESULT WINAPI GetLCID(LCID *plcid) override
     {
-        if (!plcid || !tt_mem_writable(plcid, sizeof(LCID))) return E_POINTER;
-        *plcid = 0x0409;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(plcid), 0x0409u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetItemInfo(const WCHAR *pstrName, DWORD dwReturnMask,
                                tt::IUnknown **ppiunkItem, ::ITypeInfo **ppti) override
     {
-        if (ppiunkItem) {
-            if (!tt_mem_writable(ppiunkItem, sizeof(void *))) return E_POINTER;
-            *ppiunkItem = nullptr;
-        }
-        if (ppti) {
-            if (!tt_mem_writable(ppti, sizeof(void *))) return E_POINTER;
-            *ppti = nullptr;
-        }
+        if (ppiunkItem && !tt_mem_writable(ppiunkItem, sizeof(void *))) return E_POINTER;
+        if (ppti && !tt_mem_writable(ppti, sizeof(void *))) return E_POINTER;
+        if (ppiunkItem && !tt_poke_zero(ppiunkItem, sizeof(void *))) return E_POINTER;
+        if (ppti && !tt_poke_zero(ppti, sizeof(void *))) return E_POINTER;
         if (!pstrName) return E_INVALIDARG;
         std::u16string nm;
         bool oom = false;
@@ -497,11 +502,13 @@ public:
 
         if (tt_u16_ascii_ieq(nm, "window")) {
             HRESULT hr = S_OK;
+            tt::IUnknown *out_unk = nullptr;
+            ::ITypeInfo *out_ti = nullptr;
             if (dwReturnMask & 1 /* SCRIPTINFO_IUNKNOWN */) {
                 void *win = nullptr;
                 hr = h->host_get_parent_window(&win);
                 if (hr >= 0 && win && ppiunkItem) {
-                    *ppiunkItem = static_cast<tt::IUnknown *>(win);
+                    out_unk = static_cast<tt::IUnknown *>(win);
                 } else if (win) {
                     static_cast<tt::IUnknown *>(win)->Release();
                 }
@@ -510,11 +517,33 @@ public:
                 void *win = nullptr;
                 if (h->host_get_parent_window(&win) >= 0 && win) {
                     IDispatch *d = static_cast<IDispatch *>(win);
-                    d->GetTypeInfo(0, 0x0409, ppti);
+                    if (d->GetTypeInfo(0, 0x0409, &out_ti) < 0) out_ti = nullptr;
                     d->Release();
                 }
             }
             h->host_release_inner();
+            if (hr < 0) {
+                if (out_ti) tt_com_release_safe_ms(out_ti);
+                if (out_unk) out_unk->Release();
+                return hr;
+            }
+            if (out_unk) {
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppiunkItem), out_unk)) {
+                    if (out_ti) tt_com_release_safe_ms(out_ti);
+                    out_unk->Release();
+                    return E_POINTER;
+                }
+            }
+            if (out_ti) {
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(ppti), out_ti)) {
+                    if (out_unk) {
+                        (void)tt::com_clear(ppiunkItem);
+                        out_unk->Release();
+                    }
+                    tt_com_release_safe_ms(out_ti);
+                    return E_POINTER;
+                }
+            }
             return hr;
         }
 
@@ -524,7 +553,7 @@ public:
         h->host_release_inner();
         if (ehr >= 0 && elem) {
             if ((dwReturnMask & 1) && ppiunkItem) {
-                *ppiunkItem = elem;
+                return tt::com_publish_guest_owned(ppiunkItem, static_cast<tt::IUnknown *>(elem));
             } else {
                 elem->Release();
             }
@@ -1092,10 +1121,12 @@ public:
         code_u.end();
         tt_heap_free(g_code);
 
-        if (ret && tt_mem_writable(ret, sizeof(VARIANT))) {
-            if (hr >= 0) {
-                tt_VariantInit(ret);
-                tt_VariantCopy(ret, &local_res);
+        if (hr >= 0 && ret && tt_mem_writable(ret, sizeof(VARIANT))) {
+            VARIANT copied{};
+            tt_VariantInit(&copied);
+            if (tt_VariantCopy(&copied, &local_res) >= 0) {
+                if (!tt_probe_poke_copy(ret, &copied, sizeof(copied)))
+                    tt_VariantClear(&copied);
             }
         }
         tt_VariantClear(&local_res);
@@ -1110,8 +1141,7 @@ public:
     HRESULT compile_procedure(const std::u16string &code, const std::u16string &formal_params,
                               const std::u16string &lang, IDispatch **out_disp) override
     {
-        if (!out_disp || !tt_mem_writable(out_disp, sizeof(void *))) return E_POINTER;
-        *out_disp = nullptr;
+        if (!tt::com_clear(out_disp)) return E_POINTER;
         SpBox<EngineEntry> eng_box;
         if (!eng_box.p) return E_OUTOFMEMORY;
         std::shared_ptr<EngineEntry> &eng = *eng_box.p;
@@ -1164,11 +1194,7 @@ public:
             safe_release_com(disp);
             return (hr < 0) ? hr : E_FAIL;
         }
-        if (!tt_probe_poke_copy(out_disp, &disp, sizeof(disp))) {
-            safe_release_com(disp);
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_guest_owned(out_disp, disp);
     }
 
     void connect_scripts() override
@@ -1260,8 +1286,7 @@ public:
 
     HRESULT get_script_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
     {
-        if (!out_id || !tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
-        *out_id = -1;
+        if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out_id), (uint32_t)-1)) return E_POINTER;
         if (name.empty()) return kDispEUnknown_s;
 
         tt::BoxVec<std::shared_ptr<EngineEntry>> snap_box;
@@ -1369,7 +1394,7 @@ public:
                         disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
                     }
                 }
-                if (!tt_probe_poke_copy(out_id, &mapped, sizeof(mapped))) return E_POINTER;
+                if (!tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out_id), (uint32_t)mapped)) return E_POINTER;
                 return S_OK;
             }
             if (sdx) refs.undo(sdx);
@@ -1447,8 +1472,7 @@ public:
 
     HRESULT get_script_member_name(DISPID id, BSTR *out_name) override
     {
-        if (!out_name || !tt_mem_writable(out_name, sizeof(BSTR))) return E_POINTER;
-        *out_name = nullptr;
+        if (!tt::com_clear(out_name)) return E_POINTER;
         if (id < kScriptDispidBase || id > kScriptDispidMax) return kDispEMember_s;
         size_t idx = (size_t)(id - kScriptDispidBase);
         std::u16string nm;

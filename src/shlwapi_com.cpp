@@ -12,6 +12,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/peek_len.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/call_refs.h"
 #include "util/unwind_undo.h"
@@ -136,26 +137,30 @@ HRESULT find_point(IUnknown *container, const GUID &iid, void **point)
 /* SHPackDispParams' (VARTYPE, value) pairs, stored last argument first as DISPPARAMS wants */
 HRESULT pack_params(DISPPARAMS *params, VARIANT *vars, UINT n, tt_va_list ap)
 {
-    if (!params || (n && !vars)) return E_INVALIDARG;
-    params->cArgs = n;
-    params->cNamedArgs = 0;
-    params->rgdispidNamedArgs = nullptr;
-    params->rgvarg = n ? vars : nullptr;
+    size_t vbytes = 0;
+    if (!params || (n && (!vars || !tt::checked_mul((size_t)n, sizeof(VARIANT), &vbytes)))) return E_INVALIDARG;
+    if (!tt_mem_writable(params, sizeof *params) || (n && !tt_mem_writable(vars, vbytes))) return E_INVALIDARG;
     for (UINT i = 0; i < n; i++) {
-        VARIANT *v = &vars[n - 1 - i];
-        memset(v, 0, sizeof *v);
-        v->vt = (VARTYPE)__builtin_va_arg(ap, int);
-        if (v->vt == VT_EMPTY) v->vt = VT_I4;   /* as Windows does (Wine's ordinal tests) */
-        switch (v->vt) {
-        case VT_R8: case VT_DATE: v->dblVal = __builtin_va_arg(ap, double); break;
-        case VT_R4: v->fltVal = (float)__builtin_va_arg(ap, double); break;
-        case VT_I8: case VT_UI8: case VT_CY: v->llVal = __builtin_va_arg(ap, LONGLONG); break;
+        VARIANT v;
+        memset(&v, 0, sizeof v);
+        v.vt = (VARTYPE)__builtin_va_arg(ap, int);
+        if (v.vt == VT_EMPTY) v.vt = VT_I4;   /* as Windows does (Wine's ordinal tests) */
+        switch (v.vt) {
+        case VT_R8: case VT_DATE: v.dblVal = __builtin_va_arg(ap, double); break;
+        case VT_R4: v.fltVal = (float)__builtin_va_arg(ap, double); break;
+        case VT_I8: case VT_UI8: case VT_CY: v.llVal = __builtin_va_arg(ap, LONGLONG); break;
         case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR:
-            v->lVal = __builtin_va_arg(ap, LONG); break;
-        default: v->byref = __builtin_va_arg(ap, void *); break;   /* pointers: BSTR, IUnknown, IDispatch, VT_BYREF */
+            v.lVal = __builtin_va_arg(ap, LONG); break;
+        default: v.byref = __builtin_va_arg(ap, void *); break;   /* pointers: BSTR, IUnknown, IDispatch, VT_BYREF */
         }
+        if (!tt_probe_poke_copy(&vars[n - 1 - i], &v, sizeof v)) return E_INVALIDARG;
     }
-    return S_OK;
+    DISPPARAMS dp{};
+    dp.cArgs = n;
+    dp.cNamedArgs = 0;
+    dp.rgdispidNamedArgs = nullptr;
+    dp.rgvarg = n ? vars : nullptr;
+    return tt_probe_poke_copy(params, &dp, sizeof dp) ? S_OK : E_INVALIDARG;
 }
 } // namespace
 
@@ -187,22 +192,27 @@ static WINAPI HRESULT tt_IUnknown_SetSite(IUnknown *obj, IUnknown *site)
     if (!obj) return E_FAIL;
     return qi_call(obj, IID_IObjectWithSite_, 3 /* SetSite */, site);
 }
-static WINAPI HRESULT tt_IUnknown_GetSite(IUnknown *obj, const GUID *iid, void **out)
+static WINAPI TT_NOSP HRESULT tt_IUnknown_GetSite(IUnknown *obj, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!obj || !iid || !tt_mem_readable(iid, sizeof(*iid))) return E_INVALIDARG;
-    return qi_call(obj, IID_IObjectWithSite_, 4 /* GetSite */, iid, out);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID giid{};
+    if (!obj || !tt_probe_read_guid(iid, &giid)) return E_INVALIDARG;
+    void *tmp = nullptr;
+    HRESULT hr = qi_call(obj, IID_IObjectWithSite_, 4 /* GetSite */, &giid, &tmp);
+    if (failed(hr)) return hr;
+    return tt::com_publish_guest_owned(out, tmp);
 }
 static WINAPI TT_NOSP HRESULT tt_IUnknown_QueryService(IUnknown *obj, const GUID *sid, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
-    if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    if (!obj || !sid || !iid || !tt_mem_readable(sid, sizeof(*sid)) || !tt_mem_readable(iid, sizeof(*iid))) return E_FAIL;
-    GUID gsid = *sid, giid = *iid;
-    return qi_call(obj, IID_IServiceProvider_, 3 /* QueryService */, &gsid, &giid, out);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID gsid{}, giid{};
+    if (!obj || !tt_probe_read_guid(sid, &gsid) || !tt_probe_read_guid(iid, &giid)) return E_FAIL;
+    void *tmp = nullptr;
+    HRESULT hr = qi_call(obj, IID_IServiceProvider_, 3 /* QueryService */, &gsid, &giid, &tmp);
+    if (failed(hr)) return hr;
+    return tt::com_publish_guest_owned(out, tmp);
 }
 static WINAPI HRESULT tt_IUnknown_QueryServiceForWebBrowserApp(IUnknown *obj, const GUID *iid, void **out)
 {
@@ -234,16 +244,19 @@ static WINAPI HRESULT tt_IUnknown_ProfferService(IUnknown *obj, const GUID *sid,
     } else if (!tt_probe_com_iface(ps, 5, true)) {
         hr = E_FAIL;
     } else {
-        DWORD c = *cookie;
-        hr = call<HRESULT>(ps, 4 /* RevokeService */, c);
-        if (tt_mem_writable(cookie, sizeof(*cookie))) *cookie = 0;
+        DWORD c = 0;
+        if (!tt_probe_peek_copy(&c, cookie, sizeof c)) {
+            hr = E_INVALIDARG;
+        } else {
+            hr = call<HRESULT>(ps, 4 /* RevokeService */, c);
+            (void)tt::com_poke_u32_ms(cookie, 0);
+        }
     }
     return hr;
 }
-static WINAPI TT_NOSP HRESULT tt_IUnknown_GetWindow(IUnknown *obj, HWND *out)
+static __attribute__((noinline)) HRESULT get_window_slow(IUnknown *obj, HWND *out)
 {
-    if (!obj || !out || !tt_mem_writable(out, sizeof(*out))) return E_FAIL;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_FAIL;
     if (!tt_probe_com_iface(obj, 3, true)) return E_FAIL;
     static const GUID *const ifaces[] = { &IID_IOleWindow_, &IID_IInternetSecurityMgrSite_, &IID_IShellView_ };
     for (const GUID *g : ifaces) {
@@ -254,10 +267,19 @@ static WINAPI TT_NOSP HRESULT tt_IUnknown_GetWindow(IUnknown *obj, HWND *out)
         if (qhr == S_OK && p) {
             tt::CallRefs refs;
             refs.hold(p, release_safe);
-            return tt_probe_com_iface(p, 4, true) ? call<HRESULT>(p, 3 /* GetWindow */, out) : E_FAIL;
+            if (!tt_probe_com_iface(p, 4, true)) return E_FAIL;
+            HWND hw = nullptr;
+            HRESULT hr = call<HRESULT>(p, 3 /* GetWindow */, &hw);
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), hw)) return E_POINTER;
+            return hr;
         }
     }
     return E_FAIL;
+}
+static WINAPI TT_NOSP HRESULT tt_IUnknown_GetWindow(IUnknown *obj, HWND *out)
+{
+    if (!obj || !out) return E_FAIL;
+    return get_window_slow(obj, out);
 }
 /* IUnknown_EnableModeless: the first of these interfaces the object has, at its EnableModeless slot */
 static WINAPI HRESULT tt_IUnknown_EnableModeless(IUnknown *obj, BOOL enable)
@@ -280,10 +302,9 @@ static WINAPI HRESULT tt_IUnknown_EnableModeless(IUnknown *obj, BOOL enable)
     }
     return E_FAIL;
 }
-static WINAPI TT_NOSP HRESULT tt_IUnknown_GetClassID(IUnknown *obj, GUID *clsid)
+static __attribute__((noinline)) HRESULT get_class_id_slow(IUnknown *obj, GUID *clsid)
 {
-    if (!clsid || !tt_mem_writable(clsid, sizeof(*clsid))) return E_INVALIDARG;
-    memset(clsid, 0, sizeof *clsid);
+    if (!tt_poke_zero(clsid, sizeof *clsid)) return E_INVALIDARG;
     if (!tt_probe_com_iface(obj, 3, true)) return E_FAIL;
     void *p = nullptr;
     HRESULT qhr;
@@ -297,7 +318,16 @@ static WINAPI TT_NOSP HRESULT tt_IUnknown_GetClassID(IUnknown *obj, GUID *clsid)
     }
     tt::CallRefs refs;
     refs.hold(p, release_safe);
-    return tt_probe_com_iface(p, 4, true) ? call<HRESULT>(p, 3 /* GetClassID */, clsid) : E_FAIL;
+    if (!tt_probe_com_iface(p, 4, true)) return E_FAIL;
+    GUID out_g{};
+    HRESULT hr = call<HRESULT>(p, 3 /* GetClassID */, &out_g);
+    if (!tt_probe_poke_copy(clsid, &out_g, sizeof out_g)) return E_POINTER;
+    return hr;
+}
+static WINAPI TT_NOSP HRESULT tt_IUnknown_GetClassID(IUnknown *obj, GUID *clsid)
+{
+    if (!clsid) return E_INVALIDARG;
+    return get_class_id_slow(obj, clsid);
 }
 static WINAPI HRESULT tt_IUnknown_Exec(IUnknown *obj, const GUID *group, DWORD id, DWORD opt, VARIANT *in, VARIANT *out)
 {
@@ -369,23 +399,30 @@ static WINAPI TT_NOSP BOOL tt_SHIsSameObject(IUnknown *a, IUnknown *b)
 /* SHWeakQueryInterface: an interface of an inner object without keeping its outer object alive */
 static WINAPI TT_NOSP HRESULT tt_SHWeakQueryInterface(IUnknown *outer, IUnknown *inner, const GUID *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_INVALIDARG;
+    GUID lg{};
     if (!tt_probe_com_iface(outer, 3, true) || !tt_probe_com_iface(inner, 3, true) ||
-        !iid || !tt_mem_readable(iid, sizeof(*iid)))
+        !tt_probe_read_guid(iid, &lg))
         return E_INVALIDARG;
-    GUID lg = *iid;
+    void *tmp = nullptr;
     HRESULT hr;
-    { tt::AppCall app; hr = inner->QueryInterface(lg, out); }
-    if (hr == S_OK && *out) { tt::AppCall app; outer->Release(); }
+    { tt::AppCall app; hr = inner->QueryInterface(lg, &tmp); }
+    if (hr == S_OK && tmp) {
+        if (!tt::com_poke_ptr_ms(out, tmp)) {
+            release_safe(tmp);
+            return E_POINTER;
+        }
+        tt::AppCall app;
+        outer->Release();
+    }
     return hr;
 }
-static WINAPI void tt_SHWeakReleaseInterface(IUnknown *outer, IUnknown **inner)
+static WINAPI TT_NOSP void tt_SHWeakReleaseInterface(IUnknown *outer, IUnknown **inner)
 {
-    if (!inner || !tt_mem_writable(inner, sizeof(*inner)) || !*inner) return;
-    if (!tt_probe_com_iface(outer, 3, true) || !tt_probe_com_iface(*inner, 3, true)) return;
-    IUnknown *cur = *inner;
-    *inner = nullptr;
+    IUnknown *cur = nullptr;
+    if (!inner || !tt_peek_copy(&cur, inner, sizeof cur) || !cur) return;
+    if (!tt_probe_com_iface(outer, 3, true) || !tt_probe_com_iface(cur, 3, true)) return;
+    if (!tt::com_clear(inner)) return;
     { tt::AppCall app; outer->AddRef(); }
     { tt::AppCall app; cur->Release(); }
 }
@@ -393,24 +430,28 @@ static WINAPI void tt_SHWeakReleaseInterface(IUnknown *outer, IUnknown **inner)
 /* connection points */
 static WINAPI HRESULT tt_ConnectToConnectionPoint(IUnknown *sink, const GUID *iid, BOOL connect, IUnknown *container, DWORD *cookie, void **out)
 {
-    if (out) {
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-    }
-    if (!tt_probe_com_iface(container, 3, true) || !iid || !tt_mem_readable(iid, sizeof(*iid)) ||
+    if (out && !tt::com_clear(out)) return E_POINTER;
+    GUID giid{};
+    if (!tt_probe_com_iface(container, 3, true) || !tt_probe_read_guid(iid, &giid) ||
         !cookie || !tt_mem_writable(cookie, sizeof(*cookie)))
         return E_FAIL;
     if (connect && sink && !tt_probe_com_iface(sink, 3, true)) return E_INVALIDARG;
     void *point = nullptr;
-    HRESULT hr = find_point(container, *iid, &point);
+    HRESULT hr = find_point(container, giid, &point);
     if (failed(hr) || !point) return failed(hr) ? hr : E_FAIL;
     tt::CallRefs refs;
     refs.hold(point, release_safe);
     if (!tt_probe_com_iface(point, connect ? 6u : 7u, true)) return E_FAIL;
-    if (connect) hr = sink ? call<HRESULT>(point, 5 /* Advise */, sink, cookie) : E_INVALIDARG;
-    else { DWORD c = *cookie; hr = call<HRESULT>(point, 6 /* Unadvise */, c); if (tt_mem_writable(cookie, sizeof(*cookie))) *cookie = 0; }
+    if (connect) {
+        hr = sink ? call<HRESULT>(point, 5 /* Advise */, sink, cookie) : E_INVALIDARG;
+    } else {
+        DWORD c = 0;
+        if (!tt_probe_peek_copy(&c, cookie, sizeof c)) return E_FAIL;
+        hr = call<HRESULT>(point, 6 /* Unadvise */, c);
+        (void)tt::com_poke_u32_ms(cookie, 0);
+    }
     if (out && !failed(hr)) {
-        *out = point;
+        if (!tt::com_poke_ptr_ms(out, point)) return E_POINTER;
         refs.give(point);
     }
     return hr;
@@ -435,7 +476,10 @@ static WINAPI HRESULT tt_IConnectionPoint_InvokeWithCancel(void *point, DISPID i
     bool have = call<HRESULT>(point, 3 /* GetConnectionInterface */, &iid) >= 0;
     DISPPARAMS empty = { nullptr, nullptr, 0, 0 };
     return for_each_sink(point, have ? &iid : nullptr, &IID_IDispatch_, [&](void *d) {
-        if (cancel && *cancel) return;
+        if (cancel) {
+            BOOL cancelled = FALSE;
+            if (!tt_probe_peek_copy(&cancelled, cancel, sizeof cancelled) || cancelled) return;
+        }
         if (!tt_probe_com_iface(d, 7, true)) return;
         GUID null_iid = IID_NULL_;
         tt::AppCall app;
@@ -469,18 +513,19 @@ static CDECL HRESULT tt_SHPackDispParams(DISPPARAMS *params, VARIANT *vars, UINT
 }
 static CDECL HRESULT tt_IUnknown_CPContainerInvokeParam(IUnknown *container, const GUID *iid, DISPID id, VARIANT *vars, UINT n, ...)
 {
-    if (!tt_probe_com_iface(container, 3, true) || !iid || !tt_mem_readable(iid, sizeof(*iid))) return E_NOINTERFACE;
+    GUID giid{};
+    if (!tt_probe_com_iface(container, 3, true) || !tt_probe_read_guid(iid, &giid)) return E_NOINTERFACE;
     DISPPARAMS params;
     tt_va_list ap; tt_va_start(ap, n);
     HRESULT hr = pack_params(&params, vars, n, ap);
     tt_va_end(ap);
     if (failed(hr)) return hr;
     void *point = nullptr;
-    hr = find_point(container, *iid, &point);
+    hr = find_point(container, giid, &point);
     if (failed(hr) || !point) return failed(hr) ? hr : E_FAIL;
     tt::CallRefs refs;
     refs.hold(point, release_safe);
-    return simple_invoke(point, iid, id, &params);
+    return simple_invoke(point, &giid, id, &params);
 }
 /* SHPropertyBag_* (#493-#535; ReadLONG also by name): typed IPropertyBag::Read (slot 3) / Write (slot 4). A bag
  * that answers in another type is coerced to the one asked for (VariantChangeType; an unusable type stays
@@ -621,7 +666,13 @@ HRESULT write_longs(void *bag, const WCHAR *name, const WCHAR *const *suffix, in
 static WINAPI HRESULT tt_SHPropertyBag_ReadType(IUnknown *bag, const WCHAR *name, VARIANT *v, VARTYPE vt)
 {
     if (!bag_ok(bag) || !name || !out_ok(v)) return E_INVALIDARG;
-    return bag_read(bag, name, v, vt);
+    VARIANT lv;
+    HRESULT hr = bag_read(bag, name, &lv, vt);
+    if (!tt_probe_poke_copy(v, &lv, sizeof lv)) {
+        tt_VariantClear(&lv);
+        return E_INVALIDARG;
+    }
+    return hr;
 }
 static WINAPI HRESULT tt_SHPropertyBag_ReadLONG(IUnknown *bag, const WCHAR *name, LONG *out) { return read_scalar(bag, name, out, VT_I4); }
 static WINAPI HRESULT tt_SHPropertyBag_ReadInt(IUnknown *bag, const WCHAR *name, INT *out) { return read_scalar(bag, name, out, VT_I4); }
@@ -740,16 +791,16 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadGUID(IUnknown *bag, const WCHAR *name
 /* WriteGUID: the "{...}" string form */
 static WINAPI HRESULT tt_SHPropertyBag_WriteGUID(IUnknown *bag, const WCHAR *name, const GUID *g)
 {
-    if (!bag_ok(bag) || !name || !in_ok(g)) return E_INVALIDARG;
+    GUID lg{};
+    if (!bag_ok(bag) || !name || !tt_probe_read_guid(g, &lg)) return E_INVALIDARG;
     WCHAR s[39];
-    int n = SHL_API("shlwapi", SHStringFromGUIDW, int, const GUID *, WCHAR *, int)(g, s, 39);
+    int n = SHL_API("shlwapi", SHStringFromGUIDW, int, const GUID *, WCHAR *, int)(&lg, s, 39);
     return n > 0 ? write_str(bag, name, s, (size_t)n - 1) : E_FAIL;
 }
 /* ReadStream: the property's object, queried for IStream */
 static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *name, void **out)
 {
-    if (!bag_ok(bag) || !name || !out_ok(out)) return E_INVALIDARG;
-    *out = nullptr;
+    if (!bag_ok(bag) || !name || !tt::com_clear(out)) return E_INVALIDARG;
     VARIANT v;
     HRESULT hr = bag_read(bag, name, &v, VT_UNKNOWN);
     if (failed(hr)) return hr;
@@ -757,14 +808,16 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadStream(IUnknown *bag, const WCHAR *na
     if (!unk) return E_FAIL;
     tt::CallRefs refs;
     refs.hold(unk, release_safe);
+    void *tmp = nullptr;
     if (tt_probe_com_slots(unk, {0}, false)) {
         GUID g_stm = IID_IStream_;
         tt::AppCall app;
-        hr = unk->QueryInterface(g_stm, out);
+        hr = unk->QueryInterface(g_stm, &tmp);
     } else {
         hr = E_FAIL;
     }
-    return hr;
+    if (failed(hr)) return hr;
+    return tt::com_publish_guest_owned(out, tmp);
 }
 static WINAPI HRESULT tt_SHPropertyBag_WriteStream(IUnknown *bag, const WCHAR *name, IUnknown *stm)
 {
@@ -807,21 +860,22 @@ static WINAPI HRESULT tt_SHPropertyBag_ReadRECTL(IUnknown *bag, const WCHAR *nam
 }
 static WINAPI HRESULT tt_SHPropertyBag_WritePOINTL(IUnknown *bag, const WCHAR *name, const POINTL_ *pt)
 {
-    if (!bag_ok(bag) || !name || !in_ok(pt)) return E_INVALIDARG;
-    const LONG l[2] = { pt->x, pt->y };
+    POINTL_ p{};
+    if (!bag_ok(bag) || !name || !pt || !tt_probe_peek_copy(&p, pt, sizeof p)) return E_INVALIDARG;
+    const LONG l[2] = { p.x, p.y };
     return write_longs(bag, name, k_xy, 2, l);
 }
 static WINAPI HRESULT tt_SHPropertyBag_WritePOINTS(IUnknown *bag, const WCHAR *name, const POINTS_ *pt)
 {
-    if (!bag_ok(bag) || !name || !in_ok(pt)) return E_INVALIDARG;
-    const LONG l[2] = { pt->x, pt->y };
+    POINTS_ p{};
+    if (!bag_ok(bag) || !name || !pt || !tt_probe_peek_copy(&p, pt, sizeof p)) return E_INVALIDARG;
+    const LONG l[2] = { p.x, p.y };
     return write_longs(bag, name, k_xy, 2, l);
 }
 static WINAPI HRESULT tt_SHPropertyBag_WriteRECTL(IUnknown *bag, const WCHAR *name, const RECTL_ *rc)
 {
-    if (!bag_ok(bag) || !name || !in_ok(rc)) return E_INVALIDARG;
     LONG l[4];
-    memcpy(l, rc, sizeof l);
+    if (!bag_ok(bag) || !name || !rc || !tt_probe_peek_copy(l, rc, sizeof l)) return E_INVALIDARG;
     return write_longs(bag, name, k_rect, 4, l);
 }
 

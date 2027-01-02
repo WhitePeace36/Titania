@@ -16,6 +16,7 @@
 #include "util/code_ptr.h"
 #include "util/com_alloc.h"
 #include "util/guest_copy.h"
+#include "util/sysv_lock.h"
 
 #ifndef TT_NOSP
 #define TT_NOSP __attribute__((no_stack_protector))
@@ -23,6 +24,7 @@
 #include "winrt.h"
 #include "com.h"
 #include "ndr.h"
+#include "util/com_publish.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -291,18 +293,19 @@ bool ensure_ndr_ext_tables(void ***out_ext, void ***out_fwd)
     new_fwd[idx++] = resolve_pe_export(h_cb, "NdrExtStubInitialize");
     new_fwd[idx++] = resolve_pe_export(h_cb, "NdrpFindInterface");
 
-    pthread_mutex_lock(&g_ndr_ext_lock);
-    ext = g_ndr_ext_tables.ext_table;
-    fwd = g_ndr_ext_tables.fwd_table;
-    if (!ext || !fwd) {
-        __atomic_store_n(&g_ndr_ext_tables.fwd_table, new_fwd, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_ndr_ext_tables.ext_table, new_ext, __ATOMIC_RELEASE);
-        ext = new_ext;
-        fwd = new_fwd;
-        new_ext = nullptr;
-        new_fwd = nullptr;
+    {
+        tt::SysvScopedLock l(g_ndr_ext_lock);
+        ext = g_ndr_ext_tables.ext_table;
+        fwd = g_ndr_ext_tables.fwd_table;
+        if (!ext || !fwd) {
+            __atomic_store_n(&g_ndr_ext_tables.fwd_table, new_fwd, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ndr_ext_tables.ext_table, new_ext, __ATOMIC_RELEASE);
+            ext = new_ext;
+            fwd = new_fwd;
+            new_ext = nullptr;
+            new_fwd = nullptr;
+        }
     }
-    pthread_mutex_unlock(&g_ndr_ext_lock);
 
     if (new_ext) tt_heap_free(new_ext);
     if (new_fwd) tt_heap_free(new_fwd);
@@ -341,30 +344,34 @@ static WINAPI void tt_combase_ndr_ext_sbuf_init(RPC_MESSAGE_ *msg, MIDL_STUB_MES
         return;
     }
     fn(msg, sm, desc, chan);
-    sm->dwStubPhase = 0; /* STUB_UNMARSHAL */
+    (void)tt::com_poke_u32_ms(&sm->dwStubPhase, 0); /* STUB_UNMARSHAL */
 }
 
-static WINAPI HRESULT tt_combase_ndr_ole_dll_gco(const GUID *rclsid, const GUID *riid, void **ppv,
-                                                 const ProxyFileInfo_ **list, const GUID *dll_clsid,
-                                                 CStdPSFactoryBuf_ *factory)
+static WINAPI TT_NOSP HRESULT tt_combase_ndr_ole_dll_gco(const GUID *rclsid, const GUID *riid, void **ppv,
+                                                         const ProxyFileInfo_ **list, const GUID *dll_clsid,
+                                                         CStdPSFactoryBuf_ *factory)
 {
     NTSTATUS st = 0;
-    if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
-    *ppv = nullptr;
+    if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st) || !tt::com_clear(ppv)) return E_POINTER;
+    GUID clsid_snap{}, iid_snap{}, dll_clsid_snap{};
     if (!rclsid || !riid || !list || !factory ||
-        !tt_probe_read_range(rclsid, sizeof(GUID), &st) ||
-        !tt_probe_read_range(riid, sizeof(GUID), &st) ||
+        !tt_probe_read_range(rclsid, sizeof(GUID), &st) || !tt_probe_read_guid(rclsid, &clsid_snap) ||
+        !tt_probe_read_range(riid, sizeof(GUID), &st) || !tt_probe_read_guid(riid, &iid_snap) ||
         !tt_probe_read_range(list, sizeof(void *), &st) ||
         !tt_probe_write_range(factory, sizeof(CStdPSFactoryBuf_), &st)) {
         return E_INVALIDARG;
     }
-    if (dll_clsid && !tt_probe_read_range(dll_clsid, sizeof(GUID), &st)) return E_INVALIDARG;
+    if (dll_clsid && (!tt_probe_read_range(dll_clsid, sizeof(GUID), &st) || !tt_probe_read_guid(dll_clsid, &dll_clsid_snap)))
+        return E_INVALIDARG;
 
     typedef HRESULT (WINAPI *gco_fn_t)(const GUID *, const GUID *, void **, const ProxyFileInfo_ **,
                                        const GUID *, CStdPSFactoryBuf_ *);
     gco_fn_t fn = CB_API("rpcrt4", "NdrDllGetClassObject", gco_fn_t);
     if (!fn) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
-    return fn(rclsid, riid, ppv, list, dll_clsid, factory);
+    void *tmp = nullptr;
+    HRESULT hr = fn(&clsid_snap, &iid_snap, &tmp, list, dll_clsid ? &dll_clsid_snap : nullptr, factory);
+    if (hr < 0) return hr;
+    return tt::com_publish_guest_owned(ppv, tmp);
 }
 
 static WINAPI HRESULT tt_combase_ndr_ole_init_ext(const void **ppExt, const void **ppFwd)
@@ -373,13 +380,16 @@ static WINAPI HRESULT tt_combase_ndr_ole_init_ext(const void **ppExt, const void
     if (!ppExt && !ppFwd) return E_INVALIDARG;
     if (ppExt && !tt_probe_write_range((void *)ppExt, sizeof(void *), &st)) return E_POINTER;
     if (ppFwd && !tt_probe_write_range((void *)ppFwd, sizeof(void *), &st)) return E_POINTER;
-    if (ppExt) *ppExt = nullptr;
-    if (ppFwd) *ppFwd = nullptr;
+    if (ppExt && !tt::com_clear(const_cast<void **>(ppExt))) return E_POINTER;
+    if (ppFwd && !tt::com_clear(const_cast<void **>(ppFwd))) return E_POINTER;
 
     void **ext = nullptr, **fwd = nullptr;
     if (!ensure_ndr_ext_tables(&ext, &fwd)) return E_OUTOFMEMORY;
-    if (ppExt) *ppExt = (const void *)ext;
-    if (ppFwd) *ppFwd = (const void *)fwd;
+    if (ppExt && !tt::com_poke_ptr_ms(const_cast<void **>(ppExt), ext)) return E_POINTER;
+    if (ppFwd && !tt::com_poke_ptr_ms(const_cast<void **>(ppFwd), fwd)) {
+        if (ppExt) (void)tt::com_clear(const_cast<void **>(ppExt));
+        return E_POINTER;
+    }
     return S_OK;
 }
 
@@ -387,14 +397,10 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
                                              const ProxyFileInfo_ **ppInfo, LONG *pIndex)
 {
     NTSTATUS st = 0;
-    if (ppInfo) {
-        if (!tt_probe_write_range((void *)ppInfo, sizeof(void *), &st)) return FALSE;
-        *ppInfo = nullptr;
-    }
-    if (pIndex) {
-        if (!tt_probe_write_range(pIndex, sizeof(LONG), &st)) return FALSE;
-        *pIndex = 0;
-    }
+    if (ppInfo && !tt_probe_write_range((void *)ppInfo, sizeof(void *), &st)) return FALSE;
+    if (pIndex && !tt_probe_write_range(pIndex, sizeof(LONG), &st)) return FALSE;
+    if (ppInfo && !tt::com_clear(const_cast<void **>(reinterpret_cast<const void **>(ppInfo)))) return FALSE;
+    if (pIndex && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pIndex), 0)) return FALSE;
     GUID target_iid;
     if (!list || !riid || !tt_probe_read_val(riid, &target_iid, &st)) return FALSE;
 
@@ -413,9 +419,13 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
             { tt::AppCall app; hit = info.pIIDLookupRtn(riid, &idx); }
             if (hit) {
                 LONG lidx = (LONG)idx;
-                if ((ppInfo && !tt_poke_copy((void *)ppInfo, &f, sizeof f)) ||
-                    (pIndex && !tt_poke_copy(pIndex, &lidx, sizeof lidx)))
+                if (ppInfo && !tt::com_poke_ptr_ms(const_cast<void **>(reinterpret_cast<const void **>(ppInfo)),
+                                                   const_cast<ProxyFileInfo_ *>(f)))
                     return FALSE;
+                if (pIndex && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pIndex), (uint32_t)lidx)) {
+                    if (ppInfo) (void)tt::com_clear(const_cast<void **>(reinterpret_cast<const void **>(ppInfo)));
+                    return FALSE;
+                }
                 return TRUE;
             }
             continue;
@@ -432,9 +442,13 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
             if (!tt_probe_read_val(hdr.piid, &cand, &st)) continue;
             if (cand == target_iid) {
                 LONG li = (LONG)i;
-                if ((ppInfo && !tt_poke_copy((void *)ppInfo, &f, sizeof f)) ||
-                    (pIndex && !tt_poke_copy(pIndex, &li, sizeof li)))
+                if (ppInfo && !tt::com_poke_ptr_ms(const_cast<void **>(reinterpret_cast<const void **>(ppInfo)),
+                                                   const_cast<ProxyFileInfo_ *>(f)))
                     return FALSE;
+                if (pIndex && !tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(pIndex), (uint32_t)li)) {
+                    if (ppInfo) (void)tt::com_clear(const_cast<void **>(reinterpret_cast<const void **>(ppInfo)));
+                    return FALSE;
+                }
                 return TRUE;
             }
         }
@@ -531,12 +545,12 @@ static WINAPI void tt_HSTRING_UserFree64(ULONG *flags, HSTRING *ph)
     (void)ctx;
     if (!ph) return;
     NTSTATUS st = 0;
-    if (!tt_probe_write_range(ph, sizeof(HSTRING), &st)) return;
-    HSTRING h = *ph;
+    HSTRING h = nullptr;
+    if (!tt_probe_write_range(ph, sizeof(HSTRING), &st) || !tt_peek_copy(&h, ph, sizeof h)) return;
     if (h) {
+        if (!tt::com_clear(ph)) return;
         if (probe_hstring_valid(h, true))
             CB_API("combase", "WindowsDeleteString", HRESULT (WINAPI *)(HSTRING))(h);
-        *ph = nullptr;
     }
 }
 
@@ -607,8 +621,7 @@ static WINAPI HRESULT tt_EnableHookObject(BOOL bEnable, BOOL *pfEnable)
 static WINAPI HRESULT tt_GetHookInterface(void **ppHook)
 {
     NTSTATUS st = 0;
-    if (!ppHook || !tt_probe_write_range(ppHook, sizeof(void *), &st)) return E_POINTER;
-    *ppHook = nullptr;
+    if (!ppHook || !tt_probe_write_range(ppHook, sizeof(void *), &st) || !tt_poke_zero(ppHook, sizeof(void *))) return E_POINTER;
     return E_NOINTERFACE;
 }
 
@@ -651,12 +664,13 @@ static WINAPI HRESULT tt_UpdateDCOMSettings(void)
         }
     }
 
-    pthread_mutex_lock(&g_dcom_lock);
-    g_dcom_settings.enable_dcom        = enable_dcom;
-    g_dcom_settings.legacy_authn_level = authn_level;
-    g_dcom_settings.legacy_imp_level   = imp_level;
-    g_dcom_settings.refresh_count++;
-    pthread_mutex_unlock(&g_dcom_lock);
+    {
+        tt::SysvScopedLock l(g_dcom_lock);
+        g_dcom_settings.enable_dcom        = enable_dcom;
+        g_dcom_settings.legacy_authn_level = authn_level;
+        g_dcom_settings.legacy_imp_level   = imp_level;
+        g_dcom_settings.refresh_count++;
+    }
     return S_OK;
 }
 

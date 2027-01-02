@@ -17,6 +17,7 @@
 #include "util/code_ptr.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_undo.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -285,7 +286,7 @@ static WINAPI __attribute__((noinline, cold)) void ensure_memstream_vtables_slow
     auto final_oop = (PRTL_MEMORY_STREAM_FINAL_RELEASE_ROUTINE_)res(
         "RtlFinalReleaseOutOfProcessMemoryStream", (void *)tt_RtlFinalReleaseOutOfProcessMemoryStream);
 
-    tt::ScopedLock l(g_vtbl_lock);
+    tt::SysvScopedLock l(g_vtbl_lock);
     if (__atomic_load_n(&g_inproc_vtbl_guest, __ATOMIC_RELAXED)) return;
 
     void *page = tt_vm_mmap_user(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -316,7 +317,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_RtlInitMemoryStream(RT
 {
     if (!Stream || !user_range_ok(Stream, sizeof(*Stream))) return;
     ensure_memstream_vtables();
-    RTL_MEMORY_STREAM_ init{};
+    RTL_MEMORY_STREAM_ init;
+    memset(&init, 0, sizeof(init));
     init.Vtbl = __atomic_load_n(&g_inproc_vtbl_guest, __ATOMIC_ACQUIRE);
     (void)poke_user(Stream, &init, sizeof(init));
 }
@@ -325,7 +327,8 @@ static WINAPI __attribute__((no_stack_protector)) void tt_RtlInitOutOfProcessMem
 {
     if (!Stream || !user_range_ok(Stream, sizeof(*Stream))) return;
     ensure_memstream_vtables();
-    RTL_MEMORY_STREAM_ init{};
+    RTL_MEMORY_STREAM_ init;
+    memset(&init, 0, sizeof(init));
     init.Vtbl = __atomic_load_n(&g_oop_vtbl_guest, __ATOMIC_ACQUIRE);
     init.FinalRelease = __atomic_load_n(&g_oop_final_release_guest, __ATOMIC_ACQUIRE);
     (void)poke_user(Stream, &init, sizeof(init));
@@ -542,6 +545,8 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
                                                uint64_t *BytesRead, uint64_t *BytesWritten)
 {
     NTSTATUS pst = 0;
+    if (BytesRead && !tt_probe_write_range(BytesRead, sizeof(uint64_t), &pst)) return HR_POINTER;
+    if (BytesWritten && !tt_probe_write_range(BytesWritten, sizeof(uint64_t), &pst)) return HR_POINTER;
     uint64_t zero = 0;
     if (BytesRead && !poke_user(BytesRead, &zero, sizeof(zero))) return HR_POINTER;
     if (BytesWritten && !poke_user(BytesWritten, &zero, sizeof(zero))) return HR_POINTER;
@@ -567,7 +572,7 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
     tt::GuestScratch<ULONG> written_sc;
     if (!written_sc) return E_OUTOFMEMORY;
     tt::UnwindUndo free_w(written_sc.heap ? (void *)written_sc.get() : nullptr,
-                          [](void *p) { if (p) tt_heap_free(p); });
+                          [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
 
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     while (remaining > 0) {
@@ -622,6 +627,8 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
                                                            uint64_t *BytesRead, uint64_t *BytesWritten)
 {
     NTSTATUS pst = 0;
+    if (BytesRead && !tt_probe_write_range(BytesRead, sizeof(uint64_t), &pst)) return HR_POINTER;
+    if (BytesWritten && !tt_probe_write_range(BytesWritten, sizeof(uint64_t), &pst)) return HR_POINTER;
     uint64_t zero = 0;
     if (BytesRead && !poke_user(BytesRead, &zero, sizeof(zero))) return HR_POINTER;
     if (BytesWritten && !poke_user(BytesWritten, &zero, sizeof(zero))) return HR_POINTER;
@@ -648,7 +655,7 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
     struct copy_scratch_ { BYTE buf[4096]; ULONG written; };
     auto *sc = static_cast<copy_scratch_ *>(tt_heap_alloc(sizeof(copy_scratch_), false));
     if (!sc) return E_OUTOFMEMORY;
-    tt::UnwindUndo free_sc(sc, [](void *p) { tt_heap_free(p); });
+    tt::UnwindUndo free_sc(sc, [](void *p) { if (p && !tt_unwind_ending) tt_heap_free(p); });
     while (remaining > 0) {
         ULONG want = (remaining > sizeof(sc->buf)) ? (ULONG)sizeof(sc->buf) : (ULONG)remaining;
         ULONG got = 0;
@@ -724,7 +731,8 @@ static WINAPI TT_NOSP HRESULT tt_RtlStatMemoryStream(RtlIStream_ *This, STATSTG_
     if (Flags & ~3u) return HR_STG_INVALIDFLAG;
     if (!stream_bounds_ok(&snap)) return HR_INVALIDARG;
 
-    STATSTG_ out{};
+    STATSTG_ out;
+    memset(&out, 0, sizeof(out));
     out.type = STGTY_STREAM_;
     out.cbSize = (uint64_t)((uintptr_t)snap.End - (uintptr_t)snap.Begin);
     if (!poke_user(Stats, &out, sizeof(out))) return HR_POINTER;
