@@ -24,6 +24,7 @@
 #include "ndr.h"
 #include "proclist.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/fd_io.h"
 #include "util/flock_ns.h"
@@ -33,6 +34,7 @@
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/sid.h"
+#include "util/sysv_lock.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
@@ -274,7 +276,7 @@ struct AsyncAction {
         }
     }
     void request_stop() {
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         stop = true;
         pthread_cond_broadcast(&cv);
     }
@@ -284,18 +286,12 @@ struct TaskHandlerStatusImpl final : tt_ts_com::ITaskHandlerStatus_ {
     LONG refs_ = 1;
     std::shared_ptr<AsyncAction> act_;
     explicit TaskHandlerStatusImpl(std::shared_ptr<AsyncAction> a) : act_(std::move(a)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    HRESULT WINAPI __attribute__((no_stack_protector)) QueryInterface(const GUID &iid, void **out) override {
+        if (!tt::com_clear(out)) return E_POINTER;
         GUID g{};
-        memcpy(&g, piid, sizeof(g));
-        if (!memcmp(&g, &IID_IUnknown, sizeof(GUID)) || !memcmp(&g, &tt_ts_com::IID_ITaskHandlerStatus_, sizeof(GUID))) {
-            AddRef();
-            *out = static_cast<tt_ts_com::ITaskHandlerStatus_ *>(this);
-            return S_OK;
-        }
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (tt_guid_eq(g, IID_IUnknown) || tt_guid_eq(g, tt_ts_com::IID_ITaskHandlerStatus_))
+            return tt::com_publish(out, static_cast<tt_ts_com::ITaskHandlerStatus_ *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -426,7 +422,7 @@ static WINAPI DWORD async_action_thread(void *param)
                             if (hr >= 0) {
                                 bool stopped = false;
                                 {
-                                    tt::ScopedLock l(box->act->mu);
+                                    tt::SysvScopedLock l(box->act->mu);
                                     while (!box->act->completed && !box->act->stop)
                                         tt_cond_wait(&box->act->cv, &box->act->mu, nullptr);
                                     if (box->act->completed) hr = box->act->completed_hr;
@@ -1343,7 +1339,7 @@ WINAPI void rpc_NetrJobAdd(RPC_MESSAGE_ *msg)
     if (!cmd_ref || cmd.empty()) {
         err = 87 /* ERROR_INVALID_PARAMETER */;
     } else {
-        tt::ScopedLock lk(g_at_lock);
+        tt::SysvScopedLock lk(g_at_lock);
         if (!ensure_at_jobs_locked() || g_at_jobs->size() >= (size_t)UINT32_MAX ||
             !tt::try_alloc_probe(sizeof(AtJob) + 64u)) {
             err = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
@@ -1370,7 +1366,7 @@ WINAPI void rpc_NetrJobDel(RPC_MESSAGE_ *msg)
 
     DWORD err = APE_AT_ID_NOT_FOUND_;
     if (min_id <= max_id) {
-        tt::ScopedLock lk(g_at_lock);
+        tt::SysvScopedLock lk(g_at_lock);
         if (ensure_at_jobs_locked()) {
             bool deleted = false;
             for (auto it = g_at_jobs->lower_bound(min_id); it != g_at_jobs->end() && it->first <= max_id; ) {
@@ -1414,7 +1410,7 @@ WINAPI void rpc_NetrJobEnum(RPC_MESSAGE_ *msg)
     std::vector<AtJob> all;
     bool oom = false;
     {
-        tt::ScopedLock lk(g_at_lock);
+        tt::SysvScopedLock lk(g_at_lock);
         if (ensure_at_jobs_locked()) {
             if (!tt::try_vec_grow(all, g_at_jobs->size())) oom = true;
             else for (const auto &kv : *g_at_jobs) all.push_back(kv.second);
@@ -1484,7 +1480,7 @@ WINAPI void rpc_NetrJobGetInfo(RPC_MESSAGE_ *msg)
     AtJob job;
     bool found = false;
     {
-        tt::ScopedLock lk(g_at_lock);
+        tt::SysvScopedLock lk(g_at_lock);
         if (ensure_at_jobs_locked()) {
             auto it = g_at_jobs->find(job_id);
             if (it != g_at_jobs->end()) { job = it->second; found = true; }

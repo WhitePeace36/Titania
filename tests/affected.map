@@ -31463,3 +31463,10 @@ tests/test_h89_winrt_getmany_1440.c    ^test_h89_winrt_getmany_1440\b
 src/p2_inst_ext.cpp                    ^test_h88_p3_com38_1440\b
 src/p3_com_sat.cpp                     ^test_h88_p3_com38_1440\b
 tests/test_h88_p3_com38_1440.c         ^test_h88_p3_com38_1440\b
+
+# test_h88_p3_com33_1440: Bug Hunt 88 P3 COM33 (H84-AV-12 Part 33 + H87-PRF-06 taskschd/taskschd_engine/taskschd_model/shell32_pidl)
+src/taskschd.cpp                       ^test_h88_p3_com33_1440\b
+src/taskschd_engine.cpp                ^test_h88_p3_com33_1440\b
+src/taskschd_model.cpp                 ^test_h88_p3_com33_1440\b
+src/shell32_pidl.cpp                   ^test_h88_p3_com33_1440\b
+tests/test_h88_p3_com33_1440.c         ^test_h88_p3_com33_1440\b

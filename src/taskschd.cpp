@@ -20,6 +20,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
@@ -481,11 +482,17 @@ const char *const DEFAULT_SDDL = "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)";
 std::string u8(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
 BSTR bstr(const std::string &s) { tt::U16 w(s.c_str()); return tt_SysAllocString(w.c_str()); }
 template <class T> bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof(*p)); }
+[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text"), gnu::no_stack_protector]]
+static WINAPI bool ts_poke_u16_ms(uint16_t *dst, uint16_t val)
+{
+    return dst && tt_poke_copy(dst, &val, sizeof(val));
+}
 HRESULT out_str(const std::string &s, BSTR *out)
 {
     if (!out_ok(out)) return E_POINTER;
     BSTR b = bstr(s);
-    if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+    if (!b) return E_OUTOFMEMORY;
+    if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { tt_SysFreeString(b); return E_POINTER; }
     return S_OK;
 }
 bool read_bstr_u8(BSTR b, std::string *out, bool wipe = false)
@@ -621,7 +628,7 @@ std::string computer_name(void)
 TsTypeLib *type_lib;
 HRESULT disp_typeinfo(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
 {
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     tt::IUnknown *ti = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
     if (!ti) {
         TsTypeLib *tl = __atomic_load_n(&type_lib, __ATOMIC_ACQUIRE);
@@ -642,35 +649,39 @@ HRESULT disp_typeinfo(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
         if (!__atomic_compare_exchange_n(cache, &prev, ti, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { { tt::AppCall app; ti->Release(); } ti = prev; }
     }
     { tt::AppCall app; ti->AddRef(); }
-    if (!tt_poke_copy(out, &ti, sizeof ti)) {
-        tt::com_release_safe(ti);
-        return E_POINTER;
+    return tt::com_publish_guest_owned(out, ti);
+}
+[[gnu::noinline]] HRESULT WINAPI disp_typeinfo_ms(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
+{
+    tt::IUnknown *ti = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(ti != nullptr, 1)) {
+        { tt::AppCall app; ti->AddRef(); }
+        return tt::com_publish_guest_owned(out, ti);
     }
-    return S_OK;
+    return disp_typeinfo(iid, cache, out);
 }
 template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> {
     static inline tt::IUnknown *ti_cache;   /* the type info of Self::iid(), per process */
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
     {
         if (!n) return E_INVALIDARG;
-        if (!tt_mem_writable(n, sizeof(*n))) return E_POINTER;
-        *n = 1;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(n), 1u) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override
     {
-        if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return out ? E_POINTER : E_INVALIDARG;
         if (i) return DISP_E_BADINDEX;
-        return disp_typeinfo(Self::iid(), &ti_cache, (tt::IUnknown **)out);
+        return disp_typeinfo_ms(Self::iid(), &ti_cache, (tt::IUnknown **)out);
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
         static const GUID null_iid{};
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (!(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (!(g == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        if (n && (!ids || (size_t)n > SIZE_MAX / sizeof(DISPID) || !tt_mem_writable(ids, (size_t)n * sizeof(DISPID)) ||
+                  !names || (size_t)n > SIZE_MAX / sizeof(WCHAR *) || !tt_mem_readable(names, (size_t)n * sizeof(WCHAR *))))
+            return E_POINTER;
         tt::CallRefs refs;
         tt::IUnknown *ti = nullptr;
         HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
@@ -681,9 +692,14 @@ template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> 
     HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
     {
         static const GUID null_iid{};
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (!(*piid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (!(g == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        if ((dp && !tt_mem_readable(dp, sizeof(*dp))) ||
+            (res && !tt_mem_writable(res, sizeof(*res))) ||
+            (ei && !tt_mem_writable(ei, sizeof(*ei))) ||
+            (argerr && !tt_mem_writable(argerr, sizeof(*argerr))))
+            return E_POINTER;
         tt::CallRefs refs;
         Base *self = static_cast<Self *>(this);
         self->AddRef();
@@ -763,7 +779,8 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             }
         }
         BSTR b = has ? bstr(text) : nullptr;
-        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (has && !b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT ps(const char *leaf, BSTR v)
@@ -783,8 +800,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             tt::SysvScopedLock l(tree_lock);
             if (Node *n = find(p.root, path(leaf))) parse_bool(n->text, &v);
         }
-        *out = v ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(out), (uint16_t)(v ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT pb(const char *leaf, VARIANT_BOOL v) { tt::SysvScopedLock l(tree_lock); set_text(p.root, path(leaf), v ? "true" : "false"); return S_OK; }
     template <class T> HRESULT gi(const char *leaf, int def, T *out)
@@ -796,8 +812,10 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             Node *n = find(p.root, path(leaf));
             val = (T)(n ? atoi(n->text.c_str()) : def);
         }
-        *out = val;
-        return S_OK;
+        if constexpr (sizeof(T) == 2)
+            return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(out), (uint16_t)val) ? S_OK : E_POINTER;
+        else
+            return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), (uint32_t)val) ? S_OK : E_POINTER;
     }
     HRESULT pi(const char *leaf, int v) { tt::SysvScopedLock l(tree_lock); set_text(p.root, path(leaf), std::to_string(v)); return S_OK; }
     /* an enumeration: the value's index in names */
@@ -810,8 +828,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             if (Node *x = find(p.root, path(leaf)))
                 for (int i = 0; i < n; i++) if (names[i] && x->text == names[i]) v = i;
         }
-        *out = (T)v;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(out), (uint32_t)(T)v) ? S_OK : E_POINTER;
     }
     HRESULT pe(const char *leaf, const char *const *names, int n, int v)
     {
@@ -833,7 +850,8 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             if (v) { has = true; text = *v; }
         }
         BSTR b = has ? bstr(text) : nullptr;
-        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (has && !b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT pattr(const char *a, BSTR v)
@@ -857,8 +875,7 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
                 for (Node *k : x->kids)
                     for (int i = 0; i < n; i++) if (k->name == names[i] || (names[i][0] == '#' && k->name == "Day" && k->text == names[i] + 1)) m |= 1 << i;
         }
-        *out = (short)m;
-        return S_OK;
+        return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(out), (uint16_t)(short)m) ? S_OK : E_POINTER;
     }
     HRESULT pmask(const char *leaf, const char *const *names, int n, int m)
     {
@@ -890,7 +907,8 @@ template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
             xml = n ? write_xml(n, false) : "<" + std::string(elem) + " />";
         }
         BSTR b = bstr(xml);
-        if (!tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT pxml(const char *elem, BSTR xml)
@@ -1160,21 +1178,16 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
     }
     HRESULT WINAPI Clone(IEnumVARIANT_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         tt::CallRefs self;
         AddRef();
         self.hold(this);
         ULONG cur_at;
         { tt::SysvScopedLock l(mu_); cur_at = at; }
         auto *c = EnumVariant::create(items, cur_at);
-        if (!c) { IEnumVARIANT_ *z = nullptr; (void)tt_probe_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
-        IEnumVARIANT_ *res = c;
-        if (!tt_probe_poke_copy(out, &res, sizeof res)) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, c);
     }
 };
-template <typename T>
-static inline bool ts_poke(T *dst, T val) { return tt_probe_poke_copy(dst, &val, sizeof(val)); }
 
 template <class T> using TsSelfPin = tt::SelfPin<T>;
 
@@ -1189,13 +1202,10 @@ HRESULT index_of_i4(const VARIANT &v, LONG *i)
 }
 template <class Item, class I> HRESULT enum_of(const std::vector<Item *> &items, tt::IUnknown **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!tt::com_clear(out)) return E_POINTER;
     std::vector<IDispatch *> d(items.begin(), items.end());
     EnumVariant *e = EnumVariant::create(d);
-    if (!e) { tt::IUnknown *z = nullptr; tt_poke_copy(out, &z, sizeof z); return E_OUTOFMEMORY; }
-    tt::IUnknown *res = e;
-    if (!tt_poke_copy(out, &res, sizeof res)) { e->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(out, e);
 }
 
 /* ------------------------------------------------------------------ definition parts */
@@ -1229,7 +1239,9 @@ struct RegistrationInfo final : Part<RegistrationInfo, IRegistrationInfo_> {
     HRESULT WINAPI get_SecurityDescriptor(VARIANT *v) override
     {
         if (!out_ok(v)) return E_POINTER;
-        BSTR s = nullptr; gs("SecurityDescriptor", &s);
+        BSTR s = nullptr;
+        HRESULT hr = gs("SecurityDescriptor", &s);
+        if (hr < 0) return hr;
         VARIANT tmp; tt_VariantInit(&tmp);
         if (s) { tmp.vt = VT_BSTR; tmp.bstrVal = s; }
         if (!tt_poke_copy(v, &tmp, sizeof tmp)) { tt_SysFreeString(s); return E_POINTER; }
@@ -1256,8 +1268,11 @@ struct IdleSettings final : Part<IdleSettings, IIdleSettings_> {
         if (!out_ok(out)) return E_POINTER;
         BSTR b = nullptr;
         HRESULT hr = gs(leaf, &b);
-        if (!hr && !b) b = bstr(def);
-        if (!hr && !tt_poke(out, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (!hr && !b) {
+            b = bstr(def);
+            if (!b) return E_OUTOFMEMORY;
+        }
+        if (!hr && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), b)) { tt_SysFreeString(b); return E_POINTER; }
         return hr;
     }
     HRESULT WINAPI get_IdleDuration(BSTR *v) override { return gsd("Duration", "PT10M", v); }
@@ -1309,8 +1324,11 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
         if (!out_ok(v)) return E_POINTER;
         BSTR b = nullptr;
         HRESULT hr = gs("ExecutionTimeLimit", &b);
-        if (!hr && !b) b = bstr("PT72H");
-        if (!hr && !tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (!hr && !b) {
+            b = bstr("PT72H");
+            if (!b) return E_OUTOFMEMORY;
+        }
+        if (!hr && !tt::com_poke_ptr_ms(reinterpret_cast<void **>(v), b)) { tt_SysFreeString(b); return E_POINTER; }
         return hr;
     }
     HRESULT WINAPI put_ExecutionTimeLimit(BSTR v) override { return ps("ExecutionTimeLimit", v); }
@@ -1325,12 +1343,11 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
         if (!out_ok(v)) return E_POINTER;
         int val;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             const std::string *ver = attr(p.root, "version");
             val = ver && ver->size() == 3 && (*ver)[0] == '1' ? (*ver)[2] - '0' : 2;
         }
-        *v = val;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)val) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_Compatibility(int v) override
     {
@@ -1341,13 +1358,13 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     }
     HRESULT WINAPI get_Hidden(VARIANT_BOOL *v) override { return gb("Hidden", false, v); }
     HRESULT WINAPI put_Hidden(VARIANT_BOOL v) override { return pb("Hidden", v); }
-    HRESULT WINAPI get_IdleSettings(IIdleSettings_ **out) override { if (!out_ok(out)) return E_POINTER; auto *s = make_part<IdleSettings>(p.root, "Settings/IdleSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_IdleSettings(IIdleSettings_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, make_part<IdleSettings>(p.root, "Settings/IdleSettings/")); }
     HRESULT WINAPI put_IdleSettings(IIdleSettings_ *s) override { return copy_part(s, p.root, "Settings/IdleSettings"); }
     HRESULT WINAPI get_RunOnlyIfIdle(VARIANT_BOOL *v) override { return gb("RunOnlyIfIdle", false, v); }
     HRESULT WINAPI put_RunOnlyIfIdle(VARIANT_BOOL v) override { return pb("RunOnlyIfIdle", v); }
     HRESULT WINAPI get_WakeToRun(VARIANT_BOOL *v) override { return gb("WakeToRun", false, v); }
     HRESULT WINAPI put_WakeToRun(VARIANT_BOOL v) override { return pb("WakeToRun", v); }
-    HRESULT WINAPI get_NetworkSettings(INetworkSettings_ **out) override { if (!out_ok(out)) return E_POINTER; auto *s = make_part<NetworkSettings>(p.root, "Settings/NetworkSettings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_NetworkSettings(INetworkSettings_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, make_part<NetworkSettings>(p.root, "Settings/NetworkSettings/")); }
     HRESULT WINAPI put_NetworkSettings(INetworkSettings_ *s) override { return copy_part(s, p.root, "Settings/NetworkSettings"); }
 };
 
@@ -1390,15 +1407,14 @@ template <class Self, class Base> struct TriggerT : Part<Self, Base> {
         if (!out_ok(v)) return E_POINTER;
         int t;
         {
-            tt::ScopedLock l(tree_lock);
+            tt::SysvScopedLock l(tree_lock);
             t = trigger_type(this->p.root);
         }
-        *v = t;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)t) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Id(BSTR *v) override { return this->gattr("id", v); }
     HRESULT WINAPI put_Id(BSTR v) override { return this->pattr("id", v); }
-    HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out_ok(out)) return E_POINTER; auto *r = make_part<RepetitionPattern>(this->p.root, "Repetition/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI get_Repetition(IRepetitionPattern_ **out) override { if (!out || !tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, make_part<RepetitionPattern>(this->p.root, "Repetition/")); }
     HRESULT WINAPI put_Repetition(IRepetitionPattern_ *r) override { return copy_part(r, this->p.root, "Repetition"); }
     HRESULT WINAPI get_ExecutionTimeLimit(BSTR *v) override { return this->gs("ExecutionTimeLimit", v); }
     HRESULT WINAPI put_ExecutionTimeLimit(BSTR v) override { return this->ps("ExecutionTimeLimit", v); }
@@ -1459,7 +1475,9 @@ struct TaskNamedValuePair final : Part<TaskNamedValuePair, ITaskNamedValuePair_>
         if (!out_ok(v)) return E_POINTER;
         std::string s;
         { tt::SysvScopedLock l(tree_lock); s = p.root->text; }
-        *v = bstr(s);
+        BSTR b = bstr(s);
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(v), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_Value(BSTR v) override
@@ -1485,12 +1503,11 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
             Node *q = find(p.root, "ValueQueries");
             cnt = q ? (LONG)q->kids.size() : 0;
         }
-        *v = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Item(VARIANT index, ITaskNamedValuePair_ **out) override
     {
-        if (!out_ok(out) || !ts_poke(out, (ITaskNamedValuePair_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         TsSelfPin<TaskNamedValueCollection> self_pin(this);
         LONG i = 0;
         if (index_of_i4(index, &i) || i < 1) return E_INVALIDARG;
@@ -1501,13 +1518,11 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
             if (!q || (size_t)i > q->kids.size()) return E_INVALIDARG;
             item = make_part<TaskNamedValuePair>(q->kids[(size_t)i - 1]);
         }
-        if (!item) return E_OUTOFMEMORY;
-        if (!ts_poke(out, static_cast<ITaskNamedValuePair_ *>(item))) { item->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, item);
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::vector<IDispatch *> v;
         bool oom = false;
         {
@@ -1526,35 +1541,35 @@ struct TaskNamedValueCollection final : Part<TaskNamedValueCollection, ITaskName
         }
         if (oom) {
             for (IDispatch *d : v) d->Release();
-            *out = nullptr;
             return E_OUTOFMEMORY;
         }
-        EnumVariant *ev = EnumVariant::adopt(v);
-        if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = ev;
-        return S_OK;
+        return tt::com_publish_owned(out, EnumVariant::adopt(v));
     }
     HRESULT WINAPI Create(BSTR name, BSTR value, ITaskNamedValuePair_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::string nm, vl;
         if ((name && !read_bstr_u8(name, &nm)) || (value && !read_bstr_u8(value, &vl))) return E_INVALIDARG;
         if (nm.empty()) return E_INVALIDARG;
         TaskNamedValuePair *item = nullptr;
+        Node *entry = nullptr;
         {
             tt::SysvScopedLock l(tree_lock);
             Node *q = find(p.root, "ValueQueries", true);
             if (!q) return E_OUTOFMEMORY;
-            Node *entry = node_new("Value");
+            entry = node_new("Value");
             if (!entry) return E_OUTOFMEMORY;
             set_attr(entry, "name", nm);
             entry->text = vl;
             insert(q, entry);
             item = make_part<TaskNamedValuePair>(entry);
+            if (!item) { detach(entry); return E_OUTOFMEMORY; }
         }
-        if (!item) return E_OUTOFMEMORY;
-        *out = item;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<ITaskNamedValuePair_ *>(item))) {
+            { tt::SysvScopedLock l(tree_lock); detach(entry); }
+            item->Release();
+            return E_POINTER;
+        }
         return S_OK;
     }
     HRESULT WINAPI Remove(LONG index) override
@@ -1584,12 +1599,10 @@ struct EventTrigger final : TriggerT<EventTrigger, IEventTrigger_> {
     DELAY_PROPS
     HRESULT WINAPI get_ValueQueries(ITaskNamedValueCollection_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         TaskNamedValueCollection *c = nullptr;
         { tt::SysvScopedLock l(tree_lock); c = make_part<TaskNamedValueCollection>(p.root); }
-        if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = c;
-        return S_OK;
+        return tt::com_publish_owned(out, c);
     }
     HRESULT WINAPI put_ValueQueries(ITaskNamedValueCollection_ *coll) override
     {
@@ -1681,8 +1694,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
             if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth"))
                 for (Node *k : x->kids) { int d = atoi(k->text.c_str()); if (d >= 1 && d <= 31) m |= 1 << (d - 1); }
         }
-        *v = m;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)m) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_DaysOfMonth(LONG v) override { return pmask("ScheduleByMonth/DaysOfMonth", DOM_NAMES, 31, v); }
     HRESULT WINAPI get_MonthsOfYear(short *v) override { return gmask("ScheduleByMonth/Months", MONTH_NAMES, 12, v); }
@@ -1695,8 +1707,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger, IMonthlyTrigger_> {
             tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth")) for (Node *k : x->kids) if (k->text == "Last") last = true;
         }
-        *v = last ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(v), (uint16_t)(last ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_RunOnLastDayOfMonth(VARIANT_BOOL v) override
     {
@@ -1725,8 +1736,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
             tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) { int w = atoi(k->text.c_str()); if (w >= 1 && w <= 4) m |= 1 << (w - 1); }
         }
-        *v = (short)m;
-        return S_OK;
+        return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(v), (uint16_t)(short)m) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_WeeksOfMonth(short v) override
     {
@@ -1758,8 +1768,7 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger, IMonthlyDOWTrigger_
             tt::SysvScopedLock l(tree_lock);
             if (Node *x = find(p.root, "ScheduleByMonthDayOfWeek/Weeks")) for (Node *k : x->kids) if (k->text == "Last") last = true;
         }
-        *v = last ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(v), (uint16_t)(last ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_RunOnLastWeekOfMonth(VARIANT_BOOL v) override
     {
@@ -1826,12 +1835,11 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             Node *t = find(p.root, "Triggers");
             cnt = t ? (LONG)t->kids.size() : 0;
         }
-        *v = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
@@ -1840,12 +1848,11 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             if (!t || (size_t)i > t->kids.size()) return E_FAIL;
             item = wrap_trigger(t->kids[(size_t)i - 1]);
         }
-        *out = item;
-        return S_OK;
+        return tt::com_publish_owned(out, item);
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::vector<IDispatch *> v;
         bool oom = false;
         {
@@ -1864,18 +1871,13 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
         }
         if (oom) {
             for (IDispatch *d : v) d->Release();
-            *out = nullptr;
             return E_OUTOFMEMORY;
         }
-        EnumVariant *ev = EnumVariant::adopt(v);
-        if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = ev;
-        return S_OK;
+        return tt::com_publish_owned(out, EnumVariant::adopt(v));
     }
     HRESULT WINAPI Create(int type, IDispatch **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         const char *name; const char *sched = nullptr;
         switch (type) {
         case TT_EVENT: name = "EventTrigger"; break;
@@ -1909,7 +1911,7 @@ struct TriggerCollection final : Part<TriggerCollection, ITriggerCollection_> {
             item = wrap_trigger(n);
             if (!item) { detach(n); return E_OUTOFMEMORY; }
         }
-        if (!tt_poke(out, item)) { { tt::SysvScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), item)) { { tt::SysvScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -1935,7 +1937,7 @@ template <class Self, class Base> struct ActionT : Part<Self, Base> {
     ActionT(Node *n) : Part<Self, Base>(n, "") {}
     HRESULT WINAPI get_Id(BSTR *v) override { return this->gattr("id", v); }
     HRESULT WINAPI put_Id(BSTR v) override { return this->pattr("id", v); }
-    HRESULT WINAPI get_Type(int *v) override { if (!out_ok(v)) return E_POINTER; *v = action_type(this->p.root); return S_OK; }
+    HRESULT WINAPI get_Type(int *v) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)action_type(this->p.root)) ? S_OK : E_POINTER; }
 };
 struct ExecAction final : ActionT<ExecAction, IExecAction_> {
     static const GUID &iid() { return IID_IExecAction_; }
@@ -1984,12 +1986,11 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             Node *t = find(p.root, "Actions");
             cnt = t ? (LONG)t->kids.size() : 0;
         }
-        *v = cnt;
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)cnt) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Item(LONG i, IDispatch **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (i < 1) return E_INVALIDARG;
         IDispatch *item = nullptr;
         {
@@ -1998,12 +1999,11 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             if (!t || (size_t)i > t->kids.size()) return E_FAIL;
             item = wrap_action(t->kids[(size_t)i - 1]);
         }
-        *out = item;
-        return S_OK;
+        return tt::com_publish_owned(out, item);
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::vector<IDispatch *> v;
         bool oom = false;
         {
@@ -2022,20 +2022,15 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
         }
         if (oom) {
             for (IDispatch *d : v) d->Release();
-            *out = nullptr;
             return E_OUTOFMEMORY;
         }
-        EnumVariant *ev = EnumVariant::adopt(v);
-        if (!ev) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = ev;
-        return S_OK;
+        return tt::com_publish_owned(out, EnumVariant::adopt(v));
     }
     HRESULT WINAPI get_XmlText(BSTR *v) override { return gxml("Actions", v); }
     HRESULT WINAPI put_XmlText(BSTR v) override { return pxml("Actions", v); }
     HRESULT WINAPI Create(int type, IDispatch **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         const char *name = type == ACTION_EXEC ? "Exec" : type == ACTION_COM ? "ComHandler" : type == ACTION_EMAIL ? "SendEmail" : type == ACTION_MESSAGE ? "ShowMessage" : nullptr;
         if (!name) return E_INVALIDARG;
         IDispatch *item = nullptr;
@@ -2057,7 +2052,7 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             }
         }
         if (too_many) return (HRESULT)0x8004131D;   /* SCHED_E_TOO_MANY_NODES */
-        if (!tt_poke(out, item)) { { tt::SysvScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), item)) { { tt::SysvScopedLock l(tree_lock); detach(n); } item->Release(); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI Remove(VARIANT index) override
@@ -2087,7 +2082,8 @@ struct ActionCollection final : Part<ActionCollection, IActionCollection_> {
             if (c) { has = true; text = *c; }
         }
         BSTR b = has ? bstr(text) : nullptr;
-        if (!tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (has && !b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(v), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_Context(BSTR v) override
@@ -2144,21 +2140,19 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
-    HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out_ok(out)) return E_POINTER; auto *r = make_part<RegistrationInfo>(p.root, "RegistrationInfo/"); if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, make_part<RegistrationInfo>(p.root, "RegistrationInfo/")); }
     HRESULT WINAPI put_RegistrationInfo(IRegistrationInfo_ *v) override { return copy_part(v, p.root, "RegistrationInfo"); }
     HRESULT WINAPI get_Triggers(ITriggerCollection_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         TriggerCollection *tc = nullptr;
         {
             tt::SysvScopedLock l(tree_lock);
             if (!triggers_) triggers_ = make_part<TriggerCollection>(p.root, "");
             tc = triggers_;
         }
-        if (!tc) { *out = nullptr; return E_OUTOFMEMORY; }
-        { tt::AppCall app; tc->AddRef(); }
-        if (!tt_poke(out, static_cast<ITriggerCollection_ *>(tc))) { tt::com_release_safe(tc); return E_POINTER; }
-        return S_OK;
+        if (!tc) return E_OUTOFMEMORY;
+        return tt::com_publish(out, static_cast<ITriggerCollection_ *>(tc), tc);
     }
     HRESULT WINAPI put_Triggers(ITriggerCollection_ *v) override
     {
@@ -2176,20 +2170,17 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
         }
         return S_OK;
     }
-    HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!out_ok(out)) return E_POINTER; auto *s = make_part<TaskSettings>(p.root, "Settings/"); if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
+    HRESULT WINAPI get_Settings(ITaskSettings_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, make_part<TaskSettings>(p.root, "Settings/")); }
     HRESULT WINAPI put_Settings(ITaskSettings_ *v) override { return copy_part(v, p.root, "Settings"); }
     HRESULT WINAPI get_Data(BSTR *v) override { return gs("Data", v); }
     HRESULT WINAPI put_Data(BSTR v) override { return ps("Data", v); }
     HRESULT WINAPI get_Principal(IPrincipal_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        auto *pr = make_part<Principal>(p.root, "Principals/Principal/");
-        if (!pr) { *out = nullptr; return E_OUTOFMEMORY; }
-        *out = pr;
-        return S_OK;
+        if (!tt::com_clear(out)) return E_POINTER;
+        return tt::com_publish_owned(out, make_part<Principal>(p.root, "Principals/Principal/"));
     }
     HRESULT WINAPI put_Principal(IPrincipal_ *v) override { return copy_part(v, p.root, "Principals/Principal"); }
-    HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!out_ok(out)) return E_POINTER; auto *a = make_part<ActionCollection>(p.root, ""); if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
+    HRESULT WINAPI get_Actions(IActionCollection_ **out) override { if (!tt::com_clear(out)) return E_POINTER; return tt::com_publish_owned(out, make_part<ActionCollection>(p.root, "")); }
     HRESULT WINAPI put_Actions(IActionCollection_ *v) override
     {
         if (!v) return E_POINTER;
@@ -2215,7 +2206,8 @@ struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
             xml = write_xml(p.root);
         }
         BSTR b = bstr(xml);
-        if (!tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(v), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI put_XmlText(BSTR xml) override
@@ -2246,7 +2238,7 @@ struct RunningTask final : Disp<RunningTask, IRunningTask_> {
     HRESULT WINAPI get_Name(BSTR *v) override { size_t s = in.path.rfind('\\'); return out_str(in.path.substr(s + 1), v); }
     HRESULT WINAPI get_InstanceGuid(BSTR *v) override { return out_str(in.guid, v); }
     HRESULT WINAPI get_Path(BSTR *v) override { return out_str(in.path, v); }
-    HRESULT WINAPI get_State(int *v) override { if (!out_ok(v)) return E_POINTER; *v = live() ? TASK_STATE_RUNNING : TASK_STATE_READY; return S_OK; }
+    HRESULT WINAPI get_State(int *v) override { if (!out_ok(v)) return E_POINTER; return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)(live() ? TASK_STATE_RUNNING : TASK_STATE_READY)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_CurrentAction(BSTR *v) override { return out_str(in.action, v); }
     HRESULT WINAPI Stop() override
     {
@@ -2255,7 +2247,7 @@ struct RunningTask final : Disp<RunningTask, IRunningTask_> {
         return r.empty() ? SCHED_E_SERVICE_NOT_RUNNING : r.compare(0, 2, "ok") ? (HRESULT)strtoul(r.c_str() + 4, nullptr, 16) : S_OK;
     }
     HRESULT WINAPI Refresh() override { return live() ? S_OK : SCHED_E_TASK_NOT_RUNNING; }
-    HRESULT WINAPI get_EnginePID(DWORD *v) override { if (!out_ok(v)) return E_POINTER; *v = tt_win_id(in.pid); return S_OK; }
+    HRESULT WINAPI get_EnginePID(DWORD *v) override { return tt::com_poke_u32_ms(v, tt_win_id(in.pid)) ? S_OK : E_POINTER; }
 };
 struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCollection_> {
     static const GUID &iid() { return IID_IRunningTaskCollection_; }
@@ -2298,17 +2290,15 @@ struct RunningTaskCollection final : Disp<RunningTaskCollection, IRunningTaskCol
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRunningTaskCollection_ }); }
-    HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *v) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)items.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_Item(VARIANT index, IRunningTask_ **out) override
     {
-        if (!out_ok(out) || !ts_poke(out, (IRunningTask_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         TsSelfPin<RunningTaskCollection> self_pin(this);
         LONG i = 0;
         if (index.vt == VT_BSTR || index_of_i4(index, &i) || i < 1 || (size_t)i > items.size()) return E_INVALIDARG;
         IRunningTask_ *it = items[(size_t)i - 1];
-        { tt::AppCall app; it->AddRef(); }
-        if (!ts_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish(out, it);
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RunningTask, IDispatch>(items, out); }
 };
@@ -2336,19 +2326,19 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     {
         if (!out_ok(v)) return E_POINTER;
         Node *t;
-        if (HRESULT hr = load(&t)) { *v = TASK_STATE_UNKNOWN; return hr; }
-        *v = !enabled(t) ? TASK_STATE_DISABLED : !instances(path()).empty() ? TASK_STATE_RUNNING : TASK_STATE_READY;
+        if (HRESULT hr = load(&t)) { (void)tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)TASK_STATE_UNKNOWN); return hr; }
+        int st = !enabled(t) ? TASK_STATE_DISABLED : !instances(path()).empty() ? TASK_STATE_RUNNING : TASK_STATE_READY;
         node_unref(t);
-        return S_OK;
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)st) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override
     {
         if (!out_ok(v)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
-        *v = enabled(t) ? VARIANT_TRUE : VARIANT_FALSE;
+        VARIANT_BOOL vb = enabled(t) ? VARIANT_TRUE : VARIANT_FALSE;
         node_unref(t);
-        return S_OK;
+        return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(v), (uint16_t)vb) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override
     {
@@ -2367,10 +2357,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     HRESULT WINAPI RunEx(VARIANT params, LONG flags, LONG session, BSTR user, IRunningTask_ **out) override
     {
         (void)session; (void)user;
-        if (out) {
-            if (!out_ok(out)) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt::com_clear(out)) return E_POINTER;
         /* $(Arg0)...$(Arg31): a string or an array of strings */
         std::vector<std::string> args;
         std::string s;
@@ -2406,33 +2393,25 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         Instance in; in.path = path(); in.start = time(nullptr);
         if (HRESULT hr = run_task(path(), flags, args, &in.guid)) return hr;
         in.pid = engine_pid();
-        if (out) {
-            RunningTask *rt = new (std::nothrow) RunningTask(in);
-            if (!rt) { *out = nullptr; return E_OUTOFMEMORY; }
-            *out = rt;
-        }
+        if (out) return tt::com_publish_owned(out, new (std::nothrow) RunningTask(in));
         return S_OK;
     }
     HRESULT WINAPI GetInstances(LONG flags, IRunningTaskCollection_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (flags) return E_INVALIDARG;   /* reserved */
-        RunningTaskCollection *c = RunningTaskCollection::create(instances(path()));
-        if (!c) return E_OUTOFMEMORY;
-        *out = c;
-        return S_OK;
+        return tt::com_publish_owned(out, RunningTaskCollection::create(instances(path())));
     }
     HRESULT WINAPI get_LastRunTime(DATE *v) override
     {
         if (!out_ok(v)) return E_POINTER;
         TaskState s = load_state(path());
-        if (!s.last_run) { *v = 0; return SCHED_S_TASK_HAS_NOT_RUN; }
-        *v = to_date(s.last_run);
-        return S_OK;
+        if (!s.last_run) { DATE z = 0; return tt_poke_copy(v, &z, sizeof z) ? SCHED_S_TASK_HAS_NOT_RUN : E_POINTER; }
+        DATE d = to_date(s.last_run);
+        return tt_poke_copy(v, &d, sizeof d) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = load_state(path()).result; return S_OK; }
-    HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = load_state(path()).missed; return S_OK; }
+    HRESULT WINAPI get_LastTaskResult(LONG *v) override { if (!out_ok(v)) return E_POINTER; return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)load_state(path()).result) ? S_OK : E_POINTER; }
+    HRESULT WINAPI get_NumberOfMissedRuns(LONG *v) override { if (!out_ok(v)) return E_POINTER; return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)load_state(path()).missed) ? S_OK : E_POINTER; }
     /* its time triggers, each with its next run (INT64_MIN: not looked for yet); disabled ones too: for the run times Windows
      * reports they count (sweep169 runs.*.disabled_daily) */
     static std::vector<std::pair<Node *, int64_t>> timed(Node *t)
@@ -2450,18 +2429,18 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         int64_t now = time(nullptr), x = TS_NEVER;
         for (auto &[k, at] : each) x = std::min(x, next_fire(k, now, false, true));
         node_unref(t);
-        *v = x != TS_NEVER ? to_date(x) : 0;
+        DATE d = x != TS_NEVER ? to_date(x) : 0;
+        if (!tt_poke_copy(v, &d, sizeof d)) return E_POINTER;
         return x != TS_NEVER ? S_OK : each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
     }
     HRESULT WINAPI get_Definition(ITaskDefinition_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         TaskDefinition *td = make_part<TaskDefinition>(t);
-        if (!td) { node_unref(t); *out = nullptr; return E_OUTOFMEMORY; }
-        *out = td;
-        return S_OK;
+        if (!td) { node_unref(t); return E_OUTOFMEMORY; }
+        return tt::com_publish_owned(out, td);
     }
     HRESULT WINAPI get_Xml(BSTR *v) override
     {
@@ -2470,7 +2449,8 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         if (HRESULT hr = load(&t)) return hr;
         BSTR b = bstr(write_xml(t));
         node_unref(t);
-        if (!tt_poke(v, b)) { tt_SysFreeString(b); return E_POINTER; }
+        if (!b) return E_OUTOFMEMORY;
+        if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(v), b)) { tt_SysFreeString(b); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI GetSecurityDescriptor(LONG info, BSTR *v) override
@@ -2505,12 +2485,12 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     HRESULT WINAPI GetRunTimes(const SYSTEMTIME_ *start, const SYSTEMTIME_ *end, DWORD *count, SYSTEMTIME_ **times) override
     {
         if (!out_ok(count) || !out_ok(times)) return E_POINTER;
-        if (!tt_poke(times, (SYSTEMTIME_ *)nullptr)) return E_POINTER;
         DWORD req = 0;
         if (!tt_peek_u32(count, &req)) return E_POINTER;
+        if (!tt::com_clear(times)) return E_POINTER;
         SYSTEMTIME_ start_snap{}, end_snap{};
-        if (start && !tt_peek_copy(&start_snap, start, sizeof start_snap)) { (void)tt_poke(count, (DWORD)0); return E_POINTER; }
-        if (end && !tt_peek_copy(&end_snap, end, sizeof end_snap)) { (void)tt_poke(count, (DWORD)0); return E_POINTER; }
+        if (start && !tt_peek_copy(&start_snap, start, sizeof start_snap)) { (void)tt::com_poke_u32_ms(count, 0u); return E_POINTER; }
+        if (end && !tt_peek_copy(&end_snap, end, sizeof end_snap)) { (void)tt::com_poke_u32_ms(count, 0u); return E_POINTER; }
         const SYSTEMTIME_ *ps = start ? &start_snap : nullptr;
         const SYSTEMTIME_ *pe = end ? &end_snap : nullptr;
         /* (Windows 26100, sweep156 and sweep169 runs.*) the runs after start, up to and with end. A start of the year 0 is none:
@@ -2519,7 +2499,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
         const int64_t first = wall_time(1601, 1, 1, 0, 0, 0) - 1, last = wall_time(30828, 1, 1, 0, 0, 0) - 1;   /* (a SYSTEMTIME's years) */
         int64_t a = first, b = last;
         auto bad = [&](const SYSTEMTIME_ *s, int64_t *at) { if (s && !s->y) *at = first; return s && s->y && !parse_systime(&s->y, at); };
-        if (bad(ps, &a) || bad(pe, &b)) { (void)tt_poke(count, (DWORD)0); return E_INVALIDARG; }
+        if (bad(ps, &a) || bad(pe, &b)) { (void)tt::com_poke_u32_ms(count, 0u); return E_INVALIDARG; }
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         const size_t want = req ? (size_t)req : 65000 / sizeof(SYSTEMTIME_);
@@ -2544,25 +2524,25 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
             a = x;
         }
         node_unref(t);
-        if (oom) { (void)tt_poke(count, (DWORD)0); return E_OUTOFMEMORY; }
+        if (oom) { (void)tt::com_poke_u32_ms(count, 0u); return E_OUTOFMEMORY; }
         const bool more = got.size() > want;
         if (more) got.resize(want);
         if (got.empty()) {
-            if (!tt_poke(count, (DWORD)0)) return E_POINTER;
+            if (!tt::com_poke_u32_ms(count, 0u)) return E_POINTER;
             return each.empty() ? SCHED_S_TASK_NOT_SCHEDULED : SCHED_S_TASK_NO_MORE_RUNS;
         }
         size_t nb = 0;
-        if (!tt::checked_mul(got.size(), sizeof(SYSTEMTIME_), &nb)) { (void)tt_poke(count, (DWORD)0); return E_OUTOFMEMORY; }
+        if (!tt::checked_mul(got.size(), sizeof(SYSTEMTIME_), &nb)) { (void)tt::com_poke_u32_ms(count, 0u); return E_OUTOFMEMORY; }
         SYSTEMTIME_ *arr = (SYSTEMTIME_ *)tt_CoTaskMemAlloc(nb);
-        if (!arr) { (void)tt_poke(count, (DWORD)0); return E_OUTOFMEMORY; }
+        if (!arr) { (void)tt::com_poke_u32_ms(count, 0u); return E_OUTOFMEMORY; }
         memset(arr, 0, nb);
         for (size_t i = 0; i < got.size(); i++) {
             struct tm tm = {}; tt_localtime64(got[i], &tm);
             arr[i] = SYSTEMTIME_{ (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour, (WORD)tm.tm_min, (WORD)tm.tm_sec, 0 };
         }
-        if (!tt_poke(count, (DWORD)got.size()) || !tt_poke(times, arr)) {
+        if (!tt::com_poke_u32_ms(count, (uint32_t)got.size()) || !tt::com_poke_ptr_ms(reinterpret_cast<void **>(times), arr)) {
             tt_CoTaskMemFree(arr);
-            (void)tt_poke(count, (DWORD)0);
+            (void)tt::com_poke_u32_ms(count, 0u);
             return E_POINTER;
         }
         return more ? S_FALSE : S_OK;
@@ -2598,10 +2578,10 @@ struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegister
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRegisteredTaskCollection_ }); }
-    HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *v) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)items.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_Item(VARIANT index, IRegisteredTask_ **out) override
     {
-        if (!out_ok(out) || !ts_poke(out, (IRegisteredTask_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         TsSelfPin<RegisteredTaskCollection> self_pin(this);
         LONG i = 0;
         if (index.vt != VT_BSTR && index_of_i4(index, &i)) return E_INVALIDARG;
@@ -2619,9 +2599,7 @@ struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection, IRegister
             }
         }
         if (!it) return by_name ? ERR_FILE_NOT_FOUND : E_INVALIDARG;
-        { tt::AppCall app; it->AddRef(); }
-        if (!ts_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish(out, it);
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<RegisteredTask, IDispatch>(items, out); }
 };
@@ -2719,10 +2697,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI GetFolders(LONG flags, ITaskFolderCollection_ **out) override;
     HRESULT WINAPI CreateFolder(BSTR name, VARIANT sddl, ITaskFolder_ **out) override
     {
-        if (out) {
-            if (!out_ok(out)) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt::com_clear(out)) return E_POINTER;
         if (!name) return E_INVALIDARG;
         std::string nm;
         if (!read_bstr_u8(name, &nm)) return E_INVALIDARG;
@@ -2739,8 +2714,12 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
         if (!sd.empty() && !set_folder_sd(join_path(p), sd)) { walk.rollback(); return TS_HR_WIN32(5); }
         if (out) {
             TaskFolder *tf = new (std::nothrow) TaskFolder(p, rooted);
-            if (!tf) { walk.rollback(); *out = nullptr; return E_OUTOFMEMORY; }
-            *out = tf;
+            if (!tf) { walk.rollback(); return E_OUTOFMEMORY; }
+            if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), static_cast<ITaskFolder_ *>(tf))) {
+                walk.rollback();
+                tf->Release();
+                return E_POINTER;
+            }
         }
         return S_OK;
     }
@@ -2765,8 +2744,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI GetTask(BSTR name, IRegisteredTask_ **out) override
     {
         if (!name) return E_INVALIDARG;
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::string nm;
         if (!read_bstr_u8(name, &nm)) return E_INVALIDARG;
         std::vector<std::string> p;
@@ -2782,15 +2760,11 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
         Node *t;   /* H5: a file of the store that is no valid task (or a symlink) is none */
         if (HRESULT hr = load_task(h, &t)) return hr == ERR_FILE_NOT_FOUND ? hr : SCHED_E_INVALID_TASK_HASH;   /* changed elsewhere or corrupt (Windows) */
         node_unref(t);
-        RegisteredTask *rt = new (std::nothrow) RegisteredTask(p);
-        if (!rt) return E_OUTOFMEMORY;
-        *out = rt;
-        return S_OK;
+        return tt::com_publish_owned(out, new (std::nothrow) RegisteredTask(p));
     }
     HRESULT WINAPI GetTasks(LONG flags, IRegisteredTaskCollection_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         std::string h = here();
         if (h.empty()) return ERR_FILE_NOT_FOUND;
         std::vector<std::string> files;
@@ -2809,8 +2783,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
             if (!rt) { { tt::AppCall app; c->Release(); } return E_OUTOFMEMORY; }
             c->items.push_back(rt);
         }
-        *out = c;
-        return S_OK;
+        return tt::com_publish_owned(out, c);
     }
     HRESULT WINAPI DeleteTask(BSTR name, LONG flags) override
     {
@@ -2822,10 +2795,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, const VARIANT &password, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out);
     HRESULT WINAPI RegisterTask(BSTR name, BSTR xml, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl, IRegisteredTask_ **out) override
     {
-        if (out) {
-            if (!out_ok(out)) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt::com_clear(out)) return E_POINTER;
         if (!xml) return TS_HR_WIN32(1780);   /* RPC_X_NULL_REF_POINTER */
         std::string xs;
         if (!read_bstr_u8(xml, &xs)) return E_INVALIDARG;
@@ -2838,10 +2808,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI RegisterTaskDefinition(BSTR name, ITaskDefinition_ *def, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl,
                                           IRegisteredTask_ **out) override
     {
-        if (out) {
-            if (!out_ok(out)) return E_POINTER;
-            *out = nullptr;
-        }
+        if (out && !tt::com_clear(out)) return E_POINTER;
         if (!def) return E_INVALIDARG;
         PartGuard sp = acquire_part(def);
         if (!sp) return E_INVALIDARG;
@@ -2906,10 +2873,10 @@ struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
         return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolderCollection_ }); }
-    HRESULT WINAPI get_Count(LONG *v) override { if (!out_ok(v)) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
+    HRESULT WINAPI get_Count(LONG *v) override { return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(v), (uint32_t)items.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_Item(VARIANT index, ITaskFolder_ **out) override
     {
-        if (!out_ok(out) || !ts_poke(out, (ITaskFolder_ *)nullptr)) return E_POINTER;
+        if (!tt::com_clear(out)) return E_POINTER;
         TsSelfPin<FolderCollection> self_pin(this);
         LONG i = 0;
         if (index.vt != VT_BSTR && index_of_i4(index, &i)) return E_INVALIDARG;
@@ -2927,26 +2894,20 @@ struct FolderCollection final : Disp<FolderCollection, ITaskFolderCollection_> {
             }
         }
         if (!it) return by_name ? ERR_FILE_NOT_FOUND : E_INVALIDARG;
-        { tt::AppCall app; it->AddRef(); }
-        if (!ts_poke(out, it)) { tt::com_release_safe(it); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish(out, it);
     }
     HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override { return enum_of<TaskFolder, IDispatch>(items, out); }
 };
 
 HRESULT WINAPI TaskFolder::GetFolder(BSTR name, ITaskFolder_ **out)
 {
-    if (!out_ok(out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (!name) return E_INVALIDARG;
     std::string n;
     if (!read_bstr_u8(name, &n)) return E_INVALIDARG;
     if (n.empty()) {
         if (here().empty()) return ERR_FILE_NOT_FOUND;
-        TaskFolder *tf = new (std::nothrow) TaskFolder(parts, rooted);
-        if (!tf) return E_OUTOFMEMORY;
-        *out = tf;
-        return S_OK;
+        return tt::com_publish_owned(out, new (std::nothrow) TaskFolder(parts, rooted));
     }
     if (!parts.empty()) {
         if (n == "\\") return TS_HR_WIN32(123);   /* ERROR_INVALID_NAME */
@@ -2963,15 +2924,11 @@ HRESULT WINAPI TaskFolder::GetFolder(BSTR name, ITaskFolder_ **out)
         return ERR_FILE_NOT_FOUND;
     }
     if (!dir) return TS_HR_WIN32(267);   /* ERROR_DIRECTORY: a task */
-    TaskFolder *tf = new (std::nothrow) TaskFolder(p, rooted);
-    if (!tf) return E_OUTOFMEMORY;
-    *out = tf;
-    return S_OK;
+    return tt::com_publish_owned(out, new (std::nothrow) TaskFolder(p, rooted));
 }
 HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
 {
-    if (!out_ok(out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     if (flags) return E_INVALIDARG;   /* reserved */
     std::string h = here();
     if (h.empty()) return ERR_FILE_NOT_FOUND;
@@ -2985,8 +2942,7 @@ HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
         if (!tf) { { tt::AppCall app; c->Release(); } return E_OUTOFMEMORY; }
         c->items.push_back(tf);
     }
-    *out = c;
-    return S_OK;
+    return tt::com_publish_owned(out, c);
 }
 
 } // namespace
@@ -3166,10 +3122,7 @@ HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIA
     if (hr || !out || (flags & 1)) return hr;
     std::vector<std::string> p;
     split_path("\\", tp, &p);
-    RegisteredTask *rt = new (std::nothrow) RegisteredTask(p);
-    if (!rt) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = rt;
-    return S_OK;
+    return tt::com_publish_owned(out, new (std::nothrow) RegisteredTask(p));
 }
 
 
@@ -3182,24 +3135,18 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskService_ }); }
     HRESULT WINAPI GetFolder(BSTR path, ITaskFolder_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!connected) return ERR_ONLY_IF_CONNECTED;
         WCHAR first = 0;
         if (path && !tt_peek_copy(&first, path, sizeof first)) return E_INVALIDARG;
-        if (!path || !first) {
-            TaskFolder *tf = new (std::nothrow) TaskFolder({}, true);
-            if (!tf) return E_OUTOFMEMORY;
-            *out = tf;
-            return S_OK;
-        }
+        if (!path || !first)
+            return tt::com_publish_owned(out, new (std::nothrow) TaskFolder({}, true));
         TaskFolder root({}, first == u'\\');
         return root.GetFolder(path, out);
     }
     HRESULT WINAPI GetRunningTasks(LONG flags, IRunningTaskCollection_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!connected) return ERR_ONLY_IF_CONNECTED;
         std::vector<Instance> all = instances(""), shown;
         for (auto &i : all) {
@@ -3211,22 +3158,17 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
             }
             if (!hidden) shown.push_back(i);
         }
-        RunningTaskCollection *c = RunningTaskCollection::create(shown);
-        if (!c) return E_OUTOFMEMORY;
-        *out = c;
-        return S_OK;
+        return tt::com_publish_owned(out, RunningTaskCollection::create(shown));
     }
     HRESULT WINAPI NewTask(DWORD flags, ITaskDefinition_ **out) override
     {
-        if (!out_ok(out)) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt::com_clear(out)) return E_POINTER;
         if (flags) return E_INVALIDARG;   /* reserved */
         Node *t = new_task_tree();
         if (!t) return E_OUTOFMEMORY;
         TaskDefinition *td = make_part<TaskDefinition>(t);
         if (!td) { node_unref(t); return E_OUTOFMEMORY; }
-        *out = td;
-        return S_OK;
+        return tt::com_publish_owned(out, td);
     }
     HRESULT WINAPI Connect(VARIANT srv, VARIANT usr, VARIANT dom, VARIANT pw) override
     {
@@ -3246,17 +3188,18 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
         free(env);
         return S_OK;
     }
-    HRESULT WINAPI get_Connected(VARIANT_BOOL *v) override { if (!out_ok(v)) return E_POINTER; *v = connected ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_Connected(VARIANT_BOOL *v) override { return ts_poke_u16_ms(reinterpret_cast<uint16_t *>(v), (uint16_t)(connected ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_TargetServer(BSTR *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(server, v); }
     HRESULT WINAPI get_ConnectedUser(BSTR *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(user, v); }
     HRESULT WINAPI get_ConnectedDomain(BSTR *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return out_str(domain, v); }
-    HRESULT WINAPI get_HighestVersion(DWORD *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; *v = 0x00010004; return S_OK; }
+    HRESULT WINAPI get_HighestVersion(DWORD *v) override { if (!out_ok(v)) return E_POINTER; if (!connected) return ERR_ONLY_IF_CONNECTED; return tt::com_poke_u32_ms(v, 0x00010004u) ? S_OK : E_POINTER; }
 };
 
 HRESULT create_service(const GUID &iid, void **out)
 {
+    if (!tt::com_clear(out)) return E_POINTER;
     TaskService *s = new (std::nothrow) TaskService;
-    if (!s) { if (out_ok(out)) *out = nullptr; return E_OUTOFMEMORY; }
+    if (!s) return E_OUTOFMEMORY;
     HRESULT hr;
     { tt::AppCall app; hr = s->QueryInterface(iid, out); s->Release(); }
     return hr;
@@ -3326,13 +3269,13 @@ __attribute__((constructor)) static void taskschd_progids(void)
 }
 
 WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-static WINAPI HRESULT tt_taskschd_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+static WINAPI __attribute__((no_stack_protector)) HRESULT tt_taskschd_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out_ok(out)) return E_POINTER;
-    *out = nullptr;
-    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
-    if (!(*clsid == CLSID_TaskScheduler_)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_com_builtin_class_object(*clsid, *iid, out);
+    if (!tt::com_clear(out)) return E_POINTER;
+    GUID c{}, i{};
+    if (!tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &i)) return E_INVALIDARG;
+    if (!(c == CLSID_TaskScheduler_)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_com_builtin_class_object(c, i, out);
 }
 static WINAPI HRESULT tt_taskschd_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_taskschd_DllRegisterServer(void) { return S_OK; }

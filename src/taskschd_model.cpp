@@ -14,6 +14,7 @@
 #include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/open_eintr.h"
+#include "util/sysv_lock.h"
 #include "util/time64.h"
 #include "util/try_alloc.h"
 #include "util/xml_esc.h"
@@ -978,7 +979,7 @@ HRESULT load_task(const std::string &host, Node **out)
     if (hr) {
         static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
         static std::vector<std::string> *logged;
-        tt::ScopedLock g(l);
+        tt::SysvScopedLock g(l);
         if (!logged) logged = new (std::nothrow) std::vector<std::string>;
         if (logged && std::find(logged->begin(), logged->end(), host) == logged->end() && logged->size() < 256) {
             std::string hcopy;
