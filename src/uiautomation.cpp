@@ -36,6 +36,8 @@
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/com_publish.h"
+#include "util/sysv_lock.h"
 #include "util/peek_len.h"
 #include "util/sent_text.h"
 #include "util/stack_room.h"
@@ -59,6 +61,43 @@ extern HWND tt_user_focus_window(void);
 
 #include "uia_ids.h"
 #include "util/com_cold.h"
+#include <type_traits>
+
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
+template <typename T>
+static inline __attribute__((always_inline)) bool probe_out_ptr(T **out)
+{
+    return out && tt::com_clear(out);
+}
+
+template <typename T>
+static inline __attribute__((always_inline)) bool uia_poke(T **dst, T *val)
+{
+    return dst && tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<void *>(static_cast<const void *>(dst))),
+                                      const_cast<void *>(static_cast<const void *>(val)));
+}
+template <typename T>
+static inline __attribute__((always_inline)) bool uia_poke(T *dst, const T &val)
+{
+    if (!dst) return false;
+    if constexpr (std::is_pointer_v<T>) {
+        return tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<void *>(static_cast<const void *>(dst))),
+                                   const_cast<void *>(static_cast<const void *>(val)));
+    } else if constexpr (sizeof(T) == 4 && std::is_trivially_copyable_v<T>) {
+        uint32_t u = 0;
+        memcpy(&u, &val, 4);
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), u);
+    } else if constexpr (sizeof(T) == 8 && std::is_trivially_copyable_v<T>) {
+        uint64_t u = 0;
+        memcpy(&u, &val, 8);
+        return tt_probe_poke_u64(dst, u);
+    } else {
+        return tt_poke_copy(dst, &val, sizeof(T));
+    }
+}
 
 /* COM interfaces invoked on caller-supplied objects must have external linkage (CLAUDE.md) */
 namespace tt_uia {
@@ -1069,14 +1108,12 @@ SAFEARRAY *make_rect_safearray(const RECT &rc)
 static const GUID IID_IMarshal_uia = { 0x00000003, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 
 struct UiaReserved final : tt::IUnknown {
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(*piid))) return E_INVALIDARG;
-        GUID id = *piid;
-        if (id == IID_IUnknown) { *out = static_cast<tt::IUnknown *>(this); return S_OK; }
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID id{};
+        if (!tt_probe_guid_ref(iid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown) return tt::com_publish(out, static_cast<tt::IUnknown *>(this), this);
         if (id == IID_IMarshal_uia) {
             /* a fresh, not aggregated, free-threaded marshaler per query: Windows' IMarshal here counts its own
              * references, AddRef/Release 2/1/0 (Wine's uiautomation test_uia_reserved_value_ifaces, no todo_wine) */
@@ -1316,13 +1353,12 @@ public:
         if (hwnd_holder) { ProviderHolder *o = hwnd_holder; hwnd_holder = nullptr; o->release(); }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
-        *out = nullptr;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (g == IID_IUnknown) return tt::com_publish(out, static_cast<tt::IUnknown *>(this), this);
         return E_NOINTERFACE;
     }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1501,25 +1537,15 @@ public:
     explicit UiaHwndHostProvider(HWND h) : hwnd_(h) {}
     HWND hwnd() const { return hwnd_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID g = {};
-        memcpy(&g, piid, sizeof g);
-        if (g == IID_IUnknown || g == IID_IRawElementProviderSimple_) {
-            AddRef();
-            *out = static_cast<IRawElementProviderSimple_ *>(this);
-            return S_OK;
-        }
-        if (g == IID_IRawElementProviderFragment_) {
-            AddRef();
-            *out = static_cast<IRawElementProviderFragment_ *>(&frag_);
-            return S_OK;
-        }
-        *out = nullptr;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_IUnknown || g == IID_IRawElementProviderSimple_)
+            return tt::com_publish(out, static_cast<IRawElementProviderSimple_ *>(this), this);
+        if (g == IID_IRawElementProviderFragment_)
+            return tt::com_publish(out, static_cast<IRawElementProviderFragment_ *>(&frag_), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1532,14 +1558,11 @@ public:
 
     HRESULT WINAPI get_ProviderOptions(int *pRetVal) override
     {
-        if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = ProvOpt_ServerSideProvider;
-        return S_OK;
+        return uia_poke(pRetVal, (int)ProvOpt_ServerSideProvider) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetPatternProvider(int, IUnknown **pRetVal) override
     {
-        if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = nullptr;
+        if (!tt::com_clear(pRetVal)) return E_POINTER;
         if (!is_valid_hwnd(hwnd_)) return UIA_E_ELEMENTNOTAVAILABLE_;
         return S_OK;
     }
@@ -1549,7 +1572,7 @@ public:
         VARIANT v = {};
         tt_VariantInit(&v);
         if (!is_valid_hwnd(hwnd_)) {
-            memcpy(pRetVal, &v, sizeof v);
+            if (!tt_poke_copy(pRetVal, &v, sizeof v)) return E_POINTER;
             return UIA_E_ELEMENTNOTAVAILABLE_;
         }
         const bool is_desktop = (hwnd_ == get_desktop_hwnd());
@@ -1638,7 +1661,7 @@ public:
         default:
             break;
         }
-        if (!tt_probe_poke_copy(pRetVal, &v, sizeof v)) {
+        if (!tt_poke_copy(pRetVal, &v, sizeof v)) {
             tt_VariantClear(&v);
             return E_POINTER;
         }
@@ -1646,8 +1669,7 @@ public:
     }
     HRESULT WINAPI get_HostRawElementProvider(IRawElementProviderSimple_ **pRetVal) override
     {
-        if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = nullptr;
+        if (!tt::com_clear(pRetVal)) return E_POINTER;
         if (!is_valid_hwnd(hwnd_)) return UIA_E_ELEMENTNOTAVAILABLE_;
         return S_OK;
     }
@@ -1691,8 +1713,7 @@ static HWND find_last_toplevel_child()
 
 HRESULT WINAPI HwndFragmentTearOff::Navigate(int direction, IRawElementProviderFragment_ **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     HWND h = owner->hwnd();
     if (!is_valid_hwnd(h)) return UIA_E_ELEMENTNOTAVAILABLE_;
     HWND desk = get_desktop_hwnd();
@@ -1731,11 +1752,11 @@ HRESULT WINAPI HwndFragmentTearOff::Navigate(int direction, IRawElementProviderF
 
 HRESULT WINAPI HwndFragmentTearOff::GetRuntimeId(SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal) || !tt_poke_zero(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     int ids[2] = { 42, (int)(intptr_t)owner->hwnd() };
     SAFEARRAY *sa = make_int_safearray(ids, 2);
     if (!sa) return E_OUTOFMEMORY;
-    if (!tt_probe_poke_copy(pRetVal, &sa, sizeof sa)) { sa_destroy(sa); return E_POINTER; }
+    if (!uia_poke(pRetVal, sa)) { sa_destroy(sa); return E_POINTER; }
     return S_OK;
 }
 
@@ -1750,14 +1771,13 @@ HRESULT WINAPI HwndFragmentTearOff::get_BoundingRectangle(UiaRect_ *pRetVal)
         ur.width = (double)(rc.right - rc.left);
         ur.height = (double)(rc.bottom - rc.top);
     }
-    memcpy(pRetVal, &ur, sizeof ur);
+    if (!tt_poke_copy(pRetVal, &ur, sizeof ur)) return E_POINTER;
     return S_OK;
 }
 
 HRESULT WINAPI HwndFragmentTearOff::GetEmbeddedFragmentRoots(SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (!is_valid_hwnd(owner->hwnd())) return UIA_E_ELEMENTNOTAVAILABLE_;
     return S_OK;
 }
@@ -1773,8 +1793,7 @@ HRESULT WINAPI HwndFragmentTearOff::SetFocus()
 
 HRESULT WINAPI HwndFragmentTearOff::get_FragmentRoot(IRawElementProviderFragmentRoot_ **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (!is_valid_hwnd(owner->hwnd())) return UIA_E_ELEMENTNOTAVAILABLE_;
     return S_OK;
 }
@@ -1924,61 +1943,36 @@ public:
         if (__builtin_expect(!r, 0)) destroy_cold(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_ILegacyIAccessibleProvider_) {
-            *out = static_cast<ILegacyIAccessibleProvider_ *>(&legacy_to_);
-            AddRef();
-            return S_OK;
-        }
-        if (*piid == IID_IRawElementProviderFragment_) {
-            *out = static_cast<IRawElementProviderFragment_ *>(&frag_to_);
-            AddRef();
-            return S_OK;
-        }
-        if (*piid == IID_IRawElementProviderFragmentRoot_) {
-            *out = static_cast<IRawElementProviderFragmentRoot_ *>(&froot_to_);
-            AddRef();
-            return S_OK;
-        }
-        if (*piid == IID_IProxyProviderWinEventHandler_) {
-            *out = static_cast<IProxyProviderWinEventHandler_ *>(&winev_to_);
-            AddRef();
-            return S_OK;
-        }
-        HRESULT hr = tt_com_qi_check1(piid, out, &IID_IRawElementProviderSimple_, true);
-        if (hr != S_OK) return hr;
-        AddRef();
-        return tt_com_qi_publish_ref(out, static_cast<IRawElementProviderSimple_ *>(this),
-                                     static_cast<IRawElementProviderSimple_ *>(this));
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        if (g == IID_ILegacyIAccessibleProvider_)
+            return tt::com_publish(out, static_cast<ILegacyIAccessibleProvider_ *>(&legacy_to_), this);
+        if (g == IID_IRawElementProviderFragment_)
+            return tt::com_publish(out, static_cast<IRawElementProviderFragment_ *>(&frag_to_), this);
+        if (g == IID_IRawElementProviderFragmentRoot_)
+            return tt::com_publish(out, static_cast<IRawElementProviderFragmentRoot_ *>(&froot_to_), this);
+        if (g == IID_IProxyProviderWinEventHandler_)
+            return tt::com_publish(out, static_cast<IProxyProviderWinEventHandler_ *>(&winev_to_), this);
+        if (g == IID_IUnknown || g == IID_IRawElementProviderSimple_)
+            return tt::com_publish(out, static_cast<IRawElementProviderSimple_ *>(this), this);
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI get_ProviderOptions(int *pRetVal) override
     {
-        if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = ProvOpt_ServerSideProvider;
-        return S_OK;
+        return uia_poke(pRetVal, (int)ProvOpt_ServerSideProvider) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetPatternProvider(int patternId, IUnknown **pRetVal) override
     {
-        if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = nullptr;
-        if (patternId == 10018 /* UIA_LegacyIAccessiblePatternId */) {
-            *pRetVal = static_cast<IUnknown *>(this);
-            AddRef();
-            return S_OK;
-        }
+        if (!tt::com_clear(pRetVal)) return E_POINTER;
+        if (patternId == 10018 /* UIA_LegacyIAccessiblePatternId */)
+            return tt::com_publish(pRetVal, static_cast<IUnknown *>(this), this);
         UiaSelfPin<UiaIAccessibleProvider> self_pin(this);
         IUnknown *pat = pattern_;
-        if (pat && tt::com_addref_safe(pat)) {
-            if (!tt_probe_poke_copy(pRetVal, &pat, sizeof pat)) {
-                tt::com_release_safe(pat);
-                return E_POINTER;
-            }
-        }
+        if (pat && tt::com_addref_safe(pat))
+            return tt::com_publish_guest_owned(pRetVal, pat);
         return S_OK;
     }
     HRESULT WINAPI GetPropertyValue(int propertyId, VARIANT *pRetVal) override
@@ -1987,7 +1981,7 @@ public:
         UiaSelfPin<UiaIAccessibleProvider> self_pin(this);
         VARIANT v = {};
         tt_VariantInit(&v);
-        if (!acc_) { memcpy(pRetVal, &v, sizeof v); return S_OK; }
+        if (!acc_) return tt_poke_copy(pRetVal, &v, sizeof v) ? S_OK : E_POINTER;
 
         VARIANT cid = {};
         cid.vt = VT_I4;
@@ -2098,7 +2092,7 @@ public:
         default:
             break;
         }
-        if (!tt_probe_poke_copy(pRetVal, &v, sizeof v)) {
+        if (!tt_poke_copy(pRetVal, &v, sizeof v)) {
             tt_VariantClear(&v);
             return E_POINTER;
         }
@@ -2106,8 +2100,7 @@ public:
     }
     HRESULT WINAPI get_HostRawElementProvider(IRawElementProviderSimple_ **pRetVal) override
     {
-        if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = nullptr;
+        if (!tt::com_clear(pRetVal)) return E_POINTER;
         UiaSelfPin<UiaIAccessibleProvider> self_pin(this);
         if (!acc_ || child_id_ != 0 || !tt_probe_com_slots(acc_, {0})) return S_OK;
         struct HostStage { GUID iid; void *ow; };
@@ -2142,7 +2135,7 @@ public:
     }
 };
 
-HRESULT WINAPI LegacyAccTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP LegacyAccTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI LegacyAccTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI LegacyAccTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI LegacyAccTearOff::Select(LONG flagsSelect)
@@ -2189,28 +2182,20 @@ HRESULT WINAPI LegacyAccTearOff::SetValue(const WCHAR *szValue)
 }
 HRESULT WINAPI LegacyAccTearOff::GetIAccessible(IAccessible_uia_ **ppAccessible)
 {
-    if (!ppAccessible || !tt_mem_writable(ppAccessible, sizeof *ppAccessible)) return E_POINTER;
-    *ppAccessible = nullptr;
+    if (!tt::com_clear(ppAccessible)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     IAccessible_uia_ *acc = owner_->acc_;
     if (!acc) return S_OK;
     if (!tt::com_addref_safe(acc)) return E_FAIL;
-    if (!tt_poke_copy(ppAccessible, &acc, sizeof acc)) {
-        tt::com_release_safe(acc);
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish_guest_owned(ppAccessible, acc);
 }
 HRESULT WINAPI LegacyAccTearOff::get_ChildId(int *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = (int)owner_->child_id_;
-    return S_OK;
+    return uia_poke(pRetVal, (int)owner_->child_id_) ? S_OK : E_POINTER;
 }
 HRESULT WINAPI LegacyAccTearOff::get_Name(BSTR *pszName)
 {
-    if (!pszName || !tt_mem_writable(pszName, sizeof *pszName)) return E_POINTER;
-    *pszName = nullptr;
+    if (!tt::com_clear(pszName)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {10})) return E_FAIL;
@@ -2220,8 +2205,7 @@ HRESULT WINAPI LegacyAccTearOff::get_Name(BSTR *pszName)
 }
 HRESULT WINAPI LegacyAccTearOff::get_Value(BSTR *pszValue)
 {
-    if (!pszValue || !tt_mem_writable(pszValue, sizeof *pszValue)) return E_POINTER;
-    *pszValue = nullptr;
+    if (!tt::com_clear(pszValue)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {11})) return E_FAIL;
@@ -2231,8 +2215,7 @@ HRESULT WINAPI LegacyAccTearOff::get_Value(BSTR *pszValue)
 }
 HRESULT WINAPI LegacyAccTearOff::get_Description(BSTR *pszDescription)
 {
-    if (!pszDescription || !tt_mem_writable(pszDescription, sizeof *pszDescription)) return E_POINTER;
-    *pszDescription = nullptr;
+    if (!tt::com_clear(pszDescription)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {12})) return E_FAIL;
@@ -2242,8 +2225,7 @@ HRESULT WINAPI LegacyAccTearOff::get_Description(BSTR *pszDescription)
 }
 HRESULT WINAPI LegacyAccTearOff::get_Role(DWORD *pdwRole)
 {
-    if (!pdwRole || !tt_mem_writable(pdwRole, sizeof *pdwRole)) return E_POINTER;
-    *pdwRole = 0;
+    if (!uia_poke(pdwRole, (DWORD)0)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {13})) return E_FAIL;
@@ -2252,16 +2234,14 @@ HRESULT WINAPI LegacyAccTearOff::get_Role(DWORD *pdwRole)
     HRESULT hr;
     { tt::AppCall app; hr = owner_->acc_->get_accRole(cid, &rv); }
     if (hr == S_OK && rv.vt == VT_I4) {
-        DWORD val = (DWORD)rv.lVal;
-        if (!tt_poke_copy(pdwRole, &val, sizeof val)) hr = E_POINTER;
+        if (!uia_poke(pdwRole, (DWORD)rv.lVal)) hr = E_POINTER;
     }
     tt_VariantClear(&rv);
     return hr;
 }
 HRESULT WINAPI LegacyAccTearOff::get_State(DWORD *pdwState)
 {
-    if (!pdwState || !tt_mem_writable(pdwState, sizeof *pdwState)) return E_POINTER;
-    *pdwState = 0;
+    if (!uia_poke(pdwState, (DWORD)0)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {14})) return E_FAIL;
@@ -2270,16 +2250,14 @@ HRESULT WINAPI LegacyAccTearOff::get_State(DWORD *pdwState)
     HRESULT hr;
     { tt::AppCall app; hr = owner_->acc_->get_accState(cid, &sv); }
     if (hr == S_OK && sv.vt == VT_I4) {
-        DWORD val = (DWORD)sv.lVal;
-        if (!tt_poke_copy(pdwState, &val, sizeof val)) hr = E_POINTER;
+        if (!uia_poke(pdwState, (DWORD)sv.lVal)) hr = E_POINTER;
     }
     tt_VariantClear(&sv);
     return hr;
 }
 HRESULT WINAPI LegacyAccTearOff::get_Help(BSTR *pszHelp)
 {
-    if (!pszHelp || !tt_mem_writable(pszHelp, sizeof *pszHelp)) return E_POINTER;
-    *pszHelp = nullptr;
+    if (!tt::com_clear(pszHelp)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {15})) return E_FAIL;
@@ -2289,8 +2267,7 @@ HRESULT WINAPI LegacyAccTearOff::get_Help(BSTR *pszHelp)
 }
 HRESULT WINAPI LegacyAccTearOff::get_KeyboardShortcut(BSTR *pszKeyboardShortcut)
 {
-    if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof *pszKeyboardShortcut)) return E_POINTER;
-    *pszKeyboardShortcut = nullptr;
+    if (!tt::com_clear(pszKeyboardShortcut)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {17})) return E_FAIL;
@@ -2300,8 +2277,7 @@ HRESULT WINAPI LegacyAccTearOff::get_KeyboardShortcut(BSTR *pszKeyboardShortcut)
 }
 HRESULT WINAPI LegacyAccTearOff::GetSelection(SAFEARRAY **pvarSelectedChildren)
 {
-    if (!pvarSelectedChildren || !tt_mem_writable(pvarSelectedChildren, sizeof *pvarSelectedChildren)) return E_POINTER;
-    *pvarSelectedChildren = nullptr;
+    if (!tt::com_clear(pvarSelectedChildren)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {19})) return E_FAIL;
@@ -2344,7 +2320,7 @@ HRESULT WINAPI LegacyAccTearOff::GetSelection(SAFEARRAY **pvarSelectedChildren)
                 if (ahr == S_OK && d) {
                     d[0] = static_cast<IUnknown *>(item);
                     sa_unaccess(sa);
-                    if (!tt_poke_copy(pvarSelectedChildren, &sa, sizeof sa)) {
+                    if (!uia_poke(pvarSelectedChildren, sa)) {
                         sa_destroy(sa);
                         hr = E_POINTER;
                     }
@@ -2364,8 +2340,7 @@ HRESULT WINAPI LegacyAccTearOff::GetSelection(SAFEARRAY **pvarSelectedChildren)
 }
 HRESULT WINAPI LegacyAccTearOff::get_DefaultAction(BSTR *pszDefaultAction)
 {
-    if (!pszDefaultAction || !tt_mem_writable(pszDefaultAction, sizeof *pszDefaultAction)) return E_POINTER;
-    *pszDefaultAction = nullptr;
+    if (!tt::com_clear(pszDefaultAction)) return E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {20})) return E_FAIL;
@@ -2382,10 +2357,7 @@ static HRESULT wrap_acc_as_frag(IAccessible_uia_ *acc, LONG cid, IRawElementProv
     IRawElementProviderFragment_ *f = nullptr;
     HRESULT hr = p->QueryInterface(IID_IRawElementProviderFragment_, (void **)&f);
     p->Release();
-    if (hr == S_OK && !tt_poke_copy(out, &f, sizeof f)) {
-        if (f) f->Release();
-        return E_POINTER;
-    }
+    if (hr == S_OK) return tt::com_publish_guest_owned(out, f);
     return hr;
 }
 
@@ -2432,10 +2404,7 @@ static HRESULT find_visible_acc_child(IAccessible_uia_ *parent, LONG start, LONG
                         ch_u.end();
                         tt::com_release_safe(ch);
                         frag_u.end();
-                        if (whr == S_OK && !tt_poke_copy(out, &frag, sizeof frag)) {
-                            tt::com_release_safe(frag);
-                            return E_POINTER;
-                        }
+                        if (whr == S_OK) return tt::com_publish_guest_owned(out, frag);
                         return whr;
                     }
                     ca_u.end();
@@ -2452,13 +2421,12 @@ static HRESULT find_visible_acc_child(IAccessible_uia_ *parent, LONG start, LONG
     return S_OK;
 }
 
-HRESULT WINAPI AccFragmentTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP AccFragmentTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI AccFragmentTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI AccFragmentTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI AccFragmentTearOff::Navigate(int direction, IRawElementProviderFragment_ **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (direction < Nav_Parent || direction > Nav_LastChild) return E_INVALIDARG;
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
@@ -2483,10 +2451,7 @@ HRESULT WINAPI AccFragmentTearOff::Navigate(int direction, IRawElementProviderFr
                     disp_u.end();
                     tt::com_release_safe(disp);
                     frag_u.end();
-                    if (hr == S_OK && !tt_poke_copy(pRetVal, &frag, sizeof frag)) {
-                        tt::com_release_safe(frag);
-                        return E_POINTER;
-                    }
+                    if (hr == S_OK) return tt::com_publish_guest_owned(pRetVal, frag);
                     return hr;
                 }
             }
@@ -2517,19 +2482,18 @@ HRESULT WINAPI AccFragmentTearOff::Navigate(int direction, IRawElementProviderFr
 }
 HRESULT WINAPI AccFragmentTearOff::GetRuntimeId(SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     int ids[3] = { 42, (int)(uintptr_t)owner_->acc_, (int)owner_->child_id_ };
     SAFEARRAY *sa = make_int_safearray(ids, 3);
     if (!sa) return E_OUTOFMEMORY;
-    if (!tt_probe_poke_copy(pRetVal, &sa, sizeof sa)) { sa_destroy(sa); return E_POINTER; }
+    if (!uia_poke(pRetVal, sa)) { sa_destroy(sa); return E_POINTER; }
     return S_OK;
 }
 HRESULT WINAPI AccFragmentTearOff::get_BoundingRectangle(UiaRect_ *pRetVal)
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
     UiaRect_ r = { 0.0, 0.0, 0.0, 0.0 };
-    if (!owner_->acc_) { memcpy(pRetVal, &r, sizeof r); return UIA_E_ELEMENTNOTAVAILABLE_; }
+    if (!owner_->acc_) return tt_poke_copy(pRetVal, &r, sizeof r) ? UIA_E_ELEMENTNOTAVAILABLE_ : E_POINTER;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
     VARIANT sv = {};
@@ -2552,8 +2516,7 @@ HRESULT WINAPI AccFragmentTearOff::get_BoundingRectangle(UiaRect_ *pRetVal)
 }
 HRESULT WINAPI AccFragmentTearOff::GetEmbeddedFragmentRoots(SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     return S_OK;
 }
@@ -2568,8 +2531,7 @@ HRESULT WINAPI AccFragmentTearOff::SetFocus()
 }
 HRESULT WINAPI AccFragmentTearOff::get_FragmentRoot(IRawElementProviderFragmentRoot_ **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
     IAccessible_uia_ *root_acc = nullptr;
@@ -2599,20 +2561,16 @@ HRESULT WINAPI AccFragmentTearOff::get_FragmentRoot(IRawElementProviderFragmentR
     IRawElementProviderFragmentRoot_ *fr = nullptr;
     HRESULT hr = rp->QueryInterface(IID_IRawElementProviderFragmentRoot_, (void **)&fr);
     rp->Release();
-    if (hr == S_OK && !tt_poke_copy(pRetVal, &fr, sizeof fr)) {
-        if (fr) fr->Release();
-        return E_POINTER;
-    }
+    if (hr == S_OK) return tt::com_publish_guest_owned(pRetVal, fr);
     return hr;
 }
 
-HRESULT WINAPI AccFragmentRootTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP AccFragmentRootTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI AccFragmentRootTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI AccFragmentRootTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI AccFragmentRootTearOff::ElementProviderFromPoint(double x, double y, IRawElementProviderFragment_ **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (!tt_probe_com_slots(owner_->acc_, {24})) return E_FAIL;
     UiaSelfPin<UiaIAccessibleProvider> self_pin(owner_);
@@ -2643,16 +2601,12 @@ HRESULT WINAPI AccFragmentRootTearOff::ElementProviderFromPoint(double x, double
     v_u.end();
     uia_unwind_var(vp);
     frag_u.end();
-    if (hr >= 0 && frag && !tt_poke_copy(pRetVal, &frag, sizeof frag)) {
-        tt::com_release_safe(frag);
-        return E_POINTER;
-    }
+    if (hr >= 0 && frag) return tt::com_publish_guest_owned(pRetVal, frag);
     return (hr >= 0) ? S_OK : hr;
 }
 HRESULT WINAPI AccFragmentRootTearOff::GetFocus(IRawElementProviderFragment_ **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_POINTER;
     if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
     if (owner_->child_id_ != 0) return S_OK;
     if (!tt_probe_com_slots(owner_->acc_, {18})) return E_FAIL;
@@ -2713,14 +2667,11 @@ HRESULT WINAPI AccFragmentRootTearOff::GetFocus(IRawElementProviderFragment_ **p
     v_u.end();
     uia_unwind_var(vp);
     frag_u.end();
-    if (hr >= 0 && frag && !tt_poke_copy(pRetVal, &frag, sizeof frag)) {
-        tt::com_release_safe(frag);
-        return E_POINTER;
-    }
+    if (hr >= 0 && frag) return tt::com_publish_guest_owned(pRetVal, frag);
     return (hr >= 0) ? S_OK : hr;
 }
 
-HRESULT WINAPI AccWinEventTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP AccWinEventTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI AccWinEventTearOff::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI AccWinEventTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI AccWinEventTearOff::RespondToWinEvent(DWORD idWinEvent, HWND, LONG, LONG idChild, IProxyProviderWinEventSink_ *pSink)
@@ -2764,12 +2715,6 @@ namespace {
 static __attribute__((noinline, noipa, used, section(".text"))) bool uia_peek_wlen(const WCHAR *s, size_t *len)
 {
     return tt_peek_len(s, len);
-}
-
-template <typename T>
-static inline bool uia_poke(T *dst, const T &val)
-{
-    return tt_probe_poke_copy(dst, &val, sizeof(T));
 }
 
 /* ---- LRESULT token redeem helper ---- */
@@ -4118,9 +4063,7 @@ public:
     }
     HRESULT WINAPI get_BooleanValue(BOOL *boolVal) override
     {
-        if (!boolVal || !tt_mem_writable(boolVal, sizeof *boolVal)) return E_POINTER;
-        *boolVal = val_;
-        return S_OK;
+        return uia_poke(boolVal, val_) ? S_OK : E_POINTER;
     }
 };
 
@@ -4159,21 +4102,21 @@ public:
     }
     HRESULT WINAPI get_PropertyId(int *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
-        *p = prop_id_;
-        return S_OK;
+        return uia_poke(p, prop_id_) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI get_PropertyValue(VARIANT *v) override
+    HRESULT WINAPI TT_NOSP get_PropertyValue(VARIANT *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
-        tt_VariantInit(v);
-        return tt_VariantCopy(v, &val_);
+        VARIANT tmp = {};
+        tt_VariantInit(&tmp);
+        HRESULT hr = tt_VariantCopy(&tmp, &val_);
+        if (hr < 0) return hr;
+        if (!tt_poke_copy(v, &tmp, sizeof tmp)) { tt_VariantClear(&tmp); return E_POINTER; }
+        return hr;
     }
     HRESULT WINAPI get_PropertyConditionFlags(int *f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER;
-        *f = flags_;
-        return S_OK;
+        return uia_poke(f, flags_) ? S_OK : E_POINTER;
     }
 };
 
@@ -4235,18 +4178,12 @@ public:
     }
     HRESULT WINAPI get_ChildCount(int *cnt) override
     {
-        if (!cnt || !tt_mem_writable(cnt, sizeof *cnt)) return E_POINTER;
-        *cnt = (int)child_count();
-        return S_OK;
+        return uia_poke(cnt, (int)child_count()) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetChildrenAsNativeArray(IUIAutomationCondition_ ***arr, int *cnt) override
     {
-        if (!arr || !cnt || !tt_mem_writable(arr, sizeof *arr) || !tt_mem_writable(cnt, sizeof *cnt)) {
-            if (arr && tt_mem_writable(arr, sizeof *arr)) *arr = nullptr;
-            return E_POINTER;
-        }
-        *arr = nullptr;
-        *cnt = 0;
+        if (!tt::com_clear(arr)) return E_POINTER;
+        if (!uia_poke(cnt, (int)0)) return E_POINTER;
         size_t n = child_count();
         if (n == 0) return S_OK;
         UiaSelfPin<ComMultiCondition> self_pin(this);
@@ -4293,15 +4230,13 @@ public:
             st->done = i + 1;
         }
         memcpy(buf, st->staged.data(), nb);
-        int nc = (int)n;
-        bool ok = tt_mem_writable(cnt, sizeof *cnt) && tt_mem_writable(arr, sizeof *arr) &&
-                  uia_poke(cnt, nc);
+        bool ok = uia_poke(cnt, (int)n);
         if (ok && !uia_poke(arr, buf)) {
-            int zc = 0;
-            uia_poke(cnt, zc);
+            (void)uia_poke(cnt, (int)0);
             ok = false;
         }
         if (!ok) {
+            (void)tt::com_clear(arr);
             st->drain();
             arr_undo.end();
             delete st;
@@ -4313,8 +4248,7 @@ public:
     }
     HRESULT WINAPI GetChildren(SAFEARRAY **sa_out) override
     {
-        if (!sa_out || !tt_mem_writable(sa_out, sizeof *sa_out)) return E_POINTER;
-        *sa_out = nullptr;
+        if (!tt::com_clear(sa_out)) return E_POINTER;
         UiaSelfPin<ComMultiCondition> self_pin(this);
         size_t n = child_count();
         SAFEARRAY *sa = sa_create_vec(VT_UNKNOWN, 0, (ULONG)n);
@@ -4371,16 +4305,11 @@ public:
     }
     HRESULT WINAPI GetChild(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = nullptr;
+        if (!tt::com_clear(c)) return E_POINTER;
         UiaSelfPin<ComNotCondition> self_pin(this);
         IUIAutomationCondition_ *ch = child_;
-        if (ch && tt::com_addref_safe(ch)) {
-            if (!uia_poke(c, ch)) {
-                tt::com_release_safe(ch);
-                return E_POINTER;
-            }
-        }
+        if (ch && tt::com_addref_safe(ch))
+            return tt::com_publish_guest_owned(c, ch);
         return S_OK;
     }
 };
@@ -4611,26 +4540,25 @@ public:
     HRESULT WINAPI AddProperty(int pid) override
     {
         if (pid < 30000 || pid > 30200) return E_INVALIDARG;
-        tt::ScopedLock g(mu_);
+        tt::SysvScopedLock g(mu_);
         if (!tt::try_vec_grow(props, props.size() + 1u)) return E_OUTOFMEMORY;
         props.push_back(pid);
         return S_OK;
     }
     HRESULT WINAPI AddPattern(int pid) override
     {
-        tt::ScopedLock g(mu_);
+        tt::SysvScopedLock g(mu_);
         if (!tt::try_vec_grow(patterns, patterns.size() + 1u)) return E_OUTOFMEMORY;
         patterns.push_back(pid);
         return S_OK;
     }
     HRESULT WINAPI Clone(IUIAutomationCacheRequest_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         UiaSelfPin<ComCacheRequest> self_pin(this);
         tt::ComBoxNode<IUIAutomationCondition_> *fnode = nullptr;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             if (filter_) { filter_->pin(); fnode = filter_; }
         }
         IUIAutomationCondition_ *fclone = nullptr;
@@ -4646,7 +4574,7 @@ public:
         if (!c) { tt::com_release_safe(fclone); return E_OUTOFMEMORY; }
         bool clone_ok = true;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             if (!tt::try_vec_grow(c->props, props.size()) || !tt::try_vec_grow(c->patterns, patterns.size())) {
                 clone_ok = false;
             } else {
@@ -4657,17 +4585,14 @@ public:
             }
         }
         if (!clone_ok) { c->Release(); return E_OUTOFMEMORY; }
-        IUIAutomationCacheRequest_ *res = c;
-        if (!uia_poke(out, res)) { c->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, c);
     }
     HRESULT WINAPI get_TreeScope(int *s) override
     {
-        if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER;
+        if (!s) return E_POINTER;
         int v;
         { tt::ScopedLock g(mu_); v = scope; }
-        *s = v;
-        return S_OK;
+        return uia_poke(s, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_TreeScope(int s) override
     {
@@ -4678,11 +4603,10 @@ public:
     }
     HRESULT WINAPI get_TreeFilter(IUIAutomationCondition_ **f) override
     {
-        if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER;
-        *f = nullptr;
+        if (!tt::com_clear(f)) return E_POINTER;
         tt::ComBoxNode<IUIAutomationCondition_> *fnode = nullptr;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             if (filter_) { filter_->pin(); fnode = filter_; }
         }
         if (fnode) {
@@ -4693,7 +4617,7 @@ public:
             tt::UnwindUndo fp_undo(ok ? fp : nullptr, uia_unwind_release);
             fnode->release();
             fp_undo.end();
-            if (ok && !uia_poke(f, fp)) { tt::com_release_safe(fp); return E_POINTER; }
+            if (ok) return tt::com_publish_guest_owned(f, fp);
         }
         return S_OK;
     }
@@ -4709,7 +4633,7 @@ public:
         if (!next) return E_OUTOFMEMORY;
         tt::ComBoxNode<IUIAutomationCondition_> *old = nullptr;
         {
-            tt::ScopedLock g(mu_);
+            tt::SysvScopedLock g(mu_);
             old = filter_;
             filter_ = next;
         }
@@ -4718,11 +4642,10 @@ public:
     }
     HRESULT WINAPI get_AutomationElementMode(int *m) override
     {
-        if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER;
+        if (!m) return E_POINTER;
         int v;
         { tt::ScopedLock g(mu_); v = mode; }
-        *m = v;
-        return S_OK;
+        return uia_poke(m, v) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_AutomationElementMode(int m) override
     {
@@ -4769,21 +4692,16 @@ public:
     }
     HRESULT WINAPI get_Length(int *len) override
     {
-        if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
-        int n = (int)items_.size();
-        return uia_poke(len, n) ? S_OK : E_POINTER;
+        return uia_poke(len, (int)items_.size()) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetElement(int idx, IUIAutomationElement_ **el) override
     {
-        if (!tt_probe_out_ptr(reinterpret_cast<void **>(el))) return E_POINTER;
+        if (!tt::com_clear(el)) return E_POINTER;
         if (idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
         IUIAutomationElement_ *item = items_[(size_t)idx];
-        if (item) item->AddRef();
-        if (!uia_poke(el, item)) {
-            if (item) tt::com_release_safe(item);
-            return E_POINTER;
-        }
-        return S_OK;
+        if (!item) return S_OK;
+        if (!tt::com_addref_safe(item)) return E_FAIL;
+        return tt::com_publish_guest_owned(el, item);
     }
 };
 
@@ -4820,14 +4738,12 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
 
     HRESULT get_bstr_prop(int pid, BSTR *out)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         VARIANT v = {};
         HRESULT hr = tt_UiaGetPropertyValue(hnode_, pid, &v);
         if (hr < 0) return hr;
         if (v.vt == VT_BSTR && v.bstrVal) {
-            BSTR b = v.bstrVal;
-            if (!uia_poke(out, b)) { tt_VariantClear(&v); return E_POINTER; }
+            if (!uia_poke(out, v.bstrVal)) { tt_VariantClear(&v); return E_POINTER; }
             return S_OK;
         }
         tt_VariantClear(&v);
@@ -4838,31 +4754,25 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement9_> {
     }
     HRESULT get_int_prop(int pid, int *out, int defv = 0)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = defv;
+        if (!uia_poke(out, defv)) return E_POINTER;
         VARIANT v = {};
         HRESULT hr = tt_UiaGetPropertyValue(hnode_, pid, &v);
         if (hr < 0) return hr;
         bool ok = true;
-        if (v.vt == VT_I4 || v.vt == VT_INT || v.vt == VT_UI4) {
-            int val = (int)v.lVal;
-            ok = uia_poke(out, val);
-        }
+        if (v.vt == VT_I4 || v.vt == VT_INT || v.vt == VT_UI4)
+            ok = uia_poke(out, (int)v.lVal);
         tt_VariantClear(&v);
         return ok ? S_OK : E_POINTER;
     }
     HRESULT get_bool_prop(int pid, BOOL *out, BOOL defv = FALSE)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = defv;
+        if (!uia_poke(out, defv)) return E_POINTER;
         VARIANT v = {};
         HRESULT hr = tt_UiaGetPropertyValue(hnode_, pid, &v);
         if (hr < 0) return hr;
         bool ok = true;
-        if (v.vt == VT_BOOL) {
-            BOOL val = (v.boolVal != 0) ? TRUE : FALSE;
-            ok = uia_poke(out, val);
-        }
+        if (v.vt == VT_BOOL)
+            ok = uia_poke(out, (BOOL)(v.boolVal != 0 ? TRUE : FALSE));
         tt_VariantClear(&v);
         return ok ? S_OK : E_POINTER;
     }
@@ -4987,8 +4897,7 @@ public:
     HRESULT WINAPI GetRuntimeId(SAFEARRAY **rt) override { return tt_UiaGetRuntimeId(hnode_, rt); }
     HRESULT WINAPI FindFirst(int scope, IUIAutomationCondition_ *cond, IUIAutomationElement_ **found) override
     {
-        if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
-        *found = nullptr;
+        if (!tt::com_clear(found)) return E_POINTER;
         if (!cond) return E_INVALIDARG;
         UiaSelfPin<ComElement> self_pin(this);
         auto *res = new (std::nothrow) std::vector<IUIAutomationElement_ *>();
@@ -5015,8 +4924,7 @@ public:
     }
     HRESULT WINAPI FindAll(int scope, IUIAutomationCondition_ *cond, IUIAutomationElementArray_ **found) override
     {
-        if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
-        *found = nullptr;
+        if (!tt::com_clear(found)) return E_POINTER;
         if (!cond) return E_INVALIDARG;
         UiaSelfPin<ComElement> self_pin(this);
         auto *res = new (std::nothrow) std::vector<IUIAutomationElement_ *>();
@@ -5028,27 +4936,22 @@ public:
         });
         collect_matches(hnode_, scope, cond, false, 0, *res);
         res_undo.end();
-        IUIAutomationElementArray_ *arr = new (std::nothrow) ComElementArray(std::move(*res));
+        auto *arr = new (std::nothrow) ComElementArray(std::move(*res));
         if (!arr) { for (auto *e : *res) if (e) e->Release(); delete res; return E_OUTOFMEMORY; }
         delete res;
-        if (!uia_poke(found, arr)) { arr->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(found, arr);
     }
     HRESULT WINAPI FindFirstBuildCache(int scope, IUIAutomationCondition_ *cond, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **found) override { return FindFirst(scope, cond, found); }
     HRESULT WINAPI FindAllBuildCache(int scope, IUIAutomationCondition_ *cond, IUIAutomationCacheRequest_ *, IUIAutomationElementArray_ **found) override { return FindAll(scope, cond, found); }
     HRESULT WINAPI BuildUpdatedCache(IUIAutomationCacheRequest_ *, IUIAutomationElement_ **updated) override
     {
-        if (!updated || !tt_mem_writable(updated, sizeof *updated)) return E_POINTER;
-        IUIAutomationElement_ *e = make_com_element_from_node(hnode_, is_v8_);
-        if (!e) return E_OUTOFMEMORY;
-        if (!uia_poke(updated, e)) { e->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(updated)) return E_POINTER;
+        return tt::com_publish_owned(updated, make_com_element_from_node(hnode_, is_v8_));
     }
     HRESULT WINAPI GetCurrentPropertyValue(int pid, VARIANT *v) override { return GetCurrentPropertyValueEx(pid, FALSE, v); }
     HRESULT WINAPI GetCurrentPropertyValueEx(int pid, BOOL ignoreDef, VARIANT *v) override
     {
-        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
-        tt_VariantInit(v);
+        if (!v || !tt_poke_zero(v, sizeof *v)) return E_POINTER;
         if (pid < 30000) return E_INVALIDARG;
         UiaSelfPin<ComElement> self_pin(this);
         VARIANT tmp = {};
@@ -5103,12 +5006,9 @@ public:
     HRESULT WINAPI GetCachedPropertyValueEx(int pid, BOOL ign, VARIANT *v) override { return GetCurrentPropertyValueEx(pid, ign, v); }
     HRESULT WINAPI GetCurrentPatternAs(int pid, const GUID &riid, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
-        *p = nullptr;
-        const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!tt::com_clear(p)) return E_POINTER;
         GUID iid = {};
-        memcpy(&iid, piid, sizeof(GUID));
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
         IUnknown *unk = nullptr;
         HRESULT hr = GetCurrentPattern(pid, &unk);
         if (hr != S_OK || !unk) return hr;
@@ -5132,8 +5032,7 @@ public:
     }
     HRESULT WINAPI GetCurrentPattern(int pid, IUnknown **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
-        *p = nullptr;
+        if (!tt::com_clear(p)) return E_POINTER;
         UiaSelfPin<ComElement> self_pin(this);
         UiaNode *n = acquire_node(hnode_);
         if (!n) return UIA_E_ELEMENTNOTAVAILABLE_;
@@ -5156,27 +5055,21 @@ public:
         if (hr != S_OK || !prov_pat) return hr;
         IUnknown *wrapped = nullptr;
         hr = tt_uia::wrap_pattern_provider(pid, prov_pat, is_v8_, &wrapped);
-        if (hr == S_OK && !uia_poke(p, wrapped)) {
-            tt::com_release_safe(wrapped);
-            return E_POINTER;
-        }
+        if (hr == S_OK) return tt::com_publish_guest_owned(p, wrapped);
         return hr;
     }
     HRESULT WINAPI GetCachedPattern(int pid, IUnknown **p) override { return GetCurrentPattern(pid, p); }
     HRESULT WINAPI GetCachedParent(IUIAutomationElement_ **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
-        if (cached_parent_) cached_parent_->AddRef();
-        *p = cached_parent_;
+        if (!tt::com_clear(p)) return E_POINTER;
+        if (cached_parent_ && tt::com_addref_safe(cached_parent_))
+            return tt::com_publish_guest_owned(p, cached_parent_);
         return S_OK;
     }
     HRESULT WINAPI GetCachedChildren(IUIAutomationElementArray_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c) || !tt_poke_zero(c, sizeof *c)) return E_POINTER;
-        IUIAutomationElementArray_ *a = new (std::nothrow) ComElementArray({});
-        if (!a) return E_OUTOFMEMORY;
-        if (!uia_poke(c, a)) { a->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(c)) return E_POINTER;
+        return tt::com_publish_owned(c, new (std::nothrow) ComElementArray({}));
     }
     HRESULT WINAPI get_CurrentProcessId(int *r) override { return get_int_prop(PROP_ProcessId, r); }
     HRESULT WINAPI get_CurrentControlType(int *r) override { return get_int_prop(PROP_ControlType, r, CT_Custom); }
@@ -5234,8 +5127,7 @@ public:
     }
     HRESULT WINAPI get_CurrentLabeledBy(IUIAutomationElement_ **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = nullptr;
+        if (!tt::com_clear(r)) return E_POINTER;
         VARIANT v = {};
         IUIAutomationElement_ *res = nullptr;
         if (GetCurrentPropertyValue(PROP_LabeledBy, &v) == S_OK) {
@@ -5251,10 +5143,7 @@ public:
                 tt_VariantClear(&v);
             }
         }
-        if (res && !uia_poke(r, res)) {
-            tt::com_release_safe(res);
-            return E_POINTER;
-        }
+        if (res) return tt::com_publish_guest_owned(r, res);
         return S_OK;
     }
     HRESULT WINAPI get_CurrentAriaRole(BSTR *r) override { return get_bstr_prop(PROP_AriaRole, r); }
@@ -5262,8 +5151,7 @@ public:
     HRESULT WINAPI get_CurrentIsDataValidForForm(BOOL *r) override { return get_bool_prop(PROP_IsDataValidForForm, r, TRUE); }
     WINAPI HRESULT get_elem_array_prop(int pid, IUIAutomationElementArray_ **r)
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = nullptr;
+        if (!tt::com_clear(r)) return E_POINTER;
         VARIANT v = {};
         IUIAutomationElementArray_ *res = nullptr;
         if (GetCurrentPropertyValue(pid, &v) == S_OK) {
@@ -5281,11 +5169,7 @@ public:
         }
         if (!res) res = new (std::nothrow) ComElementArray({});
         if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(r, res)) {
-            tt::com_release_safe(res);
-            return E_POINTER;
-        }
-        return S_OK;
+        return tt::com_publish_guest_owned(r, res);
     }
     HRESULT WINAPI get_CurrentControllerFor(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30104, r); }
     HRESULT WINAPI get_CurrentDescribedBy(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30105, r); }
@@ -5386,8 +5270,7 @@ public:
     HRESULT WINAPI get_CurrentLevel(int *r) override { return get_int_prop(30154, r, 0); }
     HRESULT WINAPI get_CurrentAnnotationTypes(SAFEARRAY **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = nullptr;
+        if (!tt::com_clear(r)) return E_POINTER;
         VARIANT v = {};
         HRESULT hr = tt_UiaGetPropertyValue(hnode_, 30155, &v);
         if (hr < 0) return hr;
@@ -5420,8 +5303,7 @@ public:
     HRESULT WINAPI FindFirstWithOptions(int scope, IUIAutomationCondition_ *cond, int traversalOptions,
                                         IUIAutomationElement_ *root, IUIAutomationElement_ **found) override
     {
-        if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
-        *found = nullptr;
+        if (!tt::com_clear(found)) return E_POINTER;
         if (!cond) return E_INVALIDARG;
         UiaSelfPin<ComElement> self_pin(this);
         void *start = hnode_;
@@ -5448,8 +5330,7 @@ public:
     HRESULT WINAPI FindAllWithOptions(int scope, IUIAutomationCondition_ *cond, int traversalOptions,
                                       IUIAutomationElement_ *root, IUIAutomationElementArray_ **found) override
     {
-        if (!found || !tt_mem_writable(found, sizeof *found)) return E_POINTER;
-        *found = nullptr;
+        if (!tt::com_clear(found)) return E_POINTER;
         if (!cond) return E_INVALIDARG;
         UiaSelfPin<ComElement> self_pin(this);
         void *start = hnode_;
@@ -5463,10 +5344,9 @@ public:
         rn_u.end();
         if (root_n) root_n->Release();
         if (traversalOptions & 2 /* LastToFirstOrder */) std::reverse(res->begin(), res->end());
-        IUIAutomationElementArray_ *arr = new (std::nothrow) ComElementArray(std::move(*res));
+        auto *arr = new (std::nothrow) ComElementArray(std::move(*res));
         if (!arr) { drop_elem_vec(res.p); return E_OUTOFMEMORY; }
-        if (!uia_poke(found, arr)) { arr->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(found, arr);
     }
     HRESULT WINAPI FindFirstWithOptionsBuildCache(int scope, IUIAutomationCondition_ *cond, IUIAutomationCacheRequest_ *,
                                                   int traversalOptions, IUIAutomationElement_ *root,
@@ -5482,8 +5362,7 @@ public:
     }
     HRESULT WINAPI GetCurrentMetadataValue(int targetId, int metadataId, VARIANT *returnVal) override
     {
-        if (!returnVal || !tt_mem_writable(returnVal, sizeof *returnVal)) return E_POINTER;
-        tt_VariantInit(returnVal);
+        if (!returnVal || !tt_poke_zero(returnVal, sizeof *returnVal)) return E_POINTER;
         UiaNode *n = acquire_node(hnode_);
         if (!n) return UIA_E_ELEMENTNOTAVAILABLE_;
         IRawElementProviderSimple_ *p = nullptr;
@@ -5583,8 +5462,7 @@ class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalke
     bool is_v8_ = false;
     WINAPI HRESULT nav_dir(IUIAutomationElement_ *el, int dir, IUIAutomationElement_ **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!el) return E_INVALIDARG;
         UiaSelfPin<ComTreeWalker> self_pin(this);
         UiaNode *hn = acquire_node_from_com_element(el);
@@ -5664,11 +5542,9 @@ public:
     HRESULT WINAPI GetPreviousSiblingElement(IUIAutomationElement_ *el, IUIAutomationElement_ **p) override { return nav_dir(el, Nav_PreviousSibling, p); }
     HRESULT WINAPI NormalizeElement(IUIAutomationElement_ *el, IUIAutomationElement_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!el || !tt::com_addref_safe(el)) return E_INVALIDARG;
-        if (!uia_poke(out, el)) { tt::com_release_safe(el); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_guest_owned(out, el);
     }
     HRESULT WINAPI GetParentElementBuildCache(IUIAutomationElement_ *el, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **p) override { return GetParentElement(el, p); }
     HRESULT WINAPI GetFirstChildElementBuildCache(IUIAutomationElement_ *el, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **p) override { return GetFirstChildElement(el, p); }
@@ -5678,13 +5554,11 @@ public:
     HRESULT WINAPI NormalizeElementBuildCache(IUIAutomationElement_ *el, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **out) override { return NormalizeElement(el, out); }
     HRESULT WINAPI get_Condition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = nullptr;
+        if (!tt::com_clear(c)) return E_POINTER;
         UiaSelfPin<ComTreeWalker> self_pin(this);
         IUIAutomationCondition_ *cond = cond_;
-        if (cond && tt::com_addref_safe(cond)) {
-            if (!uia_poke(c, cond)) { tt::com_release_safe(cond); return E_POINTER; }
-        }
+        if (cond && tt::com_addref_safe(cond))
+            return tt::com_publish_guest_owned(c, cond);
         return S_OK;
     }
 };
@@ -5743,8 +5617,7 @@ public:
     }
     HRESULT WINAPI CompareElements(IUIAutomationElement_ *el1, IUIAutomationElement_ *el2, BOOL *areSame) override
     {
-        if (!areSame || !tt_mem_writable(areSame, sizeof *areSame)) return E_POINTER;
-        *areSame = FALSE;
+        if (!uia_poke(areSame, (BOOL)FALSE)) return E_POINTER;
         if (!el1 || !el2) return E_POINTER;
         if (!tt_probe_com_iface(el1, 5, true) || !tt_probe_com_iface(el2, 5, true)) return E_INVALIDARG;
         SAFEARRAY *r1 = nullptr, *r2 = nullptr;
@@ -5760,35 +5633,28 @@ public:
     HRESULT WINAPI CompareRuntimeIds(SAFEARRAY *r1, SAFEARRAY *r2, BOOL *areSame) override
     {
         if (!areSame || !tt_mem_writable(areSame, sizeof *areSame)) return E_POINTER;
-        *areSame = compare_int_safearrays(r1, r2) ? TRUE : FALSE;
-        return S_OK;
+        return uia_poke(areSame, (BOOL)(compare_int_safearrays(r1, r2) ? TRUE : FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetRootElement(IUIAutomationElement_ **root) override
     {
-        if (!root || !tt_mem_writable(root, sizeof *root)) return E_POINTER;
-        *root = nullptr;
+        if (!tt::com_clear(root)) return E_POINTER;
         void *hn = nullptr;
         HRESULT hr = tt_UiaGetRootNode(&hn);
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
         IUIAutomationElement_ *res = make_com_element_from_node(hn, is_v8_);
         tt_UiaNodeRelease(hn);
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(root, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(root, res);
     }
     HRESULT WINAPI ElementFromHandle(void *hwnd, IUIAutomationElement_ **el) override
     {
-        if (!el || !tt_mem_writable(el, sizeof *el)) return E_POINTER;
-        *el = nullptr;
+        if (!tt::com_clear(el)) return E_POINTER;
         if (!is_valid_hwnd((HWND)hwnd)) return UIA_E_ELEMENTNOTAVAILABLE_;
         void *hn = nullptr;
         HRESULT hr = tt_UiaNodeFromHandle((HWND)hwnd, &hn);
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
         IUIAutomationElement_ *res = make_com_element_from_node(hn, is_v8_);
         tt_UiaNodeRelease(hn);
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(el, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(el, res);
     }
     HRESULT WINAPI ElementFromPoint(POINT pt, IUIAutomationElement_ **el) override
     {
@@ -5808,14 +5674,10 @@ public:
     HRESULT WINAPI GetFocusedElementBuildCache(IUIAutomationCacheRequest_ *, IUIAutomationElement_ **el) override { return GetFocusedElement(el); }
     HRESULT WINAPI CreateTreeWalker(IUIAutomationCondition_ *cond, IUIAutomationTreeWalker_ **w) override
     {
-        if (!w || !tt_mem_writable(w, sizeof *w)) return E_POINTER;
-        *w = nullptr;
+        if (!tt::com_clear(w)) return E_POINTER;
         if (!cond) return E_POINTER;
         if (!tt_probe_com_slots(cond, {})) return E_INVALIDARG;
-        IUIAutomationTreeWalker_ *res = new (std::nothrow) ComTreeWalker(cond, is_v8_);
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(w, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(w, new (std::nothrow) ComTreeWalker(cond, is_v8_));
     }
     HRESULT WINAPI get_ControlViewWalker(IUIAutomationTreeWalker_ **w) override
     {
@@ -5844,21 +5706,17 @@ public:
     HRESULT WINAPI get_RawViewCondition(IUIAutomationCondition_ **c) override { return CreateTrueCondition(c); }
     HRESULT WINAPI get_ControlViewCondition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = nullptr;
+        if (!tt::com_clear(c)) return E_POINTER;
         VARIANT v = {}; v.vt = VT_BOOL; v.boolVal = VARIANT_FALSE;
         IUIAutomationCondition_ *prop = new (std::nothrow) ComPropCondition(PROP_IsControlElement, v, PCF_None);
         if (!prop) return E_OUTOFMEMORY;
-        IUIAutomationCondition_ *nc = new (std::nothrow) ComNotCondition(prop);
+        auto *nc = new (std::nothrow) ComNotCondition(prop);
         prop->Release();
-        if (!nc) return E_OUTOFMEMORY;
-        *c = nc;
-        return S_OK;
+        return tt::com_publish_owned(c, nc);
     }
     HRESULT WINAPI get_ContentViewCondition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = nullptr;
+        if (!tt::com_clear(c)) return E_POINTER;
         IUIAutomationCondition_ *ctrl = nullptr;
         HRESULT hr = get_ControlViewCondition(&ctrl);
         if (hr < 0 || !ctrl) return hr < 0 ? hr : E_OUTOFMEMORY;
@@ -5870,60 +5728,45 @@ public:
         if (!nc2) { ctrl->Release(); return E_OUTOFMEMORY; }
         IUIAutomationCondition_ *pair[2] = { ctrl, nc2 };
         tt::TryBuf tb;
-        IUIAutomationCondition_ *ac = tb.append(pair, sizeof pair) ? new (std::nothrow) ComAndCondition(std::move(tb)) : nullptr;
+        auto *ac = tb.append(pair, sizeof pair) ? new (std::nothrow) ComAndCondition(std::move(tb)) : nullptr;
         ctrl->Release();
         nc2->Release();
-        if (!ac) return E_OUTOFMEMORY;
-        *c = ac;
-        return S_OK;
+        return tt::com_publish_owned(c, ac);
     }
     HRESULT WINAPI CreateCacheRequest(IUIAutomationCacheRequest_ **r) override
     {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = nullptr;
+        if (!tt::com_clear(r)) return E_POINTER;
         IUIAutomationCondition_ *f = nullptr;
         HRESULT hr = get_ControlViewCondition(&f);
         if (hr < 0 || !f) return hr < 0 ? hr : E_OUTOFMEMORY;
         ComCacheRequest *c = new (std::nothrow) ComCacheRequest(f);
         if (!c) { f->Release(); return E_OUTOFMEMORY; }
-        *r = c;
-        return S_OK;
+        return tt::com_publish_owned(r, c);
     }
     HRESULT WINAPI CreateTrueCondition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c) || !tt_poke_zero(c, sizeof *c)) return E_POINTER;
-        IUIAutomationCondition_ *cond = new (std::nothrow) ComBoolCondition(TRUE);
-        if (!cond) return E_OUTOFMEMORY;
-        if (!uia_poke(c, cond)) { cond->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(c)) return E_POINTER;
+        return tt::com_publish_owned(c, new (std::nothrow) ComBoolCondition(TRUE));
     }
     HRESULT WINAPI CreateFalseCondition(IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c) || !tt_poke_zero(c, sizeof *c)) return E_POINTER;
-        IUIAutomationCondition_ *cond = new (std::nothrow) ComBoolCondition(FALSE);
-        if (!cond) return E_OUTOFMEMORY;
-        if (!uia_poke(c, cond)) { cond->Release(); return E_POINTER; }
-        return S_OK;
+        if (!tt::com_clear(c)) return E_POINTER;
+        return tt::com_publish_owned(c, new (std::nothrow) ComBoolCondition(FALSE));
     }
     HRESULT WINAPI CreatePropertyCondition(int pid, VARIANT v, IUIAutomationCondition_ **c) override { return CreatePropertyConditionEx(pid, v, PCF_None, c); }
     HRESULT WINAPI CreatePropertyConditionEx(int pid, VARIANT v, int fl, IUIAutomationCondition_ **c) override
     {
-        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = nullptr;
+        if (!tt::com_clear(c)) return E_POINTER;
         if (pid < 30000 || pid > 30200) return E_INVALIDARG;
         if (pid == PROP_RuntimeId &&
             (v.vt != (VT_I4 | VT_ARRAY) || !sa_validate_1d(v.parray, sizeof(int32_t), VT_I4, false, nullptr, nullptr)))
             return E_INVALIDARG;
-        IUIAutomationCondition_ *cond = new (std::nothrow) ComPropCondition(pid, v, fl);
-        if (!cond) return E_OUTOFMEMORY;
-        if (!uia_poke(c, cond)) { cond->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(c, new (std::nothrow) ComPropCondition(pid, v, fl));
     }
     template <class MultiCond>
     HRESULT create_cond_pair(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out)
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!c1 || !c2) return E_POINTER;
         if (!tt_probe_com_iface(c1, 3, true) || !tt_probe_com_iface(c2, 3, true)) return E_INVALIDARG;
         IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
@@ -6046,8 +5889,7 @@ public:
     }
     HRESULT WINAPI CreateAndConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         size_t bytes = 0;
         if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes) || !arr || !tt_mem_readable(arr, bytes))))
@@ -6063,10 +5905,7 @@ public:
         }
         auto *cp = reinterpret_cast<IUIAutomationCondition_ *const *>(tb.data());
         for (size_t i = 0; i < n; ++i) if (cp[i] && !tt_probe_com_iface(cp[i], 3, true)) return E_INVALIDARG;
-        IUIAutomationCondition_ *res = new (std::nothrow) ComAndCondition(std::move(tb));
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, new (std::nothrow) ComAndCondition(std::move(tb)));
     }
     HRESULT WINAPI CreateOrCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
     {
@@ -6078,8 +5917,7 @@ public:
     }
     HRESULT WINAPI CreateOrConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         size_t bytes = 0;
         if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes) || !arr || !tt_mem_readable(arr, bytes))))
@@ -6095,10 +5933,7 @@ public:
         }
         auto *cp = reinterpret_cast<IUIAutomationCondition_ *const *>(tb.data());
         for (size_t i = 0; i < n; ++i) if (cp[i] && !tt_probe_com_iface(cp[i], 3, true)) return E_INVALIDARG;
-        IUIAutomationCondition_ *res = new (std::nothrow) ComOrCondition(std::move(tb));
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, new (std::nothrow) ComOrCondition(std::move(tb)));
     }
     static void drop_event_subs(std::vector<UiaEventSub *> *v)
     {
@@ -6183,22 +6018,19 @@ public:
     }
     HRESULT WINAPI CreateNotCondition(IUIAutomationCondition_ *c, IUIAutomationCondition_ **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!c) return E_POINTER;
         if (!tt_probe_com_iface(c, 3, true)) return E_INVALIDARG;
         IUIAutomationCondition_ *q = nullptr;
         HRESULT hr = uia_qi_local(c, IID_IUIAutomationCondition_, &q);
         if (hr != S_OK || !tt_probe_com_iface(q, 3, true)) return E_FAIL;
         tt::UnwindUndo q_u(q, uia_unwind_release);
-        IUIAutomationCondition_ *res = new (std::nothrow) ComNotCondition(q);
+        auto *res = new (std::nothrow) ComNotCondition(q);
         tt::UnwindUndo res_u(res, uia_unwind_release);
         q_u.end();
         { tt::AppCall app; q->Release(); }
         res_u.end();
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(out, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, res);
     }
     HRESULT WINAPI AddAutomationEventHandler(int eventId, IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationEventHandler_ *handler) override
     {
@@ -6431,8 +6263,7 @@ public:
     }
     HRESULT WINAPI IntNativeArrayToSafeArray(int *arr, int cnt, SAFEARRAY **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         size_t bytes = 0;
         if (cnt < 0 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !arr || !tt_mem_readable(arr, bytes))))
@@ -6445,8 +6276,7 @@ public:
     HRESULT WINAPI IntSafeArrayToNativeArray(SAFEARRAY *sa, int **arr, int *cnt) override
     {
         if (!arr || !cnt || !tt_mem_writable(arr, sizeof *arr) || !tt_mem_writable(cnt, sizeof *cnt)) return E_POINTER;
-        *arr = nullptr;
-        *cnt = 0;
+        if (!probe_out_ptr(arr) || !uia_poke(cnt, (int)0)) return E_POINTER;
         if (!sa) return S_OK;
         size_t n = 0, bytes = 0;
         if (!sa_validate_1d(sa, sizeof(int), VT_I4, false, &n, &bytes) || n > (size_t)INT_MAX)
@@ -6461,10 +6291,8 @@ public:
         if (!buf) { sa_unaccess(sa); return E_OUTOFMEMORY; }
         memcpy(buf, data, bytes);
         sa_unaccess(sa);
-        int n_int = (int)n;
-        if (!tt_poke_copy(cnt, &n_int, sizeof(n_int)) || !tt_poke_copy(arr, &buf, sizeof(buf))) {
-            int zero = 0;
-            tt_poke_copy(cnt, &zero, sizeof(zero));
+        if (!uia_poke(cnt, (int)n) || !uia_poke(arr, buf)) {
+            uia_poke(cnt, (int)0);
             tt_CoTaskMemFree(buf);
             return E_POINTER;
         }
@@ -6472,12 +6300,13 @@ public:
     }
     HRESULT WINAPI RectToVariant(RECT rc, VARIANT *v) override
     {
-        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
-        tt_VariantInit(v);
+        if (!v || !tt_poke_zero(v, sizeof *v)) return E_POINTER;
         SAFEARRAY *sa = make_rect_safearray(rc);
         if (!sa) return E_OUTOFMEMORY;
-        v->vt = (VARTYPE)(VT_ARRAY | VT_R8);
-        v->parray = sa;
+        VARIANT out = {};
+        out.vt = (VARTYPE)(VT_ARRAY | VT_R8);
+        out.parray = sa;
+        if (!tt_poke_copy(v, &out, sizeof out)) { sa_destroy(sa); return E_POINTER; }
         return S_OK;
     }
     HRESULT WINAPI VariantToRect(VARIANT v, RECT *rc) override
@@ -6494,14 +6323,12 @@ public:
         }
         RECT out = { clamp_coord_long(d[0]), clamp_coord_long(d[1]), clamp_coord_long(d[0] + d[2]), clamp_coord_long(d[1] + d[3]) };
         sa_unaccess(v.parray);
-        memcpy(rc, &out, sizeof out);
-        return S_OK;
+        return tt_poke_copy(rc, &out, sizeof out) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI SafeArrayToRectNativeArray(SAFEARRAY *sa, RECT **arr, int *cnt) override
     {
         if (!arr || !cnt || !tt_mem_writable(arr, sizeof *arr) || !tt_mem_writable(cnt, sizeof *cnt)) return E_POINTER;
-        *arr = nullptr;
-        *cnt = 0;
+        if (!probe_out_ptr(arr) || !uia_poke(cnt, (int)0)) return E_POINTER;
         if (!sa) return S_OK;
         size_t n = 0, bytes = 0;
         if (!sa_validate_1d(sa, sizeof(double), VT_R8, false, &n, &bytes))
@@ -6526,9 +6353,8 @@ public:
             buf[i].bottom = clamp_coord_long(d[i * 4 + 1] + d[i * 4 + 3]);
         }
         sa_unaccess(sa);
-        int out_cnt = (int)rcnt;
-        if (!tt_poke_copy(cnt, &out_cnt, sizeof(out_cnt)) ||
-            !tt_poke_copy(arr, &buf, sizeof(buf))) {
+        if (!uia_poke(cnt, (int)rcnt) || !uia_poke(arr, buf)) {
+            uia_poke(cnt, (int)0);
             tt_CoTaskMemFree(buf);
             return E_POINTER;
         }
@@ -6536,8 +6362,7 @@ public:
     }
     HRESULT WINAPI CreateProxyFactoryEntry(IUnknown *factory, IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_POINTER;
         if (!factory) return E_POINTER;
         if (!tt_probe_com_iface(factory, 3, true)) return E_INVALIDARG;
         IUIAutomationProxyFactory_ *pf = nullptr;
@@ -6550,28 +6375,22 @@ public:
         pf_u.end();
         { tt::AppCall app; pf->Release(); }
         e_u.end();
-        if (!e) return E_OUTOFMEMORY;
-        IUnknown *res = static_cast<IUnknown *>(e);
-        if (!uia_poke(out, res)) { e->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(out, e);
     }
     HRESULT WINAPI get_ProxyFactoryMapping(IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt::com_clear(out)) return E_POINTER;
         pthread_mutex_lock(&map_mu_);
         if (!proxy_map_) proxy_map_ = new (std::nothrow) ComProxyFactoryMapping();
         ComProxyFactoryMapping *m = proxy_map_;
         pthread_mutex_unlock(&map_mu_);
         if (!m) return E_OUTOFMEMORY;
         /* proxy_map_ stays alive for the lifetime of this CUIAutomationImpl */
-        m->AddRef();
-        *out = static_cast<IUnknown *>(m);
-        return S_OK;
+        return tt::com_publish(out, static_cast<IUnknown *>(m), m);
     }
     HRESULT WINAPI GetPropertyProgrammaticName(int prop, BSTR *name) override
     {
-        if (!name || !tt_mem_writable(name, sizeof *name)) return E_POINTER;
+        if (!tt::com_clear(name)) return E_POINTER;
         const char16_t *s = nullptr;
         switch (prop) {
         case PROP_RuntimeId: s = u"RuntimeId"; break;
@@ -6584,7 +6403,7 @@ public:
         case PROP_IsEnabled: s = u"IsEnabled"; break;
         case PROP_NativeWindowHandle: s = u"NativeWindowHandle"; break;
         case PROP_FrameworkId: s = u"FrameworkId"; break;
-        default: *name = nullptr; return E_INVALIDARG;
+        default: return E_INVALIDARG;
         }
         BSTR b = bstr_lit(s);
         if (!b) return E_OUTOFMEMORY;
@@ -6593,7 +6412,7 @@ public:
     }
     HRESULT WINAPI GetPatternProgrammaticName(int pat, BSTR *name) override
     {
-        if (!name || !tt_mem_writable(name, sizeof *name)) return E_POINTER;
+        if (!tt::com_clear(name)) return E_POINTER;
         const char16_t *s = nullptr;
         switch (pat) {
         case 10000: s = u"InvokePattern"; break;
@@ -6630,7 +6449,7 @@ public:
         case 10031: s = u"DropTargetPattern"; break;
         case 10032: s = u"TextEditPattern"; break;
         case 10033: s = u"CustomNavigationPattern"; break;
-        default: *name = nullptr; return E_INVALIDARG;
+        default: return E_INVALIDARG;
         }
         BSTR b = bstr_lit(s);
         if (!b) return E_OUTOFMEMORY;
@@ -6640,8 +6459,7 @@ public:
     HRESULT WINAPI PollForPotentialSupportedPatterns(IUIAutomationElement_ *, SAFEARRAY **ids, SAFEARRAY **names) override
     {
         if (!ids || !names || !tt_mem_writable(ids, sizeof *ids) || !tt_mem_writable(names, sizeof *names)) return E_POINTER;
-        *ids = nullptr;
-        *names = nullptr;
+        if (!probe_out_ptr(ids) || !probe_out_ptr(names)) return E_POINTER;
         SAFEARRAY *s_ids = sa_create_vec(VT_I4, 0, 0);
         SAFEARRAY *s_names = sa_create_vec(VT_BSTR, 0, 0);
         if (!s_ids || !s_names) {
@@ -6649,38 +6467,28 @@ public:
             if (s_names) sa_destroy(s_names);
             return E_OUTOFMEMORY;
         }
-        *ids = s_ids;
-        *names = s_names;
+        if (!uia_poke(ids, s_ids) || !uia_poke(names, s_names)) {
+            tt::com_clear(ids);
+            sa_destroy(s_ids);
+            sa_destroy(s_names);
+            return E_POINTER;
+        }
         return S_OK;
     }
-    HRESULT WINAPI PollForPotentialSupportedProperties(IUIAutomationElement_ *, SAFEARRAY **ids, SAFEARRAY **names) override
+    HRESULT WINAPI PollForPotentialSupportedProperties(IUIAutomationElement_ *el, SAFEARRAY **ids, SAFEARRAY **names) override
     {
-        if (!ids || !names || !tt_mem_writable(ids, sizeof *ids) || !tt_mem_writable(names, sizeof *names)) return E_POINTER;
-        *ids = nullptr;
-        *names = nullptr;
-        SAFEARRAY *s_ids = sa_create_vec(VT_I4, 0, 0);
-        SAFEARRAY *s_names = sa_create_vec(VT_BSTR, 0, 0);
-        if (!s_ids || !s_names) {
-            if (s_ids) sa_destroy(s_ids);
-            if (s_names) sa_destroy(s_names);
-            return E_OUTOFMEMORY;
-        }
-        *ids = s_ids;
-        *names = s_names;
-        return S_OK;
+        return PollForPotentialSupportedPatterns(el, ids, names);
     }
     HRESULT WINAPI CheckNotSupported(VARIANT v, BOOL *isNotSup) override
     {
-        if (!isNotSup || !tt_mem_writable(isNotSup, sizeof *isNotSup)) return E_POINTER;
-        *isNotSup = (v.vt == VT_UNKNOWN && v.punkVal == static_cast<tt::IUnknown *>(&g_uia_not_supported)) ? TRUE : FALSE;
-        return S_OK;
+        BOOL res = (v.vt == VT_UNKNOWN && v.punkVal == static_cast<tt::IUnknown *>(&g_uia_not_supported)) ? TRUE : FALSE;
+        return uia_poke(isNotSup, res) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_ReservedNotSupportedValue(IUnknown **out) override { return tt_UiaGetReservedNotSupportedValue((void **)out); }
     HRESULT WINAPI get_ReservedMixedAttributeValue(IUnknown **out) override { return tt_UiaGetReservedMixedAttributeValue((void **)out); }
     HRESULT WINAPI ElementFromIAccessible(IAccessible_uia_ *acc, int childId, IUIAutomationElement_ **el) override
     {
-        if (!el || !tt_mem_writable(el, sizeof *el)) return E_POINTER;
-        *el = nullptr;
+        if (!tt::com_clear(el)) return E_POINTER;
         IRawElementProviderSimple_ *prov = nullptr;
         HRESULT hr = tt_UiaProviderFromIAccessible(acc, childId, UIA_PFIA_DEFAULT_, &prov);
         if (hr < 0 || !prov) return hr < 0 ? hr : E_FAIL;
@@ -6690,9 +6498,7 @@ public:
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
         IUIAutomationElement_ *res = make_com_element_from_node(hn, is_v8_);
         tt_UiaNodeRelease(hn);
-        if (!res) return E_OUTOFMEMORY;
-        if (!uia_poke(el, res)) { res->Release(); return E_POINTER; }
-        return S_OK;
+        return tt::com_publish_owned(el, res);
     }
     HRESULT WINAPI ElementFromIAccessibleBuildCache(IAccessible_uia_ *acc, int childId, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **el) override
     {
@@ -6701,9 +6507,7 @@ public:
     /* IUIAutomation2 methods */
     HRESULT WINAPI get_AutoSetFocus(BOOL *autoSetFocus) override
     {
-        if (!autoSetFocus || !tt_mem_writable(autoSetFocus, sizeof *autoSetFocus)) return E_POINTER;
-        *autoSetFocus = __atomic_load_n(&auto_set_focus_, __ATOMIC_ACQUIRE);
-        return S_OK;
+        return uia_poke(autoSetFocus, __atomic_load_n(&auto_set_focus_, __ATOMIC_ACQUIRE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_AutoSetFocus(BOOL autoSetFocus) override
     {
@@ -6712,9 +6516,7 @@ public:
     }
     HRESULT WINAPI get_ConnectionTimeout(DWORD *timeout) override
     {
-        if (!timeout || !tt_mem_writable(timeout, sizeof *timeout)) return E_POINTER;
-        *timeout = __atomic_load_n(&conn_timeout_, __ATOMIC_ACQUIRE);
-        return S_OK;
+        return uia_poke(timeout, __atomic_load_n(&conn_timeout_, __ATOMIC_ACQUIRE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_ConnectionTimeout(DWORD timeout) override
     {
@@ -6723,9 +6525,7 @@ public:
     }
     HRESULT WINAPI get_TransactionTimeout(DWORD *timeout) override
     {
-        if (!timeout || !tt_mem_writable(timeout, sizeof *timeout)) return E_POINTER;
-        *timeout = __atomic_load_n(&tx_timeout_, __ATOMIC_ACQUIRE);
-        return S_OK;
+        return uia_poke(timeout, __atomic_load_n(&tx_timeout_, __ATOMIC_ACQUIRE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_TransactionTimeout(DWORD timeout) override
     {
@@ -6896,14 +6696,8 @@ public:
     /* IUIAutomation6 methods */
     HRESULT WINAPI CreateEventHandlerGroup(IUIAutomationEventHandlerGroup_ **group) override
     {
-        if (!group || !tt_poke(group, (IUIAutomationEventHandlerGroup_ *)nullptr)) return E_POINTER;
-        auto *obj = ComEventHandlerGroup::create();
-        if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke(group, static_cast<IUIAutomationEventHandlerGroup_ *>(obj))) {
-            obj->Release();
-            return E_POINTER;
-        }
-        return S_OK;
+        if (!group || !tt::com_clear(group)) return E_POINTER;
+        return tt::com_publish_owned(group, ComEventHandlerGroup::create());
     }
     HRESULT WINAPI AddEventHandlerGroup(IUIAutomationElement_ *el, IUIAutomationEventHandlerGroup_ *group) override
     {
@@ -6957,9 +6751,7 @@ public:
     }
     HRESULT WINAPI get_ConnectionRecoveryBehavior(int *opt) override
     {
-        if (!opt || !tt_mem_writable(opt, sizeof *opt)) return E_POINTER;
-        *opt = __atomic_load_n(&conn_recovery_, __ATOMIC_ACQUIRE);
-        return S_OK;
+        return uia_poke(opt, __atomic_load_n(&conn_recovery_, __ATOMIC_ACQUIRE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_ConnectionRecoveryBehavior(int opt) override
     {
@@ -6969,9 +6761,7 @@ public:
     }
     HRESULT WINAPI get_CoalesceEvents(int *opt) override
     {
-        if (!opt || !tt_mem_writable(opt, sizeof *opt)) return E_POINTER;
-        *opt = __atomic_load_n(&coalesce_events_, __ATOMIC_ACQUIRE);
-        return S_OK;
+        return uia_poke(opt, __atomic_load_n(&coalesce_events_, __ATOMIC_ACQUIRE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_CoalesceEvents(int opt) override
     {
@@ -7043,8 +6833,7 @@ static void uia_ensure_mta(void)
 
 HRESULT create_uiautomation(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     CUIAutomationImpl *obj = new (std::nothrow) CUIAutomationImpl(false);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(iid, out);
@@ -7055,8 +6844,7 @@ HRESULT create_uiautomation(const GUID &iid, void **out)
 
 HRESULT create_uiautomation8(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     CUIAutomationImpl *obj = new (std::nothrow) CUIAutomationImpl(true);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(iid, out);
@@ -7076,8 +6864,7 @@ public:
     }
     HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
+        if (!probe_out_ptr(out)) return E_POINTER;
         if (outer) return CLASS_E_NOAGGREGATION;
         return is_v8_ ? create_uiautomation8(iid, out) : create_uiautomation(iid, out);
     }
@@ -7128,16 +6915,12 @@ static WINAPI int tt_UiaLookupId(int type, const GUID *guid)
 
 static WINAPI HRESULT tt_UiaGetReservedMixedAttributeValue(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = static_cast<tt::IUnknown *>(&g_uia_mixed);
-    return S_OK;
+    return uia_poke(out, static_cast<void *>(static_cast<tt::IUnknown *>(&g_uia_mixed))) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_UiaGetReservedNotSupportedValue(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
-    *out = static_cast<tt::IUnknown *>(&g_uia_not_supported);
-    return S_OK;
+    return uia_poke(out, static_cast<void *>(static_cast<tt::IUnknown *>(&g_uia_not_supported))) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, LPARAM lParam, IRawElementProviderSimple_ *elprov)
@@ -7191,27 +6974,19 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
 static WINAPI HRESULT tt_UiaHostProviderFromHwnd(HWND hwnd, IRawElementProviderSimple_ **elprov)
 {
     tt_set_last_error(0);
-    if (!elprov || !tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
-    *elprov = nullptr;
+    if (!tt::com_clear(elprov)) return E_INVALIDARG;
     if (!hwnd) return E_INVALIDARG;
     if (!is_valid_hwnd(hwnd)) return (HRESULT)0x80040201u /* UIA_E_ELEMENTNOTAVAILABLE */;
-    IRawElementProviderSimple_ *prov = new (std::nothrow) UiaHwndHostProvider(hwnd);
-    if (!prov) return E_OUTOFMEMORY;
-    if (!uia_poke(elprov, prov)) { prov->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(elprov, new (std::nothrow) UiaHwndHostProvider(hwnd));
 }
 
 static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG child_id, DWORD flags, IRawElementProviderSimple_ **elprov)
 {
     if (!elprov) return E_POINTER;
-    if (!tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
-    *elprov = nullptr;
+    if (!tt::com_clear(elprov)) return E_INVALIDARG;
     if (!tt_probe_com_iface(acc, 28, true)) return E_INVALIDARG;
     if (flags != UIA_PFIA_DEFAULT_ && flags != UIA_PFIA_UNWRAP_BRIDGE_) return E_INVALIDARG;
-    IRawElementProviderSimple_ *prov = new (std::nothrow) UiaIAccessibleProvider(acc, child_id);
-    if (!prov) return E_OUTOFMEMORY;
-    if (!uia_poke(elprov, prov)) { prov->Release(); return E_POINTER; }
-    return S_OK;
+    return tt::com_publish_owned(elprov, new (std::nothrow) UiaIAccessibleProvider(acc, child_id));
 }
 
 static WINAPI BOOL tt_UiaHasServerSideProvider(HWND hwnd)
@@ -7231,8 +7006,7 @@ static WINAPI BOOL tt_UiaHasServerSideProvider(HWND hwnd)
 
 static WINAPI HRESULT tt_UiaNodeFromProvider(IRawElementProviderSimple_ *elprov, void **huianode)
 {
-    if (!huianode || !tt_mem_writable(huianode, sizeof *huianode)) return E_INVALIDARG;
-    *huianode = nullptr;
+    if (!tt::com_clear(huianode)) return E_INVALIDARG;
     if (!tt_probe_com_iface(elprov, 7, true)) return E_INVALIDARG;
 
     /* Real Windows requires a successful get_ProviderOptions before creating a node (uiautomation.c:6508) */
@@ -7281,8 +7055,7 @@ static WINAPI HRESULT tt_UiaNodeFromProvider(IRawElementProviderSimple_ *elprov,
 
 static WINAPI HRESULT tt_UiaNodeFromHandle(HWND hwnd, void **huianode)
 {
-    if (!huianode || !tt_mem_writable(huianode, sizeof *huianode)) return E_INVALIDARG;
-    *huianode = nullptr;
+    if (!tt::com_clear(huianode)) return E_INVALIDARG;
     if (!hwnd) return E_INVALIDARG;
     if (!is_valid_hwnd(hwnd)) return (HRESULT)0x80040201u /* UIA_E_ELEMENTNOTAVAILABLE */;
 
@@ -7324,8 +7097,7 @@ static WINAPI HRESULT tt_UiaNodeFromHandle(HWND hwnd, void **huianode)
 
 static WINAPI HRESULT tt_UiaGetRootNode(void **huianode)
 {
-    if (!huianode || !tt_mem_writable(huianode, sizeof *huianode)) return E_INVALIDARG;
-    *huianode = nullptr;
+    if (!tt::com_clear(huianode)) return E_INVALIDARG;
     HWND desk = get_desktop_hwnd();
     if (!desk) return E_FAIL;
     return tt_UiaNodeFromHandle(desk, huianode);
@@ -7366,12 +7138,9 @@ static WINAPI BOOL tt_UiaNodeRelease(void *huianode)
 
 static WINAPI HRESULT tt_UiaHUiaNodeFromVariant(VARIANT *in_val, void **huianode)
 {
-    if (!in_val || !huianode || !tt_mem_readable(in_val, sizeof *in_val) || !tt_mem_writable(huianode, sizeof *huianode))
-        return E_INVALIDARG;
-    *huianode = nullptr;
-
     VARIANT v = {};
-    memcpy(&v, in_val, sizeof v);
+    if (!in_val || !tt_peek_copy(&v, in_val, sizeof v) || !tt::com_clear(huianode))
+        return E_INVALIDARG;
     constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
     if (v.vt != VT_UNKNOWN && v.vt != ptr_vt) return E_INVALIDARG;
 
@@ -7407,10 +7176,7 @@ static WINAPI HRESULT tt_UiaHUiaNodeFromVariant(VARIANT *in_val, void **huianode
 
 static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIANT *out_val)
 {
-    if (!out_val || !tt_mem_writable(out_val, sizeof *out_val)) return E_INVALIDARG;
-    VARIANT empty = {};
-    tt_VariantInit(&empty);
-    memcpy(out_val, &empty, sizeof empty);
+    if (!out_val || !tt_poke_zero(out_val, sizeof *out_val)) return E_INVALIDARG;
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
@@ -7596,8 +7362,7 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
 
 static WINAPI HRESULT tt_UiaGetRuntimeId(void *huianode, SAFEARRAY **runtime_id)
 {
-    if (!runtime_id || !tt_mem_writable(runtime_id, sizeof *runtime_id)) return E_INVALIDARG;
-    *runtime_id = nullptr;
+    if (!tt::com_clear(runtime_id)) return E_INVALIDARG;
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
@@ -7652,12 +7417,9 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
 {
     if (!huianode || !cache_req || !out_req || !tree_struct ||
         !tt_mem_readable(cache_req, sizeof *cache_req) ||
-        !tt_mem_writable(out_req, sizeof *out_req) ||
-        !tt_mem_writable(tree_struct, sizeof *tree_struct))
+        !tt::com_clear(out_req) ||
+        !tt::com_clear(tree_struct))
         return E_INVALIDARG;
-
-    *out_req = nullptr;
-    *tree_struct = nullptr;
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
@@ -7738,8 +7500,7 @@ static WINAPI HRESULT tt_UiaNavigate(void *huianode, int dir, UiaCondition_ *nav
         return E_INVALIDARG;
     if (dir < Nav_Parent || dir > Nav_LastChild) return E_INVALIDARG;
 
-    *out_req = nullptr;
-    *tree_struct = nullptr;
+    if (!tt::com_clear(out_req) || !tt::com_clear(tree_struct)) return E_INVALIDARG;
 
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
@@ -8106,15 +7867,15 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
 
 static WINAPI HRESULT tt_UiaNodeFromFocus(UiaCacheRequest_ *cache_req, SAFEARRAY **out_req, BSTR *tree_struct)
 {
+    UiaCacheRequest_ cr = {};
     if (!cache_req || !out_req || !tree_struct ||
-        !tt_mem_readable(cache_req, sizeof *cache_req) ||
+        !tt_peek_copy(&cr, cache_req, sizeof cr) ||
         !tt_mem_writable(out_req, sizeof *out_req) || !tt_mem_writable(tree_struct, sizeof *tree_struct))
         return E_INVALIDARG;
+    if (!probe_out_ptr(out_req) || !probe_out_ptr(tree_struct))
+        return E_INVALIDARG;
 
-    *out_req = nullptr;
-    *tree_struct = nullptr;
-
-    if (cache_req->Scope == 0 || (cache_req->Scope & ~0x1F) != 0) {
+    if (cr.Scope == 0 || (cr.Scope & ~0x1F) != 0) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
@@ -8122,7 +7883,9 @@ static WINAPI HRESULT tt_UiaNodeFromFocus(UiaCacheRequest_ *cache_req, SAFEARRAY
     HWND fh = get_focus_hwnd();
     if (!fh) fh = get_desktop_hwnd();
     if (!fh) {
-        *tree_struct = bstr_lit(u"");
+        BSTR empty_ts = bstr_lit(u"");
+        if (!empty_ts) return E_OUTOFMEMORY;
+        if (!uia_poke(tree_struct, empty_ts)) { tt_SysFreeString(empty_ts); return E_POINTER; }
         return S_OK;
     }
     void *hn = nullptr;
@@ -8229,9 +7992,7 @@ static WINAPI void tt_UiaRegisterProviderCallback(UiaProviderCallback_ pCallback
 static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallback_ callback, int scope,
                                      int *prop_ids, int prop_ids_count, UiaCacheRequest_ *cache_req, void **huiaevent)
 {
-    void *nullp = nullptr;
-    if (!huiaevent || !tt_mem_writable(huiaevent, sizeof *huiaevent) ||
-        !tt_poke_copy(huiaevent, &nullp, sizeof nullp))
+    if (!tt::com_clear(huiaevent))
         return E_INVALIDARG;
     if (!huianode || !callback || !tt_code_callable((const void *)callback) || !cache_req || !tt_mem_readable(cache_req, sizeof *cache_req))
         return E_INVALIDARG;
@@ -8316,8 +8077,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
     pthread_mutex_unlock(&g_uia_lock);
     sub_undo.end();
 
-    void *out_h = (void *)h;
-    if (!tt_poke_copy(huiaevent, &out_h, sizeof out_h)) {
+    if (!uia_poke(huiaevent, (void *)h)) {
         UiaEventSub *owned = nullptr;
         pthread_mutex_lock(&g_uia_lock);
         auto it = g_events.find(h);
@@ -8582,13 +8342,12 @@ public:
         delete self;
         if (old) tt::com_release_safe(old);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
-        *out = nullptr;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (g == IID_IUnknown) return tt::com_publish(out, static_cast<tt::IUnknown *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -8633,13 +8392,12 @@ public:
         delete self;
         if (old) tt::com_release_safe(old);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
-        *out = nullptr;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (g == IID_IUnknown) return tt::com_publish(out, static_cast<tt::IUnknown *>(this), this);
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -8690,8 +8448,7 @@ void release_textrange(UiaTextRangeObj *r)
 
 static WINAPI BOOL tt_UiaGetErrorDescription(BSTR *pDescription)
 {
-    if (!pDescription || !tt_mem_writable(pDescription, sizeof(*pDescription))) return FALSE;
-    *pDescription = nullptr;
+    if (!tt::com_clear(pDescription)) return FALSE;
     return FALSE;
 }
 
@@ -8699,8 +8456,7 @@ static WINAPI BOOL tt_UiaPatternRelease(void *hobj);
 
 static WINAPI HRESULT tt_UiaGetPatternProvider(void *huianode, int pattern_id, void **phobj)
 {
-    if (!phobj || !tt_mem_writable(phobj, sizeof(*phobj))) return E_INVALIDARG;
-    *phobj = nullptr;
+    if (!tt::com_clear(phobj)) return E_INVALIDARG;
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
     IRawElementProviderSimple_ *prov = nullptr;
@@ -8785,11 +8541,9 @@ static WINAPI BOOL tt_UiaTextRangeRelease(void *hobj)
 
 static WINAPI HRESULT tt_UiaHPatternObjectFromVariant(VARIANT *in_val, void **hobj)
 {
-    if (!in_val || !hobj || !tt_mem_readable(in_val, sizeof(*in_val)) || !tt_mem_writable(hobj, sizeof(*hobj)))
-        return E_INVALIDARG;
-    *hobj = nullptr;
     VARIANT v = {};
-    memcpy(&v, in_val, sizeof(v));
+    if (!in_val || !tt_peek_copy(&v, in_val, sizeof(v)) || !tt::com_clear(hobj))
+        return E_INVALIDARG;
     constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
     if (v.vt != VT_UNKNOWN && v.vt != ptr_vt) return E_INVALIDARG;
     void *raw = (v.vt == VT_UNKNOWN) ? (void *)v.punkVal
@@ -8797,17 +8551,14 @@ static WINAPI HRESULT tt_UiaHPatternObjectFromVariant(VARIANT *in_val, void **ho
     if (!raw) return S_OK;
     UiaPatternObj *p = acquire_pattern(raw);
     if (!p) return E_INVALIDARG;
-    *hobj = static_cast<void *>(p);
-    return S_OK;
+    return tt::com_publish_owned(hobj, p);
 }
 
 static WINAPI HRESULT tt_UiaHTextRangeFromVariant(VARIANT *in_val, void **hobj)
 {
-    if (!in_val || !hobj || !tt_mem_readable(in_val, sizeof(*in_val)) || !tt_mem_writable(hobj, sizeof(*hobj)))
-        return E_INVALIDARG;
-    *hobj = nullptr;
     VARIANT v = {};
-    memcpy(&v, in_val, sizeof(v));
+    if (!in_val || !tt_peek_copy(&v, in_val, sizeof(v)) || !tt::com_clear(hobj))
+        return E_INVALIDARG;
     constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
     if (v.vt != VT_UNKNOWN && v.vt != ptr_vt) return E_INVALIDARG;
     void *raw = (v.vt == VT_UNKNOWN) ? (void *)v.punkVal
@@ -8815,8 +8566,7 @@ static WINAPI HRESULT tt_UiaHTextRangeFromVariant(VARIANT *in_val, void **hobj)
     if (!raw) return S_OK;
     UiaTextRangeObj *r = acquire_textrange(raw);
     if (!r) return E_INVALIDARG;
-    *hobj = static_cast<void *>(r);
-    return S_OK;
+    return tt::com_publish_owned(hobj, r);
 }
 
 static WINAPI HRESULT tt_UiaSetFocus(void *huianode)
@@ -8861,13 +8611,11 @@ static WINAPI HRESULT tt_UiaSetFocus(void *huianode)
 static WINAPI HRESULT tt_UiaNodeFromPoint(double x, double y, UiaCacheRequest_ *cache_req,
                                           SAFEARRAY **out_req, BSTR *tree_struct)
 {
-    if (out_req && tt_mem_writable(out_req, sizeof(*out_req))) *out_req = nullptr;
-    if (tree_struct && tt_mem_writable(tree_struct, sizeof(*tree_struct))) *tree_struct = nullptr;
+    bool ok_req = tt::com_clear(out_req);
+    bool ok_ts = tt::com_clear(tree_struct);
     if (!isfinite(x) || !isfinite(y) ||
-        !cache_req || !out_req || !tree_struct ||
-        !tt_mem_readable(cache_req, sizeof(*cache_req)) ||
-        !tt_mem_writable(out_req, sizeof(*out_req)) ||
-        !tt_mem_writable(tree_struct, sizeof(*tree_struct)))
+        !cache_req || !ok_req || !ok_ts ||
+        !tt_mem_readable(cache_req, sizeof(*cache_req)))
         return E_INVALIDARG;
     typedef HWND (WINAPI *wfp_t)(POINT);
     static void *s_;
@@ -8967,8 +8715,7 @@ class UiaProviderIAccessible final : public IAccessible_uia_ {
     }
     HRESULT get_bstr_prop(int prop_id, int fallback_id, BSTR *out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
-        *out = nullptr;
+        if (!tt::com_clear(out)) return E_INVALIDARG;
         UiaSelfPin<UiaProviderIAccessible> self_pin(this);
         VARIANT v;
         HRESULT hr = get_prop(prop_id, &v);
@@ -9007,17 +8754,15 @@ public:
         delete self;
         if (pr) tt::com_release_safe(pr);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        GUID g{};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
         static constexpr GUID kIidIDispatch = { 0x00020400, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
-        if (*piid == IID_IUnknown || *piid == kIidIDispatch || *piid == IID_IAccessible_) {
+        if (g == IID_IUnknown || g == kIidIDispatch || g == IID_IAccessible_) {
             AddRef();
-            *out = static_cast<IAccessible_uia_ *>(this);
-            return S_OK;
+            return tt_com_qi_publish_ref(out, static_cast<IAccessible_uia_ *>(this), static_cast<IAccessible_uia_ *>(this));
         }
         return E_NOINTERFACE;
     }
@@ -9030,13 +8775,11 @@ public:
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) override
     {
-        if (!pctinfo || !tt_mem_writable(pctinfo, sizeof(*pctinfo))) return E_POINTER;
-        *pctinfo = 0;
-        return S_OK;
+        return uia_poke(pctinfo, (UINT)0) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ppTInfo) override
     {
-        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo))) *ppTInfo = nullptr;
+        if (ppTInfo) tt::com_clear(ppTInfo);
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */; }
@@ -9044,9 +8787,7 @@ public:
 
     HRESULT WINAPI get_accParent(IDispatch **ppdispParent) override
     {
-        if (!ppdispParent || !tt_mem_writable(ppdispParent, sizeof(*ppdispParent))) return E_INVALIDARG;
-        IDispatch *null_disp = nullptr;
-        if (!uia_poke(ppdispParent, null_disp)) return E_INVALIDARG;
+        if (!ppdispParent || !tt::com_clear(ppdispParent)) return E_INVALIDARG;
         IRawElementProviderFragment_ *frag = nullptr;
         if (uia_qi_local(prov_, IID_IRawElementProviderFragment_, &frag) != S_OK || !frag) return S_FALSE;
         tt::UnwindUndo f_u(frag, uia_unwind_release);
@@ -9116,9 +8857,7 @@ public:
     }
     HRESULT WINAPI get_accChild(VARIANT varChild, IDispatch **ppdispChild) override
     {
-        if (!ppdispChild || !tt_mem_writable(ppdispChild, sizeof(*ppdispChild))) return E_INVALIDARG;
-        IDispatch *null_disp = nullptr;
-        if (!uia_poke(ppdispChild, null_disp)) return E_INVALIDARG;
+        if (!ppdispChild || !tt::com_clear(ppdispChild)) return E_INVALIDARG;
         if (is_self_child(varChild)) {
             IDispatch *self = static_cast<IDispatch *>(this);
             AddRef();
@@ -9194,32 +8933,28 @@ public:
     }
     HRESULT WINAPI get_accName(VARIANT varChild, BSTR *pszName) override
     {
-        if (!pszName || !tt_mem_writable(pszName, sizeof(*pszName))) return E_INVALIDARG;
-        *pszName = nullptr;
+        if (!pszName || !tt::com_clear(pszName)) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Name, PROP_Legacy_Name, pszName);
     }
     HRESULT WINAPI get_accValue(VARIANT varChild, BSTR *pszValue) override
     {
-        if (!pszValue || !tt_mem_writable(pszValue, sizeof(*pszValue))) return E_INVALIDARG;
-        *pszValue = nullptr;
+        if (!pszValue || !tt::com_clear(pszValue)) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Value_Value, PROP_Legacy_Value, pszValue);
     }
     HRESULT WINAPI get_accDescription(VARIANT varChild, BSTR *pszDescription) override
     {
-        if (!pszDescription || !tt_mem_writable(pszDescription, sizeof(*pszDescription))) return E_INVALIDARG;
-        *pszDescription = nullptr;
+        if (!pszDescription || !tt::com_clear(pszDescription)) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Legacy_Description, PROP_HelpText, pszDescription);
     }
     HRESULT WINAPI get_accRole(VARIANT varChild, VARIANT *pvarRole) override
     {
-        if (!pvarRole || !tt_mem_writable(pvarRole, sizeof(*pvarRole))) return E_INVALIDARG;
-        tt_VariantInit(pvarRole);
+        if (!pvarRole || !tt_poke_zero(pvarRole, sizeof(*pvarRole))) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         UiaSelfPin<UiaProviderIAccessible> self_pin(this);
@@ -9237,8 +8972,7 @@ public:
     }
     HRESULT WINAPI get_accState(VARIANT varChild, VARIANT *pvarState) override
     {
-        if (!pvarState || !tt_mem_writable(pvarState, sizeof(*pvarState))) return E_INVALIDARG;
-        tt_VariantInit(pvarState);
+        if (!pvarState || !tt_poke_zero(pvarState, sizeof(*pvarState))) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         UiaSelfPin<UiaProviderIAccessible> self_pin(this);
@@ -9262,8 +8996,7 @@ public:
     }
     HRESULT WINAPI get_accHelp(VARIANT varChild, BSTR *pszHelp) override
     {
-        if (!pszHelp || !tt_mem_writable(pszHelp, sizeof(*pszHelp))) return E_INVALIDARG;
-        *pszHelp = nullptr;
+        if (!pszHelp || !tt::com_clear(pszHelp)) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Legacy_Help, PROP_HelpText, pszHelp);
@@ -9271,22 +9004,20 @@ public:
     HRESULT WINAPI get_accHelpTopic(BSTR *pszHelpFile, VARIANT varChild, LONG *pidTopic) override
     {
         (void)varChild;
-        if (pszHelpFile && tt_mem_writable(pszHelpFile, sizeof(*pszHelpFile))) *pszHelpFile = nullptr;
-        if (pidTopic && tt_mem_writable(pidTopic, sizeof(*pidTopic))) *pidTopic = 0;
+        if (pszHelpFile) tt::com_clear(pszHelpFile);
+        if (pidTopic) uia_poke(pidTopic, (LONG)0);
         return S_FALSE;
     }
     HRESULT WINAPI get_accKeyboardShortcut(VARIANT varChild, BSTR *pszKeyboardShortcut) override
     {
-        if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof(*pszKeyboardShortcut))) return E_INVALIDARG;
-        *pszKeyboardShortcut = nullptr;
+        if (!pszKeyboardShortcut || !tt::com_clear(pszKeyboardShortcut)) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_AccessKey, PROP_AcceleratorKey, pszKeyboardShortcut);
     }
     HRESULT WINAPI get_accFocus(VARIANT *pvarChild) override
     {
-        if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
-        tt_VariantInit(pvarChild);
+        if (!pvarChild || !tt_poke_zero(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         VARIANT v;
         if (get_prop(PROP_HasKeyboardFocus, &v) == S_OK && v.vt == VT_BOOL && v.boolVal != 0) {
@@ -9301,14 +9032,12 @@ public:
     }
     HRESULT WINAPI get_accSelection(VARIANT *pvarChildren) override
     {
-        if (!pvarChildren || !tt_mem_writable(pvarChildren, sizeof(*pvarChildren))) return E_INVALIDARG;
-        tt_VariantInit(pvarChildren);
+        if (!pvarChildren || !tt_poke_zero(pvarChildren, sizeof(*pvarChildren))) return E_INVALIDARG;
         return S_FALSE;
     }
     HRESULT WINAPI get_accDefaultAction(VARIANT varChild, BSTR *pszDefaultAction) override
     {
-        if (!pszDefaultAction || !tt_mem_writable(pszDefaultAction, sizeof(*pszDefaultAction))) return E_INVALIDARG;
-        *pszDefaultAction = nullptr;
+        if (!pszDefaultAction || !tt::com_clear(pszDefaultAction)) return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         return get_bstr_prop(PROP_Legacy_DefaultAction, 0, pszDefaultAction);
@@ -9352,10 +9081,12 @@ public:
     HRESULT WINAPI accLocation(LONG *pxLeft, LONG *pyTop, LONG *pcxWidth, LONG *pcyHeight, VARIANT varChild) override
     {
         if (!pxLeft || !pyTop || !pcxWidth || !pcyHeight ||
-            !tt_mem_writable(pxLeft, sizeof(LONG)) || !tt_mem_writable(pyTop, sizeof(LONG)) ||
-            !tt_mem_writable(pcxWidth, sizeof(LONG)) || !tt_mem_writable(pcyHeight, sizeof(LONG)))
+            !tt_mem_writable(pxLeft, sizeof *pxLeft) || !tt_mem_writable(pyTop, sizeof *pyTop) ||
+            !tt_mem_writable(pcxWidth, sizeof *pcxWidth) || !tt_mem_writable(pcyHeight, sizeof *pcyHeight))
             return E_INVALIDARG;
-        *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
+        if (!uia_poke(pxLeft, (LONG)0) || !uia_poke(pyTop, (LONG)0) ||
+            !uia_poke(pcxWidth, (LONG)0) || !uia_poke(pcyHeight, (LONG)0))
+            return E_INVALIDARG;
         if (!is_self_child(varChild)) return E_INVALIDARG;
         if (!attached_) return UIA_E_ELEMENTNOTAVAILABLE_;
         IRawElementProviderFragment_ *frag = nullptr;
@@ -9381,17 +9112,16 @@ public:
     }
     HRESULT WINAPI accNavigate(LONG, VARIANT, VARIANT *pvarEndUpAt) override
     {
-        if (!pvarEndUpAt || !tt_mem_writable(pvarEndUpAt, sizeof(*pvarEndUpAt))) return E_INVALIDARG;
-        tt_VariantInit(pvarEndUpAt);
+        if (!pvarEndUpAt || !tt_poke_zero(pvarEndUpAt, sizeof(*pvarEndUpAt))) return E_INVALIDARG;
         return S_FALSE;
     }
-    HRESULT WINAPI accHitTest(LONG, LONG, VARIANT *pvarChild) override
+    HRESULT WINAPI TT_NOSP accHitTest(LONG, LONG, VARIANT *pvarChild) override
     {
-        if (!pvarChild || !tt_mem_writable(pvarChild, sizeof(*pvarChild))) return E_INVALIDARG;
-        tt_VariantInit(pvarChild);
-        pvarChild->vt = VT_I4;
-        pvarChild->lVal = 0;
-        return S_OK;
+        if (!pvarChild) return E_INVALIDARG;
+        VARIANT res = {};
+        res.vt = VT_I4;
+        res.lVal = 0;
+        return tt_poke_copy(pvarChild, &res, sizeof(res)) ? S_OK : E_INVALIDARG;
     }
     HRESULT WINAPI accDoDefaultAction(VARIANT varChild) override
     {
@@ -9460,10 +9190,10 @@ public:
 
 static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *prov, DWORD flags, IAccessible_uia_ **pacc, VARIANT *pvarChild)
 {
-    if (!pacc || !pvarChild || !tt_mem_writable(pacc, sizeof(*pacc)) || !tt_mem_writable(pvarChild, sizeof(*pvarChild)))
+    if (!pacc || !pvarChild || !tt_mem_writable(pacc, sizeof *pacc) || !tt_mem_writable(pvarChild, sizeof *pvarChild))
         return E_INVALIDARG;
-    *pacc = nullptr;
-    tt_VariantInit(pvarChild);
+    if (!probe_out_ptr(pacc) || !tt_poke_zero(pvarChild, sizeof(*pvarChild)))
+        return E_INVALIDARG;
     if (flags & ~1u /* UIA_IAFP_UNWRAP_BRIDGE */) return E_INVALIDARG;
     if (!tt_probe_com_iface(prov, 7, true)) return E_INVALIDARG;
 
@@ -9533,8 +9263,7 @@ static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *
 static WINAPI HRESULT tt_UiaProviderForNonClient(HWND hwnd, LONG idObject, LONG idChild, IRawElementProviderSimple_ **elprov)
 {
     (void)idObject; (void)idChild;
-    if (!elprov || !tt_mem_writable(elprov, sizeof(*elprov))) return E_INVALIDARG;
-    *elprov = nullptr;
+    if (!tt::com_clear(elprov)) return E_INVALIDARG;
     if (!is_valid_hwnd(hwnd)) return E_INVALIDARG;
     return tt_UiaHostProviderFromHwnd(hwnd, elprov);
 }
@@ -9604,7 +9333,7 @@ static HRESULT acquire_textrange_iface(void *hobj, size_t slot, ITextRangeProvid
 
 static HRESULT wrap_tr_handle(ITextRangeProvider_ *trp, void **out)
 {
-    if (!trp) { *out = nullptr; return S_OK; }
+    if (!trp) return tt::com_clear(out) ? S_OK : E_POINTER;
     auto *obj = UiaTextRangeObj::create(trp);
     if (!obj) { tt::com_release_safe(trp); return E_OUTOFMEMORY; }
     void *h = static_cast<void *>(obj);
@@ -9614,7 +9343,7 @@ static HRESULT wrap_tr_handle(ITextRangeProvider_ *trp, void **out)
 
 static HRESULT wrap_node_handle(IRawElementProviderSimple_ *raw, void **out)
 {
-    if (!raw) { *out = nullptr; return S_OK; }
+    if (!raw) return tt::com_clear(out) ? S_OK : E_POINTER;
     tt::UnwindUndo raw_u(raw, uia_unwind_release);
     HRESULT hr = tt_UiaNodeFromProvider(raw, out);
     raw_u.end();
@@ -9650,7 +9379,7 @@ static void uia_unwind_sa(void *p) { if (p) sa_destroy((SAFEARRAY *)p); }
 
 static HRESULT wrap_tr_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
 {
-    *out_sa = nullptr;
+    if (!tt::com_clear(out_sa)) { if (raw_sa) sa_destroy(raw_sa); return E_POINTER; }
     if (!raw_sa) return S_OK;
     size_t count = 0, bytes = 0;
     if (!sa_validate_1d(raw_sa, sizeof(void *), VT_UNKNOWN, true, 0, &count, &bytes) || count > UINT32_MAX) {
@@ -9696,13 +9425,13 @@ static HRESULT wrap_tr_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
     uia_unwind_sa_raw(raw_st);
     res_u.end();
     if (hr < 0) { sa_destroy(res); return hr; }
-    *out_sa = res;
+    if (!uia_poke(out_sa, res)) { sa_destroy(res); return E_POINTER; }
     return S_OK;
 }
 
 static HRESULT wrap_node_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
 {
-    *out_sa = nullptr;
+    if (!tt::com_clear(out_sa)) { if (raw_sa) sa_destroy(raw_sa); return E_POINTER; }
     if (!raw_sa) return S_OK;
     size_t count = 0, bytes = 0;
     if (!sa_validate_1d(raw_sa, sizeof(void *), VT_UNKNOWN, true, 0, &count, &bytes) || count > UINT32_MAX) {
@@ -9752,7 +9481,7 @@ static HRESULT wrap_node_safearray(SAFEARRAY *raw_sa, SAFEARRAY **out_sa)
     uia_unwind_sa_raw(raw_st);
     res_u.end();
     if (hr < 0) { sa_destroy(res); return hr; }
-    *out_sa = res;
+    if (!uia_poke(out_sa, res)) { sa_destroy(res); return E_POINTER; }
     return S_OK;
 }
 
@@ -9788,8 +9517,7 @@ static WINAPI HRESULT tt_ExpandCollapsePattern_Expand(void *hobj)
 }
 static WINAPI HRESULT tt_GridPattern_GetItem(void *hobj, int row, int col, void **pResult)
 {
-    if (!pResult || !tt_mem_writable(pResult, sizeof(*pResult))) return E_INVALIDARG;
-    *pResult = nullptr;
+    if (!tt::com_clear(pResult)) return E_INVALIDARG;
     IGridProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_IGridProvider_, 3, &p);
     if (hr < 0) return hr;
@@ -9814,8 +9542,7 @@ static WINAPI HRESULT tt_InvokePattern_Invoke(void *hobj)
 }
 static WINAPI HRESULT tt_ItemContainerPattern_FindItemByProperty(void *hobj, void *pStartAfter, int propId, VARIANT val, void **pFound)
 {
-    if (!pFound || !tt_mem_writable(pFound, sizeof(*pFound))) return E_INVALIDARG;
-    *pFound = nullptr;
+    if (!tt::com_clear(pFound)) return E_INVALIDARG;
     IRawElementProviderSimple_ *start_p = nullptr;
     HRESULT hr = unwrap_node_prov(pStartAfter, &start_p);
     if (hr < 0) return hr;
@@ -9845,8 +9572,7 @@ static WINAPI HRESULT tt_LegacyIAccessiblePattern_DoDefaultAction(void *hobj)
 }
 static WINAPI HRESULT tt_LegacyIAccessiblePattern_GetIAccessible(void *hobj, void **ppAccessible)
 {
-    if (!ppAccessible || !tt_mem_writable(ppAccessible, sizeof(*ppAccessible))) return E_INVALIDARG;
-    *ppAccessible = nullptr;
+    if (!tt::com_clear(ppAccessible)) return E_INVALIDARG;
     ILegacyIAccessibleProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_ILegacyIAccessibleProvider_, 6, &p);
     if (hr < 0) return hr;
@@ -9884,8 +9610,7 @@ static WINAPI HRESULT tt_LegacyIAccessiblePattern_SetValue(void *hobj, const WCH
 }
 static WINAPI HRESULT tt_MultipleViewPattern_GetViewName(void *hobj, int viewId, BSTR *ppStr)
 {
-    if (!ppStr || !tt_mem_writable(ppStr, sizeof(*ppStr))) return E_INVALIDARG;
-    *ppStr = nullptr;
+    if (!tt::com_clear(ppStr)) return E_INVALIDARG;
     IMultipleViewProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_IMultipleViewProvider_, 3, &p);
     if (hr < 0) return hr;
@@ -9996,8 +9721,7 @@ static WINAPI HRESULT tt_SynchronizedInputPattern_StartListening(void *hobj, int
 }
 static WINAPI HRESULT tt_TextPattern_GetSelection(void *hobj, SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 3, &p);
     if (hr < 0) return hr;
@@ -10012,8 +9736,7 @@ static WINAPI HRESULT tt_TextPattern_GetSelection(void *hobj, SAFEARRAY **pRetVa
 }
 static WINAPI HRESULT tt_TextPattern_GetVisibleRanges(void *hobj, SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 4, &p);
     if (hr < 0) return hr;
@@ -10028,8 +9751,7 @@ static WINAPI HRESULT tt_TextPattern_GetVisibleRanges(void *hobj, SAFEARRAY **pR
 }
 static WINAPI HRESULT tt_TextPattern_RangeFromChild(void *hobj, void *hnodeChild, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     if (!hnodeChild) return E_INVALIDARG;
     IRawElementProviderSimple_ *child_p = nullptr;
     HRESULT hr = unwrap_node_prov(hnodeChild, &child_p);
@@ -10050,8 +9772,7 @@ static WINAPI HRESULT tt_TextPattern_RangeFromChild(void *hobj, void *hnodeChild
 }
 static WINAPI HRESULT tt_TextPattern_RangeFromPoint(void *hobj, UiaPoint_ point, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 6, &p);
     if (hr < 0) return hr;
@@ -10066,8 +9787,7 @@ static WINAPI HRESULT tt_TextPattern_RangeFromPoint(void *hobj, UiaPoint_ point,
 }
 static WINAPI HRESULT tt_TextPattern_get_DocumentRange(void *hobj, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 7, &p);
     if (hr < 0) return hr;
@@ -10082,8 +9802,7 @@ static WINAPI HRESULT tt_TextPattern_get_DocumentRange(void *hobj, void **pRetVa
 }
 static WINAPI HRESULT tt_TextPattern_get_SupportedTextSelection(void *hobj, int *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = 0;
+    if (!uia_poke(pRetVal, (int)0)) return E_INVALIDARG;
     ITextProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_ITextProvider_, 8, &p);
     if (hr < 0) return hr;
@@ -10104,8 +9823,7 @@ static WINAPI HRESULT tt_TextRange_AddToSelection(void *hobj)
 }
 static WINAPI HRESULT tt_TextRange_Clone(void *hobj, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 3, &p);
     if (hr < 0) return hr;
@@ -10120,8 +9838,7 @@ static WINAPI HRESULT tt_TextRange_Clone(void *hobj, void **pRetVal)
 }
 static WINAPI HRESULT tt_TextRange_Compare(void *hobj, void *range, BOOL *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = FALSE;
+    if (!uia_poke(pRetVal, (BOOL)FALSE)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr, *other = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 4, &p);
     if (hr < 0) return hr;
@@ -10136,8 +9853,7 @@ static WINAPI HRESULT tt_TextRange_Compare(void *hobj, void *range, BOOL *pRetVa
 }
 static WINAPI HRESULT tt_TextRange_CompareEndpoints(void *hobj, int endpoint, void *targetRange, int targetEndpoint, int *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = 0;
+    if (!uia_poke(pRetVal, (int)0)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr, *other = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 5, &p);
     if (hr < 0) return hr;
@@ -10162,8 +9878,7 @@ static WINAPI HRESULT tt_TextRange_ExpandToEnclosingUnit(void *hobj, int unit)
 }
 static WINAPI HRESULT tt_TextRange_FindAttribute(void *hobj, int attrId, VARIANT val, BOOL backward, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 7, &p);
     if (hr < 0) return hr;
@@ -10178,8 +9893,7 @@ static WINAPI HRESULT tt_TextRange_FindAttribute(void *hobj, int attrId, VARIANT
 }
 static WINAPI HRESULT tt_TextRange_FindText(void *hobj, BSTR text, BOOL backward, BOOL ignoreCase, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 8, &p);
     if (hr < 0) return hr;
@@ -10194,8 +9908,7 @@ static WINAPI HRESULT tt_TextRange_FindText(void *hobj, BSTR text, BOOL backward
 }
 static WINAPI HRESULT tt_TextRange_GetAttributeValue(void *hobj, int attrId, VARIANT *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    tt_VariantInit(pRetVal);
+    if (!pRetVal || !tt_poke_zero(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 9, &p);
     if (hr < 0) return hr;
@@ -10206,8 +9919,7 @@ static WINAPI HRESULT tt_TextRange_GetAttributeValue(void *hobj, int attrId, VAR
 }
 static WINAPI HRESULT tt_TextRange_GetBoundingRectangles(void *hobj, SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 10, &p);
     if (hr < 0) return hr;
@@ -10218,8 +9930,7 @@ static WINAPI HRESULT tt_TextRange_GetBoundingRectangles(void *hobj, SAFEARRAY *
 }
 static WINAPI HRESULT tt_TextRange_GetChildren(void *hobj, SAFEARRAY **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 20, &p);
     if (hr < 0) return hr;
@@ -10234,8 +9945,7 @@ static WINAPI HRESULT tt_TextRange_GetChildren(void *hobj, SAFEARRAY **pRetVal)
 }
 static WINAPI HRESULT tt_TextRange_GetEnclosingElement(void *hobj, void **pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 11, &p);
     if (hr < 0) return hr;
@@ -10250,8 +9960,7 @@ static WINAPI HRESULT tt_TextRange_GetEnclosingElement(void *hobj, void **pRetVa
 }
 static WINAPI HRESULT tt_TextRange_GetText(void *hobj, int maxLength, BSTR *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = nullptr;
+    if (!tt::com_clear(pRetVal)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 12, &p);
     if (hr < 0) return hr;
@@ -10262,8 +9971,7 @@ static WINAPI HRESULT tt_TextRange_GetText(void *hobj, int maxLength, BSTR *pRet
 }
 static WINAPI HRESULT tt_TextRange_Move(void *hobj, int unit, int count, int *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = 0;
+    if (!uia_poke(pRetVal, (int)0)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 13, &p);
     if (hr < 0) return hr;
@@ -10288,8 +9996,7 @@ static WINAPI HRESULT tt_TextRange_MoveEndpointByRange(void *hobj, int endpoint,
 }
 static WINAPI HRESULT tt_TextRange_MoveEndpointByUnit(void *hobj, int endpoint, int unit, int count, int *pRetVal)
 {
-    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof(*pRetVal))) return E_INVALIDARG;
-    *pRetVal = 0;
+    if (!uia_poke(pRetVal, (int)0)) return E_INVALIDARG;
     ITextRangeProvider_ *p = nullptr;
     HRESULT hr = acquire_textrange_iface(hobj, 14, &p);
     if (hr < 0) return hr;
@@ -10412,8 +10119,7 @@ static WINAPI HRESULT tt_WindowPattern_SetWindowVisualState(void *hobj, int stat
 }
 static WINAPI HRESULT tt_WindowPattern_WaitForInputIdle(void *hobj, int milliseconds, BOOL *pResult)
 {
-    if (!pResult || !tt_mem_writable(pResult, sizeof(*pResult))) return E_INVALIDARG;
-    *pResult = FALSE;
+    if (!uia_poke(pResult, (BOOL)FALSE)) return E_INVALIDARG;
     IWindowProvider_ *p = nullptr;
     HRESULT hr = acquire_pattern_iface(hobj, IID_IWindowProvider_, 5, &p);
     if (hr < 0) return hr;
@@ -10427,13 +10133,10 @@ WINAPI HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, v
 
 static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
-    *ppv = nullptr;
-    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof *rclsid) || !tt_mem_readable(riid, sizeof *riid))
-        return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
     GUID c = {}, i = {};
-    memcpy(&c, rclsid, sizeof c);
-    memcpy(&i, riid, sizeof i);
+    if (!tt_probe_read_guid(rclsid, &c) || !tt_probe_read_guid(riid, &i))
+        return E_INVALIDARG;
     if (c == CLSID_CUIAutomation_ || c == CLSID_CUIAutomation8_) {
         UiaClassFactory *cf = new (std::nothrow) UiaClassFactory(c == CLSID_CUIAutomation8_);
         if (!cf) return E_OUTOFMEMORY;
@@ -10496,8 +10199,7 @@ static WINAPI void tt_StopIgnoringLeaks(void)
 static WINAPI HRESULT tt_uia_DllGetActivationFactory(void *activatableClassId, void **factory)
 {
     (void)activatableClassId;
-    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
-    *factory = nullptr;
+    if (!tt::com_clear(factory)) return E_POINTER;
     return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
 }
 
