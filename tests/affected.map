@@ -31547,3 +31547,9 @@ src/mfbuffer.cpp                       ^test_h88_p3_com39_1440\b
 src/mf_video_classes.cpp               ^test_h88_p3_com39_1440\b
 src/mfdxgi.cpp                         ^test_h88_p3_com39_1440\b
 tests/test_h88_p3_com39_1440.c         ^test_h88_p3_com39_1440\b
+# test_h88_p3_com40_1440: Bug Hunt 88 P3 COM40 (H84-AV-12 + H87-PRF-06: shdocvw, combase_winrt_co_ext, combase_internal_ext, comsvcs)
+src/shdocvw.cpp                        ^test_h88_p3_com40_1440\b
+src/combase_winrt_co_ext.cpp           ^test_h88_p3_com40_1440\b
+src/combase_internal_ext.cpp           ^test_h88_p3_com40_1440\b
+src/comsvcs.cpp                        ^test_h88_p3_com40_1440\b
+tests/test_h88_p3_com40_1440.c         ^test_h88_p3_com40_1440\b

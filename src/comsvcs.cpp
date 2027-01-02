@@ -7,7 +7,11 @@
 #include "titania.h"
 #include "com.h"
 #include "util/com_slots.h"
+#include "util/com_publish.h"
 #include "util/guest_probe.h"
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
 #include "util/peek_len.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -21,7 +25,7 @@
 
 #define COMSVCS_API(dll, name, ret, ...) TT_BUILTIN_FN(dll, name, ret __VA_OPT__(,) __VA_ARGS__)
 
-[[gnu::noinline]] static bool cs_peek_wlen(const WCHAR *s, size_t *out)
+[[gnu::noinline, gnu::no_stack_protector]] static WINAPI bool cs_peek_wlen(const WCHAR *s, size_t *out)
 {
     return tt_peek_len(s, out);
 }
@@ -390,19 +394,9 @@ struct ServiceConfigObj final : tt::Com<ServiceConfigObj, IServiceTransactionCon
         }
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IServiceTransactionConfigBase_ ||
-            *piid == IID_IServiceTransactionConfig_) {
-            AddRef();
-            *out = static_cast<IServiceTransactionConfig_ *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        return qi(iid, out, { &IID_IServiceTransactionConfigBase_, &IID_IServiceTransactionConfig_ });
     }
 
     HRESULT WINAPI ConfigureTransaction(int cscConfig) override
@@ -479,36 +473,36 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
         if (domain_) domain_->release();
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IObjectContext_) {
-            AddRef();
-            *out = static_cast<IObjectContext_ *>(this);
-            return S_OK;
-        }
-        if (*piid == IID_IContextState_) {
-            AddRef();
-            *out = static_cast<IContextState_ *>(&state_iface_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IObjectContext_)
+            iface = static_cast<IObjectContext_ *>(this);
+        else if (g == IID_IContextState_)
+            iface = static_cast<IContextState_ *>(&state_iface_);
+        else
+            return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<IObjectContext_ *>(this));
     }
 
-    HRESULT WINAPI CreateInstance(const GUID &rclsid, const GUID &riid, void **ppv) override
+    HRESULT WINAPI TT_NOSP CreateInstance(const GUID &rclsid, const GUID &riid, void **ppv) override
     {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-        *ppv = nullptr;
-        const GUID *pclsid = tt_refiid_ptr(rclsid);
-        const GUID *piid = tt_refiid_ptr(riid);
-        if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID)))
+        if (!tt::com_clear(ppv)) return E_POINTER;
+        GUID clsid{}, giid{};
+        if (!tt_probe_guid_ref(rclsid, &clsid) || !tt_probe_guid_ref(riid, &giid))
             return E_INVALIDARG;
         auto cci = COMSVCS_API("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         if (!cci) return E_FAIL;
-        return cci(pclsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, piid, ppv);
+        void *obj = nullptr;
+        HRESULT hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &giid, &obj);
+        if (hr < 0) {
+            if (obj) tt_com_release_safe_ms(obj);
+            return hr;
+        }
+        return tt::com_publish_guest_owned(ppv, obj);
     }
 
     HRESULT WINAPI SetComplete() override
@@ -575,12 +569,11 @@ struct ObjectContextObj final : tt::Com<ObjectContextObj, IObjectContext_> {
             std::u16string role;
             if (!tt_probe_copy_wstr(bstrRole, role)) return E_INVALIDARG;
         }
-        *pfIsInRole = TRUE;
-        return S_OK;
+        return tt::com_poke_u32_ms((uint32_t *)pfIsInRole, (uint32_t)TRUE) ? S_OK : E_POINTER;
     }
 };
 
-HRESULT WINAPI ContextStateTearOff::QueryInterface(const GUID &iid, void **out) { return parent_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP ContextStateTearOff::QueryInterface(const GUID &iid, void **out) { return parent_->QueryInterface(iid, out); }
 ULONG   WINAPI ContextStateTearOff::AddRef()  { return parent_->AddRef(); }
 ULONG   WINAPI ContextStateTearOff::Release() { return parent_->Release(); }
 
@@ -592,11 +585,10 @@ HRESULT WINAPI ContextStateTearOff::SetDeactivateOnReturn(SHORT bDeactivate)
     return S_OK;
 }
 
-HRESULT WINAPI ContextStateTearOff::GetDeactivateOnReturn(SHORT *pbDeactivate)
+HRESULT WINAPI TT_NOSP ContextStateTearOff::GetDeactivateOnReturn(SHORT *pbDeactivate)
 {
-    if (!pbDeactivate || !tt_mem_writable(pbDeactivate, sizeof(*pbDeactivate))) return E_POINTER;
-    *pbDeactivate = parent_->domain_ ? __atomic_load_n(&parent_->domain_->deactivate, __ATOMIC_ACQUIRE) : parent_->local_deactivate_;
-    return S_OK;
+    SHORT v = parent_->domain_ ? __atomic_load_n(&parent_->domain_->deactivate, __ATOMIC_ACQUIRE) : parent_->local_deactivate_;
+    return (pbDeactivate && tt_probe_poke_copy(pbDeactivate, &v, sizeof(v))) ? S_OK : E_POINTER;
 }
 
 HRESULT WINAPI ContextStateTearOff::SetMyTransactionVote(int txVote)
@@ -609,9 +601,8 @@ HRESULT WINAPI ContextStateTearOff::SetMyTransactionVote(int txVote)
 
 HRESULT WINAPI ContextStateTearOff::GetMyTransactionVote(int *ptxVote)
 {
-    if (!ptxVote || !tt_mem_writable(ptxVote, sizeof(*ptxVote))) return E_POINTER;
-    *ptxVote = parent_->domain_ ? __atomic_load_n(&parent_->domain_->tx_vote, __ATOMIC_ACQUIRE) : parent_->local_tx_vote_;
-    return S_OK;
+    int v = parent_->domain_ ? __atomic_load_n(&parent_->domain_->tx_vote, __ATOMIC_ACQUIRE) : parent_->local_tx_vote_;
+    return tt::com_poke_u32_ms((uint32_t *)ptxVote, (uint32_t)v) ? S_OK : E_POINTER;
 }
 
 struct ServiceActivityObj;
@@ -758,9 +749,7 @@ static void pop_service_domain(tt::IUnknown *pUnkStatus)
             if (c && tt_probe_com_slots(c, {2}, false)) { tt::AppCall app; c->Release(); }
         });
         ITransactionStatus_ *ts = nullptr;
-        GUID iid_ts = IID_ITransactionStatus_;
-        HRESULT qhr;
-        { tt::AppCall app; qhr = pUnkStatus->QueryInterface(iid_ts, (void **)&ts); }
+        HRESULT qhr = tt::com_qi_guest(pUnkStatus, IID_ITransactionStatus_, (void **)&ts);
         if (qhr == S_OK && ts) {
             if (tt_probe_com_slots(ts, {3}, true)) {
                 tt::UnwindUndo undo_ts(ts, [](void *p) {
@@ -808,23 +797,19 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
         return (ULONG)r;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IServiceActivity_) {
-            AddRef();
-            *out = static_cast<IServiceActivity_ *>(this);
-            return S_OK;
-        }
-        if (*piid == IID_IMTSActivity_) {
-            AddRef();
-            *out = static_cast<IMTSActivity_ *>(&mts_iface_);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        GUID g{};
+        if (!tt_com_qi_begin(tt_refiid_ptr(iid), out, &g)) return E_POINTER;
+        void *iface = nullptr;
+        if (g == IID_IUnknown || g == IID_IServiceActivity_)
+            iface = static_cast<IServiceActivity_ *>(this);
+        else if (g == IID_IMTSActivity_)
+            iface = static_cast<IMTSActivity_ *>(&mts_iface_);
+        else
+            return E_NOINTERFACE;
+        AddRef();
+        return tt_com_qi_publish_ref(out, iface, static_cast<IServiceActivity_ *>(this));
     }
 
     static void drain_async_item_fields(AsyncWorkItem *item)
@@ -983,7 +968,7 @@ struct ServiceActivityObj final : tt::Com<ServiceActivityObj, IServiceActivity_>
     }
 };
 
-HRESULT WINAPI MtsActivityTearOff::QueryInterface(const GUID &iid, void **out) { return parent_->QueryInterface(iid, out); }
+HRESULT WINAPI TT_NOSP MtsActivityTearOff::QueryInterface(const GUID &iid, void **out) { return parent_->QueryInterface(iid, out); }
 ULONG   WINAPI MtsActivityTearOff::AddRef()  { return parent_->AddRef(); }
 ULONG   WINAPI MtsActivityTearOff::Release() { return parent_->Release(); }
 
@@ -1070,8 +1055,7 @@ static void drain_retired_async_items(void)
 
 static HRESULT create_service_config(const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!tt::com_clear(out)) return E_POINTER;
     auto *obj = new (std::nothrow) ServiceConfigObj();
     if (!obj || !obj->register_self()) {
         if (obj) obj->Release();
@@ -1090,10 +1074,10 @@ using namespace tt_comsvcs_com;
 
 static WINAPI HRESULT tt_CoCreateActivity(tt::IUnknown *pIUnknown, const GUID *riid, void **ppObj)
 {
-    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return E_POINTER;
-    *ppObj = nullptr;
+    if (!tt::com_clear(ppObj)) return E_POINTER;
     if (!pIUnknown || !tt_probe_com_slots(pIUnknown, {}, true)) return E_INVALIDARG;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    GUID giid{};
+    if (!tt_probe_read_guid(riid, &giid)) return E_INVALIDARG;
     auto *act = new (std::nothrow) ServiceActivityObj(pIUnknown);
     if (!act) return E_OUTOFMEMORY;
     {
@@ -1105,19 +1089,19 @@ static WINAPI HRESULT tt_CoCreateActivity(tt::IUnknown *pIUnknown, const GUID *r
         { tt::AppCall app; pIUnknown->AddRef(); }
         undo_act.end();
     }
-    HRESULT hr = act->QueryInterface(*riid, ppObj);
+    HRESULT hr = act->QueryInterface(giid, ppObj);
     act->Release();
     return hr;
 }
 
 static WINAPI HRESULT tt_MTSCreateActivity(const GUID *riid, void **ppobj)
 {
-    if (!ppobj || !tt_mem_writable(ppobj, sizeof(*ppobj))) return E_POINTER;
-    *ppobj = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(ppobj)) return E_POINTER;
+    GUID giid{};
+    if (!tt_probe_read_guid(riid, &giid)) return E_INVALIDARG;
     auto *act = new (std::nothrow) ServiceActivityObj(nullptr);
     if (!act) return E_OUTOFMEMORY;
-    HRESULT hr = act->QueryInterface(*riid, ppobj);
+    HRESULT hr = act->QueryInterface(giid, ppobj);
     act->Release();
     return hr;
 }
@@ -1135,26 +1119,24 @@ static WINAPI void tt_CoLeaveServiceDomain(tt::IUnknown *pUnkStatus)
 
 static WINAPI HRESULT tt_GetManagedExtensions(DWORD *dwExts)
 {
-    if (!dwExts || !tt_mem_writable(dwExts, sizeof(*dwExts))) return E_POINTER;
     /* COM+ 1.5+ (Windows XP SP2 through Windows 11): managed extensions supported */
-    *dwExts = 1u;
-    return S_OK;
+    return tt::com_poke_u32_ms((uint32_t *)dwExts, 1u) ? S_OK : E_POINTER;
 }
 
 static WINAPI HRESULT tt_GetObjectContext(void **ppInstanceContext)
 {
     sd_drain_deferred();
-    if (!ppInstanceContext || !tt_mem_writable(ppInstanceContext, sizeof(*ppInstanceContext))) return E_POINTER;
-    *ppInstanceContext = nullptr;
+    if (!tt::com_clear(ppInstanceContext)) return E_POINTER;
     if (g_domain_tls.top()) {
         auto *ctx = new (std::nothrow) ObjectContextObj();
         if (!ctx) return E_OUTOFMEMORY;
-        *ppInstanceContext = static_cast<IObjectContext_ *>(ctx);
-        return S_OK;
+        return tt::com_publish_owned(ppInstanceContext, static_cast<IObjectContext_ *>(ctx), ctx);
     }
     auto cgoc = COMSVCS_API("ole32", CoGetObjectContext, HRESULT, const GUID *, void **);
-    if (cgoc && cgoc(&IID_IObjectContext_, ppInstanceContext) == S_OK) return S_OK;
-    *ppInstanceContext = nullptr;
+    void *obj = nullptr;
+    if (cgoc && cgoc(&IID_IObjectContext_, &obj) == S_OK)
+        return tt::com_publish_guest_owned(ppInstanceContext, obj);
+    if (obj) tt_com_release_safe_ms(obj);
     return CONTEXT_E_NOCONTEXT_;
 }
 
@@ -1167,86 +1149,109 @@ static CDECL HRESULT tt_RecycleSurrogate(LONG lReasonCode)
 
 static CDECL void *tt_SafeRef(const GUID *rid, tt::IUnknown *pUnk)
 {
-    if (!rid || !pUnk) return nullptr;
-    if (!tt_mem_readable(rid, sizeof(GUID)) || !tt_probe_com_slots(pUnk, {}, true)) return nullptr;
+    GUID giid{};
+    if (!pUnk || !tt_probe_read_guid(rid, &giid)) return nullptr;
     void *pv = nullptr;
-    HRESULT qhr;
-    { tt::AppCall app; qhr = pUnk->QueryInterface(*rid, &pv); }
-    if (qhr != S_OK) return nullptr;
+    if (tt::com_qi_guest(pUnk, giid, &pv) != S_OK) {
+        if (pv) tt_com_release_safe_ms(pv);
+        return nullptr;
+    }
     return pv;
 }
 
-static WINAPI HRESULT tt_CoLoadServices(const GUID *clsid, void *pReserved, const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_CoLoadServices(const GUID *clsid, void *pReserved, const GUID *riid, void **ppv)
 {
     (void)pReserved;
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!clsid || !tt_mem_readable(clsid, sizeof(GUID)) || !riid || !tt_mem_readable(riid, sizeof(GUID)))
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID gclsid{}, giid{};
+    if (!tt_probe_read_guid(clsid, &gclsid) || !tt_probe_read_guid(riid, &giid))
         return E_INVALIDARG;
     auto cci = COMSVCS_API("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
     if (!cci) return E_FAIL;
-    return cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, riid, ppv);
+    void *obj = nullptr;
+    HRESULT hr = cci(&gclsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &giid, &obj);
+    if (hr < 0) {
+        if (obj) tt_com_release_safe_ms(obj);
+        return hr;
+    }
+    return tt::com_publish_guest_owned(ppv, obj);
 }
 
-static WINAPI LONG tt_ComSvcsExceptionFilter(void *pExceptionPointers, const WCHAR *wszMethodName, const WCHAR *wszObjectName)
+static WINAPI TT_NOSP LONG tt_ComSvcsExceptionFilter(void *pExceptionPointers, const WCHAR *wszMethodName, const WCHAR *wszObjectName)
 {
     DWORD code = 0;
-    if (pExceptionPointers && tt_mem_readable(pExceptionPointers, sizeof(void *))) {
-        void *ex_rec = nullptr;
-        memcpy(&ex_rec, pExceptionPointers, sizeof(ex_rec));
-        if (ex_rec && tt_mem_readable(ex_rec, sizeof(DWORD)))
-            memcpy(&code, ex_rec, sizeof(code));
-    }
+    void *ex_rec = nullptr;
+    if (pExceptionPointers && tt_probe_peek_copy(&ex_rec, pExceptionPointers, sizeof(ex_rec)) && ex_rec)
+        (void)tt_probe_peek_copy(&code, ex_rec, sizeof(code));
     size_t mlen = 0, olen = 0;
-    if (wszMethodName) tt_peek_len(wszMethodName, &mlen);
-    if (wszObjectName) tt_peek_len(wszObjectName, &olen);
+    if (wszMethodName) cs_peek_wlen(wszMethodName, &mlen);
+    if (wszObjectName) cs_peek_wlen(wszObjectName, &olen);
     TT_TRACE("comsvcs: ComSvcsExceptionFilter code=0x%08x method_len=%zu obj_len=%zu", code, mlen, olen);
     return 0 /* EXCEPTION_CONTINUE_SEARCH */;
 }
 
-static WINAPI HRESULT tt_ComSvcsLogError(HRESULT hrError, int iErrorMessageCode, const WCHAR *wszInfo, BOOL fFailFast)
+static WINAPI TT_NOSP HRESULT tt_ComSvcsLogError(HRESULT hrError, int iErrorMessageCode, const WCHAR *wszInfo, BOOL fFailFast)
 {
     size_t n = 0;
-    if (wszInfo && !tt_peek_len(wszInfo, &n)) return E_INVALIDARG;
+    if (wszInfo && !cs_peek_wlen(wszInfo, &n)) return E_INVALIDARG;
     TT_TRACE("comsvcs: ComSvcsLogError hr=0x%08x msg=%d info_len=%zu failfast=%d",
              (unsigned)hrError, iErrorMessageCode, n, (int)fFailFast);
     return S_OK;
 }
 
-static WINAPI HRESULT tt_CosGetCallContext(const GUID *riid, void **ppv)
+[[gnu::noinline]] static WINAPI HRESULT cos_get_call_ctx_body(const GUID *giid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     sd_drain_deferred();
     if (g_domain_tls.top()) {
         auto *ctx = new (std::nothrow) ObjectContextObj();
         if (!ctx) return E_OUTOFMEMORY;
-        HRESULT hr = ctx->QueryInterface(*riid, ppv);
+        HRESULT hr = ctx->QueryInterface(*giid, ppv);
         ctx->Release();
         if (hr == S_OK) return S_OK;
     }
     auto cgcc = COMSVCS_API("ole32", CoGetCallContext, HRESULT, const GUID *, void **);
-    if (cgcc) return cgcc(riid, ppv);
+    if (cgcc) {
+        void *obj = nullptr;
+        HRESULT hr = cgcc(giid, &obj);
+        if (hr < 0) {
+            if (obj) tt_com_release_safe_ms(obj);
+            return hr;
+        }
+        return tt::com_publish_guest_owned(ppv, obj);
+    }
     return CONTEXT_E_NOCONTEXT_;
 }
 
-static WINAPI HRESULT tt_DispManGetContext(ULONG_PTR *pdwContextId, DWORD *pFlags)
+static WINAPI TT_NOSP HRESULT tt_CosGetCallContext(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt::com_clear(ppv)) return E_POINTER;
+    GUID giid{};
+    if (!tt_probe_read_guid(riid, &giid)) return E_INVALIDARG;
+    return cos_get_call_ctx_body(&giid, ppv);
+}
+
+[[gnu::noinline]] static WINAPI HRESULT dispman_get_ctx_body(ULONG_PTR *pdwContextId)
+{
+    sd_drain_deferred();
+    if (ServiceDomainFrame *top = g_domain_tls.top())
+        return tt::com_poke_ptr_ms((void **)pdwContextId, (void *)top->id) ? S_OK : E_POINTER;
+    auto cgct = COMSVCS_API("ole32", CoGetContextToken, HRESULT, ULONG_PTR *);
+    if (cgct) {
+        ULONG_PTR tok = 0;
+        HRESULT hr = cgct(&tok);
+        if (hr < 0) return hr;
+        return tt::com_poke_ptr_ms((void **)pdwContextId, (void *)tok) ? hr : E_POINTER;
+    }
+    return CO_E_NOTINITIALIZED_;
+}
+
+static WINAPI TT_NOSP HRESULT tt_DispManGetContext(ULONG_PTR *pdwContextId, DWORD *pFlags)
 {
     if (!pdwContextId || !tt_mem_writable(pdwContextId, sizeof(*pdwContextId))) return E_POINTER;
-    *pdwContextId = 0;
-    if (pFlags) {
-        if (!tt_mem_writable(pFlags, sizeof(*pFlags))) return E_POINTER;
-        *pFlags = 0;
-    }
-    sd_drain_deferred();
-    if (ServiceDomainFrame *top = g_domain_tls.top()) {
-        *pdwContextId = top->id;
-        return S_OK;
-    }
-    auto cgct = COMSVCS_API("ole32", CoGetContextToken, HRESULT, ULONG_PTR *);
-    if (cgct) return cgct(pdwContextId);
-    return CO_E_NOTINITIALIZED_;
+    if (pFlags && !tt_mem_writable(pFlags, sizeof(*pFlags))) return E_POINTER;
+    if (!tt::com_poke_ptr_ms((void **)pdwContextId, nullptr)) return E_POINTER;
+    if (pFlags && !tt::com_poke_u32_ms((uint32_t *)pFlags, 0u)) return E_POINTER;
+    return dispman_get_ctx_body(pdwContextId);
 }
 
 struct MTAThreadPoolMetrics_ {
@@ -1259,9 +1264,9 @@ struct MTAThreadPoolMetrics_ {
 };
 static_assert(sizeof(MTAThreadPoolMetrics_) == 24);
 
-static WINAPI HRESULT tt_GetMTAThreadPoolMetrics(void *pMetrics)
+static WINAPI TT_NOSP HRESULT tt_GetMTAThreadPoolMetrics(void *pMetrics)
 {
-    if (!pMetrics || !tt_mem_writable(pMetrics, sizeof(MTAThreadPoolMetrics_))) return E_POINTER;
+    if (!pMetrics) return E_POINTER;
     MTAThreadPoolMetrics_ m = {};
     m.cMaxThreads = 64u;
     m.cMinThreads = 1u;
@@ -1270,15 +1275,14 @@ static WINAPI HRESULT tt_GetMTAThreadPoolMetrics(void *pMetrics)
     m.cIdleThreads = m.cThreads > busy ? (m.cThreads - busy) : 0u;
     m.cQueuedItems = __atomic_load_n(&g_mta_queued_items, __ATOMIC_RELAXED);
     m.cBusyThreads = busy;
-    memcpy(pMetrics, &m, sizeof(m));
-    return S_OK;
+    return tt_probe_poke_copy(pMetrics, &m, sizeof(m)) ? S_OK : E_POINTER;
 }
 
-static WINAPI HRESULT tt_GetTrkSvrObject(const GUID *riid, void **ppv)
+static WINAPI TT_NOSP HRESULT tt_GetTrkSvrObject(const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt::com_clear(ppv)) return E_POINTER;
+    GUID g{};
+    if (!tt_probe_read_guid(riid, &g)) return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 
