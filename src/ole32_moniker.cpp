@@ -16,6 +16,7 @@
 #include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/istream_read.h"
@@ -97,7 +98,18 @@ struct IMarshal_m : tt::IUnknown {
 }
 namespace tt_moniker {
 
-/* COMDAT-safe 0-spill ms_abi peek/poke wrappers (keep tt_peek_table relocs out of COMDAT sections). */
+/* COMDAT-safe 0-spill ms_abi peek/poke wrappers (keep tt_peek_table relocs out of COMDAT sections
+ * and pass pointers/u32 by value so callers avoid address-taken stack locals / stack canaries). */
+template <class T>
+static inline __attribute__((always_inline)) bool mk_poke(T **dst, T *v)
+{
+    return tt::com_poke_ptr_ms(reinterpret_cast<void **>(const_cast<void *>(static_cast<const void *>(dst))),
+                               const_cast<void *>(static_cast<const void *>(v)));
+}
+static inline __attribute__((always_inline)) bool mk_poke(uint32_t *dst, uint32_t v)
+{
+    return tt::com_poke_u32_ms(dst, v);
+}
 template <class T>
 static inline __attribute__((always_inline)) bool mk_poke(T *dst, T v)
 {
@@ -461,7 +473,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         return return_him(other, out);
     }
@@ -592,12 +604,16 @@ public:
         if ((hr = put32(s, cb + 6)) >= 0 && (hr = put32(s, cb)) >= 0 && (hr = put(s, &key, 2)) >= 0) hr = put(s, path.data(), cb);
         return hr;
     }
-    HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
+    HRESULT WINAPI TT_NOSP BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !mk_poke(out, (void *)nullptr)) return E_POINTER;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
         if (!bc || !tt_probe_com_iface(bc, 9, true)) return E_INVALIDARG;
         if (left) return E_NOTIMPL;   /* a file moniker is the leftmost part */
+        return bind_to_object_body(bc, iid, out);
+    }
+    HRESULT WINAPI __attribute__((noinline)) bind_to_object_body(IBindCtx *bc, const GUID &iid, void **out)
+    {
         GUID giid{};
         if (!tt_probe_guid_ref(iid, &giid)) return E_INVALIDARG;
         /* running? */
@@ -730,7 +746,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         auto o = ours<FileMoniker>(other);
         if (!o) return return_him(other, out);
@@ -815,7 +831,7 @@ public:
     HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!right) return E_INVALIDARG;
         if (auto r = ours<FileMoniker>(right)) {
             /* Windows CFileMoniker::ComposeWith rejects an absolute right-hand path with MK_E_SYNTAX. */
@@ -1197,7 +1213,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         return return_him(other, out);
     }
@@ -1672,7 +1688,7 @@ public:
     HRESULT WINAPI Enum(BOOL forward, IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         tt::CallRefs refs;
         AddRef();
         refs.hold(static_cast<IMoniker *>(this));
@@ -1748,7 +1764,7 @@ public:
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
         if (moniker_cp_depth.get() >= 32) return MK_E_NOPREFIX;
@@ -1913,7 +1929,7 @@ public:
     HRESULT WINAPI Inverse(IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (parts.size() < 2) return E_UNEXPECTED_;
         tt::CallRefs refs;
         AddRef();
@@ -1945,7 +1961,7 @@ public:
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
         if (!other || !tt_probe_com_iface(other, 3, true)) return E_INVALIDARG;
         if (parts.empty() || !tt_probe_com_iface(parts[0], 20, true)) return E_UNEXPECTED_;
         /* Windows passes on the first piece's failure (item: MK_E_NOTBINDABLE, pointer: E_NOTIMPL).
@@ -1960,7 +1976,7 @@ public:
     {
         (void)left;
         if (!out) return E_INVALIDARG;
-        if (!tt_mem_writable(out, sizeof(*out)) || !zero_out(out, sizeof(*out))) return E_POINTER;
+        if (!zero_out(out, sizeof(*out))) return E_POINTER;
         if (!bc || parts.size() < 2) return E_INVALIDARG;
         tt::CallRefs self;
         AddRef();
