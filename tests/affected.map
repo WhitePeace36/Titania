@@ -31778,3 +31778,7 @@ src/mfengine.cpp                       ^test_h91_p1_dlk2_1440\b
 src/mfformat.cpp                       ^test_h91_p1_dlk2_1440\b
 src/dwrite_tables.cpp                  ^test_h91_p1_dlk2_1440\b
 tests/test_h91_p1_dlk2_1440.c          ^test_h91_p1_dlk2_1440\b
+# test_h91_p1_perf1_1440: Bug Hunt 91 P1 H91-PRF-01 (process_env + rtl_env 0-spill & in-place PEB env parity)
+src/process_env.cpp                    ^test_h91_p1_perf1_1440\b
+src/rtl_env.cpp                        ^test_h91_p1_perf1_1440\b
+tests/test_h91_p1_perf1_1440.c         ^test_h91_p1_perf1_1440\b

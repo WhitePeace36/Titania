@@ -18,7 +18,12 @@
 #include <string>
 #include <vector>
 
+#ifndef TT_NOSP
+#define TT_NOSP __attribute__((no_stack_protector))
+#endif
+
 bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out);   /* process_env.cpp */
+WINAPI bool tt_env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out);   /* process_env.cpp */
 
 namespace {
 
@@ -153,8 +158,29 @@ static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
     return ST_SUCCESS;
 }
 
+static WINAPI __attribute__((noinline, cold)) void rtl_env_free_cold(WCHAR *p)
+{
+    free(p);
+}
+static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_query_env_u_slow_cold(const WCHAR *env, const UNICODE_STRING *nu, const UNICODE_STRING *vu, UNICODE_STRING *value)
+{
+    NTSTATUS pst = 0;
+    ustring nstr((const char16_t *)nu->Buffer, nu->Length / 2);
+    ustring v;
+    bool bad_env = false;
+    if (!find(env, nstr.data(), nstr.size(), v, &bad_env)) return bad_env ? ST_ACCESS_VIOLATION : ST_VARIABLE_NOT_FOUND;
+    if (v.size() * 2 > 0xFFFF) return ST_BUFFER_TOO_SMALL;
+    const USHORT need = (USHORT)(v.size() * 2);
+    value->Length = need;
+    if (need > vu->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (need && !tt_probe_write_range(vu->Buffer, need, &pst)) return pst;
+    if (need) memcpy(vu->Buffer, v.data(), need);
+    if (need + sizeof(WCHAR) <= vu->MaximumLength && tt_probe_write_range(vu->Buffer + v.size(), sizeof(WCHAR), &pst))
+        vu->Buffer[v.size()] = 0;
+    return ST_SUCCESS;
+}
 /* value too small: Length is the size needed (no NUL), STATUS_BUFFER_TOO_SMALL */
-static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const UNICODE_STRING *name, UNICODE_STRING *value)
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const UNICODE_STRING *name, UNICODE_STRING *value)
 {
     NTSTATUS pst = 0;
     UNICODE_STRING nu = {}, vu = {};
@@ -162,28 +188,51 @@ static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable_U(const WCHAR *env, const 
     if (!tt_probe_read_val(value, &vu, &pst) || !tt_probe_write_range(value, sizeof *value, &pst)) return pst;
     if (nu.Length < sizeof(WCHAR)) return ST_VARIABLE_NOT_FOUND;
     if (!tt_probe_read_range(nu.Buffer, nu.Length, &pst)) return pst;
-    ustring nstr((const char16_t *)nu.Buffer, nu.Length / 2);
-    ustring v;
-    bool bad_env = false;
-    if (!find(env, nstr.data(), nstr.size(), v, &bad_env)) return bad_env ? ST_ACCESS_VIOLATION : ST_VARIABLE_NOT_FOUND;
-    if (v.size() * 2 > 0xFFFF) return ST_BUFFER_TOO_SMALL;
-    const USHORT need = (USHORT)(v.size() * 2);
-    value->Length = need;
-    if (need > vu.MaximumLength) return ST_BUFFER_TOO_SMALL;
-    if (need && !tt_probe_write_range(vu.Buffer, need, &pst)) return pst;
-    if (need) memcpy(vu.Buffer, v.data(), need);
-    if (need + sizeof(WCHAR) <= vu.MaximumLength && tt_probe_write_range(vu.Buffer + v.size(), sizeof(WCHAR), &pst))
-        vu.Buffer[v.size()] = 0;
-    return ST_SUCCESS;
+    const size_t nlen = nu.Length / 2;
+    if (__builtin_expect(!env && nlen <= 128, 1)) {
+        WCHAR kstack[128], vstack[256];
+        bool has_eq = false;
+        for (size_t i = 0; i < nlen; i++) {
+            uint16_t c = 0;
+            if (!tt_peek_u16(nu.Buffer + i, &c)) return ST_ACCESS_VIOLATION;
+            if (i && c == '=') { has_eq = true; break; }
+            kstack[i] = c;
+        }
+        if (__builtin_expect(!has_eq, 1)) {
+            WCHAR *vw = nullptr;
+            size_t vlen = 0;
+            if (__builtin_expect(tt_env_peb_get_w_sbo(kstack, nlen, vstack, 256, &vw, &vlen), 1)) {
+                if (!vw) return ST_VARIABLE_NOT_FOUND;
+                if (__builtin_expect(vlen * 2 > 0xFFFF, 0)) {
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return ST_BUFFER_TOO_SMALL;
+                }
+                const USHORT need = (USHORT)(vlen * 2);
+                value->Length = need;
+                if (need > vu.MaximumLength) {
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return ST_BUFFER_TOO_SMALL;
+                }
+                if (need && !tt_probe_write_range(vu.Buffer, need, &pst)) {
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return pst;
+                }
+                if (need && !tt_poke_copy_raw(vu.Buffer, vw, need)) {
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return ST_ACCESS_VIOLATION;
+                }
+                if (need + sizeof(WCHAR) <= vu.MaximumLength && tt_probe_write_range(vu.Buffer + vlen, sizeof(WCHAR), &pst))
+                    tt_probe_poke_u16(vu.Buffer + vlen, 0);
+                if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                return ST_SUCCESS;
+            }
+        }
+    }
+    return rtl_query_env_u_slow_cold(env, &nu, &vu, value);
 }
-/* lengths in characters; too small: *ret is the size needed with the NUL */
-static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable(const WCHAR *env, const WCHAR *name, SIZE_T name_len, WCHAR *value, SIZE_T value_len, SIZE_T *ret)
+static WINAPI __attribute__((noinline, cold)) NTSTATUS rtl_query_env_slow_cold(const WCHAR *env, const WCHAR *name, SIZE_T name_len, WCHAR *value, SIZE_T value_len, SIZE_T *ret)
 {
     NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
-    if (name_len && (!name || name_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(name, name_len * sizeof(WCHAR), &pst)))
-        return name ? pst : ST_ACCESS_VIOLATION;
-    if (!name_len) return ST_VARIABLE_NOT_FOUND;
     ustring nstr((const char16_t *)name, name_len);
     ustring v;
     bool bad_env = false;
@@ -194,6 +243,49 @@ static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable(const WCHAR *env, const WC
     memcpy(value, v.data(), v.size() * 2);
     value[v.size()] = 0;
     return ST_SUCCESS;
+}
+/* lengths in characters; too small: *ret is the size needed with the NUL */
+static WINAPI TT_NOSP NTSTATUS tt_RtlQueryEnvironmentVariable(const WCHAR *env, const WCHAR *name, SIZE_T name_len, WCHAR *value, SIZE_T value_len, SIZE_T *ret)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
+    if (name_len && (!name || name_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(name, name_len * sizeof(WCHAR), &pst)))
+        return name ? pst : ST_ACCESS_VIOLATION;
+    if (!name_len) return ST_VARIABLE_NOT_FOUND;
+    if (__builtin_expect(!env && name_len <= 128, 1)) {
+        WCHAR kstack[128], vstack[256];
+        bool has_eq = false;
+        for (size_t i = 0; i < name_len; i++) {
+            uint16_t c = 0;
+            if (!tt_peek_u16(name + i, &c)) return ST_ACCESS_VIOLATION;
+            if (i && c == '=') { has_eq = true; break; }
+            kstack[i] = c;
+        }
+        if (__builtin_expect(!has_eq, 1)) {
+            WCHAR *vw = nullptr;
+            size_t vlen = 0;
+            if (__builtin_expect(tt_env_peb_get_w_sbo(kstack, name_len, vstack, 256, &vw, &vlen), 1)) {
+                if (!vw) return ST_VARIABLE_NOT_FOUND;
+                *ret = vlen;
+                if (vlen >= value_len || !value) {
+                    *ret = vlen + 1;
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return ST_BUFFER_TOO_SMALL;
+                }
+                if (!tt_probe_write_range(value, (vlen + 1) * sizeof(WCHAR), &pst)) {
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return pst;
+                }
+                if (!tt_poke_copy_raw(value, vw, (vlen + 1) * sizeof(WCHAR))) {
+                    if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                    return ST_ACCESS_VIOLATION;
+                }
+                if (__builtin_expect(vw != vstack, 0)) rtl_env_free_cold(vw);
+                return ST_SUCCESS;
+            }
+        }
+    }
+    return rtl_query_env_slow_cold(env, name, name_len, value, value_len, ret);
 }
 /* does the name of the entry e come after n? */
 static bool sorts_after(const ustring &e, const ustring &n)

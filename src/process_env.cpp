@@ -3233,25 +3233,22 @@ int tt_process::env_find(const char *name, size_t nl)
 static bool peb_env_snapshot_locked(tt::TryBuf &out);
 static const WCHAR *peb_env_ptr_locked(void);
 
-/* Fault-safe bulk compare of guest WCHARs p[0..n) against host reference ref[0..n). */
-static WINAPI __attribute__((noinline)) bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
+/* Fault-safe in-place compare of live guest WCHARs p[0..n) against host reference ref[0..n). */
+static WINAPI TT_NOSP __attribute__((noinline)) bool peb_env_range_eq_locked(const WCHAR *p, const WCHAR *ref, size_t n)
 {
-    WCHAR chunk[512];
-    size_t off = 0;
-    while (off < n) {
-        size_t take = n - off < 512 ? n - off : 512;
-        if (!tt_peek_copy(chunk, p + off, take * sizeof(WCHAR))) return false;
-        const WCHAR *r = ref + off;
-        size_t i = 0;
-        for (; i + 4 <= take; i += 4) {
-            uint64_t a, b;
-            memcpy(&a, chunk + i, 8);
-            memcpy(&b, r + i, 8);
-            if (a != b) return false;
-        }
-        for (; i < take; i++)
-            if (chunk[i] != r[i]) return false;
-        off += take;
+    if (!n) return true;
+    if (!p || !ref) return false;
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        int64_t a;
+        uint64_t b;
+        if (!tt_peek_i64(p + i, &a)) return false;
+        memcpy(&b, ref + i, 8);
+        if ((uint64_t)a != b) return false;
+    }
+    for (; i < n; i++) {
+        uint16_t a;
+        if (!tt_peek_u16(p + i, &a) || a != ref[i]) return false;
     }
     return true;
 }
@@ -3934,10 +3931,14 @@ static bool peb_env_get_w_locked(const WCHAR *name, size_t nl, WCHAR **val_out)
     return peb_env_get_w_sbo_locked(name, nl, val_out, NULL, 0, NULL);
 }
 /* ntdll's RtlQueryEnvironmentVariable(_U) on the process environment; false: no block in the PEB */
-bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
+WINAPI TT_NOSP bool tt_env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out)
 {
     tt::ScopedFastRdLock rl(env_rwlock);
-    return peb_env_get_w_sbo_locked(name, nl, val_out, NULL, 0, NULL);
+    return peb_env_get_w_sbo_locked(name, nl, val_out, sbuf, scap, len_out);
+}
+bool tt_env_peb_get_w(const WCHAR *name, size_t nl, WCHAR **val_out)
+{
+    return tt_env_peb_get_w_sbo(name, nl, NULL, 0, val_out, NULL);
 }
 static inline WINAPI __attribute__((always_inline)) bool env_peb_get_w_sbo(const WCHAR *name, size_t nl, WCHAR *sbuf, size_t scap, WCHAR **val_out, size_t *len_out)
 {
@@ -3972,7 +3973,7 @@ static WINAPI __attribute__((noinline, cold)) char *env_get_fallback_a_cold(LPCS
     if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
     return v;
 }
-static WCHAR *peb_env_copy_w_locked(void)
+static WINAPI __attribute__((noinline, cold)) WCHAR *peb_env_copy_w_slow_cold(void)
 {
     tt::TryBuf snap;
     if (!peb_env_snapshot_locked(snap)) return env_block_w_locked();
@@ -3986,66 +3987,117 @@ static WCHAR *peb_env_copy_w_locked(void)
     if (w[chars - 2] != 0) w[chars - 2] = 0;
     return w;
 }
-/* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
-static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
+static WINAPI TT_NOSP __attribute__((noinline)) WCHAR *peb_env_copy_w_locked(void)
 {
-    if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
-    WCHAR kstack[128], vstack[256];
-    WCHAR *nw_heap = NULL, *nw = NULL, *vw = NULL;
-    size_t nlen = 0, vlen = 0;
-    /* ASCII fast path for name conversion (avoids malloc/free on typical env names) */
-    bool ascii_name = true;
-    for (; name[nlen]; nlen++) {
-        unsigned char c = (unsigned char)name[nlen];
-        if (c >= 0x80 || nlen >= 128) { ascii_name = false; break; }
-        kstack[nlen] = (WCHAR)c;
+    const WCHAR *env = peb_env_ptr_locked();
+    if (__builtin_expect(!env, 0)) return peb_env_copy_w_slow_cold();
+    uint16_t ch = 0;
+    if (__builtin_expect(!tt_peek_u16(env, &ch), 0)) return peb_env_copy_w_slow_cold();
+    if (!ch) {
+        WCHAR *w = (WCHAR *)tt_heap_alloc(2 * sizeof(WCHAR), false);
+        if (w) { w[0] = 0; w[1] = 0; }
+        return w;
     }
-    if (ascii_name) {
-        nw = kstack;
-    } else {
-        nw_heap = tt_acp2w(name, -1);
-        nw = nw_heap;
-        if (nw) nlen = tt_wcslen(nw);
+    const WCHAR *end = (const WCHAR *)(UINTPTR_MAX & ~(uintptr_t)7u);
+    const WCHAR *p = env;
+    for (;;) {
+        const WCHAR *e = peb_env_nul(p, end);
+        if (__builtin_expect(!e, 0)) return peb_env_copy_w_slow_cold();
+        p = e + 1;
+        if (__builtin_expect(p >= end || !tt_peek_u16(p, &ch), 0)) return peb_env_copy_w_slow_cold();
+        if (!ch) { p++; break; }
     }
-    bool from_peb = false;
-    if (nw) {
-        from_peb = env_peb_get_w_sbo(nw, nlen, vstack, 256, &vw, &vlen);
-        free(nw_heap);
+    const size_t chars = (size_t)(p - env);
+    if (__builtin_expect(chars < 2 || chars > SIZE_MAX / sizeof(WCHAR), 0))
+        return peb_env_copy_w_slow_cold();
+    const size_t bytes = chars * sizeof(WCHAR);
+    WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
+    if (__builtin_expect(!w, 0)) return NULL;
+    if (__builtin_expect(!tt_peek_copy(w, env, bytes), 0)) {
+        tt_heap_free(w);
+        return peb_env_copy_w_slow_cold();
     }
-    char *v = NULL;
-    if (__builtin_expect(from_peb, 1)) {
-        if (vw) {
-            /* Fast ASCII value copy directly to caller buffer without heap allocation */
-            if (vlen < 256) {
-                char astack[256];
-                bool ascii_val = true;
-                for (size_t i = 0; i < vlen; i++) {
-                    if (vw[i] >= 0x80) { ascii_val = false; break; }
-                    astack[i] = (char)vw[i];
-                }
-                if (ascii_val) {
-                    astack[vlen] = '\0';
-                    if (vw != vstack) free(vw);
-                    if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, __builtin_return_address(0), true);
-                    DWORD n = (DWORD)vlen;
-                    if (n + 1 > size) return n + 1;
-                    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-                    memcpy(buf, astack, n + 1);
-                    return n;
-                }
-            }
-            v = tt_w2a(vw, -1, tt_acp);
-            if (vw != vstack) free(vw);
-        }
-        if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, __builtin_return_address(0), v != NULL);
-    } else {
-        v = env_get_fallback_a_cold(name, __builtin_return_address(0));
-    }
+    w[chars - 1] = 0;
+    if (w[chars - 2] != 0) w[chars - 2] = 0;
+    return w;
+}
+/* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
+static WINAPI __attribute__((noinline, cold)) DWORD get_env_a_finish_a_cold(char *v, LPSTR buf, DWORD size)
+{
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     DWORD n = (DWORD)strlen(v);
     if (n + 1 > size) { free(v); return n + 1; }
     if (!buf) { free(v); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    memcpy(buf, v, n + 1); free(v);
+    memcpy(buf, v, n + 1);
+    free(v);
+    return n;
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_env_a_finish_w_cold(LPCSTR name, WCHAR *vw, bool heap_vw, LPSTR buf, DWORD size, const void *caller)
+{
+    char *v = tt_w2a(vw, -1, tt_acp);
+    if (heap_vw) free(vw);
+    if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, caller, v != NULL);
+    return get_env_a_finish_a_cold(v, buf, size);
+}
+static WINAPI __attribute__((noinline, cold)) DWORD get_env_a_slow_cold(LPCSTR name, LPSTR buf, DWORD size, const void *caller, bool try_peb)
+{
+    char *v = NULL;
+    if (try_peb) {
+        WCHAR *nw = tt_acp2w(name, -1);
+        WCHAR vstack[256], *vw = NULL;
+        size_t vlen = 0;
+        bool from_peb = false;
+        if (nw) {
+            from_peb = env_peb_get_w_sbo(nw, tt_wcslen(nw), vstack, 256, &vw, &vlen);
+            free(nw);
+        }
+        if (from_peb) {
+            if (vw) {
+                v = tt_w2a(vw, -1, tt_acp);
+                if (vw != vstack) free(vw);
+            }
+            if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, caller, v != NULL);
+            return get_env_a_finish_a_cold(v, buf, size);
+        }
+    }
+    v = env_get_fallback_a_cold(name, caller);
+    return get_env_a_finish_a_cold(v, buf, size);
+}
+static WINAPI TT_NOSP __attribute__((noipa)) DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
+{
+    if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
+    if (__builtin_expect(!tt_acp_ascii, 0))
+        return get_env_a_slow_cold(name, buf, size, __builtin_return_address(0), true);
+    WCHAR kstack[128], vstack[256];
+    size_t nlen = 0, vlen = 0;
+    for (;;) {
+        unsigned char c = (unsigned char)name[nlen];
+        if (!c) break;
+        if (__builtin_expect(c >= 0x80 || nlen == 128, 0))
+            return get_env_a_slow_cold(name, buf, size, __builtin_return_address(0), true);
+        kstack[nlen++] = (WCHAR)c;
+    }
+    WCHAR *vw = NULL;
+    if (__builtin_expect(!env_peb_get_w_sbo(kstack, nlen, vstack, 256, &vw, &vlen), 0))
+        return get_env_a_slow_cold(name, buf, size, __builtin_return_address(0), false);
+    if (!vw) {
+        if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, __builtin_return_address(0), false);
+        tt_set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    }
+    if (__builtin_expect(vlen >= 256, 0))
+        return get_env_a_finish_w_cold(name, vw, vw != vstack, buf, size, __builtin_return_address(0));
+    for (size_t i = 0; i < vlen; i++) {
+        if (__builtin_expect(vw[i] >= 0x80, 0))
+            return get_env_a_finish_w_cold(name, vw, vw != vstack, buf, size, __builtin_return_address(0));
+    }
+    if (__builtin_expect(tt_debug, 0)) trace_env_a_cold(name, __builtin_return_address(0), true);
+    DWORD n = (DWORD)vlen;
+    if (n + 1 > size) return n + 1;
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    for (size_t i = 0; i < (size_t)n; i++)
+        buf[i] = (char)vw[i];
+    buf[n] = '\0';
     return n;
 }
 static WINAPI __attribute__((noinline, cold)) DWORD get_env_w_long_cold(LPCWSTR name, LPWSTR buf, DWORD size, const void *caller)
@@ -4073,7 +4125,7 @@ static WINAPI __attribute__((noinline, cold)) DWORD get_env_w_long_cold(LPCWSTR 
     if (w != vstack) free(w);
     return n;
 }
-static WINAPI __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+static WINAPI TT_NOSP __attribute__((noipa)) DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR kstack[128], vstack[256];
@@ -4155,7 +4207,7 @@ static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
     tt_heap_free(w);
     return a;
 }
-static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
+static WINAPI TT_NOSP LPWSTR tt_GetEnvironmentStringsW(void)
 {
     tt::ScopedFastRdLock rl(env_rwlock);
     return peb_env_copy_w_locked();
