@@ -1086,7 +1086,7 @@ static void test_dnsapi_427(void)
     CHECK(create_std("bad..name", 0, 0) == NULL);
     CHECK(downcase(abuf, sizeof abuf, "MyLabel-01", 0) == 10 && !strcmp(abuf, "mylabel-01"));
     CHECK(downcase(abuf, 4, "MyLabel", 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    /* M1: overlapping pchResult > pchLabel must not corrupt source; unterminated 1024-byte buffer rejected */
+    /* M1: overlapping pchResult > pchLabel must not corrupt source; 1024-byte label succeeds (H85-AV-13 lifted artificial cap) */
     strcpy(abuf, "AbCdEf");
     CHECK(downcase(abuf + 1, sizeof(abuf) - 1, abuf, 0) == 6 && !strcmp(abuf + 1, "abcdef"));
     {
@@ -1094,7 +1094,8 @@ static void test_dnsapi_427(void)
         memset(big, 'A', 1024);
         big[1024] = '\0';
         char dst1024[1025];
-        CHECK(downcase(dst1024, sizeof dst1024, big, 0) == 0);
+        CHECK(downcase(dst1024, sizeof dst1024, big, 0) == 1024 && dst1024[0] == 'a' && dst1024[1023] == 'a' && dst1024[1024] == '\0');
+        CHECK(downcase(dst1024, 1024, big, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     }
     /* M2: embedded NUL consistency across charsets */
     {
