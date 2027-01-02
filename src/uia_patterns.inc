@@ -115,7 +115,7 @@ public:
         if (!obj) return nullptr;
         bool reg_ok = false;
         {
-            tt::ScopedLock lk(g_uia_lock);
+            tt::SysvScopedLock lk(g_uia_lock);
             if (tt::try_hash_insert_probe(g_live_com_textranges)) {
                 g_live_com_textranges.insert(obj);
                 reg_ok = true;
@@ -2311,7 +2311,7 @@ public:
         if (!obj) return nullptr;
         bool reg_ok = false;
         {
-            tt::ScopedLock lk(g_uia_lock);
+            tt::SysvScopedLock lk(g_uia_lock);
             if (tt::try_hash_insert_probe(g_live_handler_groups)) {
                 g_live_handler_groups.insert(obj);
                 reg_ok = true;
@@ -2386,7 +2386,7 @@ public:
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(activetext_items, activetext_items.size() + 1u)) return E_OUTOFMEMORY;
             activetext_items.push_back({ scope, h });
         }
@@ -2403,7 +2403,7 @@ public:
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(ev_items, ev_items.size() + 1u)) return E_OUTOFMEMORY;
             ev_items.push_back({ eventId, scope, h });
         }
@@ -2430,7 +2430,7 @@ public:
             if (!tt_probe_peek_copy(tv.data(), changeTypes, bytes)) return E_INVALIDARG;
         }
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(changes_items, changes_items.size() + 1u)) return E_OUTOFMEMORY;
             changes_items.push_back({ scope, std::move(tv), h });
         }
@@ -2446,7 +2446,7 @@ public:
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(notif_items, notif_items.size() + 1u)) return E_OUTOFMEMORY;
             notif_items.push_back({ scope, h });
         }
@@ -2473,7 +2473,7 @@ public:
             if (!tt_probe_peek_copy(pv.data(), props, bytes)) return E_INVALIDARG;
         }
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(prop_items, prop_items.size() + 1u)) return E_OUTOFMEMORY;
             prop_items.push_back({ scope, h, std::move(pv) });
         }
@@ -2489,7 +2489,7 @@ public:
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(struct_items, struct_items.size() + 1u)) return E_OUTOFMEMORY;
             struct_items.push_back({ scope, h });
         }
@@ -2505,7 +2505,7 @@ public:
         tt::CallRefs refs;
         refs.hold(h, uia_release_com);
         {
-            tt::ScopedLock lk(mu);
+            tt::SysvScopedLock lk(mu);
             if (!tt::try_vec_grow(textedit_items, textedit_items.size() + 1u)) return E_OUTOFMEMORY;
             textedit_items.push_back({ scope, changeType, h });
         }

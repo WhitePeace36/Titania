@@ -623,12 +623,11 @@ void *tracked_realloc(void *ptr, size_t n)
     return np;
 }
 
-void tracked_free(void *ptr)
+[[gnu::noinline]] void tracked_free_nonnull(void *ptr)
 {
-    if (!ptr) return;
     bool owned = false;
     {
-        tt::ScopedLock l(g_asn1_lock);
+        tt::SysvScopedLock l(g_asn1_lock);
         auto it = g_allocs.find(ptr);
         if (it != g_allocs.end()) {
             g_allocs.erase(it);
@@ -637,20 +636,21 @@ void tracked_free(void *ptr)
     }
     if (owned) free(ptr);
 }
+inline void tracked_free(void *ptr) { if (ptr) tracked_free_nonnull(ptr); }
 
-bool valid_enc(ASN1encoding_t enc)
+[[gnu::noinline]] bool valid_enc_nonnull(ASN1encoding_t enc)
 {
-    if (!enc) return false;
-    tt::ScopedLock l(g_asn1_lock);
+    tt::SysvScopedLock l(g_asn1_lock);
     return g_encoders.find((EncoderImpl *)enc) != g_encoders.end() && enc->magic == ASN1_ENC_MAGIC;
 }
+inline bool valid_enc(ASN1encoding_t enc) { if (__builtin_expect(!enc, 0)) return false; return valid_enc_nonnull(enc); }
 
-bool valid_dec(ASN1decoding_t dec)
+[[gnu::noinline]] bool valid_dec_nonnull(ASN1decoding_t dec)
 {
-    if (!dec) return false;
-    tt::ScopedLock l(g_asn1_lock);
+    tt::SysvScopedLock l(g_asn1_lock);
     return g_decoders.find((DecoderImpl *)dec) != g_decoders.end() && dec->magic == ASN1_DEC_MAGIC;
 }
+inline bool valid_dec(ASN1decoding_t dec) { if (__builtin_expect(!dec, 0)) return false; return valid_dec_nonnull(dec); }
 
 bool valid_mod(ASN1module_t mod)
 {
@@ -4717,6 +4717,7 @@ static WINAPI int tt_ASN1PEREncZero(ASN1encoding_t enc, ASN1uint32_t nbits)
 }
 static WINAPI int tt_ASN1PEREncOctets(ASN1encoding_t enc, const ASN1octet_t *buf, ASN1uint32_t nbytes)
 {
+    if (!enc) return 0;
     return per_enc_put_octets(enc, buf, nbytes) ? 1 : 0;
 }
 static WINAPI int tt_ASN1PEREncRemoveZeroBits(ASN1uint32_t *nbits, const ASN1octet_t *val, ASN1uint32_t minbits)
@@ -4992,9 +4993,9 @@ static WINAPI int tt_ASN1PEREncComplexChoice(ASN1encoding_t enc, ASN1uint32_t ch
 {
     return tt_ASN1PEREncSimpleChoiceEx(enc, choice, root_cnt, ext_cnt, fns, data);
 }
-static WINAPI int tt_ASN1PEREncSeqOf_NoSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn)
+[[gnu::noinline]] static int per_enc_seq_of_nosize_impl(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn)
 {
-    if (!valid_enc(enc)) return 0;
+    if (!valid_enc_nonnull(enc)) return 0;
     if (count > 0 && (!items || !fn || !tt_code_callable((const void *)fn))) { enc->err = ASN1_ERR_BADARGS_; return 0; }
     size_t total = 0;
     if (count > 0 && !tt::checked_mul<size_t>(count, item_size ? item_size : 1u, &total)) {
@@ -5010,6 +5011,11 @@ static WINAPI int tt_ASN1PEREncSeqOf_NoSize(ASN1encoding_t enc, ASN1uint32_t cou
         if (!r) return 0;
     }
     return 1;
+}
+[[gnu::noinline]] static WINAPI int tt_ASN1PEREncSeqOf_NoSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn)
+{
+    if (!enc) return 0;
+    return per_enc_seq_of_nosize_impl(enc, count, items, item_size, fn);
 }
 static WINAPI int tt_ASN1PEREncSeqOf_VarSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn, ASN1uint32_t lb, ASN1uint32_t ub)
 {

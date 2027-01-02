@@ -15,6 +15,7 @@
 #include "util/guest_copy.h"
 #include "util/peek_len.h"
 #include "util/stack_room.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/leaf.h"
@@ -510,7 +511,7 @@ static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
     char *expected = nullptr;
     bool inserted = false;
     {
-        tt::ScopedLock l(names_lock);
+        tt::SysvScopedLock l(names_lock);
         if (tt::try_hash_insert_probe(name_cache) &&
             __atomic_compare_exchange_n(&d->undecorated, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             name_cache.insert(s);
@@ -1854,7 +1855,7 @@ static TI_THISCALL void type_info_dtor(type_info_ *self)
     if (n) {
         bool owned = false;
         {
-            tt::ScopedLock l(names_lock);
+            tt::SysvScopedLock l(names_lock);
             owned = name_cache.erase(n) != 0;
         }
         if (owned) tt_heap_free(n);

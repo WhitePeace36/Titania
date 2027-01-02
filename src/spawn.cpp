@@ -6252,7 +6252,7 @@ WINAPI NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     job_lines_take(pid, life, lines);
     NTSTATUS st = far ? (NTSTATUS)far_st : J_SUCCESS;
     if (!st) {
-        tt::ScopedLock l(job_lock);
+        tt::SysvScopedLock l(job_lock);
         if (far && f.found) job_sync_limits_locked(j, f);
         if (self) st = job_put_self_locked(j, far);
         else if (far) {
@@ -6278,7 +6278,7 @@ WINAPI NTSTATUS job_contains(HANDLE ph, HANDLE jh)
         if (!tt_rights_any(prights, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return J_ACCESS_DENIED;
     }
     if (uint32_t st = 0; j && job_ask(j, JOB_HAS, (uint32_t)(p ? p->u.process.pid : getpid()), &st) && st) return J_PROCESS_IN_JOB;
-    tt::ScopedLock l(job_lock);
+    tt::SysvScopedLock l(job_lock);
     bool in = false;
     /* (also the jobs another process holds: ours from our creator, a child's as we created it (job_chain_add)) */
     const tt_spawn_shared *own = tt_spawn_info;
@@ -6588,7 +6588,7 @@ void job_facts_of(job *j, ULONG cls, job_facts *f, std::vector<ULONG_PTR> &pids)
     if (j && whole_remote([&](uint32_t from, job_facts *o, int *mfd) { return job_ask(j, JOB_FACTS, cls | from << 8, nullptr, o, sizeof *o, mfd); })) return;
     const uint32_t n = held_jobs();
     {
-        tt::ScopedLock l(job_lock);
+        tt::SysvScopedLock l(job_lock);
         if (!j && !self_jobs.empty() && held_outside_locked() == n) j = self_jobs.back();
         if (j) { job_facts_locked(j, cls, 0, f, &pids); return; }
     }
@@ -6596,7 +6596,7 @@ void job_facts_of(job *j, ULONG cls, job_facts *f, std::vector<ULONG_PTR> &pids)
     uint32_t top_ow = 0, top_id = 0;
     if (n && job_chain_get(sh, getpid(), n - 1u, &top_ow, &top_id)) {
         if (whole_remote([&](uint32_t from, job_facts *o, int *mfd) { return tt_hbroker_job_ask((pid_t)top_ow, top_id, JOB_FACTS, cls | from << 8, -1, o, sizeof *o, nullptr, mfd); })) return;
-        tt::ScopedLock l(job_lock);
+        tt::SysvScopedLock l(job_lock);
         if (job *c = job_self_copy_locked((pid_t)top_ow, top_id))
             job_facts_locked(c, cls, 0, f, &pids);
     }

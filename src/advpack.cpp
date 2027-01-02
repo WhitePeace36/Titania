@@ -27,6 +27,7 @@
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
 #include "util/str_conv.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include <algorithm>
@@ -696,7 +697,7 @@ static std::unordered_map<void *, AdvHinfEntry> g_adv_hinf_handles;
 static bool adv_hinf_valid(void *h)
 {
     if (!h || h == (void *)-1) return false;
-    tt::ScopedLock l(g_adv_hinf_lock);
+    tt::SysvScopedLock l(g_adv_hinf_lock);
     return g_adv_hinf_handles.count(h) > 0;
 }
 
@@ -721,7 +722,7 @@ WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, D
     set_ldids(h, install_sec ? &sec : nullptr, nullptr, &ldids);
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock l(g_adv_hinf_lock);
+        tt::SysvScopedLock l(g_adv_hinf_lock);
         if (!g_adv_hinf_handles.count(h) && !tt::try_hash_insert_probe(g_adv_hinf_handles)) {
             l.unlock();
             clear_ldids(h, ldids);
@@ -735,7 +736,7 @@ WINAPI LONG tt_OpenINFEngineW(const WCHAR *inf_file, const WCHAR *install_sec, D
         std::vector<DWORD> rb_ldids;
         bool erased = false;
         {
-            tt::ScopedLock l(g_adv_hinf_lock);
+            tt::SysvScopedLock l(g_adv_hinf_lock);
             auto it = g_adv_hinf_handles.find(h);
             if (it != g_adv_hinf_handles.end() && it->second.gen == my_gen) {
                 rb_ldids = std::move(it->second.ldids);
@@ -766,7 +767,7 @@ WINAPI LONG tt_CloseINFEngine(void *hinf)
     if (!hinf || hinf == (void *)-1) return HR_E_INVALIDARG;
     std::vector<DWORD> ldids;
     {
-        tt::ScopedLock l(g_adv_hinf_lock);
+        tt::SysvScopedLock l(g_adv_hinf_lock);
         auto it = g_adv_hinf_handles.find(hinf);
         if (it == g_adv_hinf_handles.end()) return HR_E_INVALIDARG;
         ldids = std::move(it->second.ldids);
@@ -2912,7 +2913,7 @@ BOOL sr_set_restore_point_impl(DWORD ev_type, DWORD rp_type, int64_t seq_in, STA
         tt_set_last_error(ERR_INVALID_DATA);
         return FALSE;
     }
-    tt::ScopedLock l(g_sr_lock);
+    tt::SysvScopedLock l(g_sr_lock);
     if (ev_type == 100 /* BEGIN_SYSTEM_CHANGE */ || ev_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */) {
         if (!tt::try_alloc_probe(sizeof(int64_t) + 64u)) {
             l.unlock();
@@ -2926,7 +2927,7 @@ BOOL sr_set_restore_point_impl(DWORD ev_type, DWORD rp_type, int64_t seq_in, STA
         l.unlock();
         STATEMGRSTATUS_ st{ ERR_SUCCESS, seq };
         if (!tt_probe_poke_copy(status, &st, sizeof(st))) {
-            tt::ScopedLock l2(g_sr_lock);
+            tt::SysvScopedLock l2(g_sr_lock);
             g_sr_active.erase(seq);
             tt_set_last_error(ERR_INVALID_PARAMETER);
             return FALSE;

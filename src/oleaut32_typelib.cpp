@@ -646,6 +646,8 @@ public:
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
+    ULONG addref_sysv();
+    ULONG release_sysv();
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override;
     HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (!out) return E_INVALIDARG; comp.AddRef(); *out = &comp; return S_OK; }
     HRESULT WINAPI GetFuncDesc(UINT i, FUNCDESC **out) override;
@@ -760,6 +762,14 @@ public:
         }
         delete self;
     }
+    static void unlink_and_destroy(TypeLibImpl *self)
+    {
+        {   /* out of the cache before it goes (a lookup takes a reference only while the count is not 0) */
+            tt::SysvScopedLock l(cache_lock);
+            for (TypeLibImpl **p = &cache_head; *p; p = &(*p)->next) if (*p == self) { *p = self->next; break; }
+        }
+        destroy(self);
+    }
     bool finish()
     {
         if (!tt::try_vec_grow(infos, L.types.size()) || !tt::try_vec_grow(ifaces, L.types.size()))
@@ -797,11 +807,7 @@ public:
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (r) return (ULONG)r;
-        {   /* out of the cache before it goes (a lookup takes a reference only while the count is not 0) */
-            tt::ScopedLock l(cache_lock);
-            for (TypeLibImpl **p = &cache_head; *p; p = &(*p)->next) if (*p == this) { *p = next; break; }
-        }
-        TT_COM_COLD(destroy(this));
+        TT_COM_COLD(unlink_and_destroy(this));
         return 0;
     }
     UINT WINAPI GetTypeInfoCount() override { return (UINT)infos.size(); }
@@ -826,7 +832,14 @@ public:
         GUID lg{};
         if (!pg || !tt_probe_peek_copy(&lg, pg, sizeof(lg))) return E_POINTER;
         for (size_t i = 0; i < infos.size(); i++)
-            if (L.types[i].guid == lg) return tt::com_publish(out, infos[i]);
+            if (L.types[i].guid == lg) {
+                infos[i]->addref_sysv();
+                if (!tt::com_poke_ptr_ms(reinterpret_cast<void **>(out), infos[i])) {
+                    infos[i]->release_sysv();
+                    return E_POINTER;
+                }
+                return S_OK;
+            }
         return TYPE_E_ELEMENTNOTFOUND;
     }
     HRESULT WINAPI GetLibAttr(TLIBATTR **out) override
@@ -978,7 +991,7 @@ TypeInfoImpl *our_info(ITypeInfo *ti)
         if (r <= 0) return nullptr;
         tl = lib;
     }
-    cand->AddRef();
+    cand->addref_sysv();
     tl->Release();
     return cand;   /* owning ref, released by caller */
 }
@@ -995,7 +1008,7 @@ HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out)
         if (o % 0x64 || o / 0x64 >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
         TypeInfoImpl *t = (view && ifaces[o / 0x64]) ? ifaces[o / 0x64] : infos[o / 0x64];
         if (!t) return TYPE_E_ELEMENTNOTFOUND;
-        t->AddRef(); *out = t;
+        t->addref_sysv(); *out = t;
         return S_OK;
     }
     Reader rd(L);
@@ -1017,7 +1030,7 @@ HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out)
     } else {
         WORD ma = (WORD)ver, mi = (WORD)(ver >> 16);
         {
-            tt::ScopedLock l(cache_lock);
+            tt::SysvScopedLock l(cache_lock);
             TypeLibImpl *fallback = nullptr;
             for (TypeLibImpl *c = cache_head; c; c = c->next) {
                 if (!(c->L.guid == libid) || c->L.major != ma || c->L.minor != mi) continue;
@@ -1112,6 +1125,23 @@ ULONG WINAPI TypeInfoImpl::Release()
     if (r == 0) tl->Release();
     return r;
 }
+ULONG TypeInfoImpl::addref_sysv()
+{
+    tt::SysvScopedLock l(lib->lock);
+    if (++refs == 1) __atomic_add_fetch(&lib->refs, 1, __ATOMIC_ACQ_REL);
+    return (ULONG)refs;
+}
+ULONG TypeInfoImpl::release_sysv()
+{
+    TypeLibImpl *tl = lib;
+    ULONG r;
+    {
+        tt::SysvScopedLock l(tl->lock);
+        r = (ULONG)--refs;
+    }
+    if (r == 0) tl->Release();
+    return r;
+}
 TypeInfoImpl *TypeInfoImpl::iface() { return dual_disp() ? lib->ifaces[(size_t)t->index] : this; }
 
 /* the functions of a dual's dispatch view: those of its bases (interface views; IUnknown and IDispatch from stdole2)
@@ -1140,14 +1170,14 @@ void TypeInfoImpl::build_disp()
         cur->Release();
         cur = nullptr;
         if (!o) break;
-        if (is_syntax2 && first && o->t->guid == IID_IDispatch_) { o->Release(); break; }
+        if (is_syntax2 && first && o->t->guid == IID_IDispatch_) { o->release_sysv(); break; }
         TypeInfoImpl *iv = o->iface();
-        if (seen.count(iv)) { o->Release(); break; }
+        if (seen.count(iv)) { o->release_sysv(); break; }
         if (!tt::try_vec_grow(chain, chain.size() + 1) ||
             (o->lib != lib && !tt::try_vec_grow(local_held, local_held.size() + 1)) ||
-            !tt::try_hash_insert_probe(seen)) { o->Release(); break; }
+            !tt::try_hash_insert_probe(seen)) { o->release_sysv(); break; }
         seen.insert(iv);
-        if (o->lib == lib) o->Release();   /* (a reference to our own library would keep it alive for ever) */
+        if (o->lib == lib) o->release_sysv();   /* (a reference to our own library would keep it alive for ever) */
         else local_held.push_back(o);      /* keeps the other library alive */
         o = iv;
         chain.push_back(o);
@@ -1785,7 +1815,7 @@ HRESULT WINAPI TypeLibImpl::FindName(WCHAR *name, ULONG h, ITypeInfo **tis, MEMB
         for (Func &f : t.funcs) if (!hit && f.name && L.may(h, f.hash) && wieq(f.name, name)) { id = f.memid; hit = true; if (!matched) matched = f.name; }
         for (Var &v : t.vars) if (!hit && v.name && L.may(h, v.hash) && wieq(v.name, name)) { id = v.memid; hit = true; if (!matched) matched = v.name; }
         if (!hit) continue;
-        infos[i]->AddRef();
+        infos[i]->addref_sysv();
         tis[got] = infos[i]; ids[got] = id; got++;
     }
     if (matched) memcpy(name, matched, (tt_wcslen(matched) + 1) * sizeof(WCHAR));
@@ -1818,14 +1848,14 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG h, WORD flags, ITypeInfo **
         if (flags && !(f->invkind & flags)) continue;
         HRESULT hr = ti->GetFuncDesc((UINT)i, &bp->lpfuncdesc);
         if (hr < 0) return hr;
-        *kind = DESCKIND_FUNCDESC; ti->AddRef(); *ti_out = ti;
+        *kind = DESCKIND_FUNCDESC; ti->addref_sysv(); *ti_out = ti;
         return S_OK;
     }
     for (size_t i = 0; i < ti->t->vars.size(); i++)
         if (ti->t->vars[i].name && ti->lib->L.may(h, ti->t->vars[i].hash) && wieq(ti->t->vars[i].name, name)) {
             HRESULT hr = ti->GetVarDesc((UINT)i, &bp->lpvardesc);
             if (hr < 0) return hr;
-            *kind = DESCKIND_VARDESC; ti->AddRef(); *ti_out = ti;
+            *kind = DESCKIND_VARDESC; ti->addref_sysv(); *ti_out = ti;
             return S_OK;
         }
     if (name_seen) return TYPE_E_TYPEMISMATCH;   /* the name, not with that invoke kind */

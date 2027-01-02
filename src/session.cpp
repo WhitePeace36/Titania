@@ -465,12 +465,12 @@ HANDLE lsa_alloc_handle(bool trusted, const std::string &name)
     lsa_handles[h] = { trusted, name };
     return (HANDLE)h;
 }
-bool lsa_valid_handle(HANDLE h)
+[[gnu::noinline]] bool lsa_valid_handle_nonnull(HANDLE h)
 {
-    if (!h) return false;
-    tt::ScopedLock l(lsa_lock);
+    tt::SysvScopedLock l(lsa_lock);
     return lsa_handles.count((uintptr_t)h) != 0;
 }
+inline bool lsa_valid_handle(HANDLE h) { return h && lsa_valid_handle_nonnull(h); }
 void *lsa_ret_alloc(size_t n)
 {
     void *p = calloc(1, n ? n : 1);
@@ -1078,19 +1078,17 @@ static WINAPI LONG tt_LsaRegisterPolicyChangeNotification(int cls, HANDLE evt)
     lsa_policy_notifs.push_back({ cls, evt });
     return ST_SUCCESS_;
 }
-static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
+[[gnu::noinline]] static LONG lsa_unreg_policy_valid(int cls, HANDLE evt)
 {
-    if (cls < 1 || cls >= 9 /* PolicyNotifyMax */) return ST_INVALID_PARAMETER_;
-    if (!evt) return ST_INVALID_HANDLE_;
     tt::Ref obj = tt::handle(evt);
     if (!obj) {
         /* Evict any stale entry matching the closed handle before returning STATUS_INVALID_HANDLE */
-        tt::ScopedLock l(lsa_lock);
+        tt::SysvScopedLock l(lsa_lock);
         std::erase_if(lsa_policy_notifs, [&](const LsaPolicyNotif &e) { return e.cls == cls && e.evt == evt; });
         return ST_INVALID_HANDLE_;
     }
     if (obj->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH_;
-    tt::ScopedLock l(lsa_lock);
+    tt::SysvScopedLock l(lsa_lock);
     for (size_t i = 0; i < lsa_policy_notifs.size(); i++) {
         if (lsa_policy_notifs[i].cls == cls && lsa_policy_notifs[i].evt == evt) {
             if (i + 1 < lsa_policy_notifs.size()) lsa_policy_notifs[i] = lsa_policy_notifs.back();
@@ -1099,6 +1097,12 @@ static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
         }
     }
     return ST_INVALID_PARAMETER_;
+}
+static WINAPI LONG tt_LsaUnregisterPolicyChangeNotification(int cls, HANDLE evt)
+{
+    if (cls < 1 || cls >= 9 /* PolicyNotifyMax */) return ST_INVALID_PARAMETER_;
+    if (!evt) return ST_INVALID_HANDLE_;
+    return lsa_unreg_policy_valid(cls, evt);
 }
 
 /* ------------------------------------------------------------------ wtsapi32 */
@@ -1394,11 +1398,10 @@ void *wts_alloc(size_t n, WtsAllocKind kind = WtsAllocKind::Generic)
     }
     return p;
 }
-bool wts_free_tracked(void *p, bool check_kind, WtsAllocKind want_kind)
+[[gnu::noinline]] bool wts_free_tracked_nonnull(void *p, bool check_kind, WtsAllocKind want_kind)
 {
-    if (!p) return true;
     {
-        tt::ScopedLock l(wts_srv_lock);
+        tt::SysvScopedLock l(wts_srv_lock);
         auto it = wts_allocs.find(p);
         if (it == wts_allocs.end()) return false;
         if (check_kind && it->second != want_kind) return false;
@@ -1406,6 +1409,10 @@ bool wts_free_tracked(void *p, bool check_kind, WtsAllocKind want_kind)
     }
     free(p);
     return true;
+}
+inline bool wts_free_tracked(void *p, bool check_kind, WtsAllocKind want_kind)
+{
+    return !p || wts_free_tracked_nonnull(p, check_kind, want_kind);
 }
 
 struct WtsUserCfg {
@@ -1473,12 +1480,12 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
     tt_set_last_error(0);
     return (HANDLE)h;
 }
-bool wts_is_valid_server(HANDLE srv)
+[[gnu::noinline]] bool wts_is_valid_server_nonnull(HANDLE srv)
 {
-    if (!srv) return true;   /* WTS_CURRENT_SERVER_HANDLE == NULL */
-    tt::ScopedLock l(wts_srv_lock);
+    tt::SysvScopedLock l(wts_srv_lock);
     return wts_srv_handles.count((uintptr_t)srv) != 0;
 }
+inline bool wts_is_valid_server(HANDLE srv) { return !srv || wts_is_valid_server_nonnull(srv); }
 bool wts_is_valid_session(DWORD s) { return s == 0 || s == 1 || s == 0xFFFFFFFFu || s == live_peb_session_id(); }
 
 struct ProcEntry {
@@ -3229,9 +3236,8 @@ static WINAPI HRESULT tt_UnregisterApplicationRestart(void)
     restart_cmd.clear();
     return 0;
 }
-static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cmd, DWORD *size, DWORD *flags)
+[[gnu::noinline]] static HRESULT get_app_restart_settings_impl(HANDLE process, WCHAR *cmd, DWORD *size, DWORD *flags)
 {
-    if (!process || !size) return (HRESULT)0x80070057;   /* E_INVALIDARG */
     if (!tt_mem_writable(size, sizeof *size) || (flags && !tt_mem_writable(flags, sizeof *flags)))
         return (HRESULT)0x800703E6;   /* HRESULT_FROM_WIN32(ERROR_NOACCESS) */
     extern DWORD tt_spawn_pid(HANDLE h);
@@ -3247,7 +3253,7 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
     std::vector<WCHAR> cmd_copy;
     DWORD flags_copy = 0;
     {
-        tt::ScopedLock l(restart_lock);
+        tt::SysvScopedLock l(restart_lock);
         reg = restart_registered;
         if (reg) {
             if (!restart_cmd.empty() && !tt::try_vec_grow(cmd_copy, restart_cmd.size())) oom = true;
@@ -3273,6 +3279,11 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
         }
     }
     return hr;
+}
+static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cmd, DWORD *size, DWORD *flags)
+{
+    if (!process || !size) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    return get_app_restart_settings_impl(process, cmd, size, flags);
 }
 /* the handle limit of the 16-bit file API: Win32 has none, the count asked for is the count available */
 static WINAPI UINT tt_SetHandleCount(UINT n) { return n; }
