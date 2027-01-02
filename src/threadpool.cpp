@@ -2720,28 +2720,32 @@ static void waiter_start_unwind(void *arg)
     __atomic_store_n(&tt_tp_starved, true, __ATOMIC_RELEASE);
 }
 /* makes the thread of t, marked started before (no lock held) */
-void waiter_start(waiter *t, tt::UnwindUndo *ext_su)
+static void waiter_start_body(waiter *t, tt::UnwindUndo *su)
 {
     typedef DWORD (WINAPI *start_fn)(void *);
     start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
     DWORD err;
-    tt::UnwindUndo local_su((!ext_su && tt_thread_has_teb()) ? (void *)t : nullptr, waiter_start_unwind, /*at_end=*/true);
-    tt::UnwindUndo *su = ext_su ? ext_su : &local_su;
     HANDLE th = nullptr;
     {
         tt::NoStop ns;
         th = tt_thread_create_internal(0, entry ? entry : waiter_main, t, 0, nullptr, &err);   /* (as start_workers) */
         if (th) {
-            su->end();
+            if (su) su->held(nullptr);
             if (tt::Ref ho = tt::handle(th, TT_OBJ_THREAD)) tt_handle_close_if(th, ho.get());
         }
     }
     if (th) return;
     {
         tt::SysvScopedLock l(wq_lock);
-        su->end();
+        if (su) su->held(nullptr);
         t->started = false;
     }
+}
+void waiter_start(waiter *t, tt::UnwindUndo *ext_su)
+{
+    if (ext_su || !tt_thread_has_teb()) { waiter_start_body(t, ext_su); return; }
+    tt::UnwindUndo local_su((void *)t, waiter_start_unwind, /*at_end=*/true);
+    waiter_start_body(t, &local_su);
 }
 static void wait_arming_out_locked(wait_state *w)
 {
@@ -2782,6 +2786,10 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
         }
     }
     tt::UnwindUndo fence_undo(nullptr, waiter_fence_undo, /*at_end=*/true);
+    tt::UnwindUndo sw_undo(nullptr, wq_spawn_wait_undo, /*at_end=*/true);
+    tt::UnwindUndo spawn_flag_undo(nullptr, waiter_spawning_undo, /*at_end=*/true);
+    tt::UnwindUndo nt_undo(nullptr, waiter_orphan_undo, /*at_end=*/true);
+    tt::UnwindUndo start_u(nullptr, waiter_start_unwind, /*at_end=*/true);
     auto ce = (CreateEventW_fn)K32_FN("CreateEventW");
     auto se = (Handle_fn)K32_FN("SetEvent");
     auto drop_local = [&]() {
@@ -2875,7 +2883,6 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                 if (t) break;
                 if (waiter_spawning) {
                     if (tt_process_only_exiter()) break;
-                    tt::UnwindUndo sw_undo(nullptr, wq_spawn_wait_undo, /*at_end=*/true);
                     {
                         tt::NoStop ns;
                         wq_spawn_waiters++;
@@ -2884,7 +2891,7 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                     tt_cond_wait_look(&wq_spawn_cv, &wq_lock);
                     {
                         tt::NoStop ns;
-                        sw_undo.end();
+                        sw_undo.held(nullptr);
                         wq_spawn_waiters--;
                     }
                     if (w->dead || tt_process_only_exiter()) break;
@@ -2892,9 +2899,6 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                 }
                 /* clear waiter_spawning via at_end=true undo if terminated while spawning; hold tt_nosuspend across
                  * waiter_spawning so SuspendThread never parks the spawner in the gaps around new/CreateEventW */
-                tt::UnwindUndo spawn_flag_undo(nullptr, waiter_spawning_undo, /*at_end=*/true);
-                tt::UnwindUndo nt_undo(nullptr, waiter_orphan_undo, /*at_end=*/true);
-                tt::UnwindUndo start_u(nullptr, waiter_start_unwind, /*at_end=*/true);
                 {
                     tt::NoStop ns;
                     waiter_spawning = true;
@@ -2917,7 +2921,7 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                 if (!pushed) {
                     {
                         tt::NoStop ns;
-                        spawn_flag_undo.end();
+                        spawn_flag_undo.held(nullptr);
                         waiter_spawning = false;
                         tt_nosuspend_leave();
                     }
@@ -2928,7 +2932,7 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                     pthread_mutex_unlock(&wq_lock);
                     if (nt) {
                         tt::NoStop ns;
-                        nt_undo.end();
+                        nt_undo.held(nullptr);
                         if (nt->wake_obj) { tt_handle_close_if(nt->wake, nt->wake_obj); tt_object_release(nt->wake_obj); }
                         delete nt;
                     }
@@ -2941,7 +2945,7 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                     nt->started = true;
                     nt->spawning = true;
                     waiters->push_back(nt);
-                    nt_undo.end();
+                    nt_undo.held(nullptr);
                     start_u.held(nt);
                 }
                 pthread_mutex_unlock(&wq_lock);
@@ -2950,7 +2954,7 @@ static bool wait_set_sysv(wait_state *w, bool arm, HANDLE h = nullptr, int64_t d
                 {
                     tt::NoStop ns;
                     nt->spawning = false;
-                    spawn_flag_undo.end();
+                    spawn_flag_undo.held(nullptr);
                     waiter_spawning = false;
                     tt_nosuspend_leave();
                 }

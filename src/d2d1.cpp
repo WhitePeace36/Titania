@@ -1408,15 +1408,16 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
         }
         d3d::SUBRESOURCE_DATA init = { data, pitch, 0 };
         HRESULT hr;
-        tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
         {
             FUnlock unl(d->factory);
+            tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
             hr = d3d::create_tex2d(d->dev, &td, data ? &init : nullptr, &b->tex);
             if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) hr = d3d::create_srv(d->dev, b->tex, &b->srv);
             if (SUCCEEDED(hr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) hr = d3d::create_rtv(d->dev, b->tex, &b->rtv);
+            b_u.end();
+            if (FAILED(hr)) b->Release();
         }
-        b_u.end();
-        if (FAILED(hr)) { b->Release(); return hr; }
+        if (FAILED(hr)) return hr;
     }
     return d2d_publish_out(out, b);
 }
@@ -1425,11 +1426,11 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
 {
     *out = nullptr;
     d->AddRef();
-    tt::UnwindUndo d_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
     Bitmap *b = nullptr;
     HRESULT hr = S_OK;
     {
         FUnlock unl(d->factory);
+        tt::UnwindUndo d_u(static_cast<ID2D1Device7 *>(d), [](void *p) { static_cast<ID2D1Device7 *>(p)->Release(); });
         d3d::TEX2D_DESC td = {};
         d3d::tex_desc(tex, &td);
         if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = td.Format;
@@ -1453,9 +1454,9 @@ HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float 
                 if (FAILED(hr)) { b->Release(); b = nullptr; }
             }
         }
+        d_u.end();
+        d->Release();
     }
-    d_u.end();
-    d->Release();
     if (FAILED(hr)) return hr;
     return d2d_publish_out(out, b);
 }

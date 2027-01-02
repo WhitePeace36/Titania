@@ -30,6 +30,8 @@ BLOCKING = {
     "glImportSemaphoreWin32HandleEXT", "glImportSemaphoreWin32NameEXT",
     "glFinishFenceAPPLE", "glFinishObjectAPPLE", "glFinishFenceNV",
     "glFinishAsyncSGIX", "glFinishTextureSUNX", "glClientWaitSemaphoreui64NVX",
+    "glWaitSemaphoreui64NVX", "glWaitVkSemaphoreNV", "glMulticastWaitSyncNV",
+    "glSyncTextureINTEL",
 }
 
 proto = re.compile(r'^GLAPI\s+([^;]*?)\s*(?:GLAPIENTRY|APIENTRY)\s+(gl\w+)\s*\(([^;]*?)\)\s*;', re.S | re.M)

@@ -1532,7 +1532,7 @@ static WINAPI NTSTATUS tt_RIMSetTestModeStatus(BOOL bEnable)
  * Group 2: Synthetic Input Injection (11 exports)
  * ============================================================================ */
 
-static HANDLE alloc_inj_device_handle(InjDeviceObj *d)
+static HANDLE alloc_inj_device_handle(InjDeviceObj *d, tt::Ref *out_pin)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
@@ -1544,11 +1544,11 @@ static HANDLE alloc_inj_device_handle(InjDeviceObj *d)
     o->u.custom.data = d;
     o->u.custom.destroy = destroy_inj_device;
 
-    /* Hold an extra ref across tt_handle_alloc so destroy_inj_device cannot race d->self_handle */
+    /* Hold an extra ref across tt_handle_alloc & caller poke rollback (prevents d->self_handle race and handle-slot ABA). */
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
+    tt::Ref pin(o);
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
-        tt_object_release(o);
         tt_object_release(o);
         tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return nullptr;
@@ -1557,7 +1557,7 @@ static HANDLE alloc_inj_device_handle(InjDeviceObj *d)
     pthread_mutex_lock(&g_rim_lock);
     d->self_handle = h;
     pthread_mutex_unlock(&g_rim_lock);
-    tt_object_release(o);
+    if (out_pin) *out_pin = std::move(pin);
     return h;
 }
 
@@ -1593,10 +1593,11 @@ static WINAPI BOOL tt_InitializeGenericHidInjection(const void *pDeviceInfo, HAN
     d->monitor = HMONITOR_OF(0);
     d->physical_rect = tt_user32::monitor_rect(0);
 
-    HANDLE h = alloc_inj_device_handle(d);
+    tt::Ref pin;
+    HANDLE h = alloc_inj_device_handle(d, &pin);
     if (!h) return FALSE;
     if (!tt_poke_copy(phDevice, &h, sizeof h)) {
-        tt_handle_close(h);
+        tt_handle_close_if(h, pin.get());
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1661,10 +1662,11 @@ static WINAPI BOOL tt_InitializeInputDeviceInjection(
     d->source_pid = current_pid();
     d->descriptor = std::move(desc);
 
-    HANDLE h = alloc_inj_device_handle(d);
+    tt::Ref pin;
+    HANDLE h = alloc_inj_device_handle(d, &pin);
     if (!h) return FALSE;
     if (!tt_poke_copy(phDevice, &h, sizeof h)) {
-        tt_handle_close(h);
+        tt_handle_close_if(h, pin.get());
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
@@ -1764,10 +1766,11 @@ static BOOL init_pointer_injection_common(
     d->version = 0x0100u;
     d->source_pid = current_pid();
 
-    HANDLE h = alloc_inj_device_handle(d);
+    tt::Ref pin;
+    HANDLE h = alloc_inj_device_handle(d, &pin);
     if (!h) return FALSE;
     if (!tt_poke_copy(phDevice, &h, sizeof h)) {
-        tt_handle_close(h);
+        tt_handle_close_if(h, pin.get());
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }

@@ -2544,15 +2544,16 @@ static HRESULT rt_create_bitmap(RT *r, D2D1_SIZE_U size, const void *data, UINT3
             if (options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) td.MiscFlags |= 0x200;
         }
         HRESULT thr;
-        tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
         {
             FUnlock unl(r->factory);
+            tt::UnwindUndo b_u(static_cast<ID2D1Bitmap1 *>(b), [](void *p) { static_cast<ID2D1Bitmap1 *>(p)->Release(); });
             thr = d3d::create_tex2d(r->dev->dev, &td, nullptr, &b->tex);
             if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) thr = d3d::create_srv(r->dev->dev, b->tex, &b->srv);
             if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) thr = d3d::create_rtv(r->dev->dev, b->tex, &b->rtv);
+            b_u.end();
+            if (FAILED(thr)) b->Release();
         }
-        b_u.end();
-        if (FAILED(thr)) { b->Release(); *out = nullptr; return thr; }
+        if (FAILED(thr)) { *out = nullptr; return thr; }
     }
     return hr;
 }
@@ -4399,76 +4400,85 @@ void WINAPI DCFront::DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT
     D2D1_RECT_F dv, sv; D2D1_MATRIX_4X4_F pv;
     if (!rt_probe_opt(dst, dv, dst) || !rt_probe_opt(src, sv, src) || !rt_probe_opt(persp, pv, persp)) { RTL; r->set_error(E_INVALIDARG); return; }
     ComPin pin(r->self);
-    tt::CallRefs fx_refs;
-    RTL;
-    if (interp > 5) { r->set_error(E_INVALIDARG); return; }
-    RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
     if (!persp) {
+        RTL;
+        if (interp > 5) { r->set_error(E_INVALIDARG); return; }
+        RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
         r->draw_bitmap(bmp, dst, opacity, interp != 0, src);
         return;
     }
-    if (!r->can_draw()) return;
-    auto bm = bitmap_of(bmp);
-    if (!bm) { r->set_error(E_INVALIDARG); return; }
-    if (bm->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
-    if (bm->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
-    if (!bm->w || !bm->h) return;
-    if (r->bound_as_target(bm.get(), false)) { r->set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return; }
-    if (!bm->srv) { r->set_error(D2DERR_INVALID_CALL); return; }
-    float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
-    D2D1_RECT_F d = dst ? *dst : D2D1_RECT_F{ 0, 0, W, H };
-    D2D1_RECT_F s = src ? *src : D2D1_RECT_F{ 0, 0, W, H };
-    if (d.left > d.right) std::swap(d.left, d.right);
-    if (d.top > d.bottom) std::swap(d.top, d.bottom);
-    if (s.left > s.right) std::swap(s.left, s.right);
-    if (s.top > s.bottom) std::swap(s.top, s.bottom);
-    if (!(d.left < d.right && d.top < d.bottom && s.left < s.right && s.top < s.bottom)) return;
-    float sx = (d.right - d.left) / (s.right - s.left), sy = (d.bottom - d.top) / (s.bottom - s.top);
-    float tx = d.left - s.left * sx, ty = d.top - s.top * sy;
-    /* M_sd (row-vector): maps source DIPs -> dst DIPs, then multiplied by *persp */
-    float sd[4][4] = { { sx, 0, 0, 0 }, { 0, sy, 0, 0 }, { 0, 0, 1, 0 }, { tx, ty, 0, 1 } };
-    float pm[4][4];
-    memcpy(pm, persp, sizeof pm);
-    float tot[4][4] = {};
-    for (int i = 0; i < 4; i++)
-        for (int j = 0; j < 4; j++)
-            for (int k = 0; k < 4; k++) tot[i][j] += sd[i][k] * pm[k][j];
+    auto rel_u = [](void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); };
+    tt::UnwindUndo crop_pin(nullptr, rel_u), xf_pin(nullptr, rel_u), op_pin(nullptr, rel_u);
     tt::IUnknown *crop_u = nullptr, *xf_u = nullptr, *op_u = nullptr;
-    ID2D1Image *in_img = bmp;
-    HRESULT hr = S_OK;
-    if (src) {
-        hr = effect_create(r->dev, CLSID_D2D1Crop_, &crop_u);
+    {
+        RTL;
+        if (interp > 5) { r->set_error(E_INVALIDARG); return; }
+        RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
+        if (!r->can_draw()) return;
+        auto bm = bitmap_of(bmp);
+        if (!bm) { r->set_error(E_INVALIDARG); return; }
+        if (bm->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
+        if (bm->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
+        if (!bm->w || !bm->h) return;
+        if (r->bound_as_target(bm.get(), false)) { r->set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return; }
+        if (!bm->srv) { r->set_error(D2DERR_INVALID_CALL); return; }
+        float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
+        D2D1_RECT_F d = dst ? *dst : D2D1_RECT_F{ 0, 0, W, H };
+        D2D1_RECT_F s = src ? *src : D2D1_RECT_F{ 0, 0, W, H };
+        if (d.left > d.right) std::swap(d.left, d.right);
+        if (d.top > d.bottom) std::swap(d.top, d.bottom);
+        if (s.left > s.right) std::swap(s.left, s.right);
+        if (s.top > s.bottom) std::swap(s.top, s.bottom);
+        if (!(d.left < d.right && d.top < d.bottom && s.left < s.right && s.top < s.bottom)) return;
+        float sx = (d.right - d.left) / (s.right - s.left), sy = (d.bottom - d.top) / (s.bottom - s.top);
+        float tx = d.left - s.left * sx, ty = d.top - s.top * sy;
+        /* M_sd (row-vector): maps source DIPs -> dst DIPs, then multiplied by *persp */
+        float sd[4][4] = { { sx, 0, 0, 0 }, { 0, sy, 0, 0 }, { 0, 0, 1, 0 }, { tx, ty, 0, 1 } };
+        float pm[4][4];
+        memcpy(pm, persp, sizeof pm);
+        float tot[4][4] = {};
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                for (int k = 0; k < 4; k++) tot[i][j] += sd[i][k] * pm[k][j];
+        ID2D1Image *in_img = bmp;
+        HRESULT hr = S_OK;
+        if (src) {
+            hr = effect_create(r->dev, CLSID_D2D1Crop_, &crop_u);
+            if (SUCCEEDED(hr)) {
+                crop_pin.held(crop_u);
+                auto ce = effect_of(crop_u);
+                ce->SetInput(0, bmp, FALSE);
+                float cr[4] = { s.left, s.top, s.right, s.bottom };
+                UINT32 hard = 1;
+                ce->SetValue(0, 0, (const BYTE *)cr, sizeof cr);
+                ce->SetValue(1, 0, (const BYTE *)&hard, sizeof hard);
+                in_img = &ce->output;
+            }
+        }
+        if (SUCCEEDED(hr)) hr = effect_create(r->dev, CLSID_D2D13DTransform_, &xf_u);
         if (SUCCEEDED(hr)) {
-            fx_refs.hold(crop_u);
-            auto ce = effect_of(crop_u);
-            ce->SetInput(0, bmp, FALSE);
-            float cr[4] = { s.left, s.top, s.right, s.bottom };
-            UINT32 hard = 1;
-            ce->SetValue(0, 0, (const BYTE *)cr, sizeof cr);
-            ce->SetValue(1, 0, (const BYTE *)&hard, sizeof hard);
-            in_img = &ce->output;
-        }
+            xf_pin.held(xf_u);
+            auto xe = effect_of(xf_u);
+            xe->SetInput(0, in_img, FALSE);
+            UINT32 im = std::min(interp, 4u), hard = 1;
+            xe->SetValue(0, 0, (const BYTE *)&im, sizeof im);
+            xe->SetValue(1, 0, (const BYTE *)&hard, sizeof hard);
+            xe->SetValue(2, 0, (const BYTE *)tot, sizeof tot);
+            Effect *top = xe.get();
+            float a = std::clamp(opacity, 0.f, 1.f);
+            if (a < 1.f && SUCCEEDED(effect_create(r->dev, CLSID_D2D1Opacity_, &op_u))) {
+                op_pin.held(op_u);
+                auto oe = effect_of(op_u);
+                oe->SetInput(0, &xe->output, FALSE);
+                oe->SetValue(0, 0, (const BYTE *)&a, sizeof a);
+                top = oe.get();
+            }
+            draw_effect(top, { 0, 0 }, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        } else r->set_error(hr);
     }
-    if (SUCCEEDED(hr)) hr = effect_create(r->dev, CLSID_D2D13DTransform_, &xf_u);
-    if (SUCCEEDED(hr)) {
-        fx_refs.hold(xf_u);
-        auto xe = effect_of(xf_u);
-        xe->SetInput(0, in_img, FALSE);
-        UINT32 im = std::min(interp, 4u), hard = 1;
-        xe->SetValue(0, 0, (const BYTE *)&im, sizeof im);
-        xe->SetValue(1, 0, (const BYTE *)&hard, sizeof hard);
-        xe->SetValue(2, 0, (const BYTE *)tot, sizeof tot);
-        Effect *top = xe.get();
-        float a = std::clamp(opacity, 0.f, 1.f);
-        if (a < 1.f && SUCCEEDED(effect_create(r->dev, CLSID_D2D1Opacity_, &op_u))) {
-            fx_refs.hold(op_u);
-            auto oe = effect_of(op_u);
-            oe->SetInput(0, &xe->output, FALSE);
-            oe->SetValue(0, 0, (const BYTE *)&a, sizeof a);
-            top = oe.get();
-        }
-        draw_effect(top, { 0, 0 }, nullptr, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    } else r->set_error(hr);
+    op_pin.end(); if (op_u) op_u->Release();
+    xf_pin.end(); if (xf_u) xf_u->Release();
+    crop_pin.end(); if (crop_u) crop_u->Release();
 }
 void WINAPI DCFront::PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer)
 {
@@ -5177,64 +5187,70 @@ void WINAPI DCFront::BlendImage(ID2D1Image *img, UINT32 mode, const D2D1_POINT_2
     if (!img || mode > 25 /* D2D1_BLEND_MODE_DIVISION */ || interp > 5) { RTL; r->set_error(E_INVALIDARG); return; }
     D2D1_RECT_F lb;
     HRESULT lb_hr = this->GetImageLocalBounds(img, &lb);
-    tt::CallRefs brefs;
-    RTL;
-    if (r->list) { TT_FIXME("d2d1: BlendImage into a command list is not implemented\n"); r->set_error(E_NOTIMPL); return; }
-    if (!r->can_draw()) return;
-    HRESULT hr = lb_hr;
-    if (FAILED(hr)) { r->set_error(hr); return; }
-    if (rect) lb = { fmaxf(lb.left, rect->left), fmaxf(lb.top, rect->top), fminf(lb.right, rect->right), fminf(lb.bottom, rect->bottom) };
-    if (!(lb.left < lb.right && lb.top < lb.bottom)) return;
-    D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
-    D2D1_RECT_F px = bounds_of(mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->dev_xf()), lb);
-    /* NaN (an infinite image under a turn) is the whole target */
-    float x0 = fmaxf(floorf(px.left), 0), y0 = fmaxf(floorf(px.top), 0);
-    float x1 = fminf(ceilf(px.right), (float)r->width()), y1 = fminf(ceilf(px.bottom), (float)r->height());
-    if (!(x0 < x1 && y0 < y1)) return;
-    D2D1_SIZE_U size = { (UINT32)(x1 - x0), (UINT32)(y1 - y0) };
-    D2D1_PIXEL_FORMAT f = { r->target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
-    if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
+    auto rel_u = [](void *p) { if (p) static_cast<tt::IUnknown *>(p)->Release(); };
+    tt::UnwindUndo dst_pin(nullptr, rel_u), src_pin(nullptr, rel_u), fx_pin(nullptr, rel_u);
     Bitmap *dst = nullptr, *src = nullptr;
     tt::IUnknown *fx = nullptr;
-    hr = bitmap_create(r->dev, size, nullptr, 0, r->target->pf, r->dpix, r->dpiy, 0, &dst);
-    if (SUCCEEDED(hr)) {
-        brefs.hold(static_cast<ID2D1Bitmap1 *>(dst));
-        D2D1_POINT_2U at = { 0, 0 };
-        D2D1_RECT_U from = { (UINT32)x0, (UINT32)y0, (UINT32)x1, (UINT32)y1 };
-        hr = dst->CopyFromBitmap(&at, r->target, &from);
+    {
+        RTL;
+        if (r->list) { TT_FIXME("d2d1: BlendImage into a command list is not implemented\n"); r->set_error(E_NOTIMPL); return; }
+        if (!r->can_draw()) return;
+        HRESULT hr = lb_hr;
+        if (FAILED(hr)) { r->set_error(hr); return; }
+        if (rect) lb = { fmaxf(lb.left, rect->left), fmaxf(lb.top, rect->top), fminf(lb.right, rect->right), fminf(lb.bottom, rect->bottom) };
+        if (!(lb.left < lb.right && lb.top < lb.bottom)) return;
+        D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
+        D2D1_RECT_F px = bounds_of(mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->dev_xf()), lb);
+        /* NaN (an infinite image under a turn) is the whole target */
+        float x0 = fmaxf(floorf(px.left), 0), y0 = fmaxf(floorf(px.top), 0);
+        float x1 = fminf(ceilf(px.right), (float)r->width()), y1 = fminf(ceilf(px.bottom), (float)r->height());
+        if (!(x0 < x1 && y0 < y1)) return;
+        D2D1_SIZE_U size = { (UINT32)(x1 - x0), (UINT32)(y1 - y0) };
+        D2D1_PIXEL_FORMAT f = { r->target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
+        if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
+        hr = bitmap_create(r->dev, size, nullptr, 0, r->target->pf, r->dpix, r->dpiy, 0, &dst);
+        if (SUCCEEDED(hr)) {
+            dst_pin.held(static_cast<tt::IUnknown *>(static_cast<ID2D1Bitmap1 *>(dst)));
+            D2D1_POINT_2U at = { 0, 0 };
+            D2D1_RECT_U from = { (UINT32)x0, (UINT32)y0, (UINT32)x1, (UINT32)y1 };
+            hr = dst->CopyFromBitmap(&at, r->target, &from);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = bitmap_create(r->dev, size, nullptr, 0, f, r->dpix, r->dpiy, D2D1_BITMAP_OPTIONS_TARGET, &src);
+            if (SUCCEEDED(hr)) src_pin.held(static_cast<tt::IUnknown *>(static_cast<ID2D1Bitmap1 *>(src)));
+        }
+        float sx = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpix / 96, sy = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpiy / 96;
+        Mat xf = r->xf;
+        if (SUCCEEDED(hr)) hr = r->on_texture(src, [&](auto &c) {
+            c.core.xf = mul(xf, Mat{ 1, 0, 0, 1, -x0 / sx, -y0 / sy });   /* the box's corner at the texture's */
+            FUnlock du(r->factory);
+            c.DrawImage(img, offset, rect, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        });
+        if (SUCCEEDED(hr)) {
+            hr = effect_create(r->dev, CLSID_D2D1Blend_, &fx);
+            if (SUCCEEDED(hr)) fx_pin.held(fx);
+        }
+        if (SUCCEEDED(hr)) {
+            auto e = effect_of(fx);
+            e->SetInput(0, dst, FALSE);
+            e->SetInput(1, src, FALSE);
+            hr = e->SetValue(0 /* Mode */, 0, (const BYTE *)&mode, sizeof mode);
+        }
+        if (SUCCEEDED(hr)) {
+            UINT32 unit = r->unit;
+            r->xf = Mat{ 1, 0, 0, 1, x0, y0 };
+            r->unit = D2D1_UNIT_MODE_PIXELS;
+            D2D1_RECT_F all = { 0, 0, (float)size.width, (float)size.height };
+            auto e = effect_of(fx);
+            draw_effect(e.get(), { 0, 0 }, &all, 0, D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
+            r->xf = xf;
+            r->unit = unit;
+        }
+        if (FAILED(hr)) r->set_error(hr);
     }
-    if (SUCCEEDED(hr)) {
-        hr = bitmap_create(r->dev, size, nullptr, 0, f, r->dpix, r->dpiy, D2D1_BITMAP_OPTIONS_TARGET, &src);
-        if (SUCCEEDED(hr)) brefs.hold(static_cast<ID2D1Bitmap1 *>(src));
-    }
-    float sx = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpix / 96, sy = r->unit == D2D1_UNIT_MODE_PIXELS ? 1 : r->dpiy / 96;
-    Mat xf = r->xf;
-    if (SUCCEEDED(hr)) hr = r->on_texture(src, [&](auto &c) {
-        c.core.xf = mul(xf, Mat{ 1, 0, 0, 1, -x0 / sx, -y0 / sy });   /* the box's corner at the texture's */
-        FUnlock du(r->factory);
-        c.DrawImage(img, offset, rect, interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    });
-    if (SUCCEEDED(hr)) {
-        hr = effect_create(r->dev, CLSID_D2D1Blend_, &fx);
-        if (SUCCEEDED(hr)) brefs.hold(fx);
-    }
-    if (SUCCEEDED(hr)) {
-        auto e = effect_of(fx);
-        e->SetInput(0, dst, FALSE);
-        e->SetInput(1, src, FALSE);
-        hr = e->SetValue(0 /* Mode */, 0, (const BYTE *)&mode, sizeof mode);
-    }
-    if (SUCCEEDED(hr)) {
-        UINT32 unit = r->unit;
-        r->xf = Mat{ 1, 0, 0, 1, x0, y0 };
-        r->unit = D2D1_UNIT_MODE_PIXELS;
-        D2D1_RECT_F all = { 0, 0, (float)size.width, (float)size.height };
-        auto e = effect_of(fx);
-        draw_effect(e.get(), { 0, 0 }, &all, 0, D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY);
-        r->xf = xf;
-        r->unit = unit;
-    }
-    if (FAILED(hr)) r->set_error(hr);
+    fx_pin.end(); if (fx) fx->Release();
+    src_pin.end(); if (src) static_cast<ID2D1Bitmap1 *>(src)->Release();
+    dst_pin.end(); if (dst) static_cast<ID2D1Bitmap1 *>(dst)->Release();
 }
 /* ---- ID2D1DeviceContext7 ---- */
 UINT32 WINAPI DCFront::GetPaintFeatureLevel() { return DWRITE_PAINT_FEATURE_LEVEL_COLR_V1_; }

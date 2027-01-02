@@ -1493,11 +1493,13 @@ static __attribute__((noinline)) LRESULT deliver_sent(tt_window *w, const tt_sen
         }
         if (s->kind == SENT_WINEVENT) {
             msgq_unlock(q);
-            tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); });
             taken.leave();
             if (frame) frame_recycle(frame);
-            wev_run(s);
-            on_unref.end();
+            {
+                tt::UnwindUndo on_unref(s, [](void *p) { sent_free_unwaited((tt_sent *)p); });
+                wev_run(s);
+                on_unref.end();
+            }
             sent_free_unwaited(s);
             continue;
         }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */

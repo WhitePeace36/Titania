@@ -30587,3 +30587,13 @@ src/dshow_classes.cpp                  ^test_h85_p3_com4_1440\b
 src/p2_web_ifaces.cpp                  ^test_h85_p3_com4_1440\b
 src/p2_web_mshtml_classes.cpp          ^test_h85_p3_com4_1440\b
 tests/test_h85_p3_com4_1440.c          ^test_h85_p3_com4_1440\b
+src/opengl.cpp                         ^test_h85_p1_dlk1_1440\b
+gen/gen_opengl.py                      ^test_h85_p1_dlk1_1440\b
+src/threadpool.cpp                     ^test_h85_p1_dlk1_1440\b
+src/file_lock.cpp                      ^test_h85_p1_dlk1_1440\b
+src/user32_xlate.cpp                   ^test_h85_p1_dlk1_1440\b
+src/d2d1.cpp                           ^test_h85_p1_dlk1_1440\b
+src/d2d1_target.cpp                    ^test_h85_p1_dlk1_1440\b
+src/d2d1_effect_render.cpp             ^test_h85_p1_dlk1_1440\b
+src/user32_rim_inject_ext.cpp          ^test_h85_p1_dlk1_1440\b
+tests/test_h85_p1_dlk1_1440.c          ^test_h85_p1_dlk1_1440\b

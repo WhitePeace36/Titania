@@ -288,10 +288,10 @@ static void fl_unlist(tt_flocks *l, fl_kwait &w)   /* flocks_m held */
  * shared one waits on a description of its own, since on the private one it could turn an exclusive lock of this process
  * into a shared one. The caller tries again, then calls fl_wait_end. In a no-suspend region with tt_ns_blocked, so that a
  * thread is stopped or terminated in the wait, but not between the kernel's lock and its record. */
-static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock busy, bool excl)
+static void fl_close_fd_undo(void *p) { if (p) close((int)(intptr_t)p - 1); }
+static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock busy, bool excl, tt::UnwindUndo &fd_undo)
 {
     int fd = -1;
-    tt::UnwindUndo fd_undo(nullptr, [](void *p) { close((int)(intptr_t)p - 1); }, /*at_end=*/true);
     if (fl_dummy() >= 0) {
         if (excl) {
             tt::NoStop ns;
@@ -308,12 +308,12 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
             }
             fl_lock(l);
             if (g != __atomic_load_n(&l->wait_gen, __ATOMIC_SEQ_CST)) {
-                if (fd >= 0) { tt::NoStop ns; fd_undo.end(); close(fd); }
+                if (fd >= 0) { tt::NoStop ns; fd_undo.held(nullptr); close(fd); }
                 return;
             }
         }
     }
-    if (fd < 0) { fd_undo.end(); fl_pause(l); return; }
+    if (fd < 0) { fd_undo.held(nullptr); fl_pause(l); return; }
     tt_iowake_prepare();
     pid_t self_tid = 0;
     if (tt_thread_has_teb()) self_tid = __atomic_load_n(&tt_current()->tid, __ATOMIC_RELAXED);
@@ -323,13 +323,13 @@ static void fl_wait_other(tt_flocks *l, tt_object *o, fl_kwait &w, struct flock 
         self_tid = tls_tid;
     }
     if (!tt::try_vec_grow(l->kw, l->kw.size() + 1u)) {
-        { tt::NoStop ns; fd_undo.end(); close(fd); }
+        { tt::NoStop ns; fd_undo.held(nullptr); close(fd); }
         fl_pause(l);
         return;
     }
     {
         tt::NoStop ns;
-        fd_undo.end();
+        fd_undo.held(nullptr);
         w = { fd, self_tid, excl, true, false };
         l->kw.push_back(&w);
     }
@@ -1232,6 +1232,7 @@ static void lock_waiter_run(lk_wait *w)
     fl_kwait kw;
     bool parked = false;
     bool spawn_failed = false;
+    tt::UnwindUndo fd_undo(nullptr, fl_close_fd_undo, /*at_end=*/true);
     fl_lock(w->l);
     for (;;) {
         if (__atomic_load_n(&w->cancelled, __ATOMIC_ACQUIRE) || w->l->dead || __atomic_load_n(&w->o->handles, __ATOMIC_ACQUIRE) <= 0) {
@@ -1277,7 +1278,7 @@ static void lock_waiter_run(lk_wait *w)
             continue;
         }
         if (r == 3) fl_wait_hint(w->l, sg);
-        else fl_wait_other(w->l, w->o, kw, busy, w->excl);
+        else fl_wait_other(w->l, w->o, kw, busy, w->excl, fd_undo);
         pthread_mutex_lock(&fl_pool_m);
         fl_pool_blocking--;
         pthread_mutex_unlock(&fl_pool_m);
@@ -1486,6 +1487,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
         }
         on.reset();
     };
+    tt::UnwindUndo fd_undo(nullptr, fl_close_fd_undo, /*at_end=*/true);
     fl_lock(l);
     for (;;) {
         /* no handle left: the close may have come before the wait was listed, and a lock taken now could stay for good
@@ -1625,7 +1627,7 @@ static WINAPI BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, b
             if (!close_waits) continue;   /* (no handle left: ends above) */
         }
         if (r == 1) fl_wait(l);                             /* a handle of this process holds it */
-        else fl_wait_other(l, o.get(), sw.kw, busy, excl);
+        else fl_wait_other(l, o.get(), sw.kw, busy, excl, fd_undo);
     }
     fl_unlock(l);
     sw_unlist();
