@@ -10,6 +10,7 @@
 #include "util/call_refs.h"
 #include "util/str_conv.h"
 #include "util/com_box.h"
+#include "util/com_publish.h"
 #include "util/com_slots.h"
 #include "util/disp_result.h"
 #include "util/guest_copy.h"
@@ -30,6 +31,7 @@
 #include <new>
 #include <pthread.h>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -86,30 +88,89 @@ namespace tt_mshtml {
 
 /* Non-COMDAT wrappers so tt_peek_table relocs stay out of COMDAT class methods (H32-AV-05). */
 template <typename T>
-static inline __attribute__((always_inline)) bool dom_poke(T *dst, T val) { return dst && tt_poke_copy(dst, &val, sizeof(val)); }
+static inline __attribute__((always_inline)) bool dom_poke(T *dst, T val)
+{
+    if constexpr (std::is_pointer_v<T>) {
+        return tt::com_poke_ptr_ms(static_cast<void **>(static_cast<void *>(dst)),
+                                   const_cast<void *>(static_cast<const void *>(val)));
+    } else if constexpr (sizeof(T) == 4 && (std::is_integral_v<T> || std::is_enum_v<T>)) {
+        return tt::com_poke_u32_ms(reinterpret_cast<uint32_t *>(dst), static_cast<uint32_t>(val));
+    } else if constexpr (sizeof(T) == 2 && (std::is_integral_v<T> || std::is_enum_v<T>)) {
+        if (!dst || reinterpret_cast<uintptr_t>(dst) > UINTPTR_MAX - 1u) return false;
+        return tt_probe_poke_u16(dst, static_cast<uint16_t>(val));
+    } else {
+        return dst && tt_probe_poke_copy(dst, &val, sizeof(val));
+    }
+}
 template <typename Out>
-static inline __attribute__((always_inline)) bool zero_out(Out **out) { return out && tt_probe_out_ptr(reinterpret_cast<void **>(out)); }
+static inline __attribute__((always_inline)) bool zero_out(Out **out) { return out && tt::com_clear(out); }
 template <typename Owner, typename Out, typename Ptr>
 static inline __attribute__((always_inline)) HRESULT dom_publish_addref(Owner *owner, Out **out, Ptr *iface)
 {
-    owner->AddRef();
-    Out *v = static_cast<Out *>(iface);
-    if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
-        tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
-        asm volatile("" : "+r"(u));
-        u->Release();
-        return E_POINTER;
-    }
-    return S_OK;
+    return tt::com_publish(out, iface, owner);
 }
 template <typename Out, typename Ptr>
 static inline __attribute__((always_inline)) HRESULT dom_publish_owned(Out **out, Ptr *iface)
 {
-    Out *v = static_cast<Out *>(iface);
-    if (__builtin_expect(!out || !tt_poke_copy(out, &v, sizeof(v)), 0)) {
-        tt::IUnknown *u = static_cast<tt::IUnknown *>(iface);
-        asm volatile("" : "+r"(u));
-        u->Release();
+    return tt::com_publish_owned(out, iface);
+}
+static inline __attribute__((always_inline)) bool dom_poke_var_empty(VARIANT *dst)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    return dst && tt_probe_poke_copy(dst, &v, sizeof(v));
+}
+static inline __attribute__((always_inline)) HRESULT dom_poke_var_null(VARIANT *dst)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    v.vt = VT_NULL;
+    return (dst && tt_probe_poke_copy(dst, &v, sizeof(v))) ? S_OK : E_POINTER;
+}
+static inline __attribute__((always_inline)) HRESULT dom_poke_var_i4(VARIANT *dst, LONG val)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = val;
+    return (dst && tt_probe_poke_copy(dst, &v, sizeof(v))) ? S_OK : E_POINTER;
+}
+static inline __attribute__((always_inline)) HRESULT dom_poke_var_i2(VARIANT *dst, short val)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    v.vt = VT_I2;
+    v.iVal = val;
+    return (dst && tt_probe_poke_copy(dst, &v, sizeof(v))) ? S_OK : E_POINTER;
+}
+static inline __attribute__((always_inline)) HRESULT dom_poke_var_bool(VARIANT *dst, VARIANT_BOOL val)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    v.vt = VT_BOOL;
+    v.boolVal = val;
+    return (dst && tt_probe_poke_copy(dst, &v, sizeof(v))) ? S_OK : E_POINTER;
+}
+static inline __attribute__((always_inline)) HRESULT dom_poke_var_bstr(VARIANT *dst, BSTR b)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    v.vt = VT_BSTR;
+    v.bstrVal = b;
+    if (!dst || !tt_probe_poke_copy(dst, &v, sizeof(v))) {
+        if (b) tt_SysFreeString(b);
+        return E_POINTER;
+    }
+    return S_OK;
+}
+static inline __attribute__((always_inline)) HRESULT dom_poke_var_disp(VARIANT *dst, IDispatch *d, bool null_if_none = true)
+{
+    VARIANT v{};
+    tt_VariantInit(&v);
+    if (d) { v.vt = VT_DISPATCH; v.pdispVal = d; }
+    else if (null_if_none) { v.vt = VT_NULL; }
+    if (!dst || !tt_probe_poke_copy(dst, &v, sizeof(v))) {
+        if (d) d->Release();
         return E_POINTER;
     }
     return S_OK;
@@ -1542,18 +1603,10 @@ static bool variant_to_long(const VARIANT &in, LONG &out)
 static HRESULT variant_set_bstr_opt(const std::u16string &s, bool present, VARIANT *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
-    VARIANT v{};
-    tt_VariantInit(&v);
-    if (!present) {
-        v.vt = VT_NULL;
-        return tt_poke_copy(out, &v, sizeof(v)) ? S_OK : E_POINTER;
-    }
+    if (!present) return dom_poke_var_null(out);
     BSTR b = tt_alloc_bstr(s);
-    if (!b) { (void)tt_poke_copy(out, &v, sizeof(v)); return E_OUTOFMEMORY; }
-    v.vt = VT_BSTR;
-    v.bstrVal = b;
-    if (!tt_poke_copy(out, &v, sizeof(v))) { tt_SysFreeString(b); return E_POINTER; }
-    return S_OK;
+    if (!b) { (void)dom_poke_var_empty(out); return E_OUTOFMEMORY; }
+    return dom_poke_var_bstr(out, b);
 }
 
 static HRESULT variant_set_bstr(const std::u16string &s, VARIANT *out)
@@ -1927,14 +1980,11 @@ class DomAttr final : public IHTMLDOMAttribute_d {
             DomTreeLock _tlk(a_);
             bool e = a_->expando_;
             _tlk.unlock();
-            *p = e ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(e ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_nodeType(LONG *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-            *p = DOM_NODE_ATTRIBUTE;
-            return S_OK;
+            return dom_poke(p, (LONG)DOM_NODE_ATTRIBUTE) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_parentNode(IHTMLDOMNode_d **p) override { return a_->return_no_node(p); }
         HRESULT WINAPI get_childNodes(IDispatch **p) override { return a_->return_no_disp(p); }
@@ -1948,7 +1998,7 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         HRESULT WINAPI replaceChild(IHTMLDOMNode_d *, IHTMLDOMNode_d *, IHTMLDOMNode_d **n) override { return a_->return_no_node_opt(n); }
         HRESULT WINAPI removeChild(IHTMLDOMNode_d *, IHTMLDOMNode_d **n) override { return a_->return_no_node_opt(n); }
         HRESULT WINAPI appendChild(IHTMLDOMNode_d *, IHTMLDOMNode_d **n) override { return a_->return_no_node_opt(n); }
-        HRESULT WINAPI hasChildNodes(VARIANT_BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(VARIANT_BOOL))) return E_POINTER; *f = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI hasChildNodes(VARIANT_BOOL *f) override { return dom_poke(f, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
         HRESULT WINAPI cloneNode(VARIANT_BOOL, IHTMLDOMAttribute_d **out) override
         {
             if (!zero_out(out)) return E_POINTER;
@@ -2000,8 +2050,7 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return a_->Invoke(id, r, l, f, dp, vr, ei, ae); }
         HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
         {
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-            *pid = -1;
+            if (!dom_poke(pid, (DISPID)-1)) return E_POINTER;
             WCHAR *nm = bstrName;
             static const GUID kNull = {};
             return a_->GetIDsOfNames(kNull, &nm, 1, 0, pid);
@@ -2013,9 +2062,9 @@ class DomAttr final : public IHTMLDOMAttribute_d {
         }
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { return dom_poke(p, (DWORD)0) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!zero_out(p)) return E_POINTER; return kDispEMember; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { return dom_poke(p, (DISPID)-1) ? S_FALSE : E_POINTER; }
         HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
     };
 
@@ -2154,14 +2203,14 @@ public:
         return (ULONG)r;
     }
 
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
     {
         if (!zero_out(ti)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000Bu;
         return tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMAttribute_d, ti);
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    [[gnu::noinline, gnu::noipa]] HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
     {
         if (!ids || !names || cNames == 0) return E_INVALIDARG;
         size_t nbytes = 0, ibytes = 0;
@@ -2169,38 +2218,41 @@ public:
             !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ibytes) ||
             !tt_mem_readable(names, nbytes) || !tt_mem_writable(ids, ibytes))
             return E_POINTER;
+        for (UINT i = 0; i < cNames; i++) {
+            if (!dom_poke(&ids[i], (DISPID)-1)) return E_POINTER;
+        }
+        WCHAR *name0 = nullptr;
+        if (!tt_probe_peek_copy(&name0, &names[0], sizeof(name0))) return E_POINTER;
         std::u16string nm;
         bool oom = false;
-        if (!names[0] || !tt_peek_guest_wstr(names[0], nm, false, &oom)) { ids[0] = -1; return oom ? E_OUTOFMEMORY : kDispEUnknown; }
-        if (eq_ci_u16(nm, u"nodeName"))  { ids[0] = 1000; return S_OK; }
-        if (eq_ci_u16(nm, u"nodeValue")) { ids[0] = 1001; return S_OK; }
-        if (eq_ci_u16(nm, u"specified")) { ids[0] = 1002; return S_OK; }
-        if (eq_ci_u16(nm, u"name"))      { ids[0] = 1003; return S_OK; }
-        if (eq_ci_u16(nm, u"value"))     { ids[0] = 1004; return S_OK; }
-        if (eq_ci_u16(nm, u"expando"))   { ids[0] = 1005; return S_OK; }
-        if (eq_ci_u16(nm, u"nodeType"))  { ids[0] = 1006; return S_OK; }
+        if (!name0 || !tt_peek_guest_wstr(name0, nm, false, &oom)) return oom ? E_OUTOFMEMORY : kDispEUnknown;
+        DISPID found = -1;
+        if (eq_ci_u16(nm, u"nodeName"))       found = 1000;
+        else if (eq_ci_u16(nm, u"nodeValue")) found = 1001;
+        else if (eq_ci_u16(nm, u"specified")) found = 1002;
+        else if (eq_ci_u16(nm, u"name"))      found = 1003;
+        else if (eq_ci_u16(nm, u"value"))     found = 1004;
+        else if (eq_ci_u16(nm, u"expando"))   found = 1005;
+        else if (eq_ci_u16(nm, u"nodeType"))  found = 1006;
+        if (found != -1) return dom_poke(&ids[0], found) ? S_OK : E_POINTER;
         return kDispEUnknown;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) {
-            if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(res);
-        }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
         bool is_get = (flags & 2) != 0;
         bool is_put = (flags & 4) != 0;
         if (id == 0 && is_get && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? dom_poke_var_bstr(res, b) : hr;
         }
         if (is_get && res) {
-            if (id == 1000 || id == 1003) { BSTR b = nullptr; HRESULT hr = get_nodeName(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+            if (id == 1000 || id == 1003) { BSTR b = nullptr; HRESULT hr = get_nodeName(&b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
             if (id == 1001) return get_nodeValue(res);
-            if (id == 1002) { VARIANT_BOOL v = 0; HRESULT hr = get_specified(&v); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = v; } return hr; }
-            if (id == 1004) { BSTR b = nullptr; HRESULT hr = get_value_bstr(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
-            if (id == 1005) { VARIANT_BOOL v = 0; HRESULT hr = attr2_.get_expando(&v); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = v; } return hr; }
-            if (id == 1006) { res->vt = VT_I4; res->lVal = DOM_NODE_ATTRIBUTE; return S_OK; }
+            if (id == 1002) { VARIANT_BOOL v = 0; HRESULT hr = get_specified(&v); return hr >= 0 ? dom_poke_var_bool(res, v) : hr; }
+            if (id == 1004) { BSTR b = nullptr; HRESULT hr = get_value_bstr(&b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
+            if (id == 1005) { VARIANT_BOOL v = 0; HRESULT hr = attr2_.get_expando(&v); return hr >= 0 ? dom_poke_var_bool(res, v) : hr; }
+            if (id == 1006) return dom_poke_var_i4(res, DOM_NODE_ATTRIBUTE);
         }
         VARIANT arg0{};
         if (is_put && peek_first_disp_arg(dp, &arg0)) {
@@ -2264,8 +2316,7 @@ public:
         DomTreeLock _tlk(this);
         bool sp = specified_;
         _tlk.unlock();
-        *p = sp ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(p, (VARIANT_BOOL)(sp ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
 };
 
@@ -2817,8 +2868,7 @@ public:
             DomTreeLock _tlk(n_);
             if (n_->type_ == DOM_NODE_DOCUMENT || n_->type_ == DOM_NODE_DOCUMENT_TYPE) {
                 _tlk.unlock();
-                tt_VariantInit(p); p->vt = VT_NULL;
-                return S_OK;
+                return dom_poke_var_null(p);
             }
             std::u16string s = collect_text_locked(n_);
             _tlk.unlock();
@@ -2826,8 +2876,7 @@ public:
         }
         HRESULT WINAPI isEqualNode(IHTMLDOMNode3_d *other, VARIANT_BOOL *eq) override
         {
-            if (!eq || !tt_mem_writable(eq, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *eq = VARIANT_FALSE;
+            if (!dom_poke(eq, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
             DomSelfPin<DomNode> self_pin(n_);
             DomNode *o = downcast_node(other);
             if (!o) return S_OK;
@@ -2873,9 +2922,7 @@ public:
         HRESULT WINAPI lookupPrefix(VARIANT *, VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI isDefaultNamespace(VARIANT *, VARIANT_BOOL *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *p = VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI TT_NOSP appendChild(IHTMLDOMNode_d *nc, IHTMLDOMNode_d **out) override { return n_->appendChild(nc, out); }
         HRESULT WINAPI insertBefore(IHTMLDOMNode_d *nc, VARIANT ref, IHTMLDOMNode_d **out) override { return n_->insertBefore(nc, ref, out); }
@@ -2883,19 +2930,17 @@ public:
         HRESULT WINAPI replaceChild(IHTMLDOMNode_d *nc, IHTMLDOMNode_d *oc, IHTMLDOMNode_d **out) override { return n_->replaceChild(nc, oc, out); }
         HRESULT WINAPI isSameNode(IHTMLDOMNode3_d *other, VARIANT_BOOL *same) override
         {
-            if (!same || !tt_mem_writable(same, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *same = VARIANT_FALSE;
+            if (!dom_poke(same, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
             DomSelfPin<DomNode> self_pin(n_);
             DomNode *o = downcast_node(other);
             if (!o) return S_OK;
             VARIANT_BOOL vb = (o == n_) ? VARIANT_TRUE : VARIANT_FALSE;
             o->Release();
-            return tt_probe_poke_copy(same, &vb, sizeof(vb)) ? S_OK : E_POINTER;
+            return dom_poke(same, vb) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI compareDocumentPosition(IHTMLDOMNode_d *other, USHORT *flags) override
         {
-            if (!flags || !tt_mem_writable(flags, sizeof(USHORT))) return E_POINTER;
-            *flags = 0;
+            if (!dom_poke(flags, (USHORT)0)) return E_POINTER;
             DomSelfPin<DomNode> self_pin(n_);
             DomNode *o = downcast_node(other);
             if (!o) return E_INVALIDARG;
@@ -2949,9 +2994,7 @@ public:
         }
         HRESULT WINAPI isSupported(BSTR, VARIANT, VARIANT_BOOL *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *p = VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER;
         }
     };
 
@@ -2989,8 +3032,7 @@ public:
             DomTreeLock _tlk(n_);
             LONG len = (LONG)n_->data_.size();
             _tlk.unlock();
-            *p = len;
-            return S_OK;
+            return dom_poke(p, len) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI splitText(LONG offset, IHTMLDOMNode_d **out) override
         {
@@ -3185,7 +3227,7 @@ public:
             return mshtml_alloc_bstr(s, p);
         }
         HRESULT WINAPI put_atomic(LONG) override { return S_OK; }
-        HRESULT WINAPI get_atomic(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_atomic(LONG *p) override { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
     };
 
     struct DocTypeSub final : public IDOMDocumentType_d {
@@ -3268,8 +3310,7 @@ public:
             if (n_->unique_num_ == 0) n_->unique_num_ = _tlk->next_unique_num_++;
             LONG num = n_->unique_num_;
             _tlk.unlock();
-            *p = num;
-            return S_OK;
+            return dom_poke(p, num) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_uniqueID(BSTR *p) override
         {
@@ -3296,9 +3337,7 @@ public:
         HRESULT WINAPI DeleteMemberByDispID(DISPID id) override;
         HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) override
         {
-            if (!pgrfdex || !tt_mem_writable(pgrfdex, sizeof(DWORD))) return E_POINTER;
-            *pgrfdex = 0;
-            return S_OK;
+            return dom_poke(pgrfdex, (DWORD)0) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) override;
         HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override;
@@ -3378,8 +3417,7 @@ public:
         HRESULT WINAPI scrollIntoView(VARIANT) override { return S_OK; }
         HRESULT WINAPI contains(IHTMLElement_d *pChild, VARIANT_BOOL *pfResult) override
         {
-            if (!pfResult || !tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *pfResult = VARIANT_FALSE;
+            if (!dom_poke(pfResult, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
             DomSelfPin<DomNode> self_pin(n_);
             DomNode *c = downcast_node(pChild);
             if (!c) return S_OK;
@@ -3391,8 +3429,7 @@ public:
             }
             _tlk.unlock();
             c->Release();
-            VARIANT_BOOL vb = found ? VARIANT_TRUE : VARIANT_FALSE;
-            return tt_probe_poke_copy(pfResult, &vb, sizeof(vb)) ? S_OK : E_POINTER;
+            return dom_poke(pfResult, (VARIANT_BOOL)(found ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_sourceIndex(LONG *p) override
         {
@@ -3400,15 +3437,14 @@ public:
             DomTreeLock _tlk(n_);
             LONG idx = n_->compute_source_index_locked();
             _tlk.unlock();
-            *p = idx;
-            return S_OK;
+            return dom_poke(p, idx) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_recordNumber(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_lang(BSTR v) override { return n_->set_attr_bstr(u"lang", v); }
         HRESULT WINAPI get_lang(BSTR *p) override { return n_->get_attr_bstr_opt(u"lang", p); }
-        HRESULT WINAPI get_offsetLeft(LONG *p) override   { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_offsetTop(LONG *p) override    { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_offsetWidth(LONG *p) override  { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_offsetLeft(LONG *p) override   { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_offsetTop(LONG *p) override    { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_offsetWidth(LONG *p) override  { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_offsetHeight(LONG *p) override
         {
             if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
@@ -3417,8 +3453,7 @@ public:
             bool is_body = (n_->name_ == u"BODY");
             bool quirks = !_tlk->standards_mode_;
             _tlk.unlock();
-            *p = (is_body && quirks) ? 100 : 0;
-            return S_OK;
+            return dom_poke(p, (LONG)((is_body && quirks) ? 100 : 0)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_offsetParent(IHTMLElement_d **p) override
         {
@@ -3456,8 +3491,7 @@ public:
             DomTreeLock _tlk(n_);
             bool te = (n_->name_ == u"BODY" || n_->name_ == u"TEXTAREA" || n_->name_ == u"INPUT" || n_->name_ == u"BUTTON");
             _tlk.unlock();
-            *p = te ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(te ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI click() override
         {
@@ -3576,7 +3610,7 @@ public:
         HRESULT WINAPI getBoundingClientRect(IHTMLRect_d **pRect) override;
         HRESULT WINAPI setExpression(BSTR, BSTR, BSTR) override { return S_OK; }
         HRESULT WINAPI getExpression(BSTR, VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI removeExpression(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI removeExpression(BSTR, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_tabIndex(short v) override
         {
             DomTreeLock _tlk(n_);
@@ -3596,8 +3630,7 @@ public:
                 ti = n_->get_attr_locked(u"tabindex", v) ? (short)u16_to_long(v) : 0;
             }
             _tlk.unlock();
-            *p = ti;
-            return S_OK;
+            return dom_poke(p, ti) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI focus() override
         {
@@ -3629,10 +3662,10 @@ public:
         }
         HRESULT WINAPI addFilter(tt::IUnknown *) override { return S_OK; }
         HRESULT WINAPI removeFilter(tt::IUnknown *) override { return S_OK; }
-        HRESULT WINAPI get_clientHeight(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_clientWidth(LONG *p) override  { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_clientTop(LONG *p) override    { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_clientLeft(LONG *p) override   { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_clientHeight(LONG *p) override { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_clientWidth(LONG *p) override  { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_clientTop(LONG *p) override    { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_clientLeft(LONG *p) override   { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
         HRESULT WINAPI attachEvent(BSTR ev, IDispatch *disp, VARIANT_BOOL *p) override
         {
             return tt_mshtml_ev_attach(n_->ev_store_, ev, disp, p);
@@ -3659,12 +3692,12 @@ public:
         HRESULT WINAPI put_dir(BSTR v) override { return n_->set_attr_bstr(u"dir", v); }
         HRESULT WINAPI get_dir(BSTR *p) override { return n_->get_attr_bstr_opt(u"dir", p); }
         HRESULT WINAPI createControlRange(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
-        HRESULT WINAPI get_scrollHeight(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI get_scrollWidth(LONG *p) override  { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI get_scrollHeight(LONG *p) override { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
+        HRESULT WINAPI get_scrollWidth(LONG *p) override  { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_scrollTop(LONG v) override { { DomTreeLock _tlk(n_); n_->scroll_top_ = v < 0 ? 0 : v; } return S_OK; }
-        HRESULT WINAPI get_scrollTop(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; LONG v; { DomTreeLock _tlk(n_); v = n_->scroll_top_; } *p = v; return S_OK; }
+        HRESULT WINAPI get_scrollTop(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; LONG v; { DomTreeLock _tlk(n_); v = n_->scroll_top_; } return dom_poke(p, v) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_scrollLeft(LONG v) override { { DomTreeLock _tlk(n_); n_->scroll_left_ = v < 0 ? 0 : v; } return S_OK; }
-        HRESULT WINAPI get_scrollLeft(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; LONG v; { DomTreeLock _tlk(n_); v = n_->scroll_left_; } *p = v; return S_OK; }
+        HRESULT WINAPI get_scrollLeft(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; LONG v; { DomTreeLock _tlk(n_); v = n_->scroll_left_; } return dom_poke(p, v) ? S_OK : E_POINTER; }
         HRESULT WINAPI clearAttributes() override
         {
             std::vector<DomAttr *> drop;
@@ -3723,18 +3756,17 @@ public:
             DomTreeLock _tlk(n_);
             bool can = !is_void_tag_upper(n_->name_);
             _tlk.unlock();
-            *p = can ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(can ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
-        HRESULT WINAPI addBehavior(BSTR, VARIANT *, LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return E_NOTIMPL; }
-        HRESULT WINAPI removeBehavior(LONG, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI addBehavior(BSTR, VARIANT *, LONG *p) override { return dom_poke(p, (LONG)0) ? E_NOTIMPL : E_POINTER; }
+        HRESULT WINAPI removeBehavior(LONG, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_runtimeStyle(void **p) override { return tt_mshtml_create_elem_style(&n_->style_bridge_, true, p); }
         HRESULT WINAPI get_behaviorUrns(IDispatch **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI put_tagUrn(BSTR) override { return S_OK; }
         HRESULT WINAPI get_tagUrn(BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
         HRESULT WINAPI put_onbeforeeditfocus(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onbeforeeditfocus(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI get_readyStateValue(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 4; return S_OK; }
+        HRESULT WINAPI get_readyStateValue(LONG *p) override { return dom_poke(p, (LONG)4) ? S_OK : E_POINTER; }
         HRESULT WINAPI getElementsByTagName(BSTR v, IHTMLElementCollection_d **pelColl) override
         {
             std::u16string tag;
@@ -3754,14 +3786,14 @@ public:
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return n_->GetIDsOfNames(r, nm, c, l, d); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return n_->Invoke(id, r, l, f, dp, vr, ei, ae); }
         HRESULT WINAPI mergeAttributes(IHTMLElement_d *m, VARIANT *) override { return n_->elem2_.mergeAttributes(m); }
-        HRESULT WINAPI get_isMultiLine(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
+        HRESULT WINAPI get_isMultiLine(VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_TRUE) ? S_OK : E_POINTER; }
         HRESULT WINAPI get_canHaveHTML(VARIANT_BOOL *p) override { return n_->elem2_.get_canHaveChildren(p); }
         HRESULT WINAPI put_onlayoutcomplete(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onlayoutcomplete(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_onpage(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onpage(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_inflateBlock(VARIANT_BOOL) override { return S_OK; }
-        HRESULT WINAPI get_inflateBlock(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+        HRESULT WINAPI get_inflateBlock(VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
         HRESULT WINAPI put_onbeforedeactivate(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onbeforedeactivate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI setActive() override { return S_OK; }
@@ -3809,8 +3841,7 @@ public:
                 if (s == u"false") { ce = false; break; }
             }
             _tlk.unlock();
-            *p = ce ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(ce ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI put_hideFocus(VARIANT_BOOL v) override { return n_->set_bool_attr(u"hidefocus", v != VARIANT_FALSE); }
         HRESULT WINAPI get_hideFocus(VARIANT_BOOL *p) override { return n_->get_bool_attr(u"hidefocus", p); }
@@ -3829,8 +3860,7 @@ public:
             DomTreeLock _tlk(n_);
             bool d = n_->disabled_prop_ || n_->has_attr_locked(u"disabled");
             _tlk.unlock();
-            *p = d ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(d ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get_isDisabled(VARIANT_BOOL *p) override { return get_disabled(p); }
         HRESULT WINAPI put_onmove(VARIANT) override { return S_OK; }
@@ -3860,8 +3890,8 @@ public:
         HRESULT WINAPI get_onactivate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_ondeactivate(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_ondeactivate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI dragDrop(VARIANT_BOOL *p) override { if (p && tt_mem_writable(p, sizeof(VARIANT_BOOL))) *p = VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_glyphMode(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI dragDrop(VARIANT_BOOL *p) override { if (p && !dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI get_glyphMode(LONG *p) override { return dom_poke(p, (LONG)0) ? S_OK : E_POINTER; }
     };
 
     struct Elem4Sub final : public IHTMLElement4_d {
@@ -3954,8 +3984,8 @@ public:
         HRESULT WINAPI getAttributeNS(VARIANT *, BSTR name, VARIANT *out) override { return n_->elem_get_attribute(name, 2, out); }
         HRESULT WINAPI setAttributeNS(VARIANT *, BSTR name, VARIANT *val) override
         {
-            if (!val || !tt_mem_readable(val, sizeof(VARIANT))) return E_INVALIDARG;
-            VARIANT v{}; memcpy(&v, val, sizeof(v));
+            VARIANT v{};
+            if (!val || !tt_probe_peek_copy(&v, val, sizeof(v))) return E_INVALIDARG;
             return n_->elem_set_attribute(name, v, 0);
         }
         HRESULT WINAPI removeAttributeNS(VARIANT *, BSTR name) override { return n_->elem_remove_attribute(name, 0, nullptr); }
@@ -3965,8 +3995,8 @@ public:
         HRESULT WINAPI getAttribute(BSTR name, VARIANT *out) override { return n_->elem_get_attribute(name, 2, out); }
         HRESULT WINAPI setAttribute(BSTR name, VARIANT *val) override
         {
-            if (!val || !tt_mem_readable(val, sizeof(VARIANT))) return E_INVALIDARG;
-            VARIANT v{}; memcpy(&v, val, sizeof(v));
+            VARIANT v{};
+            if (!val || !tt_probe_peek_copy(&v, val, sizeof(v))) return E_INVALIDARG;
             return n_->elem_set_attribute(name, v, 0);
         }
         HRESULT WINAPI removeAttribute(BSTR name) override { return n_->elem_remove_attribute(name, 0, nullptr); }
@@ -4018,15 +4048,13 @@ public:
         }
         HRESULT WINAPI hasAttribute(BSTR name, VARIANT_BOOL *p) override
         {
-            if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-            *p = VARIANT_FALSE;
+            if (!dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
             std::u16string nm;
             if (!read_bstr_d(name, nm) || nm.empty()) return S_OK;
             DomTreeLock _tlk(n_);
             bool h = n_->has_attr_locked(nm);
             _tlk.unlock();
-            *p = h ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(h ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI getElementsByTagNameNS(VARIANT *, BSTR local, IHTMLElementCollection_d **out) override
         {
@@ -4057,8 +4085,7 @@ public:
             DomTreeLock _tlk(n_);
             bool h = !n_->attrs_.empty();
             _tlk.unlock();
-            *p = h ? VARIANT_TRUE : VARIANT_FALSE;
-            return S_OK;
+            return dom_poke(p, (VARIANT_BOOL)(h ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
         }
     };
 
@@ -4087,32 +4114,44 @@ public:
         }
         HRESULT WINAPI GetGUID(DWORD dwGuidKind, GUID *pGUID) override
         {
-            if (!pGUID || !tt_mem_writable(pGUID, sizeof(GUID))) return E_POINTER;
-            memset(pGUID, 0, sizeof(GUID));
+            GUID z{};
+            if (!pGUID || !tt_probe_poke_copy(pGUID, &z, sizeof(z))) return E_POINTER;
             if (dwGuidKind != 1 /* GUIDKIND_DEFAULT_SOURCE_DISP_IID */) return E_INVALIDARG;
-            *pGUID = n_->node_disp_iid();
-            return S_OK;
+            GUID g = n_->node_disp_iid();
+            return tt_probe_poke_copy(pGUID, &g, sizeof(g)) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetMultiTypeInfoCount(ULONG *pcti) override
         {
-            if (!pcti || !tt_mem_writable(pcti, sizeof(ULONG))) return E_POINTER;
-            *pcti = 1;
-            return S_OK;
+            return dom_poke(pcti, (ULONG)1) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI GetInfoOfIndex(ULONG iti, DWORD, ITypeInfo **pptiCoClass,
                                       DWORD *pdwTIFlags, ULONG *pcdispidReserved,
                                       GUID *piidPrimary, GUID *piidSource) override
         {
             if (iti != 0) return E_INVALIDARG;
+            if ((pptiCoClass && !tt_mem_writable(pptiCoClass, sizeof(void *))) ||
+                (pdwTIFlags && !tt_mem_writable(pdwTIFlags, sizeof(DWORD))) ||
+                (pcdispidReserved && !tt_mem_writable(pcdispidReserved, sizeof(ULONG))) ||
+                (piidPrimary && !tt_mem_writable(piidPrimary, sizeof(GUID))) ||
+                (piidSource && !tt_mem_writable(piidSource, sizeof(GUID))))
+                return E_POINTER;
+            ITypeInfo *ti = nullptr;
             if (pptiCoClass) {
-                if (!tt_mem_writable(pptiCoClass, sizeof(void *))) return E_POINTER;
-                HRESULT hr = tt_mshtml_create_disp_typeinfo(n_->node_clsid(), pptiCoClass, true);
+                HRESULT hr = tt_mshtml_create_disp_typeinfo(n_->node_clsid(), &ti, true);
                 if (hr < 0) return hr;
             }
-            if (pdwTIFlags && tt_mem_writable(pdwTIFlags, sizeof(DWORD))) *pdwTIFlags = 0;
-            if (pcdispidReserved && tt_mem_writable(pcdispidReserved, sizeof(ULONG))) *pcdispidReserved = 0;
-            if (piidPrimary && tt_mem_writable(piidPrimary, sizeof(GUID))) *piidPrimary = n_->node_disp_iid();
-            if (piidSource && tt_mem_writable(piidSource, sizeof(GUID))) *piidSource = n_->node_disp_iid();
+            GUID disp_iid = n_->node_disp_iid();
+            if ((pptiCoClass && !dom_poke(pptiCoClass, ti)) ||
+                (pdwTIFlags && !dom_poke(pdwTIFlags, (DWORD)0)) ||
+                (pcdispidReserved && !dom_poke(pcdispidReserved, (ULONG)0)) ||
+                (piidPrimary && !tt_probe_poke_copy(piidPrimary, &disp_iid, sizeof(disp_iid))) ||
+                (piidSource && !tt_probe_poke_copy(piidSource, &disp_iid, sizeof(disp_iid)))) {
+                if (ti) {
+                    if (pptiCoClass) (void)zero_out(pptiCoClass);
+                    ti->Release();
+                }
+                return E_POINTER;
+            }
             return S_OK;
         }
     };
@@ -4129,18 +4168,19 @@ public:
         HRESULT WINAPI TT_NOSP FindConnectionPoint(const GUID &riid, void **ppCP) override
         {
             if (!zero_out(ppCP)) return E_POINTER;
-            if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER;
+            GUID giid{};
+            if (!tt_probe_guid_ref(riid, &giid)) return E_POINTER;
             static constexpr GUID DIID_HTMLElementEvents2_l = { 0x3050F60F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             static constexpr GUID DIID_HTMLElementEvents_l  = { 0x3050F33C, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             static constexpr GUID DIID_HTMLFormEvents2_l    = { 0x3050F614, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             static constexpr GUID DIID_HTMLInputEvents2_l   = { 0x3050F61C, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
             static constexpr GUID DIID_HTMLImgEvents2_l     = { 0x3050F616, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
-            if (riid == DIID_HTMLElementEvents2_l || riid == DIID_HTMLFormEvents2_l ||
-                riid == DIID_HTMLInputEvents2_l || riid == DIID_HTMLImgEvents2_l) {
-                return tt_mshtml_ev_create_cp(n_->ev_store_, static_cast<IHTMLElement_d *>(&n_->elem_), riid, true, ppCP);
+            if (giid == DIID_HTMLElementEvents2_l || giid == DIID_HTMLFormEvents2_l ||
+                giid == DIID_HTMLInputEvents2_l || giid == DIID_HTMLImgEvents2_l) {
+                return tt_mshtml_ev_create_cp(n_->ev_store_, static_cast<IHTMLElement_d *>(&n_->elem_), giid, true, ppCP);
             }
-            if (riid == DIID_HTMLElementEvents_l || riid == IID_IDispatch_d) {
-                return tt_mshtml_ev_create_cp(n_->ev_store_, static_cast<IHTMLElement_d *>(&n_->elem_), riid, false, ppCP);
+            if (giid == DIID_HTMLElementEvents_l || giid == IID_IDispatch_d) {
+                return tt_mshtml_ev_create_cp(n_->ev_store_, static_cast<IHTMLElement_d *>(&n_->elem_), giid, false, ppCP);
             }
             return (HRESULT)0x80040200u; /* CONNECT_E_NOCONNECTION */
         }
@@ -4437,8 +4477,7 @@ public:
         DomTreeLock _tlk(this);
         bool has = has_attr_locked(name);
         _tlk.unlock();
-        *p = has ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(p, (VARIANT_BOOL)(has ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     WINAPI HRESULT set_var_attr(const char16_t *name, VARIANT v)
     {
@@ -4481,8 +4520,7 @@ public:
         std::u16string s;
         LONG v = get_attr_locked(name, s) ? u16_to_long(s, def_val) : def_val;
         _tlk.unlock();
-        *p = v;
-        return S_OK;
+        return dom_poke(p, v) ? S_OK : E_POINTER;
     }
 
     DomNode *find_ancestor_tag_locked(const std::u16string &tag_upper) const
@@ -4561,13 +4599,9 @@ public:
     }
     WINAPI HRESULT elem_get_attribute(BSTR name, LONG flags, VARIANT *out)
     {
-        if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(out);
+        if (!dom_poke_var_empty(out)) return E_POINTER;
         std::u16string nm;
-        if (!name || !read_bstr_d(name, nm) || nm.empty()) {
-            out->vt = VT_NULL;
-            return S_OK;
-        }
+        if (!name || !read_bstr_d(name, nm) || nm.empty()) return dom_poke_var_null(out);
         bool case_sens = (flags & 1) != 0;
         bool as_str    = (flags & 2) != 0;
         std::shared_ptr<VariantBox> box;
@@ -4586,18 +4620,11 @@ public:
             if (box) {
                 HRESULT hr = dom_copy_variant_box(std::move(box), out);
                 if (hr >= 0 || hr == E_POINTER || hr == E_OUTOFMEMORY) return hr;
-                VARIANT empty{};
-                tt_VariantInit(&empty);
-                if (!tt_probe_poke_copy(out, &empty, sizeof(empty))) return E_POINTER;
+                if (!dom_poke_var_empty(out)) return E_POINTER;
             }
             BSTR b = tt_alloc_bstr(v);
             if (!b) return E_OUTOFMEMORY;
-            VARIANT out_v{};
-            tt_VariantInit(&out_v);
-            out_v.vt = VT_BSTR;
-            out_v.bstrVal = b;
-            if (!tt_probe_poke_copy(out, &out_v, sizeof(out_v))) { tt_SysFreeString(b); return E_POINTER; }
-            return S_OK;
+            return dom_poke_var_bstr(out, b);
         }
         if (!as_str) {
             std::u16string lo = to_lower_u16(nm);
@@ -4605,20 +4632,17 @@ public:
                 lo == u"clientheight" || lo == u"clientwidth" || lo == u"clienttop" || lo == u"clientleft" ||
                 lo == u"offsetheight" || lo == u"offsetwidth" || lo == u"offsettop" || lo == u"offsetleft" ||
                 lo == u"tabindex" || lo == u"sourceindex") {
-                out->vt = VT_I4;
-                out->lVal = 0;
-                return S_OK;
+                return dom_poke_var_i4(out, 0);
             }
         }
-        out->vt = VT_NULL;
-        return S_OK;
+        return dom_poke_var_null(out);
     }
     HRESULT elem_remove_attribute(BSTR name, LONG flags, VARIANT_BOOL *pfSuccess)
     {
         if (pfSuccess && !tt_mem_writable(pfSuccess, sizeof(VARIANT_BOOL))) return E_POINTER;
         std::u16string nm;
         if (!name || !read_bstr_d(name, nm) || nm.empty()) {
-            if (pfSuccess) *pfSuccess = VARIANT_FALSE;
+            if (pfSuccess && !dom_poke(pfSuccess, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
             return S_OK;
         }
         bool case_sens = (flags & 1) != 0;
@@ -4626,7 +4650,7 @@ public:
         DomAttr *removed = remove_attr_locked(nm, case_sens);
         _tlk.unlock();
         if (removed) removed->Release();
-        if (pfSuccess) *pfSuccess = removed ? VARIANT_TRUE : VARIANT_FALSE;
+        if (pfSuccess && !dom_poke(pfSuccess, (VARIANT_BOOL)(removed ? VARIANT_TRUE : VARIANT_FALSE))) return E_POINTER;
         return S_OK;
     }
 
@@ -5351,14 +5375,14 @@ public:
         if (name_ == u"DIV") return DIID_DispHTMLDivElement_d;
         return DIID_DispHTMLGenericElement_d;
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override
     {
         if (!zero_out(ti)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000Bu;
         return tt_mshtml_create_disp_typeinfo(node_disp_iid(), ti);
     }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override;
+    [[gnu::noinline]] HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override;
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override;
 
     /* IHTMLDOMNode */
@@ -5369,11 +5393,9 @@ public:
             DomTreeLock _tlk(this);
             bool ie9 = (_tlk->document_mode_ >= 9.0f);
             _tlk.unlock();
-            *p = ie9 ? (LONG)DOM_NODE_DOCUMENT_TYPE : (LONG)DOM_NODE_COMMENT;
-            return S_OK;
+            return dom_poke(p, (LONG)(ie9 ? DOM_NODE_DOCUMENT_TYPE : DOM_NODE_COMMENT)) ? S_OK : E_POINTER;
         }
-        *p = (LONG)type_;
-        return S_OK;
+        return dom_poke(p, (LONG)type_) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_parentNode(IHTMLDOMNode_d **p) override
     {
@@ -5402,8 +5424,7 @@ public:
         DomTreeLock _tlk(this);
         bool has = !children_.empty();
         _tlk.unlock();
-        *f = has ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(f, (VARIANT_BOOL)(has ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_childNodes(IDispatch **p) override
     {
@@ -5909,12 +5930,10 @@ public:
     }
     HRESULT WINAPI get_nodeValue(VARIANT *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(p);
+        if (!dom_poke_var_empty(p)) return E_POINTER;
         if (type_ != DOM_NODE_TEXT && type_ != DOM_NODE_COMMENT && type_ != DOM_NODE_CDATA_SECTION &&
             type_ != DOM_NODE_PROCESSING_INSTRUCTION) {
-            p->vt = VT_NULL;
-            return S_OK;
+            return dom_poke_var_null(p);
         }
         DomTreeLock _tlk(this);
         std::u16string s = data_;
@@ -6089,8 +6108,13 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
         !tt::checked_mul((size_t)cNames, sizeof(DISPID), &ibytes) ||
         !tt_mem_readable(names, nbytes) || !tt_mem_writable(ids, ibytes))
         return E_POINTER;
+    for (UINT i = 0; i < cNames; i++) {
+        if (!dom_poke(&ids[i], (DISPID)-1)) return E_POINTER;
+    }
+    WCHAR *name0 = nullptr;
+    if (!tt_probe_peek_copy(&name0, &names[0], sizeof(name0))) return E_POINTER;
     std::u16string nm;
-    if (!names[0] || !read_bstr_d(reinterpret_cast<BSTR>(names[0]), nm)) { ids[0] = -1; return kDispEUnknown; }
+    if (!name0 || !read_bstr_d(reinterpret_cast<BSTR>(name0), nm)) return kDispEUnknown;
     struct Entry { const char16_t *n; DISPID id; };
     static const Entry kBuiltins[] = {
         { u"innerHTML", 1 }, { u"innerText", 2 }, { u"outerHTML", 3 }, { u"outerText", 4 },
@@ -6122,14 +6146,13 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
         { u"replaceChild", (DISPID)0x8001041Eu }, { u"cloneNode", (DISPID)0x8001041Fu },
     };
     for (const Entry &e : kBuiltins) {
-        if (eq_ci_u16(nm, e.n)) { ids[0] = e.id; return S_OK; }
+        if (eq_ci_u16(nm, e.n)) return dom_poke(&ids[0], e.id) ? S_OK : E_POINTER;
     }
     if (nm.size() > 2 && (nm[0] == u'o' || nm[0] == u'O') && (nm[1] == u'n' || nm[1] == u'N')) {
         std::u16string ev = nm.substr(2);
         for (size_t i = 0; i < kOnEventCount; i++) {
             if (eq_ci_u16(ev, kOnEventNames[i])) {
-                ids[0] = kOnEventDispidBase + (DISPID)i;
-                return S_OK;
+                return dom_poke(&ids[0], (DISPID)(kOnEventDispidBase + (DISPID)i)) ? S_OK : E_POINTER;
             }
         }
     }
@@ -6143,8 +6166,7 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
             if (idx > kMaxSelectIdx) { all_digits = false; break; }
         }
         if (all_digits) {
-            ids[0] = (DISPID)(0x50000000 + idx);
-            return S_OK;
+            return dom_poke(&ids[0], (DISPID)(0x50000000 + idx)) ? S_OK : E_POINTER;
         }
     }
     std::shared_ptr<IActiveXObjectHost> ax;
@@ -6189,7 +6211,7 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
     if (found_id == -1 && !oom) ax = ax_host_;
     _tlk.unlock();
     if (oom) return E_OUTOFMEMORY;
-    if (found_id != -1) { ids[0] = found_id; return S_OK; }
+    if (found_id != -1) return dom_poke(&ids[0], found_id) ? S_OK : E_POINTER;
     if (ax) {
         auto *axh = new (std::nothrow) std::shared_ptr<IActiveXObjectHost>(std::move(ax));
         if (!axh) return E_OUTOFMEMORY;
@@ -6211,10 +6233,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                                VARIANT *res, EXCEPINFO *ei, UINT *)
 {
     DomSelfPin<DomNode> self_pin(this);
-    if (res) {
-        if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(res);
-    }
+    if (res && !dom_poke_var_empty(res)) return E_POINTER;
     /* Forward remapped ActiveX DISPIDs (kAxDispidBase..kAxDispidMax) before expando/select checks */
     if (id >= kAxDispidBase && id <= kAxDispidMax) {
         std::shared_ptr<IActiveXObjectHost> ax;
@@ -6256,9 +6275,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                     }
                 }
             }
-            if (opt) { res->vt = VT_DISPATCH; res->pdispVal = opt; }
-            else res->vt = VT_NULL;
-            return S_OK;
+            return dom_poke_var_disp(res, opt);
         }
         return kDispEMember;
     }
@@ -6464,10 +6481,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             }
             IHTMLDOMNode_d *cl = nullptr;
             HRESULT hr = cloneNode(deep, &cl);
-            if (hr >= 0 && res) {
-                if (cl) { res->vt = VT_DISPATCH; res->pdispVal = cl; }
-                else res->vt = VT_NULL;
-            } else if (cl) cl->Release();
+            if (hr >= 0 && res) return dom_poke_var_disp(res, cl);
+            if (cl) cl->Release();
             return hr;
         }
         if (id == (DISPID)0x8001042Eu) {
@@ -6480,12 +6495,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = get_attr_node(bnm, &a);
             tt_SysFreeString(bnm);
-            if (hr >= 0 && res) {
-                if (a) { res->vt = VT_DISPATCH; res->pdispVal = a; }
-                else res->vt = VT_NULL;
-            } else if (a) {
-                a->Release();
-            }
+            if (hr >= 0 && res) return dom_poke_var_disp(res, a);
+            if (a) a->Release();
             return hr;
         }
         if (id == 50 /* attachEvent */) {
@@ -6621,25 +6632,21 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             IHTMLElementCollection_d *coll = nullptr;
             HRESULT hr = elem2_.getElementsByTagName(bt, &coll);
             tt_SysFreeString(bt);
-            if (hr >= 0 && res) {
-                if (coll) { res->vt = VT_DISPATCH; res->pdispVal = coll; }
-                else res->vt = VT_NULL;
-            } else if (coll) coll->Release();
+            if (hr >= 0 && res) return dom_poke_var_disp(res, coll);
+            if (coll) coll->Release();
             return hr;
         }
         if (id == 74 /* getBoundingClientRect */) {
             IHTMLRect_d *rc = nullptr;
             HRESULT hr = elem2_.getBoundingClientRect(&rc);
-            if (hr >= 0 && res) {
-                if (rc) { res->vt = VT_DISPATCH; res->pdispVal = rc; }
-                else res->vt = VT_NULL;
-            } else if (rc) rc->Release();
+            if (hr >= 0 && res) return dom_poke_var_disp(res, rc);
+            if (rc) rc->Release();
             return hr;
         }
         if (id == 75 /* hasChildNodes */) {
             VARIANT_BOOL ok = VARIANT_FALSE;
             HRESULT hr = hasChildNodes(&ok);
-            if (hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok; }
+            if (hr >= 0 && res) return dom_poke_var_bool(res, ok);
             return hr;
         }
         if (id == 76 /* scrollIntoView */) {
@@ -6661,8 +6668,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
             }
             BSTR b = nullptr;
             HRESULT hr = mshtml_alloc_bstr(val, &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? dom_poke_var_bstr(res, b) : hr;
         }
         BSTR b = nullptr;
         HRESULT hr = kDispEMember;
@@ -6676,22 +6682,22 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         case 7:  hr = elem_.get_className(&b); break;
         case 8:  hr = elem_.get_title(&b); break;
         case 9:  hr = get_nodeName(&b); break;
-        case 10: res->vt = VT_I4; res->lVal = (LONG)type_; return S_OK;
+        case 10: return dom_poke_var_i4(res, (LONG)type_);
         case 11: return get_nodeValue(res);
-        case 12: { IHTMLDOMNode_d *n = nullptr; hr = get_parentNode(&n); if (hr >= 0) { if (n) { res->vt = VT_DISPATCH; res->pdispVal = n; } else res->vt = VT_NULL; } return hr; }
-        case 13: { IHTMLElement_d *e = nullptr; hr = elem_.get_parentElement(&e); if (hr >= 0) { if (e) { res->vt = VT_DISPATCH; res->pdispVal = e; } else res->vt = VT_NULL; } return hr; }
-        case 14: { IHTMLDOMNode_d *n = nullptr; hr = get_firstChild(&n); if (hr >= 0) { if (n) { res->vt = VT_DISPATCH; res->pdispVal = n; } else res->vt = VT_NULL; } return hr; }
-        case 15: { IHTMLDOMNode_d *n = nullptr; hr = get_lastChild(&n); if (hr >= 0) { if (n) { res->vt = VT_DISPATCH; res->pdispVal = n; } else res->vt = VT_NULL; } return hr; }
-        case 16: { IHTMLDOMNode_d *n = nullptr; hr = get_previousSibling(&n); if (hr >= 0) { if (n) { res->vt = VT_DISPATCH; res->pdispVal = n; } else res->vt = VT_NULL; } return hr; }
-        case 17: { IHTMLDOMNode_d *n = nullptr; hr = get_nextSibling(&n); if (hr >= 0) { if (n) { res->vt = VT_DISPATCH; res->pdispVal = n; } else res->vt = VT_NULL; } return hr; }
-        case 18: { IDispatch *d = nullptr; hr = get_childNodes(&d); if (hr >= 0) { res->vt = VT_DISPATCH; res->pdispVal = d; } return hr; }
-        case 19: { IDispatch *d = nullptr; hr = get_attributes(&d); if (hr >= 0) { if (d) { res->vt = VT_DISPATCH; res->pdispVal = d; } else res->vt = VT_NULL; } return hr; }
+        case 12: { IHTMLDOMNode_d *n = nullptr; hr = get_parentNode(&n); return hr >= 0 ? dom_poke_var_disp(res, n) : hr; }
+        case 13: { IHTMLElement_d *e = nullptr; hr = elem_.get_parentElement(&e); return hr >= 0 ? dom_poke_var_disp(res, e) : hr; }
+        case 14: { IHTMLDOMNode_d *n = nullptr; hr = get_firstChild(&n); return hr >= 0 ? dom_poke_var_disp(res, n) : hr; }
+        case 15: { IHTMLDOMNode_d *n = nullptr; hr = get_lastChild(&n); return hr >= 0 ? dom_poke_var_disp(res, n) : hr; }
+        case 16: { IHTMLDOMNode_d *n = nullptr; hr = get_previousSibling(&n); return hr >= 0 ? dom_poke_var_disp(res, n) : hr; }
+        case 17: { IHTMLDOMNode_d *n = nullptr; hr = get_nextSibling(&n); return hr >= 0 ? dom_poke_var_disp(res, n) : hr; }
+        case 18: { IDispatch *d = nullptr; hr = get_childNodes(&d); return hr >= 0 ? dom_poke_var_disp(res, d, false) : hr; }
+        case 19: { IDispatch *d = nullptr; hr = get_attributes(&d); return hr >= 0 ? dom_poke_var_disp(res, d) : hr; }
         case 20:
-        case 21: { IDispatch *d = nullptr; hr = get_owner_doc_disp(&d); if (hr >= 0) { if (d) { res->vt = VT_DISPATCH; res->pdispVal = d; } else res->vt = VT_NULL; } return hr; }
-        case 22: { IDispatch *d = nullptr; hr = elem_.get_children(&d); if (hr >= 0) { res->vt = VT_DISPATCH; res->pdispVal = d; } return hr; }
-        case 23: { IDispatch *d = nullptr; hr = elem_.get_all(&d); if (hr >= 0) { res->vt = VT_DISPATCH; res->pdispVal = d; } return hr; }
+        case 21: { IDispatch *d = nullptr; hr = get_owner_doc_disp(&d); return hr >= 0 ? dom_poke_var_disp(res, d) : hr; }
+        case 22: { IDispatch *d = nullptr; hr = elem_.get_children(&d); return hr >= 0 ? dom_poke_var_disp(res, d, false) : hr; }
+        case 23: { IDispatch *d = nullptr; hr = elem_.get_all(&d); return hr >= 0 ? dom_poke_var_disp(res, d, false) : hr; }
         case 24: hr = text_.get_data(&b); break;
-        case 25: { LONG l = 0; hr = text_.get_length(&l); if (hr >= 0) { res->vt = VT_I4; res->lVal = l; } return hr; }
+        case 25: { LONG l = 0; hr = text_.get_length(&l); return hr >= 0 ? dom_poke_var_i4(res, l) : hr; }
         case 26: return node3_.get_textContent(res);
         case 27: hr = unique_name_.get_uniqueID(&b); break;
         case 28: hr = elem2_.get_dir(&b); break;
@@ -6701,7 +6707,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
         case 32: hr = get_attr_bstr_opt(u"value", &b, false); break;
         case 33: hr = get_attr_bstr_opt(u"name", &b, false); break;
         case 34: hr = get_attr_bstr_opt(u"type", &b, false); break;
-        case 35: { void *st = nullptr; hr = elem_.get_style(&st); if (hr >= 0 && st) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(st); } return hr; }
+        case 35: { void *st = nullptr; hr = elem_.get_style(&st); if (hr >= 0 && st) return dom_poke_var_disp(res, static_cast<IDispatch *>(st), false); return hr; }
         case 36: hr = get_attr_bstr_opt(u"classid", &b, false); break;
         case 37: {
             std::shared_ptr<IActiveXObjectHost> ax;
@@ -6714,7 +6720,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 hr = (*axh)->get_object(&d);
                 ax_u.end();
                 dom_drop_sp_box<IActiveXObjectHost>(axh);
-                if (hr >= 0 && d) { res->vt = VT_DISPATCH; res->pdispVal = d; }
+                if (hr >= 0 && d) return dom_poke_var_disp(res, d, false);
                 return hr;
             }
             return kDispEMember;
@@ -6727,8 +6733,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 DomTreeLock _tlk(this);
                 for (DomNode *ch : children_) if (ch->type_ == DOM_NODE_ELEMENT) { f = ch; f->add_ref(); break; }
             }
-            if (f) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(f); } else res->vt = VT_NULL;
-            return S_OK;
+            return dom_poke_var_disp(res, static_cast<IDispatch *>(f));
         }
         case 61: { /* lastElementChild */
             DomNode *f = nullptr;
@@ -6737,8 +6742,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 for (auto it = children_.rbegin(); it != children_.rend(); ++it)
                     if ((*it)->type_ == DOM_NODE_ELEMENT) { f = *it; f->add_ref(); break; }
             }
-            if (f) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(f); } else res->vt = VT_NULL;
-            return S_OK;
+            return dom_poke_var_disp(res, static_cast<IDispatch *>(f));
         }
         case 62: { /* previousElementSibling */
             DomNode *f = nullptr;
@@ -6755,8 +6759,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                     }
                 }
             }
-            if (f) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(f); } else res->vt = VT_NULL;
-            return S_OK;
+            return dom_poke_var_disp(res, static_cast<IDispatch *>(f));
         }
         case 63: { /* nextElementSibling */
             DomNode *f = nullptr;
@@ -6771,8 +6774,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                     }
                 }
             }
-            if (f) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(f); } else res->vt = VT_NULL;
-            return S_OK;
+            return dom_poke_var_disp(res, static_cast<IDispatch *>(f));
         }
         case 64: { /* childElementCount */
             LONG cnt = 0;
@@ -6780,33 +6782,31 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
                 DomTreeLock _tlk(this);
                 for (DomNode *ch : children_) if (ch->type_ == DOM_NODE_ELEMENT) cnt++;
             }
-            res->vt = VT_I4; res->lVal = cnt;
-            return S_OK;
+            return dom_poke_var_i4(res, cnt);
         }
-        case 80: { LONG v = 0; hr = elem_.get_offsetLeft(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 81: { LONG v = 0; hr = elem_.get_offsetTop(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 82: { LONG v = 0; hr = elem_.get_offsetWidth(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 83: { LONG v = 0; hr = elem_.get_offsetHeight(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 84: { IHTMLElement_d *e = nullptr; hr = elem_.get_offsetParent(&e); if (hr >= 0) { if (e) { res->vt = VT_DISPATCH; res->pdispVal = e; } else res->vt = VT_NULL; } return hr; }
-        case 85: { LONG v = 0; hr = elem2_.get_clientLeft(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 86: { LONG v = 0; hr = elem2_.get_clientTop(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 87: { LONG v = 0; hr = elem2_.get_clientWidth(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 88: { LONG v = 0; hr = elem2_.get_clientHeight(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 89: { LONG v = 0; hr = elem2_.get_scrollLeft(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 90: { LONG v = 0; hr = elem2_.get_scrollTop(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 91: { LONG v = 0; hr = elem2_.get_scrollWidth(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 92: { LONG v = 0; hr = elem2_.get_scrollHeight(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
-        case 93: { short v = 0; hr = elem2_.get_tabIndex(&v); if (hr >= 0) { res->vt = VT_I2; res->iVal = v; } return hr; }
-        case 94: { VARIANT_BOOL v = VARIANT_FALSE; hr = elem3_.get_disabled(&v); if (hr >= 0) { res->vt = VT_BOOL; res->boolVal = v; } return hr; }
+        case 80: { LONG v = 0; hr = elem_.get_offsetLeft(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 81: { LONG v = 0; hr = elem_.get_offsetTop(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 82: { LONG v = 0; hr = elem_.get_offsetWidth(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 83: { LONG v = 0; hr = elem_.get_offsetHeight(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 84: { IHTMLElement_d *e = nullptr; hr = elem_.get_offsetParent(&e); return hr >= 0 ? dom_poke_var_disp(res, e) : hr; }
+        case 85: { LONG v = 0; hr = elem2_.get_clientLeft(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 86: { LONG v = 0; hr = elem2_.get_clientTop(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 87: { LONG v = 0; hr = elem2_.get_clientWidth(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 88: { LONG v = 0; hr = elem2_.get_clientHeight(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 89: { LONG v = 0; hr = elem2_.get_scrollLeft(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 90: { LONG v = 0; hr = elem2_.get_scrollTop(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 91: { LONG v = 0; hr = elem2_.get_scrollWidth(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 92: { LONG v = 0; hr = elem2_.get_scrollHeight(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
+        case 93: { short v = 0; hr = elem2_.get_tabIndex(&v); return hr >= 0 ? dom_poke_var_i2(res, v) : hr; }
+        case 94: { VARIANT_BOOL v = VARIANT_FALSE; hr = elem3_.get_disabled(&v); return hr >= 0 ? dom_poke_var_bool(res, v) : hr; }
         case 95: return elem2_.get_readyState(res);
-        case 96: { void *st = nullptr; hr = elem2_.get_currentStyle(&st); if (hr >= 0 && st) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(st); } return hr; }
-        case 97: { void *st = nullptr; hr = elem2_.get_runtimeStyle(&st); if (hr >= 0 && st) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(st); } return hr; }
-        case 98: { LONG v = 0; hr = elem_.get_sourceIndex(&v); if (hr >= 0) { res->vt = VT_I4; res->lVal = v; } return hr; }
+        case 96: { void *st = nullptr; hr = elem2_.get_currentStyle(&st); if (hr >= 0 && st) return dom_poke_var_disp(res, static_cast<IDispatch *>(st), false); return hr; }
+        case 97: { void *st = nullptr; hr = elem2_.get_runtimeStyle(&st); if (hr >= 0 && st) return dom_poke_var_disp(res, static_cast<IDispatch *>(st), false); return hr; }
+        case 98: { LONG v = 0; hr = elem_.get_sourceIndex(&v); return hr >= 0 ? dom_poke_var_i4(res, v) : hr; }
         default: break;
         }
         if (hr != kDispEMember) {
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? dom_poke_var_bstr(res, b) : hr;
         }
     }
     VARIANT put_arg0{};
@@ -6880,8 +6880,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, D
 
 HRESULT WINAPI DomNode::DispExSub::GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid)
 {
-    if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-    *pid = -1;
+    if (!dom_poke(pid, (DISPID)-1)) return E_POINTER;
     std::u16string nm;
     if (!bstrName || !read_bstr_d(bstrName, nm))
         return kDispEUnknown;
@@ -6920,8 +6919,7 @@ HRESULT WINAPI DomNode::DispExSub::GetDispID(BSTR bstrName, DWORD grfdex, DISPID
         }
         _tlk.unlock();
         if (oom) return E_OUTOFMEMORY;
-        *pid = eid;
-        return S_OK;
+        return dom_poke(pid, eid) ? S_OK : E_POINTER;
     }
     return kDispEUnknown;
 }
@@ -6997,8 +6995,7 @@ HRESULT WINAPI DomNode::DispExSub::GetMemberName(DISPID id, BSTR *pbstrName)
 
 HRESULT WINAPI DomNode::DispExSub::GetNextDispID(DWORD, DISPID id, DISPID *pid)
 {
-    if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-    *pid = -1;
+    if (!dom_poke(pid, (DISPID)-1)) return E_POINTER;
     DISPID next_id = -1;
     DomTreeLock _tlk(n_);
     size_t start = (id == -1) ? 0 : (id >= kNodeExpandoBase ? (size_t)(id - kNodeExpandoBase) + 1 : 0);
@@ -7010,7 +7007,7 @@ HRESULT WINAPI DomNode::DispExSub::GetNextDispID(DWORD, DISPID id, DISPID *pid)
         }
     }
     _tlk.unlock();
-    if (next_id != -1) { *pid = next_id; return S_OK; }
+    if (next_id != -1) return dom_poke(pid, next_id) ? S_OK : E_POINTER;
     return S_FALSE;
 }
 
@@ -7047,19 +7044,41 @@ public:
     }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
     {
-        if (fetched) { if (!tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER; *fetched = 0; }
+        if (fetched && !dom_poke(fetched, (ULONG)0)) return E_POINTER;
         if (celt == 0) return S_OK;
         if (!rgVar || !tt_probe_write_array(rgVar, celt, sizeof(VARIANT))) return E_POINTER;
+        size_t orig_pos = pos_;
         ULONG n = 0;
         while (n < celt && pos_ < items_.size()) {
-            tt_VariantInit(&rgVar[n]);
-            rgVar[n].vt = VT_DISPATCH;
-            rgVar[n].pdispVal = items_[pos_];
+            VARIANT v{};
+            tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            v.pdispVal = items_[pos_];
             if (items_[pos_]) items_[pos_]->AddRef();
+            if (!tt_probe_poke_copy(&rgVar[n], &v, sizeof(v))) {
+                if (items_[pos_]) items_[pos_]->Release();
+                VARIANT empty{};
+                tt_VariantInit(&empty);
+                for (ULONG j = 0; j < n; j++) {
+                    (void)tt_probe_poke_copy(&rgVar[j], &empty, sizeof(empty));
+                    if (items_[orig_pos + j]) items_[orig_pos + j]->Release();
+                }
+                pos_ = orig_pos;
+                return E_POINTER;
+            }
             pos_++;
             n++;
         }
-        if (fetched) *fetched = n;
+        if (fetched && !dom_poke(fetched, n)) {
+            VARIANT empty{};
+            tt_VariantInit(&empty);
+            for (ULONG j = 0; j < n; j++) {
+                (void)tt_probe_poke_copy(&rgVar[j], &empty, sizeof(empty));
+                if (items_[orig_pos + j]) items_[orig_pos + j]->Release();
+            }
+            pos_ = orig_pos;
+            return E_POINTER;
+        }
         return (n == celt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
@@ -7092,13 +7111,13 @@ struct SimpleDispExSub final : IDispatchEx_d {
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, nm, c, l, d); }
     HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
-    HRESULT WINAPI GetDispID(BSTR nm, DWORD, DISPID *pid) override { if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER; *pid = -1; WCHAR *w = nm; static const GUID kN = {}; return nm ? o_->GetIDsOfNames(kN, &w, 1, 0, pid) : kDispEUnknown; }
+    HRESULT WINAPI GetDispID(BSTR nm, DWORD, DISPID *pid) override { if (!dom_poke(pid, (DISPID)-1)) return E_POINTER; WCHAR *w = nm; static const GUID kN = {}; return nm ? o_->GetIDsOfNames(kN, &w, 1, 0, pid) : kDispEUnknown; }
     HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, void *) override { static const GUID kN = {}; return o_->Invoke(id, kN, l, f, dp, vr, ei, nullptr); }
     HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
     HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { return dom_poke(p, (DWORD)0) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (!zero_out(p)) return E_POINTER; return kDispEMember; }
-    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
+    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { return dom_poke(p, (DISPID)-1) ? S_FALSE : E_POINTER; }
     HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
 };
 
@@ -7133,7 +7152,7 @@ public:
         if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
@@ -7175,17 +7194,17 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
         if (id >= 0x100000 && (flags & 2)) {
             IDispatch *it = nullptr;
             HRESULT hr = item(id - 0x100000, &it);
-            if (hr >= 0 && res) { if (it) { res->vt = VT_DISPATCH; res->pdispVal = it; } else res->vt = VT_NULL; }
-            else if (it) it->Release();
+            if (hr >= 0 && res) return dom_poke_var_disp(res, it);
+            if (it) it->Release();
             return hr;
         }
         if (id == 1500 && (flags & 2) && res) {
             LONG len = 0; get_length(&len);
-            res->vt = VT_I4; res->lVal = len; return S_OK;
+            return dom_poke_var_i4(res, len);
         }
         DISPPARAMS ldp{};
         bool has_dp = false;
@@ -7195,8 +7214,7 @@ public:
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? dom_poke_var_bstr(res, b) : hr;
         }
         if (id == 0 && has_dp && ldp.cArgs >= 1) {
             VARIANT arg0{};
@@ -7205,8 +7223,8 @@ public:
             if (!variant_to_long(arg0, idx)) return kDispEType;
             IDispatch *it = nullptr;
             HRESULT hr = item(idx, &it);
-            if (hr >= 0 && res) { if (it) { res->vt = VT_DISPATCH; res->pdispVal = it; } else res->vt = VT_NULL; }
-            else if (it) it->Release();
+            if (hr >= 0 && res) return dom_poke_var_disp(res, it);
+            if (it) it->Release();
             return hr;
         }
         return kDispEMember;
@@ -7217,8 +7235,7 @@ public:
         DomTreeLock _tlk(parent_);
         LONG n = parent_ ? (LONG)parent_->children_.size() : 0;
         _tlk.unlock();
-        *p = n;
-        return S_OK;
+        return dom_poke(p, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
@@ -7621,15 +7638,13 @@ static void style_collect_matching_rules_locked(DomTree *tree, DomNode *el, std:
 
 HRESULT WINAPI DomNode::Elem6Sub::msMatchesSelector(BSTR v, VARIANT_BOOL *p)
 {
-    if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-    *p = VARIANT_FALSE;
+    if (!dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
     std::u16string sel;
     if (!read_bstr_d(v, sel) || sel.empty()) return E_INVALIDARG;
     DomTreeLock _tlk(n_);
     bool m = element_matches_simple_selector_locked(n_, sel);
     _tlk.unlock();
-    *p = m ? VARIANT_TRUE : VARIANT_FALSE;
-    return S_OK;
+    return dom_poke(p, (VARIANT_BOOL)(m ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
 }
 
 /*
@@ -7822,7 +7837,7 @@ public:
         if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLElementColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
@@ -7849,10 +7864,10 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
         if (id == 1500 && (flags & 2) && res) {
             LONG len = 0; get_length(&len);
-            res->vt = VT_I4; res->lVal = len; return S_OK;
+            return dom_poke_var_i4(res, len);
         }
         DISPPARAMS ldp{};
         bool has_dp = false;
@@ -7862,8 +7877,7 @@ public:
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? dom_poke_var_bstr(res, b) : hr;
         }
         if (id == 0 && has_dp && ldp.cArgs >= 1) {
             size_t arg_bytes = 0;
@@ -7877,17 +7891,8 @@ public:
             if (ldp.cArgs >= 2 && !tt_probe_peek_copy(&vidx, &ldp.rgvarg[ldp.cArgs - 2], sizeof(VARIANT))) return E_POINTER;
             IDispatch *it = nullptr;
             HRESULT hr = item(vname, vidx, &it);
-            if (hr >= 0 && res) {
-                VARIANT out_v{};
-                tt_VariantInit(&out_v);
-                if (it) { out_v.vt = VT_DISPATCH; out_v.pdispVal = it; } else out_v.vt = VT_NULL;
-                if (!tt_probe_poke_copy(res, &out_v, sizeof(out_v))) {
-                    if (it) it->Release();
-                    return E_POINTER;
-                }
-            } else if (it) {
-                it->Release();
-            }
+            if (hr >= 0 && res) return dom_poke_var_disp(res, it);
+            if (it) it->Release();
             return hr;
         }
         return kDispEMember;
@@ -7902,8 +7907,7 @@ public:
         if (!ensure_cache_locked(_tlk.ptr().get())) { _tlk.unlock(); return E_OUTOFMEMORY; }
         LONG n = (LONG)cache_.size();
         _tlk.unlock();
-        *p = n;
-        return S_OK;
+        return dom_poke(p, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
@@ -8083,8 +8087,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             DomTreeLock _tlk(c_->owner_);
             LONG n = (LONG)c_->owner_->attrs_.size();
             _tlk.unlock();
-            *p = n;
-            return S_OK;
+            return dom_poke(p, n) ? S_OK : E_POINTER;
         }
     };
 
@@ -8135,8 +8138,9 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             IHTMLDOMAttribute_d *prev = nullptr;
             HRESULT hr = c_->col2_.removeNamedItem(name, out ? &prev : nullptr);
             if (hr >= 0 && prev && out) {
-                prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(out));
+                HRESULT qhr = prev->QueryInterface(IID_IHTMLDOMAttribute2_d, reinterpret_cast<void **>(out));
                 prev->Release();
+                if (qhr < 0) return qhr;
             }
             return hr;
         }
@@ -8165,8 +8169,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return c_->Invoke(id, r, l, f, dp, vr, ei, ae); }
         HRESULT WINAPI GetDispID(BSTR nm, DWORD, DISPID *pid) override
         {
-            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
-            *pid = -1;
+            if (!dom_poke(pid, (DISPID)-1)) return E_POINTER;
             if (!nm) return kDispEUnknown;
             WCHAR *w = nm;
             static const GUID kN = {};
@@ -8179,7 +8182,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
         }
         HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
         HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
-        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { return dom_poke(p, (DWORD)0) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetMemberName(DISPID id, BSTR *p) override
         {
             if (!zero_out(p)) return E_POINTER;
@@ -8205,7 +8208,7 @@ class DomAttrCollection final : public IHTMLAttributeCollection_d {
             if (!ok) return kDispEMember;
             return mshtml_alloc_bstr(out, p);
         }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER; *p = -1; return S_FALSE; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { return dom_poke(p, (DISPID)-1) ? S_FALSE : E_POINTER; }
         HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!zero_out(p)) return E_POINTER; return E_NOTIMPL; }
     };
 
@@ -8244,7 +8247,7 @@ public:
         if (r == 0) destroy_cold(this);
         return (ULONG)r;
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLAttributeColl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
@@ -8307,7 +8310,7 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
         if (id >= 0x200000 && (flags & 2)) {
             size_t slot = (size_t)(id - 0x200000);
             std::u16string nm;
@@ -8322,25 +8325,21 @@ public:
             IHTMLDOMAttribute_d *a = nullptr;
             HRESULT hr = owner_->get_attr_node(bnm, &a);
             tt_SysFreeString(bnm);
-            if (hr >= 0 && res) {
-                if (a) { res->vt = VT_DISPATCH; res->pdispVal = a; }
-                else res->vt = VT_NULL;
-            } else if (a) {
-                a->Release();
-            }
+            if (hr >= 0 && res) return dom_poke_var_disp(res, a);
+            if (a) a->Release();
             return hr;
         }
         if (id >= 0x100000 && (flags & 2)) {
             VARIANT v{}; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = id - 0x100000;
             IDispatch *it = nullptr;
             HRESULT hr = item(&v, &it);
-            if (hr >= 0 && res) { if (it) { res->vt = VT_DISPATCH; res->pdispVal = it; } else res->vt = VT_NULL; }
-            else if (it) it->Release();
+            if (hr >= 0 && res) return dom_poke_var_disp(res, it);
+            if (it) it->Release();
             return hr;
         }
         if (id == 1500 && (flags & 2) && res) {
             LONG len = 0; get_length(&len);
-            res->vt = VT_I4; res->lVal = len; return S_OK;
+            return dom_poke_var_i4(res, len);
         }
         DISPPARAMS ldp{};
         bool has_dp = false;
@@ -8350,25 +8349,15 @@ public:
         }
         if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) {
             BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            return hr >= 0 ? dom_poke_var_bstr(res, b) : hr;
         }
         if (id == 0 && has_dp && ldp.cArgs >= 1) {
             VARIANT arg{};
             if (!ldp.rgvarg || !tt_probe_peek_copy(&arg, ldp.rgvarg, sizeof(VARIANT))) return E_POINTER;
             IDispatch *d = nullptr;
             HRESULT hr = item(&arg, &d);
-            if (hr >= 0 && res) {
-                VARIANT out_v{};
-                tt_VariantInit(&out_v);
-                if (d) { out_v.vt = VT_DISPATCH; out_v.pdispVal = d; } else out_v.vt = VT_NULL;
-                if (!tt_probe_poke_copy(res, &out_v, sizeof(out_v))) {
-                    if (d) d->Release();
-                    return E_POINTER;
-                }
-            } else if (d) {
-                d->Release();
-            }
+            if (hr >= 0 && res) return dom_poke_var_disp(res, d);
+            if (d) d->Release();
             return hr;
         }
         return kDispEMember;
@@ -8421,8 +8410,7 @@ public:
         for (size_t i = 0; i < n; i++) if (!has_attr_ci_locked(tbl[i])) extra++;
         LONG total = (LONG)(owner_->attrs_.size() + extra);
         _tlk.unlock();
-        *p = total;
-        return S_OK;
+        return dom_poke(p, total) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
@@ -8539,23 +8527,23 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRect_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
     HRESULT WINAPI put_left(LONG v) override { left_ = v; return S_OK; }
-    HRESULT WINAPI get_left(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = left_; return S_OK; }
+    HRESULT WINAPI get_left(LONG *p) override { return dom_poke(p, left_) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_top(LONG v) override { top_ = v; return S_OK; }
-    HRESULT WINAPI get_top(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = top_; return S_OK; }
+    HRESULT WINAPI get_top(LONG *p) override { return dom_poke(p, top_) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_right(LONG v) override { right_ = v; return S_OK; }
-    HRESULT WINAPI get_right(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = right_; return S_OK; }
+    HRESULT WINAPI get_right(LONG *p) override { return dom_poke(p, right_) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_bottom(LONG v) override { bottom_ = v; return S_OK; }
-    HRESULT WINAPI get_bottom(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = bottom_; return S_OK; }
+    HRESULT WINAPI get_bottom(LONG *p) override { return dom_poke(p, bottom_) ? S_OK : E_POINTER; }
 };
 
 class HtmlRectCollectionObj final : public IHTMLRectCollection_d {
@@ -8573,16 +8561,16 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLRectCollection_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
-    HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 1; return S_OK; }
+    HRESULT WINAPI get_length(LONG *p) override { return dom_poke(p, (LONG)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI TT_NOSP get__newEnum(tt::IUnknown **p) override
     {
         if (!zero_out(p)) return E_POINTER;
@@ -8597,37 +8585,32 @@ public:
     HRESULT WINAPI item(VARIANT *idx, VARIANT *res) override
     {
         if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-        VARIANT v{};
-        tt_VariantInit(&v);
-        if (!tt_poke_copy(res, &v, sizeof(v))) return E_POINTER;
-        if (!idx || !tt_mem_readable(idx, sizeof(VARIANT))) return E_INVALIDARG;
+        VARIANT iv{};
+        bool has_idx = (idx && tt_probe_peek_copy(&iv, idx, sizeof(iv)));
+        if (!dom_poke_var_empty(res)) return E_POINTER;
+        if (!has_idx) return E_INVALIDARG;
         LONG i = -1;
-        if (!variant_to_long(*idx, i) || i != 0) return E_INVALIDARG;
+        if (!variant_to_long(iv, i) || i != 0) return E_INVALIDARG;
         auto *r = new (std::nothrow) HtmlRectObj();
         if (!r) return E_OUTOFMEMORY;
-        v.vt = VT_DISPATCH;
-        v.pdispVal = r;
-        if (!tt_poke_copy(res, &v, sizeof(v))) { r->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_poke_var_disp(res, r, false);
     }
 };
 
 HRESULT WINAPI DomNode::Elem2Sub::getClientRects(IHTMLRectCollection_d **pRectCol)
 {
-    if (!pRectCol || !tt_mem_writable(pRectCol, sizeof(void *))) return E_POINTER;
+    if (!zero_out(pRectCol)) return E_POINTER;
     auto *obj = new (std::nothrow) HtmlRectCollectionObj();
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(pRectCol, static_cast<IHTMLRectCollection_d *>(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(pRectCol, obj);
 }
 
 HRESULT WINAPI DomNode::Elem2Sub::getBoundingClientRect(IHTMLRect_d **pRect)
 {
-    if (!pRect || !tt_mem_writable(pRect, sizeof(void *))) return E_POINTER;
+    if (!zero_out(pRect)) return E_POINTER;
     auto *obj = new (std::nothrow) HtmlRectObj();
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(pRect, static_cast<IHTMLRect_d *>(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(pRect, obj);
 }
 
 class DomImplementationObj final : public IHTMLDOMImplementation_d {
@@ -8738,19 +8721,16 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMImpl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (id == 0 && (f & 2 /* DISPATCH_PROPERTYGET */)) {
-            if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(res);
+            if (!dom_poke_var_empty(res)) return E_POINTER;
             BSTR b = tt_alloc_bstr(u"[object]");
             if (!b) return E_OUTOFMEMORY;
-            res->vt = VT_BSTR;
-            res->bstrVal = b;
-            return S_OK;
+            return dom_poke_var_bstr(res, b);
         }
         return kDispEMember;
     }
@@ -8838,19 +8818,16 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(DomRangeObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (id == 0 && (f & 2 /* DISPATCH_PROPERTYGET */)) {
-            if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-            tt_VariantInit(res);
+            if (!dom_poke_var_empty(res)) return E_POINTER;
             BSTR b = tt_alloc_bstr(u"[object]");
             if (!b) return E_OUTOFMEMORY;
-            res->vt = VT_BSTR;
-            res->bstrVal = b;
-            return S_OK;
+            return dom_poke_var_bstr(res, b);
         }
         return kDispEMember;
     }
@@ -8867,8 +8844,7 @@ public:
     HRESULT WINAPI get_startOffset(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = tt::locked_copy(mu_, start_off_);
-        return S_OK;
+        return dom_poke(p, tt::locked_copy(mu_, start_off_)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_endContainer(IHTMLDOMNode_d **p) override
     {
@@ -8882,8 +8858,7 @@ public:
     HRESULT WINAPI get_endOffset(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = tt::locked_copy(mu_, end_off_);
-        return S_OK;
+        return dom_poke(p, tt::locked_copy(mu_, end_off_)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_collapsed(VARIANT_BOOL *p) override
     {
@@ -8891,8 +8866,7 @@ public:
         pthread_mutex_lock(&mu_);
         bool c = (start_node_ == end_node_ && start_off_ == end_off_);
         pthread_mutex_unlock(&mu_);
-        *p = c ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(p, (VARIANT_BOOL)(c ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_commonAncestorContainer(IHTMLDOMNode_d **p) override
     {
@@ -9109,13 +9083,12 @@ public:
     }
     HRESULT WINAPI TT_NOSP compareBoundaryPoints(short, IDispatch *src, LONG *res) override
     {
-        if (!res || !tt_mem_writable(res, sizeof(LONG))) return E_POINTER;
-        *res = 0;
+        if (!dom_poke(res, (LONG)0)) return E_POINTER;
         if (!src || !tt_probe_com_slots(src, {})) return E_INVALIDARG;
         return S_OK;
     }
     HRESULT WINAPI deleteContents() override { return collapse(VARIANT_TRUE); }
-    HRESULT WINAPI TT_NOSP extractContents(IDispatch **out) override
+    [[gnu::noinline]] HRESULT WINAPI TT_NOSP extractContents(IDispatch **out) override
     {
         if (!zero_out(out)) return E_POINTER;
         pthread_mutex_lock(&tree_->mu_);
@@ -9212,19 +9185,17 @@ public:
     }
     HRESULT WINAPI getClientRects(IHTMLRectCollection_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        IHTMLRectCollection_d *obj = new (std::nothrow) HtmlRectCollectionObj();
+        if (!zero_out(p)) return E_POINTER;
+        auto *obj = new (std::nothrow) HtmlRectCollectionObj();
         if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_publish_owned(p, obj);
     }
     HRESULT WINAPI getBoundingClientRect(IHTMLRect_d **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
-        IHTMLRect_d *obj = new (std::nothrow) HtmlRectObj();
+        if (!zero_out(p)) return E_POINTER;
+        auto *obj = new (std::nothrow) HtmlRectObj();
         if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_publish_owned(p, obj);
     }
 };
 
@@ -9431,14 +9402,15 @@ class HtmlTxtRangeObj final : public IHTMLTxtRange_d {
             if (cCmds) {
                 if (!prgCmds || !tt_probe_write_array(prgCmds, cCmds, 8)) return E_POINTER;
                 uint8_t *base = static_cast<uint8_t *>(prgCmds);
-                uint32_t zero = 0;
-                for (ULONG i = 0; i < cCmds; i++) memcpy(base + (size_t)i * 8 + 4, &zero, sizeof(zero));
+                for (ULONG i = 0; i < cCmds; i++) {
+                    if (!dom_poke(reinterpret_cast<uint32_t *>(base + (size_t)i * 8 + 4), (uint32_t)0)) return E_POINTER;
+                }
             }
             return S_OK;
         }
-        HRESULT WINAPI Exec(const GUID *, DWORD, DWORD, VARIANT *, VARIANT *pvaOut) override
+        HRESULT WINAPI TT_NOSP Exec(const GUID *, DWORD, DWORD, VARIANT *, VARIANT *pvaOut) override
         {
-            if (pvaOut) { if (!tt_mem_writable(pvaOut, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(pvaOut); }
+            if (pvaOut && !dom_poke_var_empty(pvaOut)) return E_POINTER;
             return S_OK;
         }
     };
@@ -9525,13 +9497,13 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlTxtRangeObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLTxtRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
     HRESULT WINAPI get_htmlText(BSTR *p) override
@@ -9619,19 +9591,17 @@ public:
     }
     HRESULT WINAPI duplicate(IHTMLTxtRange_d **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!zero_out(out)) return E_POINTER;
         Snap sn = snapshot_self();
         auto t = sn.sc ? sn.sc->load_tree() : tree_;
-        IHTMLTxtRange_d *r = new (std::nothrow) HtmlTxtRangeObj(t ? t : tree_, sn.sc, sn.s, sn.e, sn.fe);
+        auto *r = new (std::nothrow) HtmlTxtRangeObj(t ? t : tree_, sn.sc, sn.s, sn.e, sn.fe);
         if (sn.sc) sn.sc->Release();
         if (!r) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(out, &r, sizeof(r))) { r->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_publish_owned(out, r);
     }
     HRESULT WINAPI inRange(IHTMLTxtRange_d *other, VARIANT_BOOL *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *p = VARIANT_FALSE;
+        if (!dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
         DomSelfPin<HtmlTxtRangeObj> self_pin(this);
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
@@ -9649,13 +9619,11 @@ public:
         if (a.sc) a.sc->Release();
         if (b.sc) b.sc->Release();
         o->Release();
-        VARIANT_BOOL vb = in ? VARIANT_TRUE : VARIANT_FALSE;
-        return tt_probe_poke_copy(p, &vb, sizeof(vb)) ? S_OK : E_POINTER;
+        return dom_poke(p, (VARIANT_BOOL)(in ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI isEqual(IHTMLTxtRange_d *other, VARIANT_BOOL *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *p = VARIANT_FALSE;
+        if (!dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
         DomSelfPin<HtmlTxtRangeObj> self_pin(this);
         HtmlTxtRangeObj *o = downcast(other);
         if (!o) return E_INVALIDARG;
@@ -9671,8 +9639,7 @@ public:
         if (a.sc) a.sc->Release();
         if (b.sc) b.sc->Release();
         o->Release();
-        VARIANT_BOOL vb = eq ? VARIANT_TRUE : VARIANT_FALSE;
-        return tt_probe_poke_copy(p, &vb, sizeof(vb)) ? S_OK : E_POINTER;
+        return dom_poke(p, (VARIANT_BOOL)(eq ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI scrollIntoView(VARIANT_BOOL) override { return S_OK; }
     HRESULT WINAPI collapse(VARIANT_BOOL start_flag) override
@@ -9694,8 +9661,7 @@ public:
     }
     HRESULT WINAPI expand(BSTR unit_bstr, VARIANT_BOOL *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        *p = VARIANT_FALSE;
+        if (!dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
         Snap sn = snapshot_self();
@@ -9746,8 +9712,7 @@ public:
         pthread_mutex_lock(&mu_);
         start_ = ns; end_ = ne; full_end_ = nfe;
         pthread_mutex_unlock(&mu_);
-        *p = changed ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(p, (VARIANT_BOOL)(changed ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
 
     static LONG step_pos(const std::vector<TxtUnit> &units, size_t &pos, const std::u16string &unit, LONG count)
@@ -9793,8 +9758,7 @@ public:
 
     HRESULT WINAPI move(BSTR unit_bstr, LONG count, LONG *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 0;
+        if (!dom_poke(p, (LONG)0)) return E_POINTER;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
         Snap sn = snapshot_self();
@@ -9810,13 +9774,11 @@ public:
         pthread_mutex_lock(&mu_);
         start_ = pos; end_ = pos; full_end_ = false;
         pthread_mutex_unlock(&mu_);
-        *p = moved;
-        return S_OK;
+        return dom_poke(p, moved) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI moveStart(BSTR unit_bstr, LONG count, LONG *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 0;
+        if (!dom_poke(p, (LONG)0)) return E_POINTER;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
         Snap sn = snapshot_self();
@@ -9835,13 +9797,11 @@ public:
         pthread_mutex_lock(&mu_);
         start_ = s; end_ = e; full_end_ = nfe;
         pthread_mutex_unlock(&mu_);
-        *p = moved;
-        return S_OK;
+        return dom_poke(p, moved) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI moveEnd(BSTR unit_bstr, LONG count, LONG *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 0;
+        if (!dom_poke(p, (LONG)0)) return E_POINTER;
         std::u16string unit;
         if (!read_bstr_d(unit_bstr, unit)) return E_INVALIDARG;
         Snap sn = snapshot_self();
@@ -9859,8 +9819,7 @@ public:
         pthread_mutex_lock(&mu_);
         start_ = s; end_ = e; full_end_ = false;
         pthread_mutex_unlock(&mu_);
-        *p = moved;
-        return S_OK;
+        return dom_poke(p, moved) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI select() override
     {
@@ -9984,8 +9943,7 @@ public:
     }
     HRESULT WINAPI compareEndPoints(BSTR how_bstr, IHTMLTxtRange_d *other, LONG *p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 0;
+        if (!dom_poke(p, (LONG)0)) return E_POINTER;
         int mode = 0;
         {
             std::u16string how;
@@ -10015,27 +9973,26 @@ public:
         LONG cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
         return tt_probe_poke_copy(p, &cmp, sizeof(cmp)) ? S_OK : E_POINTER;
     }
-    HRESULT WINAPI findText(BSTR, LONG, LONG, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI findText(BSTR, LONG, LONG, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
     HRESULT WINAPI moveToPoint(LONG, LONG) override { return S_OK; }
     HRESULT WINAPI getBookmark(BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
-    HRESULT WINAPI moveToBookmark(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI queryCommandSupported(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI queryCommandEnabled(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI queryCommandState(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI queryCommandIndeterm(BSTR, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI moveToBookmark(BSTR, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI queryCommandSupported(BSTR, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI queryCommandEnabled(BSTR, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI queryCommandState(BSTR, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
+    HRESULT WINAPI queryCommandIndeterm(BSTR, VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
     HRESULT WINAPI queryCommandText(BSTR, BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
     HRESULT WINAPI queryCommandValue(BSTR, VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI execCommand(BSTR, VARIANT_BOOL, VARIANT, VARIANT_BOOL *p) override { if (p && tt_mem_writable(p, sizeof(VARIANT_BOOL))) *p = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI execCommandShowHelp(BSTR, VARIANT_BOOL *p) override { if (p && tt_mem_writable(p, sizeof(VARIANT_BOOL))) *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI execCommand(BSTR, VARIANT_BOOL, VARIANT, VARIANT_BOOL *p) override { if (p && !dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER; return S_OK; }
+    HRESULT WINAPI execCommandShowHelp(BSTR, VARIANT_BOOL *p) override { if (p && !dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE)) return E_POINTER; return S_OK; }
 };
 
 static HRESULT create_txt_range(const std::shared_ptr<DomTree> &tree, DomNode *scope, IHTMLTxtRange_d **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    if (!zero_out(out)) return E_POINTER;
     auto *r = new (std::nothrow) HtmlTxtRangeObj(tree, scope, false);
     if (!r) return E_OUTOFMEMORY;
-    if (!tt_poke(out, static_cast<IHTMLTxtRange_d *>(r))) { r->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(out, r);
 }
 
 class HtmlSelectionObj final : public IHTMLSelectionObject_d {
@@ -10075,13 +10032,13 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(IID_IHTMLSelectionObject_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
     HRESULT WINAPI createRange(IDispatch **out) override
@@ -10757,7 +10714,7 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
     HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { return n_->get_bool_attr(u"readonly", p); }
     HRESULT WINAPI createTextRange(IHTMLTxtRange_d **r) override { return create_txt_range(n_->load_tree(), n_, r); }
     HRESULT WINAPI put_indeterminate(VARIANT_BOOL v) override { { DomTreeLock _tlk(n_); n_->indeterminate_ = (v != VARIANT_FALSE); } return S_OK; }
-    HRESULT WINAPI get_indeterminate(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; bool v; { DomTreeLock _tlk(n_); v = n_->indeterminate_; } *p = v ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_indeterminate(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; bool v; { DomTreeLock _tlk(n_); v = n_->indeterminate_; } return dom_poke(p, (VARIANT_BOOL)(v ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_defaultChecked(VARIANT_BOOL v) override { return n_->set_bool_attr(u"checked", v != VARIANT_FALSE); }
     HRESULT WINAPI get_defaultChecked(VARIANT_BOOL *p) override { return n_->get_bool_attr(u"checked", p); }
     HRESULT WINAPI put_checked(VARIANT_BOOL v) override
@@ -10774,8 +10731,7 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
         DomTreeLock _tlk(n_);
         bool c = n_->checked_dirty_ ? n_->cur_checked_ : n_->has_attr_locked(u"checked");
         _tlk.unlock();
-        *p = c ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(p, (VARIANT_BOOL)(c ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_border(VARIANT v) override { return n_->set_var_attr(u"border", v); }
     HRESULT WINAPI get_border(VARIANT *p) override { return n_->get_var_attr(u"border", p); }
@@ -10808,8 +10764,8 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
     HRESULT WINAPI get_complete(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        bool v; { DomTreeLock _tlk(n_); v = n_->img_complete_; } *p = v ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        bool v; { DomTreeLock _tlk(n_); v = n_->img_complete_; }
+        return dom_poke(p, (VARIANT_BOOL)(v ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_loop(VARIANT v) override { return n_->set_var_attr(u"loop", v); }
     HRESULT WINAPI get_loop(VARIANT *p) override { return n_->get_var_attr(u"loop", p); }
@@ -10866,7 +10822,7 @@ struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
     HRESULT WINAPI get_name(BSTR *p) override { return !p ? E_INVALIDARG : n_->get_attr_bstr_opt(u"name", p); }
     [[gnu::noinline]] HRESULT WINAPI TT_NOSP get_options(IDispatch **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        if (!zero_out(p)) return E_POINTER;
         return dom_publish_addref(n_, p, static_cast<IHTMLSelectElement_d *>(this));
     }
     HRESULT WINAPI put_onchange(VARIANT) override { return S_OK; }
@@ -10895,8 +10851,7 @@ struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
         }
         if (idx < 0 && !opts.empty() && !n_->has_attr_locked(u"multiple")) idx = 0;
         _tlk.unlock();
-        *p = idx;
-        return S_OK;
+        return dom_poke(p, idx) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_type(BSTR *p) override
     {
@@ -11037,8 +10992,7 @@ struct HtmlSelectSub final : ITypedElemSub, IHTMLSelectElement_d {
         collect_options_locked(opts);
         LONG n = (LONG)opts.size();
         _tlk.unlock();
-        *p = n;
-        return S_OK;
+        return dom_poke(p, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
@@ -11090,8 +11044,7 @@ struct HtmlOptionSub final : ITypedElemSub, IHTMLOptionElement_d {
         DomTreeLock _tlk(n_);
         bool sel = n_->selected_dirty_ ? n_->cur_selected_ : n_->has_attr_locked(u"selected");
         _tlk.unlock();
-        *p = sel ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        return dom_poke(p, (VARIANT_BOOL)(sel ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_value(BSTR v) override { return n_->set_attr_bstr(u"value", v); }
     HRESULT WINAPI get_value(BSTR *p) override { return n_->get_attr_bstr_opt(u"value", p); }
@@ -11121,8 +11074,7 @@ struct HtmlOptionSub final : ITypedElemSub, IHTMLOptionElement_d {
             }
         }
         _tlk.unlock();
-        *p = idx;
-        return S_OK;
+        return dom_poke(p, idx) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_text(BSTR v) override { return n_->elem_put_inner_text(v); }
     HRESULT WINAPI get_text(BSTR *p) override { return n_->elem_get_inner_text(p); }
@@ -11244,8 +11196,8 @@ struct HtmlImgSub final : ITypedElemSub, IHTMLImgElement_d {
     HRESULT WINAPI get_complete(VARIANT_BOOL *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
-        bool v; { DomTreeLock _tlk(n_); v = n_->img_complete_; } *p = v ? VARIANT_TRUE : VARIANT_FALSE;
-        return S_OK;
+        bool v; { DomTreeLock _tlk(n_); v = n_->img_complete_; }
+        return dom_poke(p, (VARIANT_BOOL)(v ? VARIANT_TRUE : VARIANT_FALSE)) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_loop(VARIANT v) override { return n_->set_var_attr(u"loop", v); }
     HRESULT WINAPI get_loop(VARIANT *p) override { return n_->get_var_attr(u"loop", p); }
@@ -11731,8 +11683,7 @@ struct HtmlTableRowSub final : ITypedElemSub, IHTMLTableRow_d {
             scan_sec(u"TFOOT");
         }
         _tlk.unlock();
-        *p = idx;
-        return S_OK;
+        return dom_poke(p, idx) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_sectionRowIndex(LONG *p) override
     {
@@ -11749,8 +11700,7 @@ struct HtmlTableRowSub final : ITypedElemSub, IHTMLTableRow_d {
             }
         }
         _tlk.unlock();
-        *p = idx;
-        return S_OK;
+        return dom_poke(p, idx) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get_cells(IHTMLElementCollection_d **p) override { return create_elem_collection(n_->load_tree(), n_, 110, {}, reinterpret_cast<void **>(p)); }
     HRESULT WINAPI insertCell(LONG index, IDispatch **out) override
@@ -11847,8 +11797,7 @@ struct HtmlTableCellSub final : ITypedElemSub, IHTMLTableCell_d {
             }
         }
         _tlk.unlock();
-        *p = idx;
-        return S_OK;
+        return dom_poke(p, idx) ? S_OK : E_POINTER;
     }
 };
 
@@ -12285,8 +12234,7 @@ struct HtmlObjectSub final : ITypedElemSub, IHTMLObjectElement_d {
         std::shared_ptr<IActiveXObjectHost> ax;
         { DomTreeLock _tlk(n_); ax = n_->ax_host_; }
         if (ax) return ax->get_ready_state(p);
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = 4; return S_OK;
+        return dom_poke(p, (LONG)4) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return n_->put_ev_on(u"readystatechange", v); }
     HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return n_->get_ev_on(u"readystatechange", p); }
@@ -13526,29 +13474,26 @@ HRESULT tt_mshtml_dom_get_doc_child_nodes(const std::shared_ptr<DomTree> &tree, 
 
 HRESULT tt_mshtml_dom_get_implementation(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    if (!zero_out(ppv)) return E_POINTER;
     auto *obj = new (std::nothrow) DomImplementationObj(tree);
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(ppv, obj);
 }
 
 HRESULT tt_mshtml_dom_create_range(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    if (!zero_out(ppv)) return E_POINTER;
     auto *obj = new (std::nothrow) DomRangeObj(tree);
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(ppv, obj);
 }
 
 HRESULT tt_mshtml_dom_create_selection(const std::shared_ptr<DomTree> &tree, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    if (!zero_out(ppv)) return E_POINTER;
     auto *obj = new (std::nothrow) HtmlSelectionObj(tree);
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(ppv, obj);
 }
 
 class StaticNodeListObj final : public IHTMLDOMChildrenCollection_d {
@@ -13569,7 +13514,7 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(StaticNodeListObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispDOMChildrenColl_d, t) : (HRESULT)0x8002000Bu; }
     [[gnu::noinline]] HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
     {
@@ -13595,18 +13540,18 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 1500 && (flags & 2) && res) { res->vt = VT_I4; res->lVal = (LONG)items_.size(); return S_OK; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 1500 && (flags & 2) && res) return dom_poke_var_i4(res, (LONG)items_.size());
         DISPPARAMS ldp{};
         bool has_dp = false;
         if (dp) {
             if (!tt_probe_peek_copy(&ldp, dp, sizeof(ldp))) return E_POINTER;
             has_dp = true;
         }
-        if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (id == 0 && (flags & 2) && (!has_dp || ldp.cArgs == 0) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
-    HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)items_.size(); return S_OK; }
+    HRESULT WINAPI get_length(LONG *p) override { return dom_poke(p, (LONG)items_.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
         if (!zero_out(p)) return E_POINTER;
@@ -13864,19 +13809,19 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRule_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
     HRESULT WINAPI put_selectorText(BSTR v) override { std::u16string s; if (!read_bstr_d(v, s)) return E_INVALIDARG; selector_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_selectorText(BSTR *p) override { return mshtml_alloc_bstr(selector_, p); }
     HRESULT WINAPI get_style(void **p) override { return tt_mshtml_create_rule_style(style_store_, ie9_, p); }
-    HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
 };
 
 class HtmlStyleSheetRulesColObj final : public IHTMLStyleSheetRulesCol_d {
@@ -13897,24 +13842,23 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetRules_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
-    HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)rules_.size(); return S_OK; }
+    HRESULT WINAPI get_length(LONG *p) override { return dom_poke(p, (LONG)rules_.size()) ? S_OK : E_POINTER; }
     HRESULT WINAPI item(LONG index, IHTMLStyleSheetRule_d **ppRule) override
     {
         if (!zero_out(ppRule)) return E_POINTER;
         if (index < 0 || (size_t)index >= rules_.size()) return E_INVALIDARG;
-        IHTMLStyleSheetRule_d *obj = new (std::nothrow) HtmlStyleSheetRuleObj(rules_[(size_t)index].first, rules_[(size_t)index].second, ie9_);
+        auto *obj = new (std::nothrow) HtmlStyleSheetRuleObj(rules_[(size_t)index].first, rules_[(size_t)index].second, ie9_);
         if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(ppRule, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_publish_owned(ppRule, obj);
     }
 };
 
@@ -13972,13 +13916,13 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(HtmlStyleSheetObj *p) { delete p; }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheet_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
     HRESULT WINAPI put_title(BSTR v) override { return owner_ ? owner_->set_attr_bstr(u"title", v) : S_OK; }
@@ -13997,7 +13941,7 @@ public:
     }
     HRESULT WINAPI put_disabled(VARIANT_BOOL v) override { return owner_ ? owner_->set_bool_attr(u"disabled", v != VARIANT_FALSE) : S_OK; }
     HRESULT WINAPI get_disabled(VARIANT_BOOL *p) override { return owner_ ? owner_->get_bool_attr(u"disabled", p) : E_FAIL; }
-    HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { return dom_poke(p, (VARIANT_BOOL)VARIANT_FALSE) ? S_OK : E_POINTER; }
     class ImportColObj final : public IHTMLStyleSheetsCol_d {
         LONG refs_ = 1;
         HtmlStyleSheetObj *parent_;
@@ -14016,13 +13960,13 @@ public:
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
         [[gnu::noinline, gnu::cold]] static void WINAPI destroy_cold(ImportColObj *p) { delete p; }
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) destroy_cold(this); return (ULONG)r; }
-        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
         HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
         HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
         {
-            if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-            if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+            if (res && !dom_poke_var_empty(res)) return E_POINTER;
+            if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
             return kDispEMember;
         }
         HRESULT WINAPI get_length(LONG *p) override
@@ -14031,8 +13975,7 @@ public:
             pthread_mutex_lock(&parent_->tree_->mu_);
             LONG n = (LONG)parent_->imports_.size();
             pthread_mutex_unlock(&parent_->tree_->mu_);
-            *p = n;
-            return S_OK;
+            return dom_poke(p, n) ? S_OK : E_POINTER;
         }
         HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
         {
@@ -14068,10 +14011,12 @@ public:
         HRESULT WINAPI item(VARIANT *pvarIndex, VARIANT *pvarResult) override
         {
             if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT))) return E_POINTER;
-            tt::DispResult result(pvarResult);
-            if (!pvarIndex || !tt_mem_readable(pvarIndex, sizeof(VARIANT))) return E_INVALIDARG;
+            VARIANT idx_v{};
+            bool has_idx = (pvarIndex && tt_probe_peek_copy(&idx_v, pvarIndex, sizeof(idx_v)));
+            if (!dom_poke_var_empty(pvarResult)) return E_POINTER;
+            if (!has_idx) return E_INVALIDARG;
             LONG idx = -1;
-            if (!variant_to_long(*pvarIndex, idx) || idx < 0) return E_INVALIDARG;
+            if (!variant_to_long(idx_v, idx) || idx < 0) return E_INVALIDARG;
             std::u16string u;
             bool found = false, oom = false;
             pthread_mutex_lock(&parent_->tree_->mu_);
@@ -14084,11 +14029,7 @@ public:
             if (!found) return E_INVALIDARG;
             auto *ss = new (std::nothrow) HtmlStyleSheetObj(parent_->tree_, nullptr, u, parent_);
             if (!ss) return E_OUTOFMEMORY;
-            VARIANT out_v{};
-            out_v.vt = VT_DISPATCH;
-            out_v.pdispVal = ss;
-            if (!tt_poke_copy(pvarResult, &out_v, sizeof(out_v))) { ss->Release(); return E_POINTER; }
-            return S_OK;
+            return dom_poke_var_disp(pvarResult, ss, false);
         }
     };
     HRESULT WINAPI TT_NOSP get_imports(IHTMLStyleSheetsCol_d **p) override
@@ -14136,15 +14077,12 @@ public:
         imports_.insert(imports_.begin() + (ptrdiff_t)pos, std::move(u));
         inserted = (LONG)pos;
         pthread_mutex_unlock(&tree_->mu_);
-        if (pl) *pl = inserted;
+        if (pl && !dom_poke(pl, inserted)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI addRule(BSTR bstrSelector, BSTR bstrStyle, LONG lIndex, LONG *plNewIndex) override
     {
-        if (plNewIndex) {
-            if (!tt_mem_writable(plNewIndex, sizeof(LONG))) return E_POINTER;
-            *plNewIndex = -1;
-        }
+        if (plNewIndex && !dom_poke(plNewIndex, (LONG)-1)) return E_POINTER;
         std::u16string sel, sty;
         if (!read_bstr_d(bstrSelector, sel) || !read_bstr_d(bstrStyle, sty)) return E_INVALIDARG;
         sel = trim_u16(sel);
@@ -14175,7 +14113,7 @@ public:
             if (!b) return E_OUTOFMEMORY;
             owner_->elem_put_inner_text(b);
             tt_SysFreeString(b);
-            if (plNewIndex) *plNewIndex = (LONG)ins;
+            if (plNewIndex && !dom_poke(plNewIndex, (LONG)ins)) return E_POINTER;
         }
         return S_OK;
     }
@@ -14256,10 +14194,9 @@ public:
         } else {
             ie9 = tree_ && tt_mshtml_dom_get_document_mode(tree_) >= 9.0f;
         }
-        IHTMLStyleSheetRulesCol_d *obj = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(rules), ie9);
+        auto *obj = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(rules), ie9);
         if (!obj) return E_OUTOFMEMORY;
-        if (!tt_poke_copy(p, &obj, sizeof(obj))) { obj->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_publish_owned(p, obj);
     }
 };
 
@@ -14306,13 +14243,13 @@ public:
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) tt_com_delete_ms(this); return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return dom_poke(n, (UINT)1) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!zero_out(t)) return E_POINTER; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyleSheetsCol_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (res && !dom_poke_var_empty(res)) return E_POINTER;
+        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); return hr >= 0 ? dom_poke_var_bstr(res, b) : hr; }
         return kDispEMember;
     }
     HRESULT WINAPI get_length(LONG *p) override
@@ -14323,8 +14260,7 @@ public:
         collect_locked(items);
         LONG n = (LONG)items.size();
         pthread_mutex_unlock(&tree_->mu_);
-        *p = n;
-        return S_OK;
+        return dom_poke(p, n) ? S_OK : E_POINTER;
     }
     HRESULT WINAPI get__newEnum(tt::IUnknown **p) override
     {
@@ -14351,10 +14287,12 @@ public:
     HRESULT WINAPI item(VARIANT *pvarIndex, VARIANT *pvarResult) override
     {
         if (!pvarResult || !tt_mem_writable(pvarResult, sizeof(VARIANT))) return E_POINTER;
-        tt::DispResult result(pvarResult);
-        if (!pvarIndex || !tt_mem_readable(pvarIndex, sizeof(VARIANT))) return E_INVALIDARG;
+        VARIANT idx_v{};
+        bool has_idx = (pvarIndex && tt_probe_peek_copy(&idx_v, pvarIndex, sizeof(idx_v)));
+        if (!dom_poke_var_empty(pvarResult)) return E_POINTER;
+        if (!has_idx) return E_INVALIDARG;
         LONG idx = -1;
-        if (!variant_to_long(*pvarIndex, idx) || idx < 0) return E_INVALIDARG;
+        if (!variant_to_long(idx_v, idx) || idx < 0) return E_INVALIDARG;
         DomNode *el = nullptr;
         pthread_mutex_lock(&tree_->mu_);
         std::vector<DomNode *> items;
@@ -14365,11 +14303,7 @@ public:
         auto *ss = new (std::nothrow) HtmlStyleSheetObj(tree_, el);
         el->Release();
         if (!ss) return E_OUTOFMEMORY;
-        VARIANT out_v{};
-        out_v.vt = VT_DISPATCH;
-        out_v.pdispVal = ss;
-        if (!tt_poke_copy(pvarResult, &out_v, sizeof(out_v))) { ss->Release(); return E_POINTER; }
-        return S_OK;
+        return dom_poke_var_disp(pvarResult, ss, false);
     }
 };
 
@@ -14515,10 +14449,10 @@ LONG tt_mshtml_dom_frame_count(const std::shared_ptr<DomTree> &tree)
 HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *idx, VARIANT *out)
 {
     if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
-    tt_VariantInit(out);
-    if (!tree || !idx) return E_INVALIDARG;
     VARIANT raw{}, v;
-    if (!tt_probe_peek_copy(&raw, idx, sizeof(raw)) || !dom_unwrap_byref(raw, &v)) return E_INVALIDARG;
+    bool has_idx = (idx && tt_probe_peek_copy(&raw, idx, sizeof(raw)));
+    if (!dom_poke_var_empty(out)) return E_POINTER;
+    if (!tree || !has_idx || !dom_unwrap_byref(raw, &v)) return E_INVALIDARG;
     bool by_name = false;
     std::u16string nm;
     LONG want_idx = -1;
@@ -14555,12 +14489,7 @@ HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *
     }
     found->Release();
     if (hr < 0 || !win) return E_FAIL;
-    VARIANT out_v{};
-    tt_VariantInit(&out_v);
-    out_v.vt = VT_DISPATCH;
-    out_v.pdispVal = static_cast<IDispatch *>(win);
-    if (!tt_poke_copy(out, &out_v, sizeof(out_v))) { static_cast<IDispatch *>(win)->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_poke_var_disp(out, static_cast<IDispatch *>(win), false);
 }
 
 HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void **ppv)
@@ -14569,8 +14498,7 @@ HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void
     if (!tree) return E_INVALIDARG;
     auto *obj = new (std::nothrow) HtmlStyleSheetsColObj(tree);
     if (!obj) return E_OUTOFMEMORY;
-    if (!tt_poke(ppv, static_cast<void *>(obj))) { obj->Release(); return E_POINTER; }
-    return S_OK;
+    return dom_publish_owned(ppv, obj);
 }
 
 /* ================================================================== Wave 4: Script & ActiveX DOM Integration */

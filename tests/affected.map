@@ -31251,3 +31251,9 @@ src/mfsinks.cpp                        ^test_h87_p3_com19_1440\b
 src/dshow_render.cpp                   ^test_h87_p3_com19_1440\b
 src/com_runtime.cpp                    ^test_h87_p3_com19_1440\b
 tests/test_h87_p3_com19_1440.c         ^test_h87_p3_com19_1440\b
+
+# test_h87_p3_com22_1440: Bug Hunt 87 P3 COM22 (H84-AV-12 Part 22 mshtml_dom/p2_web_mshtml_classes/p2_web_ifaces out-params + SysvScopedLock sweep)
+src/mshtml_dom.cpp                     ^test_h87_p3_com22_1440\b
+src/p2_web_mshtml_classes.cpp          ^test_h87_p3_com22_1440\b
+src/p2_web_ifaces.cpp                  ^test_h87_p3_com22_1440\b
+tests/test_h87_p3_com22_1440.c         ^test_h87_p3_com22_1440\b
