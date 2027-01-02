@@ -35,6 +35,7 @@
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
 #endif
@@ -1786,7 +1787,7 @@ static LRESULT ffmpeg_decompress(FfmpegState *st, const ICDECOMPRESS_ &ic)
 
     FfmpegPic *pic;
     {
-        tt::ScopedLock l(st->mtx);
+        tt::SysvScopedLock l(st->mtx);
         if (!st->ctx)
             if (LRESULT r = ffmpeg_begin_locked(st, in)) return r;
         if (!st->pic) st->pic = new (std::nothrow) FfmpegPic;
@@ -1822,7 +1823,7 @@ static LRESULT ffmpeg_decompress(FfmpegState *st, const ICDECOMPRESS_ &ic)
         av.sws_scale(pic->sws, f->data, f->linesize, 0, f->height, dst_ptrs, dst_lines);
     }
     {
-        tt::ScopedLock l(st->mtx);
+        tt::SysvScopedLock l(st->mtx);
         if (!st->pic) { st->pic = pic; refs.give(pic); }
     }
     /* a header that cannot be written is only the program's description of the picture (bug: it ended the process) */
@@ -1926,12 +1927,12 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         if (LRESULT r = in.read((const BITMAPINFOHEADER_ *)lp1, refs)) return r;
         if (lp2 && !dib_snapshot((const BITMAPINFOHEADER_ *)lp2, out)) return ICERR_BADFORMAT_;
         if (LRESULT r = ffmpeg_query_ok(st, &in.h, lp2 ? &out.h : nullptr)) return r;
-        tt::ScopedLock l(st->mtx);
+        tt::SysvScopedLock l(st->mtx);
         return ffmpeg_begin_locked(st, in);
     }
     case ICM_DECOMPRESS_END_:
         if (st) {
-            tt::ScopedLock l(st->mtx);
+            tt::SysvScopedLock l(st->mtx);
             st->reset_decoder();
         }
         return ICERR_OK_;
@@ -2016,7 +2017,7 @@ static void drain_retired_hics()
     tt::UnwindUndo repush(nullptr, repush_retired_hics, /*at_end=*/true);
     HicEntry *list = nullptr;
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         list = g_hic_retired;
         __atomic_store_n(&g_hic_retired, (HicEntry *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -2097,7 +2098,7 @@ static void free_hic_entry_locked(HicEntry *e)
 static void free_hic_entry_unguard(HicEntry *e, tt::UnwindUndo &undo)
 {
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         free_hic_entry_locked(e);
         delete e;
         undo.end();
@@ -2159,7 +2160,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
         if (p) free_hic_entry_plain(static_cast<HicEntry *>(p));
     }, true);
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         if (!tt::try_vec_grow(g_hics, g_hics.size() + 1)) return nullptr;
         e = new (std::nothrow) HicEntry();
         if (!e) return nullptr;
@@ -2204,7 +2205,7 @@ static HANDLE open_with_proc(DWORD fccType, DWORD fccHandler, UINT wMode, DRIVER
     }
 
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         e->drv_id = drv_id;
         e->ready = true;
         undo_entry.end();
@@ -2415,7 +2416,7 @@ static void drain_retired_dds()
     tt::UnwindUndo repush(nullptr, repush_retired_dds, /*at_end=*/true);
     DrawDibState *list = nullptr;
     {
-        tt::ScopedLock l(g_dd_lock);
+        tt::SysvScopedLock l(g_dd_lock);
         list = g_dd_retired;
         __atomic_store_n(&g_dd_retired, (DrawDibState *)nullptr, __ATOMIC_RELEASE);
         repush.held(list);
@@ -2498,7 +2499,7 @@ struct DdRef {
         : undo_(nullptr, unwind_release, true)
     {
         drain_retired_dds();
-        tt::ScopedLock l(g_dd_lock);
+        tt::SysvScopedLock l(g_dd_lock);
         DrawDibState *d = find_dd_locked(h);
         if (d) {
             d->inflight++;
@@ -2511,7 +2512,7 @@ struct DdRef {
         if (!ptr) return;
         bool destroy = false;
         {
-            tt::ScopedLock l(g_dd_lock);
+            tt::SysvScopedLock l(g_dd_lock);
             if (--ptr->inflight == 0 && ptr->closing) {
                 auto it = std::find(g_dds.begin(), g_dds.end(), ptr);
                 if (it != g_dds.end()) g_dds.erase(it);
@@ -2765,7 +2766,7 @@ static DWORD mciwnd_close_current(HWND hwnd)
 {
     UINT old_id = 0;
     {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) {
             old_id = st->device_id;
             st->device_id = 0;
@@ -2780,7 +2781,7 @@ static DWORD mciwnd_open_file(HWND hwnd, const std::u16string &file, DWORD open_
 {
     mciwnd_close_current(hwnd);
     if (file.empty()) {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_FILENAME_REQUIRED_;
         return MCIERR_FILENAME_REQUIRED_;
     }
@@ -2798,14 +2799,14 @@ static DWORD mciwnd_open_file(HWND hwnd, const std::u16string &file, DWORD open_
     }
     DWORD err = mci_send_cmd_w(0, MCI_OPEN_, flags, (DWORD_PTR)&op);
     if (err != 0) {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = err;
         return err;
     }
     UINT prev_id = 0;
     bool alive = false;
     {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) {
             prev_id = st->device_id;
             st->device_id = op.wDeviceID;
@@ -2839,7 +2840,7 @@ static DWORD mciwnd_send_string(HWND hwnd, const std::u16string &cmd_in)
     size_t i = 0, n = cmd_in.size();
     while (i < n && (cmd_in[i] == u' ' || cmd_in[i] == u'\t' || cmd_in[i] == u'\r' || cmd_in[i] == u'\n')) i++;
     if (i >= n) {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_MISSING_COMMAND_STRING_;
         return MCIERR_MISSING_COMMAND_STRING_;
     }
@@ -2908,7 +2909,7 @@ static DWORD mciwnd_send_string(HWND hwnd, const std::u16string &cmd_in)
         UINT prev_id = 0;
         bool alive = false;
         {
-            tt::ScopedLock l(g_mciwnd_lock);
+            tt::SysvScopedLock l(g_mciwnd_lock);
             if (MciWndState *st = find_mciwnd_locked(hwnd)) {
                 st->last_error = err;
                 st->last_return = (const char16_t *)ret_buf;
@@ -2928,14 +2929,14 @@ static DWORD mciwnd_send_string(HWND hwnd, const std::u16string &cmd_in)
     UINT dev_id = 0;
     std::u16string alias;
     {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) {
             dev_id = st->device_id;
             alias = st->alias;
         }
     }
     if (!dev_id || alias.empty()) {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_INVALID_DEVICE_ID_;
         return MCIERR_INVALID_DEVICE_ID_;
     }
@@ -2943,7 +2944,7 @@ static DWORD mciwnd_send_string(HWND hwnd, const std::u16string &cmd_in)
     if (!rest.empty()) { full += u" "; full += rest; }
     DWORD err = mci_send_str_w((const WCHAR *)full.c_str(), ret_buf, 256, hwnd);
     {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (MciWndState *st = find_mciwnd_locked(hwnd)) {
             st->last_error = err;
             st->last_return = (const char16_t *)ret_buf;
@@ -2976,7 +2977,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         bool inserted = false;
         {
-            tt::ScopedLock l(g_mciwnd_lock);
+            tt::SysvScopedLock l(g_mciwnd_lock);
             if (!find_mciwnd_locked(hwnd) && tt::try_vec_grow(g_mciwnds, g_mciwnds.size() + 1)) {
                 g_mciwnds.push_back(st);
                 inserted = true;
@@ -2993,7 +2994,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         MciWndState *st = nullptr;
         UINT close_id = 0;
         {
-            tt::ScopedLock l(g_mciwnd_lock);
+            tt::SysvScopedLock l(g_mciwnd_lock);
             for (auto it = g_mciwnds.begin(); it != g_mciwnds.end(); ++it) {
                 if ((*it)->hwnd == hwnd) { st = *it; close_id = st->device_id; g_mciwnds.erase(it); break; }
             }
@@ -3020,7 +3021,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         BOOL repeat = FALSE;
         bool found = false;
         {
-            tt::ScopedLock l(g_mciwnd_lock);
+            tt::SysvScopedLock l(g_mciwnd_lock);
             if (MciWndState *st = find_mciwnd_locked(hwnd)) {
                 dev_id = st->device_id;
                 repeat = st->repeat;
@@ -3030,7 +3031,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!found) return 0;
         if (msg == MCI_CLOSE_) return (LRESULT)mciwnd_close_current(hwnd);
         if (!dev_id) {
-            tt::ScopedLock l(g_mciwnd_lock);
+            tt::SysvScopedLock l(g_mciwnd_lock);
             if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = MCIERR_INVALID_DEVICE_ID_;
             return (LRESULT)MCIERR_INVALID_DEVICE_ID_;
         }
@@ -3066,14 +3067,14 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             err = mci_send_cmd_w(dev_id, MCI_STEP_, flags, (DWORD_PTR)&sp);
         }
         {
-            tt::ScopedLock l(g_mciwnd_lock);
+            tt::SysvScopedLock l(g_mciwnd_lock);
             if (MciWndState *st = find_mciwnd_locked(hwnd)) st->last_error = err;
         }
         return (LRESULT)err;
     }
 
     if (msg >= WM_USER__ && msg <= WM_USER__ + 300) {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         MciWndState *st = find_mciwnd_locked(hwnd);
         if (!st) return 0;
         switch (msg) {
@@ -3220,7 +3221,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             l.unlock();
             std::string fa;
             if (!lp || !tt_peek_guest_astr((const char *)lp, fa) || fa.empty()) {
-                tt::ScopedLock l2(g_mciwnd_lock);
+                tt::SysvScopedLock l2(g_mciwnd_lock);
                 if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_FILENAME_REQUIRED_;
                 return (LRESULT)MCIERR_FILENAME_REQUIRED_;
             }
@@ -3230,7 +3231,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             l.unlock();
             std::u16string fw;
             if (!lp || !tt_peek_guest_wstr((const WCHAR *)lp, fw) || fw.empty()) {
-                tt::ScopedLock l2(g_mciwnd_lock);
+                tt::SysvScopedLock l2(g_mciwnd_lock);
                 if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_FILENAME_REQUIRED_;
                 return (LRESULT)MCIERR_FILENAME_REQUIRED_;
             }
@@ -3240,7 +3241,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             l.unlock();
             std::string ca;
             if (!lp || !tt_peek_guest_astr((const char *)lp, ca) || ca.empty()) {
-                tt::ScopedLock l2(g_mciwnd_lock);
+                tt::SysvScopedLock l2(g_mciwnd_lock);
                 if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_MISSING_COMMAND_STRING_;
                 return (LRESULT)MCIERR_MISSING_COMMAND_STRING_;
             }
@@ -3250,7 +3251,7 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             l.unlock();
             std::u16string cw;
             if (!lp || !tt_peek_guest_wstr((const WCHAR *)lp, cw) || cw.empty()) {
-                tt::ScopedLock l2(g_mciwnd_lock);
+                tt::SysvScopedLock l2(g_mciwnd_lock);
                 if (MciWndState *s2 = find_mciwnd_locked(hwnd)) s2->last_error = MCIERR_MISSING_COMMAND_STRING_;
                 return (LRESULT)MCIERR_MISSING_COMMAND_STRING_;
             }
@@ -3316,7 +3317,7 @@ static WINAPI BOOL tt_ICInstall(DWORD fccType, DWORD fccHandler, LPARAM lParam, 
         }
     }
 
-    tt::ScopedLock l(g_ic_lock);
+    tt::SysvScopedLock l(g_ic_lock);
     for (auto it = g_installed.begin(); it != g_installed.end(); ++it) {
         if (it->fccType == ft && it->fccHandler == fh) {
             *it = std::move(entry);
@@ -3333,7 +3334,7 @@ static WINAPI BOOL tt_ICRemove(DWORD fccType, DWORD fccHandler, UINT wFlags)
     (void)wFlags;
     DWORD ft = fourcc_lower(fccType);
     DWORD fh = fourcc_lower(fccHandler);
-    tt::ScopedLock l(g_ic_lock);
+    tt::SysvScopedLock l(g_ic_lock);
     for (auto it = g_installed.begin(); it != g_installed.end(); ++it) {
         if (it->fccType == ft && it->fccHandler == fh) {
             g_installed.erase(it);
@@ -3360,7 +3361,7 @@ static WINAPI BOOL tt_ICInfo(DWORD fccType, DWORD fccHandler, ICINFO_ *lpicinfo)
     };
     std::vector<InfoItem> snap;
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         for (const auto &ic : g_installed) {
             if (ft && ic.fccType != ft) continue;
             InfoItem it{};
@@ -3481,7 +3482,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
     InstalledCodec found{};
     bool has_inst = false;
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         for (const auto &ic : g_installed) {
             if (ic.fccType == ft && ic.fccHandler == fh) {
                 if ((ic.flags & ICINSTALL_DRIVER_) && !tt::try_str_reserve(found.driver_path, ic.driver_path.size()))
@@ -3513,7 +3514,7 @@ static WINAPI HANDLE tt_ICOpen(DWORD fccType, DWORD fccHandler, UINT wMode)
             e->hdrv = found.hdrv;
             e->owns_hdrv = false;
             e->ready = true;
-            tt::ScopedLock l(g_ic_lock);
+            tt::SysvScopedLock l(g_ic_lock);
             if (!tt::try_vec_grow(g_hics, g_hics.size() + 1)) {
                 l.unlock();
                 delete e;
@@ -3554,7 +3555,7 @@ static WINAPI LRESULT tt_ICClose(HANDLE hic)
     bool now = false;
     tt::UnwindUndo undo_td(nullptr, [](void *p) { if (p) free_hic_entry_plain(static_cast<HicEntry *>(p)); }, true);
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         e = find_hic_locked(hic);
         if (!e) return ICERR_BADHANDLE_;
         e->closing = true;
@@ -3585,7 +3586,7 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
         }
     }, true);
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         e = find_hic_locked(hic);
         if (!e) return ICERR_BADHANDLE_;
         e->inflight++;
@@ -3606,7 +3607,7 @@ static WINAPI LRESULT tt_ICSendMessage(HANDLE hic, UINT msg, DWORD_PTR dw1, DWOR
 
     bool finish = false;
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         e->inflight--;
         finish = (e->inflight == 0 && e->closing);
         if (!finish) undo_inflight.end();
@@ -3621,7 +3622,7 @@ static WINAPI LRESULT tt_ICGetInfo(HANDLE hic, ICINFO_ *picinfo, DWORD cb)
     DWORD ft = 0, fh = 0;
     std::u16string drv_name;
     {
-        tt::ScopedLock l(g_ic_lock);
+        tt::SysvScopedLock l(g_ic_lock);
         HicEntry *e = find_hic_locked(hic);
         if (!e) return (hic && cb >= sizeof(ICINFO_)) ? ICERR_BADHANDLE_ : 0;
         ft = e->fccType;
@@ -4180,7 +4181,7 @@ static WINAPI HANDLE tt_DrawDibOpen(void)
     if (!dd) return nullptr;
     HANDLE h = nullptr;
     {
-        tt::ScopedLock l(g_dd_lock);
+        tt::SysvScopedLock l(g_dd_lock);
         if (!tt::try_vec_grow(g_dds, g_dds.size() + 1)) {
             l.unlock();
             delete dd;
@@ -4200,7 +4201,7 @@ static WINAPI BOOL tt_DrawDibClose(HANDLE hdd)
     bool now = false;
     tt::UnwindUndo undo_dd(nullptr, [](void *p) { retire_dd_plain(static_cast<DrawDibState *>(p)); }, true);
     {
-        tt::ScopedLock l(g_dd_lock);
+        tt::SysvScopedLock l(g_dd_lock);
         for (auto it = g_dds.begin(); it != g_dds.end(); ++it) {
             if ((*it)->h == hdd && !(*it)->closing) {
                 dd = *it;
@@ -4912,7 +4913,7 @@ static WINAPI BOOL tt_GetSaveFileNamePreviewW(void *lpofn)
 static CDECL BOOL tt_MCIWndRegisterClass(void)
 {
     {
-        tt::ScopedLock l(g_mciwnd_lock);
+        tt::SysvScopedLock l(g_mciwnd_lock);
         if (g_mciwnd_registered) return TRUE;
     }
     struct WNDCLASSW_ {
@@ -4939,7 +4940,7 @@ static CDECL BOOL tt_MCIWndRegisterClass(void)
         /* ERROR_CLASS_ALREADY_EXISTS = 1410 */
         if (tt_get_last_error() != 1410) return FALSE;
     }
-    tt::ScopedLock l(g_mciwnd_lock);
+    tt::SysvScopedLock l(g_mciwnd_lock);
     g_mciwnd_registered = true;
     return TRUE;
 }

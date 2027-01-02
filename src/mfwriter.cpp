@@ -38,6 +38,7 @@
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include <pthread.h>
 #include <dlfcn.h>
 #include <deque>
@@ -284,7 +285,7 @@ public:
         if (__builtin_expect(!r, 0)) destroy_ms(this);
         return (ULONG)r;
     }
-    void detach() { tt::ScopedLock l(lock_); w_ = nullptr; }
+    void detach() { tt::SysvScopedLock l(lock_); w_ = nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
@@ -332,7 +333,7 @@ public:
         }
         IMFAsyncResult_ *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old = result_;
             result_ = r;
             if (r) refs.give(r);
@@ -398,7 +399,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_) hr = MF_E_NO_MORE_TYPES;
             else hr = in_->CopyAllItems(copy);
         }
@@ -416,7 +417,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!out_) hr = MF_E_NO_MORE_TYPES;
             else hr = out_->CopyAllItems(copy);
         }
@@ -443,7 +444,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
             return S_OK;
         }
         IMFMediaType_ *old = nullptr;
-        { tt::ScopedLock l(lock_); old = in_; in_ = clone; }
+        { tt::SysvScopedLock l(lock_); old = in_; in_ = clone; }
         if (old) old->Release();
         return S_OK;
     }
@@ -466,7 +467,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
             return S_OK;
         }
         IMFMediaType_ *old = nullptr;
-        { tt::ScopedLock l(lock_); old = out_; out_ = clone; }
+        { tt::SysvScopedLock l(lock_); old = out_; out_ = clone; }
         if (old) old->Release();
         return S_OK;
     }
@@ -479,7 +480,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             else hr = in_->CopyAllItems(copy);
         }
@@ -496,7 +497,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             else hr = out_->CopyAllItems(copy);
         }
@@ -550,7 +551,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (!tt::com_addref_safe(sample)) return E_INVALIDARG;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_ || !out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             else if (pending_) hr = MF_E_NOTACCEPTING;
             else pending_ = sample;
@@ -569,7 +570,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (out_sample && !tt_probe_com_iface(out_sample, 45, true)) return E_INVALIDARG;
         IMFSample_ *src = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
             if (!pending_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
             src = pending_;
@@ -586,7 +587,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
                 refs.give(src);
                 bool kept = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (!pending_) { pending_ = src; kept = true; }
                 }
                 if (!kept) tt::com_release_safe(src);
@@ -782,7 +783,7 @@ public:
 
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) destroy_cb(this); }
-    bool is_quit() { tt::ScopedLock l(lock_); return quit_; }
+    bool is_quit() { tt::SysvScopedLock l(lock_); return quit_; }
 
     void wake_throttled_all_locked()
     {
@@ -1480,7 +1481,7 @@ public:
         if (s->video) hr = video_sample(s, b, t, d);
         else hr = audio_sample(s, b, t, d);
         refs.undo(b);
-        if (hr >= 0) { tt::ScopedLock l(lock_); s->stats.llLastTimestampEncoded = t; s->stats.qwNumSamplesEncoded++; }
+        if (hr >= 0) { tt::SysvScopedLock l(lock_); s->stats.llLastTimestampEncoded = t; s->stats.qwNumSamplesEncoded++; }
         return hr;
 #endif
     }
@@ -1490,7 +1491,7 @@ public:
             { tt::AppCall app; smp->AddRef(); }
             bool pushed = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (tt::try_deque_push_ok(s->out)) { s->out.push_back(smp); pushed = true; }
             }
             if (!pushed) { tt::com_release_safe(smp); return E_OUTOFMEMORY; }
@@ -1553,7 +1554,7 @@ public:
     }
     void processed(Stream *s, LONGLONG t, DWORD bytes)
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         s->stats.llLastTimestampProcessed = t;
         s->stats.qwNumSamplesProcessed++;
         s->stats.qwByteCountProcessed += bytes;
@@ -1627,7 +1628,7 @@ public:
                 if (d > 0) out->SetSampleDuration(d);
                 bool pushed = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (tt::try_deque_push_ok(s->out)) { s->out.push_back(out); pushed = true; }
                 }
                 if (!pushed) { tt::com_release_safe(out); hr = E_OUTOFMEMORY; }
@@ -1694,7 +1695,7 @@ public:
             if (out) {
                 bool pushed = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (tt::try_deque_push_ok(s->out)) { s->out.push_back(out); pushed = true; }
                 }
                 if (!pushed) { tt::com_release_safe(out); return E_OUTOFMEMORY; }
@@ -1783,7 +1784,7 @@ public:
         if (auto *drop = new (std::nothrow) std::deque<IMFSample_ *>()) {
             tt::UnwindUndo du(drop, drain_sample_deque, false, true);
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 drop->swap(s->out);
             }
             du.end();
@@ -1792,7 +1793,7 @@ public:
             for (;;) {
                 IMFSample_ *smp = nullptr;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (s->out.empty()) break;
                     smp = s->out.back();
                     s->out.pop_back();
@@ -1802,7 +1803,7 @@ public:
         }
         if (s->sink && tt_probe_com_iface(s->sink, 13, true)) { tt::AppCall app; s->sink->Flush(); }
 #ifdef TT_HAVE_FFMPEG
-        tt::ScopedLock l(lock_);   /* against PlaceEncodingParameters */
+        tt::SysvScopedLock l(lock_);   /* against PlaceEncodingParameters */
         if (s->mode != Stream::ENCODE || !s->input) return;
         int64_t vpts = s->last_vpts, end = s->next_apts != AV_NOPTS_VALUE ? s->next_apts : s->apts_floor;
         HRESULT hr = configure(s, s->input, s->params);
@@ -1881,7 +1882,7 @@ public:
                 if (pkt->dts != AV_NOPTS_VALUE && pkt->dts != pkt->pts)
                     out->SetUINT64(MFSampleExtension_DecodeTimestamp, (UINT64)av.av_rescale_q(pkt->dts, c->time_base, TB_100NS));
                 av.av_packet_unref(pkt);
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!tt::try_deque_push_ok(s->out)) {
                     l.unlock();
                     tt::com_release_safe(out);
@@ -1941,7 +1942,7 @@ public:
     }
     void on_sink_event(DWORD index, MediaEventType type)
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         Stream *s = stream(index);
         if (!s) return;
         if (type == MEStreamSinkRequestSample) { s->requests++; s->stats.dwNumOutstandingSinkSampleRequests = s->requests; }
@@ -1974,7 +1975,7 @@ public:
 #endif
         /* a media sink: end the segment of each stream, wait for the sink to answer, finalize it */
         for (auto *s : streams_) {
-            { tt::ScopedLock l(lock_); s->marker_seen = false; }
+            { tt::SysvScopedLock l(lock_); s->marker_seen = false; }
             { tt::AppCall app; s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr); }
         }
         pthread_mutex_lock(&lock_);
@@ -2051,7 +2052,7 @@ public:
         if (!type) return E_INVALIDARG;
         if (!index || !tt_mem_writable(index, sizeof(*index))) return E_POINTER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
         }
         if (!tt_probe_com_iface(type, 33, true)) return E_INVALIDARG;
@@ -2076,7 +2077,7 @@ public:
         DWORD stream_id = 0;
         bool need_wav_sink = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
             if (wav_sink_mode_) {
                 if (video) return MF_E_INVALIDMEDIATYPE;
@@ -2124,7 +2125,7 @@ public:
         s->target = target;
         DWORD idx = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (state_ != INITIAL || (need_wav_sink && (sink_ || !streams_.empty()))) {
                 l.unlock();
                 delete s;
@@ -2177,7 +2178,7 @@ public:
         tt_mf_create_media_type(&snap_target);
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             Stream *s = stream(index);
             if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
             else if (state_ != INITIAL) hr = MF_E_INVALIDREQUEST;
@@ -2233,7 +2234,7 @@ public:
                 }
             }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 Stream *s = stream(index);
                 if (s && state_ == INITIAL) {
                     s->mfts.swap(built);
@@ -2256,13 +2257,13 @@ public:
         AddRef();
         refs.hold(this);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (streams_.empty() || state_ != INITIAL) return MF_E_INVALIDREQUEST;
             for (auto *s : streams_) if (s->mode == Stream::NONE && !s->target) return MF_E_INVALIDMEDIATYPE;
             state_ = STARTING;
         }
         HRESULT hr = begin();
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (hr < 0) {
             state_ = FAILED;   /* the muxer's streams or the sink subscriptions are half set up: no retry */
             return hr;
@@ -2358,7 +2359,7 @@ public:
         }
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             Stream *s;
             hr = check_writing(index, &s);
             if (hr >= 0 && error_ < 0) hr = error_;
@@ -2387,7 +2388,7 @@ public:
     }
     HRESULT WINAPI SendStreamTick(DWORD index, LONGLONG time) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         Stream *s;
         HRESULT hr = check_writing(index, &s);
         if (hr < 0) return hr;
@@ -2398,7 +2399,7 @@ public:
     }
     HRESULT WINAPI PlaceMarker(DWORD index, void *context) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!callback_) return MF_E_INVALIDREQUEST;   /* the marker is answered through the callback */
         Stream *s;
         HRESULT hr = check_writing(index, &s);
@@ -2408,7 +2409,7 @@ public:
     }
     HRESULT WINAPI NotifyEndOfSegment(DWORD index) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (state_ != WRITING) return MF_E_INVALIDREQUEST;
         if (index == ALL_STREAMS) {
             if (!streams_.empty()) {
@@ -2429,7 +2430,7 @@ public:
         tt::UnwindUndo drop_undo((void *)drop, unwind_drop_samples);
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (state_ != WRITING) hr = MF_E_INVALIDREQUEST;
             else if (index != ALL_STREAMS && !stream(index)) hr = MF_E_INVALIDSTREAMNUMBER;
             else {
@@ -2496,7 +2497,7 @@ public:
         bool use_file_sink = false;
         if (index == MEDIASINK) {
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 sk = sink_;
                 if (!sk) {
 #ifdef TT_HAVE_FFMPEG
@@ -2513,7 +2514,7 @@ public:
         } else {
             MftBox *box = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 Stream *s = stream(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
                 if (tt_guid_eq(svc, GUID_NULL_) && !s->mfts.empty()) {
@@ -2600,7 +2601,7 @@ public:
         MftBox *box = nullptr;
         GUID cat = {};
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             Stream *s = stream(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
             if (tindex >= s->mfts.size()) return MF_E_INVALIDINDEX;
@@ -2648,7 +2649,7 @@ public:
         IMFMediaType_ *drop_type = cloned;
         IMFAttributes_ *drop_params = cloned_params;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             Stream *s = stream(index);
             if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
             else if (state_ != INITIAL) hr = MF_E_INVALIDREQUEST;
@@ -2698,7 +2699,7 @@ public:
         IMFAttributes_ *drop_params = cloned_params;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             Stream *s = stream(index);
             if (!s) {
                 hr = MF_E_INVALIDSTREAMNUMBER;
@@ -2739,7 +2740,7 @@ HRESULT WINAPI SinkEvents::Invoke(IMFAsyncResult_ *r)
     }
     bool alive;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         alive = w_ != nullptr;
         if (alive) w_->on_sink_event(index_, type);
     }
@@ -2829,7 +2830,7 @@ class FileStreamSink final : public tt::Com<FileStreamSink, IMFStreamSink_> {
             HRESULT hr = tt_mf_create_media_type(&copy);
             if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
             {
-                tt::ScopedLock l(s_->w_->lock_);
+                tt::SysvScopedLock l(s_->w_->lock_);
                 if (s_->index_ >= s_->w_->streams_.size()) {
                     hr = MF_E_INVALIDSTREAMNUMBER;
                 } else {
@@ -2913,7 +2914,7 @@ HRESULT WINAPI FileMediaSink::GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     {
-        tt::ScopedLock l(w->lock_);
+        tt::SysvScopedLock l(w->lock_);
         if (i >= w->streams_.size()) return MF_E_INVALIDINDEX;
     }
     auto *ss = new (std::nothrow) FileStreamSink(w, i);
@@ -2926,7 +2927,7 @@ HRESULT WINAPI FileMediaSink::GetStreamSinkById(DWORD id, IMFStreamSink_ **out)
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     {
-        tt::ScopedLock l(w->lock_);
+        tt::SysvScopedLock l(w->lock_);
         if (id >= w->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
     }
     auto *ss = new (std::nothrow) FileStreamSink(w, id);

@@ -45,6 +45,7 @@
 #include "util/guest_scratch.h"
 #include "util/code_ptr.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "codepage.h"
 
 #include <limits.h>
@@ -279,7 +280,7 @@ static WINAPI BOOL tt_GetConsoleCursorMode(HANDLE hConsoleOutput, BOOL *pbBlink,
     }
     BOOL blink = TRUE, db = FALSE;
     {
-        tt::ScopedLock lk(g_con_ext_state_lock);
+        tt::SysvScopedLock lk(g_con_ext_state_lock);
         blink = g_con_state.cursor_blink ? TRUE : FALSE;
         db    = g_con_state.cursor_db ? TRUE : FALSE;
     }
@@ -302,7 +303,7 @@ static WINAPI BOOL tt_GetConsoleHardwareState(HANDLE hConsoleOutput, DWORD *pdwR
     }
     DWORD res = 0, font = 0;
     {
-        tt::ScopedLock lk(g_con_ext_state_lock);
+        tt::SysvScopedLock lk(g_con_ext_state_lock);
         res  = g_con_state.hw_resolution;
         font = g_con_state.hw_font;
     }
@@ -329,7 +330,7 @@ static WINAPI BOOL tt_GetConsoleHistoryInfo(CONSOLE_HISTORY_INFO_K32 *lpConsoleH
     }
     CONSOLE_HISTORY_INFO_K32 out = {};
     {
-        tt::ScopedLock lk(g_con_ext_state_lock);
+        tt::SysvScopedLock lk(g_con_ext_state_lock);
         out = g_con_state.history;
     }
     out.cbSize = sizeof(CONSOLE_HISTORY_INFO_K32);
@@ -373,7 +374,7 @@ static WINAPI BOOL tt_RegisterConsoleIME(HWND hWndConsoleIME, DWORD *lpdwThreadI
     auto pGCTID = builtin_fn<GetCurrentThreadId_t>(&s_gctid, "kernel32", "GetCurrentThreadId");
     DWORD tid = pGCTID ? pGCTID() : 1u;
     {
-        tt::ScopedLock lk(g_con_ext_state_lock);
+        tt::SysvScopedLock lk(g_con_ext_state_lock);
         if (g_con_state.ime_registered) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
@@ -494,7 +495,7 @@ static WINAPI BOOL tt_SetConsoleHistoryInfo(const CONSOLE_HISTORY_INFO_K32 *lpCo
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    tt::ScopedLock lk(g_con_ext_state_lock);
+    tt::SysvScopedLock lk(g_con_ext_state_lock);
     g_con_state.history = in;
     return TRUE;
 }
@@ -523,7 +524,7 @@ static WINAPI BOOL tt_SetConsoleLocalEUDC(HANDLE hConsoleHandle, WORD wCodePoint
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
-    tt::ScopedLock lk(g_con_ext_state_lock);
+    tt::SysvScopedLock lk(g_con_ext_state_lock);
     auto it = g_con_state.eudc_glyphs.find(wCodePoint);
     if (it != g_con_state.eudc_glyphs.end()) {
         it->second = std::move(glyph);
@@ -565,7 +566,7 @@ static BOOL set_console_num_commands_impl(DWORD dwNumber, const std::u16string &
         return FALSE;
     }
     std::u16string key = to_lower_ascii(exe);
-    tt::ScopedLock lk(g_con_ext_state_lock);
+    tt::SysvScopedLock lk(g_con_ext_state_lock);
     auto it = g_con_state.exe_num_commands.find(key);
     if (it != g_con_state.exe_num_commands.end()) {
         it->second = dwNumber;
@@ -877,7 +878,7 @@ static WINAPI DWORD tt_GetVDMCurrentDirectories(DWORD cch, char *lpszBuffer)
     std::string snap;
     DWORD needed = 0;
     {
-        tt::ScopedLock lk(g_vdm_lock);
+        tt::SysvScopedLock lk(g_vdm_lock);
         needed = (DWORD)g_vdm_cur_dirs.size();
         if (cch == 0 || cch < needed) return needed;
         if (!tt::try_str_reserve(snap, g_vdm_cur_dirs.size())) {
@@ -939,7 +940,7 @@ static WINAPI BOOL tt_SetVDMCurrentDirectories(DWORD cch, const char *lpszBuffer
     } else {
         next.assign(1, '\0');
     }
-    tt::ScopedLock lk(g_vdm_lock);
+    tt::SysvScopedLock lk(g_vdm_lock);
     g_vdm_cur_dirs = std::move(next);
     return TRUE;
 }
@@ -1061,7 +1062,7 @@ static WINAPI void *tt_AllocLSCallback(void *target, void *tmpl)
     desc->tmpl   = tmpl;
     bool ok = false;
     {
-        tt::ScopedLock lk(g_ls_cb_lock);
+        tt::SysvScopedLock lk(g_ls_cb_lock);
         if (tt::try_hash_insert_probe(g_ls_callbacks)) {
             g_ls_callbacks.emplace(desc, LsCallbackRecord{ target, tmpl });
             ok = true;
@@ -1417,7 +1418,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
 
     bool inserted = false;
     {
-        tt::ScopedLock lk(g_actctx_blk_lock);
+        tt::SysvScopedLock lk(g_actctx_blk_lock);
         if (tt::try_hash_insert_probe(g_actctx_blocks)) {
             g_actctx_blocks.emplace(blk, h_cur);
             inserted = true;
@@ -1436,7 +1437,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
     if (!write_guest(ActivationBlock, (void *)blk)) {
         bool erased = false;
         {
-            tt::ScopedLock lk(g_actctx_blk_lock);
+            tt::SysvScopedLock lk(g_actctx_blk_lock);
             erased = (g_actctx_blocks.erase(blk) != 0);
         }
         if (erased) {
@@ -1570,7 +1571,7 @@ static WINAPI void tt_BasepFreeActivationContextActivationBlock(void *Activation
     HANDLE h_actctx = nullptr;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_actctx_blk_lock);
+        tt::SysvScopedLock lk(g_actctx_blk_lock);
         auto it = g_actctx_blocks.find(ActivationBlock);
         if (it != g_actctx_blocks.end()) {
             h_actctx = it->second;
@@ -1689,7 +1690,7 @@ static WINAPI void tt_FreeLSCallback(void *cb)
     if (!cb) return;
     bool owned = false;
     {
-        tt::ScopedLock lk(g_ls_cb_lock);
+        tt::SysvScopedLock lk(g_ls_cb_lock);
         auto it = g_ls_callbacks.find(cb);
         if (it != g_ls_callbacks.end()) {
             g_ls_callbacks.erase(it);
@@ -1805,7 +1806,7 @@ static std::unordered_map<const void *, WerStringEntry> g_wer_strings;
 static WINAPI void tt_WerpCleanupMessageMapping(void)
 {
     SaveLastError save_le;
-    tt::ScopedLock lk(g_wer_str_lock);
+    tt::SysvScopedLock lk(g_wer_str_lock);
     g_wer_strings.clear();
 }
 
@@ -1844,7 +1845,7 @@ static WINAPI HRESULT tt_WerpNotifyLoadStringResourceEx(HMODULE hModule,
         return err == ERR_NOACCESS_K32 ? hr_from_win32_k32(ERR_NOACCESS_K32) : (err == ERR_NOT_ENOUGH_MEM_K32 ? hr_from_win32_k32(ERR_NOT_ENOUGH_MEM_K32) : E_INVALIDARG);
     }
 
-    tt::ScopedLock lk(g_wer_str_lock);
+    tt::SysvScopedLock lk(g_wer_str_lock);
     auto it = g_wer_strings.find(lpszString);
     if (it != g_wer_strings.end()) {
         it->second = { hModule, std::move(str) };
@@ -1867,7 +1868,7 @@ static WINAPI HRESULT tt_WerpStringLookup(void *pAddress, void *pOutInfo)
 
     HMODULE found_mod = nullptr;
     {
-        tt::ScopedLock lk(g_wer_str_lock);
+        tt::SysvScopedLock lk(g_wer_str_lock);
         auto it = g_wer_strings.find(pAddress);
         if (it == g_wer_strings.end()) {
             return hr_from_win32_k32(ERR_NOT_FOUND_K32);

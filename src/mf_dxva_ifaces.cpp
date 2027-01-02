@@ -436,7 +436,7 @@ public:
     void unreg()
     {
         if (!registered_) return;
-        tt::ScopedLock l(task_id_live_lock);
+        tt::SysvScopedLock l(task_id_live_lock);
         live_task_ids.erase(static_cast<tt::IUnknown *>(this));
         registered_ = false;
     }
@@ -1636,7 +1636,7 @@ public:
         if (!cue) return E_POINTER;
         TimedTextCue *removed = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < cues_.size(); i++) {
                 if (static_cast<IMFTimedTextCue_ *>(cues_[i]) == cue) {
                     removed = cues_[i];
@@ -1770,7 +1770,7 @@ class TimedText final : public AggCom<TimedText, IMFTimedText_> {
 
     tt::ComBox<IMFTimedTextNotify_> snap_notify()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         return notify_;
     }
 public:
@@ -2067,7 +2067,7 @@ class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
 
     tt::ComBox<IMFSourceBufferNotify_> snap_notify()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         return notify_;
     }
 public:
@@ -2484,7 +2484,7 @@ public:
         if (!source_buffer) return E_POINTER;
         SourceBuffer *removed = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             for (size_t i = 0; i < bufs_.size(); i++) {
                 if (static_cast<IMFSourceBuffer_ *>(bufs_[i]) == source_buffer) {
                     removed = bufs_[i];

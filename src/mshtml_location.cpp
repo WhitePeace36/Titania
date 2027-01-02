@@ -2,7 +2,10 @@
  * MSHTML IHTMLLocation, IHTMLWindow2/5/6, and IHTMLStorage (localStorage / sessionStorage).
  * Modular counterpart to src/p2_web_mshtml_classes.cpp.
  */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"   /* GCC 16 i386 IPA-devirt false positive in VariantBox::copy_from */
 #include "mshtml_internal.h"
+#pragma GCC diagnostic pop
 #include "util/ascii.h"
 #include "util/str_conv.h"
 #include "util/call_refs.h"
@@ -15,6 +18,7 @@
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/box_vec.h"
+#include "util/sysv_lock.h"
 
 #include <cmath>
 #include <cstring>
@@ -427,7 +431,7 @@ static void record_host_history(IMshtmlDocumentHost *host, const std::u16string 
     std::u16string ucopy;
     if (!tt::try_str_reserve(ucopy, url.size())) return;
     ucopy = url;
-    tt::ScopedLock l(g_hist_mu);
+    tt::SysvScopedLock l(g_hist_mu);
     auto it = g_host_hist.find(host);
     if (it == g_host_hist.end()) {
         if (!tt::try_hash_insert_probe(g_host_hist)) return;
@@ -450,7 +454,7 @@ static void record_host_history(IMshtmlDocumentHost *host, const std::u16string 
 static void erase_host_history(IMshtmlDocumentHost *host)
 {
     if (!host) return;
-    tt::ScopedLock l(g_hist_mu);
+    tt::SysvScopedLock l(g_hist_mu);
     g_host_hist.erase(host);
 }
 
@@ -464,7 +468,7 @@ class HtmlLocationObj final : public IHTMLLocation_m {
     ~HtmlLocationObj()
     {
         if (host_) {
-            tt::ScopedLock l(g_loc_cache_mu);
+            tt::SysvScopedLock l(g_loc_cache_mu);
             auto it = g_loc_cache.find(host_);
             if (it != g_loc_cache.end() && it->second == this) g_loc_cache.erase(it);
         }
@@ -805,7 +809,7 @@ HRESULT tt_mshtml_create_location(IMshtmlDocumentHost *host, const GUID &iid, vo
     }
     HtmlLocationObj *obj = nullptr;
     {
-        tt::ScopedLock l(g_loc_cache_mu);
+        tt::SysvScopedLock l(g_loc_cache_mu);
         auto it = g_loc_cache.find(host);
         if (it != g_loc_cache.end() && it->second->try_addref())
             obj = it->second;
@@ -815,7 +819,7 @@ HRESULT tt_mshtml_create_location(IMshtmlDocumentHost *host, const GUID &iid, vo
         if (!obj) return E_OUTOFMEMORY;
         HtmlLocationObj *dup = nullptr;
         {
-            tt::ScopedLock l(g_loc_cache_mu);
+            tt::SysvScopedLock l(g_loc_cache_mu);
             auto it = g_loc_cache.find(host);
             if (it != g_loc_cache.end() && it->second->try_addref()) {
                 dup = obj;
@@ -928,7 +932,7 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
         LONG n = 0;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             if (it != m.end()) n = (LONG)it->second.entries.size();
@@ -942,7 +946,7 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
         LONG rem = kMaxStorageSpace;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             if (it != m.end()) {
@@ -962,7 +966,7 @@ public:
         if (lIndex < 0) return E_INVALIDARG;
         std::u16string out;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             if (it == m.end() || (size_t)lIndex >= it->second.entries.size())
@@ -981,7 +985,7 @@ public:
         std::u16string val;
         bool found = false;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             if (it != m.end()) {
@@ -1018,7 +1022,7 @@ public:
         std::u16string old_val;
         bool changed = false;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             size_t used = 0;
@@ -1070,7 +1074,7 @@ public:
         bool removed = false;
         std::u16string old_val;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             if (it != m.end()) {
@@ -1097,7 +1101,7 @@ public:
     {
         bool cleared = false;
         {
-            tt::ScopedLock l(g_storage_mu);
+            tt::SysvScopedLock l(g_storage_mu);
             auto &m = store_map();
             auto it = m.find(origin_);
             if (it != m.end()) {
@@ -1311,7 +1315,7 @@ public:
         HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
         HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
     };
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    [[gnu::noinline]] HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
         if (id == 11) {
@@ -1363,7 +1367,7 @@ public:
         *p = nullptr;
         HtmlMimeTypesColObj *mt = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!mimetypes_) mimetypes_ = new (std::nothrow) HtmlMimeTypesColObj();
             if (!mimetypes_) return E_OUTOFMEMORY;
             mimetypes_->add_ref();
@@ -1379,7 +1383,7 @@ public:
         *p = nullptr;
         HtmlPluginsColObj *pl = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (!plugins_) plugins_ = new (std::nothrow) HtmlPluginsColObj();
             if (!plugins_) return E_OUTOFMEMORY;
             plugins_->add_ref();
@@ -1512,7 +1516,7 @@ class HtmlHistoryObj final : public IOmHistory_m {
         if (!host_) return S_OK;
         std::u16string target;
         {
-            tt::ScopedLock l(g_hist_mu);
+            tt::SysvScopedLock l(g_hist_mu);
             auto it = g_host_hist.find(host_);
             if (it == g_host_hist.end() || it->second.urls.empty()) return S_OK;
             auto &st = it->second;
@@ -1590,7 +1594,7 @@ public:
             if (!read_bstr_safe(uv.bstrVal, needle)) return E_INVALIDARG;
             std::u16string target;
             {
-                tt::ScopedLock l(g_hist_mu);
+                tt::SysvScopedLock l(g_hist_mu);
                 auto it = g_host_hist.find(host_);
                 if (it != g_host_hist.end()) {
                     for (size_t i = 0; i < it->second.urls.size(); i++) {
@@ -1739,7 +1743,7 @@ public:
             }
         }
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = store_.find(key);
             if (it != store_.end()) {
                 it->second = std::move(*val_box.s);
@@ -1805,7 +1809,7 @@ public:
         std::u16string val;
         bool found = false;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             auto it = store_.find(key);
             if (it != store_.end()) {
                 if (!tt::try_str_reserve(val, it->second.size())) return E_OUTOFMEMORY;
@@ -1845,7 +1849,7 @@ public:
             }
         }
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (key.empty()) store_.clear();
             else store_.erase(key);
         }
@@ -1855,18 +1859,18 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI put_dropEffect(BSTR v) override { std::u16string s; if (v && !read_bstr_safe(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); drop_effect_ = std::move(s); return S_OK; }
+    HRESULT WINAPI put_dropEffect(BSTR v) override { std::u16string s; if (v && !read_bstr_safe(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); drop_effect_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_dropEffect(BSTR *p) override
     {
         std::u16string s;
-        { tt::ScopedLock l(mu_); if (!tt::try_str_reserve(s, drop_effect_.size())) return E_OUTOFMEMORY; s = drop_effect_; }
+        { tt::SysvScopedLock l(mu_); if (!tt::try_str_reserve(s, drop_effect_.size())) return E_OUTOFMEMORY; s = drop_effect_; }
         return mshtml_alloc_bstr(s, p);
     }
-    HRESULT WINAPI put_effectAllowed(BSTR v) override { std::u16string s; if (v && !read_bstr_safe(v, s)) return E_INVALIDARG; tt::ScopedLock l(mu_); effect_allowed_ = std::move(s); return S_OK; }
+    HRESULT WINAPI put_effectAllowed(BSTR v) override { std::u16string s; if (v && !read_bstr_safe(v, s)) return E_INVALIDARG; tt::SysvScopedLock l(mu_); effect_allowed_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_effectAllowed(BSTR *p) override
     {
         std::u16string s;
-        { tt::ScopedLock l(mu_); if (!tt::try_str_reserve(s, effect_allowed_.size())) return E_OUTOFMEMORY; s = effect_allowed_; }
+        { tt::SysvScopedLock l(mu_); if (!tt::try_str_reserve(s, effect_allowed_.size())) return E_OUTOFMEMORY; s = effect_allowed_; }
         return mshtml_alloc_bstr(s, p);
     }
 };
@@ -2966,7 +2970,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         {
             DISPID found_id = -1;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 int idx = find_expando_name_locked(nm, lower, ci);
                 if (idx >= 0) found_id = expandos_[(size_t)idx].id;
             }
@@ -2994,7 +2998,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                     DISPID nid = -1;
                     size_t kb = 0;
                     if (win_u16_key_bytes(lower, &kb)) {
-                        tt::ScopedLock l(mu_);
+                        tt::SysvScopedLock l(mu_);
                         auto nit = named_elem_idx_.find(lower);
                         if (nit != named_elem_idx_.end()) {
                             nid = kWinNamedBase + (DISPID)nit->second;
@@ -3019,7 +3023,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             DISPID eid = -1;
             HRESULT ehr = S_OK;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 ehr = ensure_expando_locked(nm, lower, nullptr, nullptr, &eid);
             }
             if (ehr < 0) return ehr;
@@ -3054,7 +3058,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             size_t idx = (size_t)(id - kWinNamedBase);
             std::u16string nm;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 if (idx >= named_elems_.size()) return DISP_E_MEMBERNOTFOUND;
                 nm = named_elems_[idx];
             }
@@ -3067,7 +3071,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 std::u16string lower = tt_u16_ascii_lower(nm);
                 if (!nm.empty() && lower.empty()) return E_OUTOFMEMORY;
                 std::shared_ptr<VariantBox> old;
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 return ensure_expando_locked(nm, lower, &box, &old, nullptr);
             }
             if ((is_get || is_call) && res) {
@@ -3094,7 +3098,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 if (!box) return hr;
                 std::shared_ptr<VariantBox> old;
                 {
-                    tt::ScopedLock l(mu_);
+                    tt::SysvScopedLock l(mu_);
                     int idx = find_expando_id_locked(id);
                     if (idx < 0) return DISP_E_MEMBERNOTFOUND;
                     old = std::move(expandos_[(size_t)idx].val);
@@ -3105,7 +3109,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             std::shared_ptr<VariantBox> box;
             bool ok = false;
             {
-                tt::ScopedLock l(mu_);
+                tt::SysvScopedLock l(mu_);
                 int idx = find_expando_id_locked(id);
                 if (idx >= 0) {
                     ok = true;
@@ -3300,9 +3304,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                     return S_OK;
                 }
             }
-            if (id == 1175) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::ScopedLock l(mu_); name_ = std::move(s); } return S_OK; }
-            if (id == 1176) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::ScopedLock l(mu_); status_ = std::move(s); } return S_OK; }
-            if (id == 1177) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::ScopedLock l(mu_); default_status_ = std::move(s); } return S_OK; }
+            if (id == 1175) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::SysvScopedLock l(mu_); name_ = std::move(s); } return S_OK; }
+            if (id == 1176) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::SysvScopedLock l(mu_); status_ = std::move(s); } return S_OK; }
+            if (id == 1177) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::SysvScopedLock l(mu_); default_status_ = std::move(s); } return S_OK; }
             if (id == 1156) return win7_.put_performance(v);
             if (id == 1199) return put_onload(v);
             if (id == 1200) return put_onunload(v);
@@ -3424,7 +3428,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (ci && !nm.empty() && lower.empty()) return E_OUTOFMEMORY;
             std::shared_ptr<VariantBox> dropped;
             {
-                tt::ScopedLock l(o_->mu_);
+                tt::SysvScopedLock l(o_->mu_);
                 int idx = o_->find_expando_name_locked(nm, lower, ci);
                 if (idx >= 0) o_->delete_expando_at_locked((size_t)idx, dropped);
             }
@@ -3434,7 +3438,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         {
             if (id >= kWinExpandoBase && id < kWinScriptBase) {
                 std::shared_ptr<VariantBox> dropped;
-                tt::ScopedLock l(o_->mu_);
+                tt::SysvScopedLock l(o_->mu_);
                 int idx = o_->find_expando_id_locked(id);
                 if (idx >= 0) o_->delete_expando_at_locked((size_t)idx, dropped);
             }
@@ -3448,7 +3452,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (id >= kWinExpandoBase && id < kWinScriptBase) {
                 std::u16string nm;
                 {
-                    tt::ScopedLock l(o_->mu_);
+                    tt::SysvScopedLock l(o_->mu_);
                     int idx = o_->find_expando_id_locked(id);
                     if (idx < 0) return DISP_E_MEMBERNOTFOUND;
                     nm = o_->expandos_[(size_t)idx].name;
@@ -3468,7 +3472,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 size_t idx = (size_t)(id - kWinNamedBase);
                 std::u16string nm;
                 {
-                    tt::ScopedLock l(o_->mu_);
+                    tt::SysvScopedLock l(o_->mu_);
                     if (idx >= o_->named_elems_.size()) return DISP_E_MEMBERNOTFOUND;
                     nm = o_->named_elems_[idx];
                 }
@@ -3482,7 +3486,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             *p = -1;
             DISPID next_id = -1;
             {
-                tt::ScopedLock l(o_->mu_);
+                tt::SysvScopedLock l(o_->mu_);
                 size_t start = (id == -1) ? 0
                     : ((id >= kWinExpandoBase && id < kWinScriptBase) ? o_->next_expando_idx_locked(id)
                                                                        : o_->expandos_.size());
@@ -3603,7 +3607,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
 
     IMshtmlDocumentHost *lock_host()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!host_ || !host_->host_try_addref()) return nullptr;
         return host_;
     }
@@ -3740,7 +3744,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
                 if (hr >= 0 && *p) return S_OK;
             }
             tt::IUnknown *fe = nullptr;
-            { tt::ScopedLock l(o_->mu_); fe = o_->frame_element_; }
+            { tt::SysvScopedLock l(o_->mu_); fe = o_->frame_element_; }
             if (fe) { fe->AddRef(); *p = fe; }
             return S_OK;
         }
@@ -3788,7 +3792,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!box) return hr;
             std::shared_ptr<VariantBox> old;
             {
-                tt::ScopedLock l(o_->mu_);
+                tt::SysvScopedLock l(o_->mu_);
                 old = std::move(o_->custom_perf_);
                 o_->custom_perf_ = std::move(box);
             }
@@ -3800,7 +3804,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             tt_VariantInit(p);
             std::shared_ptr<VariantBox> box;
             {
-                tt::ScopedLock l(o_->mu_);
+                tt::SysvScopedLock l(o_->mu_);
                 box = o_->custom_perf_;
             }
             if (box) {
@@ -4041,7 +4045,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             std::u16string target;
             if (!read_guest_wstr_loc(name, target) || target.empty()) return S_OK;
             bool own_match = false;
-            { tt::ScopedLock l(o_->mu_); own_match = !o_->name_.empty() && target == o_->name_; }
+            { tt::SysvScopedLock l(o_->mu_); own_match = !o_->name_.empty() && target == o_->name_; }
             if (target == u"_self" || target == u"_top" || target == u"_parent" || own_match) {
                 o_->AddRef();
                 *ret = static_cast<IHTMLWindow2_m *>(o_);
@@ -4069,14 +4073,14 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
 
     HtmlNavigatorObj *ensure_navigator()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!nav_) nav_ = new (std::nothrow) HtmlNavigatorObj();
         if (nav_) nav_->add_ref();
         return nav_;
     }
     HtmlScreenObj *ensure_screen()
     {
-        tt::ScopedLock l(mu_);
+        tt::SysvScopedLock l(mu_);
         if (!screen_) screen_ = new (std::nothrow) HtmlScreenObj();
         if (screen_) screen_->add_ref();
         return screen_;
@@ -4114,7 +4118,7 @@ public:
         IMshtmlDocumentHost *dead = nullptr;
         IMshtmlDocumentHost *rel = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             dead = host_;
             if (host_ && !weak_host_) rel = host_;
             host_ = nullptr;
@@ -4134,7 +4138,7 @@ public:
         std::vector<WinExpando> fb;
         std::shared_ptr<VariantBox> fb_perf;
         {
-            tt::ScopedLock l(mu_);
+            tt::SysvScopedLock l(mu_);
             if (dropped) dropped->swap(expandos_); else fb.swap(expandos_);
             expando_idx_.clear();
             expando_ci_idx_.clear();
@@ -4296,21 +4300,21 @@ public:
     HRESULT WINAPI put_defaultStatus(BSTR v) override
     {
         std::u16string s; if (!read_bstr_safe(v, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_); default_status_ = std::move(s); return S_OK;
+        tt::SysvScopedLock l(mu_); default_status_ = std::move(s); return S_OK;
     }
     HRESULT WINAPI get_defaultStatus(BSTR *p) override
     {
-        std::u16string s; { tt::ScopedLock l(mu_); s = default_status_; }
+        std::u16string s; { tt::SysvScopedLock l(mu_); s = default_status_; }
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT WINAPI put_status(BSTR v) override
     {
         std::u16string s; if (!read_bstr_safe(v, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_); status_ = std::move(s); return S_OK;
+        tt::SysvScopedLock l(mu_); status_ = std::move(s); return S_OK;
     }
     HRESULT WINAPI get_status(BSTR *p) override
     {
-        std::u16string s; { tt::ScopedLock l(mu_); s = status_; }
+        std::u16string s; { tt::SysvScopedLock l(mu_); s = status_; }
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT WINAPI setTimeout(BSTR expression, LONG msec, VARIANT *language, LONG *timerID) override
@@ -4370,7 +4374,7 @@ public:
     }
     HRESULT WINAPI close() override
     {
-        { tt::ScopedLock l(mu_); closed_ = true; }
+        { tt::SysvScopedLock l(mu_); closed_ = true; }
         auto *h = lock_host();
         if (h) {
             HWND hw = h->host_get_doc_hwnd();
@@ -4395,11 +4399,11 @@ public:
     HRESULT WINAPI put_name(BSTR v) override
     {
         std::u16string s; if (!read_bstr_safe(v, s)) return E_INVALIDARG;
-        tt::ScopedLock l(mu_); name_ = std::move(s); return S_OK;
+        tt::SysvScopedLock l(mu_); name_ = std::move(s); return S_OK;
     }
     HRESULT WINAPI get_name(BSTR *p) override
     {
-        std::u16string s; { tt::ScopedLock l(mu_); s = name_; }
+        std::u16string s; { tt::SysvScopedLock l(mu_); s = name_; }
         return mshtml_alloc_bstr(s, p);
     }
     HRESULT WINAPI get_parent(IHTMLWindow2_m **p) override
@@ -4649,25 +4653,25 @@ public:
     }
     HRESULT WINAPI moveTo(LONG x, LONG y) override
     {
-        { tt::ScopedLock l(mu_); win_x_ = x; win_y_ = y; }
+        { tt::SysvScopedLock l(mu_); win_x_ = x; win_y_ = y; }
         return apply_win_rect(x, y, 0, 0, 0x0001u /* SWP_NOSIZE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI moveBy(LONG dx, LONG dy) override
     {
         LONG nx, ny;
-        { tt::ScopedLock l(mu_); win_x_ += dx; win_y_ += dy; nx = win_x_; ny = win_y_; }
+        { tt::SysvScopedLock l(mu_); win_x_ += dx; win_y_ += dy; nx = win_x_; ny = win_y_; }
         return apply_win_rect(nx, ny, 0, 0, 0x0001u /* SWP_NOSIZE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI resizeTo(LONG w, LONG h) override
     {
         LONG nw = std::max<LONG>(1, w), nh = std::max<LONG>(1, h);
-        { tt::ScopedLock l(mu_); win_w_ = nw; win_h_ = nh; }
+        { tt::SysvScopedLock l(mu_); win_w_ = nw; win_h_ = nh; }
         return apply_win_rect(0, 0, nw, nh, 0x0002u /* SWP_NOMOVE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI resizeBy(LONG dw, LONG dh) override
     {
         LONG nw, nh;
-        { tt::ScopedLock l(mu_); win_w_ = std::max<LONG>(1, win_w_ + dw); win_h_ = std::max<LONG>(1, win_h_ + dh); nw = win_w_; nh = win_h_; }
+        { tt::SysvScopedLock l(mu_); win_w_ = std::max<LONG>(1, win_w_ + dw); win_h_ = std::max<LONG>(1, win_h_ + dh); nw = win_w_; nh = win_h_; }
         return apply_win_rect(0, 0, nw, nh, 0x0002u /* SWP_NOMOVE */) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI get_external(IDispatch **p) override

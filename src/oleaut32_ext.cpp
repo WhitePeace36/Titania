@@ -1548,7 +1548,7 @@ static void hfont_font_created() { tt::SysvScopedLock l(g_hfont_lock); g_font_ob
 static void hfont_font_destroyed(HANDLE h)
 {
     {
-        tt::ScopedLock l(g_hfont_lock);
+        tt::SysvScopedLock l(g_hfont_lock);
         if (--g_font_objects == 0) {
             while (g_hfonts) hfont_free_locked(&g_hfonts);
             return;

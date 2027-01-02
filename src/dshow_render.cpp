@@ -41,6 +41,7 @@
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
 #include "util/retire_obj.h"
+#include "util/sysv_lock.h"
 
 extern bool tt_process_in_exit_process(void);
 #include <atomic>
@@ -653,7 +654,7 @@ static HWND ensure_quartz_ui_thread()
     tt::UnwindUndo drain_undo(nullptr, quartz_ui_drain_retired_undo, /*at_end=*/false);
     tt::UnwindUndo start_undo(nullptr, ui_starting_undo, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_ui_lock);
+        tt::SysvScopedLock l(g_ui_lock);
         for (;;) {
             h = __atomic_load_n(&g_quartz_ui_hwnd, __ATOMIC_ACQUIRE);
             if (h && w32.IsWindow(h)) return h;
@@ -718,7 +719,7 @@ static HWND ensure_quartz_ui_thread()
         }
     }
     {
-        tt::ScopedLock l(g_ui_lock);
+        tt::SysvScopedLock l(g_ui_lock);
         g_ui_starting = false;
         start_undo.end();
         pthread_cond_broadcast(&g_ui_cv);
@@ -948,7 +949,7 @@ struct VrwPin {
     {
         VrwState::drain_retired();
         if (!st) return;
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         if (st->r && tt_pin_add(st)) {
             st->addref();
             r = st->r;
@@ -962,7 +963,7 @@ struct VrwPin {
         {
             tt::NoStop ns;
             {
-                tt::ScopedLock l(st->mu);
+                tt::SysvScopedLock l(st->mu);
                 tt_pin_drop(st);
                 if (st->active) --st->active;
                 pthread_cond_broadcast(&st->cv);
@@ -1091,7 +1092,7 @@ struct Notify9Pin {
     {
         Notify9State::drain_retired();
         if (!st) return;
-        tt::ScopedLock l(st->mu);
+        tt::SysvScopedLock l(st->mu);
         if (st->r && tt_pin_add(st)) {
             st->addref();
             r = st->r;
@@ -1105,7 +1106,7 @@ struct Notify9Pin {
         {
             tt::NoStop ns;
             {
-                tt::ScopedLock l(st->mu);
+                tt::SysvScopedLock l(st->mu);
                 tt_pin_drop(st);
                 if (st->active) --st->active;
                 pthread_cond_broadcast(&st->cv);
@@ -1927,7 +1928,7 @@ public:
             ApBox *term_alloc = nullptr;
             DWORD_PTR term_id = 0;
             {
-                tt::ScopedLock p(present_lock_);
+                tt::SysvScopedLock p(present_lock_);
                 if (alloc9_box_ && !alloc9_terminated_) {
                     term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_;
                     alloc9_terminated_ = true;
@@ -1990,7 +1991,7 @@ public:
     {
         if (notify9_state_) {
             tt_undo_left();
-            tt::ScopedLock l(notify9_state_->mu);
+            tt::SysvScopedLock l(notify9_state_->mu);
             notify9_state_->r = nullptr;
             uint32_t own = tt_pin_count(notify9_state_.p);
             while (notify9_state_->active > own && !tt_process_only_exiter())
@@ -2175,7 +2176,7 @@ public:
         const BITMAPINFOHEADER_ *b = mt_bih(mt);
         if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return VFW_E_TYPE_NOT_ACCEPTED;
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             w_ = b->biWidth; h_ = b->biHeight < 0 ? -b->biHeight : b->biHeight;
             arx_ = w_; ary_ = h_;
             if (mt->formattype == FORMAT_VideoInfo2) {
@@ -2223,7 +2224,7 @@ public:
         ApBox *a7_box = nullptr;
         DWORD_PTR id7 = 0;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             old_s7.swap(surfaces7_);
             present7_idx_ = 0;
             if (ap7_allocated_ && alloc7_box_) {
@@ -2243,7 +2244,7 @@ public:
     void disconnected() override
     {
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             conn_sub_ = {};
             frame_.clear();
             raw_frame_.clear();
@@ -2264,7 +2265,7 @@ public:
             DWORD_PTR term_id = 0;
             DsrRefPtr<Surfaces9Box> old_surfs9;
             {
-                tt::ScopedLock p(present_lock_);
+                tt::SysvScopedLock p(present_lock_);
                 ap_connected_ = false;
                 old_surfs9.swap(surfaces9_);
                 if (alloc9_box_ && surfaces_) { term_alloc = alloc9_box_; term_alloc->pin(); term_id = alloc_id_; surfaces_ = 0; alloc9_terminated_ = true; }
@@ -2287,7 +2288,7 @@ public:
     void take_next_locked() { fill_.swap(next_); fill_raw_.swap(next_raw_); have_next_ = false; }
     void give_next(const SampleSnap &snap, LONG w, LONG h)
     {
-        tt::ScopedLock l(frame_lock_);
+        tt::SysvScopedLock l(frame_lock_);
         if (w_ != w || h_ != h) return;   /* connected again meanwhile */
         fill_.swap(next_);
         fill_raw_.swap(next_raw_);
@@ -2334,7 +2335,7 @@ public:
             }
             LONG actual = snap.actual;
             LONG fw, fh;
-            { tt::ScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
+            { tt::SysvScopedLock l(frame_lock_); fw = w_; fh = h_; take_next_locked(); }
             fill_.clear();
             if (size_ok && total > 0 && actual >= 0 && (size_t)(uint32_t)actual >= total) {
                 FrameBuf *rb = acquire_frame_buf(total);
@@ -2377,7 +2378,7 @@ public:
         LONG fw, fh;
         size_t dst_bytes = 0;
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             fw = w_; fh = h_;
             if (rows < fh || fw <= 0 || fh <= 0 || fw > b->biWidth) return;
             size_t px = 0;
@@ -2481,7 +2482,7 @@ public:
     void render(const SampleSnap &) override
     {
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             ++frames_drawn_;
             REFERENCE_TIME ts = now_100ns();
             if (!first_frame_ts_) first_frame_ts_ = ts;
@@ -2492,7 +2493,7 @@ public:
     HRESULT on_stop() override
     {
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             frames_drawn_ = 0;
             frames_dropped_ = 0;
             first_frame_ts_ = 0;
@@ -2517,7 +2518,7 @@ public:
     {
         bool had_new = false;
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             if (have_next_) {
                 if (!next_.empty()) frame_.swap(next_);
                 else if (!next_raw_.empty()) frame_.clear();
@@ -2550,7 +2551,7 @@ public:
     }
     void paint(HWND h, HDC dc)
     {
-        tt::ScopedLock l(frame_lock_);
+        tt::SysvScopedLock l(frame_lock_);
         RECT rc = dest(h);
         int dw = rc.right - rc.left, dh = rc.bottom - rc.top;
         if (dw <= 0 || dh <= 0) return;
@@ -2607,7 +2608,7 @@ public:
                 __atomic_store_n(&quartz_loaded, true, __ATOMIC_RELEASE);
         }
         {
-            tt::ScopedLock l(wlock_);
+            tt::SysvScopedLock l(wlock_);
             if (hwnd_) return;
         }
         VrwState *st = new (std::nothrow) VrwState();
@@ -2623,7 +2624,7 @@ public:
                 } else {
                     bool adopted = false;
                     {
-                        tt::ScopedLock l(wlock_);
+                        tt::SysvScopedLock l(wlock_);
                         if (!hwnd_) {
                             hwnd_ = created;
                             wtid_ = __atomic_load_n(&g_quartz_ui_tid, __ATOMIC_ACQUIRE);
@@ -2633,7 +2634,7 @@ public:
                     }
                     if (adopted) return;
                     {
-                        tt::ScopedLock l(st->mu);
+                        tt::SysvScopedLock l(st->mu);
                         st->r = nullptr;
                     }
                     w32.SendMessageW(created, WM_DSHOW_DESTROY_, 0, 0);
@@ -2654,7 +2655,7 @@ public:
         }
         bool adopted = false;
         {
-            tt::ScopedLock l(wlock_);
+            tt::SysvScopedLock l(wlock_);
             if (!hwnd_) {
                 hwnd_ = created;
                 wtid_ = w32.GetCurrentThreadId();
@@ -2664,7 +2665,7 @@ public:
         }
         if (!adopted) {
             {
-                tt::ScopedLock l(st->mu);
+                tt::SysvScopedLock l(st->mu);
                 st->r = nullptr;
             }
             w32.DestroyWindow(created);
@@ -2677,7 +2678,7 @@ public:
         DWORD tid = 0;
         VrwState *st = nullptr;
         {
-            tt::ScopedLock l(wlock_);
+            tt::SysvScopedLock l(wlock_);
             h = hwnd_;
             tid = wtid_;
             st = wstate_;
@@ -2688,7 +2689,7 @@ public:
         DWORD self_tid = w32.GetCurrentThreadId();
         if (st) {
             tt_undo_left();
-            tt::ScopedLock l(st->mu);
+            tt::SysvScopedLock l(st->mu);
             st->r = nullptr;
             uint32_t own = tt_pin_count(st);
             while (st->active > own && !tt_process_only_exiter())
@@ -2753,7 +2754,7 @@ public:
         ApBox *p7 = nullptr;
         DWORD_PTR id7 = 0;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (presenter_box_ && !presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = true; }
             if (pres7_box_ && !presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = true; }
         }
@@ -2784,12 +2785,12 @@ public:
         ApBox *p7 = nullptr;
         DWORD_PTR id7 = 0;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (presenter_box_ && presenting_) { pres = presenter_box_; pres->pin(); id = alloc_id_; presenting_ = false; }
             if (pres7_box_ && presenting7_) { p7 = pres7_box_; p7->pin(); id7 = alloc7_id_; presenting7_ = false; }
         }
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             /* Win11: the VMRs keep the last frame (GetCurrentImage, repaints) after a stop, the Video Renderer drops it */
             if (kind_ != KIND_VMR7 && kind_ != KIND_VMR9) {
                 frame_.clear();
@@ -2829,13 +2830,13 @@ public:
         BITMAPINFOHEADER_ bih{};
         VMRALLOCATIONINFO7_ info{};
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (!alloc7_box_) return VFW_E_VMR_NO_AP_SUPPLIED;
             a7_box = alloc7_box_;
             a7_box->pin();
             need_pres = (pres7_box_ == nullptr);
             id = alloc7_id_;
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             bih = raw_bih_;
             info.dwFlags = 0x10u /* AMAP_DIRECTED_FLIP */ | 0x04u /* AMAP_ALLOW_SYSMEM */;
             info.lpHdr = &bih;
@@ -2860,7 +2861,7 @@ public:
                     if (pb) {
                         ApBox *drop = nullptr;
                         {
-                            tt::ScopedLock p(present_lock_);
+                            tt::SysvScopedLock p(present_lock_);
                             if (alloc7_box_ == a7_box && !pres7_box_) pres7_box_ = pb;
                             else drop = pb;
                         }
@@ -2910,7 +2911,7 @@ public:
         Surfaces7Box *old_raw = nullptr;
         bool committed = false;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (alloc7_box_ == a7_box) {
                 old_raw = surfaces7_.p;
                 surfaces7_.p = box_raw;
@@ -2937,7 +2938,7 @@ public:
         Surfaces7Box *s7_raw = nullptr;
         IDirectDrawSurface7_r_ *surf = nullptr;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (!alloc7_box_ || !surfaces7_ || surfaces7_->v.empty()) return;
             a7_box = alloc7_box_; a7_box->pin();
             p7_box = pres7_box_; if (p7_box) p7_box->pin();
@@ -2968,7 +2969,7 @@ public:
             LONG fw = 0, fh = 0, raw_src_h = 0;
             bool raw_bottom_up = false;
             {
-                tt::ScopedLock l(frame_lock_);
+                tt::SysvScopedLock l(frame_lock_);
                 pi.dwFlags = frame_time_valid_ ? 8u /* VMRSample_TimeValid */ : 0u;
                 pi.lpSurf = surf;
                 pi.rtStart = frame_start_;
@@ -3046,13 +3047,13 @@ public:
         info.MinBuffers = req_bufs;
         GUID sub{};
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (!alloc9_box_) return VFW_E_VMR_NO_AP_SUPPLIED;
             alloc_b = alloc9_box_;
             alloc_b->pin();
             need_pres = (presenter_box_ == nullptr);
             id = alloc_id_;
-            tt::ScopedLock l(frame_lock_);   /* the size & subtype, against a reconnect (ChangeD3DDevice comes from any thread) */
+            tt::SysvScopedLock l(frame_lock_);   /* the size & subtype, against a reconnect (ChangeD3DDevice comes from any thread) */
             sub = conn_sub_;
             info.dwWidth = (DWORD)w_; info.dwHeight = (DWORD)h_;
             info.szAspectRatio = { arx_, ary_ }; info.szNativeSize = { w_, h_ };
@@ -3088,7 +3089,7 @@ public:
                     if (pb) {
                         ApBox *drop = nullptr;
                         {
-                            tt::ScopedLock p(present_lock_);
+                            tt::SysvScopedLock p(present_lock_);
                             if (alloc9_box_ == alloc_b && !presenter_box_) presenter_box_ = pb;
                             else drop = pb;
                         }
@@ -3130,7 +3131,7 @@ public:
             }
             Surfaces9Box *old_raw = nullptr;
             {
-                tt::ScopedLock p(present_lock_);
+                tt::SysvScopedLock p(present_lock_);
                 if (alloc9_box_ == alloc_b) {
                     old_raw = surfaces9_.p;
                     surfaces9_.p = acq_raw;
@@ -3156,7 +3157,7 @@ public:
         Surfaces9Box *s9_raw = nullptr;
         IDirect3DSurface9_ *surf = nullptr;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             DWORD n = surfaces_;
             if (!alloc9_box_ || !n || !dev_box_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
             idx = next_surface_++ % n;
@@ -3192,7 +3193,7 @@ public:
         LONG fw = 0, fh = 0, raw_src_h = 0;
         bool raw_bottom_up = false;
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             pi.dwFlags = frame_time_valid_ ? 8u /* VMR9Sample_TimeValid */ : 0u;
             pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
             pi.szAspectRatio = { arx_, ary_ };
@@ -3463,7 +3464,7 @@ public:
         ApBox *dev_b = nullptr;
         IDirect3DSurface9_ *stg = nullptr;
         {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             dev_b = dev_box_;
             if (!dev_b) return nullptr;
             dev_b->pin();
@@ -3507,7 +3508,7 @@ public:
             }
         }
         if (stg) {
-            tt::ScopedLock p(present_lock_);
+            tt::SysvScopedLock p(present_lock_);
             if (dev_box_ == dev_b && !staging_) { staging_ = stg; refs.give(stg); }
         }
         if (old_staging) refs.give(old_staging);
@@ -4310,7 +4311,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
         size_t raw_sz = 0, need = 0;
         DWORD bpp = 0;
         {
-            tt::ScopedLock lk(r->frame_lock_);
+            tt::SysvScopedLock lk(r->frame_lock_);
             HRESULT hr = vr_need_locked(&raw_sz, &need, &bpp);
             if (hr < 0) return hr;
             if (image) {
@@ -4332,7 +4333,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
             DWORD cur_bpp = 0;
             bool copied = false;
             {
-                tt::ScopedLock lk(r->frame_lock_);
+                tt::SysvScopedLock lk(r->frame_lock_);
                 HRESULT hr = vr_need_locked(&cur_raw, &cur_need, &cur_bpp);
                 if (hr < 0) { free(tmp); return hr; }
                 const bool whole = r->raw_frame_.empty() && cur_bpp == 4;   /* 32 bpp and not cropped: only frame_ is kept, top-down */
@@ -4372,7 +4373,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
     }
     size_t need = 0;
     {
-        tt::ScopedLock lk(r->frame_lock_);
+        tt::SysvScopedLock lk(r->frame_lock_);
         if (r->w_ <= 0 || r->h_ <= 0 ||
             (uint64_t)r->w_ * (uint64_t)r->h_ > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / 4ull)
             return E_UNEXPECTED;
@@ -4391,7 +4392,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
                 if (!tmp) return E_OUTOFMEMORY;
                 size_t got = 0;
                 {
-                    tt::ScopedLock lk(r->frame_lock_);
+                    tt::SysvScopedLock lk(r->frame_lock_);
                     if (r->frame_.empty() || r->w_ <= 0 || r->h_ <= 0 ||
                         (uint64_t)r->w_ * (uint64_t)r->h_ > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / 4ull ||
                         r->frame_.size() < (size_t)r->w_ * (size_t)r->h_ * 4) {
@@ -4428,7 +4429,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
         size_t cur_need = 0;
         bool copied = false;
         {
-            tt::ScopedLock lk(r->frame_lock_);
+            tt::SysvScopedLock lk(r->frame_lock_);
             if (r->w_ <= 0 || r->h_ <= 0 ||
                 (uint64_t)r->w_ * (uint64_t)r->h_ > ((uint64_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) / 4ull) {
                 free(tmp);
@@ -4643,7 +4644,7 @@ HRESULT WindowlessControl::GetCurrentImage(BYTE **dib)
     BYTE *p = nullptr;
     bool ok = false;
     {
-        tt::ScopedLock l(r->frame_lock_);
+        tt::SysvScopedLock l(r->frame_lock_);
         if (r->frame_.empty()) return E_FAIL;
         p = (BYTE *)co_alloc(r->dib_size());
         if (!p) return E_OUTOFMEMORY;
@@ -4689,7 +4690,7 @@ HRESULT AllocNotify::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_
     bool wrong_state = false;
     {
         tt::UnwindLock l(r->lock_);
-        tt::ScopedLock p(r->present_lock_);
+        tt::SysvScopedLock p(r->present_lock_);
         if (r->connected_()) {
             wrong_state = true;
             old_alloc = new_alloc;
@@ -4723,7 +4724,7 @@ HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
     VideoRenderer::ApBox *old_dev = nullptr;
     IDirect3DSurface9_ *old_staging = nullptr;
     {
-        tt::ScopedLock p(r->present_lock_);   /* not lock_: see present_lock_ */
+        tt::SysvScopedLock p(r->present_lock_);   /* not lock_: see present_lock_ */
         if (warn_mt && !r->warned_mt_) {
             r->warned_mt_ = true;
             tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
@@ -4757,7 +4758,7 @@ HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
     bool need_term = false;
     DsrRefPtr<VideoRenderer::Surfaces9Box> old_surfs9;
     {
-        tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
+        tt::SysvScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
         if (warn_mt && !r->warned_mt_) {
             r->warned_mt_ = true;
             tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
@@ -4808,7 +4809,7 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
         Notify9Pin pin(state_);
         VideoRenderer *r = pin.r;
         if (!r) return E_FAIL;
-        tt::ScopedLock p(r->present_lock_);
+        tt::SysvScopedLock p(r->present_lock_);
         dev_b = r->dev_box_;
         if (dev_b) dev_b->pin();
     }
@@ -4895,7 +4896,7 @@ HRESULT AllocNotify7::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator7
     bool wrong_state = false;
     {
         tt::UnwindLock l(r->lock_);
-        tt::ScopedLock p(r->present_lock_);
+        tt::SysvScopedLock p(r->present_lock_);
         if (r->connected_()) {
             wrong_state = true;
             old_alloc = new_alloc;
@@ -5060,7 +5061,7 @@ HRESULT EvrDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *s
     LONGLONG start = 0;
     bool ok = false;
     {
-        tt::ScopedLock l(r->frame_lock_);
+        tt::SysvScopedLock l(r->frame_lock_);
         if (r->frame_.empty()) return E_FAIL;
         size_t dsz = r->dib_size();
         p = (BYTE *)co_alloc(dsz);
@@ -5157,7 +5158,7 @@ HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
     std::vector<DWORD> copy;
     bool oom = false;
     {
-        tt::ScopedLock l(r->frame_lock_);
+        tt::SysvScopedLock l(r->frame_lock_);
         if (!r->overlay_pal_.empty()) {
             if (!tt::try_vec_grow(copy, r->overlay_pal_.size())) oom = true;
             else copy.assign(r->overlay_pal_.begin(), r->overlay_pal_.end());
@@ -5186,7 +5187,7 @@ HRESULT OverlayImpl::SetPalette(DWORD n, void *pal)
         next.resize(n);
         if (!tt_peek_copy(next.data(), pal, (size_t)n * sizeof(DWORD))) return E_POINTER;
     }
-    tt::ScopedLock l(r->frame_lock_);
+    tt::SysvScopedLock l(r->frame_lock_);
     r->overlay_pal_.swap(next);
     return S_OK;
 }
@@ -5234,7 +5235,7 @@ HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
     *rgn = nullptr;
     RECT s{}, d{};
     {
-        tt::ScopedLock l(r->frame_lock_);
+        tt::SysvScopedLock l(r->frame_lock_);
         s = r->src_;
         d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_;
     }
@@ -5257,7 +5258,7 @@ HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
     if (window_only()) return E_NOTIMPL;
     if (!src || !tt_mem_writable(src, sizeof(RECT)) || !dst || !tt_mem_writable(dst, sizeof(RECT))) return E_POINTER;
     RECT s, d;
-    { tt::ScopedLock l(r->frame_lock_); s = r->src_; d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_; }
+    { tt::SysvScopedLock l(r->frame_lock_); s = r->src_; d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_; }
     *src = s;
     *dst = d;
     return S_OK;
@@ -5449,7 +5450,7 @@ HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceDesc(void *sd)
     if (!sd || !tt_peek_copy(&sz, sd, sizeof(sz))) return E_POINTER;
     if (sz < 108 || !tt_mem_writable(sd, sz)) return E_INVALIDARG;
     LONG w = 0, h = 0;
-    { tt::ScopedLock l(r_->frame_lock_); w = r_->w_; h = r_->h_; }
+    { tt::SysvScopedLock l(r_->frame_lock_); w = r_->w_; h = r_->h_; }
     if (!r_->connected_() || w <= 0 || h <= 0) return VFW_E_NOT_CONNECTED;
     DWORD hdr[4] = { sz, 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */, (DWORD)h, (DWORD)w };
     if (!tt_poke_zero(sd, sz) || !tt_poke_copy(sd, hdr, sizeof(hdr))) return E_POINTER;
@@ -5866,7 +5867,7 @@ public:
             }
             tt_VariantClear(&v);
             if (bad) return S_OK;   /* the device stays */
-            tt::ScopedLock l(r_->dev_lock_);
+            tt::SysvScopedLock l(r_->dev_lock_);
             r_->ds_guid_ = guid;
             r_->wave_id_ = id;
             return S_OK;
@@ -5993,14 +5994,14 @@ public:
                  * SuspendThread/TerminateThread between ds_inflight_++ and -- from deadlocking close(). */
                 tt::NoSuspend ns;
                 {
-                    tt::ScopedLock l(r_->dev_lock_);
+                    tt::SysvScopedLock l(r_->dev_lock_);
                     ds = r_->ds_;
                     if (ds) r_->ds_inflight_++;
                 }
                 if (!ds) return VFW_E_NOT_CONNECTED;
                 ds->AddRef();
                 {
-                    tt::ScopedLock l(r_->dev_lock_);
+                    tt::SysvScopedLock l(r_->dev_lock_);
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
             }
@@ -6026,14 +6027,14 @@ public:
                  * SuspendThread/TerminateThread between ds_inflight_++ and -- from deadlocking close(). */
                 tt::NoSuspend ns;
                 {
-                    tt::ScopedLock l(r_->dev_lock_);
+                    tt::SysvScopedLock l(r_->dev_lock_);
                     buf = r_->buf_;
                     if (buf) r_->ds_inflight_++;
                 }
                 if (!buf) return VFW_E_NOT_CONNECTED;
                 buf->AddRef();
                 {
-                    tt::ScopedLock l(r_->dev_lock_);
+                    tt::SysvScopedLock l(r_->dev_lock_);
                     if (--r_->ds_inflight_ == 0) pthread_cond_broadcast(&r_->ds_inflight_cv_);
                 }
             }
@@ -6398,7 +6399,7 @@ public:
         std::vector<WAVEHDR_ *> old_pool;
         bool drained = true;
         {
-            tt::ScopedLock l(dev_lock_);
+            tt::SysvScopedLock l(dev_lock_);
             old_buf = buf_; buf_ = nullptr;
             old_ds = ds_; ds_ = nullptr;
             if (wo_) {
@@ -6456,7 +6457,7 @@ public:
         GUID ds_guid{};
         UINT wave_id = WAVE_MAPPER_;
         {
-            tt::ScopedLock l(dev_lock_);
+            tt::SysvScopedLock l(dev_lock_);
             ds_guid = ds_guid_;
             wave_id = wave_id_;
         }
@@ -6506,7 +6507,7 @@ public:
         std::vector<WAVEHDR_ *> old_pool;
         bool drained = true;
         {
-            tt::ScopedLock l(dev_lock_);
+            tt::SysvScopedLock l(dev_lock_);
             wf_ = local_wf;
             old_buf = buf_;
             old_ds = ds_;
@@ -6694,7 +6695,7 @@ public:
         if (!snap.have_ptr || !snap.ptr || snap.actual <= 0) return;
         DWORD n = (DWORD)snap.actual;
         if (!dsound_) {
-            tt::ScopedLock l(dev_lock_);
+            tt::SysvScopedLock l(dev_lock_);
             if (wo_) write_wo_pooled(snap.ptr, n);
             return;
         }
@@ -6725,21 +6726,21 @@ public:
             audio_end_stream_ = (audio_end_stream_ > now ? audio_end_stream_ : now) + audio_queued_100ns_;
             audio_queued_100ns_ = 0;
         }
-        tt::ScopedLock l(dev_lock_);
+        tt::SysvScopedLock l(dev_lock_);
         if (buf_) buf_->Play(0, 0, 1 /* DSBPLAY_LOOPING */);
         if (wo_) mm_.waveOutRestart(wo_);
         playing_ = true;
     }
     void paused() override
     {
-        tt::ScopedLock l(dev_lock_);
+        tt::SysvScopedLock l(dev_lock_);
         if (buf_) buf_->Stop();
         if (wo_) mm_.waveOutPause(wo_);
         playing_ = false;
     }
     void halt()
     {
-        tt::ScopedLock l(dev_lock_);
+        tt::SysvScopedLock l(dev_lock_);
         if (buf_) { buf_->Stop(); reset_buffer(); }
         if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutPause(wo_); }
         playing_ = false;
@@ -6793,7 +6794,7 @@ HRESULT BasicAudioImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DIS
 HRESULT BasicAudioImpl::put_Volume(LONG v)
 {
     if (v > 0 || v < -10000) return E_INVALIDARG;
-    tt::ScopedLock l(r->dev_lock_);
+    tt::SysvScopedLock l(r->dev_lock_);
     r->volume_ = v;
     r->apply_volume();
     return S_OK;
@@ -6802,7 +6803,7 @@ TT_NOSP HRESULT BasicAudioImpl::get_Volume(LONG *v) { if (!v || !tt_mem_writable
 HRESULT BasicAudioImpl::put_Balance(LONG v)
 {
     if (v > 10000 || v < -10000) return E_INVALIDARG;
-    tt::ScopedLock l(r->dev_lock_);
+    tt::SysvScopedLock l(r->dev_lock_);
     r->balance_ = v;
     r->apply_volume();
     return S_OK;

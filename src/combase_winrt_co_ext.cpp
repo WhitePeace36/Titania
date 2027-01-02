@@ -47,6 +47,7 @@
 #include "util/fd_io.h"
 #include "util/open_eintr.h"
 #include "util/try_alloc.h"
+#include "util/sysv_lock.h"
 #include "oaidl.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -374,7 +375,7 @@ HRESULT WINAPI MatchingRestrictedTearOff::GetReference(BSTR *ref)
 static void register_ref_error(MatchingRestrictedError *e)
 {
     if (!e) return;
-    tt::ScopedLock l(g_ref_lock);
+    tt::SysvScopedLock l(g_ref_lock);
     if (g_ref_count == g_ref_cap) {
         size_t next_cap = g_ref_cap ? g_ref_cap : 64;
         if (g_ref_cap && !tt::checked_mul(g_ref_cap, (size_t)2, &next_cap)) next_cap = g_ref_count + 1;
@@ -416,7 +417,7 @@ static MatchingRestrictedError *lookup_ref_error(const std::u16string &key)
         if (id > (UINT64_MAX - d) / 10) return nullptr;
         id = id * 10 + d;
     }
-    tt::ScopedLock l(g_ref_lock);
+    tt::SysvScopedLock l(g_ref_lock);
     if (id == 0 || id > g_ref_count) return nullptr;
     MatchingRestrictedError *obj = g_ref_slots[(size_t)(id - 1)];
     if (obj) obj->addref_internal();
@@ -687,7 +688,7 @@ struct DeactivationCookieImpl final : tt::IUnknown {
     {
         auto *c = new (std::nothrow) DeactivationCookieImpl(t);
         if (!c) return nullptr;
-        tt::ScopedLock l(g_cookie_lock);
+        tt::SysvScopedLock l(g_cookie_lock);
         if (!tt::try_hash_insert_probe(g_live_cookies)) {
             l.unlock();
             c->target = nullptr;
@@ -703,7 +704,7 @@ struct DeactivationCookieImpl final : tt::IUnknown {
         auto *self = static_cast<DeactivationCookieImpl *>(p);
         if (!self) return;
         {
-            tt::ScopedLock l(g_cookie_lock);
+            tt::SysvScopedLock l(g_cookie_lock);
             g_live_cookies.erase(self);
         }
         if (!tt_unwind_ending) {
@@ -1068,7 +1069,7 @@ static uint64_t serial_for_tid(DWORD tid)
 {
     if (!tid || tid == current_tid()) return tt_issuer();
     uint64_t s = 0;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->tid == tt_linux_id(tid)) { s = t->serial; break; }
     }
@@ -1080,7 +1081,7 @@ static uint64_t serial_for_teb(uintptr_t teb_addr)
     if (!teb_addr) return 0;
     if (tt_thread_has_teb() && (uintptr_t)tt_teb() == teb_addr) return tt_issuer();
     uint64_t s = 0;
-    tt::ScopedRdLock rlk(tt_threads_lock);
+    tt::SysvScopedRdLock rlk(tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if ((uintptr_t)t->teb == teb_addr) { s = t->serial; break; }
     }
@@ -1128,7 +1129,7 @@ static void drain_popped_cancel(void *p)
     if (!pin_id) return;
     tt::IUnknown *drop = nullptr;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (auto it = g_cancel_threads.begin(); it != g_cancel_threads.end(); ++it) {
             auto &st = it->second.stack;
             bool found = false;
@@ -1163,7 +1164,7 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
     tt::CallRefs refs;
     tt::UnwindUndo pin_undo(nullptr, unpin_cancel_count_only, /*at_end=*/true);
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             auto &st = it->second.stack;
@@ -1186,7 +1187,7 @@ tt::IUnknown *acquire_top_cancel_obj(uint64_t serial, uint64_t *out_id, bool *ou
     refs.hold((void *)(uintptr_t)pin_id, drain_popped_cancel);
     { tt::AppCall app; obj->AddRef(); }
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             auto &st = it->second.stack;
@@ -1258,7 +1259,7 @@ void ensure_process_id(GUID *out)
     GUID res{};
     bool have = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (g_process_id_init) {
             res = g_process_id;
             have = true;
@@ -1276,7 +1277,7 @@ void ensure_process_id(GUID *out)
         gen.d4[7] = 0x01u;
     }
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (!g_process_id_init) {
             g_process_id = gen;
             g_process_id_init = true;
@@ -1557,7 +1558,7 @@ static WINAPI HRESULT tt_RoCaptureErrorContext(HRESULT hr)
     uint64_t serial = tt_issuer();
     CapturedErrorBlock *old_blk = nullptr;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_thread_err_ctx.find(serial);
         if (it != g_thread_err_ctx.end()) {
             old_blk = it->second;
@@ -1583,7 +1584,7 @@ static WINAPI void tt_RoClearError(void)
     uint64_t serial = tt_issuer();
     CapturedErrorBlock *old_blk = nullptr;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_thread_err_ctx.find(serial);
         if (it != g_thread_err_ctx.end()) {
             old_blk = it->second;
@@ -1839,7 +1840,7 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
     uint64_t target_serial = serial_for_teb((uintptr_t)targetTebAddress);
     CapturedErrorBlock *blk = nullptr;
     if (target_serial) {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_thread_err_ctx.find(target_serial);
         if (it != g_thread_err_ctx.end()) blk = it->second;
     }
@@ -2082,7 +2083,7 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
         { tt::AppCall app; pUnk->AddRef(); }
         uint64_t id = __atomic_fetch_add(&g_next_cancel_id, 1, __ATOMIC_RELAXED);
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             auto it = g_cancel_threads.find(serial);
             if (it == g_cancel_threads.end()) {
                 if (!tt::try_hash_insert_probe(g_cancel_threads)) {
@@ -2107,7 +2108,7 @@ static WINAPI HRESULT tt_CoSetCancelObject(tt::IUnknown *pUnk)
     }
     tt::IUnknown *popped = nullptr;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             auto &st = it->second.stack;
@@ -2168,7 +2169,7 @@ static WINAPI HRESULT tt_CoCancelCall(DWORD dwThreadId, ULONG ulTimeout)
     { tt::AppCall app; hr = cmc->Cancel(ulTimeout); }
     refs.undo(cmc);
     if (hr >= 0) {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_cancel_threads.find(serial);
         if (it != g_cancel_threads.end()) {
             for (auto &e : it->second.stack) {
@@ -2241,7 +2242,7 @@ static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
         for (;;) {
             tt::IUnknown *o = nullptr;
             {
-                tt::ScopedLock l(g_state_lock);
+                tt::SysvScopedLock l(g_state_lock);
                 if (g_context_objects.empty()) break;
                 o = g_context_objects.back();
                 g_context_objects.pop_back();
@@ -2256,7 +2257,7 @@ static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
         return S_OK;
     }
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         batch->objs.swap(g_context_objects);
     }
     if (batch->objs.empty()) { delete batch; return S_OK; }
@@ -2338,7 +2339,7 @@ static WINAPI HRESULT tt_CoInvalidateRemoteMachineBindings(WCHAR *pszMachineName
     /* Snapshot and lowercase guest string BEFORE acquiring g_state_lock */
     std::u16string target = len ? ascii_lower_u16((const WCHAR *)raw.c_str(), len) : std::u16string();
 
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     if (len == 0) {
         if (g_remote_bindings.empty()) return CO_S_MACHINENAMENOTFOUND_;
         g_remote_bindings.clear();
@@ -2365,7 +2366,7 @@ static WINAPI HRESULT tt_DcomChannelSetHResult(void *pvReserved, ULONG *pulReser
         if (!tt_probe_read_val(pulReserved, &dummy, &st)) return E_INVALIDARG;
     }
     uint64_t serial = tt_issuer();
-    tt::ScopedLock l(g_state_lock);
+    tt::SysvScopedLock l(g_state_lock);
     auto it = g_cancel_threads.find(serial);
     if (it == g_cancel_threads.end()) {
         if (appsHR == S_OK) return S_OK;
@@ -2462,7 +2463,7 @@ static void sd_host_drain_hook()
         }
         bool oom = false;
         if (cur->fid || cur->popped) {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             if (cur->popped) {
                 if (tt::try_vec_grow(g_sd_deferred_unks, g_sd_deferred_unks.size() + 1u)) {
                     g_sd_deferred_unks.push_back(cur->popped);
@@ -2498,7 +2499,7 @@ static void sd_host_drain_hook()
         }
         bool oom = false;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             auto it = g_service_domains.find(cur->fid);
             if (it != g_service_domains.end()) {
                 if (!it->second.empty()) {
@@ -2541,7 +2542,7 @@ static void drain_retired_service_domains()
     for (;;) {
         tt::IUnknown *u = nullptr;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             if (g_sd_deferred_unks.empty()) {
                 __atomic_store_n(&g_sd_deferred_pending, 0u, __ATOMIC_RELEASE);
                 break;
@@ -2567,7 +2568,7 @@ static HRESULT push_service_domain_impl(tt::IUnknown *pObjContext, ServiceDomain
     }
     { tt::AppCall app; pObjContext->AddRef(); }
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_service_domains.find(fid);
         if (it == g_service_domains.end()) {
             if (!tt::try_hash_insert_probe(g_service_domains)) {
@@ -2606,7 +2607,7 @@ static WINAPI HRESULT tt_CoPopServiceDomain(tt::IUnknown **ppObjContext)
     uint64_t fid = tt_fiber_id();
     tt::IUnknown *ctx = nullptr;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_service_domains.find(fid);
         if (it == g_service_domains.end() || it->second.empty()) return E_UNEXPECTED_;
         ctx = it->second.back();
@@ -2671,7 +2672,7 @@ static WINAPI HRESULT tt_CoCreateObjectInContext(tt::IUnknown *pUnk, tt::IUnknow
     if (sdu) {
         tt::IUnknown *popped = nullptr;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             sd_undo.end();
             auto it = g_service_domains.find(sdu->fid);
             if (it != g_service_domains.end() && !it->second.empty()) {
@@ -2921,7 +2922,7 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
 
     uint32_t sd_depth = 0, cancel_depth = 0;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it_sd = g_service_domains.find(fid);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
         cancel_depth = live_cancel_depth_locked(serial);
@@ -2944,7 +2945,7 @@ static WINAPI HRESULT tt_CoVrfGetThreadState(void **ppvState)
     if (!tt_probe_poke_copy(ppvState, &pub, sizeof pub)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             owned = g_live_vrf_states.erase(vs) != 0;
         }
         if (owned) tt_heap_free(vs);
@@ -2958,7 +2959,7 @@ static WINAPI HRESULT tt_CoVrfCheckThreadState(void *pvState)
     sd_host_drain_hook();
     if (!pvState) return E_INVALIDARG;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (g_live_vrf_states.find(pvState) == g_live_vrf_states.end()) return E_INVALIDARG;
     }
 
@@ -2975,7 +2976,7 @@ static WINAPI HRESULT tt_CoVrfCheckThreadState(void *pvState)
 
     uint32_t sd_depth = 0, cancel_depth = 0;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it_sd = g_service_domains.find(fid);
         if (it_sd != g_service_domains.end()) sd_depth = (uint32_t)it_sd->second.size();
         cancel_depth = live_cancel_depth_locked(serial);
@@ -2991,7 +2992,7 @@ static WINAPI void tt_CoVrfReleaseThreadState(void *pvState)
     /* Only free pointers genuinely allocated by CoVrfGetThreadState (prevents arbitrary guest free) */
     bool owned = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_live_vrf_states.find(pvState);
         if (it != g_live_vrf_states.end()) {
             g_live_vrf_states.erase(it);
@@ -3041,7 +3042,7 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
         GUID found_clsid{};
         bool found = false;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             auto it = g_ole1_clsids.find(key);
             if (it != g_ole1_clsids.end()) {
                 found_clsid = it->second;
@@ -3064,7 +3065,7 @@ static WINAPI HRESULT tt_CLSIDFromOle1Class(const WCHAR *lpsz, GUID *lpclsid, BO
     }
     bool inserted = true;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto it = g_ole1_clsids.find(key);
         if (it != g_ole1_clsids.end()) {
             gen = it->second;
@@ -3089,7 +3090,7 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
     std::vector<CapturedErrorBlock *> err_blks;
     std::vector<tt::IUnknown *> release_list;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (auto it = g_thread_err_ctx.begin(); it != g_thread_err_ctx.end(); ) {
             if (!it->second) {
                 it = g_thread_err_ctx.erase(it);
@@ -3137,7 +3138,7 @@ extern "C" void tt_combase_winrt_thread_exit(uint64_t serial)
     CapturedErrorBlock *err_blk = nullptr;
     std::vector<tt::IUnknown *> release_list;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         auto ite = g_thread_err_ctx.find(serial);
         if (ite != g_thread_err_ctx.end()) {
             err_blk = ite->second;
@@ -3265,7 +3266,7 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     bool pushed = false;
     uint64_t my_gen = 0;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         if (tt::try_vec_grow(g_funcdesc_allocs, g_funcdesc_allocs.size() + 1)) {
             my_gen = ++g_funcdesc_gen;
             g_funcdesc_allocs.push_back({ arr, nfuncs, my_gen });
@@ -3286,7 +3287,7 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     if (!tt_poke(pppFuncDescs, arr)) {
         bool owned = false;
         {
-            tt::ScopedLock l(g_state_lock);
+            tt::SysvScopedLock l(g_state_lock);
             for (size_t i = 0; i < g_funcdesc_allocs.size(); i++) {
                 if (g_funcdesc_allocs[i].arr == arr && g_funcdesc_allocs[i].gen == my_gen) {
                     g_funcdesc_allocs.erase(g_funcdesc_allocs.begin() + (long)i);
@@ -3324,7 +3325,7 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
     ULONG count = 0;
     bool found = false;
     {
-        tt::ScopedLock l(g_state_lock);
+        tt::SysvScopedLock l(g_state_lock);
         for (size_t i = 0; i < g_funcdesc_allocs.size(); i++) {
             if (g_funcdesc_allocs[i].arr == ppFuncDescs) {
                 count = g_funcdesc_allocs[i].count;

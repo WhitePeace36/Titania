@@ -528,7 +528,7 @@ struct ObjState {
     [[gnu::noinline]] HRESULT WINAPI del_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
     {
         if (!cb) return D3DRMERR_BADVALUE_;
-        tt::ScopedLock l(mu);
+        tt::SysvScopedLock l(mu);
         for (size_t i = destroy_cbs.size(); i-- > 0;) {
             if (destroy_cbs[i].cb == cb && destroy_cbs[i].ctx == ctx) {
                 destroy_cbs.erase(destroy_cbs.begin() + (ptrdiff_t)i);
@@ -5334,7 +5334,7 @@ public:
             if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
             D3DRMBOX_ b{};
             {
-                tt::ScopedLock l(f->st_.mu);
+                tt::SysvScopedLock l(f->st_.mu);
                 if (!f->box_set_) return D3DRMERR_BOXNOTSET_;
                 b = f->box_;
             }

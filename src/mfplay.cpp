@@ -36,6 +36,7 @@
 #include "util/rwlock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
+#include "util/sysv_lock.h"
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -429,7 +430,7 @@ public:
         LONGLONG start_time = 0;
         WaveMediaStream *st = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             first = !ever_started_;
             seek = started_ && pv.vt == VT_I8;
@@ -550,7 +551,7 @@ public:
         tt::CallRefs refs;
         tt::UnwindUndo io_undo((void *)nullptr, unwind_io, /*at_end=*/true);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (io_busy_ && !shutdown_ && io_owner_ != self && !tt_process_only_exiter())
                 tt_cond_wait_look(&io_cv_, &lock_);
             if (shutdown_ || (io_busy_ && io_owner_ != self)) return MF_E_SHUTDOWN;
@@ -623,7 +624,7 @@ public:
             }
             if (hr >= 0) usable = (block_align_ > 1) ? (got - (got % block_align_)) : got;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (hr >= 0) {
                     if (!usable) {
                         cursor_ = data_size_;
@@ -861,7 +862,7 @@ public:
     bool source_shutdown_done_ = false;
     void unreg()
     {
-        tt::ScopedWrLock l(media_item_live_lock);
+        tt::SysvScopedWrLock l(media_item_live_lock);
         live_media_items.erase(static_cast<IMFPMediaItem_ *>(this));
     }
     static void destroy_cb(void *p);
@@ -883,7 +884,7 @@ public:
     static MediaItem *unwrap(IMFPMediaItem_ *p)
     {
         if (!p) return nullptr;
-        tt::ScopedRdLock l(media_item_live_lock);
+        tt::SysvScopedRdLock l(media_item_live_lock);
         if (!live_media_items.count(p)) return nullptr;
         MediaItem *m = static_cast<MediaItem *>(p);
         return m->try_addref() ? m : nullptr;
@@ -1046,7 +1047,7 @@ public:
     }
     bool register_live()
     {
-        tt::ScopedLock l(live_players_lock);
+        tt::SysvScopedLock l(live_players_lock);
         if (!tt::try_hash_insert_probe(live_players)) return false;
         live_players.insert(this);
         return true;
@@ -1057,7 +1058,7 @@ public:
         if (!self) return;
         if (tt_unwind_ending) return;
         tt::UnwindUndo cont(self, destroy_cb, false, true);
-        { tt::ScopedLock l(self->lock_); }   /* the worker is out of its unlock */
+        { tt::SysvScopedLock l(self->lock_); }   /* the worker is out of its unlock */
         while (!self->cmds_.empty()) {
             release_cmd(self->cmds_.front());
             self->cmds_.pop_front();
@@ -1127,13 +1128,13 @@ public:
     {
         ref();
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             worker_started_ = true;
             worker_ref_held_ = true;
         }
         if (!tt_mf_thread(worker_main, this)) {
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 worker_started_ = false;
                 worker_ref_held_ = false;
             }
@@ -1148,7 +1149,7 @@ public:
     {
         HRESULT hr = MF_E_SHUTDOWN;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!shutdown_) {
                 if (!tt::try_deque_push_ok(cmds_)) {
                     hr = E_OUTOFMEMORY;
@@ -1173,7 +1174,7 @@ public:
         if (item) item->AddRef();
         bool sent = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             q.ev.header.pMediaPlayer = this;
             q.ev.header.eState = state_;
             q.ev.header.pPropertyStore = nullptr;
@@ -1193,7 +1194,7 @@ public:
         tt::ComBoxNode<IMFPMediaPlayerCallback_> *box = nullptr;
         unsigned cnt = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (worker_started_) return;
             box = worker_cb_;
             cnt = worker_cb_n_;
@@ -1209,7 +1210,7 @@ public:
         tt::ComBoxNode<IMFPMediaPlayerCallback_> *box = nullptr;
         bool release_app = false;
         {
-            tt::ScopedLock l(mp->lock_);
+            tt::SysvScopedLock l(mp->lock_);
             if (mp->worker_cb_n_) {
                 box = mp->worker_cb_;
                 release_app = true;
@@ -1227,7 +1228,7 @@ public:
         if (on_worker) {
             tt::ComBoxNode<IMFPMediaPlayerCallback_> *cb_box = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (shutdown_ || !callback_) return;
                 if (!try_add_app_ref()) return;
                 cb_box = callback_.node();
@@ -1254,7 +1255,7 @@ public:
         });
         bool have_self = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!shutdown_ && callback_ && try_add_app_ref()) {
                 have_self = true;
                 *cb = callback_;
@@ -1267,7 +1268,7 @@ public:
     static void delivered(void *self)
     {
         auto *p = (MediaPlayer *)self;
-        tt::ScopedLock l(p->lock_);
+        tt::SysvScopedLock l(p->lock_);
         p->delivering_ = false;
         while (p->held_ && tt_post_native(p->event_wnd_, WM_MFP_EVENT, (WPARAM)p, 0)) p->held_--;   /* (a full queue: after the next event) */
     }
@@ -1277,7 +1278,7 @@ public:
         tt::CallRefs refs;
         bool live = false;
         {
-            tt::ScopedLock l(live_players_lock);
+            tt::SysvScopedLock l(live_players_lock);
             if (live_players.count(p)) {
                 p->ref();   /* it leaves live_players before its last reference goes */
                 live = true;
@@ -1288,7 +1289,7 @@ public:
         QueuedEvent q;
         bool have_ev = false;
         {
-            tt::ScopedLock l(p->lock_);
+            tt::SysvScopedLock l(p->lock_);
             if (p->delivering_) { p->held_++; }
             else if (!p->events_.empty()) {
                 q = p->events_.front();
@@ -1391,7 +1392,7 @@ public:
         if (drop) {
             tt::UnwindUndo u(drop, drain_cmd_deque);
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 drop->swap(cmds_);
             }
             while (!drop->empty()) {
@@ -1410,7 +1411,7 @@ public:
             MediaItem *i = nullptr;
             IMFMediaEvent_ *e = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (cmds_.empty()) break;
                 Cmd &c = cmds_.back();
                 o = c.obj; c.obj = nullptr;
@@ -1490,7 +1491,7 @@ public:
             Cmd stack_c;
             Cmd *cp = cbox ? cbox.p : &stack_c;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 while (cmds_.empty() && !shutdown_ && !tt_process_only_exiter() && !tt_process_is_terminating()) {
                     tt_cond_wait_look(&cond_, &lock_);
                 }
@@ -1515,7 +1516,7 @@ public:
             if (cbox) *cbox = Cmd{};
 
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (exiting || shutdown_ || tt_process_only_exiter() || tt_process_is_terminating()) {
                     worker_started_ = false;
                     break;
@@ -1530,7 +1531,7 @@ public:
          * disarm and drop worker's ref atomically under lock_ so TerminateThread cannot race. */
         bool last;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             worker_ref_held_ = false;
             done_undo.end();
             ref_undo.end();
@@ -1674,7 +1675,7 @@ public:
         MediaItem *old_item = nullptr;
         bool fx_oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             gen_++;
             s.set(session_.detach());
             clk.set(clock_.detach());
@@ -1719,7 +1720,7 @@ public:
                 for (;;) {
                     tt::IUnknown *e = nullptr;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (effects_.empty()) break;
                         e = effects_.back().effect;
                         effects_.pop_back();
@@ -1737,7 +1738,7 @@ public:
         float vol = 1.0f, bal = 0.0f;
         BOOL mute = FALSE;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             v = vol_;
             sv = stream_vol_;
             vol = volume_;
@@ -1764,7 +1765,7 @@ public:
         tt::ComBox<IMFRateControl_> rc;
         float r = 1.0f;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             rc = ratectl_;
             r = rate_;
         }
@@ -1777,7 +1778,7 @@ public:
         MFVideoNormalizedRect_ rc = { 0.0f, 0.0f, 1.0f, 1.0f };
         DWORD ar = 1, border = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             vdc = vdc_;
             rc = src_rect_;
             ar = ar_mode_;
@@ -1799,7 +1800,7 @@ public:
         bool sink_oom = false;
         LONGLONG stop_pos = 0;
         {
-            tt::ScopedLock l(item->lock_);
+            tt::SysvScopedLock l(item->lock_);
             if (item->has_stop_) stop_pos = item->stop_pos_;
             src = item->source_;
             pd = item->pd_;
@@ -1828,7 +1829,7 @@ public:
         HWND hwnd = nullptr;
         unsigned gen = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             hwnd = hwnd_;
             gen = ++gen_;
         }
@@ -1968,7 +1969,7 @@ public:
         tt::ComBoxPin<IMFPresentationClock_> pc_pin(std::move(pc_ref));
         bool shut = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || gen != gen_) {
                 shut = true;
             } else {
@@ -1999,11 +2000,11 @@ public:
         MediaItem *old_item = nullptr;
         LONGLONG start_pos = 0;
         {
-            tt::ScopedLock l(item->lock_);
+            tt::SysvScopedLock l(item->lock_);
             if (item->has_start_) start_pos = item->start_pos_;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (pending_set_count_ > 0) pending_set_count_--;
             if (shutdown_) return;
             old_item = current_item_;
@@ -2019,7 +2020,7 @@ public:
             /* Roll back current_item_ & state_ on session build failure (L2). */
             MediaItem *drop = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (current_item_ == item) {
                     drop = current_item_;
                     current_item_ = nullptr;
@@ -2045,7 +2046,7 @@ public:
         tt::CallRefs refs;
         MediaItem *old_item = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             old_item = current_item_;
             if (old_item) old_item->grab_ref();
         }
@@ -2053,7 +2054,7 @@ public:
         teardown_session(false);
         MediaItem *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             drop = current_item_;
             current_item_ = nullptr;
             pos_ = 0;
@@ -2074,7 +2075,7 @@ public:
         MediaItem *item = nullptr;
         PROPVARIANT pv = {};
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
             item->grab_ref();
@@ -2109,7 +2110,7 @@ public:
         tt::ComBox<IMFPresentationClock_> clk;
         MediaItem *item = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
             item->grab_ref();
@@ -2126,7 +2127,7 @@ public:
         LONGLONG cur = 0;
         if (cbox) {
             if (cbox->ptr->GetTime(&cur) >= 0) {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 pos_ = cur;
             }
             refs.undo(cbox);
@@ -2150,7 +2151,7 @@ public:
         MediaItem *item = nullptr;
         LONGLONG start_pos = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
             item->grab_ref();
@@ -2160,11 +2161,11 @@ public:
         auto *sbox = s.detach();
         if (sbox) refs.hold(sbox, [](void *p) { static_cast<tt::ComBoxNode<IMFMediaSession_> *>(p)->release(); });
         {
-            tt::ScopedLock l(item->lock_);
+            tt::SysvScopedLock l(item->lock_);
             if (item->has_start_) start_pos = item->start_pos_;
         }
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!shutdown_) {
                 state_ = MFP_MEDIAPLAYER_STATE_STOPPED_;
                 pos_ = start_pos;
@@ -2191,7 +2192,7 @@ public:
         MediaItem *item = nullptr;
         bool playing = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
             item->grab_ref();
@@ -2223,7 +2224,7 @@ public:
         tt::CallRefs refs;
         MediaItem *item = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return;
             item = current_item_;
             if (item) {
@@ -2248,7 +2249,7 @@ public:
         tt::ComBox<IMFMediaSession_> s;
         bool was_playing = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
             item->grab_ref();
@@ -2289,7 +2290,7 @@ public:
             if (st != MF_TOPOSTATUS_READY) break;
             tt::ComBox<IMFMediaSession_> s;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 s = session_;
             }
             if (!s) break;
@@ -2316,7 +2317,7 @@ public:
             tt::ComBox<IMFRateSupport_>::adopt(rs, rs_ref);
             tt::ComBox<IMFVideoDisplayControl_>::adopt(vdc, vdc_ref);
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (!shutdown_) {
                     ov.swap(vol_); vol_.swap(v_ref);
                     osv.swap(stream_vol_); stream_vol_.swap(sv_ref);
@@ -2337,7 +2338,7 @@ public:
             tt::CallRefs refs;
             MediaItem *item = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (shutdown_) break;
                 state_ = MFP_MEDIAPLAYER_STATE_STOPPED_;
                 pos_ = 0;
@@ -2420,7 +2421,7 @@ public:
     {
         tt::ComBox<IPropertyStore_mfp> snap;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             snap = props_;
         }
         if (snap) return snap.export_ref();
@@ -2432,7 +2433,7 @@ public:
         tt::ComBox<IPropertyStore_mfp> made;
         if (!tt::ComBox<IPropertyStore_mfp>::adopt(ps, made)) return nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!props_) props_.swap(made);
             snap = props_;
         }
@@ -2476,7 +2477,7 @@ public:
     /* ---- IMFPMediaPlayer ---- */
     HRESULT WINAPI Play() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2487,7 +2488,7 @@ public:
     }
     HRESULT WINAPI Pause() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2498,7 +2499,7 @@ public:
     }
     HRESULT WINAPI Stop() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2509,7 +2510,7 @@ public:
     }
     HRESULT WINAPI FrameStep() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2524,7 +2525,7 @@ public:
         GUID pos_type{};
         if (!tt_probe_read_guid(guidPositionType, &pos_type)) return E_POINTER;
         if (!guid_eq(pos_type, GUID_NULL_)) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             return shutdown_ ? MF_E_SHUTDOWN : E_INVALIDARG;
         }
         PROPVARIANT pv{};
@@ -2539,7 +2540,7 @@ public:
         } else {
             return E_INVALIDARG;
         }
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2596,7 +2597,7 @@ public:
     {
         tt::ComBox<IMFRateSupport_> rs;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             rs = ratesup_;
         }
@@ -2614,7 +2615,7 @@ public:
                 return MF_E_UNSUPPORTED_RATE;
             }
         }
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         if (current_item_) rate_ = flRate;
@@ -2672,7 +2673,7 @@ public:
         if (ppMediaItem && !tt_poke(ppMediaItem, (IMFPMediaItem_ *)nullptr)) return E_POINTER;
         if (!pwszURL) return E_POINTER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!fSync && !callback_) return MF_E_INVALIDREQUEST;
         }
@@ -2702,7 +2703,7 @@ public:
         if (ppMediaItem && !tt_poke(ppMediaItem, (IMFPMediaItem_ *)nullptr)) return E_POINTER;
         if (!pIUnknownObj) return E_POINTER;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!fSync && !callback_) return MF_E_INVALIDREQUEST;
         }
@@ -2733,7 +2734,7 @@ public:
         if (item->player_ != this) { item->Release(); return E_INVALIDARG; }
         HRESULT hr = MF_E_SHUTDOWN;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!shutdown_) {
                 if (!tt::try_deque_push_ok(cmds_)) {
                     hr = E_OUTOFMEMORY;
@@ -2786,7 +2787,7 @@ public:
     }
     HRESULT WINAPI SetVolume(float flVolume) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (std::isnan(flVolume) || flVolume < 0.0f || flVolume > 1.0f) return E_INVALIDARG;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2809,7 +2810,7 @@ public:
     }
     HRESULT WINAPI SetBalance(float flBalance) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (std::isnan(flBalance) || flBalance < -1.0f || flBalance > 1.0f) return E_INVALIDARG;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2832,7 +2833,7 @@ public:
     }
     HRESULT WINAPI SetMute(BOOL fMute) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         mute_ = fMute ? TRUE : FALSE;
@@ -2916,7 +2917,7 @@ public:
     HRESULT WINAPI SetVideoSourceRect(const MFVideoNormalizedRect_ *pnrcSource) override
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!hwnd_) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
             if (!current_item_) return MF_E_INVALIDREQUEST;
@@ -2930,7 +2931,7 @@ public:
             rc.right > 1.0f || rc.bottom > 1.0f ||
             rc.left > rc.right || rc.top > rc.bottom)
             return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!hwnd_) return (HRESULT)0x80070578;
         if (!current_item_) return MF_E_INVALIDREQUEST;
@@ -2956,7 +2957,7 @@ public:
     HRESULT WINAPI SetAspectRatioMode(DWORD dwAspectRatioMode) override
     {
         if (dwAspectRatioMode & ~0xFu) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -3002,7 +3003,7 @@ public:
     }
     HRESULT WINAPI SetBorderColor(DWORD Clr) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_) return MF_E_INVALIDREQUEST;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -3035,7 +3036,7 @@ public:
         refs.hold(pEffect, [](void *p) { tt::com_release_safe(static_cast<tt::IUnknown *>(p)); });
         HRESULT res = MF_E_SHUTDOWN;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!shutdown_) {
                 size_t need = 0;
                 if (tt::checked_add(effects_.size(), (size_t)1, &need) && tt::try_vec_grow(effects_, need)) {
@@ -3054,7 +3055,7 @@ public:
         if (!pEffect) return E_POINTER;
         tt::IUnknown *drop = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             for (size_t i = 0; i < effects_.size(); i++) {
                 if (effects_[i].effect == pEffect) {
@@ -3076,7 +3077,7 @@ public:
         bool shut = false;
         bool oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) shut = true;
             else if (drop) drop->swap(effects_);
             else oom = !effects_.empty();
@@ -3101,7 +3102,7 @@ public:
             for (;;) {
                 tt::IUnknown *e = nullptr;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (effects_.empty()) break;
                     e = effects_.back().effect;
                     effects_.pop_back();
@@ -3124,12 +3125,12 @@ public:
         tt::UnwindUndo wcb_u(wcb_drop, drain_wcb_drop);
         tt::ComBoxPin<IMFPMediaPlayerCallback_> drop_cb;
         {
-            tt::ScopedLock l(live_players_lock);
+            tt::SysvScopedLock l(live_players_lock);
             live_players.erase(this);
         }
         bool cmd_oom = false, ev_oom = false, wcb_oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!shutdown_) {
                 shutdown_ = true;
                 state_ = MFP_MEDIAPLAYER_STATE_SHUTDOWN_;
@@ -3187,7 +3188,7 @@ public:
                 for (;;) {
                     IMFPMediaItem_ *it = nullptr;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (events_.empty()) break;
                         it = events_.back().item;
                         events_.pop_back();
@@ -3209,7 +3210,7 @@ public:
                 for (;;) {
                     tt::ComBoxNode<IMFPMediaPlayerCallback_> *box = nullptr;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         if (worker_started_ || !worker_cb_n_ || !worker_cb_) break;
                         box = worker_cb_;
                         if (--worker_cb_n_ == 0) worker_cb_ = nullptr;
@@ -3413,7 +3414,7 @@ bool MediaItem::init(const WCHAR *url, tt::IUnknown *orig_obj, IMFMediaSource_ *
             refs.undo(sd);
         }
     }
-    tt::ScopedWrLock l(media_item_live_lock);
+    tt::SysvScopedWrLock l(media_item_live_lock);
     if (!tt::try_hash_insert_probe(live_media_items)) return false;
     live_media_items.insert(static_cast<IMFPMediaItem_ *>(this));
     return true;
@@ -3485,7 +3486,7 @@ HRESULT WINAPI MediaItem::GetURL(WCHAR **ppwszURL)
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     std::u16string url_copy;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!has_url_) return MF_E_NOT_FOUND;
         if (!tt::try_str_reserve(url_copy, url_.size())) return E_OUTOFMEMORY;
         url_copy.assign(url_);
@@ -3607,7 +3608,7 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         pd_tmp = pd_;
     }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
@@ -3685,7 +3686,7 @@ HRESULT WINAPI MediaItem::GetNumberOfStreams(DWORD *pdwStreamCount)
     if (!tt_probe_write_obj(pdwStreamCount)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
-    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return tt_poke(pdwStreamCount, (DWORD)0) ? S_OK : E_POINTER;
     DWORD cnt = 0;
@@ -3699,7 +3700,7 @@ HRESULT WINAPI MediaItem::GetStreamSelection(DWORD dwStreamIndex, BOOL *pfEnable
     if (!tt_probe_write_obj(pfEnabled)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
-    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_INVALIDARG;
     BOOL sel = FALSE;
@@ -3716,7 +3717,7 @@ HRESULT WINAPI MediaItem::SetStreamSelection(DWORD dwStreamIndex, BOOL fEnabled)
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
-    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_INVALIDARG;
     tt::AppCall app;
@@ -3728,7 +3729,7 @@ HRESULT WINAPI MediaItem::GetStreamAttribute(DWORD dwStreamIndex, const GUID *gu
     if (!guidMFAttribute || !pvValue || !tt_probe_read_guid(guidMFAttribute, &key) || !tt_probe_write_obj(pvValue)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
-    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_INVALIDARG;
     BOOL sel = FALSE;
@@ -3750,7 +3751,7 @@ HRESULT WINAPI MediaItem::GetPresentationAttribute(const GUID *guidMFAttribute, 
     if (!guidMFAttribute || !pvValue || !tt_probe_read_guid(guidMFAttribute, &key) || !tt_probe_write_obj(pvValue)) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IMFPresentationDescriptor_> pd_tmp;
-    { tt::ScopedLock l(lock_); pd_tmp = pd_; }
+    { tt::SysvScopedLock l(lock_); pd_tmp = pd_; }
     tt::ComBoxPin<IMFPresentationDescriptor_> pd(std::move(pd_tmp));
     if (!pd) return E_FAIL;
     if (!tt_poke_zero(pvValue, sizeof *pvValue)) return E_POINTER;
@@ -3777,7 +3778,7 @@ HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMedi
     if (!tt::ComBox<tt::IUnknown>::retain(pMediaSink, next)) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (dwStreamIndex >= stream_sink_count_) {
             hr = E_INVALIDARG;
         } else if (!next) {
@@ -3806,7 +3807,7 @@ HRESULT WINAPI MediaItem::GetMetadata(IPropertyStore_mfp **ppMetadataStore)
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
     tt::ComBox<IPropertyStore_mfp> snap;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         snap = metadata_;
     }
     if (snap) {
@@ -3826,7 +3827,7 @@ HRESULT WINAPI MediaItem::GetMetadata(IPropertyStore_mfp **ppMetadataStore)
     tt::ComBox<IPropertyStore_mfp> made;
     if (!tt::ComBox<IPropertyStore_mfp>::adopt(store, made)) return E_OUTOFMEMORY;
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!metadata_) metadata_.swap(made);
         snap = metadata_;
     }
@@ -3889,7 +3890,7 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
             return hr < 0 ? hr : E_FAIL;
         bool queued = false;
         {
-            tt::ScopedLock l(player->lock_);
+            tt::SysvScopedLock l(player->lock_);
             if (tt::try_deque_push_ok(player->cmds_)) {
                 player->pending_set_count_++;
                 Cmd c;

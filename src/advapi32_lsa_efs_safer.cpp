@@ -52,6 +52,7 @@
 #include "util/str_conv.h"
 #include "util/try_alloc.h"
 #include "util/try_shared.h"
+#include "util/sysv_lock.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -727,7 +728,7 @@ void lsa_account_delete_hook(void *acct_handle_obj)
     if (!acct_handle_obj) return;
     auto *hobj = (lsa_account_handle_obj *)acct_handle_obj;
     if (!hobj->rec) return;
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     for (size_t i = 0; i < g_lsa_accounts.size(); i++) {
         if (g_lsa_accounts[i] == hobj->rec) {
             if (i + 1 < g_lsa_accounts.size()) g_lsa_accounts[i] = std::move(g_lsa_accounts.back());
@@ -740,7 +741,7 @@ void lsa_account_delete_hook(void *acct_handle_obj)
 void lsa_td_forest_trust_erase(const std::u16string &name_lower)
 {
     if (name_lower.empty()) return;
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     g_forest_trusts.erase(name_lower);
 }
 } // namespace tt_sec
@@ -815,7 +816,7 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
     HANDLE h = nullptr;
     lsa_acct_ref created_rec;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         for (const auto &a : g_lsa_accounts) {
             if (sid_eq(a->sid.b, local_sid.b)) return ST_OBJECT_NAME_COLLISION_;
         }
@@ -840,7 +841,7 @@ static WINAPI LONG tt_LsaCreateAccount(HANDLE pol, void *account_sid, DWORD desi
     tt::Ref hr = tt::handle(h, TT_OBJ_CUSTOM);
     if (!tt_poke(acct_out, h)) {
         {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             for (size_t i = g_lsa_accounts.size(); i-- > 0; ) {
                 if (g_lsa_accounts[i] == created_rec) {
                     if (i + 1 < g_lsa_accounts.size()) g_lsa_accounts[i] = std::move(g_lsa_accounts.back());
@@ -873,7 +874,7 @@ static WINAPI LONG tt_LsaOpenAccount(HANDLE pol, void *account_sid, DWORD desire
 
     lsa_acct_ref found;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         for (const auto &a : g_lsa_accounts) {
             if (sid_eq(a->sid.b, local_sid.b)) { found = a; break; }
         }
@@ -917,7 +918,7 @@ static WINAPI LONG tt_LsaAddPrivilegesToAccount(HANDLE acct_h, void *privileges)
     }
     const auto *incoming = reinterpret_cast<const LUID_AND_ATTRS_ *>(incoming_tb.data());
 
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     size_t add_n = 0;
     for (ULONG idx = 0; idx < hdr.PrivilegeCount; idx++) {
         const auto &in_p = incoming[idx];
@@ -960,7 +961,7 @@ static WINAPI LONG tt_LsaRemovePrivilegesFromAccount(HANDLE acct_h, BOOLEAN all_
 
     if (all_privs) {
         if (privileges != nullptr) return ST_INVALID_PARAMETER_;
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         rec->privileges.clear();
         return ST_SUCCESS_;
     }
@@ -983,7 +984,7 @@ static WINAPI LONG tt_LsaRemovePrivilegesFromAccount(HANDLE acct_h, BOOLEAN all_
     }
     const auto *drop = reinterpret_cast<const LUID_AND_ATTRS_ *>(drop_tb.data());
 
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     size_t wr = 0;
     for (size_t i = 0; i < rec->privileges.size(); i++) {
         bool rm = false;
@@ -1014,7 +1015,7 @@ static WINAPI LONG tt_LsaEnumeratePrivilegesOfAccount(HANDLE acct_h, void **priv
 
     std::vector<LUID_AND_ATTRS_> snap;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         if (!rec->privileges.empty()) {
             if (!tt::try_vec_grow(snap, rec->privileges.size())) return ST_NO_MEMORY_;
             snap.assign(rec->privileges.begin(), rec->privileges.end());
@@ -1145,7 +1146,7 @@ static WINAPI LONG tt_LsaGetQuotasForAccount(HANDLE acct_h, QUOTA_LIMITS_ *quota
 
     QUOTA_LIMITS_ q{};
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         q = rec->quotas;
     }
     if (!tt_poke_copy(quotas_out, &q, sizeof(QUOTA_LIMITS_))) return ST_ACCESS_VIOLATION_;
@@ -1169,7 +1170,7 @@ static WINAPI LONG tt_LsaSetQuotasForAccount(HANDLE acct_h, QUOTA_LIMITS_ *quota
         q.MinimumWorkingSetSize > q.MaximumWorkingSetSize)
         return ST_INVALID_PARAMETER_;
 
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     rec->quotas = q;
     return ST_SUCCESS_;
 }
@@ -1187,7 +1188,7 @@ static WINAPI LONG tt_LsaGetSystemAccessAccount(HANDLE acct_h, ULONG *access_out
 
     ULONG access = 0;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         access = rec->system_access;
     }
     if (!tt_poke(access_out, access)) return ST_ACCESS_VIOLATION_;
@@ -1201,7 +1202,7 @@ static WINAPI LONG tt_LsaSetSystemAccessAccount(HANDLE acct_h, ULONG access)
     LONG st = lsa_check_account(acct_h, ACCOUNT_ADJUST_SYS_ACCESS_, rec);
     if (st) return st;
 
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     rec->system_access = access;
     return ST_SUCCESS_;
 }
@@ -1257,7 +1258,7 @@ static WINAPI LONG tt_LsaQuerySecurityObject(HANDLE obj_h, DWORD sec_info, void 
         lsa_acct_ref rec;
         LONG st = lsa_check_account(obj_h, 0, rec, &granted);
         if (st) return ST_INVALID_HANDLE_;
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         if (!rec->sd_blob.empty()) {
             if (!tt::try_vec_grow(stored, rec->sd_blob.size())) return ST_NO_MEMORY_;
             stored.assign(rec->sd_blob.begin(), rec->sd_blob.end());
@@ -1305,7 +1306,7 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     if (!is_ext_lsa) {
         LONG st = lsa_check_account(obj_h, 0, acct_rec, &granted);
         if (st) return ST_INVALID_HANDLE_;
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         if (!acct_rec->sd_blob.empty()) {
             if (!tt::try_vec_grow(cur, acct_rec->sd_blob.size())) return ST_NO_MEMORY_;
             cur.assign(acct_rec->sd_blob.begin(), acct_rec->sd_blob.end());
@@ -1348,7 +1349,7 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     if (is_ext_lsa) {
         if (!lsa_handle_sd_set(obj_h, out_sd, nullptr)) return ST_INVALID_HANDLE_;
     } else {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         acct_rec->sd_blob = std::move(out_sd);
     }
     return ST_SUCCESS_;
@@ -1368,7 +1369,7 @@ static WINAPI LONG tt_LsaQueryDomainInformationPolicy(HANDLE pol, int info_class
     if (info_class == 2 /* PolicyDomainEfsInformation */) {
         std::shared_ptr<tt::TryBuf> efs_blob;
         {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             if (!g_domain_policy.has_efs) return ST_OBJECT_NAME_NOT_FOUND_;
             efs_blob = g_domain_policy.efs_blob;
         }
@@ -1395,7 +1396,7 @@ static WINAPI LONG tt_LsaQueryDomainInformationPolicy(HANDLE pol, int info_class
     if (info_class == 3 /* PolicyDomainKerberosTicketInformation */) {
         POLICY_DOMAIN_KERB_INFO_ kerb{};
         {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             kerb = g_domain_policy.kerb;
         }
         auto *k = (POLICY_DOMAIN_KERB_INFO_ *)tt_heap_alloc(sizeof(POLICY_DOMAIN_KERB_INFO_), true);
@@ -1419,7 +1420,7 @@ static WINAPI LONG tt_LsaSetDomainInformationPolicy(HANDLE pol, int info_class, 
     NTSTATUS pst = 0;
     if (info_class == 2 /* PolicyDomainEfsInformation */) {
         if (!buf) {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             g_domain_policy.has_efs = false;
             g_domain_policy.efs_blob.reset();
             return ST_SUCCESS_;
@@ -1437,7 +1438,7 @@ static WINAPI LONG tt_LsaSetDomainInformationPolicy(HANDLE pol, int info_class, 
             if (pr == -1) return ST_ACCESS_VIOLATION_;
             if (pr == -2) return ST_NO_MEMORY_;
         }
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         g_domain_policy.has_efs = true;
         g_domain_policy.efs_blob = std::move(blob);
         return ST_SUCCESS_;
@@ -1447,7 +1448,7 @@ static WINAPI LONG tt_LsaSetDomainInformationPolicy(HANDLE pol, int info_class, 
         if (!tt_probe_read_range(buf, sizeof(POLICY_DOMAIN_KERB_INFO_), &pst)) return (LONG)pst;
         POLICY_DOMAIN_KERB_INFO_ kerb{};
         if (!tt_peek_copy(&kerb, buf, sizeof(kerb))) return ST_ACCESS_VIOLATION_;
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         g_domain_policy.kerb = kerb;
         return ST_SUCCESS_;
     }
@@ -1471,7 +1472,7 @@ static WINAPI LONG tt_LsaQueryForestTrustInformation(HANDLE pol, LSA_US_ *td_nam
 
     std::vector<stored_ft_record> recs;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         auto it = g_forest_trusts.find(canon_key);
         if (it == g_forest_trusts.end()) return ST_NOT_FOUND_;
         if (!it->second.empty()) {
@@ -1647,7 +1648,7 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
 
     if (!check_only) {
         std::vector<stored_ft_record> old_val;
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         auto it = g_forest_trusts.find(canon_key);
         if (it != g_forest_trusts.end()) {
             old_val = std::move(it->second);
@@ -1687,7 +1688,7 @@ static WINAPI LONG tt_LsaSetCAPs(LSA_US_ *cap_dns, ULONG count, ULONG flags)
         next.push_back(std::move(e));
     }
 
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     g_applied_caps = std::move(next);
     return ST_SUCCESS_;
 }
@@ -1711,7 +1712,7 @@ static WINAPI LONG tt_LsaGetAppliedCAPIDs(LSA_US_ *system, void ***cap_ids_out, 
     struct cap_sid_snap { sid_buf id; DWORD len; };
     std::vector<cap_sid_snap> snap;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         if (g_applied_caps.empty()) return ST_SUCCESS_;
         if (!tt::try_vec_grow(snap, g_applied_caps.size())) return ST_NO_MEMORY_;
         for (const auto &c : g_applied_caps) snap.push_back({ c.cap_id, c.cap_id_len });
@@ -1781,7 +1782,7 @@ static WINAPI LONG tt_LsaQueryCAPs(void **cap_ids, ULONG cap_id_count, void **ca
 
     std::vector<cap_entry> matched;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         for (const auto &c : g_applied_caps) {
             bool hit = !filter_n;
             if (!hit) {
@@ -1925,7 +1926,7 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         std::u16string dl = to_lower_u16(dom), al = to_lower_u16(acct);
         DWORD err_code = 0; /* Success */
         {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             for (const auto &m : g_sid_name_maps) {
                 if (m.domain_lower == dl && m.account_lower == al) {
                     err_code = 2; /* LsaSidNameMappingOperation_NameCollision */
@@ -1967,7 +1968,7 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         std::u16string dl = to_lower_u16(dom), al = to_lower_u16(acct);
         DWORD err_code = 6; /* LsaSidNameMappingOperation_MappingNotFound */
         {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             for (size_t i = 0; i < g_sid_name_maps.size(); i++) {
                 if (g_sid_name_maps[i].domain_lower == dl && g_sid_name_maps[i].account_lower == al) {
                     if (i + 1 < g_sid_name_maps.size()) g_sid_name_maps[i] = std::move(g_sid_name_maps.back());
@@ -2030,7 +2031,7 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
             }
         }
         {
-            tt::ScopedLock lk(g_lsa3_lock);
+            tt::SysvScopedLock lk(g_lsa3_lock);
             for (const auto &b : batch) {
                 if (err_code != 0) break;
                 for (const auto &m : g_sid_name_maps) {
@@ -2393,12 +2394,12 @@ static WINAPI BOOL tt_SaferiCompareTokenLevels(HANDLE tok1, HANDLE tok2, DWORD *
     DWORD il1 = 0, il2 = 0;
     bool res1 = false, res2 = false;
     {
-        tt::ScopedLock l1(t1->lock);
+        tt::SysvScopedLock l1(t1->lock);
         il1 = token_effective_il_locked(t1.t);
         res1 = t1->filtered || t1->nrestrict > 0;
     }
     {
-        tt::ScopedLock l2(t2->lock);
+        tt::SysvScopedLock l2(t2->lock);
         il2 = token_effective_il_locked(t2.t);
         res2 = t2->filtered || t2->nrestrict > 0;
     }
@@ -2470,7 +2471,7 @@ static bool safer_token_is_subset(token *cand, token *base)
     if (cand == base) return true;
     token *lo = cand < base ? cand : base;
     token *hi = cand < base ? base : cand;
-    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    tt::SysvScopedLock l1(lo->lock), l2(hi->lock);
     if ((base->kind & IMP_ANONYMOUS) && !(cand->kind & IMP_ANONYMOUS)) return false;
     if (cand->acct != base->acct) return false;
     if (!sid_eq(token_user_sid(cand).b, token_user_sid(base).b)) return false;
@@ -2523,7 +2524,7 @@ static bool safer_imp_needs_downgrade(token *caller, token *target)
     if (target->kind & IMP_ANONYMOUS) return false;
     token *lo = caller < target ? caller : target;
     token *hi = caller < target ? target : caller;
-    tt::ScopedLock l1(lo->lock), l2(hi->lock);
+    tt::SysvScopedLock l1(lo->lock), l2(hi->lock);
     if (token_effective_il_locked(target) > token_effective_il_locked(caller)) return true;
     if (!caller->elevated && target->elevated) return true;
     if (caller->appcontainer) {
@@ -2674,7 +2675,7 @@ static WINAPI BOOL tt_SaferiReplaceProcessThreadTokens(HANDLE token_h, HANDLE pr
             return FALSE;
         }
         token *old = nullptr;
-        { tt::ScopedLock l(tt_sec::imp_lock); old = (token *)to->u.thread.rtoken; to->u.thread.rtoken = imp; }
+        { tt::SysvScopedLock l(tt_sec::imp_lock); old = (token *)to->u.thread.rtoken; to->u.thread.rtoken = imp; }
         token_unref(old);
     }
     return TRUE;
@@ -2930,7 +2931,7 @@ static WINAPI DWORD tt_FlushEfsCache(const WCHAR *server_name)
         std::u16string srv;
         if (!safe_read_wstr(server_name, 513, srv)) return ERR_INVALID_PARAMETER_;
     }
-    tt::ScopedLock lk(g_efs3_lock);
+    tt::SysvScopedLock lk(g_efs3_lock);
     wipe_trybuf(g_efs_user_cert_blob);
     g_efs_has_user_key = false;
     return ERR_SUCCESS_;
@@ -3061,7 +3062,7 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
 {
     SaveLastError save_le;
     if (!enc_cert) {
-        tt::ScopedLock lk(g_efs3_lock);
+        tt::SysvScopedLock lk(g_efs3_lock);
         wipe_trybuf(g_efs_user_cert_blob);
         g_efs_user_sid = user_sid();
         g_efs_has_user_key = true;
@@ -3085,7 +3086,7 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
     int pr = peek_guest_trybuf(cb.pbData, cb.cbData, blob);
     if (pr == -1) return ERR_NOACCESS_;
     if (pr == -2) return ERR_NOT_ENOUGH_MEMORY_;
-    tt::ScopedLock lk(g_efs3_lock);
+    tt::SysvScopedLock lk(g_efs3_lock);
     wipe_trybuf(g_efs_user_cert_blob);
     g_efs_user_cert_blob = std::move(blob);
     g_efs_user_sid = sb;
@@ -3263,7 +3264,7 @@ static WINAPI LONG tt_LsaConfigureAutoLogonCredentials(const WCHAR *user, const 
         size_t n = 0;
         if (!tt_peek_len(password, &n)) return ST_ACCESS_VIOLATION_;
     }
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     g_lsa_autologon_user = std::move(u);
     g_lsa_autologon_domain = std::move(d);
     g_lsa_autologon_flags = flags;
@@ -3275,7 +3276,7 @@ static WINAPI LONG lsa_set_user_arso(const void *sid, bool enable)
     SaveLastError save_le;
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     auto it = g_lsa_arso.find(key);
     if (it != g_lsa_arso.end()) {
         it->second = enable;
@@ -3313,7 +3314,7 @@ static WINAPI LONG tt_LsaIsUserArsoEnabled(const void *sid, BOOLEAN *enabled)
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         auto it = g_lsa_arso.find(key);
         en = (it != g_lsa_arso.end() && it->second) ? TRUE : FALSE;
     }
@@ -3344,7 +3345,7 @@ static WINAPI LONG tt_LsaProfileDeleted(const void *sid)
     SaveLastError save_le;
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     g_lsa_arso.erase(key);
     g_lsa_local_sys_access.erase(key);
     return ST_SUCCESS_;
@@ -3353,7 +3354,7 @@ static WINAPI LONG tt_LsaProfileDeleted(const void *sid)
 static WINAPI LONG tt_LsaPurgeLocalSystemAccessTable(void)
 {
     SaveLastError save_le;
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     g_lsa_local_sys_access.clear();
     return ST_SUCCESS_;
 }
@@ -3363,7 +3364,7 @@ static WINAPI LONG tt_LsaSetLocalSystemAccess(const void *sid, ULONG access)
     SaveLastError save_le;
     std::vector<BYTE> key; LONG st = 0;
     if (!probe_sid_bytes(sid, key, &st)) return st;
-    tt::ScopedLock lk(g_lsa3_lock);
+    tt::SysvScopedLock lk(g_lsa3_lock);
     if (access == 0) {
         g_lsa_local_sys_access.erase(key);
     } else {
@@ -3390,7 +3391,7 @@ static WINAPI LONG tt_LsaQueryLocalSystemAccess(const void *sid, ULONG *access_o
     if (!probe_sid_bytes(sid, key, &st)) return st;
     ULONG access = 0;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         auto it = g_lsa_local_sys_access.find(key);
         if (it == g_lsa_local_sys_access.end()) return ST_OBJECT_NAME_NOT_FOUND_;
         access = it->second;
@@ -3410,7 +3411,7 @@ static WINAPI LONG tt_LsaQueryLocalSystemAccessAll(ULONG *count_out, void **entr
     if (!tt_poke(entries_out, (void *)nullptr)) return ST_ACCESS_VIOLATION_;
     std::vector<std::pair<std::vector<BYTE>, ULONG>> snap;
     {
-        tt::ScopedLock lk(g_lsa3_lock);
+        tt::SysvScopedLock lk(g_lsa3_lock);
         if (!g_lsa_local_sys_access.empty()) {
             if (!tt::try_vec_grow(snap, g_lsa_local_sys_access.size())) return ST_NO_MEMORY_;
             for (const auto &kv : g_lsa_local_sys_access) {

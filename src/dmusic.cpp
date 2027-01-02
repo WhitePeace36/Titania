@@ -3271,7 +3271,7 @@ public:
         if (!p || !tt_mem_readable(p, sizeof(void *))) return E_POINTER;
         ComRef<IDirectMusicDownload_> removed;
         {
-            tt::ScopedLock l(mtx_);
+            tt::SysvScopedLock l(mtx_);
             for (auto it = downloaded_buffers_.begin(); it != downloaded_buffers_.end(); ++it) {
                 if (it->second.get() == p) {
                     removed = std::move(it->second);
@@ -4672,7 +4672,7 @@ public:
         if (!pTool) return E_POINTER;
         ComRef<IDirectMusicTool8_> removed;
         {
-            tt::ScopedLock l(mtx_);
+            tt::SysvScopedLock l(mtx_);
             for (auto it = tools_.begin(); it != tools_.end(); ++it) {
                 if (it->tool.get() == pTool) { removed = std::move(it->tool); tools_.erase(it); break; }
             }
@@ -4754,7 +4754,7 @@ public:
     {
         ComRef<DMUnknown> next = ComRef<DMUnknown>::retain(buf);
         ComRef<DMUnknown> old;
-        { tt::ScopedLock l(mtx_); old = std::move(ds_buffer_); ds_buffer_ = std::move(next); }
+        { tt::SysvScopedLock l(mtx_); old = std::move(ds_buffer_); ds_buffer_ = std::move(next); }
     }
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
@@ -4818,7 +4818,7 @@ public:
 
     LONG get_volume()
     {
-        tt::ScopedLock l(mtx_);
+        tt::SysvScopedLock l(mtx_);
         return volume_;
     }
 
@@ -4905,8 +4905,8 @@ public:
 
     IDirectMusicSegment8_ *raw_segment() const { return segment_.get(); }
     IDirectMusicAudioPath_ *raw_audiopath() const { return audiopath_.get(); }
-    void set_seek(MUSIC_TIME_ s) { tt::ScopedLock l(mtx_); seek_ = s; }
-    void mark_finished() { tt::ScopedLock l(mtx_); finished_ = true; }
+    void set_seek(MUSIC_TIME_ s) { tt::SysvScopedLock l(mtx_); seek_ = s; }
+    void mark_finished() { tt::SysvScopedLock l(mtx_); finished_ = true; }
     bool is_finished() { tt::ScopedLock l(mtx_); return finished_; }
 
     HRESULT WINAPI TT_NOSP QueryInterface(const GUID *riid, void **ppv) override
@@ -5211,7 +5211,7 @@ public:
     ~DirectMusicSegmentObj()
     {
         {
-            tt::ScopedLock l(g_dm_seg_mu);
+            tt::SysvScopedLock l(g_dm_seg_mu);
             g_dm_segs.erase(static_cast<IDirectMusicSegment8_ *>(this));
         }
         pthread_mutex_destroy(&mtx_);
@@ -6022,7 +6022,7 @@ private:
             uint64_t sleep_ns = 0;
 
             {
-                tt::ScopedLock l(mtx_);
+                tt::SysvScopedLock l(mtx_);
                 auto should_stop = [&]() { return player_stop_ || player_gen_ != my_gen || tt_process_in_exit_process(); };
                 while (!should_stop() && pending_msgs_.empty() && all_plays_parked()) {
                     tt_cond_wait_look(&player_cv_, &mtx_);
@@ -6168,7 +6168,7 @@ private:
                 struct timespec ts{};
                 clock_gettime(CLOCK_MONOTONIC, &ts);
                 int64_t deadline_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec + (int64_t)sleep_ns;
-                tt::ScopedLock l(mtx_);
+                tt::SysvScopedLock l(mtx_);
                 if (!player_stop_ && player_gen_ == my_gen && !tt_process_in_exit_process() && !all_plays_parked() && pending_msgs_.empty())
                     tt_cond_wait_look(&player_cv_, &mtx_, deadline_ns);
             }

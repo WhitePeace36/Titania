@@ -43,6 +43,7 @@
 #include "util/guest_probe.h"
 #include "util/com_slots.h"
 #include "util/overread.h"
+#include "util/sysv_lock.h"
 #include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
@@ -271,7 +272,7 @@ public:
      * existing one replaces it, an overlapping one extends it, anything else is appended */
     HRESULT WINAPI AddRange(double s, double e) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         for (auto &c : r_) {
             if (c.first <= s && c.second >= e) return S_OK;
             if (c.first >= s && c.second <= e) { c.first = s; c.second = e; return S_OK; }
@@ -499,7 +500,7 @@ public:
     XferBuf img_, img2_;
     void give_back(XferBuf &slot, XferBuf &buf)   /* keeps the bigger allocation */
     {
-        tt::ScopedLock x(xfer_lock_);
+        tt::SysvScopedLock x(xfer_lock_);
         if (slot.capacity() < buf.capacity()) slot.swap(buf);
     }
     SwsSlot sws_scale_, sws_nv12_;
@@ -513,7 +514,7 @@ public:
         if (!self || tt_unwind_ending) return;
         if (!self->destroy_synced_) {
             self->destroy_synced_ = true;
-            tt::ScopedLock l(self->lock_);   /* the worker is out of its unlock */
+            tt::SysvScopedLock l(self->lock_);   /* the worker is out of its unlock */
         }
         if (!self->cmds_.empty() || !self->video_effects_.empty() || !self->audio_effects_.empty() ||
             self->ext_ || self->notify_ || self->worker_notify_ || self->dxgi_ || self->bytes_ || self->audio_sess_ || self->tt_state_) {
@@ -596,7 +597,7 @@ public:
     void release_audio_session()
     {
         tt_wasapi::IAudioSessionControl *s = nullptr;
-        { tt::ScopedLock l(lock_); s = audio_sess_; audio_sess_ = nullptr; }
+        { tt::SysvScopedLock l(lock_); s = audio_sess_; audio_sess_ = nullptr; }
         if (s) s->Release();
     }
 
@@ -605,7 +606,7 @@ public:
     {
         bool pushed = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (tt::try_deque_push_ok(cmds_)) {
                 cmds_.push_back({ k, gen ? gen : gen_, arg, ev });
                 pthread_cond_signal(&cond_);
@@ -619,7 +620,7 @@ public:
         NotifyRef *n = nullptr;
         unsigned cnt = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             n = worker_notify_;
             cnt = worker_notify_n_;
             worker_notify_ = nullptr;
@@ -633,7 +634,7 @@ public:
         auto *e = (Engine *)p;
         NotifyRef *n = nullptr;
         {
-            tt::ScopedLock l(e->lock_);
+            tt::SysvScopedLock l(e->lock_);
             if (e->worker_notify_n_) {
                 n = e->worker_notify_;
                 if (--e->worker_notify_n_ == 0) e->worker_notify_ = nullptr;
@@ -647,7 +648,7 @@ public:
         NotifyRef *n = nullptr;
         bool on_worker = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_ || !notify_) return;
             n = notify_;
             n->grab();
@@ -822,7 +823,7 @@ public:
     [[gnu::noinline]] bool wait_worker()
     {
         tt_undo_left();
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (on_worker_locked()) return false;
         struct timespec end;
         clock_gettime(CLOCK_MONOTONIC, &end);
@@ -851,7 +852,7 @@ public:
         tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
         double fallback = 0.0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return 0.0;
             if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
             fallback = (double)pos_ / 1e7;
@@ -870,9 +871,9 @@ public:
         case C_PLAY: do_play(); break;
         case C_PAUSE: do_pause((unsigned)c.arg); break;
         case C_SEEK: do_seek(c.arg); break;
-        case C_SCRUB_DONE: { bool now; { tt::ScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_; } if (now) finish_scrub(false); break; }
-        case C_SCRUB_TIMEOUT: { bool now; { tt::ScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_ && scrub_ && scrub_started_ && !scrub_done_; } if (now) finish_scrub(false, true); break; }
-        case C_FIRST_FRAME: { bool ok; { tt::ScopedLock l(lock_); ok = c.gen == gen_ && !shutdown_; } if (ok) notify(EV_FIRSTFRAMEREADY); break; }
+        case C_SCRUB_DONE: { bool now; { tt::SysvScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_; } if (now) finish_scrub(false); break; }
+        case C_SCRUB_TIMEOUT: { bool now; { tt::SysvScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_ && scrub_ && scrub_started_ && !scrub_done_; } if (now) finish_scrub(false, true); break; }
+        case C_FIRST_FRAME: { bool ok; { tt::SysvScopedLock l(lock_); ok = c.gen == gen_ && !shutdown_; } if (ok) notify(EV_FIRSTFRAMEREADY); break; }
         case C_EVENT: session_event(c.ev); break;
         case C_VOLUME: apply_volume(); notify(EV_VOLUMECHANGE); break;
         case C_RATE: apply_rate(); notify(EV_RATECHANGE); break;
@@ -891,7 +892,7 @@ public:
         float vol = 1.0f;
         BOOL mute = FALSE;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!vol_) return;
             v = vol_;
             v->grab();
@@ -907,7 +908,7 @@ public:
         tt_mf_ifaces::ComRef<IMFRateControl_> *rc = nullptr;
         float r = 0.0f;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!ratectl_ || !(rate_ > 0)) return;
             rc = ratectl_;
             rc->grab();
@@ -925,7 +926,7 @@ public:
         tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *v;
         tt_mf_ifaces::ComRef<IMFRateControl_> *rc;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             s = session_; src = source_; pd = pd_; clk = clock_; v = vol_; rc = ratectl_;
             session_ = nullptr; source_ = nullptr; pd_ = nullptr; clock_ = nullptr; vol_ = nullptr; ratectl_ = nullptr;
             ss_ = SS_NONE; playing_ = false; scrub_ = false; loaded_ = false;
@@ -941,10 +942,10 @@ public:
     void unload()
     {
         bool had;
-        { tt::ScopedLock l(lock_); had = loaded_ || ready_ != READY_NOTHING; }
+        { tt::SysvScopedLock l(lock_); had = loaded_ || ready_ != READY_NOTHING; }
         teardown();
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; pos_ = 0; pos_gen_++;
         }
         clear_frame();
@@ -953,7 +954,7 @@ public:
     void fail(USHORT code, HRESULT hr)
     {
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             err_code_ = code; err_ext_ = hr;
             net_ = NET_NO_SOURCE;
         }
@@ -995,7 +996,7 @@ public:
         if (!video && !audio) { r->Release(); return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
         bool use_nv12 = !native_rgb && w >= 2 && h >= 2 && ((w | h) & 1) == 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             duration_ = dur; seekable_ = caps & 2; characteristics_ = caps;
             has_video_ = video && !(flags_ & CREATE_AUDIOONLY); has_audio_ = audio;
             vw_ = w; vh_ = h; par_n_ = pn; par_d_ = pdn; prefer_nv12_ = use_nv12; frame_dur_ = fdur ? fdur : 333333;
@@ -1011,7 +1012,7 @@ public:
                 HRESULT thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
                 if (thr < 0 && got_nv12) {
                     got_nv12 = false;
-                    { tt::ScopedLock l(lock_); prefer_nv12_ = false; }
+                    { tt::SysvScopedLock l(lock_); prefer_nv12_ = false; }
                     t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
                     thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
                 }
@@ -1036,7 +1037,7 @@ public:
     void store_frame(const BYTE *p, DWORD len, LONGLONG ts, bool hold = false, bool nv12 = false)
     {
         UINT w, h;
-        { tt::ScopedLock l(lock_); w = vw_; h = vh_; }
+        { tt::SysvScopedLock l(lock_); w = vw_; h = vh_; }
         uint64_t px_n = 0, need64 = 0;
         if (!w || !h || !tt::checked_mul((uint64_t)w, (uint64_t)h, &px_n)) return;
         if (nv12) {
@@ -1051,7 +1052,7 @@ public:
         size_t need = (size_t)need64;
         FrameBuf *b = nullptr;
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             if (spare_n_) b = spare_[--spare_n_];
         }
         if (!b) {
@@ -1072,7 +1073,7 @@ public:
         memset(b->px + need, 0, TT_OVERREAD);   /* sws_scale SIMD reads behind frame */
         b->sz = need;
         b->w = w; b->h = h; b->nv12 = nv12; b->refs = 1;
-        tt::ScopedLock l(frame_lock_);
+        tt::SysvScopedLock l(frame_lock_);
         if (hold) { put_frame_locked(held_); held_ = b; held_pts_ = ts; return; }
         put_frame_locked(held_);
         held_ = nullptr;
@@ -1094,7 +1095,7 @@ public:
     }
     void clear_frame()
     {
-        tt::ScopedLock l(frame_lock_);
+        tt::SysvScopedLock l(frame_lock_);
         put_frame_locked(frame_);
         put_frame_locked(held_);
         frame_ = held_ = nullptr; frame_pts_ = NO_PTS; frame_serial_ = ticked_serial_ = 0;
@@ -1104,7 +1105,7 @@ public:
     {
         std::u16string url; tt_mf_ifaces::ComRef<IMFByteStream_> *bs = nullptr; bool had;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (gen != gen_ || shutdown_) return;
             url = url_; bs = bytes_; if (bs) bs->grab();
             had = loaded_ || ready_ != READY_NOTHING;
@@ -1112,7 +1113,7 @@ public:
         teardown();
         bool has_vid_fx = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; seeking_ = false;
             err_code_ = ERR_NOERROR; err_ext_ = S_OK; net_ = NET_LOADING; pos_ = 0; pos_gen_++; played_end_ = 0;
             first_frame_sent_ = false;
@@ -1125,7 +1126,7 @@ public:
         if (hr < 0) { if (bs) bs->drop(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
         bool stale = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (gen != gen_) { stale = true; }
             else ready_ = READY_METADATA;
         }
@@ -1138,22 +1139,22 @@ public:
         if (hr < 0) { teardown(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
         bool frame, play;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             ready_ = READY_ENOUGH; net_ = NET_IDLE; loaded_ = true;
             play = !paused_ || play_pending_;
             play_pending_ = false;
         }
         bool autoplay;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             autoplay = autoplay_ && paused_ && gen == gen_;
             if (autoplay) paused_ = false;
         }
         {
-            tt::ScopedLock l(frame_lock_);
+            tt::SysvScopedLock l(frame_lock_);
             frame = frame_serial_ != 0;
         }
-        if (frame) { tt::ScopedLock l(lock_); first_frame_sent_ = true; }
+        if (frame) { tt::SysvScopedLock l(lock_); first_frame_sent_ = true; }
         notify(EV_LOADEDDATA);
         if (frame) notify(EV_FIRSTFRAMEREADY);
         notify(EV_CANPLAY);
@@ -1161,7 +1162,7 @@ public:
         if (autoplay) notify(EV_PLAY);
         bool start, need_fx_frame = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             start = (play || !paused_) && gen == gen_;
             need_fx_frame = !start && !first_frame_sent_ && has_video_ && mode_ == MODE_FRAME_SERVER && gen == gen_;
         }
@@ -1214,7 +1215,7 @@ public:
         refs.give(src);
         refs.give(pd);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             source_ = src_ref; pd_ = pd_ref;
         }
         return build_graph(gen);
@@ -1238,7 +1239,7 @@ public:
         auto &vid_fx = *vid_fx_b.v;
         auto &aud_fx = *aud_fx_b.v;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!tt::try_vec_grow(vid_fx, video_effects_.size()) ||
                 !tt::try_vec_grow(aud_fx, audio_effects_.size()))
                 return E_OUTOFMEMORY;
@@ -1286,7 +1287,7 @@ public:
                 }
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && (mode == MODE_FRAME_SERVER || windowless)) {
                 bool use_nv12;
-                { tt::ScopedLock l(lock_); use_nv12 = prefer_nv12_; }
+                { tt::SysvScopedLock l(lock_); use_nv12 = prefer_nv12_; }
                 IMFMediaType_ *t = nullptr;
                 if (tt_mf_create_media_type(&t) >= 0 && t) {
                     refs.hold(t, rel_com);
@@ -1417,7 +1418,7 @@ public:
         }
         refs.give(s);
         if (pc) refs.give(pc);
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         session_ = s_ref; clock_ = clk_ref; ss_ = SS_STOPPED;
         return S_OK;
     }
@@ -1428,7 +1429,7 @@ public:
         tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *old_vol = nullptr;
         tt_mf_ifaces::ComRef<IMFRateControl_> *old_ratectl = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!loaded_ || !source_) return;
             was_playing = playing_;
             s = session_; session_ = nullptr; ss_ = SS_NONE; playing_ = false; gen = ++gen_;
@@ -1450,7 +1451,7 @@ public:
                 LONGLONG t = 0;
                 HRESULT ghr;
                 { tt::AppCall app; ghr = old_clock->ptr->GetTime(&t); }
-                if (ghr >= 0) { tt::ScopedLock l(lock_); pos_ = t; }
+                if (ghr >= 0) { tt::SysvScopedLock l(lock_); pos_ = t; }
             }
         }
         if (build_graph(gen) < 0) { fail(ERR_DECODE, MF_E_TOPO_UNSUPPORTED); return; }
@@ -1462,7 +1463,7 @@ public:
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!session_) { play_pending_ = true; return; }
             if (ss_ != SS_PAUSED || at_pos || resume_at_pos_) { pv.vt = VT_I8; pv.hVal = pos_; }
             resume_at_pos_ = false;
@@ -1480,7 +1481,7 @@ public:
         notify(EV_PLAY);
         bool scrubbing, started = false, restart_at = false, already_running = false, emit_playing = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (paused_) return;   /* paused again before the worker got here */
             if (!loaded_) { play_pending_ = true; return; }
             /* the scrub's start becomes the playback, unless the session is no longer running or its clock is past
@@ -1505,7 +1506,7 @@ public:
         if (already_running) { if (emit_playing) notify(EV_PLAYING); return; }
         if (restart_at) apply_volume();
         bool restart;
-        { tt::ScopedLock l(lock_); restart = restart_at || ss_ == SS_STOPPED || ss_ == SS_NONE; }
+        { tt::SysvScopedLock l(lock_); restart = restart_at || ss_ == SS_STOPPED || ss_ == SS_NONE; }
         start_session(restart);
     }
     void do_pause(unsigned pause_pos_gen)
@@ -1514,7 +1515,7 @@ public:
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!paused_ || !session_ || ss_ != SS_RUNNING) return;
             if (scrub_) { playing_ = want_playing_ = false; return; }   /* a paused seek runs (muted) and pauses itself */
             /* with a start still pending the clock is not there yet: pos_ is */
@@ -1527,7 +1528,7 @@ public:
         if (clk) {
             LONGLONG t = 0;
             if (clk->ptr->GetTime(&t) >= 0) {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (pos_gen_ == pause_pos_gen) pos_ = t;
             }
             clk->drop();
@@ -1542,7 +1543,7 @@ public:
         pv.vt = VT_I8; pv.hVal = pos;
         bool need_vol = false, emit_seeked = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!session_) { emit_seeked = seeking_; seeking_ = false; }
             else {
                 resume_at_pos_ = false;
@@ -1575,7 +1576,7 @@ public:
         if (need_vol) {
             apply_volume();
             if (!s) {
-                tt::ScopedLock l2(lock_);
+                tt::SysvScopedLock l2(lock_);
                 if (session_) { s = session_; s->grab(); }
             }
         }
@@ -1592,7 +1593,7 @@ public:
         ev->GetStatus(&status);
         if (status < 0 && type != MESessionClosed) {
             bool loading;
-            { tt::ScopedLock l(lock_); loading = !loaded_; playing_ = false; }
+            { tt::SysvScopedLock l(lock_); loading = !loaded_; playing_ = false; }
             fail(loading ? ERR_SRC_NOT_SUPPORTED : ERR_DECODE, status);
             return;
         }
@@ -1602,7 +1603,7 @@ public:
             ev->GetUINT32(MF_EVENT_TOPOLOGY_STATUS, &st);
             if (st != MF_TOPOSTATUS_READY) break;
             tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
-            { tt::ScopedLock l(lock_); s = session_; if (s) s->grab(); }
+            { tt::SysvScopedLock l(lock_); s = session_; if (s) s->grab(); }
             if (!s) break;
             auto get_service = reinterpret_cast<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>(MFENG_BUILTIN("mf", "MFGetService"));
             IMFSimpleAudioVolume_ *v = nullptr; IMFRateControl_ *rc = nullptr;
@@ -1616,7 +1617,7 @@ public:
             tt_mf_ifaces::ComRef<IMFSimpleAudioVolume_> *old_v = nullptr;
             tt_mf_ifaces::ComRef<IMFRateControl_> *old_rc = nullptr;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 old_v = vol_; old_rc = ratectl_;
                 vol_ = v_ref; ratectl_ = rc_ref;
             }
@@ -1624,14 +1625,14 @@ public:
             if (old_rc) old_rc->drop();
             apply_volume();
             bool r1;
-            { tt::ScopedLock l(lock_); r1 = rate_ != 1.0; }
+            { tt::SysvScopedLock l(lock_); r1 = rate_ != 1.0; }
             if (r1) apply_rate();
             break;
         }
         case MESessionStarted: {
             bool seeked, playing, scrub;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 scrub = scrub_;
                 if (scrub) {
                     if (scrub_starts_ > 0 && --scrub_starts_ > 0) break;   /* a later scrub's start follows */
@@ -1658,14 +1659,14 @@ public:
         }
         case MESessionEnded: {
             bool loop, scrub, later, ignore;
-            { tt::ScopedLock l(lock_); loop = loop_; scrub = scrub_; later = scrub_starts_ > 0; ignore = seeking_ || pending_starts_ > 0; }
+            { tt::SysvScopedLock l(lock_); loop = loop_; scrub = scrub_; later = scrub_starts_ > 0; ignore = seeking_ || pending_starts_ > 0; }
             if (scrub) { if (!later) finish_scrub(true); break; }   /* later: an older start's end, a newer start follows */
             if (ignore) break;
             if (loop) {
                 notify(EV_SEEKING);
                 tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     pos_ = 0; pos_gen_++; seeking_ = true; pending_starts_++;
                     if (session_) { ss_ = SS_RUNNING; s = session_; s->grab(); }
                 }
@@ -1678,7 +1679,7 @@ public:
                 break;
             }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 ended_ = true; paused_ = true; playing_ = false; ss_ = SS_STOPPED;
                 if (!isnan(duration_)) pos_ = (LONGLONG)(duration_ * 1e7);
                 played_end_ = pos_;
@@ -1697,10 +1698,10 @@ public:
         bool step;
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!scrub_) return;   /* Play took the scrub over */
             if ((ended || timeout) && !scrub_done_) {   /* nothing at or after the target (yet): the last frame before it */
-                tt::ScopedLock fl(frame_lock_);
+                tt::SysvScopedLock fl(frame_lock_);
                 if (held_) { publish_locked(held_, held_pts_); held_ = nullptr; }
             }
             pending_starts_ += scrub_starts_;
@@ -1768,7 +1769,7 @@ public:
         USHORT code = ERR_NOERROR;
         HRESULT ext = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             code = err_code_;
             ext = err_ext_;
@@ -1790,7 +1791,7 @@ public:
     }
     HRESULT WINAPI SetSourceElements(IMFMediaEngineSrcElements_ *elements) override
     {
-        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        { tt::SysvScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         if (!elements) return E_POINTER;
         if (!tt_probe_com_iface(elements, 6, true)) return E_INVALIDARG;
         tt::CallRefs refs;
@@ -1820,7 +1821,7 @@ public:
             }
             refs.undo(url);
         }
-        tt::ScopedLock l(lock_);   /* nothing playable: the "no source" error */
+        tt::SysvScopedLock l(lock_);   /* nothing playable: the "no source" error */
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
         net_ = NET_NO_SOURCE; err_code_ = ERR_SRC_NOT_SUPPORTED; err_ext_ = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
@@ -1846,7 +1847,7 @@ public:
         tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) { drop = next; res = MF_E_SHUTDOWN; }
             else if (!tt::try_deque_push_ok(cmds_)) { drop = next; res = E_OUTOFMEMORY; }
             else {
@@ -1870,7 +1871,7 @@ public:
         *url = nullptr;
         std::u16string u;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (have_url_ && !url_.empty()) u = url_;
         }
@@ -1887,7 +1888,7 @@ public:
         TimeRange *r = nullptr;
         double cur_t = (which == 1) ? current_time() : 0.0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             r = new (std::nothrow) TimeRange;
             if (!r) return E_OUTOFMEMORY;
@@ -1902,7 +1903,7 @@ public:
     HRESULT WINAPI GetBuffered(IMFMediaTimeRange_ **out) override { return range(out, 0); }   /* local and progressive sources: all of it */
     HRESULT WINAPI Load() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!have_url_) { net_ = NET_NO_SOURCE; return S_OK; }
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -1959,7 +1960,7 @@ public:
         tt_mf_ifaces::ComRef<tt_mf_ifaces::IMFMediaEngineExtension_> *ext_ref = nullptr;
         BOOL audio_only = FALSE;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             ext_ref = ext_;
             if (ext_ref) ext_ref->grab();
@@ -1998,7 +1999,7 @@ public:
     {
         double clamped;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!std::isfinite(t)) return E_INVALIDARG;
             clamped = t < 0 ? 0 : t;
@@ -2016,7 +2017,7 @@ public:
         notify(EV_SEEKING);   /* from inside the call, as Windows */
         bool paused;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             paused = paused_;
             if (!loaded_) { l.unlock(); notify(EV_SEEKED); notify(EV_TIMEUPDATE); return S_OK; }
             if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2034,7 +2035,7 @@ public:
     double WINAPI GetDefaultPlaybackRate() override { tt::ScopedLock l(lock_); return default_rate_; }
     HRESULT WINAPI SetDefaultPlaybackRate(double r) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (r == default_rate_) return S_OK;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2046,7 +2047,7 @@ public:
     double WINAPI GetPlaybackRate() override { tt::ScopedLock l(lock_); return rate_; }
     HRESULT WINAPI SetPlaybackRate(double r) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (r == rate_) return S_OK;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2069,7 +2070,7 @@ public:
     HRESULT WINAPI SetLoop(BOOL v) override { tt::ScopedLock l(lock_); loop_ = v != 0; return S_OK; }
     HRESULT WINAPI Play() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (ended_) { ended_ = false; pos_ = 0; pos_gen_++; if (ss_ == SS_PAUSED) ss_ = SS_STOPPED; }
         if (!paused_) return S_OK;
@@ -2084,7 +2085,7 @@ public:
         tt_mf_ifaces::ComRef<IMFPresentationClock_> *clk = nullptr;
         unsigned pgen = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (paused_) return S_OK;
             if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2098,7 +2099,7 @@ public:
         if (clk) {
             LONGLONG t = 0;
             if (clk->ptr->GetTime(&t) >= 0) {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (pos_gen_ == pgen) pos_ = t;
             }
             clk->drop();
@@ -2108,7 +2109,7 @@ public:
     BOOL WINAPI GetMuted() override { tt::ScopedLock l(lock_); return muted_; }
     HRESULT WINAPI SetMuted(BOOL v) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (muted_ == (v != 0)) return S_OK;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2120,7 +2121,7 @@ public:
     double WINAPI GetVolume() override { tt::ScopedLock l(lock_); return volume_; }
     HRESULT WINAPI SetVolume(double v) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (isnan(v)) return E_INVALIDARG;
         if (v == volume_) return S_OK;
@@ -2184,7 +2185,7 @@ public:
         NotifyRef *n;
         HANDLE drop_sc = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
             windowless_ = false;
@@ -2228,7 +2229,7 @@ public:
         bool scrub, mark = false;
         unsigned seq = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (gen != gen_ || shutdown_) return;
             if (!scrub_ && ss_ == SS_PAUSED) return;   /* in flight while the session pauses: the paused frame stays */
             scrub = scrub_;
@@ -2242,7 +2243,7 @@ public:
         }
         store_frame(buf, size, t, scrub && !mark, nv12);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (gen == gen_ && !shutdown_ && !first_frame_sent_ && (!scrub || mark)) {
                 if (tt::try_deque_push_ok(cmds_)) {
                     first_frame_sent_ = true;
@@ -2252,7 +2253,7 @@ public:
             }
         }
         if (!mark) return;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
         scrub_done_ = true;
         if (scrub_started_) {
@@ -2301,16 +2302,16 @@ public:
         if (!tt_av_load()) return E_FAIL;
         UINT pn, pd;
         bool mirror;
-        { tt::ScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }   /* before frame_lock_ (lock order) */
+        { tt::SysvScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }   /* before frame_lock_ (lock order) */
         FrameBuf *f;
         {
-            tt::ScopedLock fl(frame_lock_);
+            tt::SysvScopedLock fl(frame_lock_);
             f = frame_;
             if (!f) return MF_E_UNEXPECTED;   /* no frame yet */
             f->refs++;
         }
         HRESULT hr = compose_frame(f, pn, pd, mirror, W, H, rgba, src, dst, border);
-        tt::ScopedLock fl(frame_lock_);
+        tt::SysvScopedLock fl(frame_lock_);
         put_frame_locked(f);
         return hr;
 #else
@@ -2463,10 +2464,10 @@ public:
             /* Direct NV12 pass-through (0 sws_scale) or single-pass NV12->NV12 scaling/cropping (1 sws_scale
              * instead of NV12->BGRA->NV12) when the decoded NV12 frame covers the full NV12 texture. */
             UINT pn, pd; bool mirror;
-            { tt::ScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }
+            { tt::SysvScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }
             FrameBuf *f = nullptr;
             {
-                tt::ScopedLock fl(frame_lock_);
+                tt::SysvScopedLock fl(frame_lock_);
                 f = frame_;
                 if (f) f->refs++;
             }
@@ -2518,18 +2519,18 @@ public:
                     }
                 }
                 if (valid < 0) {
-                    tt::ScopedLock fl(frame_lock_);
+                    tt::SysvScopedLock fl(frame_lock_);
                     put_frame_locked(f);
                     return valid;
                 }
                 if (direct) {
                     struct FrameHold { Engine *e; FrameBuf *f; };
                     FrameHold *fh = new (std::nothrow) FrameHold{ this, f };
-                    if (!fh) { tt::ScopedLock fl(frame_lock_); put_frame_locked(f); return E_OUTOFMEMORY; }
+                    if (!fh) { tt::SysvScopedLock fl(frame_lock_); put_frame_locked(f); return E_OUTOFMEMORY; }
                     tt::CallRefs frefs;
                     frefs.hold(fh, [](void *p) {
                         auto *x = static_cast<FrameHold *>(p);
-                        { tt::ScopedLock fl(x->e->frame_lock_); x->e->put_frame_locked(x->f); }
+                        { tt::SysvScopedLock fl(x->e->frame_lock_); x->e->put_frame_locked(x->f); }
                         delete x;
                     });
                     return tt_mf_d3d11_write(tex, 0, f->px, d.Width);
@@ -2539,7 +2540,7 @@ public:
                     XferBuf pic;
                     HRESULT hr = S_OK;
                     {
-                        tt::ScopedLock x(xfer_lock_);
+                        tt::SysvScopedLock x(xfer_lock_);
                         size_t px_n = 0, nv12_bytes = 0;
                         if (!d.Width || !d.Height || d.Width > (UINT)INT_MAX || d.Height > (UINT)INT_MAX ||
                             !tt::checked_mul((size_t)d.Width, (size_t)d.Height, &px_n) ||
@@ -2578,7 +2579,7 @@ public:
                             pic.swap(img2_);
                         }
                     }
-                    { tt::ScopedLock fl(frame_lock_); put_frame_locked(f); }
+                    { tt::SysvScopedLock fl(frame_lock_); put_frame_locked(f); }
                     if (hr < 0) return hr;
                     size_t pn = 0, pcap = 0;
                     uint8_t *praw = pic.detach(&pn, &pcap);
@@ -2590,14 +2591,14 @@ public:
                     return hr;
                 }
 #endif
-                tt::ScopedLock fl(frame_lock_);
+                tt::SysvScopedLock fl(frame_lock_);
                 put_frame_locked(f);
             }
         }
         XferBuf pic;
         UINT pitch = d.Width * 4;
         {
-            tt::ScopedLock x(xfer_lock_);
+            tt::SysvScopedLock x(xfer_lock_);
             HRESULT hr = compose(d.Width, d.Height, rgba, src, dst, border);
             if (hr < 0) return hr;
             if (!nv12) pic.swap(img_);
@@ -2646,7 +2647,7 @@ public:
         else return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         XferBuf pic;
         {
-            tt::ScopedLock x(xfer_lock_);
+            tt::SysvScopedLock x(xfer_lock_);
             hr = compose(w, h, rgba, src, dst, border);
             if (hr < 0) return hr;
             pic.swap(img_);
@@ -2700,7 +2701,7 @@ public:
     {
         bool dxgi;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (mode_ != MODE_FRAME_SERVER) return MF_E_INVALIDREQUEST;
             dxgi = dxgi_ != nullptr;
@@ -2736,7 +2737,7 @@ public:
     /* ---- IMFMediaEngineEx ---- */
     HRESULT WINAPI SetSourceFromByteStream(IMFByteStream_ *bs, BSTR url) override
     {
-        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        { tt::SysvScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         if (!bs) return E_POINTER;
         return set_source(url, bs);
     }
@@ -2745,7 +2746,7 @@ public:
         if (!v || !tt_mem_writable(v, sizeof *v) || !tt_poke_zero(v, sizeof *v)) return E_POINTER;
         PROPVARIANT pv = {};
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             switch (id) {
             case 0: pv.vt = VT_UI4; pv.ulVal = __atomic_load_n(&frames_, __ATOMIC_RELAXED); break;   /* FRAMES_RENDERED */
@@ -2763,7 +2764,7 @@ public:
     {
         tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (mode_ != MODE_RENDERING || !session_) return S_OK;
             s = session_; s->grab();
@@ -2779,7 +2780,7 @@ public:
     double WINAPI GetBalance() override { tt::ScopedLock l(lock_); return balance_; }
     HRESULT WINAPI SetBalance(double b) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (isnan(b)) return E_INVALIDARG;
         if (b == balance_) return S_OK;
@@ -2794,7 +2795,7 @@ public:
     {
         double t;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!loaded_ || !has_video_) return MF_E_INVALIDREQUEST;
             if (!paused_) return MF_E_INVALIDREQUEST;
@@ -2817,7 +2818,7 @@ public:
     }
     HRESULT grab_pd(tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> **out)
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
         *out = pd_;
@@ -2905,7 +2906,7 @@ public:
     }
     HRESULT WINAPI ApplyStreamSelections() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
         if (!tt::try_deque_push_ok(cmds_)) return E_OUTOFMEMORY;
@@ -2924,13 +2925,13 @@ public:
     {
         if (!effect) return E_POINTER;
         if (!tt_probe_com_iface(effect, 3, true)) return E_INVALIDARG;
-        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        { tt::SysvScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
         { tt::AppCall app; effect->AddRef(); }
         auto *ref = new (std::nothrow) tt_mf_ifaces::ComRef<tt::IUnknown>(effect, false);
         if (!ref) { tt::com_release_safe(effect); return E_OUTOFMEMORY; }
         bool raced = false, oom = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) raced = true;
             else if (!tt::try_vec_grow(list, list.size() + 1)) oom = true;
             else list.push_back({ ref, optional != 0 });
@@ -2945,7 +2946,7 @@ public:
     {
         std::vector<EffectEntry> drop_v, drop_a;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             drop_v.swap(video_effects_);
             drop_a.swap(audio_effects_);
@@ -2994,7 +2995,7 @@ public:
     {
         HANDLE old_h = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (enable && (flags_ & CREATE_AUDIOONLY)) return MF_E_INVALIDREQUEST;
             if (!enable) {
@@ -3020,7 +3021,7 @@ public:
         HANDLE drop_h = nullptr;
         HRESULT res = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) {
                 drop_h = h;
                 res = MF_E_SHUTDOWN;
@@ -3043,7 +3044,7 @@ public:
         HANDLE dup = nullptr;
         HRESULT hr = S_OK;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (!windowless_ || !swapchain_handle_) return MF_E_INVALIDREQUEST;
             auto fn_dup = (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))
@@ -3139,7 +3140,7 @@ public:
     ~ClassFactory() { tt_mf_ifaces::delete_engine_ext_state(ext_state_); pthread_mutex_destroy(&ext_lock_); }
     [[gnu::noinline, gnu::cold]] static WINAPI HRESULT qi_ext_ms(ClassFactory *self, const GUID *piid, void **out)
     {
-        tt::ScopedLock l(self->ext_lock_);
+        tt::SysvScopedLock l(self->ext_lock_);
         if (!self->ext_state_) self->ext_state_ = tt_mf_ifaces::new_engine_ext_state(self);
         return tt_mf_ifaces::qi_engine_ext(self->ext_state_, *piid, out);
     }
@@ -3227,7 +3228,7 @@ public:
         static GUID proc_session_id = {};
         static bool proc_session_init = false;
         {
-            tt::ScopedLock sl(sid_lock);
+            tt::SysvScopedLock sl(sid_lock);
             if (!proc_session_init) {
                 if (auto ccg = (HRESULT (WINAPI *)(GUID *))MFENG_BUILTIN("ole32", "CoCreateGuid")) ccg(&proc_session_id);
                 proc_session_init = true;

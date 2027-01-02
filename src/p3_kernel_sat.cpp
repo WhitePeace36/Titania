@@ -2513,7 +2513,7 @@ public:
     }
     HRESULT WINAPI AddSnapshotDescription(GUID idSnap, GUID idProv) override
     {
-        tt::ScopedLock lk(mu_);
+        tt::SysvScopedLock lk(mu_);
         if (!tt::try_vec_grow(snaps_, snaps_.size() + 1u)) return E_OUTOFMEMORY;
         snaps_.push_back({ idSnap, idProv });
         return S_OK;
