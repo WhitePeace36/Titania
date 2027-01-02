@@ -20,6 +20,7 @@
 #include "util/file_url.h"
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
 #include "util/host_io.h"
 #include "util/istream_read.h"
 #include "util/guid.h"
@@ -1698,6 +1699,23 @@ struct IMimeEnumProperties_sat : tt::IUnknown {
     virtual HRESULT WINAPI Count(ULONG *pcItems) = 0;
 };
 
+static void p4_cotask_free_cb(void *p) { tt_CoTaskMemFree(p); }
+
+struct MimeCursorRollback {
+    pthread_mutex_t *mu;
+    size_t *idx;
+    size_t start;
+    size_t end;
+    static void rollback(void *p) {
+        auto *r = static_cast<MimeCursorRollback *>(p);
+        if (!tt_unwind_ending) {
+            tt::SysvScopedLock lk(*r->mu);
+            if (*r->idx == r->end) *r->idx = r->start;
+        }
+        delete r;
+    }
+};
+
 struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1719,41 +1737,67 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (cFetch > 0 && (!prgProp || !tt_probe_write_array(prgProp, cFetch, sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
         if (pcFetched && !p4_poke_u32(pcFetched, 0u)) return E_INVALIDARG;
-        std::vector<std::pair<std::string, DWORD>> batch;
-        size_t start = 0;
-        tt::SysvScopedLock lk2(mu_);
-        start = idx_;
-        size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
-        size_t take = std::min<size_t>(cFetch, avail);
-        if (take > 0 && !tt::try_vec_grow(batch, take)) { lk2.unlock(); return E_OUTOFMEMORY; }
-        for (size_t i = 0; i < take; i++) {
-            std::string nm;
-            if (!tt::try_str_reserve(nm, items_[idx_ + i].first.size())) { lk2.unlock(); return E_OUTOFMEMORY; }
-            nm = items_[idx_ + i].first;
-            batch.emplace_back(std::move(nm), items_[idx_ + i].second);
+        tt::SelfPin<MimeEnumPropertiesImpl> self_pin(this);
+        tt::BoxVec<std::pair<std::string, DWORD>> batch;
+        tt::BoxVec<ENUMPROPERTY_> built;
+        auto *rb = new (std::nothrow) MimeCursorRollback{ &mu_, &idx_, 0, 0 };
+        if (!batch.v || !built.v || !rb) { delete rb; return E_OUTOFMEMORY; }
+        bool oom = false;
+        size_t start = 0, take = 0, end = 0;
+        {
+            tt::SysvScopedLock lk2(mu_);
+            start = idx_;
+            size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
+            take = std::min<size_t>(cFetch, avail);
+            if (take > 0 && (!tt::try_vec_grow(*batch.v, take) || !tt::try_vec_grow(*built.v, take))) {
+                oom = true;
+            } else {
+                for (size_t i = 0; i < take; i++) {
+                    std::string nm;
+                    if (!tt::try_str_reserve(nm, items_[idx_ + i].first.size())) { oom = true; break; }
+                    nm = items_[idx_ + i].first;
+                    batch.v->emplace_back(std::move(nm), items_[idx_ + i].second);
+                }
+                if (!oom) {
+                    idx_ += take;
+                    end = idx_;
+                }
+            }
         }
-        idx_ += take;
-        lk2.unlock();
-        std::vector<ENUMPROPERTY_> built;
-        if (!batch.empty() && !tt::try_vec_grow(built, batch.size())) return E_OUTOFMEMORY;
-        for (size_t i = 0; i < batch.size(); i++) {
+        if (oom) { delete rb; return E_OUTOFMEMORY; }
+        if (!take) { delete rb; return cFetch == 0 ? S_OK : S_FALSE; }
+        rb->start = start;
+        rb->end = end;
+        tt::CallRefs refs;
+        refs.hold(rb, MimeCursorRollback::rollback);
+        for (size_t i = 0; i < batch.v->size(); i++) {
             ENUMPROPERTY_ ep{};
-            ep.pszName = mime_dup_str(batch[i].first);
+            ep.pszName = mime_dup_str((*batch.v)[i].first);
+            if (!ep.pszName) return E_OUTOFMEMORY;
+            refs.hold(ep.pszName, p4_cotask_free_cb);
             ep.hRow = (HANDLE)(uintptr_t)(start + i + 1);
-            ep.dwPropId = batch[i].second;
-            built.push_back(ep);
+            ep.dwPropId = (*batch.v)[i].second;
+            built.v->push_back(ep);
         }
-        ULONG fetched = (ULONG)built.size();
-        if (pcFetched && !p4_poke_u32(pcFetched, fetched)) {
-            for (const auto &ep : built) if (ep.pszName) tt_CoTaskMemFree(ep.pszName);
-            return E_INVALIDARG;
+        ULONG fetched = (ULONG)built.v->size();
+        const size_t copy_bytes = built.v->size() * sizeof(ENUMPROPERTY_);
+        bool ok = !pcFetched || p4_poke_u32(pcFetched, fetched);
+        bool wrote_out = false;
+        if (ok && copy_bytes) {
+            wrote_out = true;
+            ok = tt_poke_copy(prgProp, built.v->data(), copy_bytes);
         }
-        if (!built.empty() && !tt_poke_copy(prgProp, built.data(), built.size() * sizeof(ENUMPROPERTY_))) {
+        if (!ok) {
+            refs.give(rb);
+            MimeCursorRollback::rollback(rb);
+            if (wrote_out) tt_poke_zero_rollback(prgProp, copy_bytes);
             if (pcFetched) (void)p4_poke_u32(pcFetched, 0u);
-            for (const auto &ep : built) if (ep.pszName) tt_CoTaskMemFree(ep.pszName);
             return E_INVALIDARG;
         }
-        return built.size() == cFetch ? S_OK : S_FALSE;
+        refs.give(rb);
+        delete rb;
+        for (const auto &ep : *built.v) if (ep.pszName) refs.give(ep.pszName);
+        return built.v->size() == cFetch ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cItems) override {
         tt::ScopedLock lk2(mu_);
@@ -2993,7 +3037,8 @@ static void mime_free_addr_props(ADDRESSPROPS_SAT &ap)
     if (ap.pszEmail) { tt_CoTaskMemFree(ap.pszEmail); ap.pszEmail = nullptr; }
 }
 
-static HRESULT mime_fill_addr_props(const MimeAddressEntry &e, DWORD want_props, ADDRESSPROPS_SAT *out)
+static HRESULT mime_fill_addr_props(const MimeAddressEntry &e, DWORD want_props, ADDRESSPROPS_SAT *out,
+                                    tt::CallRefs *refs = nullptr)
 {
     memset(out, 0, sizeof(*out));
     DWORD mask = want_props ? want_props : 0xFFFFFFFFu;
@@ -3004,11 +3049,16 @@ static HRESULT mime_fill_addr_props(const MimeAddressEntry &e, DWORD want_props,
     if ((mask & 0x00000008u /* IAP_FRIENDLY */) && !e.friendly.empty()) {
         out->pszFriendly = mime_dup_str(e.friendly);
         if (!out->pszFriendly) return E_OUTOFMEMORY;
+        if (refs) refs->hold(out->pszFriendly, p4_cotask_free_cb);
         got |= 0x00000008u;
     }
     if ((mask & 0x00000020u /* IAP_EMAIL */) && !e.email.empty()) {
         out->pszEmail = mime_dup_str(e.email);
-        if (!out->pszEmail) { mime_free_addr_props(*out); return E_OUTOFMEMORY; }
+        if (!out->pszEmail) {
+            if (!refs) mime_free_addr_props(*out);
+            return E_OUTOFMEMORY;
+        }
+        if (refs) refs->hold(out->pszEmail, p4_cotask_free_cb);
         got |= 0x00000020u;
     }
     out->dwProps = got;
@@ -3072,38 +3122,66 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
         if (cFetch > 0 && (!prgAdr || !tt_probe_write_array(prgAdr, cFetch, sizeof(ADDRESSPROPS_SAT))))
             return E_INVALIDARG;
         if (pcFetched && !p4_poke_u32(pcFetched, 0u)) return E_INVALIDARG;
-        std::vector<MimeAddressEntry> batch;
+        tt::SelfPin<MimeEnumAddressTypesImpl> self_pin(this);
+        tt::BoxVec<MimeAddressEntry> batch;
+        tt::BoxVec<ADDRESSPROPS_SAT> built;
+        auto *rb = new (std::nothrow) MimeCursorRollback{ &mu_, &idx_, 0, 0 };
+        if (!batch.v || !built.v || !rb) { delete rb; return E_OUTOFMEMORY; }
+        bool oom = false;
+        size_t start = 0, take = 0, end = 0;
         {
             tt::SysvScopedLock lk2(mu_);
+            start = idx_;
             size_t avail = idx_ < items_.size() ? (items_.size() - idx_) : 0;
-            size_t take = std::min<size_t>(cFetch, avail);
-            if (take > 0 && !tt::try_vec_grow(batch, take)) return E_OUTOFMEMORY;
-            for (size_t i = 0; i < take; i++) {
-                MimeAddressEntry c{};
-                if (!try_copy_addr(items_[idx_ + i], c)) return E_OUTOFMEMORY;
-                batch.push_back(std::move(c));
-            }
-            idx_ += take;
-        }
-        std::vector<ADDRESSPROPS_SAT> built(batch.size());
-        for (size_t i = 0; i < batch.size(); i++) {
-            HRESULT hr = mime_fill_addr_props(batch[i], want_props_, &built[i]);
-            if (FAILED(hr)) {
-                for (size_t j = 0; j < i; j++) mime_free_addr_props(built[j]);
-                return hr;
+            take = std::min<size_t>(cFetch, avail);
+            if (take > 0 && (!tt::try_vec_grow(*batch.v, take) || !tt::try_vec_grow(*built.v, take))) {
+                oom = true;
+            } else {
+                for (size_t i = 0; i < take; i++) {
+                    MimeAddressEntry c{};
+                    if (!try_copy_addr(items_[idx_ + i], c)) { oom = true; break; }
+                    batch.v->push_back(std::move(c));
+                }
+                if (!oom) {
+                    idx_ += take;
+                    end = idx_;
+                }
             }
         }
-        ULONG fetched = (ULONG)built.size();
-        if (pcFetched && !p4_poke_u32(pcFetched, fetched)) {
-            for (auto &a : built) mime_free_addr_props(a);
-            return E_INVALIDARG;
+        if (oom) { delete rb; return E_OUTOFMEMORY; }
+        if (!take) { delete rb; return cFetch == 0 ? S_OK : S_FALSE; }
+        rb->start = start;
+        rb->end = end;
+        tt::CallRefs refs;
+        refs.hold(rb, MimeCursorRollback::rollback);
+        for (size_t i = 0; i < batch.v->size(); i++) {
+            ADDRESSPROPS_SAT ap{};
+            HRESULT hr = mime_fill_addr_props((*batch.v)[i], want_props_, &ap, &refs);
+            if (FAILED(hr)) return hr;
+            built.v->push_back(ap);
         }
-        if (!built.empty() && !tt_poke_copy(prgAdr, built.data(), built.size() * sizeof(ADDRESSPROPS_SAT))) {
+        ULONG fetched = (ULONG)built.v->size();
+        const size_t copy_bytes = built.v->size() * sizeof(ADDRESSPROPS_SAT);
+        bool ok = !pcFetched || p4_poke_u32(pcFetched, fetched);
+        bool wrote_out = false;
+        if (ok && copy_bytes) {
+            wrote_out = true;
+            ok = tt_poke_copy(prgAdr, built.v->data(), copy_bytes);
+        }
+        if (!ok) {
+            refs.give(rb);
+            MimeCursorRollback::rollback(rb);
+            if (wrote_out) tt_poke_zero_rollback(prgAdr, copy_bytes);
             if (pcFetched) (void)p4_poke_u32(pcFetched, 0u);
-            for (auto &a : built) mime_free_addr_props(a);
             return E_INVALIDARG;
         }
-        return built.size() == cFetch ? S_OK : S_FALSE;
+        refs.give(rb);
+        delete rb;
+        for (const auto &a : *built.v) {
+            if (a.pszFriendly) refs.give(a.pszFriendly);
+            if (a.pszEmail) refs.give(a.pszEmail);
+        }
+        return built.v->size() == cFetch ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cItems) override {
         tt::ScopedLock lk2(mu_);
@@ -3510,12 +3588,15 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         tt::SelfPin<MimeEnumMessagePartsImpl> self_pin(this);
         tt::BoxVec<tt::ComBox<tt::IUnknown>> batch;
         tt::BoxVec<tt::IUnknown *> out_ptrs;
-        if (!batch.v || !out_ptrs.v) return E_OUTOFMEMORY;
+        auto *rb = new (std::nothrow) MimeCursorRollback{ &mu_, &idx_, 0, 0 };
+        if (!batch.v || !out_ptrs.v || !rb) { delete rb; return E_OUTOFMEMORY; }
         bool oom = false;
+        size_t start = 0, take = 0, end = 0;
         {
             tt::SysvScopedLock lk2(mu_);
+            start = idx_;
             size_t avail = idx_ < items_.size() ? items_.size() - idx_ : 0;
-            size_t take = std::min<size_t>(cParts, avail);
+            take = std::min<size_t>(cParts, avail);
             if (take && (!tt::try_vec_grow(*batch.v, take) || !tt::try_vec_grow(*out_ptrs.v, take))) {
                 oom = true;
             } else {
@@ -3524,10 +3605,15 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
                     if (n) n->pin();
                     batch.v->emplace_back(n);
                 }
+                end = idx_;
             }
         }
-        if (oom) return E_OUTOFMEMORY;
+        if (oom) { delete rb; return E_OUTOFMEMORY; }
+        if (!take) { delete rb; return cParts == 0 ? S_OK : S_FALSE; }
+        rb->start = start;
+        rb->end = end;
         tt::CallRefs refs;
+        refs.hold(rb, MimeCursorRollback::rollback);
         for (size_t i = 0; i < batch.v->size(); i++) {
             tt::IUnknown *u = (*batch.v)[i].get();
             if (u) {
@@ -3538,11 +3624,22 @@ struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
         }
         tt::BoxVec<tt::ComBox<tt::IUnknown>>::drain(batch.v);
         ULONG fetched = (ULONG)out_ptrs.v->size();
-        if (pcFetched && !p4_poke_u32(pcFetched, fetched)) return E_INVALIDARG;
-        if (!out_ptrs.v->empty() && !tt_probe_poke_copy(prgpMessage, out_ptrs.v->data(), out_ptrs.v->size() * sizeof(tt::IUnknown *))) {
+        const size_t copy_bytes = out_ptrs.v->size() * sizeof(tt::IUnknown *);
+        bool ok = !pcFetched || p4_poke_u32(pcFetched, fetched);
+        bool wrote_out = false;
+        if (ok && copy_bytes) {
+            wrote_out = true;
+            ok = tt_poke_copy(prgpMessage, out_ptrs.v->data(), copy_bytes);
+        }
+        if (!ok) {
+            refs.give(rb);
+            MimeCursorRollback::rollback(rb);
+            if (wrote_out) tt_poke_zero_rollback(prgpMessage, copy_bytes);
             if (pcFetched) (void)p4_poke_u32(pcFetched, 0u);
             return E_INVALIDARG;
         }
+        refs.give(rb);
+        delete rb;
         for (tt::IUnknown *u : *out_ptrs.v) {
             if (u) refs.give(u);
         }

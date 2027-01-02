@@ -48,6 +48,7 @@
 #include "user.h"
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
 #include "util/peek_len.h"
 #include "util/com_slots.h"
 #include "util/box_vec.h"
@@ -149,10 +150,6 @@ template <class OutT, class ObjT> static inline __attribute__((always_inline)) H
     }
     return ok_hr;
 }
-[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
-static bool p2_poke_copy_done(void *dst, const void *src, size_t n, size_t *done) { return tt_poke_copy(dst, src, n, done); }
-[[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
-static bool p2_poke_zero(void *dst, size_t n) { return tt_poke_zero(dst, n); }
 [[gnu::noinline, gnu::noipa, gnu::used, gnu::section(".text")]]
 static bool p2_peek_wlen(const WCHAR *s, size_t *len) { return tt_peek_len(s, len); }
 
@@ -3815,58 +3812,87 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
             { tt::SysvScopedLock lk(mu_); p = pos_; }
             return p2_publish_com(ppEnum, new (std::nothrow) EnumRegWordAImpl(entries_, p));
         }
+        static void cotask_free_cb(void *p) { tt_CoTaskMemFree(p); }
+        struct CursorRollback {
+            pthread_mutex_t *mu;
+            size_t *pos;
+            size_t start;
+            size_t end;
+            static void rollback(void *p) {
+                auto *r = static_cast<CursorRollback *>(p);
+                if (!tt_unwind_ending) {
+                    tt::SysvScopedLock lk(*r->mu);
+                    if (*r->pos == r->end) *r->pos = r->start;
+                }
+                delete r;
+            }
+        };
         virtual HRESULT WINAPI Next(ULONG ulCount, REGISTERWORDA_ *rg, ULONG *pcFetched)
         {
             if (ulCount > 1 && !pcFetched) return E_INVALIDARG;
-            if (pcFetched) { if (!tt_probe_write_obj(pcFetched)) return E_POINTER; *pcFetched = 0; }
+            if (pcFetched && !p2_poke(pcFetched, (ULONG)0)) return E_POINTER;
             if (ulCount) {
                 size_t bytes = 0;
                 if (!rg || !tt::checked_mul((size_t)ulCount, sizeof(REGISTERWORDA_), &bytes) || !tt_mem_writable(rg, bytes))
                     return E_POINTER;
             }
-            size_t start = 0, take = 0;
-            pthread_mutex_lock(&mu_);
-            start = pos_;
-            size_t avail = pos_ < entries_.size() ? entries_.size() - pos_ : 0;
-            take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
-            pos_ += take;
-            pthread_mutex_unlock(&mu_);
-            std::vector<REGISTERWORDA_> out;
-            if (!tt::try_vec_grow(out, take)) {
-                pthread_mutex_lock(&mu_);
-                if (pos_ == start + take) pos_ = start;
-                pthread_mutex_unlock(&mu_);
-                return E_OUTOFMEMORY;
+            tt::SelfPin<tt::IUnknown> self_pin(this);
+            tt::BoxVec<REGISTERWORDA_> out;
+            tt::Box<std::pair<std::string, std::string>> tmp_strs;
+            auto *rb = new (std::nothrow) CursorRollback{ &mu_, &pos_, 0, 0 };
+            if (!out.v || !tmp_strs.p || !rb) { delete rb; return E_OUTOFMEMORY; }
+            bool oom = false;
+            size_t start = 0, take = 0, end = 0;
+            {
+                tt::SysvScopedLock lk(mu_);
+                start = pos_;
+                size_t avail = pos_ < entries_.size() ? entries_.size() - pos_ : 0;
+                take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
+                if (take && !tt::try_vec_grow(*out.v, take)) {
+                    oom = true;
+                } else {
+                    pos_ += take;
+                    end = pos_;
+                }
             }
+            if (oom) { delete rb; return E_OUTOFMEMORY; }
+            if (!take) { delete rb; return ulCount == 0 ? S_OK : S_FALSE; }
+            rb->start = start;
+            rb->end = end;
+            tt::CallRefs refs;
+            refs.hold(rb, CursorRollback::rollback);
             for (size_t i = 0; i < take; i++) {
                 const auto &e = entries_[start + i];
-                std::string r = tt_u16_to_acp(e.reading);
-                std::string w = tt_u16_to_acp(e.word);
-                char *pr = (char *)tt_CoTaskMemAlloc(r.size() + 1);
-                char *pw = (char *)tt_CoTaskMemAlloc(w.size() + 1);
-                if (!pr || !pw) {
-                    if (pr) tt_CoTaskMemFree(pr);
-                    if (pw) tt_CoTaskMemFree(pw);
-                    for (auto &x : out) { tt_CoTaskMemFree(x.lpReading); tt_CoTaskMemFree(x.lpWord); }
-                    pthread_mutex_lock(&mu_);
-                    if (pos_ == start + take) pos_ = start;
-                    pthread_mutex_unlock(&mu_);
-                    return E_OUTOFMEMORY;
-                }
-                memcpy(pr, r.c_str(), r.size() + 1);
-                memcpy(pw, w.c_str(), w.size() + 1);
-                out.push_back({ pr, pw });
+                tmp_strs->first = tt_u16_to_acp(e.reading);
+                tmp_strs->second = tt_u16_to_acp(e.word);
+                char *pr = (char *)tt_CoTaskMemAlloc(tmp_strs->first.size() + 1);
+                if (!pr) return E_OUTOFMEMORY;
+                refs.hold(pr, cotask_free_cb);
+                char *pw = (char *)tt_CoTaskMemAlloc(tmp_strs->second.size() + 1);
+                if (!pw) return E_OUTOFMEMORY;
+                refs.hold(pw, cotask_free_cb);
+                memcpy(pr, tmp_strs->first.c_str(), tmp_strs->first.size() + 1);
+                memcpy(pw, tmp_strs->second.c_str(), tmp_strs->second.size() + 1);
+                out.v->push_back({ pr, pw });
             }
-            if (!out.empty()) {
-                size_t done = 0;
-                if (!p2_poke_copy_done(rg, out.data(), out.size() * sizeof(REGISTERWORDA_), &done)) {
-                    if (done) p2_poke_zero(rg, done);
-                    for (auto &x : out) { tt_CoTaskMemFree(x.lpReading); tt_CoTaskMemFree(x.lpWord); }
-                    return E_POINTER;
-                }
+            ULONG got = (ULONG)out.v->size();
+            const size_t copy_bytes = out.v->size() * sizeof(REGISTERWORDA_);
+            bool ok = !pcFetched || p2_poke(pcFetched, got);
+            bool wrote_out = false;
+            if (ok && copy_bytes) {
+                wrote_out = true;
+                ok = tt_poke_copy(rg, out.v->data(), copy_bytes);
             }
-            ULONG got = (ULONG)out.size();
-            if (pcFetched) p2_poke(pcFetched, got);
+            if (!ok) {
+                refs.give(rb);
+                CursorRollback::rollback(rb);
+                if (wrote_out) tt_poke_zero_rollback(rg, copy_bytes);
+                if (pcFetched) (void)p2_poke(pcFetched, (ULONG)0);
+                return E_POINTER;
+            }
+            refs.give(rb);
+            delete rb;
+            for (const auto &x : *out.v) { refs.give(x.lpReading); refs.give(x.lpWord); }
             return got == ulCount ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Reset() { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -3907,53 +3933,66 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         virtual HRESULT WINAPI Next(ULONG ulCount, REGISTERWORDW_ *rg, ULONG *pcFetched)
         {
             if (ulCount > 1 && !pcFetched) return E_INVALIDARG;
-            if (pcFetched) { if (!tt_probe_write_obj(pcFetched)) return E_POINTER; *pcFetched = 0; }
+            if (pcFetched && !p2_poke(pcFetched, (ULONG)0)) return E_POINTER;
             if (ulCount) {
                 size_t bytes = 0;
                 if (!rg || !tt::checked_mul((size_t)ulCount, sizeof(REGISTERWORDW_), &bytes) || !tt_mem_writable(rg, bytes))
                     return E_POINTER;
             }
-            size_t start = 0, take = 0;
-            pthread_mutex_lock(&mu_);
-            start = pos_;
-            size_t avail = pos_ < entries_.size() ? entries_.size() - pos_ : 0;
-            take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
-            pos_ += take;
-            pthread_mutex_unlock(&mu_);
-            std::vector<REGISTERWORDW_> out;
-            if (!tt::try_vec_grow(out, take)) {
-                pthread_mutex_lock(&mu_);
-                if (pos_ == start + take) pos_ = start;
-                pthread_mutex_unlock(&mu_);
-                return E_OUTOFMEMORY;
+            tt::SelfPin<tt::IUnknown> self_pin(this);
+            tt::BoxVec<REGISTERWORDW_> out;
+            auto *rb = new (std::nothrow) EnumRegWordAImpl::CursorRollback{ &mu_, &pos_, 0, 0 };
+            if (!out.v || !rb) { delete rb; return E_OUTOFMEMORY; }
+            bool oom = false;
+            size_t start = 0, take = 0, end = 0;
+            {
+                tt::SysvScopedLock lk(mu_);
+                start = pos_;
+                size_t avail = pos_ < entries_.size() ? entries_.size() - pos_ : 0;
+                take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
+                if (take && !tt::try_vec_grow(*out.v, take)) {
+                    oom = true;
+                } else {
+                    pos_ += take;
+                    end = pos_;
+                }
             }
+            if (oom) { delete rb; return E_OUTOFMEMORY; }
+            if (!take) { delete rb; return ulCount == 0 ? S_OK : S_FALSE; }
+            rb->start = start;
+            rb->end = end;
+            tt::CallRefs refs;
+            refs.hold(rb, EnumRegWordAImpl::CursorRollback::rollback);
             for (size_t i = 0; i < take; i++) {
                 const auto &e = entries_[start + i];
                 WCHAR *pr = (WCHAR *)tt_CoTaskMemAlloc((e.reading.size() + 1) * sizeof(WCHAR));
+                if (!pr) return E_OUTOFMEMORY;
+                refs.hold(pr, EnumRegWordAImpl::cotask_free_cb);
                 WCHAR *pw = (WCHAR *)tt_CoTaskMemAlloc((e.word.size() + 1) * sizeof(WCHAR));
-                if (!pr || !pw) {
-                    if (pr) tt_CoTaskMemFree(pr);
-                    if (pw) tt_CoTaskMemFree(pw);
-                    for (auto &x : out) { tt_CoTaskMemFree(x.lpReading); tt_CoTaskMemFree(x.lpWord); }
-                    pthread_mutex_lock(&mu_);
-                    if (pos_ == start + take) pos_ = start;
-                    pthread_mutex_unlock(&mu_);
-                    return E_OUTOFMEMORY;
-                }
+                if (!pw) return E_OUTOFMEMORY;
+                refs.hold(pw, EnumRegWordAImpl::cotask_free_cb);
                 memcpy(pr, e.reading.c_str(), (e.reading.size() + 1) * sizeof(WCHAR));
                 memcpy(pw, e.word.c_str(), (e.word.size() + 1) * sizeof(WCHAR));
-                out.push_back({ pr, pw });
+                out.v->push_back({ pr, pw });
             }
-            if (!out.empty()) {
-                size_t done = 0;
-                if (!p2_poke_copy_done(rg, out.data(), out.size() * sizeof(REGISTERWORDW_), &done)) {
-                    if (done) p2_poke_zero(rg, done);
-                    for (auto &x : out) { tt_CoTaskMemFree(x.lpReading); tt_CoTaskMemFree(x.lpWord); }
-                    return E_POINTER;
-                }
+            ULONG got = (ULONG)out.v->size();
+            const size_t copy_bytes = out.v->size() * sizeof(REGISTERWORDW_);
+            bool ok = !pcFetched || p2_poke(pcFetched, got);
+            bool wrote_out = false;
+            if (ok && copy_bytes) {
+                wrote_out = true;
+                ok = tt_poke_copy(rg, out.v->data(), copy_bytes);
             }
-            ULONG got = (ULONG)out.size();
-            if (pcFetched) p2_poke(pcFetched, got);
+            if (!ok) {
+                refs.give(rb);
+                EnumRegWordAImpl::CursorRollback::rollback(rb);
+                if (wrote_out) tt_poke_zero_rollback(rg, copy_bytes);
+                if (pcFetched) (void)p2_poke(pcFetched, (ULONG)0);
+                return E_POINTER;
+            }
+            refs.give(rb);
+            delete rb;
+            for (const auto &x : *out.v) { refs.give(x.lpReading); refs.give(x.lpWord); }
             return got == ulCount ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Reset() { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -3993,22 +4032,38 @@ class ActiveIMMAppImpl final : public IActiveIMMApp_ {
         virtual HRESULT WINAPI Next(ULONG ulCount, HIMC_ *rg, ULONG *pcFetched)
         {
             if (ulCount > 1 && !pcFetched) return E_INVALIDARG;
-            if (pcFetched) { if (!tt_probe_write_obj(pcFetched)) return E_POINTER; *pcFetched = 0; }
+            if (pcFetched && !p2_poke(pcFetched, (ULONG)0)) return E_POINTER;
             if (ulCount) {
                 size_t bytes = 0;
                 if (!rg || !tt::checked_mul((size_t)ulCount, sizeof(HIMC_), &bytes) || !tt_mem_writable(rg, bytes))
                     return E_POINTER;
             }
-            size_t start = 0, take = 0;
-            pthread_mutex_lock(&mu_);
-            start = pos_;
-            size_t avail = pos_ < handles_.size() ? handles_.size() - pos_ : 0;
-            take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
-            pos_ += take;
-            pthread_mutex_unlock(&mu_);
-            if (take && !tt_probe_poke_copy(rg, handles_.data() + start, take * sizeof(HIMC_))) return E_POINTER;
+            size_t start = 0, take = 0, end = 0;
+            {
+                tt::SysvScopedLock lk(mu_);
+                start = pos_;
+                size_t avail = pos_ < handles_.size() ? handles_.size() - pos_ : 0;
+                take = (size_t)ulCount < avail ? (size_t)ulCount : avail;
+                pos_ += take;
+                end = pos_;
+            }
             ULONG got = (ULONG)take;
-            if (pcFetched) p2_poke(pcFetched, got);
+            const size_t copy_bytes = take * sizeof(HIMC_);
+            bool ok = !pcFetched || p2_poke(pcFetched, got);
+            bool wrote_out = false;
+            if (ok && copy_bytes) {
+                wrote_out = true;
+                ok = tt_poke_copy(rg, handles_.data() + start, copy_bytes);
+            }
+            if (!ok) {
+                if (take) {
+                    tt::SysvScopedLock lk(mu_);
+                    if (pos_ == end) pos_ = start;
+                }
+                if (wrote_out) tt_poke_zero_rollback(rg, copy_bytes);
+                if (pcFetched) (void)p2_poke(pcFetched, (ULONG)0);
+                return E_POINTER;
+            }
             return got == ulCount ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Reset() { pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -5279,10 +5334,9 @@ class ACLMultiImpl final : public IACList_ {
         HRESULT WINAPI Next(ULONG celt, WCHAR **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched && !tt_probe_write_obj(pceltFetched)) return E_POINTER;
+            if (pceltFetched && !p2_poke(pceltFetched, (ULONG)0)) return E_POINTER;
             if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, sizeof(WCHAR *))))
                 return E_POINTER;
-            if (pceltFetched) *pceltFetched = 0;
             if (celt == 0) return S_OK;
             tt::SelfPin<tt::IUnknown> self_pin(owner_);
 
@@ -5318,9 +5372,13 @@ class ACLMultiImpl final : public IACList_ {
                 }
                 if (shr >= 0 && sub_got >= 1) {
                     WCHAR *res = static_cast<WCHAR *>(item_g.ptr);
-                    if (!p2_poke(rgelt, res)) return E_POINTER;
+                    bool ok = !pceltFetched || p2_poke(pceltFetched, (ULONG)1);
+                    if (ok) ok = p2_poke(rgelt, res);
+                    if (!ok) {
+                        if (pceltFetched) (void)p2_poke(pceltFetched, (ULONG)0);
+                        return E_POINTER;
+                    }
                     item_g.release();
-                    if (pceltFetched) p2_poke(pceltFetched, (ULONG)1);
                     return S_OK;
                 }
 
@@ -5485,13 +5543,12 @@ class ACListISFImpl final : public IACList2_ {
         HRESULT WINAPI Next(ULONG celt, WCHAR **rgelt, ULONG *pceltFetched) override
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched && !tt_probe_write_obj(pceltFetched)) return E_POINTER;
+            if (pceltFetched && !p2_poke(pceltFetched, (ULONG)0)) return E_POINTER;
             if (celt > 0) {
                 size_t bytes = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(WCHAR *), &bytes) || !tt_mem_writable(rgelt, bytes))
                     return E_POINTER;
             }
-            if (pceltFetched) *pceltFetched = 0;
             return celt == 0 ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override { return celt == 0 ? S_OK : S_FALSE; }
@@ -6037,50 +6094,83 @@ public:
         virtual HRESULT WINAPI Next(ULONG celt, IShellItem_ **rgelt, ULONG *pceltFetched)
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
-            if (pceltFetched) { if (!tt_probe_write_obj(pceltFetched)) return E_POINTER; *pceltFetched = 0; }
+            if (pceltFetched && !p2_poke(pceltFetched, (ULONG)0)) return E_POINTER;
             if (celt) {
                 size_t bytes = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(IShellItem_ *), &bytes) || !tt_mem_writable(rgelt, bytes))
                     return E_POINTER;
             }
             tt::SelfPin<tt::IUnknown> self_pin(this);
-            size_t start = 0, take = 0;
-            pthread_mutex_lock(&mu_);
-            start = pos_;
-            size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
-            take = (size_t)celt < avail ? (size_t)celt : avail;
-            pos_ += take;
-            pthread_mutex_unlock(&mu_);
-            tt::CallRefs refs;
-            auto *out = new (std::nothrow) std::vector<IShellItem_ *>();
-            if (!out) {
-                pthread_mutex_lock(&mu_);
-                if (pos_ == start + take) pos_ = start;
-                pthread_mutex_unlock(&mu_);
-                return E_OUTOFMEMORY;
+            struct RollbackVec {
+                pthread_mutex_t *mu;
+                size_t *pos;
+                size_t start;
+                size_t end;
+                bool armed;
+                std::vector<IShellItem_ *> v;
+                static void cleanup(void *p) {
+                    auto *r = static_cast<RollbackVec *>(p);
+                    if (r->armed && !tt_unwind_ending) {
+                        tt::SysvScopedLock lk(*r->mu);
+                        if (*r->pos == r->end) *r->pos = r->start;
+                    }
+                    delete r;
+                }
+            };
+            auto *out = new (std::nothrow) RollbackVec{ &mu_, &pos_, 0, 0, false, {} };
+            if (!out) return E_OUTOFMEMORY;
+            tt::UnwindUndo out_undo(out, RollbackVec::cleanup);
+            size_t start = 0, take = 0, end = 0;
+            {
+                tt::SysvScopedLock lk(mu_);
+                start = pos_;
+                size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
+                take = (size_t)celt < avail ? (size_t)celt : avail;
+                if (take && !tt::try_vec_grow(out->v, take)) {
+                    lk.unlock();
+                    out_undo.end();
+                    delete out;
+                    return E_OUTOFMEMORY;
+                }
+                pos_ += take;
+                end = pos_;
             }
-            tt::UnwindUndo out_undo(out, [](void *p) { delete static_cast<std::vector<IShellItem_ *> *>(p); });
-            out->reserve(take);
+            if (take) {
+                out->start = start;
+                out->end = end;
+                out->armed = true;
+            }
+            tt::CallRefs refs;
             for (size_t i = 0; i < take; i++) {
                 IShellItem_ *it = items_[start + i];
                 if (it && guest_com_ok(it, 3)) {
                     guest_addref(it);
                     refs.hold(it, guest_release_cb);
-                    out->push_back(it);
+                    out->v.push_back(it);
                 }
             }
-            ULONG n = (ULONG)out->size();
-            bool ok = true;
-            size_t done = 0;
-            if (n > 0) ok = p2_poke_copy_done(rgelt, out->data(), (size_t)n * sizeof(IShellItem_ *), &done);
-            if (ok && pceltFetched && !p2_poke(pceltFetched, n)) ok = false;
+            ULONG n = (ULONG)out->v.size();
+            const size_t copy_bytes = (size_t)n * sizeof(IShellItem_ *);
+            bool ok = !pceltFetched || p2_poke(pceltFetched, n);
+            bool wrote_out = false;
+            if (ok && copy_bytes) {
+                wrote_out = true;
+                ok = tt_poke_copy(rgelt, out->v.data(), copy_bytes);
+            }
             if (!ok) {
-                if (done) p2_poke_zero(rgelt, done);
+                if (out->armed) {
+                    out->armed = false;
+                    tt::SysvScopedLock lk(mu_);
+                    if (pos_ == end) pos_ = start;
+                }
+                if (wrote_out) tt_poke_zero_rollback(rgelt, copy_bytes);
+                if (pceltFetched) (void)p2_poke(pceltFetched, (ULONG)0);
                 out_undo.end();
                 delete out;
                 return E_POINTER;
             }
-            for (IShellItem_ *it : *out) refs.give(it);
+            out->armed = false;
+            for (IShellItem_ *it : out->v) refs.give(it);
             out_undo.end();
             delete out;
             return n == celt ? S_OK : S_FALSE;
@@ -8909,10 +8999,9 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
                 ok = tt_poke_copy(rgelt, staged.v->data(), copy_bytes);
             }
             if (!ok) {
-                if (poked_out) {
-                    size_t wiped = 0;
-                    tt_poke_zero(rgelt, copy_bytes, &wiped);
-                }
+                refs.give(rb);
+                CursorRollback::rollback(rb);
+                if (poked_out) tt_poke_zero_rollback(rgelt, copy_bytes);
                 if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
                 return E_POINTER;
             }
@@ -9030,10 +9119,9 @@ class ObjectCollectionImpl final : public IObjectCollection_ {
                 ok = tt_poke_copy(rgelt, staged.v->data(), copy_bytes);
             }
             if (!ok) {
-                if (poked_out) {
-                    size_t wiped = 0;
-                    tt_poke_zero(rgelt, copy_bytes, &wiped);
-                }
+                refs.give(rb);
+                CursorRollback::rollback(rb);
+                if (poked_out) tt_poke_zero_rollback(rgelt, copy_bytes);
                 if (pceltFetched) tt_poke_copy(pceltFetched, &zero, sizeof(zero));
                 return E_POINTER;
             }
@@ -10796,7 +10884,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             virtual HRESULT WINAPI Next(ULONG celt, void **rg, ULONG *fetched)
             {
                 if (celt > 1 && !fetched) return E_INVALIDARG;
-                if (fetched) { if (!tt_probe_write_obj(fetched)) return E_POINTER; *fetched = 0; }
+                if (fetched && !p2_poke(fetched, (ULONG)0)) return E_POINTER;
                 size_t bytes = 0;
                 if (celt && (!rg || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rg, bytes))) return E_POINTER;
                 return celt == 0 ? S_OK : S_FALSE;
@@ -14965,33 +15053,36 @@ public:
         virtual HRESULT WINAPI Next(ULONG celt, VARIANT *rgvar, ULONG *fetched)
         {
             if (celt > 1 && !fetched) return E_INVALIDARG;
-            if (fetched) { if (!tt_probe_write_obj(fetched)) return E_POINTER; *fetched = 0; }
+            if (fetched && !p2_poke(fetched, (ULONG)0)) return E_POINTER;
             if (celt) {
                 size_t bytes = 0;
                 if (!rgvar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgvar, bytes))
                     return E_POINTER;
             }
-            size_t start = 0, take = 0;
-            pthread_mutex_lock(&mu_);
-            start = pos_;
-            size_t avail = pos_ < verbs_.size() ? verbs_.size() - pos_ : 0;
-            take = (size_t)celt < avail ? (size_t)celt : avail;
-            pos_ += take;
-            pthread_mutex_unlock(&mu_);
+            size_t start = 0, take = 0, end = 0;
+            {
+                tt::SysvScopedLock lk(mu_);
+                start = pos_;
+                size_t avail = pos_ < verbs_.size() ? verbs_.size() - pos_ : 0;
+                take = (size_t)celt < avail ? (size_t)celt : avail;
+                pos_ += take;
+                end = pos_;
+            }
+            auto rollback_pos = [&]() {
+                if (!take) return;
+                tt::SysvScopedLock lk(mu_);
+                if (pos_ == end) pos_ = start;
+            };
             std::vector<VARIANT> out;
-            if (!tt::try_vec_grow(out, take)) {
-                pthread_mutex_lock(&mu_);
-                if (pos_ == start + take) pos_ = start;
-                pthread_mutex_unlock(&mu_);
+            if (take && !tt::try_vec_grow(out, take)) {
+                rollback_pos();
                 return E_OUTOFMEMORY;
             }
             for (size_t i = 0; i < take; i++) {
                 auto *vb = new (std::nothrow) ShellVerbImpl(verbs_[start + i]);
                 if (!vb) {
                     for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
-                    pthread_mutex_lock(&mu_);
-                    if (pos_ == start + take) pos_ = start;
-                    pthread_mutex_unlock(&mu_);
+                    rollback_pos();
                     return E_OUTOFMEMORY;
                 }
                 VARIANT v;
@@ -15000,16 +15091,21 @@ public:
                 v.pdispVal = vb;
                 out.push_back(v);
             }
-            if (!out.empty()) {
-                size_t done = 0;
-                if (!p2_poke_copy_done(rgvar, out.data(), out.size() * sizeof(VARIANT), &done)) {
-                    if (done) p2_poke_zero(rgvar, done);
-                    for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
-                    return E_POINTER;
-                }
-            }
             ULONG n = (ULONG)out.size();
-            if (fetched) p2_poke(fetched, n);
+            const size_t copy_bytes = out.size() * sizeof(VARIANT);
+            bool ok = !fetched || p2_poke(fetched, n);
+            bool wrote_out = false;
+            if (ok && copy_bytes) {
+                wrote_out = true;
+                ok = tt_poke_copy(rgvar, out.data(), copy_bytes);
+            }
+            if (!ok) {
+                rollback_pos();
+                if (wrote_out) tt_poke_zero_rollback(rgvar, copy_bytes);
+                if (fetched) (void)p2_poke(fetched, (ULONG)0);
+                for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
+                return E_POINTER;
+            }
             return n == celt ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Skip(ULONG celt)
@@ -15193,14 +15289,14 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) TT_COM_DELETE_THIS(); return (ULONG)r; }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched) override
         {
-            if (pFetched) { if (!tt_probe_write_obj(pFetched)) return E_POINTER; *pFetched = 0; }
+            if (pFetched && !p2_poke(pFetched, (ULONG)0)) return E_POINTER;
             if (celt > 1 && !pFetched) return E_INVALIDARG;
             if (celt > 0) {
                 size_t bytes = 0;
                 if (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
                     return E_POINTER;
             }
-            size_t start = 0, take = 0;
+            size_t start = 0, take = 0, end = 0;
             std::vector<Entry> batch;
             {
                 tt::SysvScopedLock elk(mu_);
@@ -15215,11 +15311,16 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
                                  owner_->entries_.begin() + (ptrdiff_t)(start + take));
                 }
                 pos_ += take;
+                end = pos_;
             }
+            auto rollback_pos = [&]() {
+                if (!take) return;
+                tt::SysvScopedLock elk(mu_);
+                if (pos_ == end) pos_ = start;
+            };
             std::vector<VARIANT> out;
             if (take > 0 && !tt::try_vec_grow(out, take)) {
-                tt::SysvScopedLock elk(mu_);
-                if (pos_ == start + take) pos_ = start;
+                rollback_pos();
                 return E_OUTOFMEMORY;
             }
             for (size_t i = 0; i < batch.size(); i++) {
@@ -15227,9 +15328,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
                 auto *item = new (std::nothrow) ShellFolderItemImpl(owner_->parent_, e.path, e.name, e.is_dir);
                 if (!item) {
                     for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
-                    pthread_mutex_lock(&mu_);
-                    if (pos_ == start + take) pos_ = start;
-                    pthread_mutex_unlock(&mu_);
+                    rollback_pos();
                     return E_OUTOFMEMORY;
                 }
                 VARIANT v;
@@ -15238,16 +15337,21 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
                 v.pdispVal = item;
                 out.push_back(v);
             }
-            if (!out.empty()) {
-                size_t done = 0;
-                if (!p2_poke_copy_done(rgVar, out.data(), out.size() * sizeof(VARIANT), &done)) {
-                    if (done) p2_poke_zero(rgVar, done);
-                    for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
-                    return E_POINTER;
-                }
-            }
             ULONG got = (ULONG)out.size();
-            if (pFetched) p2_poke(pFetched, got);
+            const size_t copy_bytes = out.size() * sizeof(VARIANT);
+            bool ok = !pFetched || p2_poke(pFetched, got);
+            bool wrote_out = false;
+            if (ok && copy_bytes) {
+                wrote_out = true;
+                ok = tt_poke_copy(rgVar, out.data(), copy_bytes);
+            }
+            if (!ok) {
+                rollback_pos();
+                if (wrote_out) tt_poke_zero_rollback(rgVar, copy_bytes);
+                if (pFetched) (void)p2_poke(pFetched, (ULONG)0);
+                for (auto &v : out) if (v.pdispVal) v.pdispVal->Release();
+                return E_POINTER;
+            }
             return got == celt ? S_OK : S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
@@ -16562,7 +16666,7 @@ public:
         virtual HRESULT WINAPI Next(ULONG celt, void *, ULONG *fetched)
         {
             if (celt > 1 && !fetched) return E_INVALIDARG;
-            if (fetched) { if (!tt_probe_write_obj(fetched)) return E_POINTER; *fetched = 0; }
+            if (fetched && !p2_poke(fetched, (ULONG)0)) return E_POINTER;
             return celt == 0 ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Skip(ULONG celt) { return celt == 0 ? S_OK : S_FALSE; }

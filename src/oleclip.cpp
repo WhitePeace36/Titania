@@ -27,11 +27,14 @@
 #include "util/com_box.h"
 #include "util/com_slots.h"
 #include "util/guest_copy.h"
+#include "util/poke_rollback.h"
+#include "util/com_publish.h"
 #include "util/istream_read.h"
 #include "util/k32_alloc.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/sysv_lock.h"
+#include <atomic>
 #include <new>
 #include <vector>
 #include <string.h>
@@ -471,7 +474,8 @@ HWND owner_window()
 
 /* ---- the data object OleGetClipboard returns: the clipboard's current contents ---- */
 class FormatList final : public tt::Com<FormatList, IEnumFORMATETC_> {
-    std::vector<FORMATETC_> f_; size_t pos_ = 0;
+    std::vector<FORMATETC_> f_;
+    std::atomic<size_t> pos_{0};
 public:
     explicit FormatList(std::vector<FORMATETC_> f) : f_(std::move(f)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFORMATETC_ }); }
@@ -480,22 +484,52 @@ public:
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         if (n && !tt_probe_write_array(out, n, sizeof(FORMATETC_))) return E_POINTER;
         if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
-        ULONG k = 0;
-        for (; k < n && pos_ < f_.size(); k++, pos_++) {
-            if (!tt_poke_copy(&out[k], &f_[pos_], sizeof(FORMATETC_))) return E_POINTER;
+        if (fetched && !tt::com_poke_u32_ms(fetched, 0u)) return E_POINTER;
+        size_t start = pos_.load(std::memory_order_acquire), take = 0, end = 0;
+        for (;;) {
+            size_t avail = start < f_.size() ? f_.size() - start : 0;
+            take = (size_t)n < avail ? (size_t)n : avail;
+            end = start + take;
+            if (!take || pos_.compare_exchange_weak(start, end, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
         }
-        if (fetched && !tt_poke(fetched, k)) return E_POINTER;
-        return k == n ? S_OK : S_FALSE;
+        if (!take) return n == 0 ? S_OK : S_FALSE;
+        ULONG got = (ULONG)take;
+        const size_t copy_bytes = take * sizeof(FORMATETC_);
+        bool ok = !fetched || tt::com_poke_u32_ms(fetched, got);
+        bool wrote_out = false;
+        if (ok) {
+            wrote_out = true;
+            ok = tt_poke_copy(out, f_.data() + start, copy_bytes);
+        }
+        if (!ok) {
+            size_t expected = end;
+            pos_.compare_exchange_strong(expected, start, std::memory_order_acq_rel, std::memory_order_relaxed);
+            if (wrote_out) tt_poke_zero_rollback(out, copy_bytes);
+            if (fetched) (void)tt::com_poke_u32_ms(fetched, 0u);
+            return E_POINTER;
+        }
+        return got == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        size_t cur = pos_.load(std::memory_order_acquire);
+        for (;;) {
+            size_t rem = cur < f_.size() ? f_.size() - cur : 0;
+            bool ok = (size_t)n <= rem;
+            size_t next = ok ? cur + (size_t)n : f_.size();
+            if (pos_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                return ok ? S_OK : S_FALSE;
+        }
+    }
+    HRESULT WINAPI Reset() override { pos_.store(0, std::memory_order_release); return S_OK; }
     HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override
     {
         if (!out) return E_INVALIDARG;
         if (!tt_mem_writable(out, sizeof(*out)) || !tt_poke(out, (IEnumFORMATETC_ *)nullptr)) return E_POINTER;
         FormatList *e = new (std::nothrow) FormatList(f_);
         if (!e) return E_OUTOFMEMORY;
-        e->pos_ = pos_;
+        e->pos_.store(pos_.load(std::memory_order_acquire), std::memory_order_relaxed);
         if (!tt_poke(out, static_cast<IEnumFORMATETC_ *>(e))) { e->Release(); return E_POINTER; }
         return S_OK;
     }

@@ -17,6 +17,8 @@
 #include <string.h>
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
+#include "util/poke_rollback.h"
+#include "util/com_publish.h"
 #include "util/box_vec.h"
 #include "util/call_refs.h"
 #include "util/com_box.h"
@@ -912,7 +914,7 @@ static inline HRESULT hnet_poke_new(I **out, T *obj)
 class DispatchEnum final : public tt::Com<DispatchEnum, IEnumVARIANT> {
     LONG own_refs_ = 1;
     std::vector<IDispatch *> items_;
-    size_t pos_ = 0;
+    std::atomic<size_t> pos_{0};
     [[gnu::noinline, gnu::cold]] static void destroy(void *p)
     {
         auto *self = static_cast<DispatchEnum *>(p);
@@ -949,28 +951,65 @@ public:
         if (celt > 0 && !tt_probe_write_array(rgVar, celt, sizeof(*rgVar))) return E_POINTER;
         if (fetched && !tt_probe_write_obj(fetched)) return E_POINTER;
         if (celt != 1 && !fetched) return E_INVALIDARG;
-        ULONG k = 0;
-        for (; k < celt && pos_ < items_.size(); k++, pos_++) {
-            tt_VariantInit(&rgVar[k]);
-            rgVar[k].vt = VT_DISPATCH;
-            rgVar[k].pdispVal = items_[pos_];
-            items_[pos_]->AddRef();
+        if (fetched && !tt::com_poke_u32_ms(fetched, 0u)) return E_POINTER;
+        size_t start = pos_.load(std::memory_order_acquire), take = 0, end = 0;
+        for (;;) {
+            size_t avail = start < items_.size() ? items_.size() - start : 0;
+            take = (size_t)celt < avail ? (size_t)celt : avail;
+            end = start + take;
+            if (!take || pos_.compare_exchange_weak(start, end, std::memory_order_acq_rel, std::memory_order_acquire))
+                break;
         }
-        if (fetched) *fetched = k;
-        return k == celt ? S_OK : S_FALSE;
+        if (!take) return celt == 0 ? S_OK : S_FALSE;
+        auto rollback_pos = [&]() {
+            size_t expected = end;
+            pos_.compare_exchange_strong(expected, start, std::memory_order_acq_rel, std::memory_order_relaxed);
+        };
+        std::vector<VARIANT> staged;
+        if (!tt::try_vec_grow(staged, take)) {
+            rollback_pos();
+            return E_OUTOFMEMORY;
+        }
+        for (size_t k = 0; k < take; k++) {
+            VARIANT v{};
+            v.vt = VT_DISPATCH;
+            v.pdispVal = items_[start + k];
+            items_[start + k]->AddRef();
+            staged.push_back(v);
+        }
+        ULONG got = (ULONG)take;
+        const size_t copy_bytes = take * sizeof(VARIANT);
+        bool ok = !fetched || tt::com_poke_u32_ms(fetched, got);
+        bool wrote_out = false;
+        if (ok) {
+            wrote_out = true;
+            ok = tt_poke_copy(rgVar, staged.data(), copy_bytes);
+        }
+        if (!ok) {
+            rollback_pos();
+            if (wrote_out) tt_poke_zero_rollback(rgVar, copy_bytes);
+            if (fetched) (void)tt::com_poke_u32_ms(fetched, 0u);
+            for (const auto &v : staged) if (v.pdispVal) tt::com_release_safe(v.pdispVal);
+            return E_POINTER;
+        }
+        return got == celt ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        size_t rem = items_.size() - pos_;
-        if ((size_t)celt <= rem) { pos_ += celt; return S_OK; }
-        pos_ = items_.size();
-        return S_FALSE;
+        size_t cur = pos_.load(std::memory_order_acquire);
+        for (;;) {
+            size_t rem = cur < items_.size() ? items_.size() - cur : 0;
+            bool ok = (size_t)celt <= rem;
+            size_t next = ok ? cur + (size_t)celt : items_.size();
+            if (pos_.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire))
+                return ok ? S_OK : S_FALSE;
+        }
     }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Reset() override { pos_.store(0, std::memory_order_release); return S_OK; }
     HRESULT WINAPI Clone(IEnumVARIANT **out) override
     {
         if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
-        return hnet_poke_new(out, new (std::nothrow) DispatchEnum(items_, pos_));
+        return hnet_poke_new(out, new (std::nothrow) DispatchEnum(items_, pos_.load(std::memory_order_acquire)));
     }
 };
 

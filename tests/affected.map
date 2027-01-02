@@ -31752,3 +31752,9 @@ src/misc.cpp                           ^test_h91_p0_av2_1440\b
 src/file_path.cpp                      ^test_h91_p0_av2_1440\b
 src/gdiplus_draw.cpp                   ^test_h91_p0_av2_1440\b
 tests/test_h91_p0_av2_1440.c           ^test_h91_p0_av2_1440\b
+# test_h91_p0_av3_1440: Bug Hunt 91 P0 H91-AV-03 (items 2-5) + P1 H91-AV-04 (items 7-8)
+src/p4_satellites.cpp                  ^test_h91_p0_av3_1440\b
+src/hnetcfg.cpp                        ^test_h91_p0_av3_1440\b
+src/oleclip.cpp                        ^test_h91_p0_av3_1440\b
+src/p2_launcher_ui_classes.cpp         ^test_h91_p0_av3_1440\b
+tests/test_h91_p0_av3_1440.c           ^test_h91_p0_av3_1440\b
