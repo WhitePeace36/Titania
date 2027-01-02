@@ -428,9 +428,9 @@ static inline void drain_vec_ev(V &v)
 }
 
 static void reg_html_ev(const void *p) { tt::SysvScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_html_ev_objs)) g_html_ev_objs.insert(p); }
-static void unreg_html_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_html_ev_objs.erase(p); }
+[[gnu::noinline]] static void unreg_html_ev(const void *p) { tt::SysvScopedLock l(g_ev_reg_mu); g_html_ev_objs.erase(p); }
 static void reg_dom_ev(const void *p) { tt::SysvScopedLock l(g_ev_reg_mu); if (tt::try_hash_insert_probe(g_dom_ev_objs)) g_dom_ev_objs.insert(p); }
-static void unreg_dom_ev(const void *p) { tt::ScopedLock l(g_ev_reg_mu); g_dom_ev_objs.erase(p); }
+[[gnu::noinline]] static void unreg_dom_ev(const void *p) { tt::SysvScopedLock l(g_ev_reg_mu); g_dom_ev_objs.erase(p); }
 
 static HRESULT qi_com_box(tt::IUnknown *raw, const GUID &iid, void **ppv)
 {

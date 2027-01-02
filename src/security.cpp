@@ -576,7 +576,6 @@ WINAPI __attribute__((no_stack_protector)) token *process_token(void)
     return t;
 }
 }
-void tt_token_of_user(HANDLE h) { TokRef t(h); if (t) { tt::SysvScopedLock l(t->lock); token_of_user(t.t); } }   /* session.cpp, schannel.cpp */
 /* the process token made before the program's elevation or session 0 was known follows it (tt_token_main_image, tt_session0_enter) */
 void tt_token_refresh_elevation(void)
 {
@@ -594,14 +593,20 @@ namespace tt_sec {
 /* the thread's impersonation token: imp_token is a token* with a reference, swapped under imp_lock
  * so that another thread reading it (OpenThreadToken) never sees a freed one */
 pthread_mutex_t imp_lock = PTHREAD_MUTEX_INITIALIZER;
-WINAPI __attribute__((no_stack_protector)) token *thread_token(tt_thread *t)   /* + a reference, or NULL */
+template <class LockT>
+static inline __attribute__((always_inline)) token *thread_token_t(tt_thread *t)
 {
     if (!t || !__atomic_load_n(&t->imp_token, __ATOMIC_ACQUIRE)) return nullptr;
     if (tt_as_process && t == tt_current()) return nullptr;   /* util/as_process.h */
-    tt::ScopedLock l(imp_lock);
+    LockT l(imp_lock);
     token *k = (token *)t->imp_token;
     if (k) token_ref(k);
     return k;
+}
+static inline token *thread_token_sysv(tt_thread *t) { return thread_token_t<tt::SysvScopedLock>(t); }
+WINAPI __attribute__((no_stack_protector)) token *thread_token(tt_thread *t)   /* + a reference, or NULL */
+{
+    return thread_token_t<tt::ScopedLock>(t);
 }
 } // namespace tt_sec
 uint64_t tt_impersonation_serial(void)
@@ -614,12 +619,13 @@ uint64_t tt_impersonation_serial(void)
     return k ? __atomic_load_n(&k->serial, __ATOMIC_ACQUIRE) : 0;
 }
 namespace tt_sec {
-void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's reference to k */
+template <class LockT>
+static inline __attribute__((always_inline)) void set_thread_token_t(tt_thread *t, token *k)
 {
     if (!t) { token_unref(k); return; }
     token *old;
     {
-        tt::ScopedLock l(imp_lock);
+        LockT l(imp_lock);
         old = (token *)t->imp_token;
         if (k) tt_sec_limited = true;   /* an impersonating thread: its token decides (checks on for good) */
         /* a thread that has ended keeps no token (bug: SetThreadToken parked a reference on it for good) */
@@ -627,6 +633,10 @@ void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's refer
         __atomic_store_n(&t->imp_token, (void *)k, __ATOMIC_RELEASE);
     }
     token_unref(old);
+}
+void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's reference to k */
+{
+    set_thread_token_t<tt::SysvScopedLock>(t, k);
 }
 
 void token_destroy(void *p) { token_unref((token *)p); }
@@ -673,13 +683,14 @@ HANDLE token_handle(token *t, DWORD access, tt::Ref *hold_out) { return token_ha
 /* the token a handle names (+ a reference); -4 GetCurrentProcessToken, -5 GetCurrentThreadToken,
  * -6 GetCurrentThreadEffectiveToken (the thread's token, else the process's). `need`: the rights the
  * call needs (ERROR_ACCESS_DENIED without them; pseudo handles have all). NULL with the error. */
-WINAPI __attribute__((no_stack_protector)) token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
+template <class LockT>
+static inline __attribute__((always_inline)) token *token_of_t(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out = nullptr)
 {
     *err = 0;
     if (granted_out) *granted_out = 0;
     if (h == (HANDLE)(LONG_PTR)-4) { if (granted_out) *granted_out = 0xF01FFu; token *t = process_token(); token_ref(t); return t; }
     if (h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6) {
-        token *t = thread_token(tt_thread_has_teb() ? tt_current() : nullptr);
+        token *t = thread_token_t<LockT>(tt_thread_has_teb() ? tt_current() : nullptr);
         if (!t && h == (HANDLE)(LONG_PTR)-6) { t = process_token(); token_ref(t); }
         if (!t) *err = ERROR_NO_TOKEN;
         else if (granted_out) *granted_out = 0xF01FFu;
@@ -694,7 +705,24 @@ WINAPI __attribute__((no_stack_protector)) token *token_of(HANDLE h, DWORD need,
     token_ref(t);
     return t;
 }
-DWORD token_kind(HANDLE h) { TokRef t(h); return t ? t->kind : 0; }
+static inline token *token_of_sysv(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out = nullptr)
+{
+    return token_of_t<tt::SysvScopedLock>(h, need, err, granted_out);
+}
+struct SysvTokRef {
+    DWORD err = 0, granted = 0;
+    token *t;
+    SysvTokRef(HANDLE h, DWORD need = 0) : t(token_of_sysv(h, need, &err, &granted)) {}
+    ~SysvTokRef() { token_unref(t); }
+    explicit operator bool() const { return t != nullptr; }
+    token *operator->() const { return t; }
+    bool fail() const { if (!t) tt_set_last_error(err); return !t; }
+};
+WINAPI __attribute__((no_stack_protector)) token *token_of(HANDLE h, DWORD need, DWORD *err, DWORD *granted_out)
+{
+    return token_of_t<tt::ScopedLock>(h, need, err, granted_out);
+}
+DWORD token_kind(HANDLE h) { SysvTokRef t(h); return t ? t->kind : 0; }
 bool is_token(HANDLE h) { return token_kind(h) != 0; }
 bool token_type_imp(const token *t) { return (t->kind >> 8 & 0xFF) == 2; }
 /* its integrity RID: what SetTokenInformation set, else System (service account), High (elevated) or Medium */
@@ -722,13 +750,14 @@ DWORD token_effective_il(const token *t)
 }
 }
 DWORD tt_process_il(void) { return token_effective_il(process_token()); }
+void tt_token_of_user(HANDLE h) { SysvTokRef t(h); if (t) { tt::SysvScopedLock l(t->lock); token_of_user(t.t); } }   /* session.cpp, schannel.cpp */
 /* what the caller's token (the thread's when it impersonates, else the process's) may do with the task store
  * (src/taskschd.cpp): 2 a full administrator (elevated, not filtered or restricted, High IL or above: may register
  * elevated and service-account tasks), 1 a standard user, 0 restricted or below Medium IL (no access at all) */
 int tt_caller_rights(void)
 {
     DWORD e;
-    token *t = token_of((HANDLE)(LONG_PTR)-6, 0, &e);
+    token *t = token_of_sysv((HANDLE)(LONG_PTR)-6, 0, &e);
     if (!t) return 0;
     int r;
     {
@@ -782,13 +811,18 @@ int token_groups(const token *t, group_def *out)
     for (int i = 0; i < n; i++) if (out[i].attrs & 0x20 /* SE_GROUP_INTEGRITY */) out[i].sid = make_sid(16, { il });
     return n;
 }
-int token_groups(group_def *out) { TokRef t((HANDLE)(LONG_PTR)-6); return token_groups(t.t, out); }
+int token_groups(group_def *out) { SysvTokRef t((HANDLE)(LONG_PTR)-6); return token_groups(t.t, out); }
 int priv_index(token *t, DWORD luid) { for (int i = 0; i < t->nprivs; i++) if (t->p[i].luid == luid) return i; return -1; }
-bool token_priv_enabled(token *t, DWORD luid)
+template <class LockT>
+static inline __attribute__((always_inline)) bool token_priv_enabled_t(token *t, DWORD luid)
 {
-    tt::ScopedLock l(t->lock);
+    LockT l(t->lock);
     int i = priv_index(t, luid);
     return i >= 0 && (t->p[i].attrs & 2 /* SE_PRIVILEGE_ENABLED */);
+}
+bool token_priv_enabled(token *t, DWORD luid)
+{
+    return token_priv_enabled_t<tt::SysvScopedLock>(t, luid);
 }
 /* is sid the token's user or an enabled group (deny: deny-only groups count too); anonymous tokens
  * are ANONYMOUS LOGON and Everyone. Restricting SIDs are a second check (token_restricted_match). */
@@ -884,7 +918,7 @@ void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_toke
 /* effective user name for GetUserNameA/W (respects impersonated NT AUTHORITY service accounts) */
 std::string tt_effective_user_name(void)
 {
-    token *t = thread_token(tt_current());
+    token *t = thread_token_sysv(tt_current());
     uint8_t acct = TOK_ACCT_USER;
     if (t) { acct = t->acct; token_unref(t); }
     else if (token *p = process_token()) acct = p->acct;
@@ -995,7 +1029,7 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
     if (!tk) return (NTSTATUS)0xC0000008u;
     if ((tk->kind >> 8 & 0xFF) != 1) return (NTSTATUS)0xC00000A5u; /* STATUS_BAD_IMPERSONATION_LEVEL */
     if (granted && !(granted & 0x0001u /* TOKEN_ASSIGN_PRIMARY */)) return (NTSTATUS)0xC0000022u;
-    TokRef caller((HANDLE)(LONG_PTR)-6);
+    SysvTokRef caller((HANDLE)(LONG_PTR)-6);
     if (!caller) return (NTSTATUS)0xC0000022u;
     if (token_type_imp(caller.t) && (caller.t->kind & 0xFFu) < 2u /* SecurityImpersonation */)
         return (NTSTATUS)0xC00000A5u;            /* STATUS_BAD_IMPERSONATION_LEVEL */
@@ -1178,7 +1212,7 @@ BOOL tt_open_thread_token_ex(HANDLE th, DWORD access, BOOL self, bool inherit, H
     if (rthr) {   /* a child's primary thread: the token SetThreadToken gave it */
         tt::SysvScopedLock l(imp_lock);
         if ((k = (token *)rthr->u.thread.rtoken)) token_ref(k);
-    } else k = thread_token(thr);
+    } else k = thread_token_sysv(thr);
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
     if (DWORD ae = token_open_check(access)) { token_unref(k); tt_set_last_error(ae); return FALSE; }   /* as OpenProcessToken */
@@ -1199,7 +1233,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
 static DWORD duplicate_token_sa_impl(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out, const void *sa, bool inherit, tt::Ref *hold_out)
 {
     DWORD err, have = 0;
-    token *s = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
+    token *s = token_of_sysv(src, 0x2 /* TOKEN_DUPLICATE */, &err, &have);
     if (!s) return err;
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { s };
     DWORD k = s->kind;
@@ -1271,7 +1305,7 @@ static WINAPI BOOL tt_ImpersonateSelf(int level)
     set_thread_token(tt_current(), t);
     return TRUE;
 }
-static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token(tt_current(), nullptr); return TRUE; }
+static WINAPI BOOL tt_RevertToSelf(void) { set_thread_token_t<tt::ScopedLock>(tt_current(), nullptr); return TRUE; }
 /* Windows SeTokenCanImpersonate policy (H42-SEC-06): preserve same-user same-IL behavior (PCP-6),
  * and downgrade >= SecurityImpersonation to SecurityIdentification when the calling process lacks
  * enabled SeImpersonatePrivilege (29) and the target has higher IL, fewer restrictions, or another account SID. */
@@ -1382,7 +1416,7 @@ static WINAPI BOOL tt_SetThreadToken(HANDLE *th, HANDLE t)
 /* ImpersonateLoggedOnUser: a primary token is impersonated through a SecurityImpersonation copy */
 static WINAPI BOOL tt_ImpersonateLoggedOnUser(HANDLE t)
 {
-    TokRef k(t, 0x8 /* TOKEN_QUERY */);
+    SysvTokRef k(t, 0x8 /* TOKEN_QUERY */);
     if (k.fail()) return FALSE;
     /* and TOKEN_DUPLICATE for a primary token, TOKEN_IMPERSONATE for an impersonation one (bug: any handle) */
     DWORD granted = k.granted, need = token_type_imp(k.t) ? 0x4 : 0x2;
@@ -1423,7 +1457,7 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
 namespace tt_sec { bool token_unblob(token *t, const uint8_t *buf, uint32_t size); }
 extern "C++" uint64_t tt_sec_effective_token_serial(void)
 {
-    token *src = tt_thread_has_teb() ? thread_token(tt_current()) : nullptr;
+    token *src = tt_thread_has_teb() ? thread_token_sysv(tt_current()) : nullptr;
     if (src) {
         uint64_t s = __atomic_load_n(&src->serial, __ATOMIC_ACQUIRE);
         token_unref(src);
@@ -1434,7 +1468,7 @@ extern "C++" uint64_t tt_sec_effective_token_serial(void)
 }
 extern "C++" void *tt_sec_capture_pipe_token(int level, bool effective_only)
 {
-    token *src = tt_thread_has_teb() ? thread_token(tt_current()) : nullptr;
+    token *src = tt_thread_has_teb() ? thread_token_sysv(tt_current()) : nullptr;
     bool from_thread = src != nullptr;
     if (!src) src = process_token();
     token *t = token_copy(src, imp_kind(level) | (src->kind & IMP_ANONYMOUS));
@@ -1992,7 +2026,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    TokRef tk(t, cls == 12 /* TokenSessionId */ ? 0x100u /* TOKEN_ADJUST_SESSIONID */ : 0x80u /* TOKEN_ADJUST_DEFAULT */);
+    SysvTokRef tk(t, cls == 12 /* TokenSessionId */ ? 0x100u /* TOKEN_ADJUST_SESSIONID */ : 0x80u /* TOKEN_ADJUST_DEFAULT */);
     if (tk.fail()) return FALSE;
     switch (cls) {
     case 4: case 5: case 6: {   /* TokenOwner, TokenPrimaryGroup, TokenDefaultDacl: { PSID / PACL } */
@@ -2116,8 +2150,8 @@ static BOOL check_token_membership(HANDLE t, const void *sid, DWORD flags, BOOL 
     bool member = false;
     {
         token *k;
-        if (t) { DWORD err; k = token_of(t, 0x8, &err); if (!k) { tt_set_last_error(err); return FALSE; } }
-        else if (!(k = thread_token(tt_current()))) k = process_token();   /* checked as its impersonation copy would be (no copy made) */
+        if (t) { DWORD err; k = token_of_sysv(t, 0x8, &err); if (!k) { tt_set_last_error(err); return FALSE; } }
+        else if (!(k = thread_token_sysv(tt_current()))) k = process_token();   /* checked as its impersonation copy would be (no copy made) */
         struct Unref { token *k; ~Unref() { token_unref(k); } } u = { k };
         if (t && !token_type_imp(k)) { tt_set_last_error(ERROR_NO_IMPERSONATION_TOKEN_); return FALSE; }
         if (!is) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -2294,7 +2328,7 @@ static WINAPI BOOL tt_LookupPrivilegeNameA(const char *sys, const DWORD *luid, c
 /* current thread's impersonation level (0=Anonymous, 1=Identification, 2=Impersonation, 3=Delegation), or -1 if not impersonating */
 int tt_thread_impersonation_level(void)
 {
-    token *t = thread_token(tt_current());
+    token *t = thread_token_sysv(tt_current());
     if (!t) return -1;
     int lv = (int)(t->kind & 0xFFu);
     token_unref(t);
@@ -2304,7 +2338,7 @@ int tt_thread_impersonation_level(void)
  * 1 a thread that impersonates at anonymous or identification level, 2 the anonymous logon, 3 one below medium integrity, else 0 */
 int tt_kernel_info_caller(void)
 {
-    token *t = thread_token(tt_current());
+    token *t = thread_token_sysv(tt_current());
     if (!t) return tt_process_il() < 8192 ? 3 : 0;
     int r;
     {
@@ -2317,7 +2351,7 @@ int tt_kernel_info_caller(void)
 /* is Administrators an enabled group of the effective token (and in restricting SIDs if restricted: NTS-5) */
 bool tt_admin_enabled(void)
 {
-    TokRef t((HANDLE)(LONG_PTR)-6);
+    SysvTokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
     sid_buf ba = make_sid(5, { 32, 544 });
     tt::SysvScopedLock l(t.t->lock);
@@ -2333,7 +2367,7 @@ bool tt_admin_enabled(void)
 /* the SID of the user this process runs as */
 std::string tt_process_user_sid(void)
 {
-    TokRef t((HANDLE)(LONG_PTR)-4);
+    SysvTokRef t((HANDLE)(LONG_PTR)-4);
     const sid_buf s = t ? token_user_sid(t.t) : user_sid();
     return std::string((const char *)s.b, sid_len(s.b));
 }
@@ -2343,13 +2377,13 @@ WINAPI __attribute__((no_stack_protector)) bool tt_privilege_enabled(DWORD luid)
     TokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
     if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
-    return token_priv_enabled(t.t, luid);
+    return token_priv_enabled_t<tt::ScopedLock>(t.t, luid);
 }
 /* is a privilege held at all (enabled or not) in the effective token: kernel32 enables such a privilege for a
  * call that needs it (SetPriorityClass(REALTIME_PRIORITY_CLASS)) */
 bool tt_privilege_held(DWORD luid)
 {
-    TokRef t((HANDLE)(LONG_PTR)-6);
+    SysvTokRef t((HANDLE)(LONG_PTR)-6);
     if (!t) return false;
     tt::SysvScopedLock l(t.t->lock);
     if ((t.t->kind & IMP_ANONYMOUS) || (token_type_imp(t.t) && (t.t->kind & 0xFFu) < 2u)) return false;
@@ -2474,7 +2508,7 @@ WINAPI BOOL tt_sec::tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
-    TokRef k(t, 0x8);
+    SysvTokRef k(t, 0x8);
     if (k.fail()) return FALSE;
     if (token_type_imp(k.t) && (k->kind & 0xFF) < 1) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
     bool need_all = (ctrl & 1) != 0 /* PRIVILEGE_SET_ALL_NECESSARY */, any = false, every = true;
@@ -2719,7 +2753,7 @@ TT_EXPORTS("kernelbase", security_kb, TT_X(CheckTokenMembershipEx))
 bool tt_token_pseudo_ref(HANDLE h, void **tok_out, DWORD *err)
 {
     DWORD e = 0;
-    token *t = token_of(h, 0, &e);
+    token *t = token_of_sysv(h, 0, &e);
     if (err) *err = e;
     if (!t) return false;
     *tok_out = t;

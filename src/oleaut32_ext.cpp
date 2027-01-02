@@ -1671,6 +1671,8 @@ struct OleFontImpl final : IFont_ {
         changed(0);
         return S_OK;
     }
+    template <class Fn>
+    __attribute__((always_inline)) HRESULT set_prop_sysv(DISPID d, Fn &&fn) { { tt::SysvScopedLock l(lock); fn(); invalidate_hfont_locked(); } changed(d); return S_OK; }
     HRESULT WINAPI TT_NOSP get_Size(CY_ *psize) override { if (!psize) return E_POINTER; CY_ v; { tt::ScopedLock l(lock); v = size; } return tt_poke_copy(psize, &v, sizeof v) ? S_OK : E_POINTER; }
     HRESULT WINAPI put_Size(CY_ sz) override { { tt::ScopedLock l(lock); size = sz; invalidate_hfont_locked(); } changed(2); return S_OK; }
     HRESULT WINAPI TT_NOSP get_Bold(BOOL *p) override { if (!p) return E_POINTER; BOOL v; { tt::ScopedLock l(lock); v = (weight > 550) ? TRUE : FALSE; } return tt_poke_copy(p, &v, sizeof v) ? S_OK : E_POINTER; }
@@ -2129,13 +2131,13 @@ HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WOR
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
         case 0: { BSTR b = nullptr; hr = o->get_Name(&b); if (hr >= 0) { out.vt = VT_BSTR; out.bstrVal = b; } break; }
-        case 2: { CY_ c = {}; hr = o->get_Size(&c); if (hr >= 0) { out.vt = VT_CY; out.cyVal = c; } break; }
-        case 3: { BOOL b = 0; hr = o->get_Bold(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
-        case 4: { BOOL b = 0; hr = o->get_Italic(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
-        case 5: { BOOL b = 0; hr = o->get_Underline(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
-        case 6: { BOOL b = 0; hr = o->get_Strikethrough(&b); if (hr >= 0) { out.vt = VT_BOOL; out.boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; } break; }
-        case 7: { SHORT w = 0; hr = o->get_Weight(&w); if (hr >= 0) { out.vt = VT_I2; out.iVal = w; } break; }
-        case 8: { SHORT c = 0; hr = o->get_Charset(&c); if (hr >= 0) { out.vt = VT_I2; out.iVal = c; } break; }
+        case 2: { tt::SysvScopedLock l(o->lock); out.vt = VT_CY; out.cyVal = o->size; hr = S_OK; break; }
+        case 3: { tt::SysvScopedLock l(o->lock); out.vt = VT_BOOL; out.boolVal = (o->weight > 550) ? VARIANT_TRUE : VARIANT_FALSE; hr = S_OK; break; }
+        case 4: { tt::SysvScopedLock l(o->lock); out.vt = VT_BOOL; out.boolVal = o->italic ? VARIANT_TRUE : VARIANT_FALSE; hr = S_OK; break; }
+        case 5: { tt::SysvScopedLock l(o->lock); out.vt = VT_BOOL; out.boolVal = o->underline ? VARIANT_TRUE : VARIANT_FALSE; hr = S_OK; break; }
+        case 6: { tt::SysvScopedLock l(o->lock); out.vt = VT_BOOL; out.boolVal = o->strikethrough ? VARIANT_TRUE : VARIANT_FALSE; hr = S_OK; break; }
+        case 7: { tt::SysvScopedLock l(o->lock); out.vt = VT_I2; out.iVal = o->weight; hr = S_OK; break; }
+        case 8: { tt::SysvScopedLock l(o->lock); out.vt = VT_I2; out.iVal = o->charset; hr = S_OK; break; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
         if (hr >= 0 && !tt_poke_copy(res, &out, sizeof out)) { tt_VariantClear(&out); return E_POINTER; }
@@ -2157,19 +2159,19 @@ HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WOR
                     return hr;
                 }
         case 2: if (tt_VariantChangeType(&v, &arg0, 0, VT_CY) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Size(v.cyVal);
+                return o->set_prop_sysv(2, [&] { o->size = v.cyVal; });
         case 3: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Bold(v.boolVal != 0);
+                return o->set_prop_sysv(3, [&] { o->weight = (v.boolVal != 0) ? 700 : 400; });
         case 4: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Italic(v.boolVal != 0);
+                return o->set_prop_sysv(4, [&] { o->italic = (v.boolVal != 0) ? TRUE : FALSE; });
         case 5: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Underline(v.boolVal != 0);
+                return o->set_prop_sysv(5, [&] { o->underline = (v.boolVal != 0) ? TRUE : FALSE; });
         case 6: if (tt_VariantChangeType(&v, &arg0, 0, VT_BOOL) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Strikethrough(v.boolVal != 0);
+                return o->set_prop_sysv(6, [&] { o->strikethrough = (v.boolVal != 0) ? TRUE : FALSE; });
         case 7: if (tt_VariantChangeType(&v, &arg0, 0, VT_I2) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Weight(v.iVal);
+                return o->set_prop_sysv(7, [&] { o->weight = v.iVal; });
         case 8: if (tt_VariantChangeType(&v, &arg0, 0, VT_I2) < 0) return DISP_E_TYPEMISMATCH;
-                return o->put_Charset(v.iVal);
+                return o->set_prop_sysv(8, [&] { o->charset = v.iVal; });
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
@@ -2588,10 +2590,8 @@ struct OlePictureImpl final : IPicture_ {
     }
     HRESULT WINAPI get_Width(LONG *pWidth) override { if (!pWidth) return E_POINTER; LONG v; { tt::ScopedLock l(lock); v = himetric_w; } return oa_poke_u32(pWidth, (uint32_t)v) ? S_OK : E_POINTER; }
     HRESULT WINAPI get_Height(LONG *pHeight) override { if (!pHeight) return E_POINTER; LONG v; { tt::ScopedLock l(lock); v = himetric_h; } return oa_poke_u32(pHeight, (uint32_t)v) ? S_OK : E_POINTER; }
-    HRESULT WINAPI Render(HANDLE hDC, LONG x, LONG y, LONG cx, LONG cy, LONG xSrc, LONG ySrc, LONG cxSrc, LONG cySrc, const void *) override
+    inline __attribute__((always_inline)) HRESULT render_locked(HANDLE hDC, LONG x, LONG y, LONG cx, LONG cy, LONG xSrc, LONG ySrc, LONG cxSrc, LONG cySrc)
     {
-        if (!hDC || !cx || !cy || !cxSrc || !cySrc) return (HRESULT)0x800A017C; /* CTL_E_INVALIDPROPERTYVALUE */
-        tt::ScopedLock l(lock);
         if (desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
             auto cdc = (HANDLE (WINAPI *)(HANDLE))EXT_API("gdi32", "CreateCompatibleDC");
             auto sel = (HANDLE (WINAPI *)(HANDLE, HANDLE))EXT_API("gdi32", "SelectObject");
@@ -2618,6 +2618,17 @@ struct OlePictureImpl final : IPicture_ {
             return S_OK;
         }
         return S_OK;
+    }
+    template <bool Sysv>
+    inline __attribute__((always_inline)) HRESULT render_t(HANDLE hDC, LONG x, LONG y, LONG cx, LONG cy, LONG xSrc, LONG ySrc, LONG cxSrc, LONG cySrc)
+    {
+        if (!hDC || !cx || !cy || !cxSrc || !cySrc) return (HRESULT)0x800A017C; /* CTL_E_INVALIDPROPERTYVALUE */
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock);
+        return render_locked(hDC, x, y, cx, cy, xSrc, ySrc, cxSrc, cySrc);
+    }
+    HRESULT WINAPI Render(HANDLE hDC, LONG x, LONG y, LONG cx, LONG cy, LONG xSrc, LONG ySrc, LONG cxSrc, LONG cySrc, const void *) override
+    {
+        return render_t<false>(hDC, x, y, cx, cy, xSrc, ySrc, cxSrc, cySrc);
     }
     HRESULT WINAPI set_hPal(UINT hPal) override
     {
@@ -2818,11 +2829,32 @@ HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD
         if (!tt_poke_copy(res, &out, sizeof out)) return E_POINTER;
         HRESULT hr = DISP_E_MEMBERNOTFOUND;
         switch (id) {
-        case 0: { UINT h = 0; hr = o->get_Handle(&h); if (hr >= 0) { out.vt = VT_I4; out.lVal = (LONG)h; } break; }
-        case 2: { UINT h = 0; hr = o->get_hPal(&h); if (hr >= 0) { out.vt = VT_I4; out.lVal = (LONG)h; } break; }
-        case 3: { SHORT t = 0; hr = o->get_Type(&t); if (hr >= 0) { out.vt = VT_I2; out.iVal = t; } break; }
-        case 4: { LONG w = 0; hr = o->get_Width(&w); if (hr >= 0) { out.vt = VT_I4; out.lVal = w; } break; }
-        case 5: { LONG h = 0; hr = o->get_Height(&h); if (hr >= 0) { out.vt = VT_I4; out.lVal = h; } break; }
+        case 0: {
+            UINT h = 0;
+            {
+                tt::SysvScopedLock l(o->lock);
+                switch (o->desc.picType) {
+                case PICTYPE_BITMAP:      h = (UINT)(uintptr_t)o->desc.bmp.hbitmap; break;
+                case PICTYPE_METAFILE:    h = (UINT)(uintptr_t)o->desc.wmf.hmeta; break;
+                case PICTYPE_ICON:        h = (UINT)(uintptr_t)o->desc.icon.hicon; break;
+                case PICTYPE_ENHMETAFILE: h = (UINT)(uintptr_t)o->desc.emf.hemf; break;
+                default:                  h = 0; break;
+                }
+            }
+            hr = S_OK; out.vt = VT_I4; out.lVal = (LONG)h; break;
+        }
+        case 2: {
+            UINT h = 0;
+            {
+                tt::SysvScopedLock l(o->lock);
+                if (o->desc.picType != PICTYPE_BITMAP) { hr = E_FAIL; break; }
+                h = (UINT)(uintptr_t)o->desc.bmp.hpal;
+            }
+            hr = S_OK; out.vt = VT_I4; out.lVal = (LONG)h; break;
+        }
+        case 3: { tt::SysvScopedLock l(o->lock); hr = S_OK; out.vt = VT_I2; out.iVal = (SHORT)o->desc.picType; break; }
+        case 4: { tt::SysvScopedLock l(o->lock); hr = S_OK; out.vt = VT_I4; out.lVal = o->himetric_w; break; }
+        case 5: { tt::SysvScopedLock l(o->lock); hr = S_OK; out.vt = VT_I4; out.lVal = o->himetric_h; break; }
         default: return DISP_E_MEMBERNOTFOUND;
         }
         if (hr >= 0 && !tt_poke_copy(res, &out, sizeof out)) return E_POINTER;
@@ -2834,7 +2866,10 @@ HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD
         if (!tt_peek_copy(&arg0, &dpl.rgvarg[0], sizeof arg0)) return E_INVALIDARG;
         VARIANT v; tt_VariantInit(&v);
         if (tt_VariantChangeType(&v, &arg0, 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
-        return o->set_hPal((UINT)v.lVal);
+        tt::SysvScopedLock l(o->lock);
+        if (o->desc.picType != PICTYPE_BITMAP) return E_FAIL;
+        o->desc.bmp.hpal = (HANDLE)(uintptr_t)(UINT)v.lVal;
+        return S_OK;
     }
     if ((flags & 1 /* DISPATCH_METHOD */) && id == 6 /* DISPID_PICT_RENDER */) {
         /* hdc, x, y, cx, cy, xSrc, ySrc, cxSrc, cySrc, bounds in reverse order, coerced to VT_I4 (on 64-bit too, so
@@ -2852,8 +2887,8 @@ HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD
             }
             vals[i] = tmp.lVal;
         }
-        return o->Render((HANDLE)(intptr_t)vals[9], vals[8], vals[7], vals[6], vals[5],
-                         vals[4], vals[3], vals[2], vals[1], nullptr);
+        return o->render_t<true>((HANDLE)(intptr_t)vals[9], vals[8], vals[7], vals[6], vals[5],
+                                 vals[4], vals[3], vals[2], vals[1]);
     }
     if (flags & 4) {
         if (dpl.cArgs != 1) return (HRESULT)0x8002000E;
@@ -2979,12 +3014,12 @@ HRESULT WINAPI OleFontPropBagTearOff::Load(tt::IUnknown *pPropBag, tt::IUnknown 
         hr = tt_VariantChangeTypeEx(&vp->t, &vp->v, 0x0409, 0, font_props[i].vt);
         if (hr >= 0) switch (i) {
             case 0: hr = o->put_Name(vp->t.bstrVal); break;
-            case 1: hr = o->put_Size(vp->t.cyVal); break;
-            case 2: hr = o->put_Charset(vp->t.iVal); break;
-            case 3: hr = o->put_Weight(vp->t.iVal); break;
-            case 4: hr = o->put_Underline(vp->t.boolVal); break;
-            case 5: hr = o->put_Italic(vp->t.boolVal); break;
-            case 6: hr = o->put_Strikethrough(vp->t.boolVal); break;
+            case 1: hr = o->set_prop_sysv(2, [&] { o->size = vp->t.cyVal; }); break;
+            case 2: hr = o->set_prop_sysv(8, [&] { o->charset = vp->t.iVal; }); break;
+            case 3: hr = o->set_prop_sysv(7, [&] { o->weight = vp->t.iVal; }); break;
+            case 4: hr = o->set_prop_sysv(5, [&] { o->underline = vp->t.boolVal ? TRUE : FALSE; }); break;
+            case 5: hr = o->set_prop_sysv(4, [&] { o->italic = vp->t.boolVal ? TRUE : FALSE; }); break;
+            case 6: hr = o->set_prop_sysv(6, [&] { o->strikethrough = vp->t.boolVal ? TRUE : FALSE; }); break;
         }
         {
             VARIANT tmp = vp->t;
@@ -3701,7 +3736,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
         }
         return (HRESULT)0x8002802B;
     }
-    HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgbstrNames, UINT cMaxNames, UINT *pcNames) override
+    [[gnu::noinline]] HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgbstrNames, UINT cMaxNames, UINT *pcNames) override
     {
         if (iface) return iface->GetNames(memid, rgbstrNames, cMaxNames, pcNames);
         if (!rgbstrNames || !pcNames) return E_INVALIDARG;
@@ -4763,6 +4798,10 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     ULONG pin_ref_locked();
     void pin_ref() { AddRef(); }
+    void pin_ref_sysv() { tt::SysvScopedLock l(lock); pin_ref_locked(); }
+    [[gnu::noinline, gnu::cold]] void WINAPI destroy_self() { TT_COM_DELETE_THIS(); }
+    template <bool Sysv> inline __attribute__((always_inline)) ULONG release_t();
+    ULONG release_sysv();
     void disown()
     {
         bool del = false;
@@ -5171,8 +5210,12 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     HRESULT WINAPI SetTypeIdldesc(IDLDESC *) override { return S_OK; }
     HRESULT WINAPI LayOut() override
     {
-        tt::SelfPin<CreateTypeInfo2Impl> self_pin(this);
+        pin_ref_sysv();
+        tt::UnwindUndo self_u(this, [](void *p) { if (!tt_unwind_ending) static_cast<CreateTypeInfo2Impl *>(p)->release_sysv(); });
         ensure_layout();
+        self_u.back();
+        self_u.end();
+        release_sysv();
         return S_OK;
     }
     HRESULT WINAPI DeleteFuncDesc(UINT index) override
@@ -6571,9 +6614,9 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         {
             tt::SysvScopedLock lib_lk(lock);
             snap = types;
-            for (auto *t : snap) t->pin_ref();
+            for (auto *t : snap) t->pin_ref_sysv();
         }
-        for (auto *t : snap) snap_refs.hold(t, [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
+        for (auto *t : snap) snap_refs.hold(t, [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->release_sysv(); });
         for (auto *t : snap) t->ensure_layout();
         /* Precompute {cbSizeInstance, cbAlignment} off-lock with a real view so nested VT_USERDEFINED records/unions/aliases resolve cleanly */
         std::map<CreateTypeInfo2Impl *, std::pair<ULONG, WORD>> pre_layout;
@@ -7047,13 +7090,14 @@ ULONG WINAPI CreateTypeInfo2Impl::AddRef()
     return pin_ref_locked();
 }
 
-ULONG WINAPI CreateTypeInfo2Impl::Release()
+template <bool Sysv>
+inline __attribute__((always_inline)) ULONG CreateTypeInfo2Impl::release_t()
 {
     ULONG r = 0;
     bool del_self = false;
     CreateTypeLib2Impl *rel_lib = nullptr;
     {
-        tt::ScopedLock l(lock);
+        std::conditional_t<Sysv, tt::SysvScopedLock, tt::ScopedLock> l(lock);
         uint32_t ext = state & TI_REF_MASK;
         if (ext > 0) ext--;
         state = (state & TI_OWNED_BIT) | ext;
@@ -7067,9 +7111,13 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
         }
     }
     if (rel_lib) rel_lib->Release();
-    if (del_self) TT_COM_DELETE_THIS();
+    if (del_self) destroy_self();
     return r;
 }
+
+ULONG CreateTypeInfo2Impl::release_sysv() { return release_t<true>(); }
+
+ULONG WINAPI CreateTypeInfo2Impl::Release() { return release_t<false>(); }
 
 [[gnu::noinline]] void CreateTypeInfo2Impl::ensure_layout(int rec_depth)
 {
@@ -7133,7 +7181,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
                             for (auto *x : lib->types) {
                                 if (static_cast<ICreateTypeInfo_ *>(x) == base_cti) {
                                     local = true;
-                                    if (x != this) { bimpl = x; bimpl->pin_ref(); }
+                                    if (x != this) { bimpl = x; bimpl->pin_ref_sysv(); }
                                     break;
                                 }
                             }
@@ -7141,13 +7189,13 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
                         lib->Release();
                     }
                     {
-                        tt::UnwindUndo bimpl_hold(static_cast<void *>(bimpl), [](void *p) { if (p) static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
+                        tt::UnwindUndo bimpl_hold(static_cast<void *>(bimpl), [](void *p) { if (p) static_cast<CreateTypeInfo2Impl *>(p)->release_sysv(); });
                         tt::com_release_safe(base_cti);
                         bimpl_hold.end();
                     }
                     if (bimpl) {
                         local = true;
-                        tt::UnwindUndo bimpl_undo(static_cast<void *>(bimpl), [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->Release(); });
+                        tt::UnwindUndo bimpl_undo(static_cast<void *>(bimpl), [](void *p) { static_cast<CreateTypeInfo2Impl *>(p)->release_sysv(); });
                         bimpl->ensure_layout(rec_depth + 1);
                         {
                             tt::SysvScopedLock bl(bimpl->lock);
@@ -7156,7 +7204,7 @@ ULONG WINAPI CreateTypeInfo2Impl::Release()
                             b_slots = bimpl->base_vft_slots + (uint32_t)bimpl->funcs.size();
                         }
                         bimpl_undo.end();
-                        bimpl->Release();
+                        bimpl->release_sysv();
                     }
                 }
                 if (!local && tt_probe_com_slots(base_ti, { 3, 19 })) {
@@ -7486,12 +7534,12 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
             tt::SysvScopedLock ll(lib->lock);
             if ((o % 0x64u) == 0 && (o / 0x64u) < lib->types.size()) {
                 target = lib->types[o / 0x64u];
-                target->pin_ref();
+                target->pin_ref_sysv();
             }
         }
         if (target) {
             hr = target->QueryInterface(IID_ITypeInfo_ext, (void **)out);
-            target->Release();
+            target->release_sysv();
         }
     } else {
         HREFTYPE o = href & ~3u;

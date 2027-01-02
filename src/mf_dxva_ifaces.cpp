@@ -1659,6 +1659,7 @@ public:
     {
         return co_dup_u16(u"", dispatch_type);
     }
+    bool is_active_sysv() { tt::SysvScopedLock l(lock_); return active_; }
     BOOL WINAPI IsActive() override { tt::ScopedLock l(lock_); return active_ ? TRUE : FALSE; }
     DWORD WINAPI GetErrorCode() override { tt::ScopedLock l(lock_); return error_code_; }
     HRESULT WINAPI GetExtendedErrorCode() override { tt::ScopedLock l(lock_); return ext_error_; }
@@ -1947,7 +1948,7 @@ public:
             for (auto *t : tracks_) {
                 DWORD k = t->GetTrackKind();
                 if (mode == 0 ||
-                    (mode == 1 && t->IsActive()) ||
+                    (mode == 1 && t->is_active_sysv()) ||
                     (mode == 2 && (k == 1 || k == 2)) ||
                     (mode == 3 && k == 3)) {
                     t->grab_ref();
