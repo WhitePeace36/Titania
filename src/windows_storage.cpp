@@ -1996,6 +1996,8 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     }
     HRESULT WINAPI IndexOf(tt::IInspectable *val, uint32_t *index, uint8_t *found) override
     {
+        if (!index || !found || !tt_mem_writable(index, sizeof(*index)) || !tt_mem_writable(found, sizeof(*found)))
+            return E_POINTER;
         if (!tt::com_poke_u32_ms(index, 0u) || !ws_poke_u8(found, 0)) return E_POINTER;
         for (size_t i = 0; i < items.size(); ++i) {
             if (items[i] == val) {
@@ -2711,32 +2713,31 @@ struct AccessListEntryIterObj final : IIterator_AccessListEntry_ws {
             take = std::min((size_t)cap, items.size() - start);
             idx = start + take;
         }
-        AccessListEntry_ws *staged = take ? (AccessListEntry_ws *)calloc(take, sizeof(AccessListEntry_ws)) : nullptr;
-        if (take && !staged) return E_OUTOFMEMORY;
+        if (!take) return S_OK;
+        auto *staged = (AccessListEntry_ws *)calloc(take, sizeof(AccessListEntry_ws));
+        if (!staged) return E_OUTOFMEMORY;
+        const auto *src = items.data() + start;
         uint32_t n = 0;
-        auto free_staged = [&]() {
+        while (n < take) {
+            if (FAILED(tt_hstring_create(src[n].first.c_str(), &staged[n].Token))) break;
+            if (FAILED(tt_hstring_create(src[n].second.c_str(), &staged[n].Metadata))) {
+                if (staged[n].Token) tt_hstring_delete(staged[n].Token);
+                staged[n].Token = nullptr;
+                break;
+            }
+            ++n;
+        }
+        bool ok = !n || tt_poke_copy(out, staged, (size_t)n * sizeof(AccessListEntry_ws));
+        if (ok && !tt::com_poke_u32_ms(actual, n)) {
+            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(AccessListEntry_ws));
+            ok = false;
+        }
+        if (!ok) {
             for (uint32_t k = 0; k < n; ++k) {
                 if (staged[k].Metadata) tt_hstring_delete(staged[k].Metadata);
                 if (staged[k].Token) tt_hstring_delete(staged[k].Token);
             }
             free(staged);
-        };
-        for (size_t k = 0; k < take; ++k) {
-            AccessListEntry_ws e = { nullptr, nullptr };
-            if (FAILED(tt_hstring_create(items[start + k].first.c_str(), &e.Token))) break;
-            if (FAILED(tt_hstring_create(items[start + k].second.c_str(), &e.Metadata))) {
-                if (e.Token) tt_hstring_delete(e.Token);
-                break;
-            }
-            staged[n++] = e;
-        }
-        if (n && !tt_poke_copy(out, staged, (size_t)n * sizeof(AccessListEntry_ws))) {
-            free_staged();
-            return E_POINTER;
-        }
-        if (!tt::com_poke_u32_ms(actual, n)) {
-            if (n) (void)tt_poke_zero(out, (size_t)n * sizeof(AccessListEntry_ws));
-            free_staged();
             return E_POINTER;
         }
         free(staged);
@@ -2787,6 +2788,8 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     }
     HRESULT WINAPI IndexOf(AccessListEntry_ws val, uint32_t *index, uint8_t *found) override
     {
+        if (!index || !found || !tt_mem_writable(index, sizeof(*index)) || !tt_mem_writable(found, sizeof(*found)))
+            return E_POINTER;
         if (!tt::com_poke_u32_ms(index, 0u) || !ws_poke_u8(found, 0)) return E_POINTER;
         uint32_t tl = 0, ml = 0;
         const WCHAR *tb = val.Token ? tt_hstring_buffer(val.Token, &tl) : nullptr;
@@ -5450,7 +5453,10 @@ static WINAPI void tt_ws_StateRepoVerbsCache_Destroy(void *pCache)
 static WINAPI HRESULT tt_ws_StateRepoVerbsCache_GetContextMenuVerbs(void *pCache, const WCHAR *pszExt, DWORD dwFlags, void **pVerbs, UINT *pcVerbs)
 {
     (void)pCache; (void)dwFlags;
-    if (pVerbs) (void)tt::com_clear(pVerbs);
+    if (!pcVerbs || !tt_mem_writable(pcVerbs, sizeof(*pcVerbs)) ||
+        (pVerbs && !tt_mem_writable(pVerbs, sizeof(*pVerbs))))
+        return E_POINTER;
+    if (pVerbs && !tt::com_clear(pVerbs)) return E_POINTER;
     if (!tt::com_poke_u32_ms(pcVerbs, 0u)) return E_POINTER;
     if (pszExt) {
         std::u16string ext;
@@ -5728,6 +5734,9 @@ static WINAPI HRESULT tt_ws_ApplyProviderSettings(const void *pSettings, DWORD c
 }
 static WINAPI HRESULT tt_ws_GatherProviderSettings(DWORD dwFlags, void **ppSettings, DWORD *pcbSettings)
 {
+    if (!ppSettings || !tt_mem_writable(ppSettings, sizeof(*ppSettings)) ||
+        (pcbSettings && !tt_mem_writable(pcbSettings, sizeof(*pcbSettings))))
+        return E_POINTER;
     if (!tt::com_clear(ppSettings)) return E_POINTER;
     if (pcbSettings && !tt::com_poke_u32_ms(pcbSettings, 0u)) return E_POINTER;
     tt::TryBuf data;

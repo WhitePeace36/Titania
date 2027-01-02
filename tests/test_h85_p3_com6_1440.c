@@ -831,6 +831,34 @@ static void test_msxml(void)
         }
     }
 
+    /* 2e. Multi-out-param non-clobbering: GetInterfaceSafetyOptions & ITypeInfo::GetDocumentation */
+    {
+        static const GUID IID_IObjectSafety_t = { 0xcb5bdc81, 0x93c1, 0x11cf, { 0x8f,0x20,0x00,0x80,0x5f,0x2c,0xd0,0x64 } };
+        void *os = NULL;
+        if (SUCCEEDED(IXMLDOMDocument2_QueryInterface(doc, &IID_IObjectSafety_t, &os)) && os) {
+            typedef HRESULT (WINAPI *fn_GetSafety)(void *, const GUID *, DWORD *, DWORD *);
+            fn_GetSafety get_s = (fn_GetSafety)(*(void ***)os)[3];
+            DWORD sup = 0x12345678u, en = 0x87654321u;
+            CHECK(get_s(os, &IID_IDispatch, &sup, NULL) == E_POINTER && sup == 0x12345678u,
+                  "GetInterfaceSafetyOptions(rw, NULL) preserves *supported");
+            CHECK(get_s(os, &IID_IDispatch, &sup, (DWORD *)g_ro_page) == E_POINTER && sup == 0x12345678u,
+                  "GetInterfaceSafetyOptions(rw, RO) preserves *supported");
+            CHECK(get_s(os, (const GUID *)g_na_page, &sup, &en) == E_POINTER && sup == 0x12345678u && en == 0x87654321u,
+                  "GetInterfaceSafetyOptions(NA riid) preserves outs");
+            CHECK(get_s(os, &IID_IDispatch, &sup, &en) == S_OK && sup != 0,
+                  "GetInterfaceSafetyOptions(rw, rw) S_OK");
+            ((IUnknown *)os)->lpVtbl->Release((IUnknown *)os);
+        }
+        ITypeInfo *ti = NULL;
+        if (SUCCEEDED(IXMLDOMDocument2_GetTypeInfo(doc, 0, 0, &ti)) && ti) {
+            BSTR sent = (BSTR)(uintptr_t)0x1234;
+            CHECK(ITypeInfo_GetDocumentation(ti, -1, &sent, NULL, (DWORD *)g_ro_page, NULL) == E_POINTER &&
+                  sent == (BSTR)(uintptr_t)0x1234,
+                  "ITypeInfo::GetDocumentation(rw, RO helpCtx) preserves *pName");
+            ITypeInfo_Release(ti);
+        }
+    }
+
     CHECK(IXMLDOMDocument2_Release(doc) == 0, "DOMDoc60 final release != 0");
 }
 

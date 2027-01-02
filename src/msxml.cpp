@@ -618,6 +618,11 @@ struct MsxTypeInfo final : ITypeInfo {
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelpCtx, BSTR *pHelpFile) override
     {
+        if ((pName && !tt_mem_writable(pName, sizeof(*pName))) ||
+            (pDoc && !tt_mem_writable(pDoc, sizeof(*pDoc))) ||
+            (pHelpCtx && !tt_mem_writable(pHelpCtx, sizeof(*pHelpCtx))) ||
+            (pHelpFile && !tt_mem_writable(pHelpFile, sizeof(*pHelpFile))))
+            return E_POINTER;
         if (pName && !tt::com_clear(pName)) return E_POINTER;
         if (pDoc && !tt::com_clear(pDoc)) return E_POINTER;
         if (pHelpCtx && !tt::com_poke_u32_ms(pHelpCtx, 0u)) return E_POINTER;
@@ -743,7 +748,7 @@ template <class Owner, bool ZeroResOnErr = true> struct MsxDispExTearOff final :
     {
         if (!ZeroResOnErr || !res || !tt_mem_writable(res, sizeof(VARIANT))) return owner->Invoke(id, r, l, f, p, res, e, ae);
         tt::DispResult out(res);   /* it can be one of the arguments */
-        *res = {};
+        if (!tt_poke_zero(res, sizeof(VARIANT))) return E_POINTER;
         return owner->Invoke(id, r, l, f, p, res, e, ae);
     }
     HRESULT WINAPI TT_NOSP GetDispID(BSTR name, DWORD, DISPID *pid) override
@@ -801,7 +806,7 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return tt::com_poke_u32_ms(n, 1u) ? S_OK : E_POINTER; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
     HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &g, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
+    HRESULT WINAPI TT_NOSP Invoke(DISPID id, const GUID &g, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override
     {
         if (!tt_mem_writable(res, sizeof(VARIANT))) res = nullptr;
         tt::DispResult result(res);
@@ -814,8 +819,11 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
             IXMLDOMNode *n = nullptr;
             HRESULT hr = owner->get_item(iv.lVal, &n);
             if (hr < 0) return hr;
-            if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = n; }
-            else if (n) n->Release();
+            if (res) {
+                VARIANT tmp; tt_VariantInit(&tmp); tmp.vt = VT_DISPATCH; tmp.pdispVal = n;
+                return msx_poke_var(res, tmp, S_OK);
+            }
+            if (n) n->Release();
             return S_OK;
         }
         if (id == DISP_LENGTH) {
@@ -823,15 +831,21 @@ template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
             LONG len = 0;
             HRESULT hr = owner->get_length(&len);
             if (hr < 0) return hr;
-            if (res) { tt_VariantInit(res); res->vt = VT_I4; res->lVal = len; }
+            if (res) {
+                VARIANT tmp; tt_VariantInit(&tmp); tmp.vt = VT_I4; tmp.lVal = len;
+                return msx_poke_var(res, tmp, S_OK);
+            }
             return S_OK;
         }
         if (id >= COLL_BASE) {
             IXMLDOMNode *n = nullptr;
             HRESULT hr = owner->get_item(id - COLL_BASE, &n);
             if (hr < 0) return hr;
-            if (res) { tt_VariantInit(res); res->vt = VT_DISPATCH; res->pdispVal = n; }
-            else if (n) n->Release();
+            if (res) {
+                VARIANT tmp; tt_VariantInit(&tmp); tmp.vt = VT_DISPATCH; tmp.pdispVal = n;
+                return msx_poke_var(res, tmp, S_OK);
+            }
+            if (n) n->Release();
             return S_OK;
         }
         return owner->Invoke(id, g, l, f, p, res, e, ae);
@@ -2707,7 +2721,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         ULONG WINAPI TT_NOSP Release() override { return owner->Release(); }
         HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) override
         {
-            if (!tt::com_poke_u32_ms(supported, 0u) || !tt::com_poke_u32_ms(enabled, 0u))
+            if (!supported || !enabled || !tt_mem_writable(supported, sizeof(*supported)) || !tt_mem_writable(enabled, sizeof(*enabled)))
                 return E_POINTER;
             const GUID *priid = tt_refiid_ptr(riid);
             if (priid) {
@@ -2715,8 +2729,11 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 if (!tt_probe_read_guid(priid, &g)) return E_POINTER;
                 if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) &&
                     !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) &&
-                    !(owner->ver >= 6 && same(g, IID_Document3)))
+                    !(owner->ver >= 6 && same(g, IID_Document3))) {
+                    (void)tt::com_poke_u32_ms(supported, 0u);
+                    (void)tt::com_poke_u32_ms(enabled, 0u);
                     return E_NOINTERFACE;
+                }
             }
             DWORD en = 0;
             { LOCK; en = owner->safety_opts; }
@@ -2870,6 +2887,9 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         HRESULT WINAPI SetSize(uint64_t) override { return E_NOTIMPL; }
         HRESULT WINAPI CopyTo(::IStream_ *pstm, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) override
         {
+            if ((pcbRead && !tt_mem_writable(pcbRead, sizeof(*pcbRead))) ||
+                (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(*pcbWritten))))
+                return E_POINTER;
             if (pcbRead && !msx_poke_u64(pcbRead, 0)) return E_POINTER;
             if (pcbWritten && !msx_poke_u64(pcbWritten, 0)) return E_POINTER;
             if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return (HRESULT)0x80030009L; /* STG_E_INVALIDPOINTER */
@@ -3480,6 +3500,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         std::string ids;
         if (!safe_utf8(id, &ids)) return E_INVALIDARG;
         IXMLDOMNode *res = nullptr;
+        bool found = false;
         {
             LOCK;
             xmlAttrPtr a = xmlGetID(xdoc, X(ids));
@@ -3489,9 +3510,12 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 while (top->parent) top = top->parent;
                 if (top != (xmlNodePtr)xdoc) parent = NULL;
             }
-            if (parent) res = wrap(parent, cur_doc());
+            if (parent) {
+                found = true;
+                res = wrap(parent, cur_doc());
+            }
         }
-        return msx_poke_com(out, res, S_FALSE);
+        return found ? msx_poke_com(out, res) : S_FALSE;
     }
     HRESULT WINAPI load(VARIANT src, VARIANT_BOOL *ok) override;
     HRESULT WINAPI get_readyState(LONG *s) override
@@ -4500,7 +4524,7 @@ struct NodeDispExObj final : IDispatchEx_ {
     {
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         tt::DispResult out(res);
-        if (res) memset(res, 0, sizeof(VARIANT));
+        if (res && !tt_poke_zero(res, sizeof(VARIANT))) return E_POINTER;
         IDispatch *d = nullptr;
         HRESULT hr = unk->QueryInterface(IID_IDispatch_, (void **)&d);
         if (hr >= 0) { hr = d->Invoke(id, r, l, f, p, res, e, ae); d->Release(); }
