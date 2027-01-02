@@ -1131,9 +1131,12 @@ static void probe_vk_gpu_names_child(std::vector<vk_gpu_name_rec> &out)
     std::vector<char *> env;
     for (char **e = environ; e && *e; e++)
         if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "WAYLAND_SOCKET=", 15) &&
-            strncmp(*e, "NODEVICE_SELECT=", 16) && strncmp(*e, "LD_PRELOAD=", 11))
+            strncmp(*e, "NODEVICE_SELECT=", 16) && strncmp(*e, "LD_PRELOAD=", 11)) {
+            if (!tt::try_vec_grow(env, env.size() + 1u)) return;
             env.push_back(*e);
+        }
     char nods[] = "NODEVICE_SELECT=1", nowl[] = "WAYLAND_DISPLAY=titania-none";
+    if (!tt::try_vec_grow(env, env.size() + 3u)) return;
     env.push_back(nods); env.push_back(nowl); env.push_back(nullptr);
     char a0[] = "titania", a1[] = "--vk-gpu-names";
     char *argv[] = { a0, a1, nullptr };

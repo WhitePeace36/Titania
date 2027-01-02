@@ -288,6 +288,33 @@ static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_push_matrix_pendin
     for (UINT32 i = 0; i < cnt; i++) { pd->fbuf[i] = sbuf[i]; __asm__ volatile("" : : : "memory"); }
     return S_OK;
 }
+static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_set_filter(Voice *v, const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset)
+{
+    uint32_t raw[3];
+    if (__builtin_expect(!tt_peek_copy(raw, p, sizeof raw), 0)) return XAUDIO2_E_INVALID_CALL;
+    XAUDIO2_FILTER_PARAMETERS fp;
+    memcpy(&fp, raw, sizeof fp);
+    if (__builtin_expect(!filter_ok_fast(&fp), 0)) return XAUDIO2_E_INVALID_CALL;
+    if (__builtin_expect(opset != XAUDIO2_COMMIT_NOW, 0)) return voice_push_filter_pending(v, &fp, opset);
+    EngineHold l(v->e->lock);
+    if (__builtin_expect(v->kind == MASTER || !(v->flags & XAUDIO2_VOICE_USEFILTER), 0)) return XAUDIO2_E_INVALID_CALL;
+    memcpy(&v->filt, raw, sizeof raw);
+    return S_OK;
+}
+static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_set_out_filter(Voice *v, IXAudio2Voice *dst, const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset)
+{
+    uint32_t raw[3];
+    if (__builtin_expect(!tt_peek_copy(raw, p, sizeof raw), 0)) return XAUDIO2_E_INVALID_CALL;
+    XAUDIO2_FILTER_PARAMETERS fp;
+    memcpy(&fp, raw, sizeof fp);
+    if (__builtin_expect(!filter_ok_fast(&fp), 0)) return XAUDIO2_E_INVALID_CALL;
+    if (__builtin_expect(opset != XAUDIO2_COMMIT_NOW, 0)) return voice_push_out_filter_pending(v, dst, &fp, opset);
+    EngineHold l(v->e->lock);
+    Send *s = voice_find_send(v, dst);
+    if (__builtin_expect(!s || !(s->flags & XAUDIO2_SEND_USEFILTER), 0)) return XAUDIO2_E_INVALID_CALL;
+    memcpy(&s->filt, raw, sizeof raw);
+    return S_OK;
+}
 static WINAPI TT_NOSP __attribute__((noinline)) HRESULT voice_enable_effect(Voice *v, UINT32 i, bool on, UINT32 opset)
 {
     EngineHold l(v->e->lock);
@@ -633,39 +660,20 @@ public:
     }
     HRESULT WINAPI TT_NOSP SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
     {
-        if (__builtin_expect(!p || !probe_r(p, sizeof *p), 0)) return XAUDIO2_E_INVALID_CALL;
-        uint32_t raw[3];
-        memcpy(raw, p, sizeof raw);
-        XAUDIO2_FILTER_PARAMETERS fp;
-        memcpy(&fp, raw, sizeof fp);
-        if (__builtin_expect(!filter_ok_fast(&fp), 0)) return XAUDIO2_E_INVALID_CALL;
-        if (__builtin_expect(opset != XAUDIO2_COMMIT_NOW, 0)) return voice_push_filter_pending(v_, &fp, opset);
-        EngineHold l(e()->lock);
-        if (__builtin_expect(v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER), 0)) return XAUDIO2_E_INVALID_CALL;
-        memcpy(&v_->filt, raw, sizeof raw);
-        return S_OK;
+        if (__builtin_expect(!p, 0)) return XAUDIO2_E_INVALID_CALL;
+        return voice_set_filter(v_, p, opset);
     }
     void WINAPI TT_NOSP GetFilterParameters(XAUDIO2_FILTER_PARAMETERS *p) override
     {
         if (__builtin_expect(!p || !probe_w(p, sizeof *p), 0)) return;
         XAUDIO2_FILTER_PARAMETERS fp;
         { EngineHold l(e()->lock); fp = v_->filt; }
-        *p = fp;
+        xa2_poke_copy(p, &fp, sizeof fp);
     }
     HRESULT WINAPI TT_NOSP SetOutputFilterParameters(IXAudio2Voice *dst, const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
     {
-        if (__builtin_expect(!p || !probe_r(p, sizeof *p), 0)) return XAUDIO2_E_INVALID_CALL;
-        uint32_t raw[3];
-        memcpy(raw, p, sizeof raw);
-        XAUDIO2_FILTER_PARAMETERS fp;
-        memcpy(&fp, raw, sizeof fp);
-        if (__builtin_expect(!filter_ok_fast(&fp), 0)) return XAUDIO2_E_INVALID_CALL;
-        if (__builtin_expect(opset != XAUDIO2_COMMIT_NOW, 0)) return voice_push_out_filter_pending(v_, dst, &fp, opset);
-        EngineHold l(e()->lock);
-        Send *s = find_send(dst);
-        if (__builtin_expect(!s || !(s->flags & XAUDIO2_SEND_USEFILTER), 0)) return XAUDIO2_E_INVALID_CALL;
-        memcpy(&s->filt, raw, sizeof raw);
-        return S_OK;
+        if (__builtin_expect(!p, 0)) return XAUDIO2_E_INVALID_CALL;
+        return voice_set_out_filter(v_, dst, p, opset);
     }
     void WINAPI TT_NOSP GetOutputFilterParameters(IXAudio2Voice *dst, XAUDIO2_FILTER_PARAMETERS *p) override
     {
@@ -677,7 +685,7 @@ public:
             Send *s = find_send(dst);
             if (s) { fp = s->filt; ok = true; }
         }
-        if (ok) *p = fp;
+        if (ok) xa2_poke_copy(p, &fp, sizeof fp);
     }
     HRESULT WINAPI TT_NOSP SetVolume(float vol, UINT32 opset) override
     {
@@ -690,17 +698,16 @@ public:
     void WINAPI TT_NOSP GetVolume(float *vol) override
     {
         if (__builtin_expect(!vol || !probe_w(vol, sizeof *vol), 0)) return;
-        float v;
-        { EngineHold l(e()->lock); v = v_->vol; }
-        *vol = v;
+        uint32_t bits;
+        { EngineHold l(e()->lock); memcpy(&bits, &v_->vol, sizeof bits); }
+        xa2_poke_u32(vol, bits);
     }
     WINAPI TT_NOSP __attribute__((noinline)) HRESULT set_chvol_body(UINT32 n, const float *vols, UINT32 opset)
     {
         float lv[XAUDIO2_MAX_AUDIO_CHANNELS];
+        if (__builtin_expect(!tt_peek_copy(lv, vols, (size_t)n * sizeof(float)), 0)) return XAUDIO2_E_INVALID_CALL;
         for (UINT32 i = 0; i < n; i++) {
-            float f = vols[i];
-            if (__builtin_expect(!(fabsf(f) <= XAUDIO2_MAX_VOLUME_LEVEL), 0)) return XAUDIO2_E_INVALID_CALL;
-            lv[i] = f;
+            if (__builtin_expect(!(fabsf(lv[i]) <= XAUDIO2_MAX_VOLUME_LEVEL), 0)) return XAUDIO2_E_INVALID_CALL;
         }
         if (__builtin_expect(opset != XAUDIO2_COMMIT_NOW, 0)) return voice_push_chvol_pending(v_, n, lv, opset);
         EngineHold l(e()->lock);
@@ -711,7 +718,7 @@ public:
     }
     HRESULT WINAPI TT_NOSP SetChannelVolumes(UINT32 n, const float *vols, UINT32 opset) override
     {
-        if (__builtin_expect(!vols || !n || n > XAUDIO2_MAX_AUDIO_CHANNELS || !probe_r(vols, (size_t)n * sizeof(float)), 0))
+        if (__builtin_expect(!vols || !n || n > XAUDIO2_MAX_AUDIO_CHANNELS, 0))
             return XAUDIO2_E_INVALID_CALL;
         return set_chvol_body(n, vols, opset);
     }
@@ -724,7 +731,7 @@ public:
             EngineHold l(e()->lock);
             for (UINT32 i = 0; i < n; i++) tmp[i] = v_->chvol[i];
         }
-        for (UINT32 i = 0; i < n; i++) vols[i] = tmp[i];
+        xa2_poke_copy(vols, tmp, (size_t)n * sizeof(float));
     }
     HRESULT WINAPI TT_NOSP SetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, const float *m, UINT32 opset) override
     {
@@ -733,12 +740,10 @@ public:
         UINT32 cnt = sch * dch;
         if (__builtin_expect(cnt > XAUDIO2_MAX_AUDIO_CHANNELS, 0))
             return voice_set_output_matrix_slow(v_, dst, sch, dch, m, opset);
-        if (__builtin_expect(!probe_r(m, (size_t)cnt * sizeof(float)), 0)) return XAUDIO2_E_INVALID_CALL;
         float sbuf[XAUDIO2_MAX_AUDIO_CHANNELS];
+        if (__builtin_expect(!tt_peek_copy(sbuf, m, (size_t)cnt * sizeof(float)), 0)) return XAUDIO2_E_INVALID_CALL;
         for (UINT32 i = 0; i < cnt; i++) {
-            float f = m[i];
-            if (__builtin_expect(!(fabsf(f) <= XAUDIO2_MAX_VOLUME_LEVEL), 0)) return XAUDIO2_E_INVALID_CALL;
-            sbuf[i] = f;
+            if (__builtin_expect(!(fabsf(sbuf[i]) <= XAUDIO2_MAX_VOLUME_LEVEL), 0)) return XAUDIO2_E_INVALID_CALL;
         }
         if (__builtin_expect(opset != XAUDIO2_COMMIT_NOW, 0))
             return voice_push_matrix_pending(v_, dst, sch, dch, sbuf, opset);
@@ -770,7 +775,7 @@ public:
                 ok = true;
             }
         }
-        if (ok) for (size_t i = 0; i < cnt; i++) m[i] = sbuf[i];
+        if (ok) xa2_poke_copy(m, sbuf, cnt * sizeof(float));
     }
     void WINAPI TT_NOSP DestroyVoice() override { voice_destroy(v_, this); }
 protected:
@@ -1008,9 +1013,9 @@ public:
     void WINAPI TT_NOSP GetFrequencyRatio(float *r) override
     {
         if (__builtin_expect(!r || !probe_w(r, sizeof *r), 0)) return;
-        float val;
-        { EngineHold l(e()->lock); val = v_->ratio; }
-        *r = val;
+        uint32_t bits;
+        { EngineHold l(e()->lock); memcpy(&bits, &v_->ratio, sizeof bits); }
+        xa2_poke_u32(r, bits);
     }
     static WINAPI __attribute__((noinline, cold)) HRESULT set_source_sample_rate_slow(Engine *en, Voice *v, UINT32 rate)
     {
@@ -1488,8 +1493,8 @@ public:
         }
         return x_->QueryInterface(g, out);
     }
-    void WINAPI GetProcessingQuantum(UINT32 *num, UINT32 *den) override { if (num) *num = 1; if (den) *den = 100; }
-    void WINAPI GetProcessor(UINT32 *p) override { if (p) *p = 1; }
+    void WINAPI TT_NOSP GetProcessingQuantum(UINT32 *num, UINT32 *den) override { if (num) xa2_poke_u32(num, 1); if (den) xa2_poke_u32(den, 100); }
+    void WINAPI TT_NOSP GetProcessor(UINT32 *p) override { if (p) xa2_poke_u32(p, 1); }
 };
 static WINAPI __attribute__((noinline, cold)) XAudio2Ext *alloc_xa2_ext(XAudio2 *x) { return new (std::nothrow) XAudio2Ext(x); }
 HRESULT WINAPI TT_NOSP XAudio2::QueryInterface(const GUID &iid, void **out)

@@ -20,6 +20,7 @@
 #include "util/guest_copy.h"
 #include "util/guest_probe.h"
 #include "util/io_threads.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
@@ -251,7 +252,7 @@ public:
         BYTE *d = nullptr;
         DWORD ps = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (!linear_locks_) {
                 if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
                 if (!contiguous()) {
@@ -272,7 +273,7 @@ public:
     }
     HRESULT WINAPI Unlock() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!linear_locks_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--linear_locks_ && linear_) {
             copy_image(data_, pitch_, linear_, width_);
@@ -281,9 +282,9 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len || !tt_poke(len, cur_)) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = max_; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len || !tt_poke(len, max_)) return E_POINTER; return S_OK; }
 };
 
 HRESULT WINAPI TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
@@ -318,8 +319,8 @@ HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
     if (!tt_poke(scan0, s0) || !tt_poke(pitch, p)) return E_POINTER;
     return S_OK;
 }
-HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous) return E_POINTER; *contiguous = FALSE; return S_OK; }
-HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->plane_size_; return S_OK; }
+HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous || !tt_poke(contiguous, (BOOL)FALSE)) return E_POINTER; return S_OK; }
+HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!len || !tt_poke(len, b->plane_size_)) return E_POINTER; return S_OK; }
 HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
 {
     if (!dst) return E_POINTER;
@@ -789,7 +790,7 @@ public:
     {
         auto *x = static_cast<DevHold *>(p);
         if (x->has_cold && x->a) {
-            tt::ScopedLock l(x->a->lock_);
+            tt::SysvScopedLock l(x->a->lock_);
             if (x->a->init_gen_ == x->gen) x->a->cold_++;
             x->has_cold = false;
         }
@@ -972,7 +973,7 @@ public:
             IMFMediaType_ *drop_type = nullptr;
             bool committed = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 IMFDXGIDeviceManager_ *cur = dxgi_.get();
                 IDirect3DDeviceManager9_buf *cur9 = d3d9_.get();
                 if (cur == m && cur9 == m9) {
@@ -1040,7 +1041,7 @@ public:
         tt::ComBox<IDirect3DDeviceManager9_buf> old_d3d9;
         std::vector<IMFSample_ *> old_free;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (m != dxgi_.get() || m9 != d3d9_.get()) {
                 old_free.swap(free_);
                 used_.clear();
@@ -1067,7 +1068,7 @@ public:
         tt::CallRefs refs;
         refs.hold(pruned, [](void *p) { delete static_cast<std::vector<IMFSample_ *> *>(p); });
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             pruned->swap(free_);
             used_.clear();
             cold_ = 0;
@@ -1172,7 +1173,7 @@ public:
             bool retry = false;
             bool stale = false;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 ah->has_cold = false;
                 if (hr < 0) {
                     if (init_gen_ == gen && type_) {
@@ -1216,7 +1217,7 @@ HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify
     if (notify && !nr) return E_OUTOFMEMORY;
     tt::ComBox<IMFVideoSampleAllocatorNotify_> old;
     {
-        tt::ScopedLock l(a->lock_);
+        tt::SysvScopedLock l(a->lock_);
         old = std::move(a->notify_);
         a->notify_ = std::move(nr);
     }
@@ -1264,7 +1265,7 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     tt::ComBoxNode<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
     bool recycled = false;
     {
-        tt::ScopedLock l(a->lock_);
+        tt::SysvScopedLock l(a->lock_);
         for (size_t i = 0; i < a->used_.size(); i++)
             if (a->used_[i] == s) {   /* move s's QI ref directly back to the free list */
                 a->used_[i] = a->used_.back();
@@ -1503,7 +1504,7 @@ public:
         bool need_lock = false;
         D3DLOCKED_RECT_ out_rect = {};
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1531,7 +1532,7 @@ public:
             HRESULT hr;
             { tt::AppCall app; hr = surface_->LockRect(&r, nullptr, 0); }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (hr >= 0) {
                     rect_ = r;
                     lock_flags_ = flags;
@@ -1568,7 +1569,7 @@ public:
         tt::UnwindUndo map_undo(nullptr, finish_map_unwind, true);
         bool need_unlock = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1589,7 +1590,7 @@ public:
         if (need_unlock) {
             { tt::AppCall app; surface_->UnlockRect(); }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
                 mapping_ = false;
                 map_owner_ = 0;
@@ -1623,7 +1624,7 @@ public:
         BYTE *out_ptr = nullptr;
         bool need_lock = false;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1666,7 +1667,7 @@ public:
                 }
             }
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (hr >= 0) {
                     linear_ = buf;
                     buf_undo.end();
@@ -1701,7 +1702,7 @@ public:
         tt::UnwindUndo map_undo(nullptr, finish_map_unwind, true);
         BYTE *buf = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (mapping_ && !tt_process_only_exiter()) {
                 if (map_owned_by_self(me)) return MF_E_UNEXPECTED;
                 tt_cond_wait_look(&map_cv_, &lock_);
@@ -1733,7 +1734,7 @@ public:
         buf_undo.end();
         free(buf);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (map_pinned_) { tt_pin_drop(&map_cv_); map_pinned_ = false; }
             mapping_ = false;
             map_owner_ = 0;

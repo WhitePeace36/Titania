@@ -12,6 +12,7 @@
  */
 #include "gdi_internal.h"
 #include "util/guest_array.h"
+#include "util/try_alloc.h"
 #include <limits.h>
 #include <math.h>
 #include <algorithm>
@@ -787,11 +788,23 @@ static WINAPI TT_NOSP BOOL tt_LineTo(HDC h, int x, int y)
     }
     return line_to_slow(h, x, y);
 }
-static figure points_figure(gdi_dc *dc, const POINT *pts, size_t n)
+static BOOL emit_one(gdi_dc *dc, figure &&f, bool filled, bool winding = false, bool lattice = false)
 {
-    figure f;
+    figures figs;
+    if (!tt::try_vec_grow(figs, figs.size() + 1u)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    figs.push_back(std::move(f));
+    return emit(dc, figs, filled, winding, lattice);
+}
+static bool points_figure(gdi_dc *dc, const POINT *pts, size_t n, figure &f)
+{
+    size_t nx = 0, ny = 0;
+    if (!tt::checked_add(f.x.size(), n, &nx) || !tt::try_vec_grow(f.x, nx) ||
+        !tt::checked_add(f.y.size(), n, &ny) || !tt::try_vec_grow(f.y, ny)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
     for (size_t i = 0; i < n; i++) { double x, y; dev(dc, pts[i].x, pts[i].y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
-    return f;
+    return true;
 }
 /* a drawing call's own copy of the program's points/counts, read once without throwing STL allocation:
  * unreadable ones fail with the last error as it was (sweep112, gdiptr.Polyline.points) */
@@ -835,7 +848,9 @@ static WINAPI __attribute__((noinline)) BOOL polyline_slow(HDC h, const POINT *p
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
     if (dc->mf) { tt_mf_poly(dc, MF_POLYLINE, pts, n); if (!recording(dc)) return TRUE; }
-    return emit(dc, { points_figure(dc, pts, (size_t)n) }, false);
+    figure f;
+    if (!points_figure(dc, pts, (size_t)n, f)) return FALSE;
+    return emit_one(dc, std::move(f), false);
 }
 static WINAPI TT_NOSP BOOL tt_Polyline(HDC h, const POINT *pts, int n)
 {
@@ -912,11 +927,17 @@ static BOOL polyline_to_core(gdi_dc *dc, const POINT *pts, DWORD n)
         for (DWORD i = 0; i < n; i++) path_lineto(dc, pts[i].x, pts[i].y);
         if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
     } else {
-        figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y);
-        figure rest = points_figure(dc, pts, (size_t)n);
-        f.x.insert(f.x.end(), rest.x.begin(), rest.x.end()); f.y.insert(f.y.end(), rest.y.begin(), rest.y.end());
+        figure f; double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y);
+        size_t need = 0;
+        if (!tt::checked_add((size_t)n, (size_t)1, &need) ||
+            !tt::try_vec_grow(f.x, need) || !tt::try_vec_grow(f.y, need)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        f.x.push_back(x); f.y.push_back(y);
+        if (!points_figure(dc, pts, (size_t)n, f)) return FALSE;
+        if (!emit_one(dc, std::move(f), false)) return FALSE;
         if (n) { dc->s.cur_x = pts[n - 1].x; dc->s.cur_y = pts[n - 1].y; }
-        emit(dc, { f }, false);
     }
     return TRUE;
 }
@@ -956,7 +977,13 @@ static BOOL poly_polyline_core(gdi_dc *dc, const POINT *pts, const DWORD *counts
     guest_points copy;
     if (!copy.take(&pts, total) || !draw) return FALSE;
     figures figs;
-    for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (size_t)cnt.p[i])); pts += cnt.p[i]; }
+    if (!tt::try_vec_grow(figs, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    for (DWORD i = 0; i < n; i++) {
+        figure f;
+        if (!points_figure(dc, pts, (size_t)cnt.p[i], f)) return FALSE;
+        figs.push_back(std::move(f));
+        pts += cnt.p[i];
+    }
     return emit(dc, figs, false);
 }
 static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts, DWORD n)
@@ -987,7 +1014,13 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
         if (bad) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!recording(dc)) return TRUE;
         figures figs;
-        for (DWORD i = 0; i < n; i++) { figs.push_back(points_figure(dc, pts, (size_t)cnt.p[i])); pts += cnt.p[i]; }
+        if (!tt::try_vec_grow(figs, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        for (DWORD i = 0; i < n; i++) {
+            figure f;
+            if (!points_figure(dc, pts, (size_t)cnt.p[i], f)) return FALSE;
+            figs.push_back(std::move(f));
+            pts += cnt.p[i];
+        }
         return emit(dc, figs, false);
     }
     if (!pts || !counts) return FALSE;
@@ -1004,8 +1037,10 @@ static WINAPI __attribute__((noinline)) BOOL polygon_impl(HDC h, const POINT *pt
                 const POINT *src = pts;
                 guest_points copy;
                 if (!copy.take(&src, (size_t)n)) return FALSE;
-                figure f = points_figure(dc, src, (size_t)n); f.closed = true;
-                return emit(dc, { f }, true, dc->s.polyfill == 2, true);
+                figure f;
+                if (!points_figure(dc, src, (size_t)n, f)) return FALSE;
+                f.closed = true;
+                return emit_one(dc, std::move(f), true, dc->s.polyfill == 2, true);
             }
         }
     }
@@ -1015,8 +1050,10 @@ static WINAPI __attribute__((noinline)) BOOL polygon_impl(HDC h, const POINT *pt
     guest_points copy;
     if (!copy.take(&pts, (size_t)n)) return FALSE;
     if (dc->mf) { tt_mf_poly(dc, MF_POLYGON, pts, n); if (!recording(dc)) return TRUE; }
-    figure f = points_figure(dc, pts, (size_t)n); f.closed = true;
-    return emit(dc, { f }, true, dc->s.polyfill == 2, true);
+    figure f;
+    if (!points_figure(dc, pts, (size_t)n, f)) return FALSE;
+    f.closed = true;
+    return emit_one(dc, std::move(f), true, dc->s.polyfill == 2, true);
 }
 static WINAPI TT_NOSP BOOL tt_Polygon(HDC h, const POINT *pts, int n)
 {
@@ -1043,7 +1080,14 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
                 guest_points copy;
                 if (!copy.take(&src, total)) return FALSE;
                 figures figs;
-                for (int i = 0; i < n; i++) { figure f = points_figure(dc, src, (size_t)cnt.p[i]); f.closed = true; figs.push_back(f); src += cnt.p[i]; }
+                if (!tt::try_vec_grow(figs, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                for (int i = 0; i < n; i++) {
+                    figure f;
+                    if (!points_figure(dc, src, (size_t)cnt.p[i], f)) return FALSE;
+                    f.closed = true;
+                    figs.push_back(std::move(f));
+                    src += cnt.p[i];
+                }
                 return emit(dc, figs, true, dc->s.polyfill == 2, true);
             }
         }
@@ -1063,7 +1107,14 @@ static WINAPI BOOL tt_PolyPolygon(HDC h, const POINT *pts, const INT *counts, in
     if (!copy.take(&pts, total)) return FALSE;
     if (dc->mf) { tt_mf_polypolygon(dc, pts, cnt.p, n); if (!recording(dc)) return TRUE; }
     figures figs;
-    for (int i = 0; i < n; i++) { figure f = points_figure(dc, pts, (size_t)cnt.p[i]); f.closed = true; figs.push_back(f); pts += cnt.p[i]; }
+    if (!tt::try_vec_grow(figs, (size_t)n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    for (int i = 0; i < n; i++) {
+        figure f;
+        if (!points_figure(dc, pts, (size_t)cnt.p[i], f)) return FALSE;
+        f.closed = true;
+        figs.push_back(std::move(f));
+        pts += cnt.p[i];
+    }
     return emit(dc, figs, true, dc->s.polyfill == 2, true);
 }
 static BOOL poly_bezier_core(gdi_dc *dc, const POINT *pts, DWORD n)

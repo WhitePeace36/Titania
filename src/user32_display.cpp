@@ -278,16 +278,18 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
     if (!a_box) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::unique_ptr<std::vector<mon_item>> a_own(a_box);
     tt::UnwindUndo a_undo(a_box, [](void *p) { delete static_cast<std::vector<mon_item> *>(p); });
+    bool oom = false;
     *a_box = tt_one_monitor_list([&] {
         int n = vis ? tt_wl_monitor_count() : 1;
         std::vector<mon_item> l;
         if (n > 0) {
-            l.reserve((size_t)n);
+            if (!tt::try_vec_grow(l, (size_t)n)) { oom = true; return l; }
             for (int i = 0; i < n; i++)
                 l.push_back({ HMONITOR_OF(i), vis ? monitor_rect(i) : RECT{ 0, 0, 1024, 768 } });
         }
         return l;
     });
+    if (oom) { a_undo.end(); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i < a_box->size(); i++) {
         RECT r = (*a_box)[i].r;
         if (dc) {
@@ -945,7 +947,10 @@ static void apply_emu_mode(int mon, int w, int hh, int bpp, DWORD orient = 0, bo
     TT_TRACE("display mode on %s: %dx%d %d bpp orient=%u (emulated via viewport)\n", m->name, eff_w, eff_h, eff_bpp, orient);
     tt::BoxVec<HWND> tops;
     if (!tops.v) return;
-    FOR_WINDOWS(c) if (!c->destroyed && !tt_is_child(c)) tops.v->push_back(c->hwnd);
+    FOR_WINDOWS(c) if (!c->destroyed && !tt_is_child(c)) {
+        if (!tt::try_vec_grow(*tops.v, tops.v->size() + 1u)) break;
+        tops.v->push_back(c->hwnd);
+    }
     LPARAM dc_lp = (LPARAM)((eff_h << 16) | (eff_w & 0xFFFF));
     for (HWND ch : *tops.v) {
         if (tt_window *cw = tt_window_get(ch); cw && !cw->destroyed)
@@ -1476,7 +1481,10 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
         bool virt = (flags & SDC_VIRTUAL_MODE_AWARE) != 0;
         struct pending_mode { int mon, w, h, bpp; DWORD orient; };
         std::vector<pending_mode> updates;
-        std::vector<uint8_t> seen_tgt(n, 0), seen_src(n, 0);
+        std::vector<uint8_t> seen_tgt, seen_src;
+        if (!tt::try_vec_grow(seen_tgt, n) || !tt::try_vec_grow(seen_src, n)) return ERROR_NOT_ENOUGH_MEMORY;
+        seen_tgt.resize(n, 0);
+        seen_src.resize(n, 0);
         UINT active = 0;
         for (UINT i = 0; i < num_paths; i++) {
             DC_PATH p;
@@ -1523,6 +1531,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
                 int bpp = sm.u.source.pixelFormat == 1 ? 8 : sm.u.source.pixelFormat == 2 ? 16 : sm.u.source.pixelFormat == 3 ? 24 : 32;
                 DWORD rot = (p.tgt.rotation >= 1 && p.tgt.rotation <= 4) ? (p.tgt.rotation - 1u)
                           : get_mon_orient((int)p.src.id);
+                if (!tt::try_vec_grow(updates, updates.size() + 1u)) return ERROR_NOT_ENOUGH_MEMORY;
                 updates.push_back({ (int)p.src.id, (int)sm.u.source.width, (int)sm.u.source.height, bpp, rot });
             } else if (!(flags & SDC_ALLOW_CHANGES)) {
                 return ERROR_INVALID_PARAMETER;
@@ -1547,7 +1556,10 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT n
     if (flags & SDC_TOPOLOGY_SUPPLIED) {
         if (flags & SDC_USE_DATABASE_CURRENT) return ERROR_INVALID_PARAMETER;
         if (!num_paths || num_modes) return ERROR_INVALID_PARAMETER;
-        std::vector<uint8_t> seen_tgt(n, 0), seen_src(n, 0);
+        std::vector<uint8_t> seen_tgt, seen_src;
+        if (!tt::try_vec_grow(seen_tgt, n) || !tt::try_vec_grow(seen_src, n)) return ERROR_NOT_ENOUGH_MEMORY;
+        seen_tgt.resize(n, 0);
+        seen_src.resize(n, 0);
         UINT active = 0;
         for (UINT i = 0; i < num_paths; i++) {
             DC_PATH p;

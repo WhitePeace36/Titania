@@ -28,6 +28,7 @@
 #include "util/guest_probe.h"
 #include "util/guest_copy.h"
 #include "util/io_threads.h"
+#include "util/sysv_lock.h"
 #include "util/try_alloc.h"
 #include "util/unwind_undo.h"
 #include "util/retire_drain.h"
@@ -90,14 +91,14 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
     explicit SinkTimerState(uint64_t g) : gen(g) {}
     bool reg()
     {
-        tt::ScopedLock l(sink_timer_live_lock);
+        tt::SysvScopedLock l(sink_timer_live_lock);
         if (!tt::try_hash_insert_probe(live_sink_timers)) return false;
         live_sink_timers.insert(static_cast<tt::IUnknown *>(this));
         return true;
     }
     void unreg()
     {
-        tt::ScopedLock l(sink_timer_live_lock);
+        tt::SysvScopedLock l(sink_timer_live_lock);
         live_sink_timers.erase(static_cast<tt::IUnknown *>(this));
     }
     ~SinkTimerState() { unreg(); }
@@ -129,7 +130,7 @@ struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
 static SinkTimerState *acquire_own_sink_timer_state(tt::IUnknown *st)
 {
     if (!st) return nullptr;
-    tt::ScopedLock l(sink_timer_live_lock);
+    tt::SysvScopedLock l(sink_timer_live_lock);
     if (!live_sink_timers.count(st)) return nullptr;
     SinkTimerState *s = static_cast<SinkTimerState *>(st);
     return s->try_addref() ? s : nullptr;
@@ -337,7 +338,7 @@ public:
     uint64_t cond_gen_ = 0;
     void cond_broadcast()
     {
-        tt::ScopedLock cl(cond_mu_);
+        tt::SysvScopedLock cl(cond_mu_);
         cond_gen_++;
         pthread_cond_broadcast(&cond_);
     }
@@ -354,7 +355,7 @@ public:
     {
         RecursiveUnwindUnlock u;
         {
-            tt::ScopedLock cl(cond_mu_);
+            tt::SysvScopedLock cl(cond_mu_);
             uint64_t gen = cond_gen_;
             u.unlock(&lock_);
             while (cond_gen_ == gen && !tt_process_only_exiter()) {
@@ -2288,7 +2289,7 @@ public:
     }
     tt::ComBox<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
-        tt::ScopedLock l(cb_lock_);
+        tt::SysvScopedLock l(cb_lock_);
         return cb_;
     }
     /* the application's (partial) type: every attribute it sets must match */
@@ -2369,7 +2370,7 @@ public:
         tt::ComBox<IMFSampleGrabberSinkCallback2_> c2;
         tt::ComBox<IMFSampleGrabberSinkCallback_> c1;
         {
-            tt::ScopedLock l(cb_lock_);
+            tt::SysvScopedLock l(cb_lock_);
             if (cb2_) c2 = cb2_;
             else if (cb_) c1 = cb_;
         }
@@ -2402,7 +2403,7 @@ public:
         tt::ComBox<IMFSampleGrabberSinkCallback_> c1;
         tt::ComBox<IMFSampleGrabberSinkCallback2_> c2;
         {
-            tt::ScopedLock l(cb_lock_);
+            tt::SysvScopedLock l(cb_lock_);
             c1.swap(cb_);
             c2.swap(cb2_);
         }
@@ -2635,7 +2636,7 @@ public:
         tt::ComBox<tt_wasapi::ISimpleAudioVolume> sv;
         tt::ComBox<tt_wasapi::IAudioSessionControl> sc;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             while (start_in_flight_ && !tt_process_only_exiter())
                 tt_cond_wait_look(&cond_, &lock_);
             cl = client_; client_ = nullptr;
@@ -2756,7 +2757,7 @@ public:
     IMFMediaType_ *type_at_ref(DWORD i) override
     {
         if (i) return nullptr;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!cached_type_) {
             IMFMediaType_ *t = nullptr;
             if (tt_mf_create_media_type(&t) >= 0 && t) {
@@ -2783,7 +2784,7 @@ public:
     {
         GUID sub = {};
         (void)with_sg(MF_MT_SUBTYPE, [&](const GUID &g) { tt::AppCall app; return t->GetGUID(g, &sub); });
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         in_float_ = guid_eq(sub, MFAudioFormat_Float);
         in_bits_ = in_float_ ? 32 : 16;
     }
@@ -2793,7 +2794,7 @@ public:
         LONGLONG t = 0, d = 0;
         DWORD len = 0;
         { tt::AppCall app; s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetTotalLength(&len); }
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shut_down_ || !client_) return DROP;
         if (clock_rate_ == 0.0f || !(clock_rate_ == clock_rate_)) { *wait = 0xFFFFFFFFu; return WAIT; }
         if (clock_rate_ != 1.0f) {   /* other rates play muted */
@@ -2847,7 +2848,7 @@ public:
         tt_wasapi::IAudioSessionControl *drop_nc = nullptr;
         bool lost;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             lost = lost_;
             if (shut_down_ || !client_ || !(lost || keep_.active())) return;
             LONGLONG mono = mono_100ns();
@@ -2927,7 +2928,7 @@ public:
             renew();
             UINT stage_frames = 0;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_ || tt_process_only_exiter() || tt_audio_exiting()) break;
                 if (ts_state_ == MFCLOCK_STATE_PAUSED) {
                     tt_cond_wait_look(&cond_, &lock_);
@@ -2963,7 +2964,7 @@ public:
                 pthread_cond_broadcast(&self->cond_);
             }, /*at_end=*/true);
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (shut_down_ || !client_ || !render_ || !p || gen_ != render_gen_) { stop = true; }
                 else if (ts_state_ == MFCLOCK_STATE_PAUSED) { paused = true; }
                 else {
@@ -3053,7 +3054,7 @@ public:
                 HRESULT shr = start_cl->Start();
                 bool need_stop = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (shr < 0) {
                         if (gen_ == start_gen && client_ == start_cl) playing_ = false;
                     } else if (shut_down_ || client_ != start_cl || !playing_ || ts_state_ != MFCLOCK_STATE_RUNNING) {
@@ -3062,7 +3063,7 @@ public:
                 }
                 if (need_stop) start_cl->Stop();
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     start_in_flight_ = false;
                     pthread_cond_broadcast(&cond_);
                     start_undo.end();
@@ -3077,12 +3078,12 @@ public:
                     if (ms > 200u) ms = 200u;
                     bool abort_now = false;
                     {
-                        tt::ScopedLock l(lock_);
+                        tt::SysvScopedLock l(lock_);
                         abort_now = shut_down_ || gen_ != render_gen_ || ts_state_ == MFCLOCK_STATE_PAUSED || tt_process_only_exiter();
                     }
                     if (!abort_now) fn_wait_ev_(wasapi_ev_, ms);
                 } else {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (shut_down_ || gen_ != render_gen_ || tt_process_only_exiter()) break;
                     if (ts_state_ == MFCLOCK_STATE_PAUSED) continue;
                     struct timespec ts;
@@ -3095,7 +3096,7 @@ public:
     }
     bool marker_ready(LONGLONG now, DWORD *wait_ms) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (shut_down_ || !client_) return true;
         UINT32 pad = 0;
         HRESULT hr = client_->GetCurrentPadding(&pad);
@@ -3110,7 +3111,7 @@ public:
     }
     void on_eos_marker() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         LONGLONG mono = mono_100ns();
         ts_start_off_ = compute_time_locked(mono);
         ts_start_mono_ = mono;
@@ -3119,14 +3120,14 @@ public:
     }
     DWORD audio_clock_state() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         return ts_state_;
     }
     void WINAPI audio_clock_time(LONGLONG *clock, LONGLONG *sys) override
     {
         LONGLONG now, qpc;   /* the program's memory is written without the lock */
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             tt_clock_sample s = tt_clock_sample_now();   /* under the lock: never older than the base */
             qpc = (LONGLONG)s.qpc;
             now = compute_time_locked((LONGLONG)(s.qpc - s.bias_100ns));
@@ -3136,7 +3137,7 @@ public:
     }
     void clock_start(LONGLONG, LONGLONG offset) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         const bool is_resume = (offset == (LONGLONG)0x7fffffffffffffffLL);
         if (!shut_down_ && client_) {
             if (!is_resume) {
@@ -3165,7 +3166,7 @@ public:
     }
     void clock_stop() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!shut_down_ && client_) {
             if (playing_) client_->Stop();
             playing_ = false;
@@ -3186,7 +3187,7 @@ public:
     }
     void clock_pause() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ts_paused_ = compute_time_locked(mono_100ns());
         ts_state_ = MFCLOCK_STATE_PAUSED;
         if (!shut_down_ && playing_ && client_) client_->Stop();
@@ -3195,7 +3196,7 @@ public:
     }
     void clock_restart() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         ts_start_mono_ = mono_100ns();
         ts_start_off_ = ts_paused_;
         last_clock_ = ts_start_off_;
@@ -3209,7 +3210,7 @@ public:
     }
     void clock_rate(float r) override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         LONGLONG mono = mono_100ns();
         if (ts_state_ == MFCLOCK_STATE_RUNNING) {
             ts_start_off_ = compute_time_locked(mono);
@@ -3228,10 +3229,10 @@ public:
         wake_waiters_locked();
     }
     bool time_source() override { return true; }
-    void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; wake_waiters_locked(); }
+    void abort() override { tt::SysvScopedLock l(lock_); shut_down_ = true; wake_waiters_locked(); }
     void shutdown() override
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         shut_down_ = true;
         if (playing_ && client_) client_->Stop();
         playing_ = false;
@@ -3289,7 +3290,7 @@ public:
 class SarAudioPolicy final : public tt::Com<SarAudioPolicy, tt_mf_ifaces::IMFAudioPolicy_> {
     tt::ComBox<tt_wasapi::IAudioSessionControl> get_ctl() const
     {
-        tt::ScopedLock l(r->lock_);
+        tt::SysvScopedLock l(r->lock_);
         if (r->shut_down_) return {};
         return r->sess_ctl_;
     }
@@ -3368,7 +3369,7 @@ public:
     HRESULT WINAPI SetChannelVolume(UINT i, float v) override
     {
         if (!(v >= 0.0f && v <= 1.0f)) return E_INVALIDARG;
-        tt::ScopedLock l(r->lock_);
+        tt::SysvScopedLock l(r->lock_);
         if (i >= r->channels_) return E_INVALIDARG;
         if (!r->ensure_chan_locked(r->channels_)) return E_OUTOFMEMORY;
         r->chan_[i] = v;
@@ -3402,7 +3403,7 @@ public:
         for (UINT i = 0; i < n; i++) {
             if (!(tmp[i] >= 0.0f && tmp[i] <= 1.0f)) return E_INVALIDARG;
         }
-        tt::ScopedLock l(r->lock_);
+        tt::SysvScopedLock l(r->lock_);
         if (n != r->channels_) return E_INVALIDARG;
         if (!r->ensure_chan_locked(n)) return E_OUTOFMEMORY;
         for (UINT i = 0; i < n; i++) r->chan_[i] = tmp[i];
@@ -3422,7 +3423,7 @@ public:
             tmp = reinterpret_cast<float *>(dyn.data());
         }
         {
-            tt::ScopedLock l(r->lock_);
+            tt::SysvScopedLock l(r->lock_);
             if (n != r->channels_) return E_INVALIDARG;
             for (UINT i = 0; i < n; i++) tmp[i] = r->chan_vol_locked(i);
         }
@@ -3545,7 +3546,7 @@ public:
         (void)with_sg(MF_MT_FRAME_SIZE, [&](const GUID &g) { tt::AppCall app; return t->GetUINT64(g, &fs); });
         has_par = with_sg(MF_MT_PIXEL_ASPECT_RATIO, [&](const GUID &g) { tt::AppCall app; return t->GetUINT64(g, &par); }) >= 0 && (UINT)par && (par >> 32);
         UINT w = (UINT)(fs >> 32), h = (UINT)fs;
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!valid_size(w, h)) { w = 0; h = 0; }
         w_ = w; h_ = h;
         frame_.drop_front(frame_.size());
@@ -3580,7 +3581,7 @@ public:
         { tt::AppCall app; s->GetSampleTime(&t); }
         UINT w = 0, h = 0;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (valid_size(w_, h_)) { w = w_; h = h_; }
         }
         if (w && h) {
@@ -3588,7 +3589,7 @@ public:
             if (p && len >= need && tt_mem_readable(p, need)) {
                 tt::TryBuf tmp;
                 if (tmp.append(p, need)) {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (w_ == w && h_ == h) { frame_.swap(tmp); frame_time_ = t; }
                 }
             }
@@ -3599,7 +3600,7 @@ public:
     }
     void paint()
     {
-        tt::ScopedLock l(lock_);
+        tt::SysvScopedLock l(lock_);
         if (!hwnd_ || !valid_size(w_, h_) || frame_.size() < (size_t)w_ * h_ * 4 || !gdi_.GetDC || (gdi_.IsWindow && !gdi_.IsWindow(hwnd_))) return;
         RECT rc = dst_;
         if (!dst_set_ || rc.right <= rc.left || rc.bottom <= rc.top) gdi_.GetClientRect(hwnd_, &rc);
@@ -3689,18 +3690,17 @@ public:
         r->paint();
         return S_OK;
     }
-    HRESULT WINAPI GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst) override
+    HRESULT WINAPI TT_NOSP GetVideoPosition(MFVideoNormalizedRect_ *src, RECT *dst) override
     {
         if (!src || !dst) return E_POINTER;
         MFVideoNormalizedRect_ sl = {};
         RECT dl = {};
         { tt::ScopedLock l(r->lock_); sl = r->src_; dl = r->dst_; }
-        *src = sl;
-        *dst = dl;
+        if (!tt_poke_copy(src, &sl, sizeof sl) || !tt_poke_copy(dst, &dl, sizeof dl)) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI SetAspectRatioMode(DWORD mode) override { if (mode & ~0xFu) return E_INVALIDARG; r->ar_mode_ = mode; return S_OK; }
-    HRESULT WINAPI GetAspectRatioMode(DWORD *mode) override { if (!mode) return E_POINTER; *mode = r->ar_mode_; return S_OK; }
+    HRESULT WINAPI GetAspectRatioMode(DWORD *mode) override { if (!mode || !tt_poke(mode, r->ar_mode_)) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetVideoWindow(HWND hwnd) override
     {
         if (r->gdi_.IsWindow && hwnd && !r->gdi_.IsWindow(hwnd)) return E_INVALIDARG;
@@ -3708,7 +3708,7 @@ public:
         r->hwnd_ = hwnd;
         return S_OK;
     }
-    HRESULT WINAPI GetVideoWindow(HWND *hwnd) override { if (!hwnd) return E_POINTER; *hwnd = r->hwnd_; return S_OK; }
+    HRESULT WINAPI GetVideoWindow(HWND *hwnd) override { if (!hwnd || !tt_poke(hwnd, r->hwnd_)) return E_POINTER; return S_OK; }
     HRESULT WINAPI RepaintVideo() override { r->paint(); return S_OK; }
     HRESULT WINAPI GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time) override
     {
@@ -3727,7 +3727,7 @@ public:
             DWORD need = 0;
             bool no_sample = false, copied = false;
             {
-                tt::ScopedLock l(r->lock_);
+                tt::SysvScopedLock l(r->lock_);
                 if (!VideoRenderer::valid_size(r->w_, r->h_) || r->frame_.size() < (size_t)r->w_ * r->h_ * 4) {
                     no_sample = true;
                 } else {
@@ -3769,11 +3769,11 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetBorderColor(DWORD c) override { r->border_ = c; return S_OK; }
-    HRESULT WINAPI GetBorderColor(DWORD *c) override { if (!c) return E_POINTER; *c = r->border_; return S_OK; }
+    HRESULT WINAPI GetBorderColor(DWORD *c) override { if (!c || !tt_poke(c, r->border_)) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetRenderingPrefs(DWORD f) override { if (f & ~0xFu) return E_INVALIDARG; r->prefs_ = f; return S_OK; }
-    HRESULT WINAPI GetRenderingPrefs(DWORD *f) override { if (!f) return E_POINTER; *f = r->prefs_; return S_OK; }
+    HRESULT WINAPI GetRenderingPrefs(DWORD *f) override { if (!f || !tt_poke(f, r->prefs_)) return E_POINTER; return S_OK; }
     HRESULT WINAPI SetFullscreen(BOOL) override { return E_NOTIMPL; }   /* deprecated; the EVR never supported it in MF */
-    HRESULT WINAPI GetFullscreen(BOOL *f) override { if (!f) return E_POINTER; *f = FALSE; return E_NOTIMPL; }
+    HRESULT WINAPI GetFullscreen(BOOL *f) override { if (!f || !tt_poke(f, (BOOL)FALSE)) return E_POINTER; return E_NOTIMPL; }
 };
 HRESULT VideoRenderer::service(const GUID &service, const GUID &iid, void **out)
 {
@@ -4296,7 +4296,7 @@ public:
         AVIOContext *io = nullptr;
 #endif
         {
-            tt::ScopedLock l(self->lock_);
+            tt::SysvScopedLock l(self->lock_);
             self->destroying_ = true;
             self->detach_muxer_locked(
 #ifdef TT_HAVE_FFMPEG
@@ -4558,7 +4558,7 @@ public:
             ArchiveFfmpegRetire *rnode = nullptr;
 #endif
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 io_busy_ = false;
                 io_tid_ = 0;
                 if (u_guest) u_guest->end();
@@ -4752,7 +4752,7 @@ public:
         tt::UnwindUndo u_host(nullptr, io_unwound_host, /*at_end=*/true);
         tt::UnwindUndo u_guest(nullptr, io_unwound_guest, /*at_end=*/false);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             uint64_t self = tt_fiber_id();
             while (io_busy_ && !tt_process_only_exiter()) {
                 if (io_tid_ == self) {
@@ -4860,7 +4860,7 @@ public:
         }
 
         if (hr >= 0) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             mux_active_ = true;
         }
         release_io_and_cleanup(&u_guest, &u_host);
@@ -4894,7 +4894,7 @@ public:
         if (out && !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (out) *out = nullptr;
         if (!archive_is_mp4_family(kind_)) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
         }
         if (mt && !tt_probe_com_iface(mt, 33, true)) return E_POINTER;
@@ -4910,7 +4910,7 @@ public:
         tt::ComBox<IMFMediaType_> cloned = ArchiveStreamSink::clone_mt_unlocked(mt);
         ArchiveStreamSink *s = nullptr;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (io_busy_ || finalized_ || mux_active_
 #ifdef TT_HAVE_FFMPEG
@@ -4930,7 +4930,7 @@ public:
         if (out && !tt_poke(out, static_cast<IMFStreamSink_ *>(s))) {
             tt::ComBox<IMFMediaEventQueue_> q;
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 for (size_t i = 0; i < streams_.size(); i++) {
                     if (streams_[i] == s) {
                         s->removed_ = true;
@@ -4952,12 +4952,12 @@ public:
     HRESULT WINAPI RemoveStreamSink(DWORD id) override
     {
         if (!archive_is_mp4_family(kind_)) {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
         }
         tt::ComBox<IMFMediaEventQueue_> q;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (io_busy_ || finalized_ || mux_active_
 #ifdef TT_HAVE_FFMPEG
@@ -5032,7 +5032,7 @@ public:
         tt::ComBox<IMFPresentationClock_> next, old, add;
         if (!tt::ComBox<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (clock_.get() == clock) return S_OK;
             old.swap(clock_);
@@ -5048,14 +5048,14 @@ public:
             if (hr < 0) {
                 tt::ComBox<IMFPresentationClock_> rollback;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     if (clock_.get() == add_b->ptr) rollback.swap(clock_);
                 }
                 hold_comref(refs, rollback);
             } else {
                 bool stale = false;
                 {
-                    tt::ScopedLock l(lock_);
+                    tt::SysvScopedLock l(lock_);
                     stale = shutdown_ || clock_.get() != add_b->ptr;
                 }
                 if (stale) { tt::AppCall app; add_b->ptr->RemoveClockStateSink(&clock_sink_); }
@@ -5092,7 +5092,7 @@ public:
             AVIOContext *io = nullptr;
 #endif
             {
-                tt::ScopedLock l(lock_);
+                tt::SysvScopedLock l(lock_);
                 if (shutdown_) return MF_E_SHUTDOWN;
                 shutdown_ = true;
                 clock.swap(clock_);
@@ -5149,7 +5149,7 @@ public:
         tt::UnwindUndo u_host(nullptr, io_unwound_host, /*at_end=*/true);
         tt::UnwindUndo u_guest(nullptr, io_unwound_guest, /*at_end=*/false);
         {
-            tt::ScopedLock l(lock_);
+            tt::SysvScopedLock l(lock_);
             uint64_t self = tt_fiber_id();
             while (io_busy_ && !tt_process_only_exiter()) {
                 if (io_tid_ == self) {
@@ -5229,7 +5229,7 @@ HRESULT WINAPI ArchiveTypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMF
     if (closest) *closest = nullptr;
     if (!type) return E_POINTER;
     {
-        tt::ScopedLock l(stream_->sink_->lock_);
+        tt::SysvScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
         if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
     }
@@ -5283,7 +5283,7 @@ HRESULT WINAPI ArchiveTypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
     if (!next) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(stream_->sink_->lock_);
+        tt::SysvScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) { hr = MF_E_SHUTDOWN; }
         else if (stream_->removed_) { hr = MF_E_STREAMSINK_REMOVED; }
         else if (stream_->sink_->finalized_ || stream_->sink_->mux_active_) { hr = MF_E_INVALIDREQUEST; }
@@ -5423,7 +5423,7 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
 {
     if (!sample) return E_POINTER;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         if (sink_->finalized_ || sink_->state_ == ArchiveMediaSink::STOPPED) return MF_E_INVALIDREQUEST;
         if (!current_) return MF_E_INVALIDMEDIATYPE;
@@ -5471,7 +5471,7 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
     if (hr >= 0) {
         tt::ComBox<IMFMediaEventQueue_> q;
         {
-            tt::ScopedLock l(sink_->lock_);
+            tt::SysvScopedLock l(sink_->lock_);
             if (!sink_->shutdown_ && !sink_->finalized_ && sink_->state_ == ArchiveMediaSink::RUNNING && qref_)
                 q = qref_;
         }
@@ -5494,7 +5494,7 @@ HRESULT WINAPI ArchiveStreamSink::PlaceMarker(DWORD type, const PROPVARIANT *val
     tt::ComBox<IMFMediaEventQueue_> q;
     HRESULT hr = S_OK;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_ || removed_) hr = MF_E_STREAMSINK_REMOVED;
         else if (qref_) q = qref_;
     }
@@ -5519,7 +5519,7 @@ HRESULT WINAPI ArchiveClockSink::OnClockStart(LONGLONG, LONGLONG)
 {
     std::vector<tt::ComBox<IMFMediaEventQueue_>> qs;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
         sink_->state_ = ArchiveMediaSink::RUNNING;
         qs = sink_->snapshot_queues_locked();
@@ -5535,7 +5535,7 @@ HRESULT WINAPI ArchiveClockSink::OnClockStop(LONGLONG)
 {
     std::vector<tt::ComBox<IMFMediaEventQueue_>> qs;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
         sink_->state_ = ArchiveMediaSink::STOPPED;
         qs = sink_->snapshot_queues_locked();
@@ -5549,7 +5549,7 @@ HRESULT WINAPI ArchiveClockSink::OnClockPause(LONGLONG)
 {
     std::vector<tt::ComBox<IMFMediaEventQueue_>> qs;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
         sink_->state_ = ArchiveMediaSink::PAUSED;
         qs = sink_->snapshot_queues_locked();
@@ -5563,7 +5563,7 @@ HRESULT WINAPI ArchiveClockSink::OnClockRestart(LONGLONG)
 {
     std::vector<tt::ComBox<IMFMediaEventQueue_>> qs;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
         sink_->state_ = ArchiveMediaSink::RUNNING;
         qs = sink_->snapshot_queues_locked();
@@ -5579,7 +5579,7 @@ HRESULT WINAPI ArchiveClockSink::OnClockSetRate(LONGLONG, float rate)
 {
     std::vector<tt::ComBox<IMFMediaEventQueue_>> qs;
     {
-        tt::ScopedLock l(sink_->lock_);
+        tt::SysvScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
         qs = sink_->snapshot_queues_locked();
     }
