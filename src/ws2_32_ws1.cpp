@@ -2289,7 +2289,10 @@ static WINAPI TT_NOSP BOOL tt_WSAConnectByList(SOCKET s, WS_SOCKADDR_LIST *list,
 {
     (void)tv; (void)ov;
     if (not_started()) return FALSE;
-    if (!list || !user_readable(list, sizeof(INT)) || list->iAddressCount <= 0) { set_wsa(WSAEINVAL); return FALSE; }
+    INT count = 0;
+    if (!list || !user_readable(list, sizeof(INT)) || !tt_peek_copy(&count, &list->iAddressCount, sizeof count) || count <= 0) {
+        set_wsa(WSAEINVAL); return FALSE;
+    }
     typedef int (WINAPI *conn_t)(SOCKET, const void *, int);
     typedef int (WINAPI *name_t)(SOCKET, void *, int *);
     static void *c_slot, *gsn_slot, *gpn_slot;
@@ -2297,28 +2300,40 @@ static WINAPI TT_NOSP BOOL tt_WSAConnectByList(SOCKET s, WS_SOCKADDR_LIST *list,
     auto fn_gsn = (name_t)tt_cached_builtin(&gsn_slot, "ws2_32", "getsockname");
     auto fn_gpn = (name_t)tt_cached_builtin(&gpn_slot, "ws2_32", "getpeername");
     if (!fn_conn) { set_wsa(WSAEOPNOTSUPP); return FALSE; }
-    int count = list->iAddressCount;
     size_t items_bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(WS_SOCKADDR_ITEM), &items_bytes) ||
         items_bytes > SIZE_MAX - offsetof(WS_SOCKADDR_LIST, Address) ||
         !user_readable(list, offsetof(WS_SOCKADDR_LIST, Address) + items_bytes)) { set_wsa(WSAEFAULT); return FALSE; }
     int last_err = WSAECONNREFUSED;
     for (int i = 0; i < count; i++) {
-        const void *sa = list->Address[i].lpSockaddr;
-        int sl = list->Address[i].iSockaddrLength;
+        WS_SOCKADDR_ITEM item{};
+        if (!tt_peek_copy(&item, &list->Address[i], sizeof item)) { set_wsa(WSAEFAULT); return FALSE; }
+        const void *sa = item.lpSockaddr;
+        int sl = item.iSockaddrLength;
         if (!sa || sl < 2 || !user_readable(sa, (size_t)sl)) continue;
         if (fn_conn(s, sa, sl) == 0) {
-            if (llen && laddr && user_writable(llen, sizeof *llen) && *llen > 0 && user_writable(laddr, *llen) && fn_gsn) {
-                int ln = (int)*llen;
+            DWORD lcap = 0;
+            if (llen && laddr && user_writable(llen, sizeof *llen) && tt_peek_copy(&lcap, llen, sizeof lcap) &&
+                lcap > 0 && user_writable(laddr, lcap) && fn_gsn) {
+                int ln = (int)lcap;
                 if (fn_gsn(s, laddr, &ln) == 0) {
-                    *llen = (DWORD)ln;
-                    uint16_t fam = 0; memcpy(&fam, laddr, sizeof fam);
-                    if (ln >= 4 && (fam == AF_INET || fam == WS_AF_INET6)) memset((char *)laddr + 2, 0, 2);   /* the local address only: port 0, as WSAConnectByName */
+                    DWORD out_ln = (DWORD)ln;
+                    (void)tt_poke_copy(llen, &out_ln, sizeof out_ln);
+                    uint16_t fam = 0;
+                    if (ln >= 4 && tt_peek_copy(&fam, laddr, sizeof fam) && (fam == AF_INET || fam == WS_AF_INET6)) {
+                        uint16_t zport = 0;
+                        (void)tt_poke_copy((char *)laddr + 2, &zport, sizeof zport);   /* the local address only: port 0, as WSAConnectByName */
+                    }
                 }
             }
-            if (rlen && raddr && user_writable(rlen, sizeof *rlen) && *rlen > 0 && user_writable(raddr, *rlen) && fn_gpn) {
-                int rn = (int)*rlen;
-                if (fn_gpn(s, raddr, &rn) == 0) *rlen = (DWORD)rn;
+            DWORD rcap = 0;
+            if (rlen && raddr && user_writable(rlen, sizeof *rlen) && tt_peek_copy(&rcap, rlen, sizeof rcap) &&
+                rcap > 0 && user_writable(raddr, rcap) && fn_gpn) {
+                int rn = (int)rcap;
+                if (fn_gpn(s, raddr, &rn) == 0) {
+                    DWORD out_rn = (DWORD)rn;
+                    (void)tt_poke_copy(rlen, &out_rn, sizeof out_rn);
+                }
             }
             return TRUE;
         }

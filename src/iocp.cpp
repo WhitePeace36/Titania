@@ -5487,12 +5487,12 @@ static DWORD map_iocp_access(DWORD a)
 
 static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_iosb(iosb, &pst)) return pst;
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     UnwindRef o(h);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (!cancelable(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     cancel_all_kinds(o.get(), NULL, tt_current());
     IOSB_ out = {};
     if (!tt_poke_copy(iosb, &out, sizeof out)) return (NTSTATUS)0xC0000005;
@@ -5501,12 +5501,12 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 
 static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_iosb(iosb, &pst)) return pst;
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     UnwindRef o(h);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (!cancelable(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     bool any = false;
     if (req) {
         UnwindNtPins up(req);

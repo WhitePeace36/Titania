@@ -1771,41 +1771,59 @@ static WINAPI HRESULT tt_LdapTypeCopyConstruct(const LDAPOBJECTARRAY_ *pSrc, DWO
                                                LDAPOBJECTARRAY_ *pDest, DWORD *pdwStatus)
 {
     (void)dwSyntaxId;
+    LDAPOBJECTARRAY_ src{};
     if (!pSrc || !pDest ||
         !tt_mem_readable(pSrc, sizeof(LDAPOBJECTARRAY_)) ||
-        !tt_mem_writable(pDest, sizeof(LDAPOBJECTARRAY_)))
+        !tt_mem_writable(pDest, sizeof(LDAPOBJECTARRAY_)) ||
+        !tt_peek_copy(&src, pSrc, sizeof src))
         return E_POINTER_;
-    memset(pDest, 0, sizeof(LDAPOBJECTARRAY_));
-    DWORD count = pSrc->dwCount;
-    BOOL is_str = pSrc->fIsString;
-    const LDAPOBJECT_ *src_objs = pSrc->pLdapObjects;
-    pDest->fIsString = is_str;
+    LDAPOBJECTARRAY_ dest{};
+    dest.fIsString = src.fIsString;
+    if (!tt_poke_copy(pDest, &dest, sizeof dest)) return E_POINTER_;
+    DWORD count = src.dwCount;
+    BOOL is_str = src.fIsString;
+    const LDAPOBJECT_ *src_objs = src.pLdapObjects;
     if (count == 0 || !src_objs) {
-        if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = 0;
+        DWORD zero = 0;
+        if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD)))
+            (void)tt_poke_copy(pdwStatus, &zero, sizeof zero);
         return S_OK_;
     }
     size_t arr_bytes = 0;
     if (!tt::checked_mul((size_t)count, sizeof(LDAPOBJECT_), &arr_bytes)) return E_POINTER_;
     if (!tt_mem_readable(src_objs, arr_bytes)) return E_POINTER_;
     if (arr_bytes > UINT32_MAX) return E_OUTOFMEMORY_;
-    pDest->pLdapObjects = (LDAPOBJECT_ *)tt_AllocADsMem((DWORD)arr_bytes);
-    if (!pDest->pLdapObjects) return E_OUTOFMEMORY_;
-    pDest->dwCount = count;
+    auto *objs = (LDAPOBJECT_ *)tt_AllocADsMem((DWORD)arr_bytes);
+    if (!objs) return E_OUTOFMEMORY_;
+    auto free_objs = [&](DWORD n) {
+        for (DWORD j = 0; j < n; j++) {
+            if (is_str) { if (objs[j].strVal) tt_FreeADsStr(objs[j].strVal); }
+            else { if (objs[j].bvVal.bv_val) tt_FreeADsMem(objs[j].bvVal.bv_val); }
+        }
+        tt_FreeADsMem(objs);
+    };
     for (DWORD i = 0; i < count; i++) {
+        LDAPOBJECT_ item{};
+        if (!tt_peek_copy(&item, src_objs + i, sizeof item)) { free_objs(i); return E_POINTER_; }
         if (is_str) {
-            pDest->pLdapObjects[i].strVal = src_objs[i].strVal
-                ? tt_AllocADsStr(src_objs[i].strVal) : alloc_ads_u16(u"");
-            if (!pDest->pLdapObjects[i].strVal) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
+            objs[i].strVal = item.strVal ? tt_AllocADsStr(item.strVal) : alloc_ads_u16(u"");
+            if (!objs[i].strVal) { free_objs(i); return E_OUTOFMEMORY_; }
         } else {
-            ULONG l = src_objs[i].bvVal.bv_len;
-            pDest->pLdapObjects[i].bvVal.bv_len = l;
-            pDest->pLdapObjects[i].bvVal.bv_val = (char *)tt_AllocADsMem(l ? l : 1);
-            if (!pDest->pLdapObjects[i].bvVal.bv_val) { tt_LdapTypeFreeLdapObjects(pDest); return E_OUTOFMEMORY_; }
-            if (l && src_objs[i].bvVal.bv_val && tt_mem_readable(src_objs[i].bvVal.bv_val, l))
-                memcpy(pDest->pLdapObjects[i].bvVal.bv_val, src_objs[i].bvVal.bv_val, l);
+            ULONG l = item.bvVal.bv_len;
+            objs[i].bvVal.bv_len = l;
+            objs[i].bvVal.bv_val = (char *)tt_AllocADsMem(l ? l : 1);
+            if (!objs[i].bvVal.bv_val) { free_objs(i); return E_OUTOFMEMORY_; }
+            if (l && item.bvVal.bv_val && tt_mem_readable(item.bvVal.bv_val, l)) {
+                if (!tt_peek_copy(objs[i].bvVal.bv_val, item.bvVal.bv_val, l))
+                    memset(objs[i].bvVal.bv_val, 0, l);
+            }
         }
     }
-    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD))) *pdwStatus = pDest->dwCount;
+    dest.pLdapObjects = objs;
+    dest.dwCount = count;
+    if (!tt_poke_copy(pDest, &dest, sizeof dest)) { free_objs(count); return E_POINTER_; }
+    if (pdwStatus && tt_mem_writable(pdwStatus, sizeof(DWORD)))
+        (void)tt_poke_copy(pdwStatus, &count, sizeof count);
     return S_OK_;
 }
 
@@ -4311,6 +4329,45 @@ static WINAPI HRESULT tt_ADsDeleteClassDefinition(const WCHAR *pszClassName)
     return S_OK_;
 }
 
+static HRESULT emit_ads_name_list(const std::vector<std::u16string> &snap,
+                                  void **ppDef, DWORD *pdwNumRet)
+{
+    size_t n1 = 0, arr_bytes = 0;
+    WCHAR **names = nullptr;
+    if (tt::checked_add(snap.size(), (size_t)1, &n1) &&
+        tt::checked_mul(n1, sizeof(WCHAR *), &arr_bytes) &&
+        arr_bytes <= UINT32_MAX) {
+        names = (WCHAR **)tt_AllocADsMem((DWORD)arr_bytes);
+    }
+    auto fail_oom = [&]() -> HRESULT {
+        void *nil = nullptr;
+        DWORD zero = 0;
+        if (!tt_poke_copy(ppDef, &nil, sizeof nil) || !tt_poke_copy(pdwNumRet, &zero, sizeof zero))
+            return E_POINTER_;
+        return E_OUTOFMEMORY_;
+    };
+    if (!names) return fail_oom();
+    DWORD cnt = (DWORD)snap.size();
+    for (DWORD i = 0; i < cnt; i++) {
+        names[i] = alloc_ads_u16(snap[i]);
+        if (!names[i]) {
+            for (DWORD j = 0; j < i; j++) tt_FreeADsStr(names[j]);
+            tt_FreeADsMem(names);
+            return fail_oom();
+        }
+    }
+    names[cnt] = nullptr;
+    void *def_ptr = names;
+    if (!tt_poke_copy(pdwNumRet, &cnt, sizeof cnt) || !tt_poke_copy(ppDef, &def_ptr, sizeof def_ptr)) {
+        DWORD zero = 0;
+        (void)tt_poke_copy(pdwNumRet, &zero, sizeof zero);
+        for (DWORD j = 0; j < cnt; j++) tt_FreeADsStr(names[j]);
+        tt_FreeADsMem(names);
+        return E_POINTER_;
+    }
+    return S_OK_;
+}
+
 static WINAPI HRESULT tt_ADsEnumAttributes(const WCHAR *szServer, const WCHAR *szAttr,
                                            void *pCreds, DWORD dwPort,
                                            WCHAR **pAttrNames, DWORD dwNumAttrs,
@@ -4343,15 +4400,7 @@ static WINAPI HRESULT tt_ADsEnumAttributes(const WCHAR *szServer, const WCHAR *s
         snap.push_back(std::move(s));
     }
     pthread_mutex_unlock(&sp->mu);
-    DWORD cnt = (DWORD)snap.size();
-    auto **names = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(cnt + 1) * sizeof(WCHAR *)));
-    if (names) {
-        for (DWORD i = 0; i < cnt; i++) names[i] = alloc_ads_u16(snap[i]);
-        names[cnt] = nullptr;
-    }
-    *ppAttrDef = names;
-    *pdwNumRet = names ? cnt : 0;
-    return names ? S_OK_ : E_OUTOFMEMORY_;
+    return emit_ads_name_list(snap, ppAttrDef, pdwNumRet);
 }
 
 static WINAPI HRESULT tt_ADsEnumClasses(WCHAR **pClassNames, DWORD dwNumClasses,
@@ -4380,15 +4429,7 @@ static WINAPI HRESULT tt_ADsEnumClasses(WCHAR **pClassNames, DWORD dwNumClasses,
         snap.push_back(std::move(s));
     }
     pthread_mutex_unlock(&sp->mu);
-    DWORD cnt = (DWORD)snap.size();
-    auto **names = (WCHAR **)tt_AllocADsMem((DWORD)((size_t)(cnt + 1) * sizeof(WCHAR *)));
-    if (names) {
-        for (DWORD i = 0; i < cnt; i++) names[i] = alloc_ads_u16(snap[i]);
-        names[cnt] = nullptr;
-    }
-    *ppClassDef = names;
-    *pdwNumRet = names ? cnt : 0;
-    return names ? S_OK_ : E_OUTOFMEMORY_;
+    return emit_ads_name_list(snap, ppClassDef, pdwNumRet);
 }
 
 /* ==================================================================

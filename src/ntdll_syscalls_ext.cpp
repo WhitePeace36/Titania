@@ -1453,7 +1453,7 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
     if (!probe_wr(conn_req, sizeof *conn_req, &pst)) return pst;
 #if !TT_64
     PORT_MESSAGE_ init_hdr{};
-    memcpy(&init_hdr, conn_req, sizeof init_hdr);
+    if (!tt_peek_copy(&init_hdr, conn_req, sizeof init_hdr)) return ST_ACCESS_VIOLATION;
     bool want_msg64 = init_hdr.u1.s1.TotalLength >= sizeof(tt_alpc::PORT_MESSAGE64_);
 #endif
     PortWaitGuard wg;

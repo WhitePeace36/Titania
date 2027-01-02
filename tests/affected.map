@@ -31765,3 +31765,11 @@ src/video_device_handles.h             ^test_h91_p0_dlk1_1440\b
 src/user32_hooks.cpp                   ^test_h91_p0_dlk1_1440\b
 tests/test_h91_p0_dlk1_1440.c          ^test_h91_p0_dlk1_1440\b
 tests/test_h91_p0_dlk1_hook_dll.c      ^test_h91_p0_dlk1_1440\b
+# test_h91_p1_av67_1440: Bug Hunt 91 P1/P2 H91-AV-06/07/08 (iocp, ws2_32_ws1, p3_adsldpc, scrollbar, ntdll_syscalls_ext, kernelbase_internal_ext)
+src/iocp.cpp                           ^test_h91_p1_av67_1440\b
+src/ws2_32_ws1.cpp                     ^test_h91_p1_av67_1440\b
+src/p3_adsldpc.cpp                     ^test_h91_p1_av67_1440\b
+src/scrollbar.cpp                      ^test_h91_p1_av67_1440\b
+src/ntdll_syscalls_ext.cpp             ^test_h91_p1_av67_1440\b
+src/kernelbase_internal_ext.cpp        ^test_h91_p1_av67_1440\b
+tests/test_h91_p1_av67_1440.c          ^test_h91_p1_av67_1440\b

@@ -823,9 +823,15 @@ static WINAPI NTSTATUS tt_PcwCollectData(HANDLE h_query, void *buffer, ULONG buf
         }
     }
 
-    if (bytes_returned) *bytes_returned = (ULONG)out.size();
-    if (buffer_size < out.size() || !buffer) return ST_BUFFER_TOO_SMALL_;
-    memcpy(buffer, out.data(), out.size());
+    ULONG out_sz = (ULONG)out.size();
+    if (buffer_size < out.size() || !buffer) {
+        if (bytes_returned && !tt_poke_copy(bytes_returned, &out_sz, sizeof out_sz))
+            return ST_ACCESS_VIOLATION_;
+        return ST_BUFFER_TOO_SMALL_;
+    }
+    if (!tt_poke_copy(buffer, out.data(), out.size()) ||
+        (bytes_returned && !tt_poke_copy(bytes_returned, &out_sz, sizeof out_sz)))
+        return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -857,15 +863,22 @@ static WINAPI NTSTATUS tt_PcwEnumerateInstances(const UNICODE_STRING *machine_na
         found = (it != g_pcw_regs_by_name.end() && it->second && it->second->connected);
     }
     if (!found) {
-        if (bytes_returned) *bytes_returned = 0u;
+        ULONG zero = 0u;
+        if (bytes_returned && !tt_poke_copy(bytes_returned, &zero, sizeof zero))
+            return ST_ACCESS_VIOLATION_;
         return ST_OBJECT_NAME_NOT_FOUND_;
     }
 
-    constexpr ULONG need = (ULONG)sizeof(ULONG);
-    if (bytes_returned) *bytes_returned = need;
-    if (buffer_size < need || !buffer) return ST_BUFFER_TOO_SMALL_;
+    ULONG need = (ULONG)sizeof(ULONG);
+    if (buffer_size < need || !buffer) {
+        if (bytes_returned && !tt_poke_copy(bytes_returned, &need, sizeof need))
+            return ST_ACCESS_VIOLATION_;
+        return ST_BUFFER_TOO_SMALL_;
+    }
     ULONG zero = 0u;
-    memcpy(buffer, &zero, sizeof(zero));
+    if (!tt_poke_copy(buffer, &zero, sizeof(zero)) ||
+        (bytes_returned && !tt_poke_copy(bytes_returned, &need, sizeof need)))
+        return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -957,7 +970,8 @@ static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
     PcwNotifPacket pkt;
     pkt.id = notif_id;
     if (in_size > 0u) {
-        if (!pkt.payload.append(in_buf, in_size)) return ST_INSUFFICIENT_RESOURCES_;
+        if (!pkt.payload.resize(in_size)) return ST_INSUFFICIENT_RESOURCES_;
+        if (!tt_peek_copy(pkt.payload.data(), in_buf, in_size)) return ST_ACCESS_VIOLATION_;
     }
 
     {
@@ -965,7 +979,9 @@ static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
         if (!tt::try_deque_push_ok(n->pending)) return ST_INSUFFICIENT_RESOURCES_;
         n->pending.push_back(std::move(pkt));
     }
-    if (bytes_returned) *bytes_returned = 0u;
+    ULONG zero = 0u;
+    if (bytes_returned && !tt_poke_copy(bytes_returned, &zero, sizeof zero))
+        return ST_ACCESS_VIOLATION_;
     return ST_SUCCESS_;
 }
 
@@ -1000,7 +1016,9 @@ static WINAPI NTSTATUS tt_PcwSendStatelessNotification(const UNICODE_STRING *cou
         auto it = g_pcw_regs_by_name.find(key);
         found = (it != g_pcw_regs_by_name.end() && it->second && it->second->connected);
     }
-    if (bytes_returned) *bytes_returned = 0u;
+    ULONG zero = 0u;
+    if (bytes_returned && !tt_poke_copy(bytes_returned, &zero, sizeof zero))
+        return ST_ACCESS_VIOLATION_;
     return found ? ST_SUCCESS_ : ST_OBJECT_NAME_NOT_FOUND_;
 }
 
@@ -1043,13 +1061,14 @@ static WINAPI NTSTATUS tt_PcwReadNotificationData(HANDLE h_notifier, void *buffe
     }
     if (res != ST_SUCCESS_) {
         ULONG out_sz = (res == ST_BUFFER_TOO_SMALL_) ? (ULONG)need : 0u;
-        if (bytes_returned && !tt_poke(bytes_returned, out_sz)) return ST_ACCESS_VIOLATION_;
+        if (bytes_returned && !tt_poke_copy(bytes_returned, &out_sz, sizeof out_sz)) return ST_ACCESS_VIOLATION_;
         return res;
     }
 
+    ULONG out_sz = (ULONG)need;
     if (!tt_poke_copy(buffer, &pkt.id, sizeof(ULONG)) ||
         (pkt.payload.size() > 0u && !tt_poke_copy((uint8_t *)buffer + sizeof(ULONG), pkt.payload.data(), pkt.payload.size())) ||
-        (bytes_returned && !tt_poke(bytes_returned, (ULONG)need))) {
+        (bytes_returned && !tt_poke_copy(bytes_returned, &out_sz, sizeof out_sz))) {
         return ST_ACCESS_VIOLATION_;
     }
     return ST_SUCCESS_;
@@ -2281,7 +2300,10 @@ static WINAPI BOOL tt_NamedPipeEventEnum(HANDLE pipe, DWORD *p_event_mask, HANDL
         raw.size() == sizeof(DWORD)) {
         memcpy(&mask, raw.data(), sizeof(DWORD));
     }
-    *p_event_mask = mask;
+    if (!tt_poke_copy(p_event_mask, &mask, sizeof mask)) {
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2291,11 +2313,11 @@ static WINAPI BOOL tt_GetSerializedAtomBytes(WORD atom, void *buffer, DWORD *p_s
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    if (!tt_probe_write(p_size, sizeof(*p_size))) {
+    uint32_t cap = 0u;
+    if (!tt_probe_write(p_size, sizeof(*p_size)) || !tt_peek_u32(p_size, &cap)) {
         tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
-    DWORD cap = *p_size;
     if (cap > 0u) {
         if (!buffer) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
@@ -2335,13 +2357,16 @@ static WINAPI BOOL tt_GetSerializedAtomBytes(WORD atom, void *buffer, DWORD *p_s
     }
     DWORD need = (DWORD)((len + 1u) * sizeof(WCHAR));
     if (cap < need || !buffer) {
-        *p_size = need;
+        bool ok = tt_poke(p_size, need);
         tt_heap_free(scratch);
-        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_);
+        tt_set_last_error(ok ? ERR_INSUFFICIENT_BUFFER_ : ERR_NOACCESS_);
         return FALSE;
     }
-    memcpy(buffer, scratch, need);
-    *p_size = need;
+    if (!tt_poke_copy(buffer, scratch, need) || !tt_poke(p_size, need)) {
+        tt_heap_free(scratch);
+        tt_set_last_error(ERR_NOACCESS_);
+        return FALSE;
+    }
     tt_heap_free(scratch);
     return TRUE;
 }
