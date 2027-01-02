@@ -2180,6 +2180,13 @@ public:
         session_addref(s);
         return s;
     }
+    Session *session_ref_sysv()
+    {
+        tt::SysvScopedLock sl(sess_lock);
+        Session *s = session_;
+        session_addref(s);
+        return s;
+    }
     /* Called strictly under sess_lock by rebind_default_clients(): swaps session_ without taking lock_. */
     Session *swap_session_locked(Session *new_s)
     {
@@ -2280,7 +2287,7 @@ public:
          * applications that ask pick the format that needs no conversion (bug: S_OK for every
          * format; Wine's render.c test_formats). Initialize still takes them: the server converts,
          * as Windows does with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM. */
-        MixFmt m = mix_format();
+        MixFmt m = mix_format_sysv();
         if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != m.rate || f.channels != m.channels)) {
             WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
             if (!wf) return E_OUTOFMEMORY;
@@ -2299,25 +2306,33 @@ public:
         Device *d = device();
         return { d->rate, d->channels, d->mask };
     }
+    MixFmt mix_format_sysv()
+    {
+        tt::SysvScopedLock l(be.lock);
+        Device *d = device();
+        return { d->rate, d->channels, d->mask };
+    }
     bool told_rate(unsigned rate)
     {
         tt::SysvScopedLock l(be.lock);
         const std::vector<unsigned> &v = device()->mix_rates;
         return std::find(v.begin(), v.end(), rate) != v.end();
     }
+    [[gnu::noinline]] void record_mix_rate(unsigned rate)
+    {
+        tt::SysvScopedLock l(be.lock);
+        auto &mr = device()->mix_rates;
+        if (std::find(mr.begin(), mr.end(), rate) == mr.end() && tt::try_vec_grow(mr, mr.size() + 1u))
+            mr.push_back(rate);
+    }
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (!tt_poke(out, (WAVEFORMATEX *)nullptr)) return E_POINTER;
-        MixFmt m = mix_format();
+        MixFmt m = mix_format_sysv();
         WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
         if (!wf) return E_OUTOFMEMORY;
-        if (!told_rate(m.rate)) {
-            tt::ScopedLock l(be.lock);
-            auto &mr = device()->mix_rates;
-            if (std::find(mr.begin(), mr.end(), m.rate) == mr.end() && tt::try_vec_grow(mr, mr.size() + 1u))
-                mr.push_back(m.rate);
-        }
+        record_mix_rate(m.rate);
         if (!tt_poke(out, &wf->Format)) { tt_CoTaskMemFree(wf); return E_POINTER; }
         return S_OK;
     }
@@ -2753,7 +2768,7 @@ private:
          * (and sample rates different from the mix format without RATEADJUST) unless
          * AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM is requested. */
         if (shared_ && !amb_ && !(flags & 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */)) {
-            MixFmt m = mix_format();
+            MixFmt m = mix_format_sysv();
             if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !rate_adjust_ && !told_rate(fmt_.rate)))
                 return fail(AUDCLNT_E_UNSUPPORTED_FORMAT, "mix mismatch");
         }
@@ -2901,7 +2916,7 @@ private:
     {
         Format f = fmt_;
         if (amb_) {   /* the server gets the decoded speaker feeds */
-            MixFmt m = mix_format();
+            MixFmt m = mix_format_sysv();
             f.channels = m.channels; f.mask = m.mask; f.block = 4 * f.channels;
             amb_ch_ = f.channels; amb_mask_ = f.mask;
         }
@@ -2955,7 +2970,7 @@ private:
     {
         uint32_t sg = __atomic_load_n(&sess_gen_, __ATOMIC_ACQUIRE);
         if (__builtin_expect(!run_sess_ || sg != run_sess_gen_, 0)) {
-            Session *ns = session_ref();
+            Session *ns = session_ref_sysv();
             session_release(run_sess_);
             run_sess_ = ns;
             run_sess_gen_ = sg;
@@ -4272,7 +4287,7 @@ class SessionControl final : public tt::Com<SessionControl, IAudioSessionControl
     LONG refs_ = 1;
     Session *cur_session() const
     {
-        Session *s = owner_ ? owner_->session_ref() : nullptr;
+        Session *s = owner_ ? owner_->session_ref_sysv() : nullptr;
         if (!s) { session_addref(s_); s = s_; }
         return s;
     }
@@ -4651,8 +4666,8 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     if (riid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) RenderClient(this); }
     else if (riid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) CaptureClient(this); }
     else if (riid == IID_IAudioClock) s = new (std::nothrow) Clock(this);
-    else if (riid == IID_ISimpleAudioVolume) { SessionRef cur(session_ref()); s = new (std::nothrow) SimpleVolume(cur, this); }
-    else if (riid == IID_IChannelAudioVolume) { SessionRef cur(session_ref()); s = new (std::nothrow) ChannelVolume(cur, this); }
+    else if (riid == IID_ISimpleAudioVolume) { SessionRef cur(session_ref_sysv()); s = new (std::nothrow) SimpleVolume(cur, this); }
+    else if (riid == IID_IChannelAudioVolume) { SessionRef cur(session_ref_sysv()); s = new (std::nothrow) ChannelVolume(cur, this); }
     else if (riid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
         IAudioClockAdjustment *ca = clock_adjust();
@@ -4671,7 +4686,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
             ClientGuard l(lock_);
             if (session_ctl_) session_ctl_->addref_internal();
             else {
-                SessionRef cur(session_ref());
+                SessionRef cur(session_ref_sysv());
                 if (!cur) return E_OUTOFMEMORY;
                 session_ctl_ = new (std::nothrow) SessionControl(cur, this);
                 if (!session_ctl_) return E_OUTOFMEMORY;

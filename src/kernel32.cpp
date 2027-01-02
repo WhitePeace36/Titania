@@ -757,7 +757,7 @@ void tt_tz_invalidate_cache(void)
 {
     __atomic_add_fetch(&tt_zone_changes, 1, __ATOMIC_SEQ_CST);
     for (uint8_t &v : year_flag) __atomic_store_n(&v, 0, __ATOMIC_RELAXED);
-    { tt::ScopedWrLock l(zcache_lock); memset(zcache, 0, sizeof(zcache)); }
+    { tt::SysvScopedWrLock l(zcache_lock); memset(zcache, 0, sizeof(zcache)); }
     tt_crt_zone_changed();
     __atomic_store_n(&g_local_tz_cache, 0, __ATOMIC_SEQ_CST);
 }
@@ -834,7 +834,7 @@ void tt_zone_look(void)
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     const tt_zone_page *p = tt_reg_zone_page();
     tt_set_zone z; uint32_t n;
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     do {   /* once more when the slot was filled anew meanwhile */
         n = __atomic_load_n(&p->changes, __ATOMIC_ACQUIRE);
         memcpy(&z, &p->slot[n & 1], sizeof z);
@@ -852,7 +852,7 @@ static DWORD host_zone_id(void)
     static uint32_t gen; static int year = -1; static long off; static DWORD id;
     int64_t now = tt_host_clock(CLOCK_REALTIME).sec; struct tm tm = {}; tt_localtime64(now, &tm);
     uint32_t g = __atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE);
-    tt::ScopedLock l(lock);
+    tt::SysvScopedLock l(lock);
     if (gen != g || year != tm.tm_year || off != tm.tm_gmtoff) {
         year_offsets y; scan_year(tm.tm_year + 1900, &y);
         id = year_zone_id(y, now);
@@ -883,7 +883,7 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key,
     zone_cache hit = {};
     bool found = false;
     {
-        tt::ScopedRdLock l(zcache_lock);
+        tt::SysvScopedRdLock l(zcache_lock);
         for (zone_cache &c : zcache)
             if (c.at && c.year == year && now - c.at < 60 && now >= c.at && !strncmp(c.tzenv, e, sizeof c.tzenv - 1)) {
                 hit = c;
@@ -904,7 +904,7 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key,
     zone_cache c = {}; c.year = year; c.at = now; snprintf(c.tzenv, sizeof c.tzenv, "%s", e);
     c.id = zone_for_year_uncached(year, &c.tz, c.key);
     {
-        tt::ScopedWrLock l(zcache_lock);
+        tt::SysvScopedWrLock l(zcache_lock);
         if (__atomic_load_n(&tt_zone_changes, __ATOMIC_ACQUIRE) == changes) { zcache[1] = zcache[0]; zcache[0] = c; }
     }
     *tz = c.tz; if (key) memcpy(key, c.key, sizeof c.key);

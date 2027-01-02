@@ -1322,7 +1322,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (!dcomp_read_ref(iid, &gid)) return E_INVALIDARG;
         ComNode *buf = NULL;
         {
-            Lock l;
+            SysvLock l;
             if (i >= desc.buffers) return DXGI_ERROR_INVALID_CALL_;
             if (d12) {
                 buf = d12->bufs[i];   /* D3D12: every buffer, host-pinned off-lock */
@@ -2589,7 +2589,7 @@ static void core_unref_undo(void *p)
 static HRESULT WINAPI TT_NOSP __attribute__((noinline)) dcomp_obj_set_ms(Core *c, Val *p, float f)
 {
     if (!isfinite(f)) return E_INVALIDARG;
-    Lock l;
+    SysvLock l;
     c->gen++;
     p->set(f);
     return S_OK;

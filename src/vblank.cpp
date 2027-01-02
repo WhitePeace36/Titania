@@ -33,6 +33,7 @@
 #include "display.h"
 #include "frame_trace.h"
 #include "util/plain_lock.h"
+#include "util/sysv_lock.h"
 #include "util/unwind_lock.h"
 #include "util/unwind_undo.h"
 #include <linux/futex.h>
@@ -196,7 +197,7 @@ slot *slot_for(void *output, int mhz)
     if (s && __atomic_load_n(&s->mode_mhz, __ATOMIC_RELAXED) == mhz) return s;
     bool rebased = false;
     {
-        tt::ScopedLock l(write_lock);
+        tt::SysvScopedLock l(write_lock);
         s = find_slot(output);
         if (!s) s = claim_slot(output, mhz);
         if (s && s->mode_mhz != mhz) { rebase_mode(s, mhz, mono_ns()); rebased = true; }
@@ -220,7 +221,7 @@ void tt_vblank_remove(void *output)
     if (!output) return;
     bool removed = false;
     {
-        tt::ScopedLock l(write_lock);
+        tt::SysvScopedLock l(write_lock);
         if (slot *s = find_slot(output)) {
             write_begin(s);
             __atomic_store_n(&s->output, (void *)nullptr, __ATOMIC_RELAXED);
@@ -243,7 +244,7 @@ void tt_vblank_remove(void *output)
 void tt_vblank_test_forget(void *output)
 {
     {
-        tt::ScopedLock l(write_lock);
+        tt::SysvScopedLock l(write_lock);
         if (slot *s = find_slot(output)) {
             write_begin(s);
             s->anchored = s->vsync_seen = false; s->anchor_msc = 0; s->frac_ns = 0; s->present_ns = 0; s->presents = 0;
@@ -264,7 +265,7 @@ void tt_vblank_feedback(void *output, int64_t ns, int64_t refresh_ns, uint64_t m
      * overflowed an int. */
     if (refresh_ns < min_period_ns || refresh_ns > max_period_ns) refresh_ns = 0;
     {
-        tt::ScopedLock l(write_lock);
+        tt::SysvScopedLock l(write_lock);
         int64_t now = mono_ns();
         slot *s = find_slot(output);
         if (!s) s = claim_slot(output, mhz);
@@ -452,7 +453,7 @@ void tt_vblank_ev_unregister(tt_vblank_ev_reg *node)
         vblank_ev_unlink_locked(node);
         return;
     }
-    tt::ScopedLock l(ev_wait_lock);
+    tt::SysvScopedLock l(ev_wait_lock);
     vblank_ev_unlink_locked(node);
 }
 
@@ -520,7 +521,7 @@ static void vblank_warm_snap(int mon)
     vblank_vtiming(mon, 0, &va, &vt);
     slot *sl = slot_for(out, mhz);
     if (sl && vt > va) {
-        tt::ScopedLock l(write_lock);
+        tt::SysvScopedLock l(write_lock);
         ScanlineSnap &sn = scanline_snap[mon];
         uint32_t sq = __atomic_load_n(&sn.seq, __ATOMIC_RELAXED);
         __atomic_store_n(&sn.seq, sq + 1u, __ATOMIC_RELAXED);

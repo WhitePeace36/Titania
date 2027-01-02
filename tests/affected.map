@@ -31324,3 +31324,13 @@ tests/test_h88_p1_dlk1_1440.c          ^test_h88_p1_dlk1_1440\b
 # test_h88_p1_dlk11_1440: Bug Hunt 88 Wave 6 H88-DLK-11 (DispatchVariantEnum Next/Clone SelfPin + BoxVec/CallRefs SEH unwind & poke-fault zero-leak)
 src/p2_web_ifaces.cpp                  ^test_h88_p1_dlk11_1440\b
 tests/test_h88_p1_dlk11_1440.c         ^test_h88_p1_dlk11_1440\b
+
+# test_h88_p2_perf2_1440: Bug Hunt 88 Wave 5 P2 perf2 (H88-PRF-08 Part 2 SysvScoped{,Rd,Wr}Lock sweep across 7 hot TUs)
+src/dcomp.cpp                          ^test_h88_p2_perf2_1440\b
+src/audio.cpp                          ^test_h88_p2_perf2_1440\b
+src/dinput.cpp                         ^test_h88_p2_perf2_1440\b
+src/gdiplus.cpp                        ^test_h88_p2_perf2_1440\b
+src/oleaut32.cpp                       ^test_h88_p2_perf2_1440\b
+src/kernel32.cpp                       ^test_h88_p2_perf2_1440\b
+src/vblank.cpp                         ^test_h88_p2_perf2_1440\b
+tests/test_h88_p2_perf2_1440.c         ^test_h88_p2_perf2_1440\b

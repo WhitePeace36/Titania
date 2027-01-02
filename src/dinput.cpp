@@ -613,6 +613,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     HRESULT WINAPI SetParameters(const DIEFFECT_ *e, DWORD flags) override;
     HRESULT WINAPI Start(DWORD n, DWORD flags) override;
     HRESULT WINAPI Stop() override;
+    template <class LockT> inline __attribute__((always_inline)) HRESULT stop_impl();
     HRESULT WINAPI GetEffectStatus(DWORD *s) override;
     HRESULT WINAPI Download() override;
     HRESULT WINAPI Unload() override;
@@ -3703,7 +3704,7 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
         jid = id >= 0 ? ff_joy : dev->d.joy_id;
     }
     if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
-    for (Effect *o : others) { o->Stop(); o->Release(); }
+    for (Effect *o : others) { o->stop_impl<tt::SysvScopedLock>(); o->Release(); }
     if (id < 0) {
         if (flags & DIES_NODOWNLOAD) return DIERR_NOTDOWNLOADED;
         HRESULT hr = Download();
@@ -3717,12 +3718,12 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
     }
     return play(jid, id, n) ? DI_OK : DIERR_INPUTLOST;
 }
-HRESULT Effect::Stop()
+template <class LockT> inline __attribute__((always_inline)) HRESULT Effect::stop_impl()
 {
     int id;
     uint32_t jid;
     {
-        tt::ScopedLock l(dev->lock);
+        LockT l(dev->lock);
         if (!exclusive_acquired(dev)) return DIERR_NOTEXCLUSIVEACQUIRED;
         id = ff_id;
         jid = ff_joy;
@@ -3732,6 +3733,10 @@ HRESULT Effect::Stop()
     }
     if (id >= 0) tt_joy_ff_play(jid, id, 0);
     return DI_OK;
+}
+HRESULT Effect::Stop()
+{
+    return stop_impl<tt::ScopedLock>();
 }
 bool Effect::still_playing_locked()
 {
